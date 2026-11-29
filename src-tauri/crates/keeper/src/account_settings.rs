@@ -580,6 +580,95 @@ pub(crate) fn settled_base(
     settled
 }
 
+// The record path (story 121.1): this device's `settings` table and its
+// catalog as keeper-settings' ports.
+
+/// Prefix for sync drive credential source keys in the settings table.
+#[allow(dead_code)] // 121.2's move is its first caller
+const SYNC_CREDENTIAL: &str = "sync.credential_source.";
+
+/// Prefix for bot provider credential source keys in the settings table.
+#[allow(dead_code)] // 121.2's move is its first caller
+const BOTS_CREDENTIAL: &str = "bots.provider_credential_source.";
+
+/// Device `settings` table adapter for `keeper_settings`.
+#[allow(dead_code)] // 121.2's move is its first caller
+pub(crate) struct RecordTable<'a> {
+    /// Directory containing the device registry database.
+    pub data_dir: &'a Path,
+}
+
+impl keeper_settings::Table for RecordTable<'_> {
+    fn get(&self, key: &str) -> Option<String> {
+        registry::get_setting(self.data_dir, key).ok().flatten()
+    }
+
+    fn set(&self, key: &str, value: &str) -> Result<(), String> {
+        if settings_sync::synced_file(key).is_some() {
+            registry::apply_synced_setting(self.data_dir, key, Some(value))
+        } else {
+            registry::set_setting(self.data_dir, key, value)
+        }
+        .map_err(|err| err.to_string())
+    }
+
+    fn remove(&self, key: &str) -> Result<(), String> {
+        if settings_sync::synced_file(key).is_some() {
+            registry::apply_synced_setting(self.data_dir, key, None).map_err(|err| err.to_string())
+        } else {
+            Err(format!("key `{key}` is not a synced setting"))
+        }
+    }
+
+    fn rows(&self) -> BTreeMap<String, String> {
+        settings_sync::stored_rows(self.data_dir).unwrap_or_default()
+    }
+}
+
+/// Device catalog adapter translating between stored settings and portable records.
+#[allow(dead_code)] // 121.2's move is its first caller
+pub(crate) struct RecordCatalog<'a>(pub &'a Catalog);
+
+impl keeper_settings::Translate for RecordCatalog<'_> {
+    fn record_value(&self, key: &str, stored: &str) -> Option<String> {
+        if key.starts_with(SYNC_CREDENTIAL) || key.starts_with(BOTS_CREDENTIAL) {
+            if stored.starts_with("account") {
+                Some(String::from("account"))
+            } else if matches!(stored, "own" | "none") {
+                Some(stored.to_owned())
+            } else {
+                None
+            }
+        } else {
+            settings_sync::to_portable(key, stored, self.0)
+        }
+    }
+
+    fn stored_value(&self, key: &str, value: &str) -> Option<String> {
+        settings_sync::from_portable(key, value, self.0)
+    }
+
+    fn record_key(&self, stored_key: &str) -> Option<String> {
+        if let Some(profile_id) = stored_key.strip_prefix(SYNC_CREDENTIAL) {
+            let reference = self.0.drive_reference(profile_id)?;
+            Some(format!("{SYNC_CREDENTIAL}{reference}"))
+        } else if let Some(provider_id) = stored_key.strip_prefix(BOTS_CREDENTIAL) {
+            let reference = self
+                .0
+                .providers
+                .iter()
+                .find_map(|(id, provider)| (id == provider_id).then(|| provider.reference()))?;
+            Some(format!("{BOTS_CREDENTIAL}{reference}"))
+        } else {
+            Some(stored_key.to_owned())
+        }
+    }
+
+    fn stored_key(&self, record_key: &str) -> Option<String> {
+        settings_sync::stored_key(record_key, self.0)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
