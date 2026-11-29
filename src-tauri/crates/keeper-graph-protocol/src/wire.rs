@@ -16,6 +16,8 @@
 //! | [`UNREVIEWED`] | `after`, `limit` | a [`HISTORY`] page of the unreviewed agent-origin events |
 //! | [`PREVIEW_REVERSAL`] | `event_id` | `[<preview>]` ([`crate::inverse::Preview`]) |
 //! | [`PROPOSAL`] | `proposal_id` | the proposal's revisions the caller reviews, ascending ([`ProposalRow`]) |
+//! | [`crate::walk::OUTLINE`] | `collection`, `depth`, `after`, `limit` | one [`crate::walk::Page`] |
+//! | [`crate::walk::NEIGHBOURS`] | `node` \| `tag`, `direction`, `types`, `after`, `limit` | one [`crate::walk::Page`] |
 //!
 //! Without `include_archived` a node is answered only while active, an
 //! edge only while it and both its endpoints are, and a content (which has

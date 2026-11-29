@@ -47219,5 +47219,774 @@
       },
       "refusal": "invalid_change"
     }
-  ]
+  ],
+  "walks": {
+    "about": "Story 117.5's two reads, graph.outline and graph.neighbours: the page encoder (pages: the largest prefix within `limit` rows whose whole canonical envelope {rows, after, no_root}, cursor included, fits graphWalkPageMaxBytes; `exclusive` and `inclusive` are each item's opaque continuation texts; expect {count, after, bytes} or {error}), a drain whose pages concatenate to the items, and row shapes. A string written {\"$repeat\": [[unit, times]...]} is the units concatenated.",
+    "default_untrusted": ["00-inbox/**", "70-comms/**", "recordings/**"],
+    "pages": [
+      {
+        "name": "no_root",
+        "limit": 100,
+        "no_root": true,
+        "items": [],
+        "expect": {
+          "count": 0,
+          "after": null,
+          "bytes": 39
+        }
+      },
+      {
+        "name": "existing_empty",
+        "limit": 100,
+        "no_root": false,
+        "items": [],
+        "expect": {
+          "count": 0,
+          "after": null,
+          "bytes": 40
+        }
+      },
+      {
+        "name": "exact_limit_with_exclusive_cursor",
+        "limit": 2,
+        "no_root": false,
+        "items": [
+          {
+            "row": {
+              "depth": 1,
+              "edge": {
+                "id": "01JE0000000000000000000000",
+                "type": "contains",
+                "direction": "out",
+                "order_key": "k1"
+              },
+              "node": {
+                "id": "01JN0000000000000000000000",
+                "kind": "Resource",
+                "title": {
+                  "$repeat": [["é", 100000], ["\"", 1000], ["\n", 10], ["x", 0]]
+                },
+                "description": null,
+                "cut": false,
+                "tags": [],
+                "more": false,
+                "okf:importance": null,
+                "entry": "01JF0000000000000000000000",
+                "lifecycle": "live",
+                "drive": "notes",
+                "path": "40-notes/n1.md",
+                "withheld": null
+              },
+              "repeat": false
+            },
+            "exclusive": "w1.x.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA1",
+            "inclusive": "w1.i.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA1"
+          },
+          {
+            "row": {
+              "depth": 1,
+              "edge": {
+                "id": "01JE0000000000000000000000",
+                "type": "contains",
+                "direction": "out",
+                "order_key": "k2"
+              },
+              "node": {
+                "id": "01JN0000000000000000000000",
+                "kind": "Resource",
+                "title": {
+                  "$repeat": [["é", 100000], ["\"", 1000], ["\n", 10], ["x", 643687]]
+                },
+                "description": null,
+                "cut": false,
+                "tags": [],
+                "more": false,
+                "okf:importance": null,
+                "entry": "01JF0000000000000000000000",
+                "lifecycle": "live",
+                "drive": "notes",
+                "path": "40-notes/n2.md",
+                "withheld": null
+              },
+              "repeat": false
+            },
+            "exclusive": "w1.x.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA2",
+            "inclusive": "w1.i.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA2"
+          },
+          {
+            "row": {
+              "depth": 1,
+              "edge": {
+                "id": "01JE0000000000000000000000",
+                "type": "contains",
+                "direction": "out",
+                "order_key": "k3"
+              },
+              "node": {
+                "id": "01JN0000000000000000000000",
+                "kind": "Resource",
+                "title": "note 3 — ünïcode \"q\"",
+                "description": null,
+                "cut": false,
+                "tags": [],
+                "more": false,
+                "okf:importance": null,
+                "entry": "01JF0000000000000000000000",
+                "lifecycle": "live",
+                "drive": "notes",
+                "path": "40-notes/n3.md",
+                "withheld": null
+              },
+              "repeat": false
+            },
+            "exclusive": "w1.x.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA3",
+            "inclusive": "w1.i.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA3"
+          }
+        ],
+        "expect": {
+          "count": 2,
+          "after": "w1.x.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA2",
+          "bytes": 1048576
+        }
+      },
+      {
+        "name": "one_byte_over_cuts_to_inclusive",
+        "limit": 2,
+        "no_root": false,
+        "items": [
+          {
+            "row": {
+              "depth": 1,
+              "edge": {
+                "id": "01JE0000000000000000000000",
+                "type": "contains",
+                "direction": "out",
+                "order_key": "k1"
+              },
+              "node": {
+                "id": "01JN0000000000000000000000",
+                "kind": "Resource",
+                "title": {
+                  "$repeat": [["é", 100000], ["\"", 1000], ["\n", 10], ["x", 0]]
+                },
+                "description": null,
+                "cut": false,
+                "tags": [],
+                "more": false,
+                "okf:importance": null,
+                "entry": "01JF0000000000000000000000",
+                "lifecycle": "live",
+                "drive": "notes",
+                "path": "40-notes/n1.md",
+                "withheld": null
+              },
+              "repeat": false
+            },
+            "exclusive": "w1.x.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA1",
+            "inclusive": "w1.i.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA1"
+          },
+          {
+            "row": {
+              "depth": 1,
+              "edge": {
+                "id": "01JE0000000000000000000000",
+                "type": "contains",
+                "direction": "out",
+                "order_key": "k2"
+              },
+              "node": {
+                "id": "01JN0000000000000000000000",
+                "kind": "Resource",
+                "title": {
+                  "$repeat": [["é", 100000], ["\"", 1000], ["\n", 10], ["x", 643688]]
+                },
+                "description": null,
+                "cut": false,
+                "tags": [],
+                "more": false,
+                "okf:importance": null,
+                "entry": "01JF0000000000000000000000",
+                "lifecycle": "live",
+                "drive": "notes",
+                "path": "40-notes/n2.md",
+                "withheld": null
+              },
+              "repeat": false
+            },
+            "exclusive": "w1.x.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA2",
+            "inclusive": "w1.i.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA2"
+          },
+          {
+            "row": {
+              "depth": 1,
+              "edge": {
+                "id": "01JE0000000000000000000000",
+                "type": "contains",
+                "direction": "out",
+                "order_key": "k3"
+              },
+              "node": {
+                "id": "01JN0000000000000000000000",
+                "kind": "Resource",
+                "title": "note 3 — ünïcode \"q\"",
+                "description": null,
+                "cut": false,
+                "tags": [],
+                "more": false,
+                "okf:importance": null,
+                "entry": "01JF0000000000000000000000",
+                "lifecycle": "live",
+                "drive": "notes",
+                "path": "40-notes/n3.md",
+                "withheld": null
+              },
+              "repeat": false
+            },
+            "exclusive": "w1.x.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA3",
+            "inclusive": "w1.i.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA3"
+          }
+        ],
+        "expect": {
+          "count": 1,
+          "after": "w1.i.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA2",
+          "bytes": 202486
+        }
+      },
+      {
+        "name": "row_bound_before_byte_bound",
+        "limit": 2,
+        "no_root": false,
+        "items": [
+          {
+            "row": {
+              "depth": 1,
+              "edge": {
+                "id": "01JE0000000000000000000000",
+                "type": "contains",
+                "direction": "out",
+                "order_key": "k1"
+              },
+              "node": {
+                "id": "01JN0000000000000000000000",
+                "kind": "Resource",
+                "title": "note 1 — ünïcode \"q\"",
+                "description": null,
+                "cut": false,
+                "tags": [],
+                "more": false,
+                "okf:importance": null,
+                "entry": "01JF0000000000000000000000",
+                "lifecycle": "live",
+                "drive": "notes",
+                "path": "40-notes/n1.md",
+                "withheld": null
+              },
+              "repeat": false
+            },
+            "exclusive": "w1.x.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA1",
+            "inclusive": "w1.i.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA1"
+          },
+          {
+            "row": {
+              "depth": 1,
+              "edge": {
+                "id": "01JE0000000000000000000000",
+                "type": "contains",
+                "direction": "out",
+                "order_key": "k2"
+              },
+              "node": {
+                "id": "01JN0000000000000000000000",
+                "kind": "Resource",
+                "title": "note 2 — ünïcode \"q\"",
+                "description": null,
+                "cut": false,
+                "tags": [],
+                "more": false,
+                "okf:importance": null,
+                "entry": "01JF0000000000000000000000",
+                "lifecycle": "live",
+                "drive": "notes",
+                "path": "40-notes/n2.md",
+                "withheld": null
+              },
+              "repeat": false
+            },
+            "exclusive": "w1.x.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA2",
+            "inclusive": "w1.i.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA2"
+          },
+          {
+            "row": {
+              "depth": 1,
+              "edge": {
+                "id": "01JE0000000000000000000000",
+                "type": "contains",
+                "direction": "out",
+                "order_key": "k3"
+              },
+              "node": {
+                "id": "01JN0000000000000000000000",
+                "kind": "Resource",
+                "title": "note 3 — ünïcode \"q\"",
+                "description": null,
+                "cut": false,
+                "tags": [],
+                "more": false,
+                "okf:importance": null,
+                "entry": "01JF0000000000000000000000",
+                "lifecycle": "live",
+                "drive": "notes",
+                "path": "40-notes/n3.md",
+                "withheld": null
+              },
+              "repeat": false
+            },
+            "exclusive": "w1.x.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA3",
+            "inclusive": "w1.i.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA3"
+          }
+        ],
+        "expect": {
+          "count": 2,
+          "after": "w1.x.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA2",
+          "bytes": 901
+        }
+      },
+      {
+        "name": "terminal",
+        "limit": 5,
+        "no_root": false,
+        "items": [
+          {
+            "row": {
+              "depth": 1,
+              "edge": {
+                "id": "01JE0000000000000000000000",
+                "type": "contains",
+                "direction": "out",
+                "order_key": "k1"
+              },
+              "node": {
+                "id": "01JN0000000000000000000000",
+                "kind": "Resource",
+                "title": "note 1 — ünïcode \"q\"",
+                "description": null,
+                "cut": false,
+                "tags": [],
+                "more": false,
+                "okf:importance": null,
+                "entry": "01JF0000000000000000000000",
+                "lifecycle": "live",
+                "drive": "notes",
+                "path": "40-notes/n1.md",
+                "withheld": null
+              },
+              "repeat": false
+            },
+            "exclusive": "w1.x.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA1",
+            "inclusive": "w1.i.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA1"
+          },
+          {
+            "row": {
+              "depth": 1,
+              "edge": {
+                "id": "01JE0000000000000000000000",
+                "type": "contains",
+                "direction": "out",
+                "order_key": "k2"
+              },
+              "node": {
+                "id": "01JN0000000000000000000000",
+                "kind": "Resource",
+                "title": "note 2 — ünïcode \"q\"",
+                "description": null,
+                "cut": false,
+                "tags": [],
+                "more": false,
+                "okf:importance": null,
+                "entry": "01JF0000000000000000000000",
+                "lifecycle": "live",
+                "drive": "notes",
+                "path": "40-notes/n2.md",
+                "withheld": null
+              },
+              "repeat": false
+            },
+            "exclusive": "w1.x.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA2",
+            "inclusive": "w1.i.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA2"
+          }
+        ],
+        "expect": {
+          "count": 2,
+          "after": null,
+          "bytes": 857
+        }
+      },
+      {
+        "name": "terminal_exact_fit",
+        "limit": 1,
+        "no_root": false,
+        "items": [
+          {
+            "row": {
+              "depth": 1,
+              "edge": {
+                "id": "01JE0000000000000000000000",
+                "type": "contains",
+                "direction": "out",
+                "order_key": "k1"
+              },
+              "node": {
+                "id": "01JN0000000000000000000000",
+                "kind": "Resource",
+                "title": {
+                  "$repeat": [["é", 200000], ["x", 648154]]
+                },
+                "description": null,
+                "cut": false,
+                "tags": [],
+                "more": false,
+                "okf:importance": null,
+                "entry": "01JF0000000000000000000000",
+                "lifecycle": "live",
+                "drive": "notes",
+                "path": "40-notes/n1.md",
+                "withheld": null
+              },
+              "repeat": false
+            },
+            "exclusive": "w1.x.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA1",
+            "inclusive": "w1.i.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA1"
+          }
+        ],
+        "expect": {
+          "count": 1,
+          "after": null,
+          "bytes": 1048576
+        }
+      },
+      {
+        "name": "unpageable_solo",
+        "limit": 1,
+        "no_root": false,
+        "items": [
+          {
+            "row": {
+              "depth": 1,
+              "edge": {
+                "id": "01JE0000000000000000000000",
+                "type": "contains",
+                "direction": "out",
+                "order_key": "k1"
+              },
+              "node": {
+                "id": "01JN0000000000000000000000",
+                "kind": "Resource",
+                "title": {
+                  "$repeat": [["é", 200000], ["x", 648155]]
+                },
+                "description": null,
+                "cut": false,
+                "tags": [],
+                "more": false,
+                "okf:importance": null,
+                "entry": "01JF0000000000000000000000",
+                "lifecycle": "live",
+                "drive": "notes",
+                "path": "40-notes/n1.md",
+                "withheld": null
+              },
+              "repeat": false
+            },
+            "exclusive": "w1.x.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA1",
+            "inclusive": "w1.i.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA1"
+          }
+        ],
+        "expect": {
+          "error": "unpageable_row"
+        }
+      },
+      {
+        "name": "unpageable_no_room_for_cursor",
+        "limit": 2,
+        "no_root": false,
+        "items": [
+          {
+            "row": {
+              "depth": 1,
+              "edge": {
+                "id": "01JE0000000000000000000000",
+                "type": "contains",
+                "direction": "out",
+                "order_key": "k1"
+              },
+              "node": {
+                "id": "01JN0000000000000000000000",
+                "kind": "Resource",
+                "title": {
+                  "$repeat": [["é", 200000], ["x", 648154]]
+                },
+                "description": null,
+                "cut": false,
+                "tags": [],
+                "more": false,
+                "okf:importance": null,
+                "entry": "01JF0000000000000000000000",
+                "lifecycle": "live",
+                "drive": "notes",
+                "path": "40-notes/n1.md",
+                "withheld": null
+              },
+              "repeat": false
+            },
+            "exclusive": "w1.x.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA1",
+            "inclusive": "w1.i.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA1"
+          },
+          {
+            "row": {
+              "depth": 1,
+              "edge": {
+                "id": "01JE0000000000000000000000",
+                "type": "contains",
+                "direction": "out",
+                "order_key": "k2"
+              },
+              "node": {
+                "id": "01JN0000000000000000000000",
+                "kind": "Resource",
+                "title": "note 2 — ünïcode \"q\"",
+                "description": null,
+                "cut": false,
+                "tags": [],
+                "more": false,
+                "okf:importance": null,
+                "entry": "01JF0000000000000000000000",
+                "lifecycle": "live",
+                "drive": "notes",
+                "path": "40-notes/n2.md",
+                "withheld": null
+              },
+              "repeat": false
+            },
+            "exclusive": "w1.x.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA2",
+            "inclusive": "w1.i.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA2"
+          }
+        ],
+        "expect": {
+          "error": "unpageable_row"
+        }
+      },
+      {
+        "name": "unpageable_first_of_two",
+        "limit": 2,
+        "no_root": false,
+        "items": [
+          {
+            "row": {
+              "depth": 1,
+              "edge": {
+                "id": "01JE0000000000000000000000",
+                "type": "contains",
+                "direction": "out",
+                "order_key": "k1"
+              },
+              "node": {
+                "id": "01JN0000000000000000000000",
+                "kind": "Resource",
+                "title": {
+                  "$repeat": [["é", 200000], ["x", 648155]]
+                },
+                "description": null,
+                "cut": false,
+                "tags": [],
+                "more": false,
+                "okf:importance": null,
+                "entry": "01JF0000000000000000000000",
+                "lifecycle": "live",
+                "drive": "notes",
+                "path": "40-notes/n1.md",
+                "withheld": null
+              },
+              "repeat": false
+            },
+            "exclusive": "w1.x.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA1",
+            "inclusive": "w1.i.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA1"
+          },
+          {
+            "row": {
+              "depth": 1,
+              "edge": {
+                "id": "01JE0000000000000000000000",
+                "type": "contains",
+                "direction": "out",
+                "order_key": "k2"
+              },
+              "node": {
+                "id": "01JN0000000000000000000000",
+                "kind": "Resource",
+                "title": "note 2 — ünïcode \"q\"",
+                "description": null,
+                "cut": false,
+                "tags": [],
+                "more": false,
+                "okf:importance": null,
+                "entry": "01JF0000000000000000000000",
+                "lifecycle": "live",
+                "drive": "notes",
+                "path": "40-notes/n2.md",
+                "withheld": null
+              },
+              "repeat": false
+            },
+            "exclusive": "w1.x.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA2",
+            "inclusive": "w1.i.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA2"
+          }
+        ],
+        "expect": {
+          "error": "unpageable_row"
+        }
+      }
+    ],
+    "drain": {
+      "limit": 2,
+      "items": [
+        {
+          "row": {
+            "depth": 1,
+            "edge": {
+              "id": "01JE0000000000000000000000",
+              "type": "contains",
+              "direction": "out",
+              "order_key": "k1"
+            },
+            "node": {
+              "id": "01JN0000000000000000000000",
+              "kind": "Resource",
+              "title": {
+                "$repeat": [["é", 100000], ["\"", 1000], ["\n", 10], ["x", 0]]
+              },
+              "description": null,
+              "cut": false,
+              "tags": [],
+              "more": false,
+              "okf:importance": null,
+              "entry": "01JF0000000000000000000000",
+              "lifecycle": "live",
+              "drive": "notes",
+              "path": "40-notes/n1.md",
+              "withheld": null
+            },
+            "repeat": false
+          },
+          "exclusive": "w1.x.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA1",
+          "inclusive": "w1.i.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA1"
+        },
+        {
+          "row": {
+            "depth": 1,
+            "edge": {
+              "id": "01JE0000000000000000000000",
+              "type": "contains",
+              "direction": "out",
+              "order_key": "k2"
+            },
+            "node": {
+              "id": "01JN0000000000000000000000",
+              "kind": "Resource",
+              "title": {
+                "$repeat": [["é", 100000], ["\"", 1000], ["\n", 10], ["x", 643688]]
+              },
+              "description": null,
+              "cut": false,
+              "tags": [],
+              "more": false,
+              "okf:importance": null,
+              "entry": "01JF0000000000000000000000",
+              "lifecycle": "live",
+              "drive": "notes",
+              "path": "40-notes/n2.md",
+              "withheld": null
+            },
+            "repeat": false
+          },
+          "exclusive": "w1.x.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA2",
+          "inclusive": "w1.i.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA2"
+        },
+        {
+          "row": {
+            "depth": 1,
+            "edge": {
+              "id": "01JE0000000000000000000000",
+              "type": "contains",
+              "direction": "out",
+              "order_key": "k3"
+            },
+            "node": {
+              "id": "01JN0000000000000000000000",
+              "kind": "Resource",
+              "title": "note 3 — ünïcode \"q\"",
+              "description": null,
+              "cut": false,
+              "tags": [],
+              "more": false,
+              "okf:importance": null,
+              "entry": "01JF0000000000000000000000",
+              "lifecycle": "live",
+              "drive": "notes",
+              "path": "40-notes/n3.md",
+              "withheld": null
+            },
+            "repeat": false
+          },
+          "exclusive": "w1.x.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA3",
+          "inclusive": "w1.i.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA3"
+        },
+        {
+          "row": {
+            "depth": 1,
+            "edge": {
+              "id": "01JE0000000000000000000000",
+              "type": "contains",
+              "direction": "out",
+              "order_key": "k4"
+            },
+            "node": {
+              "id": "01JN0000000000000000000000",
+              "kind": "Resource",
+              "title": "note 4 — ünïcode \"q\"",
+              "description": null,
+              "cut": false,
+              "tags": [],
+              "more": false,
+              "okf:importance": null,
+              "entry": "01JF0000000000000000000000",
+              "lifecycle": "live",
+              "drive": "notes",
+              "path": "40-notes/n4.md",
+              "withheld": null
+            },
+            "repeat": false
+          },
+          "exclusive": "w1.x.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA4",
+          "inclusive": "w1.i.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA4"
+        }
+      ],
+      "pages": [
+        {
+          "count": 1,
+          "after": "w1.i.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA2",
+          "bytes": 202486
+        },
+        {
+          "count": 2,
+          "after": "w1.x.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA3",
+          "bytes": 846583
+        },
+        {
+          "count": 1,
+          "after": null,
+          "bytes": 448
+        }
+      ]
+    }
+  }
 }
