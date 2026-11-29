@@ -147,6 +147,8 @@ struct ServerState {
     object_check: Option<ObjectChecker>,
     next_time_ms: i64,
     commands: usize,
+    /// `files.freshness`'s answer (118.4's server-only record), as a test sets it.
+    freshness: Option<Value>,
 }
 
 struct Snapshot {
@@ -229,6 +231,7 @@ impl FilesServer {
                 object_check: None,
                 next_time_ms: INITIAL_RECORDED_AT_MS,
                 commands: 0,
+                freshness: None,
             }),
             next_id: AtomicU64::new(1),
         })
@@ -445,8 +448,14 @@ impl FilesServer {
         }
     }
 
+    /// Sets what `files.freshness` answers (the import's record, 118.4).
+    pub fn set_freshness(&self, answer: Value) {
+        self.lock().freshness = Some(answer);
+    }
+
     /// Evaluates one read query (`files.history`, `files.preview_reversal`,
-    /// `files.proposal`, `files.proposals`, `files.unreviewed`) as `caller`.
+    /// `files.proposal`, `files.proposals`, `files.unreviewed`,
+    /// `files.freshness`) as `caller`.
     pub fn query(
         &self,
         caller: &Caller,
@@ -476,6 +485,17 @@ impl FilesServer {
             "files.unreviewed" => {
                 let page = rules::unreviewed(&state.manifest, caller, params)?;
                 serde_json::to_value(page).map_err(|_| Refusal::new(Code::InvalidChange))
+            }
+            "files.freshness" => {
+                if params.get("domain").and_then(Value::as_str)
+                    != Some(state.manifest.domain.as_str())
+                {
+                    return Err(Refusal::new(Code::Forbidden));
+                }
+                Ok(state
+                    .freshness
+                    .clone()
+                    .unwrap_or_else(|| json!({ "last_commit_time_ms": null, "last_run": null })))
             }
             _ => Err(Refusal::new(Code::InvalidChange)),
         }

@@ -39,6 +39,7 @@ mod command;
 mod fetch;
 mod put;
 pub mod queue;
+pub mod readonly;
 pub mod review;
 pub mod tree;
 

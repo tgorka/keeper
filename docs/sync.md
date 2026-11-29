@@ -3696,3 +3696,22 @@ Three things the table implies, stated so nobody infers the opposite:
   proof it ran.** `grep 'scan pass' keeper.log | cut -c1-16 | uniq -c` is the
   walk cadence; a folder that walks oftener than this table says is a bug, and
   the line's `reason=` names the door it came through.
+
+## 22. The read-only copy of a git-synced drive (story 118.4)
+
+A drive kept in git (tgdrive, neuradrive) is also copied, by keeper-hq, into its domain's file manifest. Until that
+drive's cutover git stays the truth: the domain announces `files_writes: shadow`, and keeper shows the copy as a
+**separate, read-only root** beside the git-synced folder, never in its place. The git-synced folder and everything
+this document describes about it are unchanged.
+
+- **What it is.** The same files, listed from the domain's replica and opened from the device-local cache
+  (`keeper-files`), named by their drive and labelled as the copy. A person who is not in the drive's domain sees no
+  such root: discovery never names the domain to them.
+- **How current it is.** keeper-hq imports git's newest commit on a schedule (daily) and records each run;
+  `files.freshness` answers the commit time the copy shows ("as of") and the last run. Older than two cadence
+  periods, the root says the copy may be out of date; after a failed run it says the last update failed. Both are
+  decided in `keeper-files` (`readonly::freshness_vm`); the pane renders them.
+- **Why it cannot be changed yet.** Every entry carries `writable: false` with the reason, decided in
+  `keeper-files` (`readonly::write_verdict`) from `files_writes`: a change made to the copy would be overwritten by
+  the next import or fork it from git. Change the file in the git-synced folder; the copy follows on its next run.
+  At the cutover the domain turns `open`, the imports stop, and the copy becomes the drive.
