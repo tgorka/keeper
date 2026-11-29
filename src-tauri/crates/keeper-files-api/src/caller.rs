@@ -121,6 +121,9 @@ pub enum Caller {
     },
     /// The import identity (114.6): `files.import` only, no roots.
     Import { actor_id: String },
+    /// The operator on the admin path (story 121.2): `files.change` creating
+    /// drives only, the reserved drive included; never a rooted caller.
+    Admin { actor_id: String },
 }
 
 /// The kinds of caller a grant's default mode is given for.
@@ -150,7 +153,8 @@ impl Caller {
             | Self::Agent { actor_id, .. }
             | Self::Tool { actor_id, .. }
             | Self::Job { actor_id, .. }
-            | Self::Import { actor_id } => actor_id,
+            | Self::Import { actor_id }
+            | Self::Admin { actor_id } => actor_id,
         }
     }
 
@@ -164,6 +168,7 @@ impl Caller {
             Self::Tool { .. } => OriginClass::Tool,
             Self::Job { .. } => OriginClass::Job,
             Self::Import { .. } => OriginClass::Import,
+            Self::Admin { .. } => OriginClass::Human,
         }
     }
 }

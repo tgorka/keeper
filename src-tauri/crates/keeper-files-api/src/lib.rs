@@ -51,8 +51,9 @@ pub const MAX_NAME_BYTES: usize = 255;
 /// The most levels a walk up `parent_id` climbs before it stops.
 pub const MAX_DEPTH: usize = 256;
 
-/// The drive name the contract reserves (121.2's logs drive), refused to
-/// every sender of a `files.*` command.
+/// The drive name the contract reserves (121.2's logs drive): refused to
+/// every sender of a `files.*` command but the operator's admin path, and
+/// outside every rooted caller's ceiling.
 pub const RESERVED_DRIVE: &str = ".keeper-logs";
 
 /// The sentence every result carrying a drive file's content starts with.

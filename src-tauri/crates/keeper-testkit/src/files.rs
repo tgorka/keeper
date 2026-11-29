@@ -305,7 +305,7 @@ impl FilesServer {
                     }
                 }
             }
-            Caller::Person { .. } | Caller::Import { .. } => {}
+            Caller::Person { .. } | Caller::Import { .. } | Caller::Admin { .. } => {}
         }
         effective
     }

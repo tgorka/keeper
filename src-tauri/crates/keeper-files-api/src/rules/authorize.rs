@@ -26,7 +26,10 @@ pub(crate) fn authorize(
             ..
         } = op
         {
-            if names::fold(name) == names::fold(crate::RESERVED_DRIVE) {
+            // The reserved drive is the admin path's to create alone (story 121.2).
+            if !matches!(caller, Caller::Admin { .. })
+                && names::fold(name) == names::fold(crate::RESERVED_DRIVE)
+            {
                 return Err(Refusal::new(Code::ReservedName));
             }
             match caller {
@@ -43,6 +46,7 @@ pub(crate) fn authorize(
                         return Err(Refusal::new(Code::Forbidden));
                     }
                 }
+                Caller::Admin { .. } => {}
             }
         }
     }
@@ -64,6 +68,22 @@ pub(crate) fn authorize(
                 return Err(Refusal::new(Code::Forbidden));
             }
             Ok(ApprovalBasis::Import)
+        }
+        Caller::Admin { .. } => {
+            if reverses.is_some()
+                || ops.iter().any(|op| {
+                    !matches!(
+                        op,
+                        WireOp::Create {
+                            parent_id: None,
+                            ..
+                        }
+                    )
+                })
+            {
+                return Err(Refusal::new(Code::Forbidden));
+            }
+            Ok(ApprovalBasis::Direct)
         }
         Caller::Agent { grant, files, .. }
         | Caller::Tool { grant, files, .. }

@@ -70,7 +70,8 @@ pub(crate) fn parse(caller: &Caller, descriptor: &str, params: &Value) -> Result
         Caller::Person { .. }
         | Caller::Tool { .. }
         | Caller::Job { .. }
-        | Caller::Import { .. } => {
+        | Caller::Import { .. }
+        | Caller::Admin { .. } => {
             if env.context_id.is_some() {
                 return Err(Refusal::new(Code::ReservedField));
             }
@@ -92,6 +93,10 @@ pub(crate) fn parse(caller: &Caller, descriptor: &str, params: &Value) -> Result
     let is_import_caller = matches!(caller, Caller::Import { .. });
     let is_import_desc = descriptor == "files.import";
     if is_import_caller != is_import_desc {
+        return Err(Refusal::new(Code::Forbidden));
+    }
+    // The admin path only creates drives (story 121.2).
+    if matches!(caller, Caller::Admin { .. }) && descriptor != "files.change" {
         return Err(Refusal::new(Code::Forbidden));
     }
 

@@ -111,13 +111,19 @@ pub fn check_event(event: &Value, ops: &Value) -> Result<(), Refusal> {
 
 /// Whether `root_id` is a live `dir` of `m` that is `entry_id` or one of
 /// its ancestors by `parent_id` (at most `MAX_DEPTH` steps; the walk stops
-/// at a drive root).
+/// at a drive root). A root in the reserved drive covers nothing: that drive
+/// is outside every rooted caller's ceiling (story 121.2).
 #[must_use]
 pub fn is_inside(m: &Manifest, entry_id: &str, root_id: &str) -> bool {
     let Some(root) = m.entries.get(root_id) else {
         return false;
     };
     if root.lifecycle != Lifecycle::Live || root.kind != Kind::Dir {
+        return false;
+    }
+    if root.drive_key.split_once('/').is_some_and(|(_, drive)| {
+        crate::names::fold(drive) == crate::names::fold(crate::RESERVED_DRIVE)
+    }) {
         return false;
     }
 
