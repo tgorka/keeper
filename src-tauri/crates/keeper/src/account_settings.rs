@@ -603,13 +603,19 @@ impl keeper_settings::Table for RecordTable<'_> {
         registry::get_setting(self.data_dir, key).ok().flatten()
     }
 
+    /// A synced key is written as a sync writes it; the only other key the
+    /// record path writes is the device-local restore marker.
     fn set(&self, key: &str, value: &str) -> Result<(), String> {
-        if settings_sync::synced_file(key).is_some() {
+        let written = if settings_sync::synced_file(key).is_some() {
             registry::apply_synced_setting(self.data_dir, key, Some(value))
-        } else {
+        } else if key.starts_with("account.") && key.ends_with(".restored") {
             registry::set_setting(self.data_dir, key, value)
-        }
-        .map_err(|err| err.to_string())
+        } else {
+            return Err(format!(
+                "{key} is neither a synced setting nor the restore marker"
+            ));
+        };
+        written.map_err(|err| err.to_string())
     }
 
     fn remove(&self, key: &str) -> Result<(), String> {
