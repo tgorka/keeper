@@ -272,6 +272,48 @@ describe("118.4 — the read-only root (AC5, AC3)", () => {
     expect(screen.queryByTestId("files-read-only-viewer")).toBeNull();
   });
 
+  it("moves focus to the record's target after entering a folder, going up, opening and closing a file", async () => {
+    render(
+      <ReadOnlyRootBrowser root={root({ asOfMs: AS_OF_MS, state: "current", sentence: null })} />,
+    );
+
+    const photosRow = await screen.findByTestId(`${READ_ONLY_ROW_TESTID}-e-photos`);
+    photosRow.focus();
+    fireEvent.click(photosRow);
+    const up = await screen.findByRole("button", { name: READ_ONLY_UP_LABEL });
+    await waitFor(() => expect(document.activeElement).toBe(up));
+
+    const beachRow = await screen.findByTestId(`${READ_ONLY_ROW_TESTID}-e-beach`);
+    beachRow.focus();
+    fireEvent.click(beachRow);
+    const close = await screen.findByRole("button", { name: READ_ONLY_CLOSE_LABEL });
+    await waitFor(() => expect(document.activeElement).toBe(close));
+
+    fireEvent.click(close);
+    await waitFor(() =>
+      expect(document.activeElement).toBe(screen.getByTestId(`${READ_ONLY_ROW_TESTID}-e-beach`)),
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: READ_ONLY_UP_LABEL }));
+    await waitFor(() =>
+      expect(document.activeElement).toBe(screen.getByTestId(`${READ_ONLY_ROW_TESTID}-e-photos`)),
+    );
+  });
+
+  it("gives 'Up one folder' and 'Close file' a 44 px minimum height", async () => {
+    render(
+      <ReadOnlyRootBrowser root={root({ asOfMs: AS_OF_MS, state: "current", sentence: null })} />,
+    );
+
+    fireEvent.click(await screen.findByTestId(`${READ_ONLY_ROW_TESTID}-e-photos`));
+    const up = await screen.findByRole("button", { name: READ_ONLY_UP_LABEL });
+    expect(up.className.split(/\s+/)).toContain("min-h-11");
+
+    fireEvent.click(await screen.findByTestId(`${READ_ONLY_ROW_TESTID}-e-beach`));
+    const close = await screen.findByRole("button", { name: READ_ONLY_CLOSE_LABEL });
+    expect(close.className.split(/\s+/)).toContain("min-h-11");
+  });
+
   it("an empty list of roots renders nothing", () => {
     const { container } = render(<ReadOnlyRootsSection roots={[]} />);
     expect(container.firstChild).toBeNull();

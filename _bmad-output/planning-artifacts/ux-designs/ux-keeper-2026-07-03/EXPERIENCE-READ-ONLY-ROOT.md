@@ -106,5 +106,5 @@ updated: 2026-11-30
 | Label, badge, reason, stale/failed/never sentences | as recorded | kept (Rust unchanged) |
 | "As of" wording | `As of <time>` | `As of the git commit of <time>` (changed on `df/118-4-ux`) |
 | Phone summary repeats the label under the title | yes | not repeated (changed on `df/118-4-ux`) |
-| "Up one folder" / "Close file" ≥ 44 px | 32 px (`size="sm"`) | **open** — not changed on `df/118-4-ux` (copy-only rung, coordinator) |
-| Focus after folder / open / close | falls to `BODY` | **open** — not changed on `df/118-4-ux` (copy-only rung, coordinator) |
+| "Up one folder" / "Close file" ≥ 44 px | 32 px (`size="sm"`) | 44 px minimum height (`min-h-11`, changed on `df/118-4-ux`) |
+| Focus after folder / open / close | falls to `BODY` | moves to the named target (changed on `df/118-4-ux`) |

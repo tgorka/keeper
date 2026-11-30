@@ -157,6 +157,8 @@ function ReadOnlyViewer({
   );
 }
 
+type PendingFocus = { to: "up" } | { to: "close" } | { to: "row"; path: string };
+
 export function ReadOnlyRootBrowser({
   root,
   titled = true,
@@ -172,6 +174,26 @@ export function ReadOnlyRootBrowser({
   const [open, setOpen] = useState<ReadOnlyEntryVm | null>(null);
   const listTokenRef = useRef(0);
   const openTokenRef = useRef(0);
+  // The control pressed unmounts on each step, so focus is moved to the target the design
+  // record names (UX-DR-E118-1) once it is on screen, never left to fall to the document.
+  const pendingFocusRef = useRef<PendingFocus | null>(null);
+  const upRef = useRef<HTMLButtonElement | null>(null);
+  const closeRef = useRef<HTMLButtonElement | null>(null);
+  const rowRefs = useRef(new Map<string, HTMLButtonElement>());
+
+  useEffect(() => {
+    const pending = pendingFocusRef.current;
+    if (pending === null) return;
+    const target =
+      pending.to === "up"
+        ? upRef.current
+        : pending.to === "close"
+          ? closeRef.current
+          : (rowRefs.current.get(pending.path) ?? null);
+    if (target === null) return;
+    pendingFocusRef.current = null;
+    target.focus();
+  });
 
   useEffect(() => {
     const token = ++listTokenRef.current;
@@ -206,6 +228,7 @@ export function ReadOnlyRootBrowser({
       await filesReadonlyGet(root.domain, entry.id);
       if (openTokenRef.current !== token) return;
       setOpen(entry);
+      pendingFocusRef.current = { to: "close" };
     } catch (raw: unknown) {
       if (openTokenRef.current !== token) return;
       logFailure("files.readOnlyGet")(raw);
@@ -228,7 +251,17 @@ export function ReadOnlyRootBrowser({
       {open !== null ? (
         <div className="flex min-h-0 flex-1 flex-col gap-2">
           <div className="px-3">
-            <Button type="button" variant="outline" size="sm" onClick={() => setOpen(null)}>
+            <Button
+              ref={closeRef}
+              type="button"
+              variant="outline"
+              size="sm"
+              className="min-h-11"
+              onClick={() => {
+                pendingFocusRef.current = { to: "row", path: open.path };
+                setOpen(null);
+              }}
+            >
               <X className="size-4" aria-hidden="true" />
               {READ_ONLY_CLOSE_LABEL}
             </Button>
@@ -240,12 +273,15 @@ export function ReadOnlyRootBrowser({
           {path !== "" && (
             <div className="px-3">
               <Button
+                ref={upRef}
                 type="button"
                 variant="ghost"
                 size="sm"
+                className="min-h-11"
                 onClick={() => {
                   openTokenRef.current += 1;
                   setOpening(null);
+                  pendingFocusRef.current = { to: "row", path };
                   setPath(listing ? parentPath(listing.path) : "");
                 }}
               >
@@ -269,6 +305,10 @@ export function ReadOnlyRootBrowser({
                 return (
                   <li key={entry.id}>
                     <button
+                      ref={(node) => {
+                        if (node === null) rowRefs.current.delete(entry.path);
+                        else rowRefs.current.set(entry.path, node);
+                      }}
                       type="button"
                       data-testid={`${READ_ONLY_ROW_TESTID}-${entry.id}`}
                       className="flex min-h-11 w-full items-center gap-2 px-3 py-2 text-sm"
@@ -276,6 +316,7 @@ export function ReadOnlyRootBrowser({
                         if (entry.kind === "folder") {
                           openTokenRef.current += 1;
                           setOpening(null);
+                          pendingFocusRef.current = { to: "up" };
                           setPath(entry.path);
                         } else {
                           void handleOpenFile(entry);
