@@ -108,15 +108,12 @@ mod linked {
 
     pub fn set(change: WireSettingsChange) -> Result<WireSettingsVm, IpcError> {
         let data_dir = data_dir()?;
-        let put = |key: &str, value: &str| {
-            keeper_core::registry::set_setting(&data_dir, key, value)
-                .map_err(|e| internal(e.to_string()))
-        };
         if let Some(writes) = change.writes {
             let Some(mode) = WriteMode::parse(&writes) else {
                 return Err(internal(format!("{writes} is not a write mode")));
             };
-            put("wire.writes", mode.as_str())?;
+            keeper_core::registry::set_setting(&data_dir, "wire.writes", mode.as_str())
+                .map_err(|e| internal(e.to_string()))?;
         }
         if let Some(domains) = change.domains {
             // Only a domain that passes the eligibility rule now may be
@@ -140,13 +137,16 @@ mod linked {
                 }
             }
             let json = serde_json::to_string(&domains).map_err(|e| internal(e.to_string()))?;
-            put("wire.domains", &json)?;
+            keeper_core::registry::set_setting(&data_dir, "wire.domains", &json)
+                .map_err(|e| internal(e.to_string()))?;
         }
         if let Some(enabled) = change.enabled {
             if enabled && crate::wire::lock_holder().is_some() {
                 return Err(internal("the socket cannot be switched on here"));
             }
-            put("wire.enabled", if enabled { "1" } else { "0" })?;
+            let value = if enabled { "1" } else { "0" };
+            keeper_core::registry::set_setting(&data_dir, "wire.enabled", value)
+                .map_err(|e| internal(e.to_string()))?;
         }
         settings()
     }

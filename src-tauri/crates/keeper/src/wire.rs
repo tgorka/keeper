@@ -137,16 +137,13 @@ fn switched_on(data_dir: &Path) -> bool {
 /// This device's wire policy, read from its settings table at every call
 /// (MA/AD-5 step 1) through the one parser the test composition shares.
 fn policy(data_dir: &Path) -> WirePolicy {
-    let get = |key: &str| {
-        keeper_core::registry::get_setting(data_dir, key)
-            .ok()
-            .flatten()
-    };
-    parse_policy(
-        Listener::App,
-        get("wire.domains").as_deref(),
-        get("wire.writes").as_deref(),
-    )
+    let domains = keeper_core::registry::get_setting(data_dir, "wire.domains")
+        .ok()
+        .flatten();
+    let writes = keeper_core::registry::get_setting(data_dir, "wire.writes")
+        .ok()
+        .flatten();
+    parse_policy(Listener::App, domains.as_deref(), writes.as_deref())
 }
 
 /// The agents server this device is paired with, and where its graph state
