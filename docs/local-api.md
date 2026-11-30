@@ -81,3 +81,83 @@ A domain taken off the list keeps its graph rows until it is revoked: there is n
 ```sh
 cargo run --manifest-path src-tauri/Cargo.toml -p keeper-wire-api --example wire_probe -- --data-dir <dir> app.version
 ```
+
+## What a caller may do
+
+The dispatcher enforces these rules on every request arriving over the local socket (MA/AD-5):
+
+- `decide` and `secret` operations do not exist for a wire caller. Calling one returns `NOT_FOUND`
+  with the exact bytes of an unknown id.
+- Writes follow `wire.writes`, which defaults to `refuse`. Under `propose`, a write becomes a graph
+  proposal whose only reviewer is the person, decided in keeper's Settings list. Under `apply`, a
+  write lands as the person's own.
+- The MCP door caps writes at `propose`, and on `keeper-cli serve` at `refuse`. `keeper-cli serve`
+  has no `propose` mode.
+- Verification (`verify_assertion`) is refused in every mode.
+- A change that creates or names a `Guidance` or `Vocabulary` node, a `guidance_scope` edge, or an
+  id the replica does not know becomes a proposal even under `apply`. On `keeper-cli serve` it is
+  refused.
+- A caller can never set `approval_id`, `event_time_ms`, or a proposal's reviewers, base revision,
+  id, or expiry.
+- Reachable domains are `wire.domains` intersected with domains the person holds and domains
+  eligible now. A domain is eligible only if its directory names this person and no other,
+  re-checked at every call. Any other domain returns `NOT_FOUND` with identical bytes.
+- Each device is capped at 20 open wire-made proposals, 4 MiB of open changes, and 10 writes a
+  minute.
+- Wire-made proposals are recorded locally in `<data dir>/wire/proposals.jsonl`.
+- Each call writes one log line recording operation, class, door, and outcome, with no input or
+  output.
+- `wire.enabled`, `wire.domains`, and `wire.writes` are `SessionState`. No file can set them, and
+  they never leave the device.
+
+## Threat model
+
+### Assets
+
+- The data in the person's listed domains (`wire.domains`).
+- The graph's history.
+- Proposals and decisions.
+- Credentials and tokens. These belong to the `secret` class and are never reachable over the
+  socket.
+- The socket's own settings (`wire.enabled`, `wire.domains`, `wire.writes`). These are not
+  reachable over the socket.
+
+### Who can reach the socket
+
+The socket lives at `<data dir>/wire/wire.sock` (mode `0600` inside a `0700` directory) and checks
+every peer's kernel credentials for the same uid before reading a byte. Three caller classes apply:
+
+- **An unconfined program running as you.** Any local process under your user account can dial the
+  socket while `wire.enabled` is on. Settings states the limit directly: "keeper cannot tell your
+  shell from your agent: any program running as you on this computer can reach the socket."
+- **A confined (sandboxed) program.** The socket is a way out of a sandbox if the sandbox can see
+  the socket path. Settings warns: "A program kept in a sandbox may reach keeper through the
+  socket, and through keeper whatever you list." Measurement W12 in `docs/performance.md` (123.1,
+  `bwrap` 0.11.0 on Linux) tested both cases: with `--ro-bind / / --unshare-all` and the home
+  directory visible, the sandboxed program CONNECTED to the socket; with `--tmpfs $HOME` as well,
+  it was REFUSED. W12's Mac leg and W11 (what another program reads of a person's credential and
+  data on Linux and Mac) are owed and have not been measured yet.
+- **Callers beyond the boundary (not defended).** Settings notes: "The MCP door never applies a
+  change; an agent that can also run commands uses keeper-cli and gets what this device allows."
+  Callers that relay the socket across hosts or drive keeper's UI are outside the boundary and are
+  listed under Not defended below.
+
+### Each failure class
+
+| Class | Mechanism | Proving item |
+| --- | --- | --- |
+| Localhost port | No TCP port is opened. | 123.3 #7 |
+| Peer check | Every peer's kernel credentials (same uid) are checked before a byte is read. | 123.3 #3 |
+| PID | None; keeper does not trust a pid. | None (not relied on) |
+| Predictable path | `0700` directory and `0600` socket at `<data dir>/wire/wire.sock`. | 123.3 #2 |
+| Second socket | One listener per data directory under the data directory lock. | 123.3 #7; 123.4 authority matrix (socket and in-memory transport answer byte-identical) |
+| Proxied privileged socket | No operation dials an address its caller names. | No dial operation exists |
+
+### Not defended
+
+- A program that can drive keeper's window (for example, with Accessibility permission) and press
+  approve.
+- A relay of the socket over `ssh -L`.
+- The rule that the MCP program never applies a change applies only to that program. An agent that
+  can also run commands can invoke `keeper-cli` and get whatever this device allows.
+- `propose` is a record and a separate step in keeper's window, not a wall.

@@ -1404,6 +1404,10 @@ back from the repository, and when it stops.
 
 ## D-28 — Repository tokens come from the forge or the organization's broker; keeper runs no server
 
+> **Amended by D-<n> (story 123.4).** "keeper runs no server" now reads "except the local socket of D-<n>": keeper
+> may open one Unix domain socket per data directory, off until a person switches it on. The rest
+> of the entry stands, and it is kept as written.
+
 The owner asked for a button that lists a person's repositories on GitHub (with their
 organizations) and on Forgejo, and adds them as drives, fetching through the OAuth token
 proxy being built in makistack. keeper is a client only, and a list of private
@@ -1682,6 +1686,10 @@ soul, tools or core memory.
   wraps that writer, and the agents folder flag in `keeper-sync`.
 
 ## D-32 — Matrix is the agents' only live channel; keeper runs no hub and opens no listening socket
+
+> **Amended by D-<n> (story 123.4).** "will **not** … open a listening socket, serve MCP" now reads "except the local socket of D-<n>": keeper
+> may open one Unix domain socket per data directory, off until a person switches it on. The rest
+> of the entry stands, and it is kept as written.
 
 > **Superseded by D-37 for agents (2026-10-20).** Agents talk through keeper-hq's databases, not
 > Matrix, and keeper no longer carries the agents' Matrix client (Story 108.2). Matrix stays the
@@ -2022,6 +2030,10 @@ them, download them from anyone else, send audio anywhere, or start the micropho
 
 ## D-37 — An agent's conversation is a row in a database the person runs, and keeper is only its client
 
+> **Amended by D-<n> (story 123.4).** "keeper opens no listening socket" now reads "except the local socket of D-<n>": keeper
+> may open one Unix domain socket per data directory, off until a person switches it on. The rest
+> of the entry stands, and it is kept as written.
+
 > **Amended by story 114.1 (2026-11-19).** keeper-hq's server reads the databases it serves — its
 > domains — from its configuration, one syncular instance on its own schema and role for each.
 > Where this entry counts two, read the domains the server lists: "keeper-hq's `tgdrive` and
@@ -2279,3 +2291,60 @@ provisional until the coordinator allocates it at landing.
   readers intact. Phones (`ios`, `android`) and Windows keep (R1) (`OpenUnknown`) until 119.5 / AC12.
 - **What it amends:** none; it binds 119.2, 119.4, 119.5 and 119.6. **Status / owner:** decided for
   story 119.1 (DF/OQ-12), 2026-11-30.
+
+## D-<n> — keeper may open one local socket, off until you switch it on, and what a caller on it may do
+
+Number provisional until the coordinator allocates it at landing.
+
+On 2026-11-15, the owner asked for module communication "poprzez grpc poprzez UDS (2 way
+communikaction)" and "mcp (latest 2026 protocol updates)". To the proposal "D-32: zmiana na „tylko
+lokalne gniazdo UDS z uprawnieniami pliku, bez nasłuchu sieciowego".", the owner answered "tak".
+
+keeper may open, besides the sign-in redirect's loopback listener, one Unix domain socket per data
+directory — in a directory only the person's user can enter, on macOS and Linux, off on every
+device until a person switches it on there — and may be reached as an MCP server through a stdio
+program that dials it. What a caller reads there may leave this computer, and under `apply` its
+writes land without a person deciding each; no grant stands behind it, only this device's settings,
+and D-34 binds keeper's own agents, which never use it. keeper will **not** open a network
+listener, run a hub, serve another device or another user, ship a default server URL, or let a
+caller on that socket decide a proposal or an approval, verify a claim, answer an agent, sign in, or
+change the socket's own settings.
+
+- **What changes.** keeper opens at most one Unix domain socket per data directory at
+  `<data dir>/wire/wire.sock` (mode `0600` in a `0700` directory) when switched on via
+  `wire.enabled`, plus `keeper-cli serve` as the headless listener on a `keeper-cli` state and a
+  stdio MCP program that dials the socket. The dispatcher enforces the wire rule on every call:
+  `decide` and `secret` operations return `NOT_FOUND`; `verify_assertion` is refused in every mode;
+  writes follow `wire.writes` (`refuse` default, `propose`, or `apply`), capped at `propose` on the
+  MCP door and `refuse` on `serve` (which has no `propose` mode); sensitive graph changes
+  (`Guidance`, `Vocabulary`, `guidance_scope`, or unknown ids) become proposals even under `apply`
+  and are refused on `serve`; callers cannot set `approval_id`, `event_time_ms`, or proposal
+  metadata; only domains in `wire.domains` that the person holds and that currently name this
+  person alone are reachable, with all others returning identical `NOT_FOUND` bytes; per-device caps
+  apply (20 open wire-made proposals, 4 MiB of open changes, 10 writes a minute); proposals are
+  recorded in `<data dir>/wire/proposals.jsonl` and each call emits one log line without payloads;
+  and `wire.enabled`, `wire.domains`, and `wire.writes` are `SessionState` that never leave the
+  device.
+- **Why a socket and not a port.** A Unix domain socket lives inside a `0700` directory with mode
+  `0600` and checks the peer's kernel uid before reading a byte. The data directory lock admits one
+  keeper process, and no TCP port is opened.
+- **What it costs, stated so it is chosen.** Anything a caller reads may leave this computer,
+  including to a model provider. Under `apply`, writes land without a person deciding each one. No
+  grant stands behind the door; only this device's settings do. The honest limit applies: keeper
+  cannot tell your shell from your agent, a sandboxed program that can reach the socket can reach
+  whatever you list, and the MCP cap binds only the MCP program, not an agent that can also run
+  `keeper-cli`.
+- **What stays true.** D-34 holds: a person's data never reaches an audience wider than its
+  readers, and keeper's own agents stay bound by D-34 and never use the local socket. D-4 holds:
+  the endpoint is yours, never keeper's.
+- **What it amends.** D-28's "keeper runs no server", D-32's "will **not** … open a listening
+  socket, serve MCP", and D-37's "keeper opens no listening socket" are each now read as "except the
+  local socket of this entry". The rest of each entry stands.
+- **What it closes.** DW-215's threat model for the local case only, documented in
+  `docs/local-api.md`. D-4's bot route to another host stays deferred, and D-15's "Mac serves the
+  phone" stays refused.
+- **What is deferred, not refused.** Per-caller consent, a graph interface beyond the current
+  operation list, and file proposals in story 123.7.
+- **Revisit triggers.** Measurement of W11, a second transport such as Windows named pipes, or a
+  request to serve another host.
+- **Status / owner.** Decided for story 123.4, 2026-11-30; the owner.
