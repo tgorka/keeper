@@ -15,7 +15,8 @@
 //! **Release** ports `keeper-sync`'s guard order and budgets (moved to
 //! `keeper-folder`): the pin is checked first and again just before the
 //! delete, then the bytes by hash (`Modified`), then whether a process holds
-//! the file (`Open`, `OpenUnknown`: decision 2's macOS policy (R1)), then the
+//! the file (`Open`, `OpenUnknown`: decision 2's macOS policy (R2); phones and
+//! Windows keep (R1)), then the
 //! server's word that its manifest names the content and its store holds it
 //! (`UnprovenOnRemote`); the file is unlinked, never truncated, so a reader of
 //! the old inode keeps its bytes. The clocks are `keeper-folder`'s
@@ -43,7 +44,7 @@ use keeper_files_api::local::{
 };
 use keeper_files_api::rows::{Entry, Kind, Lifecycle};
 use keeper_folder::exclude::PatternSet;
-use keeper_folder::platform::OpenFileState;
+pub use keeper_folder::platform::OpenFileState;
 use keeper_folder::release::{
     release_due_at, MaterializedRow, RELEASE_BUDGET_BYTES, RELEASE_BUDGET_OBJECTS,
 };
@@ -246,6 +247,19 @@ pub fn has_left(layout: &Layout, server: &str, domain: &str) -> bool {
             .is_ok_and(|left| left.is_some())
 }
 
+/// Clear a recorded departure when this device rejoins the domain (119.1).
+///
+/// # Errors
+///
+/// Returns [`FilesError::Storage`] on SQLite failure.
+pub fn clear_left(layout: &Layout, server: &str, domain: &str) -> Result<(), FilesError> {
+    if !layout.local_db.is_file() {
+        return Ok(());
+    }
+    let store = LocalStore::open(&layout.local_db, server, domain)?;
+    let _ = store.clear_left()?;
+    Ok(())
+}
 fn remove_tree(path: &Path) -> Result<(), FilesError> {
     match std::fs::remove_dir_all(path) {
         Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
@@ -539,6 +553,8 @@ impl Files {
                         now,
                         row.as_ref(),
                     ))?;
+                } else {
+                    self.local.note_use(&entry.id, now)?;
                 }
                 return Ok(Materialized {
                     entry: listed,
@@ -547,9 +563,9 @@ impl Files {
                     bytes_fetched: 0,
                 });
             }
-            let ours = row
-                .as_ref()
-                .is_some_and(|row| row.fetch_tmp.is_none() && row.content_id == *here);
+            let ours = row.as_ref().is_some_and(|row| {
+                !(row.local_origin && row.synced_at_ms.is_none()) && row.content_id == *here
+            });
             if !ours {
                 return Err(local(LocalRefusal::Modified { path }));
             }

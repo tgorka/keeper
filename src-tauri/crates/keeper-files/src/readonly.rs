@@ -567,10 +567,13 @@ impl Files {
 
         let path = self.cache().path(content_id)?;
         match std::fs::metadata(&path) {
-            Ok(meta) if meta.is_file() && meta.len() == size => Ok(CachedFile {
-                file: path,
-                media_type: entry.media_type,
-            }),
+            Ok(meta) if meta.is_file() && meta.len() == size => {
+                self.local.note_use(&entry.id, self.now())?;
+                Ok(CachedFile {
+                    file: path,
+                    media_type: entry.media_type,
+                })
+            }
             _ => Err(FilesError::Offline(format!("{content_id} is not cached"))),
         }
     }

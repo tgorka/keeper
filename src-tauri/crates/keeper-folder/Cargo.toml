@@ -33,6 +33,10 @@ tempfile = { workspace = true }
 # `keeper-sync` (119.1); no new crate or version.
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2-foundation = { workspace = true }
+# `platform::probe_open_file_state` on macOS inspects open vnode fds via
+# `libproc` (`proc_listpids`, `proc_pidinfo`, `proc_pidfdinfo`) (story 119.1,
+# decision 2 (R2)).
+libc = "0.2"
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }

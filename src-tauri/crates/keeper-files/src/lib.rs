@@ -220,6 +220,8 @@ impl Files {
         transfer: Option<Arc<dyn ScopedFileTransfer>>,
         layout: &Layout,
     ) -> Result<Self, FilesError> {
+        let local = LocalStore::open(&layout.local_db, server, &source.database)?;
+        let _ = local.clear_left()?;
         Ok(Self {
             at: DomainRef {
                 server: server.to_owned(),
@@ -227,7 +229,7 @@ impl Files {
             },
             cache: Cache::open(&layout.cache_dir)?,
             queue: Queue::new(layout.queue_file.clone()),
-            local: LocalStore::open(&layout.local_db, server, &source.database)?,
+            local,
             layout: layout.clone(),
             source,
             transfer,

@@ -227,6 +227,19 @@ impl LocalStore {
         tx.commit().map_err(db_err)
     }
 
+    /// Clear the domain-left marker on rejoin; returns whether a marker was removed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilesError::Storage`] if the delete fails.
+    pub fn clear_left(&self) -> Result<bool, FilesError> {
+        let conn = self.conn();
+        let removed = conn
+            .execute("DELETE FROM meta WHERE key = ?1", params![self.left_key()])
+            .map_err(db_err)?;
+        Ok(removed > 0)
+    }
+
     /// The `meta` key recording that this server's domain was left.
     fn left_key(&self) -> String {
         format!("left:{}:{}", self.server, self.domain)

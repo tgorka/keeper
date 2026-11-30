@@ -1399,6 +1399,31 @@ impl Hq {
             }
             left.push((name.clone(), unsent));
         }
+        // A domain the person rejoined serves files again; clear any left marker
+        // from an earlier departure before readers check it (119.1).
+        if !authorization.removed {
+            for (name, _) in &reopen {
+                if !authorization.open.iter().any(|open| open == name) {
+                    continue;
+                }
+                let state_dir = databases::replica(&data_dir, &server, name, &pairing.actor_id)
+                    .with_extension("files");
+                let (server_name, domain) = (server.as_str().to_owned(), name.clone());
+                let cleared = tokio::task::spawn_blocking(move || {
+                    keeper_files::local::clear_left(
+                        &keeper_files::Layout::under(&state_dir),
+                        &server_name,
+                        &domain,
+                    )
+                    .map_err(|error| error.to_string())
+                })
+                .await
+                .unwrap_or_else(|error| Err(error.to_string()));
+                if let Err(error) = cleared {
+                    tracing::warn!(%error, database = name.as_str(), "a rejoined domain's left files marker could not be cleared");
+                }
+            }
+        }
         let specs = {
             let mut inner = lock(&self.inner);
             reopen

@@ -542,27 +542,51 @@ fn ac5_a_reader_of_the_old_inode_keeps_its_bytes() {
 }
 
 #[test]
-fn ac8_macos_policy_r1_refuses_open_unknown_and_keeps_the_bytes() {
+fn ac8_macos_policy_r2_refuses_open_and_unknown_and_releases_closed() {
     let world = World::new();
     let bytes = pattern(150, 7);
     let _ = world.file(&world.docs, "a.md", &bytes);
     let dev = device(&world);
     let ttl = ttl_ms();
 
-    dev.knobs.set_open(Some(OpenFileState::Unknown));
     let _ = dev
         .files
         .materialize(&at("Docs/a.md"), &mut |_| {})
         .expect("materialize");
 
+    dev.knobs.set_open(Some(OpenFileState::Open));
+    let r = refusal(dev.files.dehydrate(&at("Docs/a.md")));
+    assert!(
+        matches!(&r, LocalRefusal::Open { path } if path == "Docs/a.md"),
+        "expected Open, got {r:?}"
+    );
+
+    dev.knobs.set_now(T0 + 10 * ttl);
+    let reports = dev.files.release(Trigger::Edge).expect("release when open");
+    let report = reports
+        .iter()
+        .find(|r| r.drive == DRIVE)
+        .expect("drive report");
+    assert!(report.released.is_empty());
+    assert_eq!(report.refused.len(), 1);
+    assert!(
+        matches!(&report.refused[0], LocalRefusal::Open { path } if path == "Docs/a.md"),
+        "expected Open refusal, got {:?}",
+        report.refused
+    );
+    assert_eq!(fs::read(dev.path("Docs/a.md")).expect("read"), bytes);
+
+    dev.knobs.set_open(Some(OpenFileState::Unknown));
     let r = refusal(dev.files.dehydrate(&at("Docs/a.md")));
     assert!(
         matches!(&r, LocalRefusal::OpenUnknown { path } if path == "Docs/a.md"),
         "expected OpenUnknown, got {r:?}"
     );
 
-    dev.knobs.set_now(T0 + 10 * ttl);
-    let reports = dev.files.release(Trigger::Edge).expect("release");
+    let reports = dev
+        .files
+        .release(Trigger::Edge)
+        .expect("release when unknown");
     let report = reports
         .iter()
         .find(|r| r.drive == DRIVE)
@@ -575,6 +599,19 @@ fn ac8_macos_policy_r1_refuses_open_unknown_and_keeps_the_bytes() {
         report.refused
     );
     assert_eq!(fs::read(dev.path("Docs/a.md")).expect("read"), bytes);
+
+    dev.knobs.set_open(Some(OpenFileState::Closed));
+    let reports = dev
+        .files
+        .release(Trigger::Edge)
+        .expect("release when closed");
+    let report = reports
+        .iter()
+        .find(|r| r.drive == DRIVE)
+        .expect("drive report");
+    assert_eq!(report.released, ["Docs/a.md"]);
+    assert!(report.refused.is_empty());
+    assert!(!dev.path("Docs/a.md").exists());
 }
 
 #[test]
@@ -988,4 +1025,337 @@ fn the_release_budget_stops_a_pass_and_the_next_one_continues() {
     assert_eq!(second.released.len(), count - budget);
     assert!(!second.budget_stopped);
     assert!(walk(dev.folder.path()).is_empty());
+}
+
+fn edit_queued_offline(dev: &Device) -> (PathBuf, Vec<u8>) {
+    let path = dev.path("Docs/a.md");
+    let edited = pattern(300, 99);
+    fs::write(&path, &edited).expect("edit");
+    let offline = Files::new(
+        SERVER_URL,
+        dev.replica.source(DOMAIN),
+        None,
+        &Layout::under(dev.state.path()),
+    )
+    .expect("files")
+    .with_receipt_wait(Duration::from_millis(200))
+    .with_probes(dev.knobs.probes());
+    let report = offline
+        .put(&path, &at("Docs/a.md"), &mut |_| {})
+        .expect("put");
+    assert!(
+        matches!(report.outcome, PutOutcome::Queued),
+        "expected Queued, got {:?}",
+        report.outcome
+    );
+    (path, edited)
+}
+
+fn assert_edit_survives(world: &World, dev: &Device, path: &Path, edited: &[u8]) {
+    let flushed = dev.files.flush().expect("flush");
+    dev.replica.pull();
+    let on_disk = fs::read(path).ok();
+    let in_store = world.store.object(&sha(edited)).is_some();
+    assert!(
+        on_disk.as_deref() == Some(edited) || in_store,
+        "the person's edit is gone: on disk {:?} bytes, in store {in_store}, flush {:?}",
+        on_disk.map(|b| b.len()),
+        flushed
+            .iter()
+            .map(|r| r.outcome.clone())
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn review_r1_materialize_keeps_a_queued_local_edit() {
+    let world = World::new();
+    let _ = world.file(&world.docs, "a.md", &pattern(128, 1));
+    let dev = device(&world);
+    let _ = dev
+        .files
+        .materialize(&at("Docs/a.md"), &mut |_| {})
+        .expect("materialize");
+    let (path, edited) = edit_queued_offline(&dev);
+    let r = refusal(dev.files.materialize(&at("Docs/a.md"), &mut |_| {}));
+    assert!(
+        matches!(&r, LocalRefusal::Modified { path } if path == "Docs/a.md"),
+        "expected Modified, got {r:?}"
+    );
+    assert_eq!(fs::read(&path).expect("read edited"), edited);
+    assert_edit_survives(&world, &dev, &path, &edited);
+}
+
+#[test]
+fn review_r1_pin_keeps_a_queued_local_edit() {
+    let world = World::new();
+    let _ = world.file(&world.docs, "a.md", &pattern(128, 1));
+    let dev = device(&world);
+    let _ = dev
+        .files
+        .materialize(&at("Docs/a.md"), &mut |_| {})
+        .expect("materialize");
+    let (path, edited) = edit_queued_offline(&dev);
+    let _ = dev.files.pin(&at("Docs"), &mut |_| {});
+    assert_eq!(fs::read(&path).expect("read edited"), edited);
+    assert_edit_survives(&world, &dev, &path, &edited);
+}
+
+#[test]
+fn review_r2_a_rejoined_domain_serves_files_again() {
+    let world = World::new();
+    let bytes = pattern(128, 1);
+    let (entry_id, _) = world.file(&world.docs, "a.md", &bytes);
+    let dev = device(&world);
+
+    let _ = dev
+        .files
+        .materialize(&at("Docs/a.md"), &mut |_| {})
+        .expect("materialize");
+    let _ = dev
+        .files
+        .get(&at("Docs/a.md"), &mut |_| {})
+        .expect("get before leave");
+    let _ = dev
+        .files
+        .pin(&at("Docs/a.md"), &mut |_| {})
+        .expect("pin before leave");
+
+    dev.files.leave().expect("leave");
+    assert_eq!(fs::read(dev.path("Docs/a.md")).expect("pinned kept"), bytes);
+    let r = refusal(dev.files.get(&at("Docs/a.md"), &mut |_| {}));
+    assert_eq!(r.sentence(), LEFT_SENTENCE);
+
+    let again = Files::new(
+        SERVER_URL,
+        dev.replica.source(DOMAIN),
+        Some(transfer(&world, dev.state.path())),
+        &Layout::under(dev.state.path()),
+    )
+    .expect("reopen files")
+    .with_receipt_wait(Duration::from_millis(500))
+    .with_probes(dev.knobs.probes());
+    again
+        .set_folder(DRIVE, dev.folder.path())
+        .expect("set_folder");
+
+    let fetched = again
+        .get(&at("Docs/a.md"), &mut |_| {})
+        .expect("get after rejoin");
+    assert_eq!(fs::read(&fetched.file).expect("read fetched"), bytes);
+
+    let cached = again
+        .cached_file(DOMAIN, &entry_id)
+        .expect("cached_file after rejoin");
+    assert_eq!(fs::read(&cached.file).expect("read cached"), bytes);
+
+    let mat = again
+        .materialize(&at("Docs/a.md"), &mut |_| {})
+        .expect("materialize after rejoin");
+    assert_eq!(fs::read(&mat.file).expect("read materialized"), bytes);
+
+    let _ = again
+        .pin(&at("Docs/a.md"), &mut |_| {})
+        .expect("pin after rejoin");
+
+    let scratch = TempDir::new().expect("scratch");
+    let new_bytes = pattern(64, 5);
+    let src = scratch.path().join("b.md");
+    fs::write(&src, &new_bytes).expect("write b.md");
+    let put = again
+        .put(&src, &at("Docs/b.md"), &mut |_| {})
+        .expect("put after rejoin");
+    assert!(
+        !matches!(put.outcome, PutOutcome::Queued),
+        "expected put to send after rejoin, got {:?}",
+        put.outcome
+    );
+}
+
+fn assert_read_postpones_release(
+    bytes: &[u8],
+    warm_cache: bool,
+    read_fn: impl FnOnce(&Device, &str),
+) {
+    let world = World::new();
+    let (entry_id, _) = world.file(&world.docs, "a.md", bytes);
+    let dev = device(&world);
+    let ttl = ttl_ms();
+
+    let _ = dev
+        .files
+        .materialize(&at("Docs/a.md"), &mut |_| {})
+        .expect("materialize");
+    if warm_cache {
+        let _ = dev
+            .files
+            .get(&at("Docs/a.md"), &mut |_| {})
+            .expect("warm cache");
+    }
+
+    let use_time = T0 + ttl / 2;
+    dev.knobs.set_now(use_time);
+    read_fn(&dev, &entry_id);
+
+    let row = dev
+        .files
+        .local_store()
+        .row(&entry_id)
+        .expect("row lookup")
+        .expect("row present");
+    assert_eq!(row.last_used_ms, Some(use_time));
+
+    dev.knobs.set_now(T0 + ttl + 1);
+    let reports = dev
+        .files
+        .release(Trigger::Edge)
+        .expect("release before refreshed ttl");
+    let report = reports
+        .iter()
+        .find(|r| r.drive == DRIVE)
+        .expect("drive report");
+    assert!(report.released.is_empty());
+    assert!(dev.path("Docs/a.md").is_file());
+
+    dev.knobs.set_now(use_time + ttl + 1);
+    let reports = dev
+        .files
+        .release(Trigger::Edge)
+        .expect("release after refreshed ttl");
+    let report = reports
+        .iter()
+        .find(|r| r.drive == DRIVE)
+        .expect("drive report");
+    assert_eq!(report.released, ["Docs/a.md"]);
+    assert!(!dev.path("Docs/a.md").exists());
+}
+
+#[test]
+fn real_reads_advance_last_used_ms_and_postpone_release() {
+    let bytes = pattern(128, 31);
+    assert_read_postpones_release(&bytes, false, |dev, _| {
+        let mat = dev
+            .files
+            .materialize(&at("Docs/a.md"), &mut |_| {})
+            .expect("re-materialize");
+        assert!(!mat.fetched);
+    });
+    assert_read_postpones_release(&bytes, false, |dev, _| {
+        let fetched = dev
+            .files
+            .get(&at("Docs/a.md"), &mut |_| {})
+            .expect("get initial fetch");
+        assert!(fetched.fetched);
+    });
+    assert_read_postpones_release(&bytes, true, |dev, _| {
+        let fetched = dev
+            .files
+            .get(&at("Docs/a.md"), &mut |_| {})
+            .expect("get cache hit");
+        assert!(!fetched.fetched);
+    });
+    assert_read_postpones_release(&[], false, |dev, _| {
+        let fetched = dev
+            .files
+            .get(&at("Docs/a.md"), &mut |_| {})
+            .expect("get empty file");
+        assert!(!fetched.fetched);
+    });
+    assert_read_postpones_release(&bytes, true, |dev, entry_id| {
+        let cached = dev
+            .files
+            .cached_file(DOMAIN, entry_id)
+            .expect("cached_file");
+        assert!(cached.file.is_file());
+    });
+}
+
+#[test]
+fn review_r3_a_cut_update_of_a_materialized_file_resumes() {
+    let world = World::new();
+    let _ = world.file(&world.docs, "a.md", &pattern(128, 1));
+    let dev = device(&world);
+    let _ = dev
+        .files
+        .materialize(&at("Docs/a.md"), &mut |_| {})
+        .expect("materialize v1");
+
+    let bob = open(
+        &world,
+        FilesReplica::new(Arc::clone(&world.server), "bob", "bob.1", Role::Editor),
+        TempDir::new().expect("state"),
+        TempDir::new().expect("folder"),
+        Knobs::new(),
+    );
+    let v2 = pattern(usize::try_from(PART_BYTES * 6).expect("size"), 42);
+    let src = bob.state.path().join("v2.bin");
+    fs::write(&src, &v2).expect("v2");
+    let _ = bob
+        .files
+        .put(&src, &at("Docs/a.md"), &mut |_| {})
+        .expect("put v2");
+    dev.replica.pull();
+
+    let killed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = dev.files.materialize(&at("Docs/a.md"), &mut |step| {
+            assert!(step.done < PART_BYTES * 3, "keeper is killed half-way");
+        });
+    }));
+    assert!(killed.is_err(), "the fetch was killed half-way");
+
+    let again = dev.files.materialize(&at("Docs/a.md"), &mut |_| {});
+    assert!(again.is_ok(), "a cut update does not resume: {again:?}");
+    assert_eq!(fs::read(dev.path("Docs/a.md")).expect("read"), v2);
+}
+
+#[test]
+fn materialize_refuses_when_path_is_written_during_download_and_cleans_up() {
+    let world = World::new();
+    let remote = pattern(usize::try_from(PART_BYTES * 4).expect("size"), 77);
+    let (entry_id, _) = world.file(&world.docs, "a.md", &remote);
+    let dev = device(&world);
+    let dest = dev.path("Docs/a.md");
+    let user_bytes = b"written by the person mid-download".to_vec();
+    let mut wrote = false;
+
+    let r = refusal(dev.files.materialize(&at("Docs/a.md"), &mut |_| {
+        if !wrote {
+            wrote = true;
+            if let Some(parent) = dest.parent() {
+                fs::create_dir_all(parent).expect("create Docs");
+            }
+            fs::write(&dest, &user_bytes).expect("write concurrent edit");
+        }
+    }));
+    assert!(wrote, "progress callback should have fired");
+    assert!(
+        matches!(&r, LocalRefusal::Modified { path } if path == "Docs/a.md"),
+        "expected Modified, got {r:?}"
+    );
+    assert_eq!(fs::read(&dest).expect("user bytes kept"), user_bytes);
+
+    let docs_dir = dev.path("Docs");
+    let leftovers: Vec<_> = fs::read_dir(&docs_dir)
+        .expect("read Docs")
+        .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with(".keeper."))
+        .collect();
+    assert!(leftovers.is_empty(), "leftover tmp files: {leftovers:?}");
+
+    let row = dev
+        .files
+        .local_store()
+        .row(&entry_id)
+        .expect("row lookup")
+        .expect("row present");
+    assert!(
+        row.fetch_tmp.is_none(),
+        "expected fetch_tmp cleared, got {:?}",
+        row.fetch_tmp
+    );
+    assert!(
+        row.fetch_done.is_none(),
+        "expected fetch_done cleared, got {:?}",
+        row.fetch_done
+    );
 }

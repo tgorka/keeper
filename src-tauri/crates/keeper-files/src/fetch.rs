@@ -45,6 +45,7 @@ impl Files {
             return Err(FilesError::Row(format!("file {} has no content", entry.id)));
         };
         if let Some(file) = self.cache.valid(content_id, size)? {
+            self.local.note_use(&entry.id, self.now())?;
             return Ok(Fetched {
                 entry: listed,
                 file,
@@ -54,9 +55,11 @@ impl Files {
             });
         }
         if content_id == EMPTY_CONTENT_ID {
+            let file = self.cache.store_empty()?;
+            self.local.note_use(&entry.id, self.now())?;
             return Ok(Fetched {
                 entry: listed,
-                file: self.cache.store_empty()?,
+                file,
                 fetched: false,
                 bytes_fetched: 0,
                 grants: 0,
@@ -76,6 +79,7 @@ impl Files {
             &file,
             progress,
         )?;
+        self.local.note_use(&entry.id, self.now())?;
         Ok(Fetched {
             entry: listed,
             file,

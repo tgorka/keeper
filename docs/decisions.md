@@ -2262,9 +2262,13 @@ provisional until the coordinator allocates it at landing.
 - **Why:** nothing in the folder can be read, sized or indexed into a fetch (`grep -r`, `du`,
   Spotlight transfer zero bytes, NFR-E119-3), and no pointer text reaches an indexer (H-1). A
   reader that joins a path asks the manifest (`keeper-cli files ls`, the Files pane).
-- **Release on macOS (decision 2):** the build implements (R1): *Release* and the sweep refuse
-  `OpenUnknown` with its sentence and keep the bytes, because macOS cannot say race-free whether
-  another app holds a file. The owner's choice among (R1), (R2) and (R4) is owed and changes only
-  that refusal; the phones' policy is 119.5's.
+- **Release on macOS (decision 2):** the owner chose (R2) on 2026-11-30: *Release* and the sweep
+  probe open vnode file descriptors via macOS `libproc` (`proc_listpids`, `proc_pidinfo`,
+  `proc_pidfdinfo`). If a process holds the file, release refuses `Open` and keeps the bytes; if
+  the probe proves no process holds it, release unlinks the file; on any probe error, truncation,
+  or blind spot (`Unknown`), release fails closed with `OpenUnknown` and keeps the bytes. Files
+  held only via `NSDocument` or `mmap` without a retained fd are invisible to `libproc`, and
+  unlinking rather than truncating leaves existing readers intact. Phones (`ios`, `android`) and
+  Windows keep (R1) (`OpenUnknown`) until 119.5 / AC12.
 - **What it amends:** none; it binds 119.2, 119.4, 119.5 and 119.6. **Status / owner:** decided for
   story 119.1 (DF/OQ-12), 2026-11-30.

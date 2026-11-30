@@ -771,6 +771,7 @@ fn release_verbs_follow_each_mode_and_ls_carries_the_local_state() {
     let clock = Arc::clone(&now);
     let files = files.with_probes(keeper_files::local::Probes {
         clock: Arc::new(move || clock.load(Ordering::SeqCst)),
+        open: Arc::new(|_| keeper_files::local::OpenFileState::Closed),
         ..keeper_files::local::Probes::default()
     });
     // The drive's folder: outside keeper's own state, which refuses it.
@@ -816,7 +817,12 @@ fn release_verbs_follow_each_mode_and_ls_carries_the_local_state() {
     // None stored: a request releases what is due.
     fetch(&files);
     let none = run_ok(&files, &["release"]);
-    assert_eq!(none["release"][0]["released"], json!(["A/a.md"]));
+    assert_eq!(
+        none["release"][0]["released"],
+        json!(["A/a.md"]),
+        "release report: {}",
+        none["release"][0]
+    );
     assert!(!here.exists());
 
     // `off`: nothing, by the pass or by one file's release.
@@ -835,7 +841,12 @@ fn release_verbs_follow_each_mode_and_ls_carries_the_local_state() {
         &["release-mode", "--drive", DRIVE, "--mode", "manual"],
     );
     let manual = run_ok(&files, &["release"]);
-    assert_eq!(manual["release"][0]["released"], json!(["A/a.md"]));
+    assert_eq!(
+        manual["release"][0]["released"],
+        json!(["A/a.md"]),
+        "release report: {}",
+        manual["release"][0]
+    );
 
     // `scheduled`: a request releases too; a bad slot is refused.
     fetch(&files);
@@ -865,7 +876,12 @@ fn release_verbs_follow_each_mode_and_ls_carries_the_local_state() {
         ],
     );
     let scheduled = run_ok(&files, &["release"]);
-    assert_eq!(scheduled["release"][0]["released"], json!(["A/a.md"]));
+    assert_eq!(
+        scheduled["release"][0]["released"],
+        json!(["A/a.md"]),
+        "release report: {}",
+        scheduled["release"][0]
+    );
 
     // A setting a newer build wrote: declined, with its sentence.
     fetch(&files);
@@ -877,4 +893,69 @@ fn release_verbs_follow_each_mode_and_ls_carries_the_local_state() {
     assert_eq!(newer["release"][0]["declined"], "unreadable");
     assert!(newer["release"][0]["sentence"].is_string());
     assert!(here.exists());
+}
+
+/// 119.1 M1: real CLI reads (`get` and repeated `materialize`) advance `last_used_ms`
+/// and postpone release past the original TTL window.
+#[test]
+fn cli_reads_advance_last_used_ms_and_postpone_release() {
+    use std::sync::atomic::{AtomicI64, Ordering};
+    const T0: i64 = 1_800_000_000_000;
+    let ttl = i64::try_from(keeper_files::local::DEFAULT_RELEASE_TTL_MS).expect("ttl");
+    let world = World::new();
+    let body = b"read keeps me warm".to_vec();
+    let cid = world.store.seed(&body);
+    world.server.create_file(
+        "owner",
+        &world.folder_a,
+        "a.md",
+        &cid,
+        u64::try_from(body.len()).expect("size"),
+    );
+    let Device { replica, files, .. } = person(&world, "ana", "ana.1", Role::Editor);
+    replica.pull();
+    let now = Arc::new(AtomicI64::new(T0));
+    let clock = Arc::clone(&now);
+    let files = files.with_probes(keeper_files::local::Probes {
+        clock: Arc::new(move || clock.load(Ordering::SeqCst)),
+        open: Arc::new(|_| keeper_files::local::OpenFileState::Closed),
+        ..keeper_files::local::Probes::default()
+    });
+    let folder_dir = TempDir::new().expect("folder");
+    let folder = folder_dir.path().join("drive-folder");
+    run_ok(
+        &files,
+        &["folder", "--drive", DRIVE, folder.to_str().expect("utf-8")],
+    );
+    let here = folder.join("A").join("a.md");
+
+    for verb in ["get", "materialize"] {
+        now.store(T0, Ordering::SeqCst);
+        run_ok(&files, &["materialize", "--drive", DRIVE, "A/a.md"]);
+        assert_eq!(fs::read(&here).expect("materialized"), body);
+
+        let use_time = T0 + ttl / 2;
+        now.store(use_time, Ordering::SeqCst);
+        run_ok(&files, &[verb, "--drive", DRIVE, "A/a.md"]);
+
+        now.store(T0 + ttl + 1, Ordering::SeqCst);
+        let kept = run_ok(&files, &["release"]);
+        assert_eq!(
+            kept["release"][0]["released"],
+            json!([]),
+            "{verb} should postpone release past T0 + ttl: {}",
+            kept["release"][0]
+        );
+        assert!(here.exists(), "{verb} should keep materialized file");
+
+        now.store(use_time + ttl + 1, Ordering::SeqCst);
+        let released = run_ok(&files, &["release"]);
+        assert_eq!(
+            released["release"][0]["released"],
+            json!(["A/a.md"]),
+            "{verb} should allow release after use_time + ttl: {}",
+            released["release"][0]
+        );
+        assert!(!here.exists(), "{verb} file should be released");
+    }
 }
