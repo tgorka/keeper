@@ -11,6 +11,7 @@ pub mod adoption;
 pub mod blob;
 pub mod config;
 pub mod credential;
+pub mod keys;
 pub mod models;
 pub mod record;
 pub mod refusal;

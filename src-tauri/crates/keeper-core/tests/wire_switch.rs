@@ -2,7 +2,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use keeper_core::config::keys::{layer_may_set, RefusalReason};
 use keeper_core::config::{load_app_layers, parse_layer_file, LayerFaultKind, LayerTier};
 use keeper_core::org_account::layout::{DeviceClass, RepoFiles};
 use keeper_core::org_account::settings_sync::{
@@ -10,6 +9,7 @@ use keeper_core::org_account::settings_sync::{
     SyncedFile, Values,
 };
 use keeper_core::registry::{self, apply_synced_setting};
+use keeper_settings_api::keys::{layer_may_set, RefusalReason};
 
 const WIRE_ENABLED_KEY: &str = "wire.enabled";
 const NEVER_WHY: &str =

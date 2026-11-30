@@ -29,7 +29,7 @@ keeper ships no server URL).
 | `files.vectors.json` | the drive contract's shared vectors (*The drive*): names, folds, media types, git modes, content ids, page keys, locators, default modes, roots, narrower-or-equal, event-row checks, reserved facts and end-to-end command cases, each accepted or refused with a stable code; hand-written, never generated, and reproduced by every implementation (keeper's in `keeper-files-api`) |
 | `files.media-types.json` | the closed extension-to-media-type table (*The drive*, decision 9) both sides read, with `default` (`application/octet-stream`) and `extensions`; hand-written, never generated |
 | `settings.vectors.json` | the settings contract's shared vectors (*Settings*): record ids and keys, who may write a record, a device record and shared configuration, adoption, the `settings_owner` scope, credential-shaped values, the domain-name check and the blob rule, each accepted or refused with a stable code; hand-written, never generated, and reproduced by every implementation (keeper's in `keeper-settings-api`) |
-| `settings.travel.json` | every settings key's travel class (`every_device`, `this_device`, `never`) and which layer file may set it, generated from keeper-core's key registry (`config::keys::tests::travel::regenerate`) and pinned by its test |
+| `settings.travel.json` | every settings key's travel class (`every_device`, `this_device`, `never`) and which layer file may set it, generated from the key registry in `keeper-settings-api` (`keys::tests::travel::regenerate`) and pinned by its test |
 | `jobs.vectors.json` | the jobs contract's shared vectors (*Jobs*): envelopes and bound checks accepted or refused with a stable code, and command transitions over a job and its claim, including the attempt cases, a second plan, two fixture kinds and the move of an ended job to its month; hand-written, never generated, and reproduced by every implementation (keeper's in `keeper-jobs-api`, keeper-hq's server tests after 122.2's re-pin) |
 
 Everything generated comes from `@syncular/typegen` 0.97.0 (Apache-2.0), pinned in keeper's
@@ -173,7 +173,7 @@ these three tables omitted.
 A person's settings are rows of their personal domain (D-26, D-27; story 121.1), and a domain's
 shared configuration is rows of that domain. `keeper-settings-api` is keeper's copy of the rules;
 `settings.vectors.json` pins them for both sides and `settings.travel.json` is the key registry's
-travel data, generated from keeper-core's registry and never edited by hand.
+travel data, generated from the key registry (`keeper-settings-api`) and never edited by hand.
 
 - **Scope.** `settings_values` and `settings_devices` are under `settings_owner:{settings_owner}`
   on `owner_actor`, never `actor`: an agent holds the `actor` of every person it serves. The server

@@ -4814,6 +4814,7 @@ dependencies = [
  "keeper-ported",
  "keeper-ports",
  "keeper-replica",
+ "keeper-settings-api",
  "keeper-testkit",
  "matrix-sdk",
  "matrix-sdk-base",
@@ -5126,6 +5127,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "toml 0.9.12+spec-1.1.0",
 ]
 
 [[package]]

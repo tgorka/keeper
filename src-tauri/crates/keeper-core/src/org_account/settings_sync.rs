@@ -21,10 +21,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use crate::config::keys::{self, Scope, Shape};
 use crate::error::CoreError;
 use crate::providers::{self, store};
 use crate::registry::{self, EmbeddingModel};
+use keeper_settings_api::keys::{self, Shape};
+use keeper_settings_api::travel::TravelClass;
 
 use super::layout::{self, DeviceClass, RepoFiles};
 
@@ -36,20 +37,6 @@ pub enum SyncedFile {
     /// `settings.<device>.toml`: this device's answer.
     Device,
 }
-
-/// Keys whose scope would keep them off the repository, or send them to every
-/// device, but that describe this device and so travel in its own file: the
-/// at-rest posture, the git executable, the microphone and its language, and
-/// the notes list's last choices. A restore brings them back; the microphone
-/// is never switched on by one ([`from_portable`]).
-const DEVICE_KEYS: &[&str] = &[
-    "sdk_encryption",
-    "sync.git_path",
-    "voice.wake_enabled",
-    "voice.locale",
-    "notes.hide_service_files",
-    "notes.include_private",
-];
 
 /// The wake phrase's switch: an open microphone is a person's tap, never a
 /// sync's.
@@ -64,27 +51,17 @@ const ACCOUNT_CREDENTIAL: &str = "account";
 
 /// The file `key` is synced in, or `None` when it never leaves this device —
 /// session state, every other key family, and keys this build does not know.
-/// The two credential-source families live in the device file, keyed by a
-/// drive or provider reference there and by a local id here.
+/// The class is the registry entry's `travel` column: the at-rest posture, the
+/// git executable, the microphone and its language and the notes list's last
+/// choices travel in the device file, and so do the two credential-source
+/// families, keyed by a drive or provider reference there and by a local id
+/// here. A restore brings them back; the microphone is never switched on by
+/// one ([`from_portable`]).
 pub fn synced_file(key: &str) -> Option<SyncedFile> {
-    synced_file_of(keys::spec(key)?)
-}
-
-/// [`synced_file`] for a registry entry, which is how the generated
-/// `docs/settings-keys.md` says where every key — families included — travels.
-pub fn synced_file_of(spec: &keys::KeySpec) -> Option<SyncedFile> {
-    if spec.family {
-        return [SYNC_CREDENTIAL_PREFIX, BOTS_CREDENTIAL_PREFIX]
-            .contains(&spec.key)
-            .then_some(SyncedFile::Device);
-    }
-    if DEVICE_KEYS.contains(&spec.key) {
-        return Some(SyncedFile::Device);
-    }
-    match spec.scope {
-        Scope::UserGlobal => Some(SyncedFile::Shared),
-        Scope::MachineLocal => Some(SyncedFile::Device),
-        Scope::SessionState => None,
+    match keys::spec(key)?.travel {
+        TravelClass::EveryDevice => Some(SyncedFile::Shared),
+        TravelClass::ThisDevice => Some(SyncedFile::Device),
+        TravelClass::Never => None,
     }
 }
 

@@ -6,7 +6,7 @@
  * setting lives in their account must be able to tell them apart:
  *
  * - **Applies only to this device — backed up in your account.** A settings
- *   key `settings_sync::synced_file_of` routes to `<login>/settings.<device>.toml`:
+ *   key the registry's `travel` column routes to `<login>/settings.<device>.toml`:
  *   this device's own answer, which leaves the device with the account and comes
  *   back when the device is set up again, but never becomes another device's.
  * - **Kept only on this device.** Not a settings key at all — a login item the

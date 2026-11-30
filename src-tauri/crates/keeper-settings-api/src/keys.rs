@@ -47,10 +47,16 @@
 //!
 //! `docs/settings-keys.md` is generated from [`KEYS`] by [`render_docs`] and
 //! pinned by a test, because a stale generated table is worse than none.
+//! `syncular/settings.travel.json` is generated from the same table and pinned
+//! the same way.
+//!
+//! The table moved here from keeper-core (story 121.1, DF/AD-3). The scanner
+//! that holds it to the call sites reads keeper-core's sources, so it stays
+//! there, in `keeper-core/src/config/key_coverage.rs`.
 
 use std::fmt;
 
-use crate::org_account::settings_sync::{self, SyncedFile};
+use crate::travel::TravelClass;
 
 /// Who a key's value belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -338,6 +344,16 @@ pub struct KeySpec {
     pub family: bool,
     /// Who the value belongs to.
     pub scope: Scope,
+    /// Where the value travels: `EveryDevice` (`<login>/settings.toml`, the
+    /// person's every-device record), `ThisDevice` (this device's own file and
+    /// record, `<login>/settings.<device>.toml`) or `Never` (never leaves this
+    /// device). Data, not computed from [`scope`](KeySpec::scope): the at-rest
+    /// posture, the git executable, the microphone and its language and the
+    /// notes list's last choices travel in the device file whatever their
+    /// scope says, and so do the two credential-source families
+    /// (`sync.credential_source.`, `bots.provider_credential_source.`).
+    /// `syncular/settings.travel.json` is generated from it.
+    pub travel: TravelClass,
     /// Which files may set it.
     pub settable: Settable,
     /// The shape of the stored value.
@@ -384,6 +400,7 @@ pub const KEYS: &[KeySpec] = &[
         key: "sdk_encryption",
         family: false,
         scope: Scope::MachineLocal,
+        travel: TravelClass::ThisDevice,
         settable: Settable::Never(
             "the posture is keyed to a per-account passphrase in this machine's Keychain, so \
              flipping it is a re-key of the local store, not a toggle",
@@ -397,6 +414,7 @@ pub const KEYS: &[KeySpec] = &[
         key: "honor_remote_deletions",
         family: false,
         scope: Scope::UserGlobal,
+        travel: TravelClass::EveryDevice,
         settable: Settable::AnyLayer,
         shape: Shape::FlagOnOff,
         default: "off",
@@ -407,6 +425,7 @@ pub const KEYS: &[KeySpec] = &[
         key: "favorites_collapsed",
         family: false,
         scope: Scope::UserGlobal,
+        travel: TravelClass::EveryDevice,
         settable: Settable::AnyLayer,
         shape: Shape::FlagTrueFalse,
         default: "false",
@@ -418,6 +437,7 @@ pub const KEYS: &[KeySpec] = &[
         key: "account.",
         family: true,
         scope: Scope::SessionState,
+        travel: TravelClass::Never,
         settable: Settable::Never(
             "it is this install's record of one organisation account — its device name in the \
              account's repository and when that repository last synced — and a file carrying it \
@@ -438,6 +458,7 @@ pub const KEYS: &[KeySpec] = &[
         key: "agents.default",
         family: false,
         scope: Scope::UserGlobal,
+        travel: TravelClass::EveryDevice,
         settable: Settable::AnyLayer,
         shape: Shape::Text,
         default: "",
@@ -448,6 +469,7 @@ pub const KEYS: &[KeySpec] = &[
         key: "agents.server_url",
         family: false,
         scope: Scope::UserGlobal,
+        travel: TravelClass::EveryDevice,
         settable: Settable::AnyLayer,
         shape: Shape::Text,
         default: "",
@@ -458,6 +480,7 @@ pub const KEYS: &[KeySpec] = &[
         key: "agents.view_mode",
         family: false,
         scope: Scope::UserGlobal,
+        travel: TravelClass::EveryDevice,
         settable: Settable::AnyLayer,
         shape: Shape::Choice(&["normal", "thinking", "verbose"]),
         default: "normal",
@@ -469,6 +492,7 @@ pub const KEYS: &[KeySpec] = &[
         key: "bots.provider_credential_source.",
         family: true,
         scope: Scope::SessionState,
+        travel: TravelClass::ThisDevice,
         settable: Settable::Never(
             "it is the choice made in a provider's form, and a file flipping it would send the \
              account's token to a server the person never chose to give it to",
@@ -486,6 +510,7 @@ pub const KEYS: &[KeySpec] = &[
         key: "debug.mode",
         family: false,
         scope: Scope::UserGlobal,
+        travel: TravelClass::EveryDevice,
         settable: Settable::AnyLayer,
         shape: Shape::Flag01,
         default: "0",
@@ -497,6 +522,7 @@ pub const KEYS: &[KeySpec] = &[
         key: "device.name",
         family: false,
         scope: Scope::SessionState,
+        travel: TravelClass::Never,
         settable: Settable::Never(
             "it is the name this device gives itself, and the file named after this device is \
              found by it: a file cannot choose the name it is found by, and a shared one would \
@@ -515,6 +541,7 @@ pub const KEYS: &[KeySpec] = &[
         key: "diagnostics.log_upload",
         family: false,
         scope: Scope::UserGlobal,
+        travel: TravelClass::EveryDevice,
         settable: Settable::AnyLayer,
         shape: Shape::Flag01,
         default: "1",
@@ -526,6 +553,7 @@ pub const KEYS: &[KeySpec] = &[
         key: "hotkey.global",
         family: false,
         scope: Scope::MachineLocal,
+        travel: TravelClass::ThisDevice,
         settable: Settable::MachineFileOnly(HOTKEY_WHY),
         shape: Shape::Accelerator,
         default: "Control+Alt+Space",
@@ -536,6 +564,7 @@ pub const KEYS: &[KeySpec] = &[
         key: "hotkey.recording",
         family: false,
         scope: Scope::MachineLocal,
+        travel: TravelClass::ThisDevice,
         settable: Settable::MachineFileOnly(HOTKEY_WHY),
         shape: Shape::Accelerator,
         default: "",
@@ -546,6 +575,7 @@ pub const KEYS: &[KeySpec] = &[
         key: "hotkey.capture",
         family: false,
         scope: Scope::MachineLocal,
+        travel: TravelClass::ThisDevice,
         settable: Settable::MachineFileOnly(HOTKEY_WHY),
         shape: Shape::Accelerator,
         default: "",
@@ -556,6 +586,7 @@ pub const KEYS: &[KeySpec] = &[
         key: "hotkey.voice",
         family: false,
         scope: Scope::MachineLocal,
+        travel: TravelClass::ThisDevice,
         settable: Settable::MachineFileOnly(HOTKEY_WHY),
         shape: Shape::Accelerator,
         default: "",
@@ -567,6 +598,7 @@ pub const KEYS: &[KeySpec] = &[
         key: "incognito.global",
         family: false,
         scope: Scope::UserGlobal,
+        travel: TravelClass::EveryDevice,
         settable: Settable::AnyLayer,
         shape: Shape::Flag01,
         default: "0",
@@ -578,6 +610,7 @@ pub const KEYS: &[KeySpec] = &[
         key: "notes.active_vault",
         family: false,
         scope: Scope::MachineLocal,
+        travel: TravelClass::ThisDevice,
         settable: Settable::MachineFileOnly(PROFILE_ID_WHY),
         shape: Shape::Text,
         default: "",
@@ -588,6 +621,7 @@ pub const KEYS: &[KeySpec] = &[
         key: "tasks.ledger_vault",
         family: false,
         scope: Scope::MachineLocal,
+        travel: TravelClass::ThisDevice,
         settable: Settable::MachineFileOnly(PROFILE_ID_WHY),
         shape: Shape::Text,
         default: "",
@@ -598,6 +632,7 @@ pub const KEYS: &[KeySpec] = &[
         key: "notes.service_file_names",
         family: false,
         scope: Scope::UserGlobal,
+        travel: TravelClass::EveryDevice,
         settable: Settable::AnyLayer,
         shape: Shape::Json,
         default: "[\"index.md\",\"agents.md\",\"claude.md\",\"log.md\"]",
@@ -608,6 +643,7 @@ pub const KEYS: &[KeySpec] = &[
         key: "notes.hide_service_files",
         family: false,
         scope: Scope::SessionState,
+        travel: TravelClass::ThisDevice,
         settable: Settable::Never("it remembers the person's last choice in the notes list"),
         shape: Shape::Flag01,
         default: "1",
@@ -618,6 +654,7 @@ pub const KEYS: &[KeySpec] = &[
         key: "notes.include_private",
         family: false,
         scope: Scope::SessionState,
+        travel: TravelClass::ThisDevice,
         settable: Settable::Never("it remembers the person's last choice in the notes list"),
         shape: Shape::Flag01,
         default: "0",
@@ -628,6 +665,7 @@ pub const KEYS: &[KeySpec] = &[
         key: "notes.embedding_model",
         family: false,
         scope: Scope::UserGlobal,
+        travel: TravelClass::EveryDevice,
         settable: Settable::Never("the model is chosen from the configured providers in Settings"),
         shape: Shape::Json,
         default: "",
@@ -638,6 +676,7 @@ pub const KEYS: &[KeySpec] = &[
         key: "notes.capture_draft.",
         family: true,
         scope: Scope::SessionState,
+        travel: TravelClass::Never,
         settable: Settable::Never(
             "it points at the note one live capture window is holding, and is cleared the \
              moment that thought is filed",
@@ -651,6 +690,7 @@ pub const KEYS: &[KeySpec] = &[
         key: "notes.capture_placement.",
         family: true,
         scope: Scope::SessionState,
+        travel: TravelClass::Never,
         settable: Settable::Never(
             "it is what a person last did to one capture window — dragged it, resized it, \
              pinned it above other applications or locked it — rewritten on every dismissal",
@@ -665,6 +705,7 @@ pub const KEYS: &[KeySpec] = &[
         key: "notes.pristine.",
         family: true,
         scope: Scope::SessionState,
+        travel: TravelClass::Never,
         settable: Settable::Never(
             "it lists the notes keeper created on this device that nobody has written in yet, \
              so it can remove them when their editor closes or at the next start",
@@ -679,6 +720,7 @@ pub const KEYS: &[KeySpec] = &[
         key: "notes.read.",
         family: true,
         scope: Scope::SessionState,
+        travel: TravelClass::Never,
         settable: Settable::Never(
             "it is this device's record of which revision of a note it has already shown you, \
              and it must never travel — that is what makes an edit from the other machine unread",
@@ -693,6 +735,7 @@ pub const KEYS: &[KeySpec] = &[
         key: "notify.previews_enabled",
         family: false,
         scope: Scope::UserGlobal,
+        travel: TravelClass::EveryDevice,
         settable: Settable::AnyLayer,
         shape: Shape::Flag01,
         default: "1",
@@ -703,6 +746,7 @@ pub const KEYS: &[KeySpec] = &[
         key: "notify.dnd_global",
         family: false,
         scope: Scope::UserGlobal,
+        travel: TravelClass::EveryDevice,
         settable: Settable::AnyLayer,
         shape: Shape::Flag01,
         default: "0",
@@ -713,6 +757,7 @@ pub const KEYS: &[KeySpec] = &[
         key: "notify.dock_badge_mode",
         family: false,
         scope: Scope::UserGlobal,
+        travel: TravelClass::EveryDevice,
         settable: Settable::AnyLayer,
         shape: Shape::Choice(&["all", "mentions", "off"]),
         default: "all",
@@ -724,6 +769,7 @@ pub const KEYS: &[KeySpec] = &[
         key: "push.gateway_url",
         family: false,
         scope: Scope::UserGlobal,
+        travel: TravelClass::EveryDevice,
         settable: Settable::Never(
             "it names where your homeserver sends this phone's event ids, which is the \
              person's choice in Settings on the device — it roams to their other phones \
@@ -740,6 +786,7 @@ pub const KEYS: &[KeySpec] = &[
         key: "recording.destination_dir",
         family: false,
         scope: Scope::MachineLocal,
+        travel: TravelClass::ThisDevice,
         settable: Settable::MachineFileOnly(
             "it is an absolute path, and /Volumes/merope/… does not exist on the other machine",
         ),
@@ -752,6 +799,7 @@ pub const KEYS: &[KeySpec] = &[
         key: "recording.destination_profile_id",
         family: false,
         scope: Scope::MachineLocal,
+        travel: TravelClass::ThisDevice,
         settable: Settable::MachineFileOnly(PROFILE_ID_WHY),
         shape: Shape::Text,
         default: "",
@@ -762,6 +810,7 @@ pub const KEYS: &[KeySpec] = &[
         key: "recording.path_template",
         family: false,
         scope: Scope::UserGlobal,
+        travel: TravelClass::EveryDevice,
         settable: Settable::AnyLayer,
         shape: Shape::Text,
         default: "",
@@ -772,6 +821,7 @@ pub const KEYS: &[KeySpec] = &[
         key: "recording.fps",
         family: false,
         scope: Scope::UserGlobal,
+        travel: TravelClass::EveryDevice,
         settable: Settable::AnyLayer,
         shape: Shape::Choice(&["10", "15", "30", "60"]),
         default: "30",
@@ -782,6 +832,7 @@ pub const KEYS: &[KeySpec] = &[
         key: "recording.codec",
         family: false,
         scope: Scope::UserGlobal,
+        travel: TravelClass::EveryDevice,
         settable: Settable::AnyLayer,
         shape: Shape::Choice(&["h264", "hevc"]),
         default: "h264",
@@ -792,6 +843,7 @@ pub const KEYS: &[KeySpec] = &[
         key: "recording.scale_percent",
         family: false,
         scope: Scope::UserGlobal,
+        travel: TravelClass::EveryDevice,
         settable: Settable::AnyLayer,
         shape: Shape::Choice(&["25", "50", "75", "100"]),
         default: "100",
@@ -802,6 +854,7 @@ pub const KEYS: &[KeySpec] = &[
         key: "recording.segment_mb",
         family: false,
         scope: Scope::UserGlobal,
+        travel: TravelClass::EveryDevice,
         settable: Settable::AnyLayer,
         shape: Shape::Int {
             min: 100,
@@ -815,6 +868,7 @@ pub const KEYS: &[KeySpec] = &[
         key: "recording.duration_cap_minutes",
         family: false,
         scope: Scope::UserGlobal,
+        travel: TravelClass::EveryDevice,
         settable: Settable::AnyLayer,
         shape: Shape::Int { min: 1, max: 600 },
         default: "30",
@@ -825,6 +879,7 @@ pub const KEYS: &[KeySpec] = &[
         key: "recording.echo_cancellation",
         family: false,
         scope: Scope::UserGlobal,
+        travel: TravelClass::EveryDevice,
         settable: Settable::AnyLayer,
         shape: Shape::Flag01,
         default: "0",
@@ -835,6 +890,7 @@ pub const KEYS: &[KeySpec] = &[
         key: "recording.system_audio",
         family: false,
         scope: Scope::UserGlobal,
+        travel: TravelClass::EveryDevice,
         settable: Settable::AnyLayer,
         shape: Shape::Flag01,
         default: "1",
@@ -845,6 +901,7 @@ pub const KEYS: &[KeySpec] = &[
         key: "recording.microphone",
         family: false,
         scope: Scope::UserGlobal,
+        travel: TravelClass::EveryDevice,
         settable: Settable::AnyLayer,
         shape: Shape::Flag01,
         default: "1",
@@ -855,6 +912,7 @@ pub const KEYS: &[KeySpec] = &[
         key: "recording.camera",
         family: false,
         scope: Scope::UserGlobal,
+        travel: TravelClass::EveryDevice,
         settable: Settable::AnyLayer,
         shape: Shape::Flag01,
         default: "1",
@@ -866,6 +924,7 @@ pub const KEYS: &[KeySpec] = &[
         key: "recordings.last_reconcile_ms",
         family: false,
         scope: Scope::SessionState,
+        travel: TravelClass::Never,
         settable: Settable::Never(
             "it is this install's record of when its recordings index last matched the folders, \
              and a file setting it would hold the daily reconcile off, or run it every second",
@@ -881,6 +940,7 @@ pub const KEYS: &[KeySpec] = &[
         key: "sessions.spaces_folded",
         family: false,
         scope: Scope::UserGlobal,
+        travel: TravelClass::EveryDevice,
         settable: Settable::AnyLayer,
         shape: Shape::Flag01,
         default: "0",
@@ -892,6 +952,7 @@ pub const KEYS: &[KeySpec] = &[
         key: "sync.git_path",
         family: false,
         scope: Scope::MachineLocal,
+        travel: TravelClass::ThisDevice,
         settable: Settable::MachineFileOnly(
             "it is an absolute path to a binary, and /opt/homebrew/bin/git is not where git is \
              on the other machine",
@@ -905,6 +966,7 @@ pub const KEYS: &[KeySpec] = &[
         key: "sync.drive_folder",
         family: false,
         scope: Scope::MachineLocal,
+        travel: TravelClass::ThisDevice,
         settable: Settable::MachineFileOnly(
             "it is an absolute path, and /Users/tgorka/keeper/git is not a folder on the other \
              machine",
@@ -918,6 +980,7 @@ pub const KEYS: &[KeySpec] = &[
         key: "sync.credential_source.",
         family: true,
         scope: Scope::SessionState,
+        travel: TravelClass::ThisDevice,
         settable: Settable::Never(
             "it is the choice made in a drive's form, and a file flipping it would send the \
              account's token to a remote the person never chose to give it to",
@@ -934,6 +997,7 @@ pub const KEYS: &[KeySpec] = &[
         key: "sync.list_folded",
         family: false,
         scope: Scope::UserGlobal,
+        travel: TravelClass::EveryDevice,
         settable: Settable::AnyLayer,
         shape: Shape::Int { min: 1, max: 50 },
         default: "10",
@@ -944,6 +1008,7 @@ pub const KEYS: &[KeySpec] = &[
         key: "sync.list_unfolded",
         family: false,
         scope: Scope::UserGlobal,
+        travel: TravelClass::EveryDevice,
         settable: Settable::AnyLayer,
         shape: Shape::Int {
             min: 10,
@@ -958,6 +1023,7 @@ pub const KEYS: &[KeySpec] = &[
         key: "system.menu_bar_presence",
         family: false,
         scope: Scope::UserGlobal,
+        travel: TravelClass::EveryDevice,
         settable: Settable::AnyLayer,
         shape: Shape::Flag01,
         default: "0",
@@ -969,6 +1035,7 @@ pub const KEYS: &[KeySpec] = &[
         key: "telemetry.diagnostics",
         family: false,
         scope: Scope::UserGlobal,
+        travel: TravelClass::EveryDevice,
         settable: Settable::AnyLayer,
         shape: Shape::Flag01,
         default: "0",
@@ -979,6 +1046,7 @@ pub const KEYS: &[KeySpec] = &[
         key: "telemetry.product_analytics",
         family: false,
         scope: Scope::UserGlobal,
+        travel: TravelClass::EveryDevice,
         settable: Settable::AnyLayer,
         shape: Shape::Flag01,
         default: "0",
@@ -990,6 +1058,7 @@ pub const KEYS: &[KeySpec] = &[
         key: "transcription.after_recording",
         family: false,
         scope: Scope::UserGlobal,
+        travel: TravelClass::EveryDevice,
         settable: Settable::AnyLayer,
         shape: Shape::Flag01,
         default: "1",
@@ -1000,6 +1069,7 @@ pub const KEYS: &[KeySpec] = &[
         key: "transcription.asr_model",
         family: false,
         scope: Scope::UserGlobal,
+        travel: TravelClass::EveryDevice,
         settable: Settable::AnyLayer,
         shape: Shape::Text,
         default: "",
@@ -1010,6 +1080,7 @@ pub const KEYS: &[KeySpec] = &[
         key: "transcription.diarization_model",
         family: false,
         scope: Scope::UserGlobal,
+        travel: TravelClass::EveryDevice,
         settable: Settable::AnyLayer,
         shape: Shape::Text,
         default: "",
@@ -1020,6 +1091,7 @@ pub const KEYS: &[KeySpec] = &[
         key: "transcription.language",
         family: false,
         scope: Scope::UserGlobal,
+        travel: TravelClass::EveryDevice,
         settable: Settable::AnyLayer,
         shape: Shape::Choice(&["auto", "en", "pl"]),
         default: "auto",
@@ -1030,6 +1102,7 @@ pub const KEYS: &[KeySpec] = &[
         key: "transcription.smart_turn_model",
         family: false,
         scope: Scope::UserGlobal,
+        travel: TravelClass::EveryDevice,
         settable: Settable::AnyLayer,
         shape: Shape::Text,
         default: "",
@@ -1040,6 +1113,7 @@ pub const KEYS: &[KeySpec] = &[
         key: "transcription.vad_model",
         family: false,
         scope: Scope::UserGlobal,
+        travel: TravelClass::EveryDevice,
         settable: Settable::AnyLayer,
         shape: Shape::Text,
         default: "",
@@ -1051,6 +1125,7 @@ pub const KEYS: &[KeySpec] = &[
         key: "ui.default_agent_chooser_dismissed",
         family: false,
         scope: Scope::SessionState,
+        travel: TravelClass::Never,
         settable: Settable::Never(
             "it is the keeper version in which somebody put the launch's chooser away, and \
              pre-setting it in a file would hide the question from a person who was never asked",
@@ -1064,6 +1139,7 @@ pub const KEYS: &[KeySpec] = &[
         key: "ui.first_run_setup_skipped",
         family: false,
         scope: Scope::SessionState,
+        travel: TravelClass::Never,
         settable: Settable::Never(
             "it is the answer somebody gave in the skip dialog, and pre-setting it in a file \
              would hide setup from a person who was never offered it",
@@ -1077,6 +1153,7 @@ pub const KEYS: &[KeySpec] = &[
         key: "ui.ios_sync_disclosure_shown",
         family: false,
         scope: Scope::SessionState,
+        travel: TravelClass::Never,
         settable: Settable::Never(
             "it is a one-time latch keeper sets after showing a disclosure, and pre-setting it \
              in a file would suppress a card the person never saw",
@@ -1090,6 +1167,7 @@ pub const KEYS: &[KeySpec] = &[
         key: "ui.recovered_sessions_acknowledged",
         family: false,
         scope: Scope::SessionState,
+        travel: TravelClass::Never,
         settable: Settable::Never(
             "it is the set of recovered recording sessions somebody has already dismissed, \
              rewritten on every dismissal",
@@ -1103,6 +1181,7 @@ pub const KEYS: &[KeySpec] = &[
         key: "ui.voice_old_target_notice",
         family: false,
         scope: Scope::SessionState,
+        travel: TravelClass::Never,
         settable: Settable::Never(
             "it is a one-time latch keeper sets when it cleared a Speak to choice that named an \
              agent's old Matrix room, and pre-setting it in a file would show a notice about \
@@ -1118,6 +1197,7 @@ pub const KEYS: &[KeySpec] = &[
         key: "undo_send.agent_window",
         family: false,
         scope: Scope::UserGlobal,
+        travel: TravelClass::EveryDevice,
         settable: Settable::AnyLayer,
         shape: Shape::Int { min: 0, max: 60 },
         default: "0",
@@ -1128,6 +1208,7 @@ pub const KEYS: &[KeySpec] = &[
         key: "undo_send.window",
         family: false,
         scope: Scope::UserGlobal,
+        travel: TravelClass::EveryDevice,
         settable: Settable::AnyLayer,
         shape: Shape::Int { min: 0, max: 60 },
         default: "2",
@@ -1139,6 +1220,7 @@ pub const KEYS: &[KeySpec] = &[
         key: "update.auto",
         family: false,
         scope: Scope::UserGlobal,
+        travel: TravelClass::EveryDevice,
         settable: Settable::AnyLayer,
         shape: Shape::Flag01,
         default: "1",
@@ -1150,6 +1232,7 @@ pub const KEYS: &[KeySpec] = &[
         key: "voice.wake_enabled",
         family: false,
         scope: Scope::UserGlobal,
+        travel: TravelClass::ThisDevice,
         settable: Settable::Never(
             "an open microphone is a person's tap on the device that listens, so no file — \
              this machine's, the account's or a folder's — may switch it on",
@@ -1163,6 +1246,7 @@ pub const KEYS: &[KeySpec] = &[
         key: "voice.wake_phrase",
         family: false,
         scope: Scope::UserGlobal,
+        travel: TravelClass::EveryDevice,
         settable: Settable::AnyLayer,
         shape: Shape::Text,
         default: "nixie",
@@ -1173,6 +1257,7 @@ pub const KEYS: &[KeySpec] = &[
         key: "voice.locale",
         family: false,
         scope: Scope::UserGlobal,
+        travel: TravelClass::ThisDevice,
         settable: Settable::AnyLayer,
         shape: Shape::Text,
         default: "",
@@ -1183,6 +1268,7 @@ pub const KEYS: &[KeySpec] = &[
         key: "voice.target",
         family: false,
         scope: Scope::UserGlobal,
+        travel: TravelClass::EveryDevice,
         settable: Settable::AnyLayer,
         shape: Shape::Text,
         default: "",
@@ -1193,6 +1279,7 @@ pub const KEYS: &[KeySpec] = &[
         key: "voice.stop_phrase",
         family: false,
         scope: Scope::UserGlobal,
+        travel: TravelClass::EveryDevice,
         settable: Settable::AnyLayer,
         shape: Shape::Text,
         default: "stop",
@@ -1204,6 +1291,7 @@ pub const KEYS: &[KeySpec] = &[
         key: "wire.enabled",
         family: false,
         scope: Scope::SessionState,
+        travel: TravelClass::Never,
         settable: Settable::Never(
             "keeper's local socket is switched on only on this device, by you; no file can switch it on",
         ),
@@ -1335,23 +1423,23 @@ pub fn render_docs() -> String {
     }
 
     out.push_str(TRAVEL_HEADER);
-    for (file, heading) in [
+    for (class, heading) in [
         (
-            Some(SyncedFile::Shared),
+            TravelClass::EveryDevice,
             "**Every device** — `<login>/settings.toml`. A change on one device is the \
              answer on all of them:",
         ),
         (
-            Some(SyncedFile::Device),
+            TravelClass::ThisDevice,
             "**This device's own file** — `<login>/settings.<device>.toml`. It comes back \
              when this device is set up again, except that a wake switch left on comes back \
              off: only a person's tap opens the microphone. Every other device keeps its own:",
         ),
-        (None, "**Never leaves this device**:"),
+        (TravelClass::Never, "**Never leaves this device**:"),
     ] {
         let travelling: Vec<String> = KEYS
             .iter()
-            .filter(|spec| settings_sync::synced_file_of(spec) == file)
+            .filter(|spec| spec.travel == class)
             .map(|spec| format!("`{}`", spec.display_key()))
             .collect();
         out.push_str(&format!("- {heading} {}.\n", travelling.join(", ")));
@@ -1385,8 +1473,8 @@ fn push_row(out: &mut String, spec: &KeySpec) {
 /// the checked-in file by hand fails the pin test — edit this instead.
 const GENERATED_HEADER: &str = r#"# Settings keys
 
-<!-- GENERATED by keeper_core::config::keys::render_docs. Do not edit by hand:
-     `cargo test -p keeper-core --lib config::keys::tests::docs::regenerate -- --ignored`
+<!-- GENERATED by keeper_settings_api::keys::render_docs. Do not edit by hand:
+     `cargo test -p keeper-settings-api --lib keys::tests::docs::regenerate -- --ignored`
      rewrites this file from the registry, and a test fails if the two differ. -->
 
 Every value keeper keeps in its `settings` table, and which config file — if any
@@ -1479,404 +1567,6 @@ is worth a sentence back.
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn service_file_default_matches_registry_fallback() {
-        let names: Vec<String> =
-            serde_json::from_str(spec("notes.service_file_names").expect("key").default)
-                .expect("names");
-        assert_eq!(
-            names,
-            crate::notes::service_files::DEFAULT_SERVICE_FILE_NAMES
-        );
-    }
-
-    /// Coverage: every settings key the crates actually use is classified here.
-    ///
-    /// This module is the story. `keeper-syncd`'s config derives its accepted-key
-    /// set from the type at runtime and so cannot drift; that trick is not
-    /// available here, because these keys are `const` strings in function bodies
-    /// and two of them are built with `format!`. The honest substitute is to read
-    /// the source — the pattern `src/test/command-registration.test.ts` and
-    /// `src/test/file-scheme-registration.test.ts` already set in this repo, both
-    /// of which exist because the alternative was a silent gap.
-    mod coverage {
-        use super::*;
-        use std::collections::{BTreeMap, BTreeSet};
-        use std::path::{Path, PathBuf};
-
-        /// The crates whose `src/` may touch the `settings` table.
-        ///
-        /// `keeper-sync` and `keeper-syncd` are scanned even though they hold no
-        /// call site today: the day one of them grows one is exactly the day this
-        /// test needs to notice.
-        const SCANNED_CRATES: &[&str] = &["keeper-core", "keeper", "keeper-sync", "keeper-syncd"];
-
-        /// The places a key is not knowable from the source, each with its reason.
-        ///
-        /// `import_config_file` writes whatever keys `config.json` holds — that is
-        /// what AD-98 replaces, and until it is gone it is a real dynamic site.
-        /// `apply_synced_setting` writes the keys a config-repository sync pulled
-        /// (Epic 84); it refuses every key `settings_sync::synced_file` does not
-        /// place in a synced file, so the set it can reach is exactly the keys
-        /// `synced_file` classifies (Epic 85 adds the device-linked keys and the
-        /// two credential-source families). The record path's table
-        /// (`keeper/src/account_settings.rs`, story 121.1) writes the keys an
-        /// account's settings records carry (it reads the table's own rows, never
-        /// a layered value): a synced key goes through
-        /// `apply_synced_setting` as above, and the one other key it writes is
-        /// the device-local `account.<id>.restored` marker, whose account id is
-        /// only known at runtime. A further entry here
-        /// needs its own reason, and adding one without writing it fails this
-        /// test by name.
-        const DYNAMIC_SITES: &[(&str, &str)] = &[
-            ("keeper-core/src/registry.rs", "import_config_file"),
-            ("keeper-core/src/registry.rs", "apply_synced_setting"),
-            ("keeper/src/account_settings.rs", "set"),
-        ];
-
-        /// A resolved settings key at one call site.
-        #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
-        enum Site {
-            /// A key the source names exactly.
-            Key(String),
-            /// A key family, named by its dotted prefix.
-            Family(String),
-            /// A key only known at runtime; must be in [`DYNAMIC_SITES`].
-            Dynamic(String),
-        }
-
-        fn crates_dir() -> PathBuf {
-            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .parent()
-                .expect("keeper-core sits inside the crates directory")
-                .to_path_buf()
-        }
-
-        /// Every `.rs` file under a directory, recursively.
-        fn rust_files(dir: &Path, into: &mut Vec<PathBuf>) {
-            let entries = std::fs::read_dir(dir)
-                .unwrap_or_else(|error| panic!("read {}: {error}", dir.display()));
-            for entry in entries {
-                let path = entry.expect("a readable directory entry").path();
-                if path.is_dir() {
-                    rust_files(&path, into);
-                } else if path.extension().is_some_and(|ext| ext == "rs") {
-                    into.push(path);
-                }
-            }
-        }
-
-        /// The production half of a source file: everything before its test
-        /// module.
-        ///
-        /// Split on the sole `#[cfg(test)]\nmod tests` opener, the same marker
-        /// `send.rs`'s source scan uses. Asserted to occur at most once, because a
-        /// second one would make this silently truncate the scanned slice — and a
-        /// scanner that quietly stops scanning is the failure mode this whole
-        /// module exists to prevent.
-        fn production(path: &Path, source: &str) -> String {
-            const MARKER: &str = "#[cfg(test)]\nmod tests";
-            assert!(
-                source.matches(MARKER).count() <= 1,
-                "{} has more than one `{MARKER}` opener; the production/test split \
-                 in this scanner would truncate at the first one and hide call sites \
-                 after it",
-                path.display()
-            );
-            source
-                .split(MARKER)
-                .next()
-                .expect("split always yields a first part")
-                .to_owned()
-        }
-
-        /// The argument list of the call whose `(` is at `open`, split at depth 1.
-        fn call_args(source: &str, open: usize) -> Vec<String> {
-            let bytes: Vec<char> = source[open + 1..].chars().collect();
-            let mut args = Vec::new();
-            let mut current = String::new();
-            let mut depth = 1usize;
-            let mut in_string = false;
-            let mut escaped = false;
-            for ch in bytes {
-                if in_string {
-                    current.push(ch);
-                    if escaped {
-                        escaped = false;
-                    } else if ch == '\\' {
-                        escaped = true;
-                    } else if ch == '"' {
-                        in_string = false;
-                    }
-                    continue;
-                }
-                match ch {
-                    '"' => {
-                        in_string = true;
-                        current.push(ch);
-                    }
-                    '(' | '[' | '{' => {
-                        depth += 1;
-                        current.push(ch);
-                    }
-                    ')' | ']' | '}' => {
-                        depth -= 1;
-                        if depth == 0 {
-                            args.push(current.trim().to_owned());
-                            return args;
-                        }
-                        current.push(ch);
-                    }
-                    ',' if depth == 1 => {
-                        args.push(current.trim().to_owned());
-                        current.clear();
-                    }
-                    _ => current.push(ch),
-                }
-            }
-            panic!("unterminated call argument list at byte {open}");
-        }
-
-        /// The value of `const NAME: &str = "…";` in this file.
-        fn const_value(source: &str, name: &str) -> Option<String> {
-            let needle = format!("const {name}: &str = \"");
-            let at = source.find(&needle)? + needle.len();
-            let rest = &source[at..];
-            let end = rest.find('"')?;
-            Some(rest[..end].to_owned())
-        }
-
-        /// The first `format!("…")` literal inside `fn name`, with a leading
-        /// `{CONST}` interpolation resolved and everything from the first
-        /// remaining `{` dropped — which is exactly the family prefix.
-        fn family_prefix(source: &str, name: &str) -> Option<String> {
-            let at = source.find(&format!("fn {name}("))?;
-            let body = &source[at..];
-            let start = body.find("format!(\"")? + "format!(\"".len();
-            let rest = &body[start..];
-            let end = rest.find('"')?;
-            let template = &rest[..end];
-
-            let mut prefix = String::new();
-            let mut remainder = template;
-            if let Some(stripped) = remainder.strip_prefix('{') {
-                let close = stripped.find('}')?;
-                let ident = &stripped[..close];
-                if ident.chars().all(|c| c.is_ascii_uppercase() || c == '_') {
-                    prefix.push_str(&const_value(source, ident)?);
-                    remainder = &stripped[close + 1..];
-                }
-            }
-            let literal_end = remainder.find('{').unwrap_or(remainder.len());
-            prefix.push_str(&remainder[..literal_end]);
-            Some(prefix)
-        }
-
-        /// The name of the function a byte offset sits inside.
-        fn enclosing_fn(source: &str, at: usize) -> String {
-            let head = &source[..at];
-            let mut best = String::from("<top level>");
-            let mut cursor = 0usize;
-            while let Some(found) = head[cursor..].find("fn ") {
-                let start = cursor + found + "fn ".len();
-                let name: String = head[start..]
-                    .chars()
-                    .take_while(|c| c.is_alphanumeric() || *c == '_')
-                    .collect();
-                if !name.is_empty() {
-                    best = name;
-                }
-                cursor = start;
-            }
-            best
-        }
-
-        /// Every settings-key call site in the workspace's production sources.
-        fn scan() -> Vec<(String, usize, Site)> {
-            let root = crates_dir();
-            let mut files = Vec::new();
-            for crate_name in SCANNED_CRATES {
-                rust_files(&root.join(crate_name).join("src"), &mut files);
-            }
-            files.sort();
-
-            let mut sites = Vec::new();
-            for path in files {
-                let relative = path
-                    .strip_prefix(&root)
-                    .expect("scanned files live under the crates directory")
-                    .to_string_lossy()
-                    .replace('\\', "/");
-                let raw = std::fs::read_to_string(&path)
-                    .unwrap_or_else(|error| panic!("read {relative}: {error}"));
-                let source = production(&path, &raw);
-
-                for name in ["get_setting", "set_setting"] {
-                    let needle = format!("{name}(");
-                    let mut cursor = 0usize;
-                    while let Some(found) = source[cursor..].find(&needle) {
-                        let at = cursor + found;
-                        cursor = at + needle.len();
-                        // The definitions of the two functions are not call sites.
-                        if source[..at].ends_with("fn ") {
-                            continue;
-                        }
-                        // `pub fn get_setting` also matches `notes_read_mark_get`
-                        // style neighbours only by suffix; require a word boundary.
-                        let preceding = source[..at].chars().next_back();
-                        if preceding.is_some_and(|c| c.is_alphanumeric() || c == '_') {
-                            continue;
-                        }
-                        let args = call_args(&source, at + needle.len() - 1);
-                        let Some(raw_key) = args.get(1) else {
-                            continue;
-                        };
-                        let key_expr = raw_key.trim().trim_start_matches('&').trim();
-                        let site = if let Some(literal) = key_expr
-                            .strip_prefix('"')
-                            .and_then(|rest| rest.split('"').next())
-                        {
-                            Site::Key(literal.to_owned())
-                        } else if key_expr
-                            .chars()
-                            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
-                            && !key_expr.is_empty()
-                        {
-                            match const_value(&source, key_expr) {
-                                Some(value) => Site::Key(value),
-                                None => Site::Dynamic(enclosing_fn(&source, at)),
-                            }
-                        } else if let Some(fn_name) = key_expr.split('(').next().filter(|n| {
-                            !n.is_empty()
-                                && n.chars().all(|c| {
-                                    c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_'
-                                })
-                                && key_expr.contains('(')
-                        }) {
-                            match family_prefix(&source, fn_name) {
-                                Some(prefix) => Site::Family(prefix),
-                                None => Site::Dynamic(enclosing_fn(&source, at)),
-                            }
-                        } else {
-                            Site::Dynamic(enclosing_fn(&source, at))
-                        };
-                        let line = source[..at].matches('\n').count() + 1;
-                        sites.push((relative.clone(), line, site));
-                    }
-                }
-            }
-            sites
-        }
-
-        #[test]
-        fn the_scanner_actually_scans() {
-            // A source-reading test that reads no source passes silently, which
-            // would be the exact defect it exists to catch. Three anchors: a
-            // floor on the call sites found, one key that only resolves if
-            // `const` lookup works, and one family that only resolves if the
-            // `format!` walk works.
-            let sites = scan();
-            assert!(
-                sites.len() >= 60,
-                "only {} settings call sites found; the scanner has stopped reading the sources",
-                sites.len()
-            );
-            assert!(
-                sites
-                    .iter()
-                    .any(|(_, _, site)| matches!(site, Site::Key(k) if k == "recording.fps")),
-                "the `const` resolution path found nothing"
-            );
-            assert!(
-                sites
-                    .iter()
-                    .any(|(_, _, site)| matches!(site, Site::Family(p) if p == "notes.read.")),
-                "the key-family resolution path found nothing"
-            );
-        }
-
-        #[test]
-        fn every_settings_key_in_the_sources_is_classified() {
-            let mut unclassified: BTreeMap<String, Vec<String>> = BTreeMap::new();
-            for (file, line, site) in scan() {
-                let key = match &site {
-                    Site::Key(key) => key.clone(),
-                    Site::Family(prefix) => format!("{prefix}<…>"),
-                    Site::Dynamic(_) => continue,
-                };
-                let known = match &site {
-                    Site::Key(key) => is_known(key),
-                    Site::Family(prefix) => KEYS
-                        .iter()
-                        .any(|spec| spec.family && spec.key == prefix.as_str()),
-                    Site::Dynamic(_) => true,
-                };
-                if !known {
-                    unclassified
-                        .entry(key)
-                        .or_default()
-                        .push(format!("{file}:{line}"));
-                }
-            }
-            assert!(
-                unclassified.is_empty(),
-                "these settings keys are used but not classified in `config::keys::KEYS` — \
-                 add a `KeySpec` saying what each one is, and if a file must never set it, \
-                 say so with `Settable::Never` and a reason:\n{}",
-                unclassified
-                    .iter()
-                    .map(|(key, sites)| format!("  {key}  ({})", sites.join(", ")))
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            );
-        }
-
-        #[test]
-        fn every_classified_key_is_still_used() {
-            // The other direction. A registry that only grows becomes a list of
-            // keys that used to exist, and a docs table of settings that do
-            // nothing is worse than no table.
-            let sites = scan();
-            let mut orphans = Vec::new();
-            for spec in KEYS {
-                let used = sites.iter().any(|(_, _, site)| match site {
-                    Site::Key(key) => !spec.family && key == spec.key,
-                    Site::Family(prefix) => spec.family && prefix == spec.key,
-                    Site::Dynamic(_) => false,
-                });
-                if !used {
-                    orphans.push(spec.display_key());
-                }
-            }
-            assert!(
-                orphans.is_empty(),
-                "these keys are classified but no longer read or written anywhere; \
-                 delete their `KeySpec`: {orphans:?}"
-            );
-        }
-
-        #[test]
-        fn every_dynamic_call_site_is_declared_with_a_reason() {
-            let found: BTreeSet<(String, String)> = scan()
-                .into_iter()
-                .filter_map(|(file, _, site)| match site {
-                    Site::Dynamic(function) => Some((file, function)),
-                    _ => None,
-                })
-                .collect();
-            let declared: BTreeSet<(String, String)> = DYNAMIC_SITES
-                .iter()
-                .map(|(file, function)| ((*file).to_owned(), (*function).to_owned()))
-                .collect();
-            assert_eq!(
-                found, declared,
-                "a settings write whose key is only known at runtime cannot be covered by \
-                 this test, so every one of them is listed in `DYNAMIC_SITES` with the \
-                 reason it has to be dynamic. Left = found in the sources, right = declared."
-            );
-        }
-    }
 
     #[test]
     fn no_key_is_listed_twice_and_families_end_in_a_dot() {
@@ -2122,46 +1812,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_layer_file_lands_each_boolean_in_the_spelling_its_own_getter_reads() {
-        // The end of "every setting reaches the file". Reaching it is not
-        // enough — it has to arrive in the spelling the getter compares
-        // against, and three keys predate the `"1"`/`"0"` convention:
-        // `honor_remote_deletions` and `sdk_encryption` are `"on"`/`"off"`
-        // (archive/mod.rs, auth.rs), `favorites_collapsed` is
-        // `"true"`/`"false"` (keeper/src/ipc.rs). A shape-blind boolean
-        // mapping writes `"1"` for all of them, and `== Some("on")` then reads
-        // the value a person set to `true` as FALSE. Silent, and inverted,
-        // which is the worst pair.
-        let parsed = crate::config::parse_layer_file(
-            std::path::Path::new("/home/tester/.keeper/keeper.toml"),
-            crate::config::LayerTier::UserGlobal,
-            None,
-            "[settings]\n\
-             \"honor_remote_deletions\" = true\n\
-             \"favorites_collapsed\" = true\n\
-             \"debug.mode\" = true\n\
-             \"recording.fps\" = 60\n",
-        );
-        assert!(
-            parsed.faults.is_empty(),
-            "nothing in that file is wrong: {:?}",
-            parsed.faults
-        );
-        let stored = |key: &str| {
-            parsed
-                .settings
-                .get(key)
-                .unwrap_or_else(|| panic!("{key} resolved from the file"))
-                .value
-                .clone()
-        };
-        assert_eq!(stored("honor_remote_deletions"), "on");
-        assert_eq!(stored("favorites_collapsed"), "true");
-        assert_eq!(stored("debug.mode"), "1");
-        assert_eq!(stored("recording.fps"), "60");
-    }
-
     mod docs {
         use super::*;
 
@@ -2174,13 +1824,13 @@ mod tests {
         fn the_checked_in_table_matches_the_registry() {
             let checked_in = std::fs::read_to_string(docs_path()).expect(
                 "docs/settings-keys.md exists; regenerate it with \
-                 `cargo test -p keeper-core --lib config::keys::tests::docs::regenerate -- --ignored`",
+                 `cargo test -p keeper-settings-api --lib keys::tests::docs::regenerate -- --ignored`",
             );
             assert_eq!(
                 checked_in,
                 render_docs(),
                 "docs/settings-keys.md is stale. Regenerate it with \
-                 `cargo test -p keeper-core --lib config::keys::tests::docs::regenerate -- --ignored`"
+                 `cargo test -p keeper-settings-api --lib keys::tests::docs::regenerate -- --ignored`"
             );
         }
 
@@ -2196,13 +1846,13 @@ mod tests {
 
     /// `syncular/settings.travel.json`: every registry entry's travel class
     /// and layer rule, the data the agents server refuses a settings record
-    /// by (story 121.1). Generated from [`KEYS`] and
-    /// [`settings_sync::synced_file_of`], pinned here like the docs table.
+    /// by (story 121.1). Generated from [`KEYS`], pinned here like the docs
+    /// table; [`crate::travel::Travel`] reads it back.
     mod travel {
         use super::*;
 
-        const REGENERATE: &str = "Regenerate it with `cargo test -p keeper-core --lib \
-             config::keys::tests::travel::regenerate -- --ignored`";
+        const REGENERATE: &str = "Regenerate it with `cargo test -p keeper-settings-api --lib \
+             keys::tests::travel::regenerate -- --ignored`";
 
         fn travel_path() -> std::path::PathBuf {
             std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -2213,10 +1863,10 @@ mod tests {
             let keys: Vec<serde_json::Value> = KEYS
                 .iter()
                 .map(|spec| {
-                    let class = match settings_sync::synced_file_of(spec) {
-                        Some(SyncedFile::Shared) => "every_device",
-                        Some(SyncedFile::Device) => "this_device",
-                        None => "never",
+                    let class = match spec.travel {
+                        TravelClass::EveryDevice => "every_device",
+                        TravelClass::ThisDevice => "this_device",
+                        TravelClass::Never => "never",
                     };
                     let settable = match spec.settable {
                         Settable::AnyLayer => "any_layer",

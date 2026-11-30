@@ -70,7 +70,10 @@ use std::sync::{Mutex, OnceLock, RwLock};
 
 use serde::{Deserialize, Serialize};
 
-pub mod keys;
+use keeper_settings_api::keys;
+
+#[cfg(test)]
+mod key_coverage;
 
 /// The directory holding a layer file, under `~` or under a sync folder root.
 ///
