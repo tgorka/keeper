@@ -725,3 +725,151 @@ fn a_device_that_will_move_neither_restores_from_nor_pushes_to_the_repository() 
         "once moved, no repository sync"
     );
 }
+
+/// Follow-up (Note 1): an install on its own record that has not restored yet
+/// still takes its first restore at the move.
+#[test]
+fn an_unrestored_install_on_its_own_record_takes_its_first_restore() {
+    let id = "01JNEWINSTALL0000000000000";
+    assert!(
+        moved::first_restore(false, id, id),
+        "an install on its own record that has not restored yet must restore"
+    );
+}
+
+/// Follow-up (closure § 3): a 0.13+ device in the repository inventory without a
+/// `settings_devices` record still counts as older regardless of its version, so
+/// the bridge keeps carrying its pushes until it binds a record.
+#[test]
+fn a_newer_device_without_a_device_record_keeps_the_bridge_running_and_bridges_its_push() {
+    let hub = Hub::new();
+    let repo = repo_with(&[
+        ("devices/mac.toml", "version = \"0.12.0\"\n"),
+        ("devices/phone.toml", "version = \"0.13.0\"\n"),
+        (
+            "settings.toml",
+            "[settings]\n\"recording.codec\" = \"hevc\"\n",
+        ),
+    ]);
+    let (mac, _, mac_replica) = linked(
+        &hub,
+        "mac.1",
+        &this("01JMACINSTALL0000000000000", "mac", Some(MACHINE)),
+    );
+    mac_replica.sync_now();
+
+    let raw = bridge::inventory(repo.path(), "tg", "0.13.0").expect("inventory");
+    assert!(
+        !raw.iter()
+            .find(|entry| entry.name == "phone")
+            .expect("phone in raw inventory")
+            .older,
+        "raw version check alone marks 0.13.0 as not older"
+    );
+
+    let source = mac.source().expect("linked");
+    let records = device::devices(source.replica.as_ref(), &source.actor).expect("devices");
+    let inventory = bridge::moved(raw, &records);
+    let mac_entry = inventory.iter().find(|e| e.name == "mac").expect("mac");
+    let phone_entry = inventory.iter().find(|e| e.name == "phone").expect("phone");
+    assert!(!mac_entry.older);
+    assert!(phone_entry.older);
+    assert_eq!(phone_entry.version.as_deref(), Some("0.13.0"));
+
+    let table = Observed::default();
+    let travel = Travel::contract();
+    let mut sink = Records {
+        settings: &mac,
+        table: &table,
+        tr: &Verbatim,
+        account_id: ACCOUNT,
+        now_ms: 2_000,
+    };
+    let (seed_report, base) =
+        bridge::step(repo.path(), "tg", &inventory, &travel, None, &mut sink).expect("seed step");
+    assert!(!seed_report.stopped);
+    assert!(seed_report.written.is_empty());
+    assert!(base.is_some());
+
+    // The 0.13.0 device without a personal domain pushes a change to the repository.
+    std::fs::write(
+        repo.path().join("tg/settings.toml"),
+        "[settings]\n\"recording.codec\" = \"opus\"\n",
+    )
+    .expect("phone pushes to repository");
+
+    let mut sink = Records {
+        settings: &mac,
+        table: &table,
+        tr: &Verbatim,
+        account_id: ACCOUNT,
+        now_ms: 3_000,
+    };
+    let (report, kept) =
+        bridge::step(repo.path(), "tg", &inventory, &travel, base, &mut sink).expect("bridge");
+    mac_replica.sync_now();
+    assert!(!report.stopped);
+    assert_eq!(report.written, ["recording.codec"]);
+    assert!(kept.is_some());
+    assert_eq!(
+        server_value(&hub, "*/recording.codec").as_deref(),
+        Some("opus")
+    );
+}
+
+/// Follow-up (closure § 3): once a 0.13+ device has a `settings_devices` record,
+/// `bridge::moved` counts it as moved (`older: false`) and the bridge does not run.
+#[test]
+fn a_newer_device_with_a_device_record_stops_the_bridge_and_is_not_bridged() {
+    let hub = Hub::new();
+    let repo = repo_with(&[
+        ("devices/mac.toml", "version = \"0.13.0\"\n"),
+        ("devices/phone.toml", "version = \"0.13.0\"\n"),
+        (
+            "settings.toml",
+            "[settings]\n\"recording.codec\" = \"opus\"\n",
+        ),
+    ]);
+    let (mac, _, mac_replica) = linked(
+        &hub,
+        "mac.1",
+        &this("01JMACINSTALL0000000000000", "mac", Some(MACHINE)),
+    );
+    let mut phone = this("01JPHONEINSTALL00000000000", "phone", None);
+    phone.class = "mobile".to_owned();
+    phone.platform = "ios".to_owned();
+    phone.version = "0.13.0".to_owned();
+    linked(&hub, "phone.1", &phone);
+    mac_replica.sync_now();
+
+    let source = mac.source().expect("linked");
+    let records = device::devices(source.replica.as_ref(), &source.actor).expect("devices");
+    let inventory = bridge::moved(
+        bridge::inventory(repo.path(), "tg", "0.13.0").expect("inventory"),
+        &records,
+    );
+    assert!(inventory.iter().all(|entry| !entry.older));
+
+    let table = Observed::default();
+    let mut sink = Records {
+        settings: &mac,
+        table: &table,
+        tr: &Verbatim,
+        account_id: ACCOUNT,
+        now_ms: 3_000,
+    };
+    let mut base = BTreeMap::new();
+    let report = bridge::run(
+        repo.path(),
+        "tg",
+        &inventory,
+        &Travel::contract(),
+        &mut base,
+        &mut sink,
+    )
+    .expect("bridge");
+    mac_replica.sync_now();
+    assert!(report.stopped);
+    assert!(report.written.is_empty());
+    assert!(server_value(&hub, "*/recording.codec").is_none());
+}

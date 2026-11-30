@@ -31,7 +31,8 @@ pub struct InventoryEntry {
     pub name: String,
     /// Top-level `version` string from the device file, if present.
     pub version: Option<String>,
-    /// Whether the device has no version or a version lower than `first_moving`.
+    /// Whether the device still uses the settings repository (older than `first_moving`, or
+    /// lacking a `settings_devices` record after [`moved`]).
     pub older: bool,
 }
 
@@ -113,15 +114,19 @@ pub fn inventory(
     Ok(entries)
 }
 
-/// The inventory with every device that moved counted as not older: a
-/// device with a `settings_devices` record of its name moved (or is moving)
-/// its part, and its version is the one that record holds.
+/// The inventory with every device that moved counted as not older and every
+/// device without a `settings_devices` record counted as older: a device with a
+/// `settings_devices` record of its name moved (or is moving) its part, and its
+/// version is the one that record holds.
 ///
 /// The record decides, not the repository: a moved device stops writing the
 /// repository, so `devices/<name>.toml` keeps the version from before its
 /// move for ever. Only a keeper that moves binds a device record (just
 /// before its move), so the record's presence says so even where a
-/// pre-release build still reports the release before it.
+/// pre-release build still reports the release before it. Conversely, an
+/// inventory entry without a `settings_devices` record counts as older
+/// regardless of its version, so the bridge keeps carrying pushes from a
+/// `0.13+` device that has not learned its personal domain yet.
 #[must_use]
 pub fn moved(inventory: Vec<InventoryEntry>, records: &[DeviceRow]) -> Vec<InventoryEntry> {
     inventory
@@ -133,7 +138,10 @@ pub fn moved(inventory: Vec<InventoryEntry>, records: &[DeviceRow]) -> Vec<Inven
                     older: false,
                     name: entry.name,
                 },
-                None => entry,
+                None => InventoryEntry {
+                    older: true,
+                    ..entry
+                },
             },
         )
         .collect()
