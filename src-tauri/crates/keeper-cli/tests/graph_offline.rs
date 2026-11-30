@@ -17,6 +17,10 @@ const URL: &str = "http://127.0.0.1:9";
 const NO_TOKEN: &str =
     r#"{"detail":"KEEPER_GRAPH_TOKEN is required","error":"unauthorised","ok":false}"#;
 
+/// A third of the 30 s wait for the server: a refusal after the wait cannot
+/// meet it, while a cold process start does.
+const BEFORE_ANY_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
 struct Run {
     stdout: String,
     code: Option<i32>,
@@ -271,7 +275,13 @@ fn walking_verbs_are_unavailable_offline_and_refuse_their_bounds() {
         vec!["neighbours", "--tag", "x", "--limit", "201"],
         vec!["neighbours", "--tag", "x", "--type", "no_such_type"],
     ] {
+        let started = std::time::Instant::now();
         let out = run(&state, true, true, &verb);
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < BEFORE_ANY_WAIT,
+            "{verb:?}: took {elapsed:?}, refused only after a wait"
+        );
         let answer: Value = serde_json::from_str(&out.stdout).expect("json");
         assert_eq!(answer["error"], "invalid_change", "{verb:?}: {answer}");
         assert_eq!(out.code, Some(2), "{verb:?}");
