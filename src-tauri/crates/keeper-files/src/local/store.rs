@@ -157,6 +157,17 @@ pub struct DriveRow {
     pub last_scheduled_ms: Option<i64>,
 }
 
+/// A drive's folder binding as one snapshot (119.2).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct FolderBinding {
+    /// The folder chosen for the drive.
+    pub folder: Option<PathBuf>,
+    /// The generation written into the folder's marker when it was chosen.
+    pub generation: Option<String>,
+    /// The identity of the marker file that carries the generation.
+    pub marker: Option<String>,
+}
+
 /// One `pending` row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingRow {
@@ -259,6 +270,7 @@ impl LocalStore {
         for prefix in [
             format!("volume:{}:{}:", self.server, self.domain),
             format!("folder_gen:{}:{}:", self.server, self.domain),
+            format!("folder_marker:{}:{}:", self.server, self.domain),
         ] {
             tx.execute(
                 "DELETE FROM meta WHERE substr(key, 1, length(?1)) = ?1",
@@ -411,8 +423,69 @@ impl LocalStore {
         .map_err(db_err)
     }
 
+    /// `drive`'s folder, the generation it is bound at and the identity of
+    /// the marker file that carries it, read in one statement: a folder and
+    /// a generation from two reads may belong to two bindings.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilesError::Storage`] on SQLite failure.
+    pub fn folder_binding(&self, drive: &str) -> Result<FolderBinding, FilesError> {
+        let conn = self.conn();
+        conn.query_row(
+            "SELECT \
+               (SELECT folder FROM drives WHERE server = ?1 AND domain = ?2 AND drive = ?3), \
+               (SELECT value FROM meta WHERE key = ?4), \
+               (SELECT value FROM meta WHERE key = ?5)",
+            params![
+                &self.server,
+                &self.domain,
+                drive,
+                self.generation_key(drive),
+                self.marker_key(drive)
+            ],
+            |r| {
+                Ok(FolderBinding {
+                    folder: r.get::<_, Option<String>>(0)?.map(PathBuf::from),
+                    generation: r.get(1)?,
+                    marker: r.get(2)?,
+                })
+            },
+        )
+        .map_err(db_err)
+    }
+
+    /// Record `identity` as the marker file's of `drive`'s binding while it
+    /// is still at `generation`; whether it was recorded.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilesError::Storage`] on SQLite failure.
+    pub fn set_marker_identity(
+        &self,
+        drive: &str,
+        generation: &str,
+        identity: &str,
+    ) -> Result<bool, FilesError> {
+        let conn = self.conn();
+        let written = conn
+            .execute(
+                "INSERT OR REPLACE INTO meta (key, value) SELECT ?1, ?2 \
+                 WHERE EXISTS (SELECT 1 FROM meta WHERE key = ?3 AND value = ?4)",
+                params![
+                    self.marker_key(drive),
+                    identity,
+                    self.generation_key(drive),
+                    generation
+                ],
+            )
+            .map_err(db_err)?;
+        Ok(written > 0)
+    }
+
     /// In one transaction: `drive`'s folder becomes `folder` at
-    /// `generation`, and what this device knew of its previous folder goes —
+    /// `generation`, carried by the marker file `marker` names (its
+    /// identity), and what this device knew of its previous folder goes —
     /// its `seen` rows (the baseline a delete is judged against), its
     /// `materialized` rows and its volume binding.
     ///
@@ -425,6 +498,7 @@ impl LocalStore {
         drive: &str,
         folder: &Path,
         generation: &str,
+        marker: &str,
     ) -> Result<(), FilesError> {
         let folder_str = folder.to_str().ok_or_else(|| {
             FilesError::Storage("local: folder path is not valid UTF-8".to_owned())
@@ -449,6 +523,11 @@ impl LocalStore {
         )
         .map_err(db_err)?;
         tx.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+            params![self.marker_key(drive), marker],
+        )
+        .map_err(db_err)?;
+        tx.execute(
             "INSERT INTO drives (server, domain, drive, folder) VALUES (?1, ?2, ?3, ?4) \
              ON CONFLICT(server, domain, drive) DO UPDATE SET folder = excluded.folder",
             params![&self.server, &self.domain, drive, folder_str],
@@ -457,43 +536,56 @@ impl LocalStore {
         tx.commit().map_err(db_err)
     }
 
-    /// Bind a folder chosen before folders had a generation: in one
-    /// transaction, `generation` becomes `drive`'s unless one is already
-    /// recorded, and when it does its `seen` rows go (no delete follows from
-    /// a baseline older than the binding). The generation now recorded.
+    /// Bind a folder whose binding is not complete — chosen before folders
+    /// carried a generation and a marker identity, or left half bound by a
+    /// cut — at `generation`. In one transaction `generation` replaces any
+    /// recorded one, the marker identity goes until
+    /// [`Self::set_marker_identity`] records the new marker's, and `drive`'s
+    /// `seen` rows go (no delete follows from a baseline older than the
+    /// binding). `false`, changing nothing, when the binding is complete.
     ///
     /// # Errors
     ///
     /// Returns [`FilesError::Storage`] if the transaction fails.
-    pub fn adopt_generation(&self, drive: &str, generation: &str) -> Result<String, FilesError> {
+    pub fn adopt_generation(&self, drive: &str, generation: &str) -> Result<bool, FilesError> {
         let mut conn = self.conn();
         let tx = conn.transaction().map_err(db_err)?;
-        let inserted = tx
-            .execute(
-                "INSERT INTO meta (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO NOTHING",
-                params![self.generation_key(drive), generation],
-            )
-            .map_err(db_err)?;
-        if inserted > 0 {
-            tx.execute(
-                "DELETE FROM seen WHERE server = ?1 AND domain = ?2 AND drive = ?3",
-                params![&self.server, &self.domain, drive],
-            )
-            .map_err(db_err)?;
-        }
-        let recorded: String = tx
+        let complete: bool = tx
             .query_row(
-                "SELECT value FROM meta WHERE key = ?1",
-                params![self.generation_key(drive)],
+                "SELECT EXISTS (SELECT 1 FROM meta WHERE key = ?1) \
+                    AND EXISTS (SELECT 1 FROM meta WHERE key = ?2)",
+                params![self.generation_key(drive), self.marker_key(drive)],
                 |r| r.get(0),
             )
             .map_err(db_err)?;
+        if complete {
+            return Ok(false);
+        }
+        tx.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+            params![self.generation_key(drive), generation],
+        )
+        .map_err(db_err)?;
+        tx.execute(
+            "DELETE FROM meta WHERE key = ?1",
+            params![self.marker_key(drive)],
+        )
+        .map_err(db_err)?;
+        tx.execute(
+            "DELETE FROM seen WHERE server = ?1 AND domain = ?2 AND drive = ?3",
+            params![&self.server, &self.domain, drive],
+        )
+        .map_err(db_err)?;
         tx.commit().map_err(db_err)?;
-        Ok(recorded)
+        Ok(true)
     }
 
     fn generation_key(&self, drive: &str) -> String {
         format!("folder_gen:{}:{}:{drive}", self.server, self.domain)
+    }
+
+    fn marker_key(&self, drive: &str) -> String {
+        format!("folder_marker:{}:{}:{drive}", self.server, self.domain)
     }
 
     /// Clear the domain-left marker on rejoin; returns whether a marker was removed.

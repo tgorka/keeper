@@ -48,12 +48,65 @@ pub(crate) struct Item {
 /// What the folder's own marker says.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Marker {
-    /// The generation keeper wrote here.
-    Here(String),
+    /// The generation keeper wrote here, and the identity of the marker
+    /// file that carries it ([`identity_of`]).
+    Here {
+        generation: String,
+        identity: String,
+    },
     /// No marker: not a folder keeper bound (or one whose marker went).
     Missing,
     /// A marker that cannot be read or parsed: never taken as either.
     Unreadable,
+}
+
+/// The identity of a marker file: its inode and, where the platform keeps
+/// one, its birth time. A rename keeps both, so a folder renamed aside and
+/// back is still the one bound; a copy or a restore of the folder makes a
+/// new marker file, and so a new identity, even when it carries the same
+/// generation.
+fn identity_of(meta: &std::fs::Metadata) -> String {
+    let born = meta
+        .created()
+        .ok()
+        .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or_else(|| "-".to_owned(), |since| since.as_nanos().to_string());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        format!("ino {} born {born}", meta.ino())
+    }
+    #[cfg(not(unix))]
+    {
+        format!("born {born}")
+    }
+}
+
+/// Whether `name` is keeper's own folder (`.keeper-sync`) under any case:
+/// on a case-insensitive disk `.Keeper-Sync` is the same folder.
+pub(crate) fn is_marker_dir(name: &str) -> bool {
+    keeper_paths::names::name_fold(name) == keeper_paths::names::name_fold(MARKER_DIR)
+}
+
+/// What the open marker `file` says.
+fn marker_of(file: std::fs::File) -> Marker {
+    let Ok(meta) = file.metadata() else {
+        return Marker::Unreadable;
+    };
+    if !meta.is_file() {
+        return Marker::Unreadable;
+    }
+    let mut bytes = Vec::new();
+    if file.take(MARKER_LIMIT).read_to_end(&mut bytes).is_err() {
+        return Marker::Unreadable;
+    }
+    match parse_marker(&bytes) {
+        Some(generation) => Marker::Here {
+            generation,
+            identity: identity_of(&meta),
+        },
+        None => Marker::Unreadable,
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -92,11 +145,11 @@ pub(crate) fn write_marker(folder: &Path, name: &str, generation: &str) -> io::R
     written
 }
 
-fn parse_marker(bytes: &[u8]) -> Marker {
-    match serde_json::from_slice::<MarkerFile>(bytes) {
-        Ok(marker) if !marker.generation.is_empty() => Marker::Here(marker.generation),
-        _ => Marker::Unreadable,
-    }
+fn parse_marker(bytes: &[u8]) -> Option<String> {
+    serde_json::from_slice::<MarkerFile>(bytes)
+        .ok()
+        .map(|marker| marker.generation)
+        .filter(|generation| !generation.is_empty())
 }
 
 /// An open directory: what a walk lists and a marker is read through.
@@ -172,7 +225,7 @@ impl DirHandle {
 
     /// The marker `name`, read through this directory's handle.
     pub(crate) fn marker(&self, name: &str) -> Marker {
-        use rustix::fs::{fstat, openat, FileType, Mode, OFlags};
+        use rustix::fs::{openat, Mode, OFlags};
         let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
         let opened = openat(
             &self.fd,
@@ -181,22 +234,9 @@ impl DirHandle {
             Mode::empty(),
         )
         .and_then(|dir| openat(&dir, name, flags | OFlags::NONBLOCK, Mode::empty()));
-        let fd = match opened {
-            Ok(fd) => fd,
-            Err(rustix::io::Errno::NOENT) => return Marker::Missing,
-            Err(_) => return Marker::Unreadable,
-        };
-        if !fstat(&fd)
-            .is_ok_and(|stat| FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile)
-        {
-            return Marker::Unreadable;
-        }
-        let mut bytes = Vec::new();
-        match std::fs::File::from(fd)
-            .take(MARKER_LIMIT)
-            .read_to_end(&mut bytes)
-        {
-            Ok(_) => parse_marker(&bytes),
+        match opened {
+            Ok(fd) => marker_of(std::fs::File::from(fd)),
+            Err(rustix::io::Errno::NOENT) => Marker::Missing,
             Err(_) => Marker::Unreadable,
         }
     }
@@ -287,11 +327,8 @@ impl DirHandle {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Marker::Missing,
             Err(_) => return Marker::Unreadable,
         }
-        let mut bytes = Vec::new();
-        match std::fs::File::open(&path)
-            .and_then(|file| file.take(MARKER_LIMIT).read_to_end(&mut bytes))
-        {
-            Ok(_) => parse_marker(&bytes),
+        match std::fs::File::open(&path) {
+            Ok(file) => marker_of(file),
             Err(_) => Marker::Unreadable,
         }
     }
@@ -316,7 +353,9 @@ mod tests {
         let dir = DirHandle::open(folder.path()).expect("open");
         assert_eq!(dir.marker(&name), Marker::Missing);
         write_marker(folder.path(), &name, "01GEN").expect("write");
-        assert_eq!(dir.marker(&name), Marker::Here("01GEN".to_owned()));
+        assert!(
+            matches!(dir.marker(&name), Marker::Here { generation, .. } if generation == "01GEN")
+        );
         assert_eq!(
             dir.marker(&marker_name("s", "d", "other")),
             Marker::Missing,
@@ -332,6 +371,36 @@ mod tests {
         std::fs::write(folder.path().join(MARKER_DIR).join(&name), b"{not json").expect("plant");
         let dir = DirHandle::open(folder.path()).expect("open");
         assert_eq!(dir.marker(&name), Marker::Unreadable);
+    }
+
+    #[test]
+    fn a_marker_keeps_its_identity_through_a_rename_and_not_through_a_copy() {
+        let base = tempfile::TempDir::new().expect("base");
+        let folder = base.path().join("Drive");
+        let name = marker_name("s", "d", "notes");
+        write_marker(&folder, &name, "01GEN").expect("write");
+        let identity = |at: &std::path::Path| match DirHandle::open(at).expect("open").marker(&name)
+        {
+            Marker::Here { identity, .. } => identity,
+            other => panic!("no marker: {other:?}"),
+        };
+        let bound = identity(&folder);
+        let aside = base.path().join("Drive.aside");
+        std::fs::rename(&folder, &aside).expect("aside");
+        std::fs::rename(&aside, &folder).expect("back");
+        assert_eq!(identity(&folder), bound, "renamed aside and back");
+        let copy = base.path().join("Drive.copy");
+        std::fs::create_dir_all(copy.join(MARKER_DIR)).expect("copy dir");
+        std::fs::copy(
+            folder.join(MARKER_DIR).join(&name),
+            copy.join(MARKER_DIR).join(&name),
+        )
+        .expect("copy");
+        assert_ne!(
+            identity(&copy),
+            bound,
+            "a copy carries the generation, not the file"
+        );
     }
 
     #[cfg(unix)]

@@ -1741,6 +1741,10 @@ fn a_fetch_that_outlives_a_repoint_records_nothing_for_the_new_folder() {
     let _ = settle(&a, &mut wb);
     assert_eq!(world.server.commands(), commands, "nothing sent");
     all_live(&world, &[&id], "the new folder never held it");
+    assert!(
+        !a.path("big.bin").exists(),
+        "a fetch begun under the old folder publishes nothing into it"
+    );
 }
 
 #[test]
@@ -1805,4 +1809,186 @@ fn an_unspellable_file_holds_back_only_the_file_it_may_be() {
         Lifecycle::Deleted,
         "an independent sibling's delete goes"
     );
+}
+
+/// `cp -R from to`: every file and folder, the markers among them.
+fn copy_tree(from: &Path, to: &Path) {
+    fs::create_dir_all(to).expect("dir");
+    for item in fs::read_dir(from).expect("list") {
+        let item = item.expect("item");
+        let target = to.join(item.file_name());
+        if item.file_type().expect("type").is_dir() {
+            copy_tree(&item.path(), &target);
+        } else {
+            fs::copy(item.path(), &target).expect("copy");
+        }
+    }
+}
+
+#[test]
+fn an_older_copy_of_the_folder_restored_at_its_path_pauses_and_deletes_nothing() {
+    let world = World::new();
+    let first = world.file(&world.root, "a.txt", b"alpha");
+    let a = device(&world);
+    a.files.materialize(&at("a.txt"), &mut |_| {}).expect("a");
+    let mut wb = wb();
+    let _ = settle(&a, &mut wb);
+    // A backup of the folder, its marker with it.
+    let backup = TempDir::new().expect("backup");
+    copy_tree(a.folder.path(), backup.path());
+    // A file synced after the backup.
+    let second = world.file(&world.root, "b.txt", b"beta");
+    a.replica.pull();
+    a.files.materialize(&at("b.txt"), &mut |_| {}).expect("b");
+    let _ = settle(&a, &mut wb);
+    let commands = world.server.commands();
+    let events = world.server.events().len();
+
+    // The backup is restored at the folder's path.
+    fs::remove_dir_all(a.folder.path()).expect("remove");
+    copy_tree(backup.path(), a.folder.path());
+    let _ = a.files.on_round().expect("round");
+    let reports = settle(&a, &mut wb);
+    assert!(
+        reports
+            .iter()
+            .all(|r| r.drive(DRIVE).expect("drive").paused),
+        "a restored copy carries the generation in another marker file: not the bound folder"
+    );
+    assert_eq!(
+        wb.card(DRIVE).expect("card").warning.as_deref(),
+        Some(FOREIGN_SENTENCE)
+    );
+    assert_eq!(world.server.commands(), commands, "nothing sent");
+    assert!(destructive_since(&world, events).is_empty());
+    all_live(&world, &[&first, &second], "an older copy came back");
+}
+
+#[test]
+fn a_folder_renamed_aside_and_back_is_still_the_bound_one() {
+    let world = World::new();
+    let first = world.file(&world.root, "a.txt", b"alpha");
+    let second = world.file(&world.root, "b.txt", b"beta");
+    let a = device(&world);
+    a.files.materialize(&at("a.txt"), &mut |_| {}).expect("a");
+    a.files.materialize(&at("b.txt"), &mut |_| {}).expect("b");
+    let mut wb = wb();
+    let _ = settle(&a, &mut wb);
+
+    let aside = a.folder.path().with_extension("aside");
+    fs::rename(a.folder.path(), &aside).expect("aside");
+    fs::rename(&aside, a.folder.path()).expect("back");
+    fs::remove_file(a.path("b.txt")).expect("b deleted");
+    let reports = settle(&a, &mut wb);
+    assert!(
+        reports
+            .iter()
+            .all(|r| !r.drive(DRIVE).expect("drive").paused),
+        "the folder renamed aside and back is the one bound"
+    );
+    assert_eq!(
+        world.server.entry(&second).expect("b").lifecycle,
+        Lifecycle::Deleted,
+        "the person's delete goes"
+    );
+    all_live(&world, &[&first], "kept");
+}
+
+#[test]
+fn a_file_written_into_a_folder_chosen_again_then_deleted_deletes_nothing() {
+    let world = World::new();
+    let id = world.file(&world.root, "big.bin", &pattern(4 * 65_536, 5));
+    let a = device(&world);
+    a.files
+        .materialize(&at("big.bin"), &mut |_| {})
+        .expect("fetched into the first folder");
+    let mut wb = wb();
+    let _ = settle(&a, &mut wb);
+    let events = world.server.events().len();
+
+    // Chosen again: the first folder's record of big.bin is not this one's.
+    let other = TempDir::new().expect("other");
+    a.files.set_folder(DRIVE, other.path()).expect("re-point");
+    // While big.bin is fetched into the new folder, the person writes their
+    // own file at its path; keeper keeps theirs and records where it stands.
+    let mine = other.path().join("big.bin");
+    let (held_tx, held_rx) = std::sync::mpsc::channel::<()>();
+    let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+    let files = &a.files;
+    let fetched = std::thread::scope(|scope| {
+        let fetch = scope.spawn(move || {
+            let mut first = true;
+            files.materialize(&at("big.bin"), &mut |_| {
+                if std::mem::take(&mut first) {
+                    held_tx.send(()).expect("held");
+                    go_rx
+                        .recv_timeout(Duration::from_secs(30))
+                        .expect("released");
+                }
+            })
+        });
+        held_rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the download is in flight");
+        fs::write(&mine, b"mine").expect("theirs");
+        go_tx.send(()).expect("release");
+        fetch.join().expect("fetch thread")
+    });
+    assert!(fetched.is_err(), "the person's file is not replaced");
+    // Then the person deletes their own file.
+    fs::remove_file(&mine).expect("theirs deleted");
+    let _ = settle(&a, &mut wb);
+    assert!(
+        destructive_since(&world, events).is_empty(),
+        "no delete follows from the first folder's record"
+    );
+    all_live(&world, &[&id], "the new folder never held keeper's copy");
+}
+
+#[test]
+fn an_entry_under_keepers_own_folder_is_not_written_into_it() {
+    let world = World::new();
+    let a = device(&world);
+
+    // An entry the drive holds under keeper's own folder is not written
+    // into it.
+    let own = world.server.mkdir("owner", &world.root, ".keeper-sync");
+    let _planted = world.file(&own, "planted.json", b"{}");
+    a.replica.pull();
+    assert!(a
+        .files
+        .materialize(&at(".keeper-sync/planted.json"), &mut |_| {})
+        .is_err());
+    assert!(
+        !a.path(".keeper-sync/planted.json").exists(),
+        "nothing is written into keeper's own folder"
+    );
+}
+
+#[test]
+fn a_file_moved_elsewhere_into_keepers_own_folder_stays_and_is_not_deleted() {
+    let world = World::new();
+    let id = world.file(&world.root, "a.txt", b"alpha");
+    let a = device(&world);
+    a.files.materialize(&at("a.txt"), &mut |_| {}).expect("a");
+    let mut wb = wb();
+    let _ = settle(&a, &mut wb);
+
+    // Another device moves the file under a folder named as keeper's own.
+    let own = world.server.mkdir("owner", &world.root, ".keeper-sync");
+    world.server.move_entry("owner", &id, &own, "a.txt");
+    let events = world.server.events().len();
+    a.replica.pull();
+    let _ = a.files.on_round().expect("round");
+    let _ = settle(&a, &mut wb);
+    assert!(
+        !a.path(".keeper-sync/a.txt").exists(),
+        "nothing follows into keeper's own folder"
+    );
+    assert!(a.path("a.txt").exists(), "the file stays where it is");
+    assert!(
+        destructive_since(&world, events).is_empty(),
+        "a file keeper's walk cannot see is not deleted"
+    );
+    all_live(&world, &[&id], "moved into keeper's own folder elsewhere");
 }

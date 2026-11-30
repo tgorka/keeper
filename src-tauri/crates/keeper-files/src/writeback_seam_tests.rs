@@ -280,3 +280,69 @@ fn a_volume_keeper_cannot_mark_moves_and_deletes_nothing() {
     assert!(world.live(&a) && world.live(&b));
     assert_eq!(world.server.entry(&b).expect("b").name, "b.txt");
 }
+
+/// A hook that chooses `to` as the drive's folder, once.
+fn repoint(to: PathBuf) -> Hook {
+    once(move |files: &Files| files.set_folder(DRIVE, &to).expect("chosen again"))
+}
+
+#[test]
+fn a_fetch_whose_folder_is_chosen_again_after_it_read_the_binding_records_nothing() {
+    let world = World::new();
+    let base = TempDir::new().expect("base");
+    let old = base.path().join("Drive");
+    let new = base.path().join("Elsewhere");
+    let mut dev = device(&world, &old);
+    let a = world.file("a.txt", b"alpha");
+    let b = world.file("b.txt", b"beta");
+    dev._replica.pull();
+    let events = world.server.events().len();
+
+    // b's bytes are in the folder already: its fetch only records them, and
+    // the folder is chosen again right after the fetch read the binding.
+    fs::write(old.join("b.txt"), b"beta").expect("b here");
+    dev.files.seam.fetch_bound = Some(repoint(new.clone()));
+    assert!(
+        dev.files.materialize(&at("b.txt"), &mut |_| {}).is_err(),
+        "a fetch into a folder chosen away completes nothing"
+    );
+    assert!(
+        dev.files.local_store().row(&b).expect("row").is_none(),
+        "no ledger row for the new folder"
+    );
+    assert!(
+        dev.files.local_store().seen(&b).expect("seen").is_none(),
+        "no seen row for the new folder"
+    );
+
+    // a is here and recorded; asked for again while the folder is chosen
+    // again, it records nothing.
+    dev.files.seam.fetch_bound = None;
+    dev.files.set_folder(DRIVE, &old).expect("old again");
+    dev.files.materialize(&at("a.txt"), &mut |_| {}).expect("a");
+    dev.files.seam.fetch_bound = Some(repoint(new.clone()));
+    assert!(
+        dev.files.materialize(&at("a.txt"), &mut |_| {}).is_err(),
+        "a file already here records nothing for a folder chosen away"
+    );
+    assert!(
+        dev.files.local_store().seen(&a).expect("seen").is_none(),
+        "no seen row for the new folder"
+    );
+    assert!(
+        dev.files.local_store().row(&a).expect("row").is_none(),
+        "no ledger row for the new folder"
+    );
+
+    // The new folder never held either file: a pass over it deletes nothing.
+    dev.files.seam.fetch_bound = None;
+    let mut wb = wb();
+    for _ in 0..3 {
+        let _ = dev.files.write_back(&mut wb).expect("pass");
+    }
+    assert!(
+        world.destructive_since(events).is_empty(),
+        "no delete follows from a file the new folder never held"
+    );
+    assert!(world.live(&a) && world.live(&b));
+}

@@ -563,7 +563,7 @@ fn walk(folder: DirHandle, excludes: &ExcludeSet, tree: &Tree) -> Disk {
                 }
                 continue;
             };
-            if prefix.is_empty() && name == volume::MARKER_DIR {
+            if prefix.is_empty() && crate::folder::is_marker_dir(&name) {
                 continue;
             }
             let rel = join(&prefix, &name);
@@ -730,6 +730,8 @@ pub(crate) struct Seam {
     pub(crate) after_check: Option<Hook>,
     /// Runs after the scans, before the first batch is sent.
     pub(crate) before_send: Option<Hook>,
+    /// Runs after a fetch read its folder's binding, before it writes.
+    pub(crate) fetch_bound: Option<Hook>,
 }
 
 #[cfg(test)]
@@ -995,19 +997,23 @@ impl Files {
                 if drive == seen.drive && path == seen.path {
                     continue;
                 }
-                let (Ok(old), Ok(new)) = (
-                    self.local_path(&seen.drive, &seen.path),
-                    self.local_path(&drive, &path),
-                ) else {
+                if path
+                    .split('/')
+                    .next()
+                    .is_some_and(crate::folder::is_marker_dir)
+                {
                     continue;
-                };
+                }
                 let moved = Seen {
                     drive,
                     path,
                     ..seen.clone()
                 };
-                let dest_generation = if moved.drive == seen.drive {
-                    generation.clone()
+                // Both places come from folders proven bound at the
+                // generations their records are fenced on, never from a
+                // second read of the folder a re-point may have changed.
+                let (dest_folder, dest_generation) = if moved.drive == seen.drive {
+                    (folder.to_path_buf(), generation.clone())
                 } else {
                     let Some(dest_folder) = self.local.drive(&moved.drive)?.and_then(|d| d.folder)
                     else {
@@ -1016,7 +1022,13 @@ impl Files {
                     let Some(dest) = self.generation_of(&moved.drive, &dest_folder)? else {
                         continue;
                     };
-                    dest
+                    (dest_folder, dest)
+                };
+                let (Ok(old), Ok(new)) = (
+                    keeper_paths::lexical_join(folder, &seen.path),
+                    keeper_paths::lexical_join(&dest_folder, &moved.path),
+                ) else {
+                    continue;
                 };
                 match FileSample::of(&old) {
                     Ok(Some(sample)) if identity_of(&seen, &sample) => {
@@ -2091,5 +2103,38 @@ impl Files {
                 }
             },
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::expect_used)]
+    use super::{walk, ExcludeSet, HashMap, Tree};
+    use crate::folder::DirHandle;
+
+    /// On a case-insensitive disk keeper's own folder may be listed as
+    /// `.Keeper-Sync` (a folder of that name was there first): the walk
+    /// leaves it out all the same. A case-sensitive disk lists it alone
+    /// only when the real `.keeper-sync` is not beside it.
+    #[test]
+    fn the_walk_leaves_keepers_own_folder_out_under_any_case() {
+        let folder = tempfile::TempDir::new().expect("folder");
+        std::fs::create_dir_all(folder.path().join(".Keeper-Sync")).expect("own");
+        std::fs::write(folder.path().join(".Keeper-Sync/folder.0.json"), b"{}").expect("marker");
+        std::fs::write(folder.path().join("a.txt"), b"a").expect("a");
+        let tree = Tree {
+            by_fold: HashMap::new(),
+            path_of: HashMap::new(),
+            children: HashMap::new(),
+        };
+        let excludes = ExcludeSet::new(&[]).expect("excludes");
+        let disk = walk(
+            DirHandle::open(folder.path()).expect("open"),
+            &excludes,
+            &tree,
+        );
+        let files: Vec<&str> = disk.files.iter().map(|file| file.rel.as_str()).collect();
+        assert_eq!(files, vec!["a.txt"], "keeper's own folder is not walked");
+        assert!(disk.dirs.is_empty(), "nor listed as a folder to create");
     }
 }

@@ -58,7 +58,7 @@ use crate::queue::PendingOp;
 use crate::tree::Listed;
 use crate::{Files, FilesError, Layout, Target};
 
-pub use store::{DriveRow, LocalStore, PendingRow, Row, Seen};
+pub use store::{DriveRow, FolderBinding, LocalStore, PendingRow, Row, Seen};
 
 /// The release window a drive has when none is set: `keeper-sync`'s default.
 pub const DEFAULT_RELEASE_TTL_MS: u64 = 24 * 60 * 60 * 1000;
@@ -339,10 +339,10 @@ impl Files {
     /// this device. Never inside the drive's state directory.
     ///
     /// Choosing binds the folder at a new generation (written into the
-    /// folder's own marker, `crate::folder`) and retires what this device
-    /// knew of the folder before: no delete follows from a baseline older
-    /// than the binding. Choosing the folder that is still the bound one
-    /// keeps it as it is.
+    /// folder's own marker, `crate::folder`, whose file identity is recorded
+    /// with it) and retires what this device knew of the folder before: no
+    /// delete follows from a baseline older than the binding. Choosing the
+    /// folder that is still the bound one keeps it as it is.
     pub fn set_folder(&self, drive: &str, folder: &Path) -> Result<(), FilesError> {
         self.guard_left()?;
         let drive = self.drive_named(drive)?;
@@ -364,10 +364,23 @@ impl Files {
             return Ok(());
         }
         std::fs::create_dir_all(folder).map_err(io("folder"))?;
+        let name = self.marker_name(&drive);
         let generation = ulid::Ulid::new().to_string();
-        crate::folder::write_marker(folder, &self.marker_name(&drive), &generation)
-            .map_err(io("folder"))?;
-        self.local.rebind_folder(&drive, folder, &generation)
+        crate::folder::write_marker(folder, &name, &generation).map_err(io("folder"))?;
+        // The marker's identity as a pass will read it: through the folder.
+        let identity = match DirHandle::open(folder).map(|dir| dir.marker(&name)) {
+            Ok(Marker::Here {
+                generation: found,
+                identity,
+            }) if found == generation => identity,
+            _ => {
+                return Err(io("folder")(std::io::Error::other(
+                    "the folder's marker does not read back",
+                )))
+            }
+        };
+        self.local
+            .rebind_folder(&drive, folder, &generation, &identity)
     }
 
     /// The file name of `drive`'s folder marker.
@@ -375,10 +388,13 @@ impl Files {
         crate::folder::marker_name(&self.at.server, &self.at.domain, drive)
     }
 
-    /// Whether `folder` is `drive`'s bound folder now: it opens, its bound
-    /// volume (if any) is here, and its own marker names the generation
-    /// the store recorded. Missing, foreign or unreadable proof is never
-    /// accepted; only choosing the folder again binds it.
+    /// Whether `folder` is `drive`'s bound folder now: it is the folder the
+    /// store binds, it opens, its bound volume (if any) is here, and its own
+    /// marker names the generation the store recorded — read from the very
+    /// marker file recorded with it, so a copy or a restore of the folder,
+    /// which carries the generation in a new file, is not the bound folder.
+    /// Missing, foreign or unreadable proof is never accepted; only choosing
+    /// the folder again binds it.
     pub(crate) fn bound_folder(
         &self,
         drive: &str,
@@ -396,24 +412,61 @@ impl Files {
             }
         }
         let name = self.marker_name(drive);
-        let generation = match self.local.folder_generation(drive)? {
-            Some(generation) => generation,
-            None => {
-                // A folder chosen before folders carried a generation
-                // (119.1): bound now, and the baseline it had retired.
-                let generation = self
-                    .local
-                    .adopt_generation(drive, &ulid::Ulid::new().to_string())?;
-                if crate::folder::write_marker(folder, &name, &generation).is_err() {
-                    return Ok(Err(Unbound::Foreign));
-                }
-                generation
-            }
+        let binding = self.local.folder_binding(drive)?;
+        if binding.folder.as_deref() != Some(folder) {
+            // Chosen again since `folder` was read: its binding is not this.
+            return Ok(Err(Unbound::Foreign));
+        }
+        let (generation, identity) = match (binding.generation, binding.marker) {
+            (Some(generation), Some(identity)) => (generation, identity),
+            _ => match self.adopt(drive, &dir, &name)? {
+                Some(adopted) => adopted,
+                None => return Ok(Err(Unbound::Foreign)),
+            },
         };
         Ok(match dir.marker(&name) {
-            Marker::Here(found) if found == generation => Ok(Bound { generation, dir }),
-            Marker::Here(_) | Marker::Missing | Marker::Unreadable => Err(Unbound::Foreign),
+            Marker::Here {
+                generation: found,
+                identity: file,
+            } if found == generation && file == identity => Ok(Bound { generation, dir }),
+            Marker::Here { .. } | Marker::Missing | Marker::Unreadable => Err(Unbound::Foreign),
         })
+    }
+
+    /// Bind the folder `dir` whose binding is not complete — chosen before
+    /// folders carried a generation and a marker identity, or left half
+    /// bound by a cut — at a fresh generation, with the baseline it had
+    /// retired. Its generation and marker identity, or `None` when it could
+    /// not be bound now (another call bound it first, or its marker cannot
+    /// be written or read back).
+    fn adopt(
+        &self,
+        drive: &str,
+        dir: &DirHandle,
+        name: &str,
+    ) -> Result<Option<(String, String)>, FilesError> {
+        let generation = ulid::Ulid::new().to_string();
+        if !self.local.adopt_generation(drive, &generation)? {
+            return Ok(None);
+        }
+        if crate::folder::write_marker(dir.path(), name, &generation).is_err() {
+            return Ok(None);
+        }
+        let Marker::Here {
+            generation: found,
+            identity,
+        } = dir.marker(name)
+        else {
+            return Ok(None);
+        };
+        if found != generation
+            || !self
+                .local
+                .set_marker_identity(drive, &generation, &identity)?
+        {
+            return Ok(None);
+        }
+        Ok(Some((generation, identity)))
     }
 
     /// The generation `drive`'s folder is bound at, when `folder` is it now.
@@ -428,19 +481,18 @@ impl Files {
             .map(|bound| bound.generation))
     }
 
-    /// The generation of `drive`'s folder, which must be the bound one now.
-    fn generation_for_fetch(&self, drive: &str) -> Result<String, FilesError> {
-        let folder = self
-            .local
-            .drive(drive)?
-            .and_then(|row| row.folder)
-            .ok_or_else(|| {
-                local(LocalRefusal::NoFolder {
-                    drive: drive.to_owned(),
-                })
-            })?;
-        self.generation_of(drive, &folder)?
-            .ok_or_else(|| FilesError::PathRefused(format!("{} is unavailable", folder.display())))
+    /// `drive`'s folder and the generation it is bound at, both from one
+    /// snapshot of the binding; the folder must be the bound one now.
+    fn bound_for_fetch(&self, drive: &str) -> Result<(PathBuf, String), FilesError> {
+        let folder = self.local.folder_binding(drive)?.folder.ok_or_else(|| {
+            local(LocalRefusal::NoFolder {
+                drive: drive.to_owned(),
+            })
+        })?;
+        let generation = self.generation_of(drive, &folder)?.ok_or_else(|| {
+            FilesError::PathRefused(format!("{} is unavailable", folder.display()))
+        })?;
+        Ok((folder, generation))
     }
 
     /// Write `row` while its drive's folder is still at `generation`.
@@ -661,12 +713,27 @@ impl Files {
         };
         let drive = listed.entry.drive.clone();
         let path = listed.path.clone();
-        let dest = self.local_path(&drive, &path)?;
-        // The folder must be the bound one, and every ledger write below is
-        // fenced on its generation: a fetch that outlives the folder being
-        // chosen again records nothing against the new one.
-        let generation = self.generation_for_fetch(&drive)?;
+        if path
+            .split('/')
+            .next()
+            .is_some_and(crate::folder::is_marker_dir)
+        {
+            return Err(FilesError::PathRefused(format!(
+                "{path} is inside keeper's own folder"
+            )));
+        }
+        // One snapshot of the binding names both the folder the file is
+        // written into and the generation every ledger write below is fenced
+        // on: a fetch that outlives the folder being chosen again records
+        // nothing against the new one.
+        let (folder, generation) = self.bound_for_fetch(&drive)?;
         let row = self.local.row(&entry.id)?;
+        #[cfg(test)]
+        if let Some(hook) = &self.seam.fetch_bound {
+            hook(self);
+        }
+        let dest = keeper_paths::lexical_join(&folder, &path)
+            .map_err(|refusal| FilesError::PathRefused(format!("{refusal:?}")))?;
         let now = self.now();
         // What is at the path now, and whether keeper may replace it.
         let before = content_at(&dest)?;
