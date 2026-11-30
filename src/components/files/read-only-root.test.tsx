@@ -44,6 +44,7 @@ function card(domain: string, drive: string): DriveCardVm {
     pinned: 0,
     warning: null,
     error: null,
+    writeBack: null,
   };
 }
 

@@ -1,0 +1,1860 @@
+//! Write-back (story 119.2): a drive's folder on this device is real files,
+//! and what a person saves, moves or deletes there reaches the manifest.
+//!
+//! One [`WriteBack`] per held domain lives as long as the app; each drive with
+//! a folder here gets one watcher (`keeper-folder`'s `watch.rs`) and one
+//! completeness gate (`stability.rs`, tiers 0–4, unchanged). An event only
+//! means "look": each pass ([`Files::write_back`]) compares the disk with the
+//! manifest's tree (`parent_id` + `name`) and with the `seen` rows — the
+//! identity each file had when this device last knew its bytes.
+//!
+//! A pass, in order, never naming content the server does not hold:
+//!
+//! 1. The waiting puts are committed (the outbox) and files the manifest moved
+//!    elsewhere follow it on disk (`rename(2)`, never an unlink).
+//! 2. Each drive's volume is checked first (AD-48): a folder that is gone, or
+//!    a bound volume whose marker is not there, pauses the drive — nothing of
+//!    it is sent. A folder on another volume than keeper's state is marked on
+//!    first sight; if it cannot be, nothing is deleted from it.
+//! 3. Structure goes as `files.change` within 116.1's bound: new folders, and
+//!    moves — a folder renamed or moved is one row (its own `dir` entry), a
+//!    file is paired by its identity. A folder moved to another drive above
+//!    the bound is created there from the content ids the server already
+//!    holds (no bytes go up), and its source entries are deleted only after
+//!    the creates are accepted.
+//! 4. Each new or changed file the gate calls settled is uploaded (one `PUT`
+//!    or 115.3's parts, resumable from the plan) and only then named by
+//!    `files.put`; its identity is sampled before the read and again after
+//!    the last part — if it moved, nothing names the bytes and the file goes
+//!    up again once it settles (tier 4). Offline the put waits in the outbox
+//!    with its upload pinned.
+//! 5. A file this device had and the person deleted is a delete event
+//!    (reversible, 116.3) — only when every change and put of the pass was
+//!    accepted, nothing is settling, and the manifest still holds the bytes
+//!    this device had (a deletion never overrides a change made elsewhere).
+//!
+//! Names keeper cannot carry stay on disk and are named on the folder card
+//! ([`WriteBackVm`]): a name that is not text, and two names one APFS
+//! directory would merge.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use keeper_files_api::rows::{Entry, Kind, Lifecycle, Outcome};
+use keeper_files_api::wire::WireOp;
+use keeper_files_api::CHANGE_LIMIT;
+use keeper_folder::exclude::ExcludeSet;
+use keeper_folder::stability::{verify_while_reading, FileSample, StabilityGate, StabilityVerdict};
+use keeper_folder::volume::{self, VolumeMarker, VolumeStatus};
+use keeper_folder::watch::{FolderWatcher, WatchConfig, WatchEvent};
+use keeper_paths::names::{name_fold, UnspellableName};
+use keeper_ports::transfer::Progress;
+use serde::Serialize;
+use serde_json::json;
+use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
+
+use crate::command::Delivered;
+use crate::local::{Row, Seen, DOMAIN_WIDE};
+use crate::queue::PendingOp;
+use crate::{Files, FilesError, PutOutcome, Target};
+
+/// Tier 2's quiescence window when nothing shortens it: `keeper-sync`'s
+/// profile default (`DEFAULT_SETTLE_MS`), unchanged.
+pub const SETTLE_MS: u64 = 5_000;
+
+/// A name that is not text (UX-DR-E119-3).
+pub const UNSPELLABLE_SENTENCE: &str =
+    "This name is not text, so the drive cannot name it. The file stays here; rename it to send it.";
+/// Two names one Mac folder would merge.
+pub const CASE_SENTENCE: &str = "Another name here differs from this one only in capitals, and a Mac keeps only one of them. The file stays here; you must rename one of them.";
+/// A name the files contract refuses, or a file where the drive has a folder.
+pub const NAME_SENTENCE: &str =
+    "The drive cannot name this file. It stays here; rename it to send it.";
+/// A file written to while its bytes were going up.
+pub const CHANGED_SENTENCE: &str =
+    "This file changed while it was uploading. It goes up again once it stops changing.";
+/// A change that waits in the outbox.
+pub const WAITING_SENTENCE: &str =
+    "Waiting for the network. It stays here and goes up when keeper is back online.";
+/// A large transfer in flight.
+pub const UPLOADING_SENTENCE: &str = "Uploading.";
+/// The folder's disk is not attached.
+pub const PAUSED_SENTENCE: &str =
+    "The disk that holds this folder is not here. Nothing in it is sent until it is back.";
+/// A folder moved to another drive above the bound.
+pub const MOVED_AS_NEW_SENTENCE: &str = "This folder moved to another drive as new files.";
+/// Any other failure of one path; the rest of the folder goes on.
+pub const FAILED_SENTENCE: &str = "This file could not be sent. keeper tries again.";
+
+/// What is wrong with one path of a folder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub enum WriteBackProblem {
+    Unspellable,
+    CaseCollision,
+    NameRefused,
+    ChangedWhileUploading,
+    WaitingForNetwork,
+    MovedAsNew,
+    Failed,
+}
+
+impl WriteBackProblem {
+    /// The card's sentence.
+    #[must_use]
+    pub fn sentence(self) -> &'static str {
+        match self {
+            Self::Unspellable => UNSPELLABLE_SENTENCE,
+            Self::CaseCollision => CASE_SENTENCE,
+            Self::NameRefused => NAME_SENTENCE,
+            Self::ChangedWhileUploading => CHANGED_SENTENCE,
+            Self::WaitingForNetwork => WAITING_SENTENCE,
+            Self::MovedAsNew => MOVED_AS_NEW_SENTENCE,
+            Self::Failed => FAILED_SENTENCE,
+        }
+    }
+}
+
+/// One line of the folder card.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct WriteBackProblemVm {
+    /// Drive-relative path; for a name that is not text, its lossy rendering.
+    pub path: String,
+    /// A name that is not text, byte-exact (`\xNN`): what the person finds it by.
+    pub escaped: Option<String>,
+    pub problem: WriteBackProblem,
+    pub sentence: String,
+}
+
+impl WriteBackProblemVm {
+    fn new(path: impl Into<String>, problem: WriteBackProblem) -> Self {
+        Self {
+            path: path.into(),
+            escaped: None,
+            problem,
+            sentence: problem.sentence().to_owned(),
+        }
+    }
+}
+
+/// A large transfer's progress.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct UploadingVm {
+    pub path: String,
+    #[ts(type = "number")]
+    pub done: u64,
+    #[ts(type = "number")]
+    pub total: u64,
+    pub sentence: String,
+}
+
+/// A `keeper-files` folder card's write-back, shaped as `SyncProblemsVm`: a
+/// warning when the folder is paused, its problems by path, the paths still
+/// settling (named once, never a failure) and the upload in flight.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct WriteBackVm {
+    pub domain: String,
+    pub drive: String,
+    pub warning: Option<String>,
+    pub error: Option<String>,
+    pub problems: Vec<WriteBackProblemVm>,
+    pub settling: Vec<String>,
+    pub uploading: Option<UploadingVm>,
+}
+
+impl WriteBackVm {
+    fn empty(domain: &str, drive: &str) -> Self {
+        Self {
+            domain: domain.to_owned(),
+            drive: drive.to_owned(),
+            warning: None,
+            error: None,
+            problems: Vec::new(),
+            settling: Vec::new(),
+            uploading: None,
+        }
+    }
+}
+
+/// What one pass did on one drive.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct DriveWriteBack {
+    pub drive: String,
+    /// The drive was paused (its volume or folder is gone): nothing was sent.
+    pub paused: bool,
+    /// Folders and files created from what the server holds, by path.
+    pub created: Vec<String>,
+    /// Files whose put the server accepted, by path.
+    pub uploaded: Vec<String>,
+    /// Moves sent and accepted: `(from, to)`, each `drive:path`.
+    pub moved: Vec<(String, String)>,
+    /// Entries deleted, by path.
+    pub deleted: Vec<String>,
+    /// Paths the gate still holds.
+    pub settling: Vec<String>,
+    pub problems: Vec<WriteBackProblemVm>,
+}
+
+/// What one pass did.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct WriteBackReport {
+    pub drives: Vec<DriveWriteBack>,
+}
+
+impl WriteBackReport {
+    /// The report of `drive`, if the pass looked at it.
+    #[must_use]
+    pub fn drive(&self, drive: &str) -> Option<&DriveWriteBack> {
+        self.drives.iter().find(|d| d.drive == drive)
+    }
+}
+
+struct DriveState {
+    folder: PathBuf,
+    gate: StabilityGate,
+    excludes: ExcludeSet,
+    _watcher: Option<FolderWatcher>,
+}
+
+/// The cards, readable while a pass runs (a transfer's progress).
+pub type Cards = Arc<Mutex<BTreeMap<String, WriteBackVm>>>;
+
+/// One domain's write-back state between passes: a watcher and a gate per
+/// drive folder, made on the first pass that sees the folder.
+pub struct WriteBack {
+    settle_ms: u64,
+    watching: bool,
+    drives: HashMap<String, DriveState>,
+    tx: UnboundedSender<WatchEvent>,
+    rx: UnboundedReceiver<WatchEvent>,
+    stirred: bool,
+    cards: Cards,
+}
+
+impl Default for WriteBack {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WriteBack {
+    /// Watched folders, [`SETTLE_MS`].
+    #[must_use]
+    pub fn new() -> Self {
+        let (tx, rx) = unbounded_channel();
+        Self {
+            settle_ms: SETTLE_MS,
+            watching: true,
+            drives: HashMap::new(),
+            tx,
+            rx,
+            stirred: true,
+            cards: Arc::new(Mutex::new(BTreeMap::new())),
+        }
+    }
+
+    /// Tier 2's window (tests; a profile's own setting).
+    #[must_use]
+    pub fn with_settle_ms(mut self, settle_ms: u64) -> Self {
+        self.settle_ms = settle_ms;
+        self
+    }
+
+    /// No watcher: passes run only when asked (tests that drive passes).
+    #[must_use]
+    pub fn without_watcher(mut self) -> Self {
+        self.watching = false;
+        self
+    }
+
+    /// The cards, shared: the shell reads them while a pass runs.
+    #[must_use]
+    pub fn cards(&self) -> Cards {
+        Arc::clone(&self.cards)
+    }
+
+    /// `drive`'s card after the last pass.
+    #[must_use]
+    pub fn card(&self, drive: &str) -> Option<WriteBackVm> {
+        self.cards
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(drive)
+            .cloned()
+    }
+
+    /// The producer's assertion (`stability.rs`, story 41.4): keeper's own
+    /// writer has finished `path` (absolute). Skips tier 2 for these bytes
+    /// only; tier 0 still hides it and tier 4 still reads every byte. `false`
+    /// when no watched folder holds it or the gate did not record it.
+    pub fn note_finished(&mut self, path: &Path, now_ms: i64) -> bool {
+        let noted = self
+            .drives
+            .values_mut()
+            .find(|state| path.starts_with(&state.folder))
+            .is_some_and(|state| state.gate.note_finished(path, now_ms));
+        self.stirred |= noted;
+        noted
+    }
+
+    /// Wait up to `timeout` for the watcher to name a change; whether a pass
+    /// is due (an event arrived, or the last pass changed something).
+    pub fn wait(&mut self, timeout: Duration) -> bool {
+        let started = Instant::now();
+        loop {
+            self.drain();
+            if self.stirred || started.elapsed() >= timeout {
+                return self.stirred;
+            }
+            std::thread::sleep(Duration::from_millis(25).min(timeout));
+        }
+    }
+
+    /// The earliest time (epoch ms) a path the gates hold may settle.
+    #[must_use]
+    pub fn next_settle_ms(&self, now_ms: i64) -> Option<i64> {
+        self.drives
+            .values()
+            .filter_map(|state| state.gate.next_stable_ms(now_ms))
+            .min()
+    }
+
+    fn drain(&mut self) {
+        while let Ok(event) = self.rx.try_recv() {
+            self.stirred = true;
+            if event.close_write {
+                if let Some(state) = self
+                    .drives
+                    .values_mut()
+                    .find(|state| event.path.starts_with(&state.folder))
+                {
+                    state.gate.note_close_write(&event.path);
+                }
+            }
+        }
+    }
+
+    fn state(&mut self, drive: &str, folder: &Path) -> Result<&mut DriveState, FilesError> {
+        if self
+            .drives
+            .get(drive)
+            .is_some_and(|state| state.folder != folder)
+        {
+            self.drives.remove(drive);
+        }
+        if !self.drives.contains_key(drive) {
+            let excludes =
+                || ExcludeSet::new(&[]).map_err(|error| FilesError::Storage(error.to_string()));
+            let watcher = if self.watching && folder.is_dir() {
+                FolderWatcher::start(folder, WatchConfig::default(), self.tx.clone())
+                    .map_err(|error| {
+                        tracing::warn!(%error, folder = %folder.display(), "files: no watcher");
+                    })
+                    .ok()
+            } else {
+                None
+            };
+            self.drives.insert(
+                drive.to_owned(),
+                DriveState {
+                    folder: folder.to_path_buf(),
+                    gate: StabilityGate::new(folder, excludes()?, self.settle_ms),
+                    excludes: excludes()?,
+                    _watcher: watcher,
+                },
+            );
+        }
+        self.drives
+            .get_mut(drive)
+            .ok_or_else(|| FilesError::Storage(format!("write-back state of {drive}")))
+    }
+}
+
+/// `rel`'s path under the fold, segment by segment: the manifest's key.
+fn fold_path(rel: &str) -> String {
+    rel.split('/').map(name_fold).collect::<Vec<_>>().join("/")
+}
+
+fn join(prefix: &str, name: &str) -> String {
+    if prefix.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{prefix}/{name}")
+    }
+}
+
+fn parent_of(rel: &str) -> &str {
+    rel.rsplit_once('/').map_or("", |(parent, _)| parent)
+}
+
+fn leaf_of(rel: &str) -> &str {
+    rel.rsplit_once('/').map_or(rel, |(_, leaf)| leaf)
+}
+
+/// Whether folded `rel` is folded `prefix` or below it.
+fn under(rel: &str, prefix: &str) -> bool {
+    rel == prefix
+        || rel
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// `rel` (below `from`) re-rooted at `to`.
+fn rebase(rel: &str, from: &str, to: &str) -> String {
+    format!("{to}{}", rel.get(from.len()..).unwrap_or_default())
+}
+
+fn identity_of(seen: &Seen, sample: &FileSample) -> bool {
+    seen.size == sample.size && seen.mtime_ns == sample.mtime_ns && seen.inode == sample.inode
+}
+
+/// A drive's live tree from the replica.
+struct Tree {
+    /// Folded path → entry (the root is `""`).
+    by_fold: HashMap<String, Entry>,
+    /// Entry id → path (real names).
+    path_of: HashMap<String, String>,
+    /// Entry id → live child ids.
+    children: HashMap<String, Vec<String>>,
+}
+
+impl Tree {
+    fn at(&self, rel: &str) -> Option<&Entry> {
+        self.by_fold.get(&fold_path(rel))
+    }
+
+    /// Live entries below `id`, `id` excluded.
+    fn descendants(&self, id: &str) -> usize {
+        let mut count = 0;
+        let mut stack = vec![id];
+        while let Some(current) = stack.pop() {
+            for child in self.children.get(current).into_iter().flatten() {
+                count += 1;
+                stack.push(child);
+            }
+        }
+        count
+    }
+}
+
+struct DiskFile {
+    rel: String,
+    abs: PathBuf,
+    sample: FileSample,
+}
+
+/// What a walk of a drive's folder found.
+#[derive(Default)]
+struct Disk {
+    files: Vec<DiskFile>,
+    dirs: Vec<String>,
+    file_index: HashMap<String, usize>,
+    dir_index: HashSet<String>,
+    problems: Vec<WriteBackProblemVm>,
+    /// A directory could not be read: no delete may follow from absence.
+    incomplete: bool,
+}
+
+impl Disk {
+    fn file_at(&self, rel: &str) -> Option<&DiskFile> {
+        self.file_index
+            .get(&fold_path(rel))
+            .and_then(|i| self.files.get(*i))
+    }
+
+    fn has_dir(&self, rel: &str) -> bool {
+        self.dir_index.contains(&fold_path(rel))
+    }
+}
+
+fn walk(folder: &Path, excludes: &ExcludeSet, tree: &Tree) -> Disk {
+    let mut disk = Disk::default();
+    let mut stack = vec![(folder.to_path_buf(), String::new())];
+    while let Some((dir, prefix)) = stack.pop() {
+        let Ok(read) = std::fs::read_dir(&dir) else {
+            disk.incomplete = true;
+            continue;
+        };
+        let mut items = Vec::new();
+        for item in read {
+            match item {
+                Ok(item) => items.push(item),
+                Err(_) => disk.incomplete = true,
+            }
+        }
+        let mut folds: HashMap<String, usize> = HashMap::new();
+        for item in &items {
+            if let Some(name) = item.file_name().to_str() {
+                *folds.entry(name_fold(name)).or_default() += 1;
+            }
+        }
+        for item in items {
+            let os_name = item.file_name();
+            let Some(name) = os_name.to_str().map(str::to_owned) else {
+                if let Some(unspellable) = UnspellableName::of(&os_name) {
+                    let mut line = WriteBackProblemVm::new(
+                        join(&prefix, &unspellable.display),
+                        WriteBackProblem::Unspellable,
+                    );
+                    line.escaped = Some(unspellable.escaped);
+                    disk.problems.push(line);
+                }
+                continue;
+            };
+            if prefix.is_empty() && name == volume::MARKER_DIR {
+                continue;
+            }
+            let rel = join(&prefix, &name);
+            let Ok(kind) = item.file_type() else {
+                disk.incomplete = true;
+                continue;
+            };
+            if kind.is_symlink() {
+                continue;
+            }
+            let rel_path = Path::new(&rel);
+            let excluded = if kind.is_dir() {
+                excludes.is_excluded_directory(rel_path) || excludes.is_excluded(rel_path)
+            } else {
+                excludes.is_excluded(rel_path)
+            };
+            if excluded {
+                continue;
+            }
+            if folds.get(&name_fold(&name)).copied().unwrap_or(1) > 1 {
+                // The spelling the manifest already names keeps its place;
+                // every other one must be renamed.
+                if !tree.at(&rel).is_some_and(|entry| entry.name == name) {
+                    disk.problems.push(WriteBackProblemVm::new(
+                        &rel,
+                        WriteBackProblem::CaseCollision,
+                    ));
+                    continue;
+                }
+            }
+            if keeper_files_api::names::admit_name(&name).is_err() {
+                disk.problems
+                    .push(WriteBackProblemVm::new(&rel, WriteBackProblem::NameRefused));
+                continue;
+            }
+            let abs = item.path();
+            if kind.is_dir() {
+                disk.dirs.push(rel.clone());
+                stack.push((abs, rel));
+            } else if kind.is_file() {
+                match std::fs::symlink_metadata(&abs) {
+                    Ok(meta) => disk.files.push(DiskFile {
+                        rel,
+                        abs,
+                        sample: FileSample::from_metadata(&meta),
+                    }),
+                    Err(_) => disk.incomplete = true,
+                }
+            }
+        }
+    }
+    disk.files.sort_by(|a, b| a.rel.cmp(&b.rel));
+    disk.dirs.sort();
+    disk.file_index = disk
+        .files
+        .iter()
+        .enumerate()
+        .map(|(i, file)| (fold_path(&file.rel), i))
+        .collect();
+    disk.dir_index = disk.dirs.iter().map(|rel| fold_path(rel)).collect();
+    disk
+}
+
+/// The tier-4 read: the content id of exactly the bytes read, or `None`
+/// when the file moved during the read or could not be read.
+fn content_of(abs: &Path, sample: &FileSample) -> Option<String> {
+    let (hex, _) = verify_while_reading(abs).ok()?;
+    let after = FileSample::of(abs).ok()??;
+    (after == *sample).then(|| format!("sha256:{hex}"))
+}
+
+/// A file this device had (its `seen` row) and the disk no longer holds.
+struct Vanished {
+    entry: Entry,
+    seen: Seen,
+}
+
+/// One drive's comparison of disk and manifest, before anything is sent.
+struct Scan {
+    drive: String,
+    folder: PathBuf,
+    tree: Tree,
+    disk: Disk,
+    vanished: Vec<Vanished>,
+    /// New files (no live entry at the path), by index into `disk.files`.
+    new_files: Vec<usize>,
+    /// Changed files of live entries.
+    changed: Vec<(usize, Entry)>,
+    /// New directories (no live entry at the path).
+    new_dirs: Vec<String>,
+    /// Whether a delete may follow from absence here: not on a volume
+    /// keeper could not mark, where absence may be a missing disk (AD-48).
+    deletes: bool,
+    report: DriveWriteBack,
+}
+
+/// A put the pass will make.
+struct PutItem {
+    drive: String,
+    rel: String,
+    abs: PathBuf,
+    sample: FileSample,
+    /// The live entry of a changed file; `None` for a new one.
+    entry: Option<Entry>,
+}
+
+/// What a sent change came to.
+enum ChangeSent {
+    Accepted,
+    Waiting,
+    Failed(String),
+}
+
+/// A drive folder's volume this pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Volume {
+    /// The folder is here (its bound volume's marker with it).
+    Here,
+    /// The folder, or its bound volume, is gone: the drive pauses.
+    Gone,
+    /// On another volume keeper could not mark: no delete follows absence.
+    Unproven,
+}
+
+#[derive(Default)]
+struct Waiting {
+    creates: HashSet<(String, String)>,
+    replaces: HashMap<String, String>,
+}
+
+/// What to record once an operation is accepted.
+enum After {
+    Created {
+        scan: usize,
+        rel: String,
+    },
+    CreatedFile {
+        scan: usize,
+        rel: String,
+        entry_id: String,
+        content_id: String,
+        sample: FileSample,
+    },
+    MovedDir {
+        source: usize,
+        from: String,
+        target: usize,
+        to: String,
+    },
+    MovedFile {
+        target: usize,
+        rel: String,
+        seen: Seen,
+    },
+}
+
+impl After {
+    fn place(&self) -> (usize, &str) {
+        match self {
+            Self::Created { scan, rel } | Self::CreatedFile { scan, rel, .. } => (*scan, rel),
+            Self::MovedDir { target, to, .. } => (*target, to),
+            Self::MovedFile { target, rel, .. } => (*target, rel),
+        }
+    }
+}
+
+struct Planned {
+    op: WireOp,
+    charge: usize,
+    after: After,
+}
+
+#[derive(Default)]
+struct Plan {
+    ops: Vec<Planned>,
+    /// Ids given to folders created in this change: (scan, folded path).
+    new_ids: HashMap<(usize, String), String>,
+    /// New folders a move took: (scan, folded path).
+    claimed_dirs: HashSet<(usize, String)>,
+    /// Vanished folders moved whole with their row: (scan, folded path).
+    moved_sources: HashSet<(usize, String)>,
+}
+
+impl Plan {
+    /// The id of folder `rel` of scan `index`: the manifest's, or one created
+    /// earlier in this change.
+    fn parent_id(&self, index: usize, scan: &Scan, rel: &str) -> Option<String> {
+        if let Some(entry) = scan.tree.at(rel) {
+            return (entry.kind == Kind::Dir).then(|| entry.id.clone());
+        }
+        self.new_ids.get(&(index, fold_path(rel))).cloned()
+    }
+}
+
+fn dir_create(id: &str, parent_id: &str, name: &str) -> WireOp {
+    WireOp::Create {
+        id: id.to_owned(),
+        kind: Kind::Dir,
+        parent_id: Some(parent_id.to_owned()),
+        name: name.to_owned(),
+        content_id: None,
+        size: None,
+        mtime_ms: None,
+        mode: None,
+        git_mode: None,
+        provenance: None,
+    }
+}
+
+fn delete_op(entry: &Entry) -> WireOp {
+    WireOp::Delete {
+        id: entry.id.clone(),
+        expected_revision: entry.revision.clone(),
+        provenance: None,
+    }
+}
+
+/// Remove the empty folders from `dir` up to (not including) `folder`.
+fn prune(folder: &Path, dir: &Path) {
+    let mut current = Some(dir);
+    while let Some(dir) = current {
+        if dir == folder || !dir.starts_with(folder) || std::fs::remove_dir(dir).is_err() {
+            return;
+        }
+        current = dir.parent();
+    }
+}
+
+impl Files {
+    /// One write-back pass over every drive of the domain with a folder
+    /// here (see the module docs). A path's failure is named on its drive's
+    /// card; the rest of the folder goes on.
+    pub fn write_back(&self, wb: &mut WriteBack) -> Result<WriteBackReport, FilesError> {
+        self.guard_left()?;
+        wb.drain();
+        wb.stirred = false;
+        if self.transfer.is_some() {
+            self.flush()?;
+        }
+        self.follow_remote()?;
+        let now = self.now();
+        let waiting = self.waiting_places()?;
+        let mut scans: Vec<Scan> = Vec::new();
+        let mut paused: Vec<String> = Vec::new();
+        for row in self.local.drives()? {
+            let Some(folder) = row.folder.clone() else {
+                continue;
+            };
+            if row.drive == DOMAIN_WIDE {
+                continue;
+            }
+            let state = wb.state(&row.drive, &folder)?;
+            let volume = self.volume_of(&row.drive, &folder)?;
+            if volume == Volume::Gone {
+                paused.push(row.drive);
+                continue;
+            }
+            let tree = match self.tree(&row.drive) {
+                Ok(tree) => tree,
+                Err(FilesError::NotFound(_)) => continue,
+                Err(error) => return Err(error),
+            };
+            let disk = walk(&folder, &state.excludes, &tree);
+            let mut scan = self.scan(row.drive, folder, tree, disk, &waiting)?;
+            scan.deletes = volume == Volume::Here;
+            scans.push(scan);
+        }
+        let mut sent_ok = true;
+        let mut stirred = false;
+        self.structure(&mut scans, &mut sent_ok, &mut stirred)?;
+        let mut puts = Vec::new();
+        for scan in &mut scans {
+            let state = wb.state(&scan.drive, &scan.folder)?;
+            puts.extend(self.settled_puts(scan, &mut state.gate, now, sent_ok)?);
+        }
+        let cards = wb.cards();
+        for item in puts {
+            let Some(index) = scans.iter().position(|scan| scan.drive == item.drive) else {
+                continue;
+            };
+            let abs = item.abs.clone();
+            let accepted = self.put_one(item, &mut scans[index].report, &cards)?;
+            sent_ok &= accepted;
+            if accepted {
+                stirred = true;
+            } else if let Some(state) = wb.drives.get_mut(&scans[index].drive) {
+                // Judged again from fresh samples: a file that moved under
+                // its upload must settle once more.
+                state.gate.forget(&abs);
+            }
+        }
+        let settling = scans.iter().any(|scan| !scan.report.settling.is_empty());
+        if sent_ok && !settling {
+            self.deletes(&mut scans, &mut stirred)?;
+        }
+        wb.stirred |= stirred;
+        let mut report = WriteBackReport::default();
+        let mut cards = cards.lock().unwrap_or_else(PoisonError::into_inner);
+        for drive in paused {
+            let mut card = WriteBackVm::empty(&self.at.domain, &drive);
+            card.warning = Some(PAUSED_SENTENCE.to_owned());
+            cards.insert(drive.clone(), card);
+            report.drives.push(DriveWriteBack {
+                drive,
+                paused: true,
+                ..DriveWriteBack::default()
+            });
+        }
+        for scan in scans {
+            let mut card = WriteBackVm::empty(&self.at.domain, &scan.drive);
+            card.problems.clone_from(&scan.report.problems);
+            card.settling.clone_from(&scan.report.settling);
+            cards.insert(scan.drive.clone(), card);
+            report.drives.push(scan.report);
+        }
+        Ok(report)
+    }
+
+    /// Files the manifest moved elsewhere (another device's move) follow it
+    /// in this device's folders: renamed when the bytes at the old path are
+    /// still the ones this device had and nothing is at the new one. A file
+    /// the person changed stays where it is. Runs before the sweep that
+    /// fetches pinned files, so a moved folder is not fetched again.
+    pub fn follow_remote(&self) -> Result<(), FilesError> {
+        for row in self.local.drives()? {
+            let Some(folder) = row.folder.as_deref() else {
+                continue;
+            };
+            if row.drive == DOMAIN_WIDE {
+                continue;
+            }
+            for seen in self.local.seen_in(&row.drive)? {
+                let Some(entry) = self
+                    .entry(&seen.entry_id)?
+                    .filter(|entry| entry.lifecycle == Lifecycle::Live)
+                else {
+                    continue;
+                };
+                let Ok((drive, path)) = self.path_of(&entry) else {
+                    continue;
+                };
+                if drive == seen.drive && path == seen.path {
+                    continue;
+                }
+                let (Ok(old), Ok(new)) = (
+                    self.local_path(&seen.drive, &seen.path),
+                    self.local_path(&drive, &path),
+                ) else {
+                    continue;
+                };
+                let moved = Seen {
+                    drive,
+                    path,
+                    ..seen.clone()
+                };
+                match FileSample::of(&old) {
+                    Ok(Some(sample)) if identity_of(&seen, &sample) => {
+                        if std::fs::symlink_metadata(&new).is_ok() {
+                            continue;
+                        }
+                        if let Some(parent) = new.parent() {
+                            std::fs::create_dir_all(parent)
+                                .map_err(|error| FilesError::storage("follow", &error))?;
+                        }
+                        if let Err(error) = std::fs::rename(&old, &new) {
+                            tracing::warn!(%error, "files: a moved file did not follow");
+                            continue;
+                        }
+                        self.moved_seen(&moved)?;
+                        if let Some(parent) = old.parent() {
+                            prune(folder, parent);
+                        }
+                    }
+                    Ok(None) => {
+                        if matches!(FileSample::of(&new), Ok(Some(sample)) if identity_of(&seen, &sample))
+                        {
+                            self.moved_seen(&moved)?;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Record `seen` at its new place, and its ledger row's drive.
+    fn moved_seen(&self, seen: &Seen) -> Result<(), FilesError> {
+        self.local.set_seen(seen)?;
+        if let Some(mut row) = self.local.row(&seen.entry_id)? {
+            if row.drive != seen.drive {
+                row.drive.clone_from(&seen.drive);
+                self.local.upsert(&row)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Record that the file at `file` (drive `drive`, path `path`) holds
+    /// entry `entry_id`'s bytes `content_id`.
+    pub(crate) fn record_seen(
+        &self,
+        entry_id: &str,
+        drive: &str,
+        path: &str,
+        content_id: &str,
+        file: &Path,
+    ) -> Result<(), FilesError> {
+        match FileSample::of(file) {
+            Ok(Some(sample)) => self.record_sample(entry_id, drive, path, content_id, &sample),
+            _ => Ok(()),
+        }
+    }
+
+    fn record_sample(
+        &self,
+        entry_id: &str,
+        drive: &str,
+        path: &str,
+        content_id: &str,
+        sample: &FileSample,
+    ) -> Result<(), FilesError> {
+        self.local.set_seen(&Seen {
+            entry_id: entry_id.to_owned(),
+            drive: drive.to_owned(),
+            path: path.to_owned(),
+            content_id: content_id.to_owned(),
+            size: sample.size,
+            mtime_ns: sample.mtime_ns,
+            inode: sample.inode,
+        })
+    }
+
+    /// Whether `drive`'s folder is here this pass (AD-48): gone when the
+    /// folder is, or its bound volume's marker is not there. A folder on
+    /// another volume than keeper's own state is bound to it (marked) on
+    /// first sight; one that cannot be marked is unproven, and nothing is
+    /// deleted from it.
+    fn volume_of(&self, drive: &str, folder: &Path) -> Result<Volume, FilesError> {
+        if !folder.is_dir() {
+            return Ok(Volume::Gone);
+        }
+        if let Some(id) = self.local.volume(drive)? {
+            return Ok(match volume::scan(folder, Some(&id)) {
+                Ok(VolumeStatus::Present { .. }) => Volume::Here,
+                _ => Volume::Gone,
+            });
+        }
+        let marker = if let Some(root) = volume::find_mount_root(folder) {
+            VolumeMarker::read(&root).ok().flatten()
+        } else {
+            let state = self.layout.local_db.parent().unwrap_or(Path::new("/"));
+            match volume::detect_mount_root(folder) {
+                Some(root) if volume::detect_mount_root(state).as_deref() != Some(&root) => {
+                    let owner = format!("keeper-files:{}/{drive}", self.at.domain);
+                    match VolumeMarker::ensure(&root, drive, &owner, self.now()) {
+                        Ok(marker) => Some(marker),
+                        Err(error) => {
+                            tracing::warn!(%error, "files: a removable folder has no marker");
+                            return Ok(Volume::Unproven);
+                        }
+                    }
+                }
+                _ => None,
+            }
+        };
+        if let Some(marker) = marker {
+            self.local.set_volume(drive, &marker.volume_id)?;
+        }
+        Ok(Volume::Here)
+    }
+
+    /// `drive`'s live tree.
+    fn tree(&self, drive: &str) -> Result<Tree, FilesError> {
+        let found = self.drive(drive)?;
+        let root = self
+            .entry(&found.root_id)?
+            .ok_or_else(|| FilesError::NotFound(format!("drive {drive}")))?;
+        let mut tree = Tree {
+            by_fold: HashMap::new(),
+            path_of: HashMap::new(),
+            children: HashMap::new(),
+        };
+        let mut stack = vec![(root, String::new())];
+        while let Some((entry, rel)) = stack.pop() {
+            if entry.kind == Kind::Dir {
+                let children = self.children(&entry.id)?;
+                tree.children.insert(
+                    entry.id.clone(),
+                    children.iter().map(|child| child.id.clone()).collect(),
+                );
+                for child in children {
+                    let child_rel = join(&rel, &child.name);
+                    stack.push((child, child_rel));
+                }
+            }
+            tree.path_of.insert(entry.id.clone(), rel.clone());
+            tree.by_fold.insert(fold_path(&rel), entry);
+        }
+        Ok(tree)
+    }
+
+    /// The puts waiting in the outbox: the places their creates name
+    /// (`parent_id`, fold), and the entries their replaces name with base.
+    fn waiting_places(&self) -> Result<Waiting, FilesError> {
+        let mut waiting = Waiting::default();
+        for pending in self.queue.load()? {
+            match &pending.op {
+                PendingOp::Create {
+                    parent_id, name, ..
+                } => {
+                    waiting.creates.insert((parent_id.clone(), name_fold(name)));
+                }
+                PendingOp::Replace {
+                    entry_id,
+                    expected_revision,
+                    ..
+                } => {
+                    waiting
+                        .replaces
+                        .insert(entry_id.clone(), expected_revision.clone());
+                }
+            }
+        }
+        Ok(waiting)
+    }
+
+    fn scan(
+        &self,
+        drive: String,
+        folder: PathBuf,
+        tree: Tree,
+        mut disk: Disk,
+        waiting: &Waiting,
+    ) -> Result<Scan, FilesError> {
+        let mut report = DriveWriteBack {
+            drive: drive.clone(),
+            problems: std::mem::take(&mut disk.problems),
+            ..DriveWriteBack::default()
+        };
+        // What this device had: still here, gone, or deleted elsewhere.
+        let mut vanished = Vec::new();
+        let mut gone_elsewhere: HashMap<String, Seen> = HashMap::new();
+        for seen in self.local.seen_in(&drive)? {
+            let ledger = self.local.row(&seen.entry_id)?;
+            if ledger.is_none() {
+                // Released (its ledger row went with the file): keeper's own
+                // absence, never the person's delete.
+                self.local.forget_seen(&seen.entry_id)?;
+                continue;
+            }
+            if ledger.is_some_and(|row| row.fetch_tmp.is_some()) {
+                continue;
+            }
+            let Some(entry) = self.entry(&seen.entry_id)? else {
+                continue;
+            };
+            let key = fold_path(&seen.path);
+            if entry.lifecycle != Lifecycle::Live {
+                gone_elsewhere.insert(key, seen);
+                continue;
+            }
+            let here = tree
+                .path_of
+                .get(&entry.id)
+                .is_some_and(|path| fold_path(path) == key);
+            if here && disk.file_at(&seen.path).is_none() && !disk.incomplete {
+                vanished.push(Vanished { entry, seen });
+            }
+        }
+        let mut new_files = Vec::new();
+        let mut changed = Vec::new();
+        for (index, file) in disk.files.iter().enumerate() {
+            if let Some(entry) = tree.at(&file.rel) {
+                if entry.kind != Kind::File {
+                    report.problems.push(WriteBackProblemVm::new(
+                        &file.rel,
+                        WriteBackProblem::NameRefused,
+                    ));
+                    continue;
+                }
+                if self
+                    .local
+                    .row(&entry.id)?
+                    .is_some_and(|row| row.fetch_tmp.is_some())
+                {
+                    continue;
+                }
+                let key = fold_path(&file.rel);
+                let known = self.local.seen(&entry.id)?.is_some_and(|seen| {
+                    fold_path(&seen.path) == key && identity_of(&seen, &file.sample)
+                });
+                if !known {
+                    changed.push((index, entry.clone()));
+                }
+                continue;
+            }
+            if gone_elsewhere
+                .get(&fold_path(&file.rel))
+                .is_some_and(|seen| identity_of(seen, &file.sample))
+            {
+                // Deleted elsewhere and untouched here: 119.3's to decide.
+                continue;
+            }
+            let waits = tree.at(parent_of(&file.rel)).is_some_and(|parent| {
+                waiting
+                    .creates
+                    .contains(&(parent.id.clone(), name_fold(leaf_of(&file.rel))))
+            });
+            if waits {
+                report.problems.push(WriteBackProblemVm::new(
+                    &file.rel,
+                    WriteBackProblem::WaitingForNetwork,
+                ));
+                continue;
+            }
+            new_files.push(index);
+        }
+        let new_dirs = disk
+            .dirs
+            .iter()
+            .filter(|rel| tree.at(rel).is_none())
+            .cloned()
+            .collect();
+        Ok(Scan {
+            drive,
+            folder,
+            tree,
+            disk,
+            vanished,
+            new_files,
+            changed,
+            new_dirs,
+            deletes: true,
+            report,
+        })
+    }
+
+    /// Step 3: folders and moves, as `files.change` within the bound.
+    fn structure(
+        &self,
+        scans: &mut [Scan],
+        sent_ok: &mut bool,
+        stirred: &mut bool,
+    ) -> Result<(), FilesError> {
+        let mut plan = Plan::default();
+        Self::pair_dirs(scans, &mut plan);
+        Self::pair_files(scans, &mut plan);
+        // Folders the person made: parents first, each under its manifest
+        // parent or a folder created earlier in this change.
+        for (index, scan) in scans.iter().enumerate() {
+            for rel in &scan.new_dirs {
+                let Some(parent_id) = plan.parent_id(index, scan, parent_of(rel)) else {
+                    continue;
+                };
+                let id = ulid::Ulid::new().to_string();
+                plan.ops.push(Planned {
+                    op: dir_create(&id, &parent_id, leaf_of(rel)),
+                    charge: 1,
+                    after: After::Created {
+                        scan: index,
+                        rel: rel.clone(),
+                    },
+                });
+                plan.new_ids.insert((index, fold_path(rel)), id);
+            }
+        }
+        let mut ops = std::mem::take(&mut plan.ops);
+        while !ops.is_empty() {
+            let mut charge = 0;
+            let mut take = 0;
+            for planned in &ops {
+                if take > 0 && charge + planned.charge > CHANGE_LIMIT {
+                    break;
+                }
+                charge += planned.charge;
+                take += 1;
+            }
+            let batch: Vec<Planned> = ops.drain(..take).collect();
+            match self.send_change(batch.iter().map(|p| p.op.clone()).collect())? {
+                ChangeSent::Accepted => {
+                    *stirred = true;
+                    for planned in &batch {
+                        self.after(planned, scans)?;
+                    }
+                }
+                outcome => {
+                    *sent_ok = false;
+                    let problem = match &outcome {
+                        ChangeSent::Waiting => WriteBackProblem::WaitingForNetwork,
+                        _ => WriteBackProblem::Failed,
+                    };
+                    if let ChangeSent::Failed(error) = &outcome {
+                        tracing::warn!(%error, "files: a change of folders and moves was refused");
+                    }
+                    for planned in batch.iter().chain(&ops) {
+                        let (index, rel) = planned.after.place();
+                        if let Some(scan) = scans.get_mut(index) {
+                            scan.report
+                                .problems
+                                .push(WriteBackProblemVm::new(rel, problem));
+                        }
+                    }
+                    return Ok(());
+                }
+            }
+        }
+        if *stirred {
+            self.source.replica.sync_now();
+        }
+        Ok(())
+    }
+
+    /// Pair a folder this device had (gone from its path) with a new folder
+    /// whose files at the same names include one of them by identity: one
+    /// move of the folder's own row. To another drive above the bound: the
+    /// folder is created there from the content ids the server holds, and the
+    /// source's entries wait for step 5.
+    fn pair_dirs(scans: &mut [Scan], plan: &mut Plan) {
+        // Topmost vanished folders: the highest missing ancestor of each
+        // vanished file.
+        let mut sources: Vec<(usize, String, Entry)> = Vec::new();
+        for (index, scan) in scans.iter().enumerate() {
+            for vanished in &scan.vanished {
+                let mut top: Option<&str> = None;
+                let mut rel = parent_of(&vanished.seen.path);
+                while !rel.is_empty() {
+                    if !scan.disk.has_dir(rel) {
+                        top = Some(rel);
+                    }
+                    rel = parent_of(rel);
+                }
+                let Some(top) = top else {
+                    continue;
+                };
+                let Some(entry) = scan.tree.at(top) else {
+                    continue;
+                };
+                if !sources.iter().any(|(i, r, _)| *i == index && r == top) {
+                    sources.push((index, top.to_owned(), entry.clone()));
+                }
+            }
+        }
+        let mut released: Vec<(usize, String)> = Vec::new();
+        for (source_index, source_rel, dir) in sources {
+            let source_fold = fold_path(&source_rel);
+            let files: Vec<(String, Seen)> = scans[source_index]
+                .vanished
+                .iter()
+                .filter(|v| under(&fold_path(&v.seen.path), &source_fold))
+                .map(|v| (rebase(&v.seen.path, &source_rel, ""), v.seen.clone()))
+                .collect();
+            // A topmost new folder holding a file at each of these names, one
+            // of them these bytes by identity.
+            let mut found: Option<(usize, String)> = None;
+            'targets: for (target_index, scan) in scans.iter().enumerate() {
+                for rel in &scan.new_dirs {
+                    let nested = scan
+                        .new_dirs
+                        .iter()
+                        .any(|other| other != rel && under(&fold_path(rel), &fold_path(other)));
+                    if nested || plan.claimed_dirs.contains(&(target_index, fold_path(rel))) {
+                        continue;
+                    }
+                    let at = |suffix: &str| scan.disk.file_at(&format!("{rel}{suffix}"));
+                    let all_named = files.iter().all(|(suffix, _)| at(suffix).is_some());
+                    let any_same = files.iter().any(|(suffix, seen)| {
+                        at(suffix).is_some_and(|file| identity_of(seen, &file.sample))
+                    });
+                    if all_named && any_same {
+                        found = Some((target_index, rel.clone()));
+                        break 'targets;
+                    }
+                }
+            }
+            let Some((target_index, target_rel)) = found else {
+                continue;
+            };
+            let Some(parent_id) =
+                plan.parent_id(target_index, &scans[target_index], parent_of(&target_rel))
+            else {
+                continue;
+            };
+            let target_fold = fold_path(&target_rel);
+            plan.claimed_dirs
+                .insert((target_index, target_fold.clone()));
+            let charge = if target_index == source_index {
+                1
+            } else {
+                // 116.1 decision 5: two row operations per carried entry.
+                scans[source_index]
+                    .tree
+                    .descendants(&dir.id)
+                    .saturating_add(1)
+                    .saturating_mul(2)
+            };
+            if charge <= CHANGE_LIMIT {
+                plan.moved_sources.insert((source_index, source_fold));
+                plan.ops.push(Planned {
+                    op: WireOp::Move {
+                        id: dir.id.clone(),
+                        expected_revision: dir.revision.clone(),
+                        parent_id,
+                        name: leaf_of(&target_rel).to_owned(),
+                        provenance: None,
+                    },
+                    charge,
+                    after: After::MovedDir {
+                        source: source_index,
+                        from: source_rel,
+                        target: target_index,
+                        to: target_rel,
+                    },
+                });
+                continue;
+            }
+            // Above the bound: the target's folders, and its files that are
+            // the source's by identity, are created from what the server
+            // holds — nothing goes up; the rest waits for the next pass.
+            let target = &scans[target_index];
+            let mut ids: HashMap<String, String> = HashMap::new();
+            let top_id = ulid::Ulid::new().to_string();
+            plan.ops.push(Planned {
+                op: dir_create(&top_id, &parent_id, leaf_of(&target_rel)),
+                charge: 1,
+                after: After::Created {
+                    scan: target_index,
+                    rel: target_rel.clone(),
+                },
+            });
+            ids.insert(target_fold.clone(), top_id);
+            for rel in &target.disk.dirs {
+                let key = fold_path(rel);
+                if key == target_fold || !under(&key, &target_fold) {
+                    continue;
+                }
+                let Some(parent) = ids.get(&fold_path(parent_of(rel))).cloned() else {
+                    continue;
+                };
+                let id = ulid::Ulid::new().to_string();
+                plan.ops.push(Planned {
+                    op: dir_create(&id, &parent, leaf_of(rel)),
+                    charge: 1,
+                    after: After::Created {
+                        scan: target_index,
+                        rel: rel.clone(),
+                    },
+                });
+                ids.insert(key, id);
+            }
+            for (suffix, seen) in &files {
+                let rel = format!("{target_rel}{suffix}");
+                let Some(file) = target.disk.file_at(&rel) else {
+                    continue;
+                };
+                let Some(parent) = ids.get(&fold_path(parent_of(&rel))).cloned() else {
+                    continue;
+                };
+                if !identity_of(seen, &file.sample) {
+                    continue;
+                }
+                let id = ulid::Ulid::new().to_string();
+                plan.ops.push(Planned {
+                    op: WireOp::Create {
+                        id: id.clone(),
+                        kind: Kind::File,
+                        parent_id: Some(parent),
+                        name: leaf_of(&rel).to_owned(),
+                        content_id: Some(seen.content_id.clone()),
+                        size: Some(seen.size),
+                        mtime_ms: Some(file.sample.mtime_ms()),
+                        mode: None,
+                        git_mode: None,
+                        provenance: None,
+                    },
+                    charge: 1,
+                    after: After::CreatedFile {
+                        scan: target_index,
+                        rel: file.rel.clone(),
+                        entry_id: id,
+                        content_id: seen.content_id.clone(),
+                        sample: file.sample,
+                    },
+                });
+            }
+            released.push((target_index, target_rel));
+        }
+        for (index, rel) in released {
+            scans[index]
+                .report
+                .problems
+                .push(WriteBackProblemVm::new(rel, WriteBackProblem::MovedAsNew));
+        }
+        // A claimed target's files belong to its move (or its creates); a
+        // source moved whole takes its vanished files with it. A source
+        // created as new files keeps them for step 5.
+        for (index, scan) in scans.iter_mut().enumerate() {
+            let claimed: Vec<&String> = plan
+                .claimed_dirs
+                .iter()
+                .filter(|(i, _)| *i == index)
+                .map(|(_, rel)| rel)
+                .collect();
+            let moved: Vec<&String> = plan
+                .moved_sources
+                .iter()
+                .filter(|(i, _)| *i == index)
+                .map(|(_, rel)| rel)
+                .collect();
+            let files = &scan.disk.files;
+            let in_claimed = |rel: &str| claimed.iter().any(|c| under(&fold_path(rel), c));
+            scan.new_files.retain(|i| !in_claimed(&files[*i].rel));
+            scan.changed.retain(|(i, _)| !in_claimed(&files[*i].rel));
+            scan.new_dirs.retain(|d| !in_claimed(d));
+            scan.vanished
+                .retain(|v| !moved.iter().any(|m| under(&fold_path(&v.seen.path), m)));
+        }
+    }
+
+    /// Pair a file this device had (gone from its path) with a new file that
+    /// is it by identity (a rename keeps the inode): one move.
+    fn pair_files(scans: &mut [Scan], plan: &mut Plan) {
+        let mut taken: HashSet<(usize, usize)> = HashSet::new();
+        let mut pairs: Vec<(usize, usize, usize, usize)> = Vec::new();
+        for (target_index, scan) in scans.iter().enumerate() {
+            for &file_index in &scan.new_files {
+                let file = &scan.disk.files[file_index];
+                let found = scans.iter().enumerate().find_map(|(source_index, source)| {
+                    source
+                        .vanished
+                        .iter()
+                        .enumerate()
+                        .find(|(i, v)| {
+                            !taken.contains(&(source_index, *i))
+                                && identity_of(&v.seen, &file.sample)
+                        })
+                        .map(|(i, _)| (source_index, i))
+                });
+                if let Some((source_index, vanished_index)) = found {
+                    taken.insert((source_index, vanished_index));
+                    pairs.push((target_index, file_index, source_index, vanished_index));
+                }
+            }
+        }
+        let mut moved_files: HashSet<(usize, usize)> = HashSet::new();
+        let mut moved_vanished: HashSet<(usize, usize)> = HashSet::new();
+        for (target_index, file_index, source_index, vanished_index) in pairs {
+            let rel = scans[target_index].disk.files[file_index].rel.clone();
+            // A file into a folder made in this pass waits for the next one.
+            let Some(parent_id) = scans[target_index]
+                .tree
+                .at(parent_of(&rel))
+                .filter(|parent| parent.kind == Kind::Dir)
+                .map(|parent| parent.id.clone())
+            else {
+                continue;
+            };
+            let vanished = &scans[source_index].vanished[vanished_index];
+            plan.ops.push(Planned {
+                op: WireOp::Move {
+                    id: vanished.entry.id.clone(),
+                    expected_revision: vanished.entry.revision.clone(),
+                    parent_id,
+                    name: leaf_of(&rel).to_owned(),
+                    provenance: None,
+                },
+                charge: if target_index == source_index { 1 } else { 2 },
+                after: After::MovedFile {
+                    target: target_index,
+                    rel,
+                    seen: vanished.seen.clone(),
+                },
+            });
+            moved_files.insert((target_index, file_index));
+            moved_vanished.insert((source_index, vanished_index));
+        }
+        for (index, scan) in scans.iter_mut().enumerate() {
+            scan.new_files
+                .retain(|i| !moved_files.contains(&(index, *i)));
+            let mut position = 0;
+            scan.vanished.retain(|_| {
+                let keep = !moved_vanished.contains(&(index, position));
+                position += 1;
+                keep
+            });
+        }
+    }
+
+    /// Bookkeeping of an accepted structural operation.
+    fn after(&self, planned: &Planned, scans: &mut [Scan]) -> Result<(), FilesError> {
+        match &planned.after {
+            After::Created { scan, rel } => scans[*scan].report.created.push(rel.clone()),
+            After::MovedDir {
+                source,
+                from,
+                target,
+                to,
+            } => {
+                let from_drive = scans[*source].drive.clone();
+                let to_drive = scans[*target].drive.clone();
+                let from_fold = fold_path(from);
+                for seen in self.local.seen_in(&from_drive)? {
+                    if under(&fold_path(&seen.path), &from_fold) {
+                        let moved = Seen {
+                            drive: to_drive.clone(),
+                            path: rebase(&seen.path, from, to),
+                            ..seen
+                        };
+                        self.moved_seen(&moved)?;
+                    }
+                }
+                scans[*target]
+                    .report
+                    .moved
+                    .push((format!("{from_drive}:{from}"), format!("{to_drive}:{to}")));
+            }
+            After::MovedFile { target, rel, seen } => {
+                let to_drive = scans[*target].drive.clone();
+                self.moved_seen(&Seen {
+                    drive: to_drive.clone(),
+                    path: rel.clone(),
+                    ..seen.clone()
+                })?;
+                scans[*target].report.moved.push((
+                    format!("{}:{}", seen.drive, seen.path),
+                    format!("{to_drive}:{rel}"),
+                ));
+            }
+            After::CreatedFile {
+                scan,
+                rel,
+                entry_id,
+                content_id,
+                sample,
+            } => {
+                let drive = scans[*scan].drive.clone();
+                let now = self.now();
+                self.local.upsert(&Row {
+                    entry_id: entry_id.clone(),
+                    drive: drive.clone(),
+                    content_id: content_id.clone(),
+                    revision: String::new(),
+                    at_ms: now,
+                    last_used_ms: Some(now),
+                    synced_at_ms: Some(now),
+                    local_origin: true,
+                    pinned: false,
+                    release_at_ms: None,
+                    size_bytes: Some(sample.size),
+                    fetch_tmp: None,
+                    fetch_done: None,
+                })?;
+                self.record_sample(entry_id, &drive, rel, content_id, sample)?;
+                scans[*scan].report.created.push(rel.clone());
+            }
+        }
+        Ok(())
+    }
+
+    /// Step 4's candidates: each new or changed file the gate calls settled,
+    /// read once under tier 4. A changed file whose bytes are still the ones
+    /// this device had is recorded, not sent.
+    fn settled_puts(
+        &self,
+        scan: &mut Scan,
+        gate: &mut StabilityGate,
+        now: i64,
+        structure_ok: bool,
+    ) -> Result<Vec<PutItem>, FilesError> {
+        let mut puts = Vec::new();
+        let candidates: Vec<(usize, Option<Entry>)> = scan
+            .changed
+            .iter()
+            .map(|(i, entry)| (*i, Some(entry.clone())))
+            .chain(scan.new_files.iter().map(|i| (*i, None)))
+            .collect();
+        for (index, entry) in candidates {
+            let file = &scan.disk.files[index];
+            match gate.is_stable(&file.abs, now) {
+                StabilityVerdict::Stable => {}
+                StabilityVerdict::Settling { .. } => {
+                    scan.report.settling.push(file.rel.clone());
+                    continue;
+                }
+                StabilityVerdict::Vanished
+                | StabilityVerdict::Dataless
+                | StabilityVerdict::Excluded => continue,
+            }
+            let Some(sample) = FileSample::of(&file.abs).ok().flatten() else {
+                continue;
+            };
+            if let Some(entry) = &entry {
+                let Some(content_id) = content_of(&file.abs, &sample) else {
+                    scan.report.settling.push(file.rel.clone());
+                    continue;
+                };
+                let had = entry.content_id.as_deref() == Some(content_id.as_str())
+                    || self
+                        .local
+                        .seen(&entry.id)?
+                        .is_some_and(|seen| seen.content_id == content_id);
+                if had {
+                    self.record_sample(&entry.id, &scan.drive, &file.rel, &content_id, &sample)?;
+                    continue;
+                }
+            } else if !structure_ok && scan.tree.at(parent_of(&file.rel)).is_none() {
+                continue;
+            }
+            puts.push(PutItem {
+                drive: scan.drive.clone(),
+                rel: file.rel.clone(),
+                abs: file.abs.clone(),
+                sample,
+                entry,
+            });
+        }
+        Ok(puts)
+    }
+
+    /// Upload and name one file; whether its put was accepted.
+    fn put_one(
+        &self,
+        item: PutItem,
+        report: &mut DriveWriteBack,
+        cards: &Cards,
+    ) -> Result<bool, FilesError> {
+        let PutItem {
+            drive,
+            rel,
+            abs,
+            sample,
+            entry,
+        } = item;
+        let planned = match &entry {
+            Some(entry) => self.base_of(entry).map(|(op, of)| (drive.clone(), op, of)),
+            None => self
+                .plan(&Target::Path {
+                    drive: drive.clone(),
+                    path: rel.clone(),
+                })
+                .map(|(drive, op)| (drive, op, None)),
+        };
+        let (drive, op, conflict_of) = match planned {
+            Ok(planned) => planned,
+            Err(error) => {
+                tracing::warn!(%error, "files: a put could not be planned");
+                report
+                    .problems
+                    .push(WriteBackProblemVm::new(&rel, WriteBackProblem::Failed));
+                return Ok(false);
+            }
+        };
+        // Tier 4: the bytes that went up are the file only if its identity
+        // did not move between the first read and the last part.
+        let still = || matches!(FileSample::of(&abs), Ok(Some(now)) if now == sample);
+        let mut progress = |step: Progress| {
+            let mut cards = cards.lock().unwrap_or_else(PoisonError::into_inner);
+            let card = cards
+                .entry(drive.clone())
+                .or_insert_with(|| WriteBackVm::empty(&self.at.domain, &drive));
+            card.uploading = (step.done < step.total).then(|| UploadingVm {
+                path: rel.clone(),
+                done: step.done,
+                total: step.total,
+                sentence: UPLOADING_SENTENCE.to_owned(),
+            });
+        };
+        let put = self.put_planned(&abs, drive.clone(), op, conflict_of, &mut progress, &still);
+        let put = match put {
+            Ok(put) => put,
+            Err(error) => {
+                tracing::warn!(%error, "files: a put failed");
+                report
+                    .problems
+                    .push(WriteBackProblemVm::new(&rel, WriteBackProblem::Failed));
+                return Ok(false);
+            }
+        };
+        // A conflict copy keeps the person's bytes as a new entry; the file
+        // at the path is still the one this device wrote.
+        let seen_entry = match &put.outcome {
+            PutOutcome::ConflictCopy { of, .. } => of.clone(),
+            _ => put.entry_id.clone(),
+        };
+        let accepted = match put.outcome {
+            PutOutcome::Accepted | PutOutcome::ConflictCopy { .. } => {
+                report.uploaded.push(rel.clone());
+                true
+            }
+            PutOutcome::Queued | PutOutcome::Sent => {
+                report.problems.push(WriteBackProblemVm::new(
+                    &rel,
+                    WriteBackProblem::WaitingForNetwork,
+                ));
+                false
+            }
+            PutOutcome::Dropped(_) => {
+                report.problems.push(WriteBackProblemVm::new(
+                    &rel,
+                    WriteBackProblem::ChangedWhileUploading,
+                ));
+                return Ok(false);
+            }
+        };
+        self.record_sample(&seen_entry, &drive, &rel, &put.content_id, &sample)?;
+        Ok(accepted)
+    }
+
+    /// The operation that writes a changed file of `entry`, based on the
+    /// revision its bytes came from: a waiting replace's base, the
+    /// manifest's revision while it still holds the bytes this device had,
+    /// or the fetched revision (a stale one comes back as a conflict copy);
+    /// with none known, a conflict copy beside it.
+    fn base_of(&self, entry: &Entry) -> Result<(PendingOp, Option<String>), FilesError> {
+        let replace = |expected_revision: String| PendingOp::Replace {
+            entry_id: entry.id.clone(),
+            expected_revision,
+            parent_id: entry.parent_id.clone(),
+            name: entry.name.clone(),
+        };
+        if let Some(base) = self.waiting_places()?.replaces.remove(&entry.id) {
+            return Ok((replace(base), None));
+        }
+        let had = self
+            .local
+            .seen(&entry.id)?
+            .is_some_and(|seen| entry.content_id.as_deref() == Some(seen.content_id.as_str()));
+        if had {
+            return Ok((replace(entry.revision.clone()), None));
+        }
+        if let Some(row) = self.local.row(&entry.id)? {
+            if !row.revision.is_empty() {
+                return Ok((replace(row.revision), None));
+            }
+        }
+        let taken: Vec<String> = self
+            .children(&entry.parent_id)?
+            .into_iter()
+            .map(|child| child.name_fold)
+            .collect();
+        let stamp = keeper_paths::conflict_stamp(self.now());
+        let name = keeper_files_api::names::conflict_copy_name(
+            &entry.name,
+            &stamp,
+            &self.source.client,
+            &taken,
+        )
+        .ok_or_else(|| FilesError::Storage(format!("no free conflict name for {}", entry.name)))?;
+        Ok((
+            PendingOp::Create {
+                entry_id: ulid::Ulid::new().to_string(),
+                parent_id: entry.parent_id.clone(),
+                name,
+            },
+            Some(entry.id.clone()),
+        ))
+    }
+
+    /// Step 5: what this device had and the person deleted, once the rest of
+    /// the pass was accepted. Never when the manifest no longer holds the
+    /// bytes this device had, or a put of the entry waits.
+    fn deletes(&self, scans: &mut [Scan], stirred: &mut bool) -> Result<(), FilesError> {
+        let waiting = self.waiting_places()?;
+        for scan in scans.iter_mut().filter(|scan| scan.deletes) {
+            let mut ops: Vec<(WireOp, String)> = Vec::new();
+            let mut ids: HashSet<String> = HashSet::new();
+            for vanished in &scan.vanished {
+                let Some(entry) = self
+                    .entry(&vanished.entry.id)?
+                    .filter(|entry| entry.lifecycle == Lifecycle::Live)
+                else {
+                    continue;
+                };
+                if entry.content_id.as_deref() != Some(vanished.seen.content_id.as_str())
+                    || waiting.replaces.contains_key(&entry.id)
+                {
+                    continue;
+                }
+                ids.insert(entry.id.clone());
+                ops.push((delete_op(&entry), vanished.seen.path.clone()));
+            }
+            if ops.is_empty() {
+                continue;
+            }
+            // A folder gone from disk goes too when everything live in it
+            // goes with it (a file that was never here keeps its folder).
+            let mut candidates: Vec<String> = Vec::new();
+            for (_, path) in &ops {
+                let mut rel = parent_of(path);
+                while !rel.is_empty() {
+                    if !scan.disk.has_dir(rel) && !candidates.iter().any(|c| c == rel) {
+                        candidates.push(rel.to_owned());
+                    }
+                    rel = parent_of(rel);
+                }
+            }
+            candidates.sort_by_key(|rel| std::cmp::Reverse(rel.matches('/').count()));
+            for rel in candidates {
+                let Some(dir) = scan.tree.at(&rel) else {
+                    continue;
+                };
+                let empty = scan
+                    .tree
+                    .children
+                    .get(&dir.id)
+                    .is_none_or(|children| children.iter().all(|child| ids.contains(child)));
+                if empty {
+                    ids.insert(dir.id.clone());
+                    ops.push((delete_op(dir), rel));
+                }
+            }
+            for batch in ops.chunks(CHANGE_LIMIT) {
+                match self.send_change(batch.iter().map(|(op, _)| op.clone()).collect())? {
+                    ChangeSent::Accepted => {
+                        *stirred = true;
+                        for (op, path) in batch {
+                            self.local.forget_seen(op.id())?;
+                            self.local.delete_row(op.id())?;
+                            scan.report.deleted.push(path.clone());
+                        }
+                    }
+                    ChangeSent::Waiting => return Ok(()),
+                    ChangeSent::Failed(error) => {
+                        tracing::warn!(%error, "files: a delete was refused");
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Send one `files.change` and read its receipt.
+    fn send_change(&self, operations: Vec<WireOp>) -> Result<ChangeSent, FilesError> {
+        let request_id = ulid::Ulid::new().to_string();
+        let payload = json!({ "operations": operations });
+        Ok(match self.deliver("files.change", &request_id, payload)? {
+            Delivered::Unreached | Delivered::Unseen => ChangeSent::Waiting,
+            Delivered::Receipt(row) => match row.outcome {
+                Outcome::Accepted => ChangeSent::Accepted,
+                outcome => {
+                    ChangeSent::Failed(format!("{outcome:?}: {}", row.reason.unwrap_or_default()))
+                }
+            },
+        })
+    }
+}

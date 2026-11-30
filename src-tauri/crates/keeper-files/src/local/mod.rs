@@ -56,7 +56,7 @@ use crate::queue::PendingOp;
 use crate::tree::Listed;
 use crate::{Files, FilesError, Layout, Target};
 
-pub use store::{DriveRow, LocalStore, PendingRow, Row};
+pub use store::{DriveRow, LocalStore, PendingRow, Row, Seen};
 
 /// The release window a drive has when none is set: `keeper-sync`'s default.
 pub const DEFAULT_RELEASE_TTL_MS: u64 = 24 * 60 * 60 * 1000;
@@ -165,6 +165,9 @@ pub struct DriveCardVm {
     pub pinned: u32,
     pub warning: Option<String>,
     pub error: Option<String>,
+    /// What write-back is doing in the drive's folder (119.2): filled in by
+    /// the shell from the domain's [`crate::writeback::WriteBack`] cards.
+    pub write_back: Option<crate::writeback::WriteBackVm>,
 }
 
 fn local(refusal: LocalRefusal) -> FilesError {
@@ -561,6 +564,7 @@ impl Files {
                 } else {
                     self.local.note_use(&entry.id, now)?;
                 }
+                self.record_seen(&entry.id, &drive, &path, &content_id, &dest)?;
                 return Ok(Materialized {
                     entry: listed,
                     file: dest,
@@ -653,6 +657,7 @@ impl Files {
         std::fs::rename(&tmp, &dest).map_err(io("publish"))?;
         let done = arrived(entry, &drive, &content_id, size, self.now(), row.as_ref());
         self.local.upsert(&done)?;
+        self.record_seen(&entry.id, &drive, &path, &content_id, &dest)?;
         Ok(Materialized {
             entry: listed,
             file: dest,
@@ -946,7 +951,10 @@ impl Files {
             });
         }
         // Unlinked, never truncated: a reader of the old inode keeps its bytes.
+        // A release is keeper's own absence, never the person's delete: the
+        // `seen` row goes with the file (119.2), so write-back sends nothing.
         std::fs::remove_file(&dest).map_err(|_| LocalRefusal::Modified { path: owned() })?;
+        let _ = self.local.forget_seen(&row.entry_id);
         let _ = self.local.delete_row(&row.entry_id);
         Ok(())
     }
@@ -1065,14 +1073,16 @@ impl Files {
     }
 
     /// What follows a completed round with the server for this domain (the
-    /// success edge): waiting puts are committed, pinned files that are not
-    /// here are fetched, a release pass runs under each drive's mode, and a
-    /// scheduled drive whose slot has come runs its pass.
+    /// success edge): waiting puts are committed, files another device moved
+    /// follow the move here (119.2), pinned files that are not here are
+    /// fetched, a release pass runs under each drive's mode, and a scheduled
+    /// drive whose slot has come runs its pass.
     pub fn on_round(&self) -> Result<RoundReport, FilesError> {
         self.guard_left()?;
         if self.transfer.is_some() {
             self.flush()?;
         }
+        self.follow_remote()?;
         let pins = self.sync_pins(&mut |_| {})?;
         let edge = self.release(Trigger::Edge)?;
         let scheduled = self.release(Trigger::Schedule)?;
@@ -1177,6 +1187,7 @@ impl Files {
             pinned: u32::try_from(self.local.pins(drive)?.len()).unwrap_or(u32::MAX),
             warning: None,
             error,
+            write_back: None,
         })
     }
 }

@@ -34,6 +34,9 @@ keeper-folder = { path = "../keeper-folder" }
 rusqlite = { workspace = true }
 # Free space before a fetch (119.1).
 fs4 = { workspace = true }
+# Write-back (119.2): the folder watcher's channel, and its warnings.
+tokio = { workspace = true }
+tracing = { workspace = true }
 
 [dev-dependencies]
 keeper-testkit = { path = "../keeper-testkit" }

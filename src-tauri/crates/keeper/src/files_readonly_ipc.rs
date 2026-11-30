@@ -172,9 +172,12 @@ pub async fn files_readonly_list(
     let hq = hq()?;
     tauri::async_runtime::spawn_blocking(move || {
         let files = open(&hq, &domain, false)?;
-        files
+        let mut listing = files
             .read_only_listing(writes(&hq, &domain), &drive, &path)
-            .map_err(|error| error.to_string())
+            .map_err(|error| error.to_string())?;
+        // What write-back is doing in the drive's folder (119.2).
+        listing.card.write_back = crate::files_ipc::write_back_card(&domain, &listing.card.drive);
+        Ok::<_, String>(listing)
     })
     .await
     .map_err(|error| refusal(error.to_string()))?

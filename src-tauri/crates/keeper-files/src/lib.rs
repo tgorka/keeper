@@ -32,6 +32,9 @@
 //! - [`local`]: pinned, cached, placeholder (story 119.1): a drive's folder on
 //!   this device, the files materialized there, pins, release and leaving.
 //! - [`graph`]: a listing's graph node and tags, from replicated rows.
+//! - [`writeback`]: a pinned folder is real files (story 119.2): a watcher
+//!   and the completeness gate per drive folder; what a person saves, moves
+//!   or deletes there is uploaded, then named in the manifest.
 //! - [`Files`]: one domain of one server, as one device holds it.
 //!
 //! An implementation (DF/AD-2/3): it depends on the files contract, the
@@ -48,6 +51,7 @@ pub mod queue;
 pub mod readonly;
 pub mod review;
 pub mod tree;
+pub mod writeback;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

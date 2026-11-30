@@ -72,7 +72,42 @@ CREATE TABLE IF NOT EXISTS pending (
     outcome TEXT,
     PRIMARY KEY (server, domain, request_id)
 );
+CREATE TABLE IF NOT EXISTS seen (
+    server TEXT NOT NULL,
+    domain TEXT NOT NULL,
+    entry_id TEXT NOT NULL,
+    drive TEXT NOT NULL,
+    path TEXT NOT NULL,
+    content_id TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL,
+    mtime_ns TEXT NOT NULL,
+    inode TEXT NOT NULL,
+    PRIMARY KEY (server, domain, entry_id)
+);
 ";
+
+/// One `seen` row (119.2): the file in a drive's folder whose bytes this
+/// device last knew to be `content_id`, where it was and its identity then.
+/// Write-back compares the disk with it: an unchanged identity is not read
+/// again, a different one is looked at, and a missing file is a candidate
+/// delete or move.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Seen {
+    /// The entry the file is.
+    pub entry_id: String,
+    /// Its drive.
+    pub drive: String,
+    /// Drive-relative path where it was.
+    pub path: String,
+    /// The bytes it held.
+    pub content_id: String,
+    /// Its size when it held them.
+    pub size: u64,
+    /// Its mtime (ns since the epoch) when it held them.
+    pub mtime_ns: i128,
+    /// Its inode when it held them.
+    pub inode: u64,
+}
 
 /// One `materialized` row.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -214,17 +249,133 @@ impl LocalStore {
             params![&self.server, &self.domain],
         )
         .map_err(db_err)?;
-        tx.execute(
-            "DELETE FROM pending WHERE server = ?1 AND domain = ?2",
-            params![&self.server, &self.domain],
-        )
-        .map_err(db_err)?;
+        for table in ["pending", "seen"] {
+            tx.execute(
+                &format!("DELETE FROM {table} WHERE server = ?1 AND domain = ?2"),
+                params![&self.server, &self.domain],
+            )
+            .map_err(db_err)?;
+        }
         tx.execute(
             "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
             params![self.left_key(), &self.domain],
         )
         .map_err(db_err)?;
         tx.commit().map_err(db_err)
+    }
+
+    /// The `seen` row of `entry_id`, if any.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilesError::Storage`] on SQLite failure.
+    pub fn seen(&self, entry_id: &str) -> Result<Option<Seen>, FilesError> {
+        let conn = self.conn();
+        conn.query_row(
+            "SELECT entry_id, drive, path, content_id, size_bytes, mtime_ns, inode FROM seen \
+             WHERE server = ?1 AND domain = ?2 AND entry_id = ?3",
+            params![&self.server, &self.domain, entry_id],
+            map_seen,
+        )
+        .optional()
+        .map_err(db_err)
+    }
+
+    /// Every `seen` row of `drive`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilesError::Storage`] on SQLite failure.
+    pub fn seen_in(&self, drive: &str) -> Result<Vec<Seen>, FilesError> {
+        let conn = self.conn();
+        let mut stmt = conn
+            .prepare(
+                "SELECT entry_id, drive, path, content_id, size_bytes, mtime_ns, inode FROM seen \
+                 WHERE server = ?1 AND domain = ?2 AND drive = ?3 ORDER BY path",
+            )
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map(params![&self.server, &self.domain, drive], map_seen)
+            .map_err(db_err)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(db_err)
+    }
+
+    /// Insert or replace `seen`'s row.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilesError::Storage`] on SQLite failure.
+    pub fn set_seen(&self, seen: &Seen) -> Result<(), FilesError> {
+        let size = u64_to_i64(seen.size)?;
+        let conn = self.conn();
+        conn.execute(
+            "INSERT OR REPLACE INTO seen \
+             (server, domain, entry_id, drive, path, content_id, size_bytes, mtime_ns, inode) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                &self.server,
+                &self.domain,
+                &seen.entry_id,
+                &seen.drive,
+                &seen.path,
+                &seen.content_id,
+                size,
+                seen.mtime_ns.to_string(),
+                seen.inode.to_string(),
+            ],
+        )
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    /// Delete `entry_id`'s `seen` row.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilesError::Storage`] on SQLite failure.
+    pub fn forget_seen(&self, entry_id: &str) -> Result<(), FilesError> {
+        let conn = self.conn();
+        conn.execute(
+            "DELETE FROM seen WHERE server = ?1 AND domain = ?2 AND entry_id = ?3",
+            params![&self.server, &self.domain, entry_id],
+        )
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    /// The volume id `drive`'s folder is bound to (119.2, AD-48), if any.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilesError::Storage`] on SQLite failure.
+    pub fn volume(&self, drive: &str) -> Result<Option<String>, FilesError> {
+        let conn = self.conn();
+        conn.query_row(
+            "SELECT value FROM meta WHERE key = ?1",
+            params![self.volume_key(drive)],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(db_err)
+    }
+
+    /// Bind `drive`'s folder to volume `volume_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilesError::Storage`] on SQLite failure.
+    pub fn set_volume(&self, drive: &str, volume_id: &str) -> Result<(), FilesError> {
+        let conn = self.conn();
+        conn.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+            params![self.volume_key(drive), volume_id],
+        )
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    fn volume_key(&self, drive: &str) -> String {
+        format!("volume:{}:{}:{drive}", self.server, self.domain)
     }
 
     /// Clear the domain-left marker on rejoin; returns whether a marker was removed.
@@ -774,6 +925,28 @@ fn map_pending_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<PendingRow> {
         content_id: r.get(5)?,
         uploaded_at_ms: r.get(6)?,
         outcome: r.get(7)?,
+    })
+}
+
+fn map_seen(r: &rusqlite::Row<'_>) -> rusqlite::Result<Seen> {
+    let size: i64 = r.get(4)?;
+    let mtime: String = r.get(5)?;
+    let inode: String = r.get(6)?;
+    let bad = |column: usize| {
+        rusqlite::Error::FromSqlConversionFailure(
+            column,
+            rusqlite::types::Type::Text,
+            "seen identity".into(),
+        )
+    };
+    Ok(Seen {
+        entry_id: r.get(0)?,
+        drive: r.get(1)?,
+        path: r.get(2)?,
+        content_id: r.get(3)?,
+        size: u64::try_from(size).map_err(|_| bad(4))?,
+        mtime_ns: mtime.parse().map_err(|_| bad(5))?,
+        inode: inode.parse().map_err(|_| bad(6))?,
     })
 }
 

@@ -709,6 +709,7 @@ describe("Files on the phone — a fenced drive's read-only root (118.4, AC6)", 
         pinned: 0,
         warning: null,
         error: null,
+        writeBack: null,
       },
     }));
   }

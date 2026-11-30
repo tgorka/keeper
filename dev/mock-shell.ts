@@ -11965,6 +11965,43 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
         pinned: MOCK_FILES_LOCAL.pinned.size,
         warning: null,
         error: null,
+        // Write-back's card lines (119.2), as the shell fills them in.
+        writeBack: {
+          domain: "tgdrive",
+          drive: "tgdrive",
+          warning: null,
+          error: null,
+          problems: [
+            {
+              path: "bad\uFFFD.txt",
+              escaped: "bad\\xff.txt",
+              problem: "unspellable",
+              sentence:
+                "This name is not text, so the drive cannot name it. The file stays here; rename it to send it.",
+            },
+            {
+              path: "Notes.txt",
+              escaped: null,
+              problem: "caseCollision",
+              sentence:
+                "Another name here differs from this one only in capitals, and a Mac keeps only one of them. The file stays here; you must rename one of them.",
+            },
+            {
+              path: "plan.md",
+              escaped: null,
+              problem: "waitingForNetwork",
+              sentence:
+                "Waiting for the network. It stays here and goes up when keeper is back online.",
+            },
+          ],
+          settling: ["recording.m4a"],
+          uploading: {
+            path: "video.mov",
+            done: 1_610_612_736,
+            total: 6_442_450_944,
+            sentence: "Uploading.",
+          },
+        },
       },
     };
   },
