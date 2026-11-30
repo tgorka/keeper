@@ -611,3 +611,117 @@ fn a_setting_edited_again_while_its_record_is_written_stays_noted() {
     );
     assert!(moved::changed(&table, ACCOUNT).is_empty());
 }
+
+/// Fix round 3, High 1 (the closure's probe, turned): a reinstall whose
+/// first sync restored from the repository (its person's domain not known
+/// yet, or its unit not pulled) is marked restored before its move. At the
+/// move its first restore is decided from the record it adopted, so the
+/// drive-role record newer than the frozen device file is kept and restored,
+/// never pruned. An install on its own record that restored stays restored.
+#[test]
+fn an_install_marked_restored_before_its_move_keeps_and_restores_its_newer_role_record() {
+    let hub = Hub::new();
+    let original = "01JMACINSTALL0000000000000";
+    let (old, old_id, old_replica) = linked(&hub, "mac.1", &this(original, "mac", Some(MACHINE)));
+    assert!(
+        !moved::first_restore(true, original, &old_id),
+        "an install on its own record that restored does not restore again"
+    );
+    // Added on the moved device after its move: only its role record names it.
+    let mut drive = toml::Table::new();
+    for (k, v) in [
+        ("remote_url", "https://git.example.org/t/later.git"),
+        ("branch", "main"),
+        ("name", "later"),
+        ("local_path", "/Users/t/later"),
+    ] {
+        drive.insert(k.to_owned(), toml::Value::String(v.to_owned()));
+    }
+    let roles = moved::role_values(&[drive]);
+    let key = roles.keys().next().expect("key").clone();
+    moved::converge(
+        &old,
+        &Device::Device(old_id.clone()),
+        "roles:drive:",
+        &roles,
+        2_000,
+    )
+    .expect("role record");
+    old_replica.sync_now();
+    let row = format!("{old_id}/{key}");
+    assert!(server_value(&hub, &row).is_some());
+
+    // The reinstall: its first converge cannot bind, so the repository path
+    // restores it from the frozen file and sets the mark.
+    let install = "01JMACREINSTALL00000000000";
+    let (source, replica) = hub.source("ana", "ana", "mac.2");
+    let me = this(install, "mac", Some(MACHINE));
+    assert!(moved::link(source.clone(), &me, 5_000)
+        .expect("subscribe")
+        .is_none());
+    let table = Observed::default();
+    table
+        .set_applied(&restore::marker(ACCOUNT), "1")
+        .expect("the repository path's mark");
+    replica.sync_now();
+
+    // The move: bound to the adopted record, its first restore all the same.
+    let (settings, bound) = moved::link(source, &me, 6_000)
+        .expect("bind")
+        .expect("granted");
+    assert_eq!(bound.device_id, old_id);
+    let restored = table.get(&restore::marker(ACCOUNT)).is_some();
+    assert!(
+        moved::first_restore(restored, install, &bound.device_id),
+        "a reinstall that adopted a record restores from it at its move"
+    );
+
+    // As the shell does on a first restore: what waits to be restored takes
+    // this device's role records, and step 1b converges the roles to the
+    // drives that are here or wait. The newer record stays.
+    let waiting: Vec<toml::Table> = moved::device_roles(&settings)
+        .expect("roles")
+        .iter()
+        .map(|(_, value)| serde_json::from_str(value).expect("a drive table"))
+        .collect();
+    let (_, removed) = moved::converge(
+        &settings,
+        &Device::Device(bound.device_id),
+        "roles:drive:",
+        &moved::role_values(&waiting),
+        7_000,
+    )
+    .expect("converge");
+    replica.sync_now();
+    assert_eq!(removed, 0);
+    assert!(
+        server_value(&hub, &row).is_some(),
+        "the newer role record is kept, its drive waits to be restored"
+    );
+}
+
+/// Fix round 3, High 1 and note 1: a device whose person's domain is known
+/// and that has not moved yet takes neither its first restore nor a push
+/// from converge's repository step; its move does both. Once moved, never.
+#[test]
+fn a_device_that_will_move_neither_restores_from_nor_pushes_to_the_repository() {
+    let t = Observed::default();
+    assert!(
+        move_once::syncs_repository(&t, ACCOUNT, false),
+        "no domain known: the repository is still its settings"
+    );
+    assert!(
+        !move_once::syncs_repository(&t, ACCOUNT, true),
+        "a domain is known and it has not moved: it will move, so no repository restore or push"
+    );
+    t.set_applied(&move_once::marker(ACCOUNT), "1")
+        .expect("mark");
+    assert!(
+        !move_once::syncs_repository(&t, ACCOUNT, false),
+        "once moved, no repository sync even when no domain is known"
+    );
+    assert!(
+        !move_once::syncs_repository(&t, ACCOUNT, true),
+        "once moved, no repository sync"
+    );
+}

@@ -69,6 +69,24 @@ pub fn has_moved(table: &dyn Table, account_id: &str) -> bool {
     table.get(&marker(account_id)).is_some()
 }
 
+/// Whether this device's sync still restores from and writes the person's
+/// settings to the config repository (keeper's converge step 6b).
+///
+/// Never once moved. Nor while the person's personal domain is known here
+/// and this device has not moved yet: it is going to move, and the move
+/// both restores it and carries its unpushed changes. A first restore taken
+/// from the frozen `device.<name>.toml` would mark the install restored, so
+/// its move would skip the drive-role records newer than that file and then
+/// prune them (H2). A change pushed to the repository is no longer this
+/// device's own at its move (`local` equals `base`), so a record an earlier
+/// move wrote keeps the older value, and a moved device's bridge may stop
+/// before it saw the push. Unpushed, the change moves as this device's
+/// (D-26), however many syncs the move keeps failing.
+#[must_use]
+pub fn syncs_repository(table: &dyn Table, account_id: &str, personal_domain: bool) -> bool {
+    !personal_domain && !has_moved(table, account_id)
+}
+
 /// The record writer as the move's [`Sink`]: each value written through
 /// [`Settings::write`] in the table's spelling ([`Translate::coerce`]; the
 /// repository's values are already portable), the marker in the device's

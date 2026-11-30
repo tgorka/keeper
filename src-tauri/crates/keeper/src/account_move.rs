@@ -55,6 +55,15 @@ pub(crate) fn has_moved(data_dir: &Path, account_id: &str) -> bool {
     move_once::has_moved(&RecordTable { data_dir }, account_id)
 }
 
+/// Whether converge's step 6b still restores from and pushes to the
+/// repository: only while no personal domain is known here and this device
+/// has not moved (`move_once::syncs_repository`). A device that will move
+/// takes both from its move.
+pub(crate) fn syncs_repository(data_dir: &Path, account_id: &str) -> bool {
+    let personal_domain = crate::hq_ipc::service().is_some_and(|hq| personal(&hq).is_some());
+    move_once::syncs_repository(&RecordTable { data_dir }, account_id, personal_domain)
+}
+
 /// A synced setting changed on this device (the settings observer): once
 /// moved, it is noted in the device's own table until the next sync writes
 /// it as its record (AC3), so neither a quit nor an unreachable server
@@ -107,6 +116,8 @@ struct Linked {
     domain: String,
     settings: Settings,
     device_id: String,
+    /// This install's own id, which a reinstall's adopted record does not hold.
+    install_id: String,
 }
 
 fn link(hq: &Hq, data_dir: &Path, account_id: &str, sub: &str, slug: &str) -> Option<Linked> {
@@ -136,6 +147,7 @@ fn link(hq: &Hq, data_dir: &Path, account_id: &str, sub: &str, slug: &str) -> Op
         domain,
         settings,
         device_id: bound.device_id,
+        install_id: this.device_id,
     })
 }
 
@@ -548,13 +560,14 @@ pub(crate) fn step(
         // Read before the restore applies the records over the table: an
         // unpushed change here is this device's own, and wins (D-26).
         let (local, base) = local_and_base(data_dir, &catalog, account_id);
-        // A first restore of this install (a reinstall, or a new device)
-        // keeps what its drives come back from before the record restore
-        // marks it restored; that mark is then taken back, and converge's
-        // restore makes the drives and sets it (H2). Until it did, nothing
-        // this device lacks is pruned from the records.
+        // A first restore of this install (a new device, or a reinstall
+        // that adopted its record, whatever the repository restored here
+        // before) keeps what its drives come back from before the record
+        // restore marks it restored; that mark is then taken back, and
+        // converge's restore makes the drives and sets it (H2). Until it
+        // did, nothing this device lacks is pruned from the records.
         let first = match registry::get_account_restored(data_dir, account_id) {
-            Ok(restored) => !restored,
+            Ok(restored) => moved::first_restore(restored, &linked.install_id, &linked.device_id),
             Err(error) => {
                 tracing::warn!(%error, "move: whether this install restored does not read");
                 return None;

@@ -1843,14 +1843,16 @@ async fn converge(
     };
     let problem = step_problem(AccountStep::Publish, &d.id, problem);
     at_step(AccountStep::Settings);
-    let settings_problem = if moved {
-        None
-    } else {
+    // A device that will move (its person's domain is known) neither
+    // restores from nor pushes to the repository: its move does both.
+    let settings_problem = if crate::account_move::syncs_repository(&data_dir, &d.id) {
         step_problem(
             AccountStep::Settings,
             &d.id,
             sync_settings(Arc::clone(&platform), &leg, &mut auth, &identity, &device).await,
         )
+    } else {
+        None
     };
     let problem = problem.or(settings_problem);
 

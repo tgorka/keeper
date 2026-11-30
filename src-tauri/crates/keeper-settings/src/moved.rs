@@ -181,6 +181,20 @@ pub fn device_roles(settings: &Settings) -> Result<Vec<(String, String)>, Settin
     Ok(roles)
 }
 
+/// Whether this install's move is its first restore (H2), decided at the
+/// move from the record it bound: it never restored, or that record holds
+/// another id than this install's own (`bound_id` against `install_id`) —
+/// a reinstall that adopted an earlier install's record. That install
+/// stopped writing the repository at its move, so its drive-role records
+/// are newer than the device file the repository froze; whatever the
+/// repository restored here before (an install that synced before its
+/// person's domain was known), the move restores from them, or they would
+/// be neither restored nor kept.
+#[must_use]
+pub fn first_restore(restored: bool, install_id: &str, bound_id: &str) -> bool {
+    !restored || bound_id != install_id
+}
+
 /// Write locally noted changes, reconcile records, and apply remote settings to `table`.
 ///
 /// Noted changes are written before any record is applied, so an apply never overwrites one.
