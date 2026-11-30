@@ -8,6 +8,7 @@
  */
 import { useStore } from "zustand";
 import { createStore } from "zustand/vanilla";
+import type { PrimaryView } from "@/lib/ipc/gen/PrimaryView";
 
 /**
  * Which primary window the shell renders: the Unified Inbox, the Archive, the
@@ -43,21 +44,12 @@ import { createStore } from "zustand/vanilla";
  *
  * "agents" is the third chat-list window: the rooms agents speak in, kept out
  * of the Inbox so a running agent's stream never buries a person's chats.
+ *
+ * The union is generated from the `app` module's `PrimaryView` enum in
+ * `keeper-app-api` (story 124.1), the ids its view contributions carry, so the
+ * frontend's list and the declared one cannot differ.
  */
-export type PrimaryView =
-  | "inbox"
-  | "archive"
-  | "agents"
-  | "bridges"
-  | "approval"
-  | "recording"
-  | "recordings"
-  | "sync"
-  | "files"
-  | "notes"
-  | "sessions"
-  | "tasks"
-  | "settings";
+export type { PrimaryView };
 
 export interface PrimaryViewState {
   /** The active primary view; defaults to the Unified Inbox. */
