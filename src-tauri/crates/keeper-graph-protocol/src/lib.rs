@@ -37,6 +37,7 @@ pub mod symbol;
 pub mod tag;
 pub mod value;
 pub mod vocabulary;
+pub mod walk;
 pub mod wire;
 pub mod worker;
 
