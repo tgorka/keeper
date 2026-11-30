@@ -690,6 +690,25 @@ pub(crate) fn add_provider(
     Ok(())
 }
 
+/// The record path's restore (story 121.1, D-27): this device's settings,
+/// its offers and its drives' roles from the person's records, once per
+/// install (the device-local `account.<id>.restored` marker), never a pin or
+/// a folder path, and never listening switched on.
+#[allow(dead_code)] // 121.2's move is its first caller
+pub(crate) fn restore_records(
+    settings: &keeper_settings::Settings,
+    data_dir: &Path,
+    catalog: &Catalog,
+    account_id: &str,
+) -> Result<keeper_settings::restore::Restored, keeper_settings::SettingsError> {
+    keeper_settings::restore::restore(
+        settings,
+        &account_settings::RecordTable { data_dir },
+        &account_settings::RecordCatalog(catalog),
+        account_id,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

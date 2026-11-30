@@ -1031,6 +1031,9 @@ enum Command {
     },
     Presence(String, Reply<Vec<Peer>>),
     Commit(Vec<BlobBody>, Vec<Mutation>, Reply<String>),
+    /// [`Command::Commit`], then set the refusals of the earlier commits
+    /// aside by it.
+    CommitSuperseding(Vec<BlobBody>, Vec<Mutation>, Vec<String>, Reply<String>),
     Fetch(String, Reply<Vec<u8>>),
     CachedBlob(String, Reply<Vec<u8>>),
     CacheBytes(Reply<u64>),
@@ -1282,12 +1285,7 @@ impl Owner {
                     self.dirty = true;
                     // Before the reply, so before any round can journal
                     // a refusal of theirs beside this commit.
-                    if !earlier.is_empty() {
-                        if let Err(error) = self.supersede(earlier, commit) {
-                            tracing::warn!(database = %self.database, %error, "an earlier write's refusal was not set aside");
-                        }
-                        self.prune_refusals();
-                    }
+                    self.set_aside(earlier, commit);
                 }
                 let _ = reply.send(outcome);
             }
@@ -1348,8 +1346,15 @@ impl Owner {
                 let _ = reply.send(Ok(peers));
             }
             Command::Commit(blobs, ops, reply) => {
+                self.handle(Command::CommitSuperseding(blobs, ops, Vec::new(), reply));
+            }
+            Command::CommitSuperseding(blobs, ops, earlier, reply) => {
                 let outcome = self.commit_with_blobs(&blobs, ops);
-                self.dirty |= outcome.is_ok();
+                if let Ok(commit) = &outcome {
+                    self.dirty = true;
+                    // As for `Mutate`: before the reply, so before any round.
+                    self.set_aside(earlier, commit);
+                }
                 let _ = reply.send(outcome);
                 self.enforce_cache();
             }
@@ -1792,6 +1797,18 @@ impl Owner {
         outcome
     }
 
+    /// Set the refusals of `earlier` aside by `commit`, just written; a
+    /// failure is logged, since the write itself was made.
+    fn set_aside(&mut self, earlier: Vec<String>, commit: &str) {
+        if earlier.is_empty() {
+            return;
+        }
+        if let Err(error) = self.supersede(earlier, commit) {
+            tracing::warn!(database = %self.database, %error, "an earlier write's refusal was not set aside");
+        }
+        self.prune_refusals();
+    }
+
     fn resolve_superseded(
         &mut self,
         commit: String,
@@ -2228,6 +2245,16 @@ impl Replica for SyncularReplica {
     ) -> Result<String, ReplicaError> {
         let ops = ops.into_iter().map(mutation).collect();
         self.ask(|reply| Command::Commit(blobs, ops, reply))
+    }
+
+    fn commit_with_blobs_superseding(
+        &self,
+        blobs: Vec<BlobBody>,
+        ops: Vec<RowOp>,
+        earlier: Vec<String>,
+    ) -> Result<String, ReplicaError> {
+        let ops = ops.into_iter().map(mutation).collect();
+        self.ask(|reply| Command::CommitSuperseding(blobs, ops, earlier, reply))
     }
 
     fn fetch_blob(&self, blob: &str) -> Result<Vec<u8>, ReplicaError> {
@@ -3489,6 +3516,41 @@ pub(crate) mod tests {
             .expect("journalled");
         assert!(!stands(&outcome), "the older refusal stands: {outcome:?}");
         assert!(owner.superseded_waiting.lock().expect("held").is_empty());
+        owner.stop();
+    }
+
+    /// A commit with blobs sets earlier commits aside in its own step too
+    /// (121.1): a settings value over the inline bound is written that way,
+    /// and the row's earlier refusal must not stand beside it.
+    #[test]
+    fn a_commit_with_blobs_sets_the_earlier_ones_aside_in_its_step() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let spec = local(dir.path().join("alpha.sqlite"));
+        let (wake, _woken) = mpsc::channel();
+        let mut owner = Owner::open(&spec, Arc::new(AtomicBool::new(false)), wake).expect("opens");
+        let older: String = ask(&mut owner, |reply| {
+            Command::Mutate(vec![mutation(prefs_row("ana/nixie"))], Vec::new(), reply)
+        });
+        let bytes = [7u8; 32];
+        let newer: String = ask(&mut owner, |reply| {
+            Command::CommitSuperseding(
+                vec![body(&bytes)],
+                vec![mutation(message("m-1")), attachment("a-1", "m-1", &bytes)],
+                vec![older.clone()],
+                reply,
+            )
+        });
+        assert_eq!(
+            owner.superseded_waiting.lock().expect("held").get(&older),
+            Some(&newer),
+            "the older commit is not set aside when the blob commit's step ends"
+        );
+        refused_by_a_round(&spec.path, &older);
+        owner.settle_superseded();
+        let outcome = outcome_of(&owner.client, &older)
+            .expect("reads")
+            .expect("journalled");
+        assert!(!stands(&outcome), "the older refusal stands: {outcome:?}");
         owner.stop();
     }
 

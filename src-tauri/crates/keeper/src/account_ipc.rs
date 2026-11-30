@@ -577,6 +577,28 @@ fn machine_fingerprint(sub: &str) -> Option<String> {
     OS_MACHINE_ID.as_deref().map(|id| fingerprint(id, sub))
 }
 
+/// This install as its `settings_devices` record names it (story 121.1,
+/// D-27): `device_id` is `sync.db`'s device ULID, minted only where no row
+/// exists (`crate::ipc`'s `device_ulid`); the fingerprint is the one computed
+/// here for the config repository, never the host name.
+#[allow(dead_code)] // 121.2's move is its first caller
+pub(crate) fn record_device(
+    device_id: String,
+    sub: &str,
+    name: &str,
+    class: &str,
+    version: &str,
+) -> keeper_settings::device::ThisDevice {
+    keeper_settings::device::ThisDevice {
+        device_id,
+        name: name.to_owned(),
+        class: class.to_owned(),
+        platform: std::env::consts::OS.to_owned(),
+        version: version.to_owned(),
+        machine: machine_fingerprint(sub),
+    }
+}
+
 /// The OS's machine id, read once per process: it cannot change while
 /// keeper runs, and reading it spawns a process on macOS and Windows.
 static OS_MACHINE_ID: LazyLock<Option<String>> = LazyLock::new(os_machine_id);

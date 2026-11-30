@@ -516,6 +516,24 @@ pub trait Replica: Send + Sync {
         blobs: Vec<BlobBody>,
         ops: Vec<RowOp>,
     ) -> Result<String, ReplicaError>;
+    /// [`Replica::commit_with_blobs`], and set the refusals of `earlier` aside
+    /// by the new commit in the same step, as [`Replica::mutate_superseding`]
+    /// does. A replica that cannot set them aside refuses a non-empty
+    /// `earlier` rather than leave a refusal standing beside the commit.
+    fn commit_with_blobs_superseding(
+        &self,
+        blobs: Vec<BlobBody>,
+        ops: Vec<RowOp>,
+        earlier: Vec<String>,
+    ) -> Result<String, ReplicaError> {
+        if earlier.is_empty() {
+            self.commit_with_blobs(blobs, ops)
+        } else {
+            Err(ReplicaError::Client(
+                "this replica cannot set earlier writes aside by a commit with blobs".to_owned(),
+            ))
+        }
+    }
     /// A blob's bytes, from the cache or, while the replica syncs, its server.
     fn fetch_blob(&self, blob: &str) -> Result<Vec<u8>, ReplicaError>;
     /// A locally cached body only. Must never fetch on a miss.
