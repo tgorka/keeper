@@ -20,7 +20,9 @@
 //!   path through the blob port's download.
 //! - [`move_once`]: a device's one-time move of its part of the
 //!   organisation's config repository into settings records (story 121.2),
-//!   written through a [`move_once::Sink`] the record writer implements.
+//!   written through a [`move_once::Sink`] the record writer implements;
+//!   [`moved`] is what a moved device does on every sync after it, and
+//!   [`bridge`] what it takes from devices still writing the repository.
 //!
 //! An implementation (DF/AD-2/3): it depends on the settings contract, the
 //! ports and the path leaf only. What only the shell can see — the device's
@@ -36,6 +38,7 @@ pub mod bridge;
 pub mod device;
 pub mod models;
 pub mod move_once;
+pub mod moved;
 pub mod records;
 pub mod restore;
 pub mod seed;
@@ -58,6 +61,13 @@ pub struct Me {
 pub trait Table {
     fn get(&self, key: &str) -> Option<String>;
     fn set(&self, key: &str, value: &str) -> Result<(), String>;
+    /// A value a record applies here: written as [`Table::set`] writes,
+    /// but never heard as a change this device made (the shell writes it
+    /// with its settings observer silenced). Otherwise a record applied and
+    /// then changed elsewhere would be written back over the newer value.
+    fn set_applied(&self, key: &str, value: &str) -> Result<(), String> {
+        self.set(key, value)
+    }
     fn remove(&self, key: &str) -> Result<(), String>;
     /// Every row, by key.
     fn rows(&self) -> BTreeMap<String, String>;
@@ -125,6 +135,10 @@ pub enum SettingsError {
     /// A row does not read as its table's.
     #[error("a settings row does not read: {0}")]
     Malformed(String),
+    /// This install's own device id (an install with no `sync.db`) could
+    /// not be read or created.
+    #[error("this install's device id: {0}")]
+    LocalId(String),
 }
 
 impl From<Refusal> for SettingsError {

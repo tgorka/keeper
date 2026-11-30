@@ -24,6 +24,8 @@ hex = { workspace = true }
 thiserror = { workspace = true }
 toml = { workspace = true }
 tempfile = { workspace = true }
+# The device id an install with no `sync.db` mints once (`moved::local_id`).
+ulid = { workspace = true }
 
 [dev-dependencies]
 keeper-testkit = { path = "../keeper-testkit" }

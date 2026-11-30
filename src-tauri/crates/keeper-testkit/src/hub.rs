@@ -36,6 +36,9 @@ struct Server {
     rows: BTreeMap<(String, String), (Map<String, Value>, i64)>,
     blobs: BTreeMap<String, Vec<u8>>,
     seq: i64,
+    /// Hold `settings_values` writes to the settings contract
+    /// ([`Hub::checking_settings`]).
+    settings_checks: bool,
 }
 
 /// In-memory sync server connecting multiple replicas of one domain.
@@ -55,6 +58,19 @@ impl Hub {
     pub fn new() -> Self {
         Self {
             server: Arc::new(Mutex::new(Server::default())),
+        }
+    }
+
+    /// A hub whose server refuses a `settings_values` write the settings
+    /// contract refuses (`check_value_write`), as keeper-hq's server does:
+    /// above all, a device-keyed record from a client its `settings_devices`
+    /// record does not bind.
+    pub fn checking_settings() -> Self {
+        Self {
+            server: Arc::new(Mutex::new(Server {
+                settings_checks: true,
+                ..Server::default()
+            })),
         }
     }
 
@@ -241,6 +257,93 @@ fn validate_ops(ops: &[RowOp]) -> Result<(), ReplicaError> {
         }
     }
     Ok(())
+}
+
+/// The settings contract's refusal of a commit, on a hub that checks
+/// ([`Hub::checking_settings`]): each `settings_values` op is held to
+/// `check_value_write` as the person's own write in their personal domain,
+/// against the server's `settings_devices` row its device names.
+fn settings_refusal(server: &Server, client: &str, ops: &[RowOp]) -> Option<Rejection> {
+    use keeper_settings_api::limits;
+    use keeper_settings_api::travel::Travel;
+    use keeper_settings_api::write::{
+        check_value_write, Bound, Domain, DomainKind, Op, ValueRow, Writer, WriterKind,
+    };
+
+    if !server.settings_checks {
+        return None;
+    }
+    let text = |row: &Map<String, Value>, column: &str| {
+        row.get(column)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let travel = Travel::contract();
+    let limits = limits();
+    for op in ops {
+        if op_table(op) != "settings_values" {
+            continue;
+        }
+        let (kind, values) = match op {
+            RowOp::Upsert { values, .. } | RowOp::Patch { values, .. } => (Op::Upsert, values),
+            RowOp::Delete { row_id, .. } => {
+                let Some((values, _)) = server
+                    .rows
+                    .get(&("settings_values".to_owned(), row_id.clone()))
+                else {
+                    continue;
+                };
+                (Op::Delete, values)
+            }
+        };
+        let row = ValueRow {
+            id: text(values, "id"),
+            owner_actor: text(values, "owner_actor"),
+            device: text(values, "device"),
+            key: text(values, "key"),
+            value: values
+                .get("value")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            value_blob: values.get("value_blob").is_some_and(|v| !v.is_null()),
+        };
+        let writer = Writer {
+            kind: WriterKind::Person,
+            actor: row.owner_actor.clone(),
+            client: client.to_owned(),
+        };
+        let domain = Domain {
+            kind: DomainKind::Personal,
+            owner_actor: Some(row.owner_actor.clone()),
+        };
+        let bound = (row.device != "*")
+            .then(|| {
+                server
+                    .rows
+                    .get(&("settings_devices".to_owned(), row.device.clone()))
+            })
+            .flatten()
+            .map(|(device, _)| Bound {
+                owner_actor: text(device, "owner_actor"),
+                client_id: text(device, "client_id"),
+            });
+        if let Err(refusal) = check_value_write(
+            &travel,
+            &limits,
+            &writer,
+            &domain,
+            kind,
+            &row,
+            bound.as_ref(),
+        ) {
+            return Some(Rejection::new(
+                refusal.code(),
+                "refused by the settings contract",
+            ));
+        }
+    }
+    None
 }
 
 fn extract_table(sql: &str) -> Result<&str, ReplicaError> {
@@ -588,6 +691,21 @@ impl Replica for HubReplica {
                                     CONFLICT,
                                     "the row changed on the server",
                                 ),
+                                rows,
+                            },
+                        );
+                    }
+                    continue;
+                }
+
+                if let Some(rejection) = settings_refusal(&server, &self.client, &ops) {
+                    if !local.set_aside.contains(&commit_id) {
+                        let rows = ops.iter().map(op_refused_row).collect();
+                        local.refused.insert(
+                            0,
+                            RefusedCommit {
+                                commit_id,
+                                rejection,
                                 rows,
                             },
                         );

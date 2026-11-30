@@ -12,22 +12,9 @@
 //! marker alone: once set, [`has_moved`] stops every commit this device
 //! would make to the repository (`account_ipc`'s converge, *Send log now*).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::{Arc, Mutex, PoisonError};
-
-/// Synced keys changed on this device since the last sync (the settings
-/// observer notes them). A moved device writes each as its record.
-static CHANGED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
-
-/// A synced setting changed on this device: once moved, the next sync
-/// writes it as a record (AC3), never as a repository commit.
-pub(crate) fn note_changed(key: &str) {
-    CHANGED
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .insert(key.to_owned());
-}
+use std::sync::Arc;
 
 use keeper_accounts_api::{DomainKind, FilesWrites};
 use keeper_core::hq::Hq;
@@ -40,15 +27,17 @@ use keeper_core::registry;
 use keeper_files::log::{LogSent, LogWait};
 use keeper_files::readonly::Writes;
 use keeper_settings::move_once::{self, Input, Records};
-use keeper_settings::{bridge, Settings};
-use keeper_settings_api::record::OfferKind;
+use keeper_settings::{bridge, device, moved, Settings};
+use keeper_settings_api::record::{Device, OfferKind};
 use keeper_settings_api::travel::Travel;
 
-use crate::account_settings::{RecordCatalog, RecordTable};
+use crate::account_ipc::{manifest_base, DRIVES_MANIFEST, MATRIX_MANIFEST, PROVIDERS_MANIFEST};
+use crate::account_settings::{Mine, RecordCatalog, RecordTable};
 
 /// The first keeper release that moves. A device whose record in
-/// `<login>/devices/` names an older one (or none) still writes the
-/// repository: the bridge runs while one is left.
+/// `<login>/devices/` names an older one (or none), and that has no
+/// `settings_devices` record, still writes the repository: the bridge runs
+/// while one is left.
 const FIRST_MOVING: &str = "0.13.0";
 
 fn now_ms() -> i64 {
@@ -63,6 +52,87 @@ fn now_ms() -> i64 {
 /// commits nothing more there.
 pub(crate) fn has_moved(data_dir: &Path, account_id: &str) -> bool {
     move_once::has_moved(&RecordTable { data_dir }, account_id)
+}
+
+/// A synced setting changed on this device (the settings observer): once
+/// moved, it is noted in the device's own table until the next sync writes
+/// it as its record (AC3), so neither a quit nor an unreachable server
+/// loses it. Before the move, the move itself takes the unpushed values.
+pub(crate) fn note_changed(data_dir: &Path, account_id: &str, key: &str) {
+    if !has_moved(data_dir, account_id) {
+        return;
+    }
+    if let Err(error) = moved::note_changed(&RecordTable { data_dir }, account_id, key) {
+        tracing::warn!(%error, %key, "move: a changed setting was not noted; it travels on its next change");
+    }
+}
+
+/// The device-local key holding the device id this install's
+/// `settings_devices` record holds (which a reinstall adopts, so it may not
+/// be this install's own id).
+fn bound_key(account_id: &str) -> String {
+    format!("account.{account_id}.device_id")
+}
+
+/// The device id this install's record holds, as the last bind kept it.
+fn bound_id(data_dir: &Path, account_id: &str) -> Option<String> {
+    let key = bound_key(account_id);
+    registry::stored_settings(data_dir, &[key.as_str()])
+        .ok()
+        .and_then(|mut rows| rows.remove(&key))
+}
+
+/// This install's own device id: `sync.db`'s device ULID on a desktop.
+#[cfg(desktop)]
+fn install_id(data_dir: &Path) -> Option<String> {
+    crate::ipc::device_ulid(data_dir)
+        .inspect_err(|error| tracing::warn!(?error, "move: this device's id does not read"))
+        .ok()
+}
+
+/// This install's own device id where there is no `sync.db` (iOS,
+/// Android): one ULID created once in the app's data, which never travels.
+#[cfg(not(desktop))]
+fn install_id(data_dir: &Path) -> Option<String> {
+    moved::local_id(data_dir)
+        .inspect_err(|error| tracing::warn!(%error, "move: this device's id does not read"))
+        .ok()
+}
+
+/// This install, linked to the person's personal domain and bound to its
+/// `settings_devices` record (D-27): every device-keyed record it writes,
+/// and its log's name, use the id that record holds.
+struct Linked {
+    domain: String,
+    settings: Settings,
+    device_id: String,
+}
+
+fn link(hq: &Hq, data_dir: &Path, account_id: &str, sub: &str, slug: &str) -> Option<Linked> {
+    let (domain, _) = personal(hq)?;
+    let source = hq.domain_link(&domain)?.source;
+    let this = crate::account_ipc::record_device(
+        install_id(data_dir)?,
+        sub,
+        slug,
+        crate::account_ipc::device_class().as_str(),
+        crate::account_ipc::KEEPER_VERSION,
+    );
+    let (settings, bound) = moved::link(source, &this, now_ms())
+        .inspect_err(|error| tracing::warn!(%error, "move: this device's record was not bound"))
+        .ok()?;
+    if bound_id(data_dir, account_id).as_deref() != Some(bound.device_id.as_str()) {
+        if let Err(error) =
+            registry::set_setting(data_dir, &bound_key(account_id), &bound.device_id)
+        {
+            tracing::warn!(%error, "move: this device's record id was not kept");
+        }
+    }
+    Some(Linked {
+        domain,
+        settings,
+        device_id: bound.device_id,
+    })
 }
 
 /// The person's personal domain as discovery last said it: its name and its
@@ -128,13 +198,15 @@ fn local_and_base(
     (local, base)
 }
 
-fn read_bridge_base(data_dir: &Path, account_id: &str) -> BTreeMap<String, String> {
+/// The bridge's base as this device kept it; `None` when there is none (or
+/// it does not read), and then the bridge only takes the repository as its
+/// base ([`bridge::step`]).
+fn read_bridge_base(data_dir: &Path, account_id: &str) -> Option<BTreeMap<String, String>> {
     let key = bridge::base_key(account_id);
     registry::stored_settings(data_dir, &[key.as_str()])
         .ok()
         .and_then(|mut rows| rows.remove(&key))
         .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default()
 }
 
 fn write_bridge_base(data_dir: &Path, account_id: &str, base: &BTreeMap<String, String>) {
@@ -149,7 +221,216 @@ fn write_bridge_base(data_dir: &Path, account_id: &str, base: &BTreeMap<String, 
     }
 }
 
-/// Converge's step 5b (blocking): once the clone is fetched, move this
+/// The catalog the records translate through: [`Mine`]'s, which knows this
+/// device's drives, else one without them.
+fn catalog_of(
+    platform: &Arc<dyn Platform>,
+    data_dir: &Path,
+    account_id: &str,
+    mine: Option<&Mine>,
+) -> Option<settings_sync::Catalog> {
+    match mine {
+        Some(mine) => Some(mine.catalog.clone()),
+        None => crate::account_settings::catalog(platform.as_ref(), data_dir, account_id, None)
+            .inspect_err(|error| tracing::warn!(%error, "move: the catalog does not read"))
+            .ok(),
+    }
+}
+
+/// A moved device's record work on every sync (blocking), which needs no
+/// forge: run before the repository is reached, so a device whose forge is
+/// unreachable still writes its records. Its noted changes are written,
+/// then the records applied (never heard as changes of its own), then its
+/// drives, providers, Matrix accounts and drive roles kept as records.
+pub(crate) fn records(
+    platform: &Arc<dyn Platform>,
+    data_dir: &Path,
+    account_id: &str,
+    sub: &str,
+    slug: &str,
+) {
+    let Some(hq) = crate::hq_ipc::service() else {
+        return;
+    };
+    let Some(linked) = link(&hq, data_dir, account_id, sub, slug) else {
+        return;
+    };
+    let mine = crate::account_settings::gather(platform, data_dir, account_id)
+        .inspect_err(|error| tracing::warn!(%error, "move: this device's offers do not read"))
+        .ok();
+    let Some(catalog) = catalog_of(platform, data_dir, account_id, mine.as_ref()) else {
+        return;
+    };
+    let table = RecordTable { data_dir };
+    let tr = RecordCatalog(&catalog);
+    let now = now_ms();
+    let synced = registry::with_observer_suppressed(|| {
+        moved::sync(&linked.settings, &table, &tr, account_id, now)
+    });
+    if let Err(error) = synced {
+        tracing::warn!(%error, "move: this device's records were not synced");
+    }
+    if let Some(mine) = &mine {
+        write_offers(&linked, data_dir, account_id, slug, mine, now);
+    }
+}
+
+/// The person's offer records of one kind with this device's place merged
+/// in by the repository's rule (`merge`: only this device's place in each
+/// entry changes), and a record that does not read kept as it is.
+fn wanted_offers<T: serde::de::DeserializeOwned>(
+    current: &[(String, String)],
+    merged: impl FnOnce(&[T]) -> BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    let mut wanted = merged(&manifest::from_offer_values::<T>(current));
+    for (key, value) in current {
+        if serde_json::from_str::<T>(value).is_err() {
+            wanted.insert(key.clone(), value.clone());
+        }
+    }
+    wanted
+}
+
+/// Converge one kind's records to `wanted`; on success, `mine` becomes
+/// that manifest's base (what this device last wrote, as the repository
+/// sync keeps it).
+fn converge_offers<T: serde::Serialize>(
+    linked: &Linked,
+    data_dir: &Path,
+    account_id: &str,
+    (which, prefix): (&str, &str),
+    wanted: &BTreeMap<String, String>,
+    mine: &[T],
+    now: i64,
+) {
+    match moved::converge(&linked.settings, &Device::Person, prefix, wanted, now) {
+        Ok(_) => {
+            let recorded = serde_json::to_string(mine)
+                .map_err(|error| error.to_string())
+                .and_then(|json| {
+                    registry::set_account_manifest_base(data_dir, account_id, which, &json)
+                        .map_err(|error| error.to_string())
+                });
+            if let Err(error) = recorded {
+                tracing::warn!(%error, which, "move: an offer base was not kept");
+            }
+        }
+        Err(error) => tracing::warn!(%error, which, "move: offers were not written as records"),
+    }
+}
+
+/// The list this device last wrote of one offer kind; `None` when there is
+/// none or it does not read, and then every entry it has counts as changed
+/// here.
+fn offer_base<T: serde::de::DeserializeOwned>(
+    data_dir: &Path,
+    account_id: &str,
+    which: &str,
+) -> Option<Vec<T>> {
+    manifest_base(data_dir, account_id, which)
+        .inspect_err(|error| tracing::warn!(%error, which, "move: an offer base does not read"))
+        .ok()
+        .flatten()
+}
+
+/// This device's drives, providers and Matrix accounts in the person's
+/// offer records, and its drive roles as its `roles:drive` records — what
+/// `sync_settings` wrote to the repository before the move (H3).
+fn write_offers(
+    linked: &Linked,
+    data_dir: &Path,
+    account_id: &str,
+    slug: &str,
+    mine: &Mine,
+    now: i64,
+) {
+    let read = |kind: OfferKind| {
+        linked
+            .settings
+            .offers(kind)
+            .inspect_err(|error| tracing::warn!(%error, "move: offer records do not read"))
+            .ok()
+    };
+    // A list that does not read is left as the records hold it, rather than
+    // this device leaving every entry in it.
+    if let (Some(drives), Some(current)) = (mine.drives.as_deref(), read(OfferKind::Drive)) {
+        let base: Option<Vec<DriveRecord>> = offer_base(data_dir, account_id, DRIVES_MANIFEST);
+        let wanted = wanted_offers(&current, |remote: &[DriveRecord]| {
+            manifest::drive_offer_values(&manifest::merge_drives(
+                remote,
+                drives,
+                base.as_deref(),
+                slug,
+                &[],
+                true,
+            ))
+        });
+        converge_offers(
+            linked,
+            data_dir,
+            account_id,
+            (DRIVES_MANIFEST, "offer:drive:"),
+            &wanted,
+            drives,
+            now,
+        );
+    }
+    if let Some(current) = read(OfferKind::Provider) {
+        let base: Option<Vec<ProviderRecord>> =
+            offer_base(data_dir, account_id, PROVIDERS_MANIFEST);
+        let wanted = wanted_offers(&current, |remote: &[ProviderRecord]| {
+            manifest::provider_offer_values(&manifest::merge_providers(
+                remote,
+                &mine.providers,
+                base.as_deref(),
+                slug,
+                &[],
+                true,
+            ))
+        });
+        converge_offers(
+            linked,
+            data_dir,
+            account_id,
+            (PROVIDERS_MANIFEST, "offer:provider:"),
+            &wanted,
+            &mine.providers,
+            now,
+        );
+    }
+    if let Some(current) = read(OfferKind::Matrix) {
+        let base: Option<Vec<MatrixRecord>> = offer_base(data_dir, account_id, MATRIX_MANIFEST);
+        let wanted = wanted_offers(&current, |remote: &[MatrixRecord]| {
+            manifest::matrix_offer_values(&manifest::merge_matrix(
+                remote,
+                &mine.matrix,
+                base.as_deref(),
+                slug,
+                &[],
+                true,
+            ))
+        });
+        converge_offers(
+            linked,
+            data_dir,
+            account_id,
+            (MATRIX_MANIFEST, "offer:matrix:"),
+            &wanted,
+            &mine.matrix,
+            now,
+        );
+    }
+    if let Some(state) = &mine.device {
+        let roles = moved::role_values(&state.drives);
+        let device = Device::Device(linked.device_id.clone());
+        if let Err(error) = moved::converge(&linked.settings, &device, "roles:drive:", &roles, now)
+        {
+            tracing::warn!(%error, "move: this device's drive roles were not written as records");
+        }
+    }
+}
+
+/// Converge's step 5b (blocking), once the clone is fetched: move this
 /// device's part into the person's domain if it has not moved, then bridge
 /// what older devices still push. `None` when no personal domain is linked
 /// here yet, or the move did not complete (it runs again next sync).
@@ -160,26 +441,25 @@ pub(crate) fn step(
     login: &str,
     slug: &str,
     account_id: &str,
+    sub: &str,
 ) -> Option<MovedFacts> {
     let hq = crate::hq_ipc::service()?;
-    let (domain, _) = personal(&hq)?;
-    let device_id = crate::ipc::device_ulid(data_dir).ok()?;
-    let settings = settings(&hq, &domain, &device_id)?;
-    let catalog = crate::account_settings::catalog(platform.as_ref(), data_dir, account_id, None)
-        .inspect_err(|error| tracing::warn!(%error, "move: the catalog does not read"))
-        .ok()?;
+    let linked = link(&hq, data_dir, account_id, sub, slug)?;
+    let catalog = catalog_of(platform, data_dir, account_id, None)?;
     let table = RecordTable { data_dir };
     let tr = RecordCatalog(&catalog);
     let travel = Travel::contract();
     let now = now_ms();
+    let settings = &linked.settings;
 
     if !move_once::has_moved(&table, account_id) {
         // Read before the restore applies the records over the table: an
         // unpushed change here is this device's own, and wins (D-26).
         let (local, base) = local_and_base(data_dir, &catalog, account_id);
-        if let Err(error) =
-            crate::account_restore::restore_records(&settings, data_dir, &catalog, account_id)
-        {
+        let restored = registry::with_observer_suppressed(|| {
+            crate::account_restore::restore_records(settings, data_dir, &catalog, account_id)
+        });
+        if let Err(error) = restored {
             tracing::warn!(%error, "move: the records could not be restored first");
             return None;
         }
@@ -187,12 +467,12 @@ pub(crate) fn step(
             repo: clone,
             login,
             device_name: slug,
-            device_id: &device_id,
+            device_id: &linked.device_id,
             local: &local,
             base: &base,
         };
         let mut sink = Records {
-            settings: &settings,
+            settings,
             table: &table,
             tr: &tr,
             account_id,
@@ -215,46 +495,53 @@ pub(crate) fn step(
             Ok(seeded) => write_bridge_base(data_dir, account_id, &seeded),
             Err(error) => tracing::warn!(%error, "move: the bridge's base was not read"),
         }
-    } else {
-        let changed = std::mem::take(&mut *CHANGED.lock().unwrap_or_else(PoisonError::into_inner));
-        for key in changed {
-            if let Err(error) = settings.changed(&table, &tr, &key, now) {
-                tracing::warn!(%error, %key, "move: a changed setting was not written as its record");
-            }
+        if let Err(error) = settings.reconcile(now) {
+            tracing::warn!(%error, "move: refused writes were not reconciled");
+        }
+        if let Err(error) = registry::with_observer_suppressed(|| settings.apply(&table, &tr)) {
+            tracing::warn!(%error, "move: the records were not applied");
         }
     }
-    if let Err(error) = settings.reconcile(now) {
-        tracing::warn!(%error, "move: refused writes were not reconciled");
-    }
-    if let Err(error) = settings.apply(&table, &tr) {
-        tracing::warn!(%error, "move: the records were not applied");
-    }
 
+    // A device with a `settings_devices` record moved: never older, for
+    // itself or for the others, whatever its frozen repository file says.
+    let records = settings
+        .source()
+        .map(|source| device::devices(source.replica.as_ref(), &source.actor))
+        .transpose()
+        .inspect_err(|error| tracing::warn!(%error, "move: the device records do not read"))
+        .ok()
+        .flatten()
+        .unwrap_or_default();
     let inventory = bridge::inventory(clone, login, FIRST_MOVING)
         .inspect_err(|error| tracing::warn!(%error, "move: the device inventory does not read"))
         .unwrap_or_default();
-    let mut base = read_bridge_base(data_dir, account_id);
+    let inventory = bridge::moved(inventory, &records);
     let mut sink = Records {
-        settings: &settings,
+        settings,
         table: &table,
         tr: &tr,
         account_id,
         now_ms: now,
     };
-    match bridge::run(clone, login, &inventory, &travel, &mut base, &mut sink) {
-        Ok(report) if !report.written.is_empty() => {
-            tracing::info!(
-                written = report.written.len(),
-                "move: bridged older devices' changes"
-            );
+    let base = read_bridge_base(data_dir, account_id);
+    match bridge::step(clone, login, &inventory, &travel, base, &mut sink) {
+        Ok((report, base)) => {
+            if !report.written.is_empty() {
+                tracing::info!(
+                    written = report.written.len(),
+                    "move: bridged older devices' changes"
+                );
+            }
+            if !report.stopped {
+                write_bridge_base(data_dir, account_id, &base);
+            }
         }
-        Ok(_) => {}
         Err(error) => tracing::warn!(%error, "move: the bridge stopped"),
     }
-    write_bridge_base(data_dir, account_id, &base);
 
     Some(MovedFacts {
-        domain,
+        domain: linked.domain,
         older: inventory
             .into_iter()
             .filter(|entry| entry.older && entry.name != slug)
@@ -268,6 +555,7 @@ pub(crate) fn step(
 /// offered no more. Empty without a linked personal domain.
 pub(crate) fn offer_records(
     data_dir: &Path,
+    account_id: &str,
 ) -> (Vec<DriveRecord>, Vec<ProviderRecord>, Vec<MatrixRecord>) {
     let Some(hq) = crate::hq_ipc::service() else {
         return Default::default();
@@ -275,7 +563,8 @@ pub(crate) fn offer_records(
     let Some((domain, _)) = personal(&hq) else {
         return Default::default();
     };
-    let Ok(device_id) = crate::ipc::device_ulid(data_dir) else {
+    // Only person records are read here: the id names no record.
+    let Some(device_id) = bound_id(data_dir, account_id) else {
         return Default::default();
     };
     let Some(settings) = settings(&hq, &domain, &device_id) else {
@@ -299,8 +588,9 @@ pub(crate) fn offer_records(
 }
 
 /// A moved device's log (blocking): `bundle` as `<device id>.log` in the
-/// personal domain's reserved drive, or the sentence saying why it waits.
-pub(crate) fn send_log(data_dir: &Path, bundle: &[u8]) -> LogUploadVm {
+/// personal domain's reserved drive, the id being its `settings_devices`
+/// record's, or the sentence saying why it waits.
+pub(crate) fn send_log(data_dir: &Path, account_id: &str, bundle: &[u8]) -> LogUploadVm {
     let failed = |sentence: String| {
         LogUploadVm::failed(Some(
             &keeper_core::org_account::state::AccountProblem::Failed(sentence),
@@ -316,7 +606,7 @@ pub(crate) fn send_log(data_dir: &Path, bundle: &[u8]) -> LogUploadVm {
     if writes != Some(Writes::Open) {
         return LogUploadVm::waits_for_cutover();
     }
-    let Ok(device_id) = crate::ipc::device_ulid(data_dir) else {
+    let Some(device_id) = bound_id(data_dir, account_id) else {
         return failed("this device has no identity yet".to_owned());
     };
     let files = match crate::files_readonly_ipc::open(&hq, &domain, true) {

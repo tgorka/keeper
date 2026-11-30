@@ -829,6 +829,19 @@ record stops the move before the marker, so the next sync moves again. Once the 
 set, the device makes no commit to the config repository: no registration, version,
 settings or log commit. Changing a setting here writes a record instead.
 
+Before it moves, the device binds its `settings_devices` record: by its client, its device
+id or its machine's fingerprint. A reinstall adopts its old record, and every record of this
+device, and its log, use the id that record holds. A phone or tablet has no `sync.db`, so it
+mints one device id once and keeps it in the app's own data.
+
+On every sync after the move, before the repository is reached (an unreachable forge stops
+none of it), the device writes each setting changed here as its record, then applies the
+records. A changed key is noted in the device's own table, `account.<id>.changed`, until its
+record is written, so a quit loses no change. A value a record applies is never noted as a
+change here. The device then writes its drives, model providers and Matrix accounts into the
+offer records (only its own place in each entry changes, as `drives.toml` did) and its drive
+roles as its own `roles:drive` records.
+
 Every drive in `drives.toml` becomes an offer record. Your other devices offer those drives
 from the records, and the forge listing marks a repository *On <device>* from them. A drive
 whose repository a domain says it replaced is no longer offered once that domain's files
@@ -836,13 +849,17 @@ writes are `open` (120.2's rule). Other git drives stay offered until git sync f
 ends (121.4).
 
 Settings › Account says where your settings live now and names each device whose recorded
-keeper version in `<login>/devices/*.toml` is below the first release that moves. While one
+keeper version in `<login>/devices/*.toml` is below the first release that moves. A device
+with a `settings_devices` record has moved (only a keeper that moves binds one), so it is
+never listed, whatever version its frozen repository file still names. While one
 is listed, each moved device runs a one-way bridge: changes an older device pushes to
 `settings.toml`, `keeper.toml`, `bots.toml`, `matrix.toml` or `drives.toml` become records
 every device shares, the repository counting as one more device, so the later change wins.
 The bridge never writes a device's own record and never writes the repository. An older
 device's own keys wait for its own move after it updates. Once no device is older, the
-bridge stops.
+bridge stops. A device without the bridge's base (`account.<id>.bridged`) takes the
+repository as its base and bridges nothing that sync, so no frozen value is written over a
+newer record.
 
 When the operator makes the config repository read-only on the forge, an older keeper's push
 is refused as any refused push is today. Its value stays on that device, and its move after

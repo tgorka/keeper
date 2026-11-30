@@ -609,6 +609,50 @@ pub fn not_replaced(drives: Vec<DriveRecord>, replaced: &[String]) -> Vec<DriveR
         .collect()
 }
 
+/// The person's offer records a moved device keeps (story 121.2): each
+/// merged entry ([`merge_drives`], [`merge_providers`], [`merge_matrix`]) in
+/// JSON, under the key the move gave it (`keeper_settings::move_once`):
+/// `offer:drive:<remote>#<branch>#<name>`, `offer:provider:<kind>@<base>`,
+/// `offer:matrix:<user id>`. An entry that does not serialize is skipped.
+pub fn drive_offer_values(drives: &[DriveRecord]) -> BTreeMap<String, String> {
+    offer_values(drives, |drive| {
+        format!(
+            "offer:drive:{}#{}#{}",
+            drive.remote_url, drive.branch, drive.name
+        )
+    })
+}
+
+/// [`drive_offer_values`]' providers.
+pub fn provider_offer_values(providers: &[ProviderRecord]) -> BTreeMap<String, String> {
+    offer_values(providers, |provider| {
+        format!("offer:provider:{}@{}", provider.kind, provider.base_url)
+    })
+}
+
+/// [`drive_offer_values`]' Matrix accounts.
+pub fn matrix_offer_values(accounts: &[MatrixRecord]) -> BTreeMap<String, String> {
+    offer_values(accounts, |account| {
+        format!("offer:matrix:{}", account.user_id)
+    })
+}
+
+fn offer_values<T: Serialize>(
+    entries: &[T],
+    key: impl Fn(&T) -> String,
+) -> BTreeMap<String, String> {
+    entries
+        .iter()
+        .filter_map(|entry| match serde_json::to_string(entry) {
+            Ok(json) => Some((key(entry), json)),
+            Err(error) => {
+                tracing::warn!(%error, "an offer was not written as its record");
+                None
+            }
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1057,5 +1101,44 @@ mod tests {
         let kept = not_replaced(drives, &["https://git.example/tg/tgdrive/".to_owned()]);
         let names: Vec<&str> = kept.iter().map(|d| d.name.as_str()).collect();
         assert_eq!(names, vec!["neuradrive", "notes3"]);
+    }
+
+    /// 121.2 H3: a moved device's drive added and another removed change
+    /// only its own place in the person's offer records; the drive another
+    /// device still uses stays offered, under the key the move gave it.
+    #[test]
+    fn a_moved_devices_drive_added_and_removed_changes_only_its_place_in_the_records() {
+        let a = drive("https://git.example/tg/a.git", "A", &["mac", "phone"]);
+        let b = drive("https://git.example/tg/b.git", "B", &["mac"]);
+        let s = drive("https://git.example/tg/s.git", "S", &["mac", "phone"]);
+        let records: Vec<(String, String)> = drive_offer_values(&[a.clone(), b.clone(), s.clone()])
+            .into_iter()
+            .collect();
+        assert!(records
+            .iter()
+            .any(|(key, _)| key == "offer:drive:https://git.example/tg/a.git#main#A"));
+        let current: Vec<DriveRecord> = from_offer_values(&records);
+        let bare = |d: &DriveRecord| DriveRecord {
+            devices: Vec::new(),
+            ..d.clone()
+        };
+        // mac keeps A, drops B and S, and adds C.
+        let c = drive("https://git.example/tg/c.git", "C", &[]);
+        let mine = [bare(&a), c];
+        let base = [bare(&a), bare(&b), bare(&s)];
+        let merged = merge_drives(&current, &mine, Some(&base), "mac", &[], true);
+        let wanted: Vec<(String, String)> = drive_offer_values(&merged).into_iter().collect();
+        let kept: Vec<DriveRecord> = from_offer_values(&wanted);
+        assert_eq!(
+            names(&kept),
+            vec![
+                ("A", vec!["mac", "phone"]),
+                ("C", vec!["mac"]),
+                ("S", vec!["phone"]),
+            ]
+        );
+        assert!(!wanted
+            .iter()
+            .any(|(key, _)| key == "offer:drive:https://git.example/tg/b.git#main#B"));
     }
 }

@@ -1,0 +1,486 @@
+//! Story 121.2, fix round 1: what a moved device does on every sync, held to
+//! a hub whose server checks every `settings_values` write against the
+//! settings contract (`Hub::checking_settings`), as keeper-hq's does.
+//!
+//! - H1: a device-keyed record lands only from a client its
+//!   `settings_devices` record binds, and a reinstall writes under the id of
+//!   the record it adopted, not its new install's.
+//! - H2: a change outlives a restart until its record is written, and an
+//!   applied record is never written back over a newer one.
+//! - H3: the person's offer records follow this device's list.
+//! - H4: an install with no `sync.db` mints one id, binds it and moves.
+//! - M1 and note 1: the bridge stops once every device moved, and never
+//!   bridges without a base.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use keeper_ports::Replica;
+use keeper_settings::device::{self, ThisDevice};
+use keeper_settings::move_once::{self, Input, Records};
+use keeper_settings::records::{Settings, Written, VALUES};
+use keeper_settings::{bridge, moved, restore, Table, Verbatim};
+use keeper_settings_api::record::Device;
+use keeper_settings_api::travel::Travel;
+use keeper_testkit::hub::{Hub, HubReplica};
+
+const ACCOUNT: &str = "acct";
+const MACHINE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+/// The device's own table. A plain `set` is a change this device made and
+/// is noted, as the shell's settings observer notes it once moved;
+/// `set_applied` is a record applied, which is not.
+#[derive(Default)]
+struct Observed(Mutex<BTreeMap<String, String>>);
+
+impl Table for Observed {
+    fn get(&self, key: &str) -> Option<String> {
+        self.0.lock().expect("lock table").get(key).cloned()
+    }
+
+    fn set(&self, key: &str, value: &str) -> Result<(), String> {
+        self.0
+            .lock()
+            .expect("lock table")
+            .insert(key.to_owned(), value.to_owned());
+        if !key.starts_with("account.") {
+            moved::note_changed(self, ACCOUNT, key)?;
+        }
+        Ok(())
+    }
+
+    fn set_applied(&self, key: &str, value: &str) -> Result<(), String> {
+        self.0
+            .lock()
+            .expect("lock table")
+            .insert(key.to_owned(), value.to_owned());
+        Ok(())
+    }
+
+    fn remove(&self, key: &str) -> Result<(), String> {
+        self.0.lock().expect("lock table").remove(key);
+        Ok(())
+    }
+
+    fn rows(&self) -> BTreeMap<String, String> {
+        self.0.lock().expect("lock table").clone()
+    }
+}
+
+fn this(install: &str, name: &str, machine: Option<&str>) -> ThisDevice {
+    ThisDevice {
+        device_id: install.to_owned(),
+        name: name.to_owned(),
+        class: "desktop".to_owned(),
+        platform: "macos".to_owned(),
+        version: "0.13.0".to_owned(),
+        machine: machine.map(str::to_owned),
+    }
+}
+
+/// One install linked to the hub as `client`, bound to its device record.
+fn linked(hub: &Hub, client: &str, this: &ThisDevice) -> (Settings, String, Arc<HubReplica>) {
+    let (source, replica) = hub.source("ana", "ana", client);
+    replica.sync_now();
+    let (settings, bound) = moved::link(source, this, 1_000).expect("bind this device");
+    (settings, bound.device_id, replica)
+}
+
+fn server_value(hub: &Hub, id: &str) -> Option<String> {
+    hub.rows(VALUES)
+        .into_iter()
+        .find(|row| row.get("id").and_then(serde_json::Value::as_str) == Some(id))
+        .and_then(|row| {
+            row.get("value")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+        })
+}
+
+fn repo_with(files: &[(&str, &str)]) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().expect("tempdir");
+    for (rel, text) in files {
+        let path = dir.path().join("tg").join(rel);
+        fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        fs::write(path, text).expect("write fixture");
+    }
+    dir
+}
+
+fn move_into(repo: &Path, settings: &Settings, table: &dyn Table, name: &str, device_id: &str) {
+    let empty = BTreeMap::new();
+    let input = Input {
+        repo,
+        login: "tg",
+        device_name: name,
+        device_id,
+        local: &empty,
+        base: &empty,
+    };
+    let mut sink = Records {
+        settings,
+        table,
+        tr: &Verbatim,
+        account_id: ACCOUNT,
+        now_ms: 2_000,
+    };
+    move_once::run(&input, &Travel::contract(), &mut sink).expect("move");
+}
+
+#[test]
+fn a_device_record_lands_only_from_the_client_its_device_record_binds() {
+    let hub = Hub::checking_settings();
+    let repo = repo_with(&[(
+        "settings.mac.toml",
+        "[settings]\n\"hotkey.global\" = \"Cmd+K\"\n",
+    )]);
+
+    let (settings, id, _) = linked(
+        &hub,
+        "mac.1",
+        &this("01JMACINSTALL0000000000000", "mac", Some(MACHINE)),
+    );
+    let table = Observed::default();
+    move_into(repo.path(), &settings, &table, "mac", &id);
+    assert_eq!(
+        server_value(&hub, &format!("{id}/hotkey.global")).as_deref(),
+        Some("Cmd+K"),
+        "the bound device's own record lands"
+    );
+
+    // The same write from a writer no device record binds is refused.
+    let (source, replica) = hub.source("ana", "ana", "stray.1");
+    let stray = Settings::linked(source, "01JSTRAY000000000000000000".to_owned());
+    stray
+        .write(
+            &Device::Device("01JSTRAY000000000000000000".to_owned()),
+            "hotkey.global",
+            Some("Cmd+L"),
+            3_000,
+        )
+        .expect("committed locally");
+    assert!(server_value(&hub, "01JSTRAY000000000000000000/hotkey.global").is_none());
+    let refused = replica.refused_commits(VALUES).expect("refused");
+    assert_eq!(refused[0].rejection.code, "settings.not_this_device");
+}
+
+#[test]
+fn a_reinstall_writes_under_the_record_it_adopted_not_its_new_installs_id() {
+    let hub = Hub::checking_settings();
+    let repo = repo_with(&[(
+        "settings.mac.toml",
+        "[settings]\n\"hotkey.global\" = \"Cmd+K\"\n",
+    )]);
+    let (settings, old_id, _) = linked(
+        &hub,
+        "mac.1",
+        &this("01JMACINSTALL0000000000000", "mac", Some(MACHINE)),
+    );
+    move_into(repo.path(), &settings, &Observed::default(), "mac", &old_id);
+
+    // A reinstall on the same machine: a new client and a new sync.db id.
+    let (source, replica) = hub.source("ana", "ana", "mac.2");
+    replica.sync_now();
+    let (settings, bound) = moved::link(
+        source,
+        &this("01JMACREINSTALL00000000000", "mac", Some(MACHINE)),
+        5_000,
+    )
+    .expect("bind the reinstall");
+    assert_eq!(
+        bound.device_id, old_id,
+        "the old record and its id are adopted"
+    );
+    assert_eq!(bound.adopted_from.as_deref(), Some("mac.1"));
+
+    let table = Observed::default();
+    restore::restore(&settings, &table, &Verbatim, ACCOUNT).expect("restore");
+    assert_eq!(table.get("hotkey.global").as_deref(), Some("Cmd+K"));
+
+    table.set("hotkey.global", "Cmd+J").expect("edit");
+    moved::sync(&settings, &table, &Verbatim, ACCOUNT, 6_000).expect("sync");
+    assert_eq!(
+        server_value(&hub, &format!("{old_id}/hotkey.global")).as_deref(),
+        Some("Cmd+J"),
+        "the reinstall's change lands on the adopted record"
+    );
+}
+
+#[test]
+fn an_edit_made_before_the_drain_survives_a_restart() {
+    let hub = Hub::new();
+    let device = this("01JMACINSTALL0000000000000", "mac", Some(MACHINE));
+    let table = Observed::default();
+    {
+        let (settings, _, _) = linked(&hub, "mac.1", &device);
+        settings
+            .write(&Device::Person, "recording.codec", Some("hevc"), 1_000)
+            .expect("write");
+        moved::sync(&settings, &table, &Verbatim, ACCOUNT, 1_000).expect("first sync");
+        assert_eq!(table.get("recording.codec").as_deref(), Some("hevc"));
+        // The person changes it here, and keeper quits before the next sync.
+        table.set("recording.codec", "aac").expect("edit");
+    }
+    assert!(moved::changed(&table, ACCOUNT).contains("recording.codec"));
+
+    let (settings, _, _) = linked(&hub, "mac.1", &device);
+    moved::sync(&settings, &table, &Verbatim, ACCOUNT, 9_000).expect("sync after restart");
+    assert_eq!(table.get("recording.codec").as_deref(), Some("aac"));
+    assert_eq!(
+        server_value(&hub, "*/recording.codec").as_deref(),
+        Some("aac")
+    );
+    assert!(moved::changed(&table, ACCOUNT).is_empty());
+}
+
+#[test]
+fn an_applied_record_is_never_written_back_over_a_newer_one() {
+    let hub = Hub::new();
+    let (a, _, a_replica) = linked(
+        &hub,
+        "mac.1",
+        &this("01JMACINSTALL0000000000000", "mac", Some(MACHINE)),
+    );
+    let (b, _, _) = linked(
+        &hub,
+        "phone.1",
+        &this(
+            "01JPHONEINSTALL00000000000",
+            "phone",
+            Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
+        ),
+    );
+    let table = Observed::default();
+
+    b.write(&Device::Person, "recording.codec", Some("v2"), 2_000)
+        .expect("b writes");
+    a_replica.sync_now();
+    moved::sync(&a, &table, &Verbatim, ACCOUNT, 2_500).expect("a applies v2");
+    assert_eq!(table.get("recording.codec").as_deref(), Some("v2"));
+
+    b.write(&Device::Person, "recording.codec", Some("v3"), 3_000)
+        .expect("b writes again");
+    a_replica.sync_now();
+    moved::sync(&a, &table, &Verbatim, ACCOUNT, 3_500).expect("a syncs");
+    assert_eq!(
+        server_value(&hub, "*/recording.codec").as_deref(),
+        Some("v3")
+    );
+    assert_eq!(table.get("recording.codec").as_deref(), Some("v3"));
+}
+
+#[test]
+fn an_offer_list_converges_writing_the_added_and_removing_the_dropped_only() {
+    let hub = Hub::new();
+    let (settings, _, _) = linked(
+        &hub,
+        "mac.1",
+        &this("01JMACINSTALL0000000000000", "mac", Some(MACHINE)),
+    );
+    let a = r#"{"name":"A","remote_url":"https://git.example/tg/a.git","branch":"main","devices":["mac","phone"]}"#;
+    let b = r#"{"name":"B","remote_url":"https://git.example/tg/b.git","branch":"main","devices":["mac"]}"#;
+    let c = r#"{"name":"C","remote_url":"https://git.example/tg/c.git","branch":"main","devices":["mac"]}"#;
+    let key = |name: &str| {
+        format!(
+            "offer:drive:https://git.example/tg/{}.git#main#{name}",
+            name.to_lowercase()
+        )
+    };
+    for (name, value) in [("A", a), ("B", b)] {
+        settings
+            .write(&Device::Person, &key(name), Some(value), 1_000)
+            .expect("seed offer");
+    }
+    settings
+        .write(&Device::Person, "recording.codec", Some("hevc"), 1_000)
+        .expect("seed preference");
+
+    // A again, its fields in another order; B dropped; C added.
+    let a_reordered = r#"{"devices":["mac","phone"],"branch":"main","remote_url":"https://git.example/tg/a.git","name":"A"}"#;
+    let wanted: BTreeMap<String, String> =
+        [(key("A"), a_reordered.to_owned()), (key("C"), c.to_owned())].into();
+    let (written, removed) =
+        moved::converge(&settings, &Device::Person, "offer:drive:", &wanted, 2_000)
+            .expect("converge");
+    assert_eq!((written, removed), (1, 1));
+    assert_eq!(
+        server_value(&hub, &format!("*/{}", key("A"))).as_deref(),
+        Some(a)
+    );
+    assert_eq!(
+        server_value(&hub, &format!("*/{}", key("C"))).as_deref(),
+        Some(c)
+    );
+    assert!(server_value(&hub, &format!("*/{}", key("B"))).is_none());
+    assert_eq!(
+        server_value(&hub, "*/recording.codec").as_deref(),
+        Some("hevc")
+    );
+}
+
+#[test]
+fn an_install_without_sync_db_mints_one_id_binds_it_and_moves() {
+    let hub = Hub::checking_settings();
+    let app_data = tempfile::tempdir().expect("tempdir");
+    let id = moved::local_id(app_data.path()).expect("mint");
+    assert_eq!(id.len(), 26, "a ULID");
+    assert_eq!(
+        moved::local_id(app_data.path()).expect("read"),
+        id,
+        "created once"
+    );
+
+    let phone = ThisDevice {
+        device_id: id.clone(),
+        name: "iphone-3f2a".to_owned(),
+        class: "mobile".to_owned(),
+        platform: "ios".to_owned(),
+        version: "0.13.0".to_owned(),
+        machine: None,
+    };
+    let (settings, bound_id, _) = linked(&hub, "phone.1", &phone);
+    assert_eq!(bound_id, id);
+    let repo = repo_with(&[(
+        "settings.iphone-3f2a.toml",
+        "[settings]\n\"hotkey.global\" = \"Tap\"\n",
+    )]);
+    move_into(
+        repo.path(),
+        &settings,
+        &Observed::default(),
+        "iphone-3f2a",
+        &bound_id,
+    );
+    assert_eq!(
+        server_value(&hub, &format!("{id}/hotkey.global")).as_deref(),
+        Some("Tap")
+    );
+
+    // After a restart the same id comes back and is bound already.
+    let again = ThisDevice {
+        device_id: moved::local_id(app_data.path()).expect("read again"),
+        ..phone
+    };
+    let (source, replica) = hub.source("ana", "ana", "phone.1");
+    replica.sync_now();
+    let (_, bound) = moved::link(source, &again, 9_000).expect("bind again");
+    assert_eq!(bound.device_id, id);
+    assert!(!bound.created);
+}
+
+#[test]
+fn two_moved_devices_stop_the_bridge_and_neither_counts_as_older() {
+    let hub = Hub::new();
+    let repo = repo_with(&[
+        ("devices/mac.toml", "version = \"0.12.0\"\n"),
+        ("devices/phone.toml", "version = \"0.11.0\"\n"),
+        (
+            "settings.toml",
+            "[settings]\n\"recording.codec\" = \"hevc\"\n",
+        ),
+    ]);
+    let (mac, _, mac_replica) = linked(
+        &hub,
+        "mac.1",
+        &this("01JMACINSTALL0000000000000", "mac", Some(MACHINE)),
+    );
+    let mut phone = this("01JPHONEINSTALL00000000000", "phone", None);
+    phone.class = "mobile".to_owned();
+    phone.platform = "ios".to_owned();
+    phone.version = "0.13.0-dev".to_owned();
+    linked(&hub, "phone.1", &phone);
+    mac_replica.sync_now();
+
+    let inventory = bridge::inventory(repo.path(), "tg", "0.13.0").expect("inventory");
+    assert!(
+        inventory.iter().all(|entry| entry.older),
+        "the repository still says older"
+    );
+
+    let source = mac.source().expect("linked");
+    let records = device::devices(source.replica.as_ref(), &source.actor).expect("devices");
+    let inventory = bridge::moved(inventory, &records);
+    assert!(inventory.iter().all(|entry| !entry.older));
+    let phone_entry = inventory.iter().find(|e| e.name == "phone").expect("phone");
+    assert_eq!(phone_entry.version.as_deref(), Some("0.13.0-dev"));
+
+    let table = Observed::default();
+    let mut sink = Records {
+        settings: &mac,
+        table: &table,
+        tr: &Verbatim,
+        account_id: ACCOUNT,
+        now_ms: 3_000,
+    };
+    let mut base = BTreeMap::new();
+    let report = bridge::run(
+        repo.path(),
+        "tg",
+        &inventory,
+        &Travel::contract(),
+        &mut base,
+        &mut sink,
+    )
+    .expect("bridge");
+    assert!(report.stopped);
+    assert!(server_value(&hub, "*/recording.codec").is_none());
+}
+
+#[test]
+fn without_a_base_the_bridge_takes_the_repository_as_its_base_and_writes_nothing() {
+    let hub = Hub::new();
+    let repo = repo_with(&[
+        ("devices/old.toml", "version = \"0.11.0\"\n"),
+        (
+            "settings.toml",
+            "[settings]\n\"recording.codec\" = \"hevc\"\n",
+        ),
+    ]);
+    let (settings, _, _) = linked(
+        &hub,
+        "mac.1",
+        &this("01JMACINSTALL0000000000000", "mac", Some(MACHINE)),
+    );
+    assert!(matches!(
+        settings
+            .write(&Device::Person, "recording.codec", Some("opus"), 1_000)
+            .expect("newer record"),
+        Written::Committed(_)
+    ));
+    let inventory = bridge::inventory(repo.path(), "tg", "0.13.0").expect("inventory");
+    let table = Observed::default();
+    let mut sink = Records {
+        settings: &settings,
+        table: &table,
+        tr: &Verbatim,
+        account_id: ACCOUNT,
+        now_ms: 2_000,
+    };
+    let travel = Travel::contract();
+
+    let (report, base) =
+        bridge::step(repo.path(), "tg", &inventory, &travel, None, &mut sink).expect("step");
+    assert!(report.written.is_empty());
+    assert_eq!(
+        server_value(&hub, "*/recording.codec").as_deref(),
+        Some("opus")
+    );
+    assert_eq!(
+        base,
+        bridge::seed(repo.path(), "tg", &travel).expect("seed")
+    );
+
+    // From that base, only a later repository change is bridged.
+    let (report, _) = bridge::step(
+        repo.path(),
+        "tg",
+        &inventory,
+        &travel,
+        Some(base),
+        &mut sink,
+    )
+    .expect("step");
+    assert!(report.written.is_empty());
+}

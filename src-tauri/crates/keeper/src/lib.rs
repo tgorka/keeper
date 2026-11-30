@@ -316,7 +316,7 @@ pub(crate) fn install_settings_layers(platform: &dyn keeper_core::platform::Plat
             host,
             keeper_core::config::main_folder(),
         ));
-        account_ipc::watch_settings();
+        account_ipc::watch_settings(platform.data_dir().ok());
         account_ipc::boot(platform);
     });
 }

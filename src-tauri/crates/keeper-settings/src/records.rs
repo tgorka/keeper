@@ -377,7 +377,7 @@ impl Settings {
             }
             if table.get(&stored_key).as_deref() != Some(stored.as_str()) {
                 table
-                    .set(&stored_key, &stored)
+                    .set_applied(&stored_key, &stored)
                     .map_err(SettingsError::Table)?;
                 out.applied.push(record.key);
             }

@@ -18,6 +18,7 @@ use keeper_settings_api::record::{classify, Device};
 use keeper_settings_api::travel::Travel;
 use keeper_settings_api::Refusal;
 
+use crate::device::DeviceRow;
 use crate::move_once::{
     collect_array_entries, collect_pins, drive_key, load_settings_table, matrix_key, provider_key,
     read_toml, Candidate, Entry, MoveError, Sink, SinkError,
@@ -112,6 +113,32 @@ pub fn inventory(
     Ok(entries)
 }
 
+/// The inventory with every device that moved counted as not older: a
+/// device with a `settings_devices` record of its name moved (or is moving)
+/// its part, and its version is the one that record holds.
+///
+/// The record decides, not the repository: a moved device stops writing the
+/// repository, so `devices/<name>.toml` keeps the version from before its
+/// move for ever. Only a keeper that moves binds a device record (just
+/// before its move), so the record's presence says so even where a
+/// pre-release build still reports the release before it.
+#[must_use]
+pub fn moved(inventory: Vec<InventoryEntry>, records: &[DeviceRow]) -> Vec<InventoryEntry> {
+    inventory
+        .into_iter()
+        .map(
+            |entry| match records.iter().find(|row| row.name == entry.name) {
+                Some(row) => InventoryEntry {
+                    version: Some(row.version.clone()).filter(|v| !v.is_empty()),
+                    older: false,
+                    name: entry.name,
+                },
+                None => entry,
+            },
+        )
+        .collect()
+}
+
 /// The repository's person-level values now, as `key -> value.to_string()` (TOML `Display`) —
 /// what a move just took, so the first bridge after it writes only what changed since.
 ///
@@ -197,6 +224,34 @@ pub fn run(
     }
 
     Ok(report)
+}
+
+/// [`run`] from the base this device kept, or none: without a base the
+/// repository's values now become it and nothing is bridged this time,
+/// because every frozen value would otherwise read as a change and be
+/// written over newer records. The base to keep comes back with the report.
+///
+/// # Errors
+///
+/// As [`run`] and [`seed`].
+pub fn step(
+    repo: &Path,
+    login: &str,
+    inventory: &[InventoryEntry],
+    travel: &Travel,
+    base: Option<BTreeMap<String, String>>,
+    sink: &mut dyn Sink,
+) -> Result<(BridgeReport, BTreeMap<String, String>), MoveError> {
+    let Some(mut base) = base else {
+        if !inventory.iter().any(|entry| entry.older) {
+            let mut none = BTreeMap::new();
+            let report = run(repo, login, inventory, travel, &mut none, sink)?;
+            return Ok((report, none));
+        }
+        return Ok((BridgeReport::default(), seed(repo, login, travel)?));
+    };
+    let report = run(repo, login, inventory, travel, &mut base, sink)?;
+    Ok((report, base))
 }
 
 fn person_candidates(user_dir: &Path, travel: &Travel) -> Result<Vec<Candidate>, MoveError> {

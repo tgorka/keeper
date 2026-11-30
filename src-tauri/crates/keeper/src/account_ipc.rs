@@ -584,7 +584,6 @@ fn machine_fingerprint(sub: &str) -> Option<String> {
 /// D-27): `device_id` is `sync.db`'s device ULID, minted only where no row
 /// exists (`crate::ipc`'s `device_ulid`); the fingerprint is the one computed
 /// here for the config repository, never the host name.
-#[allow(dead_code)] // 121.2's move is its first caller
 pub(crate) fn record_device(
     device_id: String,
     sub: &str,
@@ -1075,8 +1074,10 @@ pub fn daily_tick() {
 /// person's files marks the account dirty. Installed once at launch, before
 /// anything writes a setting; the pulled values a sync applies are written
 /// with the observer suppressed, so they never count as a local change.
-pub fn watch_settings() {
-    registry::set_setting_observer(Box::new(|key: &str| {
+/// A moved device notes the key in its own table too (`data_dir`'s), so
+/// the change outlives a quit until its record is written (story 121.2).
+pub fn watch_settings(data_dir: Option<PathBuf>) {
+    registry::set_setting_observer(Box::new(move |key: &str| {
         if key == "voice.wake_enabled" {
             wake_chosen();
         }
@@ -1084,7 +1085,9 @@ pub fn watch_settings() {
             crate::hq_ipc::reconcile();
         }
         if settings_sync::synced_file(key).is_some() {
-            crate::account_move::note_changed(key);
+            if let (Some(data_dir), Some(d)) = (data_dir.as_deref(), descriptor()) {
+                crate::account_move::note_changed(data_dir, &d.id, key);
+            }
             note_local_change();
         }
     }));
@@ -1435,6 +1438,30 @@ async fn converge(
         }
     };
 
+    // 1b. Story 121.2: a moved device's records need no forge. Its noted
+    //     changes, the records applied, its offers and drive roles are
+    //     written before the repository is reached, so an unreachable forge
+    //     stops none of them.
+    if crate::account_move::has_moved(&data_dir, &d.id) {
+        let device = lock(&RUNTIME.inner).this_device.clone();
+        match device {
+            Some(slug) => {
+                let (platform, data_dir, id, sub) = (
+                    Arc::clone(&platform),
+                    data_dir.clone(),
+                    d.id.clone(),
+                    identity.sub.clone(),
+                );
+                on_blocking_pool(move || {
+                    crate::account_move::records(&platform, &data_dir, &id, &sub, &slug);
+                })
+                .await
+                .ok();
+            }
+            None => tracing::warn!("account: a moved device without its name; its records wait"),
+        }
+    }
+
     // 2. The forge leg, `oauth` mode only: its own consent, in the same sheet.
     let forge_connected = lock(&RUNTIME.inner).forge_connected;
     if oauth && !forge_connected {
@@ -1650,8 +1677,9 @@ async fn converge(
             device.clone(),
             d.id.clone(),
         );
+        let sub = identity.sub.clone();
         on_blocking_pool(move || {
-            crate::account_move::step(&platform, &data_dir, &clone, &login, &slug, &id)
+            crate::account_move::step(&platform, &data_dir, &clone, &login, &slug, &id, &sub)
         })
         .await
         .ok()
@@ -1660,8 +1688,8 @@ async fn converge(
     let moved = crate::account_move::has_moved(&data_dir, &d.id);
     if moved {
         let records = {
-            let data_dir = data_dir.clone();
-            on_blocking_pool(move || crate::account_move::offer_records(&data_dir))
+            let (data_dir, id) = (data_dir.clone(), d.id.clone());
+            on_blocking_pool(move || crate::account_move::offer_records(&data_dir, &id))
                 .await
                 .unwrap_or_default()
         };
@@ -1822,7 +1850,7 @@ async fn converge(
             match log_bundle(&device) {
                 Ok(bundle) if bundle.is_empty() => {}
                 Ok(bundle) => {
-                    let sent = crate::account_move::send_log(&data_dir, &bundle);
+                    let sent = crate::account_move::send_log(&data_dir, &id, &bundle);
                     match sent.outcome {
                         log_upload::LogUploadOutcomeVm::Sent
                         | log_upload::LogUploadOutcomeVm::Unchanged => {
@@ -1893,7 +1921,7 @@ async fn converge(
 
 /// The keeper release this build is, and the source it was built from, as
 /// `build_identity`'s banner names them.
-const KEEPER_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub(crate) const KEEPER_VERSION: &str = env!("CARGO_PKG_VERSION");
 const KEEPER_COMMIT: &str = env!("KEEPER_BUILD_SHA");
 
 /// Bring this device's `devices/<slug>.toml` up to the running keeper,
@@ -2298,15 +2326,15 @@ struct SettingsInput {
     manifest_bases: ManifestBases,
 }
 
-const DRIVES_MANIFEST: &str = "drives";
+pub(crate) const DRIVES_MANIFEST: &str = "drives";
 /// The providers' offer base, under the name older builds wrote (DW-E108-6).
-const PROVIDERS_MANIFEST: &str = "bots";
-const MATRIX_MANIFEST: &str = "matrix";
+pub(crate) const PROVIDERS_MANIFEST: &str = "bots";
+pub(crate) const MATRIX_MANIFEST: &str = "matrix";
 
 /// A manifest base as stored, or `None` when there is none or it does not
 /// read — then every entry this device has counts as changed here, which
 /// is what a first sync is.
-fn manifest_base<T: serde::de::DeserializeOwned>(
+pub(crate) fn manifest_base<T: serde::de::DeserializeOwned>(
     data_dir: &Path,
     account_id: &str,
     which: &str,
@@ -3516,7 +3544,7 @@ pub(crate) fn drive_records(data_dir: &Path) -> (Vec<DriveRecord>, String) {
     // A moved device reads its drive offers from the person's records
     // (story 121.2), never the repository's frozen `drives.toml`.
     if crate::account_move::has_moved(data_dir, &id) {
-        let (records, _, _) = crate::account_move::offer_records(data_dir);
+        let (records, _, _) = crate::account_move::offer_records(data_dir, &id);
         return (
             records,
             device.unwrap_or_else(|| default_device_name(data_dir)),
@@ -4176,10 +4204,10 @@ async fn send_log_now(platform: &dyn Platform, data_dir: &Path) -> log_upload::L
     // A moved device's log goes to the person's log drive, or says why it
     // waits; the repository receives nothing from it (story 121.2).
     if crate::account_move::has_moved(data_dir, &d.id) {
-        let (data_dir, device) = (data_dir.to_path_buf(), device.clone());
+        let (data_dir, id, device) = (data_dir.to_path_buf(), d.id.clone(), device.clone());
         let sent = on_blocking_pool(move || match log_bundle(&device) {
             Ok(bundle) if bundle.is_empty() => LogUploadVm::no_log(),
-            Ok(bundle) => crate::account_move::send_log(&data_dir, &bundle),
+            Ok(bundle) => crate::account_move::send_log(&data_dir, &id, &bundle),
             Err(sentence) => LogUploadVm::failed(Some(&AccountProblem::Failed(sentence))),
         })
         .await;
