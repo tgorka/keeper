@@ -54,6 +54,7 @@ import type { PushOpenVm } from "./gen/PushOpenVm";
 import type { ReadOnlyListingVm } from "./gen/ReadOnlyListingVm";
 import type { ReadOnlyRootVm } from "./gen/ReadOnlyRootVm";
 import type { ReleaseCheckVm } from "./gen/ReleaseCheckVm";
+import type { ReleaseMode } from "./gen/ReleaseMode";
 import type { SignInLinkVm } from "./gen/SignInLinkVm";
 import type { TelemetryConsentVm } from "./gen/TelemetryConsentVm";
 import type { TelemetryEventReq } from "./gen/TelemetryEventReq";
@@ -4812,6 +4813,45 @@ export async function filesReadonlyList(
  */
 export async function filesReadonlyGet(domain: string, entryId: string): Promise<void> {
   await invoke<null>("files_readonly_get", { domain, entryId });
+}
+
+/** Choose an absolute folder on this device for a drive (119.1). */
+export async function filesSetFolder(domain: string, drive: string, folder: string): Promise<void> {
+  await invoke<null>("files_set_folder", { domain, drive, folder });
+}
+
+/** Pin a file or folder of a drive: kept on this device and fetched as it arrives (119.1). */
+export async function filesPin(domain: string, drive: string, path: string): Promise<void> {
+  await invoke<unknown>("files_pin", { domain, drive, path });
+}
+
+/** Remove a pin; whether there was one (119.1). */
+export async function filesUnpin(domain: string, drive: string, path: string): Promise<boolean> {
+  return await invoke<boolean>("files_unpin", { domain, drive, path });
+}
+
+/** Fetch one file into its drive's folder on this device (119.1). */
+export async function filesMaterialize(domain: string, drive: string, path: string): Promise<void> {
+  await invoke<unknown>("files_materialize", { domain, drive, path });
+}
+
+/** Let one file go from this device now (119.1). */
+export async function filesDehydrate(domain: string, drive: string, path: string): Promise<void> {
+  await invoke<unknown>("files_dehydrate", { domain, drive, path });
+}
+
+/** *Release now*: one release pass over every drive of the domain with a folder (119.1). */
+export async function filesReleaseNow(domain: string): Promise<void> {
+  await invoke<unknown>("files_release_now", { domain });
+}
+
+/** Set a drive's release mode; `null` removes it (119.1). */
+export async function filesSetReleaseMode(
+  domain: string,
+  drive: string,
+  mode: ReleaseMode | null,
+): Promise<void> {
+  await invoke<null>("files_set_release_mode", { domain, drive, mode });
 }
 
 /**

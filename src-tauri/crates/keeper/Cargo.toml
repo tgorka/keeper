@@ -32,6 +32,8 @@ keeper-replica = { path = "../keeper-replica" }
 keeper-files = { path = "../keeper-files" }
 # The jobs view (story 122.4): its view model and the domains' queues.
 keeper-jobs = { path = "../keeper-jobs" }
+# The device-local state vocabulary of a drive's files (119.1).
+keeper-files-api = { path = "../keeper-files-api" }
 keeper-ports = { path = "../keeper-ports" }
 # The app's runtime, composed on every webview target (story 124.1): its
 # start check over what each module adds to the interface, and the
@@ -206,6 +208,11 @@ fluidaudio-rs = { path = "../../../tools/fluidaudio-rs" }
 keeper-wire = { path = "../keeper-wire" }
 keeper-wire-api = { path = "../keeper-wire-api" }
 keeper-graph = { path = "../keeper-graph", features = ["module"] }
+# macOS open-file probe for `keeper-files` release (story 119.1, decision 2
+# (R2), D-42): `libproc` (`proc_listpids`, `proc_pidinfo`, `proc_pidfdinfo`),
+# reached only from `macos_open_probe.rs` with audited function-level
+# `#[allow(unsafe_code)]` entries in `docs/constraints-and-limitations.md`.
+libc = "0.2"
 
 # The turn models (Epic 97, D-36): ONNX Runtime, statically linked, reached
 # only from `voice_turn_models.rs`. Apple silicon only — pyke publishes no

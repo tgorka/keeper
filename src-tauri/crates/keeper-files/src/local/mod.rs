@@ -1,0 +1,1263 @@
+//! Pinned, cached, placeholder (story 119.1): what of a drive this device
+//! holds as real files, and when it lets them go.
+//!
+//! A drive may have a folder on this device (device-local, [`Files::set_folder`]).
+//! A file is **virtual** there until it is materialized: decision 1 (DF/OQ-12)
+//! puts no file at all at a virtual path, so `grep -r`, `du` and an indexer
+//! read nothing and fetch nothing (NFR-E119-3); a listing comes from the
+//! manifest with the true size and content id. **Materialize** fetches through
+//! 116.4's grant and 115.3's ranged transfer into a `.keeper.<ulid>.tmp` beside
+//! the destination, resumable from what is on disk, and publishes by
+//! `rename(2)` only once the whole body hashes to its content id. A **pin**
+//! (a row of `pins`, never the manifest) keeps a file or a folder's files here
+//! and fetches what arrives under it.
+//!
+//! **Release** ports `keeper-sync`'s guard order and budgets (moved to
+//! `keeper-folder`): the pin is checked first and again just before the
+//! delete, then the bytes by hash (`Modified`), then whether a process holds
+//! the file (`Open`, `OpenUnknown`: decision 2's macOS policy (R2); phones and
+//! Windows keep (R1)), then the
+//! server's word that its manifest names the content and its store holds it
+//! (`UnprovenOnRemote`); the file is unlinked, never truncated, so a reader of
+//! the old inode keeps its bytes. The clocks are `keeper-folder`'s
+//! `release_due_at`: a fetched file one TTL after its last use, a file written
+//! here one TTL after the server accepted the change naming its content id,
+//! never before. A pass is triggered inside `keeper-files`: the success edge
+//! ([`Files::on_round`]), a person's request, or the drive's schedule, under
+//! the drive's device-local release mode; no task row is read or written.
+//!
+//! Leaving a domain ([`leave`], called on 114.5's "left" observation) deletes
+//! the cache, the waiting puts and this device's rows of the domain, and every
+//! later call refuses with one sentence; materialized files stay in their
+//! folders as plain files.
+
+pub mod store;
+
+use std::fs::File;
+use std::io::{BufReader, Read};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use keeper_files_api::local::{
+    admit, parse_slot, read_setting, slot_due, write_setting, Declined, FileState, LocalRefusal,
+    LocalState, ModeRefusal, PinSource, ReleaseGate, ReleaseMode, Trigger,
+};
+use keeper_files_api::rows::{Entry, Kind, Lifecycle};
+use keeper_folder::exclude::PatternSet;
+pub use keeper_folder::platform::{dev_ino_matches_u32, dev_u32, OpenFileState};
+use keeper_folder::release::{
+    release_due_at, MaterializedRow, RELEASE_BUDGET_BYTES, RELEASE_BUDGET_OBJECTS,
+};
+use keeper_ports::transfer::{DownloadReference, Progress};
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+
+use crate::queue::PendingOp;
+use crate::tree::Listed;
+use crate::{Files, FilesError, Layout, Target};
+
+pub use store::{DriveRow, LocalStore, PendingRow, Row};
+
+/// The release window a drive has when none is set: `keeper-sync`'s default.
+pub const DEFAULT_RELEASE_TTL_MS: u64 = 24 * 60 * 60 * 1000;
+
+/// The drive key of the domain-wide release setting.
+pub const DOMAIN_WIDE: &str = "";
+
+/// Bytes between two progress writes of a fetch in flight.
+const PROGRESS_STEP: u64 = 1 << 20;
+
+/// What a call reads the time from (epoch ms).
+pub type Clock = Arc<dyn Fn() -> i64 + Send + Sync>;
+/// The free bytes of the volume holding a path.
+pub type SpaceProbe = Arc<dyn Fn(&Path) -> std::io::Result<u64> + Send + Sync>;
+/// Whether a process holds a file open.
+pub type OpenProbe = Arc<dyn Fn(&Path) -> OpenFileState + Send + Sync>;
+/// Builds one snapshot open-file probe for a whole `release()` sweep.
+pub type OpenPassProbe = Arc<dyn Fn() -> OpenProbe + Send + Sync>;
+
+/// The device's clock, disk and process probes; each replaceable in tests.
+#[derive(Clone)]
+pub struct Probes {
+    pub clock: Clock,
+    pub space: SpaceProbe,
+    pub open: OpenProbe,
+    /// Optional per-sweep snapshot factory used by `release()` instead of calling `open` per file.
+    pub open_pass: Option<OpenPassProbe>,
+    /// This device's offset from UTC, for a schedule's slot.
+    pub utc_offset_minutes: i32,
+}
+
+impl Default for Probes {
+    fn default() -> Self {
+        Self {
+            clock: Arc::new(|| {
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .ok()
+                    .and_then(|elapsed| i64::try_from(elapsed.as_millis()).ok())
+                    .unwrap_or_default()
+            }),
+            space: Arc::new(|path: &Path| fs4::available_space(path)),
+            open: Arc::new(keeper_folder::platform::probe_open_file_state),
+            open_pass: None,
+            utc_offset_minutes: 0,
+        }
+    }
+}
+
+/// What a materialize did.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Materialized {
+    pub entry: Listed,
+    /// The file in the drive's folder.
+    pub file: PathBuf,
+    /// Whether a transfer ran (`false`: the bytes were already there).
+    pub fetched: bool,
+    pub bytes_fetched: u64,
+}
+
+/// What a pin did: the pin, and what of it came here now.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Pinned {
+    pub entry: Listed,
+    pub arrived: Vec<String>,
+    pub refused: Vec<LocalRefusal>,
+    /// Fetches that failed for another reason (offline, the store), by path;
+    /// the next round tries again.
+    pub failed: Vec<(String, String)>,
+}
+
+/// What a release pass did on one drive.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct DriveRelease {
+    pub drive: String,
+    /// Why the pass did not run, and its sentence.
+    pub declined: Option<Declined>,
+    pub sentence: Option<String>,
+    pub released: Vec<String>,
+    pub refused: Vec<LocalRefusal>,
+    /// The pass stopped at a budget; the rest wait for the next one.
+    pub budget_stopped: bool,
+}
+
+/// What [`Files::on_round`] did.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct RoundReport {
+    pub pins: Vec<Pinned>,
+    pub edge: Vec<DriveRelease>,
+    pub scheduled: Vec<DriveRelease>,
+}
+
+/// A drive's card (UX-DR-E119-6): its folder, mode and what it holds here.
+#[derive(Debug, Clone, PartialEq, Serialize, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct DriveCardVm {
+    pub domain: String,
+    pub drive: String,
+    pub folder: Option<String>,
+    pub mode: Option<ReleaseMode>,
+    pub mode_sentence: Option<String>,
+    pub materialized: u32,
+    #[ts(type = "number")]
+    pub materialized_bytes: u64,
+    pub pinned: u32,
+    pub warning: Option<String>,
+    pub error: Option<String>,
+}
+
+fn local(refusal: LocalRefusal) -> FilesError {
+    FilesError::Local(refusal)
+}
+
+fn io(what: &str) -> impl Fn(std::io::Error) -> FilesError + '_ {
+    move |error| FilesError::storage(what, &error)
+}
+
+/// The content id of the file at `path` (`sha256:<hex>`), read in steps;
+/// `None` when nothing is there.
+fn content_at(path: &Path) -> Result<Option<String>, FilesError> {
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(FilesError::storage("read", &error)),
+    };
+    let mut reader = BufReader::with_capacity(1 << 20, file);
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0_u8; 1 << 20];
+    loop {
+        let read = reader.read(&mut buffer).map_err(io("read"))?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Ok(Some(format!("sha256:{}", hex::encode(hasher.finalize()))))
+}
+
+fn file_len(path: &Path) -> Option<u64> {
+    std::fs::metadata(path)
+        .ok()
+        .filter(std::fs::Metadata::is_file)
+        .map(|metadata| metadata.len())
+}
+
+/// The nearest directory at or above `path` that exists (a volume to ask).
+fn existing_ancestor(path: &Path) -> Option<&Path> {
+    path.ancestors().find(|candidate| candidate.is_dir())
+}
+
+/// Delete this device's state of a domain the person left (114.5's "left",
+/// DF/AD-13): the cache directory, the upload plans, the waiting puts and
+/// their handoffs, and its rows of `materialized`, `pins` and `pending`; the
+/// store remembers the domain was left, so every later call refuses with
+/// [`keeper_files_api::local::LEFT_SENTENCE`]. Files in a drive's folder stay
+/// where they are.
+pub fn leave(layout: &Layout, server: &str, domain: &str) -> Result<(), FilesError> {
+    // A domain this device never opened for files has nothing here; nothing
+    // is created for it.
+    if !layout.local_db.parent().is_some_and(Path::is_dir) {
+        return Ok(());
+    }
+    let store = LocalStore::open(&layout.local_db, server, domain)?;
+    store.mark_left()?;
+    remove_tree(&layout.cache_dir)?;
+    remove_tree(&layout.plans_dir)?;
+    remove_file(&layout.queue_file)?;
+    if let (Some(dir), Some(name)) = (
+        layout.queue_file.parent(),
+        layout.queue_file.file_name().and_then(|name| name.to_str()),
+    ) {
+        let prefix = format!("{name}.");
+        if let Ok(read) = std::fs::read_dir(dir) {
+            for item in read.flatten() {
+                let file = item.file_name();
+                let file = file.to_string_lossy();
+                if file.starts_with(&prefix) && file.ends_with(".handoff") {
+                    remove_file(&item.path())?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Whether this device recorded leaving the domain whose state `layout` holds.
+#[must_use]
+pub fn has_left(layout: &Layout, server: &str, domain: &str) -> bool {
+    layout.local_db.is_file()
+        && LocalStore::open(&layout.local_db, server, domain)
+            .and_then(|store| store.left())
+            .is_ok_and(|left| left.is_some())
+}
+
+/// Clear a recorded departure when this device rejoins the domain (119.1).
+///
+/// # Errors
+///
+/// Returns [`FilesError::Storage`] on SQLite failure.
+pub fn clear_left(layout: &Layout, server: &str, domain: &str) -> Result<(), FilesError> {
+    if !layout.local_db.is_file() {
+        return Ok(());
+    }
+    let store = LocalStore::open(&layout.local_db, server, domain)?;
+    let _ = store.clear_left()?;
+    Ok(())
+}
+fn remove_tree(path: &Path) -> Result<(), FilesError> {
+    match std::fs::remove_dir_all(path) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            Err(FilesError::storage("leave", &error))
+        }
+        _ => Ok(()),
+    }
+}
+
+fn remove_file(path: &Path) -> Result<(), FilesError> {
+    match std::fs::remove_file(path) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            Err(FilesError::storage("leave", &error))
+        }
+        _ => Ok(()),
+    }
+}
+
+impl Files {
+    pub(crate) fn now(&self) -> i64 {
+        (self.probes.clock)()
+    }
+
+    /// Refuse every call once the person left the domain.
+    pub(crate) fn guard_left(&self) -> Result<(), FilesError> {
+        match self.local.left()? {
+            Some(domain) => Err(local(LocalRefusal::Left { domain })),
+            None => Ok(()),
+        }
+    }
+
+    /// The device's local store of this domain.
+    #[must_use]
+    pub fn local_store(&self) -> &LocalStore {
+        &self.local
+    }
+
+    /// Record the domain as left on this device ([`leave`]).
+    pub fn leave(&self) -> Result<(), FilesError> {
+        leave(&self.layout, &self.at.server, &self.at.domain)
+    }
+
+    /// Choose `folder` (absolute; created if absent) as `drive`'s folder on
+    /// this device. Never inside the drive's state directory.
+    pub fn set_folder(&self, drive: &str, folder: &Path) -> Result<(), FilesError> {
+        self.guard_left()?;
+        let drive = self.drive_named(drive)?;
+        if !folder.is_absolute() {
+            return Err(FilesError::PathRefused(format!(
+                "{} is not an absolute path",
+                folder.display()
+            )));
+        }
+        let state = self.layout.local_db.parent().unwrap_or(Path::new("/"));
+        if folder.starts_with(state) {
+            return Err(FilesError::PathRefused(format!(
+                "{} is inside keeper's own state",
+                folder.display()
+            )));
+        }
+        std::fs::create_dir_all(folder).map_err(io("folder"))?;
+        self.local.set_folder(&drive, folder)
+    }
+
+    /// Set `drive`'s release mode (`DOMAIN_WIDE` for every drive of the
+    /// domain); `None` removes it. A schedule's slot is validated first.
+    pub fn set_release_mode(
+        &self,
+        drive: &str,
+        mode: Option<&ReleaseMode>,
+    ) -> Result<(), FilesError> {
+        self.guard_left()?;
+        let stored = mode
+            .map(write_setting)
+            .transpose()
+            .map_err(|ModeRefusal::Slot(slot)| {
+                FilesError::Row(format!("a schedule slot is HH:MM; got {slot:?}"))
+            })?;
+        self.local.set_release_setting(drive, stored.as_deref())
+    }
+
+    /// Set `drive`'s release window; `0` releases nothing.
+    pub fn set_release_ttl(&self, drive: &str, ttl_ms: u64) -> Result<(), FilesError> {
+        self.guard_left()?;
+        self.local.set_release_ttl(drive, ttl_ms)
+    }
+
+    fn drive_named(&self, drive: &str) -> Result<String, FilesError> {
+        let fold = keeper_paths::names::name_fold(drive);
+        self.drives()?
+            .into_iter()
+            .find(|candidate| keeper_paths::names::name_fold(&candidate.name) == fold)
+            .map(|found| found.name)
+            .ok_or_else(|| FilesError::NotFound(format!("drive {drive}")))
+    }
+
+    /// Where `path` of `drive` lives in the drive's folder on this device,
+    /// joined through `keeper-paths`.
+    pub fn local_path(&self, drive: &str, path: &str) -> Result<PathBuf, FilesError> {
+        let folder = self
+            .local
+            .drive(drive)?
+            .and_then(|row| row.folder)
+            .ok_or_else(|| {
+                local(LocalRefusal::NoFolder {
+                    drive: drive.to_owned(),
+                })
+            })?;
+        keeper_paths::lexical_join(&folder, path)
+            .map_err(|refusal| FilesError::PathRefused(format!("{refusal:?}")))
+    }
+
+    /// What pins `entry` (listed at `path` in `drive`): the entry, a folder
+    /// above it, or a rule matching its path now.
+    pub(crate) fn pinned_by(
+        &self,
+        drive: &str,
+        entry: &Entry,
+        path: &str,
+    ) -> Result<PinSource, FilesError> {
+        let pins = self.local.pins(drive)?;
+        if pins.is_empty() && self.local.pin_rules(drive)?.is_empty() {
+            return Ok(PinSource::None);
+        }
+        if pins.contains(&entry.id) {
+            return Ok(PinSource::Entry);
+        }
+        if self.ancestor_pinned(entry, &pins)? {
+            return Ok(PinSource::Folder);
+        }
+        self.rule_pin_of(drive, path)
+    }
+
+    fn ancestor_pinned(&self, entry: &Entry, pins: &[String]) -> Result<bool, FilesError> {
+        let mut current = entry.clone();
+        for _ in 0..=keeper_files_api::MAX_DEPTH {
+            if current.is_root() {
+                return Ok(false);
+            }
+            if pins.contains(&current.parent_id) {
+                return Ok(true);
+            }
+            match self.entry(&current.parent_id)? {
+                Some(parent) => current = parent,
+                None => return Ok(false),
+            }
+        }
+        Ok(false)
+    }
+
+    pub(crate) fn rule_pin_of(&self, drive: &str, path: &str) -> Result<PinSource, FilesError> {
+        let rules = self.local.pin_rules(drive)?;
+        if rules.is_empty() {
+            return Ok(PinSource::None);
+        }
+        let set = PatternSet::named("pin rules", &rules)
+            .map_err(|error| FilesError::Row(error.to_string()))?;
+        Ok(if set.matches(Path::new(path)) {
+            PinSource::Rule
+        } else {
+            PinSource::None
+        })
+    }
+
+    fn ttl(&self, drive: &str) -> Result<u64, FilesError> {
+        Ok(self
+            .local
+            .drive(drive)?
+            .and_then(|row| row.release_ttl_ms)
+            .unwrap_or(DEFAULT_RELEASE_TTL_MS))
+    }
+
+    /// `entry`'s state on this device. `pinned` is what pins it, decided by
+    /// the caller once per listing.
+    pub(crate) fn local_state_of(
+        &self,
+        drive: &str,
+        entry: &Entry,
+        pinned: PinSource,
+    ) -> Result<LocalState, FilesError> {
+        if entry.kind == Kind::Dir {
+            let arriving = pinned.is_pinned() && self.subtree_arriving(entry)?;
+            return Ok(LocalState {
+                state: FileState::Virtual,
+                pinned,
+                release_at_ms: None,
+                arriving,
+            });
+        }
+        let Some(row) = self.local.row(&entry.id)? else {
+            return Ok(LocalState {
+                pinned,
+                arriving: pinned.is_pinned(),
+                ..LocalState::VIRTUAL
+            });
+        };
+        if row.fetch_tmp.is_some() {
+            return Ok(LocalState {
+                state: FileState::Materializing {
+                    done: row.fetch_done.unwrap_or_default(),
+                    total: entry.size.unwrap_or_default(),
+                },
+                pinned,
+                release_at_ms: None,
+                arriving: true,
+            });
+        }
+        let ttl = self.ttl(drive)?;
+        let release_at_ms = if pinned.is_pinned() || ttl == 0 {
+            None
+        } else {
+            release_due_at(&ledger_row(&row, false), ttl)
+        };
+        Ok(LocalState {
+            state: FileState::Materialized,
+            pinned,
+            release_at_ms,
+            arriving: false,
+        })
+    }
+
+    /// Whether a live file under folder `dir` is not here yet.
+    fn subtree_arriving(&self, dir: &Entry) -> Result<bool, FilesError> {
+        let mut stack = vec![dir.id.clone()];
+        while let Some(id) = stack.pop() {
+            for child in self.children(&id)? {
+                match child.kind {
+                    Kind::Dir => stack.push(child.id),
+                    Kind::File => {
+                        let here = self
+                            .local
+                            .row(&child.id)?
+                            .is_some_and(|row| row.fetch_tmp.is_none());
+                        if !here {
+                            return Ok(true);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// Fetch the file `target` names into its drive's folder: fetched through
+    /// the files grant into a temporary file beside it and published by
+    /// `rename(2)` once its bytes hash to the content id; continued from the
+    /// bytes on disk after a cut or a restart. A repeated request does
+    /// nothing; a path whose bytes are not what keeper put there is refused.
+    pub fn materialize(
+        &self,
+        target: &Target,
+        progress: &mut dyn FnMut(Progress),
+    ) -> Result<Materialized, FilesError> {
+        self.guard_left()?;
+        let entry = self.resolve(target)?;
+        if entry.kind != Kind::File {
+            return Err(FilesError::NotAFile(entry.id));
+        }
+        let listed = self.listed(&entry)?;
+        self.materialize_listed(&entry, listed, progress)
+    }
+
+    fn materialize_listed(
+        &self,
+        entry: &Entry,
+        listed: Listed,
+        progress: &mut dyn FnMut(Progress),
+    ) -> Result<Materialized, FilesError> {
+        let (Some(content_id), Some(size)) = (entry.content_id.clone(), entry.size) else {
+            return Err(FilesError::Row(format!("file {} has no content", entry.id)));
+        };
+        let drive = listed.entry.drive.clone();
+        let path = listed.path.clone();
+        let dest = self.local_path(&drive, &path)?;
+        let row = self.local.row(&entry.id)?;
+        let now = self.now();
+        // What is at the path now, and whether keeper may replace it.
+        let before = content_at(&dest)?;
+        if let Some(here) = &before {
+            if *here == content_id {
+                let fresh = row
+                    .as_ref()
+                    .is_none_or(|row| row.content_id != content_id || row.fetch_tmp.is_some());
+                if fresh {
+                    self.discard_tmp(&dest, row.as_ref());
+                    self.local.upsert(&arrived(
+                        entry,
+                        &drive,
+                        &content_id,
+                        size,
+                        now,
+                        row.as_ref(),
+                    ))?;
+                } else {
+                    self.local.note_use(&entry.id, now)?;
+                }
+                return Ok(Materialized {
+                    entry: listed,
+                    file: dest,
+                    fetched: false,
+                    bytes_fetched: 0,
+                });
+            }
+            let ours = row.as_ref().is_some_and(|row| {
+                !(row.local_origin && row.synced_at_ms.is_none()) && row.content_id == *here
+            });
+            if !ours {
+                return Err(local(LocalRefusal::Modified { path }));
+            }
+        }
+        let parent = dest
+            .parent()
+            .ok_or_else(|| FilesError::PathRefused(dest.display().to_string()))?;
+        let tmp_name = row
+            .as_ref()
+            .and_then(|row| row.fetch_tmp.clone())
+            .unwrap_or_else(|| format!(".keeper.{}.tmp", ulid::Ulid::new()));
+        let tmp = parent.join(&tmp_name);
+        let on_disk = file_len(&tmp)
+            .or_else(|| file_len(&tmp.with_added_extension("part")))
+            .unwrap_or_default()
+            .min(size);
+        let needed = size - on_disk;
+        let available = existing_ancestor(parent)
+            .map(|volume| (self.probes.space)(volume))
+            .transpose()
+            .map_err(io("free space"))?
+            .unwrap_or_default();
+        if available < needed {
+            return Err(local(LocalRefusal::NoSpace {
+                path,
+                needed,
+                available,
+            }));
+        }
+        let transfer = self
+            .transfer
+            .as_ref()
+            .ok_or_else(|| FilesError::Offline(format!("{path} is not on this device")))?;
+        std::fs::create_dir_all(parent).map_err(io("folder"))?;
+        let mut flight = arrived(entry, &drive, &content_id, size, now, row.as_ref());
+        flight.fetch_tmp = Some(tmp_name);
+        flight.fetch_done = Some(on_disk);
+        if let Some(previous) = &row {
+            // The bytes still at the path are the ones keeper put there.
+            flight.content_id.clone_from(&previous.content_id);
+            flight.revision.clone_from(&previous.revision);
+        }
+        self.local.upsert(&flight)?;
+        let complete = file_len(&tmp) == Some(size)
+            && content_at(&tmp)?.as_deref() == Some(content_id.as_str());
+        let bytes_fetched = if complete {
+            0
+        } else {
+            let mut written = on_disk;
+            let local = &self.local;
+            let id = entry.id.clone();
+            let downloaded = transfer.download_file(
+                &content_id,
+                DownloadReference::Entry {
+                    entry_id: &entry.id,
+                },
+                size,
+                &tmp,
+                &mut |step: Progress| {
+                    let step_bytes = (step.total / 100).clamp(1 << 16, PROGRESS_STEP);
+                    if step.done >= written + step_bytes || step.done == step.total {
+                        written = step.done;
+                        let _ = local.set_progress(&id, step.done);
+                    }
+                    progress(step);
+                },
+            )?;
+            downloaded.bytes_fetched
+        };
+        // The path may have been written while the bytes travelled.
+        let now_there = content_at(&dest)?;
+        if now_there != before {
+            let _ = std::fs::remove_file(&tmp);
+            let mut settled = flight.clone();
+            settled.fetch_tmp = None;
+            settled.fetch_done = None;
+            self.local.upsert(&settled)?;
+            return Err(local(LocalRefusal::Modified { path }));
+        }
+        std::fs::rename(&tmp, &dest).map_err(io("publish"))?;
+        let done = arrived(entry, &drive, &content_id, size, self.now(), row.as_ref());
+        self.local.upsert(&done)?;
+        Ok(Materialized {
+            entry: listed,
+            file: dest,
+            fetched: !complete,
+            bytes_fetched,
+        })
+    }
+
+    fn discard_tmp(&self, dest: &Path, row: Option<&Row>) {
+        if let (Some(parent), Some(tmp)) =
+            (dest.parent(), row.and_then(|row| row.fetch_tmp.as_ref()))
+        {
+            let tmp = parent.join(tmp);
+            let _ = std::fs::remove_file(tmp.with_added_extension("part"));
+            let _ = std::fs::remove_file(tmp);
+        }
+    }
+
+    /// Record that keeper (a person through keeper) used the file now: the
+    /// release clock of a fetched file runs from its last use.
+    pub fn note_use(&self, target: &Target) -> Result<(), FilesError> {
+        self.guard_left()?;
+        let entry = self.resolve(target)?;
+        self.local.note_use(&entry.id, self.now())
+    }
+
+    /// Pin the file or folder `target` names: its files are kept here, and
+    /// fetched now and as they arrive. The pin is a row of this device's
+    /// store and nothing else.
+    pub fn pin(
+        &self,
+        target: &Target,
+        progress: &mut dyn FnMut(Progress),
+    ) -> Result<Pinned, FilesError> {
+        self.guard_left()?;
+        let entry = self.resolve(target)?;
+        let listed = self.listed(&entry)?;
+        let drive = listed.entry.drive.clone();
+        self.local_path(&drive, "")?;
+        self.local.pin(&drive, &entry.id, self.now())?;
+        self.local.set_entry_pinned(&entry.id, true)?;
+        let mut report = Pinned {
+            entry: listed.clone(),
+            arrived: Vec::new(),
+            refused: Vec::new(),
+            failed: Vec::new(),
+        };
+        self.fetch_under(&entry, listed, &mut report, progress)?;
+        Ok(report)
+    }
+
+    /// Remove the pin on `target`; whether there was one. Its files stay
+    /// until the release clock lets them go.
+    pub fn unpin(&self, target: &Target) -> Result<bool, FilesError> {
+        self.guard_left()?;
+        let entry = self.resolve(target)?;
+        self.local.set_entry_pinned(&entry.id, false)?;
+        self.local.unpin(&entry.id)
+    }
+
+    /// Replace `drive`'s pin rules (gitignore dialect over drive-relative
+    /// paths, matched against the path derived when they are read).
+    pub fn set_pin_rules(&self, drive: &str, rules: &[String]) -> Result<(), FilesError> {
+        self.guard_left()?;
+        PatternSet::named("pin rules", rules)
+            .map_err(|error| FilesError::Row(error.to_string()))?;
+        self.local.set_pin_rules(drive, rules)
+    }
+
+    fn fetch_under(
+        &self,
+        root: &Entry,
+        listed: Listed,
+        report: &mut Pinned,
+        progress: &mut dyn FnMut(Progress),
+    ) -> Result<(), FilesError> {
+        let mut stack = vec![(root.clone(), listed)];
+        while let Some((entry, listed)) = stack.pop() {
+            match entry.kind {
+                Kind::Dir => {
+                    for child in self.children(&entry.id)? {
+                        let path = keeper_paths::lexical_join(Path::new(&listed.path), &child.name)
+                            .ok()
+                            .and_then(|joined| joined.to_str().map(str::to_owned))
+                            .ok_or_else(|| FilesError::Row(format!("entry {}", child.id)))?;
+                        let child_listed = self.listed_at(&child, listed.entry.drive.clone(), path);
+                        stack.push((child, child_listed));
+                    }
+                }
+                Kind::File => self.fetch_one(&entry, listed, report, progress)?,
+            }
+        }
+        Ok(())
+    }
+
+    fn fetch_one(
+        &self,
+        entry: &Entry,
+        listed: Listed,
+        report: &mut Pinned,
+        progress: &mut dyn FnMut(Progress),
+    ) -> Result<(), FilesError> {
+        if entry.lifecycle != Lifecycle::Live {
+            return Ok(());
+        }
+        let path = listed.path.clone();
+        // Already here as the manifest names it: nothing to read or fetch.
+        if let Some(row) = self.local.row(&entry.id)? {
+            let dest = self.local_path(&listed.entry.drive, &path)?;
+            if row.fetch_tmp.is_none()
+                && entry.content_id.as_deref() == Some(row.content_id.as_str())
+                && file_len(&dest) == entry.size
+            {
+                return Ok(());
+            }
+        }
+        match self.materialize_listed(entry, listed, progress) {
+            Ok(done) => {
+                if done.fetched {
+                    report.arrived.push(path);
+                }
+            }
+            Err(FilesError::Local(refusal)) => report.refused.push(refusal),
+            Err(FilesError::Storage(error)) => return Err(FilesError::Storage(error)),
+            Err(other) => report.failed.push((path, other.to_string())),
+        }
+        Ok(())
+    }
+
+    /// Fetch every pinned file of every drive with a folder that is not here
+    /// yet (the other device's new file under a pinned folder among them).
+    pub fn sync_pins(&self, progress: &mut dyn FnMut(Progress)) -> Result<Vec<Pinned>, FilesError> {
+        self.guard_left()?;
+        let mut reports = Vec::new();
+        for drive in self.local.drives()? {
+            if drive.folder.is_none() || drive.drive == DOMAIN_WIDE {
+                continue;
+            }
+            let mut roots: Vec<String> = self.local.pins(&drive.drive)?;
+            if !self.local.pin_rules(&drive.drive)?.is_empty() {
+                if let Ok(found) = self.drive(&drive.drive) {
+                    roots = vec![found.root_id];
+                }
+            }
+            for id in roots {
+                let Some(entry) = self.entry(&id)?.filter(|e| e.lifecycle == Lifecycle::Live)
+                else {
+                    continue;
+                };
+                let listed = self.listed(&entry)?;
+                let mut report = Pinned {
+                    entry: listed.clone(),
+                    arrived: Vec::new(),
+                    refused: Vec::new(),
+                    failed: Vec::new(),
+                };
+                if self.local.pins(&drive.drive)?.contains(&id) {
+                    self.fetch_under(&entry, listed, &mut report, progress)?;
+                } else {
+                    self.fetch_ruled(&drive.drive, &entry, listed, &mut report, progress)?;
+                }
+                reports.push(report);
+            }
+        }
+        Ok(reports)
+    }
+
+    fn fetch_ruled(
+        &self,
+        drive: &str,
+        root: &Entry,
+        listed: Listed,
+        report: &mut Pinned,
+        progress: &mut dyn FnMut(Progress),
+    ) -> Result<(), FilesError> {
+        let mut stack = vec![(root.clone(), listed)];
+        while let Some((entry, listed)) = stack.pop() {
+            for child in self.children(&entry.id)? {
+                let path = keeper_paths::lexical_join(Path::new(&listed.path), &child.name)
+                    .ok()
+                    .and_then(|joined| joined.to_str().map(str::to_owned))
+                    .ok_or_else(|| FilesError::Row(format!("entry {}", child.id)))?;
+                let child_listed = self.listed_at(&child, drive.to_owned(), path.clone());
+                match child.kind {
+                    Kind::Dir => stack.push((child, child_listed)),
+                    Kind::File => {
+                        if self.rule_pin_of(drive, &path)? == PinSource::Rule {
+                            self.fetch_one(&child, child_listed, report, progress)?;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn gates(&self, drive: &str) -> Result<Vec<ReleaseGate>, FilesError> {
+        let own = self.local.drive(drive)?.and_then(|row| row.release_setting);
+        let wide = self
+            .local
+            .drive(DOMAIN_WIDE)?
+            .and_then(|row| row.release_setting);
+        Ok(vec![
+            read_setting(own.as_deref()),
+            read_setting(wide.as_deref()),
+        ])
+    }
+
+    /// Let the file `target` names go from this device now, as a person
+    /// asks (*Release*): the drive's mode, then the guards. Not on a clock.
+    pub fn dehydrate(&self, target: &Target) -> Result<Listed, FilesError> {
+        self.guard_left()?;
+        let entry = self.resolve(target)?;
+        if entry.kind != Kind::File {
+            return Err(FilesError::NotAFile(entry.id));
+        }
+        let listed = self.listed(&entry)?;
+        let drive = listed.entry.drive.clone();
+        admit(&self.gates(&drive)?, Trigger::Request).map_err(FilesError::Declined)?;
+        let path = listed.path.clone();
+        let Some(row) = self
+            .local
+            .row(&entry.id)?
+            .filter(|row| row.fetch_tmp.is_none())
+        else {
+            return Err(local(LocalRefusal::AlreadyVirtual { path }));
+        };
+        self.release_row(&drive, &entry, &path, &row, &self.probes.open)
+            .map_err(local)?;
+        Ok(listed)
+    }
+
+    /// The guards, in `keeper-sync`'s order, then the unlink.
+    fn release_row(
+        &self,
+        drive: &str,
+        entry: &Entry,
+        path: &str,
+        row: &Row,
+        open_probe: &OpenProbe,
+    ) -> Result<(), LocalRefusal> {
+        let owned = || path.to_owned();
+        let pinned = self
+            .pinned_by(drive, entry, path)
+            .unwrap_or(PinSource::Entry);
+        if pinned.is_pinned() {
+            return Err(LocalRefusal::Pinned {
+                path: owned(),
+                by: pinned,
+            });
+        }
+        let Ok(dest) = self.local_path(drive, path) else {
+            return Err(LocalRefusal::NoFolder {
+                drive: drive.to_owned(),
+            });
+        };
+        match content_at(&dest) {
+            Ok(None) => {
+                let _ = self.local.delete_row(&row.entry_id);
+                return Err(LocalRefusal::AlreadyVirtual { path: owned() });
+            }
+            Ok(Some(here)) if here == row.content_id => {}
+            Ok(Some(_)) | Err(_) => return Err(LocalRefusal::Modified { path: owned() }),
+        }
+        match open_probe(&dest) {
+            OpenFileState::Closed => {}
+            OpenFileState::Open => return Err(LocalRefusal::Open { path: owned() }),
+            OpenFileState::Unknown => return Err(LocalRefusal::OpenUnknown { path: owned() }),
+        }
+        let unproven = || LocalRefusal::UnprovenOnRemote { path: owned() };
+        if row.local_origin && row.synced_at_ms.is_none() {
+            return Err(unproven());
+        }
+        let transfer = self.transfer.as_ref().ok_or_else(unproven)?;
+        transfer
+            .prove_held(
+                &row.content_id,
+                DownloadReference::Entry {
+                    entry_id: &row.entry_id,
+                },
+            )
+            .map_err(|_| unproven())?;
+        // The pin again, just before the delete: a pin made meanwhile wins.
+        let pinned = self
+            .pinned_by(drive, entry, path)
+            .unwrap_or(PinSource::Entry);
+        if pinned.is_pinned() {
+            return Err(LocalRefusal::Pinned {
+                path: owned(),
+                by: pinned,
+            });
+        }
+        // Unlinked, never truncated: a reader of the old inode keeps its bytes.
+        std::fs::remove_file(&dest).map_err(|_| LocalRefusal::Modified { path: owned() })?;
+        let _ = self.local.delete_row(&row.entry_id);
+        Ok(())
+    }
+
+    /// A release pass over every drive with a folder, asked by `trigger`:
+    /// each drive's mode first, then the files whose clock is due, at most
+    /// `RELEASE_BUDGET_OBJECTS` attempts and `RELEASE_BUDGET_BYTES` bytes, from
+    /// where the last pass stopped.
+    pub fn release(&self, trigger: Trigger) -> Result<Vec<DriveRelease>, FilesError> {
+        self.guard_left()?;
+        let mut reports = Vec::new();
+        let mut pass_open: Option<OpenProbe> = None;
+        for drive in self.local.drives()? {
+            if drive.folder.is_none() || drive.drive == DOMAIN_WIDE {
+                continue;
+            }
+            if let Some(report) = self.release_drive(&drive, trigger, &mut pass_open)? {
+                reports.push(report);
+            }
+        }
+        Ok(reports)
+    }
+
+    fn release_drive(
+        &self,
+        drive: &DriveRow,
+        trigger: Trigger,
+        pass_open: &mut Option<OpenProbe>,
+    ) -> Result<Option<DriveRelease>, FilesError> {
+        let name = drive.drive.clone();
+        let mut report = DriveRelease {
+            drive: name.clone(),
+            declined: None,
+            sentence: None,
+            released: Vec::new(),
+            refused: Vec::new(),
+            budget_stopped: false,
+        };
+        let gates = self.gates(&name)?;
+        if let Err(declined) = admit(&gates, trigger) {
+            if trigger == Trigger::Schedule && declined == Declined::NotScheduled {
+                return Ok(None);
+            }
+            report.declined = Some(declined);
+            report.sentence = Some(declined.sentence().to_owned());
+            return Ok(Some(report));
+        }
+        let now = self.now();
+        if trigger == Trigger::Schedule {
+            let slot = gates.iter().find_map(|gate| match gate {
+                ReleaseGate::Mode(ReleaseMode::Scheduled { slot }) => parse_slot(slot),
+                _ => None,
+            });
+            // The first tick after a schedule exists records where it starts:
+            // a slot that passed before it was set is not a missed window.
+            let Some(last) = drive.last_scheduled_ms else {
+                self.local.set_last_scheduled(&name, now)?;
+                return Ok(None);
+            };
+            let due = slot.is_some_and(|slot| {
+                slot_due(slot, self.probes.utc_offset_minutes, Some(last), now)
+            });
+            if !due {
+                return Ok(None);
+            }
+            self.local.set_last_scheduled(&name, now)?;
+        }
+        let ttl = drive.release_ttl_ms.unwrap_or(DEFAULT_RELEASE_TTL_MS);
+        if ttl == 0 {
+            return Ok(Some(report));
+        }
+        let rows = self.local.rows(&name)?;
+        let start = drive.cursor.as_ref().map_or(0, |cursor| {
+            rows.partition_point(|row| row.entry_id <= *cursor)
+        });
+        let mut attempts = 0_usize;
+        let mut bytes = 0_u64;
+        let mut cursor = drive.cursor.clone();
+        for row in rows[start..].iter().chain(rows[..start].iter()) {
+            if row.fetch_tmp.is_some() {
+                continue;
+            }
+            let Some(entry) = self.entry(&row.entry_id)? else {
+                continue;
+            };
+            let (_, path) = self.path_of(&entry)?;
+            let pinned = self.pinned_by(&name, &entry, &path)?;
+            let Some(due) = release_due_at(&ledger_row(row, pinned.is_pinned()), ttl) else {
+                continue;
+            };
+            if due > now {
+                continue;
+            }
+            let size = row.size_bytes.unwrap_or_default();
+            if attempts >= RELEASE_BUDGET_OBJECTS
+                || bytes.saturating_add(size) > RELEASE_BUDGET_BYTES
+            {
+                report.budget_stopped = true;
+                break;
+            }
+            attempts += 1;
+            bytes += size;
+            cursor = Some(row.entry_id.clone());
+            let open_probe = if let Some(make_pass) = self.probes.open_pass.as_ref() {
+                pass_open.get_or_insert_with(|| make_pass())
+            } else {
+                &self.probes.open
+            };
+            match self.release_row(&name, &entry, &path, row, open_probe) {
+                Ok(()) => report.released.push(path),
+                Err(refusal) => report.refused.push(refusal),
+            }
+        }
+        self.local.set_cursor(&name, cursor.as_deref())?;
+        Ok(Some(report))
+    }
+
+    /// What follows a completed round with the server for this domain (the
+    /// success edge): waiting puts are committed, pinned files that are not
+    /// here are fetched, a release pass runs under each drive's mode, and a
+    /// scheduled drive whose slot has come runs its pass.
+    pub fn on_round(&self) -> Result<RoundReport, FilesError> {
+        self.guard_left()?;
+        if self.transfer.is_some() {
+            self.flush()?;
+        }
+        let pins = self.sync_pins(&mut |_| {})?;
+        let edge = self.release(Trigger::Edge)?;
+        let scheduled = self.release(Trigger::Schedule)?;
+        Ok(RoundReport {
+            pins,
+            edge,
+            scheduled,
+        })
+    }
+
+    /// Record a put this device made (the `pending` row), and when its file
+    /// is the drive folder's own copy, the ledger row of a file written here:
+    /// on no clock until the server accepted the change naming its content.
+    pub(crate) fn record_put(
+        &self,
+        source: Option<&Path>,
+        here: Option<(String, PathBuf)>,
+        mut pending: PendingRow,
+        report: &crate::PutReport,
+    ) -> Result<(), FilesError> {
+        let accepted = report.outcome == crate::PutOutcome::Accepted;
+        let now = self.now();
+        pending.outcome = Some(
+            match &report.outcome {
+                crate::PutOutcome::Accepted => "accepted",
+                crate::PutOutcome::ConflictCopy { .. } => "conflict_copy",
+                crate::PutOutcome::Queued => "queued",
+                crate::PutOutcome::Sent => "sent",
+                crate::PutOutcome::Dropped(dropped) => dropped.word(),
+            }
+            .to_owned(),
+        );
+        if accepted {
+            self.local.delete_pending(&pending.request_id)?;
+        } else {
+            pending.uploaded_at_ms = Some(now);
+            self.local.upsert_pending(&pending)?;
+        }
+        let Some((drive, dest)) = here else {
+            return Ok(());
+        };
+        let written_here = source
+            .and_then(|source| std::path::absolute(source).ok())
+            .is_some_and(|source| source == dest);
+        if written_here {
+            let previous = self.local.row(&report.entry_id)?;
+            self.local.upsert(&Row {
+                entry_id: report.entry_id.clone(),
+                drive,
+                content_id: report.content_id.clone(),
+                revision: String::new(),
+                at_ms: now,
+                last_used_ms: Some(now),
+                synced_at_ms: accepted.then_some(now),
+                local_origin: true,
+                pinned: previous.is_some_and(|row| row.pinned),
+                release_at_ms: None,
+                size_bytes: Some(report.size),
+                fetch_tmp: None,
+                fetch_done: None,
+            })?;
+        }
+        Ok(())
+    }
+
+    /// A waiting put the server has now accepted: its `pending` row goes and
+    /// a file written here starts its release clock.
+    pub(crate) fn record_accepted(&self, report: &crate::PutReport) -> Result<(), FilesError> {
+        if report.outcome != crate::PutOutcome::Accepted {
+            return Ok(());
+        }
+        self.local.delete_pending(&report.request_id)?;
+        self.local
+            .set_synced(&report.entry_id, &report.content_id, self.now())?;
+        Ok(())
+    }
+
+    /// `drive`'s card: its folder, its mode, and what it holds here.
+    pub fn drive_card(&self, drive: &str) -> Result<DriveCardVm, FilesError> {
+        let row = self.local.drive(drive)?.unwrap_or_default();
+        let mode = match read_setting(row.release_setting.as_deref()) {
+            ReleaseGate::Mode(mode) => Some(mode),
+            ReleaseGate::Absent | ReleaseGate::Unreadable => None,
+        };
+        let mode_sentence = (read_setting(row.release_setting.as_deref())
+            == ReleaseGate::Unreadable)
+            .then(|| Declined::Unreadable.sentence().to_owned());
+        let rows = self.local.rows(drive)?;
+        let here: Vec<&Row> = rows.iter().filter(|row| row.fetch_tmp.is_none()).collect();
+        let error = self
+            .local
+            .left()?
+            .map(|_| keeper_files_api::local::LEFT_SENTENCE.to_owned());
+        Ok(DriveCardVm {
+            domain: self.at.domain.clone(),
+            drive: drive.to_owned(),
+            folder: row.folder.map(|folder| folder.display().to_string()),
+            mode,
+            mode_sentence,
+            materialized: u32::try_from(here.len()).unwrap_or(u32::MAX),
+            materialized_bytes: here.iter().filter_map(|row| row.size_bytes).sum(),
+            pinned: u32::try_from(self.local.pins(drive)?.len()).unwrap_or(u32::MAX),
+            warning: None,
+            error,
+        })
+    }
+}
+
+impl Files {
+    /// The drive and the file in its folder on this device a put to `op`
+    /// writes, when the drive has a folder here.
+    pub(crate) fn here_of(&self, drive: &str, op: &PendingOp) -> Option<(String, PathBuf)> {
+        let (parent_id, name) = crate::put::place(op);
+        let parent = self.entry(parent_id).ok()??;
+        let (_, parent_path) = self.path_of(&parent).ok()?;
+        let path = keeper_paths::lexical_join(Path::new(&parent_path), name).ok()?;
+        let dest = self.local_path(drive, path.to_str()?).ok()?;
+        Some((drive.to_owned(), dest))
+    }
+}
+
+/// The `pending` row of a put about to be committed.
+pub(crate) fn pending_row(request_id: &str, op: &PendingOp, content_id: &str) -> PendingRow {
+    let (entry_id, base_revision, parent_id, name) = match op {
+        PendingOp::Create {
+            entry_id,
+            parent_id,
+            name,
+        } => (entry_id, None, parent_id, name),
+        PendingOp::Replace {
+            entry_id,
+            expected_revision,
+            parent_id,
+            name,
+        } => (entry_id, Some(expected_revision.clone()), parent_id, name),
+    };
+    PendingRow {
+        request_id: request_id.to_owned(),
+        entry_id: Some(entry_id.clone()),
+        parent_id: Some(parent_id.clone()),
+        name: Some(name.clone()),
+        base_revision,
+        content_id: content_id.to_owned(),
+        uploaded_at_ms: None,
+        outcome: None,
+    }
+}
+
+/// The ledger row of bytes that arrived from the server now.
+fn arrived(
+    entry: &Entry,
+    drive: &str,
+    content_id: &str,
+    size: u64,
+    now: i64,
+    previous: Option<&Row>,
+) -> Row {
+    Row {
+        entry_id: entry.id.clone(),
+        drive: drive.to_owned(),
+        content_id: content_id.to_owned(),
+        revision: entry.revision.clone(),
+        at_ms: now,
+        last_used_ms: Some(now),
+        synced_at_ms: None,
+        local_origin: false,
+        pinned: previous.is_some_and(|row| row.pinned),
+        release_at_ms: previous.and_then(|row| row.release_at_ms),
+        size_bytes: Some(size),
+        fetch_tmp: None,
+        fetch_done: None,
+    }
+}
+
+/// `row` in `keeper-folder`'s ledger shape, `pinned` as decided now.
+fn ledger_row(row: &Row, pinned: bool) -> MaterializedRow {
+    MaterializedRow {
+        path: row.entry_id.clone(),
+        at_ms: row.at_ms,
+        last_used_ms: row.last_used_ms,
+        synced_at_ms: row.synced_at_ms,
+        oid: Some(row.content_id.clone()),
+        size_bytes: row.size_bytes,
+        pinned,
+        local_origin: row.local_origin,
+        release_at_ms: row.release_at_ms,
+    }
+}

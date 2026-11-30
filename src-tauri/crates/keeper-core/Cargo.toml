@@ -16,6 +16,8 @@ keeper-ports = { path = "../keeper-ports" }
 # each held domain and keeps its view; the entry types are the contract's.
 keeper-accounts = { path = "../keeper-accounts" }
 keeper-accounts-api = { path = "../keeper-accounts-api" }
+# A left domain's files state goes on 114.5's observation (story 119.1).
+keeper-files = { path = "../keeper-files" }
 # The settings-key registry (names, scopes, shapes, defaults, `Settable` and
 # travel class) is the settings contract's data (story 121.1, DF/AD-3).
 keeper-settings-api = { path = "../keeper-settings-api" }

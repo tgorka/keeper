@@ -252,3 +252,17 @@ holds: no keeper-main build reaches a device before the next KEEPER_HQ_REF bump 
 | id | item (audit id · story) | what to do | what proves it | prerequisite | source |
 | --- | --- | --- | --- | --- | --- |
 | 122-4-O | 122.4-AC7 · the jobs view beside `keeper-cli jobs ls` | On hesperia, with the app paired to a keeper-hq that holds jobs, open Settings › Sync & drives › *Jobs*; in a terminal run `keeper-cli jobs ls --json` for the same person against the same server. | The view lists the same domains and jobs, each with the same state, attempts, runs-on, where it ran, submitter, times and result reference as the CLI's JSON; nothing names a domain the person does not hold. The shell crate's build on CI's macOS job. | A keeper build with 122.4 on hesperia; a server with a kind loaded: 122.6's `files.extract` on electra, or an e2e harness (test build) at 122.3's revision reachable from hesperia | keeper-hq `122-4-keeper-shows-what-is-running.md`; `epic-122-lean.md` 122.4-AC7 (S+O) |
+
+## Story 119.1 — pinned, cached, placeholder (keeper client rung)
+
+Proved by tests in the rung: `keeper-files/tests/local_state.rs`, `local_release.rs`, the CLI's
+`files/tests.rs` and the pane's vitest. These rows are what only a device or the scratch domain shows.
+
+| id | item | what to do | what proves it | prerequisite | source |
+| --- | --- | --- | --- | --- | --- |
+| 119.1-E1 | AC5, AC9, AC10, AC11 on delectra | Two headless `keeper-cli` clients with folders against delectra's scratch domain and RustFS: route cut between upload and commit, then `files release`; `hq-admin` removes the person; one 6 GiB fetch cut by a dropped route and by `kill`. | `UnprovenOnRemote` while uncommitted; after removal the cached file is refused and gone, the pinned file stays, no request reaches the store or server from the client; no part fetched twice beyond the one in flight; RSS near one part. | scratch domain with RustFS (coordinator) | epic-119 lean annex § Epic-end run |
+| 119.1-O1 | AC1/AC13 on hesperia | Files pane on tgdrive's read-only copy: virtual rows, tags and the folder's collection; `keeper-cli files ls --json` on the same Mac. | Every entry with its size; tags shown with no graph worker running. | 118.4 done on electra | annex O list |
+| 119.1-O2 | AC2/AC3/AC4/AC6 on hesperia | Choose a folder, pin `10-notes/`; add a file under it on the phone; run Finder search, `grep -r`, `du -sh`, `mdimport` over the folder; Download one file. | Pinned files are real; the phone's file arrives; the store log shows no GET from the searches; the download opens; no warning on a mostly-virtual folder. | a keeper build with this rung | annex O list |
+| 119.1-O3 | AC10/AC11 on hesperia | A very large file downloaded; *Release now*. | It arrives in parts; *Release now* gives space back. | as O2 | annex O list |
+| 119.1-D1 | AC8 decision 2 (R1) on hesperia | A file of a pinned folder held open in another app: *Release* and the sweep. | Refused `OpenUnknown` with its sentence; bytes stay. | the owner's decision 2 | annex E-device |
+| 119.1-D2 | AC12 on kalypso | Only if decision 2 is to record (R3): the spike build shares and opens a container file. | Report whether any process but keeper holds it after the sheet closes. | before 119.5 | annex E-device |

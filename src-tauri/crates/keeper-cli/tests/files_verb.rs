@@ -256,14 +256,17 @@ fn ls_and_drives_answer_from_the_replica_offline() {
             "drive",
             "id",
             "kind",
+            "local",
             "media_type",
             "mode",
             "mtime_ms",
             "name",
+            "node",
             "parent_id",
             "path",
             "revision",
             "size",
+            "tags",
         ]
     );
     assert_eq!(entry["id"], ids.files[0]);

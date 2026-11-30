@@ -75,9 +75,17 @@ pub(crate) fn open_cached(hq: &Hq, domain: &str) -> Result<Files, String> {
 }
 
 fn build(hq: &Hq, domain: &str, transfer: bool) -> Result<(DomainLink, Files), String> {
-    let link = hq
-        .domain_link(domain)
-        .ok_or_else(|| format!("This device holds no copy of {domain}."))?;
+    let Some(link) = hq.domain_link(domain) else {
+        // A domain the person left says so rather than "no copy" (119.1).
+        let left = hq.files_state(domain).is_some_and(|(server, state_dir)| {
+            keeper_files::local::has_left(&Layout::under(&state_dir), &server, domain)
+        });
+        return Err(if left {
+            keeper_files_api::local::LEFT_SENTENCE.to_owned()
+        } else {
+            format!("This device holds no copy of {domain}.")
+        });
+    };
     let transfer: Option<Arc<dyn ScopedFileTransfer>> = if transfer {
         let grants = HttpGrants::new(&link.base_url, &link.token, REQUEST_TIMEOUT)
             .map_err(|error| error.to_string())?;
@@ -98,7 +106,16 @@ fn build(hq: &Hq, domain: &str, transfer: bool) -> Result<(DomainLink, Files), S
         transfer,
         &Layout::under(&link.state_dir),
     )
-    .map_err(|error| error.to_string())?;
+    .map_err(|error| error.to_string())?
+    // A scheduled release slot is this device's local time (119.1).
+    .with_probes(keeper_files::local::Probes {
+        #[cfg(target_os = "macos")]
+        open: Arc::new(crate::macos_open_probe::probe_open_file_state),
+        #[cfg(target_os = "macos")]
+        open_pass: Some(Arc::new(crate::macos_open_probe::snapshot_open_probe)),
+        utc_offset_minutes: chrono::Local::now().offset().local_minus_utc() / 60,
+        ..keeper_files::local::Probes::default()
+    });
     Ok((link, files))
 }
 

@@ -122,6 +122,28 @@ CREATE TABLE files_proposal_reviewers (
     author_client TEXT
 )";
 
+/// The graph rows a files listing joins (story 119.1, `kg_graph`): the
+/// columns it reads of `kg_nodes`, `kg_tags`, `kg_node_tags` and
+/// `kg_file_refs`.
+const CREATE_GRAPH_TABLES: &str = "
+CREATE TABLE kg_nodes (id TEXT PRIMARY KEY, graph TEXT, kind TEXT, title TEXT, lifecycle TEXT);
+CREATE TABLE kg_tags (id TEXT PRIMARY KEY, graph TEXT, text TEXT);
+CREATE TABLE kg_node_tags (id TEXT PRIMARY KEY, graph TEXT, node_id TEXT, tag_id TEXT);
+CREATE TABLE kg_file_refs (entry_id TEXT PRIMARY KEY, graph TEXT, node_id TEXT, node_kind TEXT)";
+
+/// The graph half a files listing reads, as the server holds it.
+#[derive(Default, Clone)]
+struct GraphRows {
+    /// node id → (kind, title, lifecycle)
+    nodes: BTreeMap<String, (String, String, String)>,
+    /// tag text → tag id
+    tags: BTreeMap<String, String>,
+    /// (node id, tag id)
+    node_tags: BTreeSet<(String, String)>,
+    /// entry id → node id
+    file_refs: BTreeMap<String, String>,
+}
+
 type ObjectChecker = Box<dyn Fn(&str) -> bool + Send + Sync>;
 
 #[derive(Clone)]
@@ -213,6 +235,7 @@ fn collect_content_ids(params: &Value) -> Vec<String> {
 /// contract's reference rules.
 pub struct FilesServer {
     state: Mutex<ServerState>,
+    graph: Mutex<GraphRows>,
     next_id: AtomicU64,
 }
 
@@ -233,8 +256,46 @@ impl FilesServer {
                 commands: 0,
                 freshness: None,
             }),
+            graph: Mutex::new(GraphRows::default()),
             next_id: AtomicU64::new(1),
         })
+    }
+
+    /// Bind file entry `entry_id` to a graph node of `kind` (`Resource` or
+    /// `Collection`) titled `title`, as 116.5's `kg_file_refs` does; the
+    /// node's id.
+    pub fn bind_node(&self, entry_id: &str, kind: &str, title: &str) -> String {
+        let node_id = self.next_id();
+        let mut graph = self.graph.lock().unwrap_or_else(PoisonError::into_inner);
+        graph.nodes.insert(
+            node_id.clone(),
+            (kind.to_owned(), title.to_owned(), "active".to_owned()),
+        );
+        graph.file_refs.insert(entry_id.to_owned(), node_id.clone());
+        node_id
+    }
+
+    /// Tag node `node_id` with `text` (one tag row per text).
+    pub fn tag_node(&self, node_id: &str, text: &str) {
+        let fresh = self.next_id();
+        let mut graph = self.graph.lock().unwrap_or_else(PoisonError::into_inner);
+        let tag_id = graph.tags.entry(text.to_owned()).or_insert(fresh).clone();
+        graph.node_tags.insert((node_id.to_owned(), tag_id));
+    }
+
+    /// Set node `node_id`'s lifecycle (`active`, `archived`, `merged`).
+    pub fn set_node_lifecycle(&self, node_id: &str, lifecycle: &str) {
+        let mut graph = self.graph.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(node) = graph.nodes.get_mut(node_id) {
+            lifecycle.clone_into(&mut node.2);
+        }
+    }
+
+    fn graph_rows(&self) -> GraphRows {
+        self.graph
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     fn lock(&self) -> MutexGuard<'_, ServerState> {
@@ -853,6 +914,53 @@ impl FilesServer {
     }
 }
 
+/// Replace the replica's graph rows with the server's when a unit of the
+/// server's `kg_graph` scope is held, else leave none (a profile with no
+/// graph unit holds no graph rows).
+fn replicate_graph(
+    db: &rusqlite::Connection,
+    domain: &str,
+    graphs: &BTreeSet<String>,
+    rows: &GraphRows,
+) {
+    db.execute_batch(
+        "DELETE FROM kg_nodes; DELETE FROM kg_tags; DELETE FROM kg_node_tags; DELETE FROM kg_file_refs;",
+    )
+    .expect("clear graph tables");
+    if !graphs.contains(domain) {
+        return;
+    }
+    for (id, (kind, title, lifecycle)) in &rows.nodes {
+        db.execute(
+            "INSERT INTO kg_nodes (id, graph, kind, title, lifecycle) VALUES (?1, ?2, ?3, ?4, ?5)",
+            rusqlite::params![id, domain, kind, title, lifecycle],
+        )
+        .expect("insert kg_nodes");
+    }
+    for (text, id) in &rows.tags {
+        db.execute(
+            "INSERT INTO kg_tags (id, graph, text) VALUES (?1, ?2, ?3)",
+            rusqlite::params![id, domain, text],
+        )
+        .expect("insert kg_tags");
+    }
+    for (node_id, tag_id) in &rows.node_tags {
+        db.execute(
+            "INSERT INTO kg_node_tags (id, graph, node_id, tag_id) VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params![format!("{node_id}/{tag_id}"), domain, node_id, tag_id],
+        )
+        .expect("insert kg_node_tags");
+    }
+    for (entry_id, node_id) in &rows.file_refs {
+        let kind = rows.nodes.get(node_id).map(|node| node.0.clone());
+        db.execute(
+            "INSERT INTO kg_file_refs (entry_id, graph, node_id, node_kind) VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params![entry_id, domain, node_id, kind],
+        )
+        .expect("insert kg_file_refs");
+    }
+}
+
 /// A device's local replica of a [`FilesServer`]'s files tables.
 pub struct FilesReplica {
     server: Arc<FilesServer>,
@@ -892,7 +1000,7 @@ impl FilesReplica {
     pub fn with_caller(server: Arc<FilesServer>, caller: Caller, client: &str) -> Arc<Self> {
         let conn = rusqlite::Connection::open_in_memory().expect("open in-memory sqlite");
         conn.execute_batch(&format!(
-            "{CREATE_FILES_ENTRIES};{CREATE_FILES_HEAD};{CREATE_FILES_RECEIPTS};{CREATE_FILES_PROPOSALS};{CREATE_FILES_PROPOSAL_REVIEWERS};"
+            "{CREATE_FILES_ENTRIES};{CREATE_FILES_HEAD};{CREATE_FILES_RECEIPTS};{CREATE_FILES_PROPOSALS};{CREATE_FILES_PROPOSAL_REVIEWERS};{CREATE_GRAPH_TABLES};"
         ))
         .expect("create files tables");
         let (state, _) = watch::channel(ReplicaState {
@@ -956,6 +1064,7 @@ impl FilesReplica {
         let mut clients = BTreeSet::new();
         let mut proposers = BTreeSet::new();
         let mut reviewers = BTreeSet::new();
+        let mut graphs = BTreeSet::new();
         {
             let units = self.units.lock().unwrap_or_else(PoisonError::into_inner);
             for unit in units.iter() {
@@ -974,6 +1083,9 @@ impl FilesReplica {
                 if let Some(reviewer) = unit.scopes.get("files_reviewer") {
                     reviewers.insert(reviewer.clone());
                 }
+                if let Some(graph) = unit.scopes.get("kg_graph") {
+                    graphs.insert(graph.clone());
+                }
             }
         }
 
@@ -985,6 +1097,12 @@ impl FilesReplica {
             "DELETE FROM files_entries; DELETE FROM files_head; DELETE FROM files_receipts; DELETE FROM files_proposals; DELETE FROM files_proposal_reviewers;",
         )
         .expect("clear files tables");
+        replicate_graph(
+            &db,
+            &self.server.lock().manifest.domain,
+            &graphs,
+            &self.server.graph_rows(),
+        );
 
         {
             let mut stmt = db

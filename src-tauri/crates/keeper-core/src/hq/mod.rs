@@ -629,6 +629,20 @@ impl Hq {
         })
     }
 
+    /// The server and the directory of `database`'s files state on this
+    /// device, whether or not it is held now (119.1): a domain the person
+    /// left keeps the record that it was left there, so a read of it is
+    /// refused with the sentence that says why.
+    pub fn files_state(&self, database: &str) -> Option<(String, PathBuf)> {
+        let inner = lock(&self.inner);
+        let server = inner.server.as_ref()?;
+        let pairing = inner.pairing.as_ref()?;
+        let data_dir = self.platform.data_dir().ok()?;
+        let state_dir = databases::replica(&data_dir, server, database, &pairing.actor_id)
+            .with_extension("files");
+        Some((server.as_str().to_owned(), state_dir))
+    }
+
     /// A domain this device holds, linked, as `keeper-files` opens it
     /// (118.4): who this device is in it, its mount, its credential, the
     /// store the server announced for it, and where its files state (the
@@ -1352,6 +1366,26 @@ impl Hq {
                     }
                 }
             };
+            // Whatever becomes of the replica, the files state of a domain the
+            // person left goes now: its cache, its waiting puts and this
+            // device's rows; pinned files stay in their folders (119.1,
+            // DF/AD-13).
+            let state_dir = databases::replica(&data_dir, &server, name, &pairing.actor_id)
+                .with_extension("files");
+            let (server_name, domain) = (server.as_str().to_owned(), name.clone());
+            let left_files = tokio::task::spawn_blocking(move || {
+                keeper_files::local::leave(
+                    &keeper_files::Layout::under(&state_dir),
+                    &server_name,
+                    &domain,
+                )
+                .map_err(|error| error.to_string())
+            })
+            .await
+            .unwrap_or_else(|error| Err(error.to_string()));
+            if let Err(error) = left_files {
+                tracing::warn!(%error, database = name.as_str(), "a left domain's files state could not be deleted");
+            }
             if unsent.keeps_copy() {
                 tracing::info!(
                     database = name.as_str(),
@@ -1364,6 +1398,31 @@ impl Hq {
                     .await;
             }
             left.push((name.clone(), unsent));
+        }
+        // A domain the person rejoined serves files again; clear any left marker
+        // from an earlier departure before readers check it (119.1).
+        if !authorization.removed {
+            for (name, _) in &reopen {
+                if !authorization.open.iter().any(|open| open == name) {
+                    continue;
+                }
+                let state_dir = databases::replica(&data_dir, &server, name, &pairing.actor_id)
+                    .with_extension("files");
+                let (server_name, domain) = (server.as_str().to_owned(), name.clone());
+                let cleared = tokio::task::spawn_blocking(move || {
+                    keeper_files::local::clear_left(
+                        &keeper_files::Layout::under(&state_dir),
+                        &server_name,
+                        &domain,
+                    )
+                    .map_err(|error| error.to_string())
+                })
+                .await
+                .unwrap_or_else(|error| Err(error.to_string()));
+                if let Err(error) = cleared {
+                    tracing::warn!(%error, database = name.as_str(), "a rejoined domain's left files marker could not be cleared");
+                }
+            }
         }
         let specs = {
             let mut inner = lock(&self.inner);

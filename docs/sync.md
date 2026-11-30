@@ -1165,16 +1165,29 @@ the sentence above rather than contradicting it: what disappeared from the
 listing is exactly the set whose descriptor tables keeper was never allowed to
 read.
 
-**On macOS and Windows the answer is still *cannot tell*, so both `dehydrate`
-and the release sweep still refuse `OpenUnknown` there.** macOS publishes no
-`/proc`, and the only routes to its per-process descriptor list are a wrapper
-crate that drags a libclang build dependency into every release build, or
-hand-written foreign-function calls whose answer struct is not declared by the
-`libc` crate and would have to be laid out by hand — in the one crate that
-cannot be built on the machine this was developed on, where a wrong layout reads
-the wrong bytes in silence. `lsof` is refused by name. So the honest answer
-there is the refusing one, and it is recorded rather than guessed. An ordinary
-folder never reaches the question at all — its mode refuses first.
+**On macOS the probe lives in the `keeper` shell crate
+(`crates/keeper/src/macos_open_probe.rs`, wired behind
+`keeper_files::local::Probes`; `keeper-folder` stays `unsafe`-free and returns
+`Unknown` outside Linux).** It inspects open vnode file descriptors via
+`libproc` (`proc_listpids`, `proc_pidinfo`, `proc_pidfdinfo`), captures one
+`(vst_dev, vst_ino)` snapshot per `release()` sweep pass via
+`Probes::open_pass`, compares device IDs in `u32` (so Darwin sign-extended
+`MetadataExt::dev()` matches `vinfo_stat::vst_dev`), and still fails closed to
+`OpenUnknown` on any probe error, truncation, or unclassified blind spot
+(decision 2, (R2), D-42). Processes owned by other users that return `EPERM`
+from `PROC_PIDLISTFDS` are classified with `PROC_PIDT_SHORTBSDINFO` (flavor 13,
+64 bytes) and skipped when their UID differs (matching Linux's other-user
+rule); per-fd `PROC_PIDFDVNODEINFO` `EPERM` on another process (`pid != own`,
+e.g. same-UID system daemons such as `routined`) is skipped as a documented
+blind spot alongside other-user processes and `NSDocument`/`mmap`-only handles
+(unlinking rather than truncating leaves existing readers intact). Any
+`PROC_PIDLISTFDS` `EPERM` on the caller's own UID, any `EPERM` on the caller's
+own PID, any short read, truncation, or failing to see the caller's own PID
+answers *cannot tell* (`Unknown`) and keeps the bytes. `lsof` and external
+`libproc` wrapper crates are still avoided. **On Windows, iOS, and Android the
+answer remains *cannot tell*, so both `dehydrate` and the release sweep still
+refuse `OpenUnknown` there.** An ordinary folder never reaches the question at
+all — its mode refuses first.
 
 When a release does go through it publishes with a `rename(2)` and never a
 truncation. The pointer is written to a sibling temporary file, given the

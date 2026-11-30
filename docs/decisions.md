@@ -2251,3 +2251,31 @@ general domain (`makidrive`) on its agents server, and **not** from the config r
   device loads; the sha256 check proves only that a device loads what was published.
 - **What it amends:** D-29's and D-36's "where the models come from". **Status / owner:** decided
   for story 121.3 (DF/AD-16), 2026-11-25.
+
+## D-42 — A file that is not on this device has no file at its path
+
+A drive in the manifest (`keeper-files`, story 119.1) lists every entry with its true size and
+content id, and holds as real files only what was pinned or asked for. A file that is not here has
+**nothing** at its path in the drive's folder: no pointer text and no sparse file. Number
+provisional until the coordinator allocates it at landing.
+
+- **Why:** nothing in the folder can be read, sized or indexed into a fetch (`grep -r`, `du`,
+  Spotlight transfer zero bytes, NFR-E119-3), and no pointer text reaches an indexer (H-1). A
+  reader that joins a path asks the manifest (`keeper-cli files ls`, the Files pane).
+- **Release on macOS (decision 2):** the owner chose (R2) on 2026-11-30: *Release* and the sweep
+  probe open vnode file descriptors via macOS `libproc` (`proc_listpids`, `proc_pidinfo`,
+  `proc_pidfdinfo`) in the `keeper` shell crate (`crates/keeper/src/macos_open_probe.rs`, wired
+  behind `keeper_files::local::Probes`; `keeper-folder` stays `unsafe`-free and returns `Unknown`
+  outside Linux). Sweeps capture one `(vst_dev, vst_ino)` snapshot per `release()` pass via
+  `Probes::open_pass`, comparing device IDs in `u32` so Darwin sign-extended `MetadataExt::dev()`
+  matches `vinfo_stat::vst_dev`. If a process holds the file, release refuses `Open` and keeps the
+  bytes; if the probe proves no visible process holds it, release unlinks the file. `PROC_PIDLISTFDS`
+  `EPERM` on another PID is classified via `PROC_PIDT_SHORTBSDINFO` (flavor 13, 64 bytes): other-UID
+  processes are skipped, while same-UID `PROC_PIDLISTFDS` `EPERM`, own-process `EPERM`, truncation,
+  or any unexpected error fails closed with `OpenUnknown` and keeps the bytes. Known blind spots:
+  other-UID processes, per-fd `PROC_PIDFDVNODEINFO` `EPERM` on another process (`pid != own`, e.g.
+  same-UID system daemons such as `routined`), and files held only via `NSDocument` or `mmap`
+  without a retained fd are invisible to `libproc`; unlinking rather than truncating leaves existing
+  readers intact. Phones (`ios`, `android`) and Windows keep (R1) (`OpenUnknown`) until 119.5 / AC12.
+- **What it amends:** none; it binds 119.2, 119.4, 119.5 and 119.6. **Status / owner:** decided for
+  story 119.1 (DF/OQ-12), 2026-11-30.

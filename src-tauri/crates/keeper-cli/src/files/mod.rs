@@ -29,6 +29,7 @@ use std::time::{Duration, Instant};
 
 use keeper_files::readonly::Writes;
 use keeper_files::{Files, FilesError, Layout, PutOutcome, PutReport, Target};
+use keeper_files_api::local::{ReleaseMode, Trigger};
 use keeper_ports::transfer::ScopedFileTransfer;
 use keeper_ports::{Link, LinkState, ReplicaError, ReplicaSpec, Source, StoreSlot};
 use keeper_replica::transfer::{announced_store, HttpGrants, StoreTransfer, TransferConfig};
@@ -284,6 +285,65 @@ pub(crate) enum Command {
         #[arg(long, value_name = "ID")]
         change_set: Option<String>,
     },
+    /// Choose a folder on this device for a drive (119.1): its pinned and
+    /// materialized files live there; nothing else is written in it.
+    Folder {
+        #[arg(long)]
+        drive: String,
+        /// An absolute path.
+        folder: PathBuf,
+    },
+    /// Pin a file or folder: kept on this device and fetched as it arrives.
+    /// With `--rule`, replace the drive's pin rules instead.
+    Pin {
+        #[command(flatten)]
+        at: Where,
+        /// A pin rule (gitignore dialect over drive-relative paths); repeatable.
+        #[arg(long)]
+        rule: Vec<String>,
+    },
+    /// Remove a pin.
+    Unpin {
+        #[command(flatten)]
+        at: Where,
+    },
+    /// Fetch a file into its drive's folder.
+    Materialize {
+        #[command(flatten)]
+        at: Where,
+    },
+    /// Let one file go from this device now.
+    Dehydrate {
+        #[command(flatten)]
+        at: Where,
+    },
+    /// A release pass now, as *Release now* runs it (every drive with a
+    /// folder, under its mode).
+    Release,
+    /// Set a drive's release mode (`--drive ""` for every drive of the
+    /// domain) and its window.
+    ReleaseMode {
+        #[arg(long)]
+        drive: String,
+        /// `none` removes the setting.
+        #[arg(long, value_enum)]
+        mode: Option<ModeArg>,
+        /// The daily slot of `scheduled`, `HH:MM`.
+        #[arg(long)]
+        slot: Option<String>,
+        /// The release window in milliseconds (`0` releases nothing).
+        #[arg(long)]
+        ttl_ms: Option<u64>,
+    },
+}
+
+/// A release mode as typed.
+#[derive(clap::ValueEnum, Clone, Copy, Debug)]
+pub(crate) enum ModeArg {
+    None,
+    Off,
+    Manual,
+    Scheduled,
 }
 
 impl Where {
@@ -322,6 +382,11 @@ pub(crate) fn files_failure(error: &FilesError) -> Value {
         FilesError::Row(_) => "row".to_owned(),
         FilesError::Storage(_) => "storage".to_owned(),
         FilesError::Replica(error) => replica_code(error),
+        FilesError::Local(refusal) => serde_json::to_value(refusal)
+            .ok()
+            .and_then(|value| value["refusal"].as_str().map(str::to_owned))
+            .unwrap_or_else(|| "local".to_owned()),
+        FilesError::Declined(_) => "declined".to_owned(),
     };
     let mut answer = failure(&code, &error.to_string());
     if let FilesError::Refused {
@@ -330,6 +395,12 @@ pub(crate) fn files_failure(error: &FilesError) -> Value {
     } = error
     {
         answer["detail"] = detail.clone();
+    }
+    if let FilesError::Local(refusal) = error {
+        answer["detail"] = json!(refusal);
+    }
+    if let FilesError::Declined(declined) = error {
+        answer["detail"] = json!(declined);
     }
     answer
 }
@@ -507,7 +578,11 @@ pub(crate) fn answer(files: &Files, command: &Command) -> Result<Value, Value> {
         }
         Command::Ls { at, .. } => {
             let listing = files.list(&at.target()?).map_err(|e| files_failure(&e))?;
-            Ok(json!({"folder": listing.folder, "entries": listing.entries}))
+            Ok(json!({
+                "folder": listing.folder,
+                "entries": listing.entries,
+                "collection": listing.collection,
+            }))
         }
         Command::Get { at, out } => {
             let fetched = files
@@ -590,6 +665,86 @@ pub(crate) fn answer(files: &Files, command: &Command) -> Result<Value, Value> {
             origin.as_deref(),
             change_set.as_deref(),
         ),
+        Command::Folder { drive, folder } => {
+            files
+                .set_folder(drive, folder)
+                .map_err(|e| files_failure(&e))?;
+            Ok(json!({ "drive": drive, "folder": folder }))
+        }
+        Command::Pin { at, rule } if !rule.is_empty() => {
+            let drive = at
+                .drive
+                .clone()
+                .ok_or_else(|| failure("usage", "--rule needs --drive"))?;
+            files
+                .set_pin_rules(&drive, rule)
+                .map_err(|e| files_failure(&e))?;
+            Ok(json!({ "drive": drive, "rules": rule }))
+        }
+        Command::Pin { at, .. } => {
+            let pinned = files
+                .pin(&at.target()?, &mut |_| {})
+                .map_err(|e| files_failure(&e))?;
+            Ok(json!({ "pinned": pinned }))
+        }
+        Command::Unpin { at } => {
+            let was = files.unpin(&at.target()?).map_err(|e| files_failure(&e))?;
+            Ok(json!({ "unpinned": was }))
+        }
+        Command::Materialize { at } => {
+            let done = files
+                .materialize(&at.target()?, &mut |_| {})
+                .map_err(|e| files_failure(&e))?;
+            Ok(json!({ "materialized": done }))
+        }
+        Command::Dehydrate { at } => match files.dehydrate(&at.target()?) {
+            Ok(entry) => Ok(json!({ "released": true, "entry": entry })),
+            // Already not here: nothing to do, and done (keeper-syncd's
+            // `AlreadyPointer`).
+            Err(FilesError::Local(refusal)) if refusal.is_noop() => Ok(json!({
+                "released": false,
+                "refusal": refusal,
+                "sentence": refusal.sentence(),
+            })),
+            Err(e) => Err(files_failure(&e)),
+        },
+        Command::Release => {
+            let passes = files
+                .release(Trigger::Request)
+                .map_err(|e| files_failure(&e))?;
+            Ok(json!({ "release": passes }))
+        }
+        Command::ReleaseMode {
+            drive,
+            mode,
+            slot,
+            ttl_ms,
+        } => {
+            if let Some(mode) = mode {
+                let mode = match (mode, slot) {
+                    (ModeArg::None, _) => None,
+                    (ModeArg::Off, _) => Some(ReleaseMode::Off),
+                    (ModeArg::Manual, _) => Some(ReleaseMode::Manual),
+                    (ModeArg::Scheduled, Some(slot)) => {
+                        Some(ReleaseMode::Scheduled { slot: slot.clone() })
+                    }
+                    (ModeArg::Scheduled, None) => {
+                        return Err(failure("usage", "scheduled needs --slot HH:MM"))
+                    }
+                };
+                files
+                    .set_release_mode(drive, mode.as_ref())
+                    .map_err(|e| files_failure(&e))?;
+            }
+            if let Some(ttl_ms) = ttl_ms {
+                files
+                    .set_release_ttl(drive, *ttl_ms)
+                    .map_err(|e| files_failure(&e))?;
+            }
+            Ok(
+                json!({ "drive": drive, "card": files.drive_card(drive).map_err(|e| files_failure(&e))? }),
+            )
+        }
     }
 }
 
@@ -625,12 +780,24 @@ fn run(args: &Args) -> Value {
             Err(e) => (Vec::new(), Some(files_failure(&e))),
         };
         let at = json!(files.at());
+        // The success edge (119.1): the round `settle` waited for completed.
+        // Pinned files arrive, and what is due is released under each
+        // drive's mode; never on the verbs that set what governs it.
+        let round = match &args.command {
+            Command::Folder { .. } | Command::ReleaseMode { .. } | Command::Release => None,
+            _ => Some(files.on_round().map_err(|e| files_failure(&e))),
+        };
         let mut answer = answer(&files, &args.command)?;
         answer["ok"] = json!(true);
         answer["at"] = at;
         answer["flushed"] = json!(flushed);
         if let Some(flush_error) = flush_error {
             answer["flush_error"] = flush_error;
+        }
+        match round {
+            Some(Ok(round)) => answer["round"] = json!(round),
+            Some(Err(round_error)) => answer["round_error"] = round_error,
+            None => {}
         }
         Ok::<Value, Value>(answer)
     })()

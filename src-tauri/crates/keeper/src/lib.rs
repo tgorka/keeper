@@ -45,6 +45,7 @@ mod hotkey;
 mod hq_apply;
 mod hq_blob_protocol;
 // A read-only root's files (118.4): every target, as its drives are.
+mod files_ipc;
 mod files_readonly_ipc;
 // The jobs of the domains this device holds (122.4): every target.
 mod hq_file_protocol;
@@ -52,6 +53,8 @@ mod hq_ipc;
 mod ipc;
 mod jobs_ipc;
 mod lifecycle;
+#[cfg(target_os = "macos")]
+mod macos_open_probe;
 mod macos_version;
 mod media_protocol;
 #[cfg(desktop)]
@@ -486,6 +489,9 @@ pub fn run() {
             // The one account-layer transition (consent, then the default
             // agent; R488 × R496), before any layer is installed.
             account_ipc::watch_layers(app);
+            // The files success edge: pins and release under each drive's
+            // mode, inside keeper-files (119.1).
+            files_ipc::spawn_round_driver();
             // The Android voice port's plugin calls and its event channel
             // (98.4), before `voice_ipc::boot` hands the port its language.
             #[cfg(target_os = "android")]
@@ -1077,6 +1083,13 @@ pub fn run() {
                 files_readonly_ipc::files_readonly_roots,
                 files_readonly_ipc::files_readonly_list,
                 files_readonly_ipc::files_readonly_get,
+                files_ipc::files_set_folder,
+                files_ipc::files_pin,
+                files_ipc::files_unpin,
+                files_ipc::files_materialize,
+                files_ipc::files_dehydrate,
+                files_ipc::files_release_now,
+                files_ipc::files_set_release_mode,
                 // The jobs of the domains this device holds (122.4).
                 jobs_ipc::jobs_subscribe,
                 jobs_ipc::jobs_unsubscribe,

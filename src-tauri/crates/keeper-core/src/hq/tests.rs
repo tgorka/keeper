@@ -3494,6 +3494,112 @@ async fn a_left_domain_deletes_its_jobs_state_directory() {
     hq.shutdown().await;
 }
 
+/// 119.1-AC9 on 114.5's own observation: a domain the running device sees
+/// it left loses its files cache and its waiting puts, keeps the record that
+/// it was left (so a read says why), and a pinned file in the drive's folder
+/// stays where it is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_left_domain_loses_its_files_cache_and_waiting_puts() {
+    use keeper_accounts_api::DomainKind::{General, Group};
+    let world = World::new();
+    let server = world.paired("https://hq.example.org", &[]);
+    seeded(&world, &server, &[("makidrive", &[]), ("crew", &[])]);
+    *lock(&world.routes.discovery) = Some(Ok(described(&[
+        entry("makidrive", General),
+        entry("crew", Group),
+    ])));
+    let opener = Arc::new(Unlinked::default());
+    let hq = real_hq(&world, Arc::clone(&opener) as Arc<dyn Opener>);
+    hq.rediscovery_ms.store(100, Ordering::Relaxed);
+    hq.start().await.expect("starts");
+    until("both linked", || {
+        linked(&hq, "makidrive") && linked(&hq, "crew")
+    })
+    .await;
+
+    let (server_name, state_dir) = hq.files_state("crew").expect("files state");
+    let layout = keeper_files::Layout::under(&state_dir);
+    std::fs::create_dir_all(layout.cache_dir.join("sha256")).expect("cache");
+    let body = layout.cache_dir.join("sha256").join("ab");
+    std::fs::write(&body, b"cached").expect("cached body");
+    std::fs::write(&layout.queue_file, b"[]").expect("queue");
+    let store = keeper_files::local::LocalStore::open(&layout.local_db, &server_name, "crew")
+        .expect("local store");
+    store.pin("notes", "e1", 1).expect("pin");
+    drop(store);
+    let pinned_folder = tempfile::tempdir().expect("folder");
+    let pinned = pinned_folder.path().join("kept.md");
+    std::fs::write(&pinned, b"pinned bytes").expect("pinned file");
+
+    *lock(&world.routes.discovery) = Some(Ok(described(&[entry("makidrive", General)])));
+    until("crew left", || left_shown(&hq, "crew")).await;
+    assert!(!body.exists(), "the cached body is gone");
+    assert!(!layout.cache_dir.exists(), "the cache directory is gone");
+    assert!(!layout.queue_file.exists(), "the waiting puts are gone");
+    assert!(keeper_files::local::has_left(&layout, &server_name, "crew"));
+    let store = keeper_files::local::LocalStore::open(&layout.local_db, &server_name, "crew")
+        .expect("local store");
+    assert!(store.pins("notes").expect("pins").is_empty());
+    assert_eq!(std::fs::read(&pinned).expect("pinned"), b"pinned bytes");
+    // makidrive, still held, has no record of leaving.
+    let (_, maki_dir) = hq.files_state("makidrive").expect("files state");
+    assert!(!keeper_files::local::has_left(
+        &keeper_files::Layout::under(&maki_dir),
+        &server_name,
+        "makidrive"
+    ));
+    hq.shutdown().await;
+}
+
+/// 119.1-H2: when a domain that was left appears in discovery again, its
+/// `left` marker is cleared while pinned files stay untouched.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rejoined_domain_clears_its_left_files_marker_and_keeps_pinned_files() {
+    use keeper_accounts_api::DomainKind::{General, Group};
+    let world = World::new();
+    let server = world.paired("https://hq.example.org", &[]);
+    seeded(&world, &server, &[("makidrive", &[]), ("crew", &[])]);
+    *lock(&world.routes.discovery) = Some(Ok(described(&[
+        entry("makidrive", General),
+        entry("crew", Group),
+    ])));
+    let opener = Arc::new(Unlinked::default());
+    let hq = real_hq(&world, Arc::clone(&opener) as Arc<dyn Opener>);
+    hq.rediscovery_ms.store(100, Ordering::Relaxed);
+    hq.start().await.expect("starts");
+    until("both linked", || {
+        linked(&hq, "makidrive") && linked(&hq, "crew")
+    })
+    .await;
+
+    let (server_name, state_dir) = hq.files_state("crew").expect("files state");
+    let layout = keeper_files::Layout::under(&state_dir);
+    let store = keeper_files::local::LocalStore::open(&layout.local_db, &server_name, "crew")
+        .expect("local store");
+    store.pin("notes", "e1", 1).expect("pin");
+    drop(store);
+    let pinned_folder = tempfile::tempdir().expect("folder");
+    let pinned = pinned_folder.path().join("kept.md");
+    std::fs::write(&pinned, b"pinned bytes").expect("pinned file");
+
+    *lock(&world.routes.discovery) = Some(Ok(described(&[entry("makidrive", General)])));
+    until("crew left", || left_shown(&hq, "crew")).await;
+    assert!(keeper_files::local::has_left(&layout, &server_name, "crew"));
+    assert_eq!(std::fs::read(&pinned).expect("pinned"), b"pinned bytes");
+
+    *lock(&world.routes.discovery) = Some(Ok(described(&[
+        entry("makidrive", General),
+        entry("crew", Group),
+    ])));
+    until("crew rejoined", || linked(&hq, "crew")).await;
+    assert!(
+        !keeper_files::local::has_left(&layout, &server_name, "crew"),
+        "rejoined domain must clear its files left marker"
+    );
+    assert_eq!(std::fs::read(&pinned).expect("pinned"), b"pinned bytes");
+    hq.shutdown().await;
+}
+
 /// The files of a kept copy that must stay: the replica, its access log
 /// and, when there is one, its graph queue (SQLite's side files come and go).
 fn kept_files(dir: &std::path::Path, queue: bool) {

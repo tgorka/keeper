@@ -29,14 +29,19 @@
 //!   history (story 116.6): a proposal's bytes go up through the upload
 //!   grant before `files.propose`, an open revision's come down through the
 //!   download grant; the proposer's own revisions are read from the replica.
+//! - [`local`]: pinned, cached, placeholder (story 119.1): a drive's folder on
+//!   this device, the files materialized there, pins, release and leaving.
+//! - [`graph`]: a listing's graph node and tags, from replicated rows.
 //! - [`Files`]: one domain of one server, as one device holds it.
 //!
 //! An implementation (DF/AD-2/3): it depends on the files contract, the
-//! ports and the path leaf only.
+//! ports and the two leaves (`keeper-paths`, `keeper-folder`) only.
 
 pub mod cache;
 mod command;
 mod fetch;
+pub mod graph;
+pub mod local;
 pub mod log;
 mod put;
 pub mod queue;
@@ -60,6 +65,7 @@ pub use review::{Change, Committed, Opened, Proposed};
 pub use tree::{Listed, Listing};
 
 use crate::cache::Cache;
+use crate::local::{LocalStore, Probes};
 use crate::queue::Queue;
 
 /// The scope variable of a drive's entries (`<domain>/<drive>`).
@@ -95,6 +101,8 @@ pub fn units(domain: &str, actor: &str, client: &str) -> Vec<Unit> {
         Unit::of(CLIENT_VARIABLE, &client_scope(actor, client)),
         Unit::of(PROPOSAL_VARIABLE, actor),
         Unit::of(REVIEWER_VARIABLE, actor),
+        // A listing's node and tags (119.1, AC13): rows only, no graph query.
+        Unit::of(graph::GRAPH_VARIABLE, domain),
     ]
 }
 
@@ -145,6 +153,13 @@ pub enum FilesError {
     Storage(String),
     #[error(transparent)]
     Replica(#[from] ReplicaError),
+    /// keeper did not fetch, publish or let go of a file's bytes here, and
+    /// why (119.1).
+    #[error("{}", .0.sentence())]
+    Local(keeper_files_api::local::LocalRefusal),
+    /// A release pass the drive's mode declined (119.1).
+    #[error("{}", .0.sentence())]
+    Declined(keeper_files_api::local::Declined),
 }
 
 impl FilesError {
@@ -154,22 +169,30 @@ impl FilesError {
 }
 
 /// Where a device keeps one domain's files state, beside (never inside) its
-/// replica file: the cache and the put queue.
+/// replica file: the cache, the put queue, the upload plans and the local
+/// store (119.1: `materialized`, `pins`, `pending`).
 #[derive(Debug, Clone)]
 pub struct Layout {
     /// The content-addressed cache's directory.
     pub cache_dir: PathBuf,
     /// The put queue's file.
     pub queue_file: PathBuf,
+    /// The upload plans' directory.
+    pub plans_dir: PathBuf,
+    /// The device-local store's SQLite file.
+    pub local_db: PathBuf,
 }
 
 impl Layout {
-    /// `cache/` and `files-queue.json` under `state_dir`.
+    /// `cache/`, `files-queue.json`, `plans/` and `files.sqlite` under
+    /// `state_dir`.
     #[must_use]
     pub fn under(state_dir: &Path) -> Self {
         Self {
             cache_dir: state_dir.join("cache"),
             queue_file: state_dir.join("files-queue.json"),
+            plans_dir: state_dir.join("plans"),
+            local_db: state_dir.join("files.sqlite"),
         }
     }
 }
@@ -182,6 +205,9 @@ pub struct Files {
     cache: Cache,
     queue: Queue,
     receipt_wait: Duration,
+    layout: Layout,
+    local: LocalStore,
+    probes: Probes,
 }
 
 impl Files {
@@ -194,6 +220,8 @@ impl Files {
         transfer: Option<Arc<dyn ScopedFileTransfer>>,
         layout: &Layout,
     ) -> Result<Self, FilesError> {
+        let local = LocalStore::open(&layout.local_db, server, &source.database)?;
+        let _ = local.clear_left()?;
         Ok(Self {
             at: DomainRef {
                 server: server.to_owned(),
@@ -201,10 +229,21 @@ impl Files {
             },
             cache: Cache::open(&layout.cache_dir)?,
             queue: Queue::new(layout.queue_file.clone()),
+            local,
+            layout: layout.clone(),
             source,
             transfer,
             receipt_wait: Duration::from_secs(10),
+            probes: Probes::default(),
         })
+    }
+
+    /// Replace the clock, disk and process probes (tests, and the shell's
+    /// UTC offset).
+    #[must_use]
+    pub fn with_probes(mut self, probes: Probes) -> Self {
+        self.probes = probes;
+        self
     }
 
     /// How long a commit waits for its receipt to reach the replica before

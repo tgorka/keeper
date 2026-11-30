@@ -742,3 +742,220 @@ fn ls_without_a_drive_lists_the_read_only_roots_and_none_outside_the_domain() {
     let refused = run_err(&member.files, &["ls", "Docs"]);
     assert_eq!(refused["code"], "usage");
 }
+
+/// 119.1-AC11 (and AC1/AC13's `ls --json`) through the verbs: a folder,
+/// `materialize`, and `release` under each mode — none stored, `off`,
+/// `manual`, `scheduled` and a setting a newer build wrote — with an
+/// injected clock; a release of a file that is not here is done (exit 0).
+#[test]
+fn release_verbs_follow_each_mode_and_ls_carries_the_local_state() {
+    use std::sync::atomic::{AtomicI64, Ordering};
+    const T0: i64 = 1_800_000_000_000;
+    let world = World::new();
+    let body = b"release me".to_vec();
+    let cid = world.store.seed(&body);
+    world.server.create_file(
+        "owner",
+        &world.folder_a,
+        "a.md",
+        &cid,
+        u64::try_from(body.len()).expect("size"),
+    );
+    let Device {
+        replica,
+        files,
+        dir: state_dir,
+    } = person(&world, "ana", "ana.1", Role::Editor);
+    replica.pull();
+    let now = Arc::new(AtomicI64::new(T0));
+    let clock = Arc::clone(&now);
+    let files = files.with_probes(keeper_files::local::Probes {
+        clock: Arc::new(move || clock.load(Ordering::SeqCst)),
+        open: Arc::new(|_| keeper_files::local::OpenFileState::Closed),
+        ..keeper_files::local::Probes::default()
+    });
+    // The drive's folder: outside keeper's own state, which refuses it.
+    let refused = run_err(
+        &files,
+        &[
+            "folder",
+            "--drive",
+            DRIVE,
+            state_dir.path().join("in").to_str().expect("utf-8"),
+        ],
+    );
+    assert_eq!(refused["code"], "path_refused");
+    let folder_dir = TempDir::new().expect("folder");
+    let folder = folder_dir.path().join("drive-folder");
+    let folder_arg = folder.to_str().expect("utf-8");
+    run_ok(&files, &["folder", "--drive", DRIVE, folder_arg]);
+    let here = folder.join("A").join("a.md");
+    let late = T0 + 3 * i64::try_from(keeper_files::local::DEFAULT_RELEASE_TTL_MS).expect("ttl");
+    let fetch = |files: &Files| {
+        now.store(T0, Ordering::SeqCst);
+        run_ok(files, &["materialize", "--drive", DRIVE, "A/a.md"]);
+        assert_eq!(fs::read(&here).expect("materialized"), body);
+        now.store(late, Ordering::SeqCst);
+    };
+
+    // `ls --json`: the manifest's size and content id, the state here, the
+    // node and tags keys, and the folder's collection.
+    let listed = run_ok(&files, &["ls", "--drive", DRIVE, "A"]);
+    assert_eq!(listed["entries"][0]["content_id"], json!(cid));
+    assert_eq!(listed["entries"][0]["local"]["state"]["kind"], "virtual");
+    assert_eq!(listed["entries"][0]["tags"], json!([]));
+    assert!(listed
+        .as_object()
+        .expect("answer")
+        .contains_key("collection"));
+
+    // A file that is not here: nothing to release, and done.
+    let noop = run_ok(&files, &["dehydrate", "--drive", DRIVE, "A/a.md"]);
+    assert_eq!(noop["released"], false);
+    assert_eq!(noop["refusal"]["refusal"], "alreadyVirtual");
+
+    // None stored: a request releases what is due.
+    fetch(&files);
+    let none = run_ok(&files, &["release"]);
+    assert_eq!(
+        none["release"][0]["released"],
+        json!(["A/a.md"]),
+        "release report: {}",
+        none["release"][0]
+    );
+    assert!(!here.exists());
+
+    // `off`: nothing, by the pass or by one file's release.
+    fetch(&files);
+    run_ok(&files, &["release-mode", "--drive", DRIVE, "--mode", "off"]);
+    let off = run_ok(&files, &["release"]);
+    assert_eq!(off["release"][0]["declined"], "off");
+    let refused = run_err(&files, &["dehydrate", "--drive", DRIVE, "A/a.md"]);
+    assert_eq!(refused["code"], "declined");
+    assert_eq!(exit_code(&refused), EXIT_FAILURE);
+    assert!(here.exists());
+
+    // `manual`: a request releases.
+    run_ok(
+        &files,
+        &["release-mode", "--drive", DRIVE, "--mode", "manual"],
+    );
+    let manual = run_ok(&files, &["release"]);
+    assert_eq!(
+        manual["release"][0]["released"],
+        json!(["A/a.md"]),
+        "release report: {}",
+        manual["release"][0]
+    );
+
+    // `scheduled`: a request releases too; a bad slot is refused.
+    fetch(&files);
+    let bad = run_err(
+        &files,
+        &[
+            "release-mode",
+            "--drive",
+            DRIVE,
+            "--mode",
+            "scheduled",
+            "--slot",
+            "25:00",
+        ],
+    );
+    assert_eq!(bad["code"], "row");
+    run_ok(
+        &files,
+        &[
+            "release-mode",
+            "--drive",
+            DRIVE,
+            "--mode",
+            "scheduled",
+            "--slot",
+            "03:00",
+        ],
+    );
+    let scheduled = run_ok(&files, &["release"]);
+    assert_eq!(
+        scheduled["release"][0]["released"],
+        json!(["A/a.md"]),
+        "release report: {}",
+        scheduled["release"][0]
+    );
+
+    // A setting a newer build wrote: declined, with its sentence.
+    fetch(&files);
+    files
+        .local_store()
+        .set_release_setting(DRIVE, Some(r#"{"v":2,"mode":"manual"}"#))
+        .expect("newer setting");
+    let newer = run_ok(&files, &["release"]);
+    assert_eq!(newer["release"][0]["declined"], "unreadable");
+    assert!(newer["release"][0]["sentence"].is_string());
+    assert!(here.exists());
+}
+
+/// 119.1 M1: real CLI reads (`get` and repeated `materialize`) advance `last_used_ms`
+/// and postpone release past the original TTL window.
+#[test]
+fn cli_reads_advance_last_used_ms_and_postpone_release() {
+    use std::sync::atomic::{AtomicI64, Ordering};
+    const T0: i64 = 1_800_000_000_000;
+    let ttl = i64::try_from(keeper_files::local::DEFAULT_RELEASE_TTL_MS).expect("ttl");
+    let world = World::new();
+    let body = b"read keeps me warm".to_vec();
+    let cid = world.store.seed(&body);
+    world.server.create_file(
+        "owner",
+        &world.folder_a,
+        "a.md",
+        &cid,
+        u64::try_from(body.len()).expect("size"),
+    );
+    let Device { replica, files, .. } = person(&world, "ana", "ana.1", Role::Editor);
+    replica.pull();
+    let now = Arc::new(AtomicI64::new(T0));
+    let clock = Arc::clone(&now);
+    let files = files.with_probes(keeper_files::local::Probes {
+        clock: Arc::new(move || clock.load(Ordering::SeqCst)),
+        open: Arc::new(|_| keeper_files::local::OpenFileState::Closed),
+        ..keeper_files::local::Probes::default()
+    });
+    let folder_dir = TempDir::new().expect("folder");
+    let folder = folder_dir.path().join("drive-folder");
+    run_ok(
+        &files,
+        &["folder", "--drive", DRIVE, folder.to_str().expect("utf-8")],
+    );
+    let here = folder.join("A").join("a.md");
+
+    for verb in ["get", "materialize"] {
+        now.store(T0, Ordering::SeqCst);
+        run_ok(&files, &["materialize", "--drive", DRIVE, "A/a.md"]);
+        assert_eq!(fs::read(&here).expect("materialized"), body);
+
+        let use_time = T0 + ttl / 2;
+        now.store(use_time, Ordering::SeqCst);
+        run_ok(&files, &[verb, "--drive", DRIVE, "A/a.md"]);
+
+        now.store(T0 + ttl + 1, Ordering::SeqCst);
+        let kept = run_ok(&files, &["release"]);
+        assert_eq!(
+            kept["release"][0]["released"],
+            json!([]),
+            "{verb} should postpone release past T0 + ttl: {}",
+            kept["release"][0]
+        );
+        assert!(here.exists(), "{verb} should keep materialized file");
+
+        now.store(use_time + ttl + 1, Ordering::SeqCst);
+        let released = run_ok(&files, &["release"]);
+        assert_eq!(
+            released["release"][0]["released"],
+            json!(["A/a.md"]),
+            "{verb} should allow release after use_time + ttl: {}",
+            released["release"][0]
+        );
+        assert!(!here.exists(), "{verb} file should be released");
+    }
+}

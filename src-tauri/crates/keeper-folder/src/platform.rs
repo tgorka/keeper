@@ -37,26 +37,48 @@ pub enum OpenFileState {
 /// silently make every new implementor claim an answer it had never checked.
 ///
 /// On Linux the answer comes from [`open_file_state_under_proc`]. Everywhere
-/// else it is `Unknown`, so the release keeps refusing; see
-/// `keeper_sync::platform::SyncPlatform::open_file_state` for why macOS is not answered here and
-/// what a macOS answer would cost.
+/// else `keeper-folder` returns [`OpenFileState::Unknown`] so business-logic
+/// crates stay 100% `unsafe`-free; on macOS the `keeper` shell crate supplies
+/// the audited `libproc` probe behind `keeper_files::local::Probes` (story
+/// 119.1, decision 2 (R2), D-42). Phones and Windows keep `Unknown`.
 #[cfg(target_os = "linux")]
 pub fn probe_open_file_state(path: &Path) -> OpenFileState {
     open_file_state_under_proc(Path::new(PROC_ROOT), path)
 }
 
-/// Whether anything on this machine currently has `path` open — `Unknown` on
-/// every target that is not Linux.
+/// Whether anything on this machine currently has `path` open — `Unknown` in
+/// `keeper-folder` on every non-Linux target.
 ///
-/// Not a stub: `Unknown` **refuses** (AD-125), so this is the answer that keeps
-/// macOS and Windows fail-closed rather than the answer that makes them guess.
-/// See the Linux arm and `keeper_sync::platform::SyncPlatform::open_file_state`.
+/// Not a stub: `Unknown` **refuses** (AD-125), keeping non-Linux callers
+/// fail-closed unless a shell crate supplies a platform probe (such as the
+/// macOS `libproc` probe in `keeper::macos_open_probe`). See the Linux arm and
+/// `keeper_sync::platform::SyncPlatform::open_file_state`.
 #[cfg(not(target_os = "linux"))]
 pub fn probe_open_file_state(path: &Path) -> OpenFileState {
     // Bound rather than named `_path`, so the signature reads identically to
     // the Linux arm's and a reader comparing the two sees one difference.
     let _ = path;
     OpenFileState::Unknown
+}
+
+/// Truncates a Unix `MetadataExt::dev()` (`u64`) to its low 32-bit `dev_t`.
+///
+/// On Darwin, `dev_t` is signed `i32` (`st_dev`), and Rust's `MetadataExt::dev`
+/// sign-extends it to `u64`, whereas `libproc`'s `vinfo_stat::vst_dev` is
+/// unsigned `u32`. Comparing in `u32` matches the two even when bit 31 is set.
+#[must_use]
+pub fn dev_u32(dev: u64) -> u32 {
+    #[allow(clippy::cast_possible_truncation)]
+    {
+        dev as u32
+    }
+}
+
+/// Compares a `MetadataExt` `(dev, ino)` pair against a 32-bit `vst_dev` and
+/// 64-bit `vst_ino` (such as macOS `libproc`'s `vinfo_stat`).
+#[must_use]
+pub fn dev_ino_matches_u32(target_dev: u64, target_ino: u64, vst_dev: u32, vst_ino: u64) -> bool {
+    dev_u32(target_dev) == vst_dev && target_ino == vst_ino
 }
 
 /// The procfs mount every Linux host has, and the only one production asks.
@@ -882,5 +904,49 @@ mod tests {
             OpenFileState::Unknown,
             "an unclassified failure to read a descriptor table is not an empty one"
         );
+    }
+
+    #[test]
+    fn dev_ino_matches_u32_handles_sign_extended_darwin_dev_t() {
+        // Positive dev_t matches normally.
+        assert!(super::dev_ino_matches_u32(0x0100_0004, 42, 0x0100_0004, 42));
+        assert_eq!(super::dev_u32(0x0100_0004), 0x0100_0004);
+
+        // Bit-31-set i32 dev_t sign-extended into u64 by std MetadataExt::dev()
+        // must still match libproc's zero-extended u32 vst_dev.
+        let sign_extended_max = (-1_i32) as i64 as u64;
+        assert_eq!(sign_extended_max, 0xffff_ffff_ffff_ffff);
+        assert_eq!(super::dev_u32(sign_extended_max), u32::MAX);
+        assert!(super::dev_ino_matches_u32(
+            sign_extended_max,
+            99,
+            u32::MAX,
+            99,
+        ));
+
+        let high_bit_raw: u32 = 0x8000_0001;
+        let sign_extended_high = (high_bit_raw as i32) as i64 as u64;
+        assert_eq!(sign_extended_high, 0xffff_ffff_8000_0001);
+        assert_eq!(super::dev_u32(sign_extended_high), high_bit_raw);
+        assert!(super::dev_ino_matches_u32(
+            sign_extended_high,
+            7,
+            high_bit_raw,
+            7,
+        ));
+
+        // Mismatched dev or ino must not match.
+        assert!(!super::dev_ino_matches_u32(
+            sign_extended_high,
+            7,
+            high_bit_raw + 1,
+            7,
+        ));
+        assert!(!super::dev_ino_matches_u32(
+            sign_extended_high,
+            7,
+            high_bit_raw,
+            8,
+        ));
     }
 }

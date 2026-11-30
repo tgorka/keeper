@@ -4662,6 +4662,7 @@ dependencies = [
  "keeper-app-api",
  "keeper-core",
  "keeper-files",
+ "keeper-files-api",
  "keeper-graph",
  "keeper-jobs",
  "keeper-paths",
@@ -4675,6 +4676,7 @@ dependencies = [
  "keeper-wire",
  "keeper-wire-api",
  "keyring",
+ "libc",
  "objc2",
  "objc2-authentication-services",
  "objc2-avf-audio",
@@ -4813,6 +4815,7 @@ dependencies = [
  "image",
  "keeper-accounts",
  "keeper-accounts-api",
+ "keeper-files",
  "keeper-files-api",
  "keeper-graph",
  "keeper-graph-protocol",
@@ -4865,13 +4868,16 @@ dependencies = [
 name = "keeper-files"
 version = "0.12.0"
 dependencies = [
+ "fs4",
  "hex",
  "keeper-accounts-api",
  "keeper-files-api",
+ "keeper-folder",
  "keeper-paths",
  "keeper-ports",
  "keeper-replica",
  "keeper-testkit",
+ "rusqlite",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -4893,6 +4899,7 @@ dependencies = [
  "sha2 0.10.9",
  "thiserror 2.0.21",
  "toml 0.9.12+spec-1.1.0",
+ "ts-rs",
 ]
 
 [[package]]
