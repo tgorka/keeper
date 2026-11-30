@@ -1443,9 +1443,10 @@ impl Hq {
 
     /// Delete this device's copy of `database` for `actor`, whose replica is
     /// closed and joined: the replica's files through the opener, then the
-    /// graph's projection and queue beside it, then its directory if nothing
-    /// else is in it. A failure is logged; the replica file left behind is
-    /// held again at the next start and left again at the next answer.
+    /// graph's projection and queue and the jobs state directory beside it,
+    /// then its directory if nothing else is in it. A failure is logged; the
+    /// replica file left behind is held again at the next start and left
+    /// again at the next answer.
     async fn delete_copy(
         &self,
         data_dir: &std::path::Path,

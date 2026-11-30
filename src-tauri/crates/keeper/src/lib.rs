@@ -46,9 +46,11 @@ mod hq_apply;
 mod hq_blob_protocol;
 // A read-only root's files (118.4): every target, as its drives are.
 mod files_readonly_ipc;
+// The jobs of the domains this device holds (122.4): every target.
 mod hq_file_protocol;
 mod hq_ipc;
 mod ipc;
+mod jobs_ipc;
 mod lifecycle;
 mod macos_version;
 mod media_protocol;
@@ -1061,6 +1063,9 @@ pub fn run() {
                 files_readonly_ipc::files_readonly_roots,
                 files_readonly_ipc::files_readonly_list,
                 files_readonly_ipc::files_readonly_get,
+                // The jobs of the domains this device holds (122.4).
+                jobs_ipc::jobs_subscribe,
+                jobs_ipc::jobs_unsubscribe,
                 hq_ipc::hq_server_set,
                 hq_ipc::hq_server_forget,
                 hq_ipc::hq_pair_start,

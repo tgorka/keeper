@@ -52,7 +52,10 @@ static SUBSCRIPTIONS: LazyLock<Mutex<HashMap<String, Stream>>> = LazyLock::new(M
 
 /// Start a stream under a new id and keep it. The map is held while it
 /// starts, so a stream that ends itself at once (`end(&id)`) finds itself.
-fn keep(session: Option<AgentSessionRef>, start: impl FnOnce(String) -> JoinHandle<()>) -> String {
+pub(crate) fn keep(
+    session: Option<AgentSessionRef>,
+    start: impl FnOnce(String) -> JoinHandle<()>,
+) -> String {
     let id = ulid::Ulid::new().to_string();
     let mut streams = SUBSCRIPTIONS.lock().unwrap_or_else(PoisonError::into_inner);
     let task = start(id.clone());
@@ -62,7 +65,7 @@ fn keep(session: Option<AgentSessionRef>, start: impl FnOnce(String) -> JoinHand
 
 /// End a stream by id; an unknown id is a no-op. A session it held open is
 /// let go.
-fn end(subscription_id: &str) {
+pub(crate) fn end(subscription_id: &str) {
     let stream = SUBSCRIPTIONS
         .lock()
         .unwrap_or_else(PoisonError::into_inner)

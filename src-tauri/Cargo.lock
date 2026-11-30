@@ -4663,6 +4663,7 @@ dependencies = [
  "keeper-core",
  "keeper-files",
  "keeper-graph",
+ "keeper-jobs",
  "keeper-paths",
  "keeper-ports",
  "keeper-replica",
@@ -4777,6 +4778,8 @@ dependencies = [
  "keeper-files-api",
  "keeper-graph",
  "keeper-graph-api",
+ "keeper-jobs",
+ "keeper-jobs-api",
  "keeper-ports",
  "keeper-replica",
  "keeper-runtime",
@@ -4976,6 +4979,23 @@ dependencies = [
  "serde",
  "serde_jcs",
  "serde_json",
+]
+
+[[package]]
+name = "keeper-jobs"
+version = "0.12.0"
+dependencies = [
+ "keeper-accounts-api",
+ "keeper-jobs-api",
+ "keeper-ports",
+ "keeper-testkit",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "ts-rs",
+ "ulid 1.2.1",
 ]
 
 [[package]]
@@ -5195,6 +5215,7 @@ dependencies = [
  "hex",
  "keeper-accounts-api",
  "keeper-files-api",
+ "keeper-jobs-api",
  "keeper-ports",
  "keeper-settings-api",
  "rusqlite",

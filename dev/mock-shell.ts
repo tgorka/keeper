@@ -120,6 +120,7 @@ import type {
   HqStatusVm,
   InboxBatch,
   InboxRoomVm,
+  JobsVm,
   LabelVm,
   LogUploadVm,
   ModelProviderVm,
@@ -10041,6 +10042,116 @@ function hqDomainsFixture(): DomainsVm {
   }
 }
 
+/** The person's jobs for the mock shell; see `jobs_subscribe`. */
+function jobsFixture(): JobsVm {
+  const now = Date.now();
+  const ana = {
+    actorId: "tgorka",
+    name: "Tomasz",
+    client: { clientId: "c-mac", name: "hesperia" },
+  };
+  const worker = { clientId: "c-worker", name: "keeper-hq worker" };
+  const base = {
+    kind: "test.annotate",
+    attempts: 1,
+    maxAttempts: 3,
+    runsOn: "server",
+    submitter: ana,
+    cancelRequestedAtMs: null,
+    result: null,
+    failure: null,
+    waiting: null,
+    cancel: null,
+  };
+  return {
+    domains: [
+      {
+        domain: "neuradrive",
+        freshness: "current",
+        asOfMs: now,
+        jobs: [
+          {
+            ...base,
+            id: "01JMOCKQUEUED00000000000000",
+            state: "queued",
+            attempts: 0,
+            ranOn: null,
+            submittedAtMs: now - 60_000,
+            updatedAtMs: now - 60_000,
+            endedAtMs: null,
+            waiting: "waits for a server worker",
+          },
+          {
+            ...base,
+            id: "01JMOCKCLAIMED0000000000000",
+            state: "claimed",
+            ranOn: worker,
+            submittedAtMs: now - 300_000,
+            updatedAtMs: now - 20_000,
+            endedAtMs: null,
+            cancelRequestedAtMs: now - 20_000,
+            cancel: "Cancel requested: it ends at the attempt's next renewal.",
+          },
+          {
+            ...base,
+            id: "01JMOCKDONE000000000000000",
+            state: "succeeded",
+            ranOn: worker,
+            submittedAtMs: now - 3_600_000,
+            updatedAtMs: now - 3_500_000,
+            endedAtMs: now - 3_500_000,
+            result: { blobId: null, bytes: 42 },
+          },
+          {
+            ...base,
+            id: "01JMOCKFAILED0000000000000",
+            state: "failed",
+            ranOn: worker,
+            submittedAtMs: now - 7_200_000,
+            updatedAtMs: now - 7_100_000,
+            endedAtMs: now - 7_100_000,
+            failure: {
+              code: "test.annotate.source_moved",
+              sentence: "The note changed after the plan was made.",
+            },
+          },
+        ],
+        pending: [
+          {
+            requestId: "01JMOCKREQUEST000000000000",
+            descriptor: "jobs.submit",
+            jobId: "01JMOCKPENDING000000000000",
+            kind: "test.annotate",
+            state: "pending",
+            sentence: "Pending: sent, waiting for the server's receipt.",
+            code: null,
+            queuedAtMs: now - 5_000,
+          },
+        ],
+      },
+      {
+        domain: "makidrive",
+        freshness: "offline",
+        asOfMs: now - 86_400_000,
+        jobs: [
+          {
+            ...base,
+            id: "01JMOCKOFFLINE000000000000",
+            state: "queued",
+            attempts: 0,
+            ranOn: null,
+            submittedAtMs: now - 90_000_000,
+            updatedAtMs: now - 90_000_000,
+            endedAtMs: null,
+            waiting: "waits for a server worker",
+          },
+        ],
+        pending: [],
+      },
+    ],
+  };
+}
+
 const hqHandlers: Record<string, (payload: Record<string, unknown>) => unknown> = {
   hq_status_subscribe: (payload) => {
     const id = `hq-subscription-${hqWatchers.size + 1}`;
@@ -10066,6 +10177,14 @@ const hqHandlers: Record<string, (payload: Record<string, unknown>) => unknown> 
     return "hq-domains";
   },
   hq_domains_unsubscribe: () => null,
+  // Settings › Sync & drives › Jobs (122.4): one domain current with a job in each state the view
+  // draws, and one offline with the last state held. A viewing aid: Rust decides every word.
+  jobs_subscribe: (payload) => {
+    const channel = payload.channel as MockChannel<JobsVm>;
+    channel.onmessage?.(jobsFixture());
+    return "jobs";
+  },
+  jobs_unsubscribe: () => null,
   hq_server_set: (payload) => {
     const typed = String(payload.url ?? "").trim();
     if (typed === "") return hqPublish({ ...hqNone, waitingHere: 0 });

@@ -14,6 +14,7 @@ use std::sync::Mutex;
 pub mod files;
 pub mod harness;
 pub mod hub;
+pub mod jobs;
 pub mod store;
 
 pub use harness::{harness, Harness, Over};

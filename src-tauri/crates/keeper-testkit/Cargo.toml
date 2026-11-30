@@ -16,6 +16,8 @@ keeper-files-api = { path = "../keeper-files-api" }
 keeper-accounts-api = { path = "../keeper-accounts-api" }
 # The settings contract's commit check, held by `Hub::checking_settings`.
 keeper-settings-api = { path = "../keeper-settings-api" }
+# `jobs`: a domain's jobs server judged by the contract (story 122.4).
+keeper-jobs-api = { path = "../keeper-jobs-api" }
 serde_json = { workspace = true }
 serde = { workspace = true }
 tokio = { version = "1", default-features = false, features = ["sync"] }

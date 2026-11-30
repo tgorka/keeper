@@ -211,13 +211,23 @@ pub fn announced_store(
     token: &str,
     timeout: Duration,
 ) -> Result<Option<StoreOrigin>, ReplicaError> {
+    parse_announced_store(discovery_body(server_url, token, timeout)?, database)
+}
+
+/// The body of `GET <server_url>/databases` for `token`: the domains that
+/// credential opens (keeper-accounts-api's `Discovery`). A refused credential
+/// is [`ReplicaError::Remote`] with `sync.credential_refused`; no answer is
+/// [`ReplicaError::Unheard`].
+pub fn discovery_body(
+    server_url: &str,
+    token: &str,
+    timeout: Duration,
+) -> Result<Value, ReplicaError> {
     let base = normalize_http_base(server_url, "server url")?;
     let agent = build_agent(timeout);
     let url = format!("{base}/databases");
     let auth = format!("Bearer {token}");
-    let response = agent.get(&url).header("authorization", &auth).call();
-    let value = decode_json_response(response)?;
-    parse_announced_store(value, database)
+    decode_json_response(agent.get(&url).header("authorization", &auth).call())
 }
 
 fn build_agent(timeout: Duration) -> ureq::Agent {

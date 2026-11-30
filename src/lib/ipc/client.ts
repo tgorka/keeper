@@ -29,6 +29,7 @@ import type { FilesDeletePlanVm } from "./gen/FilesDeletePlanVm";
 import type { FilesDeleteReceiptVm } from "./gen/FilesDeleteReceiptVm";
 import type { FilesListingVm } from "./gen/FilesListingVm";
 import type { IpcError } from "./gen/IpcError";
+import type { JobsVm } from "./gen/JobsVm";
 import type { LifecyclePhase } from "./gen/LifecyclePhase";
 import type { LineEditVm } from "./gen/LineEditVm";
 import type { LogUploadVm } from "./gen/LogUploadVm";
@@ -513,6 +514,7 @@ export type { DistributorOfferVm } from "./gen/DistributorOfferVm";
 export type { DockBadgeMode } from "./gen/DockBadgeMode";
 export type { DocumentFormat } from "./gen/DocumentFormat";
 export type { DocumentVm } from "./gen/DocumentVm";
+export type { DomainJobsVm } from "./gen/DomainJobsVm";
 export type { DomainMemberVm } from "./gen/DomainMemberVm";
 export type { DomainsState } from "./gen/DomainsState";
 export type { DomainsVm } from "./gen/DomainsVm";
@@ -582,6 +584,15 @@ export type { IncognitoScope } from "./gen/IncognitoScope";
 export type { IncognitoVm } from "./gen/IncognitoVm";
 export type { IpcError } from "./gen/IpcError";
 export type { IpcErrorCode } from "./gen/IpcErrorCode";
+export type { JobClientVm } from "./gen/JobClientVm";
+export type { JobCommandState } from "./gen/JobCommandState";
+export type { JobCommandVm } from "./gen/JobCommandVm";
+export type { JobFailureVm } from "./gen/JobFailureVm";
+export type { JobResultVm } from "./gen/JobResultVm";
+export type { JobSubmitterVm } from "./gen/JobSubmitterVm";
+export type { JobsFreshness } from "./gen/JobsFreshness";
+export type { JobsVm } from "./gen/JobsVm";
+export type { JobVm } from "./gen/JobVm";
 export type { KnowledgeNoteVm } from "./gen/KnowledgeNoteVm";
 export type { LabelVm } from "./gen/LabelVm";
 export type { LeftDomainVm } from "./gen/LeftDomainVm";
@@ -4479,6 +4490,20 @@ export async function hqDomainsSubscribe(onDomains: (domains: DomainsVm) => void
 /** End an {@link hqDomainsSubscribe} stream. */
 export async function hqDomainsUnsubscribe(subscriptionId: string): Promise<void> {
   await invoke<void>("hq_domains_unsubscribe", { subscriptionId });
+}
+
+/**
+ * Stream the jobs of every domain this person holds (122.4): each job's state, attempts, where
+ * it ran and what it produced, and the commands this device still owes — Rust's view model — at
+ * once and at every change of a replica. Resolves with the id for {@link jobsUnsubscribe}.
+ */
+export async function jobsSubscribe(onJobs: (jobs: JobsVm) => void): Promise<string> {
+  return await subscribeWithStringId<JobsVm>("jobs_subscribe", onJobs);
+}
+
+/** End a {@link jobsSubscribe} stream. */
+export async function jobsUnsubscribe(subscriptionId: string): Promise<void> {
+  await invoke<void>("jobs_unsubscribe", { subscriptionId });
 }
 
 /**

@@ -125,18 +125,25 @@ pub fn graph_queue(data_dir: &Path, server: &ServerUrl, database: &str, actor: &
     replica(data_dir, server, database, actor).with_file_name(format!("{actor}.graph-queue"))
 }
 
+/// One database's jobs state directory for `actor`, beside its replica.
+pub fn jobs_state(data_dir: &Path, server: &ServerUrl, database: &str, actor: &str) -> PathBuf {
+    replica(data_dir, server, database, actor).with_extension("jobs")
+}
+
 /// What else of one database's copy for `actor` lies beside its replica:
-/// the graph's query projection and intent queue. The replica's own files
-/// are the opener's ([`keeper_ports::Opener::remove`]).
+/// the graph's query projection and intent queue, and the jobs state
+/// directory. The replica's own files are the opener's
+/// ([`keeper_ports::Opener::remove`]).
 pub fn beside_replica(
     data_dir: &Path,
     server: &ServerUrl,
     database: &str,
     actor: &str,
-) -> [PathBuf; 2] {
+) -> [PathBuf; 3] {
     [
         projection(data_dir, server, database, actor),
         graph_queue(data_dir, server, database, actor),
+        jobs_state(data_dir, server, database, actor),
     ]
 }
 
@@ -289,6 +296,18 @@ mod tests {
         assert!(queue.starts_with(server_dir(data, &a)));
         // What a left domain's removal deletes beside the replica (114.5).
         assert_eq!(beside_replica(data, &a, "alpha", "ana")[1], queue);
+    }
+
+    #[test]
+    fn the_jobs_state_dir_lies_beside_its_replica() {
+        let data = Path::new("/data");
+        let a = server("http://100.64.0.7:8790");
+        let at = replica(data, &a, "alpha", "ana");
+        let jobs_dir = jobs_state(data, &a, "alpha", "ana");
+        assert_eq!(jobs_dir.parent(), at.parent());
+        assert_eq!(jobs_dir.file_name(), Some("ana.jobs".as_ref()));
+        assert!(jobs_dir.starts_with(server_dir(data, &a)));
+        assert_eq!(beside_replica(data, &a, "alpha", "ana")[2], jobs_dir);
     }
 
     /// The terminal names counted as resolved are exactly the graph
