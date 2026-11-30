@@ -24,7 +24,9 @@ keeper-graph = { path = "../keeper-graph", features = ["human-reads", "module"] 
 keeper-graph-api = { path = "../keeper-graph-api" }
 keeper-runtime = { path = "../keeper-runtime" }
 keeper-runtime-api = { path = "../keeper-runtime-api" }
-keeper-app-api = { path = "../keeper-app-api" }
+# With the contributions on (DR-14): the registry snapshot is this
+# composition's (story 124.1).
+keeper-app-api = { path = "../keeper-app-api", features = ["catalogue"] }
 keeper-ports = { path = "../keeper-ports" }
 # The digest of the embedded catalogue snapshot (`app.version`, SR-20).
 sha2 = { workspace = true }

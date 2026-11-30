@@ -9,7 +9,8 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::{
-    CallContext, Decide, Effect, ErrorCode, OpError, OperationSpec, Read, Secret, Witness, Write,
+    CallContext, Contributions, Decide, Effect, ErrorCode, OpError, OperationSpec, Read, Secret,
+    Witness, Write,
 };
 
 /// A boxed `std` future, as every handler returns.
@@ -58,6 +59,9 @@ pub struct Manifest {
     pub id: &'static str,
     pub requires: &'static [Requirement],
     pub operations: &'static [OperationSpec],
+    /// What it adds to the interface, checked at start like its operations
+    /// (FR-E124-2): [`Contributions::NONE`] for a module that adds nothing.
+    pub contributions: &'static Contributions,
 }
 
 /// What a module learns when it starts.

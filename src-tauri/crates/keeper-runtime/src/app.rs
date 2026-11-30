@@ -5,7 +5,7 @@ use std::sync::{Arc, LazyLock, Mutex, OnceLock, Weak};
 
 use keeper_app_api::{
     AppCapabilitiesVm, DomainsVm, HealthState, HealthVm, ModuleStatusVm, ModulesVm, NoInput,
-    OperationAvailabilityVm, VersionVm, MODULE, OPERATIONS,
+    OperationAvailabilityVm, VersionVm, CONTRIBUTIONS, MODULE, OPERATIONS,
 };
 use keeper_runtime_api::{Bindings, ErrorCode, Manifest, Module, OpError};
 
@@ -74,6 +74,9 @@ impl Module for AppModule {
             id: MODULE,
             requires: &[],
             operations: OPERATIONS,
+            // Today's interface, declared under `keeper-app-api`'s
+            // `catalogue` feature (DR-14); nothing without it.
+            contributions: &CONTRIBUTIONS,
         }
     }
 

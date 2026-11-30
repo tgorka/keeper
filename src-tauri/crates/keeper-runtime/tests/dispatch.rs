@@ -4,8 +4,8 @@ use std::sync::Arc;
 use keeper_app_api::{AppCapabilitiesVm, DomainVm, DomainsVm, HealthState, HealthVm, VersionVm};
 use keeper_runtime::{app_module, AppInfo, Runtime};
 use keeper_runtime_api::{
-    Bindings, CallContext, CliHint, Decide, Effect, ErrorCode, Kind, Manifest, Module,
-    OperationSpec, ProposalForm, Read, Scope,
+    Bindings, CallContext, CliHint, Contributions, Decide, Effect, ErrorCode, Kind, Manifest,
+    Module, OperationSpec, ProposalForm, Read, Scope,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -80,6 +80,7 @@ impl Module for FixtureModule {
             id: "fixture",
             requires: &[],
             operations: FIXTURE_OPS,
+            contributions: &Contributions::NONE,
         }
     }
 
@@ -119,6 +120,7 @@ fn test_info() -> AppInfo {
             server: "https://hq.example".to_string(),
             domain: "personal".to_string(),
         }],
+        reserved_actions: Vec::new(),
     }
 }
 

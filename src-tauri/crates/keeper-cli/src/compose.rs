@@ -27,13 +27,10 @@ fn modules(config: GraphConfig, domains: Vec<DomainBinding>) -> Vec<Arc<dyn Modu
     ]
 }
 
-/// Build the runtime over this binary's list: `domains` are the replicas
-/// the command line opened, one per `--database`.
-pub fn build(
-    config: GraphConfig,
-    domains: Vec<DomainBinding>,
-) -> Result<(Runtime, LocalDispatcher), StartError> {
-    let info = AppInfo {
+/// What `app.version` and `app.domains` answer for this binary: `domains`
+/// are the replicas the command line opened, one per `--database`.
+fn info(domains: &[DomainBinding]) -> AppInfo {
+    AppInfo {
         version: env!("CARGO_PKG_VERSION").to_owned(),
         build: option_env!("KEEPER_BUILD_SHA").unwrap_or("dev").to_owned(),
         snapshot_digest: sha256_hex(SNAPSHOT),
@@ -44,8 +41,19 @@ pub fn build(
                 domain: d.database.clone(),
             })
             .collect(),
-    };
-    Runtime::build(info, modules(config, domains))
+        // keeper-cli has no palette of its own.
+        reserved_actions: Vec::new(),
+    }
+}
+
+/// Build the runtime over this binary's list. The start check covers what
+/// each module adds to the interface too (story 124.1): keeper-cli carries
+/// those contributions as `&'static` data and builds no view model of them.
+pub fn build(
+    config: GraphConfig,
+    domains: Vec<DomainBinding>,
+) -> Result<(Runtime, LocalDispatcher), StartError> {
+    Runtime::build(info(&domains), modules(config, domains))
 }
 
 #[cfg(test)]
@@ -62,6 +70,12 @@ mod tests {
     /// The real list with one domain whose replica could not be opened:
     /// the composition needs no server to start.
     fn composed() -> (Runtime, LocalDispatcher) {
+        let (config, domains) = list_inputs();
+        build(config, domains).expect("keeper-cli's own list starts")
+    }
+
+    /// The real list's inputs: one domain whose replica could not be opened.
+    fn list_inputs() -> (GraphConfig, Vec<DomainBinding>) {
         let config = GraphConfig {
             state: std::env::temp_dir().join(format!("keeper-cli-compose-{}", std::process::id())),
             worker: None,
@@ -80,7 +94,7 @@ mod tests {
                 "KEEPER_GRAPH_TOKEN is required",
             )),
         }];
-        build(config, domains).expect("keeper-cli's own list starts")
+        (config, domains)
     }
 
     fn block_on<F: std::future::Future>(future: F) -> F::Output {
@@ -291,5 +305,91 @@ mod tests {
             committed == generated,
             "catalogue/snapshot.json is stale: rerun this test with KEEPER_WRITE_CATALOGUE=1"
         );
+    }
+
+    /// The registry snapshot, as this composition builds it (story 124.1,
+    /// SR-20): every listed module with its `-api` crate's `catalogue`
+    /// feature on.
+    fn registry_snapshot(runtime: &Runtime) -> String {
+        let mut text = serde_json::to_string_pretty(&runtime.shell_registry()).expect("json");
+        text.push('\n');
+        text
+    }
+
+    /// 124.1-AC3: `catalogue/shell-registry.json` is what this composition
+    /// adds to the interface, byte for byte; a declaration changed without
+    /// regenerating fails here. `KEEPER_WRITE_CATALOGUE=1` rewrites it.
+    #[test]
+    fn the_registry_snapshot_is_the_composition() {
+        let (runtime, _) = composed();
+        let generated = registry_snapshot(&runtime);
+        let path = repo_root().join("catalogue/shell-registry.json");
+        if std::env::var_os("KEEPER_WRITE_CATALOGUE").is_some() {
+            std::fs::write(&path, &generated).expect("write the registry snapshot");
+        }
+        let committed = std::fs::read_to_string(&path).expect("catalogue/shell-registry.json");
+        assert!(
+            committed == generated,
+            "catalogue/shell-registry.json is stale: rerun this test with KEEPER_WRITE_CATALOGUE=1"
+        );
+        // `graph` adds nothing (F15): the registry is `app`'s alone.
+        let registry = runtime.shell_registry();
+        assert!(registry.views.iter().all(|view| view.module == "app"));
+        assert_eq!(registry.views.len(), 13);
+    }
+
+    /// A module that fills a slot its required host does not declare.
+    struct Misfiller;
+
+    static MISFILLER_REQUIRES: &[keeper_runtime_api::Requirement] =
+        &[keeper_runtime_api::Requirement {
+            module: "app",
+            optional: false,
+        }];
+    static MISFILLER_CONTRIBUTIONS: keeper_runtime_api::Contributions =
+        keeper_runtime_api::Contributions {
+            fills: &[keeper_runtime_api::SlotFill {
+                id: "misfiller-row",
+                slot: "app/sidebar/v1",
+                component: "misfiller-row",
+                condition: keeper_runtime_api::Condition::ALWAYS,
+            }],
+            ..keeper_runtime_api::Contributions::NONE
+        };
+
+    impl Module for Misfiller {
+        fn manifest(&self) -> keeper_runtime_api::Manifest {
+            keeper_runtime_api::Manifest {
+                id: "misfiller",
+                requires: MISFILLER_REQUIRES,
+                operations: &[],
+                contributions: &MISFILLER_CONTRIBUTIONS,
+            }
+        }
+
+        fn bind(&self, _: &mut keeper_runtime_api::Bindings) {}
+    }
+
+    /// 124.1-AC7: keeper-cli's own list plus a module whose fill names a
+    /// slot `app` (required) does not declare refuses to start, naming the
+    /// module, the fill and the slot.
+    #[test]
+    fn a_fill_of_an_undeclared_slot_refuses_keeper_cli_s_start() {
+        let (config, domains) = list_inputs();
+        let info = info(&domains);
+        let mut list = modules(config, domains);
+        list.push(Arc::new(Misfiller));
+        let Err(error) = Runtime::build(info, list) else {
+            panic!("a misdeclared fill must refuse the start");
+        };
+        assert_eq!(
+            error,
+            StartError::UndeclaredSlot {
+                module: "misfiller".to_owned(),
+                fill: "misfiller-row".to_owned(),
+                slot: "app/sidebar/v1".to_owned(),
+            }
+        );
+        assert_eq!(error.code(), "undeclared_slot");
     }
 }

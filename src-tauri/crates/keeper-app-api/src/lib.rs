@@ -12,14 +12,29 @@
 //! - `app.domains`: the caller's visible domains — nothing for a wire
 //!   caller before 123.4.
 //!
-//! **Extension point (epic 124).** 124.1 adds the shell's contributions —
-//! views, settings sections, categories and slots — to this crate as new
-//! modules beside [`OPERATIONS`]; nothing here anticipates their shape.
+//! **Contributions (epic 124).** Under the `catalogue` feature, the
+//! `app` module declares today's interface — 13 views, 10 settings
+//! categories, 28 sections and 4 panel kinds — on behalf of features that
+//! are not modules (MA/AD-10; story 124.1), with their ids as enums the
+//! frontend's unions are generated from. Without it, [`CONTRIBUTIONS`] is
+//! empty.
 
 use keeper_runtime_api::{CliHint, Effect, Kind, OperationSpec, ProposalForm, Scope};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
+
+#[cfg(feature = "catalogue")]
+mod contributions;
+#[cfg(feature = "catalogue")]
+pub use contributions::{
+    PanelKind, PrimaryView, SettingsCategoryId, SettingsSectionId, CONTRIBUTIONS,
+};
+
+/// The `app` module adds nothing to the interface without `catalogue`.
+#[cfg(not(feature = "catalogue"))]
+pub static CONTRIBUTIONS: keeper_runtime_api::Contributions =
+    keeper_runtime_api::Contributions::NONE;
 
 /// The module's id.
 pub const MODULE: &str = "app";
