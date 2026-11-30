@@ -21,7 +21,10 @@ use keeper_wire_api::frame::{
 use keeper_wire_api::{is_call_id, Code};
 use serde_json::{Map, Value};
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
-use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
+/// A connection's read half, whatever the transport.
+pub(crate) type ReadHalf = Box<dyn tokio::io::AsyncRead + Send + Unpin>;
+/// A connection's write half, whatever the transport.
+pub(crate) type WriteHalf = Box<dyn tokio::io::AsyncWrite + Send + Unpin>;
 use tokio::sync::{watch, Notify};
 use tokio::task::AbortHandle;
 use tokio::time::Instant;
@@ -421,12 +424,19 @@ impl Conn {
 }
 
 /// Serve one checked connection to its end.
-pub(crate) async fn serve(
-    peer: CheckedPeer,
+pub(crate) async fn serve(peer: CheckedPeer, shared: Arc<Shared>, shutdown: watch::Receiver<bool>) {
+    let (read, write) = peer.stream.into_split();
+    serve_halves(Box::new(read), Box::new(write), shared, shutdown).await;
+}
+
+/// Serve one connection's two halves to its end: every transport the
+/// listener holds goes through here, so none skips a step (MA/AD-5, T4).
+pub(crate) async fn serve_halves(
+    read: ReadHalf,
+    mut write: WriteHalf,
     shared: Arc<Shared>,
     mut shutdown: watch::Receiver<bool>,
 ) {
-    let (read, mut write) = peer.stream.into_split();
     // The listener's connection place, before the `hello` is read.
     if !shared.connections.try_take() {
         let bytes = close_frame(WireError::fixed(Code::ResourceExhausted, "connections"));
@@ -470,7 +480,7 @@ pub(crate) async fn serve(
     let _ = writer.await;
 }
 
-async fn write_loop(conn: Arc<Conn>, mut write: OwnedWriteHalf) {
+async fn write_loop(conn: Arc<Conn>, mut write: WriteHalf) {
     loop {
         let out = loop {
             let notified = conn.writer_wake.notified();
@@ -532,7 +542,7 @@ async fn write_loop(conn: Arc<Conn>, mut write: OwnedWriteHalf) {
 
 struct Reader {
     conn: Arc<Conn>,
-    read: BufReader<OwnedReadHalf>,
+    read: BufReader<ReadHalf>,
     hello: bool,
 }
 
@@ -737,7 +747,7 @@ impl Reader {
         }
         match op_kind {
             Kind::Query => {
-                let work = dispatch.call(rt_door, &operation, input);
+                let work = dispatch.call(rt_door, &call_id, &operation, input);
                 self.spawn_query(call_id, place, deadline_ms, operation, work);
             }
             Kind::Command => {
@@ -903,7 +913,11 @@ impl Reader {
                     _ => return,
                 }
             }
-            let answer = conn.shared.dispatch.call(door, &operation, input).await;
+            let answer = conn
+                .shared
+                .dispatch
+                .call(door, &id, &operation, input)
+                .await;
             let answer = answer.map_err(|error| wire_error(&operation, &error));
             conn.decide(&id, generation, &reply_frame(&id, answer));
         });

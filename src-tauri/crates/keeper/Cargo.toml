@@ -126,6 +126,9 @@ tempfile = { workspace = true }
 # them. Cargo target tables only understand real target cfgs (never tauri-build's
 # injected `desktop`/`mobile`), hence the explicit target_os list.
 [target.'cfg(not(any(target_os = "ios", target_os = "android")))'.dependencies]
+# Settings › Local socket's view models (123.4, `src/wire_ipc.rs`): its
+# commands are registered on every desktop and answer `unsupported` off macOS.
+keeper-graph-api = { path = "../keeper-graph-api" }
 # The desktop-only `tray-icon` tauri feature backing the opt-in menu-bar presence
 # (Story 10.3, FR-53) plus `image-png`, which unlocks `Image::from_bytes` for the
 # bundled record-dot tray icon (Story 18.1). Merges into the base `tauri` dep on

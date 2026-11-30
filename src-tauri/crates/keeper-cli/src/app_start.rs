@@ -7,8 +7,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use keeper_graph::module::DomainBinding;
+use keeper_graph::wire_host::{GraphWireHost, HeldDomain};
 use keeper_ports::{ReplicaSpec, Source};
 use keeper_replica::SyncularReplica;
+use keeper_runtime::{parse_policy, system_now_ms};
+use keeper_runtime_api::{DomainRef, Listener};
 use keeper_wire::{Dispatch, Limits};
 use keeper_wire_api::{DataLock, LockError};
 use serde_json::{json, Value};
@@ -38,6 +41,9 @@ pub struct Args {
     #[arg(long)]
     for_ms: Option<u64>,
 }
+
+/// The server part of every domain this composition opens.
+const LOCAL_SERVER: &str = "local";
 
 struct Settings {
     conn: Mutex<rusqlite::Connection>,
@@ -199,16 +205,22 @@ pub fn main(args: Args, printer: &Printer) -> u8 {
             let compose_sources = Arc::clone(&sources);
             let data_dir = args.data.clone();
             let compose = move || -> Result<Arc<dyn Dispatch>, String> {
-                let listed: Vec<String> = compose_settings
-                    .get("wire.domains")
-                    .map(|raw| {
-                        raw.split(',')
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(ToOwned::to_owned)
-                            .collect()
-                    })
-                    .unwrap_or_default();
+                // The policy the switch-on reads; the dispatcher reads it
+                // again at every call (MA/AD-5 step 1).
+                let policy_settings = Arc::clone(&compose_settings);
+                let policy = move || {
+                    parse_policy(
+                        Listener::App,
+                        policy_settings.get("wire.domains").as_deref(),
+                        policy_settings.get("wire.writes").as_deref(),
+                    )
+                };
+                let listed: Vec<String> = policy()
+                    .domains
+                    .into_iter()
+                    .filter(|d| d.server == LOCAL_SERVER)
+                    .map(|d| d.domain)
+                    .collect();
                 let followed = keeper_graph::client::follow(&compose_sources, &listed);
                 let mut ok_dbs = Vec::new();
                 for (db, outcome) in followed {
@@ -224,10 +236,23 @@ pub fn main(args: Args, printer: &Printer) -> u8 {
                 }
                 emit(printer, &json!({"followed": ok_dbs}));
 
+                let held = compose_sources
+                    .iter()
+                    .map(|source| HeldDomain {
+                        domain: DomainRef::new(LOCAL_SERVER, &source.database),
+                        source: source.clone(),
+                    })
+                    .collect();
+                let host = GraphWireHost::new(
+                    Box::new(policy),
+                    held,
+                    data_dir.clone(),
+                    Arc::new(system_now_ms),
+                );
                 let bindings = compose_sources
                     .iter()
                     .map(|source| DomainBinding {
-                        server: "local".to_owned(),
+                        server: LOCAL_SERVER.to_owned(),
                         database: source.database.clone(),
                         actor: source.actor.clone(),
                         client: source.client.clone(),
@@ -237,7 +262,7 @@ pub fn main(args: Args, printer: &Printer) -> u8 {
                 let (runtime, _) =
                     crate::compose::build(crate::graph::serve_config(&data_dir), bindings)
                         .map_err(|error| error.to_string())?;
-                Ok(Arc::new(runtime.wire_dispatcher()) as Arc<dyn Dispatch>)
+                Ok(Arc::new(runtime.wire_dispatcher(Arc::new(host))) as Arc<dyn Dispatch>)
             };
 
             keeper_wire::follow_switch(lock_arc, on, compose, Limits::default(), quit_rx).await;

@@ -10,9 +10,10 @@ use common::{eventually, id, limits, serve, Counts, Raw};
 use keeper_wire::Hooks;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::net::unix::OwnedReadHalf;
 
-async fn read_json_line(read: &mut BufReader<OwnedReadHalf>) -> Option<Value> {
+async fn read_json_line(
+    read: &mut BufReader<Box<dyn tokio::io::AsyncRead + Send + Unpin>>,
+) -> Option<Value> {
     let mut line = Vec::new();
     let n = tokio::time::timeout(Duration::from_secs(5), read.read_until(b'\n', &mut line))
         .await

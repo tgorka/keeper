@@ -223,7 +223,11 @@ fn ac11_off_or_unlisted_subscribes_nothing() {
     // (a) wire.enabled=0, wire.domains=a -> subscribes nothing.
     let dir_off = fresh_data_dir();
     write_setting(dir_off.path(), "wire.enabled", "0");
-    write_setting(dir_off.path(), "wire.domains", "a");
+    write_setting(
+        dir_off.path(),
+        "wire.domains",
+        r#"[{"server":"local","domain":"a"}]"#,
+    );
 
     let (status, stdout, stderr) = start(dir_off.path(), &["a", "b"], &[], 800);
     assert!(
@@ -281,7 +285,11 @@ fn ac11_off_or_unlisted_subscribes_nothing() {
 fn ac11_listing_one_subscribes_it_alone_once() {
     let dir = fresh_data_dir();
     write_setting(dir.path(), "wire.enabled", "1");
-    write_setting(dir.path(), "wire.domains", "a");
+    write_setting(
+        dir.path(),
+        "wire.domains",
+        r#"[{"server":"local","domain":"a"}]"#,
+    );
 
     let (status, stdout, stderr) = start(dir.path(), &["a", "b"], &[], 2500);
     assert!(

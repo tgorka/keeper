@@ -1,5 +1,6 @@
 //! Story 123.3 switch tests: debug-only override (AC13), stop latency on
-//! switch-off, and compose refusal.
+//! switch-off, and compose refusal; 123.4-AC7: switching off ends a stream
+//! and a call in flight.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
@@ -125,7 +126,9 @@ async fn switch_off_stops_within_a_second() {
     let lock = Arc::new(DataLock::acquire(dir.path(), "switch-test").expect("acquire lock"));
 
     let (runtime, _local) = Runtime::build(test_info(), vec![app_module()]).expect("build runtime");
-    let dispatcher: Arc<dyn Dispatch> = Arc::new(runtime.wire_dispatcher());
+    let dispatcher: Arc<dyn Dispatch> = Arc::new(runtime.wire_dispatcher(Arc::new(
+        keeper_runtime::ClosedHost(keeper_runtime_api::Listener::App),
+    )));
 
     let enabled = Arc::new(AtomicBool::new(false));
     let (quit_tx, quit_rx) = watch::channel(false);
@@ -211,6 +214,79 @@ async fn switch_compose_refusal_warns_and_serves_nothing() {
         !sock.exists(),
         "socket should not exist after compose refusal"
     );
+
+    let _ = quit_tx.send(true);
+    tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .expect("follow_switch did not stop on quit")
+        .expect("follow_switch task panicked");
+}
+
+/// 123.4-AC7: with a stream open and a call in flight on one connection,
+/// switching off ends both within a second, with exactly one `close` frame
+/// and nothing after it, and the socket file is gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn switching_off_ends_a_stream_and_a_call_in_flight() {
+    let dir = common::data_dir();
+    let sock = socket_path(dir.path());
+    let lock = Arc::new(DataLock::acquire(dir.path(), "switch-test").expect("acquire lock"));
+    let fixture = common::Fixture::new(1);
+    let dispatcher: Arc<dyn Dispatch> = Arc::new(common::FixtureDispatch(Arc::clone(&fixture)));
+
+    let enabled = Arc::new(AtomicBool::new(true));
+    let (quit_tx, quit_rx) = watch::channel(false);
+    let enabled_for_task = Arc::clone(&enabled);
+    let task = tokio::spawn(async move {
+        follow_switch(
+            lock,
+            move || enabled_for_task.load(Ordering::SeqCst),
+            move || Ok(Arc::clone(&dispatcher)),
+            Limits::default(),
+            quit_rx,
+        )
+        .await;
+    });
+    assert!(
+        common::eventually(Duration::from_secs(1), || sock.exists()).await,
+        "socket did not appear"
+    );
+
+    let mut raw = common::Raw::connect(&sock).await;
+    raw.hello().await;
+    let stream_id = common::id();
+    raw.watch(&stream_id, "fx.stream_held", serde_json::json!({}))
+        .await;
+    let first = raw.frame().await.expect("the stream's first event");
+    assert_eq!(first["type"], "event", "{first}");
+    let call_id = common::id();
+    raw.call(&call_id, "fx.held", serde_json::json!({"n": 1}))
+        .await;
+    assert!(
+        common::eventually(Duration::from_secs(1), || {
+            common::Counts::get(&fixture.counts.calls) >= 2
+        })
+        .await,
+        "the call did not reach its handler"
+    );
+
+    let off_at = Instant::now();
+    enabled.store(false, Ordering::SeqCst);
+    let frames = tokio::time::timeout(Duration::from_millis(1200), raw.until_closed())
+        .await
+        .expect("the connection did not end within a second of the switch");
+    assert!(off_at.elapsed() <= Duration::from_millis(1200));
+    let closes: Vec<_> = frames.iter().filter(|f| f["type"] == "close").collect();
+    assert_eq!(closes.len(), 1, "exactly one close frame: {frames:?}");
+    assert_eq!(
+        frames.last().map(|f| f["type"].clone()),
+        Some(serde_json::json!("close")),
+        "nothing after the close frame: {frames:?}"
+    );
+    assert!(
+        common::eventually(Duration::from_millis(1200), || !sock.exists()).await,
+        "the socket file is still there"
+    );
+    assert!(off_at.elapsed() <= Duration::from_millis(1500));
 
     let _ = quit_tx.send(true);
     tokio::time::timeout(Duration::from_secs(2), task)

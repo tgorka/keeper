@@ -22,6 +22,7 @@
 mod call;
 mod contribution;
 mod error;
+mod host;
 mod module;
 mod schema;
 mod spec;
@@ -34,6 +35,7 @@ pub use contribution::{
     ShellRegistryVm, SlotDecl, SlotFill, ViewContribution,
 };
 pub use error::{ErrorCode, OpError};
+pub use host::{DomainRef, Listener, OpenProposals, ProposalMade, WireHost, WirePolicy, WriteMode};
 pub use module::{
     Bindings, BoxFuture, BoxStream, Handler, HandlerFn, Manifest, Module, Reply, Requirement,
     StartContext,

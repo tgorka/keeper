@@ -6,7 +6,7 @@ use std::future::Future;
 use std::pin::Pin;
 
 use keeper_runtime::WireDispatcher;
-use keeper_runtime_api::{Door, Effect, ErrorCode, Kind, OpError, Reply};
+use keeper_runtime_api::{Door, ErrorCode, Kind, OpError, Reply};
 use keeper_wire_api::{Detail, OperationEntry};
 use serde_json::Value;
 
@@ -25,8 +25,15 @@ pub trait Dispatch: Send + Sync + 'static {
     /// `NOT_FOUND`, the same answer as an id that does not exist.
     fn kind(&self, door: Door, operation: &str) -> Option<Kind>;
     /// A query or a command. Called only for an operation [`Self::kind`]
-    /// admitted, and for a command only once the start was decided.
-    fn call(&self, door: Door, operation: &str, input: Value) -> BoxFuture<'static, Reply>;
+    /// admitted, and for a command only once the start was decided;
+    /// `call_id` is a command's idempotency key (MA/AD-3).
+    fn call(
+        &self,
+        door: Door,
+        call_id: &str,
+        operation: &str,
+        input: Value,
+    ) -> BoxFuture<'static, Reply>;
     /// A stream.
     fn watch(&self, door: Door, operation: &str, input: Value) -> Stream;
     /// What this caller can see through `door`, sorted by id.
@@ -46,19 +53,26 @@ impl Dispatch for WireDispatcher {
         self.reachable(operation).map(|spec| spec.kind)
     }
 
-    fn call(&self, door: Door, operation: &str, input: Value) -> BoxFuture<'static, Reply> {
+    fn call(
+        &self,
+        door: Door,
+        call_id: &str,
+        operation: &str,
+        input: Value,
+    ) -> BoxFuture<'static, Reply> {
         let dispatcher = self.clone();
         let operation = operation.to_owned();
-        Box::pin(async move { dispatcher.call(door, &operation, input).await })
+        let call_id = call_id.to_owned();
+        Box::pin(async move { dispatcher.call(door, &call_id, &operation, input).await })
     }
 
     fn watch(&self, _door: Door, operation: &str, _input: Value) -> Stream {
-        // No stream is reachable before 123.4.
+        // The runtime has no stream handler yet: no stream is reachable.
         let error = OpError::new(ErrorCode::NotFound, "unknown_operation", operation);
         Box::pin(Once(Some(Err(error))))
     }
 
-    fn describe(&self, _door: Door, detail: Detail) -> Vec<OperationEntry> {
+    fn describe(&self, door: Door, detail: Detail) -> Vec<OperationEntry> {
         let schema = |f: fn() -> keeper_runtime_api::Schema| {
             (detail == Detail::Full).then(|| f().to_value())
         };
@@ -71,8 +85,7 @@ impl Dispatch for WireDispatcher {
                 summary: spec.summary.to_owned(),
                 input_schema: schema(spec.input),
                 output_schema: schema(spec.output),
-                // Before 123.4 only reads are reachable.
-                write_as: (spec.effect == Effect::Write).then(|| "refused".to_owned()),
+                write_as: self.write_as(door, spec).map(str::to_owned),
             })
             .collect()
     }

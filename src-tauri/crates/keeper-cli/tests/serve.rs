@@ -1,4 +1,5 @@
-//! 123.3-AC4, AC6, AC7, AC13 (serve): process tests for `keeper-cli serve --state <dir>`.
+//! 123.3-AC4, AC6, AC7, AC13 and 123.4-AC13 (serve): process tests for
+//! `keeper-cli serve --state <dir>`.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 #![cfg(target_os = "linux")]
@@ -12,6 +13,7 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+use keeper_runtime_api::Effect;
 use keeper_wire_api::client::Client;
 use keeper_wire_api::{Code, Describe};
 use serde_json::{json, Value};
@@ -128,44 +130,6 @@ fn sorted_entries(dir: &Path) -> Vec<String> {
         .collect();
     names.sort();
     names
-}
-
-fn non_app_catalogue_ops() -> Vec<String> {
-    let snapshot_path =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../catalogue/snapshot.json");
-    let raw = fs::read_to_string(&snapshot_path)
-        .unwrap_or_else(|e| panic!("read {}: {e}", snapshot_path.display()));
-    let doc: Value = serde_json::from_str(&raw).expect("parse catalogue/snapshot.json");
-    let mut ids = Vec::new();
-    fn collect_ids(val: &Value, out: &mut Vec<String>) {
-        match val {
-            Value::Array(items) => {
-                for item in items {
-                    collect_ids(item, out);
-                }
-            }
-            Value::Object(map) => {
-                if let Some(Value::String(id)) = map.get("id") {
-                    if id.contains('.') {
-                        out.push(id.clone());
-                    }
-                }
-                for v in map.values() {
-                    collect_ids(v, out);
-                }
-            }
-            _ => {}
-        }
-    }
-    collect_ids(&doc, &mut ids);
-    ids.sort();
-    ids.dedup();
-    ids.retain(|id| !id.starts_with("app."));
-    assert!(
-        !ids.is_empty(),
-        "expected non-app operations in catalogue/snapshot.json"
-    );
-    ids
 }
 
 fn process_socket_inodes(pid: u32) -> HashSet<String> {
@@ -365,8 +329,13 @@ fn ac4_held_lock_touches_nothing() {
     );
 }
 
+/// 123.4 (MA/AD-5) on a `serve` with neither `--domain` nor `--writes`:
+/// `decide` and `secret` operations answer exactly as an unknown id; a read
+/// of an opened but unlisted domain is the same `NOT_FOUND`; every write is
+/// refused with the `refuse` mode's sentence; `describe` lists every read and
+/// write, each write `refused`, and no `decide` or `secret`.
 #[tokio::test]
-async fn ac6_nothing_but_app_reads() {
+async fn ac6_serve_follows_the_wire_rule() {
     let dir = fresh_state_dir();
     let mut server = spawn_serve(dir.path());
     let _sock = wait_serving(&mut server);
@@ -381,38 +350,50 @@ async fn ac6_nothing_but_app_reads() {
         .expect_err("nope.nothing must fail");
     assert_eq!(unknown_err.code, Code::NotFound);
 
-    for op in non_app_catalogue_ops() {
-        let err = client
-            .call(&op, json!({}), Default::default())
-            .await
-            .unwrap_err();
-        assert_eq!(
-            err.code,
-            Code::NotFound,
-            "op {op} should be NOT_FOUND, got {err:?}"
-        );
-        assert_eq!(
-            err.message, unknown_err.message,
-            "op {op} message differed from nope.nothing"
-        );
+    let target = json!({"target": {"server": URL, "domain": "d1"}});
+    let mut reachable = vec![
+        "app.capabilities".to_owned(),
+        "app.domains".to_owned(),
+        "app.health".to_owned(),
+        "app.modules".to_owned(),
+        "app.version".to_owned(),
+    ];
+    for spec in keeper_graph_api::OPERATIONS {
+        let answer = client
+            .call(spec.id, target.clone(), Default::default())
+            .await;
+        match spec.effect {
+            Effect::Decide | Effect::Secret => {
+                let err = answer.expect_err("decide and secret do not exist");
+                assert_eq!(err, unknown_err, "{} differs from an unknown id", spec.id);
+            }
+            Effect::Read => {
+                reachable.push(spec.id.to_owned());
+                let err = answer.expect_err("an unlisted domain is not found");
+                assert_eq!(err, unknown_err, "{} on an unlisted domain", spec.id);
+            }
+            Effect::Write => {
+                reachable.push(spec.id.to_owned());
+                let err = answer.expect_err("writes are refused");
+                assert_eq!(err.code, Code::Refused, "{}: {err:?}", spec.id);
+                assert_eq!(err.message, "this device's wire does not accept changes");
+            }
+        }
     }
+    reachable.sort();
 
     let described = client
         .describe(Describe::default())
         .await
         .expect("describe");
-    let mut described_ids: Vec<String> = described.operations.into_iter().map(|o| o.id).collect();
+    let mut described_ids: Vec<String> =
+        described.operations.iter().map(|o| o.id.clone()).collect();
     described_ids.sort();
-    assert_eq!(
-        described_ids,
-        vec![
-            "app.capabilities",
-            "app.domains",
-            "app.health",
-            "app.modules",
-            "app.version",
-        ]
-    );
+    assert_eq!(described_ids, reachable);
+    for entry in &described.operations {
+        let expected = (entry.effect == "write").then(|| "refused".to_owned());
+        assert_eq!(entry.write_as, expected, "{}", entry.id);
+    }
 
     let domains = client
         .call("app.domains", json!({}), Default::default())
@@ -432,6 +413,50 @@ async fn ac6_nothing_but_app_reads() {
     drop(client);
     let status = stop(&mut server);
     assert_eq!(status.code(), Some(0), "SIGTERM status: {status}");
+}
+
+/// Run `serve` with `extra` arguments to its exit: (status, first line).
+fn run_with(state: &Path, extra: &[&str]) -> (ExitStatus, Value) {
+    let mut cmd = serve_cmd(state);
+    cmd.args(extra).stdout(Stdio::piped()).stderr(Stdio::null());
+    let mut child = cmd.spawn().expect("spawn keeper-cli serve");
+    let line = read_first_line(&mut child, WAIT_SERVING_TIMEOUT);
+    let status = wait_exit(&mut child, WAIT_EXIT_TIMEOUT);
+    (status, serde_json::from_str(&line).expect("one JSON line"))
+}
+
+/// 123.4-AC13 (CR-7): `--writes propose` exits `2` with its sentence, and
+/// nothing is served.
+#[test]
+fn ac13_writes_propose_exits_2() {
+    let dir = fresh_state_dir();
+    let (status, line) = run_with(dir.path(), &["--writes", "propose"]);
+    assert_eq!(status.code(), Some(2), "{line}");
+    assert_eq!(line["detail"], "proposals made here could not be decided");
+    assert!(!keeper_wire_api::socket_path(dir.path()).exists());
+}
+
+/// 123.4-AC13 (DR-5, MA/OQ-3): a `--domain` that may not be listed exits
+/// `3` with its sentence: one whose directory never reached this state, and
+/// one not opened here at all.
+#[test]
+fn ac13_a_domain_that_may_not_be_listed_exits_3() {
+    for (domain, sentence) in [
+        (
+            "d1",
+            "d1 cannot be served: this domain's directory has not reached this device yet",
+        ),
+        (
+            "elsewhere",
+            "elsewhere cannot be served: it is not opened here",
+        ),
+    ] {
+        let dir = fresh_state_dir();
+        let (status, line) = run_with(dir.path(), &["--domain", domain]);
+        assert_eq!(status.code(), Some(3), "{line}");
+        assert_eq!(line["detail"], sentence);
+        assert!(!keeper_wire_api::socket_path(dir.path()).exists());
+    }
 }
 
 #[test]

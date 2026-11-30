@@ -859,6 +859,16 @@ export type { VoiceWakeVm } from "./gen/VoiceWakeVm";
 export type { WebSearchLevel } from "./gen/WebSearchLevel";
 export type { WidgetKind } from "./gen/WidgetKind";
 export type { WidgetRow } from "./gen/WidgetRow";
+export type { WireDecisionVm } from "./gen/WireDecisionVm";
+export type { WireKindCountVm } from "./gen/WireKindCountVm";
+export type { WireNameVm } from "./gen/WireNameVm";
+export type { WireOperationVm } from "./gen/WireOperationVm";
+export type { WireProposalStatus } from "./gen/WireProposalStatus";
+export type { WireProposalsVm } from "./gen/WireProposalsVm";
+export type { WireProposalVm } from "./gen/WireProposalVm";
+export type { WireReachVm } from "./gen/WireReachVm";
+export type { WireSettingsVm } from "./gen/WireSettingsVm";
+export type { WireValueVm } from "./gen/WireValueVm";
 export type { WordBlockStyle } from "./gen/WordBlockStyle";
 export type { WordBlockVm } from "./gen/WordBlockVm";
 export type { WordRunVm } from "./gen/WordRunVm";
@@ -1057,6 +1067,9 @@ import type { VoiceUnavailableVm } from "./gen/VoiceUnavailableVm";
 import type { VoiceWakeVm } from "./gen/VoiceWakeVm";
 import type { WidgetKind } from "./gen/WidgetKind";
 import type { WidgetRow } from "./gen/WidgetRow";
+import type { WireDecisionVm } from "./gen/WireDecisionVm";
+import type { WireProposalsVm } from "./gen/WireProposalsVm";
+import type { WireSettingsVm } from "./gen/WireSettingsVm";
 
 /**
  * Structural guard for the {@link IpcError} envelope so we can rethrow it
@@ -4519,6 +4532,57 @@ export async function jobsSubscribe(onJobs: (jobs: JobsVm) => void): Promise<str
 /** End a {@link jobsSubscribe} stream. */
 export async function jobsUnsubscribe(subscriptionId: string): Promise<void> {
   await invoke<void>("jobs_unsubscribe", { subscriptionId });
+}
+
+/**
+ * Settings › Local socket (123.4, UX-DR-E123-1): the switch, every domain this device holds with
+ * whether it is listed and why it may not be, the write mode, and the process holding the data
+ * directory's lock when it is not this one. Rejects `unsupported` where the wire is not linked
+ * (a Linux build of the shell); the section is then absent (AD-179).
+ */
+export async function wireSettingsGet(): Promise<WireSettingsVm> {
+  return await invoke<WireSettingsVm>("wire_settings_get");
+}
+
+/**
+ * Change the wire's settings on this device: `wire.enabled`, `wire.writes` and the reach list as
+ * `(server, domain)` pairs. Rust refuses a domain that may not be listed; resolves with the
+ * settings after.
+ */
+export async function wireSettingsSet(change: {
+  enabled?: boolean;
+  writes?: string;
+  domains?: Array<{ server: string; domain: string }>;
+}): Promise<WireSettingsVm> {
+  return await invoke<WireSettingsVm>("wire_settings_set", { change });
+}
+
+/**
+ * Stream the proposals this device's wire made, each with every operation of its change, at once
+ * and at every change. Resolves with the subscription id for {@link wireProposalsUnsubscribe}.
+ */
+export async function wireProposalsSubscribe(
+  onList: (list: WireProposalsVm) => void,
+): Promise<string> {
+  return await subscribeWithStringId<WireProposalsVm>("wire_proposals_subscribe", onList);
+}
+
+/** End a {@link wireProposalsSubscribe} stream. */
+export async function wireProposalsUnsubscribe(subscriptionId: string): Promise<void> {
+  await invoke<void>("wire_proposals_unsubscribe", { subscriptionId });
+}
+
+/**
+ * Approve or reject one wire-made proposal from keeper's window: approve sends the digest of the
+ * change as the list rendered it (DR-12). keeper-hq's refusal comes back as `{ ok: false,
+ * sentence }`.
+ */
+export async function wireProposalDecide(
+  proposalId: string,
+  revision: string,
+  decision: "approve" | "reject",
+): Promise<WireDecisionVm> {
+  return await invoke<WireDecisionVm>("wire_proposal_decide", { proposalId, revision, decision });
 }
 
 /**

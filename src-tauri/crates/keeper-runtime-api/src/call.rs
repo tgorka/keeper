@@ -50,7 +50,7 @@ impl Witness for Secret {
 pub struct Local(());
 
 /// The door a wire caller came through.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Door {
     Cli,
     Mcp,
