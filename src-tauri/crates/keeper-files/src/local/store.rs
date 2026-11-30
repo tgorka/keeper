@@ -256,6 +256,16 @@ impl LocalStore {
             )
             .map_err(db_err)?;
         }
+        for prefix in [
+            format!("volume:{}:{}:", self.server, self.domain),
+            format!("folder_id:{}:{}:", self.server, self.domain),
+        ] {
+            tx.execute(
+                "DELETE FROM meta WHERE substr(key, 1, length(?1)) = ?1",
+                params![prefix],
+            )
+            .map_err(db_err)?;
+        }
         tx.execute(
             "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
             params![self.left_key(), &self.domain],
@@ -343,6 +353,21 @@ impl LocalStore {
         Ok(())
     }
 
+    /// Forget every `seen` row for `drive`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilesError::Storage`] on SQLite failure.
+    pub fn clear_seen_in(&self, drive: &str) -> Result<(), FilesError> {
+        let conn = self.conn();
+        conn.execute(
+            "DELETE FROM seen WHERE server = ?1 AND domain = ?2 AND drive = ?3",
+            params![&self.server, &self.domain, drive],
+        )
+        .map_err(db_err)?;
+        Ok(())
+    }
+
     /// The volume id `drive`'s folder is bound to (119.2, AD-48), if any.
     ///
     /// # Errors
@@ -376,6 +401,71 @@ impl LocalStore {
 
     fn volume_key(&self, drive: &str) -> String {
         format!("volume:{}:{}:{drive}", self.server, self.domain)
+    }
+
+    /// Remove `drive`'s volume binding, if any.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilesError::Storage`] on SQLite failure.
+    pub fn clear_volume(&self, drive: &str) -> Result<(), FilesError> {
+        let conn = self.conn();
+        conn.execute(
+            "DELETE FROM meta WHERE key = ?1",
+            params![self.volume_key(drive)],
+        )
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    /// The bound folder identity of `drive`, if any.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilesError::Storage`] on SQLite failure.
+    pub fn folder_identity(&self, drive: &str) -> Result<Option<String>, FilesError> {
+        let conn = self.conn();
+        conn.query_row(
+            "SELECT value FROM meta WHERE key = ?1",
+            params![self.folder_identity_key(drive)],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(db_err)
+    }
+
+    /// Bind `drive`'s folder identity.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilesError::Storage`] on SQLite failure.
+    pub fn set_folder_identity(&self, drive: &str, identity: &str) -> Result<(), FilesError> {
+        let conn = self.conn();
+        conn.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+            params![self.folder_identity_key(drive), identity],
+        )
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    /// Remove `drive`'s folder identity, if any.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilesError::Storage`] on SQLite failure.
+    pub fn clear_folder_identity(&self, drive: &str) -> Result<(), FilesError> {
+        let conn = self.conn();
+        conn.execute(
+            "DELETE FROM meta WHERE key = ?1",
+            params![self.folder_identity_key(drive)],
+        )
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    fn folder_identity_key(&self, drive: &str) -> String {
+        format!("folder_id:{}:{}:{drive}", self.server, self.domain)
     }
 
     /// Clear the domain-left marker on rejoin; returns whether a marker was removed.
@@ -611,6 +701,21 @@ impl LocalStore {
         conn.execute(
             "DELETE FROM materialized WHERE server = ?1 AND domain = ?2 AND entry_id = ?3",
             params![&self.server, &self.domain, entry_id],
+        )
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    /// Remove every materialized ledger row for `drive`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilesError::Storage`] on SQLite failure.
+    pub fn clear_rows_in(&self, drive: &str) -> Result<(), FilesError> {
+        let conn = self.conn();
+        conn.execute(
+            "DELETE FROM materialized WHERE server = ?1 AND domain = ?2 AND drive = ?3",
+            params![&self.server, &self.domain, drive],
         )
         .map_err(db_err)?;
         Ok(())

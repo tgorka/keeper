@@ -205,6 +205,11 @@ impl Files {
         // A put to the same place that never reached the store (its upload
         // cut, or made offline) was never sent: this put replaces it rather
         // than racing it into a conflict copy of the person's own bytes.
+        let _queue_guard = self
+            .locks
+            .queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut waiting = self.queue.load()?;
         waiting.retain(|earlier| {
             !matches!(earlier.body, Some(PendingBody::Source(_)))
@@ -231,6 +236,11 @@ impl Files {
     /// dropped and does not stop the flush.
     pub fn flush(&self) -> Result<Vec<PutReport>, FilesError> {
         self.guard_left()?;
+        let _queue_guard = self
+            .locks
+            .queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut reports = Vec::new();
         for pending in self.queue.load()? {
             let report = self.commit(pending)?;

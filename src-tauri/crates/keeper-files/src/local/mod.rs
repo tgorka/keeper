@@ -48,6 +48,7 @@ pub use keeper_folder::platform::{dev_ino_matches_u32, dev_u32, OpenFileState};
 use keeper_folder::release::{
     release_due_at, MaterializedRow, RELEASE_BUDGET_BYTES, RELEASE_BUDGET_OBJECTS,
 };
+use keeper_folder::volume::{self, VolumeStatus};
 use keeper_ports::transfer::{DownloadReference, Progress};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -328,8 +329,57 @@ impl Files {
                 folder.display()
             )));
         }
-        std::fs::create_dir_all(folder).map_err(io("folder"))?;
+        let previous = self.local.drive(&drive)?.and_then(|row| row.folder);
+        if previous.as_deref() == Some(folder) {
+            if self.local.folder_identity(&drive)?.is_none() && self.local.volume(&drive)?.is_none()
+            {
+                std::fs::create_dir_all(folder).map_err(io("folder"))?;
+            }
+            if self.local.folder_identity(&drive)?.is_none() && folder.is_dir() {
+                if let Some(id) = Self::folder_identity_of(folder) {
+                    self.local.set_folder_identity(&drive, &id)?;
+                }
+            }
+        } else {
+            std::fs::create_dir_all(folder).map_err(io("folder"))?;
+            self.local.clear_seen_in(&drive)?;
+            self.local.clear_rows_in(&drive)?;
+            self.local.clear_volume(&drive)?;
+            self.local.clear_folder_identity(&drive)?;
+            if let Some(id) = Self::folder_identity_of(folder) {
+                self.local.set_folder_identity(&drive, &id)?;
+            }
+        }
         self.local.set_folder(&drive, folder)
+    }
+
+    /// Whether `drive`'s bound folder is present and matches its bound volume or folder identity.
+    pub(crate) fn folder_ready(&self, drive: &str, folder: &Path) -> Result<bool, FilesError> {
+        if !folder.is_dir() {
+            return Ok(false);
+        }
+        if let Some(id) = self.local.volume(drive)? {
+            return Ok(matches!(
+                volume::scan(folder, Some(&id)),
+                Ok(VolumeStatus::Present { .. })
+            ));
+        }
+        if let Some(expected) = self.local.folder_identity(drive)? {
+            return Ok(Self::folder_identity_of(folder).as_deref() == Some(expected.as_str()));
+        }
+        Ok(true)
+    }
+
+    #[cfg(unix)]
+    fn folder_identity_of(folder: &Path) -> Option<String> {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::metadata(folder).ok()?;
+        Some(format!("unix:{}:{}", meta.dev(), meta.ino()))
+    }
+
+    #[cfg(not(unix))]
+    fn folder_identity_of(_folder: &Path) -> Option<String> {
+        None
     }
 
     /// Set `drive`'s release mode (`DOMAIN_WIDE` for every drive of the
@@ -608,6 +658,14 @@ impl Files {
             .transfer
             .as_ref()
             .ok_or_else(|| FilesError::Offline(format!("{path} is not on this device")))?;
+        if let Some(root) = self.local.drive(&drive)?.and_then(|row| row.folder) {
+            if !self.folder_ready(&drive, &root)? {
+                return Err(FilesError::PathRefused(format!(
+                    "{} is unavailable",
+                    root.display()
+                )));
+            }
+        }
         std::fs::create_dir_all(parent).map_err(io("folder"))?;
         let mut flight = arrived(entry, &drive, &content_id, size, now, row.as_ref());
         flight.fetch_tmp = Some(tmp_name);
@@ -705,7 +763,7 @@ impl Files {
             refused: Vec::new(),
             failed: Vec::new(),
         };
-        self.fetch_under(&entry, listed, &mut report, progress)?;
+        self.fetch_under(&entry, listed, false, &mut report, progress)?;
         Ok(report)
     }
 
@@ -731,6 +789,7 @@ impl Files {
         &self,
         root: &Entry,
         listed: Listed,
+        from_sweep: bool,
         report: &mut Pinned,
         progress: &mut dyn FnMut(Progress),
     ) -> Result<(), FilesError> {
@@ -747,7 +806,7 @@ impl Files {
                         stack.push((child, child_listed));
                     }
                 }
-                Kind::File => self.fetch_one(&entry, listed, report, progress)?,
+                Kind::File => self.fetch_one(&entry, listed, from_sweep, report, progress)?,
             }
         }
         Ok(())
@@ -757,6 +816,7 @@ impl Files {
         &self,
         entry: &Entry,
         listed: Listed,
+        from_sweep: bool,
         report: &mut Pinned,
         progress: &mut dyn FnMut(Progress),
     ) -> Result<(), FilesError> {
@@ -770,6 +830,18 @@ impl Files {
             if row.fetch_tmp.is_none()
                 && entry.content_id.as_deref() == Some(row.content_id.as_str())
                 && file_len(&dest) == entry.size
+            {
+                return Ok(());
+            }
+            if from_sweep
+                && row.fetch_tmp.is_none()
+                && std::fs::symlink_metadata(&dest).is_err()
+                && self.local.seen(&entry.id)?.is_some_and(|seen| {
+                    seen.drive == listed.entry.drive
+                        && crate::writeback::fold_path(&seen.path)
+                            == crate::writeback::fold_path(&path)
+                        && entry.content_id.as_deref() == Some(seen.content_id.as_str())
+                })
             {
                 return Ok(());
             }
@@ -793,7 +865,10 @@ impl Files {
         self.guard_left()?;
         let mut reports = Vec::new();
         for drive in self.local.drives()? {
-            if drive.folder.is_none() || drive.drive == DOMAIN_WIDE {
+            let Some(folder) = drive.folder.as_deref() else {
+                continue;
+            };
+            if drive.drive == DOMAIN_WIDE || !self.folder_ready(&drive.drive, folder)? {
                 continue;
             }
             let mut roots: Vec<String> = self.local.pins(&drive.drive)?;
@@ -815,7 +890,7 @@ impl Files {
                     failed: Vec::new(),
                 };
                 if self.local.pins(&drive.drive)?.contains(&id) {
-                    self.fetch_under(&entry, listed, &mut report, progress)?;
+                    self.fetch_under(&entry, listed, true, &mut report, progress)?;
                 } else {
                     self.fetch_ruled(&drive.drive, &entry, listed, &mut report, progress)?;
                 }
@@ -845,7 +920,7 @@ impl Files {
                     Kind::Dir => stack.push((child, child_listed)),
                     Kind::File => {
                         if self.rule_pin_of(drive, &path)? == PinSource::Rule {
-                            self.fetch_one(&child, child_listed, report, progress)?;
+                            self.fetch_one(&child, child_listed, true, report, progress)?;
                         }
                     }
                 }

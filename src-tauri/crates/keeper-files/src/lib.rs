@@ -53,8 +53,9 @@ pub mod review;
 pub mod tree;
 pub mod writeback;
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::Duration;
 
 use keeper_files_api::refusal::Code;
@@ -201,6 +202,27 @@ impl Layout {
     }
 }
 
+pub(crate) struct LayoutLocks {
+    pub(crate) queue: Mutex<()>,
+    pub(crate) follow: Mutex<()>,
+}
+
+fn layout_locks(local_db: &Path) -> Arc<LayoutLocks> {
+    static LOCKS: LazyLock<Mutex<HashMap<PathBuf, Arc<LayoutLocks>>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+    let key = std::path::absolute(local_db).unwrap_or_else(|_| local_db.to_path_buf());
+    let mut guard = LOCKS.lock().unwrap_or_else(PoisonError::into_inner);
+    guard
+        .entry(key)
+        .or_insert_with(|| {
+            Arc::new(LayoutLocks {
+                queue: Mutex::new(()),
+                follow: Mutex::new(()),
+            })
+        })
+        .clone()
+}
+
 /// One domain of one server, as this device holds it.
 pub struct Files {
     at: DomainRef,
@@ -212,6 +234,8 @@ pub struct Files {
     layout: Layout,
     local: LocalStore,
     probes: Probes,
+    locks: Arc<LayoutLocks>,
+    force_unproven: bool,
 }
 
 impl Files {
@@ -239,6 +263,8 @@ impl Files {
             transfer,
             receipt_wait: Duration::from_secs(10),
             probes: Probes::default(),
+            locks: layout_locks(&layout.local_db),
+            force_unproven: false,
         })
     }
 
@@ -255,6 +281,14 @@ impl Files {
     #[must_use]
     pub fn with_receipt_wait(mut self, wait: Duration) -> Self {
         self.receipt_wait = wait;
+        self
+    }
+
+    /// Treat every drive folder as an unproven volume (tests only).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_unproven_volumes(mut self, unproven: bool) -> Self {
+        self.force_unproven = unproven;
         self
     }
 

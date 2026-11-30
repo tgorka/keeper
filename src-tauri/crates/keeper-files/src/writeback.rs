@@ -47,7 +47,7 @@ use keeper_files_api::wire::WireOp;
 use keeper_files_api::CHANGE_LIMIT;
 use keeper_folder::exclude::ExcludeSet;
 use keeper_folder::stability::{verify_while_reading, FileSample, StabilityGate, StabilityVerdict};
-use keeper_folder::volume::{self, VolumeMarker, VolumeStatus};
+use keeper_folder::volume::{self, VolumeMarker};
 use keeper_folder::watch::{FolderWatcher, WatchConfig, WatchEvent};
 use keeper_paths::names::{name_fold, UnspellableName};
 use keeper_ports::transfer::Progress;
@@ -380,7 +380,7 @@ impl WriteBack {
 }
 
 /// `rel`'s path under the fold, segment by segment: the manifest's key.
-fn fold_path(rel: &str) -> String {
+pub(crate) fn fold_path(rel: &str) -> String {
     rel.split('/').map(name_fold).collect::<Vec<_>>().join("/")
 }
 
@@ -462,6 +462,12 @@ struct Disk {
     problems: Vec<WriteBackProblemVm>,
     /// A directory could not be read: no delete may follow from absence.
     incomplete: bool,
+    /// Folded paths skipped because of case collision or refused name.
+    skipped_folds: HashSet<String>,
+    /// Folded directory paths skipped because of case collision or refused name.
+    skipped_dirs: HashSet<String>,
+    /// Folded parent directory paths containing an unspellable filename.
+    unspellable_parents: HashSet<String>,
 }
 
 impl Disk {
@@ -473,6 +479,35 @@ impl Disk {
 
     fn has_dir(&self, rel: &str) -> bool {
         self.dir_index.contains(&fold_path(rel))
+    }
+
+    fn has_skipped(&self, rel: &str) -> bool {
+        let key = fold_path(rel);
+        if self.skipped_folds.contains(&key) {
+            return true;
+        }
+        if self.skipped_dirs.iter().any(|dir| under(&key, dir)) {
+            return true;
+        }
+        self.unspellable_parents
+            .contains(&fold_path(parent_of(rel)))
+    }
+
+    fn has_skipped_under(&self, dir_rel: &str) -> bool {
+        let key = fold_path(dir_rel);
+        if self.skipped_folds.iter().any(|path| under(path, &key)) {
+            return true;
+        }
+        if self
+            .skipped_dirs
+            .iter()
+            .any(|dir| under(&key, dir) || under(dir, &key))
+        {
+            return true;
+        }
+        self.unspellable_parents
+            .iter()
+            .any(|parent| parent == &key || under(parent, &key))
     }
 }
 
@@ -508,6 +543,10 @@ fn walk(folder: &Path, excludes: &ExcludeSet, tree: &Tree) -> Disk {
                     line.escaped = Some(unspellable.escaped);
                     disk.problems.push(line);
                 }
+                disk.unspellable_parents.insert(fold_path(&prefix));
+                if item.file_type().is_ok_and(|kind| kind.is_dir()) {
+                    disk.incomplete = true;
+                }
                 continue;
             };
             if prefix.is_empty() && name == volume::MARKER_DIR {
@@ -538,12 +577,22 @@ fn walk(folder: &Path, excludes: &ExcludeSet, tree: &Tree) -> Disk {
                         &rel,
                         WriteBackProblem::CaseCollision,
                     ));
+                    let folded = fold_path(&rel);
+                    disk.skipped_folds.insert(folded.clone());
+                    if kind.is_dir() {
+                        disk.skipped_dirs.insert(folded);
+                    }
                     continue;
                 }
             }
             if keeper_files_api::names::admit_name(&name).is_err() {
                 disk.problems
                     .push(WriteBackProblemVm::new(&rel, WriteBackProblem::NameRefused));
+                let folded = fold_path(&rel);
+                disk.skipped_folds.insert(folded.clone());
+                if kind.is_dir() {
+                    disk.skipped_dirs.insert(folded);
+                }
                 continue;
             }
             let abs = item.path();
@@ -835,11 +884,19 @@ impl Files {
     /// the person changed stays where it is. Runs before the sweep that
     /// fetches pinned files, so a moved folder is not fetched again.
     pub fn follow_remote(&self) -> Result<(), FilesError> {
+        let _follow_guard = self
+            .locks
+            .follow
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         for row in self.local.drives()? {
             let Some(folder) = row.folder.as_deref() else {
                 continue;
             };
             if row.drive == DOMAIN_WIDE {
+                continue;
+            }
+            if !self.folder_ready(&row.drive, folder)? {
                 continue;
             }
             for seen in self.local.seen_in(&row.drive)? {
@@ -866,6 +923,15 @@ impl Files {
                     path,
                     ..seen.clone()
                 };
+                if moved.drive != seen.drive {
+                    let Some(dest_folder) = self.local.drive(&moved.drive)?.and_then(|d| d.folder)
+                    else {
+                        continue;
+                    };
+                    if !self.folder_ready(&moved.drive, &dest_folder)? {
+                        continue;
+                    }
+                }
                 match FileSample::of(&old) {
                     Ok(Some(sample)) if identity_of(&seen, &sample) => {
                         if std::fs::symlink_metadata(&new).is_ok() {
@@ -950,14 +1016,14 @@ impl Files {
     /// first sight; one that cannot be marked is unproven, and nothing is
     /// deleted from it.
     fn volume_of(&self, drive: &str, folder: &Path) -> Result<Volume, FilesError> {
-        if !folder.is_dir() {
+        if !self.folder_ready(drive, folder)? {
             return Ok(Volume::Gone);
         }
-        if let Some(id) = self.local.volume(drive)? {
-            return Ok(match volume::scan(folder, Some(&id)) {
-                Ok(VolumeStatus::Present { .. }) => Volume::Here,
-                _ => Volume::Gone,
-            });
+        if self.force_unproven {
+            return Ok(Volume::Unproven);
+        }
+        if self.local.volume(drive)?.is_some() {
+            return Ok(Volume::Here);
         }
         let marker = if let Some(root) = volume::find_mount_root(folder) {
             VolumeMarker::read(&root).ok().flatten()
@@ -1077,7 +1143,11 @@ impl Files {
                 .path_of
                 .get(&entry.id)
                 .is_some_and(|path| fold_path(path) == key);
-            if here && disk.file_at(&seen.path).is_none() && !disk.incomplete {
+            if here
+                && disk.file_at(&seen.path).is_none()
+                && !disk.incomplete
+                && !disk.has_skipped(&seen.path)
+            {
                 vanished.push(Vanished { entry, seen });
             }
         }
@@ -1801,7 +1871,10 @@ impl Files {
             for (_, path) in &ops {
                 let mut rel = parent_of(path);
                 while !rel.is_empty() {
-                    if !scan.disk.has_dir(rel) && !candidates.iter().any(|c| c == rel) {
+                    if !scan.disk.has_dir(rel)
+                        && !scan.disk.has_skipped_under(rel)
+                        && !candidates.iter().any(|c| c == rel)
+                    {
                         candidates.push(rel.to_owned());
                     }
                     rel = parent_of(rel);
