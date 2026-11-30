@@ -1338,10 +1338,14 @@ own actor id only; agents and tools hold `files_proposal` for their own actor id
 
 **The reserved drive's pages (story 121.2, ruling C-121.2-1).** An event with an operation on an
 entry that is in `.keeper-logs` before or after it — a create, replace, delete or restore there, a
-move into or out of it, a carried descendant of such a move, and every event of a change that also
-touches another drive — lands on `<domain>/logs/<yyyy-mm>` of its `recorded_at_ms`, whatever its
-descriptor (the admin path's create of the drive, an import's, a reversal's). A `files.acknowledge`
-event lands there when one of its targets does. Every other event keeps `<domain>/<yyyy-mm>` or
+move into or out of it, and a carried descendant of such a move — lands on `<domain>/logs/<yyyy-mm>`
+of its `recorded_at_ms`, whatever its descriptor (the admin path's create of the drive, an
+import's, a reversal's). A change (any descriptor, a proposal's and a reversal's included) that
+has such an operation and also one on an entry outside the drive both before and after it is
+refused `invalid_change`, so no event hides another drive's history. A `files.acknowledge` event
+lands there when one of its targets does, whatever the targets' order; one whose targets mix a
+`logs` page and another page is accepted (a change set's acknowledgement collects both) and its
+other targets' reviews are then on the `logs` page too. Every other event keeps `<domain>/<yyyy-mm>` or
 `<domain>/import`. The page is fixed when the event is written and never moves, so the rule is
 "where the entry was when the event was written": an entry's later events outside the drive stay
 on the month pages, and its earlier events there stay where they were. The `logs` months are
@@ -1352,13 +1356,18 @@ command's `files_drive`). Only the second `/` segment `logs` marks such a page (
 no `/`, a month is digits). To a caller not granted them, an event on a `logs` page is absent
 everywhere: `files.history` neither lists it nor counts it toward `limit`, `files.unreviewed` does
 not list it, `files.preview_reversal` and `files.reverse` answer `conflict` (`absent`) as for an
-unknown id, and `files.acknowledge` refuses it `invalid_change` as an unknown target. What this
-leaves visible, on purpose: `files_head` (`seq`, `event_id`, `digest` and `drives`, which names
-`.keeper-logs` and its root id) and the gaps the hidden events leave in `seq`; an entry moved into
-the drive leaves the member's drive with no event they can read, and one moved out appears with
-none; and a change that touches the drive and another drive is hidden whole. Vectors: `page_keys`,
-`logs_pages`, `cases: logs-page-*`, `history: history-logs-pages`,
-`reviews: review-acknowledge-logs-page-hidden-as-absent`.
+unknown id, and `files.acknowledge` refuses it `invalid_change` as an unknown target. So is what
+only such an event names: a revision or content id that no other operation on the entry names is
+absent to that caller, so `files.resolve` with that `revision` answers `missing`, and a byte grant
+for that content id answers as for an absent id. A revision or content id the entry holds now, or
+that an operation on a page the caller reads names (before or after it), stays readable
+(`rules::revision_content`, `rules::holds_version`). What this leaves visible, on purpose:
+`files_head` (`seq`, `event_id`, `digest` and `drives`, which names `.keeper-logs` and its root
+id) and the gaps the hidden events leave in `seq`; an entry moved into the drive leaves the
+member's drive with no event they can read, and one moved out appears with none, with the revision
+and content it left with. Vectors: `page_keys`, `logs_pages`, `cases: logs-page-*`,
+`history: history-logs-pages`, `versions`, `reviews: review-acknowledge-logs-page-hidden-as-absent`,
+`reviews: review-acknowledge-mixed-pages-*`.
 
 **Requests.** Every `files.*` command's `params` is the closed envelope
 `{"version": 1, "request_id": <ULID>, "context_id": <ULID> | null, "approval_id"?: <ULID> | null, "job"?: {"job_id", "ordinal", "attempt_id"} | null, "payload": {…}}`.
@@ -1419,15 +1428,18 @@ row in one commit; a refused command mutates no manifest row and writes only a r
    without a live `dir` parent → `parent_invalid`; duplicate `name_fold` among live siblings or live
    drives → `conflict` (`name`); deleted `dir` (root included) with a live child → `not_empty`;
    named `content_id` absent from the domain's key space (or unreadable to a rooted caller) →
-   `content_absent`; charged operations > 128 → `change_limit`.
+   `content_absent`; charged operations > 128 → `change_limit`; an operation on an entry in
+   `.keeper-logs` before or after it alongside one on an entry outside it before and after →
+   `invalid_change` (*The reserved drive's pages*).
 10. Accept: assign `seq = head + 1`, write event, ops, row revisions, updated head and receipt.
 
 **Refusal codes (closed).**
 
 - `unsupported_version`: envelope `version` is not `1`.
 - `idempotency_mismatch`: `request_id` was already bound to a different `request_digest`.
-- `invalid_change`: malformed payload/operation, unknown descriptor/class, duplicate entity, or
-  illegal op (such as replacing a `dir`, moving a drive root, `executable` dir, or bad `git_mode`).
+- `invalid_change`: malformed payload/operation, unknown descriptor/class, duplicate entity, a
+  change mixing the reserved drive with another drive, or illegal op (such as replacing a `dir`,
+  moving a drive root, `executable` dir, or bad `git_mode`).
 - `invalid_name`: name is not a single `keeper-paths` segment, contains NUL, or exceeds 255 UTF-8
   bytes.
 - `reserved_name`: drive name folds to `.keeper-logs`, sent by anyone but the admin path.

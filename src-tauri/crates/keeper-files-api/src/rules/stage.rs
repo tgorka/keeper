@@ -55,8 +55,25 @@ pub(crate) fn stage(
     if charged > CHANGE_LIMIT {
         return Err(Refusal::new(Code::ChangeLimit));
     }
+    if mixes_reserved_drive(&work, &steps) {
+        return Err(Refusal::new(Code::InvalidChange));
+    }
 
     Ok(Staged { rows: work, steps })
+}
+
+/// Whether the change has an operation on an entry that is in the reserved
+/// logs drive before or after it and one on an entry outside it both before
+/// and after. Such a change is refused `invalid_change`: its event would land
+/// on a `logs` page and hide the other drive's history from its co-owners
+/// (story 121.2, C-121.2-1). A carried descendant moves with its directory's
+/// operation, so a move into or out of the drive alone is never mixed.
+fn mixes_reserved_drive(work: &BTreeMap<String, Entry>, steps: &[StagedOp]) -> bool {
+    let reserved = |row: &Entry| helpers::is_reserved_drive_key(&row.drive_key);
+    let touches = |step: &StagedOp| {
+        step.before.as_ref().is_some_and(reserved) || work.get(step.op.id()).is_some_and(reserved)
+    };
+    steps.iter().any(touches) && !steps.iter().all(touches)
 }
 
 fn parent_invalid(reversal: bool, parent_id: &str) -> Refusal {

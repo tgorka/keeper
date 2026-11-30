@@ -1177,6 +1177,59 @@ fn history_caller(query: &Value) -> Caller {
 }
 
 #[test]
+fn versions() {
+    let mut failures = Vec::new();
+    for case in section("versions") {
+        let case_id = case["id"].as_str().expect("versions[].id");
+        let fixture = case["fixture"].as_str().expect("versions[].fixture");
+        let steps = case["steps"].as_array().expect("versions[].steps");
+        let queries = case["queries"].as_array().expect("versions[].queries");
+
+        let mut manifest = build_fixture(fixture);
+        let before = failures.len();
+        run_steps(case_id, &mut manifest, steps, &mut failures);
+        if failures.len() != before {
+            continue;
+        }
+
+        for (idx, query) in queries.iter().enumerate() {
+            let caller = history_caller(query);
+            let expected = query.get("expect").expect("versions[].queries[].expect");
+            let actual = match (query.get("resolve"), query.get("grant")) {
+                (Some(resolve), None) => {
+                    let entry_id = resolve["entry_id"].as_str().expect("resolve.entry_id");
+                    let revision = resolve["revision"].as_str().expect("resolve.revision");
+                    match rules::revision_content(&manifest, &caller, entry_id, revision) {
+                        None => serde_json::json!({ "status": "missing" }),
+                        Some(content_id) => {
+                            serde_json::json!({ "status": "resolved", "content_id": content_id })
+                        }
+                    }
+                }
+                (None, Some(grant)) => {
+                    let entry_id = grant["entry_id"].as_str().expect("grant.entry_id");
+                    let content_id = grant["content_id"].as_str().expect("grant.content_id");
+                    let granted = rules::holds_version(&manifest, &caller, entry_id, content_id);
+                    serde_json::json!({ "granted": granted })
+                }
+                _ => {
+                    failures.push(format!(
+                        "{case_id} query {idx}: needs exactly one of resolve, grant"
+                    ));
+                    continue;
+                }
+            };
+            if actual != *expected {
+                failures.push(format!(
+                    "{case_id} query {idx}: expected {expected}, got {actual}"
+                ));
+            }
+        }
+    }
+    assert_no_failures("versions", &failures);
+}
+
+#[test]
 fn conflict_copies() {
     let mut failures = Vec::new();
     for item in section("conflict_copies") {

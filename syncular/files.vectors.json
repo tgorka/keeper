@@ -10485,7 +10485,7 @@
       ]
     },
     {
-      "id": "logs-page-mixed-change",
+      "id": "logs-page-mixed-change-refused",
       "fixture": "m-logs",
       "steps": [
         {
@@ -10525,11 +10525,8 @@
             "client_id": "c1"
           },
           "expect": {
-            "outcome": "accepted",
-            "event": {
-              "seq": "4",
-              "page_key": "tg/logs/2026-11"
-            }
+            "outcome": "rejected",
+            "code": "invalid_change"
           }
         }
       ]
@@ -10786,6 +10783,269 @@
               "entity_id": "01K0000000000000000000P059",
               "precondition": "absent"
             }
+          }
+        }
+      ]
+    },
+    {
+      "id": "logs-page-mixed-delete-and-log-refused",
+      "fixture": "m-logs",
+      "steps": [
+        {
+          "caller": {
+            "kind": "person",
+            "actor_id": "p-owner",
+            "role": "editor",
+            "domain_person": true
+          },
+          "descriptor": "files.change",
+          "params": {
+            "version": 1,
+            "request_id": "01K0000000000000000000W002",
+            "context_id": null,
+            "payload": {
+              "operations": [
+                {
+                  "op": "delete",
+                  "id": "01K0000000000000000000A017",
+                  "expected_revision": "1"
+                },
+                {
+                  "op": "create",
+                  "id": "01K0000000000000000000W001",
+                  "kind": "file",
+                  "parent_id": "01K0000000000000000000H010",
+                  "name": "dev4.log",
+                  "content_id": "sha256:5555555555555555555555555555555555555555555555555555555555555555",
+                  "size": 5
+                }
+              ]
+            }
+          },
+          "server": {
+            "event_id": "01K0000000000000000000W003",
+            "recorded_at_ms": 1795478400000,
+            "client_id": "c1"
+          },
+          "expect": {
+            "outcome": "rejected",
+            "code": "invalid_change"
+          }
+        }
+      ]
+    },
+    {
+      "id": "logs-page-mixed-move-in-and-edit-refused",
+      "fixture": "m-logs",
+      "steps": [
+        {
+          "caller": {
+            "kind": "person",
+            "actor_id": "p-owner",
+            "role": "editor",
+            "domain_person": true
+          },
+          "descriptor": "files.change",
+          "params": {
+            "version": 1,
+            "request_id": "01K0000000000000000000W004",
+            "context_id": null,
+            "payload": {
+              "operations": [
+                {
+                  "op": "move",
+                  "id": "01K0000000000000000000A013",
+                  "expected_revision": "1",
+                  "parent_id": "01K0000000000000000000H010",
+                  "name": "sub"
+                },
+                {
+                  "op": "replace",
+                  "id": "01K0000000000000000000A014",
+                  "expected_revision": "2",
+                  "content_id": "sha256:5555555555555555555555555555555555555555555555555555555555555555",
+                  "size": 5
+                }
+              ]
+            }
+          },
+          "server": {
+            "event_id": "01K0000000000000000000W005",
+            "recorded_at_ms": 1795478400000,
+            "client_id": "c1"
+          },
+          "expect": {
+            "outcome": "rejected",
+            "code": "invalid_change"
+          }
+        }
+      ]
+    },
+    {
+      "id": "logs-page-mixed-import-refused",
+      "fixture": "m-logs",
+      "steps": [
+        {
+          "caller": {
+            "kind": "import",
+            "actor_id": "hq-import"
+          },
+          "descriptor": "files.import",
+          "params": {
+            "version": 1,
+            "request_id": "01K0000000000000000000W009",
+            "context_id": null,
+            "payload": {
+              "change_set_id": "01K0000000000000000000W006",
+              "event_time_ms": 1795400000000,
+              "operations": [
+                {
+                  "op": "create",
+                  "id": "01K0000000000000000000W007",
+                  "kind": "file",
+                  "parent_id": "01K0000000000000000000A012",
+                  "name": "imp.md",
+                  "content_id": "sha256:5555555555555555555555555555555555555555555555555555555555555555",
+                  "size": 5,
+                  "git_mode": "100644",
+                  "provenance": {
+                    "drive": "notes",
+                    "commit": "aaa111",
+                    "path": "docs/imp.md"
+                  }
+                },
+                {
+                  "op": "create",
+                  "id": "01K0000000000000000000W008",
+                  "kind": "file",
+                  "parent_id": "01K0000000000000000000H010",
+                  "name": "imp.log",
+                  "content_id": "sha256:5555555555555555555555555555555555555555555555555555555555555555",
+                  "size": 5,
+                  "git_mode": "100644",
+                  "provenance": {
+                    "drive": ".keeper-logs",
+                    "commit": "aaa111",
+                    "path": "imp.log"
+                  }
+                }
+              ]
+            }
+          },
+          "server": {
+            "event_id": "01K0000000000000000000W010",
+            "recorded_at_ms": 1795478400000,
+            "client_id": "c1"
+          },
+          "expect": {
+            "outcome": "rejected",
+            "code": "invalid_change"
+          }
+        }
+      ]
+    },
+    {
+      "id": "logs-page-change-all-inside-accepted",
+      "fixture": "m-logs",
+      "steps": [
+        {
+          "caller": {
+            "kind": "person",
+            "actor_id": "p-owner",
+            "role": "editor",
+            "domain_person": true
+          },
+          "descriptor": "files.change",
+          "params": {
+            "version": 1,
+            "request_id": "01K0000000000000000000W013",
+            "context_id": null,
+            "payload": {
+              "operations": [
+                {
+                  "op": "create",
+                  "id": "01K0000000000000000000W011",
+                  "kind": "dir",
+                  "parent_id": "01K0000000000000000000H010",
+                  "name": "dev5"
+                },
+                {
+                  "op": "create",
+                  "id": "01K0000000000000000000W012",
+                  "kind": "file",
+                  "parent_id": "01K0000000000000000000W011",
+                  "name": "a.log",
+                  "content_id": "sha256:5555555555555555555555555555555555555555555555555555555555555555",
+                  "size": 5
+                },
+                {
+                  "op": "move",
+                  "id": "01K0000000000000000000H011",
+                  "expected_revision": "1",
+                  "parent_id": "01K0000000000000000000W011",
+                  "name": "dev1.log"
+                }
+              ]
+            }
+          },
+          "server": {
+            "event_id": "01K0000000000000000000W014",
+            "recorded_at_ms": 1795478400000,
+            "client_id": "c1"
+          },
+          "expect": {
+            "outcome": "accepted",
+            "event": {
+              "seq": "4",
+              "page_key": "tg/logs/2026-11"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "logs-page-mixed-move-out-and-edit-refused",
+      "fixture": "m-logs",
+      "steps": [
+        {
+          "caller": {
+            "kind": "person",
+            "actor_id": "p-owner",
+            "role": "editor",
+            "domain_person": true
+          },
+          "descriptor": "files.change",
+          "params": {
+            "version": 1,
+            "request_id": "01K0000000000000000000W015",
+            "context_id": null,
+            "payload": {
+              "operations": [
+                {
+                  "op": "move",
+                  "id": "01K0000000000000000000H011",
+                  "expected_revision": "1",
+                  "parent_id": "01K0000000000000000000A012",
+                  "name": "dev1.log"
+                },
+                {
+                  "op": "replace",
+                  "id": "01K0000000000000000000A014",
+                  "expected_revision": "2",
+                  "content_id": "sha256:5555555555555555555555555555555555555555555555555555555555555555",
+                  "size": 5
+                }
+              ]
+            }
+          },
+          "server": {
+            "event_id": "01K0000000000000000000W016",
+            "recorded_at_ms": 1795478400000,
+            "client_id": "c1"
+          },
+          "expect": {
+            "outcome": "rejected",
+            "code": "invalid_change"
           }
         }
       ]
@@ -14730,6 +14990,433 @@
           "expect": {
             "event_ids": ["01K0000000000000000000P112", "01K0000000000000000000P114"],
             "scanned_through": "8"
+          }
+        }
+      ]
+    }
+  ],
+  "versions": [
+    {
+      "id": "versions-log-moved-out",
+      "fixture": "m-logs",
+      "steps": [
+        {
+          "caller": {
+            "kind": "person",
+            "actor_id": "p-owner",
+            "role": "editor",
+            "domain_person": true
+          },
+          "descriptor": "files.put",
+          "params": {
+            "version": 1,
+            "request_id": "01K0000000000000000000V002",
+            "context_id": null,
+            "payload": {
+              "operation": {
+                "op": "create",
+                "id": "01K0000000000000000000V001",
+                "kind": "file",
+                "parent_id": "01K0000000000000000000H010",
+                "name": "moved.log",
+                "content_id": "sha256:5555555555555555555555555555555555555555555555555555555555555555",
+                "size": 5
+              }
+            }
+          },
+          "server": {
+            "event_id": "01K0000000000000000000V003",
+            "recorded_at_ms": 1795478400000,
+            "client_id": "c1"
+          },
+          "expect": {
+            "outcome": "accepted",
+            "event": {
+              "seq": "4",
+              "page_key": "tg/logs/2026-11"
+            }
+          }
+        },
+        {
+          "caller": {
+            "kind": "person",
+            "actor_id": "p-owner",
+            "role": "editor",
+            "domain_person": true
+          },
+          "descriptor": "files.put",
+          "params": {
+            "version": 1,
+            "request_id": "01K0000000000000000000V004",
+            "context_id": null,
+            "payload": {
+              "operation": {
+                "op": "replace",
+                "id": "01K0000000000000000000V001",
+                "expected_revision": "1",
+                "content_id": "sha256:4444444444444444444444444444444444444444444444444444444444444444",
+                "size": 5
+              }
+            }
+          },
+          "server": {
+            "event_id": "01K0000000000000000000V005",
+            "recorded_at_ms": 1795478400000,
+            "client_id": "c1"
+          },
+          "expect": {
+            "outcome": "accepted",
+            "event": {
+              "seq": "5",
+              "page_key": "tg/logs/2026-11"
+            }
+          }
+        },
+        {
+          "caller": {
+            "kind": "person",
+            "actor_id": "p-owner",
+            "role": "editor",
+            "domain_person": true
+          },
+          "descriptor": "files.move",
+          "params": {
+            "version": 1,
+            "request_id": "01K0000000000000000000V006",
+            "context_id": null,
+            "payload": {
+              "operation": {
+                "op": "move",
+                "id": "01K0000000000000000000V001",
+                "expected_revision": "2",
+                "parent_id": "01K0000000000000000000A012",
+                "name": "moved.log"
+              }
+            }
+          },
+          "server": {
+            "event_id": "01K0000000000000000000V007",
+            "recorded_at_ms": 1795478400000,
+            "client_id": "c1"
+          },
+          "expect": {
+            "outcome": "accepted",
+            "event": {
+              "seq": "6",
+              "page_key": "tg/logs/2026-11"
+            }
+          }
+        },
+        {
+          "caller": {
+            "kind": "person",
+            "actor_id": "p-editor",
+            "role": "editor"
+          },
+          "descriptor": "files.put",
+          "params": {
+            "version": 1,
+            "request_id": "01K0000000000000000000V008",
+            "context_id": null,
+            "payload": {
+              "operation": {
+                "op": "replace",
+                "id": "01K0000000000000000000V001",
+                "expected_revision": "3",
+                "content_id": "sha256:3333333333333333333333333333333333333333333333333333333333333333",
+                "size": 5
+              }
+            }
+          },
+          "server": {
+            "event_id": "01K0000000000000000000V009",
+            "recorded_at_ms": 1795478400000,
+            "client_id": "c1"
+          },
+          "expect": {
+            "outcome": "accepted",
+            "event": {
+              "seq": "7",
+              "page_key": "tg/2026-11"
+            }
+          }
+        },
+        {
+          "caller": {
+            "kind": "person",
+            "actor_id": "p-editor",
+            "role": "editor"
+          },
+          "descriptor": "files.put",
+          "params": {
+            "version": 1,
+            "request_id": "01K0000000000000000000V010",
+            "context_id": null,
+            "payload": {
+              "operation": {
+                "op": "replace",
+                "id": "01K0000000000000000000V001",
+                "expected_revision": "4",
+                "content_id": "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+                "size": 5
+              }
+            }
+          },
+          "server": {
+            "event_id": "01K0000000000000000000V011",
+            "recorded_at_ms": 1795478400000,
+            "client_id": "c1"
+          },
+          "expect": {
+            "outcome": "accepted",
+            "event": {
+              "seq": "8",
+              "page_key": "tg/2026-11"
+            }
+          }
+        }
+      ],
+      "queries": [
+        {
+          "resolve": {
+            "entry_id": "01K0000000000000000000V001",
+            "revision": "1"
+          },
+          "caller": {
+            "kind": "person",
+            "actor_id": "p-editor",
+            "role": "editor"
+          },
+          "expect": {
+            "status": "missing"
+          }
+        },
+        {
+          "resolve": {
+            "entry_id": "01K0000000000000000000V001",
+            "revision": "2"
+          },
+          "caller": {
+            "kind": "person",
+            "actor_id": "p-editor",
+            "role": "editor"
+          },
+          "expect": {
+            "status": "missing"
+          }
+        },
+        {
+          "resolve": {
+            "entry_id": "01K0000000000000000000V001",
+            "revision": "3"
+          },
+          "caller": {
+            "kind": "person",
+            "actor_id": "p-editor",
+            "role": "editor"
+          },
+          "expect": {
+            "status": "resolved",
+            "content_id": "sha256:4444444444444444444444444444444444444444444444444444444444444444"
+          }
+        },
+        {
+          "resolve": {
+            "entry_id": "01K0000000000000000000V001",
+            "revision": "4"
+          },
+          "caller": {
+            "kind": "person",
+            "actor_id": "p-editor",
+            "role": "editor"
+          },
+          "expect": {
+            "status": "resolved",
+            "content_id": "sha256:3333333333333333333333333333333333333333333333333333333333333333"
+          }
+        },
+        {
+          "resolve": {
+            "entry_id": "01K0000000000000000000V001",
+            "revision": "5"
+          },
+          "caller": {
+            "kind": "person",
+            "actor_id": "p-editor",
+            "role": "editor"
+          },
+          "expect": {
+            "status": "resolved",
+            "content_id": "sha256:2222222222222222222222222222222222222222222222222222222222222222"
+          }
+        },
+        {
+          "resolve": {
+            "entry_id": "01K0000000000000000000V001",
+            "revision": "6"
+          },
+          "caller": {
+            "kind": "person",
+            "actor_id": "p-editor",
+            "role": "editor"
+          },
+          "expect": {
+            "status": "missing"
+          }
+        },
+        {
+          "resolve": {
+            "entry_id": "01K0000000000000000000V099",
+            "revision": "1"
+          },
+          "caller": {
+            "kind": "person",
+            "actor_id": "p-editor",
+            "role": "editor"
+          },
+          "expect": {
+            "status": "missing"
+          }
+        },
+        {
+          "resolve": {
+            "entry_id": "01K0000000000000000000V001",
+            "revision": "1"
+          },
+          "caller": {
+            "kind": "person",
+            "actor_id": "p-own2",
+            "role": "owner"
+          },
+          "expect": {
+            "status": "missing"
+          }
+        },
+        {
+          "resolve": {
+            "entry_id": "01K0000000000000000000V001",
+            "revision": "2"
+          },
+          "caller": {
+            "kind": "person",
+            "actor_id": "p-own2",
+            "role": "owner"
+          },
+          "expect": {
+            "status": "missing"
+          }
+        },
+        {
+          "resolve": {
+            "entry_id": "01K0000000000000000000V001",
+            "revision": "1"
+          },
+          "expect": {
+            "status": "resolved",
+            "content_id": "sha256:5555555555555555555555555555555555555555555555555555555555555555"
+          }
+        },
+        {
+          "resolve": {
+            "entry_id": "01K0000000000000000000V001",
+            "revision": "2"
+          },
+          "expect": {
+            "status": "resolved",
+            "content_id": "sha256:4444444444444444444444444444444444444444444444444444444444444444"
+          }
+        },
+        {
+          "grant": {
+            "entry_id": "01K0000000000000000000V001",
+            "content_id": "sha256:5555555555555555555555555555555555555555555555555555555555555555"
+          },
+          "caller": {
+            "kind": "person",
+            "actor_id": "p-editor",
+            "role": "editor"
+          },
+          "expect": {
+            "granted": false
+          }
+        },
+        {
+          "grant": {
+            "entry_id": "01K0000000000000000000V001",
+            "content_id": "sha256:4444444444444444444444444444444444444444444444444444444444444444"
+          },
+          "caller": {
+            "kind": "person",
+            "actor_id": "p-editor",
+            "role": "editor"
+          },
+          "expect": {
+            "granted": true
+          }
+        },
+        {
+          "grant": {
+            "entry_id": "01K0000000000000000000V001",
+            "content_id": "sha256:3333333333333333333333333333333333333333333333333333333333333333"
+          },
+          "caller": {
+            "kind": "person",
+            "actor_id": "p-editor",
+            "role": "editor"
+          },
+          "expect": {
+            "granted": true
+          }
+        },
+        {
+          "grant": {
+            "entry_id": "01K0000000000000000000V001",
+            "content_id": "sha256:2222222222222222222222222222222222222222222222222222222222222222"
+          },
+          "caller": {
+            "kind": "person",
+            "actor_id": "p-editor",
+            "role": "editor"
+          },
+          "expect": {
+            "granted": true
+          }
+        },
+        {
+          "grant": {
+            "entry_id": "01K0000000000000000000V001",
+            "content_id": "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+          },
+          "caller": {
+            "kind": "person",
+            "actor_id": "p-editor",
+            "role": "editor"
+          },
+          "expect": {
+            "granted": false
+          }
+        },
+        {
+          "grant": {
+            "entry_id": "01K0000000000000000000V001",
+            "content_id": "sha256:5555555555555555555555555555555555555555555555555555555555555555"
+          },
+          "caller": {
+            "kind": "person",
+            "actor_id": "p-own2",
+            "role": "owner"
+          },
+          "expect": {
+            "granted": false
+          }
+        },
+        {
+          "grant": {
+            "entry_id": "01K0000000000000000000V001",
+            "content_id": "sha256:5555555555555555555555555555555555555555555555555555555555555555"
+          },
+          "expect": {
+            "granted": true
           }
         }
       ]
@@ -20285,6 +20972,260 @@
             "outcome": "accepted",
             "event": {
               "seq": "5",
+              "page_key": "tg/logs/2026-11"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "review-acknowledge-mixed-pages-logs-first-on-logs-page",
+      "fixture": "m-logs",
+      "roles": {
+        "p-owner": "owner",
+        "p-rev": "reviewer"
+      },
+      "steps": [
+        {
+          "caller": {
+            "kind": "person",
+            "actor_id": "p-owner",
+            "role": "owner",
+            "domain_person": true
+          },
+          "descriptor": "files.change",
+          "params": {
+            "version": 1,
+            "request_id": "01K0000000000000000000X002",
+            "context_id": null,
+            "payload": {
+              "operations": [
+                {
+                  "op": "create",
+                  "id": "01K0000000000000000000X001",
+                  "kind": "file",
+                  "parent_id": "01K0000000000000000000H010",
+                  "name": "dev6.log",
+                  "content_id": "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+                  "size": 5
+                }
+              ]
+            }
+          },
+          "server": {
+            "event_id": "01K0000000000000000000X003",
+            "recorded_at_ms": 1795478400000,
+            "client_id": "c1"
+          },
+          "expect": {
+            "outcome": "accepted",
+            "event": {
+              "seq": "4",
+              "page_key": "tg/logs/2026-11"
+            }
+          }
+        },
+        {
+          "caller": {
+            "kind": "person",
+            "actor_id": "p-owner",
+            "role": "owner",
+            "domain_person": true
+          },
+          "descriptor": "files.change",
+          "params": {
+            "version": 1,
+            "request_id": "01K0000000000000000000X005",
+            "context_id": null,
+            "payload": {
+              "operations": [
+                {
+                  "op": "create",
+                  "id": "01K0000000000000000000X004",
+                  "kind": "file",
+                  "parent_id": "01K0000000000000000000A012",
+                  "name": "c.md",
+                  "content_id": "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+                  "size": 5
+                }
+              ]
+            }
+          },
+          "server": {
+            "event_id": "01K0000000000000000000X006",
+            "recorded_at_ms": 1795478400000,
+            "client_id": "c1"
+          },
+          "expect": {
+            "outcome": "accepted",
+            "event": {
+              "seq": "5",
+              "page_key": "tg/2026-11"
+            }
+          }
+        },
+        {
+          "caller": {
+            "kind": "person",
+            "actor_id": "p-owner",
+            "role": "owner",
+            "domain_person": true
+          },
+          "descriptor": "files.acknowledge",
+          "params": {
+            "version": 1,
+            "request_id": "01K0000000000000000000X007",
+            "context_id": null,
+            "payload": {
+              "targets": [
+                {
+                  "target_event_id": "01K0000000000000000000X003",
+                  "target_delta_digest": "$delta:01K0000000000000000000X003"
+                },
+                {
+                  "target_event_id": "01K0000000000000000000X006",
+                  "target_delta_digest": "$delta:01K0000000000000000000X006"
+                }
+              ]
+            }
+          },
+          "server": {
+            "event_id": "01K0000000000000000000X008",
+            "recorded_at_ms": 1795478401000,
+            "client_id": "c1",
+            "review_id": "01K0000000000000000000X009"
+          },
+          "expect": {
+            "outcome": "accepted",
+            "event": {
+              "seq": "6",
+              "page_key": "tg/logs/2026-11"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "review-acknowledge-mixed-pages-month-first-on-logs-page",
+      "fixture": "m-logs",
+      "roles": {
+        "p-owner": "owner",
+        "p-rev": "reviewer"
+      },
+      "steps": [
+        {
+          "caller": {
+            "kind": "person",
+            "actor_id": "p-owner",
+            "role": "owner",
+            "domain_person": true
+          },
+          "descriptor": "files.change",
+          "params": {
+            "version": 1,
+            "request_id": "01K0000000000000000000X022",
+            "context_id": null,
+            "payload": {
+              "operations": [
+                {
+                  "op": "create",
+                  "id": "01K0000000000000000000X021",
+                  "kind": "file",
+                  "parent_id": "01K0000000000000000000H010",
+                  "name": "dev6.log",
+                  "content_id": "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+                  "size": 5
+                }
+              ]
+            }
+          },
+          "server": {
+            "event_id": "01K0000000000000000000X023",
+            "recorded_at_ms": 1795478400000,
+            "client_id": "c1"
+          },
+          "expect": {
+            "outcome": "accepted",
+            "event": {
+              "seq": "4",
+              "page_key": "tg/logs/2026-11"
+            }
+          }
+        },
+        {
+          "caller": {
+            "kind": "person",
+            "actor_id": "p-owner",
+            "role": "owner",
+            "domain_person": true
+          },
+          "descriptor": "files.change",
+          "params": {
+            "version": 1,
+            "request_id": "01K0000000000000000000X025",
+            "context_id": null,
+            "payload": {
+              "operations": [
+                {
+                  "op": "create",
+                  "id": "01K0000000000000000000X024",
+                  "kind": "file",
+                  "parent_id": "01K0000000000000000000A012",
+                  "name": "c.md",
+                  "content_id": "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+                  "size": 5
+                }
+              ]
+            }
+          },
+          "server": {
+            "event_id": "01K0000000000000000000X026",
+            "recorded_at_ms": 1795478400000,
+            "client_id": "c1"
+          },
+          "expect": {
+            "outcome": "accepted",
+            "event": {
+              "seq": "5",
+              "page_key": "tg/2026-11"
+            }
+          }
+        },
+        {
+          "caller": {
+            "kind": "person",
+            "actor_id": "p-owner",
+            "role": "owner",
+            "domain_person": true
+          },
+          "descriptor": "files.acknowledge",
+          "params": {
+            "version": 1,
+            "request_id": "01K0000000000000000000X027",
+            "context_id": null,
+            "payload": {
+              "targets": [
+                {
+                  "target_event_id": "01K0000000000000000000X026",
+                  "target_delta_digest": "$delta:01K0000000000000000000X026"
+                },
+                {
+                  "target_event_id": "01K0000000000000000000X023",
+                  "target_delta_digest": "$delta:01K0000000000000000000X023"
+                }
+              ]
+            }
+          },
+          "server": {
+            "event_id": "01K0000000000000000000X028",
+            "recorded_at_ms": 1795478401000,
+            "client_id": "c1",
+            "review_id": "01K0000000000000000000X029"
+          },
+          "expect": {
+            "outcome": "accepted",
+            "event": {
+              "seq": "6",
               "page_key": "tg/logs/2026-11"
             }
           }
