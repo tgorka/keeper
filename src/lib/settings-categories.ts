@@ -17,6 +17,8 @@
  * first because an account is how settings arrive on a device (UX-DR116).
  */
 
+import type { SettingsSectionId } from "@/lib/ipc/gen/SettingsSectionId";
+
 /** Every Settings section, by the id deep links and the category table use. */
 export const SETTINGS_SECTION_IDS = [
   "account",
@@ -48,9 +50,16 @@ export const SETTINGS_SECTION_IDS = [
   "diagnostics",
   "about",
   "config-sources",
-] as const;
+] as const satisfies readonly SettingsSectionId[];
 
-export type SettingsSectionId = (typeof SETTINGS_SECTION_IDS)[number];
+/**
+ * Generated from the `app` module's `SettingsSectionId` enum in
+ * `keeper-app-api` (story 124.1): the 28 ids its section contributions carry.
+ * `SETTINGS_SECTION_IDS` and `SETTINGS_CATEGORIES` stay until the shell reads
+ * the registry (124.2); `src/test/registry-cross-check.test.tsx` holds them
+ * equal to the declared ones meanwhile.
+ */
+export type { SettingsSectionId };
 
 export type SettingsCategoryId =
   | "account"

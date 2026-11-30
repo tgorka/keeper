@@ -204,6 +204,8 @@ impl Module for GraphModule {
             id: api::MODULE,
             requires: &[],
             operations: api::OPERATIONS,
+            // The graph adds nothing to the interface (F15).
+            contributions: &keeper_runtime_api::Contributions::NONE,
         }
     }
 
@@ -1838,6 +1840,7 @@ mod tests {
             build: "test".into(),
             snapshot_digest: String::new(),
             domains: Vec::new(),
+            reserved_actions: Vec::new(),
         };
         let (_, dispatcher) =
             keeper_runtime::Runtime::build(info, vec![Arc::new(module)]).expect("starts");

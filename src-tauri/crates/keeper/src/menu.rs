@@ -24,7 +24,7 @@
 //! second dispatch table.
 
 use keeper_core::palette::registry_sections;
-use keeper_core::vm::MenuItemVm;
+use keeper_core::vm::{MenuItemVm, PaletteActionVm};
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::{AppHandle, Emitter, Manager, Runtime};
 
@@ -110,11 +110,14 @@ pub fn build_menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
     // transcription gate is the probe `capabilities` fills `transcription`
     // from, so "Transcribe a File…" is in the Recording menu only where the
     // speech engine runs.
+    // The actions modules contribute join the menu beside keeper's own when
+    // their condition holds (story 124.1); never the tray.
     for section in registry_sections(
         crate::macos_version::recording_supported(),
         notes,
         crate::voice_ipc::port_present(),
         crate::transcribe_ipc::transcription_supported(),
+        &contributed_actions(app),
     ) {
         // Each generated item's id IS its canonical registry dispatch id; no
         // accelerator is bound (the JS hooks own every binding).
@@ -138,6 +141,15 @@ pub fn build_menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
 
     menu.append(&window_menu)?;
     Ok(menu)
+}
+
+/// The contributed actions whose condition holds on this build now (story
+/// 124.1), evaluated against the facts `capabilities` answers with. A
+/// generically-typed test runtime has no app state, and so none.
+fn contributed_actions<R: Runtime>(app: &AppHandle<R>) -> Vec<PaletteActionVm> {
+    app.try_state::<crate::ipc::AppState>()
+        .map(|state| crate::shell_registry::present_actions(&crate::ipc::capabilities_of(&state)))
+        .unwrap_or_default()
 }
 
 /// Whether the generated menu set includes the Notes submenu (FR-122).

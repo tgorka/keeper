@@ -33,6 +33,7 @@ import { toggleVoiceListening } from "@/components/voice/listening-toggle";
 import { createNote, openJournalToday, showCapture } from "@/hooks/use-notes-actions";
 import { logTodayInCurrentSession } from "@/hooks/use-sessions-shortcut";
 import { isPhoneTier } from "@/hooks/use-shell-layout";
+import { contributedActionHandlers } from "@/lib/contributions/actions";
 import { logFailure } from "@/lib/failure";
 import {
   archiveRoom,
@@ -242,7 +243,8 @@ export const paletteActionHandlers: Record<string, PaletteActionHandler> = {
 };
 
 /**
- * Dispatch an action by id with the open-chat context, routing through the map.
+ * Dispatch an action by id with the open-chat context, routing through the map —
+ * keeper's own actions first, then the actions modules contribute (story 124.1).
  * Resolves once the handler settles (so the palette can close after an async
  * `invoke`). An unknown id logs and no-ops — the palette never crashes on a stale id.
  */
@@ -250,7 +252,7 @@ export async function dispatchPaletteAction(
   id: string,
   context: PaletteActionContext | null,
 ): Promise<void> {
-  const handler = paletteActionHandlers[id];
+  const handler = paletteActionHandlers[id] ?? contributedActionHandlers[id];
   if (handler === undefined) {
     // A stale/unknown id (registry drift). Fail soft — never crash the palette.
     console.warn(`command-palette: no handler for action "${id}"`);

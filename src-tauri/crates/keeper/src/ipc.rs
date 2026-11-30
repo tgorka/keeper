@@ -1699,7 +1699,13 @@ pub fn app_ping(state: State<'_, AppState>) -> Result<PingVm, IpcError> {
 /// (Android / Windows) reuses the mechanism by reporting its own flags.
 #[tauri::command]
 pub fn capabilities(state: State<'_, AppState>) -> Result<CapabilitiesVm, IpcError> {
-    Ok(CapabilitiesVm {
+    Ok(capabilities_of(&state))
+}
+
+/// The facts [`capabilities`] answers with — also what a contributed
+/// action's condition is evaluated against, per call (story 124.1).
+pub(crate) fn capabilities_of(state: &AppState) -> CapabilitiesVm {
+    CapabilitiesVm {
         tray_icon: cfg!(desktop),
         global_hotkey: cfg!(desktop),
         launch_at_login: cfg!(desktop),
@@ -1722,7 +1728,7 @@ pub fn capabilities(state: State<'_, AppState>) -> Result<CapabilitiesVm, IpcErr
         // yes where `Engine::open` says no: before that it asked only whether a
         // file called `git` existed, and a machine whose first `PATH` git was
         // 2.23 got a full Sync surface over an engine that had refused to open.
-        sync: git_report(&state).state == SyncGitState::Ok,
+        sync: git_report(state).state == SyncGitState::Ok,
         // The overlay title bar (Story 34.2) is a pure platform fact, not a probe:
         // `titleBarStyle`/`hiddenTitle` in `tauri.conf.json` are macOS-only keys, so
         // only a desktop macOS build floats the window controls over the webview and
@@ -1731,14 +1737,14 @@ pub fn capabilities(state: State<'_, AppState>) -> Result<CapabilitiesVm, IpcErr
         // Notes (Story 35.2, FR-122, AD-54): a vault IS a synced folder, so notes
         // cannot be available where folder sync is not. `sync` on every target
         // since Epic 66 (AD-200) — see `notes_available`.
-        notes: notes_available(&state),
+        notes: notes_available(state),
         // Sessions (FR-223, AD-107): the same construction as notes — a sessions
         // root IS a synced folder plus a flag. On the Mac, `sync`; on the phone
         // (98.2, AD-413) `sync` and a sessions zone here, so a phone with no
         // flagged folder has no board (AD-27) and one whose zone just landed
         // says so (`CAPABILITIES_CHANGED_EVENT`).
         sessions: sessions_capability_of(
-            &git_report(&state),
+            &git_report(state),
             cfg!(desktop),
             crate::sessions_root::any(),
         ),
@@ -1746,7 +1752,7 @@ pub fn capabilities(state: State<'_, AppState>) -> Result<CapabilitiesVm, IpcErr
         // probe — Apple silicon and macOS ≥ 15 on the Mac, `Unsupported`
         // everywhere else. The models are a separate state.
         transcription: crate::transcribe_ipc::transcription_supported(),
-    })
+    }
 }
 
 /// What this build tells the webview about itself beyond what it offers (Epic
@@ -5129,6 +5135,9 @@ pub async fn palette_query(
     let notes = notes_available(&state);
     let voice = crate::voice_ipc::port_present();
     let transcription = crate::transcribe_ipc::transcription_supported();
+    // The actions modules contribute whose condition holds now (story 124.1),
+    // evaluated per query against the facts `capabilities` answers with.
+    let extra = crate::shell_registry::present_actions(&capabilities_of(&state));
     Ok(state
         .accounts
         .palette_query(
@@ -5139,6 +5148,7 @@ pub async fn palette_query(
             notes,
             voice,
             transcription,
+            &extra,
         )
         .await)
 }
@@ -5159,11 +5169,13 @@ pub fn cheat_sheet_sections(state: State<'_, AppState>) -> Result<Vec<MenuSectio
     // reach the palette, the ⌘? sheet, the native menu bar and the tray, so the
     // four cannot drift (UX-DR42). The voice gate is the tray's (Epic 68,
     // AD-218); the transcription gate is `capabilities`' own probe.
+    // The contributed actions whose condition holds, per opening (124.1).
     Ok(keeper_core::palette::registry_sections(
         crate::macos_version::recording_supported(),
         notes_available(&state),
         crate::voice_ipc::port_present(),
         crate::transcribe_ipc::transcription_supported(),
+        &crate::shell_registry::present_actions(&capabilities_of(&state)),
     ))
 }
 

@@ -23,6 +23,7 @@ fn test_info() -> AppInfo {
         build: "switch-test".to_owned(),
         snapshot_digest: "deadbeef".to_owned(),
         domains: Vec::new(),
+        reserved_actions: Vec::new(),
     }
 }
 

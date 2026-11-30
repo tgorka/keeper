@@ -17,3 +17,10 @@ schemars = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 ts-rs = { workspace = true }
+
+[features]
+# The `app` module's contributions to the interface — today's views,
+# settings categories and sections, and panel kinds (story 124.1, DR-14).
+# Off by default: only a composition root (`keeper-cli`, the shell) turns
+# it on, and without it the module adds nothing.
+catalogue = []

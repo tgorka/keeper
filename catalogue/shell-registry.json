@@ -1,0 +1,511 @@
+{
+  "views": [
+    {
+      "id": "inbox",
+      "module": "app",
+      "title": "Chats",
+      "icon": "message-square",
+      "component": null,
+      "documentArea": "none",
+      "condition": {
+        "capability": null,
+        "tier": null
+      }
+    },
+    {
+      "id": "archive",
+      "module": "app",
+      "title": "Archive",
+      "icon": "archive",
+      "component": null,
+      "documentArea": "none",
+      "condition": {
+        "capability": null,
+        "tier": null
+      }
+    },
+    {
+      "id": "agents",
+      "module": "app",
+      "title": "Agents",
+      "icon": "hexagon",
+      "component": "agents",
+      "documentArea": "none",
+      "condition": {
+        "capability": null,
+        "tier": null
+      }
+    },
+    {
+      "id": "approval",
+      "module": "app",
+      "title": "Approvals",
+      "icon": "stamp",
+      "component": "approval",
+      "documentArea": "none",
+      "condition": {
+        "capability": null,
+        "tier": null
+      }
+    },
+    {
+      "id": "bridges",
+      "module": "app",
+      "title": "Bridges",
+      "icon": "cable",
+      "component": "bridges",
+      "documentArea": "none",
+      "condition": {
+        "capability": null,
+        "tier": null
+      }
+    },
+    {
+      "id": "recording",
+      "module": "app",
+      "title": "Recording",
+      "icon": "monitor-dot",
+      "component": "recording",
+      "documentArea": "none",
+      "condition": {
+        "capability": "recording",
+        "tier": null
+      }
+    },
+    {
+      "id": "recordings",
+      "module": "app",
+      "title": "Recordings",
+      "icon": "film",
+      "component": "recordings",
+      "documentArea": "none",
+      "condition": {
+        "capability": "recording",
+        "tier": null
+      }
+    },
+    {
+      "id": "sync",
+      "module": "app",
+      "title": "Sync",
+      "icon": "folder-sync",
+      "component": "sync",
+      "documentArea": "none",
+      "condition": {
+        "capability": "sync",
+        "tier": null
+      }
+    },
+    {
+      "id": "files",
+      "module": "app",
+      "title": "Files",
+      "icon": "folder-tree",
+      "component": "files",
+      "documentArea": "beside",
+      "condition": {
+        "capability": "sync",
+        "tier": null
+      }
+    },
+    {
+      "id": "notes",
+      "module": "app",
+      "title": "Notes",
+      "icon": "notebook-pen",
+      "component": "notes",
+      "documentArea": "none",
+      "condition": {
+        "capability": "notes",
+        "tier": null
+      }
+    },
+    {
+      "id": "sessions",
+      "module": "app",
+      "title": "Sessions",
+      "icon": "flask-conical",
+      "component": "sessions",
+      "documentArea": "beside",
+      "condition": {
+        "capability": "sessions",
+        "tier": null
+      }
+    },
+    {
+      "id": "tasks",
+      "module": "app",
+      "title": "Tasks",
+      "icon": "calendar-clock",
+      "component": "tasks",
+      "documentArea": "beside-while-holding",
+      "condition": {
+        "capability": "sessions",
+        "tier": null
+      }
+    },
+    {
+      "id": "settings",
+      "module": "app",
+      "title": "Settings",
+      "icon": "settings",
+      "component": "settings",
+      "documentArea": "none",
+      "condition": {
+        "capability": null,
+        "tier": null
+      }
+    }
+  ],
+  "categories": [
+    {
+      "id": "account",
+      "module": "app",
+      "title": "Account & device",
+      "sections": [
+        {
+          "id": "account",
+          "module": "app",
+          "component": "account",
+          "condition": {
+            "capability": null,
+            "tier": null
+          }
+        },
+        {
+          "id": "device-name",
+          "module": "app",
+          "component": "device-name",
+          "condition": {
+            "capability": null,
+            "tier": null
+          }
+        },
+        {
+          "id": "device",
+          "module": "app",
+          "component": "device",
+          "condition": {
+            "capability": "sync",
+            "tier": null
+          }
+        },
+        {
+          "id": "encryption",
+          "module": "app",
+          "component": "encryption",
+          "condition": {
+            "capability": null,
+            "tier": null
+          }
+        },
+        {
+          "id": "setup",
+          "module": "app",
+          "component": "setup",
+          "condition": {
+            "capability": null,
+            "tier": null
+          }
+        }
+      ]
+    },
+    {
+      "id": "notifications",
+      "module": "app",
+      "title": "Notifications & dock",
+      "sections": [
+        {
+          "id": "notifications",
+          "module": "app",
+          "component": "notifications",
+          "condition": {
+            "capability": null,
+            "tier": null
+          }
+        },
+        {
+          "id": "background",
+          "module": "app",
+          "component": "background",
+          "condition": {
+            "capability": null,
+            "tier": "desktop"
+          }
+        }
+      ]
+    },
+    {
+      "id": "agents",
+      "module": "app",
+      "title": "Agents & voice",
+      "sections": [
+        {
+          "id": "default-agent",
+          "module": "app",
+          "component": "default-agent",
+          "condition": {
+            "capability": null,
+            "tier": null
+          }
+        },
+        {
+          "id": "agents-server",
+          "module": "app",
+          "component": "agents-server",
+          "condition": {
+            "capability": null,
+            "tier": null
+          }
+        },
+        {
+          "id": "agent-instances",
+          "module": "app",
+          "component": "agent-instances",
+          "condition": {
+            "capability": null,
+            "tier": null
+          }
+        },
+        {
+          "id": "always-allowed",
+          "module": "app",
+          "component": "always-allowed",
+          "condition": {
+            "capability": null,
+            "tier": null
+          }
+        },
+        {
+          "id": "old-agent-rooms",
+          "module": "app",
+          "component": "old-agent-rooms",
+          "condition": {
+            "capability": null,
+            "tier": null
+          }
+        },
+        {
+          "id": "voice",
+          "module": "app",
+          "component": "voice",
+          "condition": {
+            "capability": null,
+            "tier": null
+          }
+        },
+        {
+          "id": "sessions",
+          "module": "app",
+          "component": "sessions",
+          "condition": {
+            "capability": null,
+            "tier": null
+          }
+        }
+      ]
+    },
+    {
+      "id": "notes",
+      "module": "app",
+      "title": "Notes",
+      "sections": [
+        {
+          "id": "capture",
+          "module": "app",
+          "component": "capture",
+          "condition": {
+            "capability": null,
+            "tier": null
+          }
+        },
+        {
+          "id": "notes-search",
+          "module": "app",
+          "component": "notes-search",
+          "condition": {
+            "capability": null,
+            "tier": null
+          }
+        },
+        {
+          "id": "model-providers",
+          "module": "app",
+          "component": "model-providers",
+          "condition": {
+            "capability": null,
+            "tier": null
+          }
+        }
+      ]
+    },
+    {
+      "id": "sync",
+      "module": "app",
+      "title": "Sync & drives",
+      "sections": [
+        {
+          "id": "sync",
+          "module": "app",
+          "component": "sync",
+          "condition": {
+            "capability": "sync",
+            "tier": null
+          }
+        },
+        {
+          "id": "tasks",
+          "module": "app",
+          "component": "tasks",
+          "condition": {
+            "capability": "sync",
+            "tier": null
+          }
+        },
+        {
+          "id": "sync-git",
+          "module": "app",
+          "component": "sync-git",
+          "condition": {
+            "capability": null,
+            "tier": null
+          }
+        }
+      ]
+    },
+    {
+      "id": "recording",
+      "module": "app",
+      "title": "Recording & transcription",
+      "sections": [
+        {
+          "id": "recording",
+          "module": "app",
+          "component": "recording",
+          "condition": {
+            "capability": "recording",
+            "tier": null
+          }
+        },
+        {
+          "id": "transcription",
+          "module": "app",
+          "component": "transcription",
+          "condition": {
+            "capability": "transcription",
+            "tier": null
+          }
+        }
+      ]
+    },
+    {
+      "id": "shortcuts",
+      "module": "app",
+      "title": "Shortcuts",
+      "sections": [
+        {
+          "id": "shortcuts",
+          "module": "app",
+          "component": "shortcuts",
+          "condition": {
+            "capability": "globalHotkey",
+            "tier": null
+          }
+        }
+      ]
+    },
+    {
+      "id": "privacy",
+      "module": "app",
+      "title": "Privacy & diagnostics",
+      "sections": [
+        {
+          "id": "privacy",
+          "module": "app",
+          "component": "privacy",
+          "condition": {
+            "capability": null,
+            "tier": null
+          }
+        },
+        {
+          "id": "storage",
+          "module": "app",
+          "component": "storage",
+          "condition": {
+            "capability": null,
+            "tier": null
+          }
+        },
+        {
+          "id": "diagnostics",
+          "module": "app",
+          "component": "diagnostics",
+          "condition": {
+            "capability": null,
+            "tier": null
+          }
+        }
+      ]
+    },
+    {
+      "id": "about",
+      "module": "app",
+      "title": "Updates & about",
+      "sections": [
+        {
+          "id": "about",
+          "module": "app",
+          "component": "about",
+          "condition": {
+            "capability": null,
+            "tier": null
+          }
+        }
+      ]
+    },
+    {
+      "id": "advanced",
+      "module": "app",
+      "title": "Advanced",
+      "sections": [
+        {
+          "id": "config-sources",
+          "module": "app",
+          "component": "config-sources",
+          "condition": {
+            "capability": null,
+            "tier": null
+          }
+        }
+      ]
+    }
+  ],
+  "panelKinds": [
+    {
+      "id": "note",
+      "module": "app",
+      "fallbackName": "Note",
+      "component": "note"
+    },
+    {
+      "id": "file",
+      "module": "app",
+      "fallbackName": null,
+      "component": "file"
+    },
+    {
+      "id": "recording",
+      "module": "app",
+      "fallbackName": "Recording",
+      "component": null
+    },
+    {
+      "id": "run",
+      "module": "app",
+      "fallbackName": null,
+      "component": "run"
+    }
+  ],
+  "slots": []
+}

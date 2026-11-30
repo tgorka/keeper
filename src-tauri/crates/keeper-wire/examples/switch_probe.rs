@@ -38,6 +38,7 @@ fn run() -> Result<(), String> {
         build: "switch-probe".to_owned(),
         snapshot_digest: "probe".to_owned(),
         domains: Vec::new(),
+        reserved_actions: Vec::new(),
     };
     let (runtime, _local) =
         Runtime::build(info, vec![app_module()]).map_err(|err| format!("build runtime: {err}"))?;

@@ -787,6 +787,7 @@ export type { SessionTemplateEntryVm } from "./gen/SessionTemplateEntryVm";
 export type { SessionTreeVm } from "./gen/SessionTreeVm";
 export type { SheetsVm } from "./gen/SheetsVm";
 export type { SheetVm } from "./gen/SheetVm";
+export type { ShellRegistryVm } from "./gen/ShellRegistryVm";
 export type { ShownApprovalVm } from "./gen/ShownApprovalVm";
 export type { SignInLinkVm } from "./gen/SignInLinkVm";
 export type { SlidesVm } from "./gen/SlidesVm";
@@ -1014,6 +1015,7 @@ import type { SessionSpaceVm } from "./gen/SessionSpaceVm";
 import type { SessionTaskMoveVm } from "./gen/SessionTaskMoveVm";
 import type { SessionTemplateEntryVm } from "./gen/SessionTemplateEntryVm";
 import type { SessionTreeVm } from "./gen/SessionTreeVm";
+import type { ShellRegistryVm } from "./gen/ShellRegistryVm";
 import type { ShownApprovalVm } from "./gen/ShownApprovalVm";
 import type { SpacesSnapshot } from "./gen/SpacesSnapshot";
 import type { SyncActivityVm } from "./gen/SyncActivityVm";
@@ -1103,6 +1105,18 @@ export async function invoke<T>(cmd: string, args?: Record<string, unknown>): Pr
  */
 export async function capabilities(): Promise<CapabilitiesVm> {
   return await invoke<CapabilitiesVm>("capabilities");
+}
+
+/**
+ * What the modules this binary composes add to the interface (story 124.1):
+ * views, settings categories and sections, panel kinds and slots, each in its
+ * host's order and with the condition the frontend evaluates against the live
+ * capability mirror. The binary's own composition is the truth of what is
+ * present; it changes only when the binary does, so one fetch per document is
+ * enough. Nothing reads it yet (124.2).
+ */
+export async function shellRegistry(): Promise<ShellRegistryVm> {
+  return await invoke<ShellRegistryVm>("shell_registry");
 }
 
 /**

@@ -20,6 +20,7 @@ pub(crate) struct CheckedBuild {
     pub absent: BTreeSet<String>,
     pub start_order: Vec<(&'static str, Arc<dyn Module>)>,
     pub operations: BTreeMap<&'static str, CheckedEntry>,
+    pub manifests: BTreeMap<&'static str, Manifest>,
 }
 
 fn split_op_id(id: &str) -> Option<(&str, &str)> {
@@ -30,7 +31,10 @@ fn split_op_id(id: &str) -> Option<(&str, &str)> {
     Some((prefix, verb))
 }
 
-pub(crate) fn validate(modules: Vec<Arc<dyn Module>>) -> Result<CheckedBuild, StartError> {
+pub(crate) fn validate(
+    modules: Vec<Arc<dyn Module>>,
+    reserved_actions: &[String],
+) -> Result<CheckedBuild, StartError> {
     let mut by_id: BTreeMap<&'static str, (Arc<dyn Module>, Manifest)> = BTreeMap::new();
     for module in modules {
         let manifest = module.manifest();
@@ -196,6 +200,15 @@ pub(crate) fn validate(modules: Vec<Arc<dyn Module>>) -> Result<CheckedBuild, St
     }
 
     let order_ids = topo_sort(&by_id)?;
+
+    // What the modules add to the interface is checked like their
+    // operations (FR-E124-2), against the present modules only.
+    let manifests: BTreeMap<&'static str, Manifest> = by_id
+        .iter()
+        .map(|(&id, (_, manifest))| (id, *manifest))
+        .collect();
+    crate::contributions::check(&manifests, reserved_actions)?;
+
     let present: Vec<&'static str> = by_id.keys().copied().collect();
     let start_order = order_ids
         .into_iter()
@@ -207,6 +220,7 @@ pub(crate) fn validate(modules: Vec<Arc<dyn Module>>) -> Result<CheckedBuild, St
         absent,
         start_order,
         operations,
+        manifests,
     })
 }
 

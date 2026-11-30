@@ -1,8 +1,9 @@
-//! keeper's module runtime: the registry, the start check, the dispatcher
-//! and the `app` module's handlers.
+//! keeper's module runtime: the registry, the start check, the dispatcher,
+//! the `app` module's handlers and the interface's contributions (124.1).
 
 mod app;
 mod check;
+mod contributions;
 mod error;
 mod wire;
 
@@ -12,7 +13,8 @@ use std::sync::Arc;
 
 use keeper_app_api::{DomainVm, ModuleState};
 use keeper_runtime_api::{
-    runtime_only, Caller, ErrorCode, Handler, Module, OpError, OperationSpec, Reply, StartContext,
+    runtime_only, ActionContribution, Caller, ErrorCode, Handler, Manifest, Module, OpError,
+    OperationSpec, Reply, ShellRegistryVm, StartContext,
 };
 use serde_json::Value;
 
@@ -29,12 +31,18 @@ pub struct AppInfo {
     pub snapshot_digest: String,
     /// Domains visible to a local caller; a wire caller receives `[]`.
     pub domains: Vec<DomainVm>,
+    /// Action ids the binary's own palette holds (the shell hands
+    /// `palette_actions()`' ids): a contributed action may not take one
+    /// (FR-E124-2). Empty where the binary has no palette.
+    pub reserved_actions: Vec<String>,
 }
 
 pub(crate) struct RuntimeInner {
     pub info: AppInfo,
     pub module_states: BTreeMap<String, ModuleState>,
     pub operations: BTreeMap<&'static str, check::CheckedEntry>,
+    /// Every present module's manifest, by id: the contributions' source.
+    pub manifests: BTreeMap<&'static str, Manifest>,
     pub dispatches: AtomicU64,
     /// Handlers a wire caller reached (123.3-AC6's count).
     pub handler_calls: AtomicU64,
@@ -63,7 +71,7 @@ impl Runtime {
         info: AppInfo,
         modules: Vec<Arc<dyn Module>>,
     ) -> Result<(Self, LocalDispatcher), StartError> {
-        let checked = check::validate(modules)?;
+        let checked = check::validate(modules, &info.reserved_actions)?;
         let start_context = StartContext::new(checked.present.clone());
 
         for (id, module) in &checked.start_order {
@@ -90,6 +98,7 @@ impl Runtime {
             info,
             module_states,
             operations: checked.operations,
+            manifests: checked.manifests,
             dispatches: AtomicU64::new(0),
             handler_calls: AtomicU64::new(0),
             _modules: kept_modules,
@@ -134,6 +143,22 @@ impl Runtime {
     #[must_use]
     pub fn wire_handler_calls(&self) -> u64 {
         self.inner.handler_calls.load(Ordering::Relaxed)
+    }
+
+    /// What the present modules add to the interface, in host order, with
+    /// each contribution's condition (FR-E124-1). Built only by the app's
+    /// `shell_registry` command and the test that writes its snapshot.
+    #[must_use]
+    pub fn shell_registry(&self) -> ShellRegistryVm {
+        contributions::registry(&self.inner.manifests)
+    }
+
+    /// The present modules' contributed actions with their conditions, by
+    /// module id then declaration order; the shell evaluates each condition
+    /// per call.
+    #[must_use]
+    pub fn actions(&self) -> Vec<&'static ActionContribution> {
+        contributions::actions(&self.inner.manifests)
     }
 }
 

@@ -176,6 +176,8 @@ fn compose(data_dir: &Path) -> Result<Arc<dyn Dispatch>, String> {
                 domain: d.database.clone(),
             })
             .collect(),
+        // The wire builds no palette: its runtime reserves no action id.
+        reserved_actions: Vec::new(),
     };
     // Worker-free, with the person as caller and no `human-reads` (A-5).
     let config = GraphConfig {

@@ -149,6 +149,7 @@ import type {
   SessionSpaceFileVm,
   SessionSpaceVm,
   SessionTaskVm,
+  ShellRegistryVm,
   SignInLinkVm,
   SpacesSnapshot,
   SyncActivityVm,
@@ -177,6 +178,10 @@ import type {
 import { PUSH_OPEN_EVENT, UNIFIEDPUSH_STATUS_EVENT, VOICE_WAKE_EVENT } from "@/lib/ipc/client";
 import { DEFAULT_CAPABILITIES } from "@/lib/stores/capabilities";
 import { platformStore } from "@/lib/stores/platform";
+// The registry this build's composition answers (story 124.1): the one
+// committed snapshot `keeper-cli`'s test writes, so the rig cannot hold a
+// second copy that drifts.
+import SHELL_REGISTRY_SNAPSHOT from "../catalogue/shell-registry.json";
 // The phone's and the tablet's "On this …" lists are composed in Rust
 // (`keeper_core::disclosure`) and pinned to these docs there; the rig reads the
 // docs rather than holding a third copy.
@@ -1421,8 +1426,12 @@ const MOCK_PLATFORM_FACTS: PlatformVm =
         }
       : { urlForm: "scheme", tablet: false, disclosure: null };
 
+/** What `shell_registry` answers here: the committed snapshot (story 124.1). */
+export const MOCK_SHELL_REGISTRY = SHELL_REGISTRY_SNAPSHOT as ShellRegistryVm;
+
 const ANSWERS: Record<string, unknown> = {
   app_ping: "ok",
+  shell_registry: MOCK_SHELL_REGISTRY,
   // The full `CapabilitiesVm`, `satisfies`-checked for this file's own stated
   // reason: it was `{ notes, recording, sync, chat }` — one key that does not
   // exist on the type, and eight that do missing — which typechecked only

@@ -19,6 +19,8 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 
 [dev-dependencies]
+# The real `app` module's contributions in the start-check tests (124.1).
+keeper-app-api = { path = "../keeper-app-api", features = ["catalogue"] }
 schemars = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true }

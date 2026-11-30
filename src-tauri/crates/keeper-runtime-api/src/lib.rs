@@ -20,12 +20,19 @@
 //! A contract (MA-G1): no `tokio`, no storage, no transport.
 
 mod call;
+mod contribution;
 mod error;
 mod module;
 mod schema;
 mod spec;
 
 pub use call::{CallContext, Caller, Decide, Door, Local, Read, Secret, Witness, Write};
+pub use contribution::{
+    ActionContribution, CapabilityFlag, Condition, Contributions, Desktop, DocumentArea,
+    PanelKindDecl, RegistryCategoryVm, RegistryFillVm, RegistryPanelKindVm, RegistrySectionVm,
+    RegistrySlotVm, RegistryViewVm, SettingsCategoryDecl, SettingsSectionContribution,
+    ShellRegistryVm, SlotDecl, SlotFill, ViewContribution,
+};
 pub use error::{ErrorCode, OpError};
 pub use module::{
     Bindings, BoxFuture, BoxStream, Handler, HandlerFn, Manifest, Module, Reply, Requirement,

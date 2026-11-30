@@ -244,6 +244,7 @@ impl PaletteIndex {
         notes: bool,
         voice: bool,
         transcription: bool,
+        extra: &[PaletteActionVm],
     ) -> PaletteResultsVm {
         let needle = query.trim().to_lowercase();
 
@@ -251,11 +252,26 @@ impl PaletteIndex {
             PaletteMode::Action => PaletteResultsVm {
                 contacts: Vec::new(),
                 chats: Vec::new(),
-                actions: query_actions(&needle, open_chat, recording, notes, voice, transcription),
+                actions: query_actions(
+                    &needle,
+                    open_chat,
+                    recording,
+                    notes,
+                    voice,
+                    transcription,
+                    extra,
+                ),
             },
             PaletteMode::Default => {
-                let actions =
-                    query_actions(&needle, open_chat, recording, notes, voice, transcription);
+                let actions = query_actions(
+                    &needle,
+                    open_chat,
+                    recording,
+                    notes,
+                    voice,
+                    transcription,
+                    extra,
+                );
                 // A whitespace-only raw query (e.g. "  ") normalizes to an empty
                 // needle here; `fuzzy_score("", ...)` would match every room, so treat
                 // an effectively-empty needle exactly like the short-query path.
@@ -383,6 +399,10 @@ fn subsequence_score(needle: &str, haystack: &str) -> Option<i32> {
 /// 16.3), mirroring the `requires_open_chat` / `open_chat` gate, and every action in
 /// [`NOTES_CATEGORY`] is dropped when `notes` is off (Phase 5, FR-122). `voice` drops the [`VOICE_ACTION_IDS`] (Epic 68, AD-218),
 /// `transcription` the [`TRANSCRIPTION_ACTION_IDS`].
+///
+/// `extra` are the actions modules contribute (story 124.1), already filtered
+/// by their conditions in the shell: they skip keeper's own gates and are
+/// matched, ranked and capped beside keeper's actions by the same rules.
 fn query_actions(
     needle: &str,
     open_chat: bool,
@@ -390,27 +410,22 @@ fn query_actions(
     notes: bool,
     voice: bool,
     transcription: bool,
+    extra: &[PaletteActionVm],
 ) -> Vec<PaletteActionVm> {
     let mut scored: Vec<(i32, PaletteActionVm)> = Vec::new();
-    for action in palette_actions() {
+    let own = palette_actions().into_iter().filter(|action| {
+        // A recording action is only offered when the recording capability is on.
+        (recording || !action.requires_recording)
+            // The notes section is gated whole, by category (see `NOTES_CATEGORY`).
+            && (notes || action.category != NOTES_CATEGORY)
+            // A voice verb is only offered where a voice port answers (AD-27).
+            && (voice || !VOICE_ACTION_IDS.contains(&action.id.as_str()))
+            // A transcription verb is only offered where the speech engine runs.
+            && (transcription || !TRANSCRIPTION_ACTION_IDS.contains(&action.id.as_str()))
+    });
+    for action in own.chain(extra.iter().cloned()) {
         // An open-chat action is only offered when a chat is open.
         if action.requires_open_chat && !open_chat {
-            continue;
-        }
-        // A recording action is only offered when the recording capability is on.
-        if action.requires_recording && !recording {
-            continue;
-        }
-        // The notes section is gated whole, by category (see `NOTES_CATEGORY`).
-        if !notes && action.category == NOTES_CATEGORY {
-            continue;
-        }
-        // A voice verb is only offered where a voice port answers (AD-27).
-        if !voice && VOICE_ACTION_IDS.contains(&action.id.as_str()) {
-            continue;
-        }
-        // A transcription verb is only offered where the speech engine runs.
-        if !transcription && TRANSCRIPTION_ACTION_IDS.contains(&action.id.as_str()) {
             continue;
         }
         let score = if needle.is_empty() {
@@ -1038,11 +1053,17 @@ const CATEGORY_ORDER: &[&str] = &[
 /// [`TRANSCRIPTION_ACTION_IDS`] exist only where the on-device speech engine
 /// runs (`CapabilitiesVm.transcription`), and the Recording section keeps
 /// its recording verbs.
+///
+/// `extra` are the actions modules contribute (story 124.1), already filtered
+/// by their conditions in the shell: they skip keeper's four gates and are
+/// projected by the same rules — [`CATEGORY_ORDER`], an unlisted category
+/// last and alphabetical, toggle pairs collapsed. The tray passes none (A-15).
 pub fn registry_sections(
     recording: bool,
     notes: bool,
     voice: bool,
     transcription: bool,
+    extra: &[PaletteActionVm],
 ) -> Vec<MenuSectionVm> {
     let actions: Vec<PaletteActionVm> = palette_actions()
         .into_iter()
@@ -1055,6 +1076,7 @@ pub fn registry_sections(
         })
         .filter(|action| voice || !VOICE_ACTION_IDS.contains(&action.id.as_str()))
         .filter(|action| transcription || !TRANSCRIPTION_ACTION_IDS.contains(&action.id.as_str()))
+        .chain(extra.iter().cloned())
         .collect();
 
     // Preserve first-appearance order of categories, then sort by CATEGORY_ORDER
@@ -1186,7 +1208,7 @@ pub fn tray_recording_verbs(menu: TrayMenu, recording: bool) -> Vec<MenuItemVm> 
     // menu. A verb that failed to resolve for this or any other reason is
     // caught by the test that counts what each rendering asks for against what
     // it gets.
-    registry_sections(recording, false, false, false)
+    registry_sections(recording, false, false, false, &[])
         .into_iter()
         .flat_map(|section| section.items)
         .filter(|item| wanted.contains(&item.id.as_str()))
@@ -1248,7 +1270,7 @@ pub struct TrayNotesLabels {
 /// its own ids. The second is not a state; it is a bug, and the test below is
 /// what makes it one. Pure — no I/O, no state.
 pub fn tray_notes_labels(notes: bool) -> Option<TrayNotesLabels> {
-    let items = registry_sections(false, notes, false, false)
+    let items = registry_sections(false, notes, false, false, &[])
         .into_iter()
         .find(|section| section.category == NOTES_CATEGORY)?
         .items;
@@ -1415,6 +1437,7 @@ mod tests {
             false,
             false,
             false,
+            &[],
         );
         // "al" matches Alice (contact), Alpha (chat), Algorithms (chat).
         assert!(results
@@ -1444,12 +1467,30 @@ mod tests {
     #[test]
     fn short_query_returns_no_rooms_but_top_actions() {
         let index = sample_index();
-        let results = index.query("a", PaletteMode::Default, false, false, false, false, false);
+        let results = index.query(
+            "a",
+            PaletteMode::Default,
+            false,
+            false,
+            false,
+            false,
+            false,
+            &[],
+        );
         assert!(results.contacts.is_empty());
         assert!(results.chats.is_empty());
         assert!(!results.actions.is_empty());
 
-        let empty = index.query("", PaletteMode::Default, false, false, false, false, false);
+        let empty = index.query(
+            "",
+            PaletteMode::Default,
+            false,
+            false,
+            false,
+            false,
+            false,
+            &[],
+        );
         assert!(empty.contacts.is_empty());
         assert!(empty.chats.is_empty());
         assert!(!empty.actions.is_empty());
@@ -1466,6 +1507,7 @@ mod tests {
             false,
             false,
             false,
+            &[],
         );
         assert!(results.contacts.is_empty());
         assert!(results.chats.is_empty());
@@ -1479,7 +1521,16 @@ mod tests {
         // The frontend's "no-match shows top actions" is served by the <2-char and
         // empty-needle path (top actions) — a real no-match keeps actions honest.
         let index = sample_index();
-        let results = index.query("", PaletteMode::Default, false, false, false, false, false);
+        let results = index.query(
+            "",
+            PaletteMode::Default,
+            false,
+            false,
+            false,
+            false,
+            false,
+            &[],
+        );
         assert!(!results.actions.is_empty());
     }
 
@@ -1494,6 +1545,7 @@ mod tests {
             false,
             false,
             false,
+            &[],
         );
         assert!(results.contacts.is_empty());
         assert!(results.chats.is_empty());
@@ -1504,7 +1556,16 @@ mod tests {
     fn action_mode_open_chat_actions_rank_first() {
         let index = sample_index();
         // Empty action-mode query with an open chat: open-chat actions come first.
-        let results = index.query("", PaletteMode::Action, true, false, false, false, false);
+        let results = index.query(
+            "",
+            PaletteMode::Action,
+            true,
+            false,
+            false,
+            false,
+            false,
+            &[],
+        );
         assert!(!results.actions.is_empty());
         // The first several actions must all be requires_open_chat.
         let first = &results.actions[0];
@@ -1514,7 +1575,16 @@ mod tests {
             first.id
         );
         // And when no chat is open, open-chat actions are excluded entirely.
-        let closed = index.query("", PaletteMode::Action, false, false, false, false, false);
+        let closed = index.query(
+            "",
+            PaletteMode::Action,
+            false,
+            false,
+            false,
+            false,
+            false,
+            &[],
+        );
         assert!(closed.actions.iter().all(|a| !a.requires_open_chat));
     }
 
@@ -1530,6 +1600,7 @@ mod tests {
             false,
             false,
             false,
+            &[],
         );
         assert!(results.contacts.is_empty());
         assert!(results.chats.is_empty());
@@ -1563,8 +1634,26 @@ mod tests {
 
         // Action mode, empty needle → the whole (ungated) registry: recording on
         // includes each action, recording off drops each.
-        let on = index.query("", PaletteMode::Action, false, true, false, false, false);
-        let off = index.query("", PaletteMode::Action, false, false, false, false, false);
+        let on = index.query(
+            "",
+            PaletteMode::Action,
+            false,
+            true,
+            false,
+            false,
+            false,
+            &[],
+        );
+        let off = index.query(
+            "",
+            PaletteMode::Action,
+            false,
+            false,
+            false,
+            false,
+            false,
+            &[],
+        );
         for id in RECORDING_ACTION_IDS {
             assert!(
                 on.actions.iter().any(|a| a.id == id),
@@ -1586,6 +1675,7 @@ mod tests {
             false,
             false,
             false,
+            &[],
         );
         let queried_off = index.query(
             "record",
@@ -1595,6 +1685,7 @@ mod tests {
             false,
             false,
             false,
+            &[],
         );
         for id in RECORDING_ACTION_IDS {
             assert!(
@@ -1610,7 +1701,7 @@ mod tests {
         // The registry projection (both discovery surfaces) gates them too:
         // `open-recording` lives in Navigation, the verbs in their own
         // Recording section — present with the flag on…
-        let sections_on = registry_sections(true, false, false, false);
+        let sections_on = registry_sections(true, false, false, false, &[]);
         let all_on: Vec<&str> = sections_on
             .iter()
             .flat_map(|s| s.items.iter().map(|i| i.id.as_str()))
@@ -1631,7 +1722,7 @@ mod tests {
             "the three recording verbs share the Recording section"
         );
         // …and the whole category (plus the Navigation entry) vanishes off.
-        let sections_off = registry_sections(false, false, false, false);
+        let sections_off = registry_sections(false, false, false, false, &[]);
         assert!(
             !sections_off.iter().any(|s| s.category == "Recording"),
             "no Recording section when recording is off"
@@ -1671,6 +1762,7 @@ mod tests {
                 false,
                 false,
                 false,
+                &[],
             );
             let ids: Vec<&str> = hits.actions.iter().map(|a| a.id.as_str()).collect();
             assert!(
@@ -1688,6 +1780,7 @@ mod tests {
             false,
             false,
             false,
+            &[],
         );
         assert_eq!(
             top.actions.first().map(|a| a.id.as_str()),
@@ -1708,6 +1801,7 @@ mod tests {
             false,
             false,
             false,
+            &[],
         );
         assert!(
             by_old_word
@@ -1719,7 +1813,7 @@ mod tests {
         // A rename must not become a re-home: `palette.rs`'s section-count
         // assertion above is what moving this item to Navigation would break,
         // and this says out loud that the category is load-bearing.
-        let recording = registry_sections(true, false, false, false)
+        let recording = registry_sections(true, false, false, false, &[])
             .into_iter()
             .find(|s| s.category == "Recording")
             .expect("Recording section present");
@@ -1773,6 +1867,7 @@ mod tests {
             false,
             false,
             false,
+            &[],
         );
         let ids: Vec<&str> = hits.actions.iter().map(|a| a.id.as_str()).collect();
         assert!(ids.contains(&"open-recordings"), "searchable: {ids:?}");
@@ -1815,13 +1910,13 @@ mod tests {
             "sync-now",
         ];
         expected.sort_unstable();
-        let actions = query_actions("", false, false, true, false, false);
+        let actions = query_actions("", false, false, true, false, false, &[]);
         let mut actual: Vec<&str> = actions.iter().map(|action| action.id.as_str()).collect();
         actual.sort_unstable();
         assert_eq!(actual, expected, "navigation must not evict a default verb");
         for (needle, id) in [("back", "notes-back"), ("forward", "notes-forward")] {
             assert!(
-                query_actions(needle, false, false, true, false, false)
+                query_actions(needle, false, false, true, false, false, &[])
                     .iter()
                     .any(|action| action.id == id),
                 "{id} remains searchable"
@@ -1836,14 +1931,32 @@ mod tests {
         // all three read this one registry.
         let index = sample_index();
 
-        let on = index.query("", PaletteMode::Action, false, false, true, false, false);
+        let on = index.query(
+            "",
+            PaletteMode::Action,
+            false,
+            false,
+            true,
+            false,
+            false,
+            &[],
+        );
         for id in &NOTES_ACTION_IDS[..6] {
             assert!(
                 on.actions.iter().any(|a| a.id == *id),
                 "{id} remains present in the default list when notes is on"
             );
         }
-        let off = index.query("", PaletteMode::Action, false, false, false, false, false);
+        let off = index.query(
+            "",
+            PaletteMode::Action,
+            false,
+            false,
+            false,
+            false,
+            false,
+            &[],
+        );
         for id in NOTES_ACTION_IDS {
             assert!(
                 !off.actions.iter().any(|a| a.id == id),
@@ -1861,6 +1974,7 @@ mod tests {
             true,
             false,
             false,
+            &[],
         );
         let queried_off = index.query(
             "note",
@@ -1870,6 +1984,7 @@ mod tests {
             false,
             false,
             false,
+            &[],
         );
         for id in NOTES_ACTION_IDS {
             assert!(
@@ -1884,7 +1999,7 @@ mod tests {
 
         // The registry projection gates the whole category, and the two
         // capability flags are independent of each other.
-        let sections_on = registry_sections(false, true, false, false);
+        let sections_on = registry_sections(false, true, false, false, &[]);
         let notes_section = sections_on
             .iter()
             .find(|s| s.category == NOTES_CATEGORY)
@@ -1904,7 +2019,7 @@ mod tests {
             !sections_on.iter().any(|s| s.category == "Recording"),
             "notes on does not drag the recording section in with it"
         );
-        let sections_off = registry_sections(true, false, false, false);
+        let sections_off = registry_sections(true, false, false, false, &[]);
         assert!(
             !sections_off.iter().any(|s| s.category == NOTES_CATEGORY),
             "no Notes section when notes is off"
@@ -1953,7 +2068,7 @@ mod tests {
         // are, so on a build without them the whole section is *absent* from the
         // ⌘? cheat sheet and the native menu bar rather than greyed out in them
         // — both are built from this one projection.
-        let off = registry_sections(false, false, false, false);
+        let off = registry_sections(false, false, false, false, &[]);
         assert!(
             !off.iter().any(|s| s.category == TASKS_CATEGORY),
             "no Tasks section when the gate is off"
@@ -1965,7 +2080,7 @@ mod tests {
             "and tasks-view reached no other section either"
         );
 
-        let on = registry_sections(false, true, false, false);
+        let on = registry_sections(false, true, false, false, &[]);
         let tasks = on
             .iter()
             .find(|s| s.category == TASKS_CATEGORY)
@@ -2013,7 +2128,7 @@ mod tests {
 
         // And it survives into the projection the menu builder consumes, chip
         // and all — the registry entry alone would prove nothing about menu.rs.
-        let item = registry_sections(false, true, false, false)
+        let item = registry_sections(false, true, false, false, &[])
             .into_iter()
             .find(|s| s.category == TASKS_CATEGORY)
             .and_then(|s| s.items.into_iter().find(|i| i.id == "tasks-view"))
@@ -2027,7 +2142,7 @@ mod tests {
         // Epic 68, AD-218: one action every menu shows, and AD-27's absence
         // where no voice port answers — the Voice section has no other verb,
         // so without voice there is no section at all.
-        let with_voice = registry_sections(false, false, true, false);
+        let with_voice = registry_sections(false, false, true, false, &[]);
         let voice = with_voice
             .iter()
             .find(|s| s.category == VOICE_CATEGORY)
@@ -2040,7 +2155,7 @@ mod tests {
         assert_eq!(item.toggle_group, None, "one row, not a pair");
         assert!(!item.requires_open_chat);
 
-        let without_voice = registry_sections(true, true, false, true);
+        let without_voice = registry_sections(true, true, false, true, &[]);
         assert!(
             !without_voice.iter().any(|s| s.category == VOICE_CATEGORY),
             "no Voice section where no voice port answers"
@@ -2058,6 +2173,7 @@ mod tests {
                 false,
                 true,
                 false,
+                &[],
             );
             let ids: Vec<&str> = hits.actions.iter().map(|a| a.id.as_str()).collect();
             assert!(
@@ -2065,7 +2181,16 @@ mod tests {
                 "{needle:?} should find the toggle, got {ids:?}"
             );
         }
-        let off = index.query("", PaletteMode::Action, false, false, false, false, false);
+        let off = index.query(
+            "",
+            PaletteMode::Action,
+            false,
+            false,
+            false,
+            false,
+            false,
+            &[],
+        );
         assert!(
             !off.actions
                 .iter()
@@ -2076,7 +2201,7 @@ mod tests {
 
     #[test]
     fn transcribe_a_file_is_a_recording_verb_only_where_the_speech_engine_runs() {
-        let with = registry_sections(true, false, false, true);
+        let with = registry_sections(true, false, false, true, &[]);
         let recording = with
             .iter()
             .find(|s| s.category == "Recording")
@@ -2089,7 +2214,7 @@ mod tests {
         assert_eq!(item.title, "Transcribe a File…");
         assert_eq!(item.shortcut, None);
 
-        let without = registry_sections(true, false, false, false);
+        let without = registry_sections(true, false, false, false, &[]);
         assert!(
             !without
                 .iter()
@@ -2115,6 +2240,7 @@ mod tests {
                 false,
                 false,
                 true,
+                &[],
             );
             assert!(
                 hits.actions
@@ -2131,6 +2257,7 @@ mod tests {
             false,
             false,
             false,
+            &[],
         );
         assert!(!off
             .actions
@@ -2155,6 +2282,7 @@ mod tests {
             false,
             false,
             false,
+            &[],
         );
         assert_eq!(results.chats.len(), 1);
     }
@@ -2172,6 +2300,7 @@ mod tests {
             false,
             false,
             false,
+            &[],
         );
         assert!(results.chats.is_empty());
     }
@@ -2221,7 +2350,7 @@ mod tests {
 
     #[test]
     fn registry_sections_collapse_toggle_pairs_to_one_row() {
-        let sections = registry_sections(false, false, false, false);
+        let sections = registry_sections(false, false, false, false, &[]);
         let chat = sections
             .iter()
             .find(|s| s.category == "Chat")
@@ -2288,7 +2417,7 @@ mod tests {
     #[test]
     fn registry_sections_no_toggle_group_left_uncollapsed() {
         // Across ALL sections, every toggle group appears exactly once.
-        let sections = registry_sections(false, false, false, false);
+        let sections = registry_sections(false, false, false, false, &[]);
         let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
         for section in &sections {
             for item in &section.items {
@@ -2305,7 +2434,7 @@ mod tests {
 
     #[test]
     fn registry_sections_ordered_by_category() {
-        let sections = registry_sections(false, false, false, false);
+        let sections = registry_sections(false, false, false, false, &[]);
         let categories: Vec<&str> = sections.iter().map(|s| s.category.as_str()).collect();
         assert_eq!(
             categories,
@@ -2331,7 +2460,7 @@ mod tests {
         // proves the projection drops nothing. Every capability flag is on so
         // the gated Recording, Notes and Voice actions are in the sections and in
         // the `palette_actions()` set alike.
-        let sections = registry_sections(true, true, true, true);
+        let sections = registry_sections(true, true, true, true, &[]);
         let section_ids: Vec<String> = sections
             .iter()
             .flat_map(|s| s.items.iter().map(|i| i.id.clone()))
@@ -2472,7 +2601,16 @@ mod tests {
         let queries = ["ro", "roo", "chan", "number 1", "zzz"];
         for q in queries {
             let start = Instant::now();
-            let _ = index.query(q, PaletteMode::Default, true, false, false, false, false);
+            let _ = index.query(
+                q,
+                PaletteMode::Default,
+                true,
+                false,
+                false,
+                false,
+                false,
+                &[],
+            );
             let elapsed = start.elapsed();
             assert!(
                 elapsed.as_millis() < 100,
@@ -2494,6 +2632,7 @@ mod tests {
             false,
             false,
             false,
+            &[],
         );
         assert!(results.contacts.is_empty(), "whitespace matched contacts");
         assert!(results.chats.is_empty(), "whitespace matched chats");
@@ -2767,7 +2906,7 @@ mod tests {
         // deliberately absent from the menu bar. A projection that widened to
         // "the Notes category" would grow the tray by three rows nobody asked
         // for, silently, on the next registry addition.
-        let section: Vec<String> = registry_sections(false, true, false, false)
+        let section: Vec<String> = registry_sections(false, true, false, false, &[])
             .into_iter()
             .find(|section| section.category == NOTES_CATEGORY)
             .expect("the Notes section projects")
@@ -2848,5 +2987,172 @@ mod tests {
         assert_ne!(labels.new_note, labels.capture);
         assert_ne!(labels.capture, labels.journal);
         assert_ne!(labels.new_note, labels.journal);
+    }
+
+    /// 124.1-AC10: the four gates' 16 combinations of `registry_sections`,
+    /// as recorded at the rung's base (`tests/fixtures/palette/
+    /// registry-sections-base.json`). A composition that contributes no
+    /// action projects exactly what keeper projected before contributions
+    /// existed. Recorded once, at the base, by a throwaway example over the
+    /// unedited function; compared as JSON, so Biome may format it.
+    #[test]
+    fn registry_sections_equal_the_fixture_recorded_at_the_base() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/palette/registry-sections-base.json");
+        let combinations: Vec<serde_json::Value> = (0..16_u8)
+            .map(|bits| {
+                let (recording, notes, voice, transcription) =
+                    (bits & 1 != 0, bits & 2 != 0, bits & 4 != 0, bits & 8 != 0);
+                serde_json::json!({
+                    "recording": recording,
+                    "notes": notes,
+                    "voice": voice,
+                    "transcription": transcription,
+                    "sections": registry_sections(recording, notes, voice, transcription, &[]),
+                })
+            })
+            .collect();
+        let recorded: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).expect("the base fixture"))
+                .expect("fixture json");
+        assert_eq!(serde_json::Value::Array(combinations), recorded);
+    }
+
+    /// A contributed action, as the shell hands it over (story 124.1).
+    fn extra(
+        id: &str,
+        title: &str,
+        category: &str,
+        keywords: &[&str],
+        toggle_group: Option<&str>,
+    ) -> PaletteActionVm {
+        PaletteActionVm {
+            id: id.to_owned(),
+            title: title.to_owned(),
+            category: category.to_owned(),
+            keywords: keywords.iter().map(|&k| k.to_owned()).collect(),
+            shortcut: None,
+            requires_open_chat: false,
+            requires_recording: false,
+            toggle_group: toggle_group.map(str::to_owned),
+        }
+    }
+
+    /// 124.1-AC9: an extra action joins its category, after keeper's own; an
+    /// unknown category comes last, alphabetically; keeper's sections are
+    /// otherwise untouched.
+    #[test]
+    fn an_extra_action_is_placed_in_its_category_and_a_new_category_last() {
+        let extras = [
+            extra("fixture-zeta", "Zeta Thing", "Zeta", &[], None),
+            extra("fixture-nav", "Go Somewhere", "Navigation", &[], None),
+            extra("fixture-alpha", "Alpha Thing", "Alpha", &[], None),
+        ];
+        let base = registry_sections(false, false, false, false, &[]);
+        let with = registry_sections(false, false, false, false, &extras);
+
+        let categories: Vec<&str> = with.iter().map(|s| s.category.as_str()).collect();
+        let mut expected: Vec<&str> = base.iter().map(|s| s.category.as_str()).collect();
+        expected.extend(["Alpha", "Zeta"]);
+        assert_eq!(categories, expected);
+
+        let navigation = with
+            .iter()
+            .find(|s| s.category == "Navigation")
+            .expect("Navigation");
+        let base_navigation = base
+            .iter()
+            .find(|s| s.category == "Navigation")
+            .expect("Navigation");
+        assert_eq!(navigation.items.len(), base_navigation.items.len() + 1);
+        assert_eq!(
+            navigation.items[..base_navigation.items.len()],
+            base_navigation.items[..]
+        );
+        assert_eq!(
+            navigation.items.last().map(|i| i.id.as_str()),
+            Some("fixture-nav")
+        );
+        for (section, base_section) in with.iter().zip(&base) {
+            if section.category != "Navigation" {
+                assert_eq!(section, base_section);
+            }
+        }
+    }
+
+    /// 124.1-AC9: an extra toggle pair collapses into one row, as keeper's
+    /// own pairs do.
+    #[test]
+    fn an_extra_toggle_pair_collapses_into_one_row() {
+        let extras = [
+            extra(
+                "fixture-lock",
+                "Lock Thing",
+                "Fixture",
+                &[],
+                Some("fixture-lock"),
+            ),
+            extra(
+                "fixture-unlock",
+                "Unlock Thing",
+                "Fixture",
+                &[],
+                Some("fixture-lock"),
+            ),
+        ];
+        let sections = registry_sections(false, false, false, false, &extras);
+        let fixture = sections
+            .iter()
+            .find(|s| s.category == "Fixture")
+            .expect("the contributed category");
+        assert_eq!(fixture.items.len(), 1);
+        let row = &fixture.items[0];
+        assert_eq!(row.id, "fixture-lock");
+        assert_eq!(row.toggle_group.as_deref(), Some("fixture-lock"));
+        assert_ne!(row.title, "Lock Thing", "the row names both directions");
+        assert!(
+            row.title.contains("Lock") && row.title.contains("Unlock"),
+            "{}",
+            row.title
+        );
+    }
+
+    /// 124.1-AC9: the palette finds an extra action by a keyword, ranked by
+    /// the same rules, and offers nothing of it without the extra.
+    #[test]
+    fn the_palette_finds_an_extra_action_by_keyword() {
+        let index = PaletteIndex::new();
+        let extras = [extra(
+            "fixture-frob",
+            "Tidy Up",
+            "Fixture",
+            &["frobnicate"],
+            None,
+        )];
+        let found = index.query(
+            "frobnic",
+            PaletteMode::Action,
+            false,
+            false,
+            false,
+            false,
+            false,
+            &extras,
+        );
+        assert_eq!(
+            found.actions.first().map(|a| a.id.as_str()),
+            Some("fixture-frob")
+        );
+        let without = index.query(
+            "frobnic",
+            PaletteMode::Action,
+            false,
+            false,
+            false,
+            false,
+            false,
+            &[],
+        );
+        assert!(without.actions.iter().all(|a| a.id != "fixture-frob"));
     }
 }
