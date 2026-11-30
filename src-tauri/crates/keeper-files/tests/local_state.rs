@@ -93,6 +93,7 @@ impl Knobs {
                 Some(state) => state,
                 None => keeper_folder::platform::probe_open_file_state(path),
             }),
+            open_pass: None,
             utc_offset_minutes: 0,
         }
     }

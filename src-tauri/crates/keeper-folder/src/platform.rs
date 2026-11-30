@@ -36,34 +36,24 @@ pub enum OpenFileState {
 /// about what it can actually see. A default that reached for `/proc` would
 /// silently make every new implementor claim an answer it had never checked.
 ///
-/// On Linux the answer comes from [`open_file_state_under_proc`]. On macOS the
-/// answer comes from `libproc` (`proc_listpids`, `proc_pidinfo`,
-/// `proc_pidfdinfo`) under story 119.1 decision 2 (R2). Everywhere else
-/// (Windows, iOS, Android) it is `Unknown`, so release refuses fail-closed.
+/// On Linux the answer comes from [`open_file_state_under_proc`]. Everywhere
+/// else `keeper-folder` returns [`OpenFileState::Unknown`] so business-logic
+/// crates stay 100% `unsafe`-free; on macOS the `keeper` shell crate supplies
+/// the audited `libproc` probe behind `keeper_files::local::Probes` (story
+/// 119.1, decision 2 (R2), D-42). Phones and Windows keep `Unknown`.
 #[cfg(target_os = "linux")]
 pub fn probe_open_file_state(path: &Path) -> OpenFileState {
     open_file_state_under_proc(Path::new(PROC_ROOT), path)
 }
 
-/// Whether anything on this machine currently has `path` open — via `libproc`
-/// on macOS (story 119.1, decision 2 (R2)).
+/// Whether anything on this machine currently has `path` open — `Unknown` in
+/// `keeper-folder` on every non-Linux target.
 ///
-/// Walks every visible process's vnode descriptors and compares `(st_dev,
-/// st_ino)` against `path`. Any truncation, unreadable descriptor table of
-/// this user's processes, unexpected `libproc` error, or missing own-process
-/// visibility returns [`OpenFileState::Unknown`], which refuses fail-closed.
-#[cfg(target_os = "macos")]
-pub fn probe_open_file_state(path: &Path) -> OpenFileState {
-    macos_open::probe_open_file_state(path)
-}
-
-/// Whether anything on this machine currently has `path` open — `Unknown` on
-/// every target that is neither Linux nor macOS (Windows, iOS, Android).
-///
-/// Not a stub: `Unknown` **refuses** (AD-125), so this is the answer that keeps
-/// phones and Windows fail-closed rather than the answer that makes them guess.
-/// See the Linux and macOS arms and `keeper_sync::platform::SyncPlatform::open_file_state`.
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+/// Not a stub: `Unknown` **refuses** (AD-125), keeping non-Linux callers
+/// fail-closed unless a shell crate supplies a platform probe (such as the
+/// macOS `libproc` probe in `keeper::macos_open_probe`). See the Linux arm and
+/// `keeper_sync::platform::SyncPlatform::open_file_state`.
+#[cfg(not(target_os = "linux"))]
 pub fn probe_open_file_state(path: &Path) -> OpenFileState {
     // Bound rather than named `_path`, so the signature reads identically to
     // the Linux arm's and a reader comparing the two sees one difference.
@@ -71,290 +61,24 @@ pub fn probe_open_file_state(path: &Path) -> OpenFileState {
     OpenFileState::Unknown
 }
 
-#[cfg(target_os = "macos")]
-#[allow(unsafe_code)]
-mod macos_open {
-    use std::os::unix::fs::MetadataExt;
-    use std::path::Path;
-    use std::ptr;
-
-    use super::OpenFileState;
-
-    const PROC_ALL_PIDS: u32 = 1;
-    const PROC_PIDFDVNODEINFO: libc::c_int = 1;
-
-    // Apple `<sys/proc_info.h>` `struct proc_fileinfo` (24 bytes on 64-bit Darwin).
-    #[repr(C)]
-    #[allow(dead_code)]
-    struct ProcFileInfo {
-        fi_openflags: u32,
-        fi_status: u32,
-        fi_offset: libc::off_t,
-        fi_type: i32,
-        fi_guardflags: u32,
+/// Truncates a Unix `MetadataExt::dev()` (`u64`) to its low 32-bit `dev_t`.
+///
+/// On Darwin, `dev_t` is signed `i32` (`st_dev`), and Rust's `MetadataExt::dev`
+/// sign-extends it to `u64`, whereas `libproc`'s `vinfo_stat::vst_dev` is
+/// unsigned `u32`. Comparing in `u32` matches the two even when bit 31 is set.
+#[must_use]
+pub fn dev_u32(dev: u64) -> u32 {
+    #[allow(clippy::cast_possible_truncation)]
+    {
+        dev as u32
     }
+}
 
-    // Apple `<sys/proc_info.h>` `struct vnode_fdinfo`.
-    #[repr(C)]
-    struct VnodeFdInfo {
-        #[allow(dead_code)]
-        pfi: ProcFileInfo,
-        pvi: libc::vnode_info,
-    }
-
-    const _: () = assert!(std::mem::size_of::<ProcFileInfo>() == 24);
-    const _: () =
-        assert!(std::mem::size_of::<VnodeFdInfo>() == 24 + std::mem::size_of::<libc::vnode_info>());
-
-    enum FdList {
-        Some(Vec<libc::proc_fdinfo>),
-        Skip,
-        Unknown,
-    }
-
-    fn clear_errno() {
-        // SAFETY: `libc::__error()` returns the current thread's `errno` pointer on macOS.
-        unsafe {
-            *libc::__error() = 0;
-        }
-    }
-
-    fn last_errno() -> libc::c_int {
-        // SAFETY: `libc::__error()` returns a valid aligned pointer to the thread's `errno`.
-        unsafe { *libc::__error() }
-    }
-
-    fn list_pids() -> Option<Vec<libc::pid_t>> {
-        // SAFETY: Passing NULL buffer and 0 buffersize queries the current byte count needed.
-        let estimated = unsafe { libc::proc_listpids(PROC_ALL_PIDS, 0, ptr::null_mut(), 0) };
-        let estimated = usize::try_from(estimated).ok()?;
-        if estimated == 0 {
-            return None;
-        }
-        let pid_size = std::mem::size_of::<libc::pid_t>();
-        let mut cap = estimated.div_ceil(pid_size).saturating_add(64);
-        for _ in 0..2 {
-            let byte_cap = cap.checked_mul(pid_size)?;
-            let buf_bytes = libc::c_int::try_from(byte_cap).ok()?;
-            let mut pids: Vec<libc::pid_t> = vec![0; cap];
-            // SAFETY: `pids` holds `cap` writable `pid_t` elements (`buf_bytes` bytes).
-            let written = unsafe {
-                libc::proc_listpids(
-                    PROC_ALL_PIDS,
-                    0,
-                    pids.as_mut_ptr().cast::<libc::c_void>(),
-                    buf_bytes,
-                )
-            };
-            let written = usize::try_from(written).ok()?;
-            if written == 0 || written % pid_size != 0 {
-                return None;
-            }
-            let count = written / pid_size;
-            if count >= cap {
-                cap = cap.checked_mul(2)?;
-                continue;
-            }
-            pids.truncate(count);
-            return Some(pids);
-        }
-        None
-    }
-
-    fn classify_pidinfo_failure(
-        pid: libc::pid_t,
-        own: libc::pid_t,
-        my_uid: libc::uid_t,
-        ret: libc::c_int,
-        err: libc::c_int,
-    ) -> FdList {
-        if ret == 0 && err == 0 {
-            return if pid == own {
-                FdList::Unknown
-            } else {
-                FdList::Skip
-            };
-        }
-        if err == libc::ESRCH {
-            return if pid == own {
-                FdList::Unknown
-            } else {
-                FdList::Skip
-            };
-        }
-        if err == libc::EPERM {
-            if pid == own {
-                return FdList::Unknown;
-            }
-            let Ok(expected) = libc::c_int::try_from(std::mem::size_of::<libc::proc_bsdinfo>())
-            else {
-                return FdList::Unknown;
-            };
-            // SAFETY: `libc::proc_bsdinfo` is a plain C struct; all-zero is a valid bit pattern.
-            let mut bsd: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
-            clear_errno();
-            // SAFETY: `bsd` is a valid writable `proc_bsdinfo` of `expected` bytes.
-            let got = unsafe {
-                libc::proc_pidinfo(
-                    pid,
-                    libc::PROC_PIDTBSDINFO,
-                    0,
-                    ptr::addr_of_mut!(bsd).cast::<libc::c_void>(),
-                    expected,
-                )
-            };
-            if got == expected {
-                return if bsd.pbi_uid != my_uid {
-                    FdList::Skip
-                } else {
-                    FdList::Unknown
-                };
-            }
-            if got <= 0 && last_errno() == libc::ESRCH {
-                return FdList::Skip;
-            }
-            return FdList::Unknown;
-        }
-        FdList::Unknown
-    }
-
-    fn list_fds(pid: libc::pid_t, own: libc::pid_t, my_uid: libc::uid_t) -> FdList {
-        clear_errno();
-        // SAFETY: Passing NULL buffer and 0 buffersize queries the byte size of `pid`'s fd table.
-        let estimated =
-            unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, ptr::null_mut(), 0) };
-        if estimated <= 0 {
-            return classify_pidinfo_failure(pid, own, my_uid, estimated, last_errno());
-        }
-        let fd_size = std::mem::size_of::<libc::proc_fdinfo>();
-        let Ok(estimated) = usize::try_from(estimated) else {
-            return FdList::Unknown;
-        };
-        let mut cap = estimated.div_ceil(fd_size).saturating_add(16);
-        for _ in 0..2 {
-            let Some(byte_cap) = cap.checked_mul(fd_size) else {
-                return FdList::Unknown;
-            };
-            let Ok(buf_bytes) = libc::c_int::try_from(byte_cap) else {
-                return FdList::Unknown;
-            };
-            let mut fds: Vec<libc::proc_fdinfo> = (0..cap)
-                .map(|_| {
-                    // SAFETY: `libc::proc_fdinfo` is a plain C struct of integers; all-zero is valid.
-                    unsafe { std::mem::zeroed() }
-                })
-                .collect();
-            clear_errno();
-            // SAFETY: `fds` holds `cap` writable `proc_fdinfo` elements (`buf_bytes` bytes).
-            let written = unsafe {
-                libc::proc_pidinfo(
-                    pid,
-                    libc::PROC_PIDLISTFDS,
-                    0,
-                    fds.as_mut_ptr().cast::<libc::c_void>(),
-                    buf_bytes,
-                )
-            };
-            if written <= 0 {
-                return classify_pidinfo_failure(pid, own, my_uid, written, last_errno());
-            }
-            let Ok(written) = usize::try_from(written) else {
-                return FdList::Unknown;
-            };
-            if written % fd_size != 0 {
-                return FdList::Unknown;
-            }
-            let count = written / fd_size;
-            if count >= cap {
-                let Some(next) = cap.checked_mul(2) else {
-                    return FdList::Unknown;
-                };
-                cap = next;
-                continue;
-            }
-            fds.truncate(count);
-            return FdList::Some(fds);
-        }
-        FdList::Unknown
-    }
-
-    pub(super) fn probe_open_file_state(path: &Path) -> OpenFileState {
-        let Ok(meta) = std::fs::metadata(path) else {
-            return OpenFileState::Unknown;
-        };
-        let target_dev = meta.dev();
-        let target_ino = meta.ino();
-
-        let Ok(own) = libc::pid_t::try_from(std::process::id()) else {
-            return OpenFileState::Unknown;
-        };
-        // SAFETY: `geteuid()` has no preconditions and always succeeds.
-        let my_uid = unsafe { libc::geteuid() };
-
-        let Some(pids) = list_pids() else {
-            return OpenFileState::Unknown;
-        };
-        let Ok(vnode_info_size) = libc::c_int::try_from(std::mem::size_of::<VnodeFdInfo>()) else {
-            return OpenFileState::Unknown;
-        };
-
-        let mut own_seen = false;
-        for pid in pids {
-            if pid <= 0 {
-                continue;
-            }
-            let fds = match list_fds(pid, own, my_uid) {
-                FdList::Some(fds) => fds,
-                FdList::Skip => continue,
-                FdList::Unknown => return OpenFileState::Unknown,
-            };
-            if pid == own {
-                own_seen = true;
-            }
-            for fd in fds {
-                if i32::try_from(fd.proc_fdtype) != Ok(libc::PROX_FDTYPE_VNODE) {
-                    continue;
-                }
-                // SAFETY: `VnodeFdInfo` is a plain `#[repr(C)]` struct of integer fields.
-                let mut info: VnodeFdInfo = unsafe { std::mem::zeroed() };
-                clear_errno();
-                // SAFETY: `info` is a valid writable `VnodeFdInfo` of `vnode_info_size` bytes.
-                let got = unsafe {
-                    libc::proc_pidfdinfo(
-                        pid,
-                        fd.proc_fd,
-                        PROC_PIDFDVNODEINFO,
-                        ptr::addr_of_mut!(info).cast::<libc::c_void>(),
-                        vnode_info_size,
-                    )
-                };
-                if got <= 0 {
-                    let err = last_errno();
-                    if err == libc::EBADF {
-                        continue;
-                    }
-                    if err == libc::ESRCH {
-                        break;
-                    }
-                    return OpenFileState::Unknown;
-                }
-                if got != vnode_info_size {
-                    return OpenFileState::Unknown;
-                }
-                if u64::from(info.pvi.vi_stat.vst_dev) == target_dev
-                    && info.pvi.vi_stat.vst_ino == target_ino
-                {
-                    return OpenFileState::Open;
-                }
-            }
-        }
-
-        if own_seen {
-            OpenFileState::Closed
-        } else {
-            OpenFileState::Unknown
-        }
-    }
+/// Compares a `MetadataExt` `(dev, ino)` pair against a 32-bit `vst_dev` and
+/// 64-bit `vst_ino` (such as macOS `libproc`'s `vinfo_stat`).
+#[must_use]
+pub fn dev_ino_matches_u32(target_dev: u64, target_ino: u64, vst_dev: u32, vst_ino: u64) -> bool {
+    dev_u32(target_dev) == vst_dev && target_ino == vst_ino
 }
 
 /// The procfs mount every Linux host has, and the only one production asks.
@@ -1181,72 +905,48 @@ mod tests {
             "an unclassified failure to read a descriptor table is not an empty one"
         );
     }
-}
-
-#[cfg(all(test, target_os = "macos"))]
-mod macos_tests {
-    use std::io::Read;
-    use std::process::{Command, Stdio};
-
-    use super::{probe_open_file_state, OpenFileState};
 
     #[test]
-    fn macos_child_holding_file_reports_open_and_closed_after_exit() {
-        let work = tempfile::tempdir().expect("temp dir");
-        let file = work.path().join("note.txt");
-        std::fs::write(&file, b"hello").expect("write");
-        assert_eq!(probe_open_file_state(&file), OpenFileState::Closed);
+    fn dev_ino_matches_u32_handles_sign_extended_darwin_dev_t() {
+        // Positive dev_t matches normally.
+        assert!(super::dev_ino_matches_u32(0x0100_0004, 42, 0x0100_0004, 42));
+        assert_eq!(super::dev_u32(0x0100_0004), 0x0100_0004);
 
-        let mut child = Command::new("/bin/sh")
-            .args(["-c", "exec 3<\"$1\"; printf ready; exec sleep 30", "--"])
-            .arg(&file)
-            .stdout(Stdio::piped())
-            .spawn()
-            .expect("spawn sh");
-        let mut stdout = child.stdout.take().expect("stdout");
-        let mut ready = [0u8; 5];
-        stdout.read_exact(&mut ready).expect("ready signal");
-        assert_eq!(&ready, b"ready");
+        // Bit-31-set i32 dev_t sign-extended into u64 by std MetadataExt::dev()
+        // must still match libproc's zero-extended u32 vst_dev.
+        let sign_extended_max = (-1_i32) as i64 as u64;
+        assert_eq!(sign_extended_max, 0xffff_ffff_ffff_ffff);
+        assert_eq!(super::dev_u32(sign_extended_max), u32::MAX);
+        assert!(super::dev_ino_matches_u32(
+            sign_extended_max,
+            99,
+            u32::MAX,
+            99,
+        ));
 
-        assert_eq!(probe_open_file_state(&file), OpenFileState::Open);
+        let high_bit_raw: u32 = 0x8000_0001;
+        let sign_extended_high = (high_bit_raw as i32) as i64 as u64;
+        assert_eq!(sign_extended_high, 0xffff_ffff_8000_0001);
+        assert_eq!(super::dev_u32(sign_extended_high), high_bit_raw);
+        assert!(super::dev_ino_matches_u32(
+            sign_extended_high,
+            7,
+            high_bit_raw,
+            7,
+        ));
 
-        let _ = child.kill();
-        let _ = child.wait();
-        assert_eq!(probe_open_file_state(&file), OpenFileState::Closed);
-    }
-
-    #[test]
-    fn macos_own_descriptor_and_hardlink_report_open_and_twin_reports_closed() {
-        let work = tempfile::tempdir().expect("temp dir");
-        let file = work.path().join("a.txt");
-        let link = work.path().join("a-link.txt");
-        let twin = work.path().join("twin.txt");
-        std::fs::write(&file, b"same bytes").expect("write file");
-        std::fs::hard_link(&file, &link).expect("hard link");
-        std::fs::write(&twin, b"same bytes").expect("write twin");
-
-        let _twin_handle = std::fs::File::open(&twin).expect("open twin");
-        assert_eq!(probe_open_file_state(&file), OpenFileState::Closed);
-
-        {
-            let _handle = std::fs::File::open(&file).expect("open file");
-            assert_eq!(probe_open_file_state(&file), OpenFileState::Open);
-        }
-        assert_eq!(probe_open_file_state(&file), OpenFileState::Closed);
-
-        {
-            let _link_handle = std::fs::File::open(&link).expect("open hardlink");
-            assert_eq!(probe_open_file_state(&file), OpenFileState::Open);
-        }
-        assert_eq!(probe_open_file_state(&file), OpenFileState::Closed);
-    }
-
-    #[test]
-    fn macos_missing_path_reports_unknown() {
-        let work = tempfile::tempdir().expect("temp dir");
-        assert_eq!(
-            probe_open_file_state(&work.path().join("missing.txt")),
-            OpenFileState::Unknown
-        );
+        // Mismatched dev or ino must not match.
+        assert!(!super::dev_ino_matches_u32(
+            sign_extended_high,
+            7,
+            high_bit_raw + 1,
+            7,
+        ));
+        assert!(!super::dev_ino_matches_u32(
+            sign_extended_high,
+            7,
+            high_bit_raw,
+            8,
+        ));
     }
 }

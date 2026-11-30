@@ -203,6 +203,11 @@ keeper-runtime = { path = "../keeper-runtime" }
 keeper-runtime-api = { path = "../keeper-runtime-api" }
 keeper-app-api = { path = "../keeper-app-api" }
 keeper-graph = { path = "../keeper-graph", features = ["module"] }
+# macOS open-file probe for `keeper-files` release (story 119.1, decision 2
+# (R2), D-42): `libproc` (`proc_listpids`, `proc_pidinfo`, `proc_pidfdinfo`),
+# reached only from `macos_open_probe.rs` with audited function-level
+# `#[allow(unsafe_code)]` entries in `docs/constraints-and-limitations.md`.
+libc = "0.2"
 
 # The turn models (Epic 97, D-36): ONNX Runtime, statically linked, reached
 # only from `voice_turn_models.rs`. Apple silicon only — pyke publishes no

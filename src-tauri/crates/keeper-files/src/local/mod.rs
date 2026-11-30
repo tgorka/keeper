@@ -44,7 +44,7 @@ use keeper_files_api::local::{
 };
 use keeper_files_api::rows::{Entry, Kind, Lifecycle};
 use keeper_folder::exclude::PatternSet;
-pub use keeper_folder::platform::OpenFileState;
+pub use keeper_folder::platform::{dev_ino_matches_u32, dev_u32, OpenFileState};
 use keeper_folder::release::{
     release_due_at, MaterializedRow, RELEASE_BUDGET_BYTES, RELEASE_BUDGET_OBJECTS,
 };
@@ -73,6 +73,8 @@ pub type Clock = Arc<dyn Fn() -> i64 + Send + Sync>;
 pub type SpaceProbe = Arc<dyn Fn(&Path) -> std::io::Result<u64> + Send + Sync>;
 /// Whether a process holds a file open.
 pub type OpenProbe = Arc<dyn Fn(&Path) -> OpenFileState + Send + Sync>;
+/// Builds one snapshot open-file probe for a whole `release()` sweep.
+pub type OpenPassProbe = Arc<dyn Fn() -> OpenProbe + Send + Sync>;
 
 /// The device's clock, disk and process probes; each replaceable in tests.
 #[derive(Clone)]
@@ -80,6 +82,8 @@ pub struct Probes {
     pub clock: Clock,
     pub space: SpaceProbe,
     pub open: OpenProbe,
+    /// Optional per-sweep snapshot factory used by `release()` instead of calling `open` per file.
+    pub open_pass: Option<OpenPassProbe>,
     /// This device's offset from UTC, for a schedule's slot.
     pub utc_offset_minutes: i32,
 }
@@ -96,6 +100,7 @@ impl Default for Probes {
             }),
             space: Arc::new(|path: &Path| fs4::available_space(path)),
             open: Arc::new(keeper_folder::platform::probe_open_file_state),
+            open_pass: None,
             utc_offset_minutes: 0,
         }
     }
@@ -875,7 +880,7 @@ impl Files {
         else {
             return Err(local(LocalRefusal::AlreadyVirtual { path }));
         };
-        self.release_row(&drive, &entry, &path, &row)
+        self.release_row(&drive, &entry, &path, &row, &self.probes.open)
             .map_err(local)?;
         Ok(listed)
     }
@@ -887,6 +892,7 @@ impl Files {
         entry: &Entry,
         path: &str,
         row: &Row,
+        open_probe: &OpenProbe,
     ) -> Result<(), LocalRefusal> {
         let owned = || path.to_owned();
         let pinned = self
@@ -911,7 +917,7 @@ impl Files {
             Ok(Some(here)) if here == row.content_id => {}
             Ok(Some(_)) | Err(_) => return Err(LocalRefusal::Modified { path: owned() }),
         }
-        match (self.probes.open)(&dest) {
+        match open_probe(&dest) {
             OpenFileState::Closed => {}
             OpenFileState::Open => return Err(LocalRefusal::Open { path: owned() }),
             OpenFileState::Unknown => return Err(LocalRefusal::OpenUnknown { path: owned() }),
@@ -952,11 +958,12 @@ impl Files {
     pub fn release(&self, trigger: Trigger) -> Result<Vec<DriveRelease>, FilesError> {
         self.guard_left()?;
         let mut reports = Vec::new();
+        let mut pass_open: Option<OpenProbe> = None;
         for drive in self.local.drives()? {
             if drive.folder.is_none() || drive.drive == DOMAIN_WIDE {
                 continue;
             }
-            if let Some(report) = self.release_drive(&drive, trigger)? {
+            if let Some(report) = self.release_drive(&drive, trigger, &mut pass_open)? {
                 reports.push(report);
             }
         }
@@ -967,6 +974,7 @@ impl Files {
         &self,
         drive: &DriveRow,
         trigger: Trigger,
+        pass_open: &mut Option<OpenProbe>,
     ) -> Result<Option<DriveRelease>, FilesError> {
         let name = drive.drive.clone();
         let mut report = DriveRelease {
@@ -1042,7 +1050,12 @@ impl Files {
             attempts += 1;
             bytes += size;
             cursor = Some(row.entry_id.clone());
-            match self.release_row(&name, &entry, &path, row) {
+            let open_probe = if let Some(make_pass) = self.probes.open_pass.as_ref() {
+                pass_open.get_or_insert_with(|| make_pass())
+            } else {
+                &self.probes.open
+            };
+            match self.release_row(&name, &entry, &path, row, open_probe) {
                 Ok(()) => report.released.push(path),
                 Err(refusal) => report.refused.push(refusal),
             }

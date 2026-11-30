@@ -53,6 +53,8 @@ mod hq_ipc;
 mod ipc;
 mod jobs_ipc;
 mod lifecycle;
+#[cfg(target_os = "macos")]
+mod macos_open_probe;
 mod macos_version;
 mod media_protocol;
 #[cfg(desktop)]

@@ -109,6 +109,10 @@ fn build(hq: &Hq, domain: &str, transfer: bool) -> Result<(DomainLink, Files), S
     .map_err(|error| error.to_string())?
     // A scheduled release slot is this device's local time (119.1).
     .with_probes(keeper_files::local::Probes {
+        #[cfg(target_os = "macos")]
+        open: Arc::new(crate::macos_open_probe::probe_open_file_state),
+        #[cfg(target_os = "macos")]
+        open_pass: Some(Arc::new(crate::macos_open_probe::snapshot_open_probe)),
         utc_offset_minutes: chrono::Local::now().offset().local_minus_utc() / 60,
         ..keeper_files::local::Probes::default()
     });

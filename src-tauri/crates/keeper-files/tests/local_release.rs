@@ -92,6 +92,7 @@ impl Knobs {
                 Some(state) => state,
                 None => keeper_folder::platform::probe_open_file_state(path),
             }),
+            open_pass: None,
             utc_offset_minutes: 0,
         }
     }
@@ -1358,4 +1359,115 @@ fn materialize_refuses_when_path_is_written_during_download_and_cleans_up() {
         "expected fetch_done cleared, got {:?}",
         row.fetch_done
     );
+}
+
+#[test]
+fn open_pass_snapshots_once_per_release_sweep_and_not_for_dehydrate() {
+    use keeper_files::local::OpenProbe;
+    use std::sync::atomic::AtomicUsize;
+
+    let world = World::new();
+    let _ = world.file(&world.docs, "a.md", &pattern(128, 1));
+    let _ = world.file(&world.docs, "b.md", &pattern(128, 2));
+    let _ = world.file(&world.docs, "c.md", &pattern(128, 3));
+
+    let replica = FilesReplica::new(Arc::clone(&world.server), "ana", "ana.1", Role::Editor);
+    for unit in keeper_files::units(DOMAIN, "ana", "ana.1") {
+        replica.subscribe(unit).expect("subscribe");
+    }
+    replica.pull();
+
+    let state = TempDir::new().expect("state");
+    let folder = TempDir::new().expect("folder");
+    let now = Arc::new(AtomicI64::new(T0));
+    let pass_builds = Arc::new(AtomicUsize::new(0));
+    let pass_queries = Arc::new(AtomicUsize::new(0));
+    let single_calls = Arc::new(AtomicUsize::new(0));
+    let held_path = folder.path().join("Docs/b.md");
+
+    let clock = Arc::clone(&now);
+    let single_counter = Arc::clone(&single_calls);
+    let pass_counter = Arc::clone(&pass_builds);
+    let query_counter = Arc::clone(&pass_queries);
+    let held_for_pass = held_path.clone();
+
+    let files = Files::new(
+        SERVER_URL,
+        replica.source(DOMAIN),
+        Some(transfer(&world, state.path())),
+        &Layout::under(state.path()),
+    )
+    .expect("files")
+    .with_receipt_wait(Duration::from_millis(500))
+    .with_probes(Probes {
+        clock: Arc::new(move || clock.load(Ordering::SeqCst)),
+        space: Arc::new(|_| Ok(u64::MAX)),
+        open: Arc::new(move |_path: &Path| {
+            single_counter.fetch_add(1, Ordering::SeqCst);
+            OpenFileState::Closed
+        }),
+        open_pass: Some(Arc::new(move || -> OpenProbe {
+            pass_counter.fetch_add(1, Ordering::SeqCst);
+            let queries = Arc::clone(&query_counter);
+            let held = held_for_pass.clone();
+            Arc::new(move |path: &Path| {
+                queries.fetch_add(1, Ordering::SeqCst);
+                if path == held {
+                    OpenFileState::Open
+                } else {
+                    OpenFileState::Closed
+                }
+            })
+        })),
+        utc_offset_minutes: 0,
+    });
+    files.subscribe_drives().expect("drives");
+    replica.pull();
+    files.set_folder(DRIVE, folder.path()).expect("folder");
+
+    for rel in ["Docs/a.md", "Docs/b.md", "Docs/c.md"] {
+        let _ = files
+            .materialize(&at(rel), &mut |_| {})
+            .expect("materialize");
+    }
+
+    let ttl = ttl_ms();
+    now.store(T0 + ttl - 1, Ordering::SeqCst);
+    let before = files.release(Trigger::Edge).expect("release before ttl");
+    let before_report = before
+        .iter()
+        .find(|r| r.drive == DRIVE)
+        .expect("drive report");
+    assert!(before_report.released.is_empty());
+    assert_eq!(pass_builds.load(Ordering::SeqCst), 0);
+    assert_eq!(pass_queries.load(Ordering::SeqCst), 0);
+    assert_eq!(single_calls.load(Ordering::SeqCst), 0);
+
+    now.store(T0 + ttl, Ordering::SeqCst);
+    let reports = files.release(Trigger::Edge).expect("release at ttl");
+    let report = reports
+        .iter()
+        .find(|r| r.drive == DRIVE)
+        .expect("drive report");
+    assert_eq!(pass_builds.load(Ordering::SeqCst), 1);
+    assert_eq!(pass_queries.load(Ordering::SeqCst), 3);
+    assert_eq!(single_calls.load(Ordering::SeqCst), 0);
+    assert!(report.released.iter().any(|p| p == "Docs/a.md"));
+    assert!(report.released.iter().any(|p| p == "Docs/c.md"));
+    assert!(
+        report
+            .refused
+            .iter()
+            .any(|r| matches!(r, LocalRefusal::Open { path } if path == "Docs/b.md")),
+        "expected Open refusal for Docs/b.md, got {:?}",
+        report.refused
+    );
+    assert!(!folder.path().join("Docs/a.md").exists());
+    assert!(held_path.is_file());
+    assert!(!folder.path().join("Docs/c.md").exists());
+
+    let _ = files.dehydrate(&at("Docs/b.md")).expect("dehydrate b.md");
+    assert_eq!(pass_builds.load(Ordering::SeqCst), 1);
+    assert_eq!(single_calls.load(Ordering::SeqCst), 1);
+    assert!(!held_path.exists());
 }
