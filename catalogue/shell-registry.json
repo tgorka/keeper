@@ -363,6 +363,15 @@
           }
         },
         {
+          "id": "jobs",
+          "module": "app",
+          "component": "jobs",
+          "condition": {
+            "capability": null,
+            "tier": null
+          }
+        },
+        {
           "id": "sync-git",
           "module": "app",
           "component": "sync-git",
