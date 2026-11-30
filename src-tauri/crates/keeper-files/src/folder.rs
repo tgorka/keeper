@@ -223,6 +223,14 @@ impl DirHandle {
         Ok((items, incomplete))
     }
 
+    /// The identity of the regular file `name` in this directory, stat'ed
+    /// without following a link; `None` when it is anything else.
+    pub(crate) fn sample(&self, name: &OsStr) -> io::Result<Option<FileSample>> {
+        use rustix::fs::{statat, AtFlags};
+        let stat = statat(&self.fd, name, AtFlags::SYMLINK_NOFOLLOW)?;
+        Ok(of_stat(&stat).1)
+    }
+
     /// The marker `name`, read through this directory's handle.
     pub(crate) fn marker(&self, name: &str) -> Marker {
         use rustix::fs::{openat, Mode, OFlags};
@@ -318,6 +326,13 @@ impl DirHandle {
         Ok((items, incomplete))
     }
 
+    /// The identity of the regular file `name` in this directory, never
+    /// through a symlink; `None` when it is anything else.
+    pub(crate) fn sample(&self, name: &OsStr) -> io::Result<Option<FileSample>> {
+        let meta = std::fs::symlink_metadata(self.path.join(name))?;
+        Ok(meta.is_file().then(|| FileSample::from_metadata(&meta)))
+    }
+
     /// The marker `name` in this folder.
     pub(crate) fn marker(&self, name: &str) -> Marker {
         let path = self.path.join(MARKER_DIR).join(name);
@@ -338,6 +353,15 @@ impl DirHandle {
     /// The path this directory was opened at.
     pub(crate) fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// A second handle on the same directory.
+    pub(crate) fn try_clone(&self) -> io::Result<Self> {
+        Ok(Self {
+            #[cfg(unix)]
+            fd: self.fd.try_clone()?,
+            path: self.path.clone(),
+        })
     }
 }
 

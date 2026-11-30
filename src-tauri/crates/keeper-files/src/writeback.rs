@@ -44,6 +44,7 @@
 //! directory would merge.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -479,11 +480,18 @@ struct Disk {
     /// The skipped items that are, or may lead to, a folder (a directory or
     /// a symlink, never followed): nothing below them is gone either.
     skipped_dirs: HashSet<String>,
-    /// The identities (inodes) of files under names that are not text,
-    /// anywhere in the folder: a file this device had and that one of them
-    /// still is (renamed to such a name) is not gone. Every other file is
+    /// The skipped directories (never links), by their real paths: read
+    /// only when a file this device had is found nowhere else.
+    skipped_dir_rels: Vec<String>,
+    /// The identities (inodes) of the files on disk the walk did not take:
+    /// under a skipped name, or under a name that is not text, anywhere in
+    /// the folder. A file this device had and that one of them still is
+    /// (renamed or moved to such a name) is not deleted. Every other file is
     /// judged as usual.
-    unspellable_inodes: HashSet<u64>,
+    skipped_inodes: HashSet<u64>,
+    /// A second handle on the walked folder: what lies below a skipped item
+    /// is read through it, never through a symlink.
+    root: Option<DirHandle>,
 }
 
 impl Disk {
@@ -497,28 +505,29 @@ impl Disk {
         self.dir_index.contains(&fold_path(rel))
     }
 
-    /// Whether `seen` may still be on disk where the walk did not look: its
-    /// path, or a folder or link above it, was skipped, or one of the files
-    /// under a name that is not text has its identity.
-    fn has_skipped(&self, seen: &Seen) -> bool {
-        let key = fold_path(&seen.path);
-        if self.skipped_folds.contains(&key) {
-            return true;
-        }
-        if self.skipped_dirs.iter().any(|dir| under(&key, dir)) {
-            return true;
-        }
-        self.unspellable_inodes.contains(&seen.inode)
+    /// Whether `rel` may still be on disk where the walk did not look: it,
+    /// or a folder or link above it, was skipped.
+    fn is_skipped(&self, rel: &str) -> bool {
+        let key = fold_path(rel);
+        self.skipped_folds.contains(&key) || self.skipped_dirs.iter().any(|dir| under(&key, dir))
     }
 
-    /// Record `rel` as present but not walked; `may_hold` when it is a
-    /// directory or a link that may point at one.
-    fn skip(&mut self, rel: &str, may_hold: bool) {
+    /// Record `rel`, an item of `kind`, as present but not walked.
+    fn skip(&mut self, rel: &str, kind: ItemKind, sample: Option<FileSample>) {
         let folded = fold_path(rel);
-        if may_hold {
-            self.skipped_dirs.insert(folded.clone());
+        match kind {
+            ItemKind::Dir => {
+                self.skipped_dirs.insert(folded.clone());
+                self.skipped_dir_rels.push(rel.to_owned());
+            }
+            ItemKind::Symlink => {
+                self.skipped_dirs.insert(folded.clone());
+            }
+            ItemKind::File | ItemKind::Other => {}
         }
         self.skipped_folds.insert(folded);
+        self.skipped_inodes
+            .extend(sample.map(|sample| sample.inode));
     }
 
     fn has_skipped_under(&self, dir_rel: &str) -> bool {
@@ -530,12 +539,74 @@ impl Disk {
             .iter()
             .any(|dir| under(&key, dir) || under(dir, &key))
     }
+
+    /// The directory at `rel` (real names), opened from the walked folder's
+    /// handle and never through a symlink.
+    fn open_dir(&self, rel: &str) -> Option<DirHandle> {
+        let mut dir = self.root.as_ref()?.try_clone().ok()?;
+        for name in rel.split('/').filter(|name| !name.is_empty()) {
+            dir = dir.child(OsStr::new(name)).ok()?;
+        }
+        Some(dir)
+    }
+
+    /// The identity of the regular file at `rel`, which the walk skipped or
+    /// which lies below a folder it skipped, stat'ed now.
+    fn skipped_sample(&self, rel: &str) -> Option<FileSample> {
+        self.open_dir(parent_of(rel))?
+            .sample(OsStr::new(leaf_of(rel)))
+            .ok()
+            .flatten()
+    }
+
+    /// Add to `held` each of the `wanted` identities found among the files
+    /// below the skipped folders; stops once all are. `false` when a folder
+    /// there could not be read, so absence proves nothing.
+    fn held_below_skipped(&self, wanted: &HashSet<u64>, held: &mut HashSet<u64>) -> bool {
+        let mut stack = Vec::new();
+        for rel in &self.skipped_dir_rels {
+            let Some(dir) = self.open_dir(rel) else {
+                return false;
+            };
+            stack.push(dir);
+        }
+        while let Some(dir) = stack.pop() {
+            if wanted.iter().all(|inode| held.contains(inode)) {
+                return true;
+            }
+            let Ok((items, false)) = dir.items() else {
+                return false;
+            };
+            for item in items {
+                match item.kind {
+                    ItemKind::File => held.extend(
+                        item.sample
+                            .map(|sample| sample.inode)
+                            .filter(|inode| wanted.contains(inode)),
+                    ),
+                    ItemKind::Dir => match dir.child(&item.name) {
+                        Ok(child) => stack.push(child),
+                        Err(_) => return false,
+                    },
+                    ItemKind::Symlink | ItemKind::Other => {}
+                }
+            }
+        }
+        true
+    }
 }
 
 /// Walk `folder` — the handle its binding was proven through — never by its
 /// path: every listing below it is relative to the directory it came from.
 fn walk(folder: DirHandle, excludes: &ExcludeSet, tree: &Tree) -> Disk {
-    let mut disk = Disk::default();
+    // Without a second handle no file below a skipped item can be told by
+    // identity: nothing may then be read as gone.
+    let root = folder.try_clone().ok();
+    let mut disk = Disk {
+        incomplete: root.is_none(),
+        root,
+        ..Disk::default()
+    };
     let mut stack = vec![(folder, String::new())];
     // Folders under a name that is not text: only their files' identities
     // are read.
@@ -565,7 +636,7 @@ fn walk(folder: DirHandle, excludes: &ExcludeSet, tree: &Tree) -> Disk {
                 }
                 match kind {
                     ItemKind::File => {
-                        disk.unspellable_inodes
+                        disk.skipped_inodes
                             .extend(item.sample.map(|sample| sample.inode));
                     }
                     ItemKind::Dir => match dir.child(&item.name) {
@@ -579,13 +650,13 @@ fn walk(folder: DirHandle, excludes: &ExcludeSet, tree: &Tree) -> Disk {
             let rel = join(&prefix, &name);
             let link = kind == ItemKind::Symlink;
             if prefix.is_empty() && crate::folder::is_marker_dir(&name) {
-                disk.skip(&rel, kind == ItemKind::Dir || link);
+                disk.skip(&rel, kind, item.sample);
                 continue;
             }
             // Never followed, and never read as gone: a folder moved
             // elsewhere and linked back still holds what it held.
             if link || kind == ItemKind::Other {
-                disk.skip(&rel, link);
+                disk.skip(&rel, kind, item.sample);
                 continue;
             }
             let is_dir = kind == ItemKind::Dir;
@@ -596,7 +667,7 @@ fn walk(folder: DirHandle, excludes: &ExcludeSet, tree: &Tree) -> Disk {
                 excludes.is_excluded(rel_path)
             };
             if excluded {
-                disk.skip(&rel, is_dir);
+                disk.skip(&rel, kind, item.sample);
                 continue;
             }
             if folds.get(&name_fold(&name)).copied().unwrap_or(1) > 1 {
@@ -607,14 +678,14 @@ fn walk(folder: DirHandle, excludes: &ExcludeSet, tree: &Tree) -> Disk {
                         &rel,
                         WriteBackProblem::CaseCollision,
                     ));
-                    disk.skip(&rel, is_dir);
+                    disk.skip(&rel, kind, item.sample);
                     continue;
                 }
             }
             if keeper_files_api::names::admit_name(&name).is_err() {
                 disk.problems
                     .push(WriteBackProblemVm::new(&rel, WriteBackProblem::NameRefused));
-                disk.skip(&rel, is_dir);
+                disk.skip(&rel, kind, item.sample);
                 continue;
             }
             if is_dir {
@@ -632,7 +703,7 @@ fn walk(folder: DirHandle, excludes: &ExcludeSet, tree: &Tree) -> Disk {
                     sample,
                 });
             } else {
-                disk.skip(&rel, false);
+                disk.skip(&rel, kind, None);
             }
         }
     }
@@ -645,7 +716,7 @@ fn walk(folder: DirHandle, excludes: &ExcludeSet, tree: &Tree) -> Disk {
         for item in items {
             match item.kind {
                 ItemKind::File => disk
-                    .unspellable_inodes
+                    .skipped_inodes
                     .extend(item.sample.map(|sample| sample.inode)),
                 ItemKind::Dir => match dir.child(&item.name) {
                     Ok(child) => hidden.push(child),
@@ -665,6 +736,37 @@ fn walk(folder: DirHandle, excludes: &ExcludeSet, tree: &Tree) -> Disk {
         .collect();
     disk.dir_index = disk.dirs.iter().map(|rel| fold_path(rel)).collect();
     disk
+}
+
+/// The identities of the files this device had and no walk found that are
+/// still on disk where a walk does not look — under a skipped name, or below
+/// a skipped folder, in any bound folder: a file renamed or moved there is
+/// not the person's delete. Folders below the skipped ones are read only for
+/// what is not found otherwise. `None` when one of them could not be read:
+/// then nothing is known gone.
+fn held_where_skipped(scans: &[Scan]) -> Option<HashSet<u64>> {
+    let mut held: HashSet<u64> = HashSet::new();
+    let mut wanted: HashSet<u64> = HashSet::new();
+    for vanished in scans.iter().flat_map(|scan| &scan.vanished) {
+        let inode = vanished.seen.inode;
+        if scans
+            .iter()
+            .any(|scan| scan.disk.skipped_inodes.contains(&inode))
+        {
+            held.insert(inode);
+        } else {
+            wanted.insert(inode);
+        }
+    }
+    for scan in scans {
+        if wanted.iter().all(|inode| held.contains(inode)) {
+            break;
+        }
+        if !scan.disk.held_below_skipped(&wanted, &mut held) {
+            return None;
+        }
+    }
+    Some(held)
 }
 
 /// The tier-4 read: the content id of exactly the bytes read, or `None`
@@ -1290,7 +1392,7 @@ impl Files {
             if here
                 && disk.file_at(&seen.path).is_none()
                 && !disk.incomplete
-                && !disk.has_skipped(&seen)
+                && !disk.is_skipped(&seen.path)
             {
                 vanished.push(Vanished { entry, seen });
             }
@@ -1501,10 +1603,25 @@ impl Files {
                     if nested || plan.claimed_dirs.contains(&(target_index, fold_path(rel))) {
                         continue;
                     }
-                    let at = |suffix: &str| scan.disk.file_at(&format!("{rel}{suffix}"));
-                    let all_named = files.iter().all(|(suffix, _)| at(suffix).is_some());
+                    // A name the walk skipped there (an excluded name, or
+                    // below an excluded folder) is still on disk: it moves
+                    // with its folder.
+                    let disk = &scan.disk;
+                    let all_named = files.iter().all(|(suffix, _)| {
+                        let path = format!("{rel}{suffix}");
+                        disk.file_at(&path).is_some() || disk.is_skipped(&path)
+                    });
                     let any_same = files.iter().any(|(suffix, seen)| {
-                        at(suffix).is_some_and(|file| identity_of(seen, &file.sample))
+                        let path = format!("{rel}{suffix}");
+                        match disk.file_at(&path) {
+                            Some(file) => identity_of(seen, &file.sample),
+                            None => {
+                                disk.is_skipped(&path)
+                                    && disk
+                                        .skipped_sample(&path)
+                                        .is_some_and(|sample| identity_of(seen, &sample))
+                            }
+                        }
                     });
                     if all_named && any_same {
                         found = Some((target_index, rel.clone()));
@@ -2026,10 +2143,18 @@ impl Files {
     /// bytes this device had, or a put of the entry waits.
     fn deletes(&self, scans: &mut [Scan], stirred: &mut bool) -> Result<(), FilesError> {
         let waiting = self.waiting_places()?;
+        let Some(held) = held_where_skipped(scans) else {
+            return Ok(());
+        };
         for scan in scans.iter_mut() {
             let mut ops: Vec<(WireOp, String)> = Vec::new();
             let mut ids: HashSet<String> = HashSet::new();
             for vanished in &scan.vanished {
+                // Still on disk where no walk looks: kept, though no move
+                // can say where.
+                if held.contains(&vanished.seen.inode) {
+                    continue;
+                }
                 let Some(entry) = self
                     .entry(&vanished.entry.id)?
                     .filter(|entry| entry.lifecycle == Lifecycle::Live)

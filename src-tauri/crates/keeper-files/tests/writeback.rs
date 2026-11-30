@@ -2122,3 +2122,199 @@ fn a_file_moved_elsewhere_and_linked_back_is_not_deleted() {
     );
     assert!(deleted(&world, &gone), "the person's own delete still goes");
 }
+
+/// `id`'s name and parent on the server.
+fn placed(world: &World, id: &str) -> (String, String) {
+    let entry = world.server.entry(id).expect("entry");
+    (entry.name, entry.parent_id)
+}
+
+#[test]
+fn a_folder_renamed_with_excluded_files_moves_whole() {
+    let world = World::new();
+    let sub = world.server.mkdir("owner", &world.root, "Sub");
+    let a_txt = world.file(&sub, "a.txt", b"a");
+    let tilde = world.file(&sub, "draft~", b"tilde");
+    let only = world.server.mkdir("owner", &world.root, "Only");
+    let only_tilde = world.file(&only, "only~", b"only");
+    let a = device(&world);
+    fetch_all(&a, &["Sub/a.txt", "Sub/draft~", "Only/only~"]);
+    let mut wb = wb();
+    let _ = settle(&a, &mut wb);
+    let events = world.server.events().len();
+
+    fs::rename(a.path("Sub"), a.path("Sub2")).expect("rename Sub");
+    fs::rename(a.path("Only"), a.path("Only2")).expect("rename Only");
+    let _ = settle(&a, &mut wb);
+    let _ = settle(&a, &mut wb);
+    assert_eq!(
+        destructive_since(&world, events),
+        vec![Operation::Move, Operation::Move],
+        "each folder is one move, nothing deleted"
+    );
+    all_live(
+        &world,
+        &[&sub, &a_txt, &tilde, &only, &only_tilde],
+        "renamed",
+    );
+    assert_eq!(placed(&world, &sub).0, "Sub2");
+    assert_eq!(placed(&world, &only).0, "Only2");
+    assert_eq!(placed(&world, &tilde), ("draft~".to_owned(), sub.clone()));
+    assert_eq!(placed(&world, &only_tilde).1, only);
+}
+
+#[test]
+fn a_folder_renamed_with_an_excluded_folder_moves_whole() {
+    let world = World::new();
+    let proj = world.server.mkdir("owner", &world.root, "Proj");
+    let a_txt = world.file(&proj, "a.txt", b"a");
+    let git = world.server.mkdir("owner", &proj, ".git");
+    let config = world.file(&git, "config", b"[core]");
+    let a = device(&world);
+    fetch_all(&a, &["Proj/a.txt", "Proj/.git/config"]);
+    let mut wb = wb();
+    let _ = settle(&a, &mut wb);
+    let events = world.server.events().len();
+
+    fs::rename(a.path("Proj"), a.path("Proj2")).expect("rename folder");
+    let _ = settle(&a, &mut wb);
+    let _ = settle(&a, &mut wb);
+    assert_eq!(destructive_since(&world, events), vec![Operation::Move]);
+    all_live(
+        &world,
+        &[&proj, &a_txt, &git, &config],
+        "renamed with its .git",
+    );
+    assert_eq!(placed(&world, &proj).0, "Proj2");
+    assert_eq!(placed(&world, &config).1, git);
+    assert_eq!(placed(&world, &git).1, proj);
+}
+
+#[test]
+fn a_file_renamed_to_an_excluded_name_is_not_deleted() {
+    let world = World::new();
+    let plain = world.file(&world.root, "plain.txt", b"plain");
+    let tilde = world.file(&world.root, "draft~", b"tilde");
+    let gone = world.file(&world.root, "gone.txt", b"gone");
+    let a = device(&world);
+    fetch_all(&a, &["plain.txt", "draft~", "gone.txt"]);
+    let mut wb = wb();
+    let _ = settle(&a, &mut wb);
+
+    fs::rename(a.path("plain.txt"), a.path("plain.txt~")).expect("to an excluded name");
+    fs::rename(a.path("draft~"), a.path("draft2~")).expect("between excluded names");
+    fs::remove_file(a.path("gone.txt")).expect("the person deletes one");
+    let _ = settle(&a, &mut wb);
+    let _ = settle(&a, &mut wb);
+    all_live(
+        &world,
+        &[&plain, &tilde],
+        "still on disk under an excluded name",
+    );
+    assert!(deleted(&world, &gone), "the person's own delete still goes");
+}
+
+#[test]
+fn files_moved_into_or_with_an_excluded_folder_are_not_deleted() {
+    let world = World::new();
+    let proj = world.server.mkdir("owner", &world.root, "Proj");
+    let nm = world.server.mkdir("owner", &proj, "node_modules");
+    let x = world.file(&nm, "x.js", b"x");
+    let other = world.server.mkdir("owner", &world.root, "Other");
+    let keep = world.file(&other, "keep.txt", b"k");
+    let docs = world.server.mkdir("owner", &world.root, "docs");
+    let page = world.file(&docs, "page.md", b"page");
+    let note = world.file(&world.root, "note.txt", b"note");
+    let gone = world.file(&world.root, "gone.txt", b"gone");
+    let a = device(&world);
+    fetch_all(
+        &a,
+        &[
+            "Proj/node_modules/x.js",
+            "Other/keep.txt",
+            "docs/page.md",
+            "note.txt",
+            "gone.txt",
+        ],
+    );
+    let mut wb = wb();
+    let _ = settle(&a, &mut wb);
+
+    // The excluded folder itself moves; a file and a folder move into it.
+    fs::rename(a.path("Proj/node_modules"), a.path("Other/node_modules")).expect("move it");
+    fs::rename(a.path("note.txt"), a.path("Other/node_modules/note.txt")).expect("file in");
+    fs::rename(a.path("docs"), a.path("Other/node_modules/docs")).expect("folder in");
+    fs::remove_file(a.path("gone.txt")).expect("the person deletes one");
+    let _ = settle(&a, &mut wb);
+    let _ = settle(&a, &mut wb);
+    all_live(
+        &world,
+        &[&proj, &nm, &x, &other, &keep, &docs, &page, &note],
+        "still on disk below an excluded folder",
+    );
+    assert!(deleted(&world, &gone), "the person's own delete still goes");
+}
+
+#[test]
+fn deletes_and_renames_beside_excluded_items_still_go() {
+    let world = World::new();
+    let proj = world.server.mkdir("owner", &world.root, "Proj");
+    let a_txt = world.file(&proj, "a.txt", b"a");
+    let b_txt = world.file(&proj, "b.txt", b"b");
+    let nm = world.server.mkdir("owner", &proj, "node_modules");
+    let x = world.file(&nm, "x.js", b"x");
+    let tilde = world.file(&proj, "draft~", b"t");
+    let a = device(&world);
+    fetch_all(
+        &a,
+        &[
+            "Proj/a.txt",
+            "Proj/b.txt",
+            "Proj/node_modules/x.js",
+            "Proj/draft~",
+        ],
+    );
+    let mut wb = wb();
+    let _ = settle(&a, &mut wb);
+
+    fs::remove_file(a.path("Proj/a.txt")).expect("delete a");
+    fs::rename(a.path("Proj/b.txt"), a.path("Proj/c.txt")).expect("rename b");
+    fs::remove_file(a.path("Proj/draft~")).expect("delete the excluded one");
+    let _ = settle(&a, &mut wb);
+    let _ = settle(&a, &mut wb);
+    assert!(deleted(&world, &a_txt) && deleted(&world, &tilde));
+    all_live(&world, &[&proj, &b_txt, &nm, &x], "untouched or renamed");
+    assert_eq!(placed(&world, &b_txt).0, "c.txt");
+}
+
+#[test]
+fn a_whole_folder_deleted_with_its_excluded_items_goes() {
+    let world = World::new();
+    let proj = world.server.mkdir("owner", &world.root, "Proj");
+    let a_txt = world.file(&proj, "a.txt", b"a");
+    let nm = world.server.mkdir("owner", &proj, "node_modules");
+    let x = world.file(&nm, "x.js", b"x");
+    let tilde = world.file(&proj, "draft~", b"t");
+    let keep_nm = world.server.mkdir("owner", &world.root, "node_modules");
+    let kept = world.file(&keep_nm, "k.js", b"k");
+    let a = device(&world);
+    fetch_all(
+        &a,
+        &[
+            "Proj/a.txt",
+            "Proj/node_modules/x.js",
+            "Proj/draft~",
+            "node_modules/k.js",
+        ],
+    );
+    let mut wb = wb();
+    let _ = settle(&a, &mut wb);
+
+    fs::remove_dir_all(a.path("Proj")).expect("delete the whole folder");
+    let _ = settle(&a, &mut wb);
+    let _ = settle(&a, &mut wb);
+    for id in [&proj, &a_txt, &nm, &x, &tilde] {
+        assert!(deleted(&world, id), "deleted with its folder: {id}");
+    }
+    all_live(&world, &[&keep_nm, &kept], "another excluded folder stays");
+}
