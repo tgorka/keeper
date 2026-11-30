@@ -109,7 +109,10 @@ interface Reported {
 const NOTHING_REPORTED: Reported = { failure: null, intrinsic: null };
 
 export function MediaViewer({ file, entry }: ViewerProps): React.ReactElement {
-  const source = file.profileId === null ? null : fileAssetUrl(file.profileId, file.relativePath);
+  const source =
+    file.profileId === null
+      ? (file.assetUrl ?? null)
+      : fileAssetUrl(file.profileId, file.relativePath);
   const [reported, setReported] = useState<Reported>(NOTHING_REPORTED);
 
   // A panel retargeted at another file must not inherit the previous one's

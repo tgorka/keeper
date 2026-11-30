@@ -17,15 +17,18 @@ workspace = true
 keeper-files-api = { path = "../keeper-files-api" }
 keeper-ports = { path = "../keeper-ports" }
 keeper-paths = { path = "../keeper-paths" }
+# The discovery record's `files_writes`, mapped onto `readonly::Writes` (118.4).
+keeper-accounts-api = { path = "../keeper-accounts-api" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 hex = { workspace = true }
 thiserror = { workspace = true }
 ulid = { workspace = true }
+# The read-only root's view models reach the webview as generated types (118.4).
+ts-rs = { workspace = true }
 
 [dev-dependencies]
 keeper-testkit = { path = "../keeper-testkit" }
 keeper-replica = { path = "../keeper-replica" }
 tempfile = { workspace = true }
-keeper-accounts-api = { path = "../keeper-accounts-api" }

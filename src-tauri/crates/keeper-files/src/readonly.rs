@@ -7,6 +7,7 @@
 use keeper_files_api::view::{DriveVm, Freshness, RunResult};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use ts_rs::TS;
 
 use crate::{Files, FilesError};
 
@@ -22,11 +23,21 @@ pub enum Writes {
     Open,
 }
 
+impl From<keeper_accounts_api::FilesWrites> for Writes {
+    fn from(writes: keeper_accounts_api::FilesWrites) -> Self {
+        match writes {
+            keeper_accounts_api::FilesWrites::Shadow => Writes::Shadow,
+            keeper_accounts_api::FilesWrites::Open => Writes::Open,
+        }
+    }
+}
+
 /// Whether an entry may be changed here, and why not.
 ///
 /// The pane renders this verdict directly without deciding policy.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
+#[ts(export)]
 pub struct WriteVerdict {
     /// Whether entries in this drive may be changed here.
     pub writable: bool,
@@ -59,8 +70,9 @@ pub fn write_verdict(writes: Option<Writes>) -> WriteVerdict {
 pub const PERIOD_MS: i64 = 24 * 3600 * 1000;
 
 /// Derived freshness state for a shadowed drive.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
+#[ts(export)]
 pub enum FreshnessState {
     /// No import run has been recorded yet.
     Never,
@@ -91,10 +103,12 @@ pub const FAILED_SENTENCE: &str =
 /// a sentence for [`FreshnessState::Never`], [`FreshnessState::Stale`], and
 /// [`FreshnessState::Failed`] (`None` for [`FreshnessState::Current`] and
 /// [`FreshnessState::Updating`]).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
+#[ts(export)]
 pub struct FreshnessVm {
     /// Timestamp of the imported git commit (`last_commit_time_ms`).
+    #[ts(type = "number | null")]
     pub as_of_ms: Option<i64>,
     /// Derived freshness state.
     pub state: FreshnessState,
@@ -208,6 +222,337 @@ impl Files {
                 freshness: freshness.clone(),
             })
             .collect())
+    }
+}
+
+/// Custom URI scheme used to serve read-only drive files to the webview.
+pub const FILE_SCHEME: &str = "keeper-hq-file";
+
+const FILE_HOST: &str = "file";
+
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_decode(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while let Some(&byte) = bytes.get(i) {
+        if byte == b'%' {
+            let hi = hex_value(*bytes.get(i + 1)?)?;
+            let lo = hex_value(*bytes.get(i + 2)?)?;
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(byte);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn starts_with_ignore_ascii_case(value: &str, prefix: &str) -> bool {
+    value
+        .as_bytes()
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
+}
+
+/// Parses a read-only file URL into its validated `(domain, entry_id)` pair.
+///
+/// Accepts `keeper-hq-file://file/<domain>/<entryId>` as well as `http` and
+/// `https` localhost spellings, ignoring any query string or fragment.
+pub fn parse_file_url(raw: &str) -> Option<(String, String)> {
+    let before_fragment = raw.split_once('#').map_or(raw, |(head, _)| head);
+    let clean = before_fragment
+        .split_once('?')
+        .map_or(before_fragment, |(head, _)| head);
+
+    let after_origin = clean
+        .strip_prefix(FILE_SCHEME)
+        .and_then(|rest| rest.strip_prefix("://"))
+        .or_else(|| {
+            clean
+                .strip_prefix("http://")
+                .or_else(|| clean.strip_prefix("https://"))
+                .and_then(|rest| rest.strip_prefix(FILE_SCHEME))
+                .and_then(|rest| rest.strip_prefix(".localhost/"))
+        })?;
+
+    let segments = after_origin
+        .strip_prefix(FILE_HOST)
+        .and_then(|rest| rest.strip_prefix('/'))?;
+
+    let (raw_domain, raw_entry_id) = segments.split_once('/')?;
+    if raw_entry_id.contains('/') {
+        return None;
+    }
+
+    let domain = percent_decode(raw_domain)?;
+    if domain.is_empty()
+        || !domain
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+    {
+        return None;
+    }
+
+    let entry_id = percent_decode(raw_entry_id)?;
+    if entry_id.is_empty()
+        || !entry_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return None;
+    }
+
+    Some((domain, entry_id))
+}
+
+/// Formats the sidebar display label for a read-only drive root.
+#[must_use]
+pub fn root_label(drive: &str) -> String {
+    format!("{drive} · read-only copy")
+}
+
+/// High-level entry kind shown in the read-only file browser.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum ReadOnlyKind {
+    /// Directory entry.
+    Folder,
+    /// Image file entry.
+    Image,
+    /// Video file entry.
+    Video,
+    /// Audio file entry.
+    Audio,
+    /// Generic non-media file entry.
+    File,
+}
+
+/// Maps a stored entry kind and optional media type to a [`ReadOnlyKind`].
+///
+/// Directories map to [`ReadOnlyKind::Folder`]; files are classified by ASCII
+/// case-insensitive `image/`, `video/`, and `audio/` prefixes.
+#[must_use]
+pub fn entry_kind(kind: keeper_files_api::rows::Kind, media_type: Option<&str>) -> ReadOnlyKind {
+    if matches!(kind, keeper_files_api::rows::Kind::Dir) {
+        return ReadOnlyKind::Folder;
+    }
+    let Some(mime) = media_type else {
+        return ReadOnlyKind::File;
+    };
+    if starts_with_ignore_ascii_case(mime, "image/") {
+        ReadOnlyKind::Image
+    } else if starts_with_ignore_ascii_case(mime, "video/") {
+        ReadOnlyKind::Video
+    } else if starts_with_ignore_ascii_case(mime, "audio/") {
+        ReadOnlyKind::Audio
+    } else {
+        ReadOnlyKind::File
+    }
+}
+
+/// Webview view model describing a read-only drive root.
+#[derive(Debug, Clone, PartialEq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ReadOnlyRootVm {
+    /// Domain that owns this drive.
+    pub domain: String,
+    /// Drive name within the domain.
+    pub drive: String,
+    /// Display label for the read-only root.
+    pub label: String,
+    /// Entry identifier of the drive root folder.
+    pub root_id: String,
+    /// Write availability verdict for this drive's domain.
+    pub write: WriteVerdict,
+    /// Replica freshness state and copy for this drive.
+    pub freshness: FreshnessVm,
+}
+
+/// Webview view model describing a single entry inside a read-only folder listing.
+#[derive(Debug, Clone, PartialEq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ReadOnlyEntryVm {
+    /// Stable entry identifier.
+    pub id: String,
+    /// Display name of the entry.
+    pub name: String,
+    /// Path of the entry within its drive.
+    pub path: String,
+    /// High-level entry kind for icon and preview selection.
+    pub kind: ReadOnlyKind,
+    /// File size in bytes when known.
+    #[ts(type = "number | null")]
+    pub size: Option<u64>,
+    /// MIME media type when known.
+    pub media_type: Option<String>,
+    /// Modification timestamp in milliseconds since the Unix epoch when known.
+    #[ts(type = "number | null")]
+    pub mtime_ms: Option<i64>,
+}
+
+/// Webview view model describing a listed folder inside a read-only drive.
+#[derive(Debug, Clone, PartialEq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ReadOnlyListingVm {
+    /// Domain that owns this drive.
+    pub domain: String,
+    /// Drive name within the domain.
+    pub drive: String,
+    /// Display label for the read-only root.
+    pub label: String,
+    /// Canonical path of the listed folder within the drive.
+    pub path: String,
+    /// Entries contained in the listed folder.
+    pub entries: Vec<ReadOnlyEntryVm>,
+    /// Write availability verdict for this drive's domain.
+    pub write: WriteVerdict,
+}
+
+impl Files {
+    /// Builds read-only root view models for every drive in this domain when writes are not open.
+    ///
+    /// Returns an empty list immediately when `writes` is `Some(Writes::Open)` or
+    /// when the local replica holds no drives.
+    ///
+    /// # Errors
+    ///
+    /// Returns any [`FilesError`] raised while reading drives or replica freshness.
+    pub fn read_only_root_vms(
+        &self,
+        writes: Option<Writes>,
+        now_ms: i64,
+    ) -> Result<Vec<ReadOnlyRootVm>, FilesError> {
+        if writes == Some(Writes::Open) {
+            return Ok(Vec::new());
+        }
+        let drives = self.drives()?;
+        if drives.is_empty() {
+            return Ok(Vec::new());
+        }
+        let write = write_verdict(writes);
+        let freshness = freshness_vm(&self.freshness()?, now_ms);
+        let domain = &self.at().domain;
+        Ok(drives
+            .into_iter()
+            .map(|drive| {
+                let label = root_label(&drive.name);
+                ReadOnlyRootVm {
+                    domain: domain.clone(),
+                    drive: drive.name,
+                    label,
+                    root_id: drive.root_id,
+                    write: write.clone(),
+                    freshness: freshness.clone(),
+                }
+            })
+            .collect())
+    }
+
+    /// Lists a folder in a read-only drive and projects its entries for the webview.
+    ///
+    /// # Errors
+    ///
+    /// Returns any [`FilesError`] raised while listing the requested path.
+    pub fn read_only_listing(
+        &self,
+        writes: Option<Writes>,
+        drive: &str,
+        path: &str,
+    ) -> Result<ReadOnlyListingVm, FilesError> {
+        let target = crate::Target::Path {
+            drive: drive.to_owned(),
+            path: path.to_owned(),
+        };
+        let listing = self.list(&target)?;
+        let entries = listing
+            .entries
+            .into_iter()
+            .map(|listed| {
+                let entry = listed.entry;
+                let kind = entry_kind(entry.kind, entry.media_type.as_deref());
+                ReadOnlyEntryVm {
+                    id: entry.id,
+                    name: entry.name,
+                    path: listed.path,
+                    kind,
+                    size: entry.size,
+                    media_type: entry.media_type,
+                    mtime_ms: entry.mtime_ms,
+                }
+            })
+            .collect();
+        Ok(ReadOnlyListingVm {
+            domain: self.at().domain.clone(),
+            drive: drive.to_owned(),
+            label: root_label(drive),
+            path: listing.folder.path,
+            entries,
+            write: write_verdict(writes),
+        })
+    }
+}
+
+/// A body of a read-only root the device cache already holds, as `keeper-hq-file://` serves it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CachedFile {
+    /// Path to the cached body file on disk.
+    pub file: std::path::PathBuf,
+    /// Media type recorded for the entry, if present.
+    pub media_type: Option<String>,
+}
+
+impl Files {
+    /// Locate a cached body for a file entry without hashing or fetching it.
+    ///
+    /// The body's SHA-256 was checked when [`Files::get`] filled the cache (the
+    /// transfer verifies before its rename), so a request that only reads a range
+    /// does not read the whole body again. A body that is absent or of another
+    /// length is not served, and nothing is fetched.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilesError::NotFound`] if `domain` does not match this root's
+    /// domain or `entry_id` does not resolve to a live entry,
+    /// [`FilesError::NotAFile`] if the entry is not a file, [`FilesError::Row`]
+    /// if the file entry is missing its content metadata, or
+    /// [`FilesError::Offline`] if the cached body is absent or its length does
+    /// not match.
+    pub fn cached_file(&self, domain: &str, entry_id: &str) -> Result<CachedFile, FilesError> {
+        if self.at().domain != domain {
+            return Err(FilesError::NotFound(format!("entry {entry_id}")));
+        }
+
+        let entry = self.resolve(&crate::Target::Entry(entry_id.to_owned()))?;
+        if entry.kind != keeper_files_api::rows::Kind::File {
+            return Err(FilesError::NotAFile(entry.id));
+        }
+
+        let (Some(content_id), Some(size)) = (entry.content_id.as_deref(), entry.size) else {
+            return Err(FilesError::Row(format!("file {} has no content", entry.id)));
+        };
+
+        let path = self.cache().path(content_id)?;
+        match std::fs::metadata(&path) {
+            Ok(meta) if meta.is_file() && meta.len() == size => Ok(CachedFile {
+                file: path,
+                media_type: entry.media_type,
+            }),
+            _ => Err(FilesError::Offline(format!("{content_id} is not cached"))),
+        }
     }
 }
 
@@ -407,5 +752,119 @@ mod tests {
             }),
         };
         assert_eq!(freshness_vm(&without_commit, NOW_MS).as_of_ms, None);
+    }
+}
+
+#[cfg(test)]
+mod url_tests {
+    use super::*;
+    use keeper_files_api::rows::Kind;
+
+    #[test]
+    fn parses_supported_url_spellings() {
+        let expected = Some(("tgdrive".to_owned(), "01JENTRY".to_owned()));
+        assert_eq!(
+            parse_file_url("keeper-hq-file://file/tgdrive/01JENTRY"),
+            expected
+        );
+        assert_eq!(
+            parse_file_url("http://keeper-hq-file.localhost/file/tgdrive/01JENTRY"),
+            expected
+        );
+        assert_eq!(
+            parse_file_url("https://keeper-hq-file.localhost/file/tgdrive/01JENTRY"),
+            expected
+        );
+    }
+
+    #[test]
+    fn ignores_query_and_fragment() {
+        let expected = Some(("tgdrive".to_owned(), "01JENTRY".to_owned()));
+        assert_eq!(
+            parse_file_url("keeper-hq-file://file/tgdrive/01JENTRY?v=1#top"),
+            expected
+        );
+        assert_eq!(
+            parse_file_url("http://keeper-hq-file.localhost/file/tgdrive/01JENTRY#sec?ignored"),
+            expected
+        );
+        assert_eq!(
+            parse_file_url("https://keeper-hq-file.localhost/file/tgdrive/01JENTRY?download=1"),
+            expected
+        );
+    }
+
+    #[test]
+    fn decodes_percent_encoded_segments() {
+        assert_eq!(
+            parse_file_url("keeper-hq-file://file/tg%64rive/01JENTRY"),
+            Some(("tgdrive".to_owned(), "01JENTRY".to_owned()))
+        );
+        assert_eq!(
+            parse_file_url("keeper-hq-file://file/tgdrive/01J%2DENTRY%5F1"),
+            Some(("tgdrive".to_owned(), "01J-ENTRY_1".to_owned()))
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_urls() {
+        assert_eq!(parse_file_url("keeper-file://file/a/b"), None);
+        assert_eq!(parse_file_url("keeper-hq-file://blob/a/b"), None);
+        assert_eq!(
+            parse_file_url("http://keeper-hq-file.localhost/blob/a/b"),
+            None
+        );
+        assert_eq!(
+            parse_file_url("keeper-hq-file://file/tgdrive/01JENTRY/extra"),
+            None
+        );
+        assert_eq!(parse_file_url("keeper-hq-file://file//01JENTRY"), None);
+        assert_eq!(parse_file_url("keeper-hq-file://file/tgdrive/"), None);
+        assert_eq!(
+            parse_file_url("keeper-hq-file://file/TgDrive/01JENTRY"),
+            None
+        );
+        assert_eq!(
+            parse_file_url("keeper-hq-file://file/tg%2Fdrive/01JENTRY"),
+            None
+        );
+        assert_eq!(
+            parse_file_url("keeper-hq-file://file/tgdrive/01JENTRY.png"),
+            None
+        );
+        assert_eq!(parse_file_url("keeper-hq-file://file/tg%zz/01JENTRY"), None);
+        assert_eq!(parse_file_url("keeper-hq-file://file/tgdrive/01J%zz"), None);
+        assert_eq!(parse_file_url("keeper-hq-file://file/tgdrive/01J%2"), None);
+    }
+
+    #[test]
+    fn classifies_entry_kinds() {
+        assert_eq!(entry_kind(Kind::Dir, None), ReadOnlyKind::Folder);
+        assert_eq!(
+            entry_kind(Kind::Dir, Some("image/jpeg")),
+            ReadOnlyKind::Folder
+        );
+        assert_eq!(
+            entry_kind(Kind::File, Some("image/jpeg")),
+            ReadOnlyKind::Image
+        );
+        assert_eq!(
+            entry_kind(Kind::File, Some("VIDEO/MP4")),
+            ReadOnlyKind::Video
+        );
+        assert_eq!(
+            entry_kind(Kind::File, Some("audio/mpeg")),
+            ReadOnlyKind::Audio
+        );
+        assert_eq!(
+            entry_kind(Kind::File, Some("application/pdf")),
+            ReadOnlyKind::File
+        );
+        assert_eq!(entry_kind(Kind::File, None), ReadOnlyKind::File);
+    }
+
+    #[test]
+    fn formats_root_label() {
+        assert_eq!(root_label("tgdrive"), "tgdrive · read-only copy");
     }
 }

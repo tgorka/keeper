@@ -559,6 +559,24 @@ export function DocumentView({ file, entry, vm, pdfSrc }: DocumentViewProps): Re
  * none of the rendering.
  */
 export function DocumentViewer({ file, entry }: ViewerProps): React.ReactElement {
+  // A read-only root's PDF (story 118.4) has no profile to parse it through;
+  // its pages are drawn from the URL the surface was handed, with no facts.
+  if (file.profileId === null && file.assetUrl && entry.format === "pdf") {
+    return (
+      <section
+        data-testid={DOCUMENT_VIEWER_TESTID}
+        data-format="pdf"
+        aria-label={file.name}
+        className="flex h-full min-h-0 flex-col"
+      >
+        <PdfBody src={file.assetUrl} pageCount={null} />
+      </section>
+    );
+  }
+  return <ProfileDocumentViewer file={file} entry={entry} />;
+}
+
+function ProfileDocumentViewer({ file, entry }: ViewerProps): React.ReactElement {
   const { vm, error, loading } = useDocumentFile({
     profileId: file.profileId,
     subpath: file.relativePath,

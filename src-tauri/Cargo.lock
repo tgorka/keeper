@@ -4660,6 +4660,7 @@ dependencies = [
  "keeper-agent",
  "keeper-app-api",
  "keeper-core",
+ "keeper-files",
  "keeper-graph",
  "keeper-paths",
  "keeper-ports",
@@ -4870,6 +4871,7 @@ dependencies = [
  "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.21",
+ "ts-rs",
  "ulid 1.2.1",
 ]
 

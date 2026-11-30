@@ -5,6 +5,8 @@ import type {
   FilesEntrySyncVm,
   FilesEntryVm,
   FilesListingVm,
+  ReadOnlyListingVm,
+  ReadOnlyRootVm,
   SyncOutcomeVm,
   SyncProfileVm,
   TextFileVm,
@@ -39,6 +41,14 @@ const syncReadText = vi.fn(async (_id: string, _subpath: string): Promise<TextFi
 });
 const shareOut = vi.fn(async (_id: string, _subpath: string): Promise<void> => {});
 const revealPath = vi.fn(async (_path: string): Promise<void> => {});
+// A fenced drive's read-only root (118.4): none unless a test seeds one.
+const filesReadonlyRoots = vi.fn(async (): Promise<ReadOnlyRootVm[]> => []);
+const filesReadonlyList = vi.fn(
+  async (_domain: string, _drive: string, _path: string): Promise<ReadOnlyListingVm> => {
+    throw new Error("unseeded");
+  },
+);
+const filesReadonlyGet = vi.fn(async (_domain: string, _entryId: string): Promise<void> => {});
 /** A read that never answers, for the voice surfaces the shell mounts (AD-179). */
 const pending = new Promise<never>(() => {});
 vi.mock("@/lib/ipc/client", async (importOriginal) => {
@@ -52,6 +62,10 @@ vi.mock("@/lib/ipc/client", async (importOriginal) => {
     syncReadText: (id: string, subpath: string) => syncReadText(id, subpath),
     shareOut: (id: string, subpath: string) => shareOut(id, subpath),
     revealPath: (path: string) => revealPath(path),
+    filesReadonlyRoots: () => filesReadonlyRoots(),
+    filesReadonlyList: (domain: string, drive: string, path: string) =>
+      filesReadonlyList(domain, drive, path),
+    filesReadonlyGet: (domain: string, entryId: string) => filesReadonlyGet(domain, entryId),
     // What the rest of the stack reads on mount, stubbed so the shell never
     // touches Tauri: the Inbox subscription, the drawer's settings dialog, the
     // search surface, the voice band.
@@ -90,6 +104,7 @@ import {
   FILES_PHONE_PROFILES_SLOT,
   FILES_PHONE_PULL_TESTID,
   FILES_PHONE_PULL_THRESHOLD_PX,
+  FILES_PHONE_READ_ONLY_ROW_TESTID,
   FILES_PHONE_ROW_TESTID,
   FILES_PHONE_SHARE_LABEL,
   FILES_PHONE_STATUS_TESTID,
@@ -274,6 +289,11 @@ beforeEach(() => {
   shareOut.mockResolvedValue(undefined);
   revealPath.mockReset();
   revealPath.mockResolvedValue(undefined);
+  filesReadonlyRoots.mockReset();
+  filesReadonlyRoots.mockResolvedValue([]);
+  filesReadonlyList.mockReset();
+  filesReadonlyGet.mockReset();
+  filesReadonlyGet.mockResolvedValue(undefined);
 });
 
 afterEach(() => {
@@ -611,5 +631,90 @@ describe("Files on the phone — the pane", () => {
       await screen.findByText("tgdrive is not on this phone yet; it clones on the next sync."),
     ).toBeInTheDocument();
     expect(screen.queryByText(/empty/)).toBeNull();
+  });
+});
+
+describe("Files on the phone — a fenced drive's read-only root (118.4, AC6)", () => {
+  const REASON =
+    "This drive is a read-only copy of its git repository. Change it in the git-synced folder; the copy follows on its next update.";
+  const WRITE = { writable: false, reason: REASON };
+  const ROOT: ReadOnlyRootVm = {
+    domain: "fixture",
+    drive: "docs",
+    label: "docs · read-only copy",
+    rootId: "r-root",
+    write: WRITE,
+    freshness: { asOfMs: 1_764_000_000_000, state: "current", sentence: null },
+  };
+  const TREE: Record<string, ReadOnlyListingVm["entries"]> = {
+    "": [
+      {
+        id: "e-dir",
+        name: "Photos",
+        path: "Photos",
+        kind: "folder",
+        size: null,
+        mediaType: null,
+        mtimeMs: null,
+      },
+    ],
+    Photos: [
+      {
+        id: "e-beach",
+        name: "beach.jpg",
+        path: "Photos/beach.jpg",
+        kind: "image",
+        size: 2048,
+        mediaType: "image/jpeg",
+        mtimeMs: 1_764_000_000_000,
+      },
+    ],
+  };
+
+  function seedRoot() {
+    filesReadonlyRoots.mockResolvedValue([ROOT]);
+    filesReadonlyList.mockImplementation(async (domain, drive, path) => ({
+      domain,
+      drive,
+      label: ROOT.label,
+      path,
+      entries: TREE[path] ?? [],
+      write: WRITE,
+    }));
+  }
+
+  it("lists the root beside the folders, lists a folder and opens one file, with no write control", async () => {
+    capabilitiesStore.getState().applySnapshot(PHONE);
+    seedRoot();
+    render(<FilesPhonePane />);
+    fireEvent.click(await screen.findByTestId(`${FILES_PHONE_READ_ONLY_ROW_TESTID}-fixture-docs`));
+    expect(await screen.findByRole("heading", { name: ROOT.label })).toBeInTheDocument();
+    expect(screen.getByText(REASON)).toBeInTheDocument();
+    fireEvent.click(await screen.findByTestId("files-read-only-row-e-dir"));
+    expect(filesReadonlyList).toHaveBeenLastCalledWith("fixture", "docs", "Photos");
+    fireEvent.click(await screen.findByTestId("files-read-only-row-e-beach"));
+    expect(filesReadonlyGet).toHaveBeenCalledWith("fixture", "e-beach");
+    const viewer = await screen.findByTestId("files-read-only-viewer");
+    expect(within(viewer).getByRole("img")).toHaveAttribute(
+      "src",
+      "keeper-hq-file://file/fixture/e-beach",
+    );
+    expect(
+      screen.queryByRole("button", { name: /rename|move|delete|upload|save|new|create|edit/i }),
+    ).toBeNull();
+    expect(syncBrowse).not.toHaveBeenCalled();
+    // Back from the root is the list of folders.
+    fireEvent.click(screen.getByRole("button", { name: `Back to ${FILES_PANE_TITLE}` }));
+    expect(
+      await screen.findByTestId(`${FILES_PHONE_READ_ONLY_ROW_TESTID}-fixture-docs`),
+    ).toBeInTheDocument();
+  });
+
+  it("shows no read-only row when this device holds no fenced domain", async () => {
+    capabilitiesStore.getState().applySnapshot(PHONE);
+    render(<FilesPhonePane />);
+    expect(await screen.findByText(FILES_NO_PROFILES_SENTENCE)).toBeInTheDocument();
+    await waitFor(() => expect(filesReadonlyRoots).toHaveBeenCalled());
+    expect(screen.queryByTestId(`${FILES_PHONE_READ_ONLY_ROW_TESTID}-fixture-docs`)).toBeNull();
   });
 });

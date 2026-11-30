@@ -1,0 +1,290 @@
+/**
+ * Story 118.4: read-only root UI for a drive whose domain is shadowed (`files_writes: shadow`).
+ *
+ * Rust decides every label, write verdict, reason, and freshness sentence; this module renders
+ * them verbatim and composes nothing beyond the local "As of" timestamp. No write control exists
+ * anywhere in this tree. Files open through `keeper-hq-file://` URLs served from the device cache
+ * after `filesReadonlyGet` brings the bytes down.
+ */
+
+import { ChevronLeft, Lock, X } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { Button } from "@/components/ui/button";
+import { logFailure } from "@/lib/failure";
+import { filesReadonlyGet, filesReadonlyList, filesReadonlyRoots } from "@/lib/ipc/client";
+import type { ReadOnlyEntryVm } from "@/lib/ipc/gen/ReadOnlyEntryVm";
+import type { ReadOnlyListingVm } from "@/lib/ipc/gen/ReadOnlyListingVm";
+import type { ReadOnlyRootVm } from "@/lib/ipc/gen/ReadOnlyRootVm";
+import { syncErrorMessage } from "@/lib/stores/sync";
+import { readOnlyFileUrl, VIEWER_ICON, type ViewerFile, viewerComponentFor } from "@/lib/viewers";
+
+export const READ_ONLY_BADGE = "Read-only";
+export const READ_ONLY_ROOTS_SLOT = "files-read-only-roots";
+export const READ_ONLY_ROW_TESTID = "files-read-only-row";
+export const READ_ONLY_UP_LABEL = "Up one folder";
+export const READ_ONLY_CLOSE_LABEL = "Close file";
+export const READ_ONLY_OPENING_SENTENCE = "Bringing the file to this device…";
+export const READ_ONLY_EMPTY_SENTENCE = "This folder is empty.";
+
+type WriteVerdictLike = {
+  writable: boolean;
+  reason: string | null;
+};
+
+export function readOnlyAsOfText(asOfMs: number | null): string | null {
+  if (asOfMs === null) return null;
+  const formatted = new Date(asOfMs).toLocaleString(undefined, {
+    dateStyle: "medium",
+    timeStyle: "short",
+  });
+  return `As of ${formatted}`;
+}
+
+export function readOnlyViewerFile(
+  root: ReadOnlyRootVm,
+  entry: ReadOnlyEntryVm,
+  write: WriteVerdictLike,
+): ViewerFile {
+  return {
+    name: entry.name,
+    kind: entry.kind,
+    relativePath: entry.path,
+    profileId: null,
+    absolutePath: null,
+    sizeLabel: null,
+    openWith: null,
+    writeCaveat: null,
+    writeCaveatShort: null,
+    writeRefusal: write.writable ? null : write.reason,
+    assetUrl: readOnlyFileUrl(root.domain, entry.id),
+  };
+}
+
+export function useReadOnlyRoots(): ReadOnlyRootVm[] | null {
+  const [roots, setRoots] = useState<ReadOnlyRootVm[] | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    filesReadonlyRoots().then(
+      (list) => {
+        if (!cancelled) setRoots(list);
+      },
+      (raw: unknown) => {
+        if (cancelled) return;
+        logFailure("files.readOnlyRoots")(raw);
+        setRoots([]);
+      },
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  return roots;
+}
+
+function parentPath(currentPath: string): string {
+  const slash = currentPath.lastIndexOf("/");
+  return slash <= 0 ? "" : currentPath.slice(0, slash);
+}
+
+function iconForKind(kind: ReadOnlyEntryVm["kind"]) {
+  switch (kind) {
+    case "folder":
+      return VIEWER_ICON.folder;
+    case "image":
+      return VIEWER_ICON["file-image"];
+    case "video":
+      return VIEWER_ICON["file-video"];
+    case "audio":
+      return VIEWER_ICON["file-audio"];
+    case "file":
+      return VIEWER_ICON["file-question"];
+  }
+}
+
+export function ReadOnlyRootSummary({ root }: { root: ReadOnlyRootVm }) {
+  const asOf = readOnlyAsOfText(root.freshness.asOfMs);
+
+  return (
+    <div data-testid="files-read-only-summary" className="flex flex-col gap-1 px-3 py-2">
+      <div className="flex flex-wrap items-center gap-2">
+        <span className="text-sm font-medium">{root.label}</span>
+        <span className="inline-flex items-center gap-1 text-xs text-muted-foreground">
+          <Lock className="size-3" aria-hidden="true" />
+          {READ_ONLY_BADGE}
+        </span>
+      </div>
+      {asOf !== null && <p className="text-xs text-muted-foreground">{asOf}</p>}
+      {root.freshness.sentence !== null && (
+        <p role="status" className="text-sm text-muted-foreground">
+          {root.freshness.sentence}
+        </p>
+      )}
+      {root.write.reason !== null && (
+        <p className="text-sm text-muted-foreground">{root.write.reason}</p>
+      )}
+    </div>
+  );
+}
+
+function ReadOnlyViewer({
+  root,
+  entry,
+  write,
+}: {
+  root: ReadOnlyRootVm;
+  entry: ReadOnlyEntryVm;
+  write: WriteVerdictLike;
+}) {
+  const file = readOnlyViewerFile(root, entry, write);
+  const { Component, entry: viewerEntry } = viewerComponentFor(file);
+  return (
+    <div data-testid="files-read-only-viewer" className="flex min-h-0 flex-1 flex-col">
+      <Component file={file} entry={viewerEntry} />
+    </div>
+  );
+}
+
+export function ReadOnlyRootBrowser({ root }: { root: ReadOnlyRootVm }) {
+  const [path, setPath] = useState("");
+  const [listing, setListing] = useState<ReadOnlyListingVm | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [opening, setOpening] = useState<string | null>(null);
+  const [open, setOpen] = useState<ReadOnlyEntryVm | null>(null);
+  const listTokenRef = useRef(0);
+  const openTokenRef = useRef(0);
+
+  useEffect(() => {
+    const token = ++listTokenRef.current;
+    setNotice(null);
+    filesReadonlyList(root.domain, root.drive, path).then(
+      (result) => {
+        if (listTokenRef.current !== token) return;
+        setListing(result);
+      },
+      (raw: unknown) => {
+        if (listTokenRef.current !== token) return;
+        logFailure("files.readOnlyList")(raw);
+        setNotice(syncErrorMessage(raw));
+      },
+    );
+    return () => {
+      listTokenRef.current += 1;
+    };
+  }, [root.domain, root.drive, path]);
+
+  useEffect(() => {
+    return () => {
+      openTokenRef.current += 1;
+    };
+  }, []);
+
+  async function handleOpenFile(entry: ReadOnlyEntryVm): Promise<void> {
+    const token = ++openTokenRef.current;
+    setNotice(null);
+    setOpening(entry.id);
+    try {
+      await filesReadonlyGet(root.domain, entry.id);
+      if (openTokenRef.current !== token) return;
+      setOpen(entry);
+    } catch (raw: unknown) {
+      if (openTokenRef.current !== token) return;
+      logFailure("files.readOnlyGet")(raw);
+      setNotice(syncErrorMessage(raw));
+    } finally {
+      if (openTokenRef.current === token) {
+        setOpening(null);
+      }
+    }
+  }
+
+  return (
+    <section aria-label={root.label} className="flex min-h-0 flex-1 flex-col gap-2">
+      <ReadOnlyRootSummary root={root} />
+      {notice !== null && (
+        <p role="alert" className="px-3 py-2 text-sm text-destructive">
+          {notice}
+        </p>
+      )}
+      {open !== null ? (
+        <div className="flex min-h-0 flex-1 flex-col gap-2">
+          <div className="px-3">
+            <Button type="button" variant="outline" size="sm" onClick={() => setOpen(null)}>
+              <X className="size-4" aria-hidden="true" />
+              {READ_ONLY_CLOSE_LABEL}
+            </Button>
+          </div>
+          <ReadOnlyViewer root={root} entry={open} write={listing?.write ?? root.write} />
+        </div>
+      ) : (
+        <div className="flex flex-col gap-1">
+          {path !== "" && (
+            <div className="px-3">
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                onClick={() => {
+                  openTokenRef.current += 1;
+                  setOpening(null);
+                  setPath(listing ? parentPath(listing.path) : "");
+                }}
+              >
+                <ChevronLeft className="size-4" aria-hidden="true" />
+                {READ_ONLY_UP_LABEL}
+              </Button>
+            </div>
+          )}
+          {opening !== null && (
+            <p role="status" className="px-3 py-2 text-sm text-muted-foreground">
+              {READ_ONLY_OPENING_SENTENCE}
+            </p>
+          )}
+          {listing !== null && listing.entries.length === 0 && (
+            <p className="px-3 py-2 text-sm text-muted-foreground">{READ_ONLY_EMPTY_SENTENCE}</p>
+          )}
+          {listing !== null && listing.entries.length > 0 && (
+            <ul className="flex flex-col">
+              {listing.entries.map((entry) => {
+                const Icon = iconForKind(entry.kind);
+                return (
+                  <li key={entry.id}>
+                    <button
+                      type="button"
+                      data-testid={`${READ_ONLY_ROW_TESTID}-${entry.id}`}
+                      className="flex min-h-11 w-full items-center gap-2 px-3 py-2 text-sm"
+                      onClick={() => {
+                        if (entry.kind === "folder") {
+                          openTokenRef.current += 1;
+                          setOpening(null);
+                          setPath(entry.path);
+                        } else {
+                          void handleOpenFile(entry);
+                        }
+                      }}
+                    >
+                      <Icon className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+                      <span className="truncate">{entry.name}</span>
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+        </div>
+      )}
+    </section>
+  );
+}
+
+export function ReadOnlyRootsSection({ roots }: { roots: ReadOnlyRootVm[] }) {
+  if (roots.length === 0) return null;
+  return (
+    <div data-slot={READ_ONLY_ROOTS_SLOT} className="flex flex-col gap-4">
+      {roots.map((root) => (
+        <ReadOnlyRootBrowser key={`${root.domain}/${root.drive}`} root={root} />
+      ))}
+    </div>
+  );
+}

@@ -354,6 +354,15 @@ export interface ViewerFile extends ViewerSubject {
    * note embed, a file outside every profile.
    */
   readonly writeRefusal: string | null;
+  /**
+   * The URL a file outside every profile is served at, or absent/`null` when
+   * the surface has none (story 118.4). A read-only root's file has no
+   * profile; its bytes come from the domain's files cache over
+   * `keeper-hq-file://`, composed by `readOnlyFileUrl` from the domain and
+   * the entry id Rust listed — never a path. A media viewer and a PDF mount
+   * it as they mount a `keeper-file://` URL.
+   */
+  readonly assetUrl?: string | null;
 }
 
 /**

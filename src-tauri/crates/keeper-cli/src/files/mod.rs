@@ -27,6 +27,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use keeper_files::readonly::Writes;
 use keeper_files::{Files, FilesError, Layout, PutOutcome, PutReport, Target};
 use keeper_ports::transfer::ScopedFileTransfer;
 use keeper_ports::{Link, LinkState, ReplicaError, ReplicaSpec, Source, StoreSlot};
@@ -73,6 +74,30 @@ pub struct Args {
     pub(crate) command: Command,
 }
 
+/// A domain's `files_writes`, as discovery names it.
+#[derive(clap::ValueEnum, Clone, Copy, Debug)]
+pub(crate) enum FilesWritesArg {
+    Shadow,
+    Open,
+}
+
+impl From<FilesWritesArg> for Writes {
+    fn from(arg: FilesWritesArg) -> Self {
+        match arg {
+            FilesWritesArg::Shadow => Writes::Shadow,
+            FilesWritesArg::Open => Writes::Open,
+        }
+    }
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|elapsed| i64::try_from(elapsed.as_millis()).ok())
+        .unwrap_or_default()
+}
+
 /// A drive and a path in it, or an entry by id.
 #[derive(clap::Args, Clone, Debug)]
 pub(crate) struct Where {
@@ -110,10 +135,16 @@ pub(crate) struct ProposeFlags {
 pub(crate) enum Command {
     /// The domain's drives and their root entry ids.
     Drives,
-    /// A folder's entries, from the replica.
+    /// A folder's entries, from the replica; with no drive or entry named,
+    /// the domain's read-only roots (118.4), one per drive, while its
+    /// discovery record does not read `open`.
     Ls {
         #[command(flatten)]
         at: Where,
+        /// The domain's `files_writes` as discovery names it; unknown is
+        /// treated as fenced.
+        #[arg(long, value_enum)]
+        files_writes: Option<FilesWritesArg>,
     },
     /// A file into the cache (fetched only when not cached), and to `--out`.
     Get {
@@ -462,7 +493,19 @@ pub(crate) fn answer(files: &Files, command: &Command) -> Result<Value, Value> {
         Command::Drives => Ok(json!({
             "drives": files.drives().map_err(|e| files_failure(&e))?,
         })),
-        Command::Ls { at } => {
+        Command::Ls { at, files_writes } if at.drive.is_none() && at.entry.is_none() => {
+            if at.path.is_some() {
+                return Err(failure(
+                    "usage",
+                    "name --drive <drive> [path], or --entry <id> alone",
+                ));
+            }
+            let roots = files
+                .read_only_root_vms(files_writes.map(Writes::from), now_ms())
+                .map_err(|e| files_failure(&e))?;
+            Ok(json!({ "read_only_roots": roots }))
+        }
+        Command::Ls { at, .. } => {
             let listing = files.list(&at.target()?).map_err(|e| files_failure(&e))?;
             Ok(json!({"folder": listing.folder, "entries": listing.entries}))
         }
