@@ -1114,3 +1114,54 @@ fn a_conflict_copy_past_ordinal_32_takes_the_shared_rule_next_free_name() {
         other => panic!("expected ConflictCopy, got {other:?}"),
     }
 }
+
+/// 118.4: a shadowed domain's drives are read-only roots, each carrying the
+/// verdict every entry shows and the freshness `files.freshness` reports;
+/// an open domain has none.
+#[test]
+fn a_shadowed_domain_lists_its_drives_as_read_only_roots_with_their_freshness() {
+    use keeper_files::readonly::{FreshnessState, Writes, PERIOD_MS, SHADOW_REASON};
+    let world = World::new();
+    let now = 1_800_000_000_000_i64;
+    world.server.set_freshness(json!({
+        "last_commit_time_ms": 1_700_000_000_000_i64,
+        "last_run": {
+            "started_at_ms": now - 3 * PERIOD_MS,
+            "ended_at_ms": now - 3 * PERIOD_MS + 60_000,
+            "result": "ok",
+        },
+    }));
+    let dev = device(&world, "ana", "ana.1");
+
+    let roots = dev
+        .files
+        .read_only_roots(Some(Writes::Shadow), now)
+        .expect("read-only roots");
+    assert_eq!(roots.len(), 1);
+    assert_eq!(roots[0].drive.root_id, world.root);
+    assert!(!roots[0].write.writable);
+    assert_eq!(roots[0].write.reason.as_deref(), Some(SHADOW_REASON));
+    assert_eq!(roots[0].freshness.as_of_ms, Some(1_700_000_000_000));
+    assert_eq!(roots[0].freshness.state, FreshnessState::Stale);
+
+    // Unknown (`None`) is closed, as `shadow`; `open` has no read-only root.
+    assert_eq!(
+        dev.files.read_only_roots(None, now).expect("roots").len(),
+        1
+    );
+    assert!(dev
+        .files
+        .read_only_roots(Some(Writes::Open), now)
+        .expect("roots")
+        .is_empty());
+
+    world.server.set_freshness(json!({
+        "last_commit_time_ms": 1_700_000_000_000_i64,
+        "last_run": { "started_at_ms": now - 1_000, "ended_at_ms": now, "result": "failed" },
+    }));
+    let failed = dev
+        .files
+        .read_only_roots(Some(Writes::Shadow), now)
+        .expect("roots");
+    assert_eq!(failed[0].freshness.state, FreshnessState::Failed);
+}
