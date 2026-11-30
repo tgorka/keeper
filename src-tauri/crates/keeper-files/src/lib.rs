@@ -43,6 +43,7 @@
 pub mod cache;
 mod command;
 mod fetch;
+mod folder;
 pub mod graph;
 pub mod local;
 pub mod log;
@@ -52,6 +53,8 @@ pub mod readonly;
 pub mod review;
 pub mod tree;
 pub mod writeback;
+#[cfg(test)]
+mod writeback_seam_tests;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -235,7 +238,9 @@ pub struct Files {
     local: LocalStore,
     probes: Probes,
     locks: Arc<LayoutLocks>,
-    force_unproven: bool,
+    /// This crate's tests' hooks into a write-back pass (never in a build).
+    #[cfg(test)]
+    pub(crate) seam: writeback::Seam,
 }
 
 impl Files {
@@ -264,7 +269,8 @@ impl Files {
             receipt_wait: Duration::from_secs(10),
             probes: Probes::default(),
             locks: layout_locks(&layout.local_db),
-            force_unproven: false,
+            #[cfg(test)]
+            seam: writeback::Seam::default(),
         })
     }
 
@@ -281,14 +287,6 @@ impl Files {
     #[must_use]
     pub fn with_receipt_wait(mut self, wait: Duration) -> Self {
         self.receipt_wait = wait;
-        self
-    }
-
-    /// Treat every drive folder as an unproven volume (tests only).
-    #[doc(hidden)]
-    #[must_use]
-    pub fn with_unproven_volumes(mut self, unproven: bool) -> Self {
-        self.force_unproven = unproven;
         self
     }
 

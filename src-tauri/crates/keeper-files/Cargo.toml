@@ -38,6 +38,12 @@ fs4 = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 
+# Write-back (119.2): a drive folder is checked and walked through one open
+# directory handle (`openat`/`fstatat`), so a folder replaced at its path
+# between the check and the walk is not the one walked.
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true }
+
 [dev-dependencies]
 keeper-testkit = { path = "../keeper-testkit" }
 keeper-replica = { path = "../keeper-replica" }

@@ -258,7 +258,7 @@ impl LocalStore {
         }
         for prefix in [
             format!("volume:{}:{}:", self.server, self.domain),
-            format!("folder_id:{}:{}:", self.server, self.domain),
+            format!("folder_gen:{}:{}:", self.server, self.domain),
         ] {
             tx.execute(
                 "DELETE FROM meta WHERE substr(key, 1, length(?1)) = ?1",
@@ -310,32 +310,38 @@ impl LocalStore {
         rows.collect::<Result<Vec<_>, _>>().map_err(db_err)
     }
 
-    /// Insert or replace `seen`'s row.
+    /// Insert or replace `seen`'s row, only while `seen.drive`'s folder is
+    /// still at `generation` (fenced in the same statement): work that began
+    /// under a folder since chosen again records nothing. Whether it wrote.
     ///
     /// # Errors
     ///
     /// Returns [`FilesError::Storage`] on SQLite failure.
-    pub fn set_seen(&self, seen: &Seen) -> Result<(), FilesError> {
+    pub fn set_seen(&self, seen: &Seen, generation: &str) -> Result<bool, FilesError> {
         let size = u64_to_i64(seen.size)?;
         let conn = self.conn();
-        conn.execute(
-            "INSERT OR REPLACE INTO seen \
-             (server, domain, entry_id, drive, path, content_id, size_bytes, mtime_ns, inode) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-            params![
-                &self.server,
-                &self.domain,
-                &seen.entry_id,
-                &seen.drive,
-                &seen.path,
-                &seen.content_id,
-                size,
-                seen.mtime_ns.to_string(),
-                seen.inode.to_string(),
-            ],
-        )
-        .map_err(db_err)?;
-        Ok(())
+        let written = conn
+            .execute(
+                "INSERT OR REPLACE INTO seen \
+                 (server, domain, entry_id, drive, path, content_id, size_bytes, mtime_ns, inode) \
+                 SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9 \
+                 WHERE EXISTS (SELECT 1 FROM meta WHERE key = ?10 AND value = ?11)",
+                params![
+                    &self.server,
+                    &self.domain,
+                    &seen.entry_id,
+                    &seen.drive,
+                    &seen.path,
+                    &seen.content_id,
+                    size,
+                    seen.mtime_ns.to_string(),
+                    seen.inode.to_string(),
+                    self.generation_key(&seen.drive),
+                    generation,
+                ],
+            )
+            .map_err(db_err)?;
+        Ok(written > 0)
     }
 
     /// Delete `entry_id`'s `seen` row.
@@ -348,21 +354,6 @@ impl LocalStore {
         conn.execute(
             "DELETE FROM seen WHERE server = ?1 AND domain = ?2 AND entry_id = ?3",
             params![&self.server, &self.domain, entry_id],
-        )
-        .map_err(db_err)?;
-        Ok(())
-    }
-
-    /// Forget every `seen` row for `drive`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`FilesError::Storage`] on SQLite failure.
-    pub fn clear_seen_in(&self, drive: &str) -> Result<(), FilesError> {
-        let conn = self.conn();
-        conn.execute(
-            "DELETE FROM seen WHERE server = ?1 AND domain = ?2 AND drive = ?3",
-            params![&self.server, &self.domain, drive],
         )
         .map_err(db_err)?;
         Ok(())
@@ -403,69 +394,106 @@ impl LocalStore {
         format!("volume:{}:{}:{drive}", self.server, self.domain)
     }
 
-    /// Remove `drive`'s volume binding, if any.
+    /// The generation `drive`'s folder is bound at (119.2): the one keeper
+    /// wrote into the folder's own marker when it was chosen, if any.
     ///
     /// # Errors
     ///
     /// Returns [`FilesError::Storage`] on SQLite failure.
-    pub fn clear_volume(&self, drive: &str) -> Result<(), FilesError> {
-        let conn = self.conn();
-        conn.execute(
-            "DELETE FROM meta WHERE key = ?1",
-            params![self.volume_key(drive)],
-        )
-        .map_err(db_err)?;
-        Ok(())
-    }
-
-    /// The bound folder identity of `drive`, if any.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`FilesError::Storage`] on SQLite failure.
-    pub fn folder_identity(&self, drive: &str) -> Result<Option<String>, FilesError> {
+    pub fn folder_generation(&self, drive: &str) -> Result<Option<String>, FilesError> {
         let conn = self.conn();
         conn.query_row(
             "SELECT value FROM meta WHERE key = ?1",
-            params![self.folder_identity_key(drive)],
+            params![self.generation_key(drive)],
             |r| r.get(0),
         )
         .optional()
         .map_err(db_err)
     }
 
-    /// Bind `drive`'s folder identity.
+    /// In one transaction: `drive`'s folder becomes `folder` at
+    /// `generation`, and what this device knew of its previous folder goes —
+    /// its `seen` rows (the baseline a delete is judged against), its
+    /// `materialized` rows and its volume binding.
     ///
     /// # Errors
     ///
-    /// Returns [`FilesError::Storage`] on SQLite failure.
-    pub fn set_folder_identity(&self, drive: &str, identity: &str) -> Result<(), FilesError> {
-        let conn = self.conn();
-        conn.execute(
-            "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
-            params![self.folder_identity_key(drive), identity],
-        )
-        .map_err(db_err)?;
-        Ok(())
-    }
-
-    /// Remove `drive`'s folder identity, if any.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`FilesError::Storage`] on SQLite failure.
-    pub fn clear_folder_identity(&self, drive: &str) -> Result<(), FilesError> {
-        let conn = self.conn();
-        conn.execute(
+    /// Returns [`FilesError::Storage`] if `folder` is not valid UTF-8 or the
+    /// transaction fails.
+    pub fn rebind_folder(
+        &self,
+        drive: &str,
+        folder: &Path,
+        generation: &str,
+    ) -> Result<(), FilesError> {
+        let folder_str = folder.to_str().ok_or_else(|| {
+            FilesError::Storage("local: folder path is not valid UTF-8".to_owned())
+        })?;
+        let mut conn = self.conn();
+        let tx = conn.transaction().map_err(db_err)?;
+        for table in ["seen", "materialized"] {
+            tx.execute(
+                &format!("DELETE FROM {table} WHERE server = ?1 AND domain = ?2 AND drive = ?3"),
+                params![&self.server, &self.domain, drive],
+            )
+            .map_err(db_err)?;
+        }
+        tx.execute(
             "DELETE FROM meta WHERE key = ?1",
-            params![self.folder_identity_key(drive)],
+            params![self.volume_key(drive)],
         )
         .map_err(db_err)?;
-        Ok(())
+        tx.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+            params![self.generation_key(drive), generation],
+        )
+        .map_err(db_err)?;
+        tx.execute(
+            "INSERT INTO drives (server, domain, drive, folder) VALUES (?1, ?2, ?3, ?4) \
+             ON CONFLICT(server, domain, drive) DO UPDATE SET folder = excluded.folder",
+            params![&self.server, &self.domain, drive, folder_str],
+        )
+        .map_err(db_err)?;
+        tx.commit().map_err(db_err)
     }
 
-    fn folder_identity_key(&self, drive: &str) -> String {
-        format!("folder_id:{}:{}:{drive}", self.server, self.domain)
+    /// Bind a folder chosen before folders had a generation: in one
+    /// transaction, `generation` becomes `drive`'s unless one is already
+    /// recorded, and when it does its `seen` rows go (no delete follows from
+    /// a baseline older than the binding). The generation now recorded.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilesError::Storage`] if the transaction fails.
+    pub fn adopt_generation(&self, drive: &str, generation: &str) -> Result<String, FilesError> {
+        let mut conn = self.conn();
+        let tx = conn.transaction().map_err(db_err)?;
+        let inserted = tx
+            .execute(
+                "INSERT INTO meta (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO NOTHING",
+                params![self.generation_key(drive), generation],
+            )
+            .map_err(db_err)?;
+        if inserted > 0 {
+            tx.execute(
+                "DELETE FROM seen WHERE server = ?1 AND domain = ?2 AND drive = ?3",
+                params![&self.server, &self.domain, drive],
+            )
+            .map_err(db_err)?;
+        }
+        let recorded: String = tx
+            .query_row(
+                "SELECT value FROM meta WHERE key = ?1",
+                params![self.generation_key(drive)],
+                |r| r.get(0),
+            )
+            .map_err(db_err)?;
+        tx.commit().map_err(db_err)?;
+        Ok(recorded)
+    }
+
+    fn generation_key(&self, drive: &str) -> String {
+        format!("folder_gen:{}:{}:{drive}", self.server, self.domain)
     }
 
     /// Clear the domain-left marker on rejoin; returns whether a marker was removed.
@@ -658,37 +686,56 @@ impl LocalStore {
     ///
     /// Returns [`FilesError::Storage`] if a `u64` field exceeds `i64::MAX` or on SQLite failure.
     pub fn upsert(&self, row: &Row) -> Result<(), FilesError> {
+        self.put_row(row, None).map(|_| ())
+    }
+
+    /// [`Self::upsert`], only while `row.drive`'s folder is still at
+    /// `generation` (fenced in the same statement); whether it wrote.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilesError::Storage`] if a `u64` field exceeds `i64::MAX` or on SQLite failure.
+    pub fn upsert_in(&self, row: &Row, generation: &str) -> Result<bool, FilesError> {
+        self.put_row(row, Some(generation))
+    }
+
+    fn put_row(&self, row: &Row, generation: Option<&str>) -> Result<bool, FilesError> {
         let size_bytes = opt_u64_to_i64(row.size_bytes)?;
         let fetch_done = opt_u64_to_i64(row.fetch_done)?;
         let local_origin = i64::from(row.local_origin);
         let pinned = i64::from(row.pinned);
         let conn = self.conn();
-        conn.execute(
-            "INSERT OR REPLACE INTO materialized ( \
-                server, domain, entry_id, drive, content_id, revision, at_ms, \
-                last_used_ms, synced_at_ms, local_origin, pinned, release_at_ms, \
-                size_bytes, fetch_tmp, fetch_done \
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
-            params![
-                &self.server,
-                &self.domain,
-                &row.entry_id,
-                &row.drive,
-                &row.content_id,
-                &row.revision,
-                row.at_ms,
-                row.last_used_ms,
-                row.synced_at_ms,
-                local_origin,
-                pinned,
-                row.release_at_ms,
-                size_bytes,
-                &row.fetch_tmp,
-                fetch_done,
-            ],
-        )
-        .map_err(db_err)?;
-        Ok(())
+        let written = conn
+            .execute(
+                "INSERT OR REPLACE INTO materialized ( \
+                    server, domain, entry_id, drive, content_id, revision, at_ms, \
+                    last_used_ms, synced_at_ms, local_origin, pinned, release_at_ms, \
+                    size_bytes, fetch_tmp, fetch_done \
+                 ) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15 \
+                 WHERE ?16 IS NULL \
+                    OR EXISTS (SELECT 1 FROM meta WHERE key = ?17 AND value = ?16)",
+                params![
+                    &self.server,
+                    &self.domain,
+                    &row.entry_id,
+                    &row.drive,
+                    &row.content_id,
+                    &row.revision,
+                    row.at_ms,
+                    row.last_used_ms,
+                    row.synced_at_ms,
+                    local_origin,
+                    pinned,
+                    row.release_at_ms,
+                    size_bytes,
+                    &row.fetch_tmp,
+                    fetch_done,
+                    generation,
+                    self.generation_key(&row.drive),
+                ],
+            )
+            .map_err(db_err)?;
+        Ok(written > 0)
     }
 
     /// Delete one `materialized` row by `entry_id`.
@@ -701,21 +748,6 @@ impl LocalStore {
         conn.execute(
             "DELETE FROM materialized WHERE server = ?1 AND domain = ?2 AND entry_id = ?3",
             params![&self.server, &self.domain, entry_id],
-        )
-        .map_err(db_err)?;
-        Ok(())
-    }
-
-    /// Remove every materialized ledger row for `drive`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`FilesError::Storage`] on SQLite failure.
-    pub fn clear_rows_in(&self, drive: &str) -> Result<(), FilesError> {
-        let conn = self.conn();
-        conn.execute(
-            "DELETE FROM materialized WHERE server = ?1 AND domain = ?2 AND drive = ?3",
-            params![&self.server, &self.domain, drive],
         )
         .map_err(db_err)?;
         Ok(())

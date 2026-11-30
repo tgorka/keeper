@@ -53,6 +53,7 @@ use keeper_ports::transfer::{DownloadReference, Progress};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
+use crate::folder::{DirHandle, Marker};
 use crate::queue::PendingOp;
 use crate::tree::Listed;
 use crate::{Files, FilesError, Layout, Target};
@@ -173,6 +174,29 @@ pub struct DriveCardVm {
 
 fn local(refusal: LocalRefusal) -> FilesError {
     FilesError::Local(refusal)
+}
+
+/// Work begun under a folder since chosen again: what it found is not
+/// recorded against the new one.
+fn chosen_again(drive: &str) -> FilesError {
+    FilesError::PathRefused(format!("the folder of {drive} was chosen again"))
+}
+
+/// Why a drive's folder is not its bound folder now (119.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Unbound {
+    /// The folder, or the volume it is bound to, is not here.
+    Gone,
+    /// A folder is at the path, but not the one chosen: its marker is
+    /// missing, another generation's, or unreadable.
+    Foreign,
+}
+
+/// A drive's folder proven to be its bound folder: the generation it is
+/// bound at, and the handle the proof was read through.
+pub(crate) struct Bound {
+    pub(crate) generation: String,
+    pub(crate) dir: DirHandle,
 }
 
 fn io(what: &str) -> impl Fn(std::io::Error) -> FilesError + '_ {
@@ -313,6 +337,12 @@ impl Files {
 
     /// Choose `folder` (absolute; created if absent) as `drive`'s folder on
     /// this device. Never inside the drive's state directory.
+    ///
+    /// Choosing binds the folder at a new generation (written into the
+    /// folder's own marker, `crate::folder`) and retires what this device
+    /// knew of the folder before: no delete follows from a baseline older
+    /// than the binding. Choosing the folder that is still the bound one
+    /// keeps it as it is.
     pub fn set_folder(&self, drive: &str, folder: &Path) -> Result<(), FilesError> {
         self.guard_left()?;
         let drive = self.drive_named(drive)?;
@@ -330,56 +360,96 @@ impl Files {
             )));
         }
         let previous = self.local.drive(&drive)?.and_then(|row| row.folder);
-        if previous.as_deref() == Some(folder) {
-            if self.local.folder_identity(&drive)?.is_none() && self.local.volume(&drive)?.is_none()
-            {
-                std::fs::create_dir_all(folder).map_err(io("folder"))?;
-            }
-            if self.local.folder_identity(&drive)?.is_none() && folder.is_dir() {
-                if let Some(id) = Self::folder_identity_of(folder) {
-                    self.local.set_folder_identity(&drive, &id)?;
-                }
-            }
-        } else {
-            std::fs::create_dir_all(folder).map_err(io("folder"))?;
-            self.local.clear_seen_in(&drive)?;
-            self.local.clear_rows_in(&drive)?;
-            self.local.clear_volume(&drive)?;
-            self.local.clear_folder_identity(&drive)?;
-            if let Some(id) = Self::folder_identity_of(folder) {
-                self.local.set_folder_identity(&drive, &id)?;
-            }
+        if previous.as_deref() == Some(folder) && self.bound_folder(&drive, folder)?.is_ok() {
+            return Ok(());
         }
-        self.local.set_folder(&drive, folder)
+        std::fs::create_dir_all(folder).map_err(io("folder"))?;
+        let generation = ulid::Ulid::new().to_string();
+        crate::folder::write_marker(folder, &self.marker_name(&drive), &generation)
+            .map_err(io("folder"))?;
+        self.local.rebind_folder(&drive, folder, &generation)
     }
 
-    /// Whether `drive`'s bound folder is present and matches its bound volume or folder identity.
-    pub(crate) fn folder_ready(&self, drive: &str, folder: &Path) -> Result<bool, FilesError> {
-        if !folder.is_dir() {
-            return Ok(false);
-        }
+    /// The file name of `drive`'s folder marker.
+    fn marker_name(&self, drive: &str) -> String {
+        crate::folder::marker_name(&self.at.server, &self.at.domain, drive)
+    }
+
+    /// Whether `folder` is `drive`'s bound folder now: it opens, its bound
+    /// volume (if any) is here, and its own marker names the generation
+    /// the store recorded. Missing, foreign or unreadable proof is never
+    /// accepted; only choosing the folder again binds it.
+    pub(crate) fn bound_folder(
+        &self,
+        drive: &str,
+        folder: &Path,
+    ) -> Result<Result<Bound, Unbound>, FilesError> {
+        let Ok(dir) = DirHandle::open(folder) else {
+            return Ok(Err(Unbound::Gone));
+        };
         if let Some(id) = self.local.volume(drive)? {
-            return Ok(matches!(
+            if !matches!(
                 volume::scan(folder, Some(&id)),
                 Ok(VolumeStatus::Present { .. })
-            ));
+            ) {
+                return Ok(Err(Unbound::Gone));
+            }
         }
-        if let Some(expected) = self.local.folder_identity(drive)? {
-            return Ok(Self::folder_identity_of(folder).as_deref() == Some(expected.as_str()));
-        }
-        Ok(true)
+        let name = self.marker_name(drive);
+        let generation = match self.local.folder_generation(drive)? {
+            Some(generation) => generation,
+            None => {
+                // A folder chosen before folders carried a generation
+                // (119.1): bound now, and the baseline it had retired.
+                let generation = self
+                    .local
+                    .adopt_generation(drive, &ulid::Ulid::new().to_string())?;
+                if crate::folder::write_marker(folder, &name, &generation).is_err() {
+                    return Ok(Err(Unbound::Foreign));
+                }
+                generation
+            }
+        };
+        Ok(match dir.marker(&name) {
+            Marker::Here(found) if found == generation => Ok(Bound { generation, dir }),
+            Marker::Here(_) | Marker::Missing | Marker::Unreadable => Err(Unbound::Foreign),
+        })
     }
 
-    #[cfg(unix)]
-    fn folder_identity_of(folder: &Path) -> Option<String> {
-        use std::os::unix::fs::MetadataExt;
-        let meta = std::fs::metadata(folder).ok()?;
-        Some(format!("unix:{}:{}", meta.dev(), meta.ino()))
+    /// The generation `drive`'s folder is bound at, when `folder` is it now.
+    pub(crate) fn generation_of(
+        &self,
+        drive: &str,
+        folder: &Path,
+    ) -> Result<Option<String>, FilesError> {
+        Ok(self
+            .bound_folder(drive, folder)?
+            .ok()
+            .map(|bound| bound.generation))
     }
 
-    #[cfg(not(unix))]
-    fn folder_identity_of(_folder: &Path) -> Option<String> {
-        None
+    /// The generation of `drive`'s folder, which must be the bound one now.
+    fn generation_for_fetch(&self, drive: &str) -> Result<String, FilesError> {
+        let folder = self
+            .local
+            .drive(drive)?
+            .and_then(|row| row.folder)
+            .ok_or_else(|| {
+                local(LocalRefusal::NoFolder {
+                    drive: drive.to_owned(),
+                })
+            })?;
+        self.generation_of(drive, &folder)?
+            .ok_or_else(|| FilesError::PathRefused(format!("{} is unavailable", folder.display())))
+    }
+
+    /// Write `row` while its drive's folder is still at `generation`.
+    fn ledger(&self, row: &Row, generation: &str) -> Result<(), FilesError> {
+        if self.local.upsert_in(row, generation)? {
+            Ok(())
+        } else {
+            Err(chosen_again(&row.drive))
+        }
     }
 
     /// Set `drive`'s release mode (`DOMAIN_WIDE` for every drive of the
@@ -592,6 +662,10 @@ impl Files {
         let drive = listed.entry.drive.clone();
         let path = listed.path.clone();
         let dest = self.local_path(&drive, &path)?;
+        // The folder must be the bound one, and every ledger write below is
+        // fenced on its generation: a fetch that outlives the folder being
+        // chosen again records nothing against the new one.
+        let generation = self.generation_for_fetch(&drive)?;
         let row = self.local.row(&entry.id)?;
         let now = self.now();
         // What is at the path now, and whether keeper may replace it.
@@ -603,18 +677,16 @@ impl Files {
                     .is_none_or(|row| row.content_id != content_id || row.fetch_tmp.is_some());
                 if fresh {
                     self.discard_tmp(&dest, row.as_ref());
-                    self.local.upsert(&arrived(
-                        entry,
-                        &drive,
-                        &content_id,
-                        size,
-                        now,
-                        row.as_ref(),
-                    ))?;
+                    self.ledger(
+                        &arrived(entry, &drive, &content_id, size, now, row.as_ref()),
+                        &generation,
+                    )?;
                 } else {
                     self.local.note_use(&entry.id, now)?;
                 }
-                self.record_seen(&entry.id, &drive, &path, &content_id, &dest)?;
+                if !self.record_seen(&entry.id, &drive, &path, &content_id, &dest, &generation)? {
+                    return Err(chosen_again(&drive));
+                }
                 return Ok(Materialized {
                     entry: listed,
                     file: dest,
@@ -658,14 +730,6 @@ impl Files {
             .transfer
             .as_ref()
             .ok_or_else(|| FilesError::Offline(format!("{path} is not on this device")))?;
-        if let Some(root) = self.local.drive(&drive)?.and_then(|row| row.folder) {
-            if !self.folder_ready(&drive, &root)? {
-                return Err(FilesError::PathRefused(format!(
-                    "{} is unavailable",
-                    root.display()
-                )));
-            }
-        }
         std::fs::create_dir_all(parent).map_err(io("folder"))?;
         let mut flight = arrived(entry, &drive, &content_id, size, now, row.as_ref());
         flight.fetch_tmp = Some(tmp_name);
@@ -675,7 +739,7 @@ impl Files {
             flight.content_id.clone_from(&previous.content_id);
             flight.revision.clone_from(&previous.revision);
         }
-        self.local.upsert(&flight)?;
+        self.ledger(&flight, &generation)?;
         let complete = file_len(&tmp) == Some(size)
             && content_at(&tmp)?.as_deref() == Some(content_id.as_str());
         let bytes_fetched = if complete {
@@ -709,13 +773,19 @@ impl Files {
             let mut settled = flight.clone();
             settled.fetch_tmp = None;
             settled.fetch_done = None;
-            self.local.upsert(&settled)?;
+            self.ledger(&settled, &generation)?;
             return Err(local(LocalRefusal::Modified { path }));
+        }
+        if self.local.folder_generation(&drive)?.as_deref() != Some(generation.as_str()) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(chosen_again(&drive));
         }
         std::fs::rename(&tmp, &dest).map_err(io("publish"))?;
         let done = arrived(entry, &drive, &content_id, size, self.now(), row.as_ref());
-        self.local.upsert(&done)?;
-        self.record_seen(&entry.id, &drive, &path, &content_id, &dest)?;
+        self.ledger(&done, &generation)?;
+        if !self.record_seen(&entry.id, &drive, &path, &content_id, &dest, &generation)? {
+            return Err(chosen_again(&drive));
+        }
         Ok(Materialized {
             entry: listed,
             file: dest,
@@ -868,7 +938,7 @@ impl Files {
             let Some(folder) = drive.folder.as_deref() else {
                 continue;
             };
-            if drive.drive == DOMAIN_WIDE || !self.folder_ready(&drive.drive, folder)? {
+            if drive.drive == DOMAIN_WIDE || self.generation_of(&drive.drive, folder)?.is_none() {
                 continue;
             }
             let mut roots: Vec<String> = self.local.pins(&drive.drive)?;

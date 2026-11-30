@@ -199,13 +199,17 @@ fn refusal<T: std::fmt::Debug>(result: Result<T, FilesError>) -> LocalRefusal {
         other => panic!("expected a refusal, got {other:?}"),
     }
 }
-/// Every regular file under `dir`, recursively.
+/// Every regular file under `dir`, recursively, but keeper's own markers
+/// (`.keeper-sync`: the folder's binding, 119.2).
 fn walk(dir: &Path) -> Vec<PathBuf> {
     fn visit(dir: &Path, out: &mut Vec<PathBuf>) {
         for entry in fs::read_dir(dir).expect("read_dir") {
             let entry = entry.expect("dir entry");
             let path = entry.path();
             let ft = entry.file_type().expect("file type");
+            if entry.file_name() == keeper_folder::volume::MARKER_DIR {
+                continue;
+            }
             if ft.is_dir() {
                 visit(&path, out);
             } else if ft.is_file() {
