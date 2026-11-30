@@ -31,13 +31,17 @@ type WriteVerdictLike = {
   reason: string | null;
 };
 
+/**
+ * The "as of" line (UX-DR-E118-1): the time of the git commit the copy holds, said as a commit's
+ * time so a quiet repository (no new commit, copy current) is not read as a copy that stopped.
+ */
 export function readOnlyAsOfText(asOfMs: number | null): string | null {
   if (asOfMs === null) return null;
   const formatted = new Date(asOfMs).toLocaleString(undefined, {
     dateStyle: "medium",
     timeStyle: "short",
   });
-  return `As of ${formatted}`;
+  return `As of the git commit of ${formatted}`;
 }
 
 export function readOnlyViewerFile(
@@ -103,13 +107,20 @@ function iconForKind(kind: ReadOnlyEntryVm["kind"]) {
   }
 }
 
-export function ReadOnlyRootSummary({ root }: { root: ReadOnlyRootVm }) {
+export function ReadOnlyRootSummary({
+  root,
+  titled = true,
+}: {
+  root: ReadOnlyRootVm;
+  /** False where the surrounding header already names the root (the phone's level title). */
+  titled?: boolean;
+}) {
   const asOf = readOnlyAsOfText(root.freshness.asOfMs);
 
   return (
     <div data-testid="files-read-only-summary" className="flex flex-col gap-1 px-3 py-2">
       <div className="flex flex-wrap items-center gap-2">
-        <span className="text-sm font-medium">{root.label}</span>
+        {titled && <span className="text-sm font-medium">{root.label}</span>}
         <span className="inline-flex items-center gap-1 text-xs text-muted-foreground">
           <Lock className="size-3" aria-hidden="true" />
           {READ_ONLY_BADGE}
@@ -146,7 +157,14 @@ function ReadOnlyViewer({
   );
 }
 
-export function ReadOnlyRootBrowser({ root }: { root: ReadOnlyRootVm }) {
+export function ReadOnlyRootBrowser({
+  root,
+  titled = true,
+}: {
+  root: ReadOnlyRootVm;
+  /** False where the surrounding header already names the root (the phone's level title). */
+  titled?: boolean;
+}) {
   const [path, setPath] = useState("");
   const [listing, setListing] = useState<ReadOnlyListingVm | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -201,7 +219,7 @@ export function ReadOnlyRootBrowser({ root }: { root: ReadOnlyRootVm }) {
 
   return (
     <section aria-label={root.label} className="flex min-h-0 flex-1 flex-col gap-2">
-      <ReadOnlyRootSummary root={root} />
+      <ReadOnlyRootSummary root={root} titled={titled} />
       {notice !== null && (
         <p role="alert" className="px-3 py-2 text-sm text-destructive">
           {notice}

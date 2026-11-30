@@ -136,6 +136,8 @@ describe("118.4 — the read-only root (AC5, AC3)", () => {
   it("shows the label, the badge, the as-of time and Rust's reason", async () => {
     const expectedAsOf = readOnlyAsOfText(AS_OF_MS);
     expect(expectedAsOf).not.toBeNull();
+    // UX-DR-E118-1: the "as of" time is the time of the git commit the copy holds.
+    expect(expectedAsOf).toMatch(/^As of the git commit of .+/);
 
     render(
       <ReadOnlyRootsSection

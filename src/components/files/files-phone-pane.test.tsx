@@ -690,6 +690,8 @@ describe("Files on the phone — a fenced drive's read-only root (118.4, AC6)", 
     fireEvent.click(await screen.findByTestId(`${FILES_PHONE_READ_ONLY_ROW_TESTID}-fixture-docs`));
     expect(await screen.findByRole("heading", { name: ROOT.label })).toBeInTheDocument();
     expect(screen.getByText(REASON)).toBeInTheDocument();
+    // UX-DR-E118-1: the level's title names the root once; the summary under it does not repeat it.
+    expect(screen.getAllByText(ROOT.label)).toHaveLength(1);
     fireEvent.click(await screen.findByTestId("files-read-only-row-e-dir"));
     expect(filesReadonlyList).toHaveBeenLastCalledWith("fixture", "docs", "Photos");
     fireEvent.click(await screen.findByTestId("files-read-only-row-e-beach"));
