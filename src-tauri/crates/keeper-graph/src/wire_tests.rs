@@ -8,11 +8,11 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-use keeper_graph_api::WireProposalStatus;
+use keeper_graph_api::{wire_gate, WireProposalStatus};
 use keeper_ports::{Replica, ReplicaSpec, RowOp, Source};
 use keeper_replica::SyncularReplica;
 use keeper_runtime_api::{
-    DomainRef, Door, ErrorCode, Listener, OpenProposals, ProposalMade, WireHost, WirePolicy,
+    DomainRef, Door, ErrorCode, Gate, Listener, OpenProposals, ProposalMade, WireHost, WirePolicy,
     WriteMode,
 };
 use serde_json::{json, Map, Value};
@@ -871,4 +871,96 @@ fn a_proposal_made_by_hand_is_not_listed() {
     let vm = wire_proposals(&wire_host, 10);
     assert_eq!(vm.entries.len(), 1);
     assert_eq!(vm.entries[0].proposal_id, P1);
+}
+
+/// `kg_nodes` rows `(id, kind)` and `kg_edges` rows `(id, type, from, to)`
+/// in `source`'s replica, as a sync would leave them.
+fn graph_rows(source: &Source, nodes: &[(&str, &str)], edges: &[(&str, &str, &str, &str)]) {
+    let common = |id: &str| {
+        json!({
+            "id": id,
+            "graph": source.database,
+            "properties": "{}",
+            "lifecycle": "active",
+            "revision": "1",
+            "created_event_id": "e",
+            "updated_event_id": "e",
+            "author_actor": "server",
+            "author_client": "server",
+        })
+    };
+    let mut ops = Vec::new();
+    for (id, kind) in nodes {
+        let mut values = obj(common(id));
+        values.extend(obj(json!({
+            "kind": kind,
+            "title": id,
+            "description": null,
+            "description_source_id": null,
+            "merged_into_id": null,
+            "lifecycle_revision": "1",
+        })));
+        ops.push(RowOp::Upsert {
+            table: "kg_nodes".to_string(),
+            values,
+            base_version: None,
+        });
+    }
+    for (id, edge_type, from, to) in edges {
+        let mut values = obj(common(id));
+        values.extend(obj(
+            json!({"type": edge_type, "from_id": from, "to_id": to}),
+        ));
+        ops.push(RowOp::Upsert {
+            table: "kg_edges".to_string(),
+            values,
+            base_version: None,
+        });
+    }
+    source.replica.mutate(ops).unwrap();
+}
+
+/// M3 (AC4, CR-4): the replica's facts behind the gate. A held `Vocabulary`
+/// or `Guidance` node, a held `guidance_scope` edge (between two `Concept`
+/// nodes, so its type alone decides) and an id the replica does not hold
+/// make a change a proposal; a held `Concept` and an ordinary edge pass.
+#[test]
+fn the_replica_tells_the_gate_what_never_lands_directly() {
+    const N3: &str = "01JF0000000000000000000003";
+    const N4: &str = "01JF0000000000000000000004";
+    const E1: &str = "01JF00000000000000000000E1";
+    const E2: &str = "01JF00000000000000000000E2";
+    const UNKNOWN: &str = "01JF0000000000000000000099";
+    let dir = tempdir().unwrap();
+    let (src, _scripted) = open(dir.path(), "tgdrive", "ana");
+    graph_rows(
+        &src,
+        &[
+            (N1, "Concept"),
+            (N2, "Vocabulary"),
+            (N3, "Guidance"),
+            (N4, "Concept"),
+        ],
+        &[(E1, "guidance_scope", N1, N4), (E2, "related", N1, N4)],
+    );
+    let domain = domain_ref("tgdrive");
+    let wire_host = host(
+        dir.path(),
+        vec![(domain.clone(), src)],
+        Arc::new(AtomicU64::new(1)),
+    );
+    let facts = wire_host.facts(&domain);
+    let gate = |op: Value| wire_gate(&json!({"ops": [op]}), &*facts);
+    let update_node = |id: &str| json!({"op": "update_node", "id": id, "expected_revision": "1", "set": {"title": "t"}});
+    let update_edge =
+        |id: &str| json!({"op": "update_edge", "id": id, "expected_revision": "1", "set": {}});
+    let propose = |reason: &str| Gate::ProposeOnly(reason.to_owned());
+
+    assert_eq!(gate(update_node(N2)), propose("gated_kind:Vocabulary"));
+    assert_eq!(gate(update_node(N3)), propose("gated_kind:Guidance"));
+    assert_eq!(gate(update_edge(E1)), propose("gated_edge:guidance_scope"));
+    assert_eq!(gate(update_node(UNKNOWN)), propose("unknown_node"));
+    assert_eq!(gate(update_edge(UNKNOWN)), propose("unknown_edge"));
+    assert_eq!(gate(update_node(N1)), Gate::Pass);
+    assert_eq!(gate(update_edge(E2)), Gate::Pass);
 }

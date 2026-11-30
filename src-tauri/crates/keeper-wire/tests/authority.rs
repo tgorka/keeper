@@ -2,12 +2,15 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 mod common;
 use common::authority::{
-    call, serve, target, TestHost, ACTOR, INELIGIBLE, LISTED, NOWHERE, OTHER_SERVER, SERVER,
-    TTL_MS, UNHELD, UNLISTED,
+    call, serve, target, Served, TestHost, ACTOR, INELIGIBLE, LISTED, NOWHERE, OTHER_SERVER,
+    SERVER, TTL_MS, UNHELD, UNLISTED,
 };
-use keeper_runtime_api::{DomainRef, Listener, OpenProposals, WriteMode};
+use keeper_runtime_api::{DomainRef, Door, Listener, OpenProposals, WriteMode};
 use serde_json::{json, Value};
-use std::sync::{atomic::Ordering, Arc};
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc,
+};
 use std::time::Duration;
 
 const MSG_REFUSE: &str = "this device's wire does not accept changes";
@@ -719,4 +722,239 @@ async fn a_command_repeated_by_call_id_runs_once() {
     assert_invalid(&conflict, "/call_id");
     assert_eq!(served.recorder.slow_runs.load(Ordering::SeqCst), 1);
     assert_eq!(served.recorder.count("fx.slow"), 1);
+}
+
+#[tokio::test]
+async fn direct_proposal_under_apply_is_recorded_and_capped() {
+    let host = TestHost::new(Listener::App, WriteMode::Apply);
+    let served = serve(host);
+    let mut raw = served.raw().await;
+    let input = json!({"target": target(SERVER, LISTED), "change": {"a": 1}});
+
+    let first = call(&mut raw, "cli", "fx.propose", input.clone()).await;
+    assert!(
+        first.get("output").is_some(),
+        "expected output, got {first}"
+    );
+    assert_eq!(served.recorder.count("fx.propose"), 1);
+    assert_eq!(
+        served.host.proposals.lock().unwrap().as_slice(),
+        &[(
+            "fx.propose".to_owned(),
+            DomainRef::new(SERVER, LISTED),
+            Door::Cli,
+            false,
+            Some(1_000_000 + TTL_MS),
+        )]
+    );
+
+    *served.host.open.lock().unwrap() = OpenProposals {
+        count: 20,
+        bytes: 0,
+    };
+    let at_count = call(&mut raw, "cli", "fx.propose", input.clone()).await;
+    assert_eq!(at_count["error"]["code"], "RESOURCE_EXHAUSTED");
+    assert_eq!(at_count["error"]["message"], MSG_OPEN_CAP);
+    assert_eq!(at_count["error"]["retryable"], true);
+    assert_eq!(served.recorder.count("fx.propose"), 1);
+    assert_eq!(served.host.proposals.lock().unwrap().len(), 1);
+
+    *served.host.open.lock().unwrap() = OpenProposals {
+        count: 0,
+        bytes: 4 * 1024 * 1024,
+    };
+    let at_bytes = call(&mut raw, "cli", "fx.propose", input).await;
+    assert_eq!(at_bytes["error"]["code"], "RESOURCE_EXHAUSTED");
+    assert_eq!(at_bytes["error"]["message"], MSG_OPEN_CAP);
+    assert_eq!(at_bytes["error"]["retryable"], true);
+    assert_eq!(served.recorder.count("fx.propose"), 1);
+    assert_eq!(served.host.proposals.lock().unwrap().len(), 1);
+}
+
+/// Send every input as one `operation` call, spread over eight connections
+/// and all in flight at once, while the write handlers are held; once each
+/// call has either entered its handler or answered, let the handlers go.
+/// Returns how many entered while held, and every terminal frame.
+async fn held_calls(
+    served: &Served,
+    operation: &'static str,
+    inputs: Vec<Value>,
+) -> (usize, Vec<Value>) {
+    const CONNECTIONS: usize = 8;
+    let n = inputs.len();
+    let rec = Arc::clone(&served.recorder);
+    rec.holding.store(true, Ordering::SeqCst);
+    let answered = Arc::new(AtomicUsize::new(0));
+    let mut chunks = vec![Vec::new(); CONNECTIONS];
+    for (i, input) in inputs.into_iter().enumerate() {
+        chunks[i % CONNECTIONS].push(input);
+    }
+    let mut tasks = Vec::new();
+    for chunk in chunks {
+        let mut raw = served.raw().await;
+        let answered = Arc::clone(&answered);
+        tasks.push(tokio::spawn(async move {
+            let calls = chunk.len();
+            for input in chunk {
+                raw.send(&json!({"type": "call", "call_id": common::id(),
+                    "operation": operation, "door": "cli", "input": input}))
+                    .await;
+            }
+            let mut frames = Vec::new();
+            while frames.len() < calls {
+                let frame = raw.frame().await.expect("a terminal frame");
+                if matches!(frame["type"].as_str(), Some("reply" | "end")) {
+                    answered.fetch_add(1, Ordering::SeqCst);
+                    frames.push(frame);
+                }
+            }
+            frames
+        }));
+    }
+    let settled = common::eventually(Duration::from_secs(10), || {
+        answered.load(Ordering::SeqCst) + rec.entered.load(Ordering::SeqCst) >= n
+    })
+    .await;
+    assert!(settled, "every call entered its handler or answered");
+    let entered = rec.entered.load(Ordering::SeqCst);
+    rec.hold.open();
+    let mut frames = Vec::new();
+    for task in tasks {
+        frames.extend(task.await.unwrap());
+    }
+    rec.holding.store(false, Ordering::SeqCst);
+    (entered, frames)
+}
+
+fn count_message(frames: &[Value], message: &str) -> usize {
+    frames
+        .iter()
+        .filter(|f| f["error"]["message"] == message)
+        .count()
+}
+
+fn count_output(frames: &[Value]) -> usize {
+    frames.iter().filter(|f| f.get("output").is_some()).count()
+}
+
+/// M1: concurrent proposals reserve their slot before the handler runs, so
+/// 17 open + 12 at once leaves 20 open, never 29 (DR-11).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_proposals_never_pass_the_open_count() {
+    let host = TestHost::new(Listener::App, WriteMode::Propose);
+    host.records_open.store(true, Ordering::SeqCst);
+    *host.open.lock().unwrap() = OpenProposals {
+        count: 17,
+        bytes: 0,
+    };
+    let served = serve(Arc::clone(&host));
+    let inputs = (0..12)
+        .map(|n| json!({"target": target(SERVER, LISTED), "n": n}))
+        .collect();
+    let (entered, frames) = held_calls(&served, "fx.write", inputs).await;
+    assert_eq!(entered, 3, "handlers in flight past the open count");
+    assert_eq!(count_output(&frames), 3);
+    assert_eq!(count_message(&frames, MSG_OPEN_CAP), 9);
+    assert_eq!(host.proposals.lock().unwrap().len(), 3);
+    assert_eq!(host.open.lock().unwrap().count, 20);
+
+    let mut raw = served.raw().await;
+    let next = call(
+        &mut raw,
+        "cli",
+        "fx.write",
+        json!({"target": target(SERVER, LISTED)}),
+    )
+    .await;
+    assert_eq!(next["error"]["message"], MSG_OPEN_CAP);
+}
+
+/// M1: the open bytes hold for concurrent callers: ten changes of 600 KiB
+/// at once leave six in flight, never 6 MiB.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_proposals_never_pass_the_open_bytes() {
+    let host = TestHost::new(Listener::App, WriteMode::Propose);
+    host.records_open.store(true, Ordering::SeqCst);
+    let served = serve(Arc::clone(&host));
+    let blob = "x".repeat(600 * 1024);
+    let inputs = (0..10)
+        .map(|_| json!({"target": target(SERVER, LISTED), "blob": blob}))
+        .collect();
+    let (entered, frames) = held_calls(&served, "fx.write", inputs).await;
+    assert_eq!(entered, 6, "handlers in flight past the open bytes");
+    assert_eq!(count_output(&frames), 6);
+    assert_eq!(count_message(&frames, MSG_OPEN_CAP), 4);
+    let open = *host.open.lock().unwrap();
+    assert_eq!(open.count, 6);
+    assert!(open.bytes <= 4 * 1024 * 1024, "open bytes {}", open.bytes);
+}
+
+/// M1: the burst holds for concurrent callers: 60 plain writes at once
+/// reach the handler ten times.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_writes_never_pass_the_burst() {
+    let host = TestHost::new(Listener::App, WriteMode::Apply);
+    let served = serve(Arc::clone(&host));
+    let inputs = (0..60)
+        .map(|n| json!({"target": target(SERVER, LISTED), "n": n}))
+        .collect();
+    let (entered, frames) = held_calls(&served, "fx.plain", inputs).await;
+    assert_eq!(entered, 10, "handlers in flight past the burst");
+    assert_eq!(count_output(&frames), 10);
+    assert_eq!(count_message(&frames, MSG_BURST), 50);
+    assert_eq!(served.recorder.count("fx.plain"), 10);
+}
+
+/// M1: a reservation is released when its handler fails, and once its
+/// answer is the host's record: at 19 open, each next proposal still fits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reservation_is_released_when_the_proposal_fails_or_is_recorded() {
+    let host = TestHost::new(Listener::App, WriteMode::Propose);
+    *host.open.lock().unwrap() = OpenProposals {
+        count: 19,
+        bytes: 0,
+    };
+    let served = serve(Arc::clone(&host));
+    let mut raw = served.raw().await;
+    let listed = target(SERVER, LISTED);
+    for _ in 0..3 {
+        let input = json!({"target": listed, "change": {"fail": true}});
+        let frame = call(&mut raw, "cli", "fx.propose", input).await;
+        assert_eq!(frame["error"]["code"], "UNAVAILABLE", "{frame}");
+    }
+    assert!(host.proposals.lock().unwrap().is_empty());
+    for n in 0..3 {
+        let input = json!({"target": listed, "change": {"n": n}});
+        let frame = call(&mut raw, "cli", "fx.propose", input).await;
+        assert!(frame.get("output").is_some(), "proposal {n}: {frame}");
+    }
+    assert_eq!(host.proposals.lock().unwrap().len(), 3);
+}
+
+/// Note 1: an unlisted domain is `NOT_FOUND` without asking the eligibility
+/// rule, as a nonexistent one is.
+#[tokio::test]
+async fn an_unlisted_domain_is_not_found_before_eligibility_is_read() {
+    let host = TestHost::new(Listener::App, WriteMode::Apply);
+    let served = serve(Arc::clone(&host));
+    let mut raw = served.raw().await;
+    let before = host.eligible_calls.load(Ordering::SeqCst);
+    let frame = call(
+        &mut raw,
+        "cli",
+        "fx.read",
+        json!({"target": target(SERVER, UNLISTED)}),
+    )
+    .await;
+    assert_eq!(frame["error"]["message"], MSG_NOT_FOUND);
+    assert_eq!(host.eligible_calls.load(Ordering::SeqCst), before);
+    let frame = call(
+        &mut raw,
+        "cli",
+        "fx.read",
+        json!({"target": target(SERVER, LISTED)}),
+    )
+    .await;
+    assert!(frame.get("output").is_some(), "{frame}");
+    assert_eq!(host.eligible_calls.load(Ordering::SeqCst), before + 1);
 }

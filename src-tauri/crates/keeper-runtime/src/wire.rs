@@ -15,7 +15,11 @@
 //!    held ∩ eligible now): anything else is `NOT_FOUND`, identical bytes;
 //! 7. the entry's `wire_gate`; `to_proposal` and `wire_fix` where the call
 //!    is a proposal;
-//! 8. the open-proposal caps and the burst limit, on the host's clock;
+//! 8. the open-proposal caps and the burst limit, on the host's clock: the
+//!    slot (open count, open bytes, burst) is checked and reserved under one
+//!    lock before the handler runs, so concurrent callers cannot all pass
+//!    the same check; a proposal's slot becomes the host's record under that
+//!    lock, or is released when the call is refused or fails;
 //! 9. the idempotency table of commands, then the handler;
 //! 10. (streams: no stream handler exists in the runtime yet);
 //! 11. one log line: operation, class, door, outcome code.
@@ -195,7 +199,67 @@ enum Lookup {
     /// The same key and input: its first outcome.
     Wait(watch::Receiver<Option<Reply>>),
     /// A new key: run it, and leave its outcome here.
-    Run(watch::Sender<Option<Reply>>),
+    Run(watch::Sender<Option<Reply>>, Option<ProposalGuard>),
+}
+
+/// In-flight proposal reservations and the sliding write burst window.
+#[derive(Default)]
+struct Limits {
+    in_flight_proposals: usize,
+    in_flight_proposal_bytes: u64,
+    burst: VecDeque<u64>,
+}
+
+impl Limits {
+    fn prune_burst(&mut self, now_ms: u64) {
+        while self
+            .burst
+            .front()
+            .is_some_and(|at| now_ms.saturating_sub(*at) >= BURST_WINDOW_MS)
+        {
+            self.burst.pop_front();
+        }
+    }
+
+    fn release_proposal(&mut self, bytes: u64) {
+        self.in_flight_proposals = self.in_flight_proposals.saturating_sub(1);
+        self.in_flight_proposal_bytes = self.in_flight_proposal_bytes.saturating_sub(bytes);
+    }
+}
+
+/// Releases an in-flight proposal reservation if the call exits before
+/// handing off to `WireHost::proposed`.
+struct ProposalGuard {
+    limits: Arc<Mutex<Limits>>,
+    bytes: u64,
+    armed: bool,
+}
+
+impl ProposalGuard {
+    fn new(limits: Arc<Mutex<Limits>>, bytes: u64) -> Self {
+        Self {
+            limits,
+            bytes,
+            armed: true,
+        }
+    }
+
+    fn release_locked(&mut self, limits: &mut Limits) {
+        if self.armed {
+            self.armed = false;
+            limits.release_proposal(self.bytes);
+        }
+    }
+}
+
+impl Drop for ProposalGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.armed = false;
+            let mut limits = self.limits.lock().unwrap_or_else(PoisonError::into_inner);
+            limits.release_proposal(self.bytes);
+        }
+    }
 }
 
 /// How the call runs, as steps 4 and 7 decide it.
@@ -216,7 +280,7 @@ pub struct WireDispatcher {
     runtime: Runtime,
     host: Arc<dyn WireHost>,
     table: Arc<Mutex<Table>>,
-    burst: Arc<Mutex<VecDeque<u64>>>,
+    limits: Arc<Mutex<Limits>>,
 }
 
 fn refused(reason: &str) -> OpError {
@@ -270,7 +334,7 @@ impl WireDispatcher {
             runtime,
             host,
             table: Arc::new(Mutex::new(Table::default())),
-            burst: Arc::new(Mutex::new(VecDeque::new())),
+            limits: Arc::new(Mutex::new(Limits::default())),
         }
     }
 
@@ -350,10 +414,9 @@ impl WireDispatcher {
     }
 
     fn visible(&self, policy: &WirePolicy, domain: &DomainRef) -> bool {
-        let listed = policy.domains.contains(domain);
-        let held = self.host.held().contains(domain);
-        let eligible = self.host.eligible(domain).is_ok();
-        listed && held && eligible
+        policy.domains.contains(domain)
+            && self.host.held().contains(domain)
+            && self.host.eligible(domain).is_ok()
     }
 
     /// Dispatch `id` for a wire caller through `door`; `call_id` keys a
@@ -451,19 +514,7 @@ impl WireDispatcher {
             (spec, input.clone())
         };
         let change_bytes = sent.get("change").map_or(0, |c| c.to_string().len() as u64);
-        // 8. Limits.
-        if proposal {
-            let open = self.host.open_proposals(now_ms);
-            if open.count >= MAX_OPEN_PROPOSALS
-                || open.bytes.saturating_add(change_bytes) > MAX_OPEN_PROPOSAL_BYTES
-            {
-                return Err(exhausted(reason::OPEN_PROPOSALS));
-            }
-        }
         let write = spec.effect == Effect::Write;
-        if write && self.burst_full(now_ms) {
-            return Err(exhausted(reason::BURST));
-        }
         let made = Made {
             requested: spec.id,
             proposal,
@@ -474,32 +525,38 @@ impl WireDispatcher {
             change_bytes,
             gated,
         };
-        // 9. The idempotency table, then the handler.
+        // 8 & 9. Limits and the idempotency table, then the handler.
+        // Lock order is always `table` -> `limits` so replays of an in-flight
+        // or completed `call_id` never consume or stall on a second slot.
         if spec.kind != Kind::Command {
-            return self.run(target, sent, &made, &policy).await;
+            let guard = self.reserve_limits(now_ms, proposal, change_bytes, write)?;
+            return self.run(target, sent, &made, &policy, guard).await;
         }
         let key: Key = (door, spec.id.to_owned(), call_id.to_owned());
         let lookup = {
             let mut table = self.table.lock().unwrap_or_else(PoisonError::into_inner);
             table.prune(now_ms);
             match table.entries.get(&key) {
-                Some(first) if first.input != input => Lookup::Conflict,
-                Some(first) => Lookup::Wait(first.outcome.clone()),
-                None => {
-                    let (tx, rx) = watch::channel(None);
-                    table.entries.insert(
-                        key.clone(),
-                        Remembered {
-                            input,
-                            at_ms: now_ms,
-                            outcome: rx,
-                        },
-                    );
-                    table.order.push_back(key.clone());
-                    Lookup::Run(tx)
-                }
+                Some(first) if first.input != input => Ok(Lookup::Conflict),
+                Some(first) => Ok(Lookup::Wait(first.outcome.clone())),
+                None => match self.reserve_limits(now_ms, proposal, change_bytes, write) {
+                    Ok(guard) => {
+                        let (tx, rx) = watch::channel(None);
+                        table.entries.insert(
+                            key.clone(),
+                            Remembered {
+                                input,
+                                at_ms: now_ms,
+                                outcome: rx,
+                            },
+                        );
+                        table.order.push_back(key.clone());
+                        Ok(Lookup::Run(tx, guard))
+                    }
+                    Err(err) => Err(err),
+                },
             }
-        };
+        }?;
         let mut outcome = match lookup {
             Lookup::Conflict => {
                 return Err(OpError::invalid_argument(
@@ -508,16 +565,13 @@ impl WireDispatcher {
                 ));
             }
             Lookup::Wait(outcome) => outcome,
-            Lookup::Run(tx) => {
-                if write {
-                    self.take_burst(now_ms);
-                }
+            Lookup::Run(tx, guard) => {
                 // The handler runs in a task the dispatcher owns: a command
                 // that started runs to its end and leaves its outcome here,
                 // whoever stopped waiting for it.
                 let this = self.clone();
                 let task = tokio::spawn(async move {
-                    let answer = this.run(target, sent, &made, &policy).await;
+                    let answer = this.run(target, sent, &made, &policy, guard).await;
                     let _ = tx.send(Some(answer.clone()));
                     answer
                 });
@@ -589,22 +643,47 @@ impl WireDispatcher {
         Ok((target, sent))
     }
 
-    fn burst_full(&self, now_ms: u64) -> bool {
-        let mut burst = self.burst.lock().unwrap_or_else(PoisonError::into_inner);
-        while burst
-            .front()
-            .is_some_and(|at| now_ms.saturating_sub(*at) >= BURST_WINDOW_MS)
-        {
-            burst.pop_front();
+    fn reserve_limits(
+        &self,
+        now_ms: u64,
+        proposal: bool,
+        change_bytes: u64,
+        write: bool,
+    ) -> Result<Option<ProposalGuard>, OpError> {
+        if !proposal && !write {
+            return Ok(None);
         }
-        burst.len() >= BURST_LIMIT
-    }
-
-    fn take_burst(&self, now_ms: u64) {
-        self.burst
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push_back(now_ms);
+        let mut limits = self.limits.lock().unwrap_or_else(PoisonError::into_inner);
+        if proposal {
+            let open = self.host.open_proposals(now_ms);
+            if open.count.saturating_add(limits.in_flight_proposals) >= MAX_OPEN_PROPOSALS
+                || open
+                    .bytes
+                    .saturating_add(limits.in_flight_proposal_bytes)
+                    .saturating_add(change_bytes)
+                    > MAX_OPEN_PROPOSAL_BYTES
+            {
+                return Err(exhausted(reason::OPEN_PROPOSALS));
+            }
+        }
+        if write {
+            limits.prune_burst(now_ms);
+            if limits.burst.len() >= BURST_LIMIT {
+                return Err(exhausted(reason::BURST));
+            }
+        }
+        let guard = if proposal {
+            limits.in_flight_proposals = limits.in_flight_proposals.saturating_add(1);
+            limits.in_flight_proposal_bytes =
+                limits.in_flight_proposal_bytes.saturating_add(change_bytes);
+            Some(ProposalGuard::new(Arc::clone(&self.limits), change_bytes))
+        } else {
+            None
+        };
+        if write {
+            limits.burst.push_back(now_ms);
+        }
+        Ok(guard)
     }
 
     /// Run `spec`'s handler on `input` as a wire caller; a proposal's answer
@@ -615,13 +694,11 @@ impl WireDispatcher {
         input: Value,
         made: &Made,
         policy: &WirePolicy,
+        guard: Option<ProposalGuard>,
     ) -> Reply {
         let Some(entry) = self.runtime.inner.operations.get(spec.id) else {
             return Err(not_found(reason::UNKNOWN_OPERATION));
         };
-        if spec.effect == Effect::Write && spec.kind != Kind::Command {
-            self.take_burst(made.at_ms);
-        }
         self.runtime
             .inner
             .handler_calls
@@ -648,17 +725,25 @@ impl WireDispatcher {
         let Some(domain) = &made.domain else {
             return Ok(answer);
         };
-        self.host.proposed(&ProposalMade {
-            requested: made.requested,
-            operation: spec.id,
-            domain,
-            door: made.door,
-            at_ms: made.at_ms,
-            expires_at_ms: made.expires_at_ms,
-            change_bytes: made.change_bytes,
-            gated: made.gated,
-            answer: &answer,
-        })?;
+        // The reservation becomes the host's record under the limits lock: a
+        // concurrent reservation sees one or the other, never neither.
+        {
+            let mut limits = self.limits.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(mut guard) = guard {
+                guard.release_locked(&mut limits);
+            }
+            self.host.proposed(&ProposalMade {
+                requested: made.requested,
+                operation: spec.id,
+                domain,
+                door: made.door,
+                at_ms: made.at_ms,
+                expires_at_ms: made.expires_at_ms,
+                change_bytes: made.change_bytes,
+                gated: made.gated,
+                answer: &answer,
+            })?;
+        }
         Ok(answer)
     }
 

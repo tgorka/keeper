@@ -3,15 +3,15 @@
 //! eligibility, clock and open-proposal count a test sets.
 
 use std::collections::BTreeSet;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use keeper_app_api::DomainVm;
 use keeper_runtime::{app_module, AppInfo, Runtime};
 use keeper_runtime_api::{
-    Bindings, CliHint, DomainRef, Door, EdgeFacts, Effect, Facts, Fixed, Gate, Kind, Listener,
-    Manifest, Module, OpError, OpenProposals, OperationSpec, ProposalForm, ProposalMade, Scope,
-    WireHost, WirePolicy, WriteMode,
+    Bindings, CliHint, Contributions, DomainRef, Door, EdgeFacts, Effect, ErrorCode, Facts, Fixed,
+    Gate, Kind, Listener, Manifest, Module, OpError, OpenProposals, OperationSpec, ProposalForm,
+    ProposalMade, Scope, WireHost, WirePolicy, WriteMode,
 };
 use keeper_wire::{Hooks, Server};
 use keeper_wire_api::DataLock;
@@ -194,6 +194,12 @@ pub struct Recorder {
     /// `fx.slow` waits on this gate, once it has counted itself.
     pub slow_gate: OpenGate,
     pub slow_runs: AtomicUsize,
+    /// While set, `fx.write`, `fx.propose` and `fx.plain` count themselves
+    /// in `entered` and wait on `hold`: a handler in flight, as keeper-hq's
+    /// round trip keeps it.
+    pub holding: AtomicBool,
+    pub hold: OpenGate,
+    pub entered: AtomicUsize,
 }
 
 impl Recorder {
@@ -215,6 +221,7 @@ impl Module for FixtureModule {
             id: "fx",
             requires: &[],
             operations: OPERATIONS,
+            contributions: &Contributions::NONE,
         }
     }
 
@@ -222,6 +229,9 @@ impl Module for FixtureModule {
         fn answer(rec: &Recorder, id: &str, input: Value) -> Result<Value, OpError> {
             rec.ran.lock().unwrap().push((id.to_owned(), input.clone()));
             if id == "fx.propose" {
+                if input.pointer("/change/fail") == Some(&Value::Bool(true)) {
+                    return Err(OpError::new(ErrorCode::Unavailable, "fx", "keeper-hq away"));
+                }
                 return Ok(
                     json!({"ok": true, "outcome": {"outcome": "proposed", "detail": {
                     "proposal_id": "p", "proposal_revision": "1",
@@ -241,7 +251,13 @@ impl Module for FixtureModule {
             let rec = Arc::clone(&self.0);
             b.write(id, move |_ctx, input: Value| {
                 let rec = Arc::clone(&rec);
-                async move { answer(&rec, id, input) }
+                async move {
+                    if rec.holding.load(Ordering::SeqCst) {
+                        rec.entered.fetch_add(1, Ordering::SeqCst);
+                        rec.hold.wait().await;
+                    }
+                    answer(&rec, id, input)
+                }
             });
         }
         let rec = Arc::clone(&self.0);
@@ -286,9 +302,14 @@ pub struct TestHost {
     pub held: Vec<DomainRef>,
     /// Held domains that no longer pass the eligibility rule.
     pub ineligible: Mutex<BTreeSet<DomainRef>>,
+    /// How many times the eligibility rule was asked.
+    pub eligible_calls: AtomicUsize,
     pub clock: AtomicU64,
     pub open: Mutex<OpenProposals>,
     pub proposals: Mutex<Vec<Recorded>>,
+    /// While set, a recorded proposal counts as open, as the device-local
+    /// record makes it: `open` grows by one and by its change's bytes.
+    pub records_open: AtomicBool,
 }
 
 impl TestHost {
@@ -311,9 +332,11 @@ impl TestHost {
                 DomainRef::new(OTHER_SERVER, LISTED),
             ],
             ineligible: Mutex::new([on(INELIGIBLE)].into_iter().collect()),
+            eligible_calls: AtomicUsize::new(0),
             clock: AtomicU64::new(1_000_000),
             open: Mutex::new(OpenProposals::default()),
             proposals: Mutex::new(Vec::new()),
+            records_open: AtomicBool::new(false),
         })
     }
 
@@ -338,6 +361,7 @@ impl WireHost for TestHost {
         self.held.clone()
     }
     fn eligible(&self, domain: &DomainRef) -> Result<(), String> {
+        self.eligible_calls.fetch_add(1, Ordering::SeqCst);
         if self.ineligible.lock().unwrap().contains(domain) {
             Err("another person is a member of this domain".into())
         } else {
@@ -357,6 +381,11 @@ impl WireHost for TestHost {
         *self.open.lock().unwrap()
     }
     fn proposed(&self, made: &ProposalMade<'_>) -> Result<(), OpError> {
+        if self.records_open.load(Ordering::SeqCst) {
+            let mut open = self.open.lock().unwrap();
+            open.count += 1;
+            open.bytes += made.change_bytes;
+        }
         self.proposals.lock().unwrap().push((
             made.requested.to_owned(),
             made.domain.clone(),
@@ -409,6 +438,7 @@ pub fn serve(host: Arc<TestHost>) -> Served {
                 domain: d.domain.clone(),
             })
             .collect(),
+        reserved_actions: Vec::new(),
     };
     let modules: Vec<Arc<dyn Module>> =
         vec![app_module(), Arc::new(FixtureModule(Arc::clone(&recorder)))];

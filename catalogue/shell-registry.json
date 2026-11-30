@@ -259,6 +259,15 @@
           }
         },
         {
+          "id": "local-api",
+          "module": "app",
+          "component": "local-api",
+          "condition": {
+            "capability": null,
+            "tier": null
+          }
+        },
+        {
           "id": "agent-instances",
           "module": "app",
           "component": "agent-instances",

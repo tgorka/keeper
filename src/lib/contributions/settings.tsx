@@ -30,6 +30,7 @@ import { ConfigSourceSection } from "@/components/settings/config-source-section
 import { DefaultAgentSection } from "@/components/settings/default-agent-section";
 import { DeviceNameSection } from "@/components/settings/device-name-section";
 import { JobsSection } from "@/components/settings/jobs-section";
+import { LocalApiSection } from "@/components/settings/local-api-section";
 import { ModelProvidersSection } from "@/components/settings/model-providers-section";
 import { OldAgentRoomsSection } from "@/components/settings/old-agent-rooms-section";
 import type { SettingsSectionSlot } from "@/components/settings/settings-categories";
@@ -114,6 +115,9 @@ export const SETTINGS_SECTIONS: Readonly<Record<string, SettingsSectionBinding>>
   },
   "default-agent": { render: ({ open }) => <DefaultAgentSection open={open} /> },
   "agents-server": { render: ({ open }) => <AgentsServerSection open={open} /> },
+  // The local socket (123.4, UX-DR-E123-1): desktop-only; renders itself away
+  // where the wire commands answer `unsupported`.
+  "local-api": { render: ({ open }) => <LocalApiSection open={open} /> },
   "agent-instances": { render: ({ open }) => <AgentInstancesSection open={open} /> },
   "always-allowed": { render: ({ open }) => <AlwaysAllowedSection open={open} /> },
   "old-agent-rooms": { render: ({ open }) => <OldAgentRoomsSection open={open} /> },

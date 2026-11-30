@@ -14,7 +14,7 @@
 //!
 //! **Contributions (epic 124).** Under the `catalogue` feature, the
 //! `app` module declares today's interface — 13 views, 10 settings
-//! categories, 29 sections and 4 panel kinds — on behalf of features that
+//! categories, 30 sections and 4 panel kinds — on behalf of features that
 //! are not modules (MA/AD-10; story 124.1), with their ids as enums the
 //! frontend's unions are generated from. Without it, [`CONTRIBUTIONS`] is
 //! empty.
