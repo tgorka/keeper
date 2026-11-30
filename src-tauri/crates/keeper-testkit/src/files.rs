@@ -305,7 +305,7 @@ impl FilesServer {
                     }
                 }
             }
-            Caller::Person { .. } | Caller::Import { .. } => {}
+            Caller::Person { .. } | Caller::Import { .. } | Caller::Admin { .. } => {}
         }
         effective
     }
@@ -580,6 +580,7 @@ impl FilesServer {
         let caller = Caller::Person {
             actor_id: owner.to_owned(),
             role: Role::Owner,
+            domain_person: false,
         };
         self.apply(&caller, "seed", "files.change", params)
             .expect("create_drive refused");
@@ -608,6 +609,7 @@ impl FilesServer {
         let caller = Caller::Person {
             actor_id: actor.to_owned(),
             role: Role::Editor,
+            domain_person: false,
         };
         self.apply(&caller, "seed", "files.change", params)
             .expect("mkdir refused");
@@ -646,6 +648,7 @@ impl FilesServer {
         let caller = Caller::Person {
             actor_id: actor.to_owned(),
             role: Role::Editor,
+            domain_person: false,
         };
         self.apply(&caller, "seed", "files.put", params)
             .expect("create_file refused");
@@ -677,6 +680,7 @@ impl FilesServer {
         let caller = Caller::Person {
             actor_id: actor.to_owned(),
             role: Role::Editor,
+            domain_person: false,
         };
         self.apply(&caller, "seed", "files.move", params)
             .expect("move_entry refused");
@@ -848,6 +852,7 @@ impl FilesReplica {
             Caller::Person {
                 actor_id: actor.to_owned(),
                 role,
+                domain_person: false,
             },
             client,
         )

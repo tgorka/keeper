@@ -601,7 +601,7 @@ fn check_contents(m: &Manifest, caller: &Caller, ops: &[WireOp]) -> Result<(), R
             verified_uploads,
             ..
         } => (files.as_slice(), verified_uploads.as_slice()),
-        Caller::Person { .. } | Caller::Import { .. } => return Ok(()),
+        Caller::Person { .. } | Caller::Import { .. } | Caller::Admin { .. } => return Ok(()),
     };
     let verified: HashSet<&str> = verified_uploads.iter().map(String::as_str).collect();
     let mut needed: HashSet<&str> = cids

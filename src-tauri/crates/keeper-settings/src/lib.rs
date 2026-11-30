@@ -18,6 +18,9 @@
 //! - [`models`]: the organisation's model set, published as `config_values`
 //!   rows of the general domain (story 121.3), hydrated onto this device by
 //!   path through the blob port's download.
+//! - [`move_once`]: a device's one-time move of its part of the
+//!   organisation's config repository into settings records (story 121.2),
+//!   written through a [`move_once::Sink`] the record writer implements.
 //!
 //! An implementation (DF/AD-2/3): it depends on the settings contract, the
 //! ports and the path leaf only. What only the shell can see — the device's
@@ -31,6 +34,7 @@ use keeper_settings_api::Refusal;
 
 pub mod device;
 pub mod models;
+pub mod move_once;
 pub mod records;
 pub mod restore;
 pub mod seed;

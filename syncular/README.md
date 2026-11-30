@@ -1371,17 +1371,20 @@ row in one commit; a refused command mutates no manifest row and writes only a r
 2. `request_id` bound to another digest → `idempotency_mismatch`; same digest → earlier outcome.
 3. Reserved envelope fields: non-null `approval_id` → `reserved_field`; non-null `job` from anyone
    other than a job caller → `reserved_field`, null `job` from a job caller → `forbidden`; non-null
-   `context_id` from person, tool, job or import → `reserved_field`, null `context_id` from agent →
-   `forbidden`.
+   `context_id` from person, tool, job, import or admin → `reserved_field`, null `context_id` from
+   agent → `forbidden`.
 4. Command dispatch: `files.import` from anyone but the import identity, or import sending anything
-   else → `forbidden`; unknown descriptor → `invalid_change`.
+   else → `forbidden`; the admin path (`kind: "admin"`, the operator, story 121.2) sending anything
+   but `files.change` → `forbidden`; unknown descriptor → `invalid_change`.
 5. Grant read (rooted callers): unknown mode → `unknown_mode`; unknown class → `invalid_change`.
 6. Payload parse and shape → `invalid_change`; any `sources` member → `reserved_field`; invalid
    entry or drive name → `invalid_name`.
 7. Authority: person `reader` (write or reverse), person `editor` or rooted caller reversing another
    actor's event, or drive create by non-owner or rooted caller → `forbidden` (import may create a
    drive only as operation 0 of `files.import`); drive name folding to `.keeper-logs` →
-   `reserved_name` for every sender; rooted caller touching any location outside its covering `write`
+   `reserved_name` for every sender but the admin path; the admin path sending anything but drive
+   creates, or a reversal → `forbidden`; a person other than the domain's own (`domain_person`)
+   touching any location in `.keeper-logs`, whatever the role → `forbidden`; rooted caller touching any location outside its covering `write`
    (and, for a reversal, `reverse_own`) roots → `outside_roots`; strictest mode `propose` →
    `propose_required`.
 8. Per-operation preconditions in order: create of an existing id → `conflict` (`absent`); missing
@@ -1403,12 +1406,13 @@ row in one commit; a refused command mutates no manifest row and writes only a r
   illegal op (such as replacing a `dir`, moving a drive root, `executable` dir, or bad `git_mode`).
 - `invalid_name`: name is not a single `keeper-paths` segment, contains NUL, or exceeds 255 UTF-8
   bytes.
-- `reserved_name`: drive name folds to `.keeper-logs`.
+- `reserved_name`: drive name folds to `.keeper-logs`, sent by anyone but the admin path.
 - `reserved_field`: a reserved field (`approval_id`, `job` from a non-job caller, `context_id` from
   non-agent, any `sources` member, or non-null `approval_id`/`origin_chain`/`context_id` on a
   `release` event).
 - `forbidden`: caller lacks role/identity authority (reader write, a reader reversing, an editor or
-  agent/tool/job reversing another's event, non-owner drive create, non-import `files.import`,
+  agent/tool/job reversing another's event, non-owner drive create, a person other than the domain's
+  own touching `.keeper-logs`, non-import `files.import`,
   agent with null `context_id`, job caller with null `job`, non-proposer revising a proposal, or
   non-reviewer deciding/acknowledging/reading reviewer queries).
 - `outside_roots`: rooted caller touches an entry or parent outside its covering `write` (and, for a
@@ -1604,7 +1608,16 @@ through `files.releases` per caller.
    without touching descendants' revisions; a cross-drive move charges 2 per carried row (any
    lifecycle) and is refused whole above 128 with `change_limit`. A drive is created by one `create`
    (`kind: "dir"`, `parent_id: null`, stored `parent_id = id`, `drive_key = <domain>/<name>`) by an
-   owner, the admin path, or import op 0; `.keeper-logs` is refused `reserved_name`. A root is
+   owner, the admin path, or import op 0; `.keeper-logs` is refused `reserved_name` to all but the
+   admin path, whose create lands with basis `direct` and origin `human` under the operator's actor.
+   **The reserved drive is outside every ceiling (story 121.2):** a root inside it covers nothing, so
+   no agent, tool or job reads, writes, lists or is granted bytes of it whatever its grant names
+   (`outside_roots` for a change; the server answers a read as for a drive outside the roots).
+   Among persons only the domain's own person (`domain_person: true`, the accounts map's
+   person→domain binding) reads, lists, is granted bytes of or changes it; any other member,
+   `owner` included, gets it as a drive outside their access (`forbidden` for a change; ruling
+   O-121.2-READERS-1). The operator reaches it only through the admin path.
+   Vectors: `cases: logs-*`, `inside: inside-log*`, `inside: inside-logs-*`. A root is
    excluded from its own listing and children's fold lookup; deleting a non-empty root is refused
    `not_empty`, and deleting an empty root removes it from `files_head.drives` while keeping the
    deleted row. Vectors: `cases: move-dir-38178-within-drive`, `cases: move-dir-38178-across-drives`, `cases: move-small-across-drives`, `cases: drive-create-owner`, `cases: drive-delete-empty`, `cases: drive-import-op0-accepted`.

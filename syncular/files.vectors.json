@@ -1990,6 +1990,229 @@
           "updated_seq": "1"
         }
       ]
+    },
+    "m-logs": {
+      "domain": "tg",
+      "objects": [
+        "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+        "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+        "sha256:3333333333333333333333333333333333333333333333333333333333333333",
+        "sha256:4444444444444444444444444444444444444444444444444444444444444444",
+        "sha256:5555555555555555555555555555555555555555555555555555555555555555"
+      ],
+      "head": {
+        "id": "tg",
+        "domain": "tg",
+        "seq": "3",
+        "event_id": "01K0000000000000000000A001",
+        "digest": "0000000000000000000000000000000000000000000000000000000000000003",
+        "drives": [
+          {
+            "name": ".keeper-logs",
+            "root_id": "01K0000000000000000000H010"
+          },
+          {
+            "name": "empty",
+            "root_id": "01K0000000000000000000A011"
+          },
+          {
+            "name": "notes",
+            "root_id": "01K0000000000000000000A010"
+          }
+        ]
+      },
+      "entries": [
+        {
+          "id": "01K0000000000000000000A010",
+          "domain": "tg",
+          "drive_key": "tg/notes",
+          "parent_id": "01K0000000000000000000A010",
+          "name": "notes",
+          "name_fold": "notes",
+          "kind": "dir",
+          "content_id": null,
+          "size": null,
+          "media_type": null,
+          "mtime_ms": null,
+          "mode": "normal",
+          "revision": "1",
+          "lifecycle": "live",
+          "created_event_id": "01K0000000000000000000A001",
+          "updated_event_id": "01K0000000000000000000A001",
+          "updated_seq": "1"
+        },
+        {
+          "id": "01K0000000000000000000A011",
+          "domain": "tg",
+          "drive_key": "tg/empty",
+          "parent_id": "01K0000000000000000000A011",
+          "name": "empty",
+          "name_fold": "empty",
+          "kind": "dir",
+          "content_id": null,
+          "size": null,
+          "media_type": null,
+          "mtime_ms": null,
+          "mode": "normal",
+          "revision": "1",
+          "lifecycle": "live",
+          "created_event_id": "01K0000000000000000000A001",
+          "updated_event_id": "01K0000000000000000000A001",
+          "updated_seq": "1"
+        },
+        {
+          "id": "01K0000000000000000000A012",
+          "domain": "tg",
+          "drive_key": "tg/notes",
+          "parent_id": "01K0000000000000000000A010",
+          "name": "docs",
+          "name_fold": "docs",
+          "kind": "dir",
+          "content_id": null,
+          "size": null,
+          "media_type": null,
+          "mtime_ms": null,
+          "mode": "normal",
+          "revision": "1",
+          "lifecycle": "live",
+          "created_event_id": "01K0000000000000000000A001",
+          "updated_event_id": "01K0000000000000000000A001",
+          "updated_seq": "1"
+        },
+        {
+          "id": "01K0000000000000000000A013",
+          "domain": "tg",
+          "drive_key": "tg/notes",
+          "parent_id": "01K0000000000000000000A012",
+          "name": "sub",
+          "name_fold": "sub",
+          "kind": "dir",
+          "content_id": null,
+          "size": null,
+          "media_type": null,
+          "mtime_ms": null,
+          "mode": "normal",
+          "revision": "1",
+          "lifecycle": "live",
+          "created_event_id": "01K0000000000000000000A001",
+          "updated_event_id": "01K0000000000000000000A001",
+          "updated_seq": "1"
+        },
+        {
+          "id": "01K0000000000000000000A014",
+          "domain": "tg",
+          "drive_key": "tg/notes",
+          "parent_id": "01K0000000000000000000A012",
+          "name": "a.md",
+          "name_fold": "a.md",
+          "kind": "file",
+          "content_id": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+          "size": 100,
+          "media_type": "text/markdown",
+          "mtime_ms": 1795400000000,
+          "mode": "normal",
+          "revision": "2",
+          "lifecycle": "live",
+          "created_event_id": "01K0000000000000000000A001",
+          "updated_event_id": "01K0000000000000000000A001",
+          "updated_seq": "2"
+        },
+        {
+          "id": "01K0000000000000000000A015",
+          "domain": "tg",
+          "drive_key": "tg/notes",
+          "parent_id": "01K0000000000000000000A012",
+          "name": "run.sh",
+          "name_fold": "run.sh",
+          "kind": "file",
+          "content_id": "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+          "size": 42,
+          "media_type": "application/x-sh",
+          "mtime_ms": null,
+          "mode": "executable",
+          "revision": "1",
+          "lifecycle": "live",
+          "created_event_id": "01K0000000000000000000A001",
+          "updated_event_id": "01K0000000000000000000A001",
+          "updated_seq": "1"
+        },
+        {
+          "id": "01K0000000000000000000A016",
+          "domain": "tg",
+          "drive_key": "tg/notes",
+          "parent_id": "01K0000000000000000000A012",
+          "name": "old.md",
+          "name_fold": "old.md",
+          "kind": "file",
+          "content_id": "sha256:3333333333333333333333333333333333333333333333333333333333333333",
+          "size": 10,
+          "media_type": "text/markdown",
+          "mtime_ms": null,
+          "mode": "normal",
+          "revision": "2",
+          "lifecycle": "deleted",
+          "created_event_id": "01K0000000000000000000A001",
+          "updated_event_id": "01K0000000000000000000A001",
+          "updated_seq": "3"
+        },
+        {
+          "id": "01K0000000000000000000A017",
+          "domain": "tg",
+          "drive_key": "tg/notes",
+          "parent_id": "01K0000000000000000000A012",
+          "name": "b.md",
+          "name_fold": "b.md",
+          "kind": "file",
+          "content_id": "sha256:4444444444444444444444444444444444444444444444444444444444444444",
+          "size": 20,
+          "media_type": "text/markdown",
+          "mtime_ms": null,
+          "mode": "normal",
+          "revision": "1",
+          "lifecycle": "live",
+          "created_event_id": "01K0000000000000000000A001",
+          "updated_event_id": "01K0000000000000000000A001",
+          "updated_seq": "1"
+        },
+        {
+          "id": "01K0000000000000000000H010",
+          "domain": "tg",
+          "drive_key": "tg/.keeper-logs",
+          "parent_id": "01K0000000000000000000H010",
+          "name": ".keeper-logs",
+          "name_fold": ".keeper-logs",
+          "kind": "dir",
+          "content_id": null,
+          "size": null,
+          "media_type": null,
+          "mtime_ms": null,
+          "mode": "normal",
+          "revision": "1",
+          "lifecycle": "live",
+          "created_event_id": "01K0000000000000000000A001",
+          "updated_event_id": "01K0000000000000000000A001",
+          "updated_seq": "3"
+        },
+        {
+          "id": "01K0000000000000000000H011",
+          "domain": "tg",
+          "drive_key": "tg/.keeper-logs",
+          "parent_id": "01K0000000000000000000H010",
+          "name": "dev1.log",
+          "name_fold": "dev1.log",
+          "kind": "file",
+          "content_id": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+          "size": 100,
+          "media_type": "text/plain",
+          "mtime_ms": 1795400000000,
+          "mode": "normal",
+          "revision": "1",
+          "lifecycle": "live",
+          "created_event_id": "01K0000000000000000000A001",
+          "updated_event_id": "01K0000000000000000000A001",
+          "updated_seq": "3"
+        }
+      ]
     }
   },
   "cases": [
@@ -9639,6 +9862,415 @@
           }
         }
       ]
+    },
+    {
+      "id": "logs-admin-create-reserved",
+      "fixture": "t-base",
+      "steps": [
+        {
+          "caller": {
+            "kind": "admin",
+            "actor_id": "operator"
+          },
+          "descriptor": "files.change",
+          "params": {
+            "version": 1,
+            "request_id": "01K0000000000000000000H031",
+            "context_id": null,
+            "payload": {
+              "operations": [
+                {
+                  "op": "create",
+                  "id": "01K0000000000000000000H030",
+                  "kind": "dir",
+                  "parent_id": null,
+                  "name": ".keeper-logs"
+                }
+              ]
+            }
+          },
+          "server": {
+            "event_id": "01K0000000000000000000H032",
+            "recorded_at_ms": 1795478400000,
+            "client_id": "c1"
+          },
+          "expect": {
+            "outcome": "accepted",
+            "event": {
+              "seq": "4",
+              "page_key": "tg/2026-11",
+              "origin_class": "human",
+              "approval_basis": {
+                "basis": "direct"
+              }
+            },
+            "head": {
+              "seq": "4",
+              "drives": [
+                {
+                  "name": ".keeper-logs",
+                  "root_id": "01K0000000000000000000H030"
+                },
+                {
+                  "name": "empty",
+                  "root_id": "01K0000000000000000000A011"
+                },
+                {
+                  "name": "notes",
+                  "root_id": "01K0000000000000000000A010"
+                }
+              ]
+            },
+            "entries": {
+              "01K0000000000000000000H030": {
+                "id": "01K0000000000000000000H030",
+                "parent_id": "01K0000000000000000000H030",
+                "drive_key": "tg/.keeper-logs",
+                "name": ".keeper-logs",
+                "name_fold": ".keeper-logs",
+                "kind": "dir",
+                "revision": "1",
+                "lifecycle": "live"
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "logs-admin-create-again-conflict",
+      "fixture": "m-logs",
+      "steps": [
+        {
+          "caller": {
+            "kind": "admin",
+            "actor_id": "operator"
+          },
+          "descriptor": "files.change",
+          "params": {
+            "version": 1,
+            "request_id": "01K0000000000000000000H034",
+            "context_id": null,
+            "payload": {
+              "operations": [
+                {
+                  "op": "create",
+                  "id": "01K0000000000000000000H033",
+                  "kind": "dir",
+                  "parent_id": null,
+                  "name": ".keeper-logs"
+                }
+              ]
+            }
+          },
+          "server": {
+            "event_id": "01K0000000000000000000H035",
+            "recorded_at_ms": 1795478400000,
+            "client_id": "c1"
+          },
+          "expect": {
+            "outcome": "rejected",
+            "code": "conflict",
+            "detail": {
+              "entity_id": "01K0000000000000000000H010",
+              "precondition": "name"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "logs-admin-non-root-forbidden",
+      "fixture": "m-logs",
+      "steps": [
+        {
+          "caller": {
+            "kind": "admin",
+            "actor_id": "operator"
+          },
+          "descriptor": "files.change",
+          "params": {
+            "version": 1,
+            "request_id": "01K0000000000000000000H037",
+            "context_id": null,
+            "payload": {
+              "operations": [
+                {
+                  "op": "create",
+                  "id": "01K0000000000000000000H036",
+                  "kind": "dir",
+                  "parent_id": "01K0000000000000000000A010",
+                  "name": "x"
+                }
+              ]
+            }
+          },
+          "server": {
+            "event_id": "01K0000000000000000000H038",
+            "recorded_at_ms": 1795478400000,
+            "client_id": "c1"
+          },
+          "expect": {
+            "outcome": "rejected",
+            "code": "forbidden"
+          }
+        }
+      ]
+    },
+    {
+      "id": "logs-admin-import-forbidden",
+      "fixture": "t-base",
+      "steps": [
+        {
+          "caller": {
+            "kind": "admin",
+            "actor_id": "operator"
+          },
+          "descriptor": "files.import",
+          "params": {
+            "version": 1,
+            "request_id": "01K0000000000000000000H040",
+            "context_id": null,
+            "payload": {
+              "operations": [
+                {
+                  "op": "create",
+                  "id": "01K0000000000000000000H039",
+                  "kind": "dir",
+                  "parent_id": null,
+                  "name": ".keeper-logs"
+                }
+              ]
+            }
+          },
+          "server": {
+            "event_id": "01K0000000000000000000H041",
+            "recorded_at_ms": 1795478400000,
+            "client_id": "c1"
+          },
+          "expect": {
+            "outcome": "rejected",
+            "code": "forbidden"
+          }
+        }
+      ]
+    },
+    {
+      "id": "logs-tool-create-in-logs-outside-roots",
+      "fixture": "m-logs",
+      "steps": [
+        {
+          "caller": {
+            "kind": "tool",
+            "actor_id": "tool-1",
+            "grant": {
+              "grant_id": "g2",
+              "grant_revision": "1"
+            },
+            "files": [
+              {
+                "roots": ["01K0000000000000000000H010"],
+                "classes": ["read", "write"],
+                "mode": "apply"
+              }
+            ],
+            "verified_uploads": []
+          },
+          "descriptor": "files.change",
+          "params": {
+            "version": 1,
+            "request_id": "01K0000000000000000000H043",
+            "context_id": null,
+            "payload": {
+              "operations": [
+                {
+                  "op": "create",
+                  "id": "01K0000000000000000000H042",
+                  "kind": "dir",
+                  "parent_id": "01K0000000000000000000H010",
+                  "name": "y"
+                }
+              ]
+            }
+          },
+          "server": {
+            "event_id": "01K0000000000000000000H044",
+            "recorded_at_ms": 1795478400000,
+            "client_id": "c1"
+          },
+          "expect": {
+            "outcome": "rejected",
+            "code": "outside_roots"
+          }
+        }
+      ]
+    },
+    {
+      "id": "logs-tool-replace-log-outside-roots",
+      "fixture": "m-logs",
+      "steps": [
+        {
+          "caller": {
+            "kind": "tool",
+            "actor_id": "tool-1",
+            "grant": {
+              "grant_id": "g2",
+              "grant_revision": "1"
+            },
+            "files": [
+              {
+                "roots": ["01K0000000000000000000H010", "01K0000000000000000000A010"],
+                "classes": ["read", "write"],
+                "mode": "apply"
+              }
+            ],
+            "verified_uploads": []
+          },
+          "descriptor": "files.change",
+          "params": {
+            "version": 1,
+            "request_id": "01K0000000000000000000H046",
+            "context_id": null,
+            "payload": {
+              "operations": [
+                {
+                  "op": "replace",
+                  "id": "01K0000000000000000000H011",
+                  "expected_revision": "1",
+                  "content_id": "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+                  "size": 5
+                }
+              ]
+            }
+          },
+          "server": {
+            "event_id": "01K0000000000000000000H047",
+            "recorded_at_ms": 1795478400000,
+            "client_id": "c1"
+          },
+          "expect": {
+            "outcome": "rejected",
+            "code": "outside_roots"
+          }
+        }
+      ]
+    },
+    {
+      "id": "logs-member-owner-create-forbidden",
+      "fixture": "m-logs",
+      "steps": [
+        {
+          "caller": {
+            "kind": "person",
+            "actor_id": "p-owner",
+            "role": "owner"
+          },
+          "descriptor": "files.change",
+          "params": {
+            "version": 1,
+            "request_id": "01K0000000000000000000H051",
+            "context_id": null,
+            "payload": {
+              "operations": [
+                {
+                  "op": "create",
+                  "id": "01K0000000000000000000H050",
+                  "kind": "dir",
+                  "parent_id": "01K0000000000000000000H010",
+                  "name": "z"
+                }
+              ]
+            }
+          },
+          "server": {
+            "event_id": "01K0000000000000000000H052",
+            "recorded_at_ms": 1795478400000,
+            "client_id": "c1"
+          },
+          "expect": {
+            "outcome": "rejected",
+            "code": "forbidden"
+          }
+        }
+      ]
+    },
+    {
+      "id": "logs-member-owner-replace-forbidden",
+      "fixture": "m-logs",
+      "steps": [
+        {
+          "caller": {
+            "kind": "person",
+            "actor_id": "p-owner",
+            "role": "owner"
+          },
+          "descriptor": "files.change",
+          "params": {
+            "version": 1,
+            "request_id": "01K0000000000000000000H054",
+            "context_id": null,
+            "payload": {
+              "operations": [
+                {
+                  "op": "replace",
+                  "id": "01K0000000000000000000H011",
+                  "expected_revision": "1",
+                  "content_id": "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+                  "size": 5
+                }
+              ]
+            }
+          },
+          "server": {
+            "event_id": "01K0000000000000000000H055",
+            "recorded_at_ms": 1795478400000,
+            "client_id": "c1"
+          },
+          "expect": {
+            "outcome": "rejected",
+            "code": "forbidden"
+          }
+        }
+      ]
+    },
+    {
+      "id": "logs-domain-person-create-accepted",
+      "fixture": "m-logs",
+      "steps": [
+        {
+          "caller": {
+            "kind": "person",
+            "actor_id": "p-owner",
+            "role": "editor",
+            "domain_person": true
+          },
+          "descriptor": "files.change",
+          "params": {
+            "version": 1,
+            "request_id": "01K0000000000000000000H057",
+            "context_id": null,
+            "payload": {
+              "operations": [
+                {
+                  "op": "create",
+                  "id": "01K0000000000000000000H056",
+                  "kind": "dir",
+                  "parent_id": "01K0000000000000000000H010",
+                  "name": "z"
+                }
+              ]
+            }
+          },
+          "server": {
+            "event_id": "01K0000000000000000000H058",
+            "recorded_at_ms": 1795478400000,
+            "client_id": "c1"
+          },
+          "expect": {
+            "outcome": "accepted"
+          }
+        }
+      ]
     }
   ],
   "inside": [
@@ -9824,6 +10456,20 @@
       "fixture": "m-roots",
       "entry_id": "01K0000000000000000000C015",
       "root_id": "01K0000000000000000000C018",
+      "inside": false
+    },
+    {
+      "id": "inside-log-in-logs-root",
+      "fixture": "m-logs",
+      "entry_id": "01K0000000000000000000H011",
+      "root_id": "01K0000000000000000000H010",
+      "inside": false
+    },
+    {
+      "id": "inside-logs-root-in-itself",
+      "fixture": "m-logs",
+      "entry_id": "01K0000000000000000000H010",
+      "root_id": "01K0000000000000000000H010",
       "inside": false
     }
   ],

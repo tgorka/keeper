@@ -26,7 +26,10 @@ pub(crate) fn authorize(
             ..
         } = op
         {
-            if names::fold(name) == names::fold(crate::RESERVED_DRIVE) {
+            // The reserved drive is the admin path's to create alone (story 121.2).
+            if !matches!(caller, Caller::Admin { .. })
+                && names::fold(name) == names::fold(crate::RESERVED_DRIVE)
+            {
                 return Err(Refusal::new(Code::ReservedName));
             }
             match caller {
@@ -43,18 +46,28 @@ pub(crate) fn authorize(
                         return Err(Refusal::new(Code::Forbidden));
                     }
                 }
+                Caller::Admin { .. } => {}
             }
         }
     }
 
     match caller {
-        Caller::Person { role, .. } => {
+        Caller::Person {
+            role,
+            domain_person,
+            ..
+        } => {
             if matches!(role, Role::Reader) {
                 return Err(Refusal::new(Code::Forbidden));
             }
             if matches!(role, Role::Editor)
                 && reverses.is_some_and(|event_id| !owns(m, event_id, caller.actor_id()))
             {
+                return Err(Refusal::new(Code::Forbidden));
+            }
+            // The reserved logs drive is the domain's own person's alone, never by
+            // role (story 121.2, ruling O-121.2-READERS-1).
+            if !domain_person && touches_reserved_drive(m, ops) {
                 return Err(Refusal::new(Code::Forbidden));
             }
             Ok(ApprovalBasis::Direct)
@@ -64,6 +77,22 @@ pub(crate) fn authorize(
                 return Err(Refusal::new(Code::Forbidden));
             }
             Ok(ApprovalBasis::Import)
+        }
+        Caller::Admin { .. } => {
+            if reverses.is_some()
+                || ops.iter().any(|op| {
+                    !matches!(
+                        op,
+                        WireOp::Create {
+                            parent_id: None,
+                            ..
+                        }
+                    )
+                })
+            {
+                return Err(Refusal::new(Code::Forbidden));
+            }
+            Ok(ApprovalBasis::Direct)
         }
         Caller::Agent { grant, files, .. }
         | Caller::Tool { grant, files, .. }
@@ -134,6 +163,23 @@ fn owns(m: &Manifest, event_id: &str, actor: &str) -> bool {
             _ => &event.actor_id,
         };
         owner == actor
+    })
+}
+
+/// Whether any location `ops` touch (a create's parent, a replaced, deleted,
+/// restored or moved entry, a move's new parent) lies in the reserved drive.
+fn touches_reserved_drive(m: &Manifest, ops: &[WireOp]) -> bool {
+    let reserved = |idx: usize, raw: &str| {
+        resolve_location(ops, idx, raw).is_some_and(|loc| super::helpers::in_reserved_drive(m, loc))
+    };
+    ops.iter().enumerate().any(|(idx, op)| match op {
+        WireOp::Create { parent_id, .. } => parent_id
+            .as_deref()
+            .is_some_and(|parent| reserved(idx, parent)),
+        WireOp::Replace { id, .. } | WireOp::Delete { id, .. } | WireOp::Restore { id, .. } => {
+            reserved(idx, id)
+        }
+        WireOp::Move { id, parent_id, .. } => reserved(idx, id) || reserved(idx, parent_id),
     })
 }
 

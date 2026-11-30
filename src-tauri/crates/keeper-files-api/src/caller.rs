@@ -93,8 +93,16 @@ pub struct GrantRef {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Caller {
-    /// A person's device: its domain role governs.
-    Person { actor_id: String, role: Role },
+    /// A person's device: its domain role governs. `domain_person` is set
+    /// when the accounts map binds this person to the domain (its personal
+    /// domain's person): only then may it touch the reserved logs drive,
+    /// never by role (story 121.2, ruling O-121.2-READERS-1).
+    Person {
+        actor_id: String,
+        role: Role,
+        #[serde(default)]
+        domain_person: bool,
+    },
     /// An agent instance, under its grant's file part.
     Agent {
         actor_id: String,
@@ -121,6 +129,9 @@ pub enum Caller {
     },
     /// The import identity (114.6): `files.import` only, no roots.
     Import { actor_id: String },
+    /// The operator on the admin path (story 121.2): `files.change` creating
+    /// drives only, the reserved drive included; never a rooted caller.
+    Admin { actor_id: String },
 }
 
 /// The kinds of caller a grant's default mode is given for.
@@ -150,7 +161,8 @@ impl Caller {
             | Self::Agent { actor_id, .. }
             | Self::Tool { actor_id, .. }
             | Self::Job { actor_id, .. }
-            | Self::Import { actor_id } => actor_id,
+            | Self::Import { actor_id }
+            | Self::Admin { actor_id } => actor_id,
         }
     }
 
@@ -164,6 +176,7 @@ impl Caller {
             Self::Tool { .. } => OriginClass::Tool,
             Self::Job { .. } => OriginClass::Job,
             Self::Import { .. } => OriginClass::Import,
+            Self::Admin { .. } => OriginClass::Human,
         }
     }
 }
