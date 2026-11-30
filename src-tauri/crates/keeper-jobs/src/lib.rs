@@ -1,0 +1,600 @@
+//! The jobs module's client half (story 122.4): a domain's jobs, read from
+//! its replica, as a person reads them, and `jobs.submit` / `jobs.cancel`
+//! sent through a durable queue under KG1's request envelope.
+//!
+//! - **Reads answer from the replica alone.** [`Jobs::view`] never asks the
+//!   server: a state change reaches the list with the sync round that brings
+//!   its row (122.4-AC2). Offline it shows the last state held, as of the
+//!   last time this device held the server's (`asOfMs`).
+//! - **Only a domain the person holds.** A [`Jobs`] is opened per domain the
+//!   accounts module says this device holds; [`held`] reads that list from
+//!   discovery. Every row whose `domain` or `page_key` names another domain
+//!   is dropped, so nothing listed names a domain the person is not in
+//!   (DF/OQ-16, DF/OQ-18).
+//! - **A command is pending until its receipt.** A submit or cancel is
+//!   checked against the contract, written to the queue ([`queue`]) and then
+//!   sent; it is shown `pending` until the server's answer, `accepted` once
+//!   the receipt says so and until its row is here, and `refused` with the
+//!   server's sentence. A command the server did not hear stays queued and
+//!   is sent again under the same request id ([`Jobs::flush`]).
+//! - **No kind is named here.** A kind reaches this crate only as data
+//!   (122.1-AC4).
+//!
+//! An implementation (DF/AD-2): the jobs and accounts contracts and the
+//! replica port only.
+
+pub mod queue;
+pub mod vm;
+
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::{Mutex, PoisonError};
+
+use keeper_accounts_api::discovery::Discovery;
+use keeper_jobs_api::command::{check, Descriptor, JobInput};
+use keeper_jobs_api::model::{Job, JobClaim, RunsOn};
+use keeper_jobs_api::{page, Refusal, CONTRACT_VERSION, LIMITS};
+use keeper_ports::{LinkState, ReplicaError, Source, Unit};
+use serde_json::{json, Map, Value};
+
+use queue::{Entry, EntryState, Kept, Queue};
+use vm::{Directory, DomainJobsVm, JobsFreshness, JobsVm};
+
+/// The scope variable of a domain's jobs and claims.
+pub const PAGE_VARIABLE: &str = "jobs_page";
+/// The scope variable of a domain's capability declarations.
+pub const NODES_VARIABLE: &str = "jobs_nodes";
+/// The scope variable of a domain's directory (who ran a job, who submitted it).
+pub const DIRECTORY_VARIABLE: &str = "dir";
+/// The queue's file name, under the state directory a caller gives [`Jobs::new`].
+pub const QUEUE_FILE: &str = "jobs-queue.json";
+/// How long `as_of_ms` may lag before a current read writes it again.
+const AS_OF_EVERY_MS: u64 = 30_000;
+/// How long a refused or accepted command stays listed.
+const SETTLED_KEPT_MS: u64 = 7 * 24 * 3600 * 1000;
+
+/// A domain's `jobs` rows by id and its `job_claims` rows by job.
+type DomainRows = (BTreeMap<String, Job>, BTreeMap<String, JobClaim>);
+
+/// Why a jobs call did not do what it was asked.
+#[derive(Debug, thiserror::Error)]
+pub enum JobsError {
+    /// The command breaks the contract here, before anything was queued.
+    #[error("refused here: {0}")]
+    Invalid(Refusal),
+    /// No job with that id is in this domain's replica.
+    #[error("no such job")]
+    UnknownJob,
+    /// The queue's file could not be read or written.
+    #[error("{0}")]
+    Storage(String),
+    /// The replica answered with an error.
+    #[error(transparent)]
+    Replica(#[from] ReplicaError),
+}
+
+/// The domains a discovery answer says this credential opens, in its order:
+/// the only domains a [`Jobs`] is opened for.
+#[must_use]
+pub fn held(discovery: &Discovery) -> Vec<String> {
+    discovery
+        .databases
+        .iter()
+        .map(|entry| entry.name.clone())
+        .collect()
+}
+
+/// What a person asks a domain to run.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SubmitRequest {
+    /// The kind's name, as data.
+    pub kind: String,
+    pub input: Option<JobInput>,
+    pub runs_on: RunsOn,
+    pub max_attempts: u32,
+}
+
+/// What became of a command when it was last sent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Outcome {
+    /// No receipt: queued here, or sent and not answered.
+    Pending,
+    Accepted,
+    Refused,
+}
+
+/// A command's request and outcome.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct Sent {
+    pub descriptor: &'static str,
+    pub request_id: String,
+    pub job_id: String,
+    pub outcome: Outcome,
+    /// The server's code, on a refusal.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    /// The server's sentence on a refusal; the pending sentence otherwise.
+    pub sentence: String,
+}
+
+impl Sent {
+    fn of(entry: &Entry) -> Self {
+        let (outcome, sentence) = match entry.state {
+            EntryState::Queued => (Outcome::Pending, vm::PENDING_UNSENT.to_owned()),
+            EntryState::Sent => (Outcome::Pending, vm::PENDING_SENT.to_owned()),
+            EntryState::Accepted => (Outcome::Accepted, vm::ACCEPTED_NOT_HERE.to_owned()),
+            EntryState::Refused => (
+                Outcome::Refused,
+                entry
+                    .sentence
+                    .clone()
+                    .or_else(|| entry.code.clone())
+                    .unwrap_or_default(),
+            ),
+        };
+        Self {
+            descriptor: entry.descriptor.as_str(),
+            request_id: entry.request_id.clone(),
+            job_id: entry.job_id.clone(),
+            outcome,
+            code: entry.code.clone(),
+            sentence,
+        }
+    }
+}
+
+/// One job with what is read of it on demand (`keeper-cli jobs show`).
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub struct JobDetail {
+    pub job: vm::JobVm,
+    pub input: Option<Value>,
+    pub input_blob: Option<Value>,
+    pub plan_blob: Option<Value>,
+    pub note: Option<String>,
+    pub result: Option<Value>,
+    pub effects: Option<Value>,
+}
+
+/// One domain's jobs, as this device holds them.
+pub struct Jobs {
+    source: Source,
+    queue: Queue,
+    /// Serializes this handle's reads and writes of the queue's file.
+    lock: Mutex<()>,
+}
+
+impl Jobs {
+    /// The jobs of `source`'s domain; the queue lives in `state_dir`.
+    #[must_use]
+    pub fn new(source: Source, state_dir: &Path) -> Self {
+        Self {
+            source,
+            queue: Queue::new(state_dir.join(QUEUE_FILE)),
+            lock: Mutex::new(()),
+        }
+    }
+
+    #[must_use]
+    pub fn domain(&self) -> &str {
+        &self.source.database
+    }
+
+    /// The units a replica of `domain` holds for its jobs at `now_ms`: the
+    /// open jobs, this month's ended ones, the capability declarations and
+    /// the directory.
+    #[must_use]
+    pub fn units(domain: &str, now_ms: u64) -> Vec<Unit> {
+        vec![
+            Unit::of(PAGE_VARIABLE, &page::open(domain)),
+            Unit::of(PAGE_VARIABLE, &page::month(domain, now_ms)),
+            Unit::of(NODES_VARIABLE, domain),
+            Unit::of(DIRECTORY_VARIABLE, domain),
+        ]
+    }
+
+    /// Hold [`Jobs::units`] at `now_ms` (again: a new month is added).
+    pub fn subscribe(&self, now_ms: u64) -> Result<(), JobsError> {
+        for unit in Self::units(self.domain(), now_ms) {
+            self.source.replica.subscribe(unit)?;
+        }
+        Ok(())
+    }
+
+    fn kept(&self) -> Result<Kept, JobsError> {
+        self.queue.load()
+    }
+
+    /// The domain's jobs and the commands this device still owes it, from
+    /// the replica and the queue; never from the network.
+    pub fn view(&self, now_ms: u64) -> Result<DomainJobsVm, JobsError> {
+        let _guard = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut kept = self.kept()?;
+        let link = self.source.replica.state().link;
+        let freshness = match link {
+            LinkState::Connected => JobsFreshness::Current,
+            LinkState::Local => JobsFreshness::Local,
+            LinkState::Connecting | LinkState::Offline | LinkState::Refused | LinkState::Closed => {
+                JobsFreshness::Offline
+            }
+        };
+        if freshness == JobsFreshness::Current
+            && kept
+                .as_of_ms
+                .is_none_or(|at| now_ms.saturating_sub(at) >= AS_OF_EVERY_MS)
+        {
+            kept.as_of_ms = Some(now_ms);
+            self.queue.save(&kept)?;
+        }
+        let as_of_ms = match freshness {
+            JobsFreshness::Current => Some(now_ms),
+            JobsFreshness::Offline | JobsFreshness::Local => kept.as_of_ms,
+        };
+        let (jobs, claims) = self.rows()?;
+        let directory = self.directory()?;
+        let mut listed: Vec<&Job> = jobs.values().collect();
+        listed.sort_by(|a, b| {
+            b.submitted_at_ms
+                .cmp(&a.submitted_at_ms)
+                .then_with(|| b.id.cmp(&a.id))
+        });
+        let pending = kept
+            .commands
+            .iter()
+            .filter_map(|entry| vm::pending_vm(entry, jobs.get(&entry.job_id)))
+            .collect();
+        Ok(DomainJobsVm {
+            domain: self.domain().to_owned(),
+            freshness,
+            as_of_ms,
+            jobs: listed
+                .into_iter()
+                .map(|job| vm::job_vm(job, claims.get(&job.id), &directory))
+                .collect(),
+            pending,
+        })
+    }
+
+    /// One job with its input, plan, note, result and effects.
+    pub fn show(&self, job_id: &str) -> Result<JobDetail, JobsError> {
+        let (jobs, claims) = self.rows()?;
+        let job = jobs.get(job_id).ok_or(JobsError::UnknownJob)?;
+        let directory = self.directory()?;
+        fn to_value<T: serde::Serialize>(value: Option<&T>) -> Option<Value> {
+            value.and_then(|value| serde_json::to_value(value).ok())
+        }
+        Ok(JobDetail {
+            job: vm::job_vm(job, claims.get(job_id), &directory),
+            input: job.input.clone(),
+            input_blob: to_value(job.input_blob.as_ref()),
+            plan_blob: to_value(job.plan_blob.as_ref()),
+            note: job.note.clone(),
+            result: job.result.clone(),
+            effects: to_value(job.effects.as_ref()),
+        })
+    }
+
+    /// Queue a `jobs.submit` of `request` and send what the queue holds.
+    /// A request the contract refuses is refused here and never queued.
+    pub fn submit(&self, request: SubmitRequest, now_ms: u64) -> Result<Sent, JobsError> {
+        let job_id = ulid::Ulid::new().to_string();
+        let mut payload = Map::new();
+        payload.insert("job_id".to_owned(), json!(job_id));
+        payload.insert("kind".to_owned(), json!(request.kind));
+        if let Some(input) = &request.input {
+            let input = serde_json::to_value(input)
+                .map_err(|_| JobsError::Invalid(Refusal::InvalidRequest))?;
+            payload.insert("input".to_owned(), input);
+        }
+        payload.insert("runs_on".to_owned(), json!(request.runs_on.to_string()));
+        payload.insert("max_attempts".to_owned(), json!(request.max_attempts));
+        let entry = self.enqueue(
+            Descriptor::Submit,
+            &job_id,
+            Some(request.kind),
+            None,
+            Value::Object(payload),
+            now_ms,
+        )?;
+        self.send_one(&entry, now_ms)
+    }
+
+    /// Queue a `jobs.cancel` of `job_id` at the revision this replica holds,
+    /// and send what the queue holds. A job not here, or already ended, is
+    /// refused here.
+    pub fn cancel(&self, job_id: &str, now_ms: u64) -> Result<Sent, JobsError> {
+        let (jobs, _) = self.rows()?;
+        let job = jobs.get(job_id).ok_or(JobsError::UnknownJob)?;
+        if job.state.is_terminal() {
+            return Err(JobsError::Invalid(Refusal::Terminal));
+        }
+        let payload = json!({"job_id": job_id, "expected_revision": job.revision});
+        let entry = self.enqueue(
+            Descriptor::Cancel,
+            job_id,
+            None,
+            Some(job.revision),
+            payload,
+            now_ms,
+        )?;
+        self.send_one(&entry, now_ms)
+    }
+
+    /// Check `payload` against the contract and write it to the queue.
+    fn enqueue(
+        &self,
+        descriptor: Descriptor,
+        job_id: &str,
+        kind: Option<String>,
+        base_revision: Option<u64>,
+        payload: Value,
+        now_ms: u64,
+    ) -> Result<Entry, JobsError> {
+        let request_id = ulid::Ulid::new().to_string();
+        let params = json!({
+            "version": CONTRACT_VERSION,
+            "request_id": request_id,
+            "context_id": null,
+            "payload": payload,
+        });
+        let bytes =
+            serde_json::to_vec(&params).map_err(|_| JobsError::Invalid(Refusal::InvalidRequest))?;
+        check(descriptor, &bytes, &LIMITS).map_err(JobsError::Invalid)?;
+        let entry = Entry {
+            request_id,
+            descriptor,
+            job_id: job_id.to_owned(),
+            kind,
+            params,
+            state: EntryState::Queued,
+            code: None,
+            sentence: None,
+            base_revision,
+            queued_at_ms: now_ms,
+            settled_at_ms: None,
+        };
+        let _guard = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut kept = self.kept()?;
+        kept.commands.push(entry.clone());
+        self.queue.save(&kept)?;
+        Ok(entry)
+    }
+
+    /// Flush the queue and answer what became of `entry`.
+    fn send_one(&self, entry: &Entry, now_ms: u64) -> Result<Sent, JobsError> {
+        let sent = self.flush(now_ms)?;
+        Ok(sent
+            .into_iter()
+            .find(|sent| sent.request_id == entry.request_id)
+            .unwrap_or_else(|| Sent::of(entry)))
+    }
+
+    /// Send every command still owed, oldest first, each under its own
+    /// request id and the envelope it was queued with; forget settled
+    /// commands the list no longer needs. Stops at the first the server did
+    /// not hear: the rest wait with it. What became of each one sent.
+    pub fn flush(&self, now_ms: u64) -> Result<Vec<Sent>, JobsError> {
+        let _guard = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut kept = self.kept()?;
+        let (jobs, _) = self.rows()?;
+        let before = kept.commands.len();
+        kept.commands.retain(|entry| match entry.state {
+            EntryState::Queued | EntryState::Sent => true,
+            EntryState::Accepted => !entry.reflected_by(jobs.get(&entry.job_id)),
+            EntryState::Refused => entry
+                .settled_at_ms
+                .is_none_or(|at| now_ms.saturating_sub(at) < SETTLED_KEPT_MS),
+        });
+        if kept.commands.len() != before {
+            self.queue.save(&kept)?;
+        }
+        let mut out = Vec::new();
+        for at in 0..kept.commands.len() {
+            if !kept.commands[at].is_pending() {
+                continue;
+            }
+            let (descriptor, request_id, params) = {
+                let entry = &kept.commands[at];
+                (
+                    entry.descriptor,
+                    entry.request_id.clone(),
+                    entry.params.clone(),
+                )
+            };
+            let answer =
+                self.source
+                    .replica
+                    .remote_command(descriptor.as_str(), &request_id, params);
+            let entry = &mut kept.commands[at];
+            let stop = match answer {
+                Ok(_) => {
+                    entry.state = EntryState::Accepted;
+                    entry.settled_at_ms = Some(now_ms);
+                    false
+                }
+                Err(
+                    ReplicaError::Rejected { code, message }
+                    | ReplicaError::Remote {
+                        code,
+                        message,
+                        retryable: false,
+                    },
+                ) => {
+                    entry.state = EntryState::Refused;
+                    entry.sentence = Some(message);
+                    entry.code = Some(code);
+                    entry.settled_at_ms = Some(now_ms);
+                    false
+                }
+                // Not reached: nothing was sent.
+                Err(ReplicaError::NotSyncing | ReplicaError::Closed) => true,
+                // Sent, and no answer keeper can trust came back.
+                Err(ReplicaError::Unheard { .. } | ReplicaError::Remote { .. }) => {
+                    entry.state = EntryState::Sent;
+                    true
+                }
+                Err(ReplicaError::Client(_)) => true,
+            };
+            out.push(Sent::of(entry));
+            self.queue.save(&kept)?;
+            if stop {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    /// The domain's `jobs` rows by id and `job_claims` rows by job, as the
+    /// replica holds them: a row that names another domain, or does not
+    /// read as the contract's, is not this domain's job and is dropped.
+    fn rows(&self) -> Result<DomainRows, JobsError> {
+        let domain = self.domain();
+        let ours = |row_domain: &str, page_key: &str| {
+            row_domain == domain
+                && page::parse(page_key).is_some_and(|key| match key {
+                    page::PageKey::Open { domain: d } | page::PageKey::Month { domain: d, .. } => {
+                        d == domain
+                    }
+                })
+        };
+        let mut jobs = BTreeMap::new();
+        for row in self.source.replica.query("SELECT * FROM jobs", &[])? {
+            if let Some(job) = read::<Job>(row, &JOB_COLUMNS, &JOB_JSON) {
+                if ours(&job.domain, &job.page_key) {
+                    jobs.insert(job.id.clone(), job);
+                }
+            }
+        }
+        let mut claims = BTreeMap::new();
+        for row in self.source.replica.query("SELECT * FROM job_claims", &[])? {
+            if let Some(claim) = read::<JobClaim>(row, &CLAIM_COLUMNS, &[]) {
+                if ours(&claim.domain, &claim.page_key) && jobs.contains_key(&claim.job_id) {
+                    claims.insert(claim.job_id.clone(), claim);
+                }
+            }
+        }
+        Ok((jobs, claims))
+    }
+
+    /// The names of the domain's directory, as far as it is here.
+    fn directory(&self) -> Result<Directory, JobsError> {
+        let mut directory = Directory::default();
+        let names = |sql: &str, column: &str| -> Result<BTreeMap<String, String>, JobsError> {
+            Ok(self
+                .source
+                .replica
+                .query(sql, &[])?
+                .into_iter()
+                .filter_map(|row| {
+                    let id = row.get("id")?.as_str()?.to_owned();
+                    let name = row.get(column)?.as_str()?.to_owned();
+                    Some((id, name))
+                })
+                .collect())
+        };
+        directory.clients = names("SELECT * FROM clients", "name")?;
+        directory.actors = names("SELECT * FROM actors", "display_name")?;
+        Ok(directory)
+    }
+}
+
+/// The columns of a `jobs` row, as `model::Job` reads them.
+const JOB_COLUMNS: [&str; 30] = [
+    "id",
+    "domain",
+    "page_key",
+    "kind",
+    "input",
+    "input_blob",
+    "input_digest",
+    "runs_on",
+    "state",
+    "attempt",
+    "max_attempts",
+    "not_before_ms",
+    "plan_blob",
+    "plan_attempt_id",
+    "note",
+    "result",
+    "result_blob",
+    "effects",
+    "error_code",
+    "error_sentence",
+    "submitter_actor",
+    "submitter_client",
+    "submitter_context",
+    "submitted_at_ms",
+    "updated_at_ms",
+    "ended_at_ms",
+    "cancel_requested_at_ms",
+    "revision",
+    "author_actor",
+    "author_client",
+];
+/// The `jobs` columns SQLite holds as JSON text.
+const JOB_JSON: [&str; 6] = [
+    "input",
+    "input_blob",
+    "plan_blob",
+    "result",
+    "result_blob",
+    "effects",
+];
+/// The columns of a `job_claims` row.
+const CLAIM_COLUMNS: [&str; 14] = [
+    "job_id",
+    "domain",
+    "page_key",
+    "holder_actor",
+    "holder_client",
+    "attempt_id",
+    "epoch",
+    "lease_ms",
+    "acquired_at_ms",
+    "renewed_at_ms",
+    "released",
+    "revision",
+    "author_actor",
+    "author_client",
+];
+
+/// A replica row read as the contract's type: only its columns (the
+/// replica adds its own), JSON text parsed, SQLite's integer booleans as
+/// booleans. `None` when the row does not read.
+fn read<T: serde::de::DeserializeOwned>(
+    mut row: Map<String, Value>,
+    columns: &[&str],
+    json_columns: &[&str],
+) -> Option<T> {
+    let mut out = Map::new();
+    for column in columns {
+        let mut value = row.remove(*column).unwrap_or(Value::Null);
+        if json_columns.contains(column) {
+            if let Value::String(text) = &value {
+                value = serde_json::from_str(text).ok()?;
+            }
+        }
+        if *column == "released" {
+            if let Some(number) = value.as_i64() {
+                value = Value::Bool(number != 0);
+            }
+        }
+        out.insert((*column).to_owned(), value);
+    }
+    serde_json::from_value(Value::Object(out)).ok()
+}
+
+/// The person's domains' jobs, one [`Jobs`] each, in the order given. A
+/// domain whose list cannot be read is left out and its error returned
+/// beside the rest.
+pub fn list(jobs: &[Jobs], now_ms: u64) -> (JobsVm, Vec<(String, JobsError)>) {
+    let mut vm = JobsVm::default();
+    let mut errors = Vec::new();
+    for domain in jobs {
+        match domain.view(now_ms) {
+            Ok(view) => vm.domains.push(view),
+            Err(error) => errors.push((domain.domain().to_owned(), error)),
+        }
+    }
+    (vm, errors)
+}

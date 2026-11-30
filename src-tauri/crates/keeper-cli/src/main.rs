@@ -34,6 +34,8 @@ mod files;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod graph;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+mod jobs;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod output;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod serve;
@@ -81,6 +83,8 @@ mod cli {
         /// The person's domains, as a device last showed them.
         #[command(subcommand)]
         Accounts(super::accounts::Args),
+        /// The jobs of the domains you hold: list, show, submit, cancel.
+        Jobs(super::jobs::Args),
         /// Serve keeper's local socket on this state until Ctrl-C.
         Serve(super::serve::Args),
         /// Test-only verbs; not part of keeper-cli's surface.
@@ -100,6 +104,7 @@ fn main() -> std::process::ExitCode {
         cli::Module::Graph(args) => graph::main(args, &printer),
         cli::Module::Files(args) => files::main(args, &printer),
         cli::Module::Accounts(args) => accounts::main(args, &printer),
+        cli::Module::Jobs(args) => jobs::main(args, &printer),
         cli::Module::Serve(args) => serve::main(args, &printer),
         cli::Module::Debug(args) => debug::main(args, &printer),
     };

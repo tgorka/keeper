@@ -17,12 +17,13 @@ use serde_json::{Map, Value};
 use tokio::sync::watch;
 
 /// The primary key column of `table`: the settings contract's two tables
-/// that are not keyed by `id` (`settings_devices`, `config_values`), else
-/// `id`.
+/// that are not keyed by `id` (`settings_devices`, `config_values`) and
+/// `job_claims` (keyed by its job), else `id`.
 pub fn key_column(table: &str) -> &'static str {
     match table {
         "settings_devices" => "device_id",
         "config_values" => "key",
+        "job_claims" => "job_id",
         _ => "id",
     }
 }

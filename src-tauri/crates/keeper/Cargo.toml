@@ -30,6 +30,8 @@ keeper-replica = { path = "../keeper-replica" }
 # A fenced drive's read-only root (118.4): listings, the cache, the
 # `keeper-hq-file://` scheme — on every target, the phone's pane included.
 keeper-files = { path = "../keeper-files" }
+# The jobs view (story 122.4): its view model and the domains' queues.
+keeper-jobs = { path = "../keeper-jobs" }
 keeper-ports = { path = "../keeper-ports" }
 # The organisation's model set, hydrated from the general domain (story 121.3).
 keeper-settings = { path = "../keeper-settings" }
