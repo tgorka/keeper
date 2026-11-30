@@ -1699,7 +1699,13 @@ pub fn app_ping(state: State<'_, AppState>) -> Result<PingVm, IpcError> {
 /// (Android / Windows) reuses the mechanism by reporting its own flags.
 #[tauri::command]
 pub fn capabilities(state: State<'_, AppState>) -> Result<CapabilitiesVm, IpcError> {
-    Ok(CapabilitiesVm {
+    Ok(capabilities_of(&state))
+}
+
+/// The facts [`capabilities`] answers with — also what a contributed
+/// action's condition is evaluated against, per call (story 124.1).
+pub(crate) fn capabilities_of(state: &AppState) -> CapabilitiesVm {
+    CapabilitiesVm {
         tray_icon: cfg!(desktop),
         global_hotkey: cfg!(desktop),
         launch_at_login: cfg!(desktop),
@@ -1746,7 +1752,7 @@ pub fn capabilities(state: State<'_, AppState>) -> Result<CapabilitiesVm, IpcErr
         // probe — Apple silicon and macOS ≥ 15 on the Mac, `Unsupported`
         // everywhere else. The models are a separate state.
         transcription: crate::transcribe_ipc::transcription_supported(),
-    })
+    }
 }
 
 /// What this build tells the webview about itself beyond what it offers (Epic
@@ -5129,6 +5135,9 @@ pub async fn palette_query(
     let notes = notes_available(&state);
     let voice = crate::voice_ipc::port_present();
     let transcription = crate::transcribe_ipc::transcription_supported();
+    // The actions modules contribute whose condition holds now (story 124.1),
+    // evaluated per query against the facts `capabilities` answers with.
+    let extra = crate::shell_registry::present_actions(&capabilities_of(&state));
     Ok(state
         .accounts
         .palette_query(
@@ -5139,6 +5148,7 @@ pub async fn palette_query(
             notes,
             voice,
             transcription,
+            &extra,
         )
         .await)
 }
@@ -5159,11 +5169,13 @@ pub fn cheat_sheet_sections(state: State<'_, AppState>) -> Result<Vec<MenuSectio
     // reach the palette, the ⌘? sheet, the native menu bar and the tray, so the
     // four cannot drift (UX-DR42). The voice gate is the tray's (Epic 68,
     // AD-218); the transcription gate is `capabilities`' own probe.
+    // The contributed actions whose condition holds, per opening (124.1).
     Ok(keeper_core::palette::registry_sections(
         crate::macos_version::recording_supported(),
         notes_available(&state),
         crate::voice_ipc::port_present(),
         crate::transcribe_ipc::transcription_supported(),
+        &crate::shell_registry::present_actions(&capabilities_of(&state)),
     ))
 }
 

@@ -76,8 +76,8 @@ use crate::vm::BridgeLoginInput;
 use crate::vm::{
     ApprovalDraftVm, ChatNotifyMode, ConnectionStatus, ConnectionStatusBatch, DraftMirrorBatch,
     EditVersionVm, EncryptionStatus, EncryptionStatusBatch, HeldSendVm, InboxBatch, IncognitoVm,
-    MuteState, OutboxVm, PaletteMode, PaletteResultsVm, RemoteDraftVm, RoomListBatch, RoomListOp,
-    RoomVm, SpaceVm, TimelineBatch, TypingBatch, TypistVm,
+    MuteState, OutboxVm, PaletteActionVm, PaletteMode, PaletteResultsVm, RemoteDraftVm,
+    RoomListBatch, RoomListOp, RoomVm, SpaceVm, TimelineBatch, TypingBatch, TypistVm,
 };
 
 mod inbox_owners;
@@ -843,6 +843,8 @@ impl AccountManager {
     /// filter + ranking, and returns the grouped, bounded [`PaletteResultsVm`]. All
     /// ranking lives in `keeper_core::palette` — the frontend only renders and
     /// dispatches. Never fails (an empty index simply yields the global actions).
+    /// `extra` are the actions modules contribute whose condition holds now
+    /// (story 124.1), ranked beside keeper's own.
     // A query, its mode and six gates: each gate is a capability the palette
     // folds by (AD-137), and a struct would only move the same names one line down.
     #[allow(clippy::too_many_arguments)]
@@ -855,6 +857,7 @@ impl AccountManager {
         notes: bool,
         voice: bool,
         transcription: bool,
+        extra: &[PaletteActionVm],
     ) -> PaletteResultsVm {
         let index = self.palette.lock().await;
         index.query(
@@ -865,6 +868,7 @@ impl AccountManager {
             notes,
             voice,
             transcription,
+            extra,
         )
     }
 

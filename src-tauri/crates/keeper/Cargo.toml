@@ -31,6 +31,13 @@ keeper-replica = { path = "../keeper-replica" }
 # `keeper-hq-file://` scheme — on every target, the phone's pane included.
 keeper-files = { path = "../keeper-files" }
 keeper-ports = { path = "../keeper-ports" }
+# The app's runtime, composed on every webview target (story 124.1): its
+# start check over what each module adds to the interface, and the
+# `shell_registry` command's view model. The shell is one of the two
+# composition roots that turn the contributions on (DR-14).
+keeper-runtime = { path = "../keeper-runtime" }
+keeper-runtime-api = { path = "../keeper-runtime-api" }
+keeper-app-api = { path = "../keeper-app-api", features = ["catalogue"] }
 # The organisation's model set, hydrated from the general domain (story 121.3).
 keeper-settings = { path = "../keeper-settings" }
 # Story 121.2's move: the personal domain's kind and the offer record kinds.
@@ -192,12 +199,10 @@ objc2-natural-language = { workspace = true }
 fluidaudio-rs = { path = "../../../tools/fluidaudio-rs" }
 # keeper's local socket (story 123.3, SR-20, XR-7): macOS only. The data
 # directory's lock, the wire, and the runtime composed with the `graph`
-# module, worker-free (`src/wire.rs`).
+# module, worker-free (`src/wire.rs`). The runtime crates themselves are
+# on every target (story 124.1).
 keeper-wire = { path = "../keeper-wire" }
 keeper-wire-api = { path = "../keeper-wire-api" }
-keeper-runtime = { path = "../keeper-runtime" }
-keeper-runtime-api = { path = "../keeper-runtime-api" }
-keeper-app-api = { path = "../keeper-app-api" }
 keeper-graph = { path = "../keeper-graph", features = ["module"] }
 
 # The turn models (Epic 97, D-36): ONNX Runtime, statically linked, reached

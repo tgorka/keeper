@@ -83,6 +83,10 @@ mod sessions_root;
 // half is `cfg(target_os = "ios")` inside, and a desktop answers `unsupported`
 // with a sentence naming Finder.
 mod share_ios;
+// What the app's modules add to the interface (story 124.1): the runtime
+// composed on every target, its `shell_registry` command, and the contributed
+// actions the palette, the cheat sheet and the menu merge.
+mod shell_registry;
 // Folder sync (Epic 29): the engine wiring and its command surface, on every
 // target since Epic 66 (AD-198). What the phone does differently — no
 // supervisor, no watcher, a sync on open, on foreground and on pull-to-refresh
@@ -349,6 +353,13 @@ pub fn run() {
     if let Some(sentence) = wire::take_lock() {
         wire::run_refused(context, sentence);
         return;
+    }
+    // The app's runtime, on every target that has a webview (story 124.1):
+    // its start check over what each module adds to the interface
+    // (FR-E124-2) runs before any window exists, so a mis-declared
+    // contribution stops keeper here instead of drawing something wrong.
+    if let Err(error) = shell_registry::start() {
+        panic!("keeper's modules failed their start check: {error}");
     }
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
@@ -1037,6 +1048,9 @@ pub fn run() {
                 $($extra,)*
                 ipc::app_ping,
                 ipc::capabilities,
+                // On every target (story 124.1): the registry view model of
+                // the app's own composition.
+                shell_registry::shell_registry,
                 // Registered on every platform, unlike the rest of the sync
                 // surface: the report is what tells a desktop user their `git`
                 // is unusable, and a phone gets `unsupported` rather than an
