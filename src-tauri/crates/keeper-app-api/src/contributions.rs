@@ -102,6 +102,8 @@ pub enum SettingsSectionId {
     DefaultAgent,
     /// Agents server settings section.
     AgentsServer,
+    /// Local socket settings section (123.4).
+    LocalApi,
     /// Agent instances settings section.
     AgentInstances,
     /// Always-allowed tools settings section.
@@ -146,7 +148,7 @@ pub enum SettingsSectionId {
 
 impl SettingsSectionId {
     /// All settings sections in declaration order.
-    pub const ALL: [Self; 29] = [
+    pub const ALL: [Self; 30] = [
         Self::Account,
         Self::DeviceName,
         Self::Device,
@@ -156,6 +158,7 @@ impl SettingsSectionId {
         Self::Background,
         Self::DefaultAgent,
         Self::AgentsServer,
+        Self::LocalApi,
         Self::AgentInstances,
         Self::AlwaysAllowed,
         Self::OldAgentRooms,
@@ -191,6 +194,7 @@ impl SettingsSectionId {
             Self::Background => "background",
             Self::DefaultAgent => "default-agent",
             Self::AgentsServer => "agents-server",
+            Self::LocalApi => "local-api",
             Self::AgentInstances => "agent-instances",
             Self::AlwaysAllowed => "always-allowed",
             Self::OldAgentRooms => "old-agent-rooms",
@@ -467,6 +471,7 @@ pub static CONTRIBUTIONS: Contributions = Contributions {
             sections: &[
                 SettingsSectionId::DefaultAgent.id(),
                 SettingsSectionId::AgentsServer.id(),
+                SettingsSectionId::LocalApi.id(),
                 SettingsSectionId::AgentInstances.id(),
                 SettingsSectionId::AlwaysAllowed.id(),
                 SettingsSectionId::OldAgentRooms.id(),
@@ -579,6 +584,12 @@ pub static CONTRIBUTIONS: Contributions = Contributions {
             id: SettingsSectionId::AgentsServer.id(),
             category: SettingsCategoryId::Agents.id(),
             component: SettingsSectionId::AgentsServer.id(),
+            condition: Condition::ALWAYS,
+        },
+        SettingsSectionContribution {
+            id: SettingsSectionId::LocalApi.id(),
+            category: SettingsCategoryId::Agents.id(),
+            component: SettingsSectionId::LocalApi.id(),
             condition: Condition::ALWAYS,
         },
         SettingsSectionContribution {
@@ -797,8 +808,8 @@ mod tests {
         assert_eq!(SettingsCategoryId::ALL.len(), 10);
         assert_eq!(CONTRIBUTIONS.category_order.len(), 10);
         assert_eq!(CONTRIBUTIONS.categories.len(), 10);
-        assert_eq!(SettingsSectionId::ALL.len(), 29);
-        assert_eq!(CONTRIBUTIONS.sections.len(), 29);
+        assert_eq!(SettingsSectionId::ALL.len(), 30);
+        assert_eq!(CONTRIBUTIONS.sections.len(), 30);
         assert_eq!(PanelKind::ALL.len(), 4);
         assert_eq!(CONTRIBUTIONS.panel_kinds.len(), 4);
     }

@@ -64,6 +64,17 @@ servers — is keeper-hq's and its operator's to disclose, in keeper-hq's docume
 makistack's `docs/runbooks/keeper-agents.md`. From keeper the agents destinations are the agents
 server row and the object-store row above.
 
+### The local socket hands what you list to programs you run
+
+The local socket (`<data dir>/wire/wire.sock`) is not a destination keeper contacts. The live
+egress list therefore gains no row when you switch it on.
+
+Any program running as you on this computer can connect to the socket and read from the domains you
+list in `wire.domains`. Once that program reads the data, it may send it anywhere, including to a
+model provider. Settings states this directly:
+
+> Everything in a listed domain becomes readable by every program running as you, and what a program reads it may send anywhere, a model provider included.
+
 ## Bridges add no distinct egress
 
 Bridges (WhatsApp, Telegram, Signal, …) are Matrix **appservices** that run **server-side**,

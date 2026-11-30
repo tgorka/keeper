@@ -14,13 +14,16 @@ use std::sync::Arc;
 use keeper_app_api::{DomainVm, ModuleState};
 use keeper_runtime_api::{
     runtime_only, ActionContribution, Caller, ErrorCode, Handler, Manifest, Module, OpError,
-    OperationSpec, Reply, ShellRegistryVm, StartContext,
+    OperationSpec, Reply, ShellRegistryVm, StartContext, WireHost,
 };
 use serde_json::Value;
 
 pub use app::app_module;
 pub use error::StartError;
-pub use wire::WireDispatcher;
+pub use wire::{
+    parse_policy, reason, system_now_ms, ClosedHost, WireDispatcher, BURST_LIMIT, BURST_WINDOW_MS,
+    IDEMPOTENCY_ENTRIES, IDEMPOTENCY_MS, MAX_OPEN_PROPOSALS, MAX_OPEN_PROPOSAL_BYTES,
+};
 
 /// Static information about the running binary, answered by `app.version`
 /// and `app.domains`.
@@ -29,7 +32,8 @@ pub struct AppInfo {
     pub version: String,
     pub build: String,
     pub snapshot_digest: String,
-    /// Domains visible to a local caller; a wire caller receives `[]`.
+    /// The domains this binary holds, as a local caller sees them; a wire
+    /// caller sees its visible set (MA/AD-5).
     pub domains: Vec<DomainVm>,
     /// Action ids the binary's own palette holds (the shell hands
     /// `palette_actions()`' ids): a contributed action may not take one
@@ -132,11 +136,11 @@ impl Runtime {
         self.inner.modules()
     }
 
-    /// The dispatcher a wire transport is handed: `Caller::Wire`, and only
-    /// what a wire caller may reach (story 123.3).
+    /// The dispatcher a wire transport is handed: `Caller::Wire`, under the
+    /// wire's rule, asking `host` (story 123.4).
     #[must_use]
-    pub fn wire_dispatcher(&self) -> WireDispatcher {
-        WireDispatcher::new(self.clone())
+    pub fn wire_dispatcher(&self, host: Arc<dyn WireHost>) -> WireDispatcher {
+        WireDispatcher::new(self.clone(), host)
     }
 
     /// How many handlers a wire caller has reached so far.

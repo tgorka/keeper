@@ -1,0 +1,504 @@
+/**
+ * Settings section for keeper's local socket (story 123.4, UX-DR-E123-1):
+ * renders the enable switch, domain reach list, write mode selector, egress
+ * notice, three honest-limit lines, and the list where wire-made proposals are
+ * approved or rejected. Absent on the reduced-capability (phone/tablet) tier
+ * and on builds where the wire IPC commands answer `unsupported` (AD-179).
+ */
+import { useEffect, useId, useState } from "react";
+import { Button } from "@/components/ui/button";
+import { logFailure } from "@/lib/failure";
+import type {
+  WireOperationVm,
+  WireProposalVm,
+  WireReachVm,
+  WireSettingsVm,
+  WireValueVm,
+} from "@/lib/ipc/client";
+import {
+  wireProposalDecide,
+  wireProposalsSubscribe,
+  wireProposalsUnsubscribe,
+  wireSettingsGet,
+  wireSettingsSet,
+} from "@/lib/ipc/client";
+import { useIsReducedCapabilityPlatform } from "@/lib/stores/capabilities";
+
+export const WIRE_TITLE = "Local socket";
+export const WIRE_SWITCH = "Let programs on this computer use keeper";
+export const WIRE_REACH_TITLE = "Domains it reaches";
+export const WIRE_REACH_EMPTY = "No domain of yours alone is held on this device yet.";
+export const WIRE_WRITES_TITLE = "Changes through the socket";
+export const WIRE_WRITE_SENTENCES: Record<
+  "refuse" | "propose" | "apply",
+  { label: string; sentence: string }
+> = {
+  refuse: {
+    label: "Refuse",
+    sentence: "Tools can read what you list and change nothing.",
+  },
+  propose: {
+    label: "Ask me",
+    sentence: "A change becomes a proposal you approve or reject here.",
+  },
+  apply: {
+    label: "Apply as mine",
+    sentence:
+      "Anything running as you can change the graph in your name, except verifying a claim and changing the graph's guidance and vocabulary.",
+  },
+};
+export const WIRE_EGRESS =
+  "Everything in a listed domain becomes readable by every program running as you, and what a program reads it may send anywhere, a model provider included.";
+export const WIRE_LIMITS = [
+  "keeper cannot tell your shell from your agent: any program running as you on this computer can reach the socket.",
+  "A program kept in a sandbox may reach keeper through the socket, and through keeper whatever you list.",
+  "The MCP door never applies a change; an agent that can also run commands uses keeper-cli and gets what this device allows.",
+] as const;
+export const WIRE_LOCK_HELD = (holder: string): string =>
+  `Another keeper holds this data directory (${holder}); the socket stays off here.`;
+export const WIRE_PROPOSALS_TITLE = "Proposals made through the socket";
+export const WIRE_PROPOSALS_EMPTY = "No proposal is waiting.";
+export const WIRE_UNRESOLVED = "unresolved";
+export const WIRE_GATED =
+  "Changes the graph's guidance or vocabulary; sent as a change, kept as a proposal.";
+
+const WRITE_MODES = ["refuse", "propose", "apply"] as const;
+const VALUE_PREVIEW_LIMIT = 512;
+
+function errorCode(error: unknown): string | null {
+  if (typeof error === "object" && error !== null && "code" in error) {
+    const code = (error as { code?: unknown }).code;
+    if (typeof code === "string") {
+      return code;
+    }
+  }
+  return null;
+}
+
+function errorMessage(error: unknown): string {
+  if (typeof error === "object" && error !== null && "message" in error) {
+    const message = (error as { message?: unknown }).message;
+    if (typeof message === "string" && message.length > 0) {
+      return message;
+    }
+  }
+  return "Request failed.";
+}
+
+function keyedItems<T>(
+  items: ReadonlyArray<T>,
+  baseKey: (item: T) => string,
+): Array<{ key: string; item: T }> {
+  const counts = new Map<string, number>();
+  return items.map((item) => {
+    const base = baseKey(item);
+    const seen = counts.get(base) ?? 0;
+    counts.set(base, seen + 1);
+    return { key: `${base}#${seen}`, item };
+  });
+}
+
+function QuotedData({ text }: { text: string }) {
+  return (
+    <q>
+      <bdi>{text}</bdi>
+    </q>
+  );
+}
+
+function OperationValue({ value }: { value: WireValueVm }) {
+  const [expanded, setExpanded] = useState(false);
+  const truncated = value.new.length > VALUE_PREVIEW_LIMIT && !expanded;
+  const shownNew = truncated ? value.new.slice(0, VALUE_PREVIEW_LIMIT) : value.new;
+
+  return (
+    <li className="flex flex-wrap items-baseline gap-x-1.5 gap-y-1">
+      <span className="text-muted-foreground">{value.field}:</span>
+      {value.old !== null ? (
+        <>
+          <QuotedData text={value.old} />
+          <span>→</span>
+        </>
+      ) : null}
+      <QuotedData text={shownNew} />
+      {truncated ? (
+        <Button
+          type="button"
+          onClick={() => setExpanded(true)}
+          className="h-auto px-1.5 py-0.5 text-xs"
+        >
+          Show all
+        </Button>
+      ) : null}
+    </li>
+  );
+}
+
+function OperationItem({ operation }: { operation: WireOperationVm }) {
+  const names = keyedItems(operation.names, (name) => `${name.id}:${name.title ?? ""}`);
+  const values = keyedItems(
+    operation.values,
+    (value) => `${value.field}:${value.old ?? ""}:${value.new}`,
+  );
+
+  return (
+    <li data-testid="wire-op" className="space-y-1 rounded border border-border/60 p-2">
+      <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+        <span className="font-medium">{operation.kind}</span>
+        {names.map(({ key, item: name }) => (
+          <span key={key}>
+            {name.title !== null ? (
+              <QuotedData text={name.title} />
+            ) : (
+              <>
+                <QuotedData text={name.id} /> ({WIRE_UNRESOLVED})
+              </>
+            )}
+          </span>
+        ))}
+      </div>
+      {values.length > 0 ? (
+        <ul className="space-y-1 pl-3 text-xs">
+          {values.map(({ key, item: value }) => (
+            <OperationValue key={key} value={value} />
+          ))}
+        </ul>
+      ) : null}
+    </li>
+  );
+}
+
+function ProposalCard({ proposal }: { proposal: WireProposalVm }) {
+  const [deciding, setDeciding] = useState<"approve" | "reject" | null>(null);
+  const [decisionError, setDecisionError] = useState<string | null>(null);
+
+  const canApprove = proposal.approvable && proposal.status === "open";
+  const canReject = proposal.status === "open" || proposal.status === "expired";
+  const operations = keyedItems(
+    proposal.operations,
+    (op) =>
+      `${op.kind}:${op.names.map((n) => n.id).join(",")}:${op.values.map((v) => v.field).join(",")}`,
+  );
+
+  async function decide(decision: "approve" | "reject") {
+    setDeciding(decision);
+    setDecisionError(null);
+    try {
+      const result = await wireProposalDecide(proposal.proposalId, proposal.revision, decision);
+      if (!result.ok) {
+        setDecisionError(result.sentence ?? "Decision could not be applied.");
+      }
+    } catch (err: unknown) {
+      setDecisionError(errorMessage(err));
+    } finally {
+      setDeciding(null);
+    }
+  }
+
+  return (
+    <article
+      aria-label={`Proposal ${proposal.proposalId}`}
+      className="space-y-2 rounded-md border border-border p-3"
+    >
+      <div className="flex flex-wrap items-baseline justify-between gap-2 text-sm">
+        <span className="font-medium">
+          {proposal.domain} — {proposal.server}
+        </span>
+        <span className="text-xs text-muted-foreground">via {proposal.door}</span>
+        <span className="text-xs text-muted-foreground">
+          {new Date(proposal.madeAtMs).toLocaleString()}
+        </span>
+        <span className="rounded bg-muted px-1.5 py-0.5 text-xs">{proposal.status}</span>
+      </div>
+      {proposal.eventTimeMs !== null ? (
+        <p className="text-xs text-muted-foreground">
+          states the time {new Date(proposal.eventTimeMs).toLocaleString()}
+        </p>
+      ) : null}
+      {proposal.gated ? (
+        <p className="text-xs text-amber-700 dark:text-amber-400">{WIRE_GATED}</p>
+      ) : null}
+      {proposal.counts.length > 0 ? (
+        <ul className="flex flex-wrap gap-2 text-xs text-muted-foreground">
+          {proposal.counts.map((entry) => (
+            <li key={entry.kind}>
+              {entry.count} × {entry.kind}
+            </li>
+          ))}
+        </ul>
+      ) : null}
+      {operations.length > 0 ? (
+        <ul className="space-y-1 text-sm">
+          {operations.map(({ key, item: op }) => (
+            <OperationItem key={key} operation={op} />
+          ))}
+        </ul>
+      ) : null}
+      <div className="flex items-center gap-2 pt-1">
+        <Button
+          type="button"
+          disabled={!canApprove || deciding !== null}
+          onClick={() => {
+            void decide("approve");
+          }}
+        >
+          Approve
+        </Button>
+        <Button
+          type="button"
+          disabled={!canReject || deciding !== null}
+          onClick={() => {
+            void decide("reject");
+          }}
+        >
+          Reject
+        </Button>
+      </div>
+      {decisionError !== null ? (
+        <p role="alert" className="text-sm text-destructive">
+          {decisionError}
+        </p>
+      ) : null}
+    </article>
+  );
+}
+
+export function LocalApiSection({ open }: { open: boolean }) {
+  const isReduced = useIsReducedCapabilityPlatform();
+  const headingId = useId();
+  const writesHeadingId = useId();
+  const [settings, setSettings] = useState<WireSettingsVm | null>(null);
+  const [unsupported, setUnsupported] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [proposals, setProposals] = useState<Array<WireProposalVm>>([]);
+
+  useEffect(() => {
+    if (isReduced || !open) {
+      return;
+    }
+    let active = true;
+    setError(null);
+    setUnsupported(false);
+    wireSettingsGet()
+      .then((vm) => {
+        if (active) {
+          setSettings(vm);
+        }
+      })
+      .catch((err: unknown) => {
+        if (!active) {
+          return;
+        }
+        if (errorCode(err) === "unsupported") {
+          setUnsupported(true);
+        } else {
+          setError(errorMessage(err));
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, [isReduced, open]);
+
+  const enabled = settings?.enabled ?? false;
+
+  useEffect(() => {
+    if (isReduced || !open || !enabled) {
+      setProposals([]);
+      return;
+    }
+    let active = true;
+    let subscriptionId: string | null = null;
+    wireProposalsSubscribe((list) => {
+      if (active) {
+        setProposals(list.entries);
+      }
+    })
+      .then((id) => {
+        if (!active) {
+          void wireProposalsUnsubscribe(id).catch(logFailure("wire_proposals_unsubscribe"));
+          return;
+        }
+        subscriptionId = id;
+      })
+      .catch((err: unknown) => {
+        if (!active) {
+          return;
+        }
+        if (errorCode(err) === "unsupported") {
+          setUnsupported(true);
+        } else {
+          setError(errorMessage(err));
+        }
+      });
+    return () => {
+      active = false;
+      if (subscriptionId !== null) {
+        void wireProposalsUnsubscribe(subscriptionId).catch(
+          logFailure("wire_proposals_unsubscribe"),
+        );
+      }
+    };
+  }, [isReduced, open, enabled]);
+
+  if (isReduced || !open || unsupported || (settings === null && error === null)) {
+    return null;
+  }
+
+  async function applySettings(change: {
+    enabled?: boolean;
+    writes?: string;
+    domains?: Array<{ server: string; domain: string }>;
+  }) {
+    setSaving(true);
+    setError(null);
+    try {
+      const next = await wireSettingsSet(change);
+      setSettings(next);
+    } catch (err: unknown) {
+      if (errorCode(err) === "unsupported") {
+        setUnsupported(true);
+      } else {
+        setError(errorMessage(err));
+      }
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  function toggleDomain(entry: WireReachVm, listed: boolean) {
+    if (settings === null) {
+      return;
+    }
+    const domains = settings.domains
+      .filter((item) =>
+        item.server === entry.server && item.domain === entry.domain ? listed : item.listed,
+      )
+      .map(({ server, domain }) => ({ server, domain }));
+    void applySettings({ domains });
+  }
+
+  return (
+    <section aria-labelledby={headingId} className="space-y-4">
+      <h3 id={headingId} className="text-base font-semibold">
+        {WIRE_TITLE}
+      </h3>
+      {error !== null ? (
+        <p role="alert" className="text-sm text-destructive">
+          {error}
+        </p>
+      ) : null}
+      {settings !== null ? (
+        <>
+          <div className="space-y-1">
+            <label className="flex items-center gap-2 text-sm">
+              <input
+                type="checkbox"
+                role="switch"
+                checked={settings.enabled}
+                aria-checked={settings.enabled}
+                disabled={saving || settings.lockHolder !== null}
+                onChange={(event) => {
+                  void applySettings({ enabled: event.target.checked });
+                }}
+              />
+              <span>{WIRE_SWITCH}</span>
+            </label>
+            {settings.lockHolder !== null ? (
+              <p className="text-xs text-muted-foreground">{WIRE_LOCK_HELD(settings.lockHolder)}</p>
+            ) : null}
+          </div>
+
+          <div className="space-y-2">
+            <h4 className="text-sm font-medium">{WIRE_REACH_TITLE}</h4>
+            {settings.domains.length === 0 ? (
+              <p className="text-sm text-muted-foreground">{WIRE_REACH_EMPTY}</p>
+            ) : (
+              <ul className="space-y-2">
+                {settings.domains.map((entry) => (
+                  <li key={`${entry.server}\0${entry.domain}`} className="space-y-0.5 text-sm">
+                    <label className="flex items-center gap-2">
+                      <input
+                        type="checkbox"
+                        aria-label={`List ${entry.domain} on ${entry.server}`}
+                        checked={entry.listed}
+                        disabled={saving || (entry.reason !== null && !entry.listed)}
+                        onChange={(event) => toggleDomain(entry, event.target.checked)}
+                      />
+                      <span>
+                        {entry.domain} — {entry.server}
+                      </span>
+                    </label>
+                    {entry.reason !== null ? (
+                      <p className="pl-6 text-xs text-muted-foreground">{entry.reason}</p>
+                    ) : null}
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+
+          <div className="space-y-2">
+            <h4 id={writesHeadingId} className="text-sm font-medium">
+              {WIRE_WRITES_TITLE}
+            </h4>
+            <div role="radiogroup" aria-labelledby={writesHeadingId} className="space-y-2">
+              {WRITE_MODES.map((mode) => {
+                const inputId = `${writesHeadingId}-${mode}`;
+                const descId = `${writesHeadingId}-${mode}-desc`;
+                const copy = WIRE_WRITE_SENTENCES[mode];
+                return (
+                  <div key={mode} className="space-y-0.5 text-sm">
+                    <div className="flex items-center gap-2">
+                      <input
+                        id={inputId}
+                        type="radio"
+                        name="wire-writes"
+                        value={mode}
+                        checked={settings.writes === mode}
+                        disabled={saving}
+                        aria-describedby={descId}
+                        onChange={() => {
+                          void applySettings({ writes: mode });
+                        }}
+                      />
+                      <label htmlFor={inputId} className="font-medium">
+                        {copy.label}
+                      </label>
+                    </div>
+                    <p id={descId} className="pl-6 text-xs text-muted-foreground">
+                      {copy.sentence}
+                    </p>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+
+          <p className="text-xs text-muted-foreground">{WIRE_EGRESS}</p>
+          <ul className="list-disc space-y-1 pl-5 text-xs text-muted-foreground">
+            {WIRE_LIMITS.map((line) => (
+              <li key={line}>{line}</li>
+            ))}
+          </ul>
+
+          {settings.enabled ? (
+            <div className="space-y-2">
+              <h4 className="text-sm font-medium">{WIRE_PROPOSALS_TITLE}</h4>
+              {proposals.length === 0 ? (
+                <p className="text-sm text-muted-foreground">{WIRE_PROPOSALS_EMPTY}</p>
+              ) : (
+                <div className="space-y-3">
+                  {proposals.map((proposal) => (
+                    <ProposalCard key={proposal.proposalId} proposal={proposal} />
+                  ))}
+                </div>
+              )}
+            </div>
+          ) : null}
+        </>
+      ) : null}
+    </section>
+  );
+}

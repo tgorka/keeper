@@ -22,8 +22,9 @@
 //!    second of it going off. At each switch-on the runtime is composed with
 //!    the `graph` module, worker-free, over `Hq::sources()` with the person
 //!    as caller, and each listed domain's replica is subscribed to the
-//!    graph's units. Until 123.4 adds the reach list no domain is listed (the
-//!    list starts empty, A-9), so nothing is subscribed.
+//!    graph's units. The reach list (`wire.domains`) starts empty (A-9); the
+//!    dispatcher reads `wire.domains` and `wire.writes` at every call
+//!    (123.4, MA/AD-5), and [`crate::wire_ipc`] is the Settings section's.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
@@ -32,8 +33,9 @@ use std::time::Duration;
 use keeper_app_api::DomainVm;
 use keeper_core::platform::Platform as _;
 use keeper_graph::module::{DomainBinding, GraphConfig, GraphModule};
-use keeper_runtime::{AppInfo, Runtime};
-use keeper_runtime_api::Module;
+use keeper_graph::wire_host::{GraphWireHost, HeldDomain};
+use keeper_runtime::{parse_policy, system_now_ms, AppInfo, LocalDispatcher, Runtime};
+use keeper_runtime_api::{DomainRef, Listener, Module, WireHost, WirePolicy};
 use keeper_wire::{Dispatch, Limits};
 use keeper_wire_api::{Admission, DataLock};
 use sha2::{Digest as _, Sha256};
@@ -132,18 +134,21 @@ fn switched_on(data_dir: &Path) -> bool {
     enabled || keeper_wire::debug_override()
 }
 
-/// The runtime the socket dispatches to, composed at a switch-on.
-fn compose(data_dir: &Path) -> Result<Arc<dyn Dispatch>, String> {
-    let sources = crate::hq_ipc::service()
-        .map(|hq| hq.sources())
-        .unwrap_or_default();
-    // The reach list is 123.4's; until then it is empty (A-9).
-    let listed: Vec<String> = Vec::new();
-    for (database, followed) in keeper_graph::client::follow(&sources, &listed) {
-        if let Err(error) = followed {
-            tracing::warn!(%database, %error, "the graph of a listed domain was not subscribed");
-        }
-    }
+/// This device's wire policy, read from its settings table at every call
+/// (MA/AD-5 step 1) through the one parser the test composition shares.
+fn policy(data_dir: &Path) -> WirePolicy {
+    let domains = keeper_core::registry::get_setting(data_dir, "wire.domains")
+        .ok()
+        .flatten();
+    let writes = keeper_core::registry::get_setting(data_dir, "wire.writes")
+        .ok()
+        .flatten();
+    parse_policy(Listener::App, domains.as_deref(), writes.as_deref())
+}
+
+/// The agents server this device is paired with, and where its graph state
+/// lives.
+fn server_and_state(data_dir: &Path) -> (String, PathBuf) {
     let server = keeper_core::registry::get_agents_server_url(data_dir)
         .ok()
         .flatten()
@@ -155,6 +160,38 @@ fn compose(data_dir: &Path) -> Result<Arc<dyn Dispatch>, String> {
             || data_dir.join("hq"),
             |url| keeper_core::hq::databases::server_dir(data_dir, &url),
         );
+    (server, state)
+}
+
+/// The domains this device holds, the module's bindings over them, and the
+/// host the wire asks about them.
+pub(crate) struct Composed {
+    pub runtime: Runtime,
+    pub local: LocalDispatcher,
+    pub host: Arc<GraphWireHost>,
+}
+
+/// Compose the runtime over `Hq::sources()`: worker-free, with the person as
+/// caller and no `human-reads` (A-5).
+pub(crate) fn compose_runtime(data_dir: &Path) -> Result<Composed, String> {
+    let sources = crate::hq_ipc::service()
+        .map(|hq| hq.sources())
+        .unwrap_or_default();
+    let (server, state) = server_and_state(data_dir);
+    let held = sources
+        .iter()
+        .map(|source| HeldDomain {
+            domain: DomainRef::new(&server, &source.database),
+            source: source.clone(),
+        })
+        .collect();
+    let policy_dir = data_dir.to_path_buf();
+    let host = Arc::new(GraphWireHost::new(
+        move || policy(&policy_dir),
+        held,
+        data_dir.to_path_buf(),
+        Arc::new(system_now_ms),
+    ));
     let domains: Vec<DomainBinding> = sources
         .into_iter()
         .map(|source| DomainBinding {
@@ -179,7 +216,6 @@ fn compose(data_dir: &Path) -> Result<Arc<dyn Dispatch>, String> {
         // The wire builds no palette: its runtime reserves no action id.
         reserved_actions: Vec::new(),
     };
-    // Worker-free, with the person as caller and no `human-reads` (A-5).
     let config = GraphConfig {
         state,
         worker: None,
@@ -191,9 +227,49 @@ fn compose(data_dir: &Path) -> Result<Arc<dyn Dispatch>, String> {
         keeper_runtime::app_module(),
         Arc::new(GraphModule::new(config, domains)),
     ];
-    let (runtime, _): (Runtime, _) =
-        Runtime::build(info, modules).map_err(|error| error.to_string())?;
-    Ok(Arc::new(runtime.wire_dispatcher()))
+    let (runtime, local) = Runtime::build(info, modules).map_err(|error| error.to_string())?;
+    Ok(Composed {
+        runtime,
+        local,
+        host,
+    })
+}
+
+/// The runtime the socket dispatches to, composed at a switch-on; each
+/// listed domain's replica is subscribed to the graph's units.
+fn compose(data_dir: &Path) -> Result<Arc<dyn Dispatch>, String> {
+    let composed = compose_runtime(data_dir)?;
+    let (server, _) = server_and_state(data_dir);
+    let listed: Vec<String> = policy(data_dir)
+        .domains
+        .into_iter()
+        .filter(|d| d.server == server)
+        .map(|d| d.domain)
+        .collect();
+    let sources = crate::hq_ipc::service()
+        .map(|hq| hq.sources())
+        .unwrap_or_default();
+    for (database, followed) in keeper_graph::client::follow(&sources, &listed) {
+        if let Err(error) = followed {
+            tracing::warn!(%database, %error, "the graph of a listed domain was not subscribed");
+        }
+    }
+    let host: Arc<dyn WireHost> = composed.host;
+    Ok(Arc::new(composed.runtime.wire_dispatcher(host)))
+}
+
+/// Why the socket cannot be switched on here, when the lock is not this
+/// process's.
+pub(crate) fn lock_holder() -> Option<String> {
+    if LOCK.get().is_some() {
+        return None;
+    }
+    Some(
+        UNSUPPORTED
+            .get()
+            .cloned()
+            .unwrap_or_else(|| "another keeper".to_owned()),
+    )
 }
 
 /// Follow the switch for the rest of the run. Does nothing when the lock is

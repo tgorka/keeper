@@ -431,6 +431,18 @@
       "family": false,
       "key": "wire.enabled",
       "settable": "never"
+    },
+    {
+      "class": "never",
+      "family": false,
+      "key": "wire.domains",
+      "settable": "never"
+    },
+    {
+      "class": "never",
+      "family": false,
+      "key": "wire.writes",
+      "settable": "never"
     }
   ]
 }

@@ -1,29 +1,341 @@
-//! The dispatcher a wire transport is handed (story 123.3; MA/AD-5 before
-//! 123.4's rule): it calls as `Caller::Wire { door }` and admits only the
-//! `app` module's reads. Every other operation answers `NOT_FOUND`, the same
-//! answer as an id that does not exist, and its handler is never called.
+//! The dispatcher a wire transport is handed (story 123.4; MA/AD-5): it
+//! calls as `Caller::Wire { door }` and applies the wire's rule to every
+//! request, whatever the transport, in the architecture's order:
+//!
+//! 1. the policy is read from the [`WireHost`] at every call;
+//! 2. a `decide` or `secret` operation does not exist: `NOT_FOUND`, the
+//!    bytes of an unknown id;
+//! 3. (123.3's allow-list is replaced by this rule;)
+//! 4. a `write` follows the write mode, the MCP door capped at `propose`
+//!    (at `refuse` on a listener with no `propose` mode);
+//! 5. the entry's `wire_forbid` pointers are `INVALID_ARGUMENT` — checked
+//!    before the write mode, so a forbidden field is refused the same way in
+//!    every mode (123.4-AC4);
+//! 6. the domain at the entry's pointer must be in the visible set (listed ∩
+//!    held ∩ eligible now): anything else is `NOT_FOUND`, identical bytes;
+//! 7. the entry's `wire_gate`; `to_proposal` and `wire_fix` where the call
+//!    is a proposal;
+//! 8. the open-proposal caps and the burst limit, on the host's clock: the
+//!    slot (open count, open bytes, burst) is checked and reserved under one
+//!    lock before the handler runs, so concurrent callers cannot all pass
+//!    the same check; a proposal's slot becomes the host's record under that
+//!    lock, or is released when the call is refused or fails;
+//! 9. the idempotency table of commands, then the handler;
+//! 10. (streams: no stream handler exists in the runtime yet);
+//! 11. one log line: operation, class, door, outcome code.
+//!
+//! No handler enforces authority: every rule a wire caller cannot escape is
+//! data in the catalogue this dispatcher applies (DR-6).
 
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex, PoisonError};
 
+use keeper_app_api::{DomainVm, DomainsVm};
 use keeper_runtime_api::{
-    runtime_only, Caller, Door, Effect, ErrorCode, Handler, Kind, OpError, OperationSpec, Reply,
+    runtime_only, Caller, DomainRef, Door, EdgeFacts, Effect, ErrorCode, Facts, Fixed, Gate,
+    Handler, Kind, Listener, OpError, OpenProposals, OperationSpec, ProposalForm, ProposalMade,
+    Reply, Scope, WireHost, WirePolicy, WriteMode,
 };
 use serde_json::Value;
+use tokio::sync::watch;
 
 use crate::{AppInfo, Runtime};
 
-/// The one module a wire caller reaches before 123.4.
-const REACHABLE_MODULE: &str = "app";
+/// At most this many wire-made proposals open per device (DR-11).
+pub const MAX_OPEN_PROPOSALS: usize = 20;
+/// At most this many bytes of open wire-made changes per device (DR-11).
+pub const MAX_OPEN_PROPOSAL_BYTES: u64 = 4 * 1024 * 1024;
+/// Writes that reach a handler, per [`BURST_WINDOW_MS`] (DR-11).
+pub const BURST_LIMIT: usize = 10;
+/// The burst limit's window.
+pub const BURST_WINDOW_MS: u64 = 60_000;
+/// The idempotency table keeps at most this many commands …
+pub const IDEMPOTENCY_ENTRIES: usize = 1_000;
+/// … for at most this long (MA/AD-3 *Idempotency*).
+pub const IDEMPOTENCY_MS: u64 = 10 * 60_000;
+
+/// The reasons a wire caller is refused; keeper-wire-api's fixed sentences
+/// are keyed by them.
+pub mod reason {
+    /// `wire.writes = refuse`, or `serve --writes refuse`.
+    pub const WRITES_REFUSED: &str = "writes_refused";
+    /// A write with no proposal form, where it would be a proposal (A-6).
+    pub const NO_PROPOSAL_FORM: &str = "no_proposal_form";
+    /// A proposal on a listener that cannot decide one (CR-3, XR-11).
+    pub const SERVE_NO_PROPOSALS: &str = "serve_no_proposals";
+    /// Too many wire-made proposals open (DR-11).
+    pub const OPEN_PROPOSALS: &str = "open_proposals";
+    /// Too many writes in a minute (DR-11).
+    pub const BURST: &str = "burst";
+    /// A domain outside the visible set (step 6).
+    pub const UNKNOWN_DOMAIN: &str = "unknown_domain";
+    /// An operation a wire caller cannot reach (step 2).
+    pub const UNKNOWN_OPERATION: &str = "unknown_operation";
+}
+
+/// `app.domains`: the one operation whose answer lists domains.
+const APP_DOMAINS: &str = "app.domains";
+
+/// Parse the two settings strings into a policy (step 1): the one parser
+/// the shell and the test composition share. A value that does not parse
+/// is the closed default — nothing listed, writes refused — never a guess.
+#[must_use]
+pub fn parse_policy(listener: Listener, domains: Option<&str>, writes: Option<&str>) -> WirePolicy {
+    let domains = domains
+        .map(str::trim)
+        .filter(|raw| !raw.is_empty())
+        .and_then(|raw| serde_json::from_str::<Vec<DomainVm>>(raw).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|pair| DomainRef::new(pair.server, pair.domain))
+        .collect();
+    let writes = writes
+        .map(str::trim)
+        .and_then(WriteMode::parse)
+        .unwrap_or(WriteMode::Refuse);
+    // A listener with no `propose` mode never holds one (DR-5).
+    let writes = if listener == Listener::Serve && writes == WriteMode::Propose {
+        WriteMode::Refuse
+    } else {
+        writes
+    };
+    WirePolicy {
+        listener,
+        domains,
+        writes,
+    }
+}
+
+/// A host with nothing held, nothing listed and every write refused, on a
+/// clock that reads the system time: what a composition with no domains
+/// hands the wire.
+pub struct ClosedHost(pub Listener);
+
+struct NoFacts;
+
+impl Facts for NoFacts {
+    fn node_kind(&self, _: &str) -> Option<String> {
+        None
+    }
+    fn edge(&self, _: &str) -> Option<EdgeFacts> {
+        None
+    }
+}
+
+impl WireHost for ClosedHost {
+    fn policy(&self) -> WirePolicy {
+        WirePolicy::closed(self.0)
+    }
+    fn held(&self) -> Vec<DomainRef> {
+        Vec::new()
+    }
+    fn eligible(&self, _: &DomainRef) -> Result<(), String> {
+        Err("this device holds no domain".into())
+    }
+    fn facts(&self, _: &DomainRef) -> Box<dyn Facts + Send + '_> {
+        Box::new(NoFacts)
+    }
+    fn actor(&self, _: &DomainRef) -> Option<String> {
+        None
+    }
+    fn now_ms(&self) -> u64 {
+        system_now_ms()
+    }
+    fn open_proposals(&self, _: u64) -> OpenProposals {
+        OpenProposals::default()
+    }
+    fn proposed(&self, _: &ProposalMade<'_>) -> Result<(), OpError> {
+        Ok(())
+    }
+}
+
+/// The system clock, in Unix milliseconds.
+#[must_use]
+pub fn system_now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| {
+            u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+        })
+}
+
+/// The idempotency table's key (m4): the caller kind is always the wire's.
+type Key = (Door, String, String);
+
+struct Remembered {
+    input: Value,
+    at_ms: u64,
+    outcome: watch::Receiver<Option<Reply>>,
+}
+
+#[derive(Default)]
+struct Table {
+    entries: HashMap<Key, Remembered>,
+    order: VecDeque<Key>,
+}
+
+impl Table {
+    fn prune(&mut self, now_ms: u64) {
+        while let Some(key) = self.order.front() {
+            let stale = self
+                .entries
+                .get(key)
+                .is_none_or(|e| now_ms.saturating_sub(e.at_ms) > IDEMPOTENCY_MS);
+            if !stale && self.order.len() <= IDEMPOTENCY_ENTRIES {
+                break;
+            }
+            if let Some(key) = self.order.pop_front() {
+                self.entries.remove(&key);
+            }
+        }
+    }
+}
+
+/// What the idempotency table says of a command.
+enum Lookup {
+    /// The same key with another input.
+    Conflict,
+    /// The same key and input: its first outcome.
+    Wait(watch::Receiver<Option<Reply>>),
+    /// A new key: run it, and leave its outcome here.
+    Run(watch::Sender<Option<Reply>>, Option<ProposalGuard>),
+}
+
+/// In-flight proposal reservations and the sliding write burst window.
+#[derive(Default)]
+struct Limits {
+    in_flight_proposals: usize,
+    in_flight_proposal_bytes: u64,
+    burst: VecDeque<u64>,
+}
+
+impl Limits {
+    fn prune_burst(&mut self, now_ms: u64) {
+        while self
+            .burst
+            .front()
+            .is_some_and(|at| now_ms.saturating_sub(*at) >= BURST_WINDOW_MS)
+        {
+            self.burst.pop_front();
+        }
+    }
+
+    fn release_proposal(&mut self, bytes: u64) {
+        self.in_flight_proposals = self.in_flight_proposals.saturating_sub(1);
+        self.in_flight_proposal_bytes = self.in_flight_proposal_bytes.saturating_sub(bytes);
+    }
+}
+
+/// Releases an in-flight proposal reservation if the call exits before
+/// handing off to `WireHost::proposed`.
+struct ProposalGuard {
+    limits: Arc<Mutex<Limits>>,
+    bytes: u64,
+    armed: bool,
+}
+
+impl ProposalGuard {
+    fn new(limits: Arc<Mutex<Limits>>, bytes: u64) -> Self {
+        Self {
+            limits,
+            bytes,
+            armed: true,
+        }
+    }
+
+    fn release_locked(&mut self, limits: &mut Limits) {
+        if self.armed {
+            self.armed = false;
+            limits.release_proposal(self.bytes);
+        }
+    }
+}
+
+impl Drop for ProposalGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.armed = false;
+            let mut limits = self.limits.lock().unwrap_or_else(PoisonError::into_inner);
+            limits.release_proposal(self.bytes);
+        }
+    }
+}
+
+/// How the call runs, as steps 4 and 7 decide it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Plan {
+    /// As sent.
+    Run,
+    /// In its proposal form.
+    Propose,
+    /// Refused on `serve` once the gate has had its say (a verification
+    /// keeps its own sentence, FR-2).
+    ServeRefuse,
+}
 
 /// The wire's view of a runtime.
 #[derive(Clone)]
 pub struct WireDispatcher {
     runtime: Runtime,
+    host: Arc<dyn WireHost>,
+    table: Arc<Mutex<Table>>,
+    limits: Arc<Mutex<Limits>>,
+}
+
+fn refused(reason: &str) -> OpError {
+    OpError::new(ErrorCode::Refused, reason, reason)
+}
+
+fn not_found(reason: &str) -> OpError {
+    OpError::new(ErrorCode::NotFound, reason, reason)
+}
+
+fn exhausted(reason: &str) -> OpError {
+    OpError::new(ErrorCode::ResourceExhausted, reason, reason)
+}
+
+/// The `(server, domain)` pair at `pointer`, or the field that is wrong.
+fn domain_at(input: &Value, pointer: &str) -> Result<DomainRef, OpError> {
+    let pair = input.pointer(pointer);
+    let text = |key: &str| pair.and_then(|p| p.get(key)).and_then(Value::as_str);
+    match (text("server"), text("domain")) {
+        (Some(server), Some(domain)) => Ok(DomainRef::new(server, domain)),
+        _ => Err(OpError::invalid_argument(
+            pointer,
+            "a (server, domain) pair",
+        )),
+    }
+}
+
+/// Set `pointer` in `value` (an object path), creating nothing above it but
+/// its last key.
+fn set_pointer(value: &mut Value, pointer: &str, to: Value) -> Result<(), OpError> {
+    let (parent, key) = pointer
+        .rsplit_once('/')
+        .ok_or_else(|| OpError::new(ErrorCode::Internal, "wire_fix", pointer))?;
+    let holder = if parent.is_empty() {
+        Some(value)
+    } else {
+        value.pointer_mut(parent)
+    };
+    match holder.and_then(Value::as_object_mut) {
+        Some(object) => {
+            object.insert(key.to_owned(), to);
+            Ok(())
+        }
+        None => Err(OpError::invalid_argument(parent, "not an object")),
+    }
 }
 
 impl WireDispatcher {
-    pub(crate) fn new(runtime: Runtime) -> Self {
-        Self { runtime }
+    pub(crate) fn new(runtime: Runtime, host: Arc<dyn WireHost>) -> Self {
+        Self {
+            runtime,
+            host,
+            table: Arc::new(Mutex::new(Table::default())),
+            limits: Arc::new(Mutex::new(Limits::default())),
+        }
     }
 
     /// The running binary's version and catalogue digest.
@@ -32,15 +344,23 @@ impl WireDispatcher {
         &self.runtime.inner.info
     }
 
-    /// `id`'s declaration when a wire caller may reach it, else `None`.
+    /// The host this dispatcher asks.
+    #[must_use]
+    pub fn host(&self) -> &Arc<dyn WireHost> {
+        &self.host
+    }
+
+    /// `id`'s declaration when a wire caller may reach it, else `None`:
+    /// every `read` and `write`; never a `decide` or a `secret` (step 2).
     #[must_use]
     pub fn reachable(&self, id: &str) -> Option<&'static OperationSpec> {
         let entry = self.runtime.inner.operations.get(id)?;
         let spec = entry.spec;
-        (spec.module() == REACHABLE_MODULE
-            && spec.effect == Effect::Read
-            && spec.kind == Kind::Query
-            && matches!(entry.handler, Handler::Read(_)))
+        (matches!(spec.effect, Effect::Read | Effect::Write)
+            && matches!(
+                (&entry.handler, spec.effect),
+                (Handler::Read(_), Effect::Read) | (Handler::Write(_), Effect::Write)
+            ))
         .then_some(spec)
     }
 
@@ -55,23 +375,400 @@ impl WireDispatcher {
             .collect()
     }
 
-    /// Dispatch `id` for a wire caller through `door`.
-    pub async fn call(&self, door: Door, id: &str, input: Value) -> Reply {
-        let entry = match self.reachable(id) {
-            Some(_) => self.runtime.inner.operations.get(id),
-            None => None,
+    /// The write mode a write through `door` gets under `policy` (step 4).
+    fn mode(policy: &WirePolicy, door: Door) -> WriteMode {
+        let cap = match (door, policy.listener) {
+            (Door::Cli, _) => WriteMode::Apply,
+            (Door::Mcp, Listener::App) => WriteMode::Propose,
+            (Door::Mcp, Listener::Serve) => WriteMode::Refuse,
         };
-        let Some(entry) = entry else {
-            return Err(OpError::new(ErrorCode::NotFound, "unknown_operation", id));
+        policy.writes.min(cap)
+    }
+
+    /// How `describe` says a write through `door` would land now:
+    /// `refused`, `proposal` or `change`; `None` for a read (SR-18).
+    #[must_use]
+    pub fn write_as(&self, door: Door, spec: &OperationSpec) -> Option<&'static str> {
+        if spec.effect != Effect::Write {
+            return None;
+        }
+        let policy = self.host.policy();
+        let serve = policy.listener == Listener::Serve;
+        Some(match Self::mode(&policy, door) {
+            WriteMode::Refuse => "refused",
+            WriteMode::Propose if spec.proposal == ProposalForm::None => "refused",
+            WriteMode::Propose => "proposal",
+            WriteMode::Apply if spec.proposal == ProposalForm::Itself && serve => "refused",
+            WriteMode::Apply if spec.proposal == ProposalForm::Itself => "proposal",
+            WriteMode::Apply => "change",
+        })
+    }
+
+    /// The visible set under `policy`: listed ∩ held ∩ eligible now.
+    fn visible_set(&self, policy: &WirePolicy) -> Vec<DomainRef> {
+        self.host
+            .held()
+            .into_iter()
+            .filter(|d| policy.domains.contains(d) && self.host.eligible(d).is_ok())
+            .collect()
+    }
+
+    fn visible(&self, policy: &WirePolicy, domain: &DomainRef) -> bool {
+        policy.domains.contains(domain)
+            && self.host.held().contains(domain)
+            && self.host.eligible(domain).is_ok()
+    }
+
+    /// Dispatch `id` for a wire caller through `door`; `call_id` keys a
+    /// command's idempotency.
+    pub async fn call(&self, door: Door, call_id: &str, id: &str, input: Value) -> Reply {
+        let class = self
+            .reachable(id)
+            .map_or("none", |spec| spec.effect.as_str());
+        let answer = self.dispatch(door, call_id, id, input).await;
+        // Step 11: one line; no input, no output.
+        tracing::info!(
+            target: "keeper::wire",
+            operation = id,
+            class,
+            door = ?door,
+            outcome = answer.as_ref().map_or_else(|e| e.code.as_str(), |_| "OK"),
+            "wire call"
+        );
+        answer
+    }
+
+    async fn dispatch(&self, door: Door, call_id: &str, id: &str, input: Value) -> Reply {
+        // 1. The policy of this call.
+        let policy = self.host.policy();
+        // 2. decide and secret do not exist.
+        let Some(spec) = self.reachable(id) else {
+            return Err(not_found(reason::UNKNOWN_OPERATION));
         };
-        let Handler::Read(handler) = &entry.handler else {
-            return Err(OpError::new(ErrorCode::NotFound, "unknown_operation", id));
+        // 5 (first part). What a wire caller may not set, in every mode.
+        if let Some(pointer) = spec.wire_forbid.iter().find(|p| input.pointer(p).is_some()) {
+            return Err(OpError::invalid_argument(
+                *pointer,
+                "set by keeper, never by a caller",
+            ));
+        }
+        // 4. The write mode.
+        let mut plan = Plan::Run;
+        if spec.effect == Effect::Write {
+            match Self::mode(&policy, door) {
+                WriteMode::Refuse if policy.writes == WriteMode::Refuse => {
+                    return Err(refused(reason::WRITES_REFUSED));
+                }
+                WriteMode::Refuse => plan = Plan::ServeRefuse,
+                WriteMode::Propose if spec.proposal == ProposalForm::None => {
+                    return Err(refused(reason::NO_PROPOSAL_FORM));
+                }
+                WriteMode::Propose => plan = Plan::Propose,
+                WriteMode::Apply => {}
+            }
+        }
+        // 5. The input is an object.
+        if !input.is_object() {
+            return Err(OpError::invalid_argument("", "the input is not an object"));
+        }
+        // 6. The reach.
+        let domain = match spec.scope {
+            Scope::App => None,
+            Scope::Domain(pointer) => {
+                let domain = domain_at(&input, pointer)?;
+                if !self.visible(&policy, &domain) {
+                    return Err(not_found(reason::UNKNOWN_DOMAIN));
+                }
+                Some(domain)
+            }
+        };
+        // 7. The gate.
+        let mut gated = false;
+        if let Some(gate) = spec.wire_gate {
+            let verdict = match &domain {
+                Some(domain) => gate(&input, &*self.host.facts(domain)),
+                None => gate(&input, &NoFacts),
+            };
+            match verdict {
+                Gate::Pass => {}
+                Gate::Refuse(reason) => return Err(refused(&reason)),
+                Gate::ProposeOnly(_) => {
+                    if plan == Plan::Run {
+                        plan = Plan::Propose;
+                        gated = true;
+                    }
+                }
+            }
+        }
+        if plan == Plan::ServeRefuse {
+            return Err(refused(reason::SERVE_NO_PROPOSALS));
+        }
+        let proposal = plan == Plan::Propose || spec.proposal == ProposalForm::Itself;
+        if proposal && policy.listener == Listener::Serve {
+            return Err(refused(reason::SERVE_NO_PROPOSALS));
+        }
+        let now_ms = self.host.now_ms();
+        let (target, sent) = if proposal {
+            self.proposal_form(spec, &input, domain.as_ref(), now_ms)?
+        } else {
+            (spec, input.clone())
+        };
+        let change_bytes = sent.get("change").map_or(0, |c| c.to_string().len() as u64);
+        let write = spec.effect == Effect::Write;
+        let made = Made {
+            requested: spec.id,
+            proposal,
+            domain,
+            door,
+            at_ms: now_ms,
+            expires_at_ms: sent.get("expires_at_ms").and_then(Value::as_u64),
+            change_bytes,
+            gated,
+        };
+        // 8 & 9. Limits and the idempotency table, then the handler.
+        // Lock order is always `table` -> `limits` so replays of an in-flight
+        // or completed `call_id` never consume or stall on a second slot.
+        if spec.kind != Kind::Command {
+            let guard = self.reserve_limits(now_ms, proposal, change_bytes, write)?;
+            return self.run(target, sent, &made, &policy, guard).await;
+        }
+        let key: Key = (door, spec.id.to_owned(), call_id.to_owned());
+        let lookup = {
+            let mut table = self.table.lock().unwrap_or_else(PoisonError::into_inner);
+            table.prune(now_ms);
+            match table.entries.get(&key) {
+                Some(first) if first.input != input => Ok(Lookup::Conflict),
+                Some(first) => Ok(Lookup::Wait(first.outcome.clone())),
+                None => match self.reserve_limits(now_ms, proposal, change_bytes, write) {
+                    Ok(guard) => {
+                        let (tx, rx) = watch::channel(None);
+                        table.entries.insert(
+                            key.clone(),
+                            Remembered {
+                                input,
+                                at_ms: now_ms,
+                                outcome: rx,
+                            },
+                        );
+                        table.order.push_back(key.clone());
+                        Ok(Lookup::Run(tx, guard))
+                    }
+                    Err(err) => Err(err),
+                },
+            }
+        }?;
+        let mut outcome = match lookup {
+            Lookup::Conflict => {
+                return Err(OpError::invalid_argument(
+                    "/call_id",
+                    "this call_id was sent with another input",
+                ));
+            }
+            Lookup::Wait(outcome) => outcome,
+            Lookup::Run(tx, guard) => {
+                // The handler runs in a task the dispatcher owns: a command
+                // that started runs to its end and leaves its outcome here,
+                // whoever stopped waiting for it.
+                let this = self.clone();
+                let task = tokio::spawn(async move {
+                    let answer = this.run(target, sent, &made, &policy, guard).await;
+                    let _ = tx.send(Some(answer.clone()));
+                    answer
+                });
+                return match task.await {
+                    Ok(answer) => answer,
+                    Err(_) => Err(OpError::new(ErrorCode::Internal, "handler", "panicked")),
+                };
+            }
+        };
+        let first = outcome
+            .wait_for(Option::is_some)
+            .await
+            .map(|answer| answer.clone());
+        match first {
+            Ok(answer) => answer
+                .unwrap_or_else(|| Err(OpError::new(ErrorCode::Internal, "idempotency", "empty"))),
+            Err(_) => {
+                self.table
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .entries
+                    .remove(&key);
+                Err(OpError::new(
+                    ErrorCode::Unavailable,
+                    "connection_ended",
+                    "the first call ended without an outcome",
+                ))
+            }
+        }
+    }
+
+    /// Step 7's proposal form: `to_proposal` for a `Via` write, then the
+    /// form's `wire_fix`.
+    fn proposal_form(
+        &self,
+        spec: &'static OperationSpec,
+        input: &Value,
+        domain: Option<&DomainRef>,
+        now_ms: u64,
+    ) -> Result<(&'static OperationSpec, Value), OpError> {
+        let (target, mut sent) = match spec.proposal {
+            ProposalForm::Itself => (spec, input.clone()),
+            ProposalForm::Via(form) => {
+                let target = self
+                    .reachable(form)
+                    .filter(|t| t.effect == Effect::Write)
+                    .ok_or_else(|| refused(reason::NO_PROPOSAL_FORM))?;
+                let to_proposal = spec
+                    .to_proposal
+                    .ok_or_else(|| refused(reason::NO_PROPOSAL_FORM))?;
+                (target, to_proposal(input)?)
+            }
+            ProposalForm::None => return Err(refused(reason::NO_PROPOSAL_FORM)),
+        };
+        for (pointer, fixed) in target.wire_fix {
+            let value = match fixed {
+                Fixed::DeviceActor => {
+                    let actor = domain
+                        .and_then(|d| self.host.actor(d))
+                        .ok_or_else(|| not_found(reason::UNKNOWN_DOMAIN))?;
+                    Value::from(vec![actor])
+                }
+                Fixed::Null => Value::Null,
+                Fixed::FreshUlid => Value::from(ulid::Ulid::new().to_string()),
+                Fixed::ExpiresIn(ms) => Value::from(now_ms.saturating_add(*ms)),
+            };
+            set_pointer(&mut sent, pointer, value)?;
+        }
+        Ok((target, sent))
+    }
+
+    fn reserve_limits(
+        &self,
+        now_ms: u64,
+        proposal: bool,
+        change_bytes: u64,
+        write: bool,
+    ) -> Result<Option<ProposalGuard>, OpError> {
+        if !proposal && !write {
+            return Ok(None);
+        }
+        let mut limits = self.limits.lock().unwrap_or_else(PoisonError::into_inner);
+        if proposal {
+            let open = self.host.open_proposals(now_ms);
+            if open.count.saturating_add(limits.in_flight_proposals) >= MAX_OPEN_PROPOSALS
+                || open
+                    .bytes
+                    .saturating_add(limits.in_flight_proposal_bytes)
+                    .saturating_add(change_bytes)
+                    > MAX_OPEN_PROPOSAL_BYTES
+            {
+                return Err(exhausted(reason::OPEN_PROPOSALS));
+            }
+        }
+        if write {
+            limits.prune_burst(now_ms);
+            if limits.burst.len() >= BURST_LIMIT {
+                return Err(exhausted(reason::BURST));
+            }
+        }
+        let guard = if proposal {
+            limits.in_flight_proposals = limits.in_flight_proposals.saturating_add(1);
+            limits.in_flight_proposal_bytes =
+                limits.in_flight_proposal_bytes.saturating_add(change_bytes);
+            Some(ProposalGuard::new(Arc::clone(&self.limits), change_bytes))
+        } else {
+            None
+        };
+        if write {
+            limits.burst.push_back(now_ms);
+        }
+        Ok(guard)
+    }
+
+    /// Run `spec`'s handler on `input` as a wire caller; a proposal's answer
+    /// goes to the host's record.
+    async fn run(
+        &self,
+        spec: &'static OperationSpec,
+        input: Value,
+        made: &Made,
+        policy: &WirePolicy,
+        guard: Option<ProposalGuard>,
+    ) -> Reply {
+        let Some(entry) = self.runtime.inner.operations.get(spec.id) else {
+            return Err(not_found(reason::UNKNOWN_OPERATION));
         };
         self.runtime
             .inner
             .handler_calls
             .fetch_add(1, Ordering::Relaxed);
-        let caller = Caller::Wire { door };
-        handler(runtime_only::context(caller, runtime_only::read()), input).await
+        let caller = Caller::Wire { door: made.door };
+        let answer = match &entry.handler {
+            Handler::Read(handler) => {
+                handler(runtime_only::context(caller, runtime_only::read()), input).await
+            }
+            Handler::Write(handler) => {
+                handler(runtime_only::context(caller, runtime_only::write()), input).await
+            }
+            Handler::Decide(_) | Handler::Secret(_) => {
+                return Err(not_found(reason::UNKNOWN_OPERATION));
+            }
+        };
+        if spec.id == APP_DOMAINS {
+            return answer.map(|_| self.domains_answer(policy));
+        }
+        if !made.proposal {
+            return answer;
+        }
+        let answer = answer?;
+        let Some(domain) = &made.domain else {
+            return Ok(answer);
+        };
+        // The reservation becomes the host's record under the limits lock: a
+        // concurrent reservation sees one or the other, never neither.
+        {
+            let mut limits = self.limits.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(mut guard) = guard {
+                guard.release_locked(&mut limits);
+            }
+            self.host.proposed(&ProposalMade {
+                requested: made.requested,
+                operation: spec.id,
+                domain,
+                door: made.door,
+                at_ms: made.at_ms,
+                expires_at_ms: made.expires_at_ms,
+                change_bytes: made.change_bytes,
+                gated: made.gated,
+                answer: &answer,
+            })?;
+        }
+        Ok(answer)
     }
+
+    /// `app.domains` for a wire caller: the visible set only (AC2).
+    fn domains_answer(&self, policy: &WirePolicy) -> Value {
+        let domains = self
+            .visible_set(policy)
+            .into_iter()
+            .map(|d| DomainVm {
+                server: d.server,
+                domain: d.domain,
+            })
+            .collect();
+        serde_json::to_value(DomainsVm { domains }).unwrap_or(Value::Null)
+    }
+}
+
+/// What a call carries from the steps to its handler.
+struct Made {
+    requested: &'static str,
+    proposal: bool,
+    domain: Option<DomainRef>,
+    door: Door,
+    at_ms: u64,
+    expires_at_ms: Option<u64>,
+    change_bytes: u64,
+    gated: bool,
 }

@@ -52,6 +52,10 @@ pub mod query;
 pub mod runtime;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod supervisor;
+#[cfg(all(feature = "module", any(target_os = "linux", target_os = "macos")))]
+pub mod wire_host;
+#[cfg(all(feature = "module", any(target_os = "linux", target_os = "macos")))]
+pub mod wire_list;
 
 /// Whether this target runs graph queries at all (Linux and macOS
 /// desktops). Elsewhere a query is unsupported.
@@ -70,5 +74,11 @@ mod client_tests;
 mod contract_tests;
 #[cfg(test)]
 mod outcome_tests;
+#[cfg(all(
+    test,
+    feature = "module",
+    any(target_os = "linux", target_os = "macos")
+))]
+mod wire_tests;
 #[cfg(test)]
 mod write_tests;

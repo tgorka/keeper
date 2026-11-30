@@ -1,0 +1,315 @@
+//! Settings › Local socket (story 123.4, UX-DR-E123-1): the switch, the reach
+//! list, the write mode, and the list where a proposal the wire made is
+//! decided. Registered on every desktop; where the wire is not linked (every
+//! target but macOS, XR-7) each command answers `unsupported` and the section
+//! renders itself away (AD-179).
+//!
+//! Edited by inspection: the shell crate does not build on the Linux dev
+//! host, so CI's macOS job is this file's gate.
+
+use keeper_core::vm::{IpcError, IpcErrorCode};
+use keeper_graph_api::{WireDecisionVm, WireProposalsVm, WireSettingsVm};
+use serde::Deserialize;
+use tauri::ipc::Channel;
+
+/// What `wire_settings_set` changes; a field left out stays as it is.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WireSettingsChange {
+    pub enabled: Option<bool>,
+    pub writes: Option<String>,
+    pub domains: Option<Vec<WirePair>>,
+}
+
+/// A `(server, domain)` pair as the section sends it.
+#[derive(Debug, Deserialize, serde::Serialize, Clone, PartialEq, Eq)]
+pub struct WirePair {
+    pub server: String,
+    pub domain: String,
+}
+
+fn failure(code: IpcErrorCode, message: impl Into<String>) -> IpcError {
+    IpcError {
+        code,
+        message: message.into(),
+        account_id: None,
+        retriable: false,
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn unsupported<T>() -> Result<T, IpcError> {
+    Err(failure(
+        IpcErrorCode::Unsupported,
+        "keeper's local socket is not part of this build",
+    ))
+}
+
+#[cfg(target_os = "macos")]
+mod linked {
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+    use std::sync::{LazyLock, Mutex, PoisonError};
+    use std::time::Duration;
+
+    use keeper_core::platform::Platform as _;
+    use keeper_core::vm::{IpcError, IpcErrorCode};
+    use keeper_graph::wire_list::{decide_input, wire_proposals};
+    use keeper_graph_api::{WireDecisionVm, WireProposalsVm, WireReachVm, WireSettingsVm};
+    use keeper_runtime::system_now_ms;
+    use keeper_runtime_api::{WireHost as _, WriteMode};
+    use tauri::async_runtime::JoinHandle;
+    use tauri::ipc::Channel;
+
+    use super::{failure, WireSettingsChange};
+
+    /// How often the open list is read again while Settings shows it.
+    const LIST_EVERY: Duration = Duration::from_secs(2);
+
+    static STREAMS: LazyLock<Mutex<HashMap<String, JoinHandle<()>>>> =
+        LazyLock::new(Mutex::default);
+
+    fn data_dir() -> Result<PathBuf, IpcError> {
+        crate::ipc::DesktopPlatform
+            .data_dir()
+            .map_err(|e| failure(IpcErrorCode::Internal, e.to_string()))
+    }
+
+    fn internal(message: impl Into<String>) -> IpcError {
+        failure(IpcErrorCode::Internal, message)
+    }
+
+    pub fn settings() -> Result<WireSettingsVm, IpcError> {
+        let data_dir = data_dir()?;
+        let composed = crate::wire::compose_runtime(&data_dir).map_err(internal)?;
+        let host = composed.host;
+        let policy = host.policy();
+        let enabled = keeper_core::registry::get_setting(&data_dir, "wire.enabled")
+            .ok()
+            .flatten()
+            .is_some_and(|v| v.trim() == "1");
+        let domains = host
+            .held()
+            .into_iter()
+            .map(|d| WireReachVm {
+                listed: policy.domains.contains(&d),
+                reason: host.eligible(&d).err(),
+                server: d.server,
+                domain: d.domain,
+            })
+            .collect();
+        Ok(WireSettingsVm {
+            enabled,
+            writes: policy.writes.as_str().to_owned(),
+            domains,
+            lock_holder: crate::wire::lock_holder(),
+        })
+    }
+
+    pub fn set(change: WireSettingsChange) -> Result<WireSettingsVm, IpcError> {
+        let data_dir = data_dir()?;
+        if let Some(writes) = change.writes {
+            let Some(mode) = WriteMode::parse(&writes) else {
+                return Err(internal(format!("{writes} is not a write mode")));
+            };
+            keeper_core::registry::set_setting(&data_dir, "wire.writes", mode.as_str())
+                .map_err(|e| internal(e.to_string()))?;
+        }
+        if let Some(domains) = change.domains {
+            // Only a domain that passes the eligibility rule now may be
+            // listed (MA/OQ-3); one already listed may stay, and stops being
+            // visible at the next call while it fails.
+            let composed = crate::wire::compose_runtime(&data_dir).map_err(internal)?;
+            let listed = composed.host.policy().domains;
+            for pair in &domains {
+                let d = keeper_runtime_api::DomainRef::new(&pair.server, &pair.domain);
+                if listed.contains(&d) {
+                    continue;
+                }
+                if !composed.host.held().contains(&d) {
+                    return Err(internal(format!(
+                        "{} is not held on this device",
+                        pair.domain
+                    )));
+                }
+                if let Err(reason) = composed.host.eligible(&d) {
+                    return Err(internal(reason));
+                }
+            }
+            let json = serde_json::to_string(&domains).map_err(|e| internal(e.to_string()))?;
+            keeper_core::registry::set_setting(&data_dir, "wire.domains", &json)
+                .map_err(|e| internal(e.to_string()))?;
+        }
+        if let Some(enabled) = change.enabled {
+            if enabled && crate::wire::lock_holder().is_some() {
+                return Err(internal("the socket cannot be switched on here"));
+            }
+            let value = if enabled { "1" } else { "0" };
+            keeper_core::registry::set_setting(&data_dir, "wire.enabled", value)
+                .map_err(|e| internal(e.to_string()))?;
+        }
+        settings()
+    }
+
+    fn list() -> Result<WireProposalsVm, IpcError> {
+        let data_dir = data_dir()?;
+        let composed = crate::wire::compose_runtime(&data_dir).map_err(internal)?;
+        Ok(wire_proposals(&composed.host, system_now_ms()))
+    }
+
+    pub fn subscribe(channel: Channel<WireProposalsVm>) -> Result<String, IpcError> {
+        let id = ulid::Ulid::new().to_string();
+        let task = tauri::async_runtime::spawn(async move {
+            let mut last: Option<WireProposalsVm> = None;
+            loop {
+                let read = tauri::async_runtime::spawn_blocking(list).await;
+                if let Ok(Ok(current)) = read {
+                    if last.as_ref() != Some(&current) {
+                        if channel.send(current.clone()).is_err() {
+                            return;
+                        }
+                        last = Some(current);
+                    }
+                }
+                tokio::time::sleep(LIST_EVERY).await;
+            }
+        });
+        STREAMS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(id.clone(), task);
+        Ok(id)
+    }
+
+    pub fn unsubscribe(subscription_id: &str) {
+        let task = STREAMS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(subscription_id);
+        if let Some(task) = task {
+            task.abort();
+        }
+    }
+
+    pub async fn decide(
+        proposal_id: String,
+        revision: String,
+        decision: String,
+    ) -> Result<WireDecisionVm, IpcError> {
+        let data_dir = data_dir()?;
+        let approve = match decision.as_str() {
+            "approve" => true,
+            "reject" => false,
+            other => return Err(internal(format!("{other} is not a decision"))),
+        };
+        let composed = crate::wire::compose_runtime(&data_dir).map_err(internal)?;
+        let host = std::sync::Arc::clone(&composed.host);
+        let entries =
+            tauri::async_runtime::spawn_blocking(move || wire_proposals(&host, system_now_ms()))
+                .await
+                .map_err(|e| internal(e.to_string()))?;
+        let Some(entry) = entries
+            .entries
+            .into_iter()
+            .find(|e| e.proposal_id == proposal_id && e.revision == revision)
+        else {
+            return Err(internal(
+                "this proposal is not one this device's socket made",
+            ));
+        };
+        let input = decide_input(&entry, approve).map_err(internal)?;
+        // The person's act, in keeper's window: the local dispatcher with
+        // its `decide` witness, never the wire (A-18).
+        let answer = composed.local.call("graph.decide", input).await;
+        Ok(decision_vm(&answer))
+    }
+
+    /// keeper-hq's answer to a decision, as the list shows it.
+    fn decision_vm(answer: &keeper_runtime_api::Reply) -> WireDecisionVm {
+        const REFUSED: &str =
+            "keeper-hq refused it: the proposal moved or expired; nothing was applied";
+        match answer {
+            Ok(document) => {
+                let outcome = document
+                    .pointer("/outcome/outcome")
+                    .and_then(|v| v.as_str());
+                match outcome {
+                    Some("accepted") | Some("proposed") => WireDecisionVm {
+                        ok: true,
+                        sentence: None,
+                    },
+                    _ => WireDecisionVm {
+                        ok: false,
+                        sentence: Some(REFUSED.to_owned()),
+                    },
+                }
+            }
+            Err(_) => WireDecisionVm {
+                ok: false,
+                sentence: Some(
+                    "keeper could not reach the agents server; nothing was applied".to_owned(),
+                ),
+            },
+        }
+    }
+}
+
+/// The section's settings: the switch, every held domain with whether it is
+/// listed and why it may not be, the write mode, and the lock's holder.
+#[tauri::command]
+pub fn wire_settings_get() -> Result<WireSettingsVm, IpcError> {
+    #[cfg(target_os = "macos")]
+    return linked::settings();
+    #[cfg(not(target_os = "macos"))]
+    unsupported()
+}
+
+/// Change the switch, the write mode or the reach list on this device.
+#[tauri::command]
+pub fn wire_settings_set(change: WireSettingsChange) -> Result<WireSettingsVm, IpcError> {
+    #[cfg(target_os = "macos")]
+    return linked::set(change);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = change;
+        unsupported()
+    }
+}
+
+/// Stream the proposals this device's wire made, at once and at every change.
+#[tauri::command]
+pub fn wire_proposals_subscribe(channel: Channel<WireProposalsVm>) -> Result<String, IpcError> {
+    #[cfg(target_os = "macos")]
+    return linked::subscribe(channel);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = channel;
+        unsupported()
+    }
+}
+
+/// End a [`wire_proposals_subscribe`] stream; an unknown id is a no-op.
+#[tauri::command]
+pub fn wire_proposals_unsubscribe(subscription_id: String) {
+    #[cfg(target_os = "macos")]
+    linked::unsubscribe(&subscription_id);
+    #[cfg(not(target_os = "macos"))]
+    let _ = subscription_id;
+}
+
+/// Approve or reject one wire-made proposal: approve sends the digest of the
+/// change as the list rendered it (DR-12).
+#[tauri::command]
+pub async fn wire_proposal_decide(
+    proposal_id: String,
+    revision: String,
+    decision: String,
+) -> Result<WireDecisionVm, IpcError> {
+    #[cfg(target_os = "macos")]
+    return linked::decide(proposal_id, revision, decision).await;
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (proposal_id, revision, decision);
+        unsupported()
+    }
+}

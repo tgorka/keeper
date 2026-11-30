@@ -188,6 +188,9 @@ mod web_auth_apple;
 // keeper's local socket and the data directory's lock (story 123.3).
 #[cfg(target_os = "macos")]
 mod wire;
+// Settings › Local socket (story 123.4): on every desktop, `unsupported` off macOS.
+#[cfg(desktop)]
+mod wire_ipc;
 
 #[cfg(desktop)]
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1756,6 +1759,13 @@ pub fn run() {
         // The Recordings pane's "Reconcile now": the pane itself is
         // desktop-only (the `recording` capability), so there is no twin.
         ipc::recordings_reconcile_now,
+        // Settings › Local socket (123.4): desktop only, and absent on a
+        // phone (`cfg(desktop)`, m11), so there is no twin.
+        wire_ipc::wire_settings_get,
+        wire_ipc::wire_settings_set,
+        wire_ipc::wire_proposals_subscribe,
+        wire_ipc::wire_proposals_unsubscribe,
+        wire_ipc::wire_proposal_decide,
     );
     // The commands that touch a window or a file manager have `Unsupported`
     // twins so the handler list is identical on every target and

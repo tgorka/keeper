@@ -18,11 +18,16 @@
 mod gate;
 mod inputs;
 pub mod schemas;
+mod wire_vm;
 
 pub use gate::{propose_gate, to_proposal, wire_gate};
 pub use inputs::{
     Acknowledge, Annotate, Direction, Discard, Entity, EventId, Inspect, Neighbours, Outline, Page,
     ProposalRead, Query, Reverse, Sync, Target, TargetOnly, Targeted,
+};
+pub use wire_vm::{
+    WireDecisionVm, WireKindCountVm, WireNameVm, WireOperationVm, WireProposalStatus,
+    WireProposalVm, WireProposalsVm, WireReachVm, WireSettingsVm, WireValueVm,
 };
 
 use keeper_runtime_api::{

@@ -4136,6 +4136,7 @@
             "sections": [
               "default-agent",
               "agents-server",
+              "local-api",
               "agent-instances",
               "always-allowed",
               "old-agent-rooms",
@@ -4217,6 +4218,7 @@
             "sections": [
               "default-agent",
               "agents-server",
+              "local-api",
               "agent-instances",
               "always-allowed",
               "old-agent-rooms",
@@ -4300,6 +4302,7 @@
             "sections": [
               "default-agent",
               "agents-server",
+              "local-api",
               "agent-instances",
               "always-allowed",
               "old-agent-rooms",
@@ -4381,6 +4384,7 @@
             "sections": [
               "default-agent",
               "agents-server",
+              "local-api",
               "agent-instances",
               "always-allowed",
               "old-agent-rooms",
@@ -4465,6 +4469,7 @@
             "sections": [
               "default-agent",
               "agents-server",
+              "local-api",
               "agent-instances",
               "always-allowed",
               "old-agent-rooms",
@@ -4556,6 +4561,7 @@
             "sections": [
               "default-agent",
               "agents-server",
+              "local-api",
               "agent-instances",
               "always-allowed",
               "old-agent-rooms",
@@ -4649,6 +4655,7 @@
             "sections": [
               "default-agent",
               "agents-server",
+              "local-api",
               "agent-instances",
               "always-allowed",
               "old-agent-rooms",
@@ -4740,6 +4747,7 @@
             "sections": [
               "default-agent",
               "agents-server",
+              "local-api",
               "agent-instances",
               "always-allowed",
               "old-agent-rooms",
@@ -4834,6 +4842,7 @@
             "sections": [
               "default-agent",
               "agents-server",
+              "local-api",
               "agent-instances",
               "always-allowed",
               "old-agent-rooms",
@@ -4935,6 +4944,7 @@
             "sections": [
               "default-agent",
               "agents-server",
+              "local-api",
               "agent-instances",
               "always-allowed",
               "old-agent-rooms",
@@ -5038,6 +5048,7 @@
             "sections": [
               "default-agent",
               "agents-server",
+              "local-api",
               "agent-instances",
               "always-allowed",
               "old-agent-rooms",
@@ -5121,6 +5132,7 @@
             "sections": [
               "default-agent",
               "agents-server",
+              "local-api",
               "agent-instances",
               "always-allowed",
               "old-agent-rooms",
@@ -5207,6 +5219,7 @@
             "sections": [
               "default-agent",
               "agents-server",
+              "local-api",
               "agent-instances",
               "always-allowed",
               "old-agent-rooms",
@@ -5300,6 +5313,7 @@
             "sections": [
               "default-agent",
               "agents-server",
+              "local-api",
               "agent-instances",
               "always-allowed",
               "old-agent-rooms",
@@ -5395,6 +5409,7 @@
             "sections": [
               "default-agent",
               "agents-server",
+              "local-api",
               "agent-instances",
               "always-allowed",
               "old-agent-rooms",
@@ -5488,6 +5503,7 @@
             "sections": [
               "default-agent",
               "agents-server",
+              "local-api",
               "agent-instances",
               "always-allowed",
               "old-agent-rooms",
@@ -5584,6 +5600,7 @@
             "sections": [
               "default-agent",
               "agents-server",
+              "local-api",
               "agent-instances",
               "always-allowed",
               "old-agent-rooms",
@@ -5687,6 +5704,7 @@
             "sections": [
               "default-agent",
               "agents-server",
+              "local-api",
               "agent-instances",
               "always-allowed",
               "old-agent-rooms",
@@ -5789,6 +5807,7 @@
             "sections": [
               "default-agent",
               "agents-server",
+              "local-api",
               "agent-instances",
               "always-allowed",
               "old-agent-rooms",
@@ -5878,6 +5897,7 @@
             "sections": [
               "default-agent",
               "agents-server",
+              "local-api",
               "agent-instances",
               "always-allowed",
               "old-agent-rooms",
@@ -5970,6 +5990,7 @@
             "sections": [
               "default-agent",
               "agents-server",
+              "local-api",
               "agent-instances",
               "always-allowed",
               "old-agent-rooms",
@@ -6069,6 +6090,7 @@
             "sections": [
               "default-agent",
               "agents-server",
+              "local-api",
               "agent-instances",
               "always-allowed",
               "old-agent-rooms",
@@ -6169,6 +6191,7 @@
             "sections": [
               "default-agent",
               "agents-server",
+              "local-api",
               "agent-instances",
               "always-allowed",
               "old-agent-rooms",
@@ -6260,6 +6283,7 @@
             "sections": [
               "default-agent",
               "agents-server",
+              "local-api",
               "agent-instances",
               "always-allowed",
               "old-agent-rooms",
@@ -6354,6 +6378,7 @@
             "sections": [
               "default-agent",
               "agents-server",
+              "local-api",
               "agent-instances",
               "always-allowed",
               "old-agent-rooms",
@@ -6455,6 +6480,7 @@
             "sections": [
               "default-agent",
               "agents-server",
+              "local-api",
               "agent-instances",
               "always-allowed",
               "old-agent-rooms",
@@ -6559,6 +6585,7 @@
             "sections": [
               "default-agent",
               "agents-server",
+              "local-api",
               "agent-instances",
               "always-allowed",
               "old-agent-rooms",
@@ -6650,6 +6677,7 @@
             "sections": [
               "default-agent",
               "agents-server",
+              "local-api",
               "agent-instances",
               "always-allowed",
               "old-agent-rooms",
@@ -6744,6 +6772,7 @@
             "sections": [
               "default-agent",
               "agents-server",
+              "local-api",
               "agent-instances",
               "always-allowed",
               "old-agent-rooms",
@@ -6845,6 +6874,7 @@
             "sections": [
               "default-agent",
               "agents-server",
+              "local-api",
               "agent-instances",
               "always-allowed",
               "old-agent-rooms",
@@ -6947,6 +6977,7 @@
             "sections": [
               "default-agent",
               "agents-server",
+              "local-api",
               "agent-instances",
               "always-allowed",
               "old-agent-rooms",
@@ -7040,6 +7071,7 @@
             "sections": [
               "default-agent",
               "agents-server",
+              "local-api",
               "agent-instances",
               "always-allowed",
               "old-agent-rooms",
@@ -7136,6 +7168,7 @@
             "sections": [
               "default-agent",
               "agents-server",
+              "local-api",
               "agent-instances",
               "always-allowed",
               "old-agent-rooms",
@@ -7239,6 +7272,7 @@
             "sections": [
               "default-agent",
               "agents-server",
+              "local-api",
               "agent-instances",
               "always-allowed",
               "old-agent-rooms",
@@ -7340,6 +7374,7 @@
             "sections": [
               "default-agent",
               "agents-server",
+              "local-api",
               "agent-instances",
               "always-allowed",
               "old-agent-rooms",
@@ -7424,6 +7459,7 @@
             "sections": [
               "default-agent",
               "agents-server",
+              "local-api",
               "agent-instances",
               "always-allowed",
               "old-agent-rooms",
@@ -7511,6 +7547,7 @@
             "sections": [
               "default-agent",
               "agents-server",
+              "local-api",
               "agent-instances",
               "always-allowed",
               "old-agent-rooms",
@@ -7605,6 +7642,7 @@
             "sections": [
               "default-agent",
               "agents-server",
+              "local-api",
               "agent-instances",
               "always-allowed",
               "old-agent-rooms",
@@ -7701,6 +7739,7 @@
             "sections": [
               "default-agent",
               "agents-server",
+              "local-api",
               "agent-instances",
               "always-allowed",
               "old-agent-rooms",
@@ -7795,6 +7834,7 @@
             "sections": [
               "default-agent",
               "agents-server",
+              "local-api",
               "agent-instances",
               "always-allowed",
               "old-agent-rooms",
@@ -7892,6 +7932,7 @@
             "sections": [
               "default-agent",
               "agents-server",
+              "local-api",
               "agent-instances",
               "always-allowed",
               "old-agent-rooms",
@@ -7996,6 +8037,7 @@
             "sections": [
               "default-agent",
               "agents-server",
+              "local-api",
               "agent-instances",
               "always-allowed",
               "old-agent-rooms",
@@ -8102,6 +8144,7 @@
             "sections": [
               "default-agent",
               "agents-server",
+              "local-api",
               "agent-instances",
               "always-allowed",
               "old-agent-rooms",
@@ -8188,6 +8231,7 @@
             "sections": [
               "default-agent",
               "agents-server",
+              "local-api",
               "agent-instances",
               "always-allowed",
               "old-agent-rooms",
@@ -8277,6 +8321,7 @@
             "sections": [
               "default-agent",
               "agents-server",
+              "local-api",
               "agent-instances",
               "always-allowed",
               "old-agent-rooms",
@@ -8373,6 +8418,7 @@
             "sections": [
               "default-agent",
               "agents-server",
+              "local-api",
               "agent-instances",
               "always-allowed",
               "old-agent-rooms",
@@ -8471,6 +8517,7 @@
             "sections": [
               "default-agent",
               "agents-server",
+              "local-api",
               "agent-instances",
               "always-allowed",
               "old-agent-rooms",
@@ -8567,6 +8614,7 @@
             "sections": [
               "default-agent",
               "agents-server",
+              "local-api",
               "agent-instances",
               "always-allowed",
               "old-agent-rooms",
@@ -8666,6 +8714,7 @@
             "sections": [
               "default-agent",
               "agents-server",
+              "local-api",
               "agent-instances",
               "always-allowed",
               "old-agent-rooms",
@@ -8772,6 +8821,7 @@
             "sections": [
               "default-agent",
               "agents-server",
+              "local-api",
               "agent-instances",
               "always-allowed",
               "old-agent-rooms",
@@ -8877,6 +8927,7 @@
             "sections": [
               "default-agent",
               "agents-server",
+              "local-api",
               "agent-instances",
               "always-allowed",
               "old-agent-rooms",
@@ -8969,6 +9020,7 @@
             "sections": [
               "default-agent",
               "agents-server",
+              "local-api",
               "agent-instances",
               "always-allowed",
               "old-agent-rooms",
@@ -9064,6 +9116,7 @@
             "sections": [
               "default-agent",
               "agents-server",
+              "local-api",
               "agent-instances",
               "always-allowed",
               "old-agent-rooms",
@@ -9166,6 +9219,7 @@
             "sections": [
               "default-agent",
               "agents-server",
+              "local-api",
               "agent-instances",
               "always-allowed",
               "old-agent-rooms",
@@ -9269,6 +9323,7 @@
             "sections": [
               "default-agent",
               "agents-server",
+              "local-api",
               "agent-instances",
               "always-allowed",
               "old-agent-rooms",
@@ -9363,6 +9418,7 @@
             "sections": [
               "default-agent",
               "agents-server",
+              "local-api",
               "agent-instances",
               "always-allowed",
               "old-agent-rooms",
@@ -9460,6 +9516,7 @@
             "sections": [
               "default-agent",
               "agents-server",
+              "local-api",
               "agent-instances",
               "always-allowed",
               "old-agent-rooms",
@@ -9564,6 +9621,7 @@
             "sections": [
               "default-agent",
               "agents-server",
+              "local-api",
               "agent-instances",
               "always-allowed",
               "old-agent-rooms",
@@ -9671,6 +9729,7 @@
             "sections": [
               "default-agent",
               "agents-server",
+              "local-api",
               "agent-instances",
               "always-allowed",
               "old-agent-rooms",
@@ -9765,6 +9824,7 @@
             "sections": [
               "default-agent",
               "agents-server",
+              "local-api",
               "agent-instances",
               "always-allowed",
               "old-agent-rooms",
@@ -9862,6 +9922,7 @@
             "sections": [
               "default-agent",
               "agents-server",
+              "local-api",
               "agent-instances",
               "always-allowed",
               "old-agent-rooms",
@@ -9966,6 +10027,7 @@
             "sections": [
               "default-agent",
               "agents-server",
+              "local-api",
               "agent-instances",
               "always-allowed",
               "old-agent-rooms",
@@ -10071,6 +10133,7 @@
             "sections": [
               "default-agent",
               "agents-server",
+              "local-api",
               "agent-instances",
               "always-allowed",
               "old-agent-rooms",
@@ -10167,6 +10230,7 @@
             "sections": [
               "default-agent",
               "agents-server",
+              "local-api",
               "agent-instances",
               "always-allowed",
               "old-agent-rooms",
@@ -10266,6 +10330,7 @@
             "sections": [
               "default-agent",
               "agents-server",
+              "local-api",
               "agent-instances",
               "always-allowed",
               "old-agent-rooms",
@@ -10372,6 +10437,7 @@
             "sections": [
               "default-agent",
               "agents-server",
+              "local-api",
               "agent-instances",
               "always-allowed",
               "old-agent-rooms",
@@ -10476,6 +10542,7 @@
             "sections": [
               "default-agent",
               "agents-server",
+              "local-api",
               "agent-instances",
               "always-allowed",
               "old-agent-rooms",
@@ -10557,6 +10624,7 @@
             "sections": [
               "default-agent",
               "agents-server",
+              "local-api",
               "agent-instances",
               "always-allowed",
               "old-agent-rooms",
@@ -10640,6 +10708,7 @@
             "sections": [
               "default-agent",
               "agents-server",
+              "local-api",
               "agent-instances",
               "always-allowed",
               "old-agent-rooms",
@@ -10724,6 +10793,7 @@
             "sections": [
               "default-agent",
               "agents-server",
+              "local-api",
               "agent-instances",
               "always-allowed",
               "old-agent-rooms",

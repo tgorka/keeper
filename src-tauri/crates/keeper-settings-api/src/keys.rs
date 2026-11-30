@@ -1300,6 +1300,32 @@ pub const KEYS: &[KeySpec] = &[
         summary: "Whether keeper's local wire socket is switched on for this device.",
         example: "",
     },
+    KeySpec {
+        key: "wire.domains",
+        family: false,
+        scope: Scope::SessionState,
+        travel: TravelClass::Never,
+        settable: Settable::Never(
+            "what keeper's local socket reaches is chosen on this device, by you; no file can widen it",
+        ),
+        shape: Shape::Json,
+        default: "[]",
+        summary: "The domains keeper's local socket reaches on this device, as `(server, domain)` pairs (`[{\"server\": …, \"domain\": …}]`), never bare names. Empty: it reaches none. Only a domain whose directory names you and no other person can be listed.",
+        example: "",
+    },
+    KeySpec {
+        key: "wire.writes",
+        family: false,
+        scope: Scope::SessionState,
+        travel: TravelClass::Never,
+        settable: Settable::Never(
+            "how a change through keeper's local socket lands is chosen on this device, by you; no file can loosen it",
+        ),
+        shape: Shape::Choice(&["refuse", "propose", "apply"]),
+        default: "refuse",
+        summary: "How a change sent through keeper's local socket is treated on this device: `refuse` (none lands), `propose` (it becomes a proposal you approve in Settings) or `apply` (it lands as your own). A verification and a change to the graph's guidance or vocabulary never land from the socket.",
+        example: "",
+    },
 ];
 
 /// Shared reason for the three OS-global accelerators.

@@ -4664,6 +4664,7 @@ dependencies = [
  "keeper-files",
  "keeper-files-api",
  "keeper-graph",
+ "keeper-graph-api",
  "keeper-jobs",
  "keeper-paths",
  "keeper-ports",
@@ -4958,6 +4959,7 @@ dependencies = [
  "schemars 1.2.1",
  "serde",
  "serde_json",
+ "ts-rs",
 ]
 
 [[package]]
@@ -5118,6 +5120,8 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "tracing",
+ "ulid 1.2.1",
 ]
 
 [[package]]

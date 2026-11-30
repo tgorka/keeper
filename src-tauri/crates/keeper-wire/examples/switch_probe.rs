@@ -42,7 +42,9 @@ fn run() -> Result<(), String> {
     };
     let (runtime, _local) =
         Runtime::build(info, vec![app_module()]).map_err(|err| format!("build runtime: {err}"))?;
-    let dispatcher: Arc<dyn Dispatch> = Arc::new(runtime.wire_dispatcher());
+    let dispatcher: Arc<dyn Dispatch> = Arc::new(runtime.wire_dispatcher(Arc::new(
+        keeper_runtime::ClosedHost(keeper_runtime_api::Listener::App),
+    )));
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()

@@ -12,12 +12,13 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
+pub mod authority;
+
 use keeper_runtime_api::{Door, ErrorCode, Kind, OpError, Reply};
 use keeper_wire::{Dispatch, Hooks, Limits, Server, Stream};
 use keeper_wire_api::{DataLock, Detail, OperationEntry};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
-use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::UnixStream;
 use tokio::sync::{watch, Barrier};
 
@@ -131,6 +132,7 @@ impl Dispatch for FixtureDispatch {
     fn call(
         &self,
         _door: Door,
+        _call_id: &str,
         operation: &str,
         input: Value,
     ) -> Pin<Box<dyn std::future::Future<Output = Reply> + Send>> {
@@ -317,8 +319,8 @@ struct CallState {
 
 /// A raw line client that checks the envelope's per-call order.
 pub struct Raw {
-    pub read: BufReader<OwnedReadHalf>,
-    pub write: OwnedWriteHalf,
+    pub read: BufReader<Box<dyn tokio::io::AsyncRead + Send + Unpin>>,
+    pub write: Box<dyn tokio::io::AsyncWrite + Send + Unpin>,
     calls: HashMap<String, CallState>,
 }
 
@@ -326,6 +328,19 @@ impl Raw {
     pub async fn connect(socket: &Path) -> Self {
         let stream = UnixStream::connect(socket).await.unwrap();
         let (read, write) = stream.into_split();
+        Self::over(Box::new(read), Box::new(write))
+    }
+
+    /// A client over an in-memory transport (`Server::duplex`).
+    pub fn duplex(stream: tokio::io::DuplexStream) -> Self {
+        let (read, write) = tokio::io::split(stream);
+        Self::over(Box::new(read), Box::new(write))
+    }
+
+    fn over(
+        read: Box<dyn tokio::io::AsyncRead + Send + Unpin>,
+        write: Box<dyn tokio::io::AsyncWrite + Send + Unpin>,
+    ) -> Self {
         Self {
             read: BufReader::with_capacity(1 << 16, read),
             write,

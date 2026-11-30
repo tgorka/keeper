@@ -9,6 +9,13 @@ vi.mock("@/lib/ipc/client", () => ({
   // The agents server's status (Epic 106): never answered here, so the section draws nothing.
   hqStatusSubscribe: vi.fn(() => new Promise(() => {})),
   hqStatusUnsubscribe: vi.fn(() => Promise.resolve()),
+  // Settings › Local socket (123.4): a build where the wire is not linked, so
+  // the section renders itself away.
+  wireSettingsGet: vi.fn(() =>
+    Promise.reject({ code: "unsupported", message: "", accountId: null, retriable: false }),
+  ),
+  wireProposalsSubscribe: vi.fn(() => Promise.resolve("wire-1")),
+  wireProposalsUnsubscribe: vi.fn(() => Promise.resolve()),
   // This device's name (R-HQ-94): never answered here, so the section draws nothing.
   deviceNameGet: vi.fn(() => new Promise(() => {})),
   deviceNameSet: vi.fn(),

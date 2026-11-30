@@ -174,6 +174,11 @@ import type {
   VoiceStateVm,
   VoiceUnavailableVm,
   VoiceWakeVm,
+  WireDecisionVm,
+  WireOperationVm,
+  WireProposalsVm,
+  WireProposalVm,
+  WireSettingsVm,
 } from "@/lib/ipc/client";
 import { PUSH_OPEN_EVENT, UNIFIEDPUSH_STATUS_EVENT, VOICE_WAKE_EVENT } from "@/lib/ipc/client";
 import { DEFAULT_CAPABILITIES } from "@/lib/stores/capabilities";
@@ -10308,8 +10313,162 @@ const hqHandlers: Record<string, (payload: Record<string, unknown>) => unknown> 
   },
 };
 
+// Settings › Agents › Local socket (123.4, UX-DR-E123-1). `?wire=` walks the section's states:
+// `off` (the default), `on` (no domain listed), `listed` (each write mode by `&writes=`),
+// `ineligible` (a domain with its reason, and a listed one that stopped passing), `lock` (another
+// process holds the data directory), `unsupported` (a Linux shell: the section is absent), and
+// `proposals` — an open one, the four DR-12 cases (128 operations, an unresolved name, a 32 KiB
+// body, bidirectional characters in a title), an expired one, and `&decide=refused` for a
+// decision keeper-hq refuses. A viewing aid, never evidence.
+const wireParam = new URLSearchParams(window.location.search).get("wire") ?? "off";
+const wireDecideParam = new URLSearchParams(window.location.search).get("decide");
+const WIRE_SERVER = "https://agents.example.org";
+const wireSettings: WireSettingsVm = {
+  enabled: wireParam !== "off",
+  writes: new URLSearchParams(window.location.search).get("writes") ?? "refuse",
+  domains:
+    wireParam === "on"
+      ? []
+      : [
+          { server: WIRE_SERVER, domain: "tgdrive", listed: wireParam !== "off", reason: null },
+          {
+            server: WIRE_SERVER,
+            domain: "neuradrive",
+            listed: wireParam === "ineligible",
+            reason:
+              "another person is a member of this domain; only a domain of yours alone can be listed",
+          },
+        ],
+  lockHolder: wireParam === "lock" ? "keeper-cli serve, pid 4242" : null,
+};
+const wireOp = (kind: string, title: string | null, id: string): WireOperationVm => ({
+  kind,
+  names: [{ id, title }],
+  values: [],
+});
+const wireEntry = (id: string, over: Partial<WireProposalVm>): WireProposalVm => ({
+  proposalId: id,
+  revision: "1",
+  server: WIRE_SERVER,
+  domain: "tgdrive",
+  madeAtMs: Date.now() - 60_000,
+  expiresAtMs: Date.now() + 6 * 86_400_000,
+  door: "cli",
+  status: "open",
+  gated: false,
+  eventTimeMs: null,
+  operations: [wireOp("update_node", "Reading list", "01J0000000000000000000000A")],
+  counts: [{ kind: "update_node", count: 1 }],
+  digest: "0".repeat(64),
+  approvable: true,
+  ...over,
+});
+let wireProposals: WireProposalsVm = {
+  entries:
+    wireParam === "proposals"
+      ? [
+          wireEntry("01J00000000000000000000001", {}),
+          wireEntry("01J00000000000000000000002", {
+            operations: Array.from({ length: 128 }, (_, i) =>
+              wireOp(
+                "create_node",
+                `Note ${i + 1}`,
+                `01J0000000000000000000${String(i).padStart(4, "0")}`,
+              ),
+            ),
+            counts: [{ kind: "create_node", count: 128 }],
+          }),
+          wireEntry("01J00000000000000000000003", {
+            operations: [wireOp("archive_node", null, "01ARZ3NDEKTSV4RRFFQ69G5FAV")],
+            counts: [{ kind: "archive_node", count: 1 }],
+            approvable: false,
+          }),
+          wireEntry("01J00000000000000000000004", {
+            operations: [
+              {
+                kind: "update_content",
+                names: [{ id: "01J0000000000000000000000B", title: "Long note" }],
+                values: [{ field: "body", old: null, new: JSON.stringify("x".repeat(32_768)) }],
+              },
+            ],
+            counts: [{ kind: "update_content", count: 1 }],
+          }),
+          wireEntry("01J00000000000000000000005", {
+            operations: [
+              wireOp("create_node", "\u202Eevil.txt\u202C", "01J0000000000000000000000C"),
+            ],
+            counts: [{ kind: "create_node", count: 1 }],
+            gated: true,
+            door: "mcp",
+          }),
+          wireEntry("01J00000000000000000000006", {
+            status: "expired",
+            expiresAtMs: Date.now() - 1_000,
+            approvable: false,
+          }),
+        ]
+      : [],
+};
+const wireWatchers = new Map<string, MockChannel<WireProposalsVm>>();
+const wireUnsupported = () =>
+  Promise.reject({
+    code: "unsupported",
+    message: "keeper's local socket is not part of this build",
+    accountId: null,
+    retriable: false,
+  });
+
+const wireHandlers: Record<string, (payload: Record<string, unknown>) => unknown> = {
+  wire_settings_get: () => (wireParam === "unsupported" ? wireUnsupported() : { ...wireSettings }),
+  wire_settings_set: (payload) => {
+    if (wireParam === "unsupported") return wireUnsupported();
+    const change = (payload.change ?? {}) as {
+      enabled?: boolean;
+      writes?: string;
+      domains?: Array<{ server: string; domain: string }>;
+    };
+    if (change.enabled !== undefined) wireSettings.enabled = change.enabled;
+    if (change.writes !== undefined) wireSettings.writes = change.writes;
+    if (change.domains !== undefined) {
+      const listed = change.domains;
+      wireSettings.domains = wireSettings.domains.map((d) => ({
+        ...d,
+        listed: listed.some((l) => l.server === d.server && l.domain === d.domain),
+      }));
+    }
+    return { ...wireSettings };
+  },
+  wire_proposals_subscribe: (payload) => {
+    if (wireParam === "unsupported") return wireUnsupported();
+    const id = `wire-subscription-${wireWatchers.size + 1}`;
+    const channel = payload.channel as MockChannel<WireProposalsVm>;
+    wireWatchers.set(id, channel);
+    channel.onmessage?.(wireProposals);
+    return id;
+  },
+  wire_proposals_unsubscribe: (payload) => {
+    wireWatchers.delete(String(payload.subscriptionId));
+    return null;
+  },
+  wire_proposal_decide: (payload): WireDecisionVm => {
+    if (wireDecideParam === "refused") {
+      return { ok: false, sentence: "the proposal moved or expired; nothing was applied" };
+    }
+    const id = String(payload.proposalId);
+    const status = payload.decision === "approve" ? "approved" : "rejected";
+    wireProposals = {
+      entries: wireProposals.entries.map((e) =>
+        e.proposalId === id ? { ...e, status, approvable: false } : e,
+      ),
+    };
+    for (const channel of wireWatchers.values()) channel.onmessage?.(wireProposals);
+    return { ok: true, sentence: null };
+  },
+};
+
 const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = {
   ...hqHandlers,
+  ...wireHandlers,
   ...sessionHandlers,
   ...peopleHandlers,
   ...instanceHandlers,

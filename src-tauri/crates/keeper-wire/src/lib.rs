@@ -270,6 +270,26 @@ impl Server {
         })
     }
 
+    /// Serve one in-memory connection through this listener's dispatcher,
+    /// limits and connection count, exactly as a socket's (T4: the authority
+    /// matrix run through the real socket and through `duplex` must answer
+    /// the same bytes). Test compositions only.
+    #[cfg(feature = "test-gate")]
+    #[must_use]
+    pub fn duplex(&self) -> tokio::io::DuplexStream {
+        let (ours, theirs) = tokio::io::duplex(1 << 20);
+        let (read, write) = tokio::io::split(ours);
+        let shared = Arc::clone(&self.shared);
+        let shutdown = self.shutdown.subscribe();
+        tokio::spawn(conn::serve_halves(
+            Box::new(read),
+            Box::new(write),
+            shared,
+            shutdown,
+        ));
+        theirs
+    }
+
     /// The socket's path.
     #[must_use]
     pub fn socket(&self) -> &Path {

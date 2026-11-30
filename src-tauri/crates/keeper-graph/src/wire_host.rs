@@ -1,0 +1,420 @@
+//! Local-replica implementation of `keeper_runtime_api::WireHost` for graph domains.
+//!
+//! Bridges the wire listener policy, held domain replicas, eligibility checks,
+//! graph fact lookups, and the local proposal ledger (`wire/proposals.jsonl`).
+
+use std::fmt;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use keeper_ports::Source;
+use keeper_runtime_api::{
+    DomainRef, Door, EdgeFacts, ErrorCode, Facts, OpError, OpenProposals, ProposalMade, WireHost,
+    WirePolicy,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+/// A domain held by this device together with its local replica [`Source`].
+///
+/// The device's person for this domain is `source.actor`.
+#[derive(Clone)]
+pub struct HeldDomain {
+    /// Server and domain identity.
+    pub domain: DomainRef,
+    /// Local replica source bound to this domain and device actor.
+    pub source: Source,
+}
+
+/// Reason a held domain is not eligible to be listed or served over the wire.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Ineligible {
+    /// The domain's `actors` directory has not synced to this device yet.
+    NeverSynced,
+    /// The domain's `actors` directory does not include this device's person.
+    NotThisPerson,
+    /// Another person is also a member of this domain.
+    OtherPerson,
+}
+
+impl Ineligible {
+    /// Human-readable explanation of why the domain is ineligible.
+    #[must_use]
+    pub fn sentence(&self) -> &'static str {
+        match self {
+            Self::NeverSynced => "this domain's directory has not reached this device yet",
+            Self::NotThisPerson => "this domain's directory does not name you",
+            Self::OtherPerson => {
+                "another person is a member of this domain; only a domain of yours alone can be listed"
+            }
+        }
+    }
+
+    /// Machine-readable snake-case code for this ineligibility reason.
+    #[must_use]
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::NeverSynced => "never_synced",
+            Self::NotThisPerson => "not_this_person",
+            Self::OtherPerson => "other_person",
+        }
+    }
+}
+
+impl fmt::Display for Ineligible {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.sentence())
+    }
+}
+
+impl std::error::Error for Ineligible {}
+
+/// Checks whether `source` is eligible to be listed on the wire.
+///
+/// The replica's granted `dir` values for table `actors` must include
+/// `source.database`, and the `person` rows for that directory must name
+/// `source.actor` and no other person. Agent actors are ignored.
+///
+/// # Errors
+///
+/// Returns [`Ineligible::NeverSynced`] if granted `actors` directories cannot be
+/// queried, do not include `source.database`, or the `actors` query fails;
+/// [`Ineligible::NotThisPerson`] if `source.actor` is not among the domain's
+/// persons; or [`Ineligible::OtherPerson`] if another person is also present.
+pub fn eligibility(source: &Source) -> Result<(), Ineligible> {
+    let granted = source
+        .replica
+        .granted("actors", "dir")
+        .map_err(|_| Ineligible::NeverSynced)?;
+    if !granted.iter().any(|dir| dir == &source.database) {
+        return Err(Ineligible::NeverSynced);
+    }
+
+    let rows = source
+        .replica
+        .query(
+            "SELECT id FROM actors WHERE dir = ?1 AND kind = 'person'",
+            &[Value::String(source.database.clone())],
+        )
+        .map_err(|_| Ineligible::NeverSynced)?;
+
+    let mut saw_self = false;
+    let mut saw_other = false;
+    for row in &rows {
+        let Some(id) = row.get("id").and_then(Value::as_str) else {
+            return Err(Ineligible::NeverSynced);
+        };
+        if id == source.actor {
+            saw_self = true;
+        } else {
+            saw_other = true;
+        }
+    }
+
+    if !saw_self {
+        return Err(Ineligible::NotThisPerson);
+    }
+    if saw_other {
+        return Err(Ineligible::OtherPerson);
+    }
+    Ok(())
+}
+
+struct ReplicaFacts<'a> {
+    source: &'a Source,
+}
+
+impl Facts for ReplicaFacts<'_> {
+    fn node_kind(&self, id: &str) -> Option<String> {
+        let rows = self
+            .source
+            .replica
+            .query(
+                "SELECT kind FROM kg_nodes WHERE id = ?1",
+                &[Value::String(id.to_owned())],
+            )
+            .ok()?;
+        rows.first()?
+            .get("kind")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned)
+    }
+
+    fn edge(&self, id: &str) -> Option<EdgeFacts> {
+        let rows = self
+            .source
+            .replica
+            .query(
+                "SELECT type, from_id, to_id FROM kg_edges WHERE id = ?1",
+                &[Value::String(id.to_owned())],
+            )
+            .ok()?;
+        let row = rows.first()?;
+        let edge_type = row.get("type").and_then(Value::as_str)?.to_owned();
+        let from_kind = row
+            .get("from_id")
+            .and_then(Value::as_str)
+            .and_then(|from_id| self.node_kind(from_id));
+        let to_kind = row
+            .get("to_id")
+            .and_then(Value::as_str)
+            .and_then(|to_id| self.node_kind(to_id));
+        Some(EdgeFacts {
+            edge_type,
+            from_kind,
+            to_kind,
+        })
+    }
+}
+
+struct EmptyFacts;
+
+impl Facts for EmptyFacts {
+    fn node_kind(&self, _id: &str) -> Option<String> {
+        None
+    }
+
+    fn edge(&self, _id: &str) -> Option<EdgeFacts> {
+        None
+    }
+}
+
+/// One JSON-lines record of a proposal made through the wire interface.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireProposalRecord {
+    /// Server-assigned proposal identifier.
+    pub proposal_id: String,
+    /// Revision identifier for the proposal.
+    pub revision: String,
+    /// Content digest of the proposed change.
+    pub digest: String,
+    /// Server identifier of the target domain.
+    pub server: String,
+    /// Domain name of the target domain.
+    pub domain: String,
+    /// Timestamp in milliseconds since Unix epoch when the proposal was made.
+    pub at_ms: u64,
+    /// Optional expiration timestamp in milliseconds since Unix epoch.
+    pub expires_at_ms: Option<u64>,
+    /// Wire door that submitted the proposal (`"cli"` or `"mcp"`).
+    pub door: String,
+    /// Size of the proposed change in bytes.
+    pub bytes: u64,
+    /// Whether the proposal was subject to gating.
+    pub gated: bool,
+}
+
+/// Returns the path to the wire proposal ledger (`data_dir/wire/proposals.jsonl`).
+#[must_use]
+pub fn record_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("wire").join("proposals.jsonl")
+}
+
+/// Reads all valid [`WireProposalRecord`] lines from `data_dir/wire/proposals.jsonl`.
+///
+/// Unparsable lines are skipped, and a missing file yields an empty `Vec`.
+#[must_use]
+pub fn read_record(data_dir: &Path) -> Vec<WireProposalRecord> {
+    let Ok(contents) = fs::read_to_string(record_path(data_dir)) else {
+        return Vec::new();
+    };
+    contents
+        .lines()
+        .filter_map(|line| serde_json::from_str::<WireProposalRecord>(line).ok())
+        .collect()
+}
+
+fn append_record(data_dir: &Path, entry: &WireProposalRecord) -> io::Result<()> {
+    let path = record_path(data_dir);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut line = serde_json::to_string(entry)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+    line.push('\n');
+    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+    file.write_all(line.as_bytes())
+}
+
+/// Looks up the status of a `(proposal_id, revision)` row in `kg_proposals`.
+///
+/// Returns `None` if no matching row exists or the replica query fails.
+#[must_use]
+pub fn revision_status(source: &Source, proposal_id: &str, revision: &str) -> Option<String> {
+    let rows = source
+        .replica
+        .query(
+            "SELECT status FROM kg_proposals WHERE proposal_id = ?1 AND revision = ?2",
+            &[
+                Value::String(proposal_id.to_owned()),
+                Value::String(revision.to_owned()),
+            ],
+        )
+        .ok()?;
+    rows.first()?
+        .get("status")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned)
+}
+
+fn door_name(door: Door) -> &'static str {
+    match door {
+        Door::Cli => "cli",
+        Door::Mcp => "mcp",
+    }
+}
+
+/// [`WireHost`] implementation backed by held graph domain replicas and a local proposal ledger.
+pub struct GraphWireHost {
+    policy: Box<dyn Fn() -> WirePolicy + Send + Sync>,
+    domains: Vec<HeldDomain>,
+    data_dir: PathBuf,
+    clock: Arc<dyn Fn() -> u64 + Send + Sync>,
+}
+
+impl GraphWireHost {
+    /// Creates a new [`GraphWireHost`] from a policy supplier, held domains, data directory, and clock.
+    #[must_use]
+    pub fn new(
+        policy: impl Fn() -> WirePolicy + Send + Sync + 'static,
+        domains: Vec<HeldDomain>,
+        data_dir: PathBuf,
+        clock: Arc<dyn Fn() -> u64 + Send + Sync>,
+    ) -> Self {
+        Self {
+            policy: Box::new(policy),
+            domains,
+            data_dir,
+            clock,
+        }
+    }
+
+    /// Where the device-local record of wire-made proposals lives.
+    #[must_use]
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
+    /// Returns the local replica [`Source`] for `domain`, if this device holds it.
+    #[must_use]
+    pub fn source(&self, domain: &DomainRef) -> Option<&Source> {
+        self.domains
+            .iter()
+            .find(|held| &held.domain == domain)
+            .map(|held| &held.source)
+    }
+}
+
+impl WireHost for GraphWireHost {
+    fn policy(&self) -> WirePolicy {
+        (self.policy)()
+    }
+
+    fn held(&self) -> Vec<DomainRef> {
+        self.domains
+            .iter()
+            .map(|held| held.domain.clone())
+            .collect()
+    }
+
+    fn eligible(&self, domain: &DomainRef) -> Result<(), String> {
+        let Some(source) = self.source(domain) else {
+            return Err("this device does not hold this domain".to_owned());
+        };
+        eligibility(source).map_err(|err| err.sentence().to_owned())
+    }
+
+    fn facts(&self, domain: &DomainRef) -> Box<dyn Facts + Send + '_> {
+        match self.source(domain) {
+            Some(source) => Box::new(ReplicaFacts { source }),
+            None => Box::new(EmptyFacts),
+        }
+    }
+
+    fn actor(&self, domain: &DomainRef) -> Option<String> {
+        self.source(domain).map(|source| source.actor.clone())
+    }
+
+    fn now_ms(&self) -> u64 {
+        (self.clock)()
+    }
+
+    fn open_proposals(&self, now_ms: u64) -> OpenProposals {
+        let mut open = OpenProposals::default();
+        for entry in read_record(&self.data_dir) {
+            let domain = DomainRef {
+                server: entry.server,
+                domain: entry.domain,
+            };
+            let Some(source) = self.source(&domain) else {
+                continue;
+            };
+            if entry.expires_at_ms.is_some_and(|at| now_ms >= at) {
+                continue;
+            }
+            if matches!(
+                revision_status(source, &entry.proposal_id, &entry.revision).as_deref(),
+                Some(status) if status != "open"
+            ) {
+                continue;
+            }
+            open.count += 1;
+            open.bytes = open.bytes.saturating_add(entry.bytes);
+        }
+        open
+    }
+
+    fn proposed(&self, made: &ProposalMade<'_>) -> Result<(), OpError> {
+        // The graph's answer: `{"ok", "request_id", "outcome": {"outcome",
+        // "detail" | "reason", …}}`.
+        let outcome = made.answer.get("outcome").unwrap_or(&Value::Null);
+        match outcome.get("outcome").and_then(Value::as_str) {
+            Some("proposed") => {
+                let detail = outcome.get("detail");
+                let field = |name: &str| -> Option<&str> {
+                    detail
+                        .and_then(|obj| obj.get(name))
+                        .and_then(Value::as_str)
+                        .or_else(|| outcome.get(name).and_then(Value::as_str))
+                };
+                let (Some(proposal_id), Some(revision)) =
+                    (field("proposal_id"), field("proposal_revision"))
+                else {
+                    return Ok(());
+                };
+                let digest = field("proposal_digest").unwrap_or_default();
+                let entry = WireProposalRecord {
+                    proposal_id: proposal_id.to_owned(),
+                    revision: revision.to_owned(),
+                    digest: digest.to_owned(),
+                    server: made.domain.server.clone(),
+                    domain: made.domain.domain.clone(),
+                    at_ms: made.at_ms,
+                    expires_at_ms: made.expires_at_ms,
+                    door: door_name(made.door).to_owned(),
+                    bytes: made.change_bytes,
+                    gated: made.gated,
+                };
+                append_record(&self.data_dir, &entry)
+                    .map_err(|err| OpError::new(ErrorCode::Internal, "record", err.to_string()))
+            }
+            Some("rejected") => {
+                let reason = outcome.get("reason").and_then(Value::as_str).or_else(|| {
+                    outcome
+                        .get("detail")
+                        .and_then(|detail| detail.get("reason"))
+                        .and_then(Value::as_str)
+                });
+                match reason {
+                    Some(reason @ ("invalid_change" | "forbidden")) => {
+                        Err(OpError::new(ErrorCode::Refused, "not_reviewer", reason))
+                    }
+                    _ => Ok(()),
+                }
+            }
+            _ => Ok(()),
+        }
+    }
+}

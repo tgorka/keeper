@@ -1,0 +1,136 @@
+//! What the dispatcher asks of the binary that composes it when a caller is
+//! on the wire (story 123.4; MA/AD-5): the policy of this call, the domains
+//! this device holds, whether one may be listed now, the replica's facts for
+//! a gate, the clock, and the device-local record of wire-made proposals.
+//!
+//! The rule itself is `keeper-runtime`'s; a host answers questions and never
+//! decides what a caller may do.
+
+use crate::{Door, Facts, OpError};
+
+/// How a write through the wire is treated (`wire.writes`, MA/OQ-1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum WriteMode {
+    /// No write lands (the default).
+    Refuse,
+    /// A write becomes a proposal the person decides in keeper's window.
+    Propose,
+    /// A write runs as sent, as the person's own.
+    Apply,
+}
+
+impl WriteMode {
+    /// The stored spellings, in the settings key's order.
+    pub const ALL: [WriteMode; 3] = [WriteMode::Refuse, WriteMode::Propose, WriteMode::Apply];
+
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Refuse => "refuse",
+            Self::Propose => "propose",
+            Self::Apply => "apply",
+        }
+    }
+
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|mode| mode.as_str() == value)
+    }
+}
+
+/// Which process listens: keeper's app, which can decide a proposal in its
+/// window, or `keeper-cli serve`, which holds no `propose` mode (DR-5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Listener {
+    App,
+    Serve,
+}
+
+/// A `(server, domain)` pair (SR-7): never a bare domain name.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct DomainRef {
+    pub server: String,
+    pub domain: String,
+}
+
+impl DomainRef {
+    #[must_use]
+    pub fn new(server: impl Into<String>, domain: impl Into<String>) -> Self {
+        Self {
+            server: server.into(),
+            domain: domain.into(),
+        }
+    }
+}
+
+/// The policy of one wire call (MA/AD-5 step 1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WirePolicy {
+    pub listener: Listener,
+    /// The reach list: the pairs the person listed.
+    pub domains: Vec<DomainRef>,
+    pub writes: WriteMode,
+}
+
+impl WirePolicy {
+    /// Nothing listed, every write refused.
+    #[must_use]
+    pub fn closed(listener: Listener) -> Self {
+        Self {
+            listener,
+            domains: Vec::new(),
+            writes: WriteMode::Refuse,
+        }
+    }
+}
+
+/// What the device-local record counts as still open (DR-11).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OpenProposals {
+    pub count: usize,
+    /// The sum of the open proposals' change sizes, in bytes.
+    pub bytes: u64,
+}
+
+/// A proposal the dispatcher made for a wire caller, as its handler answered
+/// it: the host records it, or says why the answer is a refusal.
+#[derive(Debug)]
+pub struct ProposalMade<'a> {
+    /// The operation the caller sent (`graph.apply` or `graph.propose`).
+    pub requested: &'a str,
+    /// The proposal operation that ran.
+    pub operation: &'a str,
+    pub domain: &'a DomainRef,
+    pub door: Door,
+    pub at_ms: u64,
+    pub expires_at_ms: Option<u64>,
+    /// The size of the change, in bytes of its JSON.
+    pub change_bytes: u64,
+    /// A gate made it a proposal under `apply` (a `Guidance` or `Vocabulary`
+    /// change, or an id the replica does not know).
+    pub gated: bool,
+    /// The handler's answer.
+    pub answer: &'a serde_json::Value,
+}
+
+/// The binary's side of the wire rule.
+pub trait WireHost: Send + Sync {
+    /// This call's policy, read now (step 1).
+    fn policy(&self) -> WirePolicy;
+    /// The domains this device holds, on servers it is paired with.
+    fn held(&self) -> Vec<DomainRef>;
+    /// Whether `domain` may be listed now (MA/OQ-3; A-9, m13): `Err` is the
+    /// reason, in a sentence for Settings.
+    fn eligible(&self, domain: &DomainRef) -> Result<(), String>;
+    /// What a gate may ask of `domain`'s replica.
+    fn facts(&self, domain: &DomainRef) -> Box<dyn Facts + Send + '_>;
+    /// The device's person in `domain` (`Fixed::DeviceActor`).
+    fn actor(&self, domain: &DomainRef) -> Option<String>;
+    /// The dispatcher's clock, in Unix milliseconds (XR-9).
+    fn now_ms(&self) -> u64;
+    /// The wire-made proposals still open at `now_ms`.
+    fn open_proposals(&self, now_ms: u64) -> OpenProposals;
+    /// Record a proposal the wire made, or turn its answer into the wire's
+    /// refusal (A-21 c).
+    fn proposed(&self, made: &ProposalMade<'_>) -> Result<(), OpError>;
+}
