@@ -19,6 +19,7 @@ import {
 import { ConfigSourceSection, FileControlled } from "@/components/settings/config-source-section";
 import { DefaultAgentSection } from "@/components/settings/default-agent-section";
 import { DeviceNameSection } from "@/components/settings/device-name-section";
+import { JobsSection } from "@/components/settings/jobs-section";
 import { ModelProvidersSection } from "@/components/settings/model-providers-section";
 import { BADGE_NOT_LIVE_SENTENCE } from "@/components/settings/no-background-sync-disclosure";
 import { OldAgentRoomsSection } from "@/components/settings/old-agent-rooms-section";
@@ -325,6 +326,9 @@ export function SettingsBody({
     // that has none, never a section whose every button would reject.
     sync: sync ? { node: <SyncSection open={open} />, staysHere: [DRIVE_FOLDER_NOTE] } : null,
     tasks: sync ? { node: <TasksSection open={open} />, staysHere: [TASKS_LEDGER_NOTE] } : null,
+    // 122.4 (UX-DR-E122-1): the jobs of the domains this person holds, beside the Tasks view and
+    // behind no capability: a job runs on the server whatever this device can do.
+    jobs: { node: <JobsSection open={open} /> },
     // BESIDE that gate, not behind it. `capabilities.sync` IS "a usable
     // git was found", so a machine without one renders no Sync section —
     // and the report explaining why, plus the field that fixes it, would

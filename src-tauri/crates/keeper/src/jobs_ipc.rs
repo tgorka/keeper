@@ -1,0 +1,144 @@
+//! Shell call site of `keeper-jobs` (story 122.4): the jobs of every domain
+//! this device holds, as the jobs view renders them. Which domains, what
+//! each job says and every sentence are `keeper-jobs`'; this opens each
+//! domain the accounts module lists through [`Hq::domain_link`] — a domain
+//! with no link here is not listed and nothing is asked of it (DF/OQ-16) —
+//! and streams the view model again whenever the domains change or a
+//! replica's rows, link or outbox move. It reads replicas only: no poll of
+//! the server (122.4-AC2).
+
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use keeper_core::hq::Hq;
+use keeper_core::vm::{IpcError, IpcErrorCode};
+use keeper_jobs::vm::JobsVm;
+use keeper_jobs::Jobs;
+use keeper_ports::ReplicaState;
+use tauri::ipc::Channel;
+use tokio::sync::watch;
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|elapsed| u64::try_from(elapsed.as_millis()).ok())
+        .unwrap_or_default()
+}
+
+/// Every domain the person holds that has a replica here, opened for its
+/// jobs and subscribed, with that replica's state stream.
+fn open_all(hq: &Hq) -> Vec<(Jobs, watch::Receiver<ReplicaState>)> {
+    let names: Vec<String> = hq
+        .domains()
+        .borrow()
+        .domains
+        .iter()
+        .map(|entry| entry.name.clone())
+        .collect();
+    let now = now_ms();
+    names
+        .into_iter()
+        .filter_map(|name| {
+            let link = hq.domain_link(&name)?;
+            let changes = link.source.replica.watch();
+            // Beside the files state (`<replica>.files`): `<replica>.jobs`.
+            let jobs = Jobs::new(link.source, &link.state_dir.with_extension("jobs"));
+            if let Err(error) = jobs.subscribe(now) {
+                tracing::info!(domain = %name, %error, "jobs: a domain's jobs are not subscribed");
+            }
+            Some((jobs, changes))
+        })
+        .collect()
+}
+
+/// The view model of every held domain; a command still owed is sent
+/// first. A domain whose list cannot be read is left out and logged.
+fn read(jobs: &[Jobs]) -> JobsVm {
+    let now = now_ms();
+    for domain in jobs {
+        if let Err(error) = domain.flush(now) {
+            tracing::info!(domain = %domain.domain(), %error, "jobs: the queue was not sent");
+        }
+    }
+    let (vm, errors) = keeper_jobs::list(jobs, now);
+    for (domain, error) in errors {
+        tracing::info!(%domain, %error, "jobs: a domain's list is not shown");
+    }
+    vm
+}
+
+/// What of a replica's state the list reads again on.
+fn moved(before: &ReplicaState, after: &ReplicaState) -> bool {
+    before.rows != after.rows || before.link != after.link || before.outbox != after.outbox
+}
+
+/// Stream the person's jobs (122.4): at once, then on every change of the
+/// domains or of a held replica's rows, link or outbox. Rust decides all
+/// of it; this is a call site.
+#[tauri::command]
+pub fn jobs_subscribe(channel: Channel<JobsVm>) -> Result<String, IpcError> {
+    let hq: Arc<Hq> = crate::hq_ipc::service().ok_or_else(|| IpcError {
+        code: IpcErrorCode::Internal,
+        message: "the agents server is not started yet".to_owned(),
+        account_id: None,
+        retriable: true,
+    })?;
+    let start = move |_: String| {
+        tauri::async_runtime::spawn(async move {
+            let mut domains = hq.domains();
+            loop {
+                let opened = Arc::clone(&hq);
+                let Ok((vm, replicas)) = tauri::async_runtime::spawn_blocking(move || {
+                    let (jobs, changes): (Vec<Jobs>, Vec<watch::Receiver<ReplicaState>>) =
+                        open_all(&opened).into_iter().unzip();
+                    (read(&jobs), changes)
+                })
+                .await
+                else {
+                    return;
+                };
+                if channel.send(vm).is_err() {
+                    return;
+                }
+                let (tx, mut rx) = tokio::sync::mpsc::channel::<()>(1);
+                let forwards: Vec<_> = replicas
+                    .into_iter()
+                    .map(|mut changes| {
+                        let tx = tx.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let mut seen = *changes.borrow_and_update();
+                            while changes.changed().await.is_ok() {
+                                let now = *changes.borrow_and_update();
+                                if moved(&seen, &now) {
+                                    seen = now;
+                                    let _ = tx.try_send(());
+                                }
+                            }
+                        })
+                    })
+                    .collect();
+                drop(tx);
+                // With no replica the forwards' senders are gone at once: the
+                // `Some` pattern then leaves only the domains to wait on.
+                let domains_closed = tokio::select! {
+                    changed = domains.changed() => changed.is_err(),
+                    Some(()) = rx.recv() => false,
+                };
+                for forward in forwards {
+                    forward.abort();
+                }
+                if domains_closed {
+                    return;
+                }
+            }
+        })
+    };
+    Ok(crate::hq_ipc::keep(None, start))
+}
+
+/// End a [`jobs_subscribe`] stream. An unknown id is a no-op.
+#[tauri::command]
+pub fn jobs_unsubscribe(subscription_id: String) {
+    crate::hq_ipc::end(&subscription_id);
+}

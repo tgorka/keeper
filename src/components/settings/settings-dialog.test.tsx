@@ -18,6 +18,9 @@ vi.mock("@/lib/ipc/client", () => ({
   agentInstancesUnsubscribe: vi.fn(() => Promise.resolve()),
   agentGrantsSubscribe: vi.fn(() => new Promise(() => {})),
   agentGrantsUnsubscribe: vi.fn(() => Promise.resolve()),
+  // Settings › Sync & drives › Jobs (122.4): never answers here, so the section stays reading.
+  jobsSubscribe: vi.fn(() => new Promise(() => {})),
+  jobsUnsubscribe: vi.fn(() => Promise.resolve()),
   frontendErrorReport: vi.fn(() => Promise.resolve()),
   // The About sub-block's background-update plan and its writer.
   autoUpdateGet: vi.fn(() =>

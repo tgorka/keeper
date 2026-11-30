@@ -38,6 +38,7 @@ export const SETTINGS_SECTION_IDS = [
   "model-providers",
   "sync",
   "tasks",
+  "jobs",
   "sync-git",
   "recording",
   "transcription",
@@ -96,7 +97,7 @@ export const SETTINGS_CATEGORIES: readonly SettingsCategory[] = [
     title: "Notes",
     sections: ["capture", "notes-search", "model-providers"],
   },
-  { id: "sync", title: "Sync & drives", sections: ["sync", "tasks", "sync-git"] },
+  { id: "sync", title: "Sync & drives", sections: ["sync", "tasks", "jobs", "sync-git"] },
   { id: "recording", title: "Recording & transcription", sections: ["recording", "transcription"] },
   { id: "shortcuts", title: "Shortcuts", sections: ["shortcuts"] },
   {
