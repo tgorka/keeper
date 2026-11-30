@@ -1,7 +1,7 @@
 //! The graph as a module of keeper's runtime (story 123.2; feature
-//! `module`): the eighteen verbs of `keeper-cli graph` (113.5's seventeen
-//! and 116.5's `annotate`), moved here from the command line, bound by id
-//! to `keeper-graph-api`'s operations.
+//! `module`): the twenty verbs of `keeper-cli graph` (113.5's seventeen,
+//! 116.5's `annotate`, 117.5's `outline` and `neighbours`), moved here from
+//! the command line, bound by id to `keeper-graph-api`'s operations.
 //!
 //! **A module opens nothing it is not given** (SR-5): the composition root
 //! opens one replica per domain and hands it in as a [`DomainBinding`]
@@ -48,7 +48,7 @@ use crate::protocol::review::Target;
 use crate::protocol::tag::normalise;
 use crate::protocol::wire::HistoryFilter;
 use crate::protocol::worker::InspectEntity;
-use crate::protocol::{change, proposal};
+use crate::protocol::{change, proposal, walk};
 #[cfg(feature = "human-reads")]
 use crate::query::{Freshness, GraphRemote, HumanReader, Inspected, QueryResult};
 use crate::query::{GraphReads, QueryError};
@@ -223,6 +223,8 @@ impl Module for GraphModule {
         bind!(b, f, write, "graph.propose", propose);
         bind!(b, f, decide, "graph.decide", decide);
         bind!(b, f, read, "graph.proposal", proposal);
+        bind!(b, f, read, "graph.outline", outline);
+        bind!(b, f, read, "graph.neighbours", neighbours);
         bind!(b, f, decide, "graph.acknowledge", acknowledge);
         bind!(b, f, read, "graph.preview_reversal", preview_reversal);
         bind!(b, f, decide, "graph.reverse", reverse);
@@ -608,6 +610,84 @@ impl GraphFacade {
         )
     }
 
+    /// `graph.outline` (117.5): one page from the server, online only.
+    pub async fn outline(&self, _: &Read, input: api::Outline) -> Reply {
+        let Opened {
+            source, lifecycle, ..
+        } = match self.open(&input.target) {
+            Ok(opened) => opened,
+            Err(error) => return reply(error),
+        };
+        let api::Outline {
+            collection,
+            depth,
+            after,
+            limit,
+            ..
+        } = input;
+        // Outside the read's bounds: refused at once, before any wait.
+        if let Err(refusal) =
+            walk::outline_params(None, collection.as_deref(), depth, after.as_deref(), limit)
+        {
+            return reply(fail(refusal.code(), "params"));
+        }
+        reply(
+            blocking(&source, &lifecycle, move |client, _| {
+                walked(client.outline(collection.as_deref(), depth, after.as_deref(), limit))
+            })
+            .await,
+        )
+    }
+
+    /// `graph.neighbours` (117.5): one page from the server, online only;
+    /// exactly one of `node` and `tag` names the subject.
+    pub async fn neighbours(&self, _: &Read, input: api::Neighbours) -> Reply {
+        let Opened {
+            source, lifecycle, ..
+        } = match self.open(&input.target) {
+            Ok(opened) => opened,
+            Err(error) => return reply(error),
+        };
+        let api::Neighbours {
+            node,
+            tag,
+            direction,
+            types,
+            after,
+            limit,
+            ..
+        } = input;
+        if node.is_some() == tag.is_some() {
+            return reply(fail("invalid_change", "one of node and tag"));
+        }
+        let direction = match direction {
+            api::Direction::In => walk::Direction::In,
+            api::Direction::Out => walk::Direction::Out,
+            api::Direction::Both => walk::Direction::Both,
+        };
+        let subject = match (&node, &tag) {
+            (Some(node), _) => walk::Subject::Node(node),
+            (None, Some(tag)) => walk::Subject::Tag(tag),
+            (None, None) => return reply(fail("invalid_change", "one of node and tag")),
+        };
+        if let Err(refusal) =
+            walk::neighbours_params(None, subject, direction, &types, after.as_deref(), limit)
+        {
+            return reply(fail(refusal.code(), "params"));
+        }
+        reply(
+            blocking(&source, &lifecycle, move |client, _| {
+                let subject = match (&node, &tag) {
+                    (Some(node), _) => walk::Subject::Node(node),
+                    (None, Some(tag)) => walk::Subject::Tag(tag),
+                    (None, None) => return fail("invalid_change", "one of node and tag"),
+                };
+                walked(client.neighbours(subject, direction, &types, after.as_deref(), limit))
+            })
+            .await,
+        )
+    }
+
     pub async fn acknowledge(&self, _: &Decide, input: api::Acknowledge) -> Reply {
         let Opened {
             source, lifecycle, ..
@@ -928,6 +1008,22 @@ pub async fn inspect_typed(
             "refused",
             error.to_string(),
         )),
+    }
+}
+
+/// A walking read's answer: the server's page, or why there is none. With
+/// no server reached it is `unavailable`, never a guess from the replica.
+fn walked(page: Result<walk::Page, GraphClientError>) -> Value {
+    match page {
+        Ok(page) => json!({"ok": true, "page": page}),
+        Err(GraphClientError::Refused(refusal)) => fail(refusal.code(), "params"),
+        Err(
+            e @ (GraphClientError::Offline
+            | GraphClientError::Replica(
+                ReplicaError::NotSyncing | ReplicaError::Closed | ReplicaError::Unheard { .. },
+            )),
+        ) => fail("unavailable", &e.to_string()),
+        Err(e) => fail("refused", &e.to_string()),
     }
 }
 

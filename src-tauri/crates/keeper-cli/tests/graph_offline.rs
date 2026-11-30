@@ -17,6 +17,10 @@ const URL: &str = "http://127.0.0.1:9";
 const NO_TOKEN: &str =
     r#"{"detail":"KEEPER_GRAPH_TOKEN is required","error":"unauthorised","ok":false}"#;
 
+/// A third of the 30 s wait for the server: a refusal after the wait cannot
+/// meet it, while a cold process start does.
+const BEFORE_ANY_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
 struct Run {
     stdout: String,
     code: Option<i32>,
@@ -74,7 +78,7 @@ fn run(state: &Path, token: bool, json: bool, verb: &[&str]) -> Run {
     }
 }
 
-/// All eighteen verbs, without a token: 113.5's refusal, byte for byte,
+/// All twenty verbs, without a token: 113.5's refusal, byte for byte,
 /// exit `2`, one dispatch each.
 #[test]
 fn every_verb_answers_as_before_through_one_dispatch() {
@@ -85,7 +89,7 @@ fn every_verb_answers_as_before_through_one_dispatch() {
         r#"{"ops":[{"op":"create_node","id":"01JE0000000000000000000001","kind":"Concept","title":"N","description":null,"properties":{}}]}"#,
     );
     let event = "01JE0000000000000000000003";
-    let verbs: [Vec<&str>; 18] = [
+    let verbs: [Vec<&str>; 20] = [
         vec!["apply", &change],
         vec!["enqueue", &change],
         vec!["annotate", "01JE0000000000000000000005", "--note", "n"],
@@ -102,6 +106,8 @@ fn every_verb_answers_as_before_through_one_dispatch() {
         vec!["proposal", "01JE0000000000000000000002"],
         vec!["acknowledge", event, "abc"],
         vec!["preview-reversal", event],
+        vec!["outline"],
+        vec!["neighbours", "--tag", "projekt-x"],
         vec!["reverse", event],
         vec!["status"],
     ];
@@ -236,6 +242,52 @@ fn offline_answers_are_unchanged_over_a_persistent_state() {
         human.stdout,
         "Failed: unknown_request (no queued request 01JE0000000000000000000009)."
     );
+    std::fs::remove_dir_all(&dir).expect("cleanup");
+}
+
+/// 117.5: the walking verbs never answer from the replica. With no server
+/// reached they are `unavailable` (exit 1); arguments outside the reads'
+/// bounds, or a neighbours walk naming neither or both of a node and a tag,
+/// are refused before anything is asked (exit 2).
+#[test]
+fn walking_verbs_are_unavailable_offline_and_refuse_their_bounds() {
+    let dir = scratch("walk");
+    let state = dir.join("state");
+    let node = "01JE0000000000000000000001";
+    for verb in [
+        vec!["outline", node, "--depth", "3"],
+        vec!["neighbours", "--tag", "projekt-x"],
+    ] {
+        let out = run(&state, true, true, &verb);
+        let answer: Value = serde_json::from_str(&out.stdout).expect("json");
+        assert_eq!(answer["ok"], false, "{verb:?}: {answer}");
+        assert_eq!(answer["error"], "unavailable", "{verb:?}: {answer}");
+        assert!(answer.get("page").is_none(), "{verb:?}: {answer}");
+        assert_eq!(out.code, Some(1), "{verb:?}");
+        assert_eq!(out.dispatches, Some(1), "{verb:?}");
+    }
+    for verb in [
+        vec!["outline", "--depth", "9"],
+        vec!["outline", "--limit", "501"],
+        vec!["outline", "not-a-ulid"],
+        vec!["neighbours"],
+        vec!["neighbours", node, "--tag", "projekt-x"],
+        vec!["neighbours", "--tag", "x", "--limit", "201"],
+        vec!["neighbours", "--tag", "x", "--type", "no_such_type"],
+    ] {
+        let started = std::time::Instant::now();
+        let out = run(&state, true, true, &verb);
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < BEFORE_ANY_WAIT,
+            "{verb:?}: took {elapsed:?}, refused only after a wait"
+        );
+        let answer: Value = serde_json::from_str(&out.stdout).expect("json");
+        assert_eq!(answer["error"], "invalid_change", "{verb:?}: {answer}");
+        assert_eq!(out.code, Some(2), "{verb:?}");
+    }
+    let human = run(&state, true, false, &["outline", "--depth", "9"]);
+    assert_eq!(human.stdout, "Failed: invalid_change (params).");
     std::fs::remove_dir_all(&dir).expect("cleanup");
 }
 

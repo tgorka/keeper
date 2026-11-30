@@ -1,6 +1,6 @@
 //! The graph module's catalogue (story 123.2; A-4): one operation per verb
-//! of `keeper-cli graph` — eighteen (113.5's seventeen and 116.5's
-//! `annotate`) — each naming the `(server, domain)` pair it addresses at
+//! of `keeper-cli graph` — twenty (113.5's seventeen, 116.5's `annotate`
+//! and 117.5's `outline` and `neighbours`) — each naming the `(server, domain)` pair it addresses at
 //! `/target`.
 //!
 //! A crate of its own, not a feature of `keeper-graph-protocol`: cargo
@@ -21,8 +21,8 @@ pub mod schemas;
 
 pub use gate::{propose_gate, to_proposal, wire_gate};
 pub use inputs::{
-    Acknowledge, Annotate, Discard, Entity, EventId, Inspect, Page, ProposalRead, Query, Reverse,
-    Sync, Target, TargetOnly, Targeted,
+    Acknowledge, Annotate, Direction, Discard, Entity, EventId, Inspect, Neighbours, Outline, Page,
+    ProposalRead, Query, Reverse, Sync, Target, TargetOnly, Targeted,
 };
 
 use keeper_runtime_api::{
@@ -78,6 +78,9 @@ fn paged() -> Schema {
 }
 fn revisions() -> Schema {
     schema_of(schemas::revisions_answer())
+}
+fn walked() -> Schema {
+    schema_of(schemas::walk_answer())
 }
 fn previewed() -> Schema {
     schema_of(schemas::preview_answer())
@@ -344,4 +347,24 @@ pub static OPERATIONS: &[OperationSpec] = &[
         &["graph", "status"],
         &[],
     ),
+    OperationSpec {
+        page: PAGE,
+        ..read(
+            "graph.outline",
+            "a collection's members in order to a depth, from the domain's root when none is named (online only)",
+            (derived::<Outline>, walked),
+            &["graph", "outline"],
+            &["/collection"],
+        )
+    },
+    OperationSpec {
+        page: PAGE,
+        ..read(
+            "graph.neighbours",
+            "a node's neighbours, or the nodes carrying a tag (online only)",
+            (derived::<Neighbours>, walked),
+            &["graph", "neighbours"],
+            &["/node"],
+        )
+    },
 ];

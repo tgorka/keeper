@@ -173,8 +173,8 @@ mod tests {
                 "app.version"
             ]
         );
-        assert_eq!(graph.len(), 18, "{graph:?}");
-        assert_eq!(ids.len(), 23);
+        assert_eq!(graph.len(), 20, "{graph:?}");
+        assert_eq!(ids.len(), 25);
         for spec in &catalogue {
             assert!(!spec.summary.is_empty(), "{}: summary", spec.id);
             assert!(

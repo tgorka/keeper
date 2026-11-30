@@ -35,6 +35,7 @@ use super::protocol::scope::{
     client_scope, CLIENT_VARIABLE, GRAPH_TABLES, GRAPH_VARIABLE, HISTORY_VARIABLE, PROPOSAL_TABLE,
     PROPOSAL_VARIABLE, RECEIPT_TABLE,
 };
+use super::protocol::walk;
 use super::protocol::wire::{
     self, decode_content, decode_edge, decode_history, decode_node, decode_proposals,
     HistoryFilter, HistoryPage, NodeView, ProposalRow,
@@ -554,5 +555,37 @@ impl GraphClient {
             wire::history_params(None, after, limit, filter).map_err(GraphClientError::Refused)?;
         let rows = self.read(wire::HISTORY, params)?;
         decode_history(after, limit, rows).map_err(GraphClientError::Unreadable)
+    }
+
+    /// One page of `graph.outline` (117.5): `collection`'s members — the
+    /// domain's root's when `None` — in order to `depth`, after the page
+    /// cursor `after`. The server's page, read by the contract's rules.
+    pub fn outline(
+        &self,
+        collection: Option<&str>,
+        depth: u32,
+        after: Option<&str>,
+        limit: u32,
+    ) -> Result<walk::Page, GraphClientError> {
+        let params = walk::outline_params(None, collection, depth, after, limit)
+            .map_err(GraphClientError::Refused)?;
+        let rows = self.read(walk::OUTLINE, params)?;
+        walk::decode_page(limit, rows).map_err(GraphClientError::Unreadable)
+    }
+
+    /// One page of `graph.neighbours` (117.5): `subject`'s neighbours over
+    /// `types` (every type when empty) in `direction`, after `after`.
+    pub fn neighbours(
+        &self,
+        subject: walk::Subject<'_>,
+        direction: walk::Direction,
+        types: &[String],
+        after: Option<&str>,
+        limit: u32,
+    ) -> Result<walk::Page, GraphClientError> {
+        let params = walk::neighbours_params(None, subject, direction, types, after, limit)
+            .map_err(GraphClientError::Refused)?;
+        let rows = self.read(walk::NEIGHBOURS, params)?;
+        walk::decode_page(limit, rows).map_err(GraphClientError::Unreadable)
     }
 }

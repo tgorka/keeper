@@ -2254,6 +2254,248 @@
     },
     {
       "cli": {
+        "positional": [
+          "/node"
+        ],
+        "words": [
+          "graph",
+          "neighbours"
+        ]
+      },
+      "concise": [
+        "/ok"
+      ],
+      "effect": "read",
+      "id": "graph.neighbours",
+      "input": {
+        "$defs": {
+          "Direction": {
+            "description": "Which edges of the subject `graph.neighbours` follows.",
+            "enum": [
+              "in",
+              "out",
+              "both"
+            ],
+            "type": "string"
+          },
+          "Target": {
+            "additionalProperties": false,
+            "description": "The domain an operation addresses: the agents server's address and the\ndatabase.",
+            "properties": {
+              "domain": {
+                "type": "string"
+              },
+              "server": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`graph.neighbours` (117.5): a node's neighbours, or the nodes carrying\na tag — exactly one of `node` and `tag`.",
+        "properties": {
+          "after": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "direction": {
+            "$ref": "#/$defs/Direction",
+            "default": "both"
+          },
+          "limit": {
+            "default": 50,
+            "description": "1 to 200.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "node": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "tag": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "target": {
+            "$ref": "#/$defs/Target"
+          },
+          "types": {
+            "default": [],
+            "description": "Edge types to follow (`HAS_TAG` for tags); every type when empty.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "target"
+        ],
+        "title": "Neighbours",
+        "type": "object"
+      },
+      "input_enums": {
+        "/direction": [
+          "in",
+          "out",
+          "both"
+        ]
+      },
+      "kind": "query",
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          },
+          "page": {}
+        },
+        "required": [
+          "ok"
+        ],
+        "type": "object"
+      },
+      "page": {
+        "cursor": "/after",
+        "limit": "/limit"
+      },
+      "proposal": "none",
+      "scope": {
+        "domain": "/target"
+      },
+      "summary": "a node's neighbours, or the nodes carrying a tag (online only)",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false
+    },
+    {
+      "cli": {
+        "positional": [
+          "/collection"
+        ],
+        "words": [
+          "graph",
+          "outline"
+        ]
+      },
+      "concise": [
+        "/ok"
+      ],
+      "effect": "read",
+      "id": "graph.outline",
+      "input": {
+        "$defs": {
+          "Target": {
+            "additionalProperties": false,
+            "description": "The domain an operation addresses: the agents server's address and the\ndatabase.",
+            "properties": {
+              "domain": {
+                "type": "string"
+              },
+              "server": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`graph.outline` (117.5): a collection's members in order to `depth`;\nwith no `collection`, from the domain's root.",
+        "properties": {
+          "after": {
+            "default": null,
+            "description": "The page cursor the previous page answered.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "collection": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "depth": {
+            "default": 2,
+            "description": "1 to 8.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "limit": {
+            "default": 100,
+            "description": "1 to 500.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "target": {
+            "$ref": "#/$defs/Target"
+          }
+        },
+        "required": [
+          "target"
+        ],
+        "title": "Outline",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "query",
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          },
+          "page": {}
+        },
+        "required": [
+          "ok"
+        ],
+        "type": "object"
+      },
+      "page": {
+        "cursor": "/after",
+        "limit": "/limit"
+      },
+      "proposal": "none",
+      "scope": {
+        "domain": "/target"
+      },
+      "summary": "a collection's members in order to a depth, from the domain's root when none is named (online only)",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false
+    },
+    {
+      "cli": {
         "positional": [],
         "words": [
           "graph",

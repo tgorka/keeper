@@ -146,6 +146,65 @@ pub struct Page {
     pub limit: u32,
 }
 
+fn two() -> u32 {
+    2
+}
+
+fn fifty() -> u32 {
+    50
+}
+
+/// `graph.outline` (117.5): a collection's members in order to `depth`;
+/// with no `collection`, from the domain's root.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Outline {
+    pub target: Target,
+    #[serde(default)]
+    pub collection: Option<String>,
+    /// 1 to 8.
+    #[serde(default = "two")]
+    pub depth: u32,
+    /// The page cursor the previous page answered.
+    #[serde(default)]
+    pub after: Option<String>,
+    /// 1 to 500.
+    #[serde(default = "hundred")]
+    pub limit: u32,
+}
+
+/// Which edges of the subject `graph.neighbours` follows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Direction {
+    In,
+    Out,
+    #[default]
+    Both,
+}
+
+/// `graph.neighbours` (117.5): a node's neighbours, or the nodes carrying
+/// a tag — exactly one of `node` and `tag`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Neighbours {
+    pub target: Target,
+    #[serde(default)]
+    pub node: Option<String>,
+    #[serde(default)]
+    pub tag: Option<String>,
+    #[serde(default)]
+    pub direction: Direction,
+    /// Edge types to follow (`HAS_TAG` for tags); every type when empty.
+    #[serde(default)]
+    pub types: Vec<String>,
+    #[serde(default)]
+    pub after: Option<String>,
+    /// 1 to 200.
+    #[serde(default = "fifty")]
+    pub limit: u32,
+}
+
 /// `graph.proposal`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
