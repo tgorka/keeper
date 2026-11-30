@@ -35,7 +35,6 @@ import { Button } from "@/components/ui/button";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import {
   categoryOf,
-  SETTINGS_CATEGORIES,
   type SettingsCategoryId,
   type SettingsSectionId,
 } from "@/lib/settings-categories";
@@ -47,6 +46,7 @@ import {
   kindOf,
 } from "@/lib/settings-device-notes";
 import { type SettingsReveal, settingsUiStore } from "@/lib/stores/settings-ui";
+import { useShellRegistry } from "@/lib/stores/shell-registry";
 import { cn } from "@/lib/utils";
 
 /** One section as a category renders it. */
@@ -57,11 +57,13 @@ export interface SettingsSectionSlot {
 }
 
 /**
- * Every section, `null` where this build cannot have it (its capability is
- * off). A `Record`, so a section added to the category table and forgotten
- * here — or the reverse — is a type error rather than a setting nobody can reach.
+ * The present sections, each `null` or missing where this build cannot have it
+ * (its condition fails). Keyed by the registry's section ids; which category a
+ * section sits in, and in what order, is the registry's.
  */
-export type SettingsSections = Readonly<Record<SettingsSectionId, SettingsSectionSlot | null>>;
+export type SettingsSections = Readonly<
+  Partial<Record<SettingsSectionId, SettingsSectionSlot | null>>
+>;
 
 export type SettingsLayout = "rail" | "drill";
 
@@ -117,10 +119,13 @@ export function SettingsCategories({
   owner?: SettingsDrillOwner;
 }) {
   const uid = useId();
+  // The categories and their sections, in host order, as the shell registry
+  // declares them (124.2); `sections` says which of them this build has.
+  const categories = useShellRegistry((s) => s.registry?.categories) ?? [];
   const panels = useRef<HTMLDivElement | null>(null);
   const ownBack = useRef<HTMLButtonElement | null>(null);
   const back = owner?.backRef ?? ownBack;
-  const rows = useRef(new Map<SettingsCategoryId, HTMLButtonElement>());
+  const rows = useRef(new Map<string, HTMLButtonElement>());
   // Whether the next change of category should focus the back button: a
   // person drilled in. A ref, because focus follows the render that shows the
   // element, not the click.
@@ -137,19 +142,20 @@ export function SettingsCategories({
   const setSelected = owner?.onCategoryChange ?? setOwnSelected;
   // Which sections rendered something, measured from the DOM; `null` until the
   // first measurement, when every present section counts.
-  const [rendered, setRendered] = useState<ReadonlySet<SettingsSectionId> | null>(null);
+  const [rendered, setRendered] = useState<ReadonlySet<string> | null>(null);
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: the registry is fetched once per document, before the shell mounts, and never changes under a mounted body
   useLayoutEffect(() => {
     const root = panels.current;
     if (!root) {
       return;
     }
     const measure = () => {
-      const next = new Set<SettingsSectionId>();
-      for (const category of SETTINGS_CATEGORIES) {
+      const next = new Set<string>();
+      for (const category of categories) {
         for (const section of category.sections) {
-          if (root.querySelector(`[data-settings-section="${section}"]:not(:empty)`)) {
-            next.add(section);
+          if (root.querySelector(`[data-settings-section="${section.id}"]:not(:empty)`)) {
+            next.add(section.id);
           }
         }
       }
@@ -163,9 +169,10 @@ export function SettingsCategories({
     return () => observer.disconnect();
   }, []);
 
-  const showsSomething = (section: SettingsSectionId) =>
-    sections[section] !== null && (rendered === null || rendered.has(section));
-  const listed = SETTINGS_CATEGORIES.filter((category) => category.sections.some(showsSomething));
+  const slotOf = (section: string) => sections[section as SettingsSectionId] ?? null;
+  const showsSomething = (section: { id: string }) =>
+    slotOf(section.id) !== null && (rendered === null || rendered.has(section.id));
+  const listed = categories.filter((category) => category.sections.some(showsSomething));
   // The rail always shows a category — the chosen one while it has anything,
   // else the first. The drill shows the list until a category is chosen, and
   // goes back to it if the chosen one empties under the person.
@@ -346,7 +353,7 @@ export function SettingsCategories({
                   layout === "drill" && "min-h-11 justify-between",
                   active && "bg-accent text-accent-foreground",
                 )}
-                onClick={() => choose(category.id)}
+                onClick={() => choose(category.id as SettingsCategoryId)}
               >
                 {category.title}
                 {layout === "drill" && <ChevronRight aria-hidden="true" />}
@@ -363,51 +370,55 @@ export function SettingsCategories({
       {/* A category this build has no section of is not rendered at all; one
           whose sections are there but drew nothing stays mounted, hidden, so
           it can be listed the moment one of them does. */}
-      {SETTINGS_CATEGORIES.filter((category) =>
-        category.sections.some((section) => sections[section] !== null),
-      ).map((category) => {
-        const notes = category.sections.flatMap((section) =>
-          showsSomething(section) ? (sections[section]?.staysHere ?? []) : [],
-        );
-        return (
-          <section
-            key={category.id}
-            data-settings-category={category.id}
-            aria-labelledby={`${uid}-${category.id}`}
-            hidden={category.id !== shown?.id}
-            className="flex min-w-0 flex-col gap-4"
-          >
-            <h2 id={`${uid}-${category.id}`} className="font-heading text-title">
-              {category.title}
-            </h2>
-            {category.sections.map((section) => {
-              const slot = sections[section];
-              return slot === null ? null : (
-                <div key={section} data-settings-section={section} className="min-w-0 empty:hidden">
-                  {slot.node}
-                </div>
-              );
-            })}
-            {notes.length > 0 && (
-              <footer className="flex flex-col gap-3 border-border border-t pt-3 text-muted-foreground text-xs">
-                {NOTE_KINDS.map(({ kind, title }) => {
-                  const said = notes.filter((note) => kindOf(note) === kind);
-                  return said.length === 0 ? null : (
-                    <div key={kind} className="flex flex-col gap-1">
-                      <p className="font-medium text-foreground">{title}</p>
-                      <ul className="flex list-disc flex-col gap-1 pl-4">
-                        {said.map((note) => (
-                          <li key={note.text}>{note.text}</li>
-                        ))}
-                      </ul>
-                    </div>
-                  );
-                })}
-              </footer>
-            )}
-          </section>
-        );
-      })}
+      {categories
+        .filter((category) => category.sections.some((section) => slotOf(section.id) !== null))
+        .map((category) => {
+          const notes = category.sections.flatMap((section) =>
+            showsSomething(section) ? (slotOf(section.id)?.staysHere ?? []) : [],
+          );
+          return (
+            <section
+              key={category.id}
+              data-settings-category={category.id}
+              aria-labelledby={`${uid}-${category.id}`}
+              hidden={category.id !== shown?.id}
+              className="flex min-w-0 flex-col gap-4"
+            >
+              <h2 id={`${uid}-${category.id}`} className="font-heading text-title">
+                {category.title}
+              </h2>
+              {category.sections.map(({ id: section }) => {
+                const slot = slotOf(section);
+                return slot === null ? null : (
+                  <div
+                    key={section}
+                    data-settings-section={section}
+                    className="min-w-0 empty:hidden"
+                  >
+                    {slot.node}
+                  </div>
+                );
+              })}
+              {notes.length > 0 && (
+                <footer className="flex flex-col gap-3 border-border border-t pt-3 text-muted-foreground text-xs">
+                  {NOTE_KINDS.map(({ kind, title }) => {
+                    const said = notes.filter((note) => kindOf(note) === kind);
+                    return said.length === 0 ? null : (
+                      <div key={kind} className="flex flex-col gap-1">
+                        <p className="font-medium text-foreground">{title}</p>
+                        <ul className="flex list-disc flex-col gap-1 pl-4">
+                          {said.map((note) => (
+                            <li key={note.text}>{note.text}</li>
+                          ))}
+                        </ul>
+                      </div>
+                    );
+                  })}
+                </footer>
+              )}
+            </section>
+          );
+        })}
     </div>
   );
 

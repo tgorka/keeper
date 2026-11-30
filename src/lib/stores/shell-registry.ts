@@ -1,0 +1,94 @@
+/**
+ * The shell registry mirror (story 124.2, MA/AD-9).
+ *
+ * What the modules this binary composes add to the interface — views, settings
+ * categories and their sections — as Rust's `shell_registry` command answered
+ * it (124.1). `App` fetches it once per document, beside session restore and
+ * the capability handshake, and mounts the shell only once it is here: the
+ * first frame is today's first frame, never a shell drawn from a default that
+ * the answer then replaces (two copies that drift).
+ *
+ * The registry carries each contribution's condition, not its verdict. The
+ * conditions are evaluated here, on every render, against the live
+ * {@link CapabilitiesState} mirror, so a capability that changes while keeper
+ * runs (98.2's `sessions` on a phone) changes the shell without a refetch. A
+ * contribution whose condition fails is absent — no row, section, greyed
+ * control or gap (AD-27).
+ */
+import { useStore } from "zustand";
+import { createStore } from "zustand/vanilla";
+import type { ShellRegistryVm } from "@/lib/ipc/client";
+import type { Condition } from "@/lib/ipc/gen/Condition";
+import type { RegistryCategoryVm } from "@/lib/ipc/gen/RegistryCategoryVm";
+import type { RegistrySectionVm } from "@/lib/ipc/gen/RegistrySectionVm";
+import type { RegistryViewVm } from "@/lib/ipc/gen/RegistryViewVm";
+import { type CapabilitiesState, isReducedCapabilityPlatform } from "@/lib/stores/capabilities";
+
+export interface ShellRegistryState {
+  /** The registry as Rust served it; `null` until it has answered. */
+  registry: ShellRegistryVm | null;
+  /** Whether the one fetch failed: the shell is then never drawn (R381). */
+  failed: boolean;
+  /** Mirror the served registry. */
+  applyRegistry: (vm: ShellRegistryVm) => void;
+  /** Record that the fetch failed. */
+  failRegistry: () => void;
+}
+
+/** The vanilla store, created once at module load like the capabilities mirror. */
+export const shellRegistryStore = createStore<ShellRegistryState>()((set) => ({
+  registry: null,
+  failed: false,
+  applyRegistry: (vm) => set({ registry: vm, failed: false }),
+  failRegistry: () => set({ failed: true }),
+}));
+
+/** React selector hook over {@link shellRegistryStore}. */
+export function useShellRegistry<T>(selector: (state: ShellRegistryState) => T): T {
+  return useStore(shellRegistryStore, selector);
+}
+
+/**
+ * Whether a contribution may exist now: its capability flag, when it names
+ * one, is on, and its tier, when it names the desktop, is not the reduced one
+ * (`isReducedCapabilityPlatform`, AD-189). No condition: always present.
+ */
+export function conditionHolds(condition: Condition, capabilities: CapabilitiesState): boolean {
+  if (condition.capability !== null && !capabilities.capabilities[condition.capability]) {
+    return false;
+  }
+  return condition.tier === null || !isReducedCapabilityPlatform(capabilities);
+}
+
+/** The views whose condition holds, in host order. */
+export function presentViews(
+  registry: ShellRegistryVm | null,
+  capabilities: CapabilitiesState,
+): RegistryViewVm[] {
+  return (registry?.views ?? []).filter((view) => conditionHolds(view.condition, capabilities));
+}
+
+/**
+ * Every settings category in host order, each keeping only the sections whose
+ * condition holds. A category may be left with none; the Settings body draws
+ * only those with at least one.
+ */
+export function settingsCategories(
+  registry: ShellRegistryVm | null,
+  capabilities: CapabilitiesState,
+): RegistryCategoryVm[] {
+  return (registry?.categories ?? []).map((category) => ({
+    ...category,
+    sections: category.sections.filter((section) =>
+      conditionHolds(section.condition, capabilities),
+    ),
+  }));
+}
+
+/** The settings sections whose condition holds, in host order across categories. */
+export function presentSections(
+  registry: ShellRegistryVm | null,
+  capabilities: CapabilitiesState,
+): RegistrySectionVm[] {
+  return settingsCategories(registry, capabilities).flatMap((category) => category.sections);
+}

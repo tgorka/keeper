@@ -10,13 +10,18 @@ import {
   type SettingsLayout,
   type SettingsSectionSlot,
 } from "@/components/settings/settings-categories";
-import {
-  SETTINGS_CATEGORIES,
-  SETTINGS_SECTION_IDS,
-  type SettingsSectionId,
-} from "@/lib/settings-categories";
+import type { ShellRegistryVm } from "@/lib/ipc/client";
+import type { SettingsSectionId } from "@/lib/settings-categories";
 import { DEVICE_FILE_TITLE, DEVICE_ONLY_TITLE } from "@/lib/settings-device-notes";
 import { settingsUiStore } from "@/lib/stores/settings-ui";
+import SHELL_REGISTRY_SNAPSHOT from "../../../catalogue/shell-registry.json";
+
+// The category table moved into the shell registry (story 124.2); the
+// committed snapshot is the table the component reads in every test.
+const SETTINGS_CATEGORIES = (SHELL_REGISTRY_SNAPSHOT as ShellRegistryVm).categories.map(
+  (category) => ({ ...category, sections: category.sections.map((section) => section.id) }),
+);
+const SETTINGS_SECTION_IDS = SETTINGS_CATEGORIES.flatMap((category) => category.sections);
 
 /** Every section present, each drawing one line that names it. */
 function everySection(): Record<SettingsSectionId, SettingsSectionSlot | null> {

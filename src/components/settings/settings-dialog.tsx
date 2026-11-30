@@ -1,28 +1,15 @@
 import type { ReactNode } from "react";
-import { useEffect, useRef, useState } from "react";
-import { AlwaysAllowedSection } from "@/components/agents/always-allowed-section";
-import { CaptureSettingsSection } from "@/components/notes/capture-settings";
-import { SearchSettingsSection } from "@/components/notes/search-settings";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { RecordingAdvancedControls } from "@/components/recording/recording-advanced-controls";
 import { RecordingDestinationControls } from "@/components/recording/recording-destination-controls";
-import { SessionsSettingsSection } from "@/components/sessions/sessions-settings";
-import { AboutSection } from "@/components/settings/about-section";
-import { AccountSection } from "@/components/settings/account-section";
-import { AgentInstancesSection } from "@/components/settings/agent-instances-section";
-import { AgentsServerSection } from "@/components/settings/agents-server-section";
 import {
   SDK_STORE_ENCRYPTED_STATUS,
   SDK_STORE_STATUS_LOADING,
   SDK_STORE_UNENCRYPTED_STATUS,
   STORAGE_HONESTY_SENTENCE,
 } from "@/components/settings/at-rest-encryption-choice";
-import { ConfigSourceSection, FileControlled } from "@/components/settings/config-source-section";
-import { DefaultAgentSection } from "@/components/settings/default-agent-section";
-import { DeviceNameSection } from "@/components/settings/device-name-section";
-import { JobsSection } from "@/components/settings/jobs-section";
-import { ModelProvidersSection } from "@/components/settings/model-providers-section";
+import { FileControlled } from "@/components/settings/config-source-section";
 import { BADGE_NOT_LIVE_SENTENCE } from "@/components/settings/no-background-sync-disclosure";
-import { OldAgentRoomsSection } from "@/components/settings/old-agent-rooms-section";
 import { PhonePush } from "@/components/settings/phone-push";
 import { RecordingSettingsControls } from "@/components/settings/recording-settings-controls";
 import {
@@ -32,13 +19,7 @@ import {
   type SettingsLayout,
   type SettingsSections,
 } from "@/components/settings/settings-categories";
-import { SyncGitRow } from "@/components/settings/sync-git-row";
-import { DeviceSection, SyncSection } from "@/components/settings/sync-section";
-import { TasksSection } from "@/components/settings/tasks-section";
-import { TelemetrySection } from "@/components/settings/telemetry-section";
-import { TranscriptionSection } from "@/components/settings/transcription-section";
 import { UnsetShortcutRow } from "@/components/settings/unset-shortcut-row";
-import { VoiceSection } from "@/components/settings/voice-section";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -54,6 +35,7 @@ import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 import { Switch } from "@/components/ui/switch";
 import { useTelemetryOpening } from "@/hooks/use-telemetry";
 import { useVoiceFacts } from "@/hooks/use-voice-facts";
+import { type SettingsScope, settingsSectionSlot } from "@/lib/contributions/settings";
 import { logFailure, sayFailure } from "@/lib/failure";
 import { acceleratorFromEvent, DEFAULT_GLOBAL_HOTKEY, formatAccelerator } from "@/lib/hotkey";
 import {
@@ -88,26 +70,13 @@ import {
   voiceHotkeyGet,
   voiceHotkeySet,
 } from "@/lib/ipc/client";
-import {
-  CAPTURE_NOTE,
-  DEVICE_NAME_NOTE,
-  DRIVE_FOLDER_NOTE,
-  ENDPOINT_KEY_NOTE,
-  LAUNCH_AT_LOGIN_NOTE,
-  RECORDING_FOLDER_NOTE,
-  SHORTCUTS_NOTE,
-  STORE_PASSPHRASE_NOTE,
-  STORE_POSTURE_NOTE,
-  SYNC_GIT_NOTE,
-  TASKS_LEDGER_NOTE,
-  VOICE_NOTE,
-} from "@/lib/settings-device-notes";
 import { useAccountsStore } from "@/lib/stores/accounts";
 import { useCapabilitiesStore, useIsReducedCapabilityPlatform } from "@/lib/stores/capabilities";
 import { useEncryptionStatus } from "@/lib/stores/encryption-status";
 import { incognitoStore } from "@/lib/stores/incognito";
 import { keyBackupStore, useKeyBackupStatus } from "@/lib/stores/key-backup";
 import { ensureRecordingSettingsHydrated } from "@/lib/stores/recording-settings";
+import { presentSections, useShellRegistry } from "@/lib/stores/shell-registry";
 import { verificationStore } from "@/lib/stores/verification";
 import { useVoiceStore } from "@/lib/stores/voice";
 import { wizardStore } from "@/lib/stores/wizard";
@@ -162,13 +131,15 @@ export function SettingsDialog({ open, onOpenChange }: SettingsDialogProps) {
 }
 
 /**
- * Every Settings section, in its category, with no chrome of its own.
+ * Every present Settings section, in its category, with no chrome of its own.
  *
  * Split out of the dialog so the Settings *pane* renders the same sections from
  * one definition — two copies would drift on which settings exist and where,
  * and that drift is invisible until someone goes looking for a setting on the
- * surface that lost it. Which category a section sits in is
- * `@/lib/settings-categories`; this decides only whether this build has it.
+ * surface that lost it. Which sections exist, in which category and order, is
+ * the shell registry's (`keeper-app-api`, story 124.2): each present section is
+ * drawn through its binding in `@/lib/contributions/settings`, and a section
+ * whose condition fails on this build is absent — never a dead affordance.
  *
  * `layout` is the caller's: the desktop pane's `rail` keeps its category list
  * still and scrolls the sections itself, while `drill` (the phone, the dialog)
@@ -186,27 +157,41 @@ export function SettingsBody({
   owner,
 }: SettingsDialogProps & { layout: SettingsLayout; owner?: SettingsDrillOwner }) {
   useTelemetryOpening("settingsOpened", open);
-  // The OS-global summon hotkey is a desktop-only capability; hide the whole
-  // Shortcuts section wherever the platform lacks it (the phone tier).
-  const globalHotkey = useCapabilitiesStore((s) => s.capabilities.globalHotkey);
-  // Screen recording is a desktop-macOS-≥13 capability (Story 16.3); render the
-  // Recording section only where it exists — never a dead settings surface.
-  const recording = useCapabilitiesStore((s) => s.capabilities.recording);
-  const launchAtLogin = useCapabilitiesStore((s) => s.capabilities.launchAtLogin);
-  const transcription = useCapabilitiesStore((s) => s.capabilities.transcription);
-  // Folder sync needs a usable `git` binary (Epic 29, AD-41); render the Sync
-  // section only where the capability reports one — never a dead affordance.
-  const sync = useCapabilitiesStore((s) => s.capabilities.sync);
+  const capabilityState = useCapabilitiesStore((s) => s);
+  const registry = useShellRegistry((s) => s.registry);
+  const [deviceRevision, setDeviceRevision] = useState(0);
+  const scope = useMemo<SettingsScope>(
+    () => ({
+      open,
+      onOpenChange,
+      deviceRevision,
+      deviceRenamed: () => setDeviceRevision((revision) => revision + 1),
+    }),
+    [open, onOpenChange, deviceRevision],
+  );
+  const sections: SettingsSections = Object.fromEntries(
+    presentSections(registry, capabilityState).map((section) => [
+      section.id,
+      settingsSectionSlot(section.component, scope, capabilityState.capabilities),
+    ]),
+  );
+
+  return <SettingsCategories layout={layout} sections={sections} owner={owner} />;
+}
+
+/**
+ * The Archive & Storage block (Story 2.6), one section of Privacy & diagnostics:
+ * where the archive lives and how it is protected, read when Settings opens.
+ */
+export function StorageSection({ open }: { open: boolean }) {
   // Whether this is the capability-reduced (phone) tier — drives the Archive
-  // backup-exclusion line below, the "On this iPhone" list in About, and hides the
-  // desktop "Background & dock" section (Story 14.2).
+  // backup-exclusion line (Story 13.7).
   const reducedPlatform = useIsReducedCapabilityPlatform();
   // `undefined` = still loading; otherwise the resolved posture (`null` unchosen,
   // or `true`/`false`). Keeping "loading" distinct from a resolved value stops the
   // status line from momentarily claiming "not encrypted" before the real posture
   // arrives, on both first open and reopen.
   const [posture, setPosture] = useState<boolean | null | undefined>(undefined);
-  const [deviceRevision, setDeviceRevision] = useState(0);
 
   useEffect(() => {
     if (!open) {
@@ -243,136 +228,17 @@ export function SettingsBody({
         ? SDK_STORE_ENCRYPTED_STATUS
         : SDK_STORE_UNENCRYPTED_STATUS;
 
-  const sections: SettingsSections = {
-    // First, on every tier, behind no capability (Epic 82, UX-DR116): an
-    // account is how settings arrive on a device, so setting one up is the
-    // first thing Settings offers — and with no account it is one sentence
-    // and one field, so an install that never meets one loses nothing.
-    account: { node: <AccountSection open={open} /> },
-    "device-name": {
-      node: (
-        <DeviceNameSection
-          open={open}
-          onChanged={() => setDeviceRevision((revision) => revision + 1)}
-        />
-      ),
-      staysHere: [DEVICE_NAME_NOTE],
-    },
-    // Its own section, not a block inside Sync: the device name is not a sync
-    // setting — it rides every commit's `Keeper-Device` trailer, names this
-    // machine in conflict-copy filenames, and now qualifies the commit subject
-    // itself. Same capability gate, because the identity is read and written
-    // through the sync engine's own IPC.
-    device: sync ? { node: <DeviceSection key={deviceRevision} open={open} /> } : null,
-    encryption: { node: <EncryptionSection /> },
-    setup: { node: <SetupSection onOpenChange={onOpenChange} /> },
-    notifications: { node: <NotificationsSection open={open} /> },
-    // The desktop "Background & dock" section (⌘W/⌘Q mechanics, Dock badge,
-    // launch-at-login, menu bar) never renders on the reduced (phone) tier —
-    // its keeps-syncing-in-background copy would be a false background-delivery
-    // claim on iOS (Story 14.2, FR-53/FR-61). Desktop (Story 10.3) unchanged.
-    background: reducedPlatform
-      ? null
-      : {
-          node: <BackgroundSection open={open} />,
-          staysHere: launchAtLogin ? [LAUNCH_AT_LOGIN_NOTE] : undefined,
-        },
-    // Story 100.3 (R383): the one agent keeper opens at launch. On every
-    // tier and behind no capability — the phone launches by the same rule
-    // and the key travels with the account — and absent where there is no
-    // agent to choose and none stored (AD-27).
-    "default-agent": { node: <DefaultAgentSection open={open} /> },
-    // The agents server (AD-418, AD-422): on every tier and behind no
-    // capability — a phone pairs and syncs its agents' databases the same way.
-    "agents-server": { node: <AgentsServerSection open={open} /> },
-    // Story 106.5 (AD-425): which instance of each agent answers. On every
-    // tier and behind no capability — the choice is a row in the person's
-    // databases, so a phone chooses the same way — and absent while no held
-    // database lists an instance (AD-27).
-    "agent-instances": { node: <AgentInstancesSection open={open} /> },
-    // 109.11 (Q109-09 b): what this person always allows, and revoke. On every
-    // tier and behind no capability — a grant is a row in their databases —
-    // and absent while they hold none (AD-27).
-    "always-allowed": { node: <AlwaysAllowedSection open={open} /> },
-    // 108.2 (UX-DR-E108-2): the agents' old Matrix rooms the accounts are
-    // still in, and the one action that leaves them. On every tier and behind
-    // no capability — a phone's accounts are in them too — and absent once
-    // none is left (AD-27).
-    "old-agent-rooms": { node: <OldAgentRoomsSection open={open} /> },
-    // Voice (AD-179): on every tier and behind no capability flag; the
-    // section renders itself away where `voice_availability` says
-    // `unsupported` (Story 108.3a, UX-DR-E108-4).
-    voice: { node: <VoiceSection open={open} />, staysHere: [VOICE_NOTE] },
-    // Ungated by any capability: a sessions zone IS a synced folder somebody
-    // flagged, but what a space does when it arrives is a reading preference
-    // and not a sync setting. The section removes itself when no folder is
-    // flagged as a zone, the way Quick capture removes itself without a vault
-    // (Story 49.3, FR-276).
-    sessions: { node: <SessionsSettingsSection open={open} /> },
-    // Ungated by the summon chord's capability: the template a capture starts
-    // from and the tag its notes carry are vault settings that mean the same
-    // thing on every platform that has a vault. The section renders itself away
-    // when there is no vault to configure (Story 45.16, FR-193).
-    capture: { node: <CaptureSettingsSection open={open} />, staysHere: [CAPTURE_NOTE] },
-    "notes-search": { node: <SearchSettingsSection open={open} /> },
-    // The endpoints notes search asks (Story 108.3a, R-HQ-12): a URL and a
-    // credential behind the keychain, so on every tier and behind no
-    // capability — a phone searches its notes the same way.
-    "model-providers": {
-      node: <ModelProvidersSection open={open} />,
-      staysHere: [ENDPOINT_KEY_NOTE],
-    },
-    // Folder sync needs a usable `git` (Epic 29): absent on every machine
-    // that has none, never a section whose every button would reject.
-    sync: sync ? { node: <SyncSection open={open} />, staysHere: [DRIVE_FOLDER_NOTE] } : null,
-    tasks: sync ? { node: <TasksSection open={open} />, staysHere: [TASKS_LEDGER_NOTE] } : null,
-    // 122.4 (UX-DR-E122-1): the jobs of the domains this person holds, beside the Tasks view and
-    // behind no capability: a job runs on the server whatever this device can do.
-    jobs: { node: <JobsSection open={open} /> },
-    // BESIDE that gate, not behind it. `capabilities.sync` IS "a usable
-    // git was found", so a machine without one renders no Sync section —
-    // and the report explaining why, plus the field that fixes it, would
-    // be unreachable exactly when it is the only thing worth reading
-    // (Story 34.14, DW-122). It renders itself away on a build with no
-    // folder sync at all.
-    "sync-git": { node: <SyncGitRow open={open} />, staysHere: [SYNC_GIT_NOTE] },
-    // Desktop-macOS-≥13 only (Story 16.3): absent on every platform that
-    // cannot record, never a dead affordance.
-    recording: recording
-      ? { node: <RecordingSection open={open} />, staysHere: [RECORDING_FOLDER_NOTE] }
-      : null,
-    transcription: transcription ? { node: <TranscriptionSection open={open} /> } : null,
-    shortcuts: globalHotkey
-      ? { node: <ShortcutsSection open={open} />, staysHere: [SHORTCUTS_NOTE] }
-      : null,
-    privacy: { node: <PrivacySection open={open} /> },
-    storage: {
-      node: (
-        <div className="mt-2 flex min-w-0 flex-col gap-3 border-border border-t pt-3 text-sm">
-          <p className="font-medium">{ARCHIVE_STORAGE_TITLE}</p>
-          <p>{sdkStatus}</p>
-          <p className="text-muted-foreground">{STORAGE_HONESTY_SENTENCE}</p>
-          {reducedPlatform && (
-            <p className="text-muted-foreground">{ARCHIVE_BACKUP_EXCLUSION_SENTENCE}</p>
-          )}
-          <HonorRemoteDeletionsRow />
-        </div>
-      ),
-      staysHere: [STORE_POSTURE_NOTE, STORE_PASSPHRASE_NOTE],
-    },
-    diagnostics: { node: <TelemetrySection open={open} /> },
-    about: { node: <AboutSection open={open} /> },
-    // Ungated, on every platform, and rendered even when nothing is
-    // overridden (Story 46.7, AD-98). The layer stack is read by
-    // `keeper_core::config`, which has no capability gate, and a section
-    // that appeared only once a `keeper.toml` already existed would be
-    // invisible to everyone who has not yet discovered that one is
-    // possible. It is also where the faults land: a settings file that did
-    // not parse sets nothing and looks exactly like one that works.
-    "config-sources": { node: <ConfigSourceSection open={open} /> },
-  };
-
-  return <SettingsCategories layout={layout} sections={sections} owner={owner} />;
+  return (
+    <div className="mt-2 flex min-w-0 flex-col gap-3 border-border border-t pt-3 text-sm">
+      <p className="font-medium">{ARCHIVE_STORAGE_TITLE}</p>
+      <p>{sdkStatus}</p>
+      <p className="text-muted-foreground">{STORAGE_HONESTY_SENTENCE}</p>
+      {reducedPlatform && (
+        <p className="text-muted-foreground">{ARCHIVE_BACKUP_EXCLUSION_SENTENCE}</p>
+      )}
+      <HonorRemoteDeletionsRow />
+    </div>
+  );
 }
 
 /** The Archive & Storage block's heading (Story 2.6), now one section of Privacy & diagnostics. */
@@ -580,7 +446,7 @@ const BADGE_NEEDS_PERMISSION_SENTENCE =
  * on open) with an Open-Settings deep link and a note the badge needs the same permission.
  * Never re-prompts.
  */
-function NotificationsSection({ open }: { open: boolean }) {
+export function NotificationsSection({ open }: { open: boolean }) {
   // The reduced (phone) tier gets the permanent lifecycle-honesty copy below (the
   // canonical only-while-open sentence plus the badge-not-live note, Story 14.2), the
   // "App icon badge" mode radio, and the permission-denied inline state (Story 14.3).
@@ -770,7 +636,7 @@ const DOCK_BADGE_OPTIONS: ReadonlyArray<{ value: DockBadgeMode; label: string }>
  * quit-vs-background copy. Each control loads its state on open and reverts on a persist
  * failure (honest — never claims a state that was not saved).
  */
-function BackgroundSection({ open }: { open: boolean }) {
+export function BackgroundSection({ open }: { open: boolean }) {
   // Launch-at-login and menu-bar presence are desktop-only capabilities; hide each
   // row wherever the platform lacks it. The whole section is additionally gated
   // behind `!reducedPlatform` at its call site (Story 14.2) — on the phone tier the
@@ -947,7 +813,7 @@ function BackgroundSection({ open }: { open: boolean }) {
  * mirrors the new value into the incognito store so open chats reflect it. On a persist
  * failure the toggle reverts (honest — never claims a state that was not saved).
  */
-function PrivacySection({ open }: { open: boolean }) {
+export function PrivacySection({ open }: { open: boolean }) {
   // `undefined` = still loading; otherwise the resolved global default.
   const [enabled, setEnabled] = useState<boolean | undefined>(undefined);
 
@@ -1090,7 +956,7 @@ const ENCRYPTION_HONESTY_SENTENCE =
  * `unverified` gets an interactive "Verify" button (Story 3.2) that opens the
  * device-verification modal for that account.
  */
-function EncryptionSection() {
+export function EncryptionSection() {
   const accounts = useAccountsStore((s) => s.accounts);
 
   return (
@@ -1117,7 +983,7 @@ function EncryptionSection() {
  * session-scoped first-run wizard over the shell and closes Settings. The wizard
  * is fully re-runnable; `accountId` defaults to the first account on re-entry.
  */
-function SetupSection({ onOpenChange }: { onOpenChange: (open: boolean) => void }) {
+export function SetupSection({ onOpenChange }: { onOpenChange: (open: boolean) => void }) {
   return (
     <div className="mt-2 flex flex-col gap-2 border-border border-t pt-3 text-sm">
       <p className="font-medium">Setup</p>
@@ -1155,7 +1021,7 @@ const HOTKEY_PERMISSION_SENTENCE =
  * "Reset to default" button. The VM is rendered as-is — conflict/registration state is
  * never derived in TS.
  */
-function ShortcutsSection({ open }: { open: boolean }) {
+export function ShortcutsSection({ open }: { open: boolean }) {
   // The optional Start/Stop Recording hotkey row (Story 20.4) exists only where
   // recording does (desktop macOS ≥ 13): absent — never disabled — elsewhere.
   const recording = useCapabilitiesStore((s) => s.capabilities.recording);
@@ -1380,7 +1246,7 @@ const RECORDING_LOCAL_ONLY_SENTENCE =
  * hydrates that store on open, mirroring the other sections' load-on-open
  * idiom.
  */
-function RecordingSection({ open }: { open: boolean }) {
+export function RecordingSection({ open }: { open: boolean }) {
   useEffect(() => {
     if (!open) {
       return;

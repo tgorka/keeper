@@ -1,19 +1,4 @@
-import {
-  Archive,
-  Cable,
-  CalendarClock,
-  Film,
-  FlaskConical,
-  FolderSync,
-  FolderTree,
-  Hexagon,
-  MessageSquare,
-  MonitorDot,
-  NotebookPen,
-  Settings,
-  Stamp,
-  WifiOff,
-} from "lucide-react";
+import { type LucideIcon, WifiOff } from "lucide-react";
 import { AccountStatusLine } from "@/components/account/account-status-line";
 import { AccountFooter } from "@/components/layout/account-footer";
 import {
@@ -31,18 +16,24 @@ import { ScrollArea } from "@/components/ui/scroll-area";
 import { IconHint } from "@/components/ui/tooltip";
 import { useShellLayout } from "@/hooks/use-shell-layout";
 import { BRIDGE_HEALTH_LABEL, BRIDGE_HEALTH_LAMP } from "@/lib/bridges";
-import type { CapabilitiesVm } from "@/lib/ipc/client";
+import { iconFor } from "@/lib/contributions/icons";
+import type { CapabilitiesVm, ShellRegistryVm } from "@/lib/ipc/client";
 import { phoneRoutesView } from "@/lib/phone-surfaces";
 import { useShellOffline } from "@/lib/stores/account-status";
 import { useWorstBridgeHealth } from "@/lib/stores/bridge-health";
-import { useCapabilitiesStore } from "@/lib/stores/capabilities";
+import {
+  type CapabilitiesState,
+  capabilitiesStore,
+  useCapabilitiesStore,
+} from "@/lib/stores/capabilities";
 import { usePendingDraftCount } from "@/lib/stores/drafts";
 import { type PrimaryView, primaryViewStore, usePrimaryView } from "@/lib/stores/primary-view";
+import { presentViews, shellRegistryStore, useShellRegistry } from "@/lib/stores/shell-registry";
 import { cn } from "@/lib/utils";
 
 export interface SidebarView {
   label: string;
-  icon: typeof MessageSquare;
+  icon: LucideIcon;
   /** The primary view this entry switches to.
    *
    * Carried on the entry rather than derived from `label` at the call site: the
@@ -52,93 +43,6 @@ export interface SidebarView {
    * that highlighted the wrong entry. One field, one lookup, no ladder. */
   view: PrimaryView;
 }
-
-/** The always-present nav entries, in order. The capability-gated Recording entry
- * (Story 16.3), Sync + Files entries (Story 32.5, Story 43.8) and Notes entry
- * (Story 37.1) are spliced in before Settings only when their capability is on —
- * never a dead button on a platform that cannot record (AD-27), a machine with
- * no usable `git` (AD-41), or a build with no folder sync to hold a vault
- * (FR-122). */
-const BASE_VIEWS: SidebarView[] = [
-  { label: "Chats", icon: MessageSquare, view: "inbox" },
-  { label: "Archive", icon: Archive, view: "archive" },
-  // `Hexagon` because an agent is drawn in the identity's hexagonal cell
-  // everywhere it appears, and this row lists exactly the rooms agents speak
-  // in. Beside Archive: it is the third window of the same chat list, not a
-  // surface of its own, and it needs no capability — an agent room is a
-  // Matrix room every tier can open.
-  { label: "Agents", icon: Hexagon, view: "agents" },
-  // `Stamp`, not `Inbox`. Two things were wrong with the tray. Every other
-  // entry here names its CONTENT — messages, an archive, files, notes — while
-  // a tray names the box they arrive in, and approving is an act of consent
-  // rather than a container. And `inbox` is the view id of *Chats* two lines
-  // up, so the glyph and the route name were pointing at different rows.
-  { label: "Approvals", icon: Stamp, view: "approval" },
-  // `Cable`, not `Radio`. `Radio` was drawn twice in one window — here and on
-  // the NETWORKS group header — and one glyph standing for two concepts stands
-  // for neither. The header keeps it: arcs radiating from a point are a
-  // network's signal, and they survive the 14px that header draws them at.
-  // Bridges takes the connector, because a bridge is a link between two
-  // systems and up-or-down on that link is exactly what this row's health
-  // lamp reports.
-  { label: "Bridges", icon: Cable, view: "bridges" },
-];
-
-/** The capability-gated Recording nav entry (Story 16.3).
- *
- * `MonitorDot`, not `Video`. A camcorder in a messenger reads "video call", it
- * says nothing about the SCREEN this feature records, and drawn next to
- * Recordings' `Film` it was a rounded rectangle beside a rounded rectangle —
- * a pair told apart at 16px by counting sprocket holes. The two now differ by
- * KIND rather than by detail: a display in the act of capturing (the only
- * glyph on this rail with a stand, plus the universal record dot) against the
- * strip the captures end up on. It is also the same family as the `Monitor`
- * the recording source picker draws for a whole-screen target. */
-const RECORDING_VIEW: SidebarView = { label: "Recording", icon: MonitorDot, view: "recording" };
-
-/** The capability-gated Recordings browser entry (Story 42.3), sitting directly
- * after the capture surface it browses the output of and gated on the SAME
- * `recording` flag: a browser for recordings this build cannot make is a puzzle,
- * so it is absent rather than empty. Two entries because the epic calls it a
- * browser, and a browser buried under the capture settings is one nobody opens. */
-const RECORDINGS_VIEW: SidebarView = { label: "Recordings", icon: Film, view: "recordings" };
-
-/** The capability-gated Sync nav entry (Story 32.5, AD-S1). */
-const SYNC_VIEW: SidebarView = { label: "Sync", icon: FolderSync, view: "sync" };
-
-/** The capability-gated Files nav entry (Story 43.8, FR-153), sitting directly
- * after the Sync entry it browses the folders of and gated on the SAME `sync`
- * flag: where folder sync cannot run there is no synced folder to browse, so
- * the entry is absent rather than empty. Two entries because Sync answers "is
- * this folder working" and Files answers "what is in it", and a browser folded
- * into a diagnostics pane is a browser nobody finds. */
-const FILES_VIEW: SidebarView = { label: "Files", icon: FolderTree, view: "files" };
-
-/** The capability-gated Notes nav entry (Story 37.1, FR-122). Absent — not
- * disabled — where the capability is off: the iOS shell and any desktop build
- * without folder sync render no notes surface at all, because a greyed row that
- * answers "unsupported on this platform" is a worse answer than no row. */
-const NOTES_VIEW: SidebarView = { label: "Notes", icon: NotebookPen, view: "notes" };
-
-/** The capability-gated Sessions nav entry (Phase 7, FR-223, FR-251). Beside
- * Notes and gated the same way, because it is the same construction — a
- * sessions root is a folder keeper already syncs plus a flag (AD-107) — and a
- * user who knows one gate already knows the other (UX-DR92). */
-const SESSIONS_VIEW: SidebarView = { label: "Sessions", icon: FlaskConical, view: "sessions" };
-
-/** The capability-gated Tasks nav entry (Epic 57, FR-351, FR-352, AD-137).
- * Beside Sessions and gated on the same fact, because it is the same substrate:
- * a task record lives in the `sync.db` folder sync opens, and iOS is not a task
- * host at all. Absent rather than disabled, the rule every entry above it
- * follows.
- *
- * Before Settings, which is where the epic's complaint points: the owner could
- * not see schedules anywhere in the app, and this row plus the palette
- * registry's `Tasks` category are the two places that answer him. */
-const TASKS_VIEW: SidebarView = { label: "Tasks", icon: CalendarClock, view: "tasks" };
-
-/** Settings sits last, after every primary-view entry. */
-const SETTINGS_VIEW: SidebarView = { label: "Settings", icon: Settings, view: "settings" };
 
 interface SidebarPaneProps {
   collapsed: boolean;
@@ -238,35 +142,29 @@ const VIEWS_LIST_ID = "sidebar-views";
 const RAIL_INDICATOR = "absolute top-px right-px";
 
 /**
- * The nav registry for one build: the always-present entries with the
- * capability-gated ones spliced in before Settings, each only when supported.
- * Pure, so the phone's routing test can enumerate exactly what the drawer
- * would draw for any capability shape.
+ * The nav registry for one build: the present views of the shell registry, in
+ * host order, each only where its condition holds for `capabilities` — never a
+ * dead button on a platform that cannot record (AD-27), a machine with no
+ * usable `git` (AD-41), or a build with no folder sync to hold a vault
+ * (FR-122). Pure over the registry the shell mounted with, so the phone's
+ * routing test can enumerate exactly what the drawer would draw for any
+ * capability shape.
  */
 export function sidebarViews(capabilities: CapabilitiesVm): SidebarView[] {
-  return [
-    ...BASE_VIEWS,
-    // Screen recording is a desktop-macOS-≥13 capability (Story 16.3): the
-    // capture surface and the browser over what it produced ride the one
-    // `recording` flag together (Story 42.3) — where recordings cannot be made
-    // neither entry exists, never a dead button.
-    ...(capabilities.recording ? [RECORDING_VIEW, RECORDINGS_VIEW] : []),
-    // Folder sync needs a usable engine (Story 32.5, AD-41; on the phone,
-    // gix — Epic 66): the folder's diagnostics and the browser over its
-    // contents ride the one `sync` flag together (Story 43.8), for the same
-    // reason the two recording entries do.
-    ...(capabilities.sync ? [SYNC_VIEW, FILES_VIEW] : []),
-    // A vault is a folder keeper already syncs (AD-54), so notes exists only
-    // where folder sync does (Story 37.1, FR-122) — absent, not disabled.
-    ...(capabilities.notes ? [NOTES_VIEW] : []),
-    // A sessions root is the same construction (AD-107, FR-223) — same gate.
-    ...(capabilities.sessions ? [SESSIONS_VIEW] : []),
-    // The task record lives in the same `sync.db` (AD-137), so it rides the
-    // same gate — and it is last before Settings, which is where a person who
-    // cannot find their schedules goes looking.
-    ...(capabilities.sessions ? [TASKS_VIEW] : []),
-    SETTINGS_VIEW,
-  ];
+  return viewsOf(shellRegistryStore.getState().registry, {
+    ...capabilitiesStore.getState(),
+    capabilities,
+  });
+}
+
+function viewsOf(registry: ShellRegistryVm | null, capabilities: CapabilitiesState): SidebarView[] {
+  return presentViews(registry, capabilities).map((view) => ({
+    label: view.title,
+    icon: iconFor(view.icon),
+    // The registry's view ids are the `app` module's `PrimaryView` enum, from
+    // which the frontend's union is generated (124.1).
+    view: view.id as PrimaryView,
+  }));
 }
 
 export function SidebarPane({ collapsed, onToggleFold }: SidebarPaneProps) {
@@ -284,14 +182,16 @@ export function SidebarPane({ collapsed, onToggleFold }: SidebarPaneProps) {
   // The count of chats with a pending draft across all accounts (Story 7.3). Drives
   // the amber "Approvals" count badge — shown only when at least one draft is held.
   const pendingDraftCount = usePendingDraftCount();
-  const capabilities = useCapabilitiesStore((s) => s.capabilities);
+  const capabilityState = useCapabilitiesStore((s) => s);
+  const capabilities = capabilityState.capabilities;
+  const shellRegistry = useShellRegistry((s) => s.registry);
   // On the phone this pane is the drawer (Story 13.3), and a row there must
   // land on a level of the stack (Story 66.1, AD-197): the registry is
   // filtered to the views `phone-surfaces.ts` routes, so a surface the phone
   // has not been given yet is absent rather than a tap that does nothing
   // (AD-27). Off the phone the registry is drawn whole.
   const { phone } = useShellLayout();
-  const registry = sidebarViews(capabilities);
+  const registry = viewsOf(shellRegistry, capabilityState);
   const views = phone
     ? registry.filter((entry) => phoneRoutesView(entry.view, capabilities))
     : registry;
@@ -409,7 +309,7 @@ export function SidebarPane({ collapsed, onToggleFold }: SidebarPaneProps) {
               // screen reader not at all and a dichromat as one of three
               // near-identical tints. Shape carries it on screen; the word is
               // spliced into the row's own name below.
-              const showHealthLamp = view.label === "Bridges" && bridgeHealth !== null;
+              const showHealthLamp = view.view === "bridges" && bridgeHealth !== null;
               const healthWord = bridgeHealth === null ? null : BRIDGE_HEALTH_LABEL[bridgeHealth];
               const healthDot =
                 showHealthLamp && bridgeHealth !== null ? (
@@ -423,7 +323,7 @@ export function SidebarPane({ collapsed, onToggleFold }: SidebarPaneProps) {
               // The "Approvals" entry carries an amber count badge (Story 7.3): the
               // number of chats with a pending draft, shown only when > 0 ("written,
               // not sent"). Amber (`--held`) marks the badge — nothing else.
-              const showApprovalBadge = view.label === "Approvals" && pendingDraftCount > 0;
+              const showApprovalBadge = view.view === "approval" && pendingDraftCount > 0;
               const approvalBadge = showApprovalBadge ? (
                 <span
                   data-slot="approval-count"
