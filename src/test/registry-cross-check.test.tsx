@@ -51,7 +51,7 @@ type IconName = keyof typeof icons;
 type IconComponent = (typeof icons)[IconName];
 
 function isIconName(name: string): name is IconName {
-  return Object.hasOwn(icons, name);
+  return Object.getOwnPropertyDescriptor(icons, name) !== undefined;
 }
 
 function lucide(kebabId: string): IconComponent | undefined {
