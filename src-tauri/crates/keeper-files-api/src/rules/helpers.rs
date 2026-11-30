@@ -117,6 +117,15 @@ pub fn is_reserved_drive_key(drive_key: &str) -> bool {
     })
 }
 
+/// Whether `caller` may learn of `event`: always, unless the event sits on a
+/// reserved-drive page and the caller does not read those pages
+/// ([`caller::Caller::reads_logs_pages`]); to such a caller it is absent
+/// (C-121.2-1).
+#[must_use]
+pub(crate) fn event_visible(caller: &caller::Caller, event: &Event) -> bool {
+    caller.reads_logs_pages() || !crate::ids::is_logs_page(&event.page_key)
+}
+
 /// Whether entry `id` of `m` lies in the reserved logs drive.
 #[must_use]
 pub fn in_reserved_drive(m: &Manifest, id: &str) -> bool {

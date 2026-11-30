@@ -21,6 +21,7 @@ mod reads;
 mod reversal;
 mod review_common;
 mod stage;
+mod versions;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -34,6 +35,7 @@ pub use history::history;
 pub use propose::{proposal_digest, propose};
 pub use reads::{proposal, proposals, unreviewed};
 pub use reversal::preview_reversal;
+pub use versions::{holds_version, revision_content};
 
 use keeper_accounts_api::Role;
 
@@ -240,7 +242,7 @@ fn run(
             ..
         } => (ops.clone(), None, *import, *event_time_ms),
         Body::Reverse { event_id } => (
-            commit::inverse(m, event_id)?,
+            commit::inverse_for(m, caller, event_id)?,
             Some(event_id.as_str()),
             false,
             None,

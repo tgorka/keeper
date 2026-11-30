@@ -25,15 +25,37 @@ use crate::wire::WireOp;
 /// operation to invert.
 pub fn inverse(m: &Manifest, event_id: &str) -> Result<Vec<WireOp>, Refusal> {
     let Some((_, ops)) = m.events.get(event_id) else {
-        return Err(Refusal::with_detail(
-            Code::Conflict,
-            json!({
-                "entity_id": event_id,
-                "precondition": "absent",
-            }),
-        ));
+        return Err(absent_event(event_id));
     };
+    invert_ops(ops)
+}
 
+/// [`inverse`] as `caller` sees the manifest: an event on a reserved-drive
+/// page (`<domain>/logs/<yyyy-mm>`) is absent to a caller who does not read
+/// those pages (C-121.2-1), so its reversal answers exactly as an unknown
+/// id's.
+pub(crate) fn inverse_for(
+    m: &Manifest,
+    caller: &Caller,
+    event_id: &str,
+) -> Result<Vec<WireOp>, Refusal> {
+    match m.events.get(event_id) {
+        Some((event, ops)) if super::helpers::event_visible(caller, event) => invert_ops(ops),
+        _ => Err(absent_event(event_id)),
+    }
+}
+
+fn absent_event(event_id: &str) -> Refusal {
+    Refusal::with_detail(
+        Code::Conflict,
+        json!({
+            "entity_id": event_id,
+            "precondition": "absent",
+        }),
+    )
+}
+
+fn invert_ops(ops: &[Op]) -> Result<Vec<WireOp>, Refusal> {
     let mut entry_ops: Vec<&Op> = ops
         .iter()
         .filter(|op| op.entity_type == EntityType::Entry && !is_carried_move(op))
@@ -160,7 +182,14 @@ pub(crate) fn commit(
 ) -> Accepted {
     let seq = ids::next_decimal(m.head.as_ref().map_or("0", |h| h.seq.as_str()));
     let import = request.descriptor == "files.import";
-    let page_key = ids::page_key(&m.domain, server.recorded_at_ms, import);
+    let page = if touches_logs(&staged) {
+        ids::Page::Logs
+    } else if import {
+        ids::Page::Import
+    } else {
+        ids::Page::Month
+    };
+    let page_key = ids::page_key(&m.domain, server.recorded_at_ms, page);
 
     for (id, row) in &mut staged.rows {
         if let Some(before) = m.entries.get(id) {
@@ -275,6 +304,19 @@ pub(crate) fn commit(
         .insert(server.event_id.clone(), (event.clone(), ops.clone()));
 
     Accepted { event, ops }
+}
+
+/// Whether the change has an operation on an entry that is in the reserved
+/// logs drive before or after it (a carried descendant moves with its
+/// directory): such an event lands on `<domain>/logs/<yyyy-mm>`, decided
+/// once, by where the entry was when the event was written (C-121.2-1).
+fn touches_logs(staged: &Staged) -> bool {
+    let reserved = |row: &Entry| super::helpers::is_reserved_drive_key(&row.drive_key);
+    staged
+        .steps
+        .iter()
+        .any(|step| step.before.as_ref().is_some_and(reserved))
+        || staged.rows.values().any(reserved)
 }
 
 pub(crate) fn next_ordinal(ops: &[Op]) -> u32 {

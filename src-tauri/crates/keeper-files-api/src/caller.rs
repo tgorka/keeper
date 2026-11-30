@@ -179,4 +179,20 @@ impl Caller {
             Self::Admin { .. } => OriginClass::Human,
         }
     }
+
+    /// Whether this caller reads the reserved drive's event pages
+    /// (`<domain>/logs/<yyyy-mm>`): the domain's own person and the import,
+    /// which hold that drive's rows; nobody else, the admin path included
+    /// (story 121.2, ruling C-121.2-1). To anyone else an event on such a
+    /// page is absent.
+    #[must_use]
+    pub const fn reads_logs_pages(&self) -> bool {
+        matches!(
+            self,
+            Self::Person {
+                domain_person: true,
+                ..
+            } | Self::Import { .. }
+        )
+    }
 }

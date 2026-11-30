@@ -373,14 +373,36 @@ fn page_keys() {
         let recorded_at_ms = item["recorded_at_ms"]
             .as_i64()
             .expect("page_keys[].recorded_at_ms");
-        let import = item["import"].as_bool().expect("page_keys[].import");
+        let page = match item["page"].as_str().expect("page_keys[].page") {
+            "month" => ids::Page::Month,
+            "import" => ids::Page::Import,
+            "logs" => ids::Page::Logs,
+            other => panic!("{id}: unknown page {other:?}"),
+        };
         let expected = item["page_key"].as_str().expect("page_keys[].page_key");
-        let got = ids::page_key(domain, recorded_at_ms, import);
+        let got = ids::page_key(domain, recorded_at_ms, page);
         if got != expected {
             failures.push(format!("{id}: page_key expected {expected:?}, got {got:?}"));
         }
     }
     assert_no_failures("page_keys", &failures);
+}
+
+#[test]
+fn logs_pages() {
+    let mut failures = Vec::new();
+    for item in section("logs_pages") {
+        let id = item["id"].as_str().expect("logs_pages[].id");
+        let page_key = item["page_key"].as_str().expect("logs_pages[].page_key");
+        let logs = item["logs"].as_bool().expect("logs_pages[].logs");
+        let got = ids::is_logs_page(page_key);
+        if got != logs {
+            failures.push(format!(
+                "{id}: is_logs_page({page_key:?}) expected {logs}, got {got}"
+            ));
+        }
+    }
+    assert_no_failures("logs_pages", &failures);
 }
 
 #[test]
@@ -1042,7 +1064,7 @@ fn history() {
         for (query_idx, query) in queries.iter().enumerate() {
             let params = &query["params"];
             let expect = &query["expect"];
-            let result = rules::history(&manifest, params);
+            let result = rules::history(&manifest, &history_caller(query), params);
 
             if let Some(exp_code_val) = expect.get("code").filter(|c| !c.is_null()) {
                 let exp_code: Code =
@@ -1138,6 +1160,73 @@ fn history() {
         }
     }
     assert_no_failures("history", &failures);
+}
+
+/// A history query's caller: its `caller` member, else the domain's own
+/// person, who reads every page.
+fn history_caller(query: &Value) -> Caller {
+    if let Some(caller) = query.get("caller").filter(|value| !value.is_null()) {
+        return serde_json::from_value::<Caller>(caller.clone())
+            .unwrap_or_else(|err| panic!("invalid query.caller {caller}: {err}"));
+    }
+    Caller::Person {
+        actor_id: "p-owner".to_owned(),
+        role: keeper_accounts_api::Role::Owner,
+        domain_person: true,
+    }
+}
+
+#[test]
+fn versions() {
+    let mut failures = Vec::new();
+    for case in section("versions") {
+        let case_id = case["id"].as_str().expect("versions[].id");
+        let fixture = case["fixture"].as_str().expect("versions[].fixture");
+        let steps = case["steps"].as_array().expect("versions[].steps");
+        let queries = case["queries"].as_array().expect("versions[].queries");
+
+        let mut manifest = build_fixture(fixture);
+        let before = failures.len();
+        run_steps(case_id, &mut manifest, steps, &mut failures);
+        if failures.len() != before {
+            continue;
+        }
+
+        for (idx, query) in queries.iter().enumerate() {
+            let caller = history_caller(query);
+            let expected = query.get("expect").expect("versions[].queries[].expect");
+            let actual = match (query.get("resolve"), query.get("grant")) {
+                (Some(resolve), None) => {
+                    let entry_id = resolve["entry_id"].as_str().expect("resolve.entry_id");
+                    let revision = resolve["revision"].as_str().expect("resolve.revision");
+                    match rules::revision_content(&manifest, &caller, entry_id, revision) {
+                        None => serde_json::json!({ "status": "missing" }),
+                        Some(content_id) => {
+                            serde_json::json!({ "status": "resolved", "content_id": content_id })
+                        }
+                    }
+                }
+                (None, Some(grant)) => {
+                    let entry_id = grant["entry_id"].as_str().expect("grant.entry_id");
+                    let content_id = grant["content_id"].as_str().expect("grant.content_id");
+                    let granted = rules::holds_version(&manifest, &caller, entry_id, content_id);
+                    serde_json::json!({ "granted": granted })
+                }
+                _ => {
+                    failures.push(format!(
+                        "{case_id} query {idx}: needs exactly one of resolve, grant"
+                    ));
+                    continue;
+                }
+            };
+            if actual != *expected {
+                failures.push(format!(
+                    "{case_id} query {idx}: expected {expected}, got {actual}"
+                ));
+            }
+        }
+    }
+    assert_no_failures("versions", &failures);
 }
 
 #[test]

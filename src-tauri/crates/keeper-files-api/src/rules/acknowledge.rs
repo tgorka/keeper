@@ -4,7 +4,7 @@
 use std::collections::BTreeSet;
 
 use super::commit::{compute_delta_digest, next_ordinal};
-use super::helpers::digest_hex;
+use super::helpers::{digest_hex, event_visible};
 use super::review_common::{holds_review_role, review_op_and_row, reviewed};
 use super::{Accepted, Manifest, Request, Server};
 use crate::caller::Caller;
@@ -34,8 +34,16 @@ pub(crate) fn acknowledge(
             return Err(Refusal::new(Code::InvalidChange));
         }
     }
+    // A target on a reserved-drive page is absent to a caller who does not
+    // read those pages (C-121.2-1); an acknowledgement of one lands on that
+    // page too.
+    let mut on_logs_page = false;
     for target in targets {
-        let Some((target_event, _)) = m.events.get(&target.target_event_id) else {
+        let Some((target_event, _)) = m
+            .events
+            .get(&target.target_event_id)
+            .filter(|(event, _)| event_visible(caller, event))
+        else {
             return Err(Refusal::new(Code::InvalidChange));
         };
         if target_event.delta_digest != target.target_delta_digest
@@ -44,10 +52,16 @@ pub(crate) fn acknowledge(
         {
             return Err(Refusal::new(Code::InvalidChange));
         }
+        on_logs_page |= ids::is_logs_page(&target_event.page_key);
     }
 
     let seq = ids::next_decimal(m.head.as_ref().map_or("0", |h| h.seq.as_str()));
-    let page_key = ids::page_key(&m.domain, server.recorded_at_ms, false);
+    let page = if on_logs_page {
+        ids::Page::Logs
+    } else {
+        ids::Page::Month
+    };
+    let page_key = ids::page_key(&m.domain, server.recorded_at_ms, page);
 
     let mut ops = Vec::with_capacity(targets.len());
     let mut reviews = Vec::with_capacity(targets.len());
