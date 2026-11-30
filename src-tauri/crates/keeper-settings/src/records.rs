@@ -271,7 +271,9 @@ impl Settings {
                 values,
                 base_version,
             };
-            source.replica.commit_with_blobs(vec![blob], vec![op])?
+            source
+                .replica
+                .commit_with_blobs_superseding(vec![blob], vec![op], earlier)?
         } else {
             values.insert("value".to_owned(), Value::String(val.to_owned()));
             values.insert("value_blob".to_owned(), Value::Null);

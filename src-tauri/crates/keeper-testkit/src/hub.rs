@@ -373,6 +373,15 @@ impl Replica for HubReplica {
         blobs: Vec<BlobBody>,
         ops: Vec<RowOp>,
     ) -> Result<String, ReplicaError> {
+        self.commit_with_blobs_superseding(blobs, ops, Vec::new())
+    }
+
+    fn commit_with_blobs_superseding(
+        &self,
+        blobs: Vec<BlobBody>,
+        ops: Vec<RowOp>,
+        earlier: Vec<String>,
+    ) -> Result<String, ReplicaError> {
         validate_ops(&ops)?;
         for blob in &blobs {
             if crate::blob_id(&blob.bytes) != blob.id {
@@ -388,6 +397,7 @@ impl Replica for HubReplica {
                 local.queued_blobs.insert(blob.id.clone());
                 local.cached_blobs.insert(blob.id, blob.bytes);
             }
+            local.set_aside.extend(earlier);
             local.commit_seq += 1;
             let commit_id = format!("{}-{}", self.client, local.commit_seq);
             local.outbox.push((commit_id.clone(), ops));

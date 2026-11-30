@@ -301,6 +301,35 @@ fn a_second_mac_with_the_same_host_name_gets_its_own_record() {
 }
 
 #[test]
+fn a_copied_device_id_on_another_mac_is_refused_and_never_bound() {
+    let hub = Hub::new();
+
+    let (src1, rep1) = hub.source("ana", "ana", "mac.1");
+    sync_now(&rep1);
+    bind(&src1, &mac_device("01MAC", "hesperia", Some("fp1")), 1_000).expect("bind mac.1");
+    sync_now(&rep1);
+
+    // Migration Assistant copied `sync.db`: the second Mac has the first's
+    // id and host name, and another machine fingerprint.
+    let (src2, rep2) = hub.source("ana", "ana", "mac.2");
+    sync_now(&rep2);
+    let refused = bind(&src2, &mac_device("01MAC", "hesperia", Some("fp2")), 2_000);
+    assert!(matches!(
+        refused,
+        Err(SettingsError::Refused(Refusal::AdoptionRefused))
+    ));
+    sync_now(&rep2);
+
+    let rows = hub.rows(DEVICES);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0].get("client_id").and_then(Value::as_str),
+        Some("mac.1")
+    );
+    assert_eq!(rows[0].get("machine").and_then(Value::as_str), Some("fp1"));
+}
+
+#[test]
 fn the_same_mac_after_a_rename_adopts_its_record_and_the_name_follows() {
     let hub = Hub::new();
 

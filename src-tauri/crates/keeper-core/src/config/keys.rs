@@ -1521,8 +1521,9 @@ mod tests {
         /// place in a synced file, so the set it can reach is exactly the keys
         /// `synced_file` classifies (Epic 85 adds the device-linked keys and the
         /// two credential-source families). The record path's table
-        /// (`keeper/src/account_settings.rs`, story 121.1) reads and writes the
-        /// keys an account's settings records carry: a synced key goes through
+        /// (`keeper/src/account_settings.rs`, story 121.1) writes the keys an
+        /// account's settings records carry (it reads the table's own rows, never
+        /// a layered value): a synced key goes through
         /// `apply_synced_setting` as above, and the one other key it writes is
         /// the device-local `account.<id>.restored` marker, whose account id is
         /// only known at runtime. A further entry here
@@ -1531,7 +1532,6 @@ mod tests {
         const DYNAMIC_SITES: &[(&str, &str)] = &[
             ("keeper-core/src/registry.rs", "import_config_file"),
             ("keeper-core/src/registry.rs", "apply_synced_setting"),
-            ("keeper/src/account_settings.rs", "get"),
             ("keeper/src/account_settings.rs", "set"),
         ];
 

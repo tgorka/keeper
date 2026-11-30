@@ -1,5 +1,7 @@
 use keeper_ports::{Replica, RowOp, Source};
-use keeper_settings_api::adoption::LEGACY_ADOPT_DAYS;
+use keeper_settings_api::adoption::{check_adoption, Claim, DeviceRecord, LEGACY_ADOPT_DAYS};
+use keeper_settings_api::write::WriterKind;
+use keeper_settings_api::Refusal;
 use serde_json::{json, Map, Value};
 
 use crate::SettingsError;
@@ -112,15 +114,28 @@ pub fn devices(replica: &dyn Replica, owner: &str) -> Result<Vec<DeviceRow>, Set
 }
 
 /// Determines whether `this` installation is already bound, should adopt an existing row,
-/// or should create a new device record.
-#[must_use]
-pub fn find(rows: &[DeviceRow], client: &str, this: &ThisDevice, now_ms: i64) -> Found {
+/// or should create a new device record. Every adoption passes the contract's
+/// [`check_adoption`], the rule the server holds it to.
+///
+/// # Errors
+///
+/// Returns `SettingsError::Refused` when a row already holds `this.device_id` and this
+/// installation may not adopt it (a `sync.db` copied to another machine): that id is
+/// taken, so it is neither adopted nor created again.
+pub fn find(
+    rows: &[DeviceRow],
+    client: &str,
+    actor: &str,
+    this: &ThisDevice,
+    now_ms: i64,
+) -> Result<Found, SettingsError> {
     if let Some(row) = rows.iter().find(|r| r.client_id == client) {
-        return Found::Bound(row.device_id.clone());
+        return Ok(Found::Bound(row.device_id.clone()));
     }
 
     if let Some(row) = rows.iter().find(|r| r.device_id == this.device_id) {
-        return Found::Adopt(row.device_id.clone());
+        adoptable(row, actor, this, now_ms)?;
+        return Ok(Found::Adopt(row.device_id.clone()));
     }
 
     if let Some(machine) = this.machine.as_deref() {
@@ -132,8 +147,9 @@ pub fn find(rows: &[DeviceRow], client: &str, this: &ThisDevice, now_ms: i64) ->
                     && r.platform == this.platform
             })
             .max_by_key(|r| r.updated_at_ms)
+            .filter(|row| adoptable(row, actor, this, now_ms).is_ok())
         {
-            return Found::Adopt(row.device_id.clone());
+            return Ok(Found::Adopt(row.device_id.clone()));
         }
     }
 
@@ -147,11 +163,32 @@ pub fn find(rows: &[DeviceRow], client: &str, this: &ThisDevice, now_ms: i64) ->
                 && now_ms.saturating_sub(r.updated_at_ms) / DAY_MS >= legacy_days
         })
         .max_by_key(|r| r.updated_at_ms)
+        .filter(|row| adoptable(row, actor, this, now_ms).is_ok())
     {
-        return Found::Adopt(row.device_id.clone());
+        return Ok(Found::Adopt(row.device_id.clone()));
     }
 
-    Found::Create
+    Ok(Found::Create)
+}
+
+fn adoptable(row: &DeviceRow, actor: &str, this: &ThisDevice, now_ms: i64) -> Result<(), Refusal> {
+    let untouched_days =
+        u64::try_from(now_ms.saturating_sub(row.updated_at_ms) / DAY_MS).unwrap_or(0);
+    let record = DeviceRecord {
+        owner_actor: row.owner_actor.clone(),
+        device_class: row.device_class.clone(),
+        platform: row.platform.clone(),
+        machine: row.machine.clone(),
+        untouched_days,
+    };
+    let claim = Claim {
+        actor: actor.to_owned(),
+        writer_kind: WriterKind::Person,
+        device_class: this.class.clone(),
+        platform: this.platform.clone(),
+        machine: this.machine.clone(),
+    };
+    check_adoption(&record, &claim)
 }
 
 /// Binds the current installation to its `settings_devices` row, proposing adoption or
@@ -159,10 +196,12 @@ pub fn find(rows: &[DeviceRow], client: &str, this: &ThisDevice, now_ms: i64) ->
 ///
 /// # Errors
 ///
-/// Returns `SettingsError::Replica` if querying or mutating the replica fails.
+/// Returns `SettingsError::Replica` if querying or mutating the replica fails, and
+/// `SettingsError::Refused` when this installation's id is held by a record it may not
+/// adopt ([`find`]).
 pub fn bind(source: &Source, this: &ThisDevice, now_ms: i64) -> Result<BoundDevice, SettingsError> {
     let rows = devices(source.replica.as_ref(), &source.actor)?;
-    match find(&rows, &source.client, this, now_ms) {
+    match find(&rows, &source.client, &source.actor, this, now_ms)? {
         Found::Bound(id) => {
             if let Some(row) = rows
                 .iter()
@@ -291,18 +330,74 @@ mod tests {
             sample_row("dev-mine", "client-me"),
         ];
         assert_eq!(
-            find(&rows, "client-me", &this, 2_000_000),
+            find(&rows, "client-me", "actor-1", &this, 2_000_000).expect("find"),
             Found::Bound("dev-mine".into())
         );
     }
 
     #[test]
-    fn adopts_same_device_id() {
+    fn a_copied_device_id_with_another_fingerprint_is_refused_not_adopted() {
+        // Migration Assistant copied `sync.db`: same ULID, another machine.
         let this = sample_this();
         let mut row = sample_row("dev-new", "client-old");
-        row.machine = Some("fp-different".into());
+        row.machine = Some("fp-other".into());
+
+        let result = find(&[row], "client-me", "actor-1", &this, 2_000_000);
+        assert!(matches!(
+            result,
+            Err(SettingsError::Refused(Refusal::AdoptionRefused))
+        ));
+    }
+
+    #[test]
+    fn a_copied_device_id_with_another_fingerprint_is_never_bound() {
+        let this = sample_this();
+        let mut row = sample_row("dev-new", "client-old");
+        row.machine = Some("fp-other".into());
+        let mut older = sample_row("dev-mine-before", "client-older");
+        older.updated_at_ms = 500_000;
+
+        // Even with an adoptable record of its own machine beside it, the
+        // taken id is an error, never an adoption and never a creation.
+        let result = find(&[row, older], "client-me", "actor-1", &this, 2_000_000);
+        assert!(matches!(
+            result,
+            Err(SettingsError::Refused(Refusal::AdoptionRefused))
+        ));
+    }
+
+    #[test]
+    fn a_copied_device_id_on_another_platform_is_refused() {
+        let this = sample_this();
+        let mut row = sample_row("dev-new", "client-old");
+        row.platform = "linux".into();
+
+        let result = find(&[row], "client-me", "actor-1", &this, 2_000_000);
+        assert!(matches!(
+            result,
+            Err(SettingsError::Refused(Refusal::AdoptionRefused))
+        ));
+    }
+
+    #[test]
+    fn a_copied_device_id_held_by_another_owner_is_refused() {
+        let this = sample_this();
+        let mut row = sample_row("dev-new", "client-old");
+        row.owner_actor = "actor-2".into();
+
+        let result = find(&[row], "client-me", "actor-1", &this, 2_000_000);
+        assert!(matches!(
+            result,
+            Err(SettingsError::Refused(Refusal::NotOwner))
+        ));
+    }
+
+    #[test]
+    fn adopts_same_device_id_with_same_fingerprint() {
+        let this = sample_this();
+        let row = sample_row("dev-new", "client-old");
         assert_eq!(
-            find(&[row], "client-me", &this, 2_000_000),
+            find(&[row], "client-me", "actor-1", &this, 2_000_000).expect("find"),
             Found::Adopt("dev-new".into())
         );
     }
@@ -319,7 +414,7 @@ mod tests {
         newer.updated_at_ms = 2_000_000;
 
         assert_eq!(
-            find(&[older, newer], "client-me", &this, 3_000_000),
+            find(&[older, newer], "client-me", "actor-1", &this, 3_000_000).expect("find"),
             Found::Adopt("dev-newer".into())
         );
     }
@@ -332,7 +427,7 @@ mod tests {
         row.machine = Some("fp-bbb".into());
 
         assert_eq!(
-            find(&[row], "client-me", &this, 100 * DAY_MS),
+            find(&[row], "client-me", "actor-1", &this, 100 * DAY_MS).expect("find"),
             Found::Create
         );
     }
@@ -347,15 +442,15 @@ mod tests {
 
         let rows = [legacy];
         assert_eq!(
-            find(&rows, "client-me", &this, base + 29 * DAY_MS),
+            find(&rows, "client-me", "actor-1", &this, base + 29 * DAY_MS).expect("find"),
             Found::Create
         );
         assert_eq!(
-            find(&rows, "client-me", &this, base + 30 * DAY_MS - 1),
+            find(&rows, "client-me", "actor-1", &this, base + 30 * DAY_MS - 1).expect("find"),
             Found::Create
         );
         assert_eq!(
-            find(&rows, "client-me", &this, base + 30 * DAY_MS),
+            find(&rows, "client-me", "actor-1", &this, base + 30 * DAY_MS).expect("find"),
             Found::Adopt("dev-legacy".into())
         );
     }
@@ -367,6 +462,9 @@ mod tests {
         row.device_class = "mobile".into();
         row.machine = this.machine.clone();
 
-        assert_eq!(find(&[row], "client-me", &this, 2_000_000), Found::Create);
+        assert_eq!(
+            find(&[row], "client-me", "actor-1", &this, 2_000_000).expect("find"),
+            Found::Create
+        );
     }
 }

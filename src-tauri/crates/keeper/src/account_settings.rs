@@ -599,8 +599,12 @@ pub(crate) struct RecordTable<'a> {
 }
 
 impl keeper_settings::Table for RecordTable<'_> {
+    /// The table's own row, never a layer file's override: a value pinned by
+    /// `keeper.<host>.toml` or a folder must not become the person's record.
     fn get(&self, key: &str) -> Option<String> {
-        registry::get_setting(self.data_dir, key).ok().flatten()
+        registry::stored_settings(self.data_dir, &[key])
+            .ok()
+            .and_then(|mut rows| rows.remove(key))
     }
 
     /// A synced key is written as a sync writes it; the only other key the

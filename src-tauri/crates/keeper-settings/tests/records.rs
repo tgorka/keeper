@@ -671,3 +671,67 @@ fn a_write_not_yet_taken_is_never_overwritten_by_apply() {
     assert_eq!(b.table.get("recording.fps").as_deref(), Some("60"));
     assert_eq!(a.table.get("recording.fps").as_deref(), Some("60"));
 }
+
+#[test]
+fn an_over_bound_write_sets_an_earlier_refusal_aside() {
+    let hub = Hub::new();
+    let a = dev(&hub, "cA", "devA");
+    let b = dev(&hub, "cB", "devB");
+    let key = "notes.embedding_model";
+
+    a.table.set(key, "small-a").expect("set A");
+    a.settings
+        .changed(&a.table, &Verbatim, key, 1)
+        .expect("A changed");
+    round(&[&a, &b]);
+
+    b.replica.set_online(false);
+    b.table.set(key, "small-b").expect("set B");
+    b.settings
+        .changed(&b.table, &Verbatim, key, 2)
+        .expect("B changed offline");
+
+    a.table.set(key, "small-a2").expect("set A again");
+    a.settings
+        .changed(&a.table, &Verbatim, key, 3)
+        .expect("A changed again");
+    a.replica.sync_now();
+
+    // B's inline write, made on the older version, is refused.
+    b.replica.set_online(true);
+    b.replica.sync_now();
+    assert_eq!(b.replica.outbox_len(), 0);
+
+    let large = "v".repeat(20_000);
+    b.table.set(key, &large).expect("set B large");
+    let written = b
+        .settings
+        .changed(&b.table, &Verbatim, key, 4)
+        .expect("B changed over-bound");
+    assert!(matches!(written, Written::Committed(_)));
+    b.replica.sync_now();
+
+    // Were the refusal left standing, reconcile would write "small-b" back
+    // over the over-bound value.
+    round(&[&a, &b]);
+    round(&[&a, &b]);
+
+    let rows = hub.rows(VALUES);
+    assert_eq!(rows.len(), 1);
+    assert!(matches!(rows[0].get("value"), None | Some(Value::Null)));
+    assert!(matches!(
+        rows[0].get("value_blob"),
+        Some(Value::String(s)) if !s.is_empty()
+    ));
+    assert_eq!(b.table.get(key).as_deref(), Some(large.as_str()));
+    assert_eq!(a.table.get(key).as_deref(), Some(large.as_str()));
+    let records = b.settings.records().expect("B records");
+    assert_eq!(records.len(), 1);
+    assert_eq!(
+        b.settings
+            .value_of(&records[0])
+            .expect("value_of")
+            .as_deref(),
+        Some(large.as_str())
+    );
+}
