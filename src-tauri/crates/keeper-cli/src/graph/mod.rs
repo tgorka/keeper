@@ -34,6 +34,13 @@
 //! - `proposal <proposal_id>` — the proposal's revisions as its enumerated
 //!   reviewer reads them;
 //! - `acknowledge <event_id> <delta_digest>` — a human review of one event;
+//! - `outline [<collection>] [--depth n] [--after <cursor>] [--limit n]` —
+//!   one page of `graph.outline` (117.5), from the domain's root when no
+//!   collection is named, online only (offline: `unavailable`);
+//! - `neighbours (<node> | --tag <text>) [--direction in|out|both]
+//!   [--type t]… [--after <cursor>] [--limit n]` — one page of
+//!   `graph.neighbours`, online only; the next page is asked with the
+//!   answer's `after`;
 //! - `preview-reversal <event_id>` — the inverse and what it requires now;
 //! - `reverse <event_id> [--approval-id <id>]` — preview, then reverse under
 //!   exactly the previewed revisions (refused without a send unless the
@@ -182,6 +189,36 @@ enum Command {
     Decide { payload: PathBuf },
     /// A proposal's revisions, as its enumerated reviewer reads them.
     Proposal { proposal_id: String },
+    /// One page of a collection's members in order to a depth; with no
+    /// collection, from the domain's root (online only).
+    Outline {
+        collection: Option<String>,
+        #[arg(long, default_value_t = 2)]
+        depth: u32,
+        /// The cursor the previous page answered.
+        #[arg(long)]
+        after: Option<String>,
+        #[arg(long, default_value_t = 100)]
+        limit: u32,
+    },
+    /// One page of a node's neighbours, or of the nodes carrying `--tag`
+    /// (online only).
+    Neighbours {
+        node: Option<String>,
+        #[arg(long)]
+        tag: Option<String>,
+        /// `in`, `out` or `both`.
+        #[arg(long, default_value = "both", value_parser = ["in", "out", "both"])]
+        direction: String,
+        /// An edge type to follow (`HAS_TAG` for tags); repeat it for more.
+        #[arg(long = "type")]
+        types: Vec<String>,
+        /// The cursor the previous page answered.
+        #[arg(long)]
+        after: Option<String>,
+        #[arg(long, default_value_t = 50)]
+        limit: u32,
+    },
     /// A human review of one event.
     Acknowledge {
         event_id: String,
@@ -220,6 +257,8 @@ impl Command {
             Self::Propose { .. } => "propose",
             Self::Decide { .. } => "decide",
             Self::Proposal { .. } => "proposal",
+            Self::Outline { .. } => "outline",
+            Self::Neighbours { .. } => "neighbours",
             Self::Acknowledge { .. } => "acknowledge",
             Self::PreviewReversal { .. } => "preview-reversal",
             Self::Reverse { .. } => "reverse",
@@ -308,6 +347,28 @@ impl Command {
             Self::Proposal { proposal_id } => (
                 "graph.proposal",
                 json!({"target": t, "proposal_id": proposal_id}),
+            ),
+            Self::Outline {
+                collection,
+                depth,
+                after,
+                limit,
+            } => (
+                "graph.outline",
+                json!({"target": t, "collection": collection, "depth": depth,
+                       "after": after, "limit": limit}),
+            ),
+            Self::Neighbours {
+                node,
+                tag,
+                direction,
+                types,
+                after,
+                limit,
+            } => (
+                "graph.neighbours",
+                json!({"target": t, "node": node, "tag": tag, "direction": direction,
+                       "types": types, "after": after, "limit": limit}),
             ),
             Self::Acknowledge {
                 event_id,

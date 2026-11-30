@@ -53,6 +53,7 @@ pub fn sentence(verb: &str, answer: &Value) -> String {
         "inspect" => inspected(answer),
         "history" | "unreviewed" => page(verb, answer),
         "proposal" => revisions(answer),
+        "outline" | "neighbours" => walk(answer),
         "preview-reversal" => preview(&answer["preview"]),
         "status" => status(answer),
         _ => answer.to_string(),
@@ -251,4 +252,234 @@ fn status(answer: &Value) -> String {
         text(&answer["fence"]),
         queue
     )
+}
+
+fn walk(answer: &Value) -> String {
+    use std::fmt::Write as _;
+
+    let page = &answer["page"];
+    if page["no_root"].as_bool() == Some(true) {
+        return String::from("The domain has no root collection.");
+    }
+
+    let rows = page["rows"].as_array().map_or(&[][..], Vec::as_slice);
+    let mut out = format!("{}.", plural(rows.len(), "row", "rows"));
+
+    for row in rows {
+        out.push('\n');
+        let depth = row["depth"].as_u64().unwrap_or(1).max(1);
+        for _ in 0..depth {
+            out.push_str("  ");
+        }
+
+        let node = &row["node"];
+        let _ = write!(out, "{} ({})", text(&node["title"]), text(&node["kind"]));
+
+        let edge = &row["edge"];
+        if let Some(edge_type) = edge["type"].as_str().filter(|&t| t != "contains") {
+            let _ = write!(out, " via {edge_type} {}", text(&edge["direction"]));
+        }
+
+        let tags = node["tags"].as_array().map_or(&[][..], Vec::as_slice);
+        if !tags.is_empty() {
+            out.push_str(" [");
+            for (i, tag) in tags.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                out.push_str(&text(tag));
+            }
+            if node["more"].as_bool() == Some(true) {
+                out.push_str(", …");
+            }
+            out.push(']');
+        }
+
+        if let Some(withheld) = node["withheld"].as_str() {
+            let _ = write!(out, " — {withheld}");
+        } else if node["lifecycle"].as_str() == Some("deleted") {
+            out.push_str(" — deleted");
+        } else if let (Some(drive), Some(path)) = (node["drive"].as_str(), node["path"].as_str()) {
+            let _ = write!(out, " — {drive}:{path}");
+        } else if node["locator"].is_object() {
+            let _ = write!(
+                out,
+                " — {}:{}",
+                text(&node["locator"]["kind"]),
+                text(&node["locator"]["locator"]),
+            );
+        }
+
+        if row["repeat"].as_bool() == Some(true) {
+            out.push_str(" (repeat)");
+        }
+    }
+
+    if let Some(after) = page["after"].as_str() {
+        let _ = write!(out, "\nMore: --after {after}");
+    }
+
+    out
+}
+
+#[cfg(test)]
+mod walk_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn no_root() {
+        let answer = json!({
+            "ok": true,
+            "page": {
+                "rows": [],
+                "after": null,
+                "no_root": true
+            }
+        });
+        assert_eq!(walk(&answer), "The domain has no root collection.");
+    }
+
+    #[test]
+    fn outline_rows() {
+        let answer = json!({
+            "ok": true,
+            "page": {
+                "rows": [
+                    {
+                        "depth": 1,
+                        "edge": {
+                            "id": "01J00000000000000000000001",
+                            "type": "contains",
+                            "direction": "out",
+                            "order_key": null
+                        },
+                        "node": {
+                            "id": "01J00000000000000000000010",
+                            "kind": "Collection",
+                            "title": "Projects",
+                            "description": "",
+                            "cut": false,
+                            "tags": ["a", "b"],
+                            "more": true,
+                            "okf:importance": 0,
+                            "has_members": true
+                        },
+                        "repeat": false
+                    },
+                    {
+                        "depth": 2,
+                        "edge": {
+                            "id": "01J00000000000000000000002",
+                            "type": "contains",
+                            "direction": "out",
+                            "order_key": null
+                        },
+                        "node": {
+                            "id": "01J00000000000000000000011",
+                            "kind": "Resource",
+                            "title": "Note A",
+                            "description": "",
+                            "cut": false,
+                            "tags": [],
+                            "more": false,
+                            "okf:importance": 0,
+                            "entry": "01J00000000000000000000020",
+                            "lifecycle": "live",
+                            "drive": "tgdrive",
+                            "path": "notes/a.md",
+                            "withheld": null
+                        },
+                        "repeat": false
+                    }
+                ],
+                "after": null,
+                "no_root": false
+            }
+        });
+        let expected = concat!(
+            "2 rows.\n",
+            "  Projects (Collection) [a, b, …]\n",
+            "    Note A (Resource) — tgdrive:notes/a.md",
+        );
+        assert_eq!(walk(&answer), expected);
+    }
+
+    #[test]
+    fn neighbours_rows() {
+        let answer = json!({
+            "ok": true,
+            "page": {
+                "rows": [
+                    {
+                        "edge": {
+                            "id": "01J00000000000000000000003",
+                            "type": "contains",
+                            "direction": "out"
+                        },
+                        "node": {
+                            "id": "01J00000000000000000000012",
+                            "kind": "Resource",
+                            "title": "Old Spec",
+                            "description": "",
+                            "cut": false,
+                            "tags": [],
+                            "more": false,
+                            "okf:importance": 0,
+                            "lifecycle": "deleted",
+                            "withheld": null
+                        },
+                        "repeat": false
+                    },
+                    {
+                        "edge": {
+                            "id": "01J00000000000000000000004",
+                            "type": "contains",
+                            "direction": "out"
+                        },
+                        "node": {
+                            "id": "01J00000000000000000000013",
+                            "kind": "Resource",
+                            "title": "External",
+                            "description": "",
+                            "cut": false,
+                            "tags": [],
+                            "more": false,
+                            "okf:importance": 0,
+                            "withheld": "outside content"
+                        },
+                        "repeat": false
+                    },
+                    {
+                        "edge": {
+                            "id": "01J00000000000000000000005",
+                            "type": "okf:related_to",
+                            "direction": "out"
+                        },
+                        "node": {
+                            "id": "01J00000000000000000000014",
+                            "kind": "Concept",
+                            "title": "Graph",
+                            "description": "",
+                            "cut": false,
+                            "tags": [],
+                            "more": false,
+                            "okf:importance": 0
+                        },
+                        "repeat": true
+                    }
+                ],
+                "after": "w1.x",
+                "no_root": false
+            }
+        });
+        let expected = concat!(
+            "3 rows.\n",
+            "  Old Spec (Resource) — deleted\n",
+            "  External (Resource) — outside content\n",
+            "  Graph (Concept) via okf:related_to out (repeat)\n",
+            "More: --after w1.x",
+        );
+        assert_eq!(walk(&answer), expected);
+    }
 }

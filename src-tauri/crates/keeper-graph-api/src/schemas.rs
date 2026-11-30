@@ -445,6 +445,13 @@ pub fn revisions_answer() -> Value {
     answer(&[("revisions", any())])
 }
 
+/// `graph.outline`'s and `graph.neighbours`' output: the server's page
+/// `{rows, after, no_root}` (117.5), as it gave it.
+#[must_use]
+pub fn walk_answer() -> Value {
+    answer(&[("page", any())])
+}
+
 /// `graph.preview_reversal`'s output.
 #[must_use]
 pub fn preview_answer() -> Value {

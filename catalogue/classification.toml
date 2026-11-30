@@ -73,6 +73,20 @@ reason = "graph read as the epic's table gives it (123.2); proposal \"none\", wi
 sha256 = "dd1ee0313dc433c0c04ec8063c4196b5d5c7bc25df8ba8f7e71408ebf4935062"
 
 [[classified]]
+id = "graph.neighbours"
+change = "added"
+reviewer = "117.5 CLI rung, Opus 5.5 integrator; confirmed by the rung's review"
+reason = "graph.neighbours page from the server (117.5), server-authorised under KG1's read rules; read, online only, proposal \"none\", wire_forbid []"
+sha256 = "5789a4e1631dae0039ab4fa09534a2f064944ce22a157b87193ed190db4ffb26"
+
+[[classified]]
+id = "graph.outline"
+change = "added"
+reviewer = "117.5 CLI rung, Opus 5.5 integrator; confirmed by the rung's review"
+reason = "graph.outline page from the server (117.5), server-authorised under KG1's read rules; read, online only, proposal \"none\", wire_forbid []"
+sha256 = "f1198e5a737d8d63949f82880cb65e0ea9ed114d55a68ac8b7e7ae6d1d42401c"
+
+[[classified]]
 id = "graph.pending"
 change = "added"
 reviewer = "123.2 rung review, Opus 5.5, keeper#651 @3586973c"
