@@ -1257,7 +1257,7 @@ pub fn get_sessions_spaces_folded(data_dir: &Path) -> Result<bool, CoreError> {
 /// Write the default fold state of a session's spaces (Story 49.3, FR-276).
 /// Persists `"1"`/`"0"` into the `settings` k/v table under
 /// `sessions.spaces_folded` — the same literal the key is registered with
-/// (`Shape::Flag01` in [`crate::config::keys`]), because a getter that compares
+/// (`Shape::Flag01` in [`keeper_settings_api::keys`]), because a getter that compares
 /// against text the config layer never writes makes the setting do the opposite
 /// of what a `keeper.toml` said.
 pub fn set_sessions_spaces_folded(data_dir: &Path, folded: bool) -> Result<(), CoreError> {
@@ -1291,7 +1291,7 @@ pub fn get_voice_wake_enabled(data_dir: &Path) -> Result<bool, CoreError> {
 
 /// Write whether the wake phrase is armed (Story 62.5, FR-405). Persists
 /// `"1"`/`"0"` under `voice.wake_enabled` — the literal the key is registered
-/// with (`Shape::Flag01` in [`crate::config::keys`]).
+/// with (`Shape::Flag01` in [`keeper_settings_api::keys`]).
 pub fn set_voice_wake_enabled(data_dir: &Path, enabled: bool) -> Result<(), CoreError> {
     set_setting(
         data_dir,
@@ -3481,7 +3481,7 @@ pub const RECORDING_CAMERA_DEFAULT: bool = true;
 /// launch, which is the bug this whole spec exists to end.
 ///
 /// Written out at each of the three call sites rather than behind a helper
-/// taking a `&str`, because `config::keys`' scanner resolves the key of every
+/// taking a `&str`, because the settings-key scanner (`config/key_coverage.rs`) resolves the key of every
 /// `get_setting` call statically: a helper makes all three keys invisible to it
 /// and the classification guard then has nothing to check.
 fn capture_flag(stored: Option<&str>, default: bool) -> bool {

@@ -14,8 +14,8 @@
  * names exists?*
  *
  * `docs/settings-keys.md` is the right side of the comparison because it is
- * generated from `keeper_core::config::keys::KEYS` and pinned by a test that
- * fails if the two drift (`config::keys::tests::docs`). So this reads the
+ * generated from `keeper_settings_api::keys::KEYS` and pinned by a test that
+ * fails if the two drift (`keys::tests::docs`). So this reads the
  * registry, one remove, without needing to build the Rust that owns it — which
  * matters, because half the markers live in a shell crate that does not compile
  * on Linux (AD-55/AD-56).

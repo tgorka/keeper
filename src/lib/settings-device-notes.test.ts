@@ -1,10 +1,10 @@
 /**
  * A note that names settings keys says they apply only to this device but are
  * backed up in the account — and that is only true of a key the registry routes
- * to `<login>/settings.<device>.toml` (`settings_sync::synced_file_of`).
+ * to `<login>/settings.<device>.toml` (its `travel` column is `ThisDevice`).
  *
  * The registry's answer is read from `docs/settings-keys.md`, generated from it
- * and pinned by `config::keys::tests::docs`, as `file-controlled-keys.test.ts`
+ * and pinned by `keeper_settings_api::keys::tests::docs`, as `file-controlled-keys.test.ts`
  * does: a key that every device shares, or that never leaves this device, under
  * that heading would be a claim the persistence does not keep.
  */
