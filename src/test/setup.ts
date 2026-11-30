@@ -1,6 +1,19 @@
 import "@testing-library/jest-dom/vitest";
 import { configure } from "@testing-library/react";
-import { vi } from "vitest";
+import { beforeEach, vi } from "vitest";
+import type { ShellRegistryVm } from "@/lib/ipc/client";
+import { shellRegistryStore } from "@/lib/stores/shell-registry";
+import SHELL_REGISTRY_SNAPSHOT from "../../catalogue/shell-registry.json";
+
+// The shell registry, as `App` would have fetched it before mounting the shell
+// (story 124.2): the one committed snapshot `keeper-cli`'s test writes, so a
+// component rendered alone sees the registry the real composition answers.
+beforeEach(() => {
+  shellRegistryStore.setState({
+    registry: SHELL_REGISTRY_SNAPSHOT as ShellRegistryVm,
+    failed: false,
+  });
+});
 
 // Testing Library's `findBy*` and `waitFor` default to a 1000 ms budget, which
 // is a wall-clock number in a suite that runs 217 files in parallel on three

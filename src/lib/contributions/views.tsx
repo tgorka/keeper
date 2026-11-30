@@ -1,0 +1,72 @@
+/**
+ * View component id → the pane it renders (story 124.2, MA/AD-9).
+ *
+ * The composition root of the shell's primary views, outside `src/components/`
+ * like `src/lib/viewers/components.tsx`: the shell host (`app-shell.tsx`)
+ * renders the present view whose id is the primary view through this table and
+ * imports no view pane itself. The chat-list windows (Chats, Archive) name no
+ * component; the host draws them.
+ *
+ * Explicit tables, not `React.lazy`: a lazy view suspends on its first render,
+ * which would put a fallback frame where today's first frame is (NFR-E124-1).
+ *
+ * `src/test/contribution-bindings.test.ts` fails on a view the registry names
+ * that this table does not bind, and on a binding no view names.
+ */
+import { type ComponentType, useEffect } from "react";
+import { AgentsWindow } from "@/components/agents/agents-window";
+import { ApprovalPane } from "@/components/approval/approval-pane";
+import { BridgesPane } from "@/components/layout/bridges-pane";
+import { FilesPane } from "@/components/layout/files-pane";
+import { RecordingPane } from "@/components/layout/recording-pane";
+import { SettingsPane } from "@/components/layout/settings-pane";
+import { SyncPane } from "@/components/layout/sync-pane";
+import { TASKS_PANEL_EMPTY_SENTENCE, TasksPane } from "@/components/layout/tasks-pane";
+import { NotesPane } from "@/components/notes/notes-pane";
+import { RecordingsPane } from "@/components/recordings/recordings-pane";
+import { SessionsPane } from "@/components/sessions/sessions-pane";
+import { logFailure } from "@/lib/failure";
+
+/** View component id → its pane. */
+export const VIEWS: Readonly<Record<string, ComponentType>> = {
+  agents: AgentsWindow,
+  approval: ApprovalPane,
+  bridges: BridgesPane,
+  recording: RecordingPane,
+  recordings: RecordingsPane,
+  sync: SyncPane,
+  files: FilesPane,
+  notes: NotesPane,
+  sessions: SessionsPane,
+  tasks: TasksPane,
+  settings: SettingsPane,
+};
+
+/**
+ * What an empty panel strip says beside a view, where the view has its own
+ * words for it. Tasks: the strip is there only while a panel holds something
+ * (Story 59.13), so its empty sentence names the gesture that fills it.
+ */
+export const VIEW_PANEL_EMPTY_SENTENCES: Readonly<Record<string, string>> = {
+  tasks: TASKS_PANEL_EMPTY_SENTENCE,
+};
+
+/** What an unbound view says in place of its pane. */
+export const UNBOUND_VIEW_SENTENCE = "This view is not available in this build of keeper.";
+
+const reported = new Set<string>();
+
+/** A view whose component id has no binding: one sentence on screen, one log line per document. */
+export function UnboundView({ component }: { component: string }) {
+  useEffect(() => {
+    if (!reported.has(component)) {
+      reported.add(component);
+      logFailure("shell.unboundView")(new Error(`no pane is bound to the view "${component}"`));
+    }
+  }, [component]);
+  return (
+    <section className="flex min-w-0 flex-1 items-center justify-center p-4 text-muted-foreground text-sm">
+      {UNBOUND_VIEW_SENTENCE}
+    </section>
+  );
+}

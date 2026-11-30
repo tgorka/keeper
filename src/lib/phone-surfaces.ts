@@ -23,7 +23,9 @@
  * pane. The drawer row and the test follow on their own.
  */
 import type { CapabilitiesVm } from "@/lib/ipc/client";
+import { capabilitiesStore } from "@/lib/stores/capabilities";
 import type { PrimaryView } from "@/lib/stores/primary-view";
+import { presentViews, shellRegistryStore } from "@/lib/stores/shell-registry";
 
 /** The full-screen level-1 surfaces the phone stack renders. */
 export type PhoneSurface =
@@ -37,14 +39,16 @@ export type PhoneSurface =
 
 /**
  * The surface a view opens on the phone, or `null` where the phone has none
- * for it. Capability-gated where the desktop is (`sync`, `files`,
- * `notes`): absent, never a dead level, where the build cannot do the thing.
- * Files rides `sync` exactly as the desktop's nav entry does (Story 66.3,
- * AD-200): where no folder can be synced there is nothing to browse. Notes
- * rides `notes`, which since Story 66.4 is `sync` on every tier — a vault is
- * a synced folder, and the phone has the folder now. Sessions rides `sessions`,
- * which on a phone is true only while a folder there has a sessions zone (98.2,
- * `sessions_capability_of`); the Tasks view has no phone surface.
+ * for it. Gated where the desktop is (`sync`, `files`, `notes`, `sessions`),
+ * by the same fact: the view is present in the shell registry for these
+ * capabilities — absent, never a dead level, where the build cannot do the
+ * thing. Files rides `sync` exactly as the desktop's nav entry does (Story
+ * 66.3, AD-200): where no folder can be synced there is nothing to browse.
+ * Notes rides `notes`, which since Story 66.4 is `sync` on every tier — a vault
+ * is a synced folder, and the phone has the folder now. Sessions rides
+ * `sessions`, which on a phone is true only while a folder there has a
+ * sessions zone (98.2, `sessions_capability_of`); the Tasks view has no phone
+ * surface.
  */
 export function phoneSurfaceFor(
   view: PrimaryView,
@@ -52,13 +56,10 @@ export function phoneSurfaceFor(
 ): PhoneSurface | null {
   switch (view) {
     case "sync":
-      return capabilities.sync ? "sync" : null;
     case "files":
-      return capabilities.sync ? "files" : null;
     case "notes":
-      return capabilities.notes ? "notes" : null;
     case "sessions":
-      return capabilities.sessions ? "sessions" : null;
+      return present(view, capabilities) ? view : null;
     case "approval":
     case "bridges":
     case "settings":
@@ -66,6 +67,14 @@ export function phoneSurfaceFor(
     default:
       return null;
   }
+}
+
+/** Whether `view` is a present view of the shell registry for `capabilities`. */
+function present(view: PrimaryView, capabilities: CapabilitiesVm): boolean {
+  return presentViews(shellRegistryStore.getState().registry, {
+    ...capabilitiesStore.getState(),
+    capabilities,
+  }).some((entry) => entry.id === view);
 }
 
 /**

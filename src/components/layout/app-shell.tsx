@@ -1,27 +1,16 @@
 import { type MouseEvent, useCallback, useEffect, useRef } from "react";
-import { AgentsWindow } from "@/components/agents/agents-window";
-import { ApprovalPane } from "@/components/approval/approval-pane";
 import { NewChatDialog } from "@/components/chat/new-chat-dialog";
 import { CheatSheetOverlay } from "@/components/cheat-sheet/cheat-sheet-overlay";
 import { CommandPalette } from "@/components/command-palette/command-palette";
 import { ExportDialog } from "@/components/export/export-dialog";
-import { BridgesPane } from "@/components/layout/bridges-pane";
 import { ChatListPane } from "@/components/layout/chat-list-pane";
 import { ConversationPane } from "@/components/layout/conversation-pane";
 import { DetailPanel } from "@/components/layout/detail-panel";
-import { FilesPane } from "@/components/layout/files-pane";
 import { PanelStrip } from "@/components/layout/panel-strip";
 import { PhoneShell } from "@/components/layout/phone-shell";
-import { RecordingPane } from "@/components/layout/recording-pane";
-import { SettingsPane } from "@/components/layout/settings-pane";
 import { SIDEBAR_WIDTH_CLASS, SidebarPane } from "@/components/layout/sidebar-pane";
-import { SyncPane } from "@/components/layout/sync-pane";
-import { TASKS_PANEL_EMPTY_SENTENCE, TasksPane } from "@/components/layout/tasks-pane";
 import { VerifyBanner } from "@/components/layout/verify-banner";
-import { NotesPane } from "@/components/notes/notes-pane";
-import { RecordingsPane } from "@/components/recordings/recordings-pane";
 import { SearchOverlay } from "@/components/search/search-overlay";
-import { SessionsPane } from "@/components/sessions/sessions-pane";
 import { DeviceVerificationDialog } from "@/components/settings/device-verification-dialog";
 import { KeyBackupDialog } from "@/components/settings/key-backup-dialog";
 import { TranscribeAFileHost } from "@/components/transcription/transcribe-a-file";
@@ -49,12 +38,14 @@ import { useTasksShortcut } from "@/hooks/use-tasks-shortcut";
 import { useUnreadJump } from "@/hooks/use-unread-jump";
 import { useVerification } from "@/hooks/use-verification";
 import { useViewShortcuts } from "@/hooks/use-view-shortcuts";
+import { UnboundView, VIEW_PANEL_EMPTY_SENTENCES, VIEWS } from "@/lib/contributions/views";
 import { useCapabilitiesStore } from "@/lib/stores/capabilities";
 import { hydrateColumnFold } from "@/lib/stores/column-fold";
 import { useDetailStore } from "@/lib/stores/detail-ui";
 import { hydrateFilesTree } from "@/lib/stores/files-tree";
 import { hydratePanels, usePanelsStore } from "@/lib/stores/panels";
 import { usePrimaryView } from "@/lib/stores/primary-view";
+import { presentViews, useShellRegistry } from "@/lib/stores/shell-registry";
 import { hydrateSidebarFold, sidebarFoldStore, useSidebarFold } from "@/lib/stores/sidebar-fold";
 import { beginTitleBarDrag } from "@/lib/titlebar-drag";
 import { cn } from "@/lib/utils";
@@ -194,16 +185,29 @@ export function AppShell() {
   const menuFolded = useSidebarFold((s) => s.menu);
   const sidebarCollapsed = narrow || menuFolded;
   const toggleFold = useCallback(() => sidebarFoldStore.getState().toggleMenu(), []);
-  // Which primary view the shell renders. "bridges" and "approval" each replace the
-  // chat-list + conversation cluster with a full-surface pane (Story 6.1 / 7.3).
+  // Which primary view the shell renders: the present view of the shell
+  // registry whose id is the primary view, drawn by the pane `views.tsx` binds
+  // to its component (MA/AD-9). A view whose condition fails is not present, so
+  // a stale "recording" primary view on a build that cannot record shows the
+  // chat windows, never a dead pane; Chats and Archive name no component and
+  // are the chat windows themselves.
   const primaryView = usePrimaryView();
+  const capabilityState = useCapabilitiesStore((s) => s);
+  const shellRegistry = useShellRegistry((s) => s.registry);
+  const view = presentViews(shellRegistry, capabilityState).find(
+    (entry) => entry.id === primaryView && entry.component !== null,
+  );
   // Whether ANY panel is holding something (Story 59.13).
   //
-  // Read here rather than inside `PanelStrip`, because it decides whether the
-  // strip is mounted at all in the Tasks view — see that branch for why. A
-  // target of any kind counts: a file left open in the Files surface is still a
-  // document somebody asked to keep, and the strip's job does not depend on
-  // which surface filled it.
+  // It decides whether the strip is mounted at all beside a view whose
+  // document area is `beside-while-holding` (Tasks). Being a claimant —
+  // `grow shrink basis-[280px] min-w-[280px]` — is RIGHT beside Files and
+  // Sessions, where the strip IS the document area and an empty one advertises
+  // the only route to a document. It is wrong beside Tasks, which already has
+  // one (Story 59.1's detail region): mounted empty there, the strip took 628
+  // of a 1024px window and left the add form 0px wide, which a DOM probe never
+  // measured. A target of any kind counts: a file left open in the Files
+  // surface is still a document somebody asked to keep.
   const anyPanelHolds = usePanelsStore((s) => s.panels.some((panel) => panel.target !== null));
   // Detail-open lives in the lifted `detailStore` (Story 13.1) so the desktop
   // frame and the phone stack project one shared signal; the toggle-focus-return
@@ -219,20 +223,6 @@ export function AppShell() {
   // The `useCheatSheetShortcut()` hook stays wired above (rules-of-hooks); only the
   // overlay is gated, so an unmounted overlay simply cannot render.
   const nativeMenuBar = useCapabilitiesStore((s) => s.capabilities.nativeMenuBar);
-  // Screen recording is a desktop-macOS-≥13 capability (Story 16.3): the ⌘5
-  // Recording view renders only when the flag is on, so a stale "recording"
-  // primary-view can never show the pane on a platform that cannot record. The
-  // Recordings browser (Story 42.3) rides the same flag for the same reason —
-  // a browser over sessions this build cannot record is a puzzle, not a surface.
-  const recording = useCapabilitiesStore((s) => s.capabilities.recording);
-  // Folder sync needs a usable `git` (Story 32.5, AD-41): same rule, so a stale
-  // "sync" primary-view can never show the pane where sync cannot run.
-  const sync = useCapabilitiesStore((s) => s.capabilities.sync);
-  // A notes vault is a folder keeper already syncs (AD-54, FR-122): same rule, so
-  // a stale "notes" primary-view can never show the pane where no vault can exist.
-  const notes = useCapabilitiesStore((s) => s.capabilities.notes);
-  // A sessions root is the same construction (AD-107, FR-223): same rule again.
-  const sessions = useCapabilitiesStore((s) => s.capabilities.sessions);
   // Where the platform floats the window controls over the webview (desktop macOS,
   // via the macOS-only `titleBarStyle`/`hiddenTitle` keys) the app owes the window
   // its own drag region; under a real title bar the same band would be empty space
@@ -366,122 +356,7 @@ export function AppShell() {
                   disabled button whose only answer is "your window is too
                   narrow" is a worse answer than no button. */}
               <SidebarPane collapsed={sidebarCollapsed} onToggleFold={narrow ? null : toggleFold} />
-              {recording && primaryView === "recording" ? (
-                <RecordingPane />
-              ) : recording && primaryView === "recordings" ? (
-                // Story 42.3: the browser over what capture produced, gated on
-                // the SAME `recording` capability as capture itself — a stale
-                // "recordings" primary-view can never show a browser for
-                // recordings this build cannot make.
-                <RecordingsPane />
-              ) : sync && primaryView === "sync" ? (
-                <SyncPane />
-              ) : sync && primaryView === "files" ? (
-                // Story 43.8: the browser over what sync holds, gated on the
-                // SAME `sync` capability as sync itself — where no folder can be
-                // synced there is nothing for a file browser to browse.
-                //
-                // Story 45.1 puts the panel strip beside it: the tree is the
-                // browser and the strip is the document area, which is what
-                // turns "the Files pane lists a PDF it will not open" into a
-                // click. The tree already carried its own right-hand border for
-                // a neighbour it did not have.
-                <>
-                  <FilesPane />
-                  <PanelStrip />
-                </>
-              ) : notes && primaryView === "notes" ? (
-                <NotesPane />
-              ) : sessions && primaryView === "sessions" ? (
-                // Phase 7: the board over the sessions zones sync holds, gated
-                // on the same construction as notes — a stale "sessions"
-                // primary-view can never show a board this build cannot fill.
-                //
-                // The panel strip sits beside it exactly as it does beside
-                // Files (Story 45.1): the board is the browser and the strip
-                // is the document area, so opening a session's README is a
-                // click into the same editor every other surface uses
-                // (AD-109, UX-DR91).
-                <>
-                  <SessionsPane />
-                  <PanelStrip />
-                </>
-              ) : sessions && primaryView === "tasks" ? (
-                // Epic 57: the schedules, and which host runs each of them.
-                // Gated on the same construction as notes and sessions, so a
-                // stale "tasks" primary-view can never render a pane over a
-                // record this build has no database for (AD-137).
-                //
-                // # A retired refusal (Story 59.12)
-                //
-                // This comment said "no panel strip: a task is not a document,
-                // and there is nothing here to open in an editor", and it went
-                // on to concede that the refusal "is scope rather than teeth" —
-                // it refused `PanelStrip`, whose targets were files opened in
-                // the editor, and it did not refuse detail. Story 59.1 kept it
-                // and built the pane's own master/detail inside itself instead.
-                //
-                // The owner has now asked for the declined thing in as many
-                // words: he could not open a task in a tab. So the refusal is
-                // retired rather than deleted, the way this epic's own refusal
-                // of multi-select was overturned at 59.4 — a refusal whose
-                // reason has expired is worth keeping on the page, because the
-                // next reader is owed the difference between "nobody thought of
-                // it" and "it was declined, and then this changed".
-                //
-                // What makes retiring it safe, in three facts a reader can
-                // check. The target is an identity and nothing else — a task id
-                // — carrying no cached facts at all, so a panel resolves it
-                // against `sync_tasks` and says *this is no longer here* rather
-                // than drawing a task the record has lost
-                // (`keeper_core::panels`). It resolves on mount, on unfold and
-                // when the target changes, and not on a timer: `useTaskResolution`
-                // states that boundary out loud, because a panel nobody has
-                // touched holds the facts of its last read. The panel draws the
-                // pane's OWN `TaskDetail`, so there is one rendering of a task
-                // and not two that could word it differently. And the pane
-                // remains the only writer: the panel is handed `verbs={null}`,
-                // because `formSaving`, `deleting` and `running` are pane-wide
-                // precisely so that two write surfaces cannot undo each other.
-                //
-                // # What retiring it cost, and the correction (Story 59.13)
-                //
-                // The strip above was mounted unconditionally, and an EMPTY
-                // strip is still a claimant: `grow shrink basis-[280px]
-                // min-w-[280px]`. Measured in a real browser at three widths, it
-                // took 628 of 1024, 702 of 1280 and 837 of 1550 to render one
-                // sentence advertising a gesture — and the Tasks pane's detail
-                // region, which had no floor of its own, was left 28, 102 and
-                // 237px. The add form draws in that region, so at 1024 it was
-                // 0px wide with its controls at 22px, and the owner could not
-                // create a task. Story 59.12 was verified with a DOM probe that
-                // never measured a box, and jsdom lays nothing out, so nothing
-                // caught it.
-                //
-                // Being a claimant is RIGHT for the Files, Sessions and Notes
-                // surfaces: there the strip IS the document area, and an empty
-                // one advertises the only route to a document at all. It is
-                // wrong here alone, because this surface already has a document
-                // area — Story 59.1's detail region — so an empty strip beside
-                // it is a second host for a rendering that has one, claiming the
-                // window to say so. Hence the condition rather than a change to
-                // `PanelStrip`: in this view the strip is mounted only while
-                // some panel holds a target. The gesture is advertised by
-                // `TASKS_OPEN_BESIDE_HINT` under the drawn task instead, where a
-                // reader can act on it before ever having opened a panel.
-                <>
-                  <TasksPane />
-                  {anyPanelHolds && <PanelStrip emptySentence={TASKS_PANEL_EMPTY_SENTENCE} />}
-                </>
-              ) : primaryView === "agents" ? (
-                <AgentsWindow />
-              ) : primaryView === "bridges" ? (
-                <BridgesPane />
-              ) : primaryView === "approval" ? (
-                <ApprovalPane />
-              ) : primaryView === "settings" ? (
-                <SettingsPane />
-              ) : (
+              {view === undefined ? (
                 <>
                   <ChatListPane />
                   <ConversationPane
@@ -490,6 +365,19 @@ export function AppShell() {
                     toggleRef={toggleRef}
                   />
                   {detailOpen && !detailFloating && <DetailPanel />}
+                </>
+              ) : (
+                // Always `[view, strip?]`, siblings in one fragment: React
+                // keeps the one `PanelStrip` at the same position, so a note
+                // open in a panel keeps its editor across Files ⇄ Sessions ⇄
+                // Tasks (Story 45.1, AD-109). Never a per-view wrapper holding
+                // the strip — that would remount it on every switch.
+                <>
+                  {viewPane(view.component)}
+                  {(view.documentArea === "beside" ||
+                    (view.documentArea === "beside-while-holding" && anyPanelHolds)) && (
+                    <PanelStrip emptySentence={VIEW_PANEL_EMPTY_SENTENCES[view.id]} />
+                  )}
                 </>
               )}
             </>
@@ -518,4 +406,15 @@ export function AppShell() {
       )}
     </TooltipProvider>
   );
+}
+
+/**
+ * The pane `views.tsx` binds to a view's component; an unbound one says so in
+ * one sentence and is logged once. The pane's type is the bound component
+ * itself, so React keeps or replaces it exactly as it did a hand-written
+ * element in the same position.
+ */
+function viewPane(component: string | null) {
+  const Pane = component === null ? undefined : VIEWS[component];
+  return Pane === undefined ? <UnboundView component={component ?? ""} /> : <Pane />;
 }

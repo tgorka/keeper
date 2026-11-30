@@ -24,11 +24,24 @@ import { useSessionRestore } from "@/hooks/use-session-restore";
 import { useTelemetryReadiness } from "@/hooks/use-telemetry";
 import { useWebviewGuard } from "@/hooks/use-webview-guard";
 import { logFailure } from "@/lib/failure";
-import { encryptionPosture, firstRunSetupSkippedGet, telemetryStudyStop } from "@/lib/ipc/client";
+import {
+  encryptionPosture,
+  firstRunSetupSkippedGet,
+  shellRegistry,
+  telemetryStudyStop,
+} from "@/lib/ipc/client";
 import { useAccountsStore } from "@/lib/stores/accounts";
 import { useAddAccountStore } from "@/lib/stores/add-account";
 import { useFailureNotices } from "@/lib/stores/failure-notices";
+import { shellRegistryStore, useShellRegistry } from "@/lib/stores/shell-registry";
 import { useWizardStore, wizardStore } from "@/lib/stores/wizard";
+
+/**
+ * What the window says, in place of the shell, when the shell registry could
+ * not be read (story 124.2, R381): never an empty or partial shell.
+ */
+export const SHELL_REGISTRY_FAILED_SENTENCE =
+  "Keeper could not load its interface. Quit and reopen keeper; the log has the details.";
 
 /**
  * How long the boot waits for the stored "don't open setup when keeper starts"
@@ -58,6 +71,24 @@ function App() {
   // (Story 12.2). Fire-and-forget: a failure keeps the safe default (every
   // optional surface absent) and never blocks boot.
   useCapabilitiesHydrate();
+  // What the modules this binary composes add to the interface (story 124.2):
+  // fetched once per document, beside the restore and the handshake, and the
+  // shell mounts only once it has answered — behind the splash that already
+  // waits on IPC — so its first frame is today's first frame. A failure is
+  // logged once and said in place of the shell.
+  useEffect(() => {
+    if (shellRegistryStore.getState().registry !== null) {
+      return;
+    }
+    void shellRegistry()
+      .then((vm) => shellRegistryStore.getState().applyRegistry(vm))
+      .catch((raw: unknown) => {
+        logFailure("app.shellRegistry")(raw);
+        shellRegistryStore.getState().failRegistry();
+      });
+  }, []);
+  const registryAnswered = useShellRegistry((s) => s.registry !== null || s.failed);
+  const registryFailed = useShellRegistry((s) => s.registry === null && s.failed);
   // Subscribe once to the coarse notification-navigate seam (Story 10.4, Option B):
   // a notification click summons the app and lands it on the Inbox (message) or the
   // Bridges view (bridge alert). Coarse only — no exact-message deep landing in MVP.
@@ -163,7 +194,9 @@ function App() {
   // still be holding the splash belongs in this condition — including the
   // first-run skip answer above, which holds it on a zero-account boot.
   useTelemetryReadiness(
-    hydrated && (hasAccount || (postureChosen !== undefined && setupSkipped !== undefined)),
+    hydrated &&
+      registryAnswered &&
+      (hasAccount || (postureChosen !== undefined && setupSkipped !== undefined)),
   );
   useEffect(() => {
     let cancelled = false;
@@ -282,18 +315,19 @@ function App() {
   );
 
   function renderContent() {
+    const splash = (
+      <div
+        role="status"
+        aria-label="Loading keeper"
+        className="flex h-dvh items-center justify-center bg-background text-foreground"
+      >
+        <span className="sr-only">Loading keeper</span>
+      </div>
+    );
     // Hold a minimal accessible splash until the restore attempt completes, so a
     // restorable user never flashes the login screen (no login-flash).
     if (!hydrated) {
-      return (
-        <div
-          role="status"
-          aria-label="Loading keeper"
-          className="flex h-dvh items-center justify-center bg-background text-foreground"
-        >
-          <span className="sr-only">Loading keeper</span>
-        </div>
-      );
+      return splash;
     }
 
     // The first-run wizard's `active` flag takes precedence over the `hasAccount`
@@ -315,15 +349,7 @@ function App() {
       // `firstRunAtBoot === false` says so — so signing out of the last Account
       // lands on the login screen without a detour through the splash.
       if (postureChosen === undefined || (firstRunAtBoot !== false && setupSkipped === undefined)) {
-        return (
-          <div
-            role="status"
-            aria-label="Loading keeper"
-            className="flex h-dvh items-center justify-center bg-background text-foreground"
-          >
-            <span className="sr-only">Loading keeper</span>
-          </div>
-        );
+        return splash;
       }
       if (postureChosen === null) {
         return <AtRestEncryptionChoice onResolved={() => setPostureChosen(false)} />;
@@ -342,6 +368,23 @@ function App() {
       }
       // Fall through to the shell path below (empty inbox + reachable add-account
       // overlay).
+    }
+
+    // The shell is drawn from the registry, so it waits for it behind the same
+    // splash; a registry that could not be read is said, never drawn as an
+    // empty or partial shell (R381).
+    if (registryFailed) {
+      return (
+        <div
+          role="alert"
+          className="flex h-dvh items-center justify-center bg-background p-6 text-center text-foreground text-sm"
+        >
+          {SHELL_REGISTRY_FAILED_SENTENCE}
+        </div>
+      );
+    }
+    if (!registryAnswered) {
+      return splash;
     }
 
     return (
