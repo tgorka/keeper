@@ -9,12 +9,15 @@ use std::path::Path;
 use std::sync::{Mutex, PoisonError};
 use std::thread;
 
-use keeper_ports::Source;
-use keeper_settings_api::record::Device;
+use keeper_ports::{Source, Unit};
+use keeper_settings_api::record::{parse_key, Device, RecordKey};
 
 use crate::device::{bind, BoundDevice, ThisDevice};
-use crate::records::{Applied, Written};
+use crate::records::{Applied, Written, VALUES};
 use crate::{Settings, SettingsError, Table, Translate};
+
+/// The scope variable of the person's settings rows.
+const OWNER_VARIABLE: &str = "settings_owner";
 
 static CHANGES: Mutex<()> = Mutex::new(());
 
@@ -121,19 +124,61 @@ pub fn write_changed(
 
 /// Bind this device to its `settings_devices` record and open a linked [`Settings`] writer.
 ///
+/// The person's settings rows reach a replica only under their
+/// `settings_owner` unit (keeper `syncular/` *Settings*, subscription
+/// `settingsOwn`), so this subscribes it first (again is a no-op; the
+/// replica keeps it). Until the server granted it, its first pull done,
+/// nothing binds: the device records are not here yet, so a reinstall would
+/// mint a record rather than adopt its own. `None` then; the next sync binds.
+///
 /// The id the record holds is used, never `this.device_id`, so a reinstall adopts its old record
 /// and its id.
 ///
 /// # Errors
 ///
-/// Returns an error if binding the device record fails.
+/// Returns an error if subscribing, reading the grant or binding the device record fails.
 pub fn link(
     source: Source,
     this: &ThisDevice,
     now_ms: i64,
-) -> Result<(Settings, BoundDevice), SettingsError> {
+) -> Result<Option<(Settings, BoundDevice)>, SettingsError> {
+    source
+        .replica
+        .subscribe(Unit::of(OWNER_VARIABLE, &source.actor))?;
+    let granted = source.replica.granted(VALUES, OWNER_VARIABLE)?;
+    if !granted.contains(&source.actor) {
+        return Ok(None);
+    }
     let bound = bind(&source, this, now_ms)?;
-    Ok((Settings::linked(source, bound.device_id.clone()), bound))
+    Ok(Some((
+        Settings::linked(source, bound.device_id.clone()),
+        bound,
+    )))
+}
+
+/// This device's drive-role records (`roles:drive:<reference>`) as
+/// `(reference, value)`, the value being its `[[drive]]` table in JSON —
+/// what a moved install restores its drives from (H2).
+///
+/// # Errors
+///
+/// Returns an error if reading the records fails.
+pub fn device_roles(settings: &Settings) -> Result<Vec<(String, String)>, SettingsError> {
+    let Some(me) = settings.me() else {
+        return Ok(Vec::new());
+    };
+    let mut roles = Vec::new();
+    for record in settings.records()? {
+        if !matches!(&record.device, Device::Device(id) if *id == me.device_id) {
+            continue;
+        }
+        if let Ok(RecordKey::DriveRoles(reference)) = parse_key(&record.key) {
+            if let Some(value) = settings.value_of(&record)? {
+                roles.push((reference, value));
+            }
+        }
+    }
+    Ok(roles)
 }
 
 /// Write locally noted changes, reconcile records, and apply remote settings to `table`.

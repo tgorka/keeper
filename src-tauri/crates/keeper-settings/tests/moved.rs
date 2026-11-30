@@ -15,10 +15,11 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use keeper_ports::Replica;
-use keeper_settings::device::{self, ThisDevice};
+use keeper_ports::{Replica, Source};
+use keeper_settings::device::{self, BoundDevice, ThisDevice};
 use keeper_settings::move_once::{self, Input, Records};
 use keeper_settings::records::{Settings, Written, VALUES};
 use keeper_settings::{bridge, moved, restore, Table, Verbatim};
@@ -80,11 +81,31 @@ fn this(install: &str, name: &str, machine: Option<&str>) -> ThisDevice {
     }
 }
 
+/// Link `source` as the shell does on every sync: the first link only
+/// subscribes the person's `settings_owner` unit and binds nothing (the
+/// device records are not pulled yet); once a pull granted it, it binds.
+fn link_after_pull(
+    source: Source,
+    replica: &HubReplica,
+    this: &ThisDevice,
+    now_ms: i64,
+) -> (Settings, BoundDevice) {
+    assert!(
+        moved::link(source.clone(), this, now_ms)
+            .expect("subscribe")
+            .is_none(),
+        "nothing binds before the unit's first pull"
+    );
+    replica.sync_now();
+    moved::link(source, this, now_ms)
+        .expect("bind this device")
+        .expect("the unit is granted after its first pull")
+}
+
 /// One install linked to the hub as `client`, bound to its device record.
 fn linked(hub: &Hub, client: &str, this: &ThisDevice) -> (Settings, String, Arc<HubReplica>) {
     let (source, replica) = hub.source("ana", "ana", client);
-    replica.sync_now();
-    let (settings, bound) = moved::link(source, this, 1_000).expect("bind this device");
+    let (settings, bound) = link_after_pull(source, &replica, this, 1_000);
     (settings, bound.device_id, replica)
 }
 
@@ -182,13 +203,12 @@ fn a_reinstall_writes_under_the_record_it_adopted_not_its_new_installs_id() {
 
     // A reinstall on the same machine: a new client and a new sync.db id.
     let (source, replica) = hub.source("ana", "ana", "mac.2");
-    replica.sync_now();
-    let (settings, bound) = moved::link(
+    let (settings, bound) = link_after_pull(
         source,
+        &replica,
         &this("01JMACREINSTALL00000000000", "mac", Some(MACHINE)),
         5_000,
-    )
-    .expect("bind the reinstall");
+    );
     assert_eq!(
         bound.device_id, old_id,
         "the old record and its id are adopted"
@@ -364,8 +384,7 @@ fn an_install_without_sync_db_mints_one_id_binds_it_and_moves() {
         ..phone
     };
     let (source, replica) = hub.source("ana", "ana", "phone.1");
-    replica.sync_now();
-    let (_, bound) = moved::link(source, &again, 9_000).expect("bind again");
+    let (_, bound) = link_after_pull(source, &replica, &again, 9_000);
     assert_eq!(bound.device_id, id);
     assert!(!bound.created);
 }
@@ -469,18 +488,126 @@ fn without_a_base_the_bridge_takes_the_repository_as_its_base_and_writes_nothing
     );
     assert_eq!(
         base,
-        bridge::seed(repo.path(), "tg", &travel).expect("seed")
+        Some(bridge::seed(repo.path(), "tg", &travel).expect("seed"))
     );
 
     // From that base, only a later repository change is bridged.
-    let (report, _) = bridge::step(
-        repo.path(),
-        "tg",
-        &inventory,
-        &travel,
-        Some(base),
-        &mut sink,
-    )
-    .expect("step");
+    let (report, _) =
+        bridge::step(repo.path(), "tg", &inventory, &travel, base, &mut sink).expect("step");
     assert!(report.written.is_empty());
+}
+
+/// Fix round 2, H1: the person's settings rows reach a replica only under
+/// their `settings_owner` unit, which linking subscribes. A moved device
+/// then receives another device's record; a replica that never linked is
+/// served none.
+#[test]
+fn a_moved_device_receives_another_devices_record_through_its_settings_owner_unit() {
+    let hub = Hub::checking_settings();
+    let (mac, _, mac_replica) = linked(
+        &hub,
+        "mac.1",
+        &this("01JMACINSTALL0000000000000", "mac", Some(MACHINE)),
+    );
+    mac.write(&Device::Person, "recording.codec", Some("hevc"), 1_000)
+        .expect("mac writes");
+    mac_replica.sync_now();
+
+    let mut phone = this("01JPHONEINSTALL00000000000", "phone", None);
+    phone.class = "mobile".to_owned();
+    let (phone, _, _) = linked(&hub, "phone.1", &phone);
+    let table = Observed::default();
+    moved::sync(&phone, &table, &Verbatim, ACCOUNT, 2_000).expect("phone syncs");
+    assert_eq!(table.get("recording.codec").as_deref(), Some("hevc"));
+    let names: Vec<String> = {
+        let source = phone.source().expect("linked");
+        device::devices(source.replica.as_ref(), &source.actor)
+            .expect("devices")
+            .into_iter()
+            .map(|row| row.name)
+            .collect()
+    };
+    assert_eq!(names.len(), 2, "both device records reached the phone");
+
+    let (source, replica) = hub.source("ana", "ana", "unlinked.1");
+    replica.sync_now();
+    let unlinked = Settings::linked(source, "01JUNLINKED000000000000000".to_owned());
+    assert!(unlinked.records().expect("records").is_empty());
+}
+
+/// The device's table while the person edits `key` again during its
+/// record write: the write reads the old value (the second read of `key`),
+/// and the row holds `edit` from then on.
+struct EditedDuringWrite {
+    table: Observed,
+    key: &'static str,
+    edit: &'static str,
+    reads: AtomicUsize,
+}
+
+impl Table for EditedDuringWrite {
+    fn get(&self, key: &str) -> Option<String> {
+        let value = self.table.get(key);
+        if key == self.key && self.reads.fetch_add(1, Ordering::SeqCst) == 1 {
+            self.table
+                .set(self.key, self.edit)
+                .expect("the person's edit");
+        }
+        value
+    }
+
+    fn set(&self, key: &str, value: &str) -> Result<(), String> {
+        self.table.set(key, value)
+    }
+
+    fn set_applied(&self, key: &str, value: &str) -> Result<(), String> {
+        self.table.set_applied(key, value)
+    }
+
+    fn remove(&self, key: &str) -> Result<(), String> {
+        self.table.remove(key)
+    }
+
+    fn rows(&self) -> BTreeMap<String, String> {
+        self.table.rows()
+    }
+}
+
+/// Fix round 2, M2: a change edited again while its record is written
+/// stays noted, so the edit is written too, not forgotten with the value
+/// before it.
+#[test]
+fn a_setting_edited_again_while_its_record_is_written_stays_noted() {
+    let hub = Hub::new();
+    let (settings, _, replica) = linked(
+        &hub,
+        "mac.1",
+        &this("01JMACINSTALL0000000000000", "mac", Some(MACHINE)),
+    );
+    let table = EditedDuringWrite {
+        table: Observed::default(),
+        key: "recording.codec",
+        edit: "aac",
+        reads: AtomicUsize::new(0),
+    };
+    table.table.set("recording.codec", "hevc").expect("change");
+
+    moved::write_changed(&settings, &table, &Verbatim, ACCOUNT, 1_000).expect("write");
+    replica.sync_now();
+    assert_eq!(
+        server_value(&hub, "*/recording.codec").as_deref(),
+        Some("hevc")
+    );
+    assert!(
+        moved::changed(&table, ACCOUNT).contains("recording.codec"),
+        "the edit made during the write is still noted"
+    );
+
+    moved::write_changed(&settings, &table, &Verbatim, ACCOUNT, 2_000).expect("write again");
+    replica.sync_now();
+    assert_eq!(
+        server_value(&hub, "*/recording.codec").as_deref(),
+        Some("aac")
+    );
+    assert!(moved::changed(&table, ACCOUNT).is_empty());
 }

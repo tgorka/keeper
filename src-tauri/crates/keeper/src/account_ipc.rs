@@ -1404,6 +1404,7 @@ async fn converge(
                         if let Err(error) = registry::forget_account_state(&data_dir, &d.id) {
                             tracing::warn!(%error, "account: the previous person's state stayed");
                         }
+                        crate::account_move::forget(&data_dir, &d.id);
                     }
                     // Core drops a forge item that belonged to another person.
                     let forge_connected = session::forge_connected(platform.as_ref(), &d);
@@ -1720,6 +1721,24 @@ async fn converge(
                 inner.moved = moved_facts;
             }
         });
+        // This install restores itself from what waits — its first
+        // restore was kept there at its move (H2) — and retries what is
+        // still missing, on every sync, as step 6b does before the move.
+        if let Some(mine) = &mine {
+            match registry::get_account_restored(&data_dir, &d.id) {
+                Ok(restored) => {
+                    let pending = registry::get_account_restore_pending(&data_dir, &d.id)
+                        .inspect_err(|error| {
+                            tracing::warn!(%error, "account: what waits to be restored does not read");
+                        })
+                        .ok();
+                    restore(&platform, &data_dir, &d.id, mine, restored, pending, None).await;
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "account: whether this install restored does not read");
+                }
+            }
+        }
     }
 
     // 6. Publish what is missing for this person and this device —
@@ -2621,7 +2640,16 @@ async fn sync_settings(
     // time with the tip's own file, then what still waits on every sync.
     if landed {
         if let Some(planned_device) = planned.device_state {
-            restore(&platform, &data_dir, &input, planned_device.tip).await;
+            restore(
+                &platform,
+                &data_dir,
+                &input.descriptor.id,
+                &input.mine,
+                input.restored,
+                input.pending.clone(),
+                planned_device.tip,
+            )
+            .await;
         }
     }
     problem
@@ -2634,19 +2662,23 @@ async fn sync_settings(
 /// overwrites the file, so a drive the person later deletes stays deleted.
 ///
 /// Nothing runs while this device's drives or what waits cannot be read:
-/// the plan would take every drive for missing.
+/// the plan would take every drive for missing. A moved device runs it with
+/// no tip: its first restore waits in `pending` since its move (story 121.2).
 async fn restore(
     platform: &Arc<dyn Platform>,
     data_dir: &Path,
-    input: &SettingsInput,
+    account_id: &str,
+    mine: &account_settings::Mine,
+    restored: bool,
+    pending: Option<RestorePending>,
     tip: Option<DeviceStateFile>,
 ) {
-    let (Some(mut pending), true) = (input.pending.clone(), input.mine.catalog.drives_known) else {
+    let (Some(mut pending), true) = (pending, mine.catalog.drives_known) else {
         return;
     };
-    let account_id = input.descriptor.id.clone();
-    let first = !input.restored;
-    let catalog = &input.mine.catalog;
+    let account_id = account_id.to_owned();
+    let first = !restored;
+    let catalog = &mine.catalog;
     let plan = tip.as_ref().filter(|_| first).map(|file| {
         let drives: Vec<_> = catalog
             .drives
@@ -2656,18 +2688,12 @@ async fn restore(
             })
             .collect();
         let providers: Vec<_> = catalog.providers.iter().map(|(_, p)| p.clone()).collect();
-        let matrix: Vec<String> = input
-            .mine
-            .matrix
-            .iter()
-            .map(|m| m.user_id.clone())
-            .collect();
+        let matrix: Vec<String> = mine.matrix.iter().map(|m| m.user_id.clone()).collect();
         device_state::restore_plan(file, &drives, &providers, &matrix)
     });
     // A Matrix account signed in here since is no longer waiting.
     pending.matrix.retain(|waiting| {
-        !input
-            .mine
+        !mine
             .matrix
             .iter()
             .any(|m| m.user_id.trim() == waiting.user_id.trim())

@@ -31,6 +31,38 @@ fn id_of<'a>(table: &str, values: &'a Map<String, Value>) -> Option<&'a str> {
     values.get(key_column(table)).and_then(Value::as_str)
 }
 
+/// The tables a unit scopes, as `(table, variable, column)`: keeper's
+/// `syncular/syncular.json` serves `settings_values` and `settings_devices`
+/// only to a replica holding the `settings_owner` unit of the row's owner, as
+/// syncular's pull does. Every other table reaches every replica.
+const SCOPED: &[(&str, &str, &str)] = &[
+    ("settings_values", "settings_owner", "owner_actor"),
+    ("settings_devices", "settings_owner", "owner_actor"),
+];
+
+fn scope_of(table: &str) -> Option<(&'static str, &'static str)> {
+    SCOPED
+        .iter()
+        .find_map(|&(name, variable, column)| (name == table).then_some((variable, column)))
+}
+
+/// Whether a pull brings `row` of `table` to a replica holding `units`.
+fn visible(
+    units: &BTreeSet<BTreeMap<String, String>>,
+    table: &str,
+    row: &Map<String, Value>,
+) -> bool {
+    let Some((variable, column)) = scope_of(table) else {
+        return true;
+    };
+    let Some(owner) = row.get(column).and_then(Value::as_str) else {
+        return false;
+    };
+    units
+        .iter()
+        .any(|scopes| scopes.get(variable).is_some_and(|value| value == owner))
+}
+
 #[derive(Default)]
 struct Server {
     rows: BTreeMap<(String, String), (Map<String, Value>, i64)>,
@@ -87,6 +119,8 @@ impl Hub {
             cached_blobs: BTreeMap::new(),
             queued_blobs: BTreeSet::new(),
             commit_seq: 0,
+            units: BTreeSet::new(),
+            granted: BTreeSet::new(),
         };
         let (watch_tx, _) = watch::channel(local.snapshot());
         Arc::new(HubReplica {
@@ -107,6 +141,26 @@ impl Hub {
             actor: actor.to_owned(),
             client: client.to_owned(),
         };
+        (source, replica)
+    }
+
+    /// [`Hub::source`] for a device that already holds `actor`'s
+    /// `settings_owner` unit (as linking subscribes it): its pulls bring the
+    /// person's settings rows. A bare [`Hub::source`] holds no unit and is
+    /// served none of them.
+    pub fn owner_source(
+        &self,
+        database: &str,
+        actor: &str,
+        client: &str,
+    ) -> (Source, Arc<HubReplica>) {
+        let (source, replica) = self.source(database, actor, client);
+        let mut local = replica.local.lock().unwrap_or_else(PoisonError::into_inner);
+        local.units.insert(BTreeMap::from([(
+            "settings_owner".to_owned(),
+            actor.to_owned(),
+        )]));
+        drop(local);
         (source, replica)
     }
 
@@ -151,6 +205,10 @@ struct Local {
     cached_blobs: BTreeMap<String, Vec<u8>>,
     queued_blobs: BTreeSet<String>,
     commit_seq: u64,
+    /// Every unit this replica asked for ([`Replica::subscribe`]).
+    units: BTreeSet<BTreeMap<String, String>>,
+    /// The units its last pull covered: what [`Replica::granted`] answers.
+    granted: BTreeSet<BTreeMap<String, String>>,
 }
 
 impl Local {
@@ -451,7 +509,9 @@ impl Replica for HubReplica {
         Ok((self.query(sql, params)?, Vec::new()))
     }
 
-    fn subscribe(&self, _unit: Unit) -> Result<(), ReplicaError> {
+    fn subscribe(&self, unit: Unit) -> Result<(), ReplicaError> {
+        let mut local = self.local.lock().unwrap_or_else(PoisonError::into_inner);
+        local.units.insert(unit.scopes);
         Ok(())
     }
 
@@ -593,8 +653,19 @@ impl Replica for HubReplica {
         Ok(commits)
     }
 
-    fn granted(&self, _table: &str, _variable: &str) -> Result<Vec<String>, ReplicaError> {
-        Ok(Vec::new())
+    fn granted(&self, table: &str, variable: &str) -> Result<Vec<String>, ReplicaError> {
+        if !matches!(scope_of(table), Some((scoped, _)) if scoped == variable) {
+            return Ok(Vec::new());
+        }
+        let local = self.local.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut values: Vec<String> = local
+            .granted
+            .iter()
+            .filter_map(|scopes| scopes.get(variable).cloned())
+            .collect();
+        values.sort();
+        values.dedup();
+        Ok(values)
     }
 
     fn revoked_units(&self, _base: &WindowBase) -> Result<Vec<String>, ReplicaError> {
@@ -745,7 +816,16 @@ impl Replica for HubReplica {
                 }
             }
 
-            local.pulled = server.rows.clone();
+            // A pull brings a scoped table's row only under a unit this
+            // replica holds; a unit asked for is granted by its first pull.
+            let pulled = server
+                .rows
+                .iter()
+                .filter(|((table, _), (row, _))| visible(&local.units, table, row))
+                .map(|(key, row)| (key.clone(), row.clone()))
+                .collect();
+            local.pulled = pulled;
+            local.granted = local.units.clone();
             drop(server);
             local.directory += 1;
             local.snapshot()
@@ -900,5 +980,50 @@ mod tests {
         assert_eq!(rows_b[0].get("title"), Some(&json!("resolved")));
         assert_eq!(rows_b[0].get("version"), Some(&json!(3)));
         assert!(must(b.refused_commits("notes")).is_empty());
+    }
+
+    #[test]
+    fn a_scoped_row_reaches_only_a_replica_holding_its_unit() {
+        let hub = Hub::new();
+        let a = hub.replica("a");
+        let b = hub.replica("b");
+        let c = hub.replica("c");
+        must(a.subscribe(Unit::of("settings_owner", "ana")));
+        must(c.subscribe(Unit::of("settings_owner", "bob")));
+
+        must(a.mutate(vec![RowOp::Upsert {
+            table: "settings_values".to_owned(),
+            values: Map::from_iter([
+                ("id".to_owned(), json!("*/k")),
+                ("owner_actor".to_owned(), json!("ana")),
+                ("value".to_owned(), json!("v")),
+            ]),
+            base_version: None,
+        }]));
+        must(a.mutate(vec![RowOp::Upsert {
+            table: "notes".to_owned(),
+            values: note_row("n1", "unscoped"),
+            base_version: None,
+        }]));
+        a.sync_now();
+        b.sync_now();
+        c.sync_now();
+
+        assert_eq!(must(a.query("SELECT * FROM settings_values", &[])).len(), 1);
+        assert!(must(b.query("SELECT * FROM settings_values", &[])).is_empty());
+        assert!(must(c.query("SELECT * FROM settings_values", &[])).is_empty());
+        assert_eq!(must(b.query("SELECT * FROM notes", &[])).len(), 1);
+
+        assert_eq!(
+            must(a.granted("settings_values", "settings_owner")),
+            vec!["ana"]
+        );
+        assert!(must(b.granted("settings_values", "settings_owner")).is_empty());
+        let fresh = hub.replica("fresh");
+        must(fresh.subscribe(Unit::of("settings_owner", "ana")));
+        assert!(
+            must(fresh.granted("settings_values", "settings_owner")).is_empty(),
+            "a unit is granted by its first pull, not by asking"
+        );
     }
 }

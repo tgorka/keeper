@@ -66,7 +66,7 @@ fn dev_as(
     device_id: &str,
     table: MemTable,
 ) -> Dev {
-    let (src, replica) = hub.source(database, actor, client);
+    let (src, replica) = hub.owner_source(database, actor, client);
     let settings = Settings::linked(src, device_id.to_owned());
     Dev {
         replica,
@@ -158,7 +158,7 @@ fn server_value(hub: &Hub, id: &str) -> Option<String> {
 fn a_reinstall_adopts_its_record_by_fingerprint_and_restores_once() {
     let hub = Hub::new();
 
-    let (src1, rep1) = hub.source("ana", "ana", "mac.1");
+    let (src1, rep1) = hub.owner_source("ana", "ana", "mac.1");
     sync_now(&rep1);
     let b1 = bind(&src1, &mac_device("01MAC", "hesperia", Some("fp1")), 1_000).expect("bind mac.1");
     assert!(b1.created);
@@ -206,7 +206,7 @@ fn a_reinstall_adopts_its_record_by_fingerprint_and_restores_once() {
         .expect("write pin");
     round(&[&d1]);
 
-    let (src2, rep2) = hub.source("ana", "ana", "mac.2");
+    let (src2, rep2) = hub.owner_source("ana", "ana", "mac.2");
     sync_now(&rep2);
     let b2 = bind(&src2, &mac_device("01NEW", "hesperia", Some("fp1")), 2_000).expect("bind mac.2");
     assert_eq!(b2.device_id, "01MAC");
@@ -265,14 +265,14 @@ fn a_reinstall_adopts_its_record_by_fingerprint_and_restores_once() {
 fn a_second_mac_with_the_same_host_name_gets_its_own_record() {
     let hub = Hub::new();
 
-    let (src1, rep1) = hub.source("ana", "ana", "mac.1");
+    let (src1, rep1) = hub.owner_source("ana", "ana", "mac.1");
     sync_now(&rep1);
     let b1 = bind(&src1, &mac_device("01MAC", "hesperia", Some("fp1")), 1_000).expect("bind mac.1");
     assert!(b1.created);
     assert_eq!(b1.device_id, "01MAC");
     sync_now(&rep1);
 
-    let (src2, rep2) = hub.source("ana", "ana", "mac.2");
+    let (src2, rep2) = hub.owner_source("ana", "ana", "mac.2");
     sync_now(&rep2);
     let b2 = bind(&src2, &mac_device("02MAC", "hesperia", Some("fp2")), 2_000).expect("bind mac.2");
     assert!(b2.created);
@@ -304,14 +304,14 @@ fn a_second_mac_with_the_same_host_name_gets_its_own_record() {
 fn a_copied_device_id_on_another_mac_is_refused_and_never_bound() {
     let hub = Hub::new();
 
-    let (src1, rep1) = hub.source("ana", "ana", "mac.1");
+    let (src1, rep1) = hub.owner_source("ana", "ana", "mac.1");
     sync_now(&rep1);
     bind(&src1, &mac_device("01MAC", "hesperia", Some("fp1")), 1_000).expect("bind mac.1");
     sync_now(&rep1);
 
     // Migration Assistant copied `sync.db`: the second Mac has the first's
     // id and host name, and another machine fingerprint.
-    let (src2, rep2) = hub.source("ana", "ana", "mac.2");
+    let (src2, rep2) = hub.owner_source("ana", "ana", "mac.2");
     sync_now(&rep2);
     let refused = bind(&src2, &mac_device("01MAC", "hesperia", Some("fp2")), 2_000);
     assert!(matches!(
@@ -333,13 +333,13 @@ fn a_copied_device_id_on_another_mac_is_refused_and_never_bound() {
 fn the_same_mac_after_a_rename_adopts_its_record_and_the_name_follows() {
     let hub = Hub::new();
 
-    let (src1, rep1) = hub.source("ana", "ana", "mac.1");
+    let (src1, rep1) = hub.owner_source("ana", "ana", "mac.1");
     sync_now(&rep1);
     let b1 = bind(&src1, &mac_device("01MAC", "hesperia", Some("fp1")), 1_000).expect("bind mac.1");
     assert!(b1.created);
     sync_now(&rep1);
 
-    let (src2, rep2) = hub.source("ana", "ana", "mac.2");
+    let (src2, rep2) = hub.owner_source("ana", "ana", "mac.2");
     sync_now(&rep2);
     let b2 = bind(
         &src2,
@@ -364,7 +364,7 @@ fn the_same_mac_after_a_rename_adopts_its_record_and_the_name_follows() {
 fn a_restore_offers_listening_and_never_turns_it_on() {
     let hub = Hub::new();
 
-    let (src1, rep1) = hub.source("ana", "ana", "mac.1");
+    let (src1, rep1) = hub.owner_source("ana", "ana", "mac.1");
     sync_now(&rep1);
     let b1 = bind(&src1, &mac_device("01MAC", "hesperia", Some("fp1")), 1_000).expect("bind mac.1");
     let d1 = Dev {
@@ -382,7 +382,7 @@ fn a_restore_offers_listening_and_never_turns_it_on() {
         .expect("write wake_enabled");
     round(&[&d1]);
 
-    let (src2, rep2) = hub.source("ana", "ana", "mac.2");
+    let (src2, rep2) = hub.owner_source("ana", "ana", "mac.2");
     sync_now(&rep2);
     let b2 = bind(&src2, &mac_device("01NEW", "hesperia", Some("fp1")), 2_000).expect("bind mac.2");
     assert_eq!(b2.device_id, "01MAC");
@@ -400,7 +400,7 @@ fn a_restore_offers_listening_and_never_turns_it_on() {
 fn a_second_install_restores_again_because_the_marker_is_device_local() {
     let hub = Hub::new();
 
-    let (src1, rep1) = hub.source("ana", "ana", "mac.1");
+    let (src1, rep1) = hub.owner_source("ana", "ana", "mac.1");
     sync_now(&rep1);
     let b1 = bind(&src1, &mac_device("01MAC", "hesperia", Some("fp1")), 1_000).expect("bind mac.1");
     let d1 = Dev {
@@ -421,7 +421,7 @@ fn a_second_install_restores_again_because_the_marker_is_device_local() {
         .expect("write locale");
     round(&[&d1]);
 
-    let (src2, rep2) = hub.source("ana", "ana", "mac.2");
+    let (src2, rep2) = hub.owner_source("ana", "ana", "mac.2");
     sync_now(&rep2);
     let b2 =
         bind(&src2, &mac_device("01NEW1", "hesperia", Some("fp1")), 2_000).expect("bind mac.2");
@@ -435,7 +435,7 @@ fn a_second_install_restores_again_because_the_marker_is_device_local() {
     assert_eq!(table2.get("voice.locale").as_deref(), Some("pl"));
     sync_now(&rep2);
 
-    let (src3, rep3) = hub.source("ana", "ana", "mac.3");
+    let (src3, rep3) = hub.owner_source("ana", "ana", "mac.3");
     sync_now(&rep3);
     let b3 =
         bind(&src3, &mac_device("01NEW2", "hesperia", Some("fp1")), 3_000).expect("bind mac.3");

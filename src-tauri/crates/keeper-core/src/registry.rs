@@ -2466,7 +2466,7 @@ pub fn notes_read_mark_set(data_dir: &Path, note_id: &str, rev: &str) -> Result<
 
 /// Remove a settings row. Idempotent: an absent key is not an error. The
 /// observer hears it exactly as it hears [`set_setting`].
-fn delete_setting(data_dir: &Path, key: &str) -> Result<(), CoreError> {
+pub fn delete_setting(data_dir: &Path, key: &str) -> Result<(), CoreError> {
     let conn = open(data_dir)?;
     conn.execute(
         "DELETE FROM settings WHERE key = ?1",

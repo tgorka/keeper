@@ -18,6 +18,7 @@ use std::sync::Arc;
 
 use keeper_accounts_api::{DomainKind, FilesWrites};
 use keeper_core::hq::Hq;
+use keeper_core::org_account::device_state::{self, DeviceStateFile};
 use keeper_core::org_account::log_upload::LogUploadVm;
 use keeper_core::org_account::manifest::{self, DriveRecord, MatrixRecord, ProviderRecord};
 use keeper_core::org_account::settings_sync::{self, SyncedFile};
@@ -118,9 +119,12 @@ fn link(hq: &Hq, data_dir: &Path, account_id: &str, sub: &str, slug: &str) -> Op
         crate::account_ipc::device_class().as_str(),
         crate::account_ipc::KEEPER_VERSION,
     );
+    // `None` until the person's `settings_owner` unit had its first pull:
+    // the link subscribed it, and the next sync binds.
     let (settings, bound) = moved::link(source, &this, now_ms())
         .inspect_err(|error| tracing::warn!(%error, "move: this device's record was not bound"))
-        .ok()?;
+        .ok()
+        .flatten()?;
     if bound_id(data_dir, account_id).as_deref() != Some(bound.device_id.as_str()) {
         if let Err(error) =
             registry::set_setting(data_dir, &bound_key(account_id), &bound.device_id)
@@ -165,9 +169,10 @@ fn replaced(hq: &Hq) -> Vec<String> {
         .collect()
 }
 
-/// This device's unpushed values, portable, for the keys the account has a
-/// synced base for (a key with none is the repository's: the first sync
-/// takes the file), and that base.
+/// This device's unpushed values, portable, and the base it last synced,
+/// for each synced file it has a base for (a file with none is the
+/// repository's: the first sync takes it). A value whose key the base lacks
+/// was first set here after that sync, and is this device's too (AC7).
 fn local_and_base(
     data_dir: &Path,
     catalog: &settings_sync::Catalog,
@@ -180,20 +185,24 @@ fn local_and_base(
             .inspect_err(|error| tracing::warn!(%error, "move: a synced base does not read"))
             .ok()
             .flatten();
-        let Some(based) = based else {
-            continue;
-        };
-        let values = settings_sync::local_values(data_dir, file, catalog, Some(&based))
-            .inspect_err(|error| tracing::warn!(%error, "move: this device's values do not read"))
-            .unwrap_or_default();
-        for (key, value) in values.values {
-            if based.values.contains_key(&key) {
-                local.insert(key, toml::Value::String(value));
-            }
-        }
-        for (key, value) in based.values {
-            base.insert(key, toml::Value::String(value));
-        }
+        let values = based.as_ref().and_then(|based| {
+            settings_sync::local_values(data_dir, file, catalog, Some(based))
+                .inspect_err(
+                    |error| tracing::warn!(%error, "move: this device's values do not read"),
+                )
+                .ok()
+        });
+        let (file_local, file_base) = settings_sync::move_sides(values, based);
+        local.extend(
+            file_local
+                .into_iter()
+                .map(|(key, value)| (key, toml::Value::String(value))),
+        );
+        base.extend(
+            file_base
+                .into_iter()
+                .map(|(key, value)| (key, toml::Value::String(value))),
+        );
     }
     (local, base)
 }
@@ -336,6 +345,11 @@ fn offer_base<T: serde::de::DeserializeOwned>(
 /// This device's drives, providers and Matrix accounts in the person's
 /// offer records, and its drive roles as its `roles:drive` records — what
 /// `sync_settings` wrote to the repository before the move (H3).
+///
+/// As there (F8), until this install restored itself an entry naming it is
+/// its own from before a reinstall: lacking it here is not having removed
+/// it, so nothing is pruned, and the drives still waiting to be restored
+/// keep their roles records.
 fn write_offers(
     linked: &Linked,
     data_dir: &Path,
@@ -344,6 +358,11 @@ fn write_offers(
     mine: &Mine,
     now: i64,
 ) {
+    let restored = registry::get_account_restored(data_dir, account_id)
+        .inspect_err(
+            |error| tracing::warn!(%error, "move: whether this install restored does not read"),
+        )
+        .unwrap_or(false);
     let read = |kind: OfferKind| {
         linked
             .settings
@@ -362,7 +381,7 @@ fn write_offers(
                 base.as_deref(),
                 slug,
                 &[],
-                true,
+                restored,
             ))
         });
         converge_offers(
@@ -385,7 +404,7 @@ fn write_offers(
                 base.as_deref(),
                 slug,
                 &[],
-                true,
+                restored,
             ))
         });
         converge_offers(
@@ -407,7 +426,7 @@ fn write_offers(
                 base.as_deref(),
                 slug,
                 &[],
-                true,
+                restored,
             ))
         });
         converge_offers(
@@ -420,12 +439,85 @@ fn write_offers(
             now,
         );
     }
-    if let Some(state) = &mine.device {
-        let roles = moved::role_values(&state.drives);
+    // What waits to be restored is this device's too (`rendered`, as its
+    // repository file kept it); unreadable, its roles are left as they are.
+    let pending = registry::get_account_restore_pending(data_dir, account_id)
+        .inspect_err(
+            |error| tracing::warn!(%error, "move: what waits to be restored does not read"),
+        )
+        .ok();
+    if let (Some(state), Some(pending)) = (&mine.device, pending) {
+        let file = crate::account_restore::rendered(state, &pending, None);
+        let roles = moved::role_values(&file.drives);
         let device = Device::Device(linked.device_id.clone());
         if let Err(error) = moved::converge(&linked.settings, &device, "roles:drive:", &roles, now)
         {
             tracing::warn!(%error, "move: this device's drive roles were not written as records");
+        }
+    }
+}
+
+/// A moved install's first restore (H2): its drives, providers and Matrix
+/// accounts from its device file as the repository froze it, with its
+/// drive-role records (newer) over it, kept in what waits to be restored —
+/// before the record restore marks the install restored, so neither a quit
+/// nor a failed run loses it. Converge's restore makes them, and retries
+/// what it cannot make yet, on every sync. `false` when that could not be
+/// kept: the move waits for the next sync.
+fn keep_device_restore(
+    settings: &Settings,
+    data_dir: &Path,
+    clone: &Path,
+    login: &str,
+    slug: &str,
+    account_id: &str,
+) -> bool {
+    let roles = match moved::device_roles(settings) {
+        Ok(roles) => roles,
+        Err(error) => {
+            tracing::warn!(%error, "move: this device's drive roles do not read");
+            return false;
+        }
+    };
+    let tip = match std::fs::read(clone.join(device_state::path(login, slug))) {
+        Ok(bytes) => DeviceStateFile::parse(&bytes).unwrap_or_else(|why| {
+            tracing::warn!(%why, "move: this device's file does not read; its records restore it");
+            DeviceStateFile::default()
+        }),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => DeviceStateFile::default(),
+        Err(error) => {
+            tracing::warn!(%error, "move: this device's file does not read");
+            return false;
+        }
+    };
+    let mut pending = match registry::get_account_restore_pending(data_dir, account_id) {
+        Ok(pending) => pending,
+        Err(error) => {
+            tracing::warn!(%error, "move: what waits to be restored does not read");
+            return false;
+        }
+    };
+    pending.take(&device_state::with_drive_roles(tip, &roles));
+    match registry::set_account_restore_pending(data_dir, account_id, &pending) {
+        Ok(()) => true,
+        Err(error) => {
+            tracing::warn!(%error, "move: what waits to be restored was not kept");
+            false
+        }
+    }
+}
+
+/// Forget this device's move state for `account_id` when another person
+/// signs in on it: they move their own part of their own repository.
+pub(crate) fn forget(data_dir: &Path, account_id: &str) {
+    for key in [
+        move_once::marker(account_id),
+        moved::changed_key(account_id),
+        bridge::base_key(account_id),
+        bound_key(account_id),
+    ] {
+        if let Err(error) = registry::delete_setting(data_dir, &key) {
+            tracing::warn!(%error, %key, "account: the previous person's move state stayed");
         }
     }
 }
@@ -456,12 +548,33 @@ pub(crate) fn step(
         // Read before the restore applies the records over the table: an
         // unpushed change here is this device's own, and wins (D-26).
         let (local, base) = local_and_base(data_dir, &catalog, account_id);
+        // A first restore of this install (a reinstall, or a new device)
+        // keeps what its drives come back from before the record restore
+        // marks it restored; that mark is then taken back, and converge's
+        // restore makes the drives and sets it (H2). Until it did, nothing
+        // this device lacks is pruned from the records.
+        let first = match registry::get_account_restored(data_dir, account_id) {
+            Ok(restored) => !restored,
+            Err(error) => {
+                tracing::warn!(%error, "move: whether this install restored does not read");
+                return None;
+            }
+        };
+        if first && !keep_device_restore(settings, data_dir, clone, login, slug, account_id) {
+            return None;
+        }
         let restored = registry::with_observer_suppressed(|| {
             crate::account_restore::restore_records(settings, data_dir, &catalog, account_id)
         });
         if let Err(error) = restored {
             tracing::warn!(%error, "move: the records could not be restored first");
             return None;
+        }
+        if first {
+            let marker = keeper_settings::restore::marker(account_id);
+            if let Err(error) = registry::delete_setting(data_dir, &marker) {
+                tracing::warn!(%error, "move: the restore mark stayed before the drives came back");
+            }
         }
         let input = Input {
             repo: clone,
@@ -524,8 +637,9 @@ pub(crate) fn step(
         account_id,
         now_ms: now,
     };
-    let base = read_bridge_base(data_dir, account_id);
-    match bridge::step(clone, login, &inventory, &travel, base, &mut sink) {
+    let kept = read_bridge_base(data_dir, account_id);
+    let had_base = kept.is_some();
+    match bridge::step(clone, login, &inventory, &travel, kept, &mut sink) {
         Ok((report, base)) => {
             if !report.written.is_empty() {
                 tracing::info!(
@@ -533,8 +647,17 @@ pub(crate) fn step(
                     "move: bridged older devices' changes"
                 );
             }
-            if !report.stopped {
-                write_bridge_base(data_dir, account_id, &base);
+            match base {
+                Some(base) => write_bridge_base(data_dir, account_id, &base),
+                // Stopped after its last diff: the base goes, so it runs once.
+                None if had_base => {
+                    if let Err(error) =
+                        registry::delete_setting(data_dir, &bridge::base_key(account_id))
+                    {
+                        tracing::warn!(%error, "move: the bridge's base was not dropped");
+                    }
+                }
+                None => {}
             }
         }
         Err(error) => tracing::warn!(%error, "move: the bridge stopped"),

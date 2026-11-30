@@ -829,10 +829,18 @@ record stops the move before the marker, so the next sync moves again. Once the 
 set, the device makes no commit to the config repository: no registration, version,
 settings or log commit. Changing a setting here writes a record instead.
 
-Before it moves, the device binds its `settings_devices` record: by its client, its device
-id or its machine's fingerprint. A reinstall adopts its old record, and every record of this
-device, and its log, use the id that record holds. A phone or tablet has no `sync.db`, so it
-mints one device id once and keeps it in the app's own data.
+Before it moves, the device subscribes the person's `settings_owner` unit (the person's
+settings rows reach a device only through it) and, once its first pull is done, binds its
+`settings_devices` record: by its client, its device id or its machine's fingerprint. A
+reinstall adopts its old record, and every record of this device, and its log, use the id
+that record holds. A phone or tablet has no `sync.db`, so it mints one device id once and
+keeps it in the app's own data.
+
+An install that has not restored itself yet (a reinstall, or a new device) keeps what its
+drives, providers and Matrix accounts come back from, its frozen `device.<device>.toml` with
+its `roles:drive` records over it, in what waits to be restored before it moves. Every later
+sync restores from there and retries what is still missing. Until that restore ran, the
+device prunes nothing from the offer records and keeps the roles of drives still waiting.
 
 On every sync after the move, before the repository is reached (an unreachable forge stops
 none of it), the device writes each setting changed here as its record, then applies the
@@ -857,7 +865,9 @@ is listed, each moved device runs a one-way bridge: changes an older device push
 every device shares, the repository counting as one more device, so the later change wins.
 The bridge never writes a device's own record and never writes the repository. An older
 device's own keys wait for its own move after it updates. Once no device is older, the
-bridge stops. A device without the bridge's base (`account.<id>.bridged`) takes the
+bridge diffs one last time against its base (so the last older device's final push, which
+its own move finds a record already holds, still reaches the records), then drops the base
+and stops. A device without the bridge's base (`account.<id>.bridged`) takes the
 repository as its base and bridges nothing that sync, so no frozen value is written over a
 newer record.
 

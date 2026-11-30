@@ -268,6 +268,71 @@ impl RestorePending {
     pub fn is_empty(&self) -> bool {
         self.drives.is_empty() && self.providers.is_empty() && self.matrix.is_empty()
     }
+
+    /// Add every entry of `file` not waiting already, by identity (drives by
+    /// remote, branch and name, providers by kind and base URL, Matrix
+    /// accounts by user id). A moved install's first restore (story 121.2)
+    /// goes here rather than into a one-off plan: kept before the record
+    /// restore marks the install restored, it is retried until it runs, and
+    /// each entry already on this device is done at the next try.
+    pub fn take(&mut self, file: &DeviceStateFile) {
+        for table in &file.drives {
+            let key = drive_key(table);
+            if key.is_some() && !self.drives.iter().any(|t| drive_key(t) == key) {
+                self.drives.push(table.clone());
+            }
+        }
+        for provider in &file.providers {
+            if !self.providers.iter().any(|p| p.key() == provider.key()) {
+                self.providers.push(provider.clone());
+            }
+        }
+        for account in &file.matrix {
+            if !self
+                .matrix
+                .iter()
+                .any(|m| m.user_id.trim() == account.user_id.trim())
+            {
+                self.matrix.push(account.clone());
+            }
+        }
+    }
+}
+
+/// Overlays a moved device's drive-role records (`roles:drive:<reference>`, story 121.2)
+/// onto a frozen [`DeviceStateFile`].
+///
+/// Each `(reference, value)` entry carries the JSON encoding of one `[[drive]]`
+/// [`toml::Table`]. Entries that parse via [`serde_json::from_str`] and yield a
+/// [`drive_key`] replace the matching entry in `file.drives`, or are appended when
+/// absent. Entries with invalid JSON or no drive key are skipped with a warning.
+/// All other fields of `file` are preserved; records take precedence over the
+/// repository's pre-move copy.
+#[must_use]
+pub fn with_drive_roles(mut file: DeviceStateFile, roles: &[(String, String)]) -> DeviceStateFile {
+    for (reference, value) in roles {
+        let table = match serde_json::from_str::<toml::Table>(value) {
+            Ok(table) => table,
+            Err(error) => {
+                tracing::warn!(reference, %error, "skipping drive-role record with invalid JSON");
+                continue;
+            }
+        };
+        let Some(key) = drive_key(&table) else {
+            tracing::warn!(reference, "skipping drive-role record without drive key");
+            continue;
+        };
+        if let Some(existing) = file
+            .drives
+            .iter_mut()
+            .find(|entry| drive_key(entry).as_ref() == Some(&key))
+        {
+            *existing = table;
+        } else {
+            file.drives.push(table);
+        }
+    }
+    file
 }
 
 #[cfg(test)]
@@ -458,5 +523,135 @@ mod tests {
         );
         assert!(plan.providers.is_empty());
         assert!(plan.matrix.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod with_drive_roles_tests {
+    use super::*;
+
+    fn drive_table(name: &str, remote_url: &str, branch: &str, role: &str) -> toml::Table {
+        let raw = format!(
+            "name = \"{name}\"\nremote_url = \"{remote_url}\"\nbranch = \"{branch}\"\nrole = \"{role}\"\n"
+        );
+        toml::from_str::<toml::Table>(&raw).expect("valid drive toml")
+    }
+
+    #[test]
+    fn empty_file_plus_one_role_record_yields_drive_for_restore_plan() {
+        let table = drive_table("tgdrive", "https://git.example/tg/tgdrive.git", "main", "x");
+        let roles = vec![(
+            "roles:drive:tgdrive".to_string(),
+            serde_json::to_string(&table).expect("serialize drive table"),
+        )];
+
+        let file = with_drive_roles(DeviceStateFile::default(), &roles);
+
+        assert_eq!(file.drives, vec![table]);
+        assert_eq!(restore_plan(&file, &[], &[], &[]).drives.len(), 1);
+    }
+
+    #[test]
+    fn role_record_replaces_matching_file_drive_and_keeps_file_only_drive() {
+        let existing = drive_table(
+            "tgdrive",
+            "https://git.example/tg/tgdrive.git",
+            "main",
+            "old",
+        );
+        let file_only = drive_table("docs", "https://git.example/tg/docs.git", "main", "keep");
+        let replacement = drive_table(
+            "tgdrive",
+            "https://git.example/tg/tgdrive.git",
+            "main",
+            "new",
+        );
+        let initial = DeviceStateFile {
+            machine: Some("workstation".to_string()),
+            drives: vec![existing, file_only.clone()],
+            ..DeviceStateFile::default()
+        };
+        let roles = vec![(
+            "roles:drive:tgdrive".to_string(),
+            serde_json::to_string(&replacement).expect("serialize replacement table"),
+        )];
+
+        let file = with_drive_roles(initial, &roles);
+
+        assert_eq!(file.machine.as_deref(), Some("workstation"));
+        assert_eq!(file.drives.len(), 2);
+        assert_eq!(
+            file.drives[0].get("role").and_then(toml::Value::as_str),
+            Some("new")
+        );
+        assert_eq!(file.drives[0], replacement);
+        assert_eq!(file.drives[1], file_only);
+    }
+
+    #[test]
+    fn skips_non_json_and_table_without_drive_key() {
+        let existing = drive_table("tgdrive", "https://git.example/tg/tgdrive.git", "main", "x");
+        let initial = DeviceStateFile {
+            drives: vec![existing.clone()],
+            ..DeviceStateFile::default()
+        };
+        let nameless =
+            toml::from_str::<toml::Table>("role = \"orphan\"\n").expect("valid nameless toml");
+        let roles = vec![
+            ("roles:drive:bad".to_string(), "not json".to_string()),
+            (
+                "roles:drive:nameless".to_string(),
+                serde_json::to_string(&nameless).expect("serialize nameless table"),
+            ),
+        ];
+
+        let file = with_drive_roles(initial, &roles);
+
+        assert_eq!(file.drives, vec![existing]);
+    }
+
+    /// Story 121.2, H2: a reinstall that moved restores from its frozen file
+    /// and its role records (newer); the plan waits in `pending` until it
+    /// runs, and taking it again (a retried move) adds nothing.
+    #[test]
+    fn a_moved_reinstall_waits_on_every_drive_its_role_records_name() {
+        let frozen = drive_table(
+            "tgdrive",
+            "https://git.example/tg/tgdrive.git",
+            "main",
+            "old",
+        );
+        let docs = drive_table("docs", "https://git.example/tg/docs.git", "main", "keep");
+        let tip = DeviceStateFile {
+            drives: vec![frozen],
+            matrix: vec![MatrixState {
+                user_id: "@tg:acme.dev".to_owned(),
+                ..MatrixState::default()
+            }],
+            ..DeviceStateFile::default()
+        };
+        let newer = drive_table(
+            "tgdrive",
+            "https://git.example/tg/tgdrive.git",
+            "main",
+            "new",
+        );
+        let roles = [
+            (
+                "tgdrive".to_owned(),
+                serde_json::to_string(&newer).expect("json"),
+            ),
+            (
+                "docs".to_owned(),
+                serde_json::to_string(&docs).expect("json"),
+            ),
+        ];
+        let file = with_drive_roles(tip, &roles);
+
+        let mut pending = RestorePending::default();
+        pending.take(&file);
+        pending.take(&file);
+        assert_eq!(pending.drives, vec![newer, docs]);
+        assert_eq!(pending.matrix.len(), 1);
     }
 }

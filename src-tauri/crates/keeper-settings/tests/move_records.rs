@@ -74,7 +74,7 @@ struct Dev {
 }
 
 fn dev(hub: &Hub, client: &str, device_id: &str) -> Dev {
-    let (s, r) = hub.source("ana", "ana", client);
+    let (s, r) = hub.owner_source("ana", "ana", client);
     Dev {
         replica: r,
         settings: Settings::linked(s, device_id.to_owned()),
@@ -589,5 +589,156 @@ fn a_later_move_takes_the_existing_record_over_the_stale_repository() {
     assert_eq!(
         server_value(&hub, &format!("{DEV_B}/hotkey.global")).as_deref(),
         Some("Other")
+    );
+}
+
+/// Fix round 2, H3 (the review's probe): the last older device pushes a
+/// change, updates and moves; its move files the value under `existing`
+/// (a record from an earlier move holds the key), so the moved device that
+/// bridged it diffs once more before it stops, and the push reaches the
+/// records and every device.
+#[test]
+fn the_last_older_devices_pushed_change_reaches_the_records_when_it_moves() {
+    use keeper_settings::bridge;
+    use keeper_settings::device::{self, bind, ThisDevice};
+
+    let hub = Hub::new();
+    let dir = tempfile::tempdir().expect("tempdir");
+    write_fixture(dir.path());
+    let devices = dir.path().join("tg/devices");
+    fs::create_dir_all(&devices).expect("devices");
+    fs::write(devices.join("mac.toml"), "version = \"0.12.0\"\n").expect("mac");
+    fs::write(devices.join("phone.toml"), "version = \"0.12.0\"\n").expect("phone");
+    let travel = Travel::contract();
+
+    // A binds, moves and seeds its bridge base; then it is not running.
+    let a = dev(&hub, "mac.1", DEV_A);
+    let this_a = ThisDevice {
+        device_id: DEV_A.to_owned(),
+        name: "mac".to_owned(),
+        class: "desktop".to_owned(),
+        platform: "macos".to_owned(),
+        version: "0.13.0".to_owned(),
+        machine: Some("fp-mac".to_owned()),
+    };
+    bind(a.settings.source().expect("source"), &this_a, 900).expect("bind a");
+    move_device(dir.path(), &a, "mac", "acct", 1_000);
+    let base = bridge::seed(dir.path(), "tg", &travel).expect("seed");
+    round(&[&a]);
+    assert_eq!(
+        server_value(&hub, "*/recording.codec").as_deref(),
+        Some("hevc")
+    );
+
+    // B, still older, changes the shared key and pushes it: the repository,
+    // B's table and B's synced base all say h264.
+    let settings_toml = dir.path().join("tg/settings.toml");
+    let text = fs::read_to_string(&settings_toml).expect("read");
+    fs::write(&settings_toml, text.replace("\"hevc\"", "\"h264\"")).expect("B pushes");
+
+    // B updates: binds, pulls, moves.
+    let b = dev(&hub, "phone.1", DEV_B);
+    round(&[&b]);
+    b.table.set("recording.codec", "h264").expect("B's own row");
+    let this_b = ThisDevice {
+        device_id: DEV_B.to_owned(),
+        name: "phone".to_owned(),
+        class: "mobile".to_owned(),
+        platform: "ios".to_owned(),
+        version: "0.13.0".to_owned(),
+        machine: None,
+    };
+    bind(b.settings.source().expect("source"), &this_b, 2_000).expect("bind b");
+    let pushed = BTreeMap::from([(
+        "recording.codec".to_owned(),
+        toml::Value::String("h264".to_owned()),
+    )]);
+    let input = Input {
+        repo: dir.path(),
+        login: "tg",
+        device_name: "phone",
+        device_id: DEV_B,
+        local: &pushed,
+        base: &pushed,
+    };
+    let mut sink = Records {
+        settings: &b.settings,
+        table: &b.table,
+        tr: &Verbatim,
+        account_id: "acct",
+        now_ms: 3_000,
+    };
+    let report = run(&input, &travel, &mut sink).expect("B moves");
+    assert!(report.existing.iter().any(|k| k.key == "recording.codec"));
+    round(&[&b]);
+
+    // A wakes: B has a device record, so nobody is older; the bridge diffs
+    // its kept base once more, then stops and drops it.
+    round(&[&a]);
+    let source = a.settings.source().expect("source");
+    let rows = device::devices(source.replica.as_ref(), &source.actor).expect("rows");
+    let inventory = bridge::moved(
+        bridge::inventory(dir.path(), "tg", "0.13.0").expect("inventory"),
+        &rows,
+    );
+    assert!(inventory.iter().all(|entry| !entry.older));
+    let mut sink = Records {
+        settings: &a.settings,
+        table: &a.table,
+        tr: &Verbatim,
+        account_id: "acct",
+        now_ms: 4_000,
+    };
+    let (report, kept) =
+        bridge::step(dir.path(), "tg", &inventory, &travel, Some(base), &mut sink).expect("bridge");
+    assert!(report.stopped);
+    assert_eq!(report.written, ["recording.codec"]);
+    assert!(
+        kept.is_none(),
+        "the base is dropped once the bridge stopped"
+    );
+    round(&[&a, &b]);
+    assert_eq!(
+        server_value(&hub, "*/recording.codec").as_deref(),
+        Some("h264")
+    );
+    assert_eq!(b.table.get("recording.codec").as_deref(), Some("h264"));
+    assert_eq!(a.table.get("recording.codec").as_deref(), Some("h264"));
+}
+
+/// Fix round 2, M1 (AC7): a value first set on this device after its last
+/// sync (its key is not in the synced base) is this device's unpushed
+/// change, and the move takes it over the repository's.
+#[test]
+fn an_unpushed_value_whose_key_the_base_lacks_moves_as_this_devices_change() {
+    let hub = Hub::new();
+    let dir = tempfile::tempdir().expect("tempdir");
+    write_fixture(dir.path());
+    let a = dev(&hub, "mac.1", DEV_A);
+    let local = BTreeMap::from([(
+        "recording.codec".to_owned(),
+        toml::Value::String("opus".to_owned()),
+    )]);
+    let base = BTreeMap::from([("notify.dnd_global".to_owned(), toml::Value::Boolean(true))]);
+    let input = Input {
+        repo: dir.path(),
+        login: "tg",
+        device_name: "mac",
+        device_id: DEV_A,
+        local: &local,
+        base: &base,
+    };
+    let mut sink = Records {
+        settings: &a.settings,
+        table: &a.table,
+        tr: &Verbatim,
+        account_id: "acct",
+        now_ms: 1_000,
+    };
+    run(&input, &Travel::contract(), &mut sink).expect("move");
+    round(&[&a]);
+    assert_eq!(
+        server_value(&hub, "*/recording.codec").as_deref(),
+        Some("opus")
     );
 }

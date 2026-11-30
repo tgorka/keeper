@@ -194,7 +194,18 @@ pub fn run(
             ..BridgeReport::default()
         });
     }
+    diff(repo, login, travel, base, sink)
+}
 
+/// The repository's person-level values that differ from `base`, written
+/// as person records through `sink`; `base` follows what was written.
+fn diff(
+    repo: &Path,
+    login: &str,
+    travel: &Travel,
+    base: &mut BTreeMap<String, String>,
+    sink: &mut dyn Sink,
+) -> Result<BridgeReport, MoveError> {
     let user_dir = repo.join(login);
     let candidates = person_candidates(&user_dir, travel)?;
     let mut report = BridgeReport::default();
@@ -229,7 +240,13 @@ pub fn run(
 /// [`run`] from the base this device kept, or none: without a base the
 /// repository's values now become it and nothing is bridged this time,
 /// because every frozen value would otherwise read as a change and be
-/// written over newer records. The base to keep comes back with the report.
+/// written over newer records. The base to keep comes back with the report;
+/// `None` once the bridge stopped, and then the kept base is dropped.
+///
+/// When no device is older any more but a base is still kept, the bridge
+/// diffs once more before it stops: the last older device's final push
+/// (made just before it updated and moved, and taken by its own move as a
+/// value a record already held) reaches the records only this way.
 ///
 /// # Errors
 ///
@@ -241,17 +258,32 @@ pub fn step(
     travel: &Travel,
     base: Option<BTreeMap<String, String>>,
     sink: &mut dyn Sink,
-) -> Result<(BridgeReport, BTreeMap<String, String>), MoveError> {
-    let Some(mut base) = base else {
-        if !inventory.iter().any(|entry| entry.older) {
-            let mut none = BTreeMap::new();
-            let report = run(repo, login, inventory, travel, &mut none, sink)?;
-            return Ok((report, none));
+) -> Result<(BridgeReport, Option<BTreeMap<String, String>>), MoveError> {
+    let older = inventory.iter().any(|entry| entry.older);
+    match base {
+        None if older => Ok((BridgeReport::default(), Some(seed(repo, login, travel)?))),
+        None => Ok((
+            BridgeReport {
+                stopped: true,
+                ..BridgeReport::default()
+            },
+            None,
+        )),
+        Some(mut base) if older => {
+            let report = diff(repo, login, travel, &mut base, sink)?;
+            Ok((report, Some(base)))
         }
-        return Ok((BridgeReport::default(), seed(repo, login, travel)?));
-    };
-    let report = run(repo, login, inventory, travel, &mut base, sink)?;
-    Ok((report, base))
+        Some(mut base) => {
+            let report = diff(repo, login, travel, &mut base, sink)?;
+            Ok((
+                BridgeReport {
+                    stopped: true,
+                    ..report
+                },
+                None,
+            ))
+        }
+    }
 }
 
 fn person_candidates(user_dir: &Path, travel: &Travel) -> Result<Vec<Candidate>, MoveError> {

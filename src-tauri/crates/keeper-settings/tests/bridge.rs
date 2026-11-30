@@ -61,7 +61,7 @@ struct Dev {
 }
 
 fn dev(hub: &Hub, client: &str, device_id: &str) -> Dev {
-    let (s, r) = hub.source("ana", "ana", client);
+    let (s, r) = hub.owner_source("ana", "ana", client);
     Dev {
         replica: r,
         settings: Settings::linked(s, device_id.to_owned()),
