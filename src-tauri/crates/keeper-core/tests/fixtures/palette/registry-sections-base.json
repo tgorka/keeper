@@ -1,0 +1,4022 @@
+[
+  {
+    "notes": false,
+    "recording": false,
+    "sections": [
+      {
+        "category": "Navigation",
+        "items": [
+          {
+            "id": "open-inbox",
+            "requiresOpenChat": false,
+            "shortcut": "⌘1",
+            "title": "Open Inbox",
+            "toggleGroup": null
+          },
+          {
+            "id": "open-archive",
+            "requiresOpenChat": false,
+            "shortcut": "⌘2",
+            "title": "Open Archive",
+            "toggleGroup": null
+          },
+          {
+            "id": "open-approval",
+            "requiresOpenChat": false,
+            "shortcut": "⌘3",
+            "title": "Open Approval Pane",
+            "toggleGroup": null
+          },
+          {
+            "id": "open-bridges",
+            "requiresOpenChat": false,
+            "shortcut": "⌘4",
+            "title": "Open Bridges",
+            "toggleGroup": null
+          }
+        ]
+      },
+      {
+        "category": "Chats",
+        "items": [
+          {
+            "id": "new-chat",
+            "requiresOpenChat": false,
+            "shortcut": "⌘N",
+            "title": "New Chat",
+            "toggleGroup": null
+          },
+          {
+            "id": "open-search",
+            "requiresOpenChat": false,
+            "shortcut": "⌘⇧F",
+            "title": "Search Messages",
+            "toggleGroup": null
+          }
+        ]
+      },
+      {
+        "category": "Archive",
+        "items": [
+          {
+            "id": "start-export",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "Start Export",
+            "toggleGroup": null
+          }
+        ]
+      },
+      {
+        "category": "Accounts",
+        "items": [
+          {
+            "id": "add-account",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "Add Account",
+            "toggleGroup": null
+          },
+          {
+            "id": "sync-now",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "Sync Now",
+            "toggleGroup": null
+          }
+        ]
+      },
+      {
+        "category": "Privacy",
+        "items": [
+          {
+            "id": "toggle-incognito-global",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "Toggle Incognito (Global)",
+            "toggleGroup": null
+          }
+        ]
+      },
+      {
+        "category": "Chat",
+        "items": [
+          {
+            "id": "archive-chat",
+            "requiresOpenChat": true,
+            "shortcut": "E",
+            "title": "Archive / Unarchive Chat",
+            "toggleGroup": "archive"
+          },
+          {
+            "id": "pin-chat",
+            "requiresOpenChat": true,
+            "shortcut": "P",
+            "title": "Pin / Unpin Chat",
+            "toggleGroup": "pin"
+          },
+          {
+            "id": "favorite-chat",
+            "requiresOpenChat": true,
+            "shortcut": "F",
+            "title": "Favorite / Unfavorite Chat",
+            "toggleGroup": "favorite"
+          },
+          {
+            "id": "mark-read",
+            "requiresOpenChat": true,
+            "shortcut": "U",
+            "title": "Mark as Read / Unread",
+            "toggleGroup": "read"
+          },
+          {
+            "id": "toggle-incognito-chat",
+            "requiresOpenChat": true,
+            "shortcut": null,
+            "title": "Toggle Incognito (This Chat)",
+            "toggleGroup": null
+          },
+          {
+            "id": "mute-chat",
+            "requiresOpenChat": true,
+            "shortcut": "M",
+            "title": "Mute Chat",
+            "toggleGroup": null
+          },
+          {
+            "id": "mention-only-chat",
+            "requiresOpenChat": true,
+            "shortcut": "M",
+            "title": "Mentions Only (This Chat)",
+            "toggleGroup": null
+          },
+          {
+            "id": "unmute-chat",
+            "requiresOpenChat": true,
+            "shortcut": "M",
+            "title": "Unmute Chat",
+            "toggleGroup": null
+          },
+          {
+            "id": "export-chat",
+            "requiresOpenChat": true,
+            "shortcut": null,
+            "title": "Export This Chat",
+            "toggleGroup": null
+          }
+        ]
+      }
+    ],
+    "transcription": false,
+    "voice": false
+  },
+  {
+    "notes": false,
+    "recording": true,
+    "sections": [
+      {
+        "category": "Navigation",
+        "items": [
+          {
+            "id": "open-inbox",
+            "requiresOpenChat": false,
+            "shortcut": "⌘1",
+            "title": "Open Inbox",
+            "toggleGroup": null
+          },
+          {
+            "id": "open-archive",
+            "requiresOpenChat": false,
+            "shortcut": "⌘2",
+            "title": "Open Archive",
+            "toggleGroup": null
+          },
+          {
+            "id": "open-approval",
+            "requiresOpenChat": false,
+            "shortcut": "⌘3",
+            "title": "Open Approval Pane",
+            "toggleGroup": null
+          },
+          {
+            "id": "open-bridges",
+            "requiresOpenChat": false,
+            "shortcut": "⌘4",
+            "title": "Open Bridges",
+            "toggleGroup": null
+          },
+          {
+            "id": "open-recording",
+            "requiresOpenChat": false,
+            "shortcut": "⌘5",
+            "title": "Open Recording",
+            "toggleGroup": null
+          },
+          {
+            "id": "open-recordings",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "Open Recordings",
+            "toggleGroup": null
+          }
+        ]
+      },
+      {
+        "category": "Chats",
+        "items": [
+          {
+            "id": "new-chat",
+            "requiresOpenChat": false,
+            "shortcut": "⌘N",
+            "title": "New Chat",
+            "toggleGroup": null
+          },
+          {
+            "id": "open-search",
+            "requiresOpenChat": false,
+            "shortcut": "⌘⇧F",
+            "title": "Search Messages",
+            "toggleGroup": null
+          }
+        ]
+      },
+      {
+        "category": "Archive",
+        "items": [
+          {
+            "id": "start-export",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "Start Export",
+            "toggleGroup": null
+          }
+        ]
+      },
+      {
+        "category": "Accounts",
+        "items": [
+          {
+            "id": "add-account",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "Add Account",
+            "toggleGroup": null
+          },
+          {
+            "id": "sync-now",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "Sync Now",
+            "toggleGroup": null
+          }
+        ]
+      },
+      {
+        "category": "Privacy",
+        "items": [
+          {
+            "id": "toggle-incognito-global",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "Toggle Incognito (Global)",
+            "toggleGroup": null
+          }
+        ]
+      },
+      {
+        "category": "Recording",
+        "items": [
+          {
+            "id": "recording-start",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "New Recording",
+            "toggleGroup": null
+          },
+          {
+            "id": "recording-stop",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "Stop Recording",
+            "toggleGroup": null
+          },
+          {
+            "id": "recording-open-folder",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "Open Recordings Folder",
+            "toggleGroup": null
+          }
+        ]
+      },
+      {
+        "category": "Chat",
+        "items": [
+          {
+            "id": "archive-chat",
+            "requiresOpenChat": true,
+            "shortcut": "E",
+            "title": "Archive / Unarchive Chat",
+            "toggleGroup": "archive"
+          },
+          {
+            "id": "pin-chat",
+            "requiresOpenChat": true,
+            "shortcut": "P",
+            "title": "Pin / Unpin Chat",
+            "toggleGroup": "pin"
+          },
+          {
+            "id": "favorite-chat",
+            "requiresOpenChat": true,
+            "shortcut": "F",
+            "title": "Favorite / Unfavorite Chat",
+            "toggleGroup": "favorite"
+          },
+          {
+            "id": "mark-read",
+            "requiresOpenChat": true,
+            "shortcut": "U",
+            "title": "Mark as Read / Unread",
+            "toggleGroup": "read"
+          },
+          {
+            "id": "toggle-incognito-chat",
+            "requiresOpenChat": true,
+            "shortcut": null,
+            "title": "Toggle Incognito (This Chat)",
+            "toggleGroup": null
+          },
+          {
+            "id": "mute-chat",
+            "requiresOpenChat": true,
+            "shortcut": "M",
+            "title": "Mute Chat",
+            "toggleGroup": null
+          },
+          {
+            "id": "mention-only-chat",
+            "requiresOpenChat": true,
+            "shortcut": "M",
+            "title": "Mentions Only (This Chat)",
+            "toggleGroup": null
+          },
+          {
+            "id": "unmute-chat",
+            "requiresOpenChat": true,
+            "shortcut": "M",
+            "title": "Unmute Chat",
+            "toggleGroup": null
+          },
+          {
+            "id": "export-chat",
+            "requiresOpenChat": true,
+            "shortcut": null,
+            "title": "Export This Chat",
+            "toggleGroup": null
+          }
+        ]
+      }
+    ],
+    "transcription": false,
+    "voice": false
+  },
+  {
+    "notes": true,
+    "recording": false,
+    "sections": [
+      {
+        "category": "Navigation",
+        "items": [
+          {
+            "id": "open-inbox",
+            "requiresOpenChat": false,
+            "shortcut": "⌘1",
+            "title": "Open Inbox",
+            "toggleGroup": null
+          },
+          {
+            "id": "open-archive",
+            "requiresOpenChat": false,
+            "shortcut": "⌘2",
+            "title": "Open Archive",
+            "toggleGroup": null
+          },
+          {
+            "id": "open-approval",
+            "requiresOpenChat": false,
+            "shortcut": "⌘3",
+            "title": "Open Approval Pane",
+            "toggleGroup": null
+          },
+          {
+            "id": "open-bridges",
+            "requiresOpenChat": false,
+            "shortcut": "⌘4",
+            "title": "Open Bridges",
+            "toggleGroup": null
+          }
+        ]
+      },
+      {
+        "category": "Chats",
+        "items": [
+          {
+            "id": "new-chat",
+            "requiresOpenChat": false,
+            "shortcut": "⌘N",
+            "title": "New Chat",
+            "toggleGroup": null
+          },
+          {
+            "id": "open-search",
+            "requiresOpenChat": false,
+            "shortcut": "⌘⇧F",
+            "title": "Search Messages",
+            "toggleGroup": null
+          }
+        ]
+      },
+      {
+        "category": "Archive",
+        "items": [
+          {
+            "id": "start-export",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "Start Export",
+            "toggleGroup": null
+          }
+        ]
+      },
+      {
+        "category": "Accounts",
+        "items": [
+          {
+            "id": "add-account",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "Add Account",
+            "toggleGroup": null
+          },
+          {
+            "id": "sync-now",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "Sync Now",
+            "toggleGroup": null
+          }
+        ]
+      },
+      {
+        "category": "Privacy",
+        "items": [
+          {
+            "id": "toggle-incognito-global",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "Toggle Incognito (Global)",
+            "toggleGroup": null
+          }
+        ]
+      },
+      {
+        "category": "Notes",
+        "items": [
+          {
+            "id": "notes-new",
+            "requiresOpenChat": false,
+            "shortcut": "⌘⌥N",
+            "title": "New Note",
+            "toggleGroup": null
+          },
+          {
+            "id": "notes-capture",
+            "requiresOpenChat": false,
+            "shortcut": "⌘⌥K",
+            "title": "Quick Capture",
+            "toggleGroup": null
+          },
+          {
+            "id": "notes-journal-today",
+            "requiresOpenChat": false,
+            "shortcut": "⌘⌥J",
+            "title": "Today's Journal",
+            "toggleGroup": null
+          },
+          {
+            "id": "notes-open",
+            "requiresOpenChat": false,
+            "shortcut": "⌘P",
+            "title": "Open Note",
+            "toggleGroup": null
+          },
+          {
+            "id": "notes-search",
+            "requiresOpenChat": false,
+            "shortcut": "⌘⇧F",
+            "title": "Search Notes",
+            "toggleGroup": null
+          },
+          {
+            "id": "notes-switch-vault",
+            "requiresOpenChat": false,
+            "shortcut": "⌘⌥V",
+            "title": "Switch Vault",
+            "toggleGroup": null
+          },
+          {
+            "id": "notes-back",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "Back",
+            "toggleGroup": null
+          },
+          {
+            "id": "notes-forward",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "Forward",
+            "toggleGroup": null
+          }
+        ]
+      },
+      {
+        "category": "Sessions",
+        "items": [
+          {
+            "id": "sessions-view",
+            "requiresOpenChat": false,
+            "shortcut": "⌘7",
+            "title": "Sessions",
+            "toggleGroup": null
+          },
+          {
+            "id": "sessions-new",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "New Session",
+            "toggleGroup": null
+          },
+          {
+            "id": "sessions-log-today",
+            "requiresOpenChat": false,
+            "shortcut": "⌘⌥L",
+            "title": "Log Today in Session",
+            "toggleGroup": null
+          }
+        ]
+      },
+      {
+        "category": "Tasks",
+        "items": [
+          {
+            "id": "tasks-view",
+            "requiresOpenChat": false,
+            "shortcut": "⌘8",
+            "title": "Tasks",
+            "toggleGroup": null
+          }
+        ]
+      },
+      {
+        "category": "Chat",
+        "items": [
+          {
+            "id": "archive-chat",
+            "requiresOpenChat": true,
+            "shortcut": "E",
+            "title": "Archive / Unarchive Chat",
+            "toggleGroup": "archive"
+          },
+          {
+            "id": "pin-chat",
+            "requiresOpenChat": true,
+            "shortcut": "P",
+            "title": "Pin / Unpin Chat",
+            "toggleGroup": "pin"
+          },
+          {
+            "id": "favorite-chat",
+            "requiresOpenChat": true,
+            "shortcut": "F",
+            "title": "Favorite / Unfavorite Chat",
+            "toggleGroup": "favorite"
+          },
+          {
+            "id": "mark-read",
+            "requiresOpenChat": true,
+            "shortcut": "U",
+            "title": "Mark as Read / Unread",
+            "toggleGroup": "read"
+          },
+          {
+            "id": "toggle-incognito-chat",
+            "requiresOpenChat": true,
+            "shortcut": null,
+            "title": "Toggle Incognito (This Chat)",
+            "toggleGroup": null
+          },
+          {
+            "id": "mute-chat",
+            "requiresOpenChat": true,
+            "shortcut": "M",
+            "title": "Mute Chat",
+            "toggleGroup": null
+          },
+          {
+            "id": "mention-only-chat",
+            "requiresOpenChat": true,
+            "shortcut": "M",
+            "title": "Mentions Only (This Chat)",
+            "toggleGroup": null
+          },
+          {
+            "id": "unmute-chat",
+            "requiresOpenChat": true,
+            "shortcut": "M",
+            "title": "Unmute Chat",
+            "toggleGroup": null
+          },
+          {
+            "id": "export-chat",
+            "requiresOpenChat": true,
+            "shortcut": null,
+            "title": "Export This Chat",
+            "toggleGroup": null
+          }
+        ]
+      }
+    ],
+    "transcription": false,
+    "voice": false
+  },
+  {
+    "notes": true,
+    "recording": true,
+    "sections": [
+      {
+        "category": "Navigation",
+        "items": [
+          {
+            "id": "open-inbox",
+            "requiresOpenChat": false,
+            "shortcut": "⌘1",
+            "title": "Open Inbox",
+            "toggleGroup": null
+          },
+          {
+            "id": "open-archive",
+            "requiresOpenChat": false,
+            "shortcut": "⌘2",
+            "title": "Open Archive",
+            "toggleGroup": null
+          },
+          {
+            "id": "open-approval",
+            "requiresOpenChat": false,
+            "shortcut": "⌘3",
+            "title": "Open Approval Pane",
+            "toggleGroup": null
+          },
+          {
+            "id": "open-bridges",
+            "requiresOpenChat": false,
+            "shortcut": "⌘4",
+            "title": "Open Bridges",
+            "toggleGroup": null
+          },
+          {
+            "id": "open-recording",
+            "requiresOpenChat": false,
+            "shortcut": "⌘5",
+            "title": "Open Recording",
+            "toggleGroup": null
+          },
+          {
+            "id": "open-recordings",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "Open Recordings",
+            "toggleGroup": null
+          }
+        ]
+      },
+      {
+        "category": "Chats",
+        "items": [
+          {
+            "id": "new-chat",
+            "requiresOpenChat": false,
+            "shortcut": "⌘N",
+            "title": "New Chat",
+            "toggleGroup": null
+          },
+          {
+            "id": "open-search",
+            "requiresOpenChat": false,
+            "shortcut": "⌘⇧F",
+            "title": "Search Messages",
+            "toggleGroup": null
+          }
+        ]
+      },
+      {
+        "category": "Archive",
+        "items": [
+          {
+            "id": "start-export",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "Start Export",
+            "toggleGroup": null
+          }
+        ]
+      },
+      {
+        "category": "Accounts",
+        "items": [
+          {
+            "id": "add-account",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "Add Account",
+            "toggleGroup": null
+          },
+          {
+            "id": "sync-now",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "Sync Now",
+            "toggleGroup": null
+          }
+        ]
+      },
+      {
+        "category": "Privacy",
+        "items": [
+          {
+            "id": "toggle-incognito-global",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "Toggle Incognito (Global)",
+            "toggleGroup": null
+          }
+        ]
+      },
+      {
+        "category": "Recording",
+        "items": [
+          {
+            "id": "recording-start",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "New Recording",
+            "toggleGroup": null
+          },
+          {
+            "id": "recording-stop",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "Stop Recording",
+            "toggleGroup": null
+          },
+          {
+            "id": "recording-open-folder",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "Open Recordings Folder",
+            "toggleGroup": null
+          }
+        ]
+      },
+      {
+        "category": "Notes",
+        "items": [
+          {
+            "id": "notes-new",
+            "requiresOpenChat": false,
+            "shortcut": "⌘⌥N",
+            "title": "New Note",
+            "toggleGroup": null
+          },
+          {
+            "id": "notes-capture",
+            "requiresOpenChat": false,
+            "shortcut": "⌘⌥K",
+            "title": "Quick Capture",
+            "toggleGroup": null
+          },
+          {
+            "id": "notes-journal-today",
+            "requiresOpenChat": false,
+            "shortcut": "⌘⌥J",
+            "title": "Today's Journal",
+            "toggleGroup": null
+          },
+          {
+            "id": "notes-open",
+            "requiresOpenChat": false,
+            "shortcut": "⌘P",
+            "title": "Open Note",
+            "toggleGroup": null
+          },
+          {
+            "id": "notes-search",
+            "requiresOpenChat": false,
+            "shortcut": "⌘⇧F",
+            "title": "Search Notes",
+            "toggleGroup": null
+          },
+          {
+            "id": "notes-switch-vault",
+            "requiresOpenChat": false,
+            "shortcut": "⌘⌥V",
+            "title": "Switch Vault",
+            "toggleGroup": null
+          },
+          {
+            "id": "notes-back",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "Back",
+            "toggleGroup": null
+          },
+          {
+            "id": "notes-forward",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "Forward",
+            "toggleGroup": null
+          }
+        ]
+      },
+      {
+        "category": "Sessions",
+        "items": [
+          {
+            "id": "sessions-view",
+            "requiresOpenChat": false,
+            "shortcut": "⌘7",
+            "title": "Sessions",
+            "toggleGroup": null
+          },
+          {
+            "id": "sessions-new",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "New Session",
+            "toggleGroup": null
+          },
+          {
+            "id": "sessions-log-today",
+            "requiresOpenChat": false,
+            "shortcut": "⌘⌥L",
+            "title": "Log Today in Session",
+            "toggleGroup": null
+          }
+        ]
+      },
+      {
+        "category": "Tasks",
+        "items": [
+          {
+            "id": "tasks-view",
+            "requiresOpenChat": false,
+            "shortcut": "⌘8",
+            "title": "Tasks",
+            "toggleGroup": null
+          }
+        ]
+      },
+      {
+        "category": "Chat",
+        "items": [
+          {
+            "id": "archive-chat",
+            "requiresOpenChat": true,
+            "shortcut": "E",
+            "title": "Archive / Unarchive Chat",
+            "toggleGroup": "archive"
+          },
+          {
+            "id": "pin-chat",
+            "requiresOpenChat": true,
+            "shortcut": "P",
+            "title": "Pin / Unpin Chat",
+            "toggleGroup": "pin"
+          },
+          {
+            "id": "favorite-chat",
+            "requiresOpenChat": true,
+            "shortcut": "F",
+            "title": "Favorite / Unfavorite Chat",
+            "toggleGroup": "favorite"
+          },
+          {
+            "id": "mark-read",
+            "requiresOpenChat": true,
+            "shortcut": "U",
+            "title": "Mark as Read / Unread",
+            "toggleGroup": "read"
+          },
+          {
+            "id": "toggle-incognito-chat",
+            "requiresOpenChat": true,
+            "shortcut": null,
+            "title": "Toggle Incognito (This Chat)",
+            "toggleGroup": null
+          },
+          {
+            "id": "mute-chat",
+            "requiresOpenChat": true,
+            "shortcut": "M",
+            "title": "Mute Chat",
+            "toggleGroup": null
+          },
+          {
+            "id": "mention-only-chat",
+            "requiresOpenChat": true,
+            "shortcut": "M",
+            "title": "Mentions Only (This Chat)",
+            "toggleGroup": null
+          },
+          {
+            "id": "unmute-chat",
+            "requiresOpenChat": true,
+            "shortcut": "M",
+            "title": "Unmute Chat",
+            "toggleGroup": null
+          },
+          {
+            "id": "export-chat",
+            "requiresOpenChat": true,
+            "shortcut": null,
+            "title": "Export This Chat",
+            "toggleGroup": null
+          }
+        ]
+      }
+    ],
+    "transcription": false,
+    "voice": false
+  },
+  {
+    "notes": false,
+    "recording": false,
+    "sections": [
+      {
+        "category": "Navigation",
+        "items": [
+          {
+            "id": "open-inbox",
+            "requiresOpenChat": false,
+            "shortcut": "⌘1",
+            "title": "Open Inbox",
+            "toggleGroup": null
+          },
+          {
+            "id": "open-archive",
+            "requiresOpenChat": false,
+            "shortcut": "⌘2",
+            "title": "Open Archive",
+            "toggleGroup": null
+          },
+          {
+            "id": "open-approval",
+            "requiresOpenChat": false,
+            "shortcut": "⌘3",
+            "title": "Open Approval Pane",
+            "toggleGroup": null
+          },
+          {
+            "id": "open-bridges",
+            "requiresOpenChat": false,
+            "shortcut": "⌘4",
+            "title": "Open Bridges",
+            "toggleGroup": null
+          }
+        ]
+      },
+      {
+        "category": "Chats",
+        "items": [
+          {
+            "id": "new-chat",
+            "requiresOpenChat": false,
+            "shortcut": "⌘N",
+            "title": "New Chat",
+            "toggleGroup": null
+          },
+          {
+            "id": "open-search",
+            "requiresOpenChat": false,
+            "shortcut": "⌘⇧F",
+            "title": "Search Messages",
+            "toggleGroup": null
+          }
+        ]
+      },
+      {
+        "category": "Archive",
+        "items": [
+          {
+            "id": "start-export",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "Start Export",
+            "toggleGroup": null
+          }
+        ]
+      },
+      {
+        "category": "Accounts",
+        "items": [
+          {
+            "id": "add-account",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "Add Account",
+            "toggleGroup": null
+          },
+          {
+            "id": "sync-now",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "Sync Now",
+            "toggleGroup": null
+          }
+        ]
+      },
+      {
+        "category": "Privacy",
+        "items": [
+          {
+            "id": "toggle-incognito-global",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "Toggle Incognito (Global)",
+            "toggleGroup": null
+          }
+        ]
+      },
+      {
+        "category": "Voice",
+        "items": [
+          {
+            "id": "voice-toggle-listening",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "Toggle Listening",
+            "toggleGroup": null
+          }
+        ]
+      },
+      {
+        "category": "Chat",
+        "items": [
+          {
+            "id": "archive-chat",
+            "requiresOpenChat": true,
+            "shortcut": "E",
+            "title": "Archive / Unarchive Chat",
+            "toggleGroup": "archive"
+          },
+          {
+            "id": "pin-chat",
+            "requiresOpenChat": true,
+            "shortcut": "P",
+            "title": "Pin / Unpin Chat",
+            "toggleGroup": "pin"
+          },
+          {
+            "id": "favorite-chat",
+            "requiresOpenChat": true,
+            "shortcut": "F",
+            "title": "Favorite / Unfavorite Chat",
+            "toggleGroup": "favorite"
+          },
+          {
+            "id": "mark-read",
+            "requiresOpenChat": true,
+            "shortcut": "U",
+            "title": "Mark as Read / Unread",
+            "toggleGroup": "read"
+          },
+          {
+            "id": "toggle-incognito-chat",
+            "requiresOpenChat": true,
+            "shortcut": null,
+            "title": "Toggle Incognito (This Chat)",
+            "toggleGroup": null
+          },
+          {
+            "id": "mute-chat",
+            "requiresOpenChat": true,
+            "shortcut": "M",
+            "title": "Mute Chat",
+            "toggleGroup": null
+          },
+          {
+            "id": "mention-only-chat",
+            "requiresOpenChat": true,
+            "shortcut": "M",
+            "title": "Mentions Only (This Chat)",
+            "toggleGroup": null
+          },
+          {
+            "id": "unmute-chat",
+            "requiresOpenChat": true,
+            "shortcut": "M",
+            "title": "Unmute Chat",
+            "toggleGroup": null
+          },
+          {
+            "id": "export-chat",
+            "requiresOpenChat": true,
+            "shortcut": null,
+            "title": "Export This Chat",
+            "toggleGroup": null
+          }
+        ]
+      }
+    ],
+    "transcription": false,
+    "voice": true
+  },
+  {
+    "notes": false,
+    "recording": true,
+    "sections": [
+      {
+        "category": "Navigation",
+        "items": [
+          {
+            "id": "open-inbox",
+            "requiresOpenChat": false,
+            "shortcut": "⌘1",
+            "title": "Open Inbox",
+            "toggleGroup": null
+          },
+          {
+            "id": "open-archive",
+            "requiresOpenChat": false,
+            "shortcut": "⌘2",
+            "title": "Open Archive",
+            "toggleGroup": null
+          },
+          {
+            "id": "open-approval",
+            "requiresOpenChat": false,
+            "shortcut": "⌘3",
+            "title": "Open Approval Pane",
+            "toggleGroup": null
+          },
+          {
+            "id": "open-bridges",
+            "requiresOpenChat": false,
+            "shortcut": "⌘4",
+            "title": "Open Bridges",
+            "toggleGroup": null
+          },
+          {
+            "id": "open-recording",
+            "requiresOpenChat": false,
+            "shortcut": "⌘5",
+            "title": "Open Recording",
+            "toggleGroup": null
+          },
+          {
+            "id": "open-recordings",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "Open Recordings",
+            "toggleGroup": null
+          }
+        ]
+      },
+      {
+        "category": "Chats",
+        "items": [
+          {
+            "id": "new-chat",
+            "requiresOpenChat": false,
+            "shortcut": "⌘N",
+            "title": "New Chat",
+            "toggleGroup": null
+          },
+          {
+            "id": "open-search",
+            "requiresOpenChat": false,
+            "shortcut": "⌘⇧F",
+            "title": "Search Messages",
+            "toggleGroup": null
+          }
+        ]
+      },
+      {
+        "category": "Archive",
+        "items": [
+          {
+            "id": "start-export",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "Start Export",
+            "toggleGroup": null
+          }
+        ]
+      },
+      {
+        "category": "Accounts",
+        "items": [
+          {
+            "id": "add-account",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "Add Account",
+            "toggleGroup": null
+          },
+          {
+            "id": "sync-now",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "Sync Now",
+            "toggleGroup": null
+          }
+        ]
+      },
+      {
+        "category": "Privacy",
+        "items": [
+          {
+            "id": "toggle-incognito-global",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "Toggle Incognito (Global)",
+            "toggleGroup": null
+          }
+        ]
+      },
+      {
+        "category": "Recording",
+        "items": [
+          {
+            "id": "recording-start",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "New Recording",
+            "toggleGroup": null
+          },
+          {
+            "id": "recording-stop",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "Stop Recording",
+            "toggleGroup": null
+          },
+          {
+            "id": "recording-open-folder",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "Open Recordings Folder",
+            "toggleGroup": null
+          }
+        ]
+      },
+      {
+        "category": "Voice",
+        "items": [
+          {
+            "id": "voice-toggle-listening",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "Toggle Listening",
+            "toggleGroup": null
+          }
+        ]
+      },
+      {
+        "category": "Chat",
+        "items": [
+          {
+            "id": "archive-chat",
+            "requiresOpenChat": true,
+            "shortcut": "E",
+            "title": "Archive / Unarchive Chat",
+            "toggleGroup": "archive"
+          },
+          {
+            "id": "pin-chat",
+            "requiresOpenChat": true,
+            "shortcut": "P",
+            "title": "Pin / Unpin Chat",
+            "toggleGroup": "pin"
+          },
+          {
+            "id": "favorite-chat",
+            "requiresOpenChat": true,
+            "shortcut": "F",
+            "title": "Favorite / Unfavorite Chat",
+            "toggleGroup": "favorite"
+          },
+          {
+            "id": "mark-read",
+            "requiresOpenChat": true,
+            "shortcut": "U",
+            "title": "Mark as Read / Unread",
+            "toggleGroup": "read"
+          },
+          {
+            "id": "toggle-incognito-chat",
+            "requiresOpenChat": true,
+            "shortcut": null,
+            "title": "Toggle Incognito (This Chat)",
+            "toggleGroup": null
+          },
+          {
+            "id": "mute-chat",
+            "requiresOpenChat": true,
+            "shortcut": "M",
+            "title": "Mute Chat",
+            "toggleGroup": null
+          },
+          {
+            "id": "mention-only-chat",
+            "requiresOpenChat": true,
+            "shortcut": "M",
+            "title": "Mentions Only (This Chat)",
+            "toggleGroup": null
+          },
+          {
+            "id": "unmute-chat",
+            "requiresOpenChat": true,
+            "shortcut": "M",
+            "title": "Unmute Chat",
+            "toggleGroup": null
+          },
+          {
+            "id": "export-chat",
+            "requiresOpenChat": true,
+            "shortcut": null,
+            "title": "Export This Chat",
+            "toggleGroup": null
+          }
+        ]
+      }
+    ],
+    "transcription": false,
+    "voice": true
+  },
+  {
+    "notes": true,
+    "recording": false,
+    "sections": [
+      {
+        "category": "Navigation",
+        "items": [
+          {
+            "id": "open-inbox",
+            "requiresOpenChat": false,
+            "shortcut": "⌘1",
+            "title": "Open Inbox",
+            "toggleGroup": null
+          },
+          {
+            "id": "open-archive",
+            "requiresOpenChat": false,
+            "shortcut": "⌘2",
+            "title": "Open Archive",
+            "toggleGroup": null
+          },
+          {
+            "id": "open-approval",
+            "requiresOpenChat": false,
+            "shortcut": "⌘3",
+            "title": "Open Approval Pane",
+            "toggleGroup": null
+          },
+          {
+            "id": "open-bridges",
+            "requiresOpenChat": false,
+            "shortcut": "⌘4",
+            "title": "Open Bridges",
+            "toggleGroup": null
+          }
+        ]
+      },
+      {
+        "category": "Chats",
+        "items": [
+          {
+            "id": "new-chat",
+            "requiresOpenChat": false,
+            "shortcut": "⌘N",
+            "title": "New Chat",
+            "toggleGroup": null
+          },
+          {
+            "id": "open-search",
+            "requiresOpenChat": false,
+            "shortcut": "⌘⇧F",
+            "title": "Search Messages",
+            "toggleGroup": null
+          }
+        ]
+      },
+      {
+        "category": "Archive",
+        "items": [
+          {
+            "id": "start-export",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "Start Export",
+            "toggleGroup": null
+          }
+        ]
+      },
+      {
+        "category": "Accounts",
+        "items": [
+          {
+            "id": "add-account",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "Add Account",
+            "toggleGroup": null
+          },
+          {
+            "id": "sync-now",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "Sync Now",
+            "toggleGroup": null
+          }
+        ]
+      },
+      {
+        "category": "Privacy",
+        "items": [
+          {
+            "id": "toggle-incognito-global",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "Toggle Incognito (Global)",
+            "toggleGroup": null
+          }
+        ]
+      },
+      {
+        "category": "Notes",
+        "items": [
+          {
+            "id": "notes-new",
+            "requiresOpenChat": false,
+            "shortcut": "⌘⌥N",
+            "title": "New Note",
+            "toggleGroup": null
+          },
+          {
+            "id": "notes-capture",
+            "requiresOpenChat": false,
+            "shortcut": "⌘⌥K",
+            "title": "Quick Capture",
+            "toggleGroup": null
+          },
+          {
+            "id": "notes-journal-today",
+            "requiresOpenChat": false,
+            "shortcut": "⌘⌥J",
+            "title": "Today's Journal",
+            "toggleGroup": null
+          },
+          {
+            "id": "notes-open",
+            "requiresOpenChat": false,
+            "shortcut": "⌘P",
+            "title": "Open Note",
+            "toggleGroup": null
+          },
+          {
+            "id": "notes-search",
+            "requiresOpenChat": false,
+            "shortcut": "⌘⇧F",
+            "title": "Search Notes",
+            "toggleGroup": null
+          },
+          {
+            "id": "notes-switch-vault",
+            "requiresOpenChat": false,
+            "shortcut": "⌘⌥V",
+            "title": "Switch Vault",
+            "toggleGroup": null
+          },
+          {
+            "id": "notes-back",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "Back",
+            "toggleGroup": null
+          },
+          {
+            "id": "notes-forward",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "Forward",
+            "toggleGroup": null
+          }
+        ]
+      },
+      {
+        "category": "Sessions",
+        "items": [
+          {
+            "id": "sessions-view",
+            "requiresOpenChat": false,
+            "shortcut": "⌘7",
+            "title": "Sessions",
+            "toggleGroup": null
+          },
+          {
+            "id": "sessions-new",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "New Session",
+            "toggleGroup": null
+          },
+          {
+            "id": "sessions-log-today",
+            "requiresOpenChat": false,
+            "shortcut": "⌘⌥L",
+            "title": "Log Today in Session",
+            "toggleGroup": null
+          }
+        ]
+      },
+      {
+        "category": "Tasks",
+        "items": [
+          {
+            "id": "tasks-view",
+            "requiresOpenChat": false,
+            "shortcut": "⌘8",
+            "title": "Tasks",
+            "toggleGroup": null
+          }
+        ]
+      },
+      {
+        "category": "Voice",
+        "items": [
+          {
+            "id": "voice-toggle-listening",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "Toggle Listening",
+            "toggleGroup": null
+          }
+        ]
+      },
+      {
+        "category": "Chat",
+        "items": [
+          {
+            "id": "archive-chat",
+            "requiresOpenChat": true,
+            "shortcut": "E",
+            "title": "Archive / Unarchive Chat",
+            "toggleGroup": "archive"
+          },
+          {
+            "id": "pin-chat",
+            "requiresOpenChat": true,
+            "shortcut": "P",
+            "title": "Pin / Unpin Chat",
+            "toggleGroup": "pin"
+          },
+          {
+            "id": "favorite-chat",
+            "requiresOpenChat": true,
+            "shortcut": "F",
+            "title": "Favorite / Unfavorite Chat",
+            "toggleGroup": "favorite"
+          },
+          {
+            "id": "mark-read",
+            "requiresOpenChat": true,
+            "shortcut": "U",
+            "title": "Mark as Read / Unread",
+            "toggleGroup": "read"
+          },
+          {
+            "id": "toggle-incognito-chat",
+            "requiresOpenChat": true,
+            "shortcut": null,
+            "title": "Toggle Incognito (This Chat)",
+            "toggleGroup": null
+          },
+          {
+            "id": "mute-chat",
+            "requiresOpenChat": true,
+            "shortcut": "M",
+            "title": "Mute Chat",
+            "toggleGroup": null
+          },
+          {
+            "id": "mention-only-chat",
+            "requiresOpenChat": true,
+            "shortcut": "M",
+            "title": "Mentions Only (This Chat)",
+            "toggleGroup": null
+          },
+          {
+            "id": "unmute-chat",
+            "requiresOpenChat": true,
+            "shortcut": "M",
+            "title": "Unmute Chat",
+            "toggleGroup": null
+          },
+          {
+            "id": "export-chat",
+            "requiresOpenChat": true,
+            "shortcut": null,
+            "title": "Export This Chat",
+            "toggleGroup": null
+          }
+        ]
+      }
+    ],
+    "transcription": false,
+    "voice": true
+  },
+  {
+    "notes": true,
+    "recording": true,
+    "sections": [
+      {
+        "category": "Navigation",
+        "items": [
+          {
+            "id": "open-inbox",
+            "requiresOpenChat": false,
+            "shortcut": "⌘1",
+            "title": "Open Inbox",
+            "toggleGroup": null
+          },
+          {
+            "id": "open-archive",
+            "requiresOpenChat": false,
+            "shortcut": "⌘2",
+            "title": "Open Archive",
+            "toggleGroup": null
+          },
+          {
+            "id": "open-approval",
+            "requiresOpenChat": false,
+            "shortcut": "⌘3",
+            "title": "Open Approval Pane",
+            "toggleGroup": null
+          },
+          {
+            "id": "open-bridges",
+            "requiresOpenChat": false,
+            "shortcut": "⌘4",
+            "title": "Open Bridges",
+            "toggleGroup": null
+          },
+          {
+            "id": "open-recording",
+            "requiresOpenChat": false,
+            "shortcut": "⌘5",
+            "title": "Open Recording",
+            "toggleGroup": null
+          },
+          {
+            "id": "open-recordings",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "Open Recordings",
+            "toggleGroup": null
+          }
+        ]
+      },
+      {
+        "category": "Chats",
+        "items": [
+          {
+            "id": "new-chat",
+            "requiresOpenChat": false,
+            "shortcut": "⌘N",
+            "title": "New Chat",
+            "toggleGroup": null
+          },
+          {
+            "id": "open-search",
+            "requiresOpenChat": false,
+            "shortcut": "⌘⇧F",
+            "title": "Search Messages",
+            "toggleGroup": null
+          }
+        ]
+      },
+      {
+        "category": "Archive",
+        "items": [
+          {
+            "id": "start-export",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "Start Export",
+            "toggleGroup": null
+          }
+        ]
+      },
+      {
+        "category": "Accounts",
+        "items": [
+          {
+            "id": "add-account",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "Add Account",
+            "toggleGroup": null
+          },
+          {
+            "id": "sync-now",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "Sync Now",
+            "toggleGroup": null
+          }
+        ]
+      },
+      {
+        "category": "Privacy",
+        "items": [
+          {
+            "id": "toggle-incognito-global",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "Toggle Incognito (Global)",
+            "toggleGroup": null
+          }
+        ]
+      },
+      {
+        "category": "Recording",
+        "items": [
+          {
+            "id": "recording-start",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "New Recording",
+            "toggleGroup": null
+          },
+          {
+            "id": "recording-stop",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "Stop Recording",
+            "toggleGroup": null
+          },
+          {
+            "id": "recording-open-folder",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "Open Recordings Folder",
+            "toggleGroup": null
+          }
+        ]
+      },
+      {
+        "category": "Notes",
+        "items": [
+          {
+            "id": "notes-new",
+            "requiresOpenChat": false,
+            "shortcut": "⌘⌥N",
+            "title": "New Note",
+            "toggleGroup": null
+          },
+          {
+            "id": "notes-capture",
+            "requiresOpenChat": false,
+            "shortcut": "⌘⌥K",
+            "title": "Quick Capture",
+            "toggleGroup": null
+          },
+          {
+            "id": "notes-journal-today",
+            "requiresOpenChat": false,
+            "shortcut": "⌘⌥J",
+            "title": "Today's Journal",
+            "toggleGroup": null
+          },
+          {
+            "id": "notes-open",
+            "requiresOpenChat": false,
+            "shortcut": "⌘P",
+            "title": "Open Note",
+            "toggleGroup": null
+          },
+          {
+            "id": "notes-search",
+            "requiresOpenChat": false,
+            "shortcut": "⌘⇧F",
+            "title": "Search Notes",
+            "toggleGroup": null
+          },
+          {
+            "id": "notes-switch-vault",
+            "requiresOpenChat": false,
+            "shortcut": "⌘⌥V",
+            "title": "Switch Vault",
+            "toggleGroup": null
+          },
+          {
+            "id": "notes-back",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "Back",
+            "toggleGroup": null
+          },
+          {
+            "id": "notes-forward",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "Forward",
+            "toggleGroup": null
+          }
+        ]
+      },
+      {
+        "category": "Sessions",
+        "items": [
+          {
+            "id": "sessions-view",
+            "requiresOpenChat": false,
+            "shortcut": "⌘7",
+            "title": "Sessions",
+            "toggleGroup": null
+          },
+          {
+            "id": "sessions-new",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "New Session",
+            "toggleGroup": null
+          },
+          {
+            "id": "sessions-log-today",
+            "requiresOpenChat": false,
+            "shortcut": "⌘⌥L",
+            "title": "Log Today in Session",
+            "toggleGroup": null
+          }
+        ]
+      },
+      {
+        "category": "Tasks",
+        "items": [
+          {
+            "id": "tasks-view",
+            "requiresOpenChat": false,
+            "shortcut": "⌘8",
+            "title": "Tasks",
+            "toggleGroup": null
+          }
+        ]
+      },
+      {
+        "category": "Voice",
+        "items": [
+          {
+            "id": "voice-toggle-listening",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "Toggle Listening",
+            "toggleGroup": null
+          }
+        ]
+      },
+      {
+        "category": "Chat",
+        "items": [
+          {
+            "id": "archive-chat",
+            "requiresOpenChat": true,
+            "shortcut": "E",
+            "title": "Archive / Unarchive Chat",
+            "toggleGroup": "archive"
+          },
+          {
+            "id": "pin-chat",
+            "requiresOpenChat": true,
+            "shortcut": "P",
+            "title": "Pin / Unpin Chat",
+            "toggleGroup": "pin"
+          },
+          {
+            "id": "favorite-chat",
+            "requiresOpenChat": true,
+            "shortcut": "F",
+            "title": "Favorite / Unfavorite Chat",
+            "toggleGroup": "favorite"
+          },
+          {
+            "id": "mark-read",
+            "requiresOpenChat": true,
+            "shortcut": "U",
+            "title": "Mark as Read / Unread",
+            "toggleGroup": "read"
+          },
+          {
+            "id": "toggle-incognito-chat",
+            "requiresOpenChat": true,
+            "shortcut": null,
+            "title": "Toggle Incognito (This Chat)",
+            "toggleGroup": null
+          },
+          {
+            "id": "mute-chat",
+            "requiresOpenChat": true,
+            "shortcut": "M",
+            "title": "Mute Chat",
+            "toggleGroup": null
+          },
+          {
+            "id": "mention-only-chat",
+            "requiresOpenChat": true,
+            "shortcut": "M",
+            "title": "Mentions Only (This Chat)",
+            "toggleGroup": null
+          },
+          {
+            "id": "unmute-chat",
+            "requiresOpenChat": true,
+            "shortcut": "M",
+            "title": "Unmute Chat",
+            "toggleGroup": null
+          },
+          {
+            "id": "export-chat",
+            "requiresOpenChat": true,
+            "shortcut": null,
+            "title": "Export This Chat",
+            "toggleGroup": null
+          }
+        ]
+      }
+    ],
+    "transcription": false,
+    "voice": true
+  },
+  {
+    "notes": false,
+    "recording": false,
+    "sections": [
+      {
+        "category": "Navigation",
+        "items": [
+          {
+            "id": "open-inbox",
+            "requiresOpenChat": false,
+            "shortcut": "⌘1",
+            "title": "Open Inbox",
+            "toggleGroup": null
+          },
+          {
+            "id": "open-archive",
+            "requiresOpenChat": false,
+            "shortcut": "⌘2",
+            "title": "Open Archive",
+            "toggleGroup": null
+          },
+          {
+            "id": "open-approval",
+            "requiresOpenChat": false,
+            "shortcut": "⌘3",
+            "title": "Open Approval Pane",
+            "toggleGroup": null
+          },
+          {
+            "id": "open-bridges",
+            "requiresOpenChat": false,
+            "shortcut": "⌘4",
+            "title": "Open Bridges",
+            "toggleGroup": null
+          }
+        ]
+      },
+      {
+        "category": "Chats",
+        "items": [
+          {
+            "id": "new-chat",
+            "requiresOpenChat": false,
+            "shortcut": "⌘N",
+            "title": "New Chat",
+            "toggleGroup": null
+          },
+          {
+            "id": "open-search",
+            "requiresOpenChat": false,
+            "shortcut": "⌘⇧F",
+            "title": "Search Messages",
+            "toggleGroup": null
+          }
+        ]
+      },
+      {
+        "category": "Archive",
+        "items": [
+          {
+            "id": "start-export",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "Start Export",
+            "toggleGroup": null
+          }
+        ]
+      },
+      {
+        "category": "Accounts",
+        "items": [
+          {
+            "id": "add-account",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "Add Account",
+            "toggleGroup": null
+          },
+          {
+            "id": "sync-now",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "Sync Now",
+            "toggleGroup": null
+          }
+        ]
+      },
+      {
+        "category": "Privacy",
+        "items": [
+          {
+            "id": "toggle-incognito-global",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "Toggle Incognito (Global)",
+            "toggleGroup": null
+          }
+        ]
+      },
+      {
+        "category": "Recording",
+        "items": [
+          {
+            "id": "transcription-transcribe-file",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "Transcribe a File…",
+            "toggleGroup": null
+          }
+        ]
+      },
+      {
+        "category": "Chat",
+        "items": [
+          {
+            "id": "archive-chat",
+            "requiresOpenChat": true,
+            "shortcut": "E",
+            "title": "Archive / Unarchive Chat",
+            "toggleGroup": "archive"
+          },
+          {
+            "id": "pin-chat",
+            "requiresOpenChat": true,
+            "shortcut": "P",
+            "title": "Pin / Unpin Chat",
+            "toggleGroup": "pin"
+          },
+          {
+            "id": "favorite-chat",
+            "requiresOpenChat": true,
+            "shortcut": "F",
+            "title": "Favorite / Unfavorite Chat",
+            "toggleGroup": "favorite"
+          },
+          {
+            "id": "mark-read",
+            "requiresOpenChat": true,
+            "shortcut": "U",
+            "title": "Mark as Read / Unread",
+            "toggleGroup": "read"
+          },
+          {
+            "id": "toggle-incognito-chat",
+            "requiresOpenChat": true,
+            "shortcut": null,
+            "title": "Toggle Incognito (This Chat)",
+            "toggleGroup": null
+          },
+          {
+            "id": "mute-chat",
+            "requiresOpenChat": true,
+            "shortcut": "M",
+            "title": "Mute Chat",
+            "toggleGroup": null
+          },
+          {
+            "id": "mention-only-chat",
+            "requiresOpenChat": true,
+            "shortcut": "M",
+            "title": "Mentions Only (This Chat)",
+            "toggleGroup": null
+          },
+          {
+            "id": "unmute-chat",
+            "requiresOpenChat": true,
+            "shortcut": "M",
+            "title": "Unmute Chat",
+            "toggleGroup": null
+          },
+          {
+            "id": "export-chat",
+            "requiresOpenChat": true,
+            "shortcut": null,
+            "title": "Export This Chat",
+            "toggleGroup": null
+          }
+        ]
+      }
+    ],
+    "transcription": true,
+    "voice": false
+  },
+  {
+    "notes": false,
+    "recording": true,
+    "sections": [
+      {
+        "category": "Navigation",
+        "items": [
+          {
+            "id": "open-inbox",
+            "requiresOpenChat": false,
+            "shortcut": "⌘1",
+            "title": "Open Inbox",
+            "toggleGroup": null
+          },
+          {
+            "id": "open-archive",
+            "requiresOpenChat": false,
+            "shortcut": "⌘2",
+            "title": "Open Archive",
+            "toggleGroup": null
+          },
+          {
+            "id": "open-approval",
+            "requiresOpenChat": false,
+            "shortcut": "⌘3",
+            "title": "Open Approval Pane",
+            "toggleGroup": null
+          },
+          {
+            "id": "open-bridges",
+            "requiresOpenChat": false,
+            "shortcut": "⌘4",
+            "title": "Open Bridges",
+            "toggleGroup": null
+          },
+          {
+            "id": "open-recording",
+            "requiresOpenChat": false,
+            "shortcut": "⌘5",
+            "title": "Open Recording",
+            "toggleGroup": null
+          },
+          {
+            "id": "open-recordings",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "Open Recordings",
+            "toggleGroup": null
+          }
+        ]
+      },
+      {
+        "category": "Chats",
+        "items": [
+          {
+            "id": "new-chat",
+            "requiresOpenChat": false,
+            "shortcut": "⌘N",
+            "title": "New Chat",
+            "toggleGroup": null
+          },
+          {
+            "id": "open-search",
+            "requiresOpenChat": false,
+            "shortcut": "⌘⇧F",
+            "title": "Search Messages",
+            "toggleGroup": null
+          }
+        ]
+      },
+      {
+        "category": "Archive",
+        "items": [
+          {
+            "id": "start-export",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "Start Export",
+            "toggleGroup": null
+          }
+        ]
+      },
+      {
+        "category": "Accounts",
+        "items": [
+          {
+            "id": "add-account",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "Add Account",
+            "toggleGroup": null
+          },
+          {
+            "id": "sync-now",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "Sync Now",
+            "toggleGroup": null
+          }
+        ]
+      },
+      {
+        "category": "Privacy",
+        "items": [
+          {
+            "id": "toggle-incognito-global",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "Toggle Incognito (Global)",
+            "toggleGroup": null
+          }
+        ]
+      },
+      {
+        "category": "Recording",
+        "items": [
+          {
+            "id": "recording-start",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "New Recording",
+            "toggleGroup": null
+          },
+          {
+            "id": "recording-stop",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "Stop Recording",
+            "toggleGroup": null
+          },
+          {
+            "id": "recording-open-folder",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "Open Recordings Folder",
+            "toggleGroup": null
+          },
+          {
+            "id": "transcription-transcribe-file",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "Transcribe a File…",
+            "toggleGroup": null
+          }
+        ]
+      },
+      {
+        "category": "Chat",
+        "items": [
+          {
+            "id": "archive-chat",
+            "requiresOpenChat": true,
+            "shortcut": "E",
+            "title": "Archive / Unarchive Chat",
+            "toggleGroup": "archive"
+          },
+          {
+            "id": "pin-chat",
+            "requiresOpenChat": true,
+            "shortcut": "P",
+            "title": "Pin / Unpin Chat",
+            "toggleGroup": "pin"
+          },
+          {
+            "id": "favorite-chat",
+            "requiresOpenChat": true,
+            "shortcut": "F",
+            "title": "Favorite / Unfavorite Chat",
+            "toggleGroup": "favorite"
+          },
+          {
+            "id": "mark-read",
+            "requiresOpenChat": true,
+            "shortcut": "U",
+            "title": "Mark as Read / Unread",
+            "toggleGroup": "read"
+          },
+          {
+            "id": "toggle-incognito-chat",
+            "requiresOpenChat": true,
+            "shortcut": null,
+            "title": "Toggle Incognito (This Chat)",
+            "toggleGroup": null
+          },
+          {
+            "id": "mute-chat",
+            "requiresOpenChat": true,
+            "shortcut": "M",
+            "title": "Mute Chat",
+            "toggleGroup": null
+          },
+          {
+            "id": "mention-only-chat",
+            "requiresOpenChat": true,
+            "shortcut": "M",
+            "title": "Mentions Only (This Chat)",
+            "toggleGroup": null
+          },
+          {
+            "id": "unmute-chat",
+            "requiresOpenChat": true,
+            "shortcut": "M",
+            "title": "Unmute Chat",
+            "toggleGroup": null
+          },
+          {
+            "id": "export-chat",
+            "requiresOpenChat": true,
+            "shortcut": null,
+            "title": "Export This Chat",
+            "toggleGroup": null
+          }
+        ]
+      }
+    ],
+    "transcription": true,
+    "voice": false
+  },
+  {
+    "notes": true,
+    "recording": false,
+    "sections": [
+      {
+        "category": "Navigation",
+        "items": [
+          {
+            "id": "open-inbox",
+            "requiresOpenChat": false,
+            "shortcut": "⌘1",
+            "title": "Open Inbox",
+            "toggleGroup": null
+          },
+          {
+            "id": "open-archive",
+            "requiresOpenChat": false,
+            "shortcut": "⌘2",
+            "title": "Open Archive",
+            "toggleGroup": null
+          },
+          {
+            "id": "open-approval",
+            "requiresOpenChat": false,
+            "shortcut": "⌘3",
+            "title": "Open Approval Pane",
+            "toggleGroup": null
+          },
+          {
+            "id": "open-bridges",
+            "requiresOpenChat": false,
+            "shortcut": "⌘4",
+            "title": "Open Bridges",
+            "toggleGroup": null
+          }
+        ]
+      },
+      {
+        "category": "Chats",
+        "items": [
+          {
+            "id": "new-chat",
+            "requiresOpenChat": false,
+            "shortcut": "⌘N",
+            "title": "New Chat",
+            "toggleGroup": null
+          },
+          {
+            "id": "open-search",
+            "requiresOpenChat": false,
+            "shortcut": "⌘⇧F",
+            "title": "Search Messages",
+            "toggleGroup": null
+          }
+        ]
+      },
+      {
+        "category": "Archive",
+        "items": [
+          {
+            "id": "start-export",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "Start Export",
+            "toggleGroup": null
+          }
+        ]
+      },
+      {
+        "category": "Accounts",
+        "items": [
+          {
+            "id": "add-account",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "Add Account",
+            "toggleGroup": null
+          },
+          {
+            "id": "sync-now",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "Sync Now",
+            "toggleGroup": null
+          }
+        ]
+      },
+      {
+        "category": "Privacy",
+        "items": [
+          {
+            "id": "toggle-incognito-global",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "Toggle Incognito (Global)",
+            "toggleGroup": null
+          }
+        ]
+      },
+      {
+        "category": "Recording",
+        "items": [
+          {
+            "id": "transcription-transcribe-file",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "Transcribe a File…",
+            "toggleGroup": null
+          }
+        ]
+      },
+      {
+        "category": "Notes",
+        "items": [
+          {
+            "id": "notes-new",
+            "requiresOpenChat": false,
+            "shortcut": "⌘⌥N",
+            "title": "New Note",
+            "toggleGroup": null
+          },
+          {
+            "id": "notes-capture",
+            "requiresOpenChat": false,
+            "shortcut": "⌘⌥K",
+            "title": "Quick Capture",
+            "toggleGroup": null
+          },
+          {
+            "id": "notes-journal-today",
+            "requiresOpenChat": false,
+            "shortcut": "⌘⌥J",
+            "title": "Today's Journal",
+            "toggleGroup": null
+          },
+          {
+            "id": "notes-open",
+            "requiresOpenChat": false,
+            "shortcut": "⌘P",
+            "title": "Open Note",
+            "toggleGroup": null
+          },
+          {
+            "id": "notes-search",
+            "requiresOpenChat": false,
+            "shortcut": "⌘⇧F",
+            "title": "Search Notes",
+            "toggleGroup": null
+          },
+          {
+            "id": "notes-switch-vault",
+            "requiresOpenChat": false,
+            "shortcut": "⌘⌥V",
+            "title": "Switch Vault",
+            "toggleGroup": null
+          },
+          {
+            "id": "notes-back",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "Back",
+            "toggleGroup": null
+          },
+          {
+            "id": "notes-forward",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "Forward",
+            "toggleGroup": null
+          }
+        ]
+      },
+      {
+        "category": "Sessions",
+        "items": [
+          {
+            "id": "sessions-view",
+            "requiresOpenChat": false,
+            "shortcut": "⌘7",
+            "title": "Sessions",
+            "toggleGroup": null
+          },
+          {
+            "id": "sessions-new",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "New Session",
+            "toggleGroup": null
+          },
+          {
+            "id": "sessions-log-today",
+            "requiresOpenChat": false,
+            "shortcut": "⌘⌥L",
+            "title": "Log Today in Session",
+            "toggleGroup": null
+          }
+        ]
+      },
+      {
+        "category": "Tasks",
+        "items": [
+          {
+            "id": "tasks-view",
+            "requiresOpenChat": false,
+            "shortcut": "⌘8",
+            "title": "Tasks",
+            "toggleGroup": null
+          }
+        ]
+      },
+      {
+        "category": "Chat",
+        "items": [
+          {
+            "id": "archive-chat",
+            "requiresOpenChat": true,
+            "shortcut": "E",
+            "title": "Archive / Unarchive Chat",
+            "toggleGroup": "archive"
+          },
+          {
+            "id": "pin-chat",
+            "requiresOpenChat": true,
+            "shortcut": "P",
+            "title": "Pin / Unpin Chat",
+            "toggleGroup": "pin"
+          },
+          {
+            "id": "favorite-chat",
+            "requiresOpenChat": true,
+            "shortcut": "F",
+            "title": "Favorite / Unfavorite Chat",
+            "toggleGroup": "favorite"
+          },
+          {
+            "id": "mark-read",
+            "requiresOpenChat": true,
+            "shortcut": "U",
+            "title": "Mark as Read / Unread",
+            "toggleGroup": "read"
+          },
+          {
+            "id": "toggle-incognito-chat",
+            "requiresOpenChat": true,
+            "shortcut": null,
+            "title": "Toggle Incognito (This Chat)",
+            "toggleGroup": null
+          },
+          {
+            "id": "mute-chat",
+            "requiresOpenChat": true,
+            "shortcut": "M",
+            "title": "Mute Chat",
+            "toggleGroup": null
+          },
+          {
+            "id": "mention-only-chat",
+            "requiresOpenChat": true,
+            "shortcut": "M",
+            "title": "Mentions Only (This Chat)",
+            "toggleGroup": null
+          },
+          {
+            "id": "unmute-chat",
+            "requiresOpenChat": true,
+            "shortcut": "M",
+            "title": "Unmute Chat",
+            "toggleGroup": null
+          },
+          {
+            "id": "export-chat",
+            "requiresOpenChat": true,
+            "shortcut": null,
+            "title": "Export This Chat",
+            "toggleGroup": null
+          }
+        ]
+      }
+    ],
+    "transcription": true,
+    "voice": false
+  },
+  {
+    "notes": true,
+    "recording": true,
+    "sections": [
+      {
+        "category": "Navigation",
+        "items": [
+          {
+            "id": "open-inbox",
+            "requiresOpenChat": false,
+            "shortcut": "⌘1",
+            "title": "Open Inbox",
+            "toggleGroup": null
+          },
+          {
+            "id": "open-archive",
+            "requiresOpenChat": false,
+            "shortcut": "⌘2",
+            "title": "Open Archive",
+            "toggleGroup": null
+          },
+          {
+            "id": "open-approval",
+            "requiresOpenChat": false,
+            "shortcut": "⌘3",
+            "title": "Open Approval Pane",
+            "toggleGroup": null
+          },
+          {
+            "id": "open-bridges",
+            "requiresOpenChat": false,
+            "shortcut": "⌘4",
+            "title": "Open Bridges",
+            "toggleGroup": null
+          },
+          {
+            "id": "open-recording",
+            "requiresOpenChat": false,
+            "shortcut": "⌘5",
+            "title": "Open Recording",
+            "toggleGroup": null
+          },
+          {
+            "id": "open-recordings",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "Open Recordings",
+            "toggleGroup": null
+          }
+        ]
+      },
+      {
+        "category": "Chats",
+        "items": [
+          {
+            "id": "new-chat",
+            "requiresOpenChat": false,
+            "shortcut": "⌘N",
+            "title": "New Chat",
+            "toggleGroup": null
+          },
+          {
+            "id": "open-search",
+            "requiresOpenChat": false,
+            "shortcut": "⌘⇧F",
+            "title": "Search Messages",
+            "toggleGroup": null
+          }
+        ]
+      },
+      {
+        "category": "Archive",
+        "items": [
+          {
+            "id": "start-export",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "Start Export",
+            "toggleGroup": null
+          }
+        ]
+      },
+      {
+        "category": "Accounts",
+        "items": [
+          {
+            "id": "add-account",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "Add Account",
+            "toggleGroup": null
+          },
+          {
+            "id": "sync-now",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "Sync Now",
+            "toggleGroup": null
+          }
+        ]
+      },
+      {
+        "category": "Privacy",
+        "items": [
+          {
+            "id": "toggle-incognito-global",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "Toggle Incognito (Global)",
+            "toggleGroup": null
+          }
+        ]
+      },
+      {
+        "category": "Recording",
+        "items": [
+          {
+            "id": "recording-start",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "New Recording",
+            "toggleGroup": null
+          },
+          {
+            "id": "recording-stop",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "Stop Recording",
+            "toggleGroup": null
+          },
+          {
+            "id": "recording-open-folder",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "Open Recordings Folder",
+            "toggleGroup": null
+          },
+          {
+            "id": "transcription-transcribe-file",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "Transcribe a File…",
+            "toggleGroup": null
+          }
+        ]
+      },
+      {
+        "category": "Notes",
+        "items": [
+          {
+            "id": "notes-new",
+            "requiresOpenChat": false,
+            "shortcut": "⌘⌥N",
+            "title": "New Note",
+            "toggleGroup": null
+          },
+          {
+            "id": "notes-capture",
+            "requiresOpenChat": false,
+            "shortcut": "⌘⌥K",
+            "title": "Quick Capture",
+            "toggleGroup": null
+          },
+          {
+            "id": "notes-journal-today",
+            "requiresOpenChat": false,
+            "shortcut": "⌘⌥J",
+            "title": "Today's Journal",
+            "toggleGroup": null
+          },
+          {
+            "id": "notes-open",
+            "requiresOpenChat": false,
+            "shortcut": "⌘P",
+            "title": "Open Note",
+            "toggleGroup": null
+          },
+          {
+            "id": "notes-search",
+            "requiresOpenChat": false,
+            "shortcut": "⌘⇧F",
+            "title": "Search Notes",
+            "toggleGroup": null
+          },
+          {
+            "id": "notes-switch-vault",
+            "requiresOpenChat": false,
+            "shortcut": "⌘⌥V",
+            "title": "Switch Vault",
+            "toggleGroup": null
+          },
+          {
+            "id": "notes-back",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "Back",
+            "toggleGroup": null
+          },
+          {
+            "id": "notes-forward",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "Forward",
+            "toggleGroup": null
+          }
+        ]
+      },
+      {
+        "category": "Sessions",
+        "items": [
+          {
+            "id": "sessions-view",
+            "requiresOpenChat": false,
+            "shortcut": "⌘7",
+            "title": "Sessions",
+            "toggleGroup": null
+          },
+          {
+            "id": "sessions-new",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "New Session",
+            "toggleGroup": null
+          },
+          {
+            "id": "sessions-log-today",
+            "requiresOpenChat": false,
+            "shortcut": "⌘⌥L",
+            "title": "Log Today in Session",
+            "toggleGroup": null
+          }
+        ]
+      },
+      {
+        "category": "Tasks",
+        "items": [
+          {
+            "id": "tasks-view",
+            "requiresOpenChat": false,
+            "shortcut": "⌘8",
+            "title": "Tasks",
+            "toggleGroup": null
+          }
+        ]
+      },
+      {
+        "category": "Chat",
+        "items": [
+          {
+            "id": "archive-chat",
+            "requiresOpenChat": true,
+            "shortcut": "E",
+            "title": "Archive / Unarchive Chat",
+            "toggleGroup": "archive"
+          },
+          {
+            "id": "pin-chat",
+            "requiresOpenChat": true,
+            "shortcut": "P",
+            "title": "Pin / Unpin Chat",
+            "toggleGroup": "pin"
+          },
+          {
+            "id": "favorite-chat",
+            "requiresOpenChat": true,
+            "shortcut": "F",
+            "title": "Favorite / Unfavorite Chat",
+            "toggleGroup": "favorite"
+          },
+          {
+            "id": "mark-read",
+            "requiresOpenChat": true,
+            "shortcut": "U",
+            "title": "Mark as Read / Unread",
+            "toggleGroup": "read"
+          },
+          {
+            "id": "toggle-incognito-chat",
+            "requiresOpenChat": true,
+            "shortcut": null,
+            "title": "Toggle Incognito (This Chat)",
+            "toggleGroup": null
+          },
+          {
+            "id": "mute-chat",
+            "requiresOpenChat": true,
+            "shortcut": "M",
+            "title": "Mute Chat",
+            "toggleGroup": null
+          },
+          {
+            "id": "mention-only-chat",
+            "requiresOpenChat": true,
+            "shortcut": "M",
+            "title": "Mentions Only (This Chat)",
+            "toggleGroup": null
+          },
+          {
+            "id": "unmute-chat",
+            "requiresOpenChat": true,
+            "shortcut": "M",
+            "title": "Unmute Chat",
+            "toggleGroup": null
+          },
+          {
+            "id": "export-chat",
+            "requiresOpenChat": true,
+            "shortcut": null,
+            "title": "Export This Chat",
+            "toggleGroup": null
+          }
+        ]
+      }
+    ],
+    "transcription": true,
+    "voice": false
+  },
+  {
+    "notes": false,
+    "recording": false,
+    "sections": [
+      {
+        "category": "Navigation",
+        "items": [
+          {
+            "id": "open-inbox",
+            "requiresOpenChat": false,
+            "shortcut": "⌘1",
+            "title": "Open Inbox",
+            "toggleGroup": null
+          },
+          {
+            "id": "open-archive",
+            "requiresOpenChat": false,
+            "shortcut": "⌘2",
+            "title": "Open Archive",
+            "toggleGroup": null
+          },
+          {
+            "id": "open-approval",
+            "requiresOpenChat": false,
+            "shortcut": "⌘3",
+            "title": "Open Approval Pane",
+            "toggleGroup": null
+          },
+          {
+            "id": "open-bridges",
+            "requiresOpenChat": false,
+            "shortcut": "⌘4",
+            "title": "Open Bridges",
+            "toggleGroup": null
+          }
+        ]
+      },
+      {
+        "category": "Chats",
+        "items": [
+          {
+            "id": "new-chat",
+            "requiresOpenChat": false,
+            "shortcut": "⌘N",
+            "title": "New Chat",
+            "toggleGroup": null
+          },
+          {
+            "id": "open-search",
+            "requiresOpenChat": false,
+            "shortcut": "⌘⇧F",
+            "title": "Search Messages",
+            "toggleGroup": null
+          }
+        ]
+      },
+      {
+        "category": "Archive",
+        "items": [
+          {
+            "id": "start-export",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "Start Export",
+            "toggleGroup": null
+          }
+        ]
+      },
+      {
+        "category": "Accounts",
+        "items": [
+          {
+            "id": "add-account",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "Add Account",
+            "toggleGroup": null
+          },
+          {
+            "id": "sync-now",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "Sync Now",
+            "toggleGroup": null
+          }
+        ]
+      },
+      {
+        "category": "Privacy",
+        "items": [
+          {
+            "id": "toggle-incognito-global",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "Toggle Incognito (Global)",
+            "toggleGroup": null
+          }
+        ]
+      },
+      {
+        "category": "Recording",
+        "items": [
+          {
+            "id": "transcription-transcribe-file",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "Transcribe a File…",
+            "toggleGroup": null
+          }
+        ]
+      },
+      {
+        "category": "Voice",
+        "items": [
+          {
+            "id": "voice-toggle-listening",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "Toggle Listening",
+            "toggleGroup": null
+          }
+        ]
+      },
+      {
+        "category": "Chat",
+        "items": [
+          {
+            "id": "archive-chat",
+            "requiresOpenChat": true,
+            "shortcut": "E",
+            "title": "Archive / Unarchive Chat",
+            "toggleGroup": "archive"
+          },
+          {
+            "id": "pin-chat",
+            "requiresOpenChat": true,
+            "shortcut": "P",
+            "title": "Pin / Unpin Chat",
+            "toggleGroup": "pin"
+          },
+          {
+            "id": "favorite-chat",
+            "requiresOpenChat": true,
+            "shortcut": "F",
+            "title": "Favorite / Unfavorite Chat",
+            "toggleGroup": "favorite"
+          },
+          {
+            "id": "mark-read",
+            "requiresOpenChat": true,
+            "shortcut": "U",
+            "title": "Mark as Read / Unread",
+            "toggleGroup": "read"
+          },
+          {
+            "id": "toggle-incognito-chat",
+            "requiresOpenChat": true,
+            "shortcut": null,
+            "title": "Toggle Incognito (This Chat)",
+            "toggleGroup": null
+          },
+          {
+            "id": "mute-chat",
+            "requiresOpenChat": true,
+            "shortcut": "M",
+            "title": "Mute Chat",
+            "toggleGroup": null
+          },
+          {
+            "id": "mention-only-chat",
+            "requiresOpenChat": true,
+            "shortcut": "M",
+            "title": "Mentions Only (This Chat)",
+            "toggleGroup": null
+          },
+          {
+            "id": "unmute-chat",
+            "requiresOpenChat": true,
+            "shortcut": "M",
+            "title": "Unmute Chat",
+            "toggleGroup": null
+          },
+          {
+            "id": "export-chat",
+            "requiresOpenChat": true,
+            "shortcut": null,
+            "title": "Export This Chat",
+            "toggleGroup": null
+          }
+        ]
+      }
+    ],
+    "transcription": true,
+    "voice": true
+  },
+  {
+    "notes": false,
+    "recording": true,
+    "sections": [
+      {
+        "category": "Navigation",
+        "items": [
+          {
+            "id": "open-inbox",
+            "requiresOpenChat": false,
+            "shortcut": "⌘1",
+            "title": "Open Inbox",
+            "toggleGroup": null
+          },
+          {
+            "id": "open-archive",
+            "requiresOpenChat": false,
+            "shortcut": "⌘2",
+            "title": "Open Archive",
+            "toggleGroup": null
+          },
+          {
+            "id": "open-approval",
+            "requiresOpenChat": false,
+            "shortcut": "⌘3",
+            "title": "Open Approval Pane",
+            "toggleGroup": null
+          },
+          {
+            "id": "open-bridges",
+            "requiresOpenChat": false,
+            "shortcut": "⌘4",
+            "title": "Open Bridges",
+            "toggleGroup": null
+          },
+          {
+            "id": "open-recording",
+            "requiresOpenChat": false,
+            "shortcut": "⌘5",
+            "title": "Open Recording",
+            "toggleGroup": null
+          },
+          {
+            "id": "open-recordings",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "Open Recordings",
+            "toggleGroup": null
+          }
+        ]
+      },
+      {
+        "category": "Chats",
+        "items": [
+          {
+            "id": "new-chat",
+            "requiresOpenChat": false,
+            "shortcut": "⌘N",
+            "title": "New Chat",
+            "toggleGroup": null
+          },
+          {
+            "id": "open-search",
+            "requiresOpenChat": false,
+            "shortcut": "⌘⇧F",
+            "title": "Search Messages",
+            "toggleGroup": null
+          }
+        ]
+      },
+      {
+        "category": "Archive",
+        "items": [
+          {
+            "id": "start-export",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "Start Export",
+            "toggleGroup": null
+          }
+        ]
+      },
+      {
+        "category": "Accounts",
+        "items": [
+          {
+            "id": "add-account",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "Add Account",
+            "toggleGroup": null
+          },
+          {
+            "id": "sync-now",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "Sync Now",
+            "toggleGroup": null
+          }
+        ]
+      },
+      {
+        "category": "Privacy",
+        "items": [
+          {
+            "id": "toggle-incognito-global",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "Toggle Incognito (Global)",
+            "toggleGroup": null
+          }
+        ]
+      },
+      {
+        "category": "Recording",
+        "items": [
+          {
+            "id": "recording-start",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "New Recording",
+            "toggleGroup": null
+          },
+          {
+            "id": "recording-stop",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "Stop Recording",
+            "toggleGroup": null
+          },
+          {
+            "id": "recording-open-folder",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "Open Recordings Folder",
+            "toggleGroup": null
+          },
+          {
+            "id": "transcription-transcribe-file",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "Transcribe a File…",
+            "toggleGroup": null
+          }
+        ]
+      },
+      {
+        "category": "Voice",
+        "items": [
+          {
+            "id": "voice-toggle-listening",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "Toggle Listening",
+            "toggleGroup": null
+          }
+        ]
+      },
+      {
+        "category": "Chat",
+        "items": [
+          {
+            "id": "archive-chat",
+            "requiresOpenChat": true,
+            "shortcut": "E",
+            "title": "Archive / Unarchive Chat",
+            "toggleGroup": "archive"
+          },
+          {
+            "id": "pin-chat",
+            "requiresOpenChat": true,
+            "shortcut": "P",
+            "title": "Pin / Unpin Chat",
+            "toggleGroup": "pin"
+          },
+          {
+            "id": "favorite-chat",
+            "requiresOpenChat": true,
+            "shortcut": "F",
+            "title": "Favorite / Unfavorite Chat",
+            "toggleGroup": "favorite"
+          },
+          {
+            "id": "mark-read",
+            "requiresOpenChat": true,
+            "shortcut": "U",
+            "title": "Mark as Read / Unread",
+            "toggleGroup": "read"
+          },
+          {
+            "id": "toggle-incognito-chat",
+            "requiresOpenChat": true,
+            "shortcut": null,
+            "title": "Toggle Incognito (This Chat)",
+            "toggleGroup": null
+          },
+          {
+            "id": "mute-chat",
+            "requiresOpenChat": true,
+            "shortcut": "M",
+            "title": "Mute Chat",
+            "toggleGroup": null
+          },
+          {
+            "id": "mention-only-chat",
+            "requiresOpenChat": true,
+            "shortcut": "M",
+            "title": "Mentions Only (This Chat)",
+            "toggleGroup": null
+          },
+          {
+            "id": "unmute-chat",
+            "requiresOpenChat": true,
+            "shortcut": "M",
+            "title": "Unmute Chat",
+            "toggleGroup": null
+          },
+          {
+            "id": "export-chat",
+            "requiresOpenChat": true,
+            "shortcut": null,
+            "title": "Export This Chat",
+            "toggleGroup": null
+          }
+        ]
+      }
+    ],
+    "transcription": true,
+    "voice": true
+  },
+  {
+    "notes": true,
+    "recording": false,
+    "sections": [
+      {
+        "category": "Navigation",
+        "items": [
+          {
+            "id": "open-inbox",
+            "requiresOpenChat": false,
+            "shortcut": "⌘1",
+            "title": "Open Inbox",
+            "toggleGroup": null
+          },
+          {
+            "id": "open-archive",
+            "requiresOpenChat": false,
+            "shortcut": "⌘2",
+            "title": "Open Archive",
+            "toggleGroup": null
+          },
+          {
+            "id": "open-approval",
+            "requiresOpenChat": false,
+            "shortcut": "⌘3",
+            "title": "Open Approval Pane",
+            "toggleGroup": null
+          },
+          {
+            "id": "open-bridges",
+            "requiresOpenChat": false,
+            "shortcut": "⌘4",
+            "title": "Open Bridges",
+            "toggleGroup": null
+          }
+        ]
+      },
+      {
+        "category": "Chats",
+        "items": [
+          {
+            "id": "new-chat",
+            "requiresOpenChat": false,
+            "shortcut": "⌘N",
+            "title": "New Chat",
+            "toggleGroup": null
+          },
+          {
+            "id": "open-search",
+            "requiresOpenChat": false,
+            "shortcut": "⌘⇧F",
+            "title": "Search Messages",
+            "toggleGroup": null
+          }
+        ]
+      },
+      {
+        "category": "Archive",
+        "items": [
+          {
+            "id": "start-export",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "Start Export",
+            "toggleGroup": null
+          }
+        ]
+      },
+      {
+        "category": "Accounts",
+        "items": [
+          {
+            "id": "add-account",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "Add Account",
+            "toggleGroup": null
+          },
+          {
+            "id": "sync-now",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "Sync Now",
+            "toggleGroup": null
+          }
+        ]
+      },
+      {
+        "category": "Privacy",
+        "items": [
+          {
+            "id": "toggle-incognito-global",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "Toggle Incognito (Global)",
+            "toggleGroup": null
+          }
+        ]
+      },
+      {
+        "category": "Recording",
+        "items": [
+          {
+            "id": "transcription-transcribe-file",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "Transcribe a File…",
+            "toggleGroup": null
+          }
+        ]
+      },
+      {
+        "category": "Notes",
+        "items": [
+          {
+            "id": "notes-new",
+            "requiresOpenChat": false,
+            "shortcut": "⌘⌥N",
+            "title": "New Note",
+            "toggleGroup": null
+          },
+          {
+            "id": "notes-capture",
+            "requiresOpenChat": false,
+            "shortcut": "⌘⌥K",
+            "title": "Quick Capture",
+            "toggleGroup": null
+          },
+          {
+            "id": "notes-journal-today",
+            "requiresOpenChat": false,
+            "shortcut": "⌘⌥J",
+            "title": "Today's Journal",
+            "toggleGroup": null
+          },
+          {
+            "id": "notes-open",
+            "requiresOpenChat": false,
+            "shortcut": "⌘P",
+            "title": "Open Note",
+            "toggleGroup": null
+          },
+          {
+            "id": "notes-search",
+            "requiresOpenChat": false,
+            "shortcut": "⌘⇧F",
+            "title": "Search Notes",
+            "toggleGroup": null
+          },
+          {
+            "id": "notes-switch-vault",
+            "requiresOpenChat": false,
+            "shortcut": "⌘⌥V",
+            "title": "Switch Vault",
+            "toggleGroup": null
+          },
+          {
+            "id": "notes-back",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "Back",
+            "toggleGroup": null
+          },
+          {
+            "id": "notes-forward",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "Forward",
+            "toggleGroup": null
+          }
+        ]
+      },
+      {
+        "category": "Sessions",
+        "items": [
+          {
+            "id": "sessions-view",
+            "requiresOpenChat": false,
+            "shortcut": "⌘7",
+            "title": "Sessions",
+            "toggleGroup": null
+          },
+          {
+            "id": "sessions-new",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "New Session",
+            "toggleGroup": null
+          },
+          {
+            "id": "sessions-log-today",
+            "requiresOpenChat": false,
+            "shortcut": "⌘⌥L",
+            "title": "Log Today in Session",
+            "toggleGroup": null
+          }
+        ]
+      },
+      {
+        "category": "Tasks",
+        "items": [
+          {
+            "id": "tasks-view",
+            "requiresOpenChat": false,
+            "shortcut": "⌘8",
+            "title": "Tasks",
+            "toggleGroup": null
+          }
+        ]
+      },
+      {
+        "category": "Voice",
+        "items": [
+          {
+            "id": "voice-toggle-listening",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "Toggle Listening",
+            "toggleGroup": null
+          }
+        ]
+      },
+      {
+        "category": "Chat",
+        "items": [
+          {
+            "id": "archive-chat",
+            "requiresOpenChat": true,
+            "shortcut": "E",
+            "title": "Archive / Unarchive Chat",
+            "toggleGroup": "archive"
+          },
+          {
+            "id": "pin-chat",
+            "requiresOpenChat": true,
+            "shortcut": "P",
+            "title": "Pin / Unpin Chat",
+            "toggleGroup": "pin"
+          },
+          {
+            "id": "favorite-chat",
+            "requiresOpenChat": true,
+            "shortcut": "F",
+            "title": "Favorite / Unfavorite Chat",
+            "toggleGroup": "favorite"
+          },
+          {
+            "id": "mark-read",
+            "requiresOpenChat": true,
+            "shortcut": "U",
+            "title": "Mark as Read / Unread",
+            "toggleGroup": "read"
+          },
+          {
+            "id": "toggle-incognito-chat",
+            "requiresOpenChat": true,
+            "shortcut": null,
+            "title": "Toggle Incognito (This Chat)",
+            "toggleGroup": null
+          },
+          {
+            "id": "mute-chat",
+            "requiresOpenChat": true,
+            "shortcut": "M",
+            "title": "Mute Chat",
+            "toggleGroup": null
+          },
+          {
+            "id": "mention-only-chat",
+            "requiresOpenChat": true,
+            "shortcut": "M",
+            "title": "Mentions Only (This Chat)",
+            "toggleGroup": null
+          },
+          {
+            "id": "unmute-chat",
+            "requiresOpenChat": true,
+            "shortcut": "M",
+            "title": "Unmute Chat",
+            "toggleGroup": null
+          },
+          {
+            "id": "export-chat",
+            "requiresOpenChat": true,
+            "shortcut": null,
+            "title": "Export This Chat",
+            "toggleGroup": null
+          }
+        ]
+      }
+    ],
+    "transcription": true,
+    "voice": true
+  },
+  {
+    "notes": true,
+    "recording": true,
+    "sections": [
+      {
+        "category": "Navigation",
+        "items": [
+          {
+            "id": "open-inbox",
+            "requiresOpenChat": false,
+            "shortcut": "⌘1",
+            "title": "Open Inbox",
+            "toggleGroup": null
+          },
+          {
+            "id": "open-archive",
+            "requiresOpenChat": false,
+            "shortcut": "⌘2",
+            "title": "Open Archive",
+            "toggleGroup": null
+          },
+          {
+            "id": "open-approval",
+            "requiresOpenChat": false,
+            "shortcut": "⌘3",
+            "title": "Open Approval Pane",
+            "toggleGroup": null
+          },
+          {
+            "id": "open-bridges",
+            "requiresOpenChat": false,
+            "shortcut": "⌘4",
+            "title": "Open Bridges",
+            "toggleGroup": null
+          },
+          {
+            "id": "open-recording",
+            "requiresOpenChat": false,
+            "shortcut": "⌘5",
+            "title": "Open Recording",
+            "toggleGroup": null
+          },
+          {
+            "id": "open-recordings",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "Open Recordings",
+            "toggleGroup": null
+          }
+        ]
+      },
+      {
+        "category": "Chats",
+        "items": [
+          {
+            "id": "new-chat",
+            "requiresOpenChat": false,
+            "shortcut": "⌘N",
+            "title": "New Chat",
+            "toggleGroup": null
+          },
+          {
+            "id": "open-search",
+            "requiresOpenChat": false,
+            "shortcut": "⌘⇧F",
+            "title": "Search Messages",
+            "toggleGroup": null
+          }
+        ]
+      },
+      {
+        "category": "Archive",
+        "items": [
+          {
+            "id": "start-export",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "Start Export",
+            "toggleGroup": null
+          }
+        ]
+      },
+      {
+        "category": "Accounts",
+        "items": [
+          {
+            "id": "add-account",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "Add Account",
+            "toggleGroup": null
+          },
+          {
+            "id": "sync-now",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "Sync Now",
+            "toggleGroup": null
+          }
+        ]
+      },
+      {
+        "category": "Privacy",
+        "items": [
+          {
+            "id": "toggle-incognito-global",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "Toggle Incognito (Global)",
+            "toggleGroup": null
+          }
+        ]
+      },
+      {
+        "category": "Recording",
+        "items": [
+          {
+            "id": "recording-start",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "New Recording",
+            "toggleGroup": null
+          },
+          {
+            "id": "recording-stop",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "Stop Recording",
+            "toggleGroup": null
+          },
+          {
+            "id": "recording-open-folder",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "Open Recordings Folder",
+            "toggleGroup": null
+          },
+          {
+            "id": "transcription-transcribe-file",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "Transcribe a File…",
+            "toggleGroup": null
+          }
+        ]
+      },
+      {
+        "category": "Notes",
+        "items": [
+          {
+            "id": "notes-new",
+            "requiresOpenChat": false,
+            "shortcut": "⌘⌥N",
+            "title": "New Note",
+            "toggleGroup": null
+          },
+          {
+            "id": "notes-capture",
+            "requiresOpenChat": false,
+            "shortcut": "⌘⌥K",
+            "title": "Quick Capture",
+            "toggleGroup": null
+          },
+          {
+            "id": "notes-journal-today",
+            "requiresOpenChat": false,
+            "shortcut": "⌘⌥J",
+            "title": "Today's Journal",
+            "toggleGroup": null
+          },
+          {
+            "id": "notes-open",
+            "requiresOpenChat": false,
+            "shortcut": "⌘P",
+            "title": "Open Note",
+            "toggleGroup": null
+          },
+          {
+            "id": "notes-search",
+            "requiresOpenChat": false,
+            "shortcut": "⌘⇧F",
+            "title": "Search Notes",
+            "toggleGroup": null
+          },
+          {
+            "id": "notes-switch-vault",
+            "requiresOpenChat": false,
+            "shortcut": "⌘⌥V",
+            "title": "Switch Vault",
+            "toggleGroup": null
+          },
+          {
+            "id": "notes-back",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "Back",
+            "toggleGroup": null
+          },
+          {
+            "id": "notes-forward",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "Forward",
+            "toggleGroup": null
+          }
+        ]
+      },
+      {
+        "category": "Sessions",
+        "items": [
+          {
+            "id": "sessions-view",
+            "requiresOpenChat": false,
+            "shortcut": "⌘7",
+            "title": "Sessions",
+            "toggleGroup": null
+          },
+          {
+            "id": "sessions-new",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "New Session",
+            "toggleGroup": null
+          },
+          {
+            "id": "sessions-log-today",
+            "requiresOpenChat": false,
+            "shortcut": "⌘⌥L",
+            "title": "Log Today in Session",
+            "toggleGroup": null
+          }
+        ]
+      },
+      {
+        "category": "Tasks",
+        "items": [
+          {
+            "id": "tasks-view",
+            "requiresOpenChat": false,
+            "shortcut": "⌘8",
+            "title": "Tasks",
+            "toggleGroup": null
+          }
+        ]
+      },
+      {
+        "category": "Voice",
+        "items": [
+          {
+            "id": "voice-toggle-listening",
+            "requiresOpenChat": false,
+            "shortcut": null,
+            "title": "Toggle Listening",
+            "toggleGroup": null
+          }
+        ]
+      },
+      {
+        "category": "Chat",
+        "items": [
+          {
+            "id": "archive-chat",
+            "requiresOpenChat": true,
+            "shortcut": "E",
+            "title": "Archive / Unarchive Chat",
+            "toggleGroup": "archive"
+          },
+          {
+            "id": "pin-chat",
+            "requiresOpenChat": true,
+            "shortcut": "P",
+            "title": "Pin / Unpin Chat",
+            "toggleGroup": "pin"
+          },
+          {
+            "id": "favorite-chat",
+            "requiresOpenChat": true,
+            "shortcut": "F",
+            "title": "Favorite / Unfavorite Chat",
+            "toggleGroup": "favorite"
+          },
+          {
+            "id": "mark-read",
+            "requiresOpenChat": true,
+            "shortcut": "U",
+            "title": "Mark as Read / Unread",
+            "toggleGroup": "read"
+          },
+          {
+            "id": "toggle-incognito-chat",
+            "requiresOpenChat": true,
+            "shortcut": null,
+            "title": "Toggle Incognito (This Chat)",
+            "toggleGroup": null
+          },
+          {
+            "id": "mute-chat",
+            "requiresOpenChat": true,
+            "shortcut": "M",
+            "title": "Mute Chat",
+            "toggleGroup": null
+          },
+          {
+            "id": "mention-only-chat",
+            "requiresOpenChat": true,
+            "shortcut": "M",
+            "title": "Mentions Only (This Chat)",
+            "toggleGroup": null
+          },
+          {
+            "id": "unmute-chat",
+            "requiresOpenChat": true,
+            "shortcut": "M",
+            "title": "Unmute Chat",
+            "toggleGroup": null
+          },
+          {
+            "id": "export-chat",
+            "requiresOpenChat": true,
+            "shortcut": null,
+            "title": "Export This Chat",
+            "toggleGroup": null
+          }
+        ]
+      }
+    ],
+    "transcription": true,
+    "voice": true
+  }
+]

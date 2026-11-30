@@ -2849,4 +2849,33 @@ mod tests {
         assert_ne!(labels.capture, labels.journal);
         assert_ne!(labels.new_note, labels.journal);
     }
+
+    /// 124.1-AC10: the four gates' 16 combinations of `registry_sections`,
+    /// as recorded at the rung's base (`tests/fixtures/palette/
+    /// registry-sections-base.json`). A composition that contributes no
+    /// action projects exactly what keeper projected before contributions
+    /// existed. Recorded once, at the base, by a throwaway example over the
+    /// unedited function; compared as JSON, so Biome may format it.
+    #[test]
+    fn registry_sections_equal_the_fixture_recorded_at_the_base() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/palette/registry-sections-base.json");
+        let combinations: Vec<serde_json::Value> = (0..16_u8)
+            .map(|bits| {
+                let (recording, notes, voice, transcription) =
+                    (bits & 1 != 0, bits & 2 != 0, bits & 4 != 0, bits & 8 != 0);
+                serde_json::json!({
+                    "recording": recording,
+                    "notes": notes,
+                    "voice": voice,
+                    "transcription": transcription,
+                    "sections": registry_sections(recording, notes, voice, transcription),
+                })
+            })
+            .collect();
+        let recorded: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).expect("the base fixture"))
+                .expect("fixture json");
+        assert_eq!(serde_json::Value::Array(combinations), recorded);
+    }
 }
