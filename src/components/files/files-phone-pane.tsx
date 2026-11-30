@@ -516,7 +516,7 @@ export function FilesPhonePane() {
   if (readOnly !== null) {
     body = (
       <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto">
-        <ReadOnlyRootBrowser root={readOnly} />
+        <ReadOnlyRootBrowser root={readOnly} titled={false} />
       </div>
     );
   } else if (place.kind === "profiles") {

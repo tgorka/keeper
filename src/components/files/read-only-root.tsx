@@ -31,13 +31,17 @@ type WriteVerdictLike = {
   reason: string | null;
 };
 
+/**
+ * The "as of" line (UX-DR-E118-1): the time of the git commit the copy holds, said as a commit's
+ * time so a quiet repository (no new commit, copy current) is not read as a copy that stopped.
+ */
 export function readOnlyAsOfText(asOfMs: number | null): string | null {
   if (asOfMs === null) return null;
   const formatted = new Date(asOfMs).toLocaleString(undefined, {
     dateStyle: "medium",
     timeStyle: "short",
   });
-  return `As of ${formatted}`;
+  return `As of the git commit of ${formatted}`;
 }
 
 export function readOnlyViewerFile(
@@ -103,13 +107,20 @@ function iconForKind(kind: ReadOnlyEntryVm["kind"]) {
   }
 }
 
-export function ReadOnlyRootSummary({ root }: { root: ReadOnlyRootVm }) {
+export function ReadOnlyRootSummary({
+  root,
+  titled = true,
+}: {
+  root: ReadOnlyRootVm;
+  /** False where the surrounding header already names the root (the phone's level title). */
+  titled?: boolean;
+}) {
   const asOf = readOnlyAsOfText(root.freshness.asOfMs);
 
   return (
     <div data-testid="files-read-only-summary" className="flex flex-col gap-1 px-3 py-2">
       <div className="flex flex-wrap items-center gap-2">
-        <span className="text-sm font-medium">{root.label}</span>
+        {titled && <span className="text-sm font-medium">{root.label}</span>}
         <span className="inline-flex items-center gap-1 text-xs text-muted-foreground">
           <Lock className="size-3" aria-hidden="true" />
           {READ_ONLY_BADGE}
@@ -146,7 +157,16 @@ function ReadOnlyViewer({
   );
 }
 
-export function ReadOnlyRootBrowser({ root }: { root: ReadOnlyRootVm }) {
+type PendingFocus = { to: "up" } | { to: "close" } | { to: "row"; path: string };
+
+export function ReadOnlyRootBrowser({
+  root,
+  titled = true,
+}: {
+  root: ReadOnlyRootVm;
+  /** False where the surrounding header already names the root (the phone's level title). */
+  titled?: boolean;
+}) {
   const [path, setPath] = useState("");
   const [listing, setListing] = useState<ReadOnlyListingVm | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -154,6 +174,26 @@ export function ReadOnlyRootBrowser({ root }: { root: ReadOnlyRootVm }) {
   const [open, setOpen] = useState<ReadOnlyEntryVm | null>(null);
   const listTokenRef = useRef(0);
   const openTokenRef = useRef(0);
+  // The control pressed unmounts on each step, so focus is moved to the target the design
+  // record names (UX-DR-E118-1) once it is on screen, never left to fall to the document.
+  const pendingFocusRef = useRef<PendingFocus | null>(null);
+  const upRef = useRef<HTMLButtonElement | null>(null);
+  const closeRef = useRef<HTMLButtonElement | null>(null);
+  const rowRefs = useRef(new Map<string, HTMLButtonElement>());
+
+  useEffect(() => {
+    const pending = pendingFocusRef.current;
+    if (pending === null) return;
+    const target =
+      pending.to === "up"
+        ? upRef.current
+        : pending.to === "close"
+          ? closeRef.current
+          : (rowRefs.current.get(pending.path) ?? null);
+    if (target === null) return;
+    pendingFocusRef.current = null;
+    target.focus();
+  });
 
   useEffect(() => {
     const token = ++listTokenRef.current;
@@ -188,6 +228,7 @@ export function ReadOnlyRootBrowser({ root }: { root: ReadOnlyRootVm }) {
       await filesReadonlyGet(root.domain, entry.id);
       if (openTokenRef.current !== token) return;
       setOpen(entry);
+      pendingFocusRef.current = { to: "close" };
     } catch (raw: unknown) {
       if (openTokenRef.current !== token) return;
       logFailure("files.readOnlyGet")(raw);
@@ -201,7 +242,7 @@ export function ReadOnlyRootBrowser({ root }: { root: ReadOnlyRootVm }) {
 
   return (
     <section aria-label={root.label} className="flex min-h-0 flex-1 flex-col gap-2">
-      <ReadOnlyRootSummary root={root} />
+      <ReadOnlyRootSummary root={root} titled={titled} />
       {notice !== null && (
         <p role="alert" className="px-3 py-2 text-sm text-destructive">
           {notice}
@@ -210,7 +251,17 @@ export function ReadOnlyRootBrowser({ root }: { root: ReadOnlyRootVm }) {
       {open !== null ? (
         <div className="flex min-h-0 flex-1 flex-col gap-2">
           <div className="px-3">
-            <Button type="button" variant="outline" size="sm" onClick={() => setOpen(null)}>
+            <Button
+              ref={closeRef}
+              type="button"
+              variant="outline"
+              size="sm"
+              className="min-h-11"
+              onClick={() => {
+                pendingFocusRef.current = { to: "row", path: open.path };
+                setOpen(null);
+              }}
+            >
               <X className="size-4" aria-hidden="true" />
               {READ_ONLY_CLOSE_LABEL}
             </Button>
@@ -222,12 +273,15 @@ export function ReadOnlyRootBrowser({ root }: { root: ReadOnlyRootVm }) {
           {path !== "" && (
             <div className="px-3">
               <Button
+                ref={upRef}
                 type="button"
                 variant="ghost"
                 size="sm"
+                className="min-h-11"
                 onClick={() => {
                   openTokenRef.current += 1;
                   setOpening(null);
+                  pendingFocusRef.current = { to: "row", path };
                   setPath(listing ? parentPath(listing.path) : "");
                 }}
               >
@@ -251,6 +305,10 @@ export function ReadOnlyRootBrowser({ root }: { root: ReadOnlyRootVm }) {
                 return (
                   <li key={entry.id}>
                     <button
+                      ref={(node) => {
+                        if (node === null) rowRefs.current.delete(entry.path);
+                        else rowRefs.current.set(entry.path, node);
+                      }}
                       type="button"
                       data-testid={`${READ_ONLY_ROW_TESTID}-${entry.id}`}
                       className="flex min-h-11 w-full items-center gap-2 px-3 py-2 text-sm"
@@ -258,6 +316,7 @@ export function ReadOnlyRootBrowser({ root }: { root: ReadOnlyRootVm }) {
                         if (entry.kind === "folder") {
                           openTokenRef.current += 1;
                           setOpening(null);
+                          pendingFocusRef.current = { to: "up" };
                           setPath(entry.path);
                         } else {
                           void handleOpenFile(entry);
