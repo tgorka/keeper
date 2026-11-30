@@ -392,7 +392,7 @@ request a single variable alone, so a wildcard would be a public read of every t
 | `kg_proposal` | a proposer's actor id | itself | itself | `kg_proposals` |
 | `files_drive` | `<domain>/<drive>` (`drive_key`) | every live drive of a domain where the person holds `reader` or above (never `'*'`, never from membership alone; a device holds a whole drive or none) | the drives of a domain covering the instance's file capability roots (and tools with a file class) | `files_entries` (schema 10) |
 | `files_domain` | the name of the database (its drive's domain) | when the person holds `reader` or above in the domain | when the instance or tool holds a file class in the domain | `files_head` (schema 10) |
-| `files_page` | `<domain>/<yyyy-mm>` (UTC month of `recorded_at_ms`) or `<domain>/import` | as `files_domain` | as `files_domain` | `files_events`, `files_event_ops` (schema 10), `files_reviews` (schema 14) |
+| `files_page` | `<domain>/<yyyy-mm>` (UTC month of `recorded_at_ms`), `<domain>/logs/<yyyy-mm>` (the reserved drive's events, story 121.2) or `<domain>/import` | as `files_domain`; the `logs` months only to the domain's own person (`domain_person`) | as `files_domain`, never the `logs` months | `files_events`, `files_event_ops` (schema 10), `files_reviews` (schema 14) |
 | `files_client` | a client scope (*Ids*) | its own (actor, client) | its own (actor, client) | `files_receipts` (schema 10) |
 | `files_sources` | the name of the database (its drive's domain) | never, whatever the role | agent instances and tools with a file class in the domain | `files_entry_sources` (schema 10; reserved, holds no row until 120.2) |
 | `files_proposal` | a proposer's actor id | itself | itself | `files_proposals` (schema 14) |
@@ -1292,7 +1292,7 @@ its own `id`.
   `author_client`.
 - `files_entry_sources` (`files_sources` on `domain`; reserved, holds no row until 120.2): `id`,
   `domain`, `revision`, `sources` (JSON), `author_actor`, `author_client`.
-- `files_events` (`files_page` on `page_key` = `<domain>/<yyyy-mm>` or `<domain>/import`): `id`,
+- `files_events` (`files_page` on `page_key` = `<domain>/<yyyy-mm>`, `<domain>/logs/<yyyy-mm>` or `<domain>/import`): `id`,
   `domain`, `seq`, `page_key`, `descriptor`, `request_id`, `request_digest`, `actor_id`,
   `client_id`, `origin_class`, `origin_actor`, `origin_chain`, `context_id`, `approval_id`,
   `approval_basis`, `proposal_id`, `change_set_id`, `job_id`, `job_ordinal`, `job_attempt_id`,
@@ -1335,6 +1335,30 @@ drive or none; deeper folder roots are enforced on commands, never by scopes. `f
 caller's own `(actor, client)`. A person is allowed `files_proposal` and `files_reviewer` for their
 own actor id only; agents and tools hold `files_proposal` for their own actor id and hold no
 `files_reviewer` value.
+
+**The reserved drive's pages (story 121.2, ruling C-121.2-1).** An event with an operation on an
+entry that is in `.keeper-logs` before or after it — a create, replace, delete or restore there, a
+move into or out of it, a carried descendant of such a move, and every event of a change that also
+touches another drive — lands on `<domain>/logs/<yyyy-mm>` of its `recorded_at_ms`, whatever its
+descriptor (the admin path's create of the drive, an import's, a reversal's). A `files.acknowledge`
+event lands there when one of its targets does. Every other event keeps `<domain>/<yyyy-mm>` or
+`<domain>/import`. The page is fixed when the event is written and never moves, so the rule is
+"where the entry was when the event was written": an entry's later events outside the drive stay
+on the month pages, and its earlier events there stay where they were. The `logs` months are
+granted only to the domain's own person (`domain_person`) and to the import identity, which holds
+every drive; never to another member, whatever the role, to an agent, tool or job, or to the
+admin path (whose create command is allowed the page it writes only while it runs, as a running
+command's `files_drive`). Only the second `/` segment `logs` marks such a page (a domain name holds
+no `/`, a month is digits). To a caller not granted them, an event on a `logs` page is absent
+everywhere: `files.history` neither lists it nor counts it toward `limit`, `files.unreviewed` does
+not list it, `files.preview_reversal` and `files.reverse` answer `conflict` (`absent`) as for an
+unknown id, and `files.acknowledge` refuses it `invalid_change` as an unknown target. What this
+leaves visible, on purpose: `files_head` (`seq`, `event_id`, `digest` and `drives`, which names
+`.keeper-logs` and its root id) and the gaps the hidden events leave in `seq`; an entry moved into
+the drive leaves the member's drive with no event they can read, and one moved out appears with
+none; and a change that touches the drive and another drive is hidden whole. Vectors: `page_keys`,
+`logs_pages`, `cases: logs-page-*`, `history: history-logs-pages`,
+`reviews: review-acknowledge-logs-page-hidden-as-absent`.
 
 **Requests.** Every `files.*` command's `params` is the closed envelope
 `{"version": 1, "request_id": <ULID>, "context_id": <ULID> | null, "approval_id"?: <ULID> | null, "job"?: {"job_id", "ordinal", "attempt_id"} | null, "payload": {…}}`.
@@ -1481,9 +1505,11 @@ ascending by ordinal (under `entity_id`, only ops of that entity); `scanned_thro
 event's `seq` when the page is full (`len == limit`), else `max(after, head.seq)` (`"0"` with no
 head). Queries read through indexes (`files_event_ops(entity_id)`, `files_events(domain, actor_id, seq)`,
 `files_events(domain, origin_class, seq)` from `0010`), never a scan-then-filter (unlike
-`graph.history`'s 1,000-position scan). The `<domain>/import` page is read like any other. Authority
-is the server's: a caller not granted the domain's `files_page` rows is refused as for an unknown
-domain. Vectors: `history[]`.
+`graph.history`'s 1,000-position scan). The `<domain>/import` page is read like any other; an event
+on a `<domain>/logs/<yyyy-mm>` page the caller is not granted is skipped (*The reserved drive's
+pages*). Authority is the server's: a caller not granted the domain's `files_page` rows is refused
+as for an unknown domain. Vectors: `history[]` (a query's optional `caller`, by default the domain's
+own person).
 
 **Two devices, one file (116.3).** When a client's `files.put` replace is refused `conflict`
 (`revision`), it writes its own bytes as a new entry (`files.put` create, new ULID, the entry's

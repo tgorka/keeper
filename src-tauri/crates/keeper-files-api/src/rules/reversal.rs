@@ -20,7 +20,7 @@ pub fn preview_reversal(m: &Manifest, caller: &Caller, params: &Value) -> Result
         return Err(Refusal::new(Code::InvalidChange));
     }
 
-    let plan = match commit::inverse(m, &parsed.event_id) {
+    let plan = match commit::inverse_for(m, caller, &parsed.event_id) {
         Ok(ops) => ops,
         Err(refusal) => return Ok(refused_preview(parsed.event_id, Vec::new(), refusal)),
     };

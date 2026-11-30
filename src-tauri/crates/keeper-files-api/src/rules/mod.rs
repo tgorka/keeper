@@ -240,7 +240,7 @@ fn run(
             ..
         } => (ops.clone(), None, *import, *event_time_ms),
         Body::Reverse { event_id } => (
-            commit::inverse(m, event_id)?,
+            commit::inverse_for(m, caller, event_id)?,
             Some(event_id.as_str()),
             false,
             None,

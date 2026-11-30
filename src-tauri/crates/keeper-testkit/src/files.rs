@@ -465,7 +465,7 @@ impl FilesServer {
         let state = self.lock();
         match operation {
             "files.history" => {
-                let page = rules::history(&state.manifest, params)?;
+                let page = rules::history(&state.manifest, caller, params)?;
                 serde_json::to_value(page).map_err(|_| Refusal::new(Code::InvalidChange))
             }
             "files.preview_reversal" => {

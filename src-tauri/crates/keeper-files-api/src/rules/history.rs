@@ -4,18 +4,22 @@ use std::cmp::Ordering;
 
 use serde_json::Value;
 
+use super::helpers::event_visible;
 use super::parse::check_version;
 use super::Manifest;
+use crate::caller::Caller;
 use crate::history::{HistoryItem, HistoryPage, HistoryParams, LIMIT_MAX};
 use crate::refusal::{Code, Refusal};
 use crate::rows::{Event, Op};
 
-/// Evaluates a `files.history` query against `m`.
+/// Evaluates a `files.history` query against `m` as `caller`.
 ///
 /// Validates `version` before parsing the rest of `params`, checks `after`,
 /// `limit`, and filter strings, then returns up to `limit` matching events
-/// with `seq > after` ordered numerically by `seq`.
-pub fn history(m: &Manifest, params: &Value) -> Result<HistoryPage, Refusal> {
+/// with `seq > after` ordered numerically by `seq`. An event on a
+/// reserved-drive page is absent to a caller who does not read those pages
+/// (C-121.2-1): it is never listed and never counted toward `limit`.
+pub fn history(m: &Manifest, caller: &Caller, params: &Value) -> Result<HistoryPage, Refusal> {
     check_version(params)?;
     let params: HistoryParams =
         serde_json::from_value(params.clone()).map_err(|_| Refusal::new(Code::InvalidChange))?;
@@ -42,6 +46,7 @@ pub fn history(m: &Manifest, params: &Value) -> Result<HistoryPage, Refusal> {
         .values()
         .filter(|(event, ops)| {
             cmp_decimal(&event.seq, &params.after).is_gt()
+                && event_visible(caller, event)
                 && actor_filter.is_none_or(|actor| event.actor_id == actor)
                 && origin_filter.is_none_or(|origin| event.origin_class == origin)
                 && entity_filter.is_none_or(|entity| ops.iter().any(|op| op.entity_id == entity))

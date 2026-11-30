@@ -5,6 +5,7 @@ use std::cmp::Ordering;
 
 use serde_json::Value;
 
+use super::helpers::event_visible;
 use super::parse::check_version;
 use super::review_common::{addressed_to, expired, holds_review_role, reviewed};
 use super::Manifest;
@@ -104,7 +105,9 @@ pub fn proposals(
 /// Evaluates a `files.unreviewed` read against `m`.
 ///
 /// Returns unreviewed agent-, tool-, and job-origin events with `seq > after`,
-/// ascending numerically by `seq`, up to `limit`.
+/// ascending numerically by `seq`, up to `limit`. It shares `files.history`'s
+/// predicate: an event on a reserved-drive page is absent to a caller who
+/// does not read those pages (C-121.2-1).
 pub fn unreviewed(
     m: &Manifest,
     caller: &Caller,
@@ -136,7 +139,8 @@ pub fn unreviewed(
             matches!(
                 event.origin_class,
                 OriginClass::Agent | OriginClass::Tool | OriginClass::Job
-            ) && !reviewed(m, &event.id)
+            ) && event_visible(caller, event)
+                && !reviewed(m, &event.id)
                 && cmp_decimal(&event.seq, &params.after).is_gt()
                 && change_set_filter.is_none_or(|cs| event.change_set_id.as_deref() == Some(cs))
         })

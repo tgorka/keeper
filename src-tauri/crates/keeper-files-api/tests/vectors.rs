@@ -373,14 +373,36 @@ fn page_keys() {
         let recorded_at_ms = item["recorded_at_ms"]
             .as_i64()
             .expect("page_keys[].recorded_at_ms");
-        let import = item["import"].as_bool().expect("page_keys[].import");
+        let page = match item["page"].as_str().expect("page_keys[].page") {
+            "month" => ids::Page::Month,
+            "import" => ids::Page::Import,
+            "logs" => ids::Page::Logs,
+            other => panic!("{id}: unknown page {other:?}"),
+        };
         let expected = item["page_key"].as_str().expect("page_keys[].page_key");
-        let got = ids::page_key(domain, recorded_at_ms, import);
+        let got = ids::page_key(domain, recorded_at_ms, page);
         if got != expected {
             failures.push(format!("{id}: page_key expected {expected:?}, got {got:?}"));
         }
     }
     assert_no_failures("page_keys", &failures);
+}
+
+#[test]
+fn logs_pages() {
+    let mut failures = Vec::new();
+    for item in section("logs_pages") {
+        let id = item["id"].as_str().expect("logs_pages[].id");
+        let page_key = item["page_key"].as_str().expect("logs_pages[].page_key");
+        let logs = item["logs"].as_bool().expect("logs_pages[].logs");
+        let got = ids::is_logs_page(page_key);
+        if got != logs {
+            failures.push(format!(
+                "{id}: is_logs_page({page_key:?}) expected {logs}, got {got}"
+            ));
+        }
+    }
+    assert_no_failures("logs_pages", &failures);
 }
 
 #[test]
@@ -1042,7 +1064,7 @@ fn history() {
         for (query_idx, query) in queries.iter().enumerate() {
             let params = &query["params"];
             let expect = &query["expect"];
-            let result = rules::history(&manifest, params);
+            let result = rules::history(&manifest, &history_caller(query), params);
 
             if let Some(exp_code_val) = expect.get("code").filter(|c| !c.is_null()) {
                 let exp_code: Code =
@@ -1138,6 +1160,20 @@ fn history() {
         }
     }
     assert_no_failures("history", &failures);
+}
+
+/// A history query's caller: its `caller` member, else the domain's own
+/// person, who reads every page.
+fn history_caller(query: &Value) -> Caller {
+    if let Some(caller) = query.get("caller").filter(|value| !value.is_null()) {
+        return serde_json::from_value::<Caller>(caller.clone())
+            .unwrap_or_else(|err| panic!("invalid query.caller {caller}: {err}"));
+    }
+    Caller::Person {
+        actor_id: "p-owner".to_owned(),
+        role: keeper_accounts_api::Role::Owner,
+        domain_person: true,
+    }
 }
 
 #[test]

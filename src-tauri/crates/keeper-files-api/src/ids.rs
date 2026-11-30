@@ -31,15 +31,38 @@ pub fn drive_key(domain: &str, drive: &str) -> String {
     format!("{domain}/{drive}")
 }
 
-/// An event's page key: `<domain>/<yyyy-mm>` of `recorded_at_ms` in UTC, or
-/// `<domain>/import` for a `files.import` event (decision 8).
+/// The page an event lands on (decision 8; story 121.2, ruling C-121.2-1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Page {
+    /// `<domain>/<yyyy-mm>`: every event not on another page.
+    Month,
+    /// `<domain>/import`: a `files.import` event that touches no reserved
+    /// drive entry.
+    Import,
+    /// `<domain>/logs/<yyyy-mm>`: an event with an operation on an entry that
+    /// is in the reserved logs drive before or after it, whatever its
+    /// descriptor (an import's included).
+    Logs,
+}
+
+/// An event's page key: `<domain>/<yyyy-mm>` or `<domain>/logs/<yyyy-mm>` of
+/// `recorded_at_ms` in UTC, or `<domain>/import` (decision 8, C-121.2-1).
 #[must_use]
-pub fn page_key(domain: &str, recorded_at_ms: i64, import: bool) -> String {
-    if import {
-        return format!("{domain}/import");
-    }
+pub fn page_key(domain: &str, recorded_at_ms: i64, page: Page) -> String {
     let (year, month, ..) = keeper_paths::civil_from_unix_ms(recorded_at_ms);
-    format!("{domain}/{year:04}-{month:02}")
+    match page {
+        Page::Month => format!("{domain}/{year:04}-{month:02}"),
+        Page::Import => format!("{domain}/import"),
+        Page::Logs => format!("{domain}/logs/{year:04}-{month:02}"),
+    }
+}
+
+/// Whether `page_key` is a reserved-drive page: its second `/` segment is
+/// `logs` (a domain name holds no `/`, and a month is digits). Only the
+/// domain's own person and the import read such a page (C-121.2-1).
+#[must_use]
+pub fn is_logs_page(page_key: &str) -> bool {
+    page_key.split('/').nth(1) == Some("logs")
 }
 
 /// The `internal` locator text of an entry (decision 1): a graph `Resource`
