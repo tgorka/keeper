@@ -1000,6 +1000,26 @@ fn local_from_rows(
     }
 }
 
+/// Computes the move's (story 121.2) two sides for one synced file: this device's
+/// local values and the base values it last synced.
+///
+/// When `base` is `None` (never synced), both maps are returned empty so every key
+/// belongs to the repository and the first sync takes the file. Otherwise every
+/// local value is preserved — including keys absent from `base` that were first set
+/// locally after the last sync (AC7) — and `base`'s values are returned as the base.
+/// A `None` `local` (unreadable) is treated as having no local values.
+#[must_use]
+pub fn move_sides(
+    local: Option<Values>,
+    base: Option<Values>,
+) -> (BTreeMap<String, String>, BTreeMap<String, String>) {
+    let Some(base) = base else {
+        return (BTreeMap::new(), BTreeMap::new());
+    };
+    let local_values = local.map_or_else(BTreeMap::new, |values| values.values);
+    (local_values, base.values)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2293,5 +2313,90 @@ mod tests {
             parsed.values,
             values(&[("agents.view_mode", "thinking")]).values
         );
+    }
+}
+
+#[cfg(test)]
+mod move_sides_tests {
+    use super::*;
+
+    #[test]
+    fn no_base_yields_empty_sides_even_with_local_values() {
+        let local = Some(Values {
+            values: BTreeMap::from([("theme".to_string(), "dark".to_string())]),
+            ..Values::default()
+        });
+
+        let (got_local, got_base) = move_sides(local, None);
+
+        assert!(got_local.is_empty());
+        assert!(got_base.is_empty());
+    }
+
+    #[test]
+    fn local_key_absent_from_base_is_kept_in_local() {
+        let local = Some(Values {
+            values: BTreeMap::from([
+                ("shared".to_string(), "v1".to_string()),
+                ("added_after_sync".to_string(), "local_only".to_string()),
+            ]),
+            ..Values::default()
+        });
+        let base = Some(Values {
+            values: BTreeMap::from([("shared".to_string(), "v1".to_string())]),
+            ..Values::default()
+        });
+
+        let (got_local, got_base) = move_sides(local, base);
+
+        assert_eq!(
+            got_local,
+            BTreeMap::from([
+                ("shared".to_string(), "v1".to_string()),
+                ("added_after_sync".to_string(), "local_only".to_string()),
+            ])
+        );
+        assert_eq!(
+            got_base,
+            BTreeMap::from([("shared".to_string(), "v1".to_string())])
+        );
+    }
+
+    #[test]
+    fn base_values_are_returned_as_base() {
+        let local = Some(Values {
+            values: BTreeMap::from([("a".to_string(), "2".to_string())]),
+            ..Values::default()
+        });
+        let base_map = BTreeMap::from([
+            ("a".to_string(), "1".to_string()),
+            ("b".to_string(), "old".to_string()),
+        ]);
+        let base = Some(Values {
+            values: base_map.clone(),
+            ..Values::default()
+        });
+
+        let (got_local, got_base) = move_sides(local, base);
+
+        assert_eq!(
+            got_local,
+            BTreeMap::from([("a".to_string(), "2".to_string())])
+        );
+        assert_eq!(got_base, base_map);
+    }
+
+    #[test]
+    fn none_local_yields_empty_local_and_keeps_base() {
+        let base_map = BTreeMap::from([("k".to_string(), "v".to_string())]);
+        let base = Some(Values {
+            values: base_map.clone(),
+            ..Values::default()
+        });
+
+        let (got_local, got_base) = move_sides(None, base);
+
+        assert!(got_local.is_empty());
+        assert_eq!(got_base, base_map);
     }
 }

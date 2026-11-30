@@ -358,6 +358,9 @@ function ConfiguredAccount({ vm }: { vm: OrgAccountVm }) {
           {vm.sentence}
         </p>
       )}
+      {/* Story 121.2: once moved, where the settings live and which devices
+          still use the settings repository, in Rust's words. */}
+      {vm.settingsHome !== undefined && <p role="status">{vm.settingsHome}</p>}
       {vm.restore.sentence !== null && <p>{vm.restore.sentence}</p>}
       {vm.restore.pending.map((line) => (
         <p key={line}>{line}</p>

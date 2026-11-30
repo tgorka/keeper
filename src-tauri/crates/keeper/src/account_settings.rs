@@ -584,15 +584,12 @@ pub(crate) fn settled_base(
 // catalog as keeper-settings' ports.
 
 /// Prefix for sync drive credential source keys in the settings table.
-#[allow(dead_code)] // 121.2's move is its first caller
 const SYNC_CREDENTIAL: &str = "sync.credential_source.";
 
 /// Prefix for bot provider credential source keys in the settings table.
-#[allow(dead_code)] // 121.2's move is its first caller
 const BOTS_CREDENTIAL: &str = "bots.provider_credential_source.";
 
 /// Device `settings` table adapter for `keeper_settings`.
-#[allow(dead_code)] // 121.2's move is its first caller
 pub(crate) struct RecordTable<'a> {
     /// Directory containing the device registry database.
     pub data_dir: &'a Path,
@@ -607,19 +604,28 @@ impl keeper_settings::Table for RecordTable<'_> {
             .and_then(|mut rows| rows.remove(key))
     }
 
-    /// A synced key is written as a sync writes it; the only other key the
-    /// record path writes is the device-local restore marker.
+    /// A synced key is written as a sync writes it; the only other keys the
+    /// record path writes are device-local: the restore and move markers and
+    /// a moved device's noted changes.
     fn set(&self, key: &str, value: &str) -> Result<(), String> {
         let written = if settings_sync::synced_file(key).is_some() {
             registry::apply_synced_setting(self.data_dir, key, Some(value))
-        } else if key.starts_with("account.") && key.ends_with(".restored") {
+        } else if key.starts_with("account.")
+            && (key.ends_with(".restored") || key.ends_with(".moved") || key.ends_with(".changed"))
+        {
             registry::set_setting(self.data_dir, key, value)
         } else {
             return Err(format!(
-                "{key} is neither a synced setting nor the restore marker"
+                "{key} is neither a synced setting nor a device-local record-path key"
             ));
         };
         written.map_err(|err| err.to_string())
+    }
+
+    /// A value a record applies: never heard by the settings observer, so
+    /// it is never noted as this device's change (story 121.2).
+    fn set_applied(&self, key: &str, value: &str) -> Result<(), String> {
+        registry::with_observer_suppressed(|| self.set(key, value))
     }
 
     fn remove(&self, key: &str) -> Result<(), String> {
@@ -636,7 +642,6 @@ impl keeper_settings::Table for RecordTable<'_> {
 }
 
 /// Device catalog adapter translating between stored settings and portable records.
-#[allow(dead_code)] // 121.2's move is its first caller
 pub(crate) struct RecordCatalog<'a>(pub &'a Catalog);
 
 impl keeper_settings::Translate for RecordCatalog<'_> {

@@ -31,11 +31,46 @@ fn id_of<'a>(table: &str, values: &'a Map<String, Value>) -> Option<&'a str> {
     values.get(key_column(table)).and_then(Value::as_str)
 }
 
+/// The tables a unit scopes, as `(table, variable, column)`: keeper's
+/// `syncular/syncular.json` serves `settings_values` and `settings_devices`
+/// only to a replica holding the `settings_owner` unit of the row's owner, as
+/// syncular's pull does. Every other table reaches every replica.
+const SCOPED: &[(&str, &str, &str)] = &[
+    ("settings_values", "settings_owner", "owner_actor"),
+    ("settings_devices", "settings_owner", "owner_actor"),
+];
+
+fn scope_of(table: &str) -> Option<(&'static str, &'static str)> {
+    SCOPED
+        .iter()
+        .find_map(|&(name, variable, column)| (name == table).then_some((variable, column)))
+}
+
+/// Whether a pull brings `row` of `table` to a replica holding `units`.
+fn visible(
+    units: &BTreeSet<BTreeMap<String, String>>,
+    table: &str,
+    row: &Map<String, Value>,
+) -> bool {
+    let Some((variable, column)) = scope_of(table) else {
+        return true;
+    };
+    let Some(owner) = row.get(column).and_then(Value::as_str) else {
+        return false;
+    };
+    units
+        .iter()
+        .any(|scopes| scopes.get(variable).is_some_and(|value| value == owner))
+}
+
 #[derive(Default)]
 struct Server {
     rows: BTreeMap<(String, String), (Map<String, Value>, i64)>,
     blobs: BTreeMap<String, Vec<u8>>,
     seq: i64,
+    /// Hold `settings_values` writes to the settings contract
+    /// ([`Hub::checking_settings`]).
+    settings_checks: bool,
 }
 
 /// In-memory sync server connecting multiple replicas of one domain.
@@ -58,6 +93,19 @@ impl Hub {
         }
     }
 
+    /// A hub whose server refuses a `settings_values` write the settings
+    /// contract refuses (`check_value_write`), as keeper-hq's server does:
+    /// above all, a device-keyed record from a client its `settings_devices`
+    /// record does not bind.
+    pub fn checking_settings() -> Self {
+        Self {
+            server: Arc::new(Mutex::new(Server {
+                settings_checks: true,
+                ..Server::default()
+            })),
+        }
+    }
+
     /// Creates a new online replica attached to this hub for `client`.
     pub fn replica(&self, client: &str) -> Arc<HubReplica> {
         let local = Local {
@@ -71,6 +119,8 @@ impl Hub {
             cached_blobs: BTreeMap::new(),
             queued_blobs: BTreeSet::new(),
             commit_seq: 0,
+            units: BTreeSet::new(),
+            granted: BTreeSet::new(),
         };
         let (watch_tx, _) = watch::channel(local.snapshot());
         Arc::new(HubReplica {
@@ -91,6 +141,26 @@ impl Hub {
             actor: actor.to_owned(),
             client: client.to_owned(),
         };
+        (source, replica)
+    }
+
+    /// [`Hub::source`] for a device that already holds `actor`'s
+    /// `settings_owner` unit (as linking subscribes it): its pulls bring the
+    /// person's settings rows. A bare [`Hub::source`] holds no unit and is
+    /// served none of them.
+    pub fn owner_source(
+        &self,
+        database: &str,
+        actor: &str,
+        client: &str,
+    ) -> (Source, Arc<HubReplica>) {
+        let (source, replica) = self.source(database, actor, client);
+        let mut local = replica.local.lock().unwrap_or_else(PoisonError::into_inner);
+        local.units.insert(BTreeMap::from([(
+            "settings_owner".to_owned(),
+            actor.to_owned(),
+        )]));
+        drop(local);
         (source, replica)
     }
 
@@ -135,6 +205,10 @@ struct Local {
     cached_blobs: BTreeMap<String, Vec<u8>>,
     queued_blobs: BTreeSet<String>,
     commit_seq: u64,
+    /// Every unit this replica asked for ([`Replica::subscribe`]).
+    units: BTreeSet<BTreeMap<String, String>>,
+    /// The units its last pull covered: what [`Replica::granted`] answers.
+    granted: BTreeSet<BTreeMap<String, String>>,
 }
 
 impl Local {
@@ -243,6 +317,93 @@ fn validate_ops(ops: &[RowOp]) -> Result<(), ReplicaError> {
     Ok(())
 }
 
+/// The settings contract's refusal of a commit, on a hub that checks
+/// ([`Hub::checking_settings`]): each `settings_values` op is held to
+/// `check_value_write` as the person's own write in their personal domain,
+/// against the server's `settings_devices` row its device names.
+fn settings_refusal(server: &Server, client: &str, ops: &[RowOp]) -> Option<Rejection> {
+    use keeper_settings_api::limits;
+    use keeper_settings_api::travel::Travel;
+    use keeper_settings_api::write::{
+        check_value_write, Bound, Domain, DomainKind, Op, ValueRow, Writer, WriterKind,
+    };
+
+    if !server.settings_checks {
+        return None;
+    }
+    let text = |row: &Map<String, Value>, column: &str| {
+        row.get(column)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let travel = Travel::contract();
+    let limits = limits();
+    for op in ops {
+        if op_table(op) != "settings_values" {
+            continue;
+        }
+        let (kind, values) = match op {
+            RowOp::Upsert { values, .. } | RowOp::Patch { values, .. } => (Op::Upsert, values),
+            RowOp::Delete { row_id, .. } => {
+                let Some((values, _)) = server
+                    .rows
+                    .get(&("settings_values".to_owned(), row_id.clone()))
+                else {
+                    continue;
+                };
+                (Op::Delete, values)
+            }
+        };
+        let row = ValueRow {
+            id: text(values, "id"),
+            owner_actor: text(values, "owner_actor"),
+            device: text(values, "device"),
+            key: text(values, "key"),
+            value: values
+                .get("value")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            value_blob: values.get("value_blob").is_some_and(|v| !v.is_null()),
+        };
+        let writer = Writer {
+            kind: WriterKind::Person,
+            actor: row.owner_actor.clone(),
+            client: client.to_owned(),
+        };
+        let domain = Domain {
+            kind: DomainKind::Personal,
+            owner_actor: Some(row.owner_actor.clone()),
+        };
+        let bound = (row.device != "*")
+            .then(|| {
+                server
+                    .rows
+                    .get(&("settings_devices".to_owned(), row.device.clone()))
+            })
+            .flatten()
+            .map(|(device, _)| Bound {
+                owner_actor: text(device, "owner_actor"),
+                client_id: text(device, "client_id"),
+            });
+        if let Err(refusal) = check_value_write(
+            &travel,
+            &limits,
+            &writer,
+            &domain,
+            kind,
+            &row,
+            bound.as_ref(),
+        ) {
+            return Some(Rejection::new(
+                refusal.code(),
+                "refused by the settings contract",
+            ));
+        }
+    }
+    None
+}
+
 fn extract_table(sql: &str) -> Result<&str, ReplicaError> {
     let bytes = sql.as_bytes();
     let mut start = None;
@@ -348,7 +509,9 @@ impl Replica for HubReplica {
         Ok((self.query(sql, params)?, Vec::new()))
     }
 
-    fn subscribe(&self, _unit: Unit) -> Result<(), ReplicaError> {
+    fn subscribe(&self, unit: Unit) -> Result<(), ReplicaError> {
+        let mut local = self.local.lock().unwrap_or_else(PoisonError::into_inner);
+        local.units.insert(unit.scopes);
         Ok(())
     }
 
@@ -490,8 +653,19 @@ impl Replica for HubReplica {
         Ok(commits)
     }
 
-    fn granted(&self, _table: &str, _variable: &str) -> Result<Vec<String>, ReplicaError> {
-        Ok(Vec::new())
+    fn granted(&self, table: &str, variable: &str) -> Result<Vec<String>, ReplicaError> {
+        if !matches!(scope_of(table), Some((scoped, _)) if scoped == variable) {
+            return Ok(Vec::new());
+        }
+        let local = self.local.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut values: Vec<String> = local
+            .granted
+            .iter()
+            .filter_map(|scopes| scopes.get(variable).cloned())
+            .collect();
+        values.sort();
+        values.dedup();
+        Ok(values)
     }
 
     fn revoked_units(&self, _base: &WindowBase) -> Result<Vec<String>, ReplicaError> {
@@ -595,6 +769,21 @@ impl Replica for HubReplica {
                     continue;
                 }
 
+                if let Some(rejection) = settings_refusal(&server, &self.client, &ops) {
+                    if !local.set_aside.contains(&commit_id) {
+                        let rows = ops.iter().map(op_refused_row).collect();
+                        local.refused.insert(
+                            0,
+                            RefusedCommit {
+                                commit_id,
+                                rejection,
+                                rows,
+                            },
+                        );
+                    }
+                    continue;
+                }
+
                 for op in ops {
                     match op {
                         RowOp::Upsert { table, values, .. } => {
@@ -627,7 +816,16 @@ impl Replica for HubReplica {
                 }
             }
 
-            local.pulled = server.rows.clone();
+            // A pull brings a scoped table's row only under a unit this
+            // replica holds; a unit asked for is granted by its first pull.
+            let pulled = server
+                .rows
+                .iter()
+                .filter(|((table, _), (row, _))| visible(&local.units, table, row))
+                .map(|(key, row)| (key.clone(), row.clone()))
+                .collect();
+            local.pulled = pulled;
+            local.granted = local.units.clone();
             drop(server);
             local.directory += 1;
             local.snapshot()
@@ -782,5 +980,50 @@ mod tests {
         assert_eq!(rows_b[0].get("title"), Some(&json!("resolved")));
         assert_eq!(rows_b[0].get("version"), Some(&json!(3)));
         assert!(must(b.refused_commits("notes")).is_empty());
+    }
+
+    #[test]
+    fn a_scoped_row_reaches_only_a_replica_holding_its_unit() {
+        let hub = Hub::new();
+        let a = hub.replica("a");
+        let b = hub.replica("b");
+        let c = hub.replica("c");
+        must(a.subscribe(Unit::of("settings_owner", "ana")));
+        must(c.subscribe(Unit::of("settings_owner", "bob")));
+
+        must(a.mutate(vec![RowOp::Upsert {
+            table: "settings_values".to_owned(),
+            values: Map::from_iter([
+                ("id".to_owned(), json!("*/k")),
+                ("owner_actor".to_owned(), json!("ana")),
+                ("value".to_owned(), json!("v")),
+            ]),
+            base_version: None,
+        }]));
+        must(a.mutate(vec![RowOp::Upsert {
+            table: "notes".to_owned(),
+            values: note_row("n1", "unscoped"),
+            base_version: None,
+        }]));
+        a.sync_now();
+        b.sync_now();
+        c.sync_now();
+
+        assert_eq!(must(a.query("SELECT * FROM settings_values", &[])).len(), 1);
+        assert!(must(b.query("SELECT * FROM settings_values", &[])).is_empty());
+        assert!(must(c.query("SELECT * FROM settings_values", &[])).is_empty());
+        assert_eq!(must(b.query("SELECT * FROM notes", &[])).len(), 1);
+
+        assert_eq!(
+            must(a.granted("settings_values", "settings_owner")),
+            vec!["ana"]
+        );
+        assert!(must(b.granted("settings_values", "settings_owner")).is_empty());
+        let fresh = hub.replica("fresh");
+        must(fresh.subscribe(Unit::of("settings_owner", "ana")));
+        assert!(
+            must(fresh.granted("settings_values", "settings_owner")).is_empty(),
+            "a unit is granted by its first pull, not by asking"
+        );
     }
 }

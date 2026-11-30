@@ -4657,6 +4657,7 @@ dependencies = [
  "fluidaudio-rs",
  "fs4",
  "keeper-accounts",
+ "keeper-accounts-api",
  "keeper-agent",
  "keeper-app-api",
  "keeper-core",
@@ -4668,6 +4669,7 @@ dependencies = [
  "keeper-runtime",
  "keeper-runtime-api",
  "keeper-settings",
+ "keeper-settings-api",
  "keeper-sync",
  "keeper-wire",
  "keeper-wire-api",
@@ -5119,6 +5121,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "toml 0.9.12+spec-1.1.0",
+ "ulid 1.2.1",
 ]
 
 [[package]]
@@ -5193,6 +5196,7 @@ dependencies = [
  "keeper-accounts-api",
  "keeper-files-api",
  "keeper-ports",
+ "keeper-settings-api",
  "rusqlite",
  "serde",
  "serde_json",

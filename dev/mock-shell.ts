@@ -4855,6 +4855,17 @@ function cancelRestoreSignIn(): void {
 let accountVm: OrgAccountVm = ACCOUNT_FIXTURES.includes(accountParam as AccountStateVm)
   ? signedInAccount(accountParam as AccountStateVm)
   : NO_ACCOUNT_VM;
+// `?account=ready&moved=1`: a device that moved its settings into its domain
+// (story 121.2), with one older device still on the settings repository.
+if (accountVm.configured && new URLSearchParams(window.location.search).has("moved")) {
+  accountVm = {
+    ...accountVm,
+    settingsHome:
+      "Your settings, pins and drive offers live in your domain tgdrive now; this device " +
+      "writes nothing to the settings repository. Still using the settings repository until " +
+      "they update: iphone-3f2a (keeper 0.8.31).",
+  };
+}
 /** The one subscriber, so every write can push the new snapshot. */
 let accountWatcher: MockChannel<OrgAccountVm> | null = null;
 /** Per-drive and per-endpoint credential sources (`keychain` unless chosen). */

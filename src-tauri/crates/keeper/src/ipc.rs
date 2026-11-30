@@ -6132,7 +6132,7 @@ fn session_path_error(relative: &RelativePath, cause: &std::io::Error) -> IpcErr
 /// and it forks `hostname` for a label `device_identity` only uses on the very
 /// first call this device ever makes.
 #[cfg(desktop)]
-fn device_ulid(data_dir: &Path) -> Result<String, IpcError> {
+pub(crate) fn device_ulid(data_dir: &Path) -> Result<String, IpcError> {
     static DEVICE_ULID: OnceLock<String> = OnceLock::new();
     if let Some(cached) = DEVICE_ULID.get() {
         return Ok(cached.clone());
@@ -6164,7 +6164,7 @@ fn device_ulid(data_dir: &Path) -> Result<String, IpcError> {
 /// indistinguishable to a caller, and it refuses before a session folder is
 /// created rather than after.
 #[cfg(not(desktop))]
-fn device_ulid(_data_dir: &Path) -> Result<String, IpcError> {
+pub(crate) fn device_ulid(_data_dir: &Path) -> Result<String, IpcError> {
     Err(to_ipc_error(crate::recorder::MobileRecorder::refused()))
 }
 

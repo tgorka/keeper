@@ -74,6 +74,12 @@ pub struct AccountVm {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub sign_in_link: Option<crate::sign_in_link::SignInLinkVm>,
+    /// Where the person's settings live once this device has moved them
+    /// into their domain (story 121.2), and which devices still use the
+    /// settings repository. `None` before the move.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub settings_home: Option<String>,
     /// Increases with every VM this process composes, so a subscriber that
     /// receives two out of order keeps the newer one.
     #[ts(type = "number")]
@@ -457,6 +463,42 @@ pub struct AccountFacts {
     pub restore: RestoreFacts,
     /// The link the current sign-in showed, as the platform last gave it.
     pub sign_in_link: Option<crate::sign_in_link::SignInLinkVm>,
+    /// This device has moved its settings into the person's domain
+    /// (story 121.2).
+    pub moved: Option<MovedFacts>,
+}
+
+/// What a moved device knows (story 121.2): the domain its settings live in
+/// and the devices whose keeper is older than the first that moves, by
+/// name, with the version their record names.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MovedFacts {
+    pub domain: String,
+    pub older: Vec<(String, Option<String>)>,
+}
+
+/// Settings › Account's sentence for a moved device (story 121.2).
+pub fn settings_home(moved: &MovedFacts) -> String {
+    let home = format!(
+        "Your settings, pins and drive offers live in your domain {} now; this device writes \
+         nothing to the settings repository.",
+        moved.domain
+    );
+    if moved.older.is_empty() {
+        return format!("{home} No device uses the settings repository any more.");
+    }
+    let names: Vec<String> = moved
+        .older
+        .iter()
+        .map(|(name, version)| match version {
+            Some(version) => format!("{name} (keeper {version})"),
+            None => name.clone(),
+        })
+        .collect();
+    format!(
+        "{home} Still using the settings repository until they update: {}.",
+        names.join(", ")
+    )
 }
 
 /// The restore's outcome as the shell knows it.
@@ -574,6 +616,7 @@ pub fn vm(facts: &AccountFacts) -> AccountVm {
             offers: AccountOffersVm::default(),
             restore: AccountRestoreVm::default(),
             sign_in_link: None,
+            settings_home: None,
             revision: next_revision(),
         };
     };
@@ -599,6 +642,7 @@ pub fn vm(facts: &AccountFacts) -> AccountVm {
         offers: facts.offers.clone(),
         restore: restore_vm(&facts.restore),
         sign_in_link: facts.sign_in_link.clone(),
+        settings_home: facts.moved.as_ref().map(settings_home),
         revision: next_revision(),
     }
 }
@@ -1593,6 +1637,31 @@ mod tests {
                 "github.com",
                 "api.github.com"
             ]
+        );
+    }
+
+    /// Story 121.2: once moved, Settings › Account says where the settings
+    /// live and names each device still on the settings repository.
+    #[test]
+    fn a_moved_device_says_where_its_settings_are_and_who_still_uses_the_repository() {
+        assert_eq!(vm(&signed_in()).settings_home, None);
+        let moved = AccountFacts {
+            moved: Some(MovedFacts {
+                domain: "tgdrive".to_owned(),
+                older: vec![("phone".to_owned(), Some("0.8.0".to_owned()))],
+            }),
+            ..signed_in()
+        };
+        let sentence = vm(&moved).settings_home.expect("a moved device says it");
+        assert!(sentence.contains("your domain tgdrive"), "{sentence}");
+        assert!(sentence.contains("phone (keeper 0.8.0)"), "{sentence}");
+        let all = settings_home(&MovedFacts {
+            domain: "tgdrive".to_owned(),
+            older: Vec::new(),
+        });
+        assert!(
+            all.contains("No device uses the settings repository"),
+            "{all}"
         );
     }
 }

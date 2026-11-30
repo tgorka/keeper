@@ -11,14 +11,31 @@ use keeper_settings_api::record::{classify, Device};
 use keeper_settings_api::travel::{Travel, TravelClass};
 use keeper_settings_api::Refusal;
 
+use crate::records::Settings;
+use crate::{SettingsError, Table, Translate};
+
+/// Why a [`Sink`] did not write a record.
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+pub enum SinkError {
+    /// The contract refuses the record: it is reported, the move goes on,
+    /// and the device still counts as moved.
+    #[error("{0}")]
+    Refused(Refusal),
+    /// The store failed (the replica, the device's table): the move stops
+    /// before its marker, so the next run moves again and loses nothing.
+    #[error("{0}")]
+    Store(String),
+}
+
 /// Target that persists migrated settings records and tracks the device-local moved marker.
 pub trait Sink {
     /// Writes one record (`device`, `key`) with `value`.
     ///
     /// # Errors
     ///
-    /// Returns the contract [`Refusal`] if the record cannot be written.
-    fn write(&mut self, device: &Device, key: &str, value: &toml::Value) -> Result<(), Refusal>;
+    /// [`SinkError::Refused`] when the contract refuses the record,
+    /// [`SinkError::Store`] when it could not be stored.
+    fn write(&mut self, device: &Device, key: &str, value: &toml::Value) -> Result<(), SinkError>;
 
     /// Whether this device has moved already (its device-local marker is set).
     fn moved(&self) -> bool;
@@ -29,6 +46,92 @@ pub trait Sink {
     ///
     /// Returns an error message if persisting the device-local marker fails.
     fn mark_moved(&mut self) -> Result<(), String>;
+
+    /// Whether the record (`device`, `key`) already exists. A repository
+    /// value is never written over one (D-26: a device's first sync against
+    /// an existing file takes the file); this device's unpushed change is.
+    fn has(&self, _device: &Device, _key: &str) -> bool {
+        false
+    }
+}
+
+/// The device-local key that says this device moved its part of the
+/// account's config repository (never leaves the device, like
+/// [`crate::restore::marker`]). Set, the device commits nothing more there.
+#[must_use]
+pub fn marker(account_id: &str) -> String {
+    format!("account.{account_id}.moved")
+}
+
+/// Whether this device has moved its part of `account_id`'s repository.
+#[must_use]
+pub fn has_moved(table: &dyn Table, account_id: &str) -> bool {
+    table.get(&marker(account_id)).is_some()
+}
+
+/// Whether this device's sync still restores from and writes the person's
+/// settings to the config repository (keeper's converge step 6b).
+///
+/// Never once moved. Nor while the person's personal domain is known here
+/// and this device has not moved yet: it is going to move, and the move
+/// both restores it and carries its unpushed changes. A first restore taken
+/// from the frozen `device.<name>.toml` would mark the install restored, so
+/// its move would skip the drive-role records newer than that file and then
+/// prune them (H2). A change pushed to the repository is no longer this
+/// device's own at its move (`local` equals `base`), so a record an earlier
+/// move wrote keeps the older value, and a moved device's bridge may stop
+/// before it saw the push. Unpushed, the change moves as this device's
+/// (D-26), however many syncs the move keeps failing.
+#[must_use]
+pub fn syncs_repository(table: &dyn Table, account_id: &str, personal_domain: bool) -> bool {
+    !personal_domain && !has_moved(table, account_id)
+}
+
+/// The record writer as the move's [`Sink`]: each value written through
+/// [`Settings::write`] in the table's spelling ([`Translate::coerce`]; the
+/// repository's values are already portable), the marker in the device's
+/// own table.
+pub struct Records<'a> {
+    pub settings: &'a Settings,
+    pub table: &'a dyn Table,
+    pub tr: &'a dyn Translate,
+    pub account_id: &'a str,
+    pub now_ms: i64,
+}
+
+impl Sink for Records<'_> {
+    fn write(&mut self, device: &Device, key: &str, value: &toml::Value) -> Result<(), SinkError> {
+        let bare = key.strip_prefix("pin:").unwrap_or(key);
+        let text = self
+            .tr
+            .coerce(bare, value)
+            .ok_or(SinkError::Refused(Refusal::Malformed))?;
+        match self.settings.write(device, key, Some(&text), self.now_ms) {
+            // No server linked: nothing was stored, so the device has not moved.
+            Ok(crate::records::Written::StaysHere) => {
+                Err(SinkError::Store("no server holds the records".to_owned()))
+            }
+            Ok(_) => Ok(()),
+            Err(SettingsError::Refused(refusal)) => Err(SinkError::Refused(refusal)),
+            Err(error) => Err(SinkError::Store(error.to_string())),
+        }
+    }
+
+    fn moved(&self) -> bool {
+        has_moved(self.table, self.account_id)
+    }
+
+    fn mark_moved(&mut self) -> Result<(), String> {
+        self.table.set(&marker(self.account_id), "1")
+    }
+
+    fn has(&self, device: &Device, key: &str) -> bool {
+        self.settings.records().is_ok_and(|records| {
+            records
+                .iter()
+                .any(|record| &record.device == device && record.key == key)
+        })
+    }
 }
 
 /// Inputs for moving one device's settings from the repository clone and local store.
@@ -90,6 +193,9 @@ pub struct Report {
     pub kept_unapplied: Vec<Kept>,
     /// Records refused by classification or by the [`Sink`].
     pub refused: Vec<RefusedKey>,
+    /// Repository values not written because their record already exists:
+    /// the record wins.
+    pub existing: Vec<Kept>,
 }
 
 /// Errors that prevent completing the one-time settings move.
@@ -115,6 +221,15 @@ pub enum MoveError {
     /// Setting the device-local moved marker failed.
     #[error("marker: {0}")]
     Marker(String),
+    /// A record could not be stored: the move stopped before its marker,
+    /// and the next run moves again.
+    #[error("{key}: {message}")]
+    Store {
+        /// The record key that was not stored.
+        key: String,
+        /// Why.
+        message: String,
+    },
 }
 
 /// Builds a canonical drive reference formatted as `<remote_url>#<branch>#<name>`.
@@ -197,26 +312,26 @@ pub fn run(input: &Input<'_>, travel: &Travel, sink: &mut dyn Sink) -> Result<Re
 
     let mut report = Report::default();
     for entry in entries {
-        apply_entry(entry, travel, sink, &mut report);
+        apply_entry(entry, travel, sink, &mut report)?;
     }
 
     sink.mark_moved().map_err(MoveError::Marker)?;
     Ok(report)
 }
 
-struct Candidate {
-    device: Device,
-    key: String,
-    value: toml::Value,
-    source: String,
+pub(crate) struct Candidate {
+    pub(crate) device: Device,
+    pub(crate) key: String,
+    pub(crate) value: toml::Value,
+    pub(crate) source: String,
 }
 
-enum Entry {
+pub(crate) enum Entry {
     Candidate(Candidate),
     Malformed(Kept),
 }
 
-fn read_toml(user_dir: &Path, rel: &str) -> Result<Option<toml::Table>, MoveError> {
+pub(crate) fn read_toml(user_dir: &Path, rel: &str) -> Result<Option<toml::Table>, MoveError> {
     let full_path = user_dir.join(rel);
     let text = match std::fs::read_to_string(&full_path) {
         Ok(text) => text,
@@ -236,7 +351,7 @@ fn read_toml(user_dir: &Path, rel: &str) -> Result<Option<toml::Table>, MoveErro
     Ok(Some(table))
 }
 
-fn load_settings_table(
+pub(crate) fn load_settings_table(
     user_dir: &Path,
     rel: &str,
     target: &mut BTreeMap<String, (toml::Value, String)>,
@@ -335,7 +450,7 @@ fn flatten_pins(
     }
 }
 
-fn collect_pins(
+pub(crate) fn collect_pins(
     user_dir: &Path,
     rel: &str,
     travel: &Travel,
@@ -363,7 +478,7 @@ fn required_str<'a>(table: &'a toml::Table, field: &str) -> Option<&'a str> {
     table.get(field).and_then(toml::Value::as_str)
 }
 
-fn drive_key(prefix: &str, table: &toml::Table) -> Option<String> {
+pub(crate) fn drive_key(prefix: &str, table: &toml::Table) -> Option<String> {
     let remote_url = required_str(table, "remote_url")?;
     let branch = required_str(table, "branch")?;
     let name = required_str(table, "name")?;
@@ -373,7 +488,7 @@ fn drive_key(prefix: &str, table: &toml::Table) -> Option<String> {
     ))
 }
 
-fn provider_key(table: &toml::Table) -> Option<String> {
+pub(crate) fn provider_key(table: &toml::Table) -> Option<String> {
     let kind = required_str(table, "kind")?;
     let base_url = required_str(table, "base_url")?;
     Some(format!(
@@ -382,12 +497,12 @@ fn provider_key(table: &toml::Table) -> Option<String> {
     ))
 }
 
-fn matrix_key(table: &toml::Table) -> Option<String> {
+pub(crate) fn matrix_key(table: &toml::Table) -> Option<String> {
     let user_id = required_str(table, "user_id")?;
     Some(format!("offer:matrix:{user_id}"))
 }
 
-fn collect_array_entries<F>(
+pub(crate) fn collect_array_entries<F>(
     user_dir: &Path,
     rel: &str,
     array_key: &str,
@@ -438,11 +553,16 @@ where
     Ok(())
 }
 
-fn apply_entry(entry: Entry, travel: &Travel, sink: &mut dyn Sink, report: &mut Report) {
+fn apply_entry(
+    entry: Entry,
+    travel: &Travel,
+    sink: &mut dyn Sink,
+    report: &mut Report,
+) -> Result<(), MoveError> {
     let candidate = match entry {
         Entry::Malformed(kept) => {
             report.kept_unapplied.push(kept);
-            return;
+            return Ok(());
         }
         Entry::Candidate(candidate) => candidate,
     };
@@ -461,6 +581,12 @@ fn apply_entry(entry: Entry, travel: &Travel, sink: &mut dyn Sink, report: &mut 
                 refusal,
             });
         }
+        Ok(_) if candidate.source != "local" && sink.has(&candidate.device, &candidate.key) => {
+            report.existing.push(Kept {
+                key: candidate.key,
+                source: candidate.source,
+            });
+        }
         Ok(_) => match sink.write(&candidate.device, &candidate.key, &candidate.value) {
             Ok(()) => {
                 report.moved.push(Moved {
@@ -469,19 +595,26 @@ fn apply_entry(entry: Entry, travel: &Travel, sink: &mut dyn Sink, report: &mut 
                     source: candidate.source,
                 });
             }
-            Err(Refusal::UnknownKey) => {
+            Err(SinkError::Refused(Refusal::UnknownKey)) => {
                 report.kept_unapplied.push(Kept {
                     key: candidate.key,
                     source: candidate.source,
                 });
             }
-            Err(refusal) => {
+            Err(SinkError::Refused(refusal)) => {
                 report.refused.push(RefusedKey {
                     key: candidate.key,
                     source: candidate.source,
                     refusal,
                 });
             }
+            Err(SinkError::Store(message)) => {
+                return Err(MoveError::Store {
+                    key: candidate.key,
+                    message,
+                });
+            }
         },
     }
+    Ok(())
 }

@@ -3,4 +3,4 @@
 /**
  * How *Send log now* ended.
  */
-export type LogUploadOutcomeVm = "sent" | "unchanged" | "noLog" | "signedOut" | "failed";
+export type LogUploadOutcomeVm = "sent" | "unchanged" | "noLog" | "signedOut" | "failed" | "waiting";

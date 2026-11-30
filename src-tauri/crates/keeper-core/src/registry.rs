@@ -2466,7 +2466,7 @@ pub fn notes_read_mark_set(data_dir: &Path, note_id: &str, rev: &str) -> Result<
 
 /// Remove a settings row. Idempotent: an absent key is not an error. The
 /// observer hears it exactly as it hears [`set_setting`].
-fn delete_setting(data_dir: &Path, key: &str) -> Result<(), CoreError> {
+pub fn delete_setting(data_dir: &Path, key: &str) -> Result<(), CoreError> {
     let conn = open(data_dir)?;
     conn.execute(
         "DELETE FROM settings WHERE key = ?1",
@@ -7001,6 +7001,35 @@ mod tests {
             get_setting(&dir, RECORDING_CODEC_KEY).expect("the table underneath"),
             Some("prores".to_owned())
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Story 121.2 (121.1's closure note): the record path reads the table's
+    /// own row through [`stored_settings`], never the layer file's override,
+    /// so a value pinned by `keeper.<host>.toml` or a folder never becomes
+    /// the person's record. Read through [`get_setting`] it would.
+    #[test]
+    fn a_layer_files_override_never_reaches_the_record_paths_read() {
+        let dir = temp_dir();
+        set_setting(&dir, RECORDING_CODEC_KEY, "h264").expect("seed the table");
+        {
+            let _layers = config::install_for_test(config::layers_from(&[(
+                RECORDING_CODEC_KEY,
+                "hevc",
+                LayerTier::UserGlobal,
+            )]));
+            assert_eq!(
+                get_setting(&dir, RECORDING_CODEC_KEY).expect("layered read"),
+                Some("hevc".to_owned())
+            );
+            assert_eq!(
+                stored_settings(&dir, &[RECORDING_CODEC_KEY])
+                    .expect("the table's row")
+                    .get(RECORDING_CODEC_KEY)
+                    .map(String::as_str),
+                Some("h264")
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

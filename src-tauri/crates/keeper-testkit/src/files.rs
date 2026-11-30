@@ -587,6 +587,34 @@ impl FilesServer {
         id
     }
 
+    /// Creates the drive `name` as the operator on the admin path (story
+    /// 121.2's `hq-admin files create-drive`), the reserved logs drive
+    /// included, and returns its root entry id.
+    pub fn admin_create_drive(&self, name: &str) -> String {
+        let id = self.next_id();
+        let request_id = self.next_id();
+        let params = json!({
+            "version": 1,
+            "request_id": request_id,
+            "context_id": null,
+            "payload": {
+                "operations": [{
+                    "op": "create",
+                    "id": id,
+                    "kind": "dir",
+                    "parent_id": null,
+                    "name": name,
+                }]
+            }
+        });
+        let caller = Caller::Admin {
+            actor_id: "operator".to_owned(),
+        };
+        self.apply(&caller, "admin", "files.change", params)
+            .expect("admin create_drive refused");
+        id
+    }
+
     /// Seeds a directory named `name` under `parent_id` as `actor` (Editor
     /// role) and returns its entry id.
     pub fn mkdir(&self, actor: &str, parent_id: &str, name: &str) -> String {

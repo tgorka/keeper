@@ -13,6 +13,9 @@ mod account_ipc;
 // This device's drives as its `device.<slug>.toml` carries them, and back
 // (Epic 85): the whole profile but its id and volume, plus its schedules.
 mod account_restore;
+// Story 121.2: this device's one move of its part of the config repository
+// into the person's domain, and what a moved device does instead.
+mod account_move;
 // The device's half of the account's settings sync (Epic 84): its drives,
 // providers and Matrix accounts as portable records, and where a pulled
 // setting is written. Every target, like the account itself.
@@ -313,7 +316,7 @@ pub(crate) fn install_settings_layers(platform: &dyn keeper_core::platform::Plat
             host,
             keeper_core::config::main_folder(),
         ));
-        account_ipc::watch_settings();
+        account_ipc::watch_settings(platform.data_dir().ok());
         account_ipc::boot(platform);
     });
 }
