@@ -93,8 +93,16 @@ pub struct GrantRef {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Caller {
-    /// A person's device: its domain role governs.
-    Person { actor_id: String, role: Role },
+    /// A person's device: its domain role governs. `domain_person` is set
+    /// when the accounts map binds this person to the domain (its personal
+    /// domain's person): only then may it touch the reserved logs drive,
+    /// never by role (story 121.2, ruling O-121.2-READERS-1).
+    Person {
+        actor_id: String,
+        role: Role,
+        #[serde(default)]
+        domain_person: bool,
+    },
     /// An agent instance, under its grant's file part.
     Agent {
         actor_id: String,

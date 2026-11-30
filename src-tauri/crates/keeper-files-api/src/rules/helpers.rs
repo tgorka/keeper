@@ -109,6 +109,22 @@ pub fn check_event(event: &Value, ops: &Value) -> Result<(), Refusal> {
     Ok(())
 }
 
+/// Whether `drive_key` (`<domain>/<drive>`) names the reserved logs drive.
+#[must_use]
+pub fn is_reserved_drive_key(drive_key: &str) -> bool {
+    drive_key.split_once('/').is_some_and(|(_, drive)| {
+        crate::names::fold(drive) == crate::names::fold(crate::RESERVED_DRIVE)
+    })
+}
+
+/// Whether entry `id` of `m` lies in the reserved logs drive.
+#[must_use]
+pub fn in_reserved_drive(m: &Manifest, id: &str) -> bool {
+    m.entries
+        .get(id)
+        .is_some_and(|entry| is_reserved_drive_key(&entry.drive_key))
+}
+
 /// Whether `root_id` is a live `dir` of `m` that is `entry_id` or one of
 /// its ancestors by `parent_id` (at most `MAX_DEPTH` steps; the walk stops
 /// at a drive root). A root in the reserved drive covers nothing: that drive
@@ -121,9 +137,7 @@ pub fn is_inside(m: &Manifest, entry_id: &str, root_id: &str) -> bool {
     if root.lifecycle != Lifecycle::Live || root.kind != Kind::Dir {
         return false;
     }
-    if root.drive_key.split_once('/').is_some_and(|(_, drive)| {
-        crate::names::fold(drive) == crate::names::fold(crate::RESERVED_DRIVE)
-    }) {
+    if is_reserved_drive_key(&root.drive_key) {
         return false;
     }
 

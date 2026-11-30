@@ -1383,7 +1383,8 @@ row in one commit; a refused command mutates no manifest row and writes only a r
    actor's event, or drive create by non-owner or rooted caller → `forbidden` (import may create a
    drive only as operation 0 of `files.import`); drive name folding to `.keeper-logs` →
    `reserved_name` for every sender but the admin path; the admin path sending anything but drive
-   creates, or a reversal → `forbidden`; rooted caller touching any location outside its covering `write`
+   creates, or a reversal → `forbidden`; a person other than the domain's own (`domain_person`)
+   touching any location in `.keeper-logs`, whatever the role → `forbidden`; rooted caller touching any location outside its covering `write`
    (and, for a reversal, `reverse_own`) roots → `outside_roots`; strictest mode `propose` →
    `propose_required`.
 8. Per-operation preconditions in order: create of an existing id → `conflict` (`absent`); missing
@@ -1410,7 +1411,8 @@ row in one commit; a refused command mutates no manifest row and writes only a r
   non-agent, any `sources` member, or non-null `approval_id`/`origin_chain`/`context_id` on a
   `release` event).
 - `forbidden`: caller lacks role/identity authority (reader write, a reader reversing, an editor or
-  agent/tool/job reversing another's event, non-owner drive create, non-import `files.import`,
+  agent/tool/job reversing another's event, non-owner drive create, a person other than the domain's
+  own touching `.keeper-logs`, non-import `files.import`,
   agent with null `context_id`, job caller with null `job`, non-proposer revising a proposal, or
   non-reviewer deciding/acknowledging/reading reviewer queries).
 - `outside_roots`: rooted caller touches an entry or parent outside its covering `write` (and, for a
@@ -1611,6 +1613,10 @@ through `files.releases` per caller.
    **The reserved drive is outside every ceiling (story 121.2):** a root inside it covers nothing, so
    no agent, tool or job reads, writes, lists or is granted bytes of it whatever its grant names
    (`outside_roots` for a change; the server answers a read as for a drive outside the roots).
+   Among persons only the domain's own person (`domain_person: true`, the accounts map's
+   person→domain binding) reads, lists, is granted bytes of or changes it; any other member,
+   `owner` included, gets it as a drive outside their access (`forbidden` for a change; ruling
+   O-121.2-READERS-1). The operator reaches it only through the admin path.
    Vectors: `cases: logs-*`, `inside: inside-log*`, `inside: inside-logs-*`. A root is
    excluded from its own listing and children's fold lookup; deleting a non-empty root is refused
    `not_empty`, and deleting an empty root removes it from `files_head.drives` while keeping the

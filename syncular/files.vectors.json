@@ -10154,6 +10154,123 @@
           }
         }
       ]
+    },
+    {
+      "id": "logs-member-owner-create-forbidden",
+      "fixture": "m-logs",
+      "steps": [
+        {
+          "caller": {
+            "kind": "person",
+            "actor_id": "p-owner",
+            "role": "owner"
+          },
+          "descriptor": "files.change",
+          "params": {
+            "version": 1,
+            "request_id": "01K0000000000000000000H051",
+            "context_id": null,
+            "payload": {
+              "operations": [
+                {
+                  "op": "create",
+                  "id": "01K0000000000000000000H050",
+                  "kind": "dir",
+                  "parent_id": "01K0000000000000000000H010",
+                  "name": "z"
+                }
+              ]
+            }
+          },
+          "server": {
+            "event_id": "01K0000000000000000000H052",
+            "recorded_at_ms": 1795478400000,
+            "client_id": "c1"
+          },
+          "expect": {
+            "outcome": "rejected",
+            "code": "forbidden"
+          }
+        }
+      ]
+    },
+    {
+      "id": "logs-member-owner-replace-forbidden",
+      "fixture": "m-logs",
+      "steps": [
+        {
+          "caller": {
+            "kind": "person",
+            "actor_id": "p-owner",
+            "role": "owner"
+          },
+          "descriptor": "files.change",
+          "params": {
+            "version": 1,
+            "request_id": "01K0000000000000000000H054",
+            "context_id": null,
+            "payload": {
+              "operations": [
+                {
+                  "op": "replace",
+                  "id": "01K0000000000000000000H011",
+                  "expected_revision": "1",
+                  "content_id": "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+                  "size": 5
+                }
+              ]
+            }
+          },
+          "server": {
+            "event_id": "01K0000000000000000000H055",
+            "recorded_at_ms": 1795478400000,
+            "client_id": "c1"
+          },
+          "expect": {
+            "outcome": "rejected",
+            "code": "forbidden"
+          }
+        }
+      ]
+    },
+    {
+      "id": "logs-domain-person-create-accepted",
+      "fixture": "m-logs",
+      "steps": [
+        {
+          "caller": {
+            "kind": "person",
+            "actor_id": "p-owner",
+            "role": "editor",
+            "domain_person": true
+          },
+          "descriptor": "files.change",
+          "params": {
+            "version": 1,
+            "request_id": "01K0000000000000000000H057",
+            "context_id": null,
+            "payload": {
+              "operations": [
+                {
+                  "op": "create",
+                  "id": "01K0000000000000000000H056",
+                  "kind": "dir",
+                  "parent_id": "01K0000000000000000000H010",
+                  "name": "z"
+                }
+              ]
+            }
+          },
+          "server": {
+            "event_id": "01K0000000000000000000H058",
+            "recorded_at_ms": 1795478400000,
+            "client_id": "c1"
+          },
+          "expect": {
+            "outcome": "accepted"
+          }
+        }
+      ]
     }
   ],
   "inside": [
