@@ -1,0 +1,279 @@
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  READ_ONLY_BADGE,
+  READ_ONLY_CLOSE_LABEL,
+  READ_ONLY_ROW_TESTID,
+  READ_ONLY_UP_LABEL,
+  ReadOnlyRootBrowser,
+  ReadOnlyRootsSection,
+  readOnlyAsOfText,
+} from "@/components/files/read-only-root";
+import type { ReadOnlyEntryVm, ReadOnlyListingVm, ReadOnlyRootVm } from "@/lib/ipc/client";
+
+const REASON =
+  "This drive is a read-only copy of its git repository. " +
+  "Change it in the git-synced folder; the copy follows on its next update.";
+const STALE =
+  "This copy may be out of date: it has not been updated from git for more than two days.";
+const FAILED =
+  "The last update from git failed; this copy shows the drive as of its last good update.";
+
+const AS_OF_MS = 1_764_000_000_000;
+
+const TREE: Record<string, ReadOnlyEntryVm[]> = {
+  "": [
+    {
+      id: "e-photos",
+      name: "Photos",
+      path: "Photos",
+      kind: "folder",
+      size: null,
+      mediaType: null,
+      mtimeMs: null,
+    },
+    {
+      id: "e-notes",
+      name: "notes.txt",
+      path: "notes.txt",
+      kind: "file",
+      size: null,
+      mediaType: "text/plain",
+      mtimeMs: null,
+    },
+  ],
+  Photos: [
+    {
+      id: "e-beach",
+      name: "beach.jpg",
+      path: "Photos/beach.jpg",
+      kind: "image",
+      size: null,
+      mediaType: "image/jpeg",
+      mtimeMs: null,
+    },
+  ],
+};
+
+function root(freshness: ReadOnlyRootVm["freshness"]): ReadOnlyRootVm {
+  return {
+    domain: "tgdrive",
+    drive: "tgdrive",
+    label: "tgdrive · read-only copy",
+    rootId: "root-tgdrive",
+    write: {
+      writable: false,
+      reason: REASON,
+    },
+    freshness,
+  };
+}
+
+function makeListing(domain: string, drive: string, path: string): ReadOnlyListingVm {
+  return {
+    domain,
+    drive,
+    label: `${drive} · read-only copy`,
+    path,
+    entries: TREE[path] ?? [],
+    write: {
+      writable: false,
+      reason: REASON,
+    },
+  };
+}
+
+const filesReadonlyRoots = vi.fn(async (): Promise<ReadOnlyRootVm[]> => []);
+const filesReadonlyList = vi.fn(
+  async (domain: string, drive: string, path: string): Promise<ReadOnlyListingVm> =>
+    makeListing(domain, drive, path),
+);
+const filesReadonlyGet = vi.fn(async (_domain: string, _entryId: string): Promise<void> => {});
+
+vi.mock("@/lib/ipc/client", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/ipc/client")>();
+  return {
+    ...actual,
+    filesReadonlyRoots: () => filesReadonlyRoots(),
+    filesReadonlyList: (d: string, r: string, p: string) => filesReadonlyList(d, r, p),
+    filesReadonlyGet: (d: string, e: string) => filesReadonlyGet(d, e),
+  };
+});
+
+function assertNoWriteControls(allowedNames: readonly string[]): void {
+  expect(
+    screen.queryByRole("button", {
+      name: /rename|move|delete|new|upload|save|edit|create|trash/i,
+    }),
+  ).toBeNull();
+  expect(screen.queryByRole("textbox")).toBeNull();
+
+  const buttons = screen.getAllByRole("button");
+  expect(buttons.length).toBeGreaterThan(0);
+  for (const button of buttons) {
+    const accessibleName = (button.getAttribute("aria-label") ?? button.textContent ?? "").trim();
+    const matched = allowedNames.some((allowed) => accessibleName.includes(allowed));
+    expect(matched).toBe(true);
+  }
+}
+
+describe("118.4 — the read-only root (AC5, AC3)", () => {
+  beforeEach(() => {
+    filesReadonlyRoots.mockReset();
+    filesReadonlyRoots.mockImplementation(async () => []);
+    filesReadonlyList.mockReset();
+    filesReadonlyList.mockImplementation(async (domain: string, drive: string, path: string) =>
+      makeListing(domain, drive, path),
+    );
+    filesReadonlyGet.mockReset();
+    filesReadonlyGet.mockImplementation(async (_domain: string, _entryId: string) => {});
+  });
+
+  afterEach(() => {
+    cleanup();
+  });
+
+  it("shows the label, the badge, the as-of time and Rust's reason", async () => {
+    const expectedAsOf = readOnlyAsOfText(AS_OF_MS);
+    expect(expectedAsOf).not.toBeNull();
+
+    render(
+      <ReadOnlyRootsSection
+        roots={[root({ asOfMs: AS_OF_MS, state: "current", sentence: null })]}
+      />,
+    );
+
+    const summary = screen.getByTestId("files-read-only-summary");
+    expect(screen.getByText("tgdrive · read-only copy")).toBeTruthy();
+    expect(screen.getByText(READ_ONLY_BADGE)).toBeTruthy();
+    if (expectedAsOf !== null) {
+      expect(screen.getByText(expectedAsOf)).toBeTruthy();
+    }
+    expect(screen.getByText(REASON)).toBeTruthy();
+    expect(within(summary).queryByRole("status")).toBeNull();
+
+    await screen.findByTestId(`${READ_ONLY_ROW_TESTID}-e-photos`);
+  });
+
+  it("says the copy is stale, or that its last update failed, in Rust's words", async () => {
+    const { rerender } = render(
+      <ReadOnlyRootsSection
+        roots={[root({ asOfMs: AS_OF_MS, state: "current", sentence: null })]}
+      />,
+    );
+    await screen.findByTestId(`${READ_ONLY_ROW_TESTID}-e-photos`);
+
+    rerender(
+      <ReadOnlyRootsSection
+        roots={[root({ asOfMs: AS_OF_MS, state: "stale", sentence: STALE })]}
+      />,
+    );
+    const summary = screen.getByTestId("files-read-only-summary");
+    const staleStatus = await within(summary).findByRole("status");
+    const staleSentence = await within(summary).findByText(STALE);
+    expect(staleStatus.contains(staleSentence)).toBe(true);
+
+    rerender(
+      <ReadOnlyRootsSection
+        roots={[root({ asOfMs: AS_OF_MS, state: "failed", sentence: FAILED })]}
+      />,
+    );
+    const failedStatus = await within(summary).findByRole("status");
+    const failedSentence = await within(summary).findByText(FAILED);
+    expect(failedStatus.contains(failedSentence)).toBe(true);
+  });
+
+  it("offers no write control anywhere", async () => {
+    render(
+      <ReadOnlyRootsSection
+        roots={[root({ asOfMs: AS_OF_MS, state: "current", sentence: null })]}
+      />,
+    );
+
+    const photosRow = await screen.findByTestId(`${READ_ONLY_ROW_TESTID}-e-photos`);
+    assertNoWriteControls(["Photos", "notes.txt", READ_ONLY_UP_LABEL, READ_ONLY_CLOSE_LABEL]);
+
+    fireEvent.click(photosRow);
+    await screen.findByTestId(`${READ_ONLY_ROW_TESTID}-e-beach`);
+    assertNoWriteControls(["beach.jpg", READ_ONLY_UP_LABEL, READ_ONLY_CLOSE_LABEL]);
+  });
+
+  it("browses a folder and back, from Rust's paths", async () => {
+    render(
+      <ReadOnlyRootBrowser root={root({ asOfMs: AS_OF_MS, state: "current", sentence: null })} />,
+    );
+
+    const photosRow = await screen.findByTestId(`${READ_ONLY_ROW_TESTID}-e-photos`);
+    expect(filesReadonlyList).toHaveBeenCalledWith("tgdrive", "tgdrive", "");
+
+    fireEvent.click(photosRow);
+    await screen.findByTestId(`${READ_ONLY_ROW_TESTID}-e-beach`);
+    expect(filesReadonlyList).toHaveBeenCalledWith("tgdrive", "tgdrive", "Photos");
+
+    fireEvent.click(screen.getByRole("button", { name: READ_ONLY_UP_LABEL }));
+    await screen.findByTestId(`${READ_ONLY_ROW_TESTID}-e-photos`);
+    await waitFor(() => {
+      expect(filesReadonlyList).toHaveBeenLastCalledWith("tgdrive", "tgdrive", "");
+    });
+  });
+
+  it("opens a file through the cache, then shows it from keeper-hq-file://", async () => {
+    render(
+      <ReadOnlyRootBrowser root={root({ asOfMs: AS_OF_MS, state: "current", sentence: null })} />,
+    );
+
+    const photosRow = await screen.findByTestId(`${READ_ONLY_ROW_TESTID}-e-photos`);
+    fireEvent.click(photosRow);
+
+    const beachRow = await screen.findByTestId(`${READ_ONLY_ROW_TESTID}-e-beach`);
+    fireEvent.click(beachRow);
+
+    await waitFor(() => {
+      expect(filesReadonlyGet).toHaveBeenCalledWith("tgdrive", "e-beach");
+    });
+
+    const viewer = await screen.findByTestId("files-read-only-viewer");
+    await waitFor(() => {
+      const img = viewer.querySelector("img");
+      expect(img).not.toBeNull();
+      expect(img?.getAttribute("src")).toBe("keeper-hq-file://file/tgdrive/e-beach");
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: READ_ONLY_CLOSE_LABEL }));
+
+    await waitFor(() => {
+      expect(screen.queryByTestId("files-read-only-viewer")).toBeNull();
+    });
+    expect(await screen.findByTestId(`${READ_ONLY_ROW_TESTID}-e-beach`)).toBeTruthy();
+  });
+
+  it("a failed fetch shows its sentence and opens nothing", async () => {
+    filesReadonlyGet.mockRejectedValueOnce({
+      code: "internal",
+      message: "store unavailable",
+      accountId: null,
+      retriable: true,
+    });
+
+    render(
+      <ReadOnlyRootBrowser root={root({ asOfMs: AS_OF_MS, state: "current", sentence: null })} />,
+    );
+
+    const photosRow = await screen.findByTestId(`${READ_ONLY_ROW_TESTID}-e-photos`);
+    fireEvent.click(photosRow);
+
+    const beachRow = await screen.findByTestId(`${READ_ONLY_ROW_TESTID}-e-beach`);
+    fireEvent.click(beachRow);
+
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("store unavailable");
+    expect(screen.queryByTestId("files-read-only-viewer")).toBeNull();
+  });
+
+  it("an empty list of roots renders nothing", () => {
+    const { container } = render(<ReadOnlyRootsSection roots={[]} />);
+    expect(container.firstChild).toBeNull();
+    expect(container.innerHTML).toBe("");
+    expect(filesReadonlyList).not.toHaveBeenCalled();
+  });
+});

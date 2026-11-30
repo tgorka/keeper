@@ -72,3 +72,16 @@ export function fileAssetUrl(profileId: string, relativePath: string, form?: Url
     .join("/");
   return mediaSrc(FILE_ASSET_SCHEME, `${segment(profileId)}/${path}`, form);
 }
+
+/** The scheme a read-only root's file is served over (story 118.4). */
+export const READ_ONLY_FILE_SCHEME = "keeper-hq-file";
+
+/**
+ * The `keeper-hq-file://` URL for one entry of a read-only root:
+ * `file/<domain>/<entryId>`, each segment encoded as {@link fileAssetUrl}
+ * encodes one. Names an entry Rust listed, never a path; the handler
+ * (`keeper_files::readonly::parse_file_url`) refuses anything else.
+ */
+export function readOnlyFileUrl(domain: string, entryId: string, form?: UrlForm): string {
+  return mediaSrc(READ_ONLY_FILE_SCHEME, `file/${segment(domain)}/${segment(entryId)}`, form);
+}

@@ -3715,3 +3715,10 @@ this document describes about it are unchanged.
   `keeper-files` (`readonly::write_verdict`) from `files_writes`: a change made to the copy would be overwritten by
   the next import or fork it from git. Change the file in the git-synced folder; the copy follows on its next run.
   At the cutover the domain turns `open`, the imports stop, and the copy becomes the drive.
+- **Where it shows.** The Files pane lists each read-only root under the folders keeper syncs, as
+  "`<drive>` · read-only copy" with a Read-only badge, its "as of" time, the stale or failed sentence and the reason;
+  the phone lists it as a row beside the folders. A folder lists from the replica (`files_readonly_list`); a file is
+  first brought into the cache (`files_readonly_get`, resumed from the bytes already on disk) and then shown from
+  `keeper-hq-file://file/<domain>/<entryId>`, which serves only a cached body with a valid digest, with `Range`.
+  No rename, move, delete, new-file or edit control exists on it. `keeper-cli files ls` with no drive named answers
+  the same roots (`read_only_roots`).

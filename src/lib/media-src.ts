@@ -23,7 +23,7 @@ import type { UrlForm } from "@/lib/ipc/client";
 import { platformStore } from "@/lib/stores/platform";
 
 /** keeper's custom URI schemes whose URLs the front composes. */
-export type KeeperScheme = "keeper-file" | "keeper-note" | "keeper-recording";
+export type KeeperScheme = "keeper-file" | "keeper-hq-file" | "keeper-note" | "keeper-recording";
 
 /**
  * The URL for `rest` — `<host>/<path>`, each segment already percent-encoded by

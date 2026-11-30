@@ -14,7 +14,12 @@ export {
   VIEWER_COMPONENTS,
   viewerComponentFor,
 } from "./components";
-export { FILE_ASSET_SCHEME, fileAssetUrl } from "./file-asset-url";
+export {
+  FILE_ASSET_SCHEME,
+  fileAssetUrl,
+  READ_ONLY_FILE_SCHEME,
+  readOnlyFileUrl,
+} from "./file-asset-url";
 export { VIEWER_ICON } from "./icons";
 export {
   extensionOf,

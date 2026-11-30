@@ -41,6 +41,9 @@ mod hotkey;
 // An approved drive write is carried out on every target (109.27).
 mod hq_apply;
 mod hq_blob_protocol;
+// A read-only root's files (118.4): every target, as its drives are.
+mod files_readonly_ipc;
+mod hq_file_protocol;
 mod hq_ipc;
 mod ipc;
 mod lifecycle;
@@ -449,6 +452,16 @@ pub fn run() {
         keeper_core::hq::attachments::SCHEME,
         |ctx, request, responder| {
             hq_blob_protocol::handle(ctx.app_handle().clone(), &request, responder);
+        },
+    );
+    // A read-only root's files (story 118.4) reach the webview only over
+    // this scheme, from the domain's files cache — a sixth handler, since
+    // neither a sync profile's folder nor the replica's blob cache is where
+    // these bytes live.
+    let builder = builder.register_asynchronous_uri_scheme_protocol(
+        keeper_files::readonly::FILE_SCHEME,
+        |ctx, request, responder| {
+            hq_file_protocol::handle(ctx.app_handle().clone(), &request, responder);
         },
     );
     let builder = builder
@@ -1041,6 +1054,10 @@ pub fn run() {
                 hq_ipc::hq_status_unsubscribe,
                 hq_ipc::hq_domains_subscribe,
                 hq_ipc::hq_domains_unsubscribe,
+                // A fenced drive's read-only root (118.4).
+                files_readonly_ipc::files_readonly_roots,
+                files_readonly_ipc::files_readonly_list,
+                files_readonly_ipc::files_readonly_get,
                 hq_ipc::hq_server_set,
                 hq_ipc::hq_server_forget,
                 hq_ipc::hq_pair_start,

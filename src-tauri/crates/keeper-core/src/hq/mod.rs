@@ -99,7 +99,8 @@ use crate::platform::{exclude_from_backup_best_effort, Platform};
 use keeper_accounts::{Answer, DomainsState, DomainsVm, Fate, Unsent};
 use keeper_ports::server::ServerUrl;
 use keeper_ports::{
-    Link, LinkState, Opener, Replica, ReplicaSpec, ReplicaState, StoreOrigin, StoreSlot, Unit,
+    Link, LinkState, Opener, Replica, ReplicaSpec, ReplicaState, Source, StoreOrigin, StoreSlot,
+    Unit,
 };
 
 /// The keychain item of a server's pairing: this prefix and the base URL.
@@ -231,6 +232,34 @@ impl std::fmt::Debug for GeneralSource {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("GeneralSource")
             .field("database", &self.database)
+            .field("base_url", &self.base_url)
+            .field("token", &"[REDACTED]")
+            .finish_non_exhaustive()
+    }
+}
+
+/// One linked domain as `keeper-files` opens it ([`Hq::domain_link`], 118.4).
+#[derive(Clone)]
+pub struct DomainLink {
+    /// The replica and who this device is in it.
+    pub source: Source,
+    /// The server's base URL, as `keeper-files` names its `(server, domain)`.
+    pub server: String,
+    /// The domain's mount on the server (`<server>/<database>`).
+    pub base_url: String,
+    /// This device's credential on the server.
+    pub token: String,
+    /// The object store origin the server announced for the domain.
+    pub store: StoreSlot,
+    /// Where this device keeps the domain's files state (the cache and the
+    /// upload plans): beside the replica file, never inside it.
+    pub state_dir: PathBuf,
+}
+
+impl std::fmt::Debug for DomainLink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DomainLink")
+            .field("database", &self.source.database)
             .field("base_url", &self.base_url)
             .field("token", &"[REDACTED]")
             .finish_non_exhaustive()
@@ -597,6 +626,38 @@ impl Hq {
             base_url: server.mount(&db.name),
             token: pairing.token.clone(),
             store: inner.stores.get(&db.name).cloned().unwrap_or_default(),
+        })
+    }
+
+    /// A domain this device holds, linked, as `keeper-files` opens it
+    /// (118.4): who this device is in it, its mount, its credential, the
+    /// store the server announced for it, and where its files state (the
+    /// cache, the upload plans) lives — beside the replica, never inside it.
+    /// `None` with no server paired, the domain not held, not linked, or no
+    /// data directory.
+    pub fn domain_link(&self, database: &str) -> Option<DomainLink> {
+        let inner = lock(&self.inner);
+        let server = inner.server.as_ref()?;
+        let pairing = inner.pairing.as_ref()?;
+        let db = inner
+            .dbs
+            .iter()
+            .find(|db| db.linked && db.name == database)?;
+        let data_dir = self.platform.data_dir().ok()?;
+        let state_dir = databases::replica(&data_dir, server, database, &pairing.actor_id)
+            .with_extension("files");
+        Some(DomainLink {
+            source: Source {
+                database: db.name.clone(),
+                replica: Arc::clone(&db.replica),
+                actor: pairing.actor_id.clone(),
+                client: pairing.client_id.clone(),
+            },
+            server: server.as_str().to_owned(),
+            base_url: server.mount(&db.name),
+            token: pairing.token.clone(),
+            store: inner.stores.get(&db.name).cloned().unwrap_or_default(),
+            state_dir,
         })
     }
 

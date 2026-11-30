@@ -192,6 +192,8 @@ keeper-runtime = { path = "../keeper-runtime" }
 keeper-runtime-api = { path = "../keeper-runtime-api" }
 keeper-app-api = { path = "../keeper-app-api" }
 keeper-ports = { path = "../keeper-ports" }
+# A fenced drive's read-only root (118.4): listings, the cache, the scheme.
+keeper-files = { path = "../keeper-files" }
 keeper-graph = { path = "../keeper-graph", features = ["module"] }
 
 # The turn models (Epic 97, D-36): ONNX Runtime, statically linked, reached

@@ -697,3 +697,48 @@ fn batch_acknowledge_records_three_reviews_in_one_event() {
         assert_eq!(review.created_event_id, ack_event_id);
     }
 }
+
+/// `ls` with no drive names the domain's read-only roots (118.4): one per
+/// drive while the record is not `open`, with the reason and the freshness
+/// Rust decided; none for an `open` domain; and none — with nothing asked of
+/// the server — for a replica that holds no drive, as a person outside the
+/// domain's has none (AC9).
+#[test]
+fn ls_without_a_drive_lists_the_read_only_roots_and_none_outside_the_domain() {
+    use keeper_files::readonly::{root_label, FreshnessState, SHADOW_REASON};
+    let world = World::new();
+    world.server.set_freshness(json!({
+        "last_commit_time_ms": 1_700_000_000_000_i64,
+        "last_run": null,
+    }));
+    let member = person(&world, "ana", "ana.1", Role::Editor);
+
+    let answer = run_ok(&member.files, &["ls", "--files-writes", "shadow"]);
+    let roots = answer["read_only_roots"].as_array().expect("roots");
+    assert_eq!(roots.len(), 1);
+    assert_eq!(roots[0]["drive"], DRIVE);
+    assert_eq!(roots[0]["label"], root_label(DRIVE));
+    assert_eq!(roots[0]["write"]["writable"], false);
+    assert_eq!(roots[0]["write"]["reason"], SHADOW_REASON);
+    assert_eq!(roots[0]["freshness"]["asOfMs"], 1_700_000_000_000_i64);
+    assert_eq!(
+        roots[0]["freshness"]["state"],
+        serde_json::to_value(FreshnessState::Never).expect("state")
+    );
+
+    let open = run_ok(&member.files, &["ls", "--files-writes", "open"]);
+    assert_eq!(open["read_only_roots"], json!([]));
+
+    // A replica that holds no drive of the domain: no root, and no read of
+    // the domain's freshness is made.
+    let elsewhere = FilesServer::new(DOMAIN);
+    let outsider_replica = FilesReplica::new(Arc::clone(&elsewhere), "eve", "eve.1", Role::Editor);
+    let outsider = open_device(&world, outsider_replica, "eve", "eve.1");
+    let before = outsider.replica.requests();
+    let none = run_ok(&outsider.files, &["ls", "--files-writes", "shadow"]);
+    assert_eq!(none["read_only_roots"], json!([]));
+    assert_eq!(outsider.replica.requests(), before);
+
+    let refused = run_err(&member.files, &["ls", "Docs"]);
+    assert_eq!(refused["code"], "usage");
+}

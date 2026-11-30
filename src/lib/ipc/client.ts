@@ -50,6 +50,8 @@ import type { OldAgentRoomsVm } from "./gen/OldAgentRoomsVm";
 import type { PersonVm } from "./gen/PersonVm";
 import type { PushGatewayVm } from "./gen/PushGatewayVm";
 import type { PushOpenVm } from "./gen/PushOpenVm";
+import type { ReadOnlyListingVm } from "./gen/ReadOnlyListingVm";
+import type { ReadOnlyRootVm } from "./gen/ReadOnlyRootVm";
 import type { ReleaseCheckVm } from "./gen/ReleaseCheckVm";
 import type { SignInLinkVm } from "./gen/SignInLinkVm";
 import type { TelemetryConsentVm } from "./gen/TelemetryConsentVm";
@@ -696,6 +698,9 @@ export type { ProviderReach } from "./gen/ProviderReach";
 export type { PushGatewayVm } from "./gen/PushGatewayVm";
 export type { PushOpenVm } from "./gen/PushOpenVm";
 export type { ReactionGroupVm } from "./gen/ReactionGroupVm";
+export type { ReadOnlyEntryVm } from "./gen/ReadOnlyEntryVm";
+export type { ReadOnlyListingVm } from "./gen/ReadOnlyListingVm";
+export type { ReadOnlyRootVm } from "./gen/ReadOnlyRootVm";
 export type { ReadState } from "./gen/ReadState";
 export type { RecordingApplicationVm } from "./gen/RecordingApplicationVm";
 export type { RecordingCaptureSourcesPatchVm } from "./gen/RecordingCaptureSourcesPatchVm";
@@ -4741,6 +4746,33 @@ export async function syncOpenPath(id: string): Promise<void> {
  */
 export async function syncBrowse(id: string, subpath: string): Promise<FilesListingVm> {
   return await invoke<FilesListingVm>("sync_browse", { id, subpath });
+}
+
+/**
+ * The read-only roots of every drive whose domain is still fenced
+ * (`files_writes: shadow`, story 118.4): each with its label, the write
+ * verdict every entry carries and its freshness, all decided in Rust
+ * (`keeper_files::readonly`). A domain this device does not hold has none.
+ */
+export async function filesReadonlyRoots(): Promise<ReadOnlyRootVm[]> {
+  return await invoke<ReadOnlyRootVm[]>("files_readonly_roots");
+}
+
+/** One folder of a read-only root; `path` is the drive-relative path Rust listed. */
+export async function filesReadonlyList(
+  domain: string,
+  drive: string,
+  path: string,
+): Promise<ReadOnlyListingVm> {
+  return await invoke<ReadOnlyListingVm>("files_readonly_list", { domain, drive, path });
+}
+
+/**
+ * Bring one file of a read-only root into the device cache, continuing from
+ * the bytes already on disk; `keeper-hq-file://` serves it afterwards.
+ */
+export async function filesReadonlyGet(domain: string, entryId: string): Promise<void> {
+  await invoke<null>("files_readonly_get", { domain, entryId });
 }
 
 /**

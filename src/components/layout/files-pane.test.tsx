@@ -30,6 +30,8 @@ const notesBodyRead = vi.fn();
 const notesBodyWrite = vi.fn();
 const transcriptionStart = vi.fn();
 vi.mock("@/lib/ipc/client", () => ({
+  // No fenced domain on this device: the read-only roots (118.4) are tested beside them.
+  filesReadonlyRoots: async () => [],
   syncProfiles: () => syncProfiles(),
   syncBrowse: (id: unknown, subpath: unknown) => syncBrowse(id, subpath),
   syncOpenEntry: (id: unknown, subpath: unknown) => syncOpenEntry(id, subpath),

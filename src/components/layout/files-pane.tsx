@@ -104,6 +104,7 @@ import type {
   RefCallback,
 } from "react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { ReadOnlyRootsSection, useReadOnlyRoots } from "@/components/files/read-only-root";
 import { planPriorityActions } from "@/components/layout/priority-actions";
 import { useSurfaceColumn } from "@/components/layout/surface-column";
 import { SyncStatusMark } from "@/components/layout/sync-status-mark";
@@ -1156,6 +1157,9 @@ function rowTarget(node: TreeNodeRow): Extract<PanelTargetVm, { kind: "file" }> 
 }
 
 export function FilesPane() {
+  // The read-only roots of fenced drives (story 118.4): beside the folders
+  // keeper syncs, never inside their tree, and with no write control.
+  const readOnlyRoots = useReadOnlyRoots();
   // A platform with no user-visible file manager gets no Reveal affordance —
   // the row shows its path as inert text instead, the idiom `SyncFolderPath` and
   // the recordings row already use. A control that fails on activation is worse
@@ -3442,6 +3446,11 @@ export function FilesPane() {
               </div>
             )}
           </div>
+          {readOnlyRoots !== null && readOnlyRoots.length > 0 && (
+            <div className="px-4 pb-3">
+              <ReadOnlyRootsSection roots={readOnlyRoots} />
+            </div>
+          )}
         </div>
 
         {/* The confirmation, and every word in it is Rust's (Story 45.3,

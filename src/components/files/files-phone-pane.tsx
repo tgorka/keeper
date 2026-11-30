@@ -46,7 +46,15 @@
  */
 
 import type { LucideIcon } from "lucide-react";
-import { AudioLines, ChevronLeft, ChevronRight, RefreshCw, Share, WifiOff } from "lucide-react";
+import {
+  AudioLines,
+  ChevronLeft,
+  ChevronRight,
+  Lock,
+  RefreshCw,
+  Share,
+  WifiOff,
+} from "lucide-react";
 import {
   type ReactNode,
   type PointerEvent as ReactPointerEvent,
@@ -55,6 +63,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { ReadOnlyRootBrowser, useReadOnlyRoots } from "@/components/files/read-only-root";
 import {
   FILES_ALL_PAUSED_SENTENCE,
   FILES_EMPTY_FOLDER_SENTENCE,
@@ -86,7 +95,7 @@ import {
 import { IconHint } from "@/components/ui/tooltip";
 import { useLongPress } from "@/hooks/use-long-press";
 import { logFailure, sayFailure } from "@/lib/failure";
-import type { FilesEntryVm, FilesListingVm, SyncProfileVm } from "@/lib/ipc/client";
+import type { FilesEntryVm, FilesListingVm, ReadOnlyRootVm, SyncProfileVm } from "@/lib/ipc/client";
 import {
   revealPath,
   shareOut,
@@ -135,6 +144,9 @@ export const FILES_PHONE_LISTING_SLOT = "files-phone-listing";
 export const FILES_PHONE_DOCUMENT_SLOT = "files-phone-document";
 
 /** Where the column is: the folders, one folder, or one file. */
+/** A read-only root's row in the list of folders: `${testid}-${domain}-${drive}`. */
+export const FILES_PHONE_READ_ONLY_ROW_TESTID = "files-phone-read-only-row";
+
 type Place =
   | { readonly kind: "profiles" }
   | { readonly kind: "folder"; readonly profileId: string; readonly subpath: string }
@@ -238,6 +250,10 @@ export function FilesPhonePane() {
 
   const [profiles, setProfiles] = useState<SyncProfileVm[] | null>(null);
   const [place, setPlace] = useState<Place>({ kind: "profiles" });
+  // A fenced drive's read-only root (story 118.4): a level of its own beside
+  // the folders, opened from the list of folders and closed back to it.
+  const readOnlyRoots = useReadOnlyRoots();
+  const [readOnly, setReadOnly] = useState<ReadOnlyRootVm | null>(null);
   const [listing, setListing] = useState<FilesListingVm | null>(null);
   const [reading, setReading] = useState(false);
   /** Rust's sentence for the last thing that went wrong: one sink, one line. */
@@ -342,29 +358,35 @@ export function FilesPhonePane() {
 
   /** What this level is called, and what the level under it is called. */
   const title =
-    place.kind === "profiles"
-      ? FILES_PANE_TITLE
-      : place.kind === "folder"
-        ? place.subpath === ""
-          ? profileName(place.profileId)
-          : nameOf(place.subpath)
-        : place.entry.name;
-  const beneath =
-    place.kind === "profiles"
-      ? null
-      : place.kind === "folder"
-        ? place.subpath === ""
-          ? FILES_PANE_TITLE
-          : parentOf(place.subpath) === ""
+    readOnly !== null
+      ? readOnly.label
+      : place.kind === "profiles"
+        ? FILES_PANE_TITLE
+        : place.kind === "folder"
+          ? place.subpath === ""
             ? profileName(place.profileId)
-            : nameOf(parentOf(place.subpath))
-        : place.subpath === ""
-          ? profileName(place.profileId)
-          : nameOf(place.subpath);
+            : nameOf(place.subpath)
+          : place.entry.name;
+  const beneath =
+    readOnly !== null
+      ? FILES_PANE_TITLE
+      : place.kind === "profiles"
+        ? null
+        : place.kind === "folder"
+          ? place.subpath === ""
+            ? FILES_PANE_TITLE
+            : parentOf(place.subpath) === ""
+              ? profileName(place.profileId)
+              : nameOf(parentOf(place.subpath))
+          : place.subpath === ""
+            ? profileName(place.profileId)
+            : nameOf(place.subpath);
 
   const back = () => {
     setNotice(null);
-    if (place.kind === "folder") {
+    if (readOnly !== null) {
+      setReadOnly(null);
+    } else if (place.kind === "folder") {
       setPlace(
         place.subpath === ""
           ? { kind: "profiles" }
@@ -491,7 +513,13 @@ export function FilesPhonePane() {
   const enabled = (profiles ?? []).filter((p) => p.enabled);
 
   let body: ReactNode;
-  if (place.kind === "profiles") {
+  if (readOnly !== null) {
+    body = (
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto">
+        <ReadOnlyRootBrowser root={readOnly} />
+      </div>
+    );
+  } else if (place.kind === "profiles") {
     body = (
       <div data-slot={FILES_PHONE_PROFILES_SLOT} className="min-h-0 flex-1 overflow-y-auto">
         {profiles === null ? (
@@ -514,6 +542,25 @@ export function FilesPhonePane() {
                 onPress={() => {
                   setNotice(null);
                   setPlace({ kind: "folder", profileId: profile.id, subpath: "" });
+                }}
+              />
+            ))}
+          </ul>
+        )}
+        {readOnlyRoots !== null && readOnlyRoots.length > 0 && (
+          <ul className="divide-y divide-border border-border border-t">
+            {readOnlyRoots.map((root) => (
+              <Row
+                key={`${root.domain}/${root.drive}`}
+                label={root.label}
+                icon={Lock}
+                testId={`${FILES_PHONE_READ_ONLY_ROW_TESTID}-${root.domain}-${root.drive}`}
+                trailing={
+                  <ChevronRight className="size-4 shrink-0 text-muted-foreground" aria-hidden />
+                }
+                onPress={() => {
+                  setNotice(null);
+                  setReadOnly(root);
                 }}
               />
             ))}

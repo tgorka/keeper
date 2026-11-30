@@ -135,6 +135,8 @@ import type {
   PromoteState,
   ProviderProbeVm,
   PushOpenVm,
+  ReadOnlyListingVm,
+  ReadOnlyRootVm,
   RecordingCaptureSourcesVm,
   RecordingRemovalPreviewVm,
   RecordingRemovedVm,
@@ -9877,6 +9879,89 @@ const instanceHandlers: Record<string, (payload: Record<string, unknown>) => unk
 
 const domainsParam = new URLSearchParams(window.location.search).get("domains") ?? "listed";
 
+const readOnlyParam = new URLSearchParams(window.location.search).get("readonly") ?? "current";
+const MOCK_READ_ONLY_LABEL = "tgdrive · read-only copy";
+const MOCK_READ_ONLY_WRITE = {
+  writable: false,
+  reason:
+    "This drive is a read-only copy of its git repository. Change it in the git-synced folder; the copy follows on its next update.",
+};
+const MOCK_READ_ONLY_TREE: Record<string, ReadOnlyListingVm["entries"]> = {
+  "": [
+    {
+      id: "ro-photos",
+      name: "Photos",
+      path: "Photos",
+      kind: "folder",
+      size: null,
+      mediaType: null,
+      mtimeMs: null,
+    },
+    {
+      id: "ro-plan",
+      name: "plan.pdf",
+      path: "plan.pdf",
+      kind: "file",
+      size: 52_000,
+      mediaType: "application/pdf",
+      mtimeMs: 1_764_000_000_000,
+    },
+    {
+      id: "ro-clip",
+      name: "clip.mp4",
+      path: "clip.mp4",
+      kind: "video",
+      size: 6_400_000_000,
+      mediaType: "video/mp4",
+      mtimeMs: 1_764_000_000_000,
+    },
+  ],
+  Photos: [
+    {
+      id: "ro-beach",
+      name: "beach.jpg",
+      path: "Photos/beach.jpg",
+      kind: "image",
+      size: 2_100_000,
+      mediaType: "image/jpeg",
+      mtimeMs: 1_764_000_000_000,
+    },
+  ],
+};
+function mockReadOnlyRoot(): ReadOnlyRootVm {
+  const day = 86_400_000;
+  const freshness: ReadOnlyRootVm["freshness"] =
+    readOnlyParam === "stale"
+      ? {
+          asOfMs: Date.now() - 3 * day,
+          state: "stale",
+          sentence:
+            "This copy may be out of date: it has not been updated from git for more than two days.",
+        }
+      : readOnlyParam === "failed"
+        ? {
+            asOfMs: Date.now() - day,
+            state: "failed",
+            sentence:
+              "The last update from git failed; this copy shows the drive as of its last good update.",
+          }
+        : readOnlyParam === "never"
+          ? {
+              asOfMs: null,
+              state: "never",
+              sentence: "This copy has not been updated from git yet.",
+            }
+          : { asOfMs: Date.now() - 6 * 3_600_000, state: "current", sentence: null };
+  return {
+    domain: "tgdrive",
+    drive: "tgdrive",
+    label: MOCK_READ_ONLY_LABEL,
+    rootId: "ro-root",
+    write: MOCK_READ_ONLY_WRITE,
+    freshness,
+  };
+}
+
 /** The person's domains as `?domains=` asks (114.5); see `hq_domains_subscribe`. */
 function hqDomainsFixture(): DomainsVm {
   const me = { actorId: "tgorka", name: "Tomasz", me: true };
@@ -11497,6 +11582,25 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
   // down the pane. `state`, `detail` and `write` are the listing's own fields
   // and not the entries' — the folder that cannot be written into is a
   // different fact from the file that cannot be.
+  // A fenced drive's read-only root (story 118.4): tgdrive is `shadow` in
+  // the domains fixture, so it has one — unless `?domains=` empties the list
+  // (a person in no domain sees no root, AC9). `?readonly=stale|failed|never`
+  // shows Rust's other freshness states. The sentences are copies of
+  // `keeper_files::readonly`'s, for viewing only.
+  files_readonly_roots: (): ReadOnlyRootVm[] =>
+    domainsParam !== "listed" ? [] : [mockReadOnlyRoot()],
+  files_readonly_list: (payload): ReadOnlyListingVm => {
+    const path = String(payload.path ?? "");
+    return {
+      domain: "tgdrive",
+      drive: "tgdrive",
+      label: MOCK_READ_ONLY_LABEL,
+      path,
+      entries: MOCK_READ_ONLY_TREE[path] ?? [],
+      write: MOCK_READ_ONLY_WRITE,
+    };
+  },
+  files_readonly_get: (): null => null,
   sync_browse: (payload): FilesListingVm => {
     const subpath = String(payload.subpath ?? "");
     return {
