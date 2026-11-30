@@ -51,13 +51,18 @@ mod coverage {
     /// a layered value): a synced key goes through
     /// `apply_synced_setting` as above, and the one other key it writes is
     /// the device-local `account.<id>.restored` marker, whose account id is
-    /// only known at runtime. A further entry here
+    /// only known at runtime, and 121.2's `account.<id>.moved` marker.
+    /// `keeper/src/account_move.rs`'s `write_bridge_base` (story 121.2)
+    /// keeps the bridge's base under the device-local
+    /// `account.<id>.bridged`, whose account id is only known at runtime
+    /// too. A further entry here
     /// needs its own reason, and adding one without writing it fails this
     /// test by name.
     const DYNAMIC_SITES: &[(&str, &str)] = &[
         ("keeper-core/src/registry.rs", "import_config_file"),
         ("keeper-core/src/registry.rs", "apply_synced_setting"),
         ("keeper/src/account_settings.rs", "set"),
+        ("keeper/src/account_move.rs", "write_bridge_base"),
     ];
 
     /// A resolved settings key at one call site.

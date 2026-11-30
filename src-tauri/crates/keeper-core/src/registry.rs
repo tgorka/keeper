@@ -7004,6 +7004,35 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Story 121.2 (121.1's closure note): the record path reads the table's
+    /// own row through [`stored_settings`], never the layer file's override,
+    /// so a value pinned by `keeper.<host>.toml` or a folder never becomes
+    /// the person's record. Read through [`get_setting`] it would.
+    #[test]
+    fn a_layer_files_override_never_reaches_the_record_paths_read() {
+        let dir = temp_dir();
+        set_setting(&dir, RECORDING_CODEC_KEY, "h264").expect("seed the table");
+        {
+            let _layers = config::install_for_test(config::layers_from(&[(
+                RECORDING_CODEC_KEY,
+                "hevc",
+                LayerTier::UserGlobal,
+            )]));
+            assert_eq!(
+                get_setting(&dir, RECORDING_CODEC_KEY).expect("layered read"),
+                Some("hevc".to_owned())
+            );
+            assert_eq!(
+                stored_settings(&dir, &[RECORDING_CODEC_KEY])
+                    .expect("the table's row")
+                    .get(RECORDING_CODEC_KEY)
+                    .map(String::as_str),
+                Some("h264")
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The ordering claim, proved rather than asserted: with a `data_dir` that
     /// cannot be opened at all, a layered read still succeeds. It can only do
     /// that if the overlay is consulted BEFORE [`open`] — which is the point,

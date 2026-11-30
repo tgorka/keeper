@@ -687,6 +687,22 @@ keeper publishes the newest part of this device's `keeper.log` to
 microphone went away, a sync that would not finish) can be read without asking them for
 the file.
 
+**Once this device has moved its settings into your domain** (see *Your settings move into
+your domain, once*), it writes no `<login>/logs/<device>.log` any more. Daily while
+`diagnostics.log_upload` is on, and at once on **Send log now**, it puts the same scrubbed
+tail into the `.keeper-logs` drive of your personal domain as `<device id>.log`, where
+`<device id>` is the ULID of this device's record. A log that did not change since the last
+upload is not sent again.
+
+- **Who can read it.** Only you and the operator. Other members of the domain, agents and
+  tools cannot open the drive, and it is never part of an imported drive.
+- **While it waits.** Until the domain's files writes are `open`, the log stays on the device
+  and **Send log now** says it "waits for the drive's cutover". Until the operator has
+  created the drive, it says "the log's drive has not been created yet". The next send
+  after that writes the log.
+
+The rest of this section is what a device that has not moved does.
+
 - **What it holds.** A two-line header naming the device, the keeper release and the commit
   it was built from, then the last 512 KB of the log (the newest rotated file followed by
   the live one), cut at a line. When neither file holds a line yet, nothing is uploaded.
@@ -788,6 +804,49 @@ you from device to device through your directory in the config repository. keepe
 six files there in step with your devices. Apart from this device's log (see *This
 device's log*), they are the only files it ever rewrites. One of them describes this
 device so completely that a reinstalled device restores itself from it.
+
+### Your settings move into your domain, once
+
+When your account first finds your personal domain on the agents server (keeper-hq), each
+device moves its own part of `<login>/` in the config repository into settings records of
+that domain, once:
+
+- `settings.toml` becomes records every device shares.
+- This device's `settings.<device>.toml` and `device.<device>.toml` become this device's
+  records.
+- `keeper.toml` becomes pins for every device; `keeper.<device>.toml` becomes this device's
+  pins.
+- `drives.toml`, `bots.toml` and `matrix.toml` become offer records.
+
+Other devices' files are left for those devices to move. A value changed on this device and
+never pushed is moved as this device's change. A value the repository holds is never
+written over a record that already exists: a device moving later takes the records. A key
+this build does not know is kept without being applied; a key the contract refuses is
+reported. The move only reads the clone and writes nothing to the repository.
+
+The move ends by setting a device-local marker, `account.<id>.moved`. A failure to store a
+record stops the move before the marker, so the next sync moves again. Once the marker is
+set, the device makes no commit to the config repository: no registration, version,
+settings or log commit. Changing a setting here writes a record instead.
+
+Every drive in `drives.toml` becomes an offer record. Your other devices offer those drives
+from the records, and the forge listing marks a repository *On <device>* from them. A drive
+whose repository a domain says it replaced is no longer offered once that domain's files
+writes are `open` (120.2's rule). Other git drives stay offered until git sync for them
+ends (121.4).
+
+Settings › Account says where your settings live now and names each device whose recorded
+keeper version in `<login>/devices/*.toml` is below the first release that moves. While one
+is listed, each moved device runs a one-way bridge: changes an older device pushes to
+`settings.toml`, `keeper.toml`, `bots.toml`, `matrix.toml` or `drives.toml` become records
+every device shares, the repository counting as one more device, so the later change wins.
+The bridge never writes a device's own record and never writes the repository. An older
+device's own keys wait for its own move after it updates. Once no device is older, the
+bridge stops.
+
+When the operator makes the config repository read-only on the forge, an older keeper's push
+is refused as any refused push is today. Its value stays on that device, and its move after
+the update writes it as a record every other device shows.
 
 ### The two settings files
 
@@ -1693,6 +1752,17 @@ applies them as it applies that person's own changes.
 `_template/settings/<class>.toml` seeds a device's `settings.<device>.toml` when none of
 that person's other devices of the same class has one. Both are optional and use the
 `[settings]` format of the settings files.
+
+**The logs drive and the settings repository's read-only milestone (story 121.2)**
+- Create `.keeper-logs` in each person's personal domain before the release that moves the
+  device log: `hq-admin files create-drive <domain> .keeper-logs`. It runs on the admin
+  path; a device credential, even an owner's, is refused.
+- In tgdrive's domain it may run while the domain is `shadow`.
+- A second run answers that the drive already exists, and changes nothing.
+- Make the config repository read-only on the forge only once Settings › Account lists no
+  older device, or the owner names a straggler.
+- After that an older keeper's push is refused as any refused push is today; its value stays
+  on that device, and its move writes it as a record once the device updates.
 
 ## Files and keys
 

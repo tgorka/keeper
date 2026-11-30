@@ -32,6 +32,7 @@ use std::collections::BTreeMap;
 use keeper_ports::ReplicaError;
 use keeper_settings_api::Refusal;
 
+pub mod bridge;
 pub mod device;
 pub mod models;
 pub mod move_once;

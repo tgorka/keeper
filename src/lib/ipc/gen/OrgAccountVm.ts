@@ -50,6 +50,12 @@ restore: AccountRestoreVm,
  */
 signInLink?: SignInLinkVm, 
 /**
+ * Where the person's settings live once this device has moved them
+ * into their domain (story 121.2), and which devices still use the
+ * settings repository. `None` before the move.
+ */
+settingsHome?: string, 
+/**
  * Increases with every VM this process composes, so a subscriber that
  * receives two out of order keeps the newer one.
  */

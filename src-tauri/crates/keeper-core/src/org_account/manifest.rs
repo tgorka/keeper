@@ -579,6 +579,36 @@ impl MatrixFile {
     }
 }
 
+/// The person's offer records (story 121.2) as the records this module
+/// offers and marks: each value is the entry as its repository file held
+/// it, in JSON. A value that does not read is skipped, and said.
+pub fn from_offer_values<T: for<'de> Deserialize<'de>>(values: &[(String, String)]) -> Vec<T> {
+    values
+        .iter()
+        .filter_map(
+            |(reference, value)| match serde_json::from_str::<T>(value) {
+                Ok(record) => Some(record),
+                Err(error) => {
+                    tracing::warn!(%reference, %error, "an offer record does not read; skipped");
+                    None
+                }
+            },
+        )
+        .collect()
+}
+
+/// 120.2's rule, run on the records: a drive whose repository a domain the
+/// person opens says it replaced (`replaced_repository`, with that domain's
+/// files writes `open`) is offered no more. `replaced` holds those
+/// repositories; every other drive stays offered.
+pub fn not_replaced(drives: Vec<DriveRecord>, replaced: &[String]) -> Vec<DriveRecord> {
+    let replaced: BTreeSet<String> = replaced.iter().map(|url| normalize_remote(url)).collect();
+    drives
+        .into_iter()
+        .filter(|drive| !replaced.contains(&normalize_remote(&drive.remote_url)))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -997,5 +1027,35 @@ mod tests {
         let two = [drive(url, "tgdrive", &[]), drive(url, "tgdrive-light", &[])];
         let merged = merge_drives(&old, &two, None, "hesperia", &[], true);
         assert_eq!(merged.len(), 3);
+    }
+
+    /// Story 121.2, AC5: the three drive offer records read back as drive
+    /// records; the forge listing marks the third on the device that uses
+    /// it; only the repository an open domain replaced stops being offered.
+    #[test]
+    fn offer_records_feed_the_offers_the_mark_and_120_2s_rule() {
+        let entry = |name: &str| {
+            (
+                format!("https://git.example/tg/{name}.git#main#{name}"),
+                format!(
+                    r#"{{"name":"{name}","remote_url":"https://git.example/tg/{name}.git","branch":"main","devices":["mac"]}}"#
+                ),
+            )
+        };
+        let mut values = vec![entry("tgdrive"), entry("neuradrive"), entry("notes3")];
+        values.push(("broken".to_owned(), "not json".to_owned()));
+        let drives: Vec<DriveRecord> = from_offer_values(&values);
+        assert_eq!(drives.len(), 3);
+
+        let offered = offers(&drives, &[], &[], &[], &[], &[]);
+        assert_eq!(offered.drives.len(), 3);
+
+        let (_, elsewhere) =
+            crate::forges::mark::marks("https://git.example/tg/notes3.git", &[], &drives, "phone");
+        assert_eq!(elsewhere, vec!["mac".to_owned()]);
+
+        let kept = not_replaced(drives, &["https://git.example/tg/tgdrive/".to_owned()]);
+        let names: Vec<&str> = kept.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(names, vec!["neuradrive", "notes3"]);
     }
 }

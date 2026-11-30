@@ -3,8 +3,11 @@ use std::collections::BTreeMap;
 use keeper_ports::{BlobBody, RowOp, Source, CONFLICT};
 use keeper_settings_api::blob::check_upload;
 use keeper_settings_api::credential::check_value;
-use keeper_settings_api::record::{classify, parse_id, parse_key, record_id, Device, RecordKey};
+use keeper_settings_api::record::{
+    classify, parse_id, parse_key, record_id, Device, OfferKind, RecordKey,
+};
 use keeper_settings_api::travel::{Travel, TravelClass};
+use keeper_settings_api::Refusal;
 use keeper_settings_api::{limits, Limits};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -196,6 +199,13 @@ impl Settings {
             return Ok(Written::StaysHere);
         };
         classify(&self.travel, device, key)?;
+        // Another device's record is its own device's to write (D-27's one
+        // writer); the server refuses it too, so it never leaves here.
+        if let Device::Device(id) = device {
+            if id != &me.device_id {
+                return Err(Refusal::NotThisDevice.into());
+            }
+        }
         if let Some(val) = value {
             check_value(key, val)?;
         }
@@ -454,6 +464,33 @@ impl Settings {
             };
             if let Some(value) = self.value_of(&record)? {
                 target.insert(bare, value);
+            }
+        }
+        Ok(out)
+    }
+
+    /// The person's offer records of `kind` (121.2): each one's reference
+    /// and value, the value being the entry as its repository file held it,
+    /// in JSON. Every reader of `drives.toml`, `bots.toml` and `matrix.toml`
+    /// reads these once the device has moved.
+    pub fn offers(&self, kind: OfferKind) -> Result<Vec<(String, String)>, SettingsError> {
+        let mut out = Vec::new();
+        for record in self.records()? {
+            if record.device != Device::Person {
+                continue;
+            }
+            let Ok(RecordKey::Offer {
+                kind: found,
+                reference,
+            }) = parse_key(&record.key)
+            else {
+                continue;
+            };
+            if found != kind {
+                continue;
+            }
+            if let Some(value) = self.value_of(&record)? {
+                out.push((reference, value));
             }
         }
         Ok(out)

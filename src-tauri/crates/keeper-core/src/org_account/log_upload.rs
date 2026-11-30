@@ -19,6 +19,12 @@
 //!
 //! Pure: the shell reads the files, runs the clock and pushes the bytes;
 //! everything decided about them is here.
+//!
+//! A device that has moved its settings into the person's domain (story
+//! 121.2) writes the repository no more: its log goes to `<device id>.log`
+//! in the domain's reserved `.keeper-logs` drive, which only the person and
+//! the operator can open ([`drive_path`], [`LogUploadVm::sent_to_drive`]),
+//! and waits on the device until that drive can take it.
 
 use std::borrow::Cow;
 use std::sync::LazyLock;
@@ -86,6 +92,9 @@ pub enum LogUploadOutcomeVm {
     SignedOut,
     /// The repository did not take it.
     Failed,
+    /// A moved device (story 121.2): the log waits on the device until its
+    /// drive can take it. Nothing was written anywhere.
+    Waiting,
 }
 
 /// What *Send log now* answers: how it ended, and the sentence the button
@@ -96,6 +105,12 @@ pub enum LogUploadOutcomeVm {
 pub struct LogUploadVm {
     pub outcome: LogUploadOutcomeVm,
     pub sentence: String,
+}
+
+/// Where a moved device's log lives (story 121.2): `<device id>.log` in the
+/// person's reserved logs drive, as the files contract names it.
+pub fn drive_path(device_id: &str) -> String {
+    format!("{}/{device_id}.log", keeper_files_api::RESERVED_DRIVE)
 }
 
 impl LogUploadVm {
@@ -118,6 +133,48 @@ impl LogUploadVm {
                 "Nothing new since the last upload: {} already holds this log.",
                 path(login, device)
             ),
+        }
+    }
+
+    /// A moved device's log reached its drive (story 121.2).
+    pub fn sent_to_drive(device_id: &str) -> Self {
+        Self {
+            outcome: LogUploadOutcomeVm::Sent,
+            sentence: format!(
+                "Sent. This device's log is in your log drive at {}.",
+                drive_path(device_id)
+            ),
+        }
+    }
+
+    /// A moved device's drive already holds these bytes.
+    pub fn unchanged_in_drive(device_id: &str) -> Self {
+        Self {
+            outcome: LogUploadOutcomeVm::Unchanged,
+            sentence: format!(
+                "Nothing new since the last upload: {} already holds this log.",
+                drive_path(device_id)
+            ),
+        }
+    }
+
+    /// The person's domain still takes no file writes (`shadow`): the log
+    /// stays on the device until the drive's cutover.
+    pub fn waits_for_cutover() -> Self {
+        Self {
+            outcome: LogUploadOutcomeVm::Waiting,
+            sentence: "The log waits for the drive's cutover: it stays on this device and is \
+                       sent once your domain takes files."
+                .to_owned(),
+        }
+    }
+
+    /// The operator has not created the person's log drive yet.
+    pub fn waits_for_drive() -> Self {
+        Self {
+            outcome: LogUploadOutcomeVm::Waiting,
+            sentence: "The log waits on this device: the log's drive has not been created yet."
+                .to_owned(),
         }
     }
 
@@ -687,5 +744,24 @@ mod tests {
             bundle("a\n", "b\n", Some("/Users/m"), HEADER),
             bundle("a\n", "b\n", Some("/Users/m"), HEADER)
         );
+    }
+
+    /// Story 121.2, AC4/AC9: a moved device's *Send log now* names why the
+    /// log waits — the domain's cutover, then the drive not created yet —
+    /// and, once sent, names the log drive, never the repository.
+    #[test]
+    fn a_moved_devices_log_says_why_it_waits_then_where_it_landed() {
+        let cutover = LogUploadVm::waits_for_cutover();
+        assert_eq!(cutover.outcome, LogUploadOutcomeVm::Waiting);
+        assert!(cutover.sentence.contains("waits for the drive's cutover"));
+        let drive = LogUploadVm::waits_for_drive();
+        assert_eq!(drive.outcome, LogUploadOutcomeVm::Waiting);
+        assert!(drive
+            .sentence
+            .contains("the log's drive has not been created yet"));
+        let sent = LogUploadVm::sent_to_drive("01JDEVICE");
+        assert_eq!(sent.outcome, LogUploadOutcomeVm::Sent);
+        assert!(sent.sentence.contains(".keeper-logs/01JDEVICE.log"));
+        assert!(!sent.sentence.contains("repository"));
     }
 }

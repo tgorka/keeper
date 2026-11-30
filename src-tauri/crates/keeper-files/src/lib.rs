@@ -37,6 +37,7 @@
 pub mod cache;
 mod command;
 mod fetch;
+pub mod log;
 mod put;
 pub mod queue;
 pub mod readonly;

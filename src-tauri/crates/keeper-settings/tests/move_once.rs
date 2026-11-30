@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use keeper_settings::move_once::{drive_reference, run, Input, Sink};
+use keeper_settings::move_once::{drive_reference, run, Input, Sink, SinkError};
 use keeper_settings_api::record::Device;
 use keeper_settings_api::travel::Travel;
 use keeper_settings_api::Refusal;
@@ -24,7 +24,7 @@ struct MemSink {
 }
 
 impl Sink for MemSink {
-    fn write(&mut self, device: &Device, key: &str, value: &toml::Value) -> Result<(), Refusal> {
+    fn write(&mut self, device: &Device, key: &str, value: &toml::Value) -> Result<(), SinkError> {
         self.writes += 1;
         self.records.insert(
             (device.as_str().to_string(), key.to_string()),
@@ -49,9 +49,9 @@ struct RefusingSink {
 }
 
 impl Sink for RefusingSink {
-    fn write(&mut self, device: &Device, key: &str, value: &toml::Value) -> Result<(), Refusal> {
+    fn write(&mut self, device: &Device, key: &str, value: &toml::Value) -> Result<(), SinkError> {
         if key == self.refuse_key {
-            return Err(Refusal::WrongClass);
+            return Err(SinkError::Refused(Refusal::WrongClass));
         }
         self.inner.write(device, key, value)
     }

@@ -137,6 +137,9 @@ struct Inner {
     /// R470): set when that sign-in shows it, emptied when it ends however it
     /// ends (R480/03).
     sign_in_link: keeper_core::sign_in_link::SignInLinkSlot,
+    /// This device moved its settings into the person's domain (121.2):
+    /// the domain, and the devices still on the repository.
+    moved: Option<keeper_core::org_account::state::MovedFacts>,
 }
 
 #[derive(Default)]
@@ -729,6 +732,7 @@ fn facts(inner: &Inner) -> AccountFacts {
         offers: inner.offers.clone(),
         restore: inner.restore.clone(),
         sign_in_link: inner.sign_in_link.link().cloned(),
+        moved: inner.moved.clone(),
     }
 }
 
@@ -1080,6 +1084,7 @@ pub fn watch_settings() {
             crate::hq_ipc::reconcile();
         }
         if settings_sync::synced_file(key).is_some() {
+            crate::account_move::note_changed(key);
             note_local_change();
         }
     }));
@@ -1308,12 +1313,13 @@ fn refuse(inner: &mut Inner) {
     clear_offers(inner);
 }
 
-/// Offers, and what a restore said, belong to the directory they were read
-/// from; without it, none.
+/// Offers, what a restore said, and where a move put the settings belong to
+/// the directory they were read from; without it, none.
 fn clear_offers(inner: &mut Inner) {
     inner.offers = AccountOffersVm::default();
     inner.offered_providers.clear();
     inner.restore = RestoreFacts::default();
+    inner.moved = None;
 }
 
 /// Sign in (when `interactive`), connect the forge, fetch, resolve, publish
@@ -1630,6 +1636,64 @@ async fn converge(
         return AccountAttemptVm::Failed;
     }
 
+    // 5b. Story 121.2: once the person's domain is found, this device moves
+    //     its part of the repository into that domain's records, once, and
+    //     bridges what older devices still push. A moved device commits
+    //     nothing more to the repository: steps 6 to 6c are skipped, its
+    //     offers are read from the records and its log goes to the domain.
+    let moved_facts = {
+        let (platform, data_dir, clone, login, slug, id) = (
+            Arc::clone(&platform),
+            data_dir.clone(),
+            spec.dir.clone(),
+            identity.login.clone(),
+            device.clone(),
+            d.id.clone(),
+        );
+        on_blocking_pool(move || {
+            crate::account_move::step(&platform, &data_dir, &clone, &login, &slug, &id)
+        })
+        .await
+        .ok()
+        .flatten()
+    };
+    let moved = crate::account_move::has_moved(&data_dir, &d.id);
+    if moved {
+        let records = {
+            let data_dir = data_dir.clone();
+            on_blocking_pool(move || crate::account_move::offer_records(&data_dir))
+                .await
+                .unwrap_or_default()
+        };
+        let mine = {
+            let (platform, data_dir, id) = (Arc::clone(&platform), data_dir.clone(), d.id.clone());
+            on_blocking_pool(move || account_settings::gather(&platform, &data_dir, &id))
+                .await
+                .ok()
+                .and_then(Result::ok)
+        };
+        let (drives, providers, matrix) = records;
+        let offers = mine.as_ref().map(|mine| {
+            manifest::offers(
+                &drives,
+                &providers,
+                &matrix,
+                mine.drives.as_deref().unwrap_or_default(),
+                &mine.providers,
+                &mine.matrix,
+            )
+        });
+        update(|inner| {
+            if let Some(offers) = offers {
+                inner.offers = offers;
+                inner.offered_providers = providers;
+            }
+            if moved_facts.is_some() {
+                inner.moved = moved_facts;
+            }
+        });
+    }
+
     // 6. Publish what is missing for this person and this device —
     //    create-only, own directory only, planned by keeper-core against
     //    whatever tip each attempt commits on.
@@ -1679,20 +1743,26 @@ async fn converge(
     };
     let message = format!("{}: register {device}", identity.login);
     at_step(AccountStep::Publish);
-    let pushed = with_forge_retry(platform.as_ref(), http, &d, &mut auth, |auth| {
-        let (spec, author, message, plan, interrupt) = (
-            spec.clone(),
-            author.clone(),
-            message.clone(),
-            plan.clone(),
-            interrupt(),
-        );
-        off_runtime(move || async move {
-            config_repo::commit_and_push(http, &spec, &auth, &author, &message, plan, &interrupt)
+    let pushed = if moved {
+        Ok(Ok(PushResult::NothingToDo))
+    } else {
+        with_forge_retry(platform.as_ref(), http, &d, &mut auth, |auth| {
+            let (spec, author, message, plan, interrupt) = (
+                spec.clone(),
+                author.clone(),
+                message.clone(),
+                plan.clone(),
+                interrupt(),
+            );
+            off_runtime(move || async move {
+                config_repo::commit_and_push(
+                    http, &spec, &auth, &author, &message, plan, &interrupt,
+                )
                 .await
+            })
         })
-    })
-    .await;
+        .await
+    };
     let problem = match pushed {
         Ok(Ok(PushResult::Pushed { head })) => {
             tracing::info!(%head, "account: published this device's files");
@@ -1719,23 +1789,56 @@ async fn converge(
     // 6a. Which keeper this device runs, so the repository shows whether
     //     every device updated: its record's version keys, when they differ.
     let problem = match problem {
-        None => publish_version(platform.as_ref(), &leg, &mut auth, &identity.login, &device).await,
+        None if !moved => {
+            publish_version(platform.as_ref(), &leg, &mut auth, &identity.login, &device).await
+        }
         problem => problem,
     };
     let problem = step_problem(AccountStep::Publish, &d.id, problem);
     at_step(AccountStep::Settings);
-    let settings_problem = step_problem(
-        AccountStep::Settings,
-        &d.id,
-        sync_settings(Arc::clone(&platform), &leg, &mut auth, &identity, &device).await,
-    );
+    let settings_problem = if moved {
+        None
+    } else {
+        step_problem(
+            AccountStep::Settings,
+            &d.id,
+            sync_settings(Arc::clone(&platform), &leg, &mut auth, &identity, &device).await,
+        )
+    };
     let problem = problem.or(settings_problem);
 
     // 6c. This device's log, once a day while `diagnostics.log_upload` is
     //     on — only for a registered device, whose name the path needs. It
     //     is never the account's problem: a log that did not go is a WARN
     //     line (`publish_log`'s), and the next sync tries again.
-    if registered.is_some() {
+    if moved && registered.is_some() {
+        let (data_dir, id, device) = (data_dir.clone(), d.id.clone(), device.clone());
+        let due = log_checked_secs(&id, MOVED_LOG);
+        on_blocking_pool(move || {
+            let enabled = registry::get_log_upload(&data_dir).unwrap_or(false);
+            if !enabled || !log_upload::is_due(true, None, due, now_ms() / 1000) {
+                return;
+            }
+            match log_bundle(&device) {
+                Ok(bundle) if bundle.is_empty() => {}
+                Ok(bundle) => {
+                    let sent = crate::account_move::send_log(&data_dir, &bundle);
+                    match sent.outcome {
+                        log_upload::LogUploadOutcomeVm::Sent
+                        | log_upload::LogUploadOutcomeVm::Unchanged => {
+                            record_log_checked(&id, MOVED_LOG);
+                        }
+                        _ => {
+                            tracing::warn!(sentence = %sent.sentence, "account: the log did not go")
+                        }
+                    }
+                }
+                Err(error) => tracing::warn!(%error, "account: this device's log does not read"),
+            }
+        })
+        .await
+        .ok();
+    } else if registered.is_some() {
         let due = {
             let rel = log_upload::path(&identity.login, &device);
             let last_checked = log_checked_secs(&d.id, &rel);
@@ -2008,6 +2111,10 @@ fn plan_log(
         replace: true,
     }])
 }
+
+/// The daily-upload clock's name for a moved device's log (story 121.2),
+/// which lives in the person's log drive, not at a repository path.
+const MOVED_LOG: &str = "moved:.keeper-logs";
 
 /// When this process last found this device's log in the repository up to
 /// date (`rel`, of account `account`), in seconds.
@@ -3406,6 +3513,15 @@ pub(crate) fn drive_records(data_dir: &Path) -> (Vec<DriveRecord>, String) {
     let (Some(id), Some(login)) = (id, login) else {
         return (Vec::new(), String::new());
     };
+    // A moved device reads its drive offers from the person's records
+    // (story 121.2), never the repository's frozen `drives.toml`.
+    if crate::account_move::has_moved(data_dir, &id) {
+        let (records, _, _) = crate::account_move::offer_records(data_dir);
+        return (
+            records,
+            device.unwrap_or_else(|| default_device_name(data_dir)),
+        );
+    }
     let clone = clone_dir(data_dir, &id);
     let records = WorktreeFiles(&clone)
         .read(&manifest::drives_path(&login))
@@ -4057,6 +4173,30 @@ async fn send_log_now(platform: &dyn Platform, data_dir: &Path) -> log_upload::L
     let (Some(d), Some(identity), Some(device)) = (d, identity, device) else {
         return LogUploadVm::signed_out();
     };
+    // A moved device's log goes to the person's log drive, or says why it
+    // waits; the repository receives nothing from it (story 121.2).
+    if crate::account_move::has_moved(data_dir, &d.id) {
+        let (data_dir, device) = (data_dir.to_path_buf(), device.clone());
+        let sent = on_blocking_pool(move || match log_bundle(&device) {
+            Ok(bundle) if bundle.is_empty() => LogUploadVm::no_log(),
+            Ok(bundle) => crate::account_move::send_log(&data_dir, &bundle),
+            Err(sentence) => LogUploadVm::failed(Some(&AccountProblem::Failed(sentence))),
+        })
+        .await;
+        return match sent {
+            Ok(answer) => {
+                if matches!(
+                    answer.outcome,
+                    log_upload::LogUploadOutcomeVm::Sent
+                        | log_upload::LogUploadOutcomeVm::Unchanged
+                ) {
+                    record_log_checked(&d.id, MOVED_LOG);
+                }
+                answer
+            }
+            Err(sentence) => LogUploadVm::failed(Some(&AccountProblem::Failed(sentence))),
+        };
+    }
     let clone = clone_dir(data_dir, &d.id);
     if !clone.join(".git").exists() {
         return LogUploadVm::signed_out();

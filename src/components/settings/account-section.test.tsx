@@ -559,3 +559,22 @@ describe("AccountSection after a restore (Epic 85, UX-DR119)", () => {
     expect(voiceStore.getState().wake?.enabled).toBe(false);
   });
 });
+
+describe("AccountSection after this device moved its settings (story 121.2)", () => {
+  const HOME =
+    "Your settings, pins and drive offers live in your domain tgdrive now; this device writes " +
+    "nothing to the settings repository. Still using the settings repository until they " +
+    "update: phone (keeper 0.12.0).";
+
+  it("says Rust's sentence on where the settings live and who still uses the repository", () => {
+    accountStore.getState().setVm(accountVm({ settingsHome: HOME }));
+    render(<AccountSection open />);
+    expect(screen.getByText(HOME)).toBeInTheDocument();
+  });
+
+  it("says nothing of it before the move", () => {
+    accountStore.getState().setVm(accountVm({}));
+    render(<AccountSection open />);
+    expect(screen.queryByText(/live in your domain/)).not.toBeInTheDocument();
+  });
+});
