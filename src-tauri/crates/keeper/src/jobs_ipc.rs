@@ -28,7 +28,7 @@ fn now_ms() -> u64 {
 
 /// Every domain the person holds that has a replica here, opened for its
 /// jobs and subscribed, with that replica's state stream.
-fn open_all(hq: &Hq) -> Vec<(Jobs, watch::Receiver<ReplicaState>)> {
+fn open_all(hq: &Hq) -> Vec<(Jobs, watch::Receiver<ReplicaState>, ReplicaState)> {
     let names: Vec<String> = hq
         .domains()
         .borrow()
@@ -41,13 +41,14 @@ fn open_all(hq: &Hq) -> Vec<(Jobs, watch::Receiver<ReplicaState>)> {
         .into_iter()
         .filter_map(|name| {
             let link = hq.domain_link(&name)?;
-            let changes = link.source.replica.watch();
+            let mut changes = link.source.replica.watch();
+            let baseline = *changes.borrow_and_update();
             // Beside the files state (`<replica>.files`): `<replica>.jobs`.
             let jobs = Jobs::new(link.source, &link.state_dir.with_extension("jobs"));
             if let Err(error) = jobs.subscribe(now) {
                 tracing::info!(domain = %name, %error, "jobs: a domain's jobs are not subscribed");
             }
-            Some((jobs, changes))
+            Some((jobs, changes, baseline))
         })
         .collect()
 }
@@ -68,9 +69,16 @@ fn read(jobs: &[Jobs]) -> JobsVm {
     vm
 }
 
-/// What of a replica's state the list reads again on.
-fn moved(before: &ReplicaState, after: &ReplicaState) -> bool {
-    before.rows != after.rows || before.link != after.link || before.outbox != after.outbox
+/// Aborts every replica forwarder when the stream loop wakes or is aborted on
+/// unsubscribe.
+struct AbortOnDrop(Vec<tauri::async_runtime::JoinHandle<()>>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        for handle in &self.0 {
+            handle.abort();
+        }
+    }
 }
 
 /// Stream the person's jobs (122.4): at once, then on every change of the
@@ -90,9 +98,14 @@ pub fn jobs_subscribe(channel: Channel<JobsVm>) -> Result<String, IpcError> {
             loop {
                 let opened = Arc::clone(&hq);
                 let Ok((vm, replicas)) = tauri::async_runtime::spawn_blocking(move || {
-                    let (jobs, changes): (Vec<Jobs>, Vec<watch::Receiver<ReplicaState>>) =
-                        open_all(&opened).into_iter().unzip();
-                    (read(&jobs), changes)
+                    let (jobs, replicas): (
+                        Vec<Jobs>,
+                        Vec<(watch::Receiver<ReplicaState>, ReplicaState)>,
+                    ) = open_all(&opened)
+                        .into_iter()
+                        .map(|(job, changes, baseline)| (job, (changes, baseline)))
+                        .unzip();
+                    (read(&jobs), replicas)
                 })
                 .await
                 else {
@@ -102,22 +115,17 @@ pub fn jobs_subscribe(channel: Channel<JobsVm>) -> Result<String, IpcError> {
                     return;
                 }
                 let (tx, mut rx) = tokio::sync::mpsc::channel::<()>(1);
-                let forwards: Vec<_> = replicas
-                    .into_iter()
-                    .map(|mut changes| {
-                        let tx = tx.clone();
-                        tauri::async_runtime::spawn(async move {
-                            let mut seen = *changes.borrow_and_update();
-                            while changes.changed().await.is_ok() {
-                                let now = *changes.borrow_and_update();
-                                if moved(&seen, &now) {
-                                    seen = now;
-                                    let _ = tx.try_send(());
-                                }
-                            }
+                let forwards = AbortOnDrop(
+                    replicas
+                        .into_iter()
+                        .map(|(changes, baseline)| {
+                            let tx = tx.clone();
+                            tauri::async_runtime::spawn(keeper_jobs::forward_changes(
+                                baseline, changes, tx,
+                            ))
                         })
-                    })
-                    .collect();
+                        .collect(),
+                );
                 drop(tx);
                 // With no replica the forwards' senders are gone at once: the
                 // `Some` pattern then leaves only the domains to wait on.
@@ -125,9 +133,7 @@ pub fn jobs_subscribe(channel: Channel<JobsVm>) -> Result<String, IpcError> {
                     changed = domains.changed() => changed.is_err(),
                     Some(()) = rx.recv() => false,
                 };
-                for forward in forwards {
-                    forward.abort();
-                }
+                drop(forwards);
                 if domains_closed {
                     return;
                 }

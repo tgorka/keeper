@@ -84,6 +84,7 @@ impl JobsServer {
             role,
             online: AtomicBool::new(true),
             remote_calls: AtomicUsize::new(0),
+            drop_next_answer: AtomicBool::new(false),
         });
         let replica_port: Arc<dyn Replica> = replica.clone();
         let source = Source {
@@ -208,6 +209,7 @@ pub struct JobsReplica {
     role: Role,
     online: AtomicBool,
     remote_calls: AtomicUsize,
+    drop_next_answer: AtomicBool,
 }
 
 impl JobsReplica {
@@ -221,6 +223,12 @@ impl JobsReplica {
     #[must_use]
     pub fn remote_calls(&self) -> usize {
         self.remote_calls.load(Ordering::SeqCst)
+    }
+
+    /// Drop the answer of the next `remote_command` after the server has judged
+    /// and cached it, returning retryable `Unheard`.
+    pub fn drop_next_answer(&self) {
+        self.drop_next_answer.store(true, Ordering::SeqCst);
     }
 }
 
@@ -403,6 +411,13 @@ impl Replica for JobsReplica {
             request_id.to_owned(),
             (operation_id.to_owned(), answer.clone()),
         );
+        if self.drop_next_answer.swap(false, Ordering::SeqCst) {
+            return Err(ReplicaError::Unheard {
+                code: "transport.failed".into(),
+                message: "the server did not answer".into(),
+                retryable: true,
+            });
+        }
         answer
     }
 

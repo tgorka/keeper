@@ -443,3 +443,95 @@ fn an_ended_job_is_not_cancelled_again() {
     ));
     assert_eq!(replica.remote_calls(), calls);
 }
+
+/// 122.4 (M1): a dropped answer after server acceptance resends under the
+/// same request id and converges idempotently without creating a duplicate job.
+#[test]
+fn a_lost_answer_resends_under_the_same_request_id() {
+    let (server, replica, jobs, _dir) = world(Role::Editor);
+    replica.drop_next_answer();
+
+    let sent = jobs.submit(request(RunsOn::Server), NOW).expect("submit");
+    assert_eq!(sent.outcome, Outcome::Pending);
+    assert_eq!(server.hub().rows("jobs").len(), 1);
+
+    let view = jobs.view(NOW).expect("view");
+    assert_eq!(view.pending.len(), 1);
+    assert_eq!(view.pending[0].state, PendingState::Pending);
+    assert_eq!(view.pending[0].sentence, PENDING_SENT);
+    assert!(view.jobs.is_empty());
+
+    let flushed = jobs.flush(NOW).expect("flush");
+    assert_eq!(flushed.len(), 1);
+    assert_eq!(flushed[0].outcome, Outcome::Accepted);
+    assert_eq!(flushed[0].request_id, sent.request_id);
+    assert_eq!(server.hub().rows("jobs").len(), 1);
+
+    replica.sync_now();
+    let view = jobs.view(NOW).expect("view");
+    assert!(view.pending.is_empty());
+    assert_eq!(view.jobs.len(), 1);
+    assert_eq!(view.jobs[0].id, sent.job_id);
+}
+
+/// 122.4 (M2): a replica update between reading the baseline and spawning the
+/// forwarder still wakes the subscriber, while an unchanged baseline stays idle.
+#[tokio::test]
+async fn forward_changes_catches_an_update_between_read_and_spawn() {
+    let (_server, replica, jobs, _dir) = world(Role::Editor);
+    let mut changes = replica.watch();
+    let baseline = *changes.borrow_and_update();
+    let _ = jobs.view(NOW).expect("view");
+
+    let sent = jobs.submit(request(RunsOn::Server), NOW).expect("submit");
+    assert_eq!(sent.outcome, Outcome::Accepted);
+    replica.sync_now();
+
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    let handle = tokio::spawn(keeper_jobs::forward_changes(baseline, changes, tx));
+    let woken = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv()).await;
+    assert!(
+        matches!(woken, Ok(Some(()))),
+        "expected wakeup for update between read and spawn: {woken:?}"
+    );
+    drop(rx);
+    let exited = tokio::time::timeout(std::time::Duration::from_secs(1), handle).await;
+    assert!(
+        matches!(exited, Ok(Ok(()))),
+        "forwarder did not exit: {exited:?}"
+    );
+
+    let mut changes = replica.watch();
+    let baseline = *changes.borrow_and_update();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    let handle = tokio::spawn(keeper_jobs::forward_changes(baseline, changes, tx));
+    let idle = tokio::time::timeout(std::time::Duration::from_millis(50), rx.recv()).await;
+    assert!(
+        idle.is_err(),
+        "unchanged baseline should not wake: {idle:?}"
+    );
+    drop(rx);
+    let exited = tokio::time::timeout(std::time::Duration::from_secs(1), handle).await;
+    assert!(
+        matches!(exited, Ok(Ok(()))),
+        "forwarder did not exit: {exited:?}"
+    );
+}
+
+/// 122.4 (Note 1): dropping the subscriber receiver lets the forwarder exit
+/// promptly without leaking a task.
+#[tokio::test]
+async fn forward_changes_exits_when_subscriber_drops() {
+    let (_server, replica, _jobs, _dir) = world(Role::Editor);
+    let mut changes = replica.watch();
+    let baseline = *changes.borrow_and_update();
+    let (tx, rx) = tokio::sync::mpsc::channel(1);
+    let handle = tokio::spawn(keeper_jobs::forward_changes(baseline, changes, tx));
+
+    drop(rx);
+    let exited = tokio::time::timeout(std::time::Duration::from_secs(1), handle).await;
+    assert!(
+        matches!(exited, Ok(Ok(()))),
+        "forwarder did not exit after subscriber dropped: {exited:?}"
+    );
+}

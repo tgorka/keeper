@@ -34,7 +34,7 @@ use keeper_accounts_api::discovery::Discovery;
 use keeper_jobs_api::command::{check, Descriptor, JobInput};
 use keeper_jobs_api::model::{Job, JobClaim, RunsOn};
 use keeper_jobs_api::{page, Refusal, CONTRACT_VERSION, LIMITS};
-use keeper_ports::{LinkState, ReplicaError, Source, Unit};
+use keeper_ports::{LinkState, ReplicaError, ReplicaState, Source, Unit};
 use serde_json::{json, Map, Value};
 
 use queue::{Entry, EntryState, Kept, Queue};
@@ -597,4 +597,54 @@ pub fn list(jobs: &[Jobs], now_ms: u64) -> (JobsVm, Vec<(String, JobsError)>) {
         }
     }
     (vm, errors)
+}
+
+/// Whether `after` differs from `before` in any field the jobs view depends on.
+#[must_use]
+pub fn replica_moved(before: &ReplicaState, after: &ReplicaState) -> bool {
+    before.rows != after.rows || before.link != after.link || before.outbox != after.outbox
+}
+
+/// Forward replica changes since `seen` to `tx` until either the replica's
+/// watch channel or `tx` closes.
+///
+/// Checking `changes` immediately against `seen` catches updates that landed
+/// between reading the view and spawning the forwarder; exiting when `tx`
+/// closes prevents leaked forwarders if the subscriber stops.
+pub async fn forward_changes(
+    mut seen: ReplicaState,
+    mut changes: tokio::sync::watch::Receiver<ReplicaState>,
+    tx: tokio::sync::mpsc::Sender<()>,
+) {
+    let current = *changes.borrow_and_update();
+    if replica_moved(&seen, &current) {
+        seen = current;
+        if matches!(
+            tx.try_send(()),
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(()))
+        ) {
+            return;
+        }
+    }
+    loop {
+        tokio::select! {
+            biased;
+            () = tx.closed() => break,
+            changed = changes.changed() => {
+                if changed.is_err() {
+                    break;
+                }
+                let now = *changes.borrow_and_update();
+                if replica_moved(&seen, &now) {
+                    seen = now;
+                    if matches!(
+                        tx.try_send(()),
+                        Err(tokio::sync::mpsc::error::TrySendError::Closed(()))
+                    ) {
+                        break;
+                    }
+                }
+            }
+        }
+    }
 }

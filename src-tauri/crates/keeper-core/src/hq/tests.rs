@@ -3442,6 +3442,58 @@ async fn a_domain_left_on_a_running_device_is_stopped_and_its_copy_deleted() {
     again.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_left_domain_deletes_its_jobs_state_directory() {
+    use keeper_accounts_api::DomainKind::{General, Group};
+    let world = World::new();
+    let server = world.paired("https://hq.example.org", &[]);
+    seeded(
+        &world,
+        &server,
+        &[("makidrive", &["ana", "bo"]), ("crew", &[])],
+    );
+    let crew_dir = databases::server_dir(&world.data_dir(), &server).join("crew");
+    let maki_dir = databases::server_dir(&world.data_dir(), &server).join("makidrive");
+    let jobs_dir = databases::jobs_state(&world.data_dir(), &server, "crew", "ana");
+    std::fs::create_dir_all(&jobs_dir).expect("jobs dir");
+    std::fs::write(jobs_dir.join("jobs-queue.json"), b"{}").expect("jobs queue");
+    let maki_jobs_dir = databases::jobs_state(&world.data_dir(), &server, "makidrive", "ana");
+    std::fs::create_dir_all(&maki_jobs_dir).expect("makidrive jobs dir");
+    std::fs::write(maki_jobs_dir.join("jobs-queue.json"), b"{}").expect("makidrive jobs queue");
+
+    *lock(&world.routes.discovery) = Some(Ok(described(&[
+        entry("makidrive", General),
+        entry("crew", Group),
+    ])));
+    let opener = Arc::new(Unlinked::default());
+    let hq = real_hq(&world, Arc::clone(&opener) as Arc<dyn Opener>);
+    hq.rediscovery_ms.store(100, Ordering::Relaxed);
+    hq.start().await.expect("starts");
+    until("both linked", || {
+        linked(&hq, "makidrive") && linked(&hq, "crew")
+    })
+    .await;
+
+    *lock(&world.routes.discovery) = Some(Ok(described(&[entry("makidrive", General)])));
+    until("crew left", || left_shown(&hq, "crew")).await;
+    assert!(
+        !jobs_dir.exists(),
+        "crew jobs dir remains: {:?}",
+        files_of(&jobs_dir)
+    );
+    assert!(
+        !crew_dir.exists(),
+        "crew dir remains: {:?}",
+        files_of(&crew_dir)
+    );
+    assert!(
+        maki_jobs_dir.join("jobs-queue.json").is_file(),
+        "makidrive jobs state must stay"
+    );
+    assert!(maki_dir.exists());
+    hq.shutdown().await;
+}
+
 /// The files of a kept copy that must stay: the replica, its access log
 /// and, when there is one, its graph queue (SQLite's side files come and go).
 fn kept_files(dir: &std::path::Path, queue: bool) {

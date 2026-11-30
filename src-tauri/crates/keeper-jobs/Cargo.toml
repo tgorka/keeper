@@ -23,6 +23,7 @@ thiserror = { workspace = true }
 ulid = { workspace = true }
 # The view model reaches the webview as generated types (`src/lib/ipc/gen/`).
 ts-rs = { workspace = true }
+tokio = { workspace = true }
 
 [dev-dependencies]
 keeper-testkit = { path = "../keeper-testkit" }
