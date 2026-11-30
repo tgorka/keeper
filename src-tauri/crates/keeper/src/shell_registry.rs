@@ -150,7 +150,7 @@ mod tests {
         assert_eq!(runtime.shell_registry(), committed);
     }
 
-    static ON_SYNC: ActionContribution = ActionContribution {
+    const FIXTURE: ActionContribution = ActionContribution {
         id: "fixture-on-sync",
         title: "Fixture on sync",
         category: "Fixture",
@@ -160,15 +160,16 @@ mod tests {
         toggle_group: None,
         condition: Condition::on(CapabilityFlag::Sync),
     };
+    static ON_SYNC: ActionContribution = FIXTURE;
     static ON_DESKTOP: ActionContribution = ActionContribution {
         id: "fixture-on-desktop",
         condition: Condition::DESKTOP,
-        ..ON_SYNC
+        ..FIXTURE
     };
     static ALWAYS: ActionContribution = ActionContribution {
         id: "fixture-always",
         condition: Condition::ALWAYS,
-        ..ON_SYNC
+        ..FIXTURE
     };
 
     fn capabilities(sync: bool) -> CapabilitiesVm {
@@ -211,7 +212,8 @@ mod tests {
             ids(&present(all(), &capabilities(true), false)),
             ["fixture-on-sync", "fixture-always"]
         );
-        let row = &present(vec![&ON_SYNC], &capabilities(true), true)[0];
+        let rows = present(vec![&ON_SYNC], &capabilities(true), true);
+        let row = &rows[0];
         assert_eq!(row.title, "Fixture on sync");
         assert_eq!(row.category, "Fixture");
         assert_eq!(row.keywords, ["fixture"]);
