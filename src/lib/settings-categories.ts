@@ -54,7 +54,7 @@ export const SETTINGS_SECTION_IDS = [
 
 /**
  * Generated from the `app` module's `SettingsSectionId` enum in
- * `keeper-app-api` (story 124.1): the 28 ids its section contributions carry.
+ * `keeper-app-api` (story 124.1): the 29 ids its section contributions carry.
  * `SETTINGS_SECTION_IDS` and `SETTINGS_CATEGORIES` stay until the shell reads
  * the registry (124.2); `src/test/registry-cross-check.test.tsx` holds them
  * equal to the declared ones meanwhile.

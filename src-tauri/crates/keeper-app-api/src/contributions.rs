@@ -122,6 +122,8 @@ pub enum SettingsSectionId {
     Sync,
     /// Tasks settings section.
     Tasks,
+    /// Jobs settings section.
+    Jobs,
     /// Git sync settings section.
     SyncGit,
     /// Recording settings section.
@@ -144,7 +146,7 @@ pub enum SettingsSectionId {
 
 impl SettingsSectionId {
     /// All settings sections in declaration order.
-    pub const ALL: [Self; 28] = [
+    pub const ALL: [Self; 29] = [
         Self::Account,
         Self::DeviceName,
         Self::Device,
@@ -164,6 +166,7 @@ impl SettingsSectionId {
         Self::ModelProviders,
         Self::Sync,
         Self::Tasks,
+        Self::Jobs,
         Self::SyncGit,
         Self::Recording,
         Self::Transcription,
@@ -198,6 +201,7 @@ impl SettingsSectionId {
             Self::ModelProviders => "model-providers",
             Self::Sync => "sync",
             Self::Tasks => "tasks",
+            Self::Jobs => "jobs",
             Self::SyncGit => "sync-git",
             Self::Recording => "recording",
             Self::Transcription => "transcription",
@@ -485,6 +489,7 @@ pub static CONTRIBUTIONS: Contributions = Contributions {
             sections: &[
                 SettingsSectionId::Sync.id(),
                 SettingsSectionId::Tasks.id(),
+                SettingsSectionId::Jobs.id(),
                 SettingsSectionId::SyncGit.id(),
             ],
         },
@@ -637,6 +642,12 @@ pub static CONTRIBUTIONS: Contributions = Contributions {
             condition: Condition::on(CapabilityFlag::Sync),
         },
         SettingsSectionContribution {
+            id: SettingsSectionId::Jobs.id(),
+            category: SettingsCategoryId::Sync.id(),
+            component: SettingsSectionId::Jobs.id(),
+            condition: Condition::ALWAYS,
+        },
+        SettingsSectionContribution {
             id: SettingsSectionId::SyncGit.id(),
             category: SettingsCategoryId::Sync.id(),
             component: SettingsSectionId::SyncGit.id(),
@@ -786,8 +797,8 @@ mod tests {
         assert_eq!(SettingsCategoryId::ALL.len(), 10);
         assert_eq!(CONTRIBUTIONS.category_order.len(), 10);
         assert_eq!(CONTRIBUTIONS.categories.len(), 10);
-        assert_eq!(SettingsSectionId::ALL.len(), 28);
-        assert_eq!(CONTRIBUTIONS.sections.len(), 28);
+        assert_eq!(SettingsSectionId::ALL.len(), 29);
+        assert_eq!(CONTRIBUTIONS.sections.len(), 29);
         assert_eq!(PanelKind::ALL.len(), 4);
         assert_eq!(CONTRIBUTIONS.panel_kinds.len(), 4);
     }
