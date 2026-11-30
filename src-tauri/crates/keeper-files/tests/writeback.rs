@@ -1992,3 +1992,133 @@ fn a_file_moved_elsewhere_into_keepers_own_folder_stays_and_is_not_deleted() {
     );
     all_live(&world, &[&id], "moved into keeper's own folder elsewhere");
 }
+
+fn fetch_all(dev: &Device, paths: &[&str]) {
+    for path in paths {
+        dev.files.materialize(&at(path), &mut |_| {}).expect(path);
+    }
+}
+
+fn deleted(world: &World, id: &str) -> bool {
+    world.server.entry(id).expect("entry").lifecycle == Lifecycle::Deleted
+}
+
+#[test]
+fn a_fetched_file_under_an_excluded_name_is_not_deleted() {
+    let world = World::new();
+    let tilde = world.file(&world.root, "draft~", b"tilde");
+    let part = world.file(&world.root, "clip.part", b"part");
+    let plain = world.file(&world.root, "plain.txt", b"plain");
+    let gone = world.file(&world.root, "gone.txt", b"gone");
+    let a = device(&world);
+    fetch_all(&a, &["draft~", "clip.part", "plain.txt", "gone.txt"]);
+    let mut wb = wb();
+    let _ = settle(&a, &mut wb);
+
+    fs::remove_file(a.path("gone.txt")).expect("the person deletes one");
+    let _ = settle(&a, &mut wb);
+    let _ = settle(&a, &mut wb);
+    all_live(
+        &world,
+        &[&tilde, &part, &plain],
+        "a file still on disk under an excluded name",
+    );
+    assert!(deleted(&world, &gone), "the person's own delete still goes");
+}
+
+#[test]
+fn a_fetched_file_inside_an_excluded_folder_keeps_it_and_its_folder() {
+    let world = World::new();
+    let cache = world.server.mkdir("owner", &world.root, ".cache");
+    let notes = world.file(&cache, "notes.txt", b"notes");
+    let sub = world.server.mkdir("owner", &world.root, "Sub");
+    let git = world.server.mkdir("owner", &sub, ".git");
+    let config = world.file(&git, "config", b"[core]");
+    let old = world.file(&sub, "old.txt", b"old");
+    let a = device(&world);
+    fetch_all(&a, &[".cache/notes.txt", "Sub/.git/config", "Sub/old.txt"]);
+    let mut wb = wb();
+    let _ = settle(&a, &mut wb);
+
+    fs::remove_file(a.path("Sub/old.txt")).expect("the person deletes one");
+    let _ = settle(&a, &mut wb);
+    let _ = settle(&a, &mut wb);
+    all_live(
+        &world,
+        &[&cache, &notes, &sub, &git, &config],
+        "an excluded folder and what it holds are still on disk",
+    );
+    assert!(deleted(&world, &old), "the person's own delete still goes");
+}
+
+#[test]
+fn a_fetched_file_under_a_nested_keeper_folder_name_is_not_deleted() {
+    let world = World::new();
+    let sub = world.server.mkdir("owner", &world.root, "Sub");
+    let nested = world.server.mkdir("owner", &sub, ".keeper-sync");
+    let state = world.file(&nested, "state.json", b"{}");
+    let a = device(&world);
+    fetch_all(&a, &["Sub/.keeper-sync/state.json"]);
+    let events = world.server.events().len();
+    let mut wb = wb();
+    let _ = settle(&a, &mut wb);
+    let _ = settle(&a, &mut wb);
+    assert!(a.path("Sub/.keeper-sync/state.json").exists());
+    assert!(
+        destructive_since(&world, events).is_empty(),
+        "nothing the walk leaves out is deleted"
+    );
+    all_live(&world, &[&sub, &nested, &state], "a nested .keeper-sync");
+}
+
+#[test]
+fn a_folder_moved_elsewhere_and_linked_back_is_not_deleted() {
+    let world = World::new();
+    let photos = world.server.mkdir("owner", &world.root, "Photos");
+    let one = world.file(&photos, "a.jpg", b"one");
+    let gone = world.file(&world.root, "gone.txt", b"gone");
+    let a = device(&world);
+    fetch_all(&a, &["Photos/a.jpg", "gone.txt"]);
+    let mut wb = wb();
+    let _ = settle(&a, &mut wb);
+
+    let elsewhere = TempDir::new().expect("elsewhere");
+    let moved = elsewhere.path().join("Photos");
+    fs::rename(a.path("Photos"), &moved).expect("move out");
+    std::os::unix::fs::symlink(&moved, a.path("Photos")).expect("link back");
+    assert!(a.path("Photos/a.jpg").exists());
+    fs::remove_file(a.path("gone.txt")).expect("the person deletes one");
+    let _ = settle(&a, &mut wb);
+    let _ = settle(&a, &mut wb);
+    all_live(
+        &world,
+        &[&photos, &one],
+        "reachable through a link in the bound folder",
+    );
+    assert!(deleted(&world, &gone), "the person's own delete still goes");
+}
+
+#[test]
+fn a_file_moved_elsewhere_and_linked_back_is_not_deleted() {
+    let world = World::new();
+    let notes = world.file(&world.root, "notes.txt", b"notes");
+    let gone = world.file(&world.root, "gone.txt", b"gone");
+    let a = device(&world);
+    fetch_all(&a, &["notes.txt", "gone.txt"]);
+    let mut wb = wb();
+    let _ = settle(&a, &mut wb);
+
+    let elsewhere = TempDir::new().expect("elsewhere");
+    let moved = elsewhere.path().join("notes.txt");
+    fs::rename(a.path("notes.txt"), &moved).expect("move out");
+    std::os::unix::fs::symlink(&moved, a.path("notes.txt")).expect("link back");
+    fs::remove_file(a.path("gone.txt")).expect("the person deletes one");
+    let _ = settle(&a, &mut wb);
+    let _ = settle(&a, &mut wb);
+    all_live(
+        &world,
+        &[&notes],
+        "reachable through a link in the bound folder",
+    );
+    assert!(deleted(&world, &gone), "the person's own delete still goes");
+}

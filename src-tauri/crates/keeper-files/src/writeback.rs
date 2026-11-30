@@ -472,9 +472,12 @@ struct Disk {
     problems: Vec<WriteBackProblemVm>,
     /// A directory could not be read: no delete may follow from absence.
     incomplete: bool,
-    /// Folded paths skipped because of case collision or refused name.
+    /// Folded paths of items on disk the walk did not take: a case
+    /// collision, a refused name, an excluded name, keeper's own folder, a
+    /// symlink or a special file. Absence there is never a delete.
     skipped_folds: HashSet<String>,
-    /// Folded directory paths skipped because of case collision or refused name.
+    /// The skipped items that are, or may lead to, a folder (a directory or
+    /// a symlink, never followed): nothing below them is gone either.
     skipped_dirs: HashSet<String>,
     /// The identities (inodes) of files under names that are not text,
     /// anywhere in the folder: a file this device had and that one of them
@@ -494,9 +497,9 @@ impl Disk {
         self.dir_index.contains(&fold_path(rel))
     }
 
-    /// Whether `seen` may still be on disk under a name the walk skipped:
-    /// its path is one of two spellings or a refused name, or one of the
-    /// files under a name that is not text has its identity.
+    /// Whether `seen` may still be on disk where the walk did not look: its
+    /// path, or a folder or link above it, was skipped, or one of the files
+    /// under a name that is not text has its identity.
     fn has_skipped(&self, seen: &Seen) -> bool {
         let key = fold_path(&seen.path);
         if self.skipped_folds.contains(&key) {
@@ -506,6 +509,16 @@ impl Disk {
             return true;
         }
         self.unspellable_inodes.contains(&seen.inode)
+    }
+
+    /// Record `rel` as present but not walked; `may_hold` when it is a
+    /// directory or a link that may point at one.
+    fn skip(&mut self, rel: &str, may_hold: bool) {
+        let folded = fold_path(rel);
+        if may_hold {
+            self.skipped_dirs.insert(folded.clone());
+        }
+        self.skipped_folds.insert(folded);
     }
 
     fn has_skipped_under(&self, dir_rel: &str) -> bool {
@@ -563,11 +576,16 @@ fn walk(folder: DirHandle, excludes: &ExcludeSet, tree: &Tree) -> Disk {
                 }
                 continue;
             };
+            let rel = join(&prefix, &name);
+            let link = kind == ItemKind::Symlink;
             if prefix.is_empty() && crate::folder::is_marker_dir(&name) {
+                disk.skip(&rel, kind == ItemKind::Dir || link);
                 continue;
             }
-            let rel = join(&prefix, &name);
-            if matches!(kind, ItemKind::Symlink | ItemKind::Other) {
+            // Never followed, and never read as gone: a folder moved
+            // elsewhere and linked back still holds what it held.
+            if link || kind == ItemKind::Other {
+                disk.skip(&rel, link);
                 continue;
             }
             let is_dir = kind == ItemKind::Dir;
@@ -578,6 +596,7 @@ fn walk(folder: DirHandle, excludes: &ExcludeSet, tree: &Tree) -> Disk {
                 excludes.is_excluded(rel_path)
             };
             if excluded {
+                disk.skip(&rel, is_dir);
                 continue;
             }
             if folds.get(&name_fold(&name)).copied().unwrap_or(1) > 1 {
@@ -588,22 +607,14 @@ fn walk(folder: DirHandle, excludes: &ExcludeSet, tree: &Tree) -> Disk {
                         &rel,
                         WriteBackProblem::CaseCollision,
                     ));
-                    let folded = fold_path(&rel);
-                    disk.skipped_folds.insert(folded.clone());
-                    if is_dir {
-                        disk.skipped_dirs.insert(folded);
-                    }
+                    disk.skip(&rel, is_dir);
                     continue;
                 }
             }
             if keeper_files_api::names::admit_name(&name).is_err() {
                 disk.problems
                     .push(WriteBackProblemVm::new(&rel, WriteBackProblem::NameRefused));
-                let folded = fold_path(&rel);
-                disk.skipped_folds.insert(folded.clone());
-                if is_dir {
-                    disk.skipped_dirs.insert(folded);
-                }
+                disk.skip(&rel, is_dir);
                 continue;
             }
             if is_dir {
@@ -620,6 +631,8 @@ fn walk(folder: DirHandle, excludes: &ExcludeSet, tree: &Tree) -> Disk {
                     rel,
                     sample,
                 });
+            } else {
+                disk.skip(&rel, false);
             }
         }
     }
