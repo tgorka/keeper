@@ -12,7 +12,7 @@
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use keeper_core::hq::Hq;
+use keeper_core::hq::{DomainLink, Hq};
 use keeper_core::vm::{IpcError, IpcErrorCode};
 use keeper_files::readonly::{ReadOnlyListingVm, ReadOnlyRootVm, Writes};
 use keeper_files::{Files, Layout, Target};
@@ -52,6 +52,29 @@ fn writes(hq: &Hq, domain: &str) -> Option<Writes> {
 /// subscribed. `transfer` brings bytes from the store; without it a read
 /// answers from the replica and the cache alone.
 pub(crate) fn open(hq: &Hq, domain: &str, transfer: bool) -> Result<Files, String> {
+    let (link, files) = build(hq, domain, transfer)?;
+    let source = &link.source;
+    for unit in keeper_files::units(&source.database, &source.actor, &source.client) {
+        source
+            .replica
+            .subscribe(unit)
+            .map_err(|error| error.to_string())?;
+    }
+    files
+        .subscribe_drives()
+        .map_err(|error| error.to_string())?;
+    Ok(files)
+}
+
+/// `domain` as `keeper-hq-file://` reads it: the replica as it is and the
+/// cache, with no transfer and no subscription. A media element sends one
+/// request per seek; the entry it names was read, and its body cached, by
+/// `files_readonly_get` through [`open`].
+pub(crate) fn open_cached(hq: &Hq, domain: &str) -> Result<Files, String> {
+    build(hq, domain, false).map(|(_, files)| files)
+}
+
+fn build(hq: &Hq, domain: &str, transfer: bool) -> Result<(DomainLink, Files), String> {
     let link = hq
         .domain_link(domain)
         .ok_or_else(|| format!("This device holds no copy of {domain}."))?;
@@ -69,24 +92,14 @@ pub(crate) fn open(hq: &Hq, domain: &str, transfer: bool) -> Result<Files, Strin
     } else {
         None
     };
-    let source = link.source.clone();
-    for unit in keeper_files::units(&source.database, &source.actor, &source.client) {
-        source
-            .replica
-            .subscribe(unit)
-            .map_err(|error| error.to_string())?;
-    }
     let files = Files::new(
         &link.server,
-        source,
+        link.source.clone(),
         transfer,
         &Layout::under(&link.state_dir),
     )
     .map_err(|error| error.to_string())?;
-    files
-        .subscribe_drives()
-        .map_err(|error| error.to_string())?;
-    Ok(files)
+    Ok((link, files))
 }
 
 fn now_ms() -> i64 {

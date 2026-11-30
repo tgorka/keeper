@@ -1165,3 +1165,111 @@ fn a_shadowed_domain_lists_its_drives_as_read_only_roots_with_their_freshness() 
         .expect("roots");
     assert_eq!(failed[0].freshness.state, FreshnessState::Failed);
 }
+
+#[test]
+fn a_cached_body_is_served_by_entry_without_rehashing_or_a_transfer() {
+    let world = World::new();
+    let body = pattern(200_000, 7);
+    let cid = world.store.seed(&body);
+    let id = world
+        .server
+        .create_file("owner", &world.docs, "clip.bin", &cid, 200_000);
+    let dev = device(&world, "ana", "ana.1");
+
+    let fetched = dev
+        .files
+        .get(&path_target("Docs/clip.bin"), &mut |_| {})
+        .expect("initial get should cache clip.bin");
+    assert!(fetched.fetched);
+
+    let gets = world.store.store_gets();
+    let grants = world.store.grant_requests().len();
+
+    let served = dev
+        .files
+        .cached_file(DOMAIN, &id)
+        .expect("cached body should be served by entry id");
+    assert_eq!(served.file, fetched.file);
+    assert_eq!(world.store.store_gets(), gets);
+    assert_eq!(world.store.grant_requests().len(), grants);
+
+    let mut flipped = body;
+    flipped[0] ^= 0xff;
+    std::fs::write(&fetched.file, &flipped).expect("overwrite cached body");
+
+    let served_after_flip = dev
+        .files
+        .cached_file(DOMAIN, &id)
+        .expect("cached_file should serve without re-digesting");
+    assert_eq!(served_after_flip.file, fetched.file);
+    assert!(served_after_flip.file.exists());
+    let on_disk = std::fs::read(&served_after_flip.file).expect("read cached body");
+    assert_eq!(on_disk, flipped);
+    assert_eq!(world.store.store_gets(), gets);
+    assert_eq!(world.store.grant_requests().len(), grants);
+}
+
+#[test]
+fn an_uncached_body_is_not_served_and_asks_the_store_nothing() {
+    let world = World::new();
+    let body = pattern(1_024, 3);
+    let cid = world.store.seed(&body);
+    let id = world
+        .server
+        .create_file("owner", &world.docs, "remote.bin", &cid, 1_024);
+    let dev = device(&world, "ana", "ana.1");
+
+    assert!(matches!(
+        dev.files.cached_file(DOMAIN, &id),
+        Err(FilesError::Offline(_))
+    ));
+    assert_eq!(world.store.store_gets(), 0);
+    assert!(world.store.grant_requests().is_empty());
+    assert!(!dev.files.cache().path(&cid).expect("cache path").exists());
+}
+
+#[test]
+fn an_entry_of_another_domain_is_not_served() {
+    let world = World::new();
+    let body = pattern(512, 9);
+    let cid = world.store.seed(&body);
+    let id = world
+        .server
+        .create_file("owner", &world.docs, "secret.bin", &cid, 512);
+    let dev = device(&world, "ana", "ana.1");
+
+    let fetched = dev
+        .files
+        .get(&path_target("Docs/secret.bin"), &mut |_| {})
+        .expect("alpha get should cache secret.bin");
+    assert!(fetched.file.exists());
+
+    assert!(matches!(
+        dev.files.cached_file("beta", &id),
+        Err(FilesError::NotFound(_))
+    ));
+
+    let beta_server = FilesServer::new("beta");
+    beta_server.create_drive("owner", DRIVE);
+    let beta_replica = FilesReplica::new(Arc::clone(&beta_server), "ana", "ana.1", Role::Editor);
+    for unit in keeper_files::units("beta", "ana", "ana.1") {
+        beta_replica.subscribe(unit).expect("subscribe beta unit");
+    }
+    beta_replica.pull();
+
+    let beta = Files::new(
+        SERVER_URL,
+        beta_replica.source("beta"),
+        None,
+        &Layout::under(dev.dir.path()),
+    )
+    .expect("open beta files on shared state dir");
+    beta.subscribe_drives().expect("subscribe beta drives");
+    beta_replica.pull();
+
+    assert!(beta.cache().path(&cid).expect("cache path").exists());
+    assert!(matches!(
+        beta.cached_file("beta", &id),
+        Err(FilesError::NotFound(_))
+    ));
+}

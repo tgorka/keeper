@@ -27,6 +27,10 @@ keeper-core = { path = "../keeper-core" }
 # The domains view model `hq_domains_subscribe` streams (story 114.5).
 keeper-accounts = { path = "../keeper-accounts" }
 keeper-replica = { path = "../keeper-replica" }
+# A fenced drive's read-only root (118.4): listings, the cache, the
+# `keeper-hq-file://` scheme — on every target, the phone's pane included.
+keeper-files = { path = "../keeper-files" }
+keeper-ports = { path = "../keeper-ports" }
 # The organisation's model set, hydrated from the general domain (story 121.3).
 keeper-settings = { path = "../keeper-settings" }
 # Folder sync (Epic 29, AD-40) — on every target since Epic 66 (AD-198).
@@ -191,9 +195,6 @@ keeper-wire-api = { path = "../keeper-wire-api" }
 keeper-runtime = { path = "../keeper-runtime" }
 keeper-runtime-api = { path = "../keeper-runtime-api" }
 keeper-app-api = { path = "../keeper-app-api" }
-keeper-ports = { path = "../keeper-ports" }
-# A fenced drive's read-only root (118.4): listings, the cache, the scheme.
-keeper-files = { path = "../keeper-files" }
 keeper-graph = { path = "../keeper-graph", features = ["module"] }
 
 # The turn models (Epic 97, D-36): ONNX Runtime, statically linked, reached

@@ -506,6 +506,56 @@ impl Files {
     }
 }
 
+/// A body of a read-only root the device cache already holds, as `keeper-hq-file://` serves it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CachedFile {
+    /// Path to the cached body file on disk.
+    pub file: std::path::PathBuf,
+    /// Media type recorded for the entry, if present.
+    pub media_type: Option<String>,
+}
+
+impl Files {
+    /// Locate a cached body for a file entry without hashing or fetching it.
+    ///
+    /// The body's SHA-256 was checked when [`Files::get`] filled the cache (the
+    /// transfer verifies before its rename), so a request that only reads a range
+    /// does not read the whole body again. A body that is absent or of another
+    /// length is not served, and nothing is fetched.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilesError::NotFound`] if `domain` does not match this root's
+    /// domain or `entry_id` does not resolve to a live entry,
+    /// [`FilesError::NotAFile`] if the entry is not a file, [`FilesError::Row`]
+    /// if the file entry is missing its content metadata, or
+    /// [`FilesError::Offline`] if the cached body is absent or its length does
+    /// not match.
+    pub fn cached_file(&self, domain: &str, entry_id: &str) -> Result<CachedFile, FilesError> {
+        if self.at().domain != domain {
+            return Err(FilesError::NotFound(format!("entry {entry_id}")));
+        }
+
+        let entry = self.resolve(&crate::Target::Entry(entry_id.to_owned()))?;
+        if entry.kind != keeper_files_api::rows::Kind::File {
+            return Err(FilesError::NotAFile(entry.id));
+        }
+
+        let (Some(content_id), Some(size)) = (entry.content_id.as_deref(), entry.size) else {
+            return Err(FilesError::Row(format!("file {} has no content", entry.id)));
+        };
+
+        let path = self.cache().path(content_id)?;
+        match std::fs::metadata(&path) {
+            Ok(meta) if meta.is_file() && meta.len() == size => Ok(CachedFile {
+                file: path,
+                media_type: entry.media_type,
+            }),
+            _ => Err(FilesError::Offline(format!("{content_id} is not cached"))),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use keeper_files_api::view::{Freshness, ImportRun, RunResult};
