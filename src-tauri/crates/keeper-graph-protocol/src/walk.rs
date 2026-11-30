@@ -9,6 +9,12 @@ use serde_json::{json, Map, Value};
 use crate::vocabulary::stored_edge_type;
 use crate::{is_ulid, Refusal, CONTRACT_VERSION};
 
+mod row;
+
+pub use row::{
+    parse_row, EdgeDirection, EntryLifecycle, Locator, WalkEdge, WalkNode, WalkRow, Withheld,
+};
+
 /// Method name for `graph.outline`.
 pub const OUTLINE: &str = "graph.outline";
 
@@ -278,7 +284,7 @@ pub fn encode_page<T: Serialize>(
 ///
 /// # Errors
 ///
-/// Returns [`Refusal::UnsupportedVersion`] if `rows` does not contain a single valid [`Page`] within `limit` and `MAX_PAGE_BYTES`.
+/// Returns [`Refusal::UnsupportedVersion`] if `rows` does not contain a single valid [`Page`] within `limit` and `MAX_PAGE_BYTES`, or if any of its rows is not a [`WalkRow`] ([`parse_row`]).
 pub fn decode_page(limit: u32, rows: Vec<Map<String, Value>>) -> Result<Page, Refusal> {
     let mut iter = rows.into_iter();
     let (Some(row), None) = (iter.next(), iter.next()) else {
@@ -302,6 +308,9 @@ pub fn decode_page(limit: u32, rows: Vec<Map<String, Value>>) -> Result<Page, Re
     }
 
     if page.after.as_deref().is_some_and(str::is_empty) {
+        return Err(Refusal::UnsupportedVersion);
+    }
+    if page.rows.iter().any(|row| parse_row(row).is_err()) {
         return Err(Refusal::UnsupportedVersion);
     }
 

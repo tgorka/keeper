@@ -4,6 +4,9 @@
 //! escaping, a non-null cursor's overhead, row and byte bounds at once,
 //! unpageable rows, the terminal and no-root pages, and a drain whose pages
 //! concatenate to the unpaged rows. `limits.json` names the same bound.
+//! `walks.rows` holds one row per kind and withheld variant, each
+//! [`walk::parse_row`] admits and re-serialises to itself; `walks.invalid_rows`
+//! each break one rule and are refused, alone and inside a page.
 
 use keeper_graph_protocol::walk::{self, canonical_len, decode_page, Page, MAX_PAGE_BYTES};
 use serde_json::{Map, Value};
@@ -148,4 +151,78 @@ fn limits_json_names_the_page_bound() {
         section()["default_untrusted"],
         serde_json::json!(["00-inbox/**", "70-comms/**", "recordings/**"])
     );
+}
+
+fn named_rows(key: &str) -> Vec<(String, Map<String, Value>)> {
+    let rows = section()[key].as_array().expect(key).clone();
+    assert!(!rows.is_empty(), "{key} is empty");
+    rows.into_iter()
+        .map(|entry| {
+            let name = entry["name"].as_str().expect("name").to_owned();
+            let Value::Object(row) = expand(&entry["row"]) else {
+                panic!("{name}: row is not an object");
+            };
+            (name, row)
+        })
+        .collect()
+}
+
+#[test]
+fn every_row_vector_parses_and_reserialises_to_itself() {
+    let rows = named_rows("rows");
+    for (name, row) in &rows {
+        let parsed = walk::parse_row(row).unwrap_or_else(|e| panic!("{name}: refused {e:?}"));
+        assert_eq!(
+            serde_json::to_value(&parsed).expect("serialise"),
+            Value::Object(row.clone()),
+            "{name}"
+        );
+    }
+    // Every row kind and withheld variant the server answers has a vector.
+    let names: Vec<&str> = rows.iter().map(|(name, _)| name.as_str()).collect();
+    for required in [
+        "outline_resource_live",
+        "outline_resource_deleted",
+        "outline_resource_not_readable",
+        "outline_resource_entry_missing",
+        "outline_resource_outside_content_title_withheld",
+        "outline_resource_outside_content_trusted_title",
+        "outline_resource_external_locator",
+        "outline_resource_unplaced",
+        "outline_collection_with_entry",
+        "outline_collection_no_entry",
+        "outline_concept_repeat",
+        "neighbours_tag_out",
+        "neighbours_resource_by_tag",
+        "neighbours_concept_related",
+    ] {
+        assert!(names.contains(&required), "missing row vector {required}");
+    }
+}
+
+#[test]
+fn every_invalid_row_vector_is_refused_and_so_is_its_page() {
+    for (name, row) in named_rows("invalid_rows") {
+        assert!(walk::parse_row(&row).is_err(), "{name} was admitted");
+        let mut envelope = Map::new();
+        envelope.insert("rows".to_owned(), Value::Array(vec![Value::Object(row)]));
+        envelope.insert("after".to_owned(), Value::Null);
+        envelope.insert("no_root".to_owned(), Value::Bool(false));
+        assert!(
+            decode_page(10, vec![envelope]).is_err(),
+            "{name}: page decoded"
+        );
+    }
+}
+
+#[test]
+fn every_page_vector_row_is_a_walk_row() {
+    for page in section()["pages"].as_array().expect("pages") {
+        for item in page["items"].as_array().expect("items") {
+            let Value::Object(row) = expand(&item["row"]) else {
+                panic!("row is not an object");
+            };
+            assert!(walk::parse_row(&row).is_ok(), "{}", page["name"]);
+        }
+    }
 }
