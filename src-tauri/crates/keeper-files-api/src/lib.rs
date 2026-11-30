@@ -11,6 +11,8 @@
 //! - [`caller`]: who sends a command, and an agent's or a tool's file part.
 //! - [`refusal`]: the closed set of refusal codes.
 //! - [`view`]: what a client shows, each naming its data by `(server, domain)`.
+//! - [`local`]: a file's state on one device and the release vocabulary
+//!   (story 119.1): device-local, never sent.
 //! - [`rules`]: the reference rules — [`rules::evaluate`] judges a command
 //!   against a manifest exactly as the server must, so every implementation
 //!   reproduces `syncular/files.vectors.json` through it.
@@ -23,6 +25,7 @@ pub mod caller;
 pub mod drive_file;
 pub mod history;
 pub mod ids;
+pub mod local;
 pub mod names;
 pub mod refusal;
 pub mod reversal;

@@ -401,6 +401,12 @@ pub struct ReadOnlyEntryVm {
     /// Modification timestamp in milliseconds since the Unix epoch when known.
     #[ts(type = "number | null")]
     pub mtime_ms: Option<i64>,
+    /// Where its bytes are on this device, and what pins it (119.1).
+    pub local: keeper_files_api::local::LocalState,
+    /// The graph node bound to it (119.1, AC13).
+    pub node: Option<crate::graph::NodeMark>,
+    /// Its node's tags.
+    pub tags: Vec<String>,
 }
 
 /// Webview view model describing a listed folder inside a read-only drive.
@@ -420,6 +426,12 @@ pub struct ReadOnlyListingVm {
     pub entries: Vec<ReadOnlyEntryVm>,
     /// Write availability verdict for this drive's domain.
     pub write: WriteVerdict,
+    /// The listed folder's own state here (pinned, arriving).
+    pub folder_local: keeper_files_api::local::LocalState,
+    /// The `Collection` the listed folder is bound to (119.1, AC13).
+    pub collection: Option<String>,
+    /// The drive's card on this device: its folder, mode and holdings.
+    pub card: crate::local::DriveCardVm,
 }
 
 impl Files {
@@ -492,6 +504,9 @@ impl Files {
                     size: entry.size,
                     media_type: entry.media_type,
                     mtime_ms: entry.mtime_ms,
+                    local: listed.local,
+                    node: listed.node,
+                    tags: listed.tags,
                 }
             })
             .collect();
@@ -502,6 +517,9 @@ impl Files {
             path: listing.folder.path,
             entries,
             write: write_verdict(writes),
+            folder_local: listing.folder.local,
+            collection: listing.collection,
+            card: self.drive_card(drive)?,
         })
     }
 }
@@ -532,6 +550,8 @@ impl Files {
     /// [`FilesError::Offline`] if the cached body is absent or its length does
     /// not match.
     pub fn cached_file(&self, domain: &str, entry_id: &str) -> Result<CachedFile, FilesError> {
+        // A domain the person left serves nothing, cached or not (119.1).
+        self.guard_left()?;
         if self.at().domain != domain {
             return Err(FilesError::NotFound(format!("entry {entry_id}")));
         }

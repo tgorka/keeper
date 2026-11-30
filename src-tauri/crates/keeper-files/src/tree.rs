@@ -5,17 +5,19 @@
 
 use std::path::PathBuf;
 
+use keeper_files_api::local::{LocalState, PinSource};
 use keeper_files_api::rows::{Drive, Entry, Kind, Lifecycle};
 use keeper_files_api::view::{DriveVm, EntryVm};
 use keeper_files_api::{DomainRef, MAX_DEPTH};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
+use crate::graph::NodeMark;
 use crate::{Files, FilesError, Target};
 
 /// One listed entry: the contract's view model, its derived drive-relative
-/// path, and its `facts`, absent until 122.6 fills them from `files_facts`
-/// (G-26) — the one listing view model 119.1 also extends.
+/// path, its state on this device and its graph node and tags (119.1), and
+/// its `facts`, absent until 122.6 fills them from `files_facts` (G-26).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Listed {
     #[serde(flatten)]
@@ -23,6 +25,13 @@ pub struct Listed {
     /// The drive-relative path, derived anew on every read (`""` for a
     /// root).
     pub path: String,
+    /// Where its bytes are on this device (a listing fills it; `Virtual`
+    /// elsewhere).
+    pub local: LocalState,
+    /// The graph node bound to it, from the replica's `kg_file_refs`.
+    pub node: Option<NodeMark>,
+    /// Its node's tags.
+    pub tags: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub facts: Option<Value>,
 }
@@ -33,6 +42,8 @@ pub struct Listing {
     pub at: DomainRef,
     pub folder: Listed,
     pub entries: Vec<Listed>,
+    /// The title of the `Collection` the folder is bound to.
+    pub collection: Option<String>,
 }
 
 /// The fields of `files_entries` an [`Entry`] holds; a replica row carries
@@ -146,7 +157,7 @@ impl Files {
     }
 
     /// The drive named `drive` (exactly, or under the fold).
-    fn drive(&self, drive: &str) -> Result<DriveVm, FilesError> {
+    pub(crate) fn drive(&self, drive: &str) -> Result<DriveVm, FilesError> {
         let drives = self.drives()?;
         let fold = keeper_paths::names::name_fold(drive);
         drives
@@ -240,7 +251,7 @@ impl Files {
         Ok(self.listed_at(entry, drive, path))
     }
 
-    fn listed_at(&self, entry: &Entry, drive: String, path: String) -> Listed {
+    pub(crate) fn listed_at(&self, entry: &Entry, drive: String, path: String) -> Listed {
         Listed {
             entry: EntryVm {
                 at: self.at.clone(),
@@ -257,13 +268,18 @@ impl Files {
                 revision: entry.revision.clone(),
             },
             path,
+            local: LocalState::VIRTUAL,
+            node: None,
+            tags: Vec::new(),
             facts: None,
         }
     }
 
     /// The folder `target` names and its live entries, from the replica
-    /// alone: offline as online. The folder's path is derived once; each
-    /// entry's is the folder's joined with its name through `keeper-paths`.
+    /// and this device's store alone: offline as online, no file read and
+    /// no request. The folder's path is derived once; each entry's is the
+    /// folder's joined with its name through `keeper-paths`. Each entry
+    /// carries its state here and its graph node and tags (119.1).
     pub fn list(&self, target: &Target) -> Result<Listing, FilesError> {
         let folder = self.resolve(target)?;
         if folder.kind != Kind::Dir {
@@ -271,21 +287,52 @@ impl Files {
         }
         let (drive, folder_path) = self.path_of(&folder)?;
         let base = PathBuf::from(&folder_path);
-        let entries = self
-            .children(&folder.id)?
+        let folder_pin = self.pinned_by(&drive, &folder, &folder_path)?;
+        let pins = self.local.pins(&drive)?;
+        let children = self.children(&folder.id)?;
+        let mut ids: Vec<&str> = children.iter().map(|entry| entry.id.as_str()).collect();
+        ids.push(&folder.id);
+        let mut notes = self.annotations(&ids)?;
+        let entries = children
             .iter()
             .map(|entry| {
                 let path = keeper_paths::lexical_join(&base, &entry.name)
                     .ok()
                     .and_then(|joined| joined.to_str().map(str::to_owned))
                     .ok_or_else(|| FilesError::Row(format!("entry {}", entry.id)))?;
-                Ok(self.listed_at(entry, drive.clone(), path))
+                let pinned = if pins.contains(&entry.id) {
+                    PinSource::Entry
+                } else if folder_pin.is_pinned() && folder_pin != PinSource::Rule {
+                    PinSource::Folder
+                } else {
+                    self.rule_pin_of(&drive, &path)?
+                };
+                let mut listed = self.listed_at(entry, drive.clone(), path);
+                listed.local = self.local_state_of(&drive, entry, pinned)?;
+                if let Some(note) = notes.remove(&entry.id) {
+                    listed.node = note.node;
+                    listed.tags = note.tags;
+                }
+                Ok(listed)
             })
             .collect::<Result<Vec<_>, FilesError>>()?;
+        let mut folder_listed = self.listed_at(&folder, drive.clone(), folder_path);
+        folder_listed.local = self.local_state_of(&drive, &folder, folder_pin)?;
+        let mut collection = None;
+        if let Some(note) = notes.remove(&folder.id) {
+            collection = note
+                .node
+                .as_ref()
+                .filter(|node| node.kind == "Collection")
+                .map(|node| node.title.clone());
+            folder_listed.node = note.node;
+            folder_listed.tags = note.tags;
+        }
         Ok(Listing {
             at: self.at.clone(),
-            folder: self.listed_at(&folder, drive, folder_path),
+            folder: folder_listed,
             entries,
+            collection,
         })
     }
 }

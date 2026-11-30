@@ -300,4 +300,14 @@ pub trait ScopedFileTransfer: Send + Sync {
         dest: &Path,
         progress: &mut dyn FnMut(Progress),
     ) -> Result<Downloaded, ReplicaError>;
+
+    /// Ask the server whether `reference` names `content_id` and the store
+    /// holds it (119.1's `UnprovenOnRemote`): a download grant is asked for
+    /// and no byte is read. `Ok` only on a grant; every other answer, and
+    /// every failure to ask, is an error, so a release is refused.
+    fn prove_held(
+        &self,
+        content_id: &str,
+        reference: DownloadReference<'_>,
+    ) -> Result<(), ReplicaError>;
 }

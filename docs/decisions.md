@@ -2251,3 +2251,20 @@ general domain (`makidrive`) on its agents server, and **not** from the config r
   device loads; the sha256 check proves only that a device loads what was published.
 - **What it amends:** D-29's and D-36's "where the models come from". **Status / owner:** decided
   for story 121.3 (DF/AD-16), 2026-11-25.
+
+## D-42 — A file that is not on this device has no file at its path
+
+A drive in the manifest (`keeper-files`, story 119.1) lists every entry with its true size and
+content id, and holds as real files only what was pinned or asked for. A file that is not here has
+**nothing** at its path in the drive's folder: no pointer text and no sparse file. Number
+provisional until the coordinator allocates it at landing.
+
+- **Why:** nothing in the folder can be read, sized or indexed into a fetch (`grep -r`, `du`,
+  Spotlight transfer zero bytes, NFR-E119-3), and no pointer text reaches an indexer (H-1). A
+  reader that joins a path asks the manifest (`keeper-cli files ls`, the Files pane).
+- **Release on macOS (decision 2):** the build implements (R1): *Release* and the sweep refuse
+  `OpenUnknown` with its sentence and keep the bytes, because macOS cannot say race-free whether
+  another app holds a file. The owner's choice among (R1), (R2) and (R4) is owed and changes only
+  that refusal; the phones' policy is 119.5's.
+- **What it amends:** none; it binds 119.2, 119.4, 119.5 and 119.6. **Status / owner:** decided for
+  story 119.1 (DF/OQ-12), 2026-11-30.

@@ -1,0 +1,238 @@
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import type { DriveCardVm } from "@/lib/ipc/gen/DriveCardVm";
+import type { LocalState } from "@/lib/ipc/gen/LocalState";
+import type { NodeMark } from "@/lib/ipc/gen/NodeMark";
+import {
+  DOWNLOAD_LABEL,
+  DriveCard,
+  EntryTags,
+  FileActions,
+  LOCAL_VIRTUAL_SENTENCE,
+  LOCAL_VIRTUAL_TEXT,
+  LocalStateMark,
+  localStateText,
+  PIN_LABEL,
+  PinButton,
+  RELEASE_LABEL,
+  RELEASE_NOW_LABEL,
+  UNPIN_LABEL,
+} from "./local-state";
+
+afterEach(() => {
+  cleanup();
+});
+
+function makeLocalState(overrides: Partial<LocalState> = {}): LocalState {
+  return {
+    state: { kind: "virtual" },
+    pinned: "none",
+    releaseAtMs: null,
+    arriving: false,
+    ...overrides,
+  };
+}
+
+function makeDriveCard(overrides: Partial<DriveCardVm> = {}): DriveCardVm {
+  return {
+    domain: "acme",
+    drive: "Shared",
+    folder: "/Users/alice/keeper/Shared",
+    mode: null,
+    modeSentence: null,
+    materialized: 12,
+    materializedBytes: 4096,
+    pinned: 3,
+    warning: null,
+    error: null,
+    ...overrides,
+  };
+}
+
+describe("localStateText", () => {
+  it("formats a virtual file", () => {
+    expect(localStateText(makeLocalState({ state: { kind: "virtual" } }))).toBe(LOCAL_VIRTUAL_TEXT);
+  });
+
+  it("formats a materializing file percentage", () => {
+    expect(
+      localStateText(
+        makeLocalState({
+          state: { kind: "materializing", done: 40, total: 100 },
+        }),
+      ),
+    ).toBe("Downloading 40%");
+  });
+
+  it("formats materialized state with folder pin and arriving", () => {
+    expect(
+      localStateText(
+        makeLocalState({
+          state: { kind: "materialized" },
+          pinned: "folder",
+          arriving: true,
+        }),
+      ),
+    ).toBe("On this device · In a pinned folder · Still arriving");
+  });
+});
+
+describe("LocalStateMark", () => {
+  it("renders the virtual explanation sentence and title", () => {
+    render(<LocalStateMark local={makeLocalState({ state: { kind: "virtual" } })} />);
+
+    expect(screen.getByText(LOCAL_VIRTUAL_SENTENCE)).toBeTruthy();
+    expect(screen.getByTestId("local-state").getAttribute("title")).toBe(LOCAL_VIRTUAL_SENTENCE);
+  });
+
+  it("renders a progressbar while materializing", () => {
+    render(
+      <LocalStateMark
+        local={makeLocalState({
+          state: { kind: "materializing", done: 40, total: 100 },
+        })}
+      />,
+    );
+
+    const progress = screen.getByRole("progressbar", { name: "Download progress" });
+    expect(progress.getAttribute("value")).toBe("40");
+    expect(progress.getAttribute("max")).toBe("100");
+  });
+});
+
+describe("EntryTags", () => {
+  it("shows tags and linked archived node text", () => {
+    const node: NodeMark = {
+      id: "node-1",
+      kind: "document",
+      title: "A",
+      lifecycle: "archived",
+    };
+
+    render(<EntryTags node={node} tags={["finance", "q4"]} />);
+
+    expect(screen.getByText("Linked to A (archived)")).toBeTruthy();
+    expect(screen.getByText("finance")).toBeTruthy();
+    expect(screen.getByText("q4")).toBeTruthy();
+  });
+
+  it("renders nothing when there is no node and no tags", () => {
+    const { container } = render(<EntryTags node={null} tags={[]} />);
+    expect(container.firstChild).toBeNull();
+  });
+});
+
+describe("PinButton", () => {
+  it("calls onPin when unpinned", async () => {
+    const onPin = vi.fn();
+    const onUnpin = vi.fn();
+
+    render(<PinButton pinned="none" busy={false} onPin={onPin} onUnpin={onUnpin} />);
+
+    fireEvent.click(screen.getByRole("button", { name: PIN_LABEL }));
+    expect(onPin).toHaveBeenCalledTimes(1);
+    expect(onUnpin).not.toHaveBeenCalled();
+  });
+
+  it("calls onUnpin when pinned on the entry", async () => {
+    const onPin = vi.fn();
+    const onUnpin = vi.fn();
+
+    render(<PinButton pinned="entry" busy={false} onPin={onPin} onUnpin={onUnpin} />);
+
+    fireEvent.click(screen.getByRole("button", { name: UNPIN_LABEL }));
+    expect(onUnpin).toHaveBeenCalledTimes(1);
+    expect(onPin).not.toHaveBeenCalled();
+  });
+
+  it("renders no button when pinned by folder", () => {
+    render(<PinButton pinned="folder" busy={false} onPin={vi.fn()} onUnpin={vi.fn()} />);
+
+    expect(screen.queryByRole("button")).toBeNull();
+  });
+});
+
+describe("FileActions", () => {
+  it("shows Download for a virtual file", async () => {
+    const onDownload = vi.fn();
+
+    render(
+      <FileActions
+        local={makeLocalState({ state: { kind: "virtual" } })}
+        busy={false}
+        onDownload={onDownload}
+        onRelease={vi.fn()}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: DOWNLOAD_LABEL }));
+    expect(onDownload).toHaveBeenCalledTimes(1);
+  });
+
+  it("shows Release for an unpinned materialized file", async () => {
+    const onRelease = vi.fn();
+
+    render(
+      <FileActions
+        local={makeLocalState({ state: { kind: "materialized" }, pinned: "none" })}
+        busy={false}
+        onDownload={vi.fn()}
+        onRelease={onRelease}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: RELEASE_LABEL }));
+    expect(onRelease).toHaveBeenCalledTimes(1);
+  });
+
+  it("shows nothing for a pinned materialized file", () => {
+    render(
+      <FileActions
+        local={makeLocalState({ state: { kind: "materialized" }, pinned: "entry" })}
+        busy={false}
+        onDownload={vi.fn()}
+        onRelease={vi.fn()}
+      />,
+    );
+
+    expect(screen.queryByRole("button")).toBeNull();
+  });
+});
+
+describe("DriveCard", () => {
+  it("shows the error as an alert and hides Release now when error is set", () => {
+    render(
+      <DriveCard
+        card={makeDriveCard({ error: "Folder is missing" })}
+        busy={false}
+        onReleaseNow={vi.fn()}
+      />,
+    );
+
+    const alert = screen.getByRole("alert");
+    expect(alert.textContent).toBe("Folder is missing");
+    expect(screen.queryByRole("button", { name: RELEASE_NOW_LABEL })).toBeNull();
+  });
+
+  it("calls onReleaseNow when Release now is clicked", async () => {
+    const onReleaseNow = vi.fn();
+
+    render(<DriveCard card={makeDriveCard()} busy={false} onReleaseNow={onReleaseNow} />);
+
+    fireEvent.click(screen.getByRole("button", { name: RELEASE_NOW_LABEL }));
+    expect(onReleaseNow).toHaveBeenCalledTimes(1);
+  });
+
+  it("renders the scheduled mode line", () => {
+    render(
+      <DriveCard
+        card={makeDriveCard({ mode: { mode: "scheduled", slot: "03:00" } })}
+        busy={false}
+        onReleaseNow={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByText("Release: daily at 03:00")).toBeTruthy();
+  });
+});

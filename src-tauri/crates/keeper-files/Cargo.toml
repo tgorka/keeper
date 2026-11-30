@@ -10,9 +10,9 @@ edition.workspace = true
 [lints]
 workspace = true
 
-# An implementation (DF/AD-2/3): contracts, ports and the path leaf only —
-# never keeper-core, keeper-sync or another implementation. `bun run
-# check:module-edges` holds it there.
+# An implementation (DF/AD-2/3): contracts, ports and the two leaves
+# (keeper-paths, keeper-folder) only — never keeper-core, keeper-sync or
+# another implementation. `bun run check:module-edges` holds it there.
 [dependencies]
 keeper-files-api = { path = "../keeper-files-api" }
 keeper-ports = { path = "../keeper-ports" }
@@ -27,6 +27,13 @@ thiserror = { workspace = true }
 ulid = { workspace = true }
 # The read-only root's view models reach the webview as generated types (118.4).
 ts-rs = { workspace = true }
+# The folder machinery's leaf (119.1): the release clock and budgets, the
+# open-file probe, the pin rules' grammar.
+keeper-folder = { path = "../keeper-folder" }
+# The device-local store (119.1): materialized, pins, pending.
+rusqlite = { workspace = true }
+# Free space before a fetch (119.1).
+fs4 = { workspace = true }
 
 [dev-dependencies]
 keeper-testkit = { path = "../keeper-testkit" }

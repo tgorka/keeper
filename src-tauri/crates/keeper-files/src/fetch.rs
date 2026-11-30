@@ -35,6 +35,7 @@ impl Files {
         target: &Target,
         progress: &mut dyn FnMut(Progress),
     ) -> Result<Fetched, FilesError> {
+        self.guard_left()?;
         let entry = self.resolve(target)?;
         if entry.kind != Kind::File {
             return Err(FilesError::NotAFile(entry.id));

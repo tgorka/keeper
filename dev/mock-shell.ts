@@ -9898,7 +9898,8 @@ const MOCK_READ_ONLY_WRITE = {
   reason:
     "This drive is a read-only copy of its git repository. Change it in the git-synced folder; the copy follows on its next update.",
 };
-const MOCK_READ_ONLY_TREE: Record<string, ReadOnlyListingVm["entries"]> = {
+type MockReadOnlyEntry = Omit<ReadOnlyListingVm["entries"][number], "local" | "node" | "tags">;
+const MOCK_READ_ONLY_TREE: Record<string, MockReadOnlyEntry[]> = {
   "": [
     {
       id: "ro-photos",
@@ -9940,6 +9941,53 @@ const MOCK_READ_ONLY_TREE: Record<string, ReadOnlyListingVm["entries"]> = {
     },
   ],
 };
+// This device's state of the read-only root (story 119.1): a folder, pins
+// and the files here. `keeper_files::local` decides it in the app; the mock
+// only keeps it so the pane's states can be looked at. `?local=folder`
+// starts with a folder chosen; `clip.mp4` is mid-download.
+const MOCK_FILES_LOCAL = {
+  folder:
+    new URLSearchParams(window.location.search).get("local") === "folder"
+      ? "/Users/tgorka/tgdrive"
+      : (null as string | null),
+  pinned: new Set<string>(),
+  here: new Set<string>(),
+};
+function mockLocal(entry: MockReadOnlyEntry): ReadOnlyListingVm["entries"][number]["local"] {
+  const pinnedAbove = [...MOCK_FILES_LOCAL.pinned].some((p) => entry.path.startsWith(`${p}/`));
+  const pinned = MOCK_FILES_LOCAL.pinned.has(entry.path)
+    ? "entry"
+    : pinnedAbove
+      ? "folder"
+      : "none";
+  if (entry.id === "ro-clip" && MOCK_FILES_LOCAL.folder !== null) {
+    return {
+      state: { kind: "materializing", done: 2_560_000_000, total: 6_400_000_000 },
+      pinned,
+      releaseAtMs: null,
+      arriving: true,
+    };
+  }
+  const here =
+    MOCK_FILES_LOCAL.here.has(entry.path) || (pinned !== "none" && entry.kind !== "folder");
+  return {
+    state: here ? { kind: "materialized" } : { kind: "virtual" },
+    pinned,
+    releaseAtMs: here && pinned === "none" ? Date.now() + 86_400_000 : null,
+    arriving: false,
+  };
+}
+function mockReadOnlyEntries(path: string): ReadOnlyListingVm["entries"] {
+  return (MOCK_READ_ONLY_TREE[path] ?? []).map((entry) => ({
+    ...entry,
+    local: mockLocal(entry),
+    node:
+      entry.id === "ro-plan"
+        ? { id: "n-plan", kind: "Resource", title: "Plan", lifecycle: "active" }
+        : null,
+    tags: entry.id === "ro-plan" ? ["planning", "2026"] : [],
+  }));
+}
 function mockReadOnlyRoot(): ReadOnlyRootVm {
   const day = 86_400_000;
   const freshness: ReadOnlyRootVm["freshness"] =
@@ -11726,11 +11774,61 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
       drive: "tgdrive",
       label: MOCK_READ_ONLY_LABEL,
       path,
-      entries: MOCK_READ_ONLY_TREE[path] ?? [],
+      entries: mockReadOnlyEntries(path),
       write: MOCK_READ_ONLY_WRITE,
+      folderLocal: mockLocal({
+        id: `ro-folder-${path}`,
+        name: path,
+        path,
+        kind: "folder",
+        size: null,
+        mediaType: null,
+        mtimeMs: null,
+      }),
+      collection: path === "" ? "Household papers" : null,
+      card: {
+        domain: "tgdrive",
+        drive: "tgdrive",
+        folder: MOCK_FILES_LOCAL.folder,
+        mode: null,
+        modeSentence: null,
+        materialized: MOCK_FILES_LOCAL.here.size,
+        materializedBytes: 0,
+        pinned: MOCK_FILES_LOCAL.pinned.size,
+        warning: null,
+        error: null,
+      },
     };
   },
   files_readonly_get: (): null => null,
+  files_set_folder: (payload): null => {
+    MOCK_FILES_LOCAL.folder = String(payload.folder ?? "");
+    return null;
+  },
+  files_pin: (payload): null => {
+    if (MOCK_FILES_LOCAL.folder === null) {
+      throw new Error('No folder on this device is chosen for the drive "tgdrive".');
+    }
+    MOCK_FILES_LOCAL.pinned.add(String(payload.path ?? ""));
+    return null;
+  },
+  files_unpin: (payload): boolean => MOCK_FILES_LOCAL.pinned.delete(String(payload.path ?? "")),
+  files_materialize: (payload): null => {
+    if (MOCK_FILES_LOCAL.folder === null) {
+      throw new Error('No folder on this device is chosen for the drive "tgdrive".');
+    }
+    MOCK_FILES_LOCAL.here.add(String(payload.path ?? ""));
+    return null;
+  },
+  files_dehydrate: (payload): null => {
+    MOCK_FILES_LOCAL.here.delete(String(payload.path ?? ""));
+    return null;
+  },
+  files_release_now: (): [] => {
+    MOCK_FILES_LOCAL.here.clear();
+    return [];
+  },
+  files_set_release_mode: (): null => null,
   sync_browse: (payload): FilesListingVm => {
     const subpath = String(payload.subpath ?? "");
     return {

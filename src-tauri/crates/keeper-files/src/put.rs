@@ -111,6 +111,7 @@ impl Files {
         target: &Target,
         progress: &mut dyn FnMut(Progress),
     ) -> Result<PutReport, FilesError> {
+        self.guard_left()?;
         let (drive, op) = self.plan(target)?;
         let mut sent = (0, 0, 0);
         let modified = mtime_ms(file);
@@ -175,10 +176,14 @@ impl Files {
         });
         self.queue
             .save(waiting.iter().chain(std::iter::once(&pending)))?;
+        let here = self.here_of(&pending.drive, &pending.op);
+        let record =
+            crate::local::pending_row(&pending.request_id, &pending.op, &pending.content_id);
         let mut report = self.commit(pending)?;
         report.bytes_sent += sent.0;
         report.parts_sent += sent.1;
         report.parts_skipped += sent.2;
+        self.record_put(Some(file), here, record, &report)?;
         Ok(report)
     }
 
@@ -187,9 +192,11 @@ impl Files {
     /// in order). A queued put whose source disappeared or changed is
     /// dropped and does not stop the flush.
     pub fn flush(&self) -> Result<Vec<PutReport>, FilesError> {
+        self.guard_left()?;
         let mut reports = Vec::new();
         for pending in self.queue.load()? {
             let report = self.commit(pending)?;
+            self.record_accepted(&report)?;
             let unreached = report.outcome == PutOutcome::Queued;
             reports.push(report);
             if unreached {

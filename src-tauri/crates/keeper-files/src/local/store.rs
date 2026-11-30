@@ -1,0 +1,975 @@
+//! Device-local SQLite store for one `(server, domain)` of `keeper-files`.
+
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+use rusqlite::{params, OptionalExtension};
+
+use crate::FilesError;
+
+const SCHEMA: &str = "
+PRAGMA journal_mode=WAL;
+PRAGMA busy_timeout=5000;
+CREATE TABLE IF NOT EXISTS meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS drives (
+    server TEXT NOT NULL,
+    domain TEXT NOT NULL,
+    drive TEXT NOT NULL,
+    folder TEXT,
+    release_setting TEXT,
+    release_ttl_ms INTEGER,
+    cursor TEXT,
+    last_scheduled_ms INTEGER,
+    PRIMARY KEY (server, domain, drive)
+);
+CREATE TABLE IF NOT EXISTS materialized (
+    server TEXT NOT NULL,
+    domain TEXT NOT NULL,
+    entry_id TEXT NOT NULL,
+    drive TEXT NOT NULL,
+    content_id TEXT NOT NULL,
+    revision TEXT NOT NULL,
+    at_ms INTEGER NOT NULL,
+    last_used_ms INTEGER,
+    synced_at_ms INTEGER,
+    local_origin INTEGER NOT NULL DEFAULT 0,
+    pinned INTEGER NOT NULL DEFAULT 0,
+    release_at_ms INTEGER,
+    size_bytes INTEGER,
+    fetch_tmp TEXT,
+    fetch_done INTEGER,
+    PRIMARY KEY (server, domain, entry_id)
+);
+CREATE TABLE IF NOT EXISTS pins (
+    server TEXT NOT NULL,
+    domain TEXT NOT NULL,
+    entry_id TEXT NOT NULL,
+    drive TEXT NOT NULL,
+    at_ms INTEGER NOT NULL,
+    PRIMARY KEY (server, domain, entry_id)
+);
+CREATE TABLE IF NOT EXISTS pin_rules (
+    server TEXT NOT NULL,
+    domain TEXT NOT NULL,
+    drive TEXT NOT NULL,
+    ordinal INTEGER NOT NULL,
+    pattern TEXT NOT NULL,
+    PRIMARY KEY (server, domain, drive, ordinal)
+);
+CREATE TABLE IF NOT EXISTS pending (
+    server TEXT NOT NULL,
+    domain TEXT NOT NULL,
+    request_id TEXT NOT NULL,
+    entry_id TEXT,
+    parent_id TEXT,
+    name TEXT,
+    base_revision TEXT,
+    content_id TEXT NOT NULL,
+    uploaded_at_ms INTEGER,
+    outcome TEXT,
+    PRIMARY KEY (server, domain, request_id)
+);
+";
+
+/// One `materialized` row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Row {
+    /// Entry identifier.
+    pub entry_id: String,
+    /// Drive name.
+    pub drive: String,
+    /// Content identifier.
+    pub content_id: String,
+    /// Entry revision.
+    pub revision: String,
+    /// Materialization timestamp in milliseconds.
+    pub at_ms: i64,
+    /// Last-use timestamp in milliseconds.
+    pub last_used_ms: Option<i64>,
+    /// Sync timestamp in milliseconds for locally originated entries.
+    pub synced_at_ms: Option<i64>,
+    /// Whether this entry originated locally on this device.
+    pub local_origin: bool,
+    /// Whether this entry is pinned locally.
+    pub pinned: bool,
+    /// Scheduled release timestamp in milliseconds.
+    pub release_at_ms: Option<i64>,
+    /// Size of the entry content in bytes.
+    pub size_bytes: Option<u64>,
+    /// The temporary file of a fetch in flight (its file name only), or `None`.
+    pub fetch_tmp: Option<String>,
+    /// Number of bytes fetched so far for an in-flight fetch.
+    pub fetch_done: Option<u64>,
+}
+
+/// One `drives` row.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DriveRow {
+    /// Drive name.
+    pub drive: String,
+    /// Local folder path for the drive.
+    pub folder: Option<PathBuf>,
+    /// Release policy setting for the drive.
+    pub release_setting: Option<String>,
+    /// Release time-to-live in milliseconds.
+    pub release_ttl_ms: Option<u64>,
+    /// Sync cursor for the drive.
+    pub cursor: Option<String>,
+    /// Timestamp of the last scheduled run in milliseconds.
+    pub last_scheduled_ms: Option<i64>,
+}
+
+/// One `pending` row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingRow {
+    /// Request identifier.
+    pub request_id: String,
+    /// Target entry identifier, if any.
+    pub entry_id: Option<String>,
+    /// Parent entry identifier, if any.
+    pub parent_id: Option<String>,
+    /// Entry name, if any.
+    pub name: Option<String>,
+    /// Base revision expected for the update, if any.
+    pub base_revision: Option<String>,
+    /// Content identifier being uploaded.
+    pub content_id: String,
+    /// Timestamp when the content was uploaded, in milliseconds.
+    pub uploaded_at_ms: Option<i64>,
+    /// Recorded outcome of the pending operation.
+    pub outcome: Option<String>,
+}
+
+/// Device-local SQLite store scoped to one `(server, domain)`.
+#[derive(Debug)]
+pub struct LocalStore {
+    conn: Mutex<rusqlite::Connection>,
+    server: String,
+    domain: String,
+}
+
+impl LocalStore {
+    /// Open (creating the parent directory and the schema) the store at `path`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilesError::Storage`] if the parent directory cannot be created,
+    /// the database cannot be opened, or schema initialization fails.
+    pub fn open(path: &Path, server: &str, domain: &str) -> Result<Self, FilesError> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| FilesError::Storage(format!("local: {e}")))?;
+            }
+        }
+        let conn = rusqlite::Connection::open(path).map_err(db_err)?;
+        conn.execute_batch(SCHEMA).map_err(db_err)?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+            server: server.to_owned(),
+            domain: domain.to_owned(),
+        })
+    }
+
+    /// The domain this device left, if `mark_left` was called (`meta` key `left`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilesError::Storage`] on SQLite query failure.
+    pub fn left(&self) -> Result<Option<String>, FilesError> {
+        let conn = self.conn();
+        conn.query_row(
+            "SELECT value FROM meta WHERE key = ?1",
+            params![self.left_key()],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(db_err)
+    }
+
+    /// In one transaction: delete this server and domain's rows of `materialized`,
+    /// `pins`, `pin_rules`, and `pending`, and set `meta` key `left` to `domain`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilesError::Storage`] if the transaction fails.
+    pub fn mark_left(&self) -> Result<(), FilesError> {
+        let mut conn = self.conn();
+        let tx = conn.transaction().map_err(db_err)?;
+        tx.execute(
+            "DELETE FROM materialized WHERE server = ?1 AND domain = ?2",
+            params![&self.server, &self.domain],
+        )
+        .map_err(db_err)?;
+        tx.execute(
+            "DELETE FROM pins WHERE server = ?1 AND domain = ?2",
+            params![&self.server, &self.domain],
+        )
+        .map_err(db_err)?;
+        tx.execute(
+            "DELETE FROM pin_rules WHERE server = ?1 AND domain = ?2",
+            params![&self.server, &self.domain],
+        )
+        .map_err(db_err)?;
+        tx.execute(
+            "DELETE FROM pending WHERE server = ?1 AND domain = ?2",
+            params![&self.server, &self.domain],
+        )
+        .map_err(db_err)?;
+        tx.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+            params![self.left_key(), &self.domain],
+        )
+        .map_err(db_err)?;
+        tx.commit().map_err(db_err)
+    }
+
+    /// The `meta` key recording that this server's domain was left.
+    fn left_key(&self) -> String {
+        format!("left:{}:{}", self.server, self.domain)
+    }
+
+    /// Read a single `drives` row for `drive`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilesError::Storage`] on SQLite query failure.
+    pub fn drive(&self, drive: &str) -> Result<Option<DriveRow>, FilesError> {
+        let conn = self.conn();
+        conn.query_row(
+            "SELECT drive, folder, release_setting, release_ttl_ms, cursor, last_scheduled_ms \
+             FROM drives WHERE server = ?1 AND domain = ?2 AND drive = ?3",
+            params![&self.server, &self.domain, drive],
+            map_drive_row,
+        )
+        .optional()
+        .map_err(db_err)
+    }
+
+    /// Every `drives` row for this `(server, domain)`, ordered by `drive`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilesError::Storage`] on SQLite query failure.
+    pub fn drives(&self) -> Result<Vec<DriveRow>, FilesError> {
+        let conn = self.conn();
+        let mut stmt = conn
+            .prepare(
+                "SELECT drive, folder, release_setting, release_ttl_ms, cursor, last_scheduled_ms \
+                 FROM drives WHERE server = ?1 AND domain = ?2 ORDER BY drive",
+            )
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map(params![&self.server, &self.domain], map_drive_row)
+            .map_err(db_err)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(db_err)
+    }
+
+    /// Upsert the `folder` column of the `drives` row for `drive`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilesError::Storage`] if `folder` is not valid UTF-8 or on SQLite failure.
+    pub fn set_folder(&self, drive: &str, folder: &Path) -> Result<(), FilesError> {
+        let folder_str = folder.to_str().ok_or_else(|| {
+            FilesError::Storage("local: folder path is not valid UTF-8".to_owned())
+        })?;
+        let conn = self.conn();
+        conn.execute(
+            "INSERT INTO drives (server, domain, drive, folder) VALUES (?1, ?2, ?3, ?4) \
+             ON CONFLICT(server, domain, drive) DO UPDATE SET folder = excluded.folder",
+            params![&self.server, &self.domain, drive, folder_str],
+        )
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    /// Upsert the `release_setting` column of the `drives` row for `drive`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilesError::Storage`] on SQLite failure.
+    pub fn set_release_setting(
+        &self,
+        drive: &str,
+        setting: Option<&str>,
+    ) -> Result<(), FilesError> {
+        let conn = self.conn();
+        conn.execute(
+            "INSERT INTO drives (server, domain, drive, release_setting) VALUES (?1, ?2, ?3, ?4) \
+             ON CONFLICT(server, domain, drive) \
+             DO UPDATE SET release_setting = excluded.release_setting",
+            params![&self.server, &self.domain, drive, setting],
+        )
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    /// Upsert the `release_ttl_ms` column of the `drives` row for `drive`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilesError::Storage`] if `ttl_ms` exceeds `i64::MAX` or on SQLite failure.
+    pub fn set_release_ttl(&self, drive: &str, ttl_ms: u64) -> Result<(), FilesError> {
+        let ttl_ms = u64_to_i64(ttl_ms)?;
+        let conn = self.conn();
+        conn.execute(
+            "INSERT INTO drives (server, domain, drive, release_ttl_ms) VALUES (?1, ?2, ?3, ?4) \
+             ON CONFLICT(server, domain, drive) \
+             DO UPDATE SET release_ttl_ms = excluded.release_ttl_ms",
+            params![&self.server, &self.domain, drive, ttl_ms],
+        )
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    /// Upsert the `cursor` column of the `drives` row for `drive`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilesError::Storage`] on SQLite failure.
+    pub fn set_cursor(&self, drive: &str, cursor: Option<&str>) -> Result<(), FilesError> {
+        let conn = self.conn();
+        conn.execute(
+            "INSERT INTO drives (server, domain, drive, cursor) VALUES (?1, ?2, ?3, ?4) \
+             ON CONFLICT(server, domain, drive) DO UPDATE SET cursor = excluded.cursor",
+            params![&self.server, &self.domain, drive, cursor],
+        )
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    /// Upsert the `last_scheduled_ms` column of the `drives` row for `drive`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilesError::Storage`] on SQLite failure.
+    pub fn set_last_scheduled(&self, drive: &str, at_ms: i64) -> Result<(), FilesError> {
+        let conn = self.conn();
+        conn.execute(
+            "INSERT INTO drives (server, domain, drive, last_scheduled_ms) VALUES (?1, ?2, ?3, ?4) \
+             ON CONFLICT(server, domain, drive) \
+             DO UPDATE SET last_scheduled_ms = excluded.last_scheduled_ms",
+            params![&self.server, &self.domain, drive, at_ms],
+        )
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    /// Read one `materialized` row by `entry_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilesError::Storage`] on SQLite query failure.
+    pub fn row(&self, entry_id: &str) -> Result<Option<Row>, FilesError> {
+        let conn = self.conn();
+        conn.query_row(
+            "SELECT entry_id, drive, content_id, revision, at_ms, last_used_ms, synced_at_ms, \
+                    local_origin, pinned, release_at_ms, size_bytes, fetch_tmp, fetch_done \
+             FROM materialized WHERE server = ?1 AND domain = ?2 AND entry_id = ?3",
+            params![&self.server, &self.domain, entry_id],
+            map_row,
+        )
+        .optional()
+        .map_err(db_err)
+    }
+
+    /// The drive's `materialized` rows ordered by `entry_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilesError::Storage`] on SQLite query failure.
+    pub fn rows(&self, drive: &str) -> Result<Vec<Row>, FilesError> {
+        let conn = self.conn();
+        let mut stmt = conn
+            .prepare(
+                "SELECT entry_id, drive, content_id, revision, at_ms, last_used_ms, synced_at_ms, \
+                        local_origin, pinned, release_at_ms, size_bytes, fetch_tmp, fetch_done \
+                 FROM materialized WHERE server = ?1 AND domain = ?2 AND drive = ?3 \
+                 ORDER BY entry_id",
+            )
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map(params![&self.server, &self.domain, drive], map_row)
+            .map_err(db_err)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(db_err)
+    }
+
+    /// Insert or replace the whole `materialized` row.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilesError::Storage`] if a `u64` field exceeds `i64::MAX` or on SQLite failure.
+    pub fn upsert(&self, row: &Row) -> Result<(), FilesError> {
+        let size_bytes = opt_u64_to_i64(row.size_bytes)?;
+        let fetch_done = opt_u64_to_i64(row.fetch_done)?;
+        let local_origin = i64::from(row.local_origin);
+        let pinned = i64::from(row.pinned);
+        let conn = self.conn();
+        conn.execute(
+            "INSERT OR REPLACE INTO materialized ( \
+                server, domain, entry_id, drive, content_id, revision, at_ms, \
+                last_used_ms, synced_at_ms, local_origin, pinned, release_at_ms, \
+                size_bytes, fetch_tmp, fetch_done \
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+            params![
+                &self.server,
+                &self.domain,
+                &row.entry_id,
+                &row.drive,
+                &row.content_id,
+                &row.revision,
+                row.at_ms,
+                row.last_used_ms,
+                row.synced_at_ms,
+                local_origin,
+                pinned,
+                row.release_at_ms,
+                size_bytes,
+                &row.fetch_tmp,
+                fetch_done,
+            ],
+        )
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    /// Delete one `materialized` row by `entry_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilesError::Storage`] on SQLite failure.
+    pub fn delete_row(&self, entry_id: &str) -> Result<(), FilesError> {
+        let conn = self.conn();
+        conn.execute(
+            "DELETE FROM materialized WHERE server = ?1 AND domain = ?2 AND entry_id = ?3",
+            params![&self.server, &self.domain, entry_id],
+        )
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    /// Update `fetch_done` for `entry_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilesError::Storage`] if `done` exceeds `i64::MAX` or on SQLite failure.
+    pub fn set_progress(&self, entry_id: &str, done: u64) -> Result<(), FilesError> {
+        let done = u64_to_i64(done)?;
+        let conn = self.conn();
+        conn.execute(
+            "UPDATE materialized SET fetch_done = ?1 \
+             WHERE server = ?2 AND domain = ?3 AND entry_id = ?4",
+            params![done, &self.server, &self.domain, entry_id],
+        )
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    /// Update `last_used_ms` for `entry_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilesError::Storage`] on SQLite failure.
+    pub fn note_use(&self, entry_id: &str, at_ms: i64) -> Result<(), FilesError> {
+        let conn = self.conn();
+        conn.execute(
+            "UPDATE materialized SET last_used_ms = ?1 \
+             WHERE server = ?2 AND domain = ?3 AND entry_id = ?4",
+            params![at_ms, &self.server, &self.domain, entry_id],
+        )
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    /// Set `synced_at_ms` for a `local_origin` row matching `entry_id` and `content_id`
+    /// whose `synced_at_ms` is `NULL`; returns whether a row changed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilesError::Storage`] on SQLite failure.
+    pub fn set_synced(
+        &self,
+        entry_id: &str,
+        content_id: &str,
+        at_ms: i64,
+    ) -> Result<bool, FilesError> {
+        let conn = self.conn();
+        let changed = conn
+            .execute(
+                "UPDATE materialized SET synced_at_ms = ?1 \
+                 WHERE server = ?2 AND domain = ?3 AND entry_id = ?4 AND content_id = ?5 \
+                   AND local_origin = 1 AND synced_at_ms IS NULL",
+                params![at_ms, &self.server, &self.domain, entry_id, content_id],
+            )
+            .map_err(db_err)?;
+        Ok(changed > 0)
+    }
+
+    /// Set `materialized.pinned` for `entry_id` (no-op when absent).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilesError::Storage`] on SQLite failure.
+    pub fn set_entry_pinned(&self, entry_id: &str, pinned: bool) -> Result<(), FilesError> {
+        let pinned = i64::from(pinned);
+        let conn = self.conn();
+        conn.execute(
+            "UPDATE materialized SET pinned = ?1 \
+             WHERE server = ?2 AND domain = ?3 AND entry_id = ?4",
+            params![pinned, &self.server, &self.domain, entry_id],
+        )
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    /// Insert or replace a row in `pins`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilesError::Storage`] on SQLite failure.
+    pub fn pin(&self, drive: &str, entry_id: &str, at_ms: i64) -> Result<(), FilesError> {
+        let conn = self.conn();
+        conn.execute(
+            "INSERT OR REPLACE INTO pins (server, domain, entry_id, drive, at_ms) \
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![&self.server, &self.domain, entry_id, drive, at_ms],
+        )
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    /// Delete a pin for `entry_id`, returning whether one existed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilesError::Storage`] on SQLite failure.
+    pub fn unpin(&self, entry_id: &str) -> Result<bool, FilesError> {
+        let conn = self.conn();
+        let deleted = conn
+            .execute(
+                "DELETE FROM pins WHERE server = ?1 AND domain = ?2 AND entry_id = ?3",
+                params![&self.server, &self.domain, entry_id],
+            )
+            .map_err(db_err)?;
+        Ok(deleted > 0)
+    }
+
+    /// The drive's pinned entry IDs, ordered by `entry_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilesError::Storage`] on SQLite query failure.
+    pub fn pins(&self, drive: &str) -> Result<Vec<String>, FilesError> {
+        let conn = self.conn();
+        let mut stmt = conn
+            .prepare(
+                "SELECT entry_id FROM pins \
+                 WHERE server = ?1 AND domain = ?2 AND drive = ?3 \
+                 ORDER BY entry_id",
+            )
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map(params![&self.server, &self.domain, drive], |r| r.get(0))
+            .map_err(db_err)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(db_err)
+    }
+
+    /// Replace the drive's `pin_rules` (`ordinal` = index) in one transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilesError::Storage`] if an ordinal overflows `i64` or on SQLite failure.
+    pub fn set_pin_rules(&self, drive: &str, rules: &[String]) -> Result<(), FilesError> {
+        let mut conn = self.conn();
+        let tx = conn.transaction().map_err(db_err)?;
+        tx.execute(
+            "DELETE FROM pin_rules WHERE server = ?1 AND domain = ?2 AND drive = ?3",
+            params![&self.server, &self.domain, drive],
+        )
+        .map_err(db_err)?;
+        {
+            let mut stmt = tx
+                .prepare(
+                    "INSERT INTO pin_rules (server, domain, drive, ordinal, pattern) \
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                )
+                .map_err(db_err)?;
+            for (idx, pattern) in rules.iter().enumerate() {
+                let ordinal = usize_to_i64(idx)?;
+                stmt.execute(params![&self.server, &self.domain, drive, ordinal, pattern])
+                    .map_err(db_err)?;
+            }
+        }
+        tx.commit().map_err(db_err)
+    }
+
+    /// The drive's `pin_rules` in `ordinal` order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilesError::Storage`] on SQLite query failure.
+    pub fn pin_rules(&self, drive: &str) -> Result<Vec<String>, FilesError> {
+        let conn = self.conn();
+        let mut stmt = conn
+            .prepare(
+                "SELECT pattern FROM pin_rules \
+                 WHERE server = ?1 AND domain = ?2 AND drive = ?3 \
+                 ORDER BY ordinal",
+            )
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map(params![&self.server, &self.domain, drive], |r| r.get(0))
+            .map_err(db_err)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(db_err)
+    }
+
+    /// Insert or replace a `pending` row.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilesError::Storage`] on SQLite failure.
+    pub fn upsert_pending(&self, row: &PendingRow) -> Result<(), FilesError> {
+        let conn = self.conn();
+        conn.execute(
+            "INSERT OR REPLACE INTO pending ( \
+                server, domain, request_id, entry_id, parent_id, name, \
+                base_revision, content_id, uploaded_at_ms, outcome \
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                &self.server,
+                &self.domain,
+                &row.request_id,
+                &row.entry_id,
+                &row.parent_id,
+                &row.name,
+                &row.base_revision,
+                &row.content_id,
+                row.uploaded_at_ms,
+                &row.outcome,
+            ],
+        )
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    /// All `pending` rows for this `(server, domain)`, ordered by `request_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilesError::Storage`] on SQLite query failure.
+    pub fn pending_rows(&self) -> Result<Vec<PendingRow>, FilesError> {
+        let conn = self.conn();
+        let mut stmt = conn
+            .prepare(
+                "SELECT request_id, entry_id, parent_id, name, base_revision, \
+                        content_id, uploaded_at_ms, outcome \
+                 FROM pending WHERE server = ?1 AND domain = ?2 ORDER BY request_id",
+            )
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map(params![&self.server, &self.domain], map_pending_row)
+            .map_err(db_err)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(db_err)
+    }
+
+    /// Delete one `pending` row by `request_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilesError::Storage`] on SQLite failure.
+    pub fn delete_pending(&self, request_id: &str) -> Result<(), FilesError> {
+        let conn = self.conn();
+        conn.execute(
+            "DELETE FROM pending WHERE server = ?1 AND domain = ?2 AND request_id = ?3",
+            params![&self.server, &self.domain, request_id],
+        )
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    fn conn(&self) -> MutexGuard<'_, rusqlite::Connection> {
+        self.conn.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+fn db_err(e: rusqlite::Error) -> FilesError {
+    FilesError::Storage(format!("local: {e}"))
+}
+
+fn u64_to_i64(value: u64) -> Result<i64, FilesError> {
+    i64::try_from(value).map_err(|e| FilesError::Storage(format!("local: {e}")))
+}
+
+fn opt_u64_to_i64(value: Option<u64>) -> Result<Option<i64>, FilesError> {
+    value.map(u64_to_i64).transpose()
+}
+
+fn opt_i64_to_u64(value: Option<i64>) -> Option<u64> {
+    value.and_then(|v| u64::try_from(v).ok())
+}
+
+fn usize_to_i64(value: usize) -> Result<i64, FilesError> {
+    i64::try_from(value).map_err(|e| FilesError::Storage(format!("local: {e}")))
+}
+
+fn map_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {
+    let local_origin: i64 = r.get(7)?;
+    let pinned: i64 = r.get(8)?;
+    let size_bytes: Option<i64> = r.get(10)?;
+    let fetch_done: Option<i64> = r.get(12)?;
+    Ok(Row {
+        entry_id: r.get(0)?,
+        drive: r.get(1)?,
+        content_id: r.get(2)?,
+        revision: r.get(3)?,
+        at_ms: r.get(4)?,
+        last_used_ms: r.get(5)?,
+        synced_at_ms: r.get(6)?,
+        local_origin: local_origin != 0,
+        pinned: pinned != 0,
+        release_at_ms: r.get(9)?,
+        size_bytes: opt_i64_to_u64(size_bytes),
+        fetch_tmp: r.get(11)?,
+        fetch_done: opt_i64_to_u64(fetch_done),
+    })
+}
+
+fn map_drive_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<DriveRow> {
+    let folder: Option<String> = r.get(1)?;
+    let release_ttl_ms: Option<i64> = r.get(3)?;
+    Ok(DriveRow {
+        drive: r.get(0)?,
+        folder: folder.map(PathBuf::from),
+        release_setting: r.get(2)?,
+        release_ttl_ms: opt_i64_to_u64(release_ttl_ms),
+        cursor: r.get(4)?,
+        last_scheduled_ms: r.get(5)?,
+    })
+}
+
+fn map_pending_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<PendingRow> {
+    Ok(PendingRow {
+        request_id: r.get(0)?,
+        entry_id: r.get(1)?,
+        parent_id: r.get(2)?,
+        name: r.get(3)?,
+        base_revision: r.get(4)?,
+        content_id: r.get(5)?,
+        uploaded_at_ms: r.get(6)?,
+        outcome: r.get(7)?,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use tempfile::TempDir;
+
+    use super::{LocalStore, PendingRow, Row};
+
+    fn sample_row(entry_id: &str, drive: &str) -> Row {
+        Row {
+            entry_id: entry_id.to_owned(),
+            drive: drive.to_owned(),
+            content_id: format!("cid-{entry_id}"),
+            revision: "rev-1".to_owned(),
+            at_ms: 1_000,
+            last_used_ms: Some(1_500),
+            synced_at_ms: None,
+            local_origin: true,
+            pinned: true,
+            release_at_ms: Some(2_000),
+            size_bytes: Some(4_096),
+            fetch_tmp: Some("fetch.tmp".to_owned()),
+            fetch_done: Some(1_024),
+        }
+    }
+
+    #[test]
+    fn row_round_trips_through_upsert_row_and_rows() {
+        let dir = TempDir::new().expect("local store");
+        let db = dir.path().join("nested").join("local.sqlite");
+        let store = LocalStore::open(&db, "https://srv.example", "dom-a").expect("local store");
+
+        let row_b = sample_row("entry-b", "docs");
+        let row_a = Row {
+            entry_id: "entry-a".to_owned(),
+            drive: "docs".to_owned(),
+            content_id: "cid-a".to_owned(),
+            revision: "rev-2".to_owned(),
+            at_ms: 500,
+            last_used_ms: None,
+            synced_at_ms: Some(700),
+            local_origin: false,
+            pinned: false,
+            release_at_ms: None,
+            size_bytes: None,
+            fetch_tmp: None,
+            fetch_done: None,
+        };
+        let other_drive = sample_row("entry-c", "photos");
+
+        store.upsert(&row_b).expect("local store");
+        store.upsert(&row_a).expect("local store");
+        store.upsert(&other_drive).expect("local store");
+
+        assert_eq!(
+            store.row("entry-b").expect("local store"),
+            Some(row_b.clone())
+        );
+        assert_eq!(
+            store.row("entry-a").expect("local store"),
+            Some(row_a.clone())
+        );
+        assert_eq!(store.row("missing").expect("local store"), None);
+        assert_eq!(store.rows("docs").expect("local store"), vec![row_a, row_b]);
+        assert_eq!(
+            store.rows("photos").expect("local store"),
+            vec![other_drive]
+        );
+    }
+
+    #[test]
+    fn mark_left_empties_own_domain_and_keeps_other_domain() {
+        let dir = TempDir::new().expect("local store");
+        let db = dir.path().join("shared.sqlite");
+        let store_a = LocalStore::open(&db, "https://srv.example", "dom-a").expect("local store");
+        let store_b = LocalStore::open(&db, "https://srv.example", "dom-b").expect("local store");
+
+        let pending_a = PendingRow {
+            request_id: "req-1".to_owned(),
+            entry_id: Some("e-1".to_owned()),
+            parent_id: None,
+            name: Some("file.txt".to_owned()),
+            base_revision: Some("rev-0".to_owned()),
+            content_id: "cid-1".to_owned(),
+            uploaded_at_ms: Some(3_000),
+            outcome: None,
+        };
+        let pending_b = PendingRow {
+            request_id: "req-1".to_owned(),
+            entry_id: Some("e-2".to_owned()),
+            parent_id: None,
+            name: Some("keep.txt".to_owned()),
+            base_revision: None,
+            content_id: "cid-2".to_owned(),
+            uploaded_at_ms: None,
+            outcome: Some("queued".to_owned()),
+        };
+
+        store_a
+            .upsert(&sample_row("e-1", "work"))
+            .expect("local store");
+        store_a.pin("work", "e-1", 10).expect("local store");
+        store_a
+            .set_pin_rules("work", &["*.pdf".to_owned()])
+            .expect("local store");
+        store_a.upsert_pending(&pending_a).expect("local store");
+
+        store_b
+            .upsert(&sample_row("e-2", "work"))
+            .expect("local store");
+        store_b.pin("work", "e-2", 20).expect("local store");
+        store_b
+            .set_pin_rules("work", &["*.md".to_owned()])
+            .expect("local store");
+        store_b.upsert_pending(&pending_b).expect("local store");
+
+        assert_eq!(store_a.left().expect("local store"), None);
+        store_a.mark_left().expect("local store");
+
+        assert_eq!(
+            store_a.left().expect("local store").as_deref(),
+            Some("dom-a")
+        );
+        assert!(store_a.rows("work").expect("local store").is_empty());
+        assert!(store_a.pins("work").expect("local store").is_empty());
+        assert!(store_a.pin_rules("work").expect("local store").is_empty());
+        assert!(store_a.pending_rows().expect("local store").is_empty());
+
+        assert_eq!(store_b.rows("work").expect("local store").len(), 1);
+        assert_eq!(
+            store_b.pins("work").expect("local store"),
+            vec!["e-2".to_owned()]
+        );
+        assert_eq!(
+            store_b.pin_rules("work").expect("local store"),
+            vec!["*.md".to_owned()]
+        );
+        assert_eq!(
+            store_b.pending_rows().expect("local store"),
+            vec![pending_b]
+        );
+        // Leaving one domain says nothing of another held in the same file.
+        assert_eq!(store_b.left().expect("local store"), None);
+    }
+
+    #[test]
+    fn set_synced_updates_only_unsynced_local_origin_matching_content_id() {
+        let dir = TempDir::new().expect("local store");
+        let db = dir.path().join("sync.sqlite");
+        let store = LocalStore::open(&db, "https://srv.example", "dom-a").expect("local store");
+
+        let mut remote = sample_row("remote-entry", "work");
+        remote.local_origin = false;
+        remote.synced_at_ms = None;
+        store.upsert(&remote).expect("local store");
+
+        let mut local = sample_row("local-entry", "work");
+        local.local_origin = true;
+        local.content_id = "cid-expected".to_owned();
+        local.synced_at_ms = None;
+        store.upsert(&local).expect("local store");
+
+        assert!(!store
+            .set_synced("remote-entry", &remote.content_id, 5_000)
+            .expect("local store"));
+        assert_eq!(
+            store
+                .row("remote-entry")
+                .expect("local store")
+                .expect("local store")
+                .synced_at_ms,
+            None
+        );
+
+        assert!(!store
+            .set_synced("local-entry", "cid-different", 5_000)
+            .expect("local store"));
+        assert_eq!(
+            store
+                .row("local-entry")
+                .expect("local store")
+                .expect("local store")
+                .synced_at_ms,
+            None
+        );
+
+        assert!(store
+            .set_synced("local-entry", "cid-expected", 5_000)
+            .expect("local store"));
+        assert_eq!(
+            store
+                .row("local-entry")
+                .expect("local store")
+                .expect("local store")
+                .synced_at_ms,
+            Some(5_000)
+        );
+
+        assert!(!store
+            .set_synced("local-entry", "cid-expected", 6_000)
+            .expect("local store"));
+        assert_eq!(
+            store
+                .row("local-entry")
+                .expect("local store")
+                .expect("local store")
+                .synced_at_ms,
+            Some(5_000)
+        );
+    }
+}

@@ -7,11 +7,29 @@
  * after `filesReadonlyGet` brings the bytes down.
  */
 
-import { ChevronLeft, Lock, X } from "lucide-react";
+import { open as openFolder } from "@tauri-apps/plugin-dialog";
+import { ChevronLeft, FolderOpen, Library, Lock, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
+import {
+  DriveCard,
+  EntryTags,
+  FileActions,
+  LocalStateMark,
+  PinButton,
+} from "@/components/files/local-state";
 import { Button } from "@/components/ui/button";
 import { logFailure } from "@/lib/failure";
-import { filesReadonlyGet, filesReadonlyList, filesReadonlyRoots } from "@/lib/ipc/client";
+import {
+  filesDehydrate,
+  filesMaterialize,
+  filesPin,
+  filesReadonlyGet,
+  filesReadonlyList,
+  filesReadonlyRoots,
+  filesReleaseNow,
+  filesSetFolder,
+  filesUnpin,
+} from "@/lib/ipc/client";
 import type { ReadOnlyEntryVm } from "@/lib/ipc/gen/ReadOnlyEntryVm";
 import type { ReadOnlyListingVm } from "@/lib/ipc/gen/ReadOnlyListingVm";
 import type { ReadOnlyRootVm } from "@/lib/ipc/gen/ReadOnlyRootVm";
@@ -23,6 +41,8 @@ export const READ_ONLY_ROOTS_SLOT = "files-read-only-roots";
 export const READ_ONLY_ROW_TESTID = "files-read-only-row";
 export const READ_ONLY_UP_LABEL = "Up one folder";
 export const READ_ONLY_CLOSE_LABEL = "Close file";
+/** Choose where a drive's pinned and downloaded files live on this device (119.1). */
+export const CHOOSE_FOLDER_LABEL = "Choose a folder on this device";
 export const READ_ONLY_OPENING_SENTENCE = "Bringing the file to this device…";
 export const READ_ONLY_EMPTY_SENTENCE = "This folder is empty.";
 
@@ -173,6 +193,10 @@ export function ReadOnlyRootBrowser({
   const [opening, setOpening] = useState<string | null>(null);
   const [open, setOpen] = useState<ReadOnlyEntryVm | null>(null);
   const listTokenRef = useRef(0);
+  // A device-local action in flight (pin, download, release); the listing is
+  // read again when it settles (119.1).
+  const [busy, setBusy] = useState(false);
+  const [reload, setReload] = useState(0);
   const openTokenRef = useRef(0);
   // The control pressed unmounts on each step, so focus is moved to the target the design
   // record names (UX-DR-E118-1) once it is on screen, never left to fall to the document.
@@ -195,6 +219,7 @@ export function ReadOnlyRootBrowser({
     target.focus();
   });
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `reload` asks for the same folder again after an action.
   useEffect(() => {
     const token = ++listTokenRef.current;
     setNotice(null);
@@ -212,7 +237,27 @@ export function ReadOnlyRootBrowser({
     return () => {
       listTokenRef.current += 1;
     };
-  }, [root.domain, root.drive, path]);
+  }, [root.domain, root.drive, path, reload]);
+
+  async function act(what: string, call: () => Promise<unknown>): Promise<void> {
+    setBusy(true);
+    setNotice(null);
+    try {
+      await call();
+    } catch (raw: unknown) {
+      logFailure(what)(raw);
+      setNotice(syncErrorMessage(raw));
+    } finally {
+      setBusy(false);
+      setReload((n) => n + 1);
+    }
+  }
+
+  async function chooseFolder(): Promise<void> {
+    const picked = await openFolder({ directory: true, multiple: false });
+    if (typeof picked !== "string") return;
+    await act("files.setFolder", () => filesSetFolder(root.domain, root.drive, picked));
+  }
 
   useEffect(() => {
     return () => {
@@ -243,6 +288,34 @@ export function ReadOnlyRootBrowser({
   return (
     <section aria-label={root.label} className="flex min-h-0 flex-1 flex-col gap-2">
       <ReadOnlyRootSummary root={root} titled={titled} />
+      {listing !== null && (
+        <DriveCard
+          card={listing.card}
+          busy={busy}
+          onReleaseNow={() => void act("files.releaseNow", () => filesReleaseNow(root.domain))}
+        />
+      )}
+      {listing !== null && listing.card.folder === null && listing.card.error === null && (
+        <div className="px-3">
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            className="min-h-11"
+            disabled={busy}
+            onClick={() => void chooseFolder()}
+          >
+            <FolderOpen className="size-4" aria-hidden="true" />
+            {CHOOSE_FOLDER_LABEL}
+          </Button>
+        </div>
+      )}
+      {listing?.collection != null && (
+        <p className="flex items-center gap-1 px-3 text-sm text-muted-foreground">
+          <Library className="size-4" aria-hidden="true" />
+          {`Collection: ${listing.collection}`}
+        </p>
+      )}
       {notice !== null && (
         <p role="alert" className="px-3 py-2 text-sm text-destructive">
           {notice}
@@ -303,7 +376,7 @@ export function ReadOnlyRootBrowser({
               {listing.entries.map((entry) => {
                 const Icon = iconForKind(entry.kind);
                 return (
-                  <li key={entry.id}>
+                  <li key={entry.id} className="flex flex-wrap items-center gap-1 pr-3">
                     <button
                       ref={(node) => {
                         if (node === null) rowRefs.current.delete(entry.path);
@@ -311,7 +384,7 @@ export function ReadOnlyRootBrowser({
                       }}
                       type="button"
                       data-testid={`${READ_ONLY_ROW_TESTID}-${entry.id}`}
-                      className="flex min-h-11 w-full items-center gap-2 px-3 py-2 text-sm"
+                      className="flex min-h-11 min-w-0 flex-1 items-center gap-2 px-3 py-2 text-sm"
                       onClick={() => {
                         if (entry.kind === "folder") {
                           openTokenRef.current += 1;
@@ -326,6 +399,40 @@ export function ReadOnlyRootBrowser({
                       <Icon className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
                       <span className="truncate">{entry.name}</span>
                     </button>
+                    {/* A folder holds no bytes: only its pin and what is still arriving show. */}
+                    {(entry.kind !== "folder" || entry.local.pinned !== "none") && (
+                      <LocalStateMark local={entry.local} folder={entry.kind === "folder"} />
+                    )}
+                    <EntryTags node={entry.node} tags={entry.tags} />
+                    {entry.kind === "folder" ? (
+                      <PinButton
+                        pinned={entry.local.pinned}
+                        busy={busy}
+                        onPin={() =>
+                          void act("files.pin", () => filesPin(root.domain, root.drive, entry.path))
+                        }
+                        onUnpin={() =>
+                          void act("files.unpin", () =>
+                            filesUnpin(root.domain, root.drive, entry.path),
+                          )
+                        }
+                      />
+                    ) : (
+                      <FileActions
+                        local={entry.local}
+                        busy={busy}
+                        onDownload={() =>
+                          void act("files.materialize", () =>
+                            filesMaterialize(root.domain, root.drive, entry.path),
+                          )
+                        }
+                        onRelease={() =>
+                          void act("files.dehydrate", () =>
+                            filesDehydrate(root.domain, root.drive, entry.path),
+                          )
+                        }
+                      />
+                    )}
                   </li>
                 );
               })}

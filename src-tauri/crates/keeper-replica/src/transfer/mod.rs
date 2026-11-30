@@ -241,4 +241,14 @@ impl ScopedFileTransfer for StoreTransfer {
     ) -> Result<Downloaded, ReplicaError> {
         download::run(self, content_id, Some(reference), size, dest, progress)
     }
+
+    fn prove_held(
+        &self,
+        content_id: &str,
+        reference: DownloadReference<'_>,
+    ) -> Result<(), ReplicaError> {
+        self.grants
+            .grant_download(content_id, Some(reference))
+            .map(|_| ())
+    }
 }

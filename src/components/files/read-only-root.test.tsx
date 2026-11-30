@@ -1,6 +1,8 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { DOWNLOAD_LABEL, LOCAL_VIRTUAL_TEXT, PIN_LABEL } from "@/components/files/local-state";
 import {
+  CHOOSE_FOLDER_LABEL,
   READ_ONLY_BADGE,
   READ_ONLY_CLOSE_LABEL,
   READ_ONLY_ROW_TESTID,
@@ -10,6 +12,8 @@ import {
   readOnlyAsOfText,
 } from "@/components/files/read-only-root";
 import type { ReadOnlyEntryVm, ReadOnlyListingVm, ReadOnlyRootVm } from "@/lib/ipc/client";
+import type { DriveCardVm } from "@/lib/ipc/gen/DriveCardVm";
+import type { LocalState } from "@/lib/ipc/gen/LocalState";
 
 const REASON =
   "This drive is a read-only copy of its git repository. " +
@@ -21,6 +25,28 @@ const FAILED =
 
 const AS_OF_MS = 1_764_000_000_000;
 
+const VIRTUAL_LOCAL: LocalState = {
+  state: { kind: "virtual" },
+  pinned: "none",
+  releaseAtMs: null,
+  arriving: false,
+};
+
+function card(domain: string, drive: string): DriveCardVm {
+  return {
+    domain,
+    drive,
+    folder: null,
+    mode: null,
+    modeSentence: null,
+    materialized: 0,
+    materializedBytes: 0,
+    pinned: 0,
+    warning: null,
+    error: null,
+  };
+}
+
 const TREE: Record<string, ReadOnlyEntryVm[]> = {
   "": [
     {
@@ -31,6 +57,9 @@ const TREE: Record<string, ReadOnlyEntryVm[]> = {
       size: null,
       mediaType: null,
       mtimeMs: null,
+      local: VIRTUAL_LOCAL,
+      node: null,
+      tags: [],
     },
     {
       id: "e-notes",
@@ -40,6 +69,9 @@ const TREE: Record<string, ReadOnlyEntryVm[]> = {
       size: null,
       mediaType: "text/plain",
       mtimeMs: null,
+      local: VIRTUAL_LOCAL,
+      node: null,
+      tags: [],
     },
   ],
   Photos: [
@@ -51,6 +83,9 @@ const TREE: Record<string, ReadOnlyEntryVm[]> = {
       size: null,
       mediaType: "image/jpeg",
       mtimeMs: null,
+      local: VIRTUAL_LOCAL,
+      node: null,
+      tags: [],
     },
   ],
 };
@@ -80,6 +115,9 @@ function makeListing(domain: string, drive: string, path: string): ReadOnlyListi
       writable: false,
       reason: REASON,
     },
+    folderLocal: VIRTUAL_LOCAL,
+    collection: null,
+    card: card(domain, drive),
   };
 }
 
@@ -89,6 +127,7 @@ const filesReadonlyList = vi.fn(
     makeListing(domain, drive, path),
 );
 const filesReadonlyGet = vi.fn(async (_domain: string, _entryId: string): Promise<void> => {});
+const filesPin = vi.fn(async (_domain: string, _drive: string, _path: string): Promise<void> => {});
 
 vi.mock("@/lib/ipc/client", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/ipc/client")>();
@@ -97,6 +136,7 @@ vi.mock("@/lib/ipc/client", async (importOriginal) => {
     filesReadonlyRoots: () => filesReadonlyRoots(),
     filesReadonlyList: (d: string, r: string, p: string) => filesReadonlyList(d, r, p),
     filesReadonlyGet: (d: string, e: string) => filesReadonlyGet(d, e),
+    filesPin: (d: string, r: string, p: string) => filesPin(d, r, p),
   };
 });
 
@@ -191,13 +231,35 @@ describe("118.4 — the read-only root (AC5, AC3)", () => {
         roots={[root({ asOfMs: AS_OF_MS, state: "current", sentence: null })]}
       />,
     );
+    // 119.1's controls act on this device only (a folder here, a pin, a
+    // download); none of them writes the drive.
+    const local = [CHOOSE_FOLDER_LABEL, PIN_LABEL, DOWNLOAD_LABEL];
 
     const photosRow = await screen.findByTestId(`${READ_ONLY_ROW_TESTID}-e-photos`);
-    assertNoWriteControls(["Photos", "notes.txt", READ_ONLY_UP_LABEL, READ_ONLY_CLOSE_LABEL]);
+    assertNoWriteControls([
+      "Photos",
+      "notes.txt",
+      READ_ONLY_UP_LABEL,
+      READ_ONLY_CLOSE_LABEL,
+      ...local,
+    ]);
 
     fireEvent.click(photosRow);
     await screen.findByTestId(`${READ_ONLY_ROW_TESTID}-e-beach`);
-    assertNoWriteControls(["beach.jpg", READ_ONLY_UP_LABEL, READ_ONLY_CLOSE_LABEL]);
+    assertNoWriteControls(["beach.jpg", READ_ONLY_UP_LABEL, READ_ONLY_CLOSE_LABEL, ...local]);
+  });
+
+  it("shows each file's state on this device and pins a folder (119.1)", async () => {
+    render(
+      <ReadOnlyRootBrowser root={root({ asOfMs: AS_OF_MS, state: "current", sentence: null })} />,
+    );
+    const notesRow = await screen.findByTestId(`${READ_ONLY_ROW_TESTID}-e-notes`);
+    const row = notesRow.closest("li");
+    expect(row).not.toBeNull();
+    expect(within(row as HTMLElement).getByText(LOCAL_VIRTUAL_TEXT)).toBeTruthy();
+    const photos = screen.getByTestId(`${READ_ONLY_ROW_TESTID}-e-photos`).closest("li");
+    fireEvent.click(within(photos as HTMLElement).getByRole("button", { name: PIN_LABEL }));
+    await waitFor(() => expect(filesPin).toHaveBeenCalledWith("tgdrive", "tgdrive", "Photos"));
   });
 
   it("browses a folder and back, from Rust's paths", async () => {

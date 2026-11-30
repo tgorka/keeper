@@ -189,7 +189,7 @@ fn the_listing_json_shape_is_pinned() {
     let top = value.as_object().expect("listing object");
     let mut top_keys: Vec<&str> = top.keys().map(String::as_str).collect();
     top_keys.sort_unstable();
-    assert_eq!(top_keys, vec!["at", "entries", "folder"]);
+    assert_eq!(top_keys, vec!["at", "collection", "entries", "folder"]);
     assert_eq!(
         value["at"],
         json!({ "server": SERVER_URL, "domain": DOMAIN })
@@ -206,14 +206,17 @@ fn the_listing_json_shape_is_pinned() {
             "drive",
             "id",
             "kind",
+            "local",
             "media_type",
             "mode",
             "mtime_ms",
             "name",
+            "node",
             "parent_id",
             "path",
             "revision",
             "size",
+            "tags",
         ]
     );
     assert!(!entry_obj.contains_key("facts"));

@@ -32,6 +32,8 @@ keeper-replica = { path = "../keeper-replica" }
 keeper-files = { path = "../keeper-files" }
 # The jobs view (story 122.4): its view model and the domains' queues.
 keeper-jobs = { path = "../keeper-jobs" }
+# The device-local state vocabulary of a drive's files (119.1).
+keeper-files-api = { path = "../keeper-files-api" }
 keeper-ports = { path = "../keeper-ports" }
 # The organisation's model set, hydrated from the general domain (story 121.3).
 keeper-settings = { path = "../keeper-settings" }
