@@ -83,7 +83,19 @@ fn open_device(world: &World, replica: Arc<FilesReplica>, actor: &str, client: &
         replica.subscribe(unit).expect("subscribe unit");
     }
     replica.pull();
+    let files = files_over(world, &replica, dir.path());
+    files.subscribe_drives().expect("subscribe drives");
+    replica.pull();
 
+    Device {
+        replica,
+        files,
+        dir,
+    }
+}
+
+/// `Files` over `replica`, its state under `dir`, fetching from the world's store.
+fn files_over(world: &World, replica: &Arc<FilesReplica>, dir: &Path) -> Files {
     let slot = StoreSlot::default();
     slot.set(
         announced_store(
@@ -102,24 +114,35 @@ fn open_device(world: &World, replica: Arc<FilesReplica>, actor: &str, client: &
         )
         .expect("http grants"),
     );
-    let mut config = TransferConfig::contract(dir.path().join("plans"));
+    let mut config = TransferConfig::contract(dir.join("plans"));
     config.threshold = PART_BYTES;
     config.part_bytes = PART_BYTES;
     let transfer: Arc<dyn ScopedFileTransfer> = Arc::new(
         StoreTransfer::new(grants, &world.store.base_url(), slot, config).expect("store transfer"),
     );
 
-    let files = Files::new(
+    Files::new(
         SERVER_URL,
         replica.source(DOMAIN),
         Some(transfer),
-        &Layout::under(dir.path()),
+        &Layout::under(dir),
     )
     .expect("open files")
-    .with_receipt_wait(Duration::from_millis(500));
-    files.subscribe_drives().expect("subscribe drives");
-    replica.pull();
+    .with_receipt_wait(Duration::from_millis(500))
+}
 
+/// A device as `run` opens it on a fresh state: the units `open` asks for
+/// are held, nothing is pulled yet, and rounds run as the replica's owner
+/// thread runs them ([`FilesReplica::step_rounds`]).
+fn fresh_device(world: &World, caller: Caller, client: &str) -> Device {
+    let actor = caller.actor_id().to_owned();
+    let replica = FilesReplica::with_caller(Arc::clone(&world.server), caller, client);
+    for unit in keeper_files::units(DOMAIN, &actor, client) {
+        replica.subscribe(unit).expect("subscribe unit");
+    }
+    replica.step_rounds();
+    let dir = TempDir::new().expect("tempdir");
+    let files = files_over(world, &replica, dir.path());
     Device {
         replica,
         files,
@@ -958,4 +981,129 @@ fn cli_reads_advance_last_used_ms_and_postpone_release() {
         );
         assert!(!here.exists(), "{verb} file should be released");
     }
+}
+
+/// A personal domain as 121.2 leaves it: the reserved logs drive, with an
+/// event on a logs page, beside drive `main` holding `hello.md`. Returns
+/// the domain's own person and `hello.md`'s bytes.
+fn personal_domain(world: &World) -> (Caller, Vec<u8>) {
+    world.server.set_role("me", Role::Owner);
+    let me = Caller::Person {
+        actor_id: "me".to_owned(),
+        role: Role::Owner,
+        domain_person: true,
+    };
+    let logs = world
+        .server
+        .admin_create_drive(keeper_files_api::RESERVED_DRIVE);
+    let bundle = b"a log bundle".to_vec();
+    let bundle_id = world.store.seed(&bundle);
+    world
+        .server
+        .apply(
+            &me,
+            "me.0",
+            "files.put",
+            json!({
+                "version": 1,
+                "request_id": "01JZZZZZZZZZZZZZZZZZZZZZ01",
+                "context_id": null,
+                "payload": { "operation": {
+                    "op": "create",
+                    "id": "01JZZZZZZZZZZZZZZZZZZZZZ02",
+                    "kind": "file",
+                    "parent_id": logs,
+                    "name": "bundle.tar",
+                    "content_id": bundle_id,
+                    "size": bundle.len(),
+                }},
+            }),
+        )
+        .expect("the domain's person writes the logs drive");
+    assert!(
+        world
+            .server
+            .events()
+            .iter()
+            .any(|(event, _)| keeper_files_api::ids::is_logs_page(&event.page_key)),
+        "the logs drive's event sits on a logs page"
+    );
+    let main = world.server.create_drive("me", "main");
+    let body = b"main's own file".to_vec();
+    let cid = world.store.seed(&body);
+    world.server.create_file(
+        "me",
+        &main,
+        "hello.md",
+        &cid,
+        u64::try_from(body.len()).expect("size"),
+    );
+    (me, body)
+}
+
+/// Finding F2: in a domain holding `.keeper-logs`, which sorts before
+/// `main`, a fresh state's first `ls --drive main` and `get` answered
+/// `not found: drive main` — `settle` stopped at the round that pulled the
+/// logs drive, before `main`'s. They find `main` on the first run.
+#[test]
+fn first_run_on_a_fresh_state_finds_every_drive_beside_the_logs_drive() {
+    let world = World::new();
+    let (me, body) = personal_domain(&world);
+    let device = fresh_device(&world, me, "me.1");
+
+    settle(
+        &device.replica.source(DOMAIN),
+        &device.files,
+        Duration::from_secs(5),
+    );
+
+    let listed = answer(&device.files, &command(&["ls", "--drive", "main"]))
+        .unwrap_or_else(|refused| panic!("first ls --drive main: {refused}"));
+    assert_eq!(listed["entries"][0]["name"], "hello.md", "{listed}");
+    let out = device.dir.path().join("hello.out");
+    answer(
+        &device.files,
+        &command(&[
+            "get",
+            "--drive",
+            "main",
+            "hello.md",
+            "--out",
+            out.to_str().expect("utf-8"),
+        ]),
+    )
+    .unwrap_or_else(|refused| panic!("first get --drive main hello.md: {refused}"));
+    assert_eq!(fs::read(&out).expect("got"), body);
+}
+
+/// A member who does not read the logs drive: the server revokes its unit,
+/// which is never pulled. `settle` takes the revoked unit as settled, so it
+/// neither waits out its limit for it nor stops before `main` arrives.
+#[test]
+fn settle_takes_a_revoked_drive_as_settled_and_still_waits_for_the_rest() {
+    let world = World::new();
+    personal_domain(&world);
+    let ed = Caller::Person {
+        actor_id: "ed".to_owned(),
+        role: Role::Editor,
+        domain_person: false,
+    };
+    let device = fresh_device(&world, ed, "ed.1");
+    device.replica.revoke(keeper_ports::Unit::of(
+        keeper_files::DRIVE_VARIABLE,
+        &keeper_files_api::ids::drive_key(DOMAIN, keeper_files_api::RESERVED_DRIVE),
+    ));
+
+    let limit = Duration::from_secs(5);
+    let started = std::time::Instant::now();
+    settle(&device.replica.source(DOMAIN), &device.files, limit);
+    let took = started.elapsed();
+
+    assert!(
+        took < limit / 5,
+        "settle waited {took:?} of its {limit:?} for a revoked drive"
+    );
+    let listed = answer(&device.files, &command(&["ls", "--drive", "main"]))
+        .unwrap_or_else(|refused| panic!("first ls --drive main: {refused}"));
+    assert_eq!(listed["entries"][0]["name"], "hello.md", "{listed}");
 }

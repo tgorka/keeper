@@ -3,7 +3,7 @@
 //! [`Replica::query`] runs real SQL over an in-memory SQLite holding the
 //! replicated `files_*` tables.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -969,6 +969,14 @@ pub struct FilesReplica {
     online: AtomicBool,
     requests: AtomicUsize,
     units: Mutex<Vec<Unit>>,
+    windows: Mutex<Vec<(WindowBase, Vec<String>)>>,
+    /// `Some` once [`FilesReplica::step_rounds`] is called: the rounds
+    /// asked for and not run yet, each over the units held when it was asked.
+    rounds: Mutex<Option<VecDeque<Vec<Unit>>>>,
+    /// The scopes of the units the last round pulled.
+    pulled: Mutex<BTreeSet<BTreeMap<String, String>>>,
+    /// The scopes of the units the server refuses ([`FilesReplica::revoke`]).
+    revoked: Mutex<BTreeSet<BTreeMap<String, String>>>,
     db: Mutex<rusqlite::Connection>,
     state: watch::Sender<ReplicaState>,
 }
@@ -1018,6 +1026,10 @@ impl FilesReplica {
             online: AtomicBool::new(true),
             requests: AtomicUsize::new(0),
             units: Mutex::new(Vec::new()),
+            windows: Mutex::new(Vec::new()),
+            rounds: Mutex::new(None),
+            pulled: Mutex::new(BTreeSet::new()),
+            revoked: Mutex::new(BTreeSet::new()),
             db: Mutex::new(conn),
             state,
         })
@@ -1053,11 +1065,84 @@ impl FilesReplica {
         }
     }
 
+    /// From now on, rounds run as Syncular's owner thread runs them, not
+    /// when asked: each `subscribe`, `set_window` and `sync_now` asks for a
+    /// round over the units held at that moment, and each look at
+    /// [`Replica::state`] runs the oldest round asked for, if any, before
+    /// answering. A caller that looks at the state between two of its own
+    /// subscriptions thus sees the first round land while the second waits,
+    /// as it does against the owner thread.
+    pub fn step_rounds(&self) {
+        *self.rounds.lock().unwrap_or_else(PoisonError::into_inner) = Some(VecDeque::new());
+    }
+
+    /// The server refuses `unit` from now on: no round pulls it, and a window
+    /// holding its value names it revoked ([`Replica::revoked_units`]).
+    pub fn revoke(&self, unit: Unit) {
+        self.revoked
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(unit.scopes);
+    }
+
+    /// The units held: those subscribed, then each window's not among them.
+    fn held(&self) -> Vec<Unit> {
+        let mut held = self
+            .units
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let windows = self.windows.lock().unwrap_or_else(PoisonError::into_inner);
+        for (base, values) in windows.iter() {
+            for value in values {
+                let unit = base.unit(value);
+                if !held.contains(&unit) {
+                    held.push(unit);
+                }
+            }
+        }
+        held
+    }
+
+    /// Asks for a round when rounds are stepped; whether they are.
+    fn ask_round(&self) -> bool {
+        let mut rounds = self.rounds.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(rounds) = rounds.as_mut() else {
+            return false;
+        };
+        rounds.push_back(self.held());
+        true
+    }
+
+    /// The values `base`'s window holds, sorted.
+    fn window_values(&self, base: &WindowBase) -> Vec<String> {
+        self.windows
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .find(|(held, _)| held == base)
+            .map(|(_, values)| values.clone())
+            .unwrap_or_default()
+    }
+
     /// Pulls subscribed rows from the server now if online.
     pub fn pull(&self) {
+        self.pull_units(&self.held());
+    }
+
+    /// One round over `units`, the revoked left out: every replicated table
+    /// is rebuilt from what they cover.
+    fn pull_units(&self, units: &[Unit]) {
         if !self.online.load(Ordering::SeqCst) {
             return;
         }
+        let units: Vec<&Unit> = {
+            let revoked = self.revoked.lock().unwrap_or_else(PoisonError::into_inner);
+            units
+                .iter()
+                .filter(|unit| !revoked.contains(&unit.scopes))
+                .collect()
+        };
 
         let mut drives = BTreeSet::new();
         let mut domains = BTreeSet::new();
@@ -1065,27 +1150,24 @@ impl FilesReplica {
         let mut proposers = BTreeSet::new();
         let mut reviewers = BTreeSet::new();
         let mut graphs = BTreeSet::new();
-        {
-            let units = self.units.lock().unwrap_or_else(PoisonError::into_inner);
-            for unit in units.iter() {
-                if let Some(drive) = unit.scopes.get("files_drive") {
-                    drives.insert(drive.clone());
-                }
-                if let Some(domain) = unit.scopes.get("files_domain") {
-                    domains.insert(domain.clone());
-                }
-                if let Some(client) = unit.scopes.get("files_client") {
-                    clients.insert(client.clone());
-                }
-                if let Some(proposer) = unit.scopes.get("files_proposal") {
-                    proposers.insert(proposer.clone());
-                }
-                if let Some(reviewer) = unit.scopes.get("files_reviewer") {
-                    reviewers.insert(reviewer.clone());
-                }
-                if let Some(graph) = unit.scopes.get("kg_graph") {
-                    graphs.insert(graph.clone());
-                }
+        for unit in &units {
+            if let Some(drive) = unit.scopes.get("files_drive") {
+                drives.insert(drive.clone());
+            }
+            if let Some(domain) = unit.scopes.get("files_domain") {
+                domains.insert(domain.clone());
+            }
+            if let Some(client) = unit.scopes.get("files_client") {
+                clients.insert(client.clone());
+            }
+            if let Some(proposer) = unit.scopes.get("files_proposal") {
+                proposers.insert(proposer.clone());
+            }
+            if let Some(reviewer) = unit.scopes.get("files_reviewer") {
+                reviewers.insert(reviewer.clone());
+            }
+            if let Some(graph) = unit.scopes.get("kg_graph") {
+                graphs.insert(graph.clone());
             }
         }
 
@@ -1205,6 +1287,8 @@ impl FilesReplica {
         insert_proposal_reviewers(&db, &snapshot.proposal_reviewers);
 
         drop(db);
+        *self.pulled.lock().unwrap_or_else(PoisonError::into_inner) =
+            units.iter().map(|unit| unit.scopes.clone()).collect();
         self.state.send_modify(|state| state.rows += 1);
     }
 }
@@ -1381,19 +1465,42 @@ impl Replica for FilesReplica {
     }
 
     fn subscribe(&self, unit: Unit) -> Result<(), ReplicaError> {
-        let mut units = self.units.lock().unwrap_or_else(PoisonError::into_inner);
-        if !units.contains(&unit) {
-            units.push(unit);
+        {
+            let mut units = self.units.lock().unwrap_or_else(PoisonError::into_inner);
+            if !units.contains(&unit) {
+                units.push(unit);
+            }
         }
+        self.ask_round();
         Ok(())
     }
 
-    fn set_window(&self, _: &WindowBase, _: &[String]) -> Result<(), ReplicaError> {
+    fn set_window(&self, base: &WindowBase, units: &[String]) -> Result<(), ReplicaError> {
+        let mut values = units.to_vec();
+        values.sort();
+        values.dedup();
+        {
+            let mut windows = self.windows.lock().unwrap_or_else(PoisonError::into_inner);
+            match windows.iter_mut().find(|(held, _)| held == base) {
+                Some((_, held)) => *held = values,
+                None => windows.push((base.clone(), values)),
+            }
+        }
+        self.ask_round();
         Ok(())
     }
 
-    fn window_state(&self, _: &WindowBase) -> Result<WindowState, ReplicaError> {
-        Ok(WindowState::default())
+    /// A value is pending until a round pulled its unit, as Syncular's
+    /// window oracle answers: a revoked unit is never pulled, so it stays.
+    fn window_state(&self, base: &WindowBase) -> Result<WindowState, ReplicaError> {
+        let units = self.window_values(base);
+        let pulled = self.pulled.lock().unwrap_or_else(PoisonError::into_inner);
+        let pending = units
+            .iter()
+            .filter(|value| !pulled.contains(&base.unit(value).scopes))
+            .cloned()
+            .collect();
+        Ok(WindowState { units, pending })
     }
 
     fn set_presence(&self, _: &str, _: Option<Value>) -> Result<(), ReplicaError> {
@@ -1438,8 +1545,13 @@ impl Replica for FilesReplica {
         Ok(Vec::new())
     }
 
-    fn revoked_units(&self, _: &WindowBase) -> Result<Vec<String>, ReplicaError> {
-        Ok(Vec::new())
+    fn revoked_units(&self, base: &WindowBase) -> Result<Vec<String>, ReplicaError> {
+        let revoked = self.revoked.lock().unwrap_or_else(PoisonError::into_inner);
+        Ok(self
+            .window_values(base)
+            .into_iter()
+            .filter(|value| revoked.contains(&base.unit(value).scopes))
+            .collect())
     }
 
     fn upload_refusals(&self) -> Vec<UploadRefusal> {
@@ -1504,10 +1616,21 @@ impl Replica for FilesReplica {
     }
 
     fn sync_now(&self) {
-        self.pull();
+        if !self.ask_round() {
+            self.pull();
+        }
     }
 
     fn state(&self) -> ReplicaState {
+        let next = self
+            .rounds
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_mut()
+            .and_then(VecDeque::pop_front);
+        if let Some(units) = next {
+            self.pull_units(&units);
+        }
         *self.state.borrow()
     }
 
