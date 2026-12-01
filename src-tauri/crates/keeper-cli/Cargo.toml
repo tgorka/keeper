@@ -14,6 +14,11 @@ edition.workspace = true
 [lints]
 workspace = true
 
+[features]
+# A test build's facts overlay (story 122.6-AC13): `files` reads
+# `KEEPER_FACTS_OVERLAY`'s data-file overlay. Never in a release build.
+test-facts-overlay = []
+
 # The one `human-reads` enabler of the workspace (`scripts/check-graph-boundary.py`).
 # keeper-syncd's conventions (`--json`, one stdout writer, exit codes 0-4) are
 # followed here without depending on it. A composition root (story 123.2): it

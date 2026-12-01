@@ -16,3 +16,4 @@ bun run check:nse-lean
 bun run check:graph-protocol-lean
 bun run check:one-sqlite
 bun run check:graph-boundary
+bun run check:facts-overlay

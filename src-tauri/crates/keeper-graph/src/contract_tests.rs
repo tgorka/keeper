@@ -257,8 +257,9 @@ fn shared_tag_vectors_hold_under_the_notes_policy() {
 #[test]
 fn compiled_schema_scopes_graph_tables_by_one_variable() {
     let ir = keeper_replica::schema().expect("schema");
-    // The contract's head is 14 (116.5's `kg_file_refs` at 13, 116.6's files review tables at 14); the graph tables' own DDL is still 8's.
-    assert_eq!(ir["schemaVersion"], 14);
+    // The contract's head is 15 (116.5's `kg_file_refs` at 13, 116.6's files review tables at 14,
+    // 122.6's `files_facts` at 15); the graph tables' own DDL is still 8's.
+    assert_eq!(ir["schemaVersion"], 15);
     assert_eq!(SCHEMA_VERSION, 8);
     let tables = ir["tables"].as_array().expect("tables");
     let scopes = |name: &str| -> Vec<(String, String)> {

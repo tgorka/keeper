@@ -1107,3 +1107,77 @@ fn settle_takes_a_revoked_drive_as_settled_and_still_waits_for_the_rest() {
         .unwrap_or_else(|refused| panic!("first ls --drive main: {refused}"));
     assert_eq!(listed["entries"][0]["name"], "hello.md", "{listed}");
 }
+
+/// `files ls --json` carries each file's `facts` (122.6-AC1): each family's
+/// keys from the replica's `files_facts`, the outside-content mark the
+/// entry's own, and no `facts` member for a file with nothing to extract.
+#[test]
+fn ls_json_carries_each_files_facts() {
+    use keeper_files_api::facts::{Attempt, Catalogue};
+
+    let world = World::new();
+    let pdf = world.store.seed(b"%PDF-1.7 fixture");
+    let txt = world.store.seed(b"plain text\n");
+    world
+        .server
+        .create_file("owner", &world.folder_a, "doc.pdf", &pdf, 16);
+    world
+        .server
+        .create_file("owner", &world.folder_a, "note.txt", &txt, 11);
+    let attempt = Attempt {
+        job_id: "01J00000000000000000000J01".to_owned(),
+        attempt_id: "01J00000000000000000000A01".to_owned(),
+    };
+    let catalogue = Catalogue::contract().expect("data file");
+    world
+        .server
+        .record_facts(
+            catalogue,
+            Some(&attempt),
+            &json!({
+                "version": 1,
+                "request_id": "01JR0000000000000000000001",
+                "context_id": null,
+                "payload": {
+                    "job_id": attempt.job_id,
+                    "attempt_id": attempt.attempt_id,
+                    "upserts": [
+                        {"content_id": pdf, "extractor": "pdf", "extractor_version": 1,
+                         "media_type": "application/pdf", "status": "extracted",
+                         "facts": {"page_count": 3, "title": "Plan", "author": "Ana"},
+                         "bytes_read": 16},
+                        {"content_id": txt, "extractor": "sniff", "extractor_version": 1,
+                         "media_type": "text/plain", "status": "not_extracted",
+                         "reason": "unsupported_type", "bytes_read": 11},
+                    ],
+                    "deletes": [],
+                },
+            }),
+        )
+        .expect("recorded");
+
+    let device = person(&world, "ana", "ana.1", Role::Reader);
+    device.replica.pull();
+    let listed = run_ok(&device.files, &["ls", "--drive", DRIVE, "A"]);
+    let by_name = |name: &str| {
+        listed["entries"]
+            .as_array()
+            .expect("entries")
+            .iter()
+            .find(|entry| entry["name"] == name)
+            .cloned()
+            .unwrap_or_else(|| panic!("no {name} in {listed}"))
+    };
+    assert_eq!(
+        by_name("doc.pdf")["facts"],
+        json!({
+            "outside_content": false,
+            "sets": [{
+                "extractor": "pdf",
+                "version": 1,
+                "values": {"page_count": 3, "title": "Plan", "author": "Ana"},
+            }],
+        })
+    );
+    assert!(by_name("note.txt").get("facts").is_none(), "{listed}");
+}

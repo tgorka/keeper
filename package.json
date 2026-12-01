@@ -48,7 +48,7 @@
     "check:one-listener": "python3 scripts/check-one-listener.py && python3 scripts/check-one-listener-test.py",
     "gen:emoji": "bun run src/lib/emoji/generate.ts",
     "verify:ios-ipa": "bun run scripts/verify-ios-ipa.ts",
-    "check": "bun run lint && bun run typecheck && bun run test && bun run check:syncular && bun run check:core-frozen && bun run check:module-edges && bun run check:catalogue && bun run check:core-tauri-free && bun run check:core-sync-free && bun run check:syncd-lean && bun run check:paths-pure && bun run check:ported-pure && bun run check:llm-lean && bun run check:agent-tauri-free && bun run check:nse-lean && bun run check:graph-protocol-lean && bun run check:jobs-api-lean && bun run check:android-graph && bun run check:one-sqlite && bun run check:graph-boundary && bun run check:locator-parsers && bun run check:ios-graph && bun run check:app-mcp-free && bun run check:one-listener",
+    "check": "bun run lint && bun run typecheck && bun run test && bun run check:syncular && bun run check:core-frozen && bun run check:module-edges && bun run check:catalogue && bun run check:core-tauri-free && bun run check:core-sync-free && bun run check:syncd-lean && bun run check:paths-pure && bun run check:ported-pure && bun run check:llm-lean && bun run check:agent-tauri-free && bun run check:nse-lean && bun run check:graph-protocol-lean && bun run check:jobs-api-lean && bun run check:android-graph && bun run check:one-sqlite && bun run check:graph-boundary && bun run check:locator-parsers && bun run check:ios-graph && bun run check:app-mcp-free && bun run check:one-listener && bun run check:facts-overlay",
     "check:rust": "cargo fmt --manifest-path src-tauri/Cargo.toml --all --check && cargo clippy --manifest-path src-tauri/Cargo.toml --workspace --all-targets -- -D warnings",
     "check:rust:macos": "bash scripts/check-macos.sh",
     "install:macos": "bash scripts/install-macos.sh",
@@ -58,7 +58,8 @@
     "install:android": "bash scripts/install-android.sh",
     "release:macos": "bash scripts/release-macos.sh",
     "check:all": "bun run check && bun run check:rust && bun run test:rust && bun run bindings:check && bun run check:licenses",
-    "prepare": "lefthook install"
+    "prepare": "lefthook install",
+    "check:facts-overlay": "python3 scripts/check-facts-overlay.py"
   },
   "dependencies": {
     "@codemirror/autocomplete": "^6.18.4",

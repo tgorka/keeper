@@ -5,6 +5,7 @@
 
 use std::path::PathBuf;
 
+use keeper_files_api::facts::EntryFacts;
 use keeper_files_api::local::{LocalState, PinSource};
 use keeper_files_api::rows::{Drive, Entry, Kind, Lifecycle};
 use keeper_files_api::view::{DriveVm, EntryVm};
@@ -17,7 +18,7 @@ use crate::{Files, FilesError, Target};
 
 /// One listed entry: the contract's view model, its derived drive-relative
 /// path, its state on this device and its graph node and tags (119.1), and
-/// its `facts`, absent until 122.6 fills them from `files_facts` (G-26).
+/// its `facts` from `files_facts` (122.6, G-26), absent when it has none.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Listed {
     #[serde(flatten)]
@@ -32,8 +33,10 @@ pub struct Listed {
     pub node: Option<NodeMark>,
     /// Its node's tags.
     pub tags: Vec<String>,
+    /// What its bytes say about it, marked as outside content by its own
+    /// path (122.6); a listing fills it, absent elsewhere.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub facts: Option<Value>,
+    pub facts: Option<EntryFacts>,
 }
 
 /// A folder and its live entries, root excluded, ordered by fold then id.
@@ -279,7 +282,8 @@ impl Files {
     /// and this device's store alone: offline as online, no file read and
     /// no request. The folder's path is derived once; each entry's is the
     /// folder's joined with its name through `keeper-paths`. Each entry
-    /// carries its state here and its graph node and tags (119.1).
+    /// carries its state here, its graph node and tags (119.1) and its
+    /// facts (122.6).
     pub fn list(&self, target: &Target) -> Result<Listing, FilesError> {
         let folder = self.resolve(target)?;
         if folder.kind != Kind::Dir {
@@ -293,13 +297,31 @@ impl Files {
         let mut ids: Vec<&str> = children.iter().map(|entry| entry.id.as_str()).collect();
         ids.push(&folder.id);
         let mut notes = self.annotations(&ids)?;
-        let entries = children
+        let paths = children
             .iter()
             .map(|entry| {
-                let path = keeper_paths::lexical_join(&base, &entry.name)
+                keeper_paths::lexical_join(&base, &entry.name)
                     .ok()
                     .and_then(|joined| joined.to_str().map(str::to_owned))
-                    .ok_or_else(|| FilesError::Row(format!("entry {}", entry.id)))?;
+                    .ok_or_else(|| FilesError::Row(format!("entry {}", entry.id)))
+            })
+            .collect::<Result<Vec<_>, FilesError>>()?;
+        let root = self.entry(&self.drive(&drive)?.root_id)?;
+        let untrusted = root
+            .as_ref()
+            .map_or_else(crate::facts::Untrusted::defaults, |root| {
+                self.untrusted(root)
+            });
+        let pairs: Vec<(&Entry, &str)> = children
+            .iter()
+            .zip(&paths)
+            .map(|(entry, path)| (entry, path.as_str()))
+            .collect();
+        let mut facts = self.facts_of(&pairs, &untrusted)?;
+        let entries = children
+            .iter()
+            .zip(paths)
+            .map(|(entry, path)| {
                 let pinned = if pins.contains(&entry.id) {
                     PinSource::Entry
                 } else if folder_pin.is_pinned() && folder_pin != PinSource::Rule {
@@ -313,6 +335,7 @@ impl Files {
                     listed.node = note.node;
                     listed.tags = note.tags;
                 }
+                listed.facts = facts.remove(&entry.id);
                 Ok(listed)
             })
             .collect::<Result<Vec<_>, FilesError>>()?;

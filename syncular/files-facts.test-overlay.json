@@ -1,0 +1,15 @@
+{
+  "about": "A test-only overlay of files-facts.json (story 122.6-AC13): the fixture extractor test_text, added the documented way. Loaded on both sides by tests only (keeper's keeper-files-api and keeper-files tests, keeper-cli's `test-facts-overlay` feature, keeper-hq's hq-jobs tests); never by a release build. It stands in for a contract rung that would add the entry to files-facts.json itself.",
+  "budgets": { "text": 1048576 },
+  "extractors": [
+    {
+      "name": "test_text",
+      "version": 1,
+      "budget": "text",
+      "media_types": ["text/plain"],
+      "keys": {
+        "line_count": { "type": "integer", "min": 0, "max": 9007199254740991 }
+      }
+    }
+  ]
+}

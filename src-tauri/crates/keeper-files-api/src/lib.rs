@@ -18,11 +18,15 @@
 //!   reproduces `syncular/files.vectors.json` through it.
 //! - [`drive_file`]: a drive's `_drive.toml` rules — the zone list, the
 //!   reader of `local_only` and `[integrity]`, and the drive's untrusted globs.
+//! - [`facts`]: what a file says about itself (story 122.6) — the
+//!   extractors' data file, the generic facts type, the `files_facts` row and
+//!   `files.record_facts`' reference rule.
 //!
 //! The server enforces; this crate stores and sends nothing.
 
 pub mod caller;
 pub mod drive_file;
+pub mod facts;
 pub mod history;
 pub mod ids;
 pub mod local;

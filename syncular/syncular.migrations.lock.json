@@ -70,6 +70,11 @@
       "name": "0014_files_review",
       "sha256": "538863b51634fd8a229581981735cf1134013afdd43b8e062701c3924f836910",
       "schemaVersion": 14
+    },
+    {
+      "name": "0015_files_facts",
+      "sha256": "a2c1e378adb726ec05bace8ea4407cb7a9b2d7052d5e7c74620d2baac560f1b9",
+      "schemaVersion": 15
     }
   ],
   "head": {
@@ -921,6 +926,77 @@
           },
           {
             "name": "author_client",
+            "type": "string",
+            "nullable": false
+          }
+        ]
+      },
+      {
+        "name": "files_facts",
+        "primaryKey": "id",
+        "columns": [
+          {
+            "name": "id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "domain",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "facts_key",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "content_id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "extractor",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "extractor_version",
+            "type": "integer",
+            "nullable": false
+          },
+          {
+            "name": "media_type",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "status",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "reason",
+            "type": "string",
+            "nullable": true
+          },
+          {
+            "name": "facts",
+            "type": "json",
+            "nullable": true
+          },
+          {
+            "name": "bytes_read",
+            "type": "integer",
+            "nullable": false
+          },
+          {
+            "name": "extracted_at_ms",
+            "type": "integer",
+            "nullable": false
+          },
+          {
+            "name": "job_id",
             "type": "string",
             "nullable": false
           }

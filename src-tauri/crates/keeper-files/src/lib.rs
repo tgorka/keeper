@@ -32,6 +32,7 @@
 //! - [`local`]: pinned, cached, placeholder (story 119.1): a drive's folder on
 //!   this device, the files materialized there, pins, release and leaving.
 //! - [`graph`]: a listing's graph node and tags, from replicated rows.
+//! - [`facts`]: a listing's facts (story 122.6), from replicated rows.
 //! - [`writeback`]: a pinned folder is real files (story 119.2): a watcher
 //!   and the completeness gate per drive folder; what a person saves, moves
 //!   or deletes there is uploaded, then named in the manifest.
@@ -42,6 +43,7 @@
 
 pub mod cache;
 mod command;
+pub mod facts;
 mod fetch;
 mod folder;
 pub mod graph;
@@ -111,6 +113,10 @@ pub fn units(domain: &str, actor: &str, client: &str) -> Vec<Unit> {
         Unit::of(REVIEWER_VARIABLE, actor),
         // A listing's node and tags (119.1, AC13): rows only, no graph query.
         Unit::of(graph::GRAPH_VARIABLE, domain),
+        // A listing's facts (122.6): `<domain>` only, never a marker. Not on
+        // the phone.
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
+        facts::unit(domain),
     ]
 }
 
@@ -238,6 +244,9 @@ pub struct Files {
     local: LocalStore,
     probes: Probes,
     locks: Arc<LayoutLocks>,
+    /// The extractors' data file a listing reads facts through (122.6);
+    /// `None` if the shipped file does not read, and then no facts show.
+    facts: Option<Arc<keeper_files_api::facts::Catalogue>>,
     /// This crate's tests' hooks into a write-back pass (never in a build).
     #[cfg(test)]
     pub(crate) seam: writeback::Seam,
@@ -269,6 +278,7 @@ impl Files {
             receipt_wait: Duration::from_secs(10),
             probes: Probes::default(),
             locks: layout_locks(&layout.local_db),
+            facts: facts::shipped(),
             #[cfg(test)]
             seam: writeback::Seam::default(),
         })
@@ -279,6 +289,14 @@ impl Files {
     #[must_use]
     pub fn with_probes(mut self, probes: Probes) -> Self {
         self.probes = probes;
+        self
+    }
+
+    /// Read facts through `catalogue` instead of the shipped data file: a
+    /// test build's overlay (122.6-AC13).
+    #[must_use]
+    pub fn with_facts_catalogue(mut self, catalogue: keeper_files_api::facts::Catalogue) -> Self {
+        self.facts = Some(Arc::new(catalogue));
         self
     }
 
