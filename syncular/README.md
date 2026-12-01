@@ -1818,13 +1818,14 @@ then `marker_beside_facts`), then the upserts against stored rows (`content_abse
 `content_labelled`, `version`, `facts`), then the deletes. So `[ok, a duplicate of it, a malformed
 row]` is refused at row 1 as `duplicate`, and a malformed row is refused before an earlier row's
 absent content. When several stored rows could be named (`entity_id` of `version` or `facts`), the
-one with the lowest id is named. So a content holds its marker or its facts, never both, and one
-version of each extractor (J-9). Accepted, it writes each upsert (one identical to its stored row
-is not written again, so `extracted_at_ms` stays), deletes in the same transaction the content's
-marker and the same extractor's older versions (J-9) and the named deletes, and writes its
-receipt: no `files_events`, no `files_event_ops`, no head, no graph table. A raw `files_facts` row
-write is refused from every caller. Labelling an entry deletes its content's facts in the
-labelling transaction (120.2's writer).
+one with the lowest id is named. 'Lowest id' means the byte order of the id string: a server sorts
+in byte order (Postgres `COLLATE "C"`, never a locale's collation). So a content holds its marker or
+its facts, never both, and one version of each extractor (J-9). Accepted, it writes each upsert (one
+identical to its stored row is not written again, so `extracted_at_ms` stays), deletes in the same
+transaction the content's marker and the same extractor's older versions (J-9) and the named
+deletes, and writes its receipt: no `files_events`, no `files_event_ops`, no head, no graph table.
+A raw `files_facts` row write is refused from every caller. Labelling an entry deletes its
+content's facts in the labelling transaction (120.2's writer).
 
 **A listing.** `keeper-files` joins a folder's entries to the replica's `files_facts` rows of
 `<domain>` by content id: `extracted` rows of a known extractor and version, each extractor's

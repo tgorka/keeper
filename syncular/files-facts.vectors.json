@@ -242,6 +242,12 @@
       "untrusted": true
     },
     {
+      "id": "untrusted-question-mark-is-one-utf8-character",
+      "configured": ["40-shared/?.md"],
+      "path": "40-shared/é.md",
+      "untrusted": true
+    },
+    {
       "id": "untrusted-braces-are-not-alternatives",
       "configured": ["{a,b}*.eml"],
       "path": "10-notes/ax.eml",
@@ -1133,6 +1139,37 @@
       ],
       "refused": "invalid_change",
       "detail": { "delete": 0, "reason": "held" }
+    },
+    {
+      "id": "refused-stored-upsert-checks-before-deletes",
+      "rows": [
+        {
+          "content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "extractor": "image",
+          "extractor_version": 1,
+          "media_type": "image/jpeg",
+          "status": "extracted",
+          "reason": null,
+          "facts": { "width": 10 },
+          "bytes_read": 100
+        }
+      ],
+      "upserts": [
+        {
+          "content_id": "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+          "extractor": "image",
+          "extractor_version": 1,
+          "media_type": "image/jpeg",
+          "status": "extracted",
+          "facts": { "width": 10 },
+          "bytes_read": 100
+        }
+      ],
+      "deletes": [
+        "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/image/1"
+      ],
+      "refused": "content_absent",
+      "detail": { "row": 0 }
     }
   ]
 }
