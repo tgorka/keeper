@@ -90,6 +90,7 @@ import {
   PanelStrip,
   panelFileGoneSentence,
 } from "@/components/layout/panel-strip";
+import { taskOutcomeText } from "@/components/layout/tasks-pane";
 import { DOCUMENT_VIEWER_TESTID } from "@/components/viewers/document-viewer";
 import {
   MEDIA_VIEWER_ELEMENT_TESTID,
@@ -1008,6 +1009,17 @@ describe("a run in a panel", () => {
     expect(await screen.findByRole("region", { name: "Run log" })).toHaveTextContent("latest line");
   });
 
+  // 124.3: the run kind moved out of the strip and still says a run's outcome
+  // in the Tasks pane's own words, not the wire's.
+  it("words the outcome as the Tasks pane does", async () => {
+    syncTaskHistory.mockResolvedValue([{ ...run, outcome: "failed" }]);
+    await mount();
+    expect(
+      await screen.findByText(taskOutcomeText({ ...run, outcome: "failed" })),
+    ).toBeInTheDocument();
+    expect(screen.queryByText("failed")).not.toBeInTheDocument();
+  });
+
   it("keeps the visible text anchored when an older chunk arrives", async () => {
     await mount();
     const viewport = await screen.findByRole("region", { name: "Run log" });
@@ -1119,5 +1131,75 @@ describe("a run in a panel", () => {
     await act(async () => answer({ ...tail, text: "late run 42" }));
     expect(screen.getByRole("region", { name: "Run log" })).toHaveTextContent("run 43 content");
     expect(screen.queryByText("late run 42")).not.toBeInTheDocument();
+  });
+});
+
+/**
+ * Story 124.3-AC4. Since the note and run kinds are bound through the
+ * registry, the frame calls every bound kind's resolution hook for every
+ * panel. A panel retargeted from a file to a note and back must keep the rules
+ * of hooks, keep the frame's own fold control while the frame owns the row,
+ * and give the row to the note's editor exactly when its vault is there.
+ */
+describe("a panel retargeted across kinds (124.3-AC4)", () => {
+  const PDF = { kind: "file", profileId: "p1", relativePath: "docs/report.pdf" } as const;
+  const NOTE = { kind: "note", vaultId: "v1", noteId: "n1" } as const;
+
+  beforeEach(() => {
+    resetNotesVaultsStoreForTest();
+    syncBrowse.mockResolvedValue(listed("docs", [entry("report.pdf", "docs/report.pdf")]));
+  });
+
+  async function retarget(target: typeof PDF | typeof NOTE): Promise<void> {
+    await act(async () => {
+      panelsStore.getState().setActiveTarget(target);
+      await Promise.resolve();
+    });
+  }
+
+  function frameFold(): HTMLElement {
+    const header = document.querySelector("header");
+    if (header === null) {
+      throw new Error("the frame draws no row of its own");
+    }
+    return within(header).getByRole("button", { name: PANEL_FOLD_LABEL });
+  }
+
+  it("keeps the frame's fold control, and hands the row over exactly when the editor is there", async () => {
+    const errors = vi.spyOn(console, "error");
+    notesVaultsStore.getState().setVaults([]);
+    panelsStore.getState().setActiveTarget(PDF);
+    await mount();
+    const fold = frameFold();
+
+    // A note whose vault is gone: a sentence, so the frame keeps its row — and
+    // the very same fold element, not a new one in its place.
+    await retarget(NOTE);
+    expect(screen.getByTestId(PANEL_REASON_TESTID)).toHaveTextContent(PANEL_NO_VAULT_SENTENCE);
+    expect(frameFold()).toBe(fold);
+    await retarget(PDF);
+    expect(frameFold()).toBe(fold);
+
+    // The vault is there: the editor owns the row and carries the controls.
+    await act(async () => {
+      notesVaultsStore.getState().setVaults([{ id: "v1" } as NoteVaultVm]);
+    });
+    await retarget(NOTE);
+    expect(document.querySelectorAll("header")).toHaveLength(0);
+    const editor = screen.getByTestId(EDITOR_STUB_TESTID);
+    expect(within(editor).getByRole("button", { name: PANEL_FOLD_LABEL })).toBeInTheDocument();
+
+    // And back: the frame's row again, with Export, fold and close.
+    await retarget(PDF);
+    expect(screen.queryByTestId(EDITOR_STUB_TESTID)).not.toBeInTheDocument();
+    const header = document.querySelector("header") as HTMLElement;
+    expect(within(header).getByRole("button", { name: EXPORT_FILE_LABEL })).toBeInTheDocument();
+    expect(within(header).getByRole("button", { name: PANEL_FOLD_LABEL })).toBeInTheDocument();
+
+    const hookErrors = errors.mock.calls.filter((call) =>
+      /order of Hooks|Rendered (more|fewer) hooks/.test(call.map(String).join(" ")),
+    );
+    errors.mockRestore();
+    expect(hookErrors).toEqual([]);
   });
 });

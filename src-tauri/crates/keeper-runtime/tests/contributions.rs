@@ -469,3 +469,71 @@ fn contributed_actions_are_listed() {
         .collect();
     assert_eq!(action_ids, ["alpha-do"]);
 }
+
+#[test]
+fn the_app_module_declares_a_slot_its_feature_hosts() {
+    static APP: Contributions = Contributions {
+        slots: &[SlotDecl {
+            id: "files/rail/v1",
+            order: &[],
+        }],
+        fills: &[fill("notes.rail", "files/rail/v1")],
+        ..Contributions::NONE
+    };
+
+    let (runtime, _dispatcher) = Runtime::build(info(&[]), vec![contributor("app", &[], &APP)])
+        .expect("app may declare a slot one of its features hosts");
+
+    let registry = runtime.shell_registry();
+    assert_eq!(registry.slots.len(), 1);
+    assert_eq!(registry.slots[0].id, "files/rail/v1");
+    assert_eq!(registry.slots[0].module, "app");
+    let fill_ids: Vec<&str> = registry.slots[0]
+        .fills
+        .iter()
+        .map(|entry| entry.id.as_str())
+        .collect();
+    assert_eq!(fill_ids, ["notes.rail"]);
+}
+
+#[test]
+fn the_app_module_cannot_declare_a_slot_another_module_hosts() {
+    static APP: Contributions = Contributions {
+        slots: &[SlotDecl {
+            id: "guest/rail/v1",
+            order: &[],
+        }],
+        ..Contributions::NONE
+    };
+    static BAD_FEATURE: Contributions = Contributions {
+        slots: &[SlotDecl {
+            id: "Files/rail/v1",
+            order: &[],
+        }],
+        ..Contributions::NONE
+    };
+
+    let err = refused(
+        vec![
+            contributor("app", &[], &APP),
+            contributor("guest", &[], &Contributions::NONE),
+        ],
+        &[],
+    );
+    assert_eq!(
+        err,
+        StartError::BadSlotId {
+            module: "app".into(),
+            id: "guest/rail/v1".into(),
+        }
+    );
+
+    let err = refused(vec![contributor("app", &[], &BAD_FEATURE)], &[]);
+    assert_eq!(
+        err,
+        StartError::BadSlotId {
+            module: "app".into(),
+            id: "Files/rail/v1".into(),
+        }
+    );
+}

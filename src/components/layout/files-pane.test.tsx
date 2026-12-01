@@ -3330,6 +3330,35 @@ describe("FilesPane — attaching a selection to a note", () => {
       ]);
     });
   });
+
+  /**
+   * Story 124.3-AC5. Attach is now notes' fill of Files' selection slot, and
+   * the vault rule went with it. Its three states, on one mount: a selection
+   * and no vault, a selection and a vault (the fill hears the vault open), a
+   * vault and no attachable selection — and where it stands in the header,
+   * between Delete and Refresh.
+   */
+  it("is offered exactly for a vault and an attachable selection, where it stood", async () => {
+    notesVaultsStore.setState({ activeVaultId: null });
+    await vaultWithBoth();
+    await click(screen.getByRole("treeitem", { name: "a.md" }));
+    expect(screen.queryByRole("button", { name: ATTACH_TO_NOTE_LABEL })).toBeNull();
+
+    await act(async () => {
+      notesVaultsStore.setState({ activeVaultId: "v1" });
+    });
+    const attach = screen.getByRole("button", { name: ATTACH_TO_NOTE_LABEL });
+    const row = attach.parentElement as HTMLElement;
+    const names = [...row.querySelectorAll("button")].map((b) => b.getAttribute("aria-label"));
+    expect(names.slice(names.indexOf(ATTACH_TO_NOTE_LABEL))).toEqual([
+      ATTACH_TO_NOTE_LABEL,
+      FILES_REFRESH_LABEL,
+    ]);
+
+    await click(screen.getByRole("treeitem", { name: "Photos" }));
+    expect(screen.getByTestId(FILES_SELECTED_TESTID)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: ATTACH_TO_NOTE_LABEL })).toBeNull();
+  });
 });
 
 /**

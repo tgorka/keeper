@@ -26,21 +26,14 @@
  *
  * # Not every target is a document
  *
- * A run target identifies one recorded execution, not its task configuration.
- * Facts are read from task history; its ledger is paged independently, so a
- * missing ledger never hides the run's report. Folded panels perform no reads.
+ * A `file` is the strip's own kind. Every other kind — a note, a task run — is
+ * a feature's contribution, bound through `src/lib/contributions/panels.tsx`
+ * (story 124.3): the strip asks the kind how it resolves, what it is called,
+ * whether it draws the header row and what its body is, and decides none of
+ * that itself.
  */
 import { X } from "lucide-react";
-import {
-  type ReactNode,
-  useCallback,
-  useEffect,
-  useLayoutEffect,
-  useMemo,
-  useRef,
-  useState,
-} from "react";
-import { ExportFileButton } from "@/components/export/export-file-button";
+import { type ReactNode, useEffect, useMemo, useState } from "react";
 import {
   FOLD_STRIP,
   FOLD_STRIP_SLOT,
@@ -48,30 +41,33 @@ import {
   FoldStripName,
 } from "@/components/layout/fold-strip";
 import { PaneHeader } from "@/components/layout/pane-header";
-import { taskOutcomeText, taskReportText } from "@/components/layout/tasks-pane";
-import { deriveTitle, NoteEditor } from "@/components/notes/note-editor";
+import { Slot } from "@/components/layout/slot";
 import { Button } from "@/components/ui/button";
 import { IconHint } from "@/components/ui/tooltip";
+import {
+  HOST_PANEL_KIND,
+  PANEL_FILE_ACTIONS,
+  PANEL_FILE_ACTIONS_SLOT,
+  PANEL_KINDS,
+} from "@/lib/contributions/panels";
 import { logFailure } from "@/lib/failure";
 import {
   type FilesEntryVm,
   type FilesListingVm,
-  type IpcError,
-  type NoteVaultVm,
-  notesBodyRead,
   type PanelTargetVm,
   syncBrowse,
-  syncTaskHistory,
-  syncTaskRunLog,
-  syncTasks,
-  type TaskRunLogVm,
-  type TaskRunVm,
-  type TaskVm,
 } from "@/lib/ipc/client";
-import { useNoteDocument } from "@/lib/stores/notes-editor";
-import { useNotesVaultsStore } from "@/lib/stores/notes-vaults";
+import type { RegistryPanelKindVm } from "@/lib/ipc/gen/RegistryPanelKindVm";
+import {
+  isIpcError,
+  PANEL_NO_VAULT_SENTENCE,
+  PANEL_REASON_TESTID,
+  PANEL_RESOLVING_SENTENCE,
+  type PanelKindBinding,
+  PanelReason,
+} from "@/lib/panel-kinds";
 import { type Panel, panelsStore, usePanelsStore } from "@/lib/stores/panels";
-import { settingsUiStore } from "@/lib/stores/settings-ui";
+import { panelKindOf, useShellRegistry } from "@/lib/stores/shell-registry";
 import { cn } from "@/lib/utils";
 import {
   openWithForProfileEntry,
@@ -79,6 +75,9 @@ import {
   type ViewerFile,
   viewerComponentFor,
 } from "@/lib/viewers";
+
+/** Every bound kind, in the table's fixed order: the order the frame calls their hooks. */
+const PANEL_KIND_ENTRIES = Object.entries(PANEL_KINDS);
 
 /** The accessible name of the strip itself. */
 export const PANEL_STRIP_LABEL = "Open panels";
@@ -106,17 +105,11 @@ export const PANEL_CLOSE_LABEL = "Close panel";
 export const PANEL_FOLD_LABEL = "Fold panel";
 export const PANEL_UNFOLD_LABEL = "Unfold panel";
 
-/** What a panel says while it is finding out whether its target is still there. */
-export const PANEL_RESOLVING_SENTENCE = "Reading…";
-
 /** What a panel whose profile is gone says. Distinct from the drive being out:
  *  the folder was removed from keeper, and plugging anything in will not
  *  bring it back. */
 export const PANEL_NO_PROFILE_SENTENCE =
   "The folder this file was in is no longer set up in keeper.";
-
-/** What a note panel says when its vault is no longer configured. */
-export const PANEL_NO_VAULT_SENTENCE = "The vault this note was in is no longer set up in keeper.";
 
 /**
  * What a panel says for a target this build has no way to show.
@@ -132,9 +125,9 @@ export const PANEL_UNSUPPORTED_SENTENCE = "keeper cannot show a recording in a p
 /** Test id for one panel frame, suffixed with the panel's id. */
 export const PANEL_TESTID = "panel";
 
-/** Test id for the sentence a panel renders instead of its target. A slot, so a
- *  test asserts the sentence rather than re-deriving it. */
-export const PANEL_REASON_TESTID = "panel-reason";
+/** The words a panel and its kinds share live in `@/lib/panel-kinds`; the strip
+ *  re-exports them because they are its words too. */
+export { PANEL_NO_VAULT_SENTENCE, PANEL_REASON_TESTID, PANEL_RESOLVING_SENTENCE };
 
 /** The last segment of a profile-relative path — the file's own name.
  *
@@ -158,18 +151,6 @@ function parentOf(relativePath: string): string {
  *  the file, because "not found" without a name is a sentence about nothing. */
 export function panelFileGoneSentence(name: string): string {
   return `keeper could not find ${name} in that folder any more.`;
-}
-
-/** Structural guard for the IpcError envelope surfaced on a rejection. */
-function isIpcError(value: unknown): value is IpcError {
-  return (
-    typeof value === "object" &&
-    value !== null &&
-    "code" in value &&
-    typeof value.code === "string" &&
-    "message" in value &&
-    typeof value.message === "string"
-  );
 }
 
 /** What resolving a file target produced. */
@@ -249,77 +230,6 @@ function useFileResolution(target: PanelTargetVm | null, folded: boolean): FileR
   return resolution;
 }
 
-/** Resolution is tied to both identities, so old facts never flash on a new run. */
-type RunResolution =
-  | { status: "resolved"; task: TaskVm | null; run: TaskRunVm; taskId: string; runId: number }
-  | { status: "unresolved"; reason: string; taskId: string; runId: number };
-
-function useRunResolution(target: PanelTargetVm | null, folded: boolean): RunResolution | null {
-  const taskId = target?.kind === "run" ? target.taskId : null;
-  const runId = target?.kind === "run" ? target.runId : null;
-  const [resolution, setResolution] = useState<RunResolution | null>(null);
-  useEffect(() => {
-    if (taskId === null || runId === null || folded) return;
-    let live = true;
-    setResolution(null);
-    void Promise.all([
-      syncTaskHistory(taskId, 50),
-      // The run still resolves without its task's name; the listing is a nicety.
-      syncTasks().catch((error: unknown) => {
-        logFailure("panel.syncTasks")(error);
-        return null;
-      }),
-    ])
-      .then(([runs, listing]) => {
-        if (!live) return;
-        const run = runs.find((entry) => entry.id === runId);
-        setResolution(
-          run
-            ? {
-                status: "resolved",
-                task: listing?.tasks.find((task) => task.id === taskId) ?? null,
-                run,
-                taskId,
-                runId,
-              }
-            : {
-                status: "unresolved",
-                reason: `Run ${runId} is no longer in the task record.`,
-                taskId,
-                runId,
-              },
-        );
-      })
-      .catch((cause: unknown) => {
-        logFailure("panel.resolveRun")(cause);
-        if (live)
-          setResolution({
-            status: "unresolved",
-            reason: isIpcError(cause) ? cause.message : String(cause),
-            taskId,
-            runId,
-          });
-      });
-    return () => {
-      live = false;
-    };
-  }, [taskId, runId, folded]);
-  return !folded && resolution?.taskId === taskId && resolution.runId === runId ? resolution : null;
-}
-
-/** The sentence a panel shows instead of its target. */
-function PanelReason({ reason }: { reason: string }) {
-  return (
-    <p
-      data-testid={PANEL_REASON_TESTID}
-      className="px-4 py-3 text-muted-foreground text-sm"
-      role="status"
-    >
-      {reason}
-    </p>
-  );
-}
-
 /**
  * What a file panel has to show, once its folder has answered (Story 53.3).
  *
@@ -384,434 +294,98 @@ function FilePanelBody({
   return <view.Component file={view.file} entry={view.entry} frame={frame} />;
 }
 
+const reportedKinds = new Set<string>();
+
 /**
- * Why a note panel cannot show its editor — or null, when it can (Story 50.1).
- *
- * Pure, and lifted out of the body, because two decisions now turn on it and
- * they must not be able to disagree: what the body draws, and whether the
- * FRAME draws a header row of its own. Since 50.1 a note panel that mounts its
- * editor draws no panel header at all — the editor's own row carries the
- * panel's fold and close — so a note whose vault is gone would have had no
- * header, and therefore no way to close the panel, if the two answers were
- * derived separately and came apart.
+ * A target this build cannot show: the sentence, and keeps its place. A kind
+ * the registry declares with no component (`recording`) says only that; a kind
+ * whose component no binding answers — or one the registry does not declare —
+ * is a defect, logged once per document (124.3-AC6).
  */
-export function noteVaultReason(
-  vaults: readonly NoteVaultVm[] | null,
-  vaultId: string,
-): string | null {
-  if (vaults === null) {
-    return PANEL_RESOLVING_SENTENCE;
-  }
-  return vaults.some((vault) => vault.id === vaultId) ? null : PANEL_NO_VAULT_SENTENCE;
-}
-
-/** A note target: the vault has to exist before the editor can open anything.
- *  `reason` is {@link noteVaultReason}'s answer, decided by the frame above so
- *  that the frame knows whether this is going to draw the panel's header. */
-function NotePanelBody({
-  panelId,
-  vaultId,
-  noteId,
-  reason,
-  frame,
-}: {
-  panelId: string;
-  vaultId: string;
-  noteId: string;
-  reason: string | null;
-  frame: ReactNode;
-}) {
-  const onOpenNote = useCallback(
-    (next: string) => {
-      panelsStore.getState().focusPanel(panelId);
-      panelsStore.getState().setActiveTarget({ kind: "note", vaultId, noteId: next });
-    },
-    [vaultId, panelId],
-  );
-
-  if (reason !== null) {
-    return <PanelReason reason={reason} />;
-  }
-  return (
-    <NoteEditor
-      panelId={panelId}
-      vaultId={vaultId}
-      noteId={noteId}
-      onOpenNote={onOpenNote}
-      frame={frame}
-    />
-  );
-}
-
-const RUN_LOG_PAGE_BYTES = 65_536;
-const RUN_LOG_WINDOW_BYTES = 1_048_576;
-
-/** Chunks remain separate so a prepend can anchor the previously visible chunk,
- * even when eviction removes content below it. Never infer changes from text. */
-function RunLog({ runId }: { runId: number }) {
-  const [chunks, setChunks] = useState<{ id: number; text: string; bytes: number }[]>([]);
-  const [page, setPage] = useState<TaskRunLogVm | null>(null);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [olderWindow, setOlderWindow] = useState(false);
-  const [changed, setChanged] = useState(false);
-  const viewport = useRef<HTMLElement>(null);
-  const sequence = useRef(0);
-  const pending = useRef(false);
-  const anchor = useRef<{ element: Element; top: number } | "tail" | null>(null);
-  const read = useCallback(
-    async (cursor: number | null, previous: TaskRunLogVm | null): Promise<void> => {
-      if (pending.current) return;
-      pending.current = true;
-      const mine = ++sequence.current;
-      setLoading(true);
-      setError(null);
-      try {
-        let next = await syncTaskRunLog(runId, cursor, RUN_LOG_PAGE_BYTES);
-        let reset = cursor === null;
-        if (mine !== sequence.current) return;
-        if (
-          previous &&
-          (next.modifiedMs !== previous.modifiedMs ||
-            next.totalBytes !== previous.totalBytes ||
-            next.path !== previous.path)
-        ) {
-          setChanged(true);
-          setChunks([]);
-          setPage(null);
-          next = await syncTaskRunLog(runId, null, RUN_LOG_PAGE_BYTES);
-          if (mine !== sequence.current) return;
-          reset = true;
-        }
-        const box = viewport.current;
-        const visible =
-          box &&
-          [...box.children].find(
-            (child) => child.getBoundingClientRect().bottom > box.getBoundingClientRect().top,
-          );
-        anchor.current = reset
-          ? "tail"
-          : visible
-            ? {
-                element: visible,
-                top: visible.getBoundingClientRect().top,
-              }
-            : null;
-        const chunk = {
-          id: mine,
-          text: next.text,
-          bytes: new TextEncoder().encode(next.text).byteLength,
-        };
-        setChunks((current) => {
-          const result = reset ? [chunk] : [chunk, ...current];
-          let bytes = result.reduce((sum, item) => sum + item.bytes, 0);
-          while (bytes > RUN_LOG_WINDOW_BYTES && result.length > 1) {
-            const removed = result.pop();
-            if (removed) bytes -= removed.bytes;
-          }
-          return result;
-        });
-        if (reset) {
-          setOlderWindow(false);
-          setChanged(false);
-        } else {
-          setOlderWindow(true);
-        }
-        setPage(next);
-      } catch (cause: unknown) {
-        logFailure("panel.runLog")(cause);
-        if (mine === sequence.current) setError(isIpcError(cause) ? cause.message : String(cause));
-      } finally {
-        if (mine === sequence.current) {
-          pending.current = false;
-          setLoading(false);
-        }
-      }
-    },
-    [runId],
-  );
+function UnsupportedPanel({ kind, unbound }: { kind: string; unbound: boolean }) {
   useEffect(() => {
-    void read(null, null);
-    return () => {
-      sequence.current += 1;
-      pending.current = false;
-    };
-  }, [read]);
-  useLayoutEffect(() => {
-    if (chunks.length === 0) return;
-    const box = viewport.current;
-    const saved = anchor.current;
-    if (saved === "tail") {
-      if (box) box.scrollTop = box.scrollHeight;
-    } else if (box && saved?.element.isConnected) {
-      box.scrollTop += saved.element.getBoundingClientRect().top - saved.top;
+    if (unbound && !reportedKinds.has(kind)) {
+      reportedKinds.add(kind);
+      logFailure("panel.unboundKind")(new Error(`no panel is bound to the kind "${kind}"`));
     }
-    anchor.current = null;
-  }, [chunks]);
-  return (
-    <section aria-label="Log" className="min-w-0 border-border border-t pt-3">
-      <h3 className="text-sm leading-5">Log</h3>
-      {page?.changedFiles === 0 && (
-        <p className="text-muted-foreground text-xs">No files changed.</p>
-      )}
-      <div className="flex min-h-8 flex-wrap items-center gap-2 text-xs">
-        {page?.nextCursor != null && !changed && (
-          <Button
-            size="sm"
-            variant="ghost"
-            disabled={loading}
-            onClick={() => void read(page.nextCursor, page)}
-          >
-            {loading ? "Loading older…" : "Load older"}
-          </Button>
-        )}
-        {page && page.nextCursor === null && <span>Beginning of log</span>}
-        {olderWindow || changed ? (
-          <>
-            <span>{changed ? "Log changed." : "Older log content"}</span>
-            <Button
-              size="sm"
-              variant="ghost"
-              disabled={loading}
-              onClick={() => void read(null, null)}
-            >
-              {changed ? "Reload latest" : "Return to latest"}
-            </Button>
-          </>
-        ) : page?.nextCursor != null ? (
-          <span>Showing latest log content</span>
-        ) : null}
-      </div>
-      {error && (
-        <div role="alert" className="text-sm [overflow-wrap:anywhere]">
-          <Button
-            size="sm"
-            variant="ghost"
-            onClick={() => {
-              settingsUiStore.getState().revealSection("tasks");
-              settingsUiStore.getState().setSettingsOpen(true);
-            }}
-          >
-            Settings → Tasks
-          </Button>
-          <p>{error}</p>
-          <Button
-            size="sm"
-            variant="ghost"
-            disabled={loading}
-            onClick={() => void read(page?.nextCursor ?? null, page)}
-          >
-            Retry
-          </Button>
-        </div>
-      )}
-      {loading && !page && <p role="status">Loading log…</p>}
-      {page && (
-        <section
-          ref={viewport}
-          aria-label="Run log"
-          // biome-ignore lint/a11y/noNoninteractiveTabindex: WKWebView needs an explicit focus stop to keyboard-scroll this read-only region; Return to latest is absent on the initial tail and focuses the wrong scroll ancestor, while a widget role would misrepresent the log.
-          tabIndex={0}
-          className="mt-2 h-80 min-h-0 max-h-[480px] overflow-y-auto rounded-[5px] border border-border bg-background p-2 font-mono text-xs leading-5 outline-none [overflow-anchor:none] focus-visible:ring-2 focus-visible:ring-ring"
-        >
-          {chunks.map((chunk) => (
-            <pre key={chunk.id} className="whitespace-pre-wrap font-mono [overflow-wrap:anywhere]">
-              {chunk.text}
-            </pre>
-          ))}
-        </section>
-      )}
-      {page?.path && (
-        <p className="mt-2 font-mono text-xs leading-5 [overflow-wrap:anywhere]">{page.path}</p>
-      )}
-    </section>
-  );
-}
-
-function RunPanelBody({ resolution, runId }: { resolution: RunResolution | null; runId: number }) {
-  return (
-    <div className="flex min-w-0 flex-col gap-3 overflow-y-auto p-3 text-sm leading-5">
-      {resolution === null ? (
-        <p>Reading run…</p>
-      ) : resolution.status === "unresolved" ? (
-        <p>{resolution.reason}</p>
-      ) : (
-        <div className="flex min-w-0 flex-col gap-1 [overflow-wrap:anywhere]">
-          <p>{taskOutcomeText(resolution.run)}</p>
-          <p>Started {new Date(resolution.run.startedMs).toLocaleString()}</p>
-          <p>
-            Duration:{" "}
-            {resolution.run.finishedMs === null
-              ? "Running"
-              : `${resolution.run.finishedMs - resolution.run.startedMs} ms`}
-          </p>
-          <p>Host: {resolution.run.host || "No host recorded"}</p>
-          <p>Trigger: {resolution.run.trigger ?? "Not recorded"}</p>
-          <p>
-            Lateness:{" "}
-            {resolution.run.lateByMs === null ? "Not recorded" : `${resolution.run.lateByMs} ms`}
-          </p>
-          <p className="w-full whitespace-pre-wrap">
-            {taskReportText(resolution.run) ?? "No run report was recorded"}
-          </p>
-          {resolution.task?.copySource && (
-            <p className="font-mono text-xs">Source: {resolution.task.copySource}</p>
-          )}
-          {resolution.task?.copyDestination && (
-            <p className="font-mono text-xs">Destination: {resolution.task.copyDestination}</p>
-          )}
-          {resolution.task?.ledgerPath && (
-            <p className="font-mono text-xs">Ledger: {resolution.task.ledgerPath}</p>
-          )}
-        </div>
-      )}
-      <RunLog runId={runId} />
-    </div>
-  );
+  }, [kind, unbound]);
+  return <PanelReason reason={PANEL_UNSUPPORTED_SENTENCE} />;
 }
 
 /** What one panel is showing.
  *
- *  `noteReason`, `fileView` and `frame` are all the FRAME's answers, decided
+ *  `kindResolution`, `fileView` and `frame` are all the FRAME's answers, decided
  *  above so that the frame knows whether the thing below it is going to draw the
  *  panel's header row. `frame` is non-null for exactly one of them at a time —
- *  see {@link PanelFrame} — and whichever body is not drawing the row ignores it. */
+ *  see {@link PanelFrame} — and whichever body is not drawing the row ignores it.
+ *
+ *  A `file` is the strip's own kind; every other kind is looked up in the
+ *  registry and drawn by its binding (`src/lib/contributions/panels.tsx`). */
 function PanelBody({
   panelId,
   target,
   emptySentence,
-  noteReason,
+  declared,
+  bound,
+  kindResolution,
   fileView,
-  runResolution,
   frame,
 }: {
   panelId: string;
   target: PanelTargetVm | null;
   emptySentence: string;
-  noteReason: string | null;
+  declared: RegistryPanelKindVm | undefined;
+  bound: PanelKindBinding<unknown> | undefined;
+  kindResolution: unknown;
   fileView: FilePanelView | null;
-  runResolution: RunResolution | null;
   frame: ReactNode;
 }) {
   if (target === null) {
     return <PanelReason reason={emptySentence} />;
   }
-  switch (target.kind) {
-    case "file":
-      // `null` is the resolution not having landed yet, or having failed: the
-      // frame holds the sentence for both, because the same answer decides
-      // whether it kept its own row.
-      if (fileView === null) {
-        return <PanelReason reason={PANEL_RESOLVING_SENTENCE} />;
-      }
-      if (fileView.status === "unresolved") {
-        return <PanelReason reason={fileView.reason} />;
-      }
-      return <FilePanelBody view={fileView.view} frame={frame} />;
-    case "note":
-      return (
-        <NotePanelBody
-          panelId={panelId}
-          vaultId={target.vaultId}
-          noteId={target.noteId}
-          reason={noteReason}
-          frame={frame}
-        />
-      );
-    case "recording":
-      return <PanelReason reason={PANEL_UNSUPPORTED_SENTENCE} />;
-    case "run":
-      return (
-        <RunPanelBody
-          key={`${target.taskId}:${target.runId}`}
-          runId={target.runId}
-          resolution={runResolution}
-        />
-      );
-  }
-}
-
-/**
- * The note's own title, for a panel that has to say which note it is holding.
- *
- * Two sources, because a panel outlives the editor inside it. While the note is
- * open the title is the FIRST LINE OF THE BUFFER — the same derivation the
- * editor's own heading uses, so a title being typed and the name of the panel
- * holding it never disagree. Folded, there is no buffer: the editor is
- * unmounted, its mirror is dropped, and a panel restored from disk at launch
- * never had one. So a folded note panel reads the note once through
- * `notes_body_read`, which is the call Rust already provides for exactly this —
- * "the read half of the one read-modify-write a surface can do to a note it has
- * not opened in the editor" — and nothing else changes on that strip until it
- * is unfolded.
- *
- * `null` for every other kind of target, and `null` while the one read is in
- * flight: the caller falls back to naming the KIND, which is what a panel said
- * about every note before this.
- */
-function useNoteTitle(
-  vaultId: string | null,
-  noteId: string | null,
-  folded: boolean,
-): string | null {
-  const live = useNoteDocument(vaultId, noteId, (d) =>
-    d.text === "" ? null : deriveTitle(d.text),
-  );
-  const [read, setRead] = useState<{ readonly key: string; readonly title: string } | null>(null);
-  useEffect(() => {
-    if (!folded || vaultId === null || noteId === null) {
-      return;
+  if (target.kind === "file") {
+    // `null` is the resolution not having landed yet, or having failed: the
+    // frame holds the sentence for both, because the same answer decides
+    // whether it kept its own row.
+    if (fileView === null) {
+      return <PanelReason reason={PANEL_RESOLVING_SENTENCE} />;
     }
-    let alive = true;
-    notesBodyRead(vaultId, noteId).then(
-      (body) => {
-        if (alive) {
-          setRead({ key: `${vaultId}\u0000${noteId}`, title: deriveTitle(body.text) });
-        }
-      },
-      // A note that cannot be read is a note this strip cannot name, which is
-      // the state it was already in. The unfolded panel says why; a 48px strip
-      // has nowhere to put a sentence and no reason to shout.
-      () => {},
+    if (fileView.status === "unresolved") {
+      return <PanelReason reason={fileView.reason} />;
+    }
+    return <FilePanelBody view={fileView.view} frame={frame} />;
+  }
+  if (bound === undefined) {
+    return (
+      <UnsupportedPanel
+        kind={target.kind}
+        unbound={declared === undefined || declared.component !== null}
+      />
     );
-    return () => {
-      alive = false;
-    };
-  }, [folded, vaultId, noteId]);
-  if (live !== null) {
-    return live;
   }
-  if (vaultId === null || noteId === null || read === null) {
-    return null;
-  }
-  return read.key === `${vaultId}\u0000${noteId}` ? read.title : null;
+  // Called, not mounted: the element it returns is the kind's own body, so a
+  // retarget within the kind keeps that body and its editor.
+  return bound.body({ panelId, target, resolution: kindResolution, frame });
 }
 
 /** What the panel's header calls it, and what its folded spine reads.
  *
- *  A note is named by its own title where one could be resolved
- *  ({@link useNoteTitle}): "Note" over a strip standing beside three other
- *  panels answers the question a name is asked.
- *
- *  A run uses the task's name once resolved, with its immutable id as fallback. */
+ *  A file by its own name; any other kind by what its binding answers — a
+ *  note's own title, a run's task — or else the kind's declared fallback name
+ *  ("Note", "Recording"). */
 function panelName(
   target: PanelTargetVm | null,
-  noteTitle: string | null,
-  task: TaskVm | null,
+  declared: RegistryPanelKindVm | undefined,
+  bound: PanelKindBinding<unknown> | undefined,
+  resolution: unknown,
 ): string {
   if (target === null) {
     return "Panel";
   }
-  switch (target.kind) {
-    case "file":
-      return fileNameOf(target.relativePath);
-    case "note":
-      return noteTitle ?? "Note";
-    case "recording":
-      return "Recording";
-    case "run":
-      return `Run ${target.runId} · ${task?.description?.trim() ? task.description : target.taskId}`;
+  if (target.kind === "file") {
+    return fileNameOf(target.relativePath);
   }
+  return bound?.name(target, resolution) ?? declared?.fallbackName ?? "Panel";
 }
 
 /**
@@ -865,21 +439,29 @@ function PanelFrame({
   closable: boolean;
   emptySentence: string;
 }) {
-  const vaults = useNotesVaultsStore((s) => s.vaults);
+  const registry = useShellRegistry((s) => s.registry);
+  // Every bound kind's resolution hook, for every panel, in the binding table's
+  // fixed order (124.3): each answers `null` unless the target is its kind, so a
+  // panel retargeted from a file to a note and back keeps the rules of hooks —
+  // the shape this frame had with one unconditional hook per kind.
+  const resolutions = new Map<string, unknown>();
+  for (const [component, kind] of PANEL_KIND_ENTRIES) {
+    // biome-ignore lint/correctness/useHookAtTopLevel: a frozen module-level table, so every render of every frame calls the same hooks in the same order; the loop is the unconditional call the frame made per kind before 124.3.
+    resolutions.set(component, kind.useResolution(panel.target, panel.folded));
+  }
+  const declared = panel.target === null ? undefined : panelKindOf(registry, panel.target.kind);
+  const component = declared?.component ?? null;
+  const bound =
+    component === null || component === HOST_PANEL_KIND ? undefined : PANEL_KINDS[component];
+  const kindResolution = component === null ? null : (resolutions.get(component) ?? null);
   // Story 50.1: a note panel draws NO header of its own. The editor below it
   // already draws a row that says which note, where it lives and what can be
-  // done to it, and the panel's row said `Note` — a word the note's own title
-  // says better — for the price of a 40px band and a seam. So the panel hands
-  // its two controls down instead of drawing a row to hold them.
-  //
-  // Only when the editor is what is going to be there, though. A note whose
-  // vault is gone shows a sentence, and a sentence cannot carry a fold or a
-  // close: that panel keeps its own row, and the ONE rule that decides which
-  // it is is `noteVaultReason`, read here and passed down rather than asked
-  // twice.
-  const noteReason =
-    panel.target?.kind === "note" ? noteVaultReason(vaults, panel.target.vaultId) : null;
-  const noteOwnsRow = panel.target?.kind === "note" && noteReason === null;
+  // done to it. So the panel hands its two controls down instead of drawing a
+  // row to hold them — only when the editor is what is going to be there,
+  // though: a note whose vault is gone shows a sentence, and a sentence cannot
+  // carry a fold or a close. The kind answers it (`ownsRow`), from the same
+  // resolution its body draws from, so the two cannot disagree.
+  const kindOwnsRow = bound?.ownsRow(kindResolution) === true;
   // Story 53.3's half of the same rule, and the reason the resolution moved up
   // here: `ownsHostRow` is only knowable once the folder has answered and the
   // registry has said what draws the row it answered with.
@@ -897,17 +479,7 @@ function PanelFrame({
       : { status: "resolved", view: viewerFor(fileProfileId, fileResolution.entry) };
   }, [fileResolution, fileProfileId]);
   const fileOwnsRow = fileView?.status === "resolved" && fileView.view.ownsHostRow;
-  const runResolution = useRunResolution(panel.target, panel.folded);
-  const noteTitle = useNoteTitle(
-    panel.target?.kind === "note" ? panel.target.vaultId : null,
-    panel.target?.kind === "note" ? panel.target.noteId : null,
-    panel.folded,
-  );
-  const name = panelName(
-    panel.target,
-    noteTitle,
-    runResolution?.status === "resolved" ? runResolution.task : null,
-  );
+  const name = panelName(panel.target, declared, bound, kindResolution);
   const FoldGlyph = panel.folded ? FOLD_STRIP.unfoldIcon : FOLD_STRIP.foldIcon;
   // Folded, the tooltip and the accessible name are ONE string and it carries
   // the panel's name, because a folded panel has nothing else on screen: a
@@ -953,11 +525,14 @@ function PanelFrame({
   // Actions menu, which is the surface that can flush the buffer before the
   // bytes are read off the disk. Two Export controls over one note, one of which
   // exported the last autosave, is the shape this placement exists to refuse.
-  const exportFile =
+  // Since 124.3 it is a fill of the file panel's own slot, not the strip's
+  // import: whoever declares a file action appears here, before fold and close.
+  const fileActions =
     panel.target?.kind === "file" ? (
-      <ExportFileButton
-        profileId={panel.target.profileId}
-        relativePath={panel.target.relativePath}
+      <Slot
+        id={PANEL_FILE_ACTIONS_SLOT}
+        props={{ profileId: panel.target.profileId, relativePath: panel.target.relativePath }}
+        fills={PANEL_FILE_ACTIONS}
       />
     ) : null;
   // What the PANEL's controls are, wherever the row that carries them is drawn
@@ -970,7 +545,7 @@ function PanelFrame({
   // can read the bytes off the disk, and for a note that is the editor.
   const frame = (
     <>
-      {exportFile}
+      {fileActions}
       {fold}
       {close}
     </>
@@ -978,7 +553,7 @@ function PanelFrame({
   // Which surface below is drawing this panel's row, if either. At most one, and
   // the node goes to whichever it is: `PanelBody` hands it to the body it draws,
   // and a body that draws no row ignores it.
-  const handedDown = noteOwnsRow || fileOwnsRow ? frame : null;
+  const handedDown = kindOwnsRow || fileOwnsRow ? frame : null;
   return (
     <section
       aria-label={name}
@@ -1035,14 +610,14 @@ function PanelFrame({
           <FoldStripHead className="justify-center">{fold}</FoldStripHead>
           <FoldStripName name={name} />
         </>
-      ) : noteOwnsRow || fileOwnsRow ? null : (
+      ) : kindOwnsRow || fileOwnsRow ? null : (
         <PaneHeader
           // No `border-b` and no `py-*`: `PaneHeader` owns its own bottom edge
           // and its own 40px height, and spelling either here draws it twice.
           className="px-3"
           // File viewers own their outline heading; a run's heading belongs here.
           identity={
-            panel.target?.kind === "run" ? (
+            bound?.heading ? (
               <h2 className="min-w-0 truncate text-title font-semibold leading-5">{name}</h2>
             ) : (
               <span className={FOLD_STRIP.titleClass}>{name}</span>
@@ -1057,9 +632,10 @@ function PanelFrame({
             panelId={panel.id}
             target={panel.target}
             emptySentence={emptySentence}
-            noteReason={noteReason}
+            declared={declared}
+            bound={bound}
+            kindResolution={kindResolution}
             fileView={fileView}
-            runResolution={runResolution}
             // Handed to every body and consumed by exactly one: the note editor
             // or the file frame, whichever is drawing this panel's row. A body
             // that draws no row ignores it and the row above is this frame's.

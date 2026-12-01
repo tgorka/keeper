@@ -525,5 +525,36 @@
       "component": "run"
     }
   ],
-  "slots": []
+  "slots": [
+    {
+      "id": "files/selection-actions/v1",
+      "module": "app",
+      "fills": [
+        {
+          "id": "notes.attach-to-note",
+          "module": "app",
+          "component": "notes.attach-to-note",
+          "condition": {
+            "capability": null,
+            "tier": null
+          }
+        }
+      ]
+    },
+    {
+      "id": "panels/file-actions/v1",
+      "module": "app",
+      "fills": [
+        {
+          "id": "export.file",
+          "module": "app",
+          "component": "export.file",
+          "condition": {
+            "capability": null,
+            "tier": null
+          }
+        }
+      ]
+    }
+  ]
 }

@@ -2,7 +2,7 @@
 
 use keeper_runtime_api::{
     CapabilityFlag, Condition, Contributions, DocumentArea, PanelKindDecl, SettingsCategoryDecl,
-    SettingsSectionContribution, ViewContribution,
+    SettingsSectionContribution, SlotDecl, SlotFill, ViewContribution,
 };
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
@@ -309,6 +309,18 @@ impl PanelKind {
         }
     }
 }
+
+/// Slot: a file panel's own controls, before fold and close (story 124.3).
+pub const PANEL_FILE_ACTIONS_SLOT: &str = "panels/file-actions/v1";
+
+/// Slot: Files' header, acting on the current selection (story 124.3).
+pub const FILES_SELECTION_ACTIONS_SLOT: &str = "files/selection-actions/v1";
+
+/// Fill: Export… on a file panel; its component id is its own id.
+pub const EXPORT_FILE_FILL: &str = "export.file";
+
+/// Fill: Attach to note on Files' selection; its component id is its own id.
+pub const ATTACH_TO_NOTE_FILL: &str = "notes.attach-to-note";
 
 /// The app module's contributions: today's interface, declared on behalf of features that are not modules (MA/AD-10).
 pub static CONTRIBUTIONS: Contributions = Contributions {
@@ -737,8 +749,33 @@ pub static CONTRIBUTIONS: Contributions = Contributions {
             component: Some(PanelKind::Run.id()),
         },
     ],
-    slots: &[],
-    fills: &[],
+    slots: &[
+        // The file panel's controls, before fold and close; given `{ profileId, relativePath }`.
+        SlotDecl {
+            id: PANEL_FILE_ACTIONS_SLOT,
+            order: &[EXPORT_FILE_FILL],
+        },
+        // Files' header, for the current selection; given `{ sources }`.
+        SlotDecl {
+            id: FILES_SELECTION_ACTIONS_SLOT,
+            order: &[ATTACH_TO_NOTE_FILL],
+        },
+    ],
+    fills: &[
+        SlotFill {
+            id: EXPORT_FILE_FILL,
+            slot: PANEL_FILE_ACTIONS_SLOT,
+            component: EXPORT_FILE_FILL,
+            condition: Condition::ALWAYS,
+        },
+        // Renders nothing without an open vault: the vault rule is notes' own.
+        SlotFill {
+            id: ATTACH_TO_NOTE_FILL,
+            slot: FILES_SELECTION_ACTIONS_SLOT,
+            component: ATTACH_TO_NOTE_FILL,
+            condition: Condition::ALWAYS,
+        },
+    ],
 };
 
 #[cfg(test)]
@@ -812,5 +849,7 @@ mod tests {
         assert_eq!(CONTRIBUTIONS.sections.len(), 30);
         assert_eq!(PanelKind::ALL.len(), 4);
         assert_eq!(CONTRIBUTIONS.panel_kinds.len(), 4);
+        assert_eq!(CONTRIBUTIONS.slots.len(), 2);
+        assert_eq!(CONTRIBUTIONS.fills.len(), 2);
     }
 }

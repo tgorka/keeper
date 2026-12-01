@@ -92,7 +92,6 @@ import {
   FolderSearch,
   ListChecks,
   NotebookPen,
-  Paperclip,
   Pin,
   RefreshCw,
   Trash2,
@@ -106,9 +105,9 @@ import type {
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ReadOnlyRootsSection, useReadOnlyRoots } from "@/components/files/read-only-root";
 import { planPriorityActions } from "@/components/layout/priority-actions";
+import { Slot } from "@/components/layout/slot";
 import { useSurfaceColumn } from "@/components/layout/surface-column";
 import { SyncStatusMark } from "@/components/layout/sync-status-mark";
-import { ATTACH_TO_NOTE_LABEL, AttachToNoteDialog } from "@/components/notes/attach-to-note-dialog";
 import {
   TRANSCRIBE_AGAIN_LABEL,
   TranscribeAgainDialog,
@@ -147,6 +146,7 @@ import { HoverHint, IconHint } from "@/components/ui/tooltip";
 import { useWindowedRows } from "@/components/ui/window-list";
 import { useLongPress } from "@/hooks/use-long-press";
 import { SURFACE_COLUMNS } from "@/lib/column-widths";
+import { FILES_SELECTION_ACTIONS, FILES_SELECTION_ACTIONS_SLOT } from "@/lib/contributions/files";
 import { countLabel, ITEMS } from "@/lib/count-label";
 import { logFailure, sayFailure } from "@/lib/failure";
 import { formatFileSize } from "@/lib/file-size";
@@ -183,7 +183,6 @@ import {
   reachableNodeKeys,
   useFilesTree,
 } from "@/lib/stores/files-tree";
-import { useNotesVaultsStore } from "@/lib/stores/notes-vaults";
 import { panelsStore } from "@/lib/stores/panels";
 import {
   startTranscription,
@@ -1259,26 +1258,6 @@ export function FilesPane() {
   // Which folder is being created in, by node key, and what has been typed.
   const [creatingIn, setCreatingIn] = useState<string | null>(null);
   const [createName, setCreateName] = useState("");
-  // Whether Story 45.13's chooser is open. A boolean rather than a captured
-  // selection, so `sources` is derived live from `selection` on every render
-  // rather than frozen at open time.
-  //
-  // **That matters for exactly one case, and it is not the obvious one.** The
-  // chooser is a modal: Radix marks everything outside it `aria-hidden`, so
-  // while it is open the tree is inert and the selection cannot be changed by
-  // clicking — a test that tries finds no `treeitem` at all. What CAN change it
-  // underneath is a background listing refresh, which drops a vanished row out
-  // of `selection` (it filters on `entry !== null`) and therefore out of
-  // `sources`. A snapshot taken at open time would still be offering that row.
-  //
-  // Verified by reading rather than by a test, because the modal makes the
-  // click path unreachable and the refresh path is not drivable with the dialog
-  // mounted. The write-time plan is authoritative regardless, so the worst this
-  // can cost is an offer that Rust then refuses with a sentence.
-  const [attaching, setAttaching] = useState(false);
-  // Which vault a note would be attached to. The Files pane browses every
-  // synced folder, but a note lives in the open vault and nowhere else.
-  const activeVaultId = useNotesVaultsStore((s) => s.activeVaultId);
 
   /**
    * Whether `profiles` is a list Rust answered with, rather than the empty list
@@ -3339,34 +3318,16 @@ export function FilesPane() {
             )}
             {/* Story 45.13's entry point, on the SAME selection Delete acts on
               (Story 45.3) — there is one selection model in this pane and this
-              does not add a second. Offered whenever files are selected and a
-              vault is open, and never for a selection of only folders: a note
-              embeds a file, and there is no element for a directory.
-
-              Deliberately not gated on `write.writable`. That flag answers "may
-              keeper change this file", and attaching changes the NOTE, not the
-              file — a read-only PDF on a paused drive is a perfectly good thing
-              to put in a note.
-
-              `Paperclip` is the app's attach glyph — the composer's and
-              `AttachFileButton`'s — rather than `NotebookPen`, which this very
-              pane already draws on every notes-vault folder in the tree below.
-              A mark that means "vault" in the body cannot also mean "attach" in
-              the header. */}
-            {attachablePaths.length > 0 && activeVaultId !== null && (
-              <IconHint label={ATTACH_TO_NOTE_LABEL}>
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="icon-sm"
-                  aria-label={ATTACH_TO_NOTE_LABEL}
-                  className="shrink-0"
-                  onClick={() => setAttaching(true)}
-                >
-                  <Paperclip aria-hidden="true" />
-                </Button>
-              </IconHint>
-            )}
+              does not add a second. Since 124.3 a slot: whoever acts on Files'
+              selection fills it, and decides for itself when it is offered —
+              Attach to note (notes' fill) only while a vault is open. Rendered
+              for every selection, so a fill's dialog outlives a background
+              refresh that empties it, as it did when Files held it. */}
+            <Slot
+              id={FILES_SELECTION_ACTIONS_SLOT}
+              props={{ sources: attachablePaths }}
+              fills={FILES_SELECTION_ACTIONS}
+            />
             {/* `RefreshCw` is the glyph the folded rail already spends on this
               same verb (see `tree`'s rail above). One control, one mark,
               whichever side of the fold it is drawn on. */}
@@ -3495,18 +3456,6 @@ export function FilesPane() {
             </AlertDialogFooter>
           </AlertDialogContent>
         </AlertDialog>
-
-        {/* Story 45.13. Mounted only while open, like the create row: it holds
-          a search and an outcome that belong to one gesture, and a person who
-          closed it and selected different files must not find the old sentence
-          waiting for them. */}
-        {attaching && activeVaultId !== null && (
-          <AttachToNoteDialog
-            vaultId={activeVaultId}
-            sources={attachablePaths}
-            onClose={() => setAttaching(false)}
-          />
-        )}
       </section>
       {tree.seam}
     </>
