@@ -323,6 +323,22 @@ impl Files {
             parts_skipped: 0,
         };
         for _ in 0..COPY_ATTEMPTS {
+            // A replace whose entry was deleted elsewhere before its bytes
+            // went up has nothing to upload against (the server refuses the
+            // grant's target): the matrix decides it now, from what the
+            // manifest holds, and the bytes go up for what it decided.
+            if matches!(pending.op, PendingOp::Replace { .. })
+                && matches!(pending.body, Some(PendingBody::Source(_)))
+                && self
+                    .entry(pending.entry_id())?
+                    .is_some_and(|entry| entry.lifecycle != Lifecycle::Live)
+            {
+                let mut copy = self.conflict_copy(&pending)?;
+                copy.body = pending.body.take();
+                crate::queue::Queue::release_handoff(&self.queue.handoff(&pending.request_id))?;
+                self.queue.settle(&pending.request_id, Some(&copy))?;
+                pending = copy;
+            }
             let handoff = self.queue.handoff(&pending.request_id);
             if matches!(pending.body, Some(PendingBody::Source(_))) {
                 let Some(transfer) = &self.transfer else {

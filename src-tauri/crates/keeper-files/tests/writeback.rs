@@ -58,6 +58,17 @@ impl World {
                 .push((cid.to_owned(), check.store_bytes_received()));
             check.prepare_naming(cid)
         });
+        // As the server: a replace grant names a live entry.
+        let manifest = Arc::downgrade(&server);
+        store.set_target_check(move |target| {
+            let Some(id) = target.get("entry_id").and_then(serde_json::Value::as_str) else {
+                return true;
+            };
+            manifest
+                .upgrade()
+                .and_then(|server| server.entry(id))
+                .is_some_and(|entry| entry.lifecycle == Lifecycle::Live)
+        });
         let root = server.create_drive("owner", DRIVE);
         Self {
             server,
@@ -2943,4 +2954,57 @@ fn s1193_ac2_a_file_edited_here_survives_a_delete_heard_before_its_upload() {
         fs::read(a.path("notes/d.md")).expect("arrived"),
         b"edited here"
     );
+}
+
+#[test]
+fn s1193_ac2_an_edit_held_before_its_upload_comes_back_at_its_path_after_a_delete() {
+    let world = World::new();
+    let notes = world.server.mkdir("owner", &world.root, "notes");
+    let id = world.file(&notes, "d.md", b"base");
+    let _keep = world.file(&notes, "keep.md", b"keep");
+    let (a, mut wb_a, b, mut wb_b) = two_pinned(&world);
+
+    // b is wholly apart: neither the commit nor the upload goes out.
+    b.replica.set_online(false);
+    world.store.set_reachable(false);
+    fs::write(b.path("notes/d.md"), b"edited, never uploaded").expect("b edits");
+    let held = settle(&b, &mut wb_b);
+    assert!(
+        problems(&held, DRIVE)
+            .iter()
+            .any(|(path, p)| path == "notes/d.md" && *p == WriteBackProblem::WaitingForNetwork),
+        "b's edit waits with its source"
+    );
+    world.store.set_reachable(true);
+    fs::remove_file(a.path("notes/d.md")).expect("a deletes");
+    let _ = settle(&a, &mut wb_a);
+    assert_eq!(
+        world.server.entry(&id).expect("d.md").lifecycle,
+        Lifecycle::Deleted
+    );
+
+    b.replica.set_online(true);
+    b.replica.pull();
+    let flushed = b
+        .files
+        .flush()
+        .expect("b's flush is not stuck on the deleted entry");
+    assert!(
+        matches!(&flushed[..], [report] if matches!(&report.outcome,
+            keeper_files::PutOutcome::Recreated { of, .. } if *of == id)),
+        "got {flushed:?}"
+    );
+    converge(&a, &mut wb_a, &b, &mut wb_b);
+    let at_path = live_named(&world, "d.md");
+    assert_eq!(at_path.len(), 1);
+    assert_eq!(at_path[0].content_id, Some(sha(b"edited, never uploaded")));
+    assert!(live_copies(&world).is_empty());
+    for dev in [&a, &b] {
+        assert_eq!(
+            fs::read(dev.path("notes/d.md")).expect("the edit"),
+            b"edited, never uploaded",
+            "{}",
+            dev.client
+        );
+    }
 }
