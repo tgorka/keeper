@@ -688,7 +688,9 @@ mod tests {
         let out = state.join("copy.txt");
         let get = json!({"target": target("mine"), "drive": "notes", "path": "p.txt",
                          "out": out.to_str().unwrap()});
-        assert!(call("files.get", get).await.is_err());
+        let forbidden = call("files.get", get).await.unwrap_err();
+        assert_eq!(forbidden.code, Code::InvalidArgument, "{forbidden:?}");
+        assert_eq!(forbidden.field.as_deref(), Some("/out"), "{forbidden:?}");
         assert!(!out.exists(), "a wire caller chose where a copy is written");
 
         let refused = call("files.put", put("mine")).await.unwrap_err();
