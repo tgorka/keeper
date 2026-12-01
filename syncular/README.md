@@ -1804,23 +1804,33 @@ extractor_version, media_type, status, reason?, facts?, bytes_read}…], deletes
 malformed payload → `invalid_change`; not the current attempt of a `files.extract` job of this
 domain → `stale_attempt` (keeper-hq: `hq.job.stale_attempt`); no row → `invalid_change`, past 100
 → `change_limit`; an upsert whose extractor, version, media type, status, reason or facts its data
-file entry does not admit → `invalid_change` with `{row, reason, key?}`; a content no live entry of
-the domain holds → `content_absent`; a content any live labelled entry holds (its `sources` set,
-H-11) → `labelled`; a content a newer version of the same extractor holds → `conflict`; a delete of
-a row whose content a live unlabelled entry still holds → `invalid_change`. Accepted, it writes each
-upsert (one identical to its stored row is not written again, so `extracted_at_ms` stays), deletes
-in the same transaction the content's marker and the same extractor's older versions (J-9) and the
-named deletes, and writes its receipt: no `files_events`, no `files_event_ops`, no head, no graph
-table. A raw `files_facts` row write is refused from every caller. Labelling an entry deletes its
-content's facts in the labelling transaction (120.2's writer).
+file entry does not admit → `invalid_change` with `{row, reason, key?}`; two upserts of one content
+and extractor (whatever their versions) → `invalid_change` `duplicate`; a marker and a real
+extractor's row for one content in one call → `invalid_change` `marker_beside_facts`; a content no
+live entry of the domain holds → `content_absent`; a content any live labelled entry holds (its
+`sources` set, H-11) → `content_labelled`; a content a newer version of the same extractor holds →
+`conflict` (`precondition: version`); a marker for a content a real extractor's row holds →
+`conflict` (`precondition: facts`); a delete of a row whose content a live unlabelled entry still
+holds → `invalid_change`. So a content holds its marker or its facts, never both, and one version of
+each extractor (J-9). Accepted, it writes each upsert (one identical to its stored row is not
+written again, so `extracted_at_ms` stays), deletes in the same transaction the content's marker and
+the same extractor's older versions (J-9) and the named deletes, and writes its receipt: no
+`files_events`, no `files_event_ops`, no head, no graph table. A raw `files_facts` row write is
+refused from every caller. Labelling an entry deletes its content's facts in the labelling
+transaction (120.2's writer).
 
 **A listing.** `keeper-files` joins a folder's entries to the replica's `files_facts` rows of
 `<domain>` by content id: `extracted` rows of a known extractor and version, each extractor's
 highest version first. Each entry's facts are marked `outside_content` by its own path against the
 drive's untrusted globs (`_drive.toml`'s `[integrity]` with `DEFAULT_UNTRUSTED`, read from the
-device's cache when held), so one row is outside content under `00-inbox/` and not under
-`10-notes/`. `keeper-cli files ls --json` shows it as each entry's `facts`:
-`{"outside_content", "sets": [{"extractor", "version", "values"}…]}`.
+device's cache), so one row is outside content under `00-inbox/` and not under `10-notes/`. A
+pattern is read as `keeper-ported`'s okf matcher reads it: only `*` and `?` are wildcards, `[`, `]`,
+`{` and `}` are literal. While the drive has a live `_drive.toml` whose body the device does not hold
+or cannot read or parse, every entry is `outside_content` (fail closed); with no `_drive.toml` the
+defaults alone apply. `keeper-cli files ls --json` shows it as each entry's `facts`:
+`{"outside_content", "sets": [{"extractor", "version", "values"}…]}`. `outside_content: false`
+never makes a value safe to read as instructions: every value is the file's content, data, and a
+model reading it enters it under `FILE_CONTENT_IS_DATA` whatever the mark says.
 
 ## Objects in parts
 

@@ -222,6 +222,30 @@
       "configured": ["40-shared/"],
       "path": "40-shared/x.png",
       "untrusted": true
+    },
+    {
+      "id": "untrusted-brackets-are-literal",
+      "configured": ["[ab].pdf"],
+      "path": "[ab].pdf",
+      "untrusted": true
+    },
+    {
+      "id": "untrusted-brackets-are-not-a-class",
+      "configured": ["[ab].pdf"],
+      "path": "a.pdf",
+      "untrusted": false
+    },
+    {
+      "id": "untrusted-braces-are-literal",
+      "configured": ["{a,b}*.eml"],
+      "path": "10-notes/{a,b}x.eml",
+      "untrusted": true
+    },
+    {
+      "id": "untrusted-braces-are-not-alternatives",
+      "configured": ["{a,b}*.eml"],
+      "path": "10-notes/ax.eml",
+      "untrusted": false
     }
   ],
   "listing": [
@@ -680,7 +704,7 @@
         }
       ],
       "deletes": [],
-      "refused": "labelled"
+      "refused": "content_labelled"
     },
     {
       "id": "refused-older-version",
@@ -720,6 +744,128 @@
       ],
       "deletes": [],
       "refused": "conflict"
+    },
+    {
+      "id": "refused-two-versions-of-one-extractor-in-one-call",
+      "overlay": {
+        "extractors": [
+          {
+            "name": "image",
+            "version": 2,
+            "budget": "image",
+            "media_types": ["image/jpeg"],
+            "keys": { "width": { "type": "integer", "min": 1, "max": 1000000 } }
+          }
+        ]
+      },
+      "upserts": [
+        {
+          "content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "extractor": "image",
+          "extractor_version": 2,
+          "media_type": "image/jpeg",
+          "status": "extracted",
+          "facts": { "width": 12 },
+          "bytes_read": 100
+        },
+        {
+          "content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "extractor": "image",
+          "extractor_version": 1,
+          "media_type": "image/jpeg",
+          "status": "extracted",
+          "facts": { "width": 10 },
+          "bytes_read": 100
+        }
+      ],
+      "deletes": [],
+      "refused": "invalid_change",
+      "detail": { "row": 1, "reason": "duplicate" }
+    },
+    {
+      "id": "refused-marker-then-facts-in-one-call",
+      "upserts": [
+        {
+          "content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "extractor": "sniff",
+          "extractor_version": 1,
+          "media_type": "image/jpeg",
+          "status": "not_extracted",
+          "reason": "unsupported_type",
+          "bytes_read": 4096
+        },
+        {
+          "content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "extractor": "image",
+          "extractor_version": 1,
+          "media_type": "image/jpeg",
+          "status": "extracted",
+          "facts": { "width": 10 },
+          "bytes_read": 100
+        }
+      ],
+      "deletes": [],
+      "refused": "invalid_change",
+      "detail": { "row": 1, "reason": "marker_beside_facts" }
+    },
+    {
+      "id": "refused-facts-then-marker-in-one-call",
+      "upserts": [
+        {
+          "content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "extractor": "image",
+          "extractor_version": 1,
+          "media_type": "image/jpeg",
+          "status": "not_extracted",
+          "reason": "byte_budget",
+          "bytes_read": 100
+        },
+        {
+          "content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "extractor": "sniff",
+          "extractor_version": 1,
+          "media_type": "image/jpeg",
+          "status": "not_extracted",
+          "reason": "unsupported_type",
+          "bytes_read": 4096
+        }
+      ],
+      "deletes": [],
+      "refused": "invalid_change",
+      "detail": { "row": 1, "reason": "marker_beside_facts" }
+    },
+    {
+      "id": "refused-marker-for-a-content-with-stored-facts",
+      "rows": [
+        {
+          "content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "extractor": "image",
+          "extractor_version": 1,
+          "media_type": "image/jpeg",
+          "status": "extracted",
+          "reason": null,
+          "facts": { "width": 10 },
+          "bytes_read": 100
+        }
+      ],
+      "upserts": [
+        {
+          "content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "extractor": "sniff",
+          "extractor_version": 1,
+          "media_type": "image/jpeg",
+          "status": "not_extracted",
+          "reason": "unsupported_type",
+          "bytes_read": 4096
+        }
+      ],
+      "deletes": [],
+      "refused": "conflict",
+      "detail": {
+        "row": 0,
+        "entity_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/image/1",
+        "precondition": "facts"
+      }
     },
     {
       "id": "refused-past-100-rows",

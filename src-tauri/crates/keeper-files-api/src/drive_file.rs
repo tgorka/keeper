@@ -196,12 +196,14 @@ pub fn untrusted_globs(configured: &[String]) -> Vec<String> {
 }
 
 /// Whether the drive-relative path `rel` is outside content under `globs`
-/// (the drive's [`untrusted_globs`]): read as `keeper-ported::okf::matcher`
-/// reads a pattern. `<folder>/**` and `<folder>/` are literal prefixes, so the
-/// folder itself is not inside them; a pattern with no wildcard is the whole
-/// path; one with a wildcard and a `/` is matched against the whole path, one
-/// without a `/` against the file name. A pattern `globset` refuses matches
-/// nothing (the reader refused it already).
+/// (the drive's [`untrusted_globs`]), read exactly as
+/// `keeper-ported::okf::matcher::matches` reads a pattern (the drive's tools'
+/// rule; this crate links no `keeper-ported`): `<folder>/**` and `<folder>/`
+/// are literal prefixes, so the folder itself is not inside them; a pattern
+/// with no `*` or `?` is the whole path; one with a wildcard and a `/` is
+/// matched against the whole path, one without a `/` against the file name.
+/// `*` is any run of characters, `/` included, `?` one character, and every
+/// other character — `[`, `]`, `{`, `}`, `,` and `\` too — is literal.
 #[must_use]
 pub fn is_untrusted(globs: &[String], rel: &str) -> bool {
     globs.iter().any(|pattern| {
@@ -211,7 +213,7 @@ pub fn is_untrusted(globs: &[String], rel: &str) -> bool {
         if pattern.ends_with('/') {
             return rel.starts_with(pattern.as_str());
         }
-        if !pattern.contains(['*', '?', '[']) {
+        if !pattern.contains(['*', '?']) {
             return rel == pattern;
         }
         let subject = if pattern.contains('/') {
@@ -219,10 +221,55 @@ pub fn is_untrusted(globs: &[String], rel: &str) -> bool {
         } else {
             rel.rsplit('/').next().unwrap_or(rel)
         };
-        globset::Glob::new(pattern)
-            .map(|glob| glob.compile_matcher().is_match(subject))
-            .unwrap_or(false)
+        wildcard(pattern.as_bytes(), subject.as_bytes())
     })
+}
+
+/// `*` and `?` over bytes, every other byte literal; `?` takes one
+/// character, which is one UTF-8 sequence (`keeper-ported::okf::matcher`'s).
+fn wildcard(pattern: &[u8], text: &[u8]) -> bool {
+    let (mut p, mut t) = (0, 0);
+    let mut star: Option<(usize, usize)> = None;
+    while t < text.len() {
+        match pattern.get(p) {
+            Some(b'*') => {
+                star = Some((p, t));
+                p += 1;
+                continue;
+            }
+            Some(b'?') => {
+                p += 1;
+                t += char_len(text[t]);
+                continue;
+            }
+            Some(&c) if c == text[t] => {
+                p += 1;
+                t += 1;
+                continue;
+            }
+            _ => {}
+        }
+        match star {
+            Some((sp, st)) => {
+                let st = st + char_len(text[st]);
+                star = Some((sp, st));
+                p = sp + 1;
+                t = st;
+            }
+            None => return false,
+        }
+    }
+    pattern[p..].iter().all(|&c| c == b'*')
+}
+
+/// The length of the UTF-8 sequence `first` starts.
+fn char_len(first: u8) -> usize {
+    match first {
+        0xF0..=0xFF => 4,
+        0xE0..=0xEF => 3,
+        0xC0..=0xDF => 2,
+        _ => 1,
+    }
 }
 
 fn describe(value: &toml::Value) -> &'static str {

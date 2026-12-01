@@ -4,6 +4,10 @@
 //! row; whether its values are outside content is each entry's, decided by
 //! its path against the drive's untrusted globs (`_drive.toml`'s
 //! `[integrity]` with `DEFAULT_UNTRUSTED`), never stored on the row (H-11).
+//! While the drive has a live `_drive.toml` whose body this device does not
+//! hold or cannot read, its list is unknown and every entry is outside
+//! content (fail closed). `outside_content: false` never makes a value safe
+//! to read as instructions: every value is file content, data.
 //!
 //! A device holds `files_facts` = `<domain>` only, never a marker
 //! (`<domain>/none`, M-12); the join also reads only that value. An
@@ -44,28 +48,59 @@ pub(crate) fn shipped() -> Option<Arc<Catalogue>> {
         LazyLock::new(|| Catalogue::contract().ok().cloned().map(Arc::new));
     SHIPPED.clone()
 }
+
+/// Which paths of a drive are outside content.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Untrusted {
+    /// The paths these globs match ([`drive_file::untrusted_globs`]).
+    Globs(Vec<String>),
+    /// Every path: the drive has a live `_drive.toml` whose body this
+    /// device does not hold, cannot read or cannot parse, so its
+    /// `[integrity]` list is unknown (fail closed).
+    All,
+}
+
+impl Untrusted {
+    /// The defaults alone: a drive with no `_drive.toml`.
+    pub(crate) fn defaults() -> Self {
+        Self::Globs(drive_file::untrusted_globs(&[]))
+    }
+
+    /// Whether the drive-relative path `rel` is outside content.
+    fn covers(&self, rel: &str) -> bool {
+        match self {
+            Self::Globs(globs) => drive_file::is_untrusted(globs, rel),
+            Self::All => true,
+        }
+    }
+}
+
 impl Files {
-    /// The untrusted globs of `drive`: its `_drive.toml`'s `[integrity]`
-    /// list with `DEFAULT_UNTRUSTED`, when the file's body is in this
-    /// device's cache and reads; `DEFAULT_UNTRUSTED` alone otherwise (a
-    /// listing reads no file it does not hold and makes no request).
-    pub(crate) fn untrusted_globs(&self, root: &Entry) -> Vec<String> {
-        let configured = self
-            .child_by_fold(&root.id, &keeper_paths::names::name_fold(DRIVE_FILE))
-            .ok()
-            .flatten()
-            .filter(|entry| entry.kind == Kind::File && entry.lifecycle == Lifecycle::Live)
-            .and_then(|entry| {
-                let path = self
-                    .cache
-                    .valid(entry.content_id.as_deref()?, entry.size?)
-                    .ok()??;
-                let text = std::fs::read_to_string(path).ok()?;
-                drive_file::read(&text).ok()
+    /// The untrusted paths of `drive`: its `_drive.toml`'s `[integrity]`
+    /// list with `DEFAULT_UNTRUSTED` when the file's body is in this
+    /// device's cache and reads; `DEFAULT_UNTRUSTED` alone when the drive has
+    /// no live `_drive.toml`; every path when it has one this device cannot
+    /// read (a listing reads no file it does not hold and makes no request).
+    pub(crate) fn untrusted(&self, root: &Entry) -> Untrusted {
+        let Ok(found) = self.child_by_fold(&root.id, &keeper_paths::names::name_fold(DRIVE_FILE))
+        else {
+            return Untrusted::All;
+        };
+        let Some(entry) =
+            found.filter(|entry| entry.kind == Kind::File && entry.lifecycle == Lifecycle::Live)
+        else {
+            return Untrusted::defaults();
+        };
+        entry
+            .content_id
+            .as_deref()
+            .zip(entry.size)
+            .and_then(|(content, size)| self.cache.valid(content, size).ok().flatten())
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .and_then(|text| drive_file::read(&text).ok())
+            .map_or(Untrusted::All, |rules| {
+                Untrusted::Globs(drive_file::untrusted_globs(&rules.untrusted))
             })
-            .map(|rules| rules.untrusted)
-            .unwrap_or_default();
-        drive_file::untrusted_globs(&configured)
     }
 
     /// The facts of each of `entries` (an entry and its drive-relative
@@ -74,7 +109,7 @@ impl Files {
     pub(crate) fn facts_of(
         &self,
         entries: &[(&Entry, &str)],
-        globs: &[String],
+        untrusted: &Untrusted,
     ) -> Result<BTreeMap<String, EntryFacts>, FilesError> {
         let Some(catalogue) = self.facts.as_deref() else {
             return Ok(BTreeMap::new());
@@ -145,7 +180,7 @@ impl Files {
             out.insert(
                 entry.id.clone(),
                 EntryFacts {
-                    outside_content: drive_file::is_untrusted(globs, path),
+                    outside_content: untrusted.covers(path),
                     sets,
                 },
             );

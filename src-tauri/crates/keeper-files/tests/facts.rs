@@ -321,7 +321,7 @@ fn labelling_an_entry_deletes_its_facts_and_refuses_new_ones() {
     assert!(world.server.facts_rows().is_empty());
     assert_eq!(
         world.record(contract(), image_upsert()),
-        Err(Code::Labelled)
+        Err(Code::ContentLabelled)
     );
     let dev = device(&world, None, None);
     assert!(facts_of(&list(&dev, "10-notes"), "copy.jpg").is_none());
@@ -357,14 +357,16 @@ fn a_hostile_title_is_data_marked_through_its_entry() {
     );
 }
 
-#[test]
-fn the_drives_own_integrity_list_marks_too_when_its_file_is_held() {
-    let world = World::new();
+/// A drive whose `_drive.toml` (body `toml`) lists `40-shared/**`, with one
+/// content under `40-shared/` and `10-notes/`; answers the file's content id.
+fn drive_with_a_shared_photo(world: &World, toml: &[u8]) -> String {
     let shared = world.server.mkdir("owner", &world.root, "40-shared");
     world
         .server
         .create_file("owner", &shared, "photo.jpg", JPEG, 70_000);
-    let toml = b"version = 1\n[integrity]\nuntrusted = [\"40-shared/**\"]\n";
+    world
+        .server
+        .create_file("owner", &world.notes, "photo.jpg", JPEG, 70_000);
     let toml_id = format!("sha256:{}", hex::encode(sha2_digest(toml)));
     world.server.create_file(
         "owner",
@@ -374,19 +376,43 @@ fn the_drives_own_integrity_list_marks_too_when_its_file_is_held() {
         u64::try_from(toml.len()).expect("len"),
     );
     world.record(contract(), image_upsert()).expect("image");
+    toml_id
+}
 
-    let without = device(&world, None, None);
-    assert!(
-        !facts_of(&list(&without, "40-shared"), "photo.jpg")
-            .expect("facts")
-            .outside_content
-    );
-    let with = device(&world, None, Some((&toml_id, toml)));
-    assert!(
-        facts_of(&list(&with, "40-shared"), "photo.jpg")
-            .expect("facts")
-            .outside_content
-    );
+fn marked(device: &Device, folder: &str) -> bool {
+    facts_of(&list(device, folder), "photo.jpg")
+        .expect("facts")
+        .outside_content
+}
+
+const SHARED_TOML: &[u8] = b"version = 1\n[integrity]\nuntrusted = [\"40-shared/**\"]\n";
+
+#[test]
+fn the_drives_own_integrity_list_marks_too_when_its_file_is_held() {
+    let world = World::new();
+    let toml_id = drive_with_a_shared_photo(&world, SHARED_TOML);
+    let held = device(&world, None, Some((&toml_id, SHARED_TOML)));
+    assert!(marked(&held, "40-shared"));
+    assert!(!marked(&held, "10-notes"), "the list marks only its paths");
+}
+
+#[test]
+fn every_entry_is_outside_content_while_the_drive_file_is_not_held() {
+    let world = World::new();
+    drive_with_a_shared_photo(&world, SHARED_TOML);
+    let uncached = device(&world, None, None);
+    assert!(marked(&uncached, "40-shared"), "fail closed");
+    assert!(marked(&uncached, "10-notes"), "the list is unknown");
+}
+
+#[test]
+fn every_entry_is_outside_content_when_the_drive_file_is_malformed() {
+    let world = World::new();
+    let malformed: &[u8] = b"version = 1\n[integrity\nuntrusted = [\"40-shared/**\"]\n";
+    let toml_id = drive_with_a_shared_photo(&world, malformed);
+    let held = device(&world, None, Some((&toml_id, malformed)));
+    assert!(marked(&held, "40-shared"), "fail closed");
+    assert!(marked(&held, "10-notes"), "the list is unknown");
 }
 
 fn sha2_digest(bytes: &[u8]) -> Vec<u8> {

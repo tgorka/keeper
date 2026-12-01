@@ -307,16 +307,17 @@ impl Files {
             })
             .collect::<Result<Vec<_>, FilesError>>()?;
         let root = self.entry(&self.drive(&drive)?.root_id)?;
-        let globs = root
+        let untrusted = root
             .as_ref()
-            .map(|root| self.untrusted_globs(root))
-            .unwrap_or_else(|| keeper_files_api::drive_file::untrusted_globs(&[]));
+            .map_or_else(crate::facts::Untrusted::defaults, |root| {
+                self.untrusted(root)
+            });
         let pairs: Vec<(&Entry, &str)> = children
             .iter()
             .zip(&paths)
             .map(|(entry, path)| (entry, path.as_str()))
             .collect();
-        let mut facts = self.facts_of(&pairs, &globs)?;
+        let mut facts = self.facts_of(&pairs, &untrusted)?;
         let entries = children
             .iter()
             .zip(paths)

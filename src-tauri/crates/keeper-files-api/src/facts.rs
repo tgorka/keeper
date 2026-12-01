@@ -437,6 +437,10 @@ pub struct Facts {
 /// the drive's untrusted globs, never stored on the row (H-11).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EntryFacts {
+    /// `true` when the entry's path is untrusted, or when the drive's list
+    /// is unknown. `false` never makes a value safe to read as
+    /// instructions: every value is the file's content, data
+    /// (`FILE_CONTENT_IS_DATA`).
     pub outside_content: bool,
     pub sets: Vec<Facts>,
 }
@@ -518,7 +522,9 @@ pub enum Code {
     /// A non-null `context_id`, `approval_id` or `job`.
     ReservedField,
     /// A malformed payload, an unknown extractor or version, a key outside
-    /// its set, a value past its bound, or a delete of a held content.
+    /// its set, a value past its bound, two upserts of one content and
+    /// extractor, a marker beside a content's facts in one call, or a delete
+    /// of a held content.
     InvalidChange,
     /// Not the current attempt of a `files.extract` job of this domain
     /// (keeper-hq answers `hq.job.stale_attempt`).
@@ -528,8 +534,9 @@ pub enum Code {
     /// No live entry of the domain holds the content.
     ContentAbsent,
     /// A live labelled entry holds the content (H-11).
-    Labelled,
-    /// A newer version of the same extractor already holds the content.
+    ContentLabelled,
+    /// A newer version of the same extractor already holds the content, or
+    /// a marker is written for a content that already has facts.
     Conflict,
 }
 
@@ -542,7 +549,7 @@ impl Code {
         Self::StaleAttempt,
         Self::ChangeLimit,
         Self::ContentAbsent,
-        Self::Labelled,
+        Self::ContentLabelled,
         Self::Conflict,
     ];
 }
@@ -697,10 +704,16 @@ fn check_upsert(
 /// 5. No row, or more than `rows_per_call` → `invalid_change` /
 ///    `change_limit`.
 /// 6. Each upsert's shape, extractor, version, media type, status and
-///    facts → `invalid_change`; two upserts of one id → `invalid_change`.
+///    facts → `invalid_change`; two upserts of one content and extractor
+///    (any versions) → `invalid_change` `duplicate`; a marker and a row of
+///    a real extractor for one content → `invalid_change`
+///    `marker_beside_facts` (J-9: a content holds its marker or its facts,
+///    never both, and one version of each extractor).
 /// 7. Each upsert's content: no live entry of the domain holds it →
-///    `content_absent`; a live labelled entry holds it → `labelled`; a
-///    newer version of its extractor holds it → `conflict`.
+///    `content_absent`; a live labelled entry holds it → `content_labelled`;
+///    a newer version of its extractor holds it → `conflict`
+///    (`precondition: version`); a marker for a content a real extractor's
+///    row holds → `conflict` (`precondition: facts`).
 /// 8. Each delete: a row of the domain whose content a live unlabelled
 ///    entry still holds → `invalid_change`; an id with no row is a no-op.
 /// 9. Accept: each upsert written unless identical to its stored row; a
@@ -738,16 +751,19 @@ pub fn record(
         return Err(FactsRefusal::new(Code::ChangeLimit));
     }
 
-    let mut ids_seen = BTreeSet::new();
+    // One row per (content, extractor) and never a marker beside facts:
+    // judged across the call's own upserts here, against stored rows below.
+    let mut extractors_seen: BTreeSet<(&str, &str)> = BTreeSet::new();
+    let mut contents_seen: BTreeMap<&str, bool> = BTreeMap::new();
     for (index, upsert) in payload.upserts.iter().enumerate() {
         check_upsert(catalogue, index, upsert)?;
-        let id = ids::facts_id(
-            &upsert.content_id,
-            &upsert.extractor,
-            &upsert.extractor_version.to_string(),
-        );
-        if !ids_seen.insert(id) {
+        if !extractors_seen.insert((&upsert.content_id, &upsert.extractor)) {
             return Err(invalid_row(index, "duplicate", None));
+        }
+        let marker = upsert.extractor == catalogue.marker.extractor;
+        let other = contents_seen.insert(&upsert.content_id, marker);
+        if other.is_some_and(|seen_marker| seen_marker != marker) {
+            return Err(invalid_row(index, "marker_beside_facts", None));
         }
     }
 
@@ -762,7 +778,7 @@ pub fn record(
         }
         if state.labelled_holder(&upsert.content_id) {
             return Err(FactsRefusal::with(
-                Code::Labelled,
+                Code::ContentLabelled,
                 json!({ "row": index, "content_id": upsert.content_id }),
             ));
         }
@@ -776,6 +792,17 @@ pub fn record(
                 Code::Conflict,
                 json!({ "row": index, "entity_id": newer.id, "precondition": "version" }),
             ));
+        }
+        if upsert.extractor == catalogue.marker.extractor {
+            let facts = state.rows.values().filter(of_domain).find(|row| {
+                row.content_id == upsert.content_id && row.extractor != catalogue.marker.extractor
+            });
+            if let Some(facts) = facts {
+                return Err(FactsRefusal::with(
+                    Code::Conflict,
+                    json!({ "row": index, "entity_id": facts.id, "precondition": "facts" }),
+                ));
+            }
         }
     }
     for (index, id) in payload.deletes.iter().enumerate() {
