@@ -20,6 +20,8 @@ import { createStore } from "zustand/vanilla";
 import type { ShellRegistryVm } from "@/lib/ipc/client";
 import type { Condition } from "@/lib/ipc/gen/Condition";
 import type { RegistryCategoryVm } from "@/lib/ipc/gen/RegistryCategoryVm";
+import type { RegistryFillVm } from "@/lib/ipc/gen/RegistryFillVm";
+import type { RegistryPanelKindVm } from "@/lib/ipc/gen/RegistryPanelKindVm";
 import type { RegistrySectionVm } from "@/lib/ipc/gen/RegistrySectionVm";
 import type { RegistryViewVm } from "@/lib/ipc/gen/RegistryViewVm";
 import { type CapabilitiesState, isReducedCapabilityPlatform } from "@/lib/stores/capabilities";
@@ -91,4 +93,26 @@ export function presentSections(
   capabilities: CapabilitiesState,
 ): RegistrySectionVm[] {
   return settingsCategories(registry, capabilities).flatMap((category) => category.sections);
+}
+
+/**
+ * The fills of one slot whose condition holds, in the order Rust composed:
+ * the host's `SlotDecl` list first, the fills it does not name after them, by
+ * id (story 124.3). None for a slot the registry does not declare.
+ */
+export function presentFills(
+  registry: ShellRegistryVm | null,
+  capabilities: CapabilitiesState,
+  slotId: string,
+): RegistryFillVm[] {
+  const slot = registry?.slots.find((candidate) => candidate.id === slotId);
+  return (slot?.fills ?? []).filter((fill) => conditionHolds(fill.condition, capabilities));
+}
+
+/** The declared panel kind `kind`, or `undefined` for one the registry does not declare. */
+export function panelKindOf(
+  registry: ShellRegistryVm | null,
+  kind: string,
+): RegistryPanelKindVm | undefined {
+  return registry?.panelKinds.find((candidate) => candidate.id === kind);
 }

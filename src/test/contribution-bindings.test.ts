@@ -10,7 +10,14 @@
  */
 import { icons } from "lucide-react";
 import { describe, expect, it } from "vitest";
+import { FILES_SELECTION_ACTIONS, FILES_SELECTION_ACTIONS_SLOT } from "@/lib/contributions/files";
 import { ICONS } from "@/lib/contributions/icons";
+import {
+  HOST_PANEL_KIND,
+  PANEL_FILE_ACTIONS,
+  PANEL_FILE_ACTIONS_SLOT,
+  PANEL_KINDS,
+} from "@/lib/contributions/panels";
 import { SETTINGS_SECTIONS } from "@/lib/contributions/settings";
 import { VIEW_PANEL_EMPTY_SENTENCES, VIEWS } from "@/lib/contributions/views";
 import type { ShellRegistryVm } from "@/lib/ipc/client";
@@ -57,6 +64,30 @@ describe("the component map binds exactly the registry (124.2-AC8)", () => {
       category.sections.map((section) => section.component),
     );
     expect(mismatch(declared, Object.keys(SETTINGS_SECTIONS))).toEqual(NONE);
+  });
+
+  it("binds every panel kind component, and no other; `file` is the strip's own (124.3-AC7)", () => {
+    const declared = SNAPSHOT.panelKinds.flatMap((kind) =>
+      kind.component === null ? [] : [kind.component],
+    );
+    expect(mismatch(declared, [HOST_PANEL_KIND, ...Object.keys(PANEL_KINDS)])).toEqual(NONE);
+  });
+
+  it("hosts every slot, and binds every fill of it, and no other (124.3-AC7)", () => {
+    const hosted: Readonly<Record<string, Readonly<Record<string, unknown>>>> = {
+      [PANEL_FILE_ACTIONS_SLOT]: PANEL_FILE_ACTIONS,
+      [FILES_SELECTION_ACTIONS_SLOT]: FILES_SELECTION_ACTIONS,
+    };
+    expect(
+      mismatch(
+        SNAPSHOT.slots.map((slot) => slot.id),
+        Object.keys(hosted),
+      ),
+    ).toEqual(NONE);
+    for (const slot of SNAPSHOT.slots) {
+      const declared = slot.fills.map((fill) => fill.component);
+      expect(mismatch(declared, Object.keys(hosted[slot.id] ?? {})), slot.id).toEqual(NONE);
+    }
   });
 
   it("fails on a declared id with no binding, and on a binding with no id", () => {
