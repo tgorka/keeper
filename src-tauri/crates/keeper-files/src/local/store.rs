@@ -109,6 +109,9 @@ pub struct Seen {
     pub inode: u64,
 }
 
+/// A folder's device and inode.
+pub type FolderId = (u64, u64);
+
 /// One `materialized` row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Row {
@@ -444,6 +447,78 @@ impl LocalStore {
 
     fn blind_key(&self, dev: u64, ino: u64) -> String {
         format!("blind:{}:{}:{dev}:{ino}", self.server, self.domain)
+    }
+
+    /// The folders of `drive` known to be what a delete elsewhere left on
+    /// this disk (119.3): each one's path when it was found, and its device
+    /// and inode.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilesError::Storage`] on SQLite failure.
+    pub fn leftovers(&self, drive: &str) -> Result<Vec<(String, FolderId)>, FilesError> {
+        let prefix = self.leftover_key(drive, "");
+        let conn = self.conn();
+        let mut statement = conn
+            .prepare("SELECT key, value FROM meta WHERE substr(key, 1, ?1) = ?2")
+            .map_err(db_err)?;
+        let rows = statement
+            .query_map(params![prefix.chars().count(), prefix], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
+            .map_err(db_err)?;
+        let mut found = Vec::new();
+        for row in rows {
+            let (key, rel) = row.map_err(db_err)?;
+            let id = key
+                .strip_prefix(prefix.as_str())
+                .and_then(|id| id.split_once(':'))
+                .and_then(|(dev, ino)| Some((dev.parse().ok()?, ino.parse().ok()?)));
+            if let Some(id) = id {
+                found.push((rel, id));
+            }
+        }
+        Ok(found)
+    }
+
+    /// Record the folder (`dev`, `ino`) at `rel` as one of
+    /// [`Self::leftovers`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilesError::Storage`] on SQLite failure.
+    pub fn set_leftover(
+        &self,
+        drive: &str,
+        (dev, ino): (u64, u64),
+        rel: &str,
+    ) -> Result<(), FilesError> {
+        let conn = self.conn();
+        conn.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+            params![self.leftover_key(drive, &format!("{dev}:{ino}")), rel],
+        )
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    /// Forget the folder (`dev`, `ino`) of [`Self::leftovers`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilesError::Storage`] on SQLite failure.
+    pub fn forget_leftover(&self, drive: &str, (dev, ino): (u64, u64)) -> Result<(), FilesError> {
+        let conn = self.conn();
+        conn.execute(
+            "DELETE FROM meta WHERE key = ?1",
+            params![self.leftover_key(drive, &format!("{dev}:{ino}"))],
+        )
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    fn leftover_key(&self, drive: &str, id: &str) -> String {
+        format!("leftover:{}:{}:{drive}:{id}", self.server, self.domain)
     }
 
     /// The generation `drive`'s folder is bound at (119.2): the one keeper

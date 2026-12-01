@@ -108,6 +108,9 @@ pub const UNLISTABLE_SENTENCE: &str = "keeper cannot look inside this folder, an
 /// A file deleted on another device that stays here because keeper cannot
 /// tell whether a program has it open (as a release refuses `OpenUnknown`).
 pub const OPEN_UNKNOWN_SENTENCE: &str = "This file was deleted on another device. keeper cannot tell on this system whether another program has it open, so it stays on this disk until you delete it here.";
+/// A folder deleted on another device that stays here because what is left
+/// in it is only what keeper does not send.
+pub const KEPT_LOCALLY_SENTENCE: &str = "This folder was deleted on another device. It is kept on this disk only, because it holds only files keeper does not send (kept locally: holds only excluded files).";
 
 /// What is wrong with one path of a folder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ts_rs::TS)]
@@ -124,6 +127,7 @@ pub enum WriteBackProblem {
     KeptOnDisk,
     Unlistable,
     OpenUnknown,
+    KeptLocally,
 }
 
 impl WriteBackProblem {
@@ -141,6 +145,7 @@ impl WriteBackProblem {
             Self::KeptOnDisk => KEPT_SENTENCE,
             Self::Unlistable => UNLISTABLE_SENTENCE,
             Self::OpenUnknown => OPEN_UNKNOWN_SENTENCE,
+            Self::KeptLocally => KEPT_LOCALLY_SENTENCE,
         }
     }
 }
@@ -567,6 +572,8 @@ struct Disk {
     /// The walked folder's device, and each walked directory's (folded).
     dev: u64,
     devs: HashMap<String, u64>,
+    /// Each walked directory's device and inode (folded).
+    dir_ids: HashMap<String, (u64, u64)>,
     /// A second handle on the walked folder: what lies below a skipped item
     /// is read through it, never through a symlink.
     root: Option<DirHandle>,
@@ -577,6 +584,11 @@ impl Disk {
         self.file_index
             .get(&fold_path(rel))
             .and_then(|i| self.files.get(*i))
+    }
+
+    /// The device and inode of the walked directory at `rel`.
+    fn dir_id(&self, rel: &str) -> Option<(u64, u64)> {
+        self.dir_ids.get(&fold_path(rel)).copied()
     }
 
     fn has_dir(&self, rel: &str) -> bool {
@@ -1026,7 +1038,7 @@ fn walk(folder: DirHandle, excludes: &ExcludeSet, tree: &Tree) -> Disk {
     loop {
         if let Some(dir) = descent.current() {
             for (name, dev, ino, rel) in disk.visit(dir, &prefix, excludes, tree, &mut hidden) {
-                descent.queue(name, dev, ino, (rel, dev));
+                descent.queue(name, dev, ino, (rel, dev, ino));
             }
         }
         let entered = loop {
@@ -1036,10 +1048,11 @@ fn walk(folder: DirHandle, excludes: &ExcludeSet, tree: &Tree) -> Disk {
                 Some((_, _, Err(_))) => disk.incomplete = true,
             }
         };
-        let Some((rel, dev)) = entered else {
+        let Some((rel, dev, ino)) = entered else {
             break;
         };
         disk.devs.insert(fold_path(&rel), dev);
+        disk.dir_ids.insert(fold_path(&rel), (dev, ino));
         disk.dirs.push(rel.clone());
         prefix = rel;
     }
@@ -1395,34 +1408,44 @@ fn prune_emptied(chain: &[Option<DirHandle>], folders: &[&str], tree: &Tree) {
     }
 }
 
-/// Finder's `.DS_Store` and a folder's custom icon `Icon\r`.
-fn named_os_metadata(name: &[u8]) -> bool {
-    name == b".DS_Store" || name == b"Icon\r"
+/// The first bytes of Finder's `.DS_Store`: a version of 1, then `Bud1`.
+const DS_STORE_MAGIC: &[u8] = b"\x00\x00\x00\x01Bud1";
+/// The first bytes of an AppleDouble file (RFC 1740): `0x00051607`.
+const APPLEDOUBLE_MAGIC: &[u8] = b"\x00\x05\x16\x07";
+
+/// Whether `item` of the folder `dir` is the system's own, by what it
+/// holds and not by its name alone: a `.DS_Store` that begins as Finder's
+/// does, an AppleDouble `._name` that begins with its format's magic, or an
+/// empty `Icon\r` (a folder icon keeps its bytes in an extended attribute).
+/// Anything else under those names is a person's file.
+fn is_os_metadata(dir: &DirHandle, item: &Item) -> bool {
+    if item.kind != ItemKind::File {
+        return false;
+    }
+    let name = item.name.as_encoded_bytes();
+    if name == b"Icon\r" {
+        return item.sample.is_some_and(|sample| sample.size == 0);
+    }
+    let magic = if name == b".DS_Store" {
+        DS_STORE_MAGIC
+    } else if name.len() > 2 && name.starts_with(b"._") {
+        APPLEDOUBLE_MAGIC
+    } else {
+        return false;
+    };
+    dir.read_small(&item.name, magic.len() as u64)
+        .is_ok_and(|head| head == magic)
 }
 
-/// When every item of a folder's listing `items` is the system's own — a
-/// fixed, closed list: [`named_os_metadata`] and AppleDouble `._name`
-/// files, each a regular file — their names. An item `discounted` marks
-/// counts as absent. An AppleDouble counts only when its `name` is absent:
-/// a `name` beside it that is not the system's own keeps the folder by
-/// itself. Nothing else is the system's: no excluded name (`node_modules`,
-/// `.git`, `draft~`, `*.part`) is.
-fn os_metadata<'a>(items: &'a [Item], discounted: &[bool]) -> Option<Vec<&'a OsStr>> {
-    let mut names = Vec::new();
-    for (item, _) in items
+/// When every item of the folder `dir`'s listing `items` is the system's
+/// own ([`is_os_metadata`], a fixed and closed list), their names. Nothing
+/// else is the system's: no excluded name (`node_modules`, `.git`,
+/// `draft~`, `*.part`) is.
+fn os_metadata<'a>(dir: &DirHandle, items: &'a [Item]) -> Option<Vec<&'a OsStr>> {
+    items
         .iter()
-        .zip(discounted.iter().chain(std::iter::repeat(&false)))
-        .filter(|(_, away)| !**away)
-    {
-        let name = item.name.as_encoded_bytes();
-        let own = item.kind == ItemKind::File
-            && (named_os_metadata(name) || name.len() > 2 && name.starts_with(b"._"));
-        if !own {
-            return None;
-        }
-        names.push(item.name.as_os_str());
-    }
-    Some(names)
+        .map(|item| is_os_metadata(dir, item).then_some(item.name.as_os_str()))
+        .collect()
 }
 
 /// Remove the system's own files ([`os_metadata`]) from the folder `name`
@@ -1435,7 +1458,7 @@ fn clear_os_metadata(parent: &DirHandle, name: &OsStr) -> bool {
     let Ok((items, false)) = dir.items() else {
         return false;
     };
-    let Some(own) = os_metadata(&items, &[]) else {
+    let Some(own) = os_metadata(&dir, &items) else {
         return false;
     };
     !own.is_empty()
@@ -1445,38 +1468,86 @@ fn clear_os_metadata(parent: &DirHandle, name: &OsStr) -> bool {
         })
 }
 
-/// Whether the folder `dir` (at `rel`) holds nothing write-back would send:
-/// only the system's own files ([`os_metadata`]), files deleted elsewhere
-/// and untouched here (`gone`, by folded path), and folders that hold
-/// nothing either. Unreadable, or deeper than the handle budget: it holds
-/// something.
-fn holds_nothing(dir: &DirHandle, rel: &str, gone: &HashMap<String, Seen>, depth: usize) -> bool {
+/// What a folder the drive held and deleted still holds here, when it is
+/// nothing write-back would send.
+#[derive(Default, Clone, Copy)]
+struct Leftover {
+    /// A file deleted elsewhere and untouched here is below it: it is
+    /// what that delete left.
+    gone: bool,
+    /// Something the walk does not send and that is not the system's own
+    /// (an excluded name, a link, a refused name) is below it.
+    kept: bool,
+}
+
+/// [`Leftover`] of the folder `dir` (at `rel`): `None` when it holds
+/// anything write-back would send — a file the walk takes that is not a
+/// file deleted elsewhere and untouched here (`gone`, by folded path) — or
+/// cannot be read whole, or lies deeper than the handle budget.
+fn leftover(
+    dir: &DirHandle,
+    rel: &str,
+    gone: &HashMap<String, Seen>,
+    excludes: &ExcludeSet,
+    tree: &Tree,
+    depth: usize,
+) -> Option<Leftover> {
     if depth >= crate::folder::HANDLE_BUDGET {
-        return false;
+        return None;
     }
     let Ok((items, false)) = dir.items() else {
-        return false;
+        return None;
     };
-    let discounted: Vec<bool> = items
-        .iter()
-        .map(|item| {
-            let Some(name) = item.name.to_str() else {
-                return false;
-            };
-            let at = join(rel, name);
-            match item.kind {
-                ItemKind::Dir => dir
-                    .child(&item.name)
-                    .is_ok_and(|child| holds_nothing(&child, &at, gone, depth + 1)),
-                ItemKind::File => item.sample.as_ref().is_some_and(|sample| {
-                    gone.get(&fold_path(&at))
+    let mut folds: HashMap<String, usize> = HashMap::new();
+    for item in &items {
+        if let Some(name) = item.name.to_str() {
+            *folds.entry(name_fold(name)).or_default() += 1;
+        }
+    }
+    let mut found = Leftover::default();
+    for item in &items {
+        let Some(name) = item.name.to_str() else {
+            // A name that is not text is never sent.
+            found.kept = true;
+            continue;
+        };
+        let spellings = folds.get(&name_fold(name)).copied().unwrap_or(1);
+        let at = join(rel, name);
+        // The system's own files are nothing, whatever the walk makes of
+        // their names (`Icon\r` is one it takes).
+        if is_os_metadata(dir, item) {
+            continue;
+        }
+        match verdict(rel, name, item.kind, spellings, excludes, tree) {
+            Verdict::Take => match item.kind {
+                ItemKind::Dir => {
+                    let below = leftover(
+                        &dir.child(&item.name).ok()?,
+                        &at,
+                        gone,
+                        excludes,
+                        tree,
+                        depth + 1,
+                    )?;
+                    found.gone |= below.gone;
+                    found.kept |= below.kept;
+                }
+                ItemKind::File => {
+                    let sample = item.sample.as_ref()?;
+                    if !gone
+                        .get(&fold_path(&at))
                         .is_some_and(|seen| identity_of(seen, sample))
-                }),
-                ItemKind::Symlink | ItemKind::Other => false,
-            }
-        })
-        .collect();
-    os_metadata(&items, &discounted).is_some()
+                    {
+                        return None;
+                    }
+                    found.gone = true;
+                }
+                ItemKind::Symlink | ItemKind::Other => found.kept = true,
+            },
+            Verdict::Skip | Verdict::Named(_) => found.kept = true,
+        }
+    }
+    Some(found)
 }
 
 /// The name a file keeper set aside goes back under (as a conflict copy)
@@ -1530,8 +1601,10 @@ impl AsideNote {
 }
 
 /// `aside` in `sync` moved to `name` in `dir`, never over anything there:
-/// a no-clobber rename, or where the volume has none a link or a copy,
-/// after which `aside` goes.
+/// a no-clobber rename, or where the volume has none, for a regular file a
+/// link or a whole copy (after which `aside` goes), and for anything else
+/// a plain rename right after a look finds `name` free — a folder or a
+/// link is never copied.
 fn place_no_clobber(
     sync: &DirHandle,
     aside: &OsStr,
@@ -1540,6 +1613,9 @@ fn place_no_clobber(
 ) -> std::io::Result<()> {
     match sync.rename_no_clobber(aside, dir, name) {
         Err(error) if crate::folder::no_clobber_unsupported(&error) => {
+            if !matches!(sync.file(aside), Ok(Some(_))) {
+                return sync.rename_if_absent(aside, dir, name);
+            }
             sync.link_or_copy(aside, dir, name)?;
             if let Err(error) = sync.remove_file(aside) {
                 tracing::warn!(%error, "files: keeper's own copy of a file put back stayed");
@@ -1598,7 +1674,15 @@ impl Files {
                 hook(self);
             }
             let disk = walk(bound.dir, &state.excludes, &tree);
-            let mut scan = self.scan(row.drive, folder, bound.generation, tree, disk, &waiting)?;
+            let mut scan = self.scan(
+                row.drive,
+                folder,
+                bound.generation,
+                tree,
+                disk,
+                &waiting,
+                &state.excludes,
+            )?;
             if volume == Volume::Unproven {
                 // Absence proves nothing here: no delete, and no move
                 // inferred from it.
@@ -1738,7 +1822,7 @@ impl Files {
                         .dir
                         .child(OsStr::new(keeper_folder::volume::MARKER_DIR))
                     {
-                        self.resolve_set_aside(&bound.dir, &sync)?;
+                        self.resolve_set_aside(&row.drive, &bound.dir, &sync)?;
                     }
                 }
             }
@@ -1947,7 +2031,43 @@ impl Files {
         self.local.forget_seen(&seen.entry_id)?;
         self.local.delete_row(&seen.entry_id)?;
         prune_emptied(&chain, folders, &rules.tree);
+        self.record_leftovers(&seen.drive, &chain, folders, &rules.tree)?;
         Ok(false)
+    }
+
+    /// The folders above a file a delete elsewhere took (`chain[i]` is the
+    /// folder at `folders[..i]`) that the drive no longer holds live and
+    /// that stay on this disk (the prune left them): recorded as what that
+    /// delete left, by device and inode, so write-back never makes them
+    /// again while they are those folders.
+    fn record_leftovers(
+        &self,
+        drive: &str,
+        chain: &[Option<DirHandle>],
+        folders: &[&str],
+        tree: &Tree,
+    ) -> Result<(), FilesError> {
+        for depth in 1..chain.len() {
+            let (Some(Some(parent)), Some(Some(dir)), Some(above)) =
+                (chain.get(depth - 1), chain.get(depth), folders.get(..depth))
+            else {
+                continue;
+            };
+            let (Some(name), rel) = (above.last(), above.join("/")) else {
+                continue;
+            };
+            if tree.at(&rel).is_some() {
+                continue;
+            }
+            let Ok(Some(stamp)) = parent.stamp(OsStr::new(name)) else {
+                continue;
+            };
+            let id = (stamp.dev, stamp.ino);
+            if id != (0, 0) && dir.id().is_ok_and(|walked| walked == id) {
+                self.local.set_leftover(drive, id, &rel)?;
+            }
+        }
+        Ok(())
     }
 
     /// Remove `leaf` from `dir` only while it is the file `seen` names. It
@@ -1963,7 +2083,8 @@ impl Files {
         // the move and its judgement leaves bytes a later pass puts back.
         let note = serde_json::to_vec(&AsideNote::of(seen))
             .map_err(std::io::Error::other)
-            .and_then(|note| sync.write_new(journal, &note));
+            .and_then(|note| sync.write_new(journal, &note))
+            .and_then(|()| sync.sync());
         if let Err(error) = note {
             tracing::warn!(%error, "files: a file deleted elsewhere stayed here");
             let _ = sync.remove_file(journal);
@@ -1980,7 +2101,7 @@ impl Files {
             moved => moved,
         };
         let forget = || {
-            if let Err(error) = sync.remove_file(journal) {
+            if let Err(error) = sync.remove_file(journal).and_then(|()| sync.sync()) {
                 tracing::warn!(%error, "files: a note of a file deleted elsewhere stayed");
             }
         };
@@ -2085,15 +2206,24 @@ impl Files {
     }
 
     /// Resolve what a local delete left in keeper's own folder `sync` of
-    /// the drive bound at `bound` (a crash between a file's move there and
-    /// its judgement, or a put-back that failed). Each file noted there goes
-    /// back to its path when the drive holds its entry live (beside it
-    /// under a conflict-copy name when the path is taken); goes when the
-    /// entry is deleted and the file is still exactly as it was seen; and
-    /// otherwise goes back beside its path under a conflict-copy name. A
-    /// file there with no note goes to the folder's top under a
-    /// conflict-copy name. No bytes are lost, and none stay hidden.
-    fn resolve_set_aside(&self, bound: &DirHandle, sync: &DirHandle) -> Result<(), FilesError> {
+    /// `drive`'s folder, bound at `bound` (a crash between an item's move
+    /// there and its judgement, or a put-back that failed). Each file noted
+    /// there goes back to its path when the drive holds its entry live
+    /// (beside it under a conflict-copy name when the path is taken); goes
+    /// when the drive holds its entry deleted and the file is still exactly
+    /// as it was seen; and otherwise — changed, or its entry unknown here —
+    /// goes back beside its path under a conflict-copy name. What moved
+    /// there and is not a regular file (a folder or a link that took the
+    /// path just before the move) is the person's: it goes back to its
+    /// path, or beside it. An item with no note goes to the folder's top
+    /// under a conflict-copy name; a note another drive wrote is left
+    /// alone. No bytes are lost, and none stay hidden.
+    fn resolve_set_aside(
+        &self,
+        drive: &str,
+        bound: &DirHandle,
+        sync: &DirHandle,
+    ) -> Result<(), FilesError> {
         let Ok((items, _)) = sync.items() else {
             return Ok(());
         };
@@ -2108,7 +2238,7 @@ impl Files {
             };
             if let Some(id) = stem.strip_suffix(".tmp") {
                 let journal = format!("deleted.{id}.json");
-                if item.kind == ItemKind::File && !names.contains(OsStr::new(&journal)) {
+                if !names.contains(OsStr::new(&journal)) {
                     self.put_back(sync, &item.name, bound, OsStr::new(LOST_NAME), false);
                 }
                 continue;
@@ -2118,26 +2248,28 @@ impl Files {
             };
             let aside = format!("deleted.{id}.tmp");
             let aside = OsStr::new(&aside);
-            let sample = match sync.file(aside) {
-                Ok(Some((_, sample))) => Some(sample),
+            // `Some(None)`: something that is not a regular file moved.
+            let moved = match sync.file(aside) {
+                Ok(found) => Some(found.map(|(_, sample)| sample)),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-                // Not a file keeper moved, or not readable now: left as is.
-                Ok(None) | Err(_) => continue,
+                // Not readable now: left for a later pass.
+                Err(_) => continue,
             };
             let note = sync
                 .read_small(&item.name, AsideNote::LIMIT)
                 .ok()
                 .and_then(|bytes| serde_json::from_slice::<AsideNote>(&bytes).ok());
-            let done = match (sample, note) {
+            let done = match (moved, note) {
                 // Nothing was moved, or it was resolved before the note went.
                 (None, _) => true,
                 (Some(_), None) => self.put_back(sync, aside, bound, OsStr::new(LOST_NAME), false),
+                (Some(_), Some(note)) if note.drive != drive => continue,
                 (Some(sample), Some(note)) => {
-                    self.resolve_one(bound, sync, aside, &note.seen(), &sample)?
+                    self.resolve_one(bound, sync, aside, &note.seen(), sample.as_ref())?
                 }
             };
             if done {
-                if let Err(error) = sync.remove_file(&item.name) {
+                if let Err(error) = sync.remove_file(&item.name).and_then(|()| sync.sync()) {
                     tracing::warn!(%error, "files: a note of a file deleted elsewhere stayed");
                 }
             }
@@ -2145,21 +2277,25 @@ impl Files {
         Ok(())
     }
 
-    /// One file `aside` a local delete left in `sync`, which was `seen`,
-    /// now `sample`: see [`Self::resolve_set_aside`]. Whether it is
-    /// resolved.
+    /// One item `aside` a local delete left in `sync`, which was `seen`,
+    /// now the regular file `sample` (`None`: not a regular file): see
+    /// [`Self::resolve_set_aside`]. Whether it is resolved.
     fn resolve_one(
         &self,
         bound: &DirHandle,
         sync: &DirHandle,
         aside: &OsStr,
         seen: &Seen,
-        sample: &FileSample,
+        sample: Option<&FileSample>,
     ) -> Result<bool, FilesError> {
-        let live = self
-            .entry(&seen.entry_id)?
+        let entry = self.entry(&seen.entry_id)?;
+        let live = entry
+            .as_ref()
             .is_some_and(|entry| entry.lifecycle == Lifecycle::Live);
-        if !live && identity_of(seen, sample) {
+        let deleted = entry
+            .as_ref()
+            .is_some_and(|entry| entry.lifecycle != Lifecycle::Live);
+        if deleted && sample.is_some_and(|sample| identity_of(seen, sample)) {
             if sync.remove_file(aside).is_err() {
                 return Ok(false);
             }
@@ -2184,7 +2320,13 @@ impl Files {
             dir = dir.and_then(|dir| dir.child(OsStr::new(name)).ok());
         }
         Ok(match dir {
-            Some(dir) => self.put_back(sync, aside, &dir, OsStr::new(leaf), live),
+            Some(dir) => self.put_back(
+                sync,
+                aside,
+                &dir,
+                OsStr::new(leaf),
+                live || sample.is_none(),
+            ),
             None => self.put_back(sync, aside, bound, OsStr::new(leaf), false),
         })
     }
@@ -2373,6 +2515,7 @@ impl Files {
         Ok(waiting)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn scan(
         &self,
         drive: String,
@@ -2381,6 +2524,7 @@ impl Files {
         tree: Tree,
         mut disk: Disk,
         waiting: &Waiting,
+        excludes: &ExcludeSet,
     ) -> Result<Scan, FilesError> {
         let mut report = DriveWriteBack {
             drive: drive.clone(),
@@ -2469,24 +2613,51 @@ impl Files {
             }
             new_files.push(index);
         }
-        // A folder the drive held and that was deleted elsewhere, which
-        // holds here nothing write-back would send (the system's own files,
-        // files deleted elsewhere and untouched), is not the person's new
-        // folder: it is not made again, nor any folder below it. Parents
-        // come first (`disk.dirs` is sorted).
+        // A folder the drive held and that was deleted is held back only on
+        // proof that it is what that delete left here — this device
+        // recorded it so (the same device and inode at the same place), or
+        // a file deleted elsewhere and untouched here is still below it —
+        // and only while it holds nothing write-back would send: it is not
+        // made again, nor any folder below it. What the walk does not send
+        // keeps it on this disk, named on the card. Any other folder missing
+        // from the drive is the person's and is made, a deleted folder's name
+        // or not. Parents come first (`disk.dirs` is sorted).
+        let mut leftovers: Vec<(String, (u64, u64))> = Vec::new();
+        for (rel, id) in self.local.leftovers(&drive)? {
+            if tree.at(&rel).is_none() && disk.dir_id(&rel) == Some(id) {
+                leftovers.push((fold_path(&rel), id));
+            } else {
+                self.local.forget_leftover(&drive, id)?;
+            }
+        }
         let mut new_dirs: Vec<String> = Vec::new();
         let mut bare: Vec<String> = Vec::new();
         for rel in disk.dirs.iter().filter(|rel| tree.at(rel).is_none()) {
-            if bare.iter().any(|above| under(&fold_path(rel), above)) {
+            let key = fold_path(rel);
+            if bare.iter().any(|above| under(&key, above)) {
                 continue;
             }
-            if self.deleted_dir_at(&tree, rel)?
-                && disk
+            if self.deleted_dir_at(&tree, rel)? {
+                let left = disk
                     .open_dir(rel)
-                    .is_ok_and(|dir| holds_nothing(&dir, rel, &gone_elsewhere, 0))
-            {
-                bare.push(fold_path(rel));
-                continue;
+                    .ok()
+                    .and_then(|dir| leftover(&dir, rel, &gone_elsewhere, excludes, &tree, 0));
+                if let Some(left) = left {
+                    let id = disk.dir_id(rel).filter(|id| *id != (0, 0));
+                    let recorded = id.is_some_and(|id| leftovers.contains(&(key.clone(), id)));
+                    if recorded || left.gone {
+                        if let (false, Some(id)) = (recorded, id) {
+                            self.local.set_leftover(&drive, id, rel)?;
+                        }
+                        if left.kept {
+                            report
+                                .problems
+                                .push(WriteBackProblemVm::new(rel, WriteBackProblem::KeptLocally));
+                        }
+                        bare.push(key);
+                        continue;
+                    }
+                }
             }
             new_dirs.push(rel.clone());
         }
@@ -3409,7 +3580,7 @@ impl Files {
 #[cfg(test)]
 mod tests {
     #![allow(clippy::expect_used)]
-    use super::{os_metadata, walk, ExcludeSet, HashMap, Item, ItemKind, Tree};
+    use super::{os_metadata, walk, ExcludeSet, HashMap, Tree, APPLEDOUBLE_MAGIC, DS_STORE_MAGIC};
     use crate::folder::DirHandle;
 
     /// On a case-insensitive disk keeper's own folder may be listed as
@@ -3438,43 +3609,57 @@ mod tests {
         assert!(disk.dirs.is_empty(), "nor listed as a folder to create");
     }
 
-    /// Only the closed list is the system's own: `.DS_Store`, `Icon\r` and
-    /// an AppleDouble `._name` whose `name` is not beside it, each a file.
-    /// An excluded name, a `._name` beside its `name`, or a folder called
-    /// `.DS_Store` is not, and keeps the folder.
+    /// Only the closed list is the system's own, told by what each holds:
+    /// a `.DS_Store` that begins as Finder's, an AppleDouble `._name` that
+    /// begins with its magic, an empty `Icon\r`. The same names holding
+    /// anything else are a person's files, and so are an excluded name, a
+    /// `._name`'s `name`, and a folder called `.DS_Store`: each keeps the
+    /// folder.
     #[test]
     fn only_the_systems_own_files_count_as_nothing_in_a_folder() {
-        let item = |name: &str, kind: ItemKind| Item {
-            name: name.into(),
-            kind,
-            sample: None,
-            dev: 0,
-            ino: 0,
-            ctime_ns: 0,
+        let finder = [DS_STORE_MAGIC, b"\x00\x00\x10\x00rest"].concat();
+        let double = [APPLEDOUBLE_MAGIC, b"\x00\x02\x00\x00rest"].concat();
+        let own = |files: &[(&str, &[u8])], dirs: &[&str]| {
+            let folder = tempfile::TempDir::new().expect("folder");
+            for (name, bytes) in files {
+                std::fs::write(folder.path().join(name), bytes).expect("file");
+            }
+            for name in dirs {
+                std::fs::create_dir(folder.path().join(name)).expect("dir");
+            }
+            let dir = DirHandle::open(folder.path()).expect("open");
+            let (items, _) = dir.items().expect("items");
+            os_metadata(&dir, &items).is_some()
         };
-        let file = |name: &str| item(name, ItemKind::File);
-        let own = |items: &[Item]| os_metadata(items, &[]).is_some();
-        assert!(own(&[
-            file(".DS_Store"),
-            file("Icon\r"),
-            file("._d.md"),
-            file("._.DS_Store"),
-        ]));
-        assert!(own(&[]), "an empty folder holds nothing either");
-        assert!(!own(&[file("._d.md"), file("d.md")]), "its file is there");
+        assert!(own(
+            &[
+                (".DS_Store", &finder),
+                ("Icon\r", b""),
+                ("._d.md", &double),
+                ("._.DS_Store", &double),
+            ],
+            &[]
+        ));
+        assert!(own(&[], &[]), "an empty folder holds nothing either");
         assert!(
-            !own(&[file(".DS_Store"), item("node_modules", ItemKind::Dir)]),
+            !own(&[("._todo", b"my real notes")], &[]),
+            "a person's file named like AppleDouble"
+        );
+        assert!(!own(&[("._x", b"\x00\x05")], &[]), "a magic cut short");
+        assert!(!own(&[(".DS_Store", b"finder")], &[]), "not Finder's");
+        assert!(!own(&[("Icon\r", b"icon")], &[]), "an icon with bytes");
+        assert!(
+            !own(&[("._d.md", &double), ("d.md", b"d")], &[]),
+            "its file is there"
+        );
+        assert!(
+            !own(&[(".DS_Store", &finder)], &["node_modules"]),
             "an excluded folder is not the system's"
         );
-        assert!(!own(&[file(".DS_Store"), file("draft~")]));
-        assert!(!own(&[file("x.part")]));
-        assert!(!own(&[file("Icon")]), "only `Icon\\r`");
-        assert!(!own(&[item(".DS_Store", ItemKind::Dir)]));
-        assert!(!own(&[item(".DS_Store", ItemKind::Symlink)]));
-        assert!(
-            os_metadata(&[file("._d.md"), file("d.md")], &[false, true]).is_some(),
-            "a file counted as absent leaves its AppleDouble the system's"
-        );
+        assert!(!own(&[(".DS_Store", &finder), ("draft~", b"d")], &[]));
+        assert!(!own(&[("x.part", b"p")], &[]));
+        assert!(!own(&[("Icon", b"")], &[]), "only `Icon\\r`");
+        assert!(!own(&[], &[".DS_Store"]), "a folder of that name");
     }
 
     /// A walk holds few folders open however wide or deep the tree: 600

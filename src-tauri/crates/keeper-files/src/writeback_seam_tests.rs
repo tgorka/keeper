@@ -771,3 +771,119 @@ fn a_file_set_aside_that_cannot_go_back_yet_waits_and_goes_back_to_its_path() {
     assert!(world.live(&a));
     assert_eq!(live_with(&world, b"alpha"), 1, "and is not sent again");
 }
+
+/// A folder holding a file, put where `a.txt` was just before its move.
+fn folder_at(path: &Path) {
+    fs::remove_file(path).expect("a.txt goes");
+    fs::create_dir(path).expect("a folder takes its name");
+    fs::write(path.join("inside.md"), b"inside").expect("a file in it");
+}
+
+/// A folder that took the path before the move aside, after which keeper
+/// stopped, is not keeper's to judge: the next pass puts it back at its
+/// path, whole, and nothing stays in keeper's own folder.
+#[test]
+fn a_folder_moved_aside_before_a_crash_goes_back_to_its_path() {
+    let (_world, folder, dev, _) = crashed_delete(folder_at);
+    passes(&dev, 3);
+    assert_eq!(set_aside(folder.path()), 0, "nothing stays hidden");
+    assert_eq!(
+        fs::read(folder.path().join("a.txt/inside.md")).expect("inside"),
+        b"inside"
+    );
+}
+
+/// On a volume without a no-clobber rename or links (exFAT), a folder that
+/// took the path before the move aside goes back by a rename onto its free
+/// path, never by a copy, and nothing stays in keeper's own folder.
+#[test]
+fn a_folder_moved_aside_on_a_volume_without_no_clobber_goes_back_whole() {
+    crate::folder::seam::NO_CLOBBER.with(|on| on.set(true));
+    crate::folder::seam::NO_LINK.with(|on| on.set(true));
+    let (_world, folder) = delete_elsewhere_with(folder_at, |_| {});
+    assert_eq!(set_aside(folder.path()), 0, "nothing stays hidden");
+    assert_eq!(
+        fs::read(folder.path().join("a.txt/inside.md")).expect("inside"),
+        b"inside"
+    );
+}
+
+/// Rewrite every field `key` of the notes in keeper's own folder.
+fn rewrite_notes(folder: &Path, key: &str, value: &str) {
+    for item in fs::read_dir(folder.join(keeper_folder::volume::MARKER_DIR)).expect("own") {
+        let path = item.expect("item").path();
+        if path.extension().is_some_and(|ext| ext == "json")
+            && path
+                .file_name()
+                .is_some_and(|name| name.to_string_lossy().starts_with("deleted."))
+        {
+            let mut note: serde_json::Value =
+                serde_json::from_slice(&fs::read(&path).expect("note")).expect("json");
+            note[key] = serde_json::Value::from(value);
+            fs::write(&path, serde_json::to_vec(&note).expect("json")).expect("note");
+        }
+    }
+}
+
+/// A file set aside whose entry this replica does not know (a reset, a
+/// re-pair, a bootstrap still running) is never deleted: it goes back
+/// beside its path as a conflict copy.
+#[test]
+fn a_file_set_aside_whose_entry_is_unknown_is_never_deleted() {
+    let (_world, folder, dev, _) = crashed_delete(|_| {});
+    rewrite_notes(folder.path(), "entry_id", "01JUNKNOWNENTRY0000000000000");
+    passes(&dev, 3);
+    assert_eq!(set_aside(folder.path()), 0, "nothing stays hidden");
+    assert!(
+        contents(folder.path()).contains(&b"alpha".to_vec()),
+        "its bytes are back beside its path"
+    );
+    assert!(
+        !folder.path().join("a.txt").exists(),
+        "as a conflict copy, not at the path"
+    );
+}
+
+/// A note another drive wrote is not this drive's to judge: what it names
+/// stays where it is.
+#[test]
+fn a_file_set_aside_for_another_drive_is_left_alone() {
+    let (_world, folder, dev, _) = crashed_delete(|_| {});
+    rewrite_notes(folder.path(), "drive", "elsewhere");
+    passes(&dev, 3);
+    assert_eq!(set_aside(folder.path()), 2, "the file and its note stay");
+    assert!(!contents(folder.path()).contains(&b"alpha".to_vec()));
+}
+
+/// How many times keeper's own folder in `folder` was flushed on this
+/// thread.
+fn own_folder_syncs(folder: &Path) -> usize {
+    let own = folder.join(keeper_folder::volume::MARKER_DIR);
+    crate::folder::seam::DIR_SYNCS
+        .with(|syncs| syncs.borrow().iter().filter(|dir| **dir == own).count())
+}
+
+/// A local delete's note is flushed into keeper's own folder before the
+/// file moves there, and its removal is flushed too.
+#[test]
+fn a_local_deletes_note_and_its_removal_reach_the_disk_through_their_folder() {
+    let at_move = Arc::new(std::sync::Mutex::new(None));
+    let seen = Arc::clone(&at_move);
+    let (_world, folder) = delete_elsewhere_with(
+        |_| {},
+        move |path| {
+            let folder = path.parent().expect("folder").to_path_buf();
+            *seen.lock().expect("lock") = Some(own_folder_syncs(&folder));
+        },
+    );
+    assert_eq!(
+        *at_move.lock().expect("lock"),
+        Some(1),
+        "the note's entry was flushed before the move"
+    );
+    assert!(
+        own_folder_syncs(folder.path()) >= 2,
+        "and its removal after the judgement"
+    );
+    assert_eq!(set_aside(folder.path()), 0);
+}

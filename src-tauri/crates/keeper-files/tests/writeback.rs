@@ -3576,11 +3576,20 @@ fn s1193_n4_a_delete_held_for_an_unknown_open_state_is_named() {
     assert!(problems(&reports, DRIVE).is_empty(), "and the line with it");
 }
 
+/// What Finder writes: a `.DS_Store` (`\0\0\0\x01Bud1`…), an AppleDouble
+/// (`00 05 16 07`…) and an empty folder icon `Icon\r`.
+const DS_STORE: &[u8] = b"\x00\x00\x00\x01Bud1\x00\x00\x10\x00finder";
+const APPLE_DOUBLE: &[u8] = b"\x00\x05\x16\x07\x00\x02\x00\x00finder";
+
 /// Finder's files in `rel` on `dev`: `.DS_Store`, a folder icon and the
 /// AppleDouble of `d.md`.
 fn finder_was_here(dev: &Device, rel: &str) {
-    for name in [".DS_Store", "Icon\r", "._d.md"] {
-        fs::write(dev.path(rel).join(name), b"finder").expect("finder's file");
+    for (name, bytes) in [
+        (".DS_Store", DS_STORE),
+        ("Icon\r", &b""[..]),
+        ("._d.md", APPLE_DOUBLE),
+    ] {
+        fs::write(dev.path(rel).join(name), bytes).expect("finder's file");
     }
 }
 
@@ -3647,7 +3656,7 @@ fn s1193_r1_write_back_does_not_make_again_a_deleted_folder_holding_only_finders
 /// never removed.
 #[test]
 fn s1193_r1_excluded_content_keeps_a_folder_deleted_elsewhere() {
-    let (world, _notes, _sub, id) = folder_world();
+    let (world, notes, _sub, id) = folder_world();
     let (a, mut wb_a, b, mut wb_b) = two_pinned(&world);
     finder_was_here(&b, "notes/sub");
     fs::create_dir_all(b.path("notes/sub/node_modules")).expect("node_modules");
@@ -3662,6 +3671,10 @@ fn s1193_r1_excluded_content_keeps_a_folder_deleted_elsewhere() {
     assert!(
         world.server.entry(&id).expect("d").lifecycle == Lifecycle::Deleted,
         "the delete stands"
+    );
+    assert!(
+        live_folders(&world, &notes, "sub").is_empty(),
+        "the folder is not made again on the drive"
     );
     assert!(!b.path("notes/sub/d.md").exists(), "b took the file");
     assert_eq!(
@@ -3680,6 +3693,14 @@ fn s1193_r1_excluded_content_keeps_a_folder_deleted_elsewhere() {
         b.path("notes/sub/.DS_Store").exists(),
         "a folder that stays keeps Finder's files too"
     );
+    let card = b.files.write_back(&mut wb_b).expect("pass");
+    assert!(
+        card.drive(DRIVE).is_some_and(|d| d
+            .problems
+            .iter()
+            .any(|p| p.path == "notes/sub" && p.problem == WriteBackProblem::KeptLocally)),
+        "the folder kept here only is named on the card"
+    );
 }
 
 /// A folder the person made, which Finder opened, holds only Finder's
@@ -3692,4 +3713,129 @@ fn s1193_r1_a_new_folder_holding_only_finders_files_reaches_the_drive() {
     fs::write(b.path("notes/new/.DS_Store"), b"finder").expect("finder");
     let _ = settle(&b, &mut wb_b);
     assert_eq!(live_folders(&world, &notes, "new").len(), 1, "sent");
+}
+
+/// a deletes `notes/sub`; the delete reaches the drive and b.
+fn sub_deleted_on_a() -> (World, String, Device, WriteBack, Device, WriteBack) {
+    let (world, notes, _sub, _id) = folder_world();
+    let (a, mut wb_a, b, mut wb_b) = two_pinned(&world);
+    fs::remove_dir_all(a.path("notes/sub")).expect("a deletes the folder");
+    let _ = settle(&a, &mut wb_a);
+    let _ = settle(&a, &mut wb_a);
+    for _ in 0..3 {
+        converge(&a, &mut wb_a, &b, &mut wb_b);
+    }
+    assert!(
+        live_folders(&world, &notes, "sub").is_empty(),
+        "the delete stands"
+    );
+    assert!(!b.path("notes/sub").exists(), "b took it");
+    (world, notes, a, wb_a, b, wb_b)
+}
+
+/// After the delete, the person on a makes a new, empty `sub`: the deleted
+/// folder's name does not hold the person's new folder back.
+#[test]
+fn s1193_f1_a_new_empty_folder_under_a_deleted_folders_name_reaches_the_drive() {
+    let (world, notes, a, mut wb_a, _b, _wb_b) = sub_deleted_on_a();
+    fs::create_dir(a.path("notes/sub")).expect("a makes sub again");
+    let _ = settle(&a, &mut wb_a);
+    let _ = settle(&a, &mut wb_a);
+    assert_eq!(live_folders(&world, &notes, "sub").len(), 1, "sent once");
+}
+
+/// The same folder, which Finder opened (a real `.DS_Store` in it): still
+/// the person's new folder (the guard, under a reused name).
+#[test]
+fn s1193_f1_a_new_folder_finder_opened_under_a_deleted_folders_name_reaches_the_drive() {
+    let (world, notes, a, mut wb_a, _b, _wb_b) = sub_deleted_on_a();
+    fs::create_dir(a.path("notes/sub")).expect("a makes sub again");
+    fs::write(a.path("notes/sub/.DS_Store"), DS_STORE).expect("finder");
+    let _ = settle(&a, &mut wb_a);
+    let _ = settle(&a, &mut wb_a);
+    assert_eq!(live_folders(&world, &notes, "sub").len(), 1, "sent once");
+}
+
+/// On b, which took the delete, the person makes `sub` again with an empty
+/// `sub/inner`, and Finder's files in it: both folders reach the drive.
+#[test]
+fn s1193_f1_new_nested_folders_under_a_deleted_folders_name_on_the_other_device_reach_the_drive() {
+    let (world, notes, _a, _wb_a, b, mut wb_b) = sub_deleted_on_a();
+    fs::create_dir_all(b.path("notes/sub/inner")).expect("b makes sub/inner");
+    finder_was_here(&b, "notes/sub");
+    let _ = settle(&b, &mut wb_b);
+    let _ = settle(&b, &mut wb_b);
+    let sub = live_folders(&world, &notes, "sub");
+    assert_eq!(sub.len(), 1, "sub sent once");
+    assert_eq!(
+        live_folders(&world, &sub[0].id, "inner").len(),
+        1,
+        "and inner in it"
+    );
+}
+
+/// A person's own file under an AppleDouble-like name (`._todo`, never
+/// synced) in a folder deleted elsewhere is not Finder's: it stays, with
+/// its bytes, and keeps the folder here.
+#[test]
+fn s1193_f2_a_persons_file_named_like_finders_survives_a_folder_delete_elsewhere() {
+    let (world, notes, _sub, _id) = folder_world();
+    let (a, mut wb_a, b, mut wb_b) = two_pinned(&world);
+    fs::write(b.path("notes/sub/._todo"), b"my real notes").expect("todo");
+    fs::write(b.path("notes/sub/.DS_Store"), b"not finder's").expect("store");
+    fs::remove_dir_all(a.path("notes/sub")).expect("a deletes the folder");
+    let _ = settle(&a, &mut wb_a);
+    for _ in 0..3 {
+        converge(&a, &mut wb_a, &b, &mut wb_b);
+    }
+    assert_eq!(
+        fs::read(b.path("notes/sub/._todo")).ok().as_deref(),
+        Some(&b"my real notes"[..]),
+        "the person's file stays"
+    );
+    assert_eq!(
+        fs::read(b.path("notes/sub/.DS_Store")).ok().as_deref(),
+        Some(&b"not finder's"[..]),
+        "so does a `.DS_Store` that is not Finder's"
+    );
+    assert!(!b.path("notes/sub/d.md").exists(), "b took the file");
+    assert!(
+        live_folders(&world, &notes, "sub").is_empty(),
+        "the folder is not made again"
+    );
+}
+
+/// What a delete elsewhere left that holds only what keeper does not send
+/// (an editor's `draft~`) stays here, is named on the card, and is not
+/// made again on the drive — on either device.
+#[test]
+fn s1193_f3_a_deleted_folder_holding_only_excluded_files_stays_here_only() {
+    let (world, notes, _sub, _id) = folder_world();
+    let (a, mut wb_a, b, mut wb_b) = two_pinned(&world);
+    fs::write(b.path("notes/sub/draft~"), b"draft").expect("draft");
+    fs::remove_dir_all(a.path("notes/sub")).expect("a deletes the folder");
+    let _ = settle(&a, &mut wb_a);
+    for _ in 0..3 {
+        converge(&a, &mut wb_a, &b, &mut wb_b);
+    }
+    assert_eq!(
+        fs::read(b.path("notes/sub/draft~")).ok().as_deref(),
+        Some(&b"draft"[..])
+    );
+    assert!(
+        live_folders(&world, &notes, "sub").is_empty(),
+        "not made again on the drive"
+    );
+    assert!(!a.path("notes/sub").exists(), "nor on a");
+    let reports = settle(&b, &mut wb_b);
+    assert!(
+        problems(&reports, DRIVE)
+            .contains(&("notes/sub".to_owned(), WriteBackProblem::KeptLocally)),
+        "named on the card: {:?}",
+        problems(&reports, DRIVE)
+    );
+    // Once the person puts a file of theirs in it, it is theirs again.
+    fs::write(b.path("notes/sub/new.md"), b"new").expect("new");
+    let _ = settle(&b, &mut wb_b);
+    assert_eq!(live_folders(&world, &notes, "sub").len(), 1, "made again");
 }

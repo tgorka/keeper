@@ -968,27 +968,16 @@ fn rename_no_clobber(_from: &Path, _to: &Path) -> std::io::Result<()> {
 }
 
 /// `from`'s bytes at `to` as well, never over a file that is there: a hard
-/// link (`true`), or a copy where the volume cannot link (exFAT, FAT). A
-/// copy that fails leaves nothing at `to`.
+/// link (`true`), or a copy where the volume cannot link (exFAT, FAT),
+/// which reaches `to` only whole ([`crate::folder::DirHandle::link_or_copy`]).
 fn link_or_copy(from: &Path, to: &Path) -> std::io::Result<bool> {
-    match std::fs::hard_link(from, to) {
-        Ok(()) => Ok(true),
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Err(error),
-        Err(_) => {
-            let mut source = std::fs::File::open(from)?;
-            let mut target = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(to)?;
-            let copied = std::io::copy(&mut source, &mut target).and_then(|_| target.sync_all());
-            if let Err(error) = copied {
-                drop(target);
-                let _ = std::fs::remove_file(to);
-                return Err(error);
-            }
-            Ok(false)
-        }
-    }
+    use crate::folder::DirHandle;
+    let (Some(from_dir), Some(name), Some(to_dir), Some(to_name)) =
+        (from.parent(), from.file_name(), to.parent(), to.file_name())
+    else {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    };
+    DirHandle::open(from_dir)?.link_or_copy(name, &DirHandle::open(to_dir)?, to_name)
 }
 
 pub(crate) fn place(op: &PendingOp) -> (&str, &str) {
