@@ -69,6 +69,10 @@ pub struct WireKindCountVm {
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct WireProposalVm {
+    /// The module whose proposal it is: `graph`, or `files` for a file
+    /// put over the socket (story 123.7); decided through its own
+    /// `decide`.
+    pub module: String,
     pub proposal_id: String,
     pub revision: String,
     pub server: String,

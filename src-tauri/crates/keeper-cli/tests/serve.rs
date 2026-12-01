@@ -18,6 +18,9 @@ use keeper_wire_api::client::Client;
 use keeper_wire_api::{Code, Describe};
 use serde_json::{json, Value};
 
+mod reaped;
+use reaped::Reaped;
+
 const URL: &str = "http://127.0.0.1:9/";
 const WAIT_SERVING_TIMEOUT: Duration = Duration::from_secs(10);
 const WAIT_EXIT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -40,11 +43,13 @@ fn serve_cmd(state: &Path) -> Command {
     cmd
 }
 
-fn spawn_serve(state: &Path) -> Child {
-    serve_cmd(state)
-        .stdout(Stdio::piped())
-        .spawn()
-        .expect("spawn keeper-cli serve")
+fn spawn_serve(state: &Path) -> Reaped {
+    Reaped(
+        serve_cmd(state)
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("spawn keeper-cli serve"),
+    )
 }
 
 fn read_first_line(child: &mut Child, timeout: Duration) -> String {
@@ -298,22 +303,18 @@ fn ac4_held_lock_touches_nothing() {
     fs::write(&lock_path, "").expect("create lock file");
     fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o600)).expect("chmod lock 0600");
 
-    let mut holder = Command::new("flock")
-        .arg("-x")
-        .arg(&lock_path)
-        .args(["-c", "echo locked; read _"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .expect("spawn flock holder");
-
-    let locked_line = read_first_line(&mut holder, WAIT_EXIT_TIMEOUT);
-    assert_eq!(locked_line.trim(), "locked", "flock did not acquire lock");
+    // Held exclusively (`flock(2)`, as the CLI's lock is) by this process until
+    // dropped; the descriptor is close-on-exec, so the CLI never inherits it.
+    let holder = fs::File::options()
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .expect("open lock file");
+    holder.try_lock().expect("flock did not acquire lock");
 
     let (status, line) = run_to_exit(dir.path(), WAIT_SERVING_TIMEOUT);
 
-    drop(holder.stdin.take());
-    let _ = wait_exit(&mut holder, WAIT_EXIT_TIMEOUT);
+    drop(holder);
 
     assert_eq!(
         status.code(),
@@ -358,7 +359,15 @@ async fn ac6_serve_follows_the_wire_rule() {
         "app.modules".to_owned(),
         "app.version".to_owned(),
     ];
-    for spec in keeper_graph_api::OPERATIONS {
+    // 123.7-AC4: the accounts, jobs and files modules' operations follow the
+    // same rule as the graph's: an unlisted domain is the bytes of an unknown
+    // id, and a write is refused under `--writes refuse`.
+    for spec in keeper_graph_api::OPERATIONS
+        .iter()
+        .chain(keeper_accounts_api::catalogue::OPERATIONS)
+        .chain(keeper_jobs_api::catalogue::OPERATIONS)
+        .chain(keeper_files_api::catalogue::OPERATIONS)
+    {
         let answer = client
             .call(spec.id, target.clone(), Default::default())
             .await;
@@ -419,7 +428,7 @@ async fn ac6_serve_follows_the_wire_rule() {
 fn run_with(state: &Path, extra: &[&str]) -> (ExitStatus, Value) {
     let mut cmd = serve_cmd(state);
     cmd.args(extra).stdout(Stdio::piped()).stderr(Stdio::null());
-    let mut child = cmd.spawn().expect("spawn keeper-cli serve");
+    let mut child = Reaped(cmd.spawn().expect("spawn keeper-cli serve"));
     let line = read_first_line(&mut child, WAIT_SERVING_TIMEOUT);
     let status = wait_exit(&mut child, WAIT_EXIT_TIMEOUT);
     (status, serde_json::from_str(&line).expect("one JSON line"))

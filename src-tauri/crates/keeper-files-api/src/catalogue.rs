@@ -1,0 +1,767 @@
+//! The files module's catalogue (story 123.7; DR-14). Rung `files-read`:
+//! the verbs 116.4 wrote by hand that read a domain's drives, `files.drives`,
+//! `files.ls` and `files.get` (read), and `files.put` (write). Rung
+//! `files-propose` (A-21 a): 116.6's review verbs, `files.history`,
+//! `.proposals`, `.proposal`, `.unreviewed`, `.preview_reversal` (read),
+//! `files.propose` (write, itself the proposal, addressed by the wire rule
+//! to the device's person for a week), `files.decide`, `.acknowledge`,
+//! `.reverse` (decide, never reachable from the wire); `files.put` becomes
+//! a proposal through `files.propose`.
+//!
+//! Behind the `catalogue` feature, off by default: keeper-hq pins this crate
+//! and builds none of it (`scripts/check-catalogue-coverage.py`).
+//!
+//! The answers are the JSON `keeper-cli files` printed since 116.4, without
+//! its `ok`: each verb's own fields beside what every files answer carries
+//! (the domain `at`, the queued puts the call `flushed` first, and the round
+//! it ran). Their shapes are described by the `*Answer` types, which
+//! `keeper-files`' tests hold to the module's answers, field for field.
+
+use keeper_runtime_api::{
+    CliHint, Effect, ErrorCode, Fixed, Kind, OpError, OperationSpec, PageSpec, ProposalForm,
+    Schema, Scope,
+};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+/// The module's id.
+pub const MODULE: &str = "files";
+
+/// The most bytes a put carries inline (`content`): their base64 (4 bytes
+/// per 3) leaves 85 KiB of one `keeper.wire.v1` frame (4 MiB) for the rest
+/// of the call.
+pub const PUT_INLINE_MAX_BYTES: usize = 3 * 1024 * 1024 - 64 * 1024;
+
+/// The most bytes a file proposal made from the wire carries inline: their
+/// base64 is 1 MiB, a quarter of the device's open wire-proposal bytes
+/// (DR-11, 4 MiB, counted as sent), so one put proposed from the wire never
+/// fills them for the week it stays open and graph proposals keep room. A
+/// larger file is put by the person, or from the wire under `apply`.
+pub const WIRE_PROPOSAL_INLINE_MAX_BYTES: usize = 768 * 1024;
+
+/// `(server, domain)`: the one domain a caller asks about (SR-7).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DomainTarget {
+    /// keeper-hq's base URL, as the device was paired with it.
+    pub server: String,
+    /// The domain's name.
+    pub domain: String,
+}
+
+/// `files.drives`' input.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DrivesInput {
+    pub target: DomainTarget,
+}
+
+/// A domain's `files_writes`, as discovery names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum FilesWritesInput {
+    Shadow,
+    Open,
+}
+
+/// `files.ls`' input: a folder by drive and path, or by entry id; with
+/// neither, the domain's read-only roots (118.4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LsInput {
+    pub target: DomainTarget,
+    /// The drive's name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drive: Option<String>,
+    /// An entry's id, in place of a drive and path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry: Option<String>,
+    /// The drive-relative path (`""` is the drive's root).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// The domain's `files_writes` as discovery names it; unknown is
+    /// treated as fenced. Read only when no drive or entry is named.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files_writes: Option<FilesWritesInput>,
+}
+
+/// `files.get`'s input: one file, by drive and path or by entry id.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GetInput {
+    pub target: DomainTarget,
+    /// The drive's name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drive: Option<String>,
+    /// An entry's id, in place of a drive and path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry: Option<String>,
+    /// The drive-relative path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// Where to write a copy of the file. A wire caller may not set it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub out: Option<String>,
+}
+
+/// `files.put`'s input: a file put at a drive and path (or over an entry),
+/// uploaded then committed, or, with `propose`, proposed. Its bytes are a
+/// local file (`file`, the device's own command line only) or inline
+/// (`content`, base64, at most [`PUT_INLINE_MAX_BYTES`]); exactly one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PutInput {
+    pub target: DomainTarget,
+    /// The local file. A wire caller may not name one: keeper reads no
+    /// path of this device for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+    /// The file's bytes, base64 (standard alphabet, padded), at most
+    /// 3 MiB less 64 KiB once decoded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
+    /// The drive's name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drive: Option<String>,
+    /// An entry's id, in place of a drive and path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry: Option<String>,
+    /// The drive-relative path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// Submit the change as a proposal instead of applying it directly.
+    #[serde(default)]
+    pub propose: bool,
+    /// Actor ids allowed to decide the proposal.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(extend("x-cli-flag" = "reviewer"))]
+    pub reviewers: Vec<String>,
+    /// Address the proposal to the domain's reviewer role.
+    #[serde(default)]
+    pub reviewers_role: bool,
+    /// The proposal's expiry, in milliseconds since the Unix epoch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_ms: Option<i64>,
+    /// A change-set ULID grouping related changes or proposals.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change_set: Option<String>,
+}
+
+/// The domain an answer is about.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AtAnswer {
+    pub server: String,
+    pub domain: String,
+}
+
+/// An answer: its own fields beside what every files answer carries — the
+/// domain, the queued puts the call sent first (`flushed`, each as `put`
+/// answers it), why the queue could not be sent (`flush_error`), and the
+/// round it ran (`round`, or why not, `round_error`).
+macro_rules! answer {
+    ($(#[$meta:meta])* $name:ident { $($(#[$fmeta:meta])* $field:ident: $ty:ty),* $(,)? }) => {
+        $(#[$meta])*
+        #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+        #[serde(deny_unknown_fields)]
+        pub struct $name {
+            pub at: AtAnswer,
+            pub flushed: Vec<Value>,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            pub flush_error: Option<Value>,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            pub round: Option<Value>,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            pub round_error: Option<Value>,
+            $($(#[$fmeta])* pub $field: $ty,)*
+        }
+    };
+}
+
+answer!(
+    /// `files.drives`' answer: the domain's drives and their root entry ids.
+    DrivesAnswer { drives: Vec<Value> }
+);
+
+answer!(
+    /// `files.ls`' answer with no drive or entry named: the read-only roots.
+    RootsAnswer { read_only_roots: Vec<Value> }
+);
+
+answer!(
+    /// `files.ls`' answer for a folder: the folder, its entries and the
+    /// collection it is.
+    FolderAnswer { folder: Value, entries: Vec<Value>, collection: Value }
+);
+
+/// `files.ls`' answer.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum LsAnswer {
+    Roots(RootsAnswer),
+    Folder(FolderAnswer),
+}
+
+answer!(
+    /// `files.get`'s answer: the file is named by the path of the cached
+    /// copy it wrote (and of `out`), never carried inline.
+    GetAnswer {
+        entry: Value,
+        file: String,
+        out: Option<String>,
+        fetched: bool,
+        bytes_fetched: Value,
+        grants: Value,
+    }
+);
+
+answer!(
+    /// `files.put`'s answer for a direct put: what was sent, and its outcome.
+    PutAnswer {
+        outcome: String,
+        request_id: Value,
+        entry_id: Value,
+        content_id: Value,
+        size: Value,
+        bytes_sent: Value,
+        parts_sent: Value,
+        parts_skipped: Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        conflict: Option<Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        recreated: Option<Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        refused: Option<Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dropped: Option<Value>,
+    }
+);
+
+answer!(
+    /// A change submitted as a proposal.
+    ProposedAnswer {
+        outcome: String,
+        request_id: Value,
+        proposal_id: Value,
+        proposal_revision: Value,
+        proposal_digest: Value,
+        operations: Value,
+    }
+);
+
+/// `files.put`'s answer.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum PutOrProposedAnswer {
+    Put(PutAnswer),
+    Proposed(ProposedAnswer),
+}
+
+/// `files.propose`' input: a put proposed, as `put --propose` proposes it
+/// (116.6). Its bytes as `files.put` takes them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ProposeInput {
+    pub target: DomainTarget,
+    /// The local file. A wire caller may not name one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+    /// The file's bytes, base64, at most 3 MiB less 64 KiB once decoded;
+    /// from the wire, at most 768 KiB.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
+    /// The drive's name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drive: Option<String>,
+    /// An entry's id, in place of a drive and path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry: Option<String>,
+    /// The drive-relative path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// Actor ids allowed to decide the proposal. For a wire caller, the
+    /// device's own person.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(extend("x-cli-flag" = "reviewer"))]
+    pub reviewers: Vec<String>,
+    /// Address the proposal to the domain's reviewer role.
+    #[serde(default)]
+    pub reviewers_role: bool,
+    /// The proposal's expiry, in milliseconds since the Unix epoch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_ms: Option<i64>,
+    /// A change-set ULID grouping related changes or proposals.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change_set: Option<String>,
+}
+
+fn first_page() -> String {
+    "0".to_owned()
+}
+
+const fn page_max() -> u32 {
+    crate::review::PAGE_MAX
+}
+
+/// `files.history`' input: one page of the domain's events after a cursor.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct HistoryInput {
+    pub target: DomainTarget,
+    /// Return events with sequence above this cursor.
+    #[serde(default = "first_page")]
+    pub after: String,
+    /// Maximum number of events to return.
+    #[serde(default = "page_max")]
+    pub limit: u32,
+    /// Filter to events touching this entity id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entity: Option<String>,
+    /// Filter to events authored by this actor id. Its flag is `--author`
+    /// (`--actor` names the person); `--actor` after the verb, as 116.6
+    /// spelt it, is kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-cli-flag" = "author", "x-cli-alias" = "actor"))]
+    pub actor: Option<String>,
+    /// Filter to events with this origin class (`human`, `agent`, `tool`,
+    /// `import`, `job`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
+    /// Filter to every matching event in this change set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change_set: Option<String>,
+}
+
+/// `files.unreviewed`' input: one page of the unreviewed agent-, tool- and
+/// job-origin events.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct UnreviewedInput {
+    pub target: DomainTarget,
+    /// Return events with sequence above this cursor.
+    #[serde(default = "first_page")]
+    pub after: String,
+    /// Maximum number of events to return.
+    #[serde(default = "page_max")]
+    pub limit: u32,
+    /// Filter to events in this change set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change_set: Option<String>,
+}
+
+/// `files.proposals`' input.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ProposalsInput {
+    pub target: DomainTarget,
+    /// Filter to proposals in this change set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change_set: Option<String>,
+    /// List this actor's own proposal revisions from the replica.
+    #[serde(default)]
+    pub mine: bool,
+}
+
+/// `files.proposal`' input.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ProposalInput {
+    pub target: DomainTarget,
+    /// The proposal id.
+    pub id: String,
+    /// Fetch the latest revision's files into the cache.
+    #[serde(default)]
+    pub open: bool,
+}
+
+/// `files.preview_reversal`' and `files.reverse`' input: one event.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct EventInput {
+    pub target: DomainTarget,
+    /// The event id.
+    pub event_id: String,
+}
+
+/// `files.decide`' input: revisions by `<proposal_id>/<revision>`, or every
+/// open proposal of a change set; approve or reject.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DecideInput {
+    pub target: DomainTarget,
+    /// Proposal revisions to decide, each `<proposal_id>/<revision>` as
+    /// `proposals` prints it; only that revision's digest is sent.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ids: Vec<String>,
+    /// Decide every open proposal in this change set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change_set: Option<String>,
+    /// Approve the named proposals.
+    #[serde(default)]
+    pub approve: bool,
+    /// Reject the named proposals.
+    #[serde(default)]
+    pub reject: bool,
+}
+
+/// `files.acknowledge`' input: events by id, or every unreviewed event of
+/// a change set.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AcknowledgeInput {
+    pub target: DomainTarget,
+    /// Event ids to acknowledge.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ids: Vec<String>,
+    /// Acknowledge every unreviewed event in this change set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change_set: Option<String>,
+}
+
+answer!(
+    /// `files.history`' and `files.unreviewed`' answer: one page of events.
+    EventsAnswer { events: Vec<Value>, scanned_through: String }
+);
+
+answer!(
+    /// `files.proposals`' answer.
+    ProposalsAnswer { proposals: Vec<Value> }
+);
+
+answer!(
+    /// `files.proposal`' answer: the proposal's revisions, and the files
+    /// `open` fetched.
+    ProposalAnswer { proposal_id: String, revisions: Vec<Value>, opened: Vec<Value> }
+);
+
+answer!(
+    /// `files.preview_reversal`' answer: the server-planned inverse.
+    PreviewAnswer {
+        target_event_id: String,
+        status: Value,
+        plan: Vec<Value>,
+        code: Option<Value>,
+        detail: Option<Value>,
+    }
+);
+
+answer!(
+    /// `files.decide`' answer.
+    DecideAnswer { outcome: Value, code: Value, event_id: Value, seq: Value, items: Vec<Value> }
+);
+
+answer!(
+    /// `files.acknowledge`' answer.
+    AcknowledgeAnswer {
+        outcome: String,
+        request_id: Value,
+        event_id: Value,
+        seq: Value,
+        targets: Vec<String>,
+    }
+);
+
+answer!(
+    /// `files.reverse`' answer: the committed reversal.
+    CommittedAnswer {
+        outcome: String,
+        request_id: Value,
+        event_id: Value,
+        seq: Value,
+    }
+);
+
+/// `files.put`'s proposal form (A-21 a): the same put, proposed through
+/// `files.propose`; the dispatcher then sets its reviewers and expiry.
+///
+/// # Errors
+/// `INVALID_ARGUMENT`: `input` is not a put's.
+pub fn put_to_proposal(input: &Value) -> Result<Value, OpError> {
+    let put: PutInput = serde_json::from_value(input.clone())
+        .map_err(|e| OpError::invalid_argument("", e.to_string()))?;
+    let proposal = ProposeInput {
+        target: put.target,
+        file: put.file,
+        content: put.content,
+        drive: put.drive,
+        entry: put.entry,
+        path: put.path,
+        reviewers: put.reviewers,
+        reviewers_role: put.reviewers_role,
+        expires_at_ms: put.expires_at_ms,
+        change_set: put.change_set,
+    };
+    serde_json::to_value(proposal)
+        .map_err(|e| OpError::new(ErrorCode::Internal, "json", e.to_string()))
+}
+
+fn drives_input() -> Schema {
+    schemars::schema_for!(DrivesInput)
+}
+
+fn drives_answer() -> Schema {
+    schemars::schema_for!(DrivesAnswer)
+}
+
+fn ls_input() -> Schema {
+    schemars::schema_for!(LsInput)
+}
+
+fn ls_answer() -> Schema {
+    schemars::schema_for!(LsAnswer)
+}
+
+fn get_input() -> Schema {
+    schemars::schema_for!(GetInput)
+}
+
+fn get_answer() -> Schema {
+    schemars::schema_for!(GetAnswer)
+}
+
+fn put_input() -> Schema {
+    schemars::schema_for!(PutInput)
+}
+
+fn put_answer() -> Schema {
+    schemars::schema_for!(PutOrProposedAnswer)
+}
+
+/// An operation's input and output schemas.
+type Schemas = (fn() -> Schema, fn() -> Schema);
+
+fn schema<T: JsonSchema>() -> Schema {
+    schemars::schema_for!(T)
+}
+
+/// How long a proposal a wire caller makes stays open: a week.
+pub const WIRE_PROPOSAL_TTL_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+
+/// The committed vectors `put_to_proposal` is run over (CR-5).
+pub const PUT_TO_PROPOSAL_VECTORS: &str = "catalogue/vectors/files.put.to_proposal.json";
+
+/// `files.history`, `files.unreviewed`: the page's `scanned_through`.
+const EVENTS: Option<PageSpec> = Some(PageSpec {
+    cursor: "/after",
+    limit: "/limit",
+    next: "/scanned_through",
+});
+
+/// One operation: every files operation addresses a domain at `/target`.
+const fn op(
+    id: &'static str,
+    (kind, effect): (Kind, Effect),
+    summary: &'static str,
+    (input, output): Schemas,
+    cli: CliHint,
+    wire_forbid: &'static [&'static str],
+) -> OperationSpec {
+    OperationSpec {
+        id,
+        kind,
+        effect,
+        summary,
+        scope: Scope::Domain("/target"),
+        proposal: ProposalForm::None,
+        input,
+        output,
+        concise: &[],
+        page: None,
+        cli,
+        wire_forbid,
+        wire_fix: &[],
+        to_proposal: None,
+        wire_gate: None,
+        vectors: &[],
+    }
+}
+
+/// The files module's operations.
+pub static OPERATIONS: &[OperationSpec] = &[
+    op(
+        "files.drives",
+        (Kind::Query, Effect::Read),
+        "a domain's drives and their root entry ids, from its replica",
+        (drives_input, drives_answer),
+        CliHint {
+            words: &["files", "drives"],
+            positional: &[],
+        },
+        &[],
+    ),
+    op(
+        "files.ls",
+        (Kind::Query, Effect::Read),
+        "a folder's entries from the replica, offline as online; with no drive or entry, \
+         the domain's read-only roots",
+        (ls_input, ls_answer),
+        CliHint {
+            words: &["files", "ls"],
+            positional: &["/path"],
+        },
+        &[],
+    ),
+    op(
+        "files.get",
+        (Kind::Query, Effect::Read),
+        "a file into the device's cache, fetched only when not cached; answers the cached \
+         file's path, never its bytes",
+        (get_input, get_answer),
+        CliHint {
+            words: &["files", "get"],
+            positional: &["/path"],
+        },
+        // Where a copy is written on this device is the person's to say.
+        &["/out"],
+    ),
+    OperationSpec {
+        proposal: ProposalForm::Via("files.propose"),
+        to_proposal: Some(put_to_proposal),
+        vectors: &[PUT_TO_PROPOSAL_VECTORS],
+        ..op(
+            "files.put",
+            (Kind::Command, Effect::Write),
+            "put a file in a drive, from a local file or inline: uploaded, then committed \
+             (queued while offline), or proposed",
+            (put_input, put_answer),
+            CliHint {
+                words: &["files", "put"],
+                positional: &["/path"],
+            },
+            // A wire caller's bytes come inline: keeper reads no path of
+            // this device for it. Whether it is a proposal, and to whom,
+            // is the wire rule's to say, never the caller's; nor may it join
+            // a change set the person decides in bulk.
+            &[
+                "/file",
+                "/propose",
+                "/reviewers",
+                "/reviewers_role",
+                "/expires_at_ms",
+                "/change_set",
+            ],
+        )
+    },
+    OperationSpec {
+        proposal: ProposalForm::Itself,
+        wire_fix: &[
+            ("/reviewers", Fixed::DeviceActor),
+            ("/expires_at_ms", Fixed::ExpiresIn(WIRE_PROPOSAL_TTL_MS)),
+        ],
+        ..op(
+            "files.propose",
+            (Kind::Command, Effect::Write),
+            "propose putting a file in a drive (as put --propose), from a local file or inline",
+            (schema::<ProposeInput>, schema::<ProposedAnswer>),
+            CliHint {
+                words: &["files", "propose"],
+                positional: &["/path"],
+            },
+            // Addressed to the device's person, for a week: the wire rule
+            // sets both. No device path is read for a wire caller, and no
+            // change set is joined from the wire.
+            &[
+                "/file",
+                "/reviewers",
+                "/reviewers_role",
+                "/expires_at_ms",
+                "/change_set",
+            ],
+        )
+    },
+    OperationSpec {
+        page: EVENTS,
+        ..op(
+            "files.history",
+            (Kind::Query, Effect::Read),
+            "one page of the domain's events, filtered by entity, author, origin or change set",
+            (schema::<HistoryInput>, schema::<EventsAnswer>),
+            CliHint {
+                words: &["files", "history"],
+                positional: &[],
+            },
+            &[],
+        )
+    },
+    op(
+        "files.proposals",
+        (Kind::Query, Effect::Read),
+        "the open proposals addressed to this device's person, or with mine its own revisions",
+        (schema::<ProposalsInput>, schema::<ProposalsAnswer>),
+        CliHint {
+            words: &["files", "proposals"],
+            positional: &[],
+        },
+        &[],
+    ),
+    op(
+        "files.proposal",
+        (Kind::Query, Effect::Read),
+        "one proposal's revisions; with open, the latest revision's files fetched into the cache",
+        (schema::<ProposalInput>, schema::<ProposalAnswer>),
+        CliHint {
+            words: &["files", "proposal"],
+            positional: &["/id"],
+        },
+        &[],
+    ),
+    OperationSpec {
+        page: EVENTS,
+        ..op(
+            "files.unreviewed",
+            (Kind::Query, Effect::Read),
+            "one page of the unreviewed agent-, tool- and job-origin events",
+            (schema::<UnreviewedInput>, schema::<EventsAnswer>),
+            CliHint {
+                words: &["files", "unreviewed"],
+                positional: &[],
+            },
+            &[],
+        )
+    },
+    op(
+        "files.preview_reversal",
+        (Kind::Query, Effect::Read),
+        "the server-planned inverse of an event, without applying it",
+        (schema::<EventInput>, schema::<PreviewAnswer>),
+        CliHint {
+            words: &["files", "preview-reversal"],
+            positional: &["/event_id"],
+        },
+        &[],
+    ),
+    op(
+        "files.decide",
+        (Kind::Command, Effect::Decide),
+        "approve or reject proposal revisions, or every open proposal of a change set",
+        (schema::<DecideInput>, schema::<DecideAnswer>),
+        CliHint {
+            words: &["files", "decide"],
+            positional: &["/ids"],
+        },
+        &[],
+    ),
+    op(
+        "files.acknowledge",
+        (Kind::Command, Effect::Decide),
+        "acknowledge events, or every unreviewed event of a change set",
+        (schema::<AcknowledgeInput>, schema::<AcknowledgeAnswer>),
+        CliHint {
+            words: &["files", "acknowledge"],
+            positional: &["/ids"],
+        },
+        &[],
+    ),
+    op(
+        "files.reverse",
+        (Kind::Command, Effect::Decide),
+        "apply the server-planned inverse of an event",
+        (schema::<EventInput>, schema::<CommittedAnswer>),
+        CliHint {
+            words: &["files", "reverse"],
+            positional: &["/event_id"],
+        },
+        &[],
+    ),
+];

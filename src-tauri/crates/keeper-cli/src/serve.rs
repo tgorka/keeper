@@ -14,10 +14,11 @@
 //! not opened here or may not be listed (MA/OQ-3); `1` anything else.
 
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use keeper_graph::wire_host::{eligibility, GraphWireHost, HeldDomain};
+use keeper_ports::Source;
 use keeper_runtime::system_now_ms;
 use keeper_runtime_api::{DomainRef, Listener, WirePolicy, WriteMode};
 use keeper_wire::{Hooks, Limits, Server};
@@ -111,6 +112,25 @@ pub fn main(args: Args, printer: &Printer) -> u8 {
     runtime.block_on(serve(args, writes, lock, printer))
 }
 
+/// Whether `domain`, held over `source`, may be listed: the replica's half,
+/// then the domain's kind in the view kept under `state` (123.7, A-9, A-22 d).
+fn listable(state: &Path, source: &Source, domain: &DomainRef) -> Result<(), String> {
+    eligibility(source).map_err(|why| why.sentence().to_owned())?;
+    keeper_accounts::listable_now(state, &domain.server, &domain.domain)
+}
+
+/// The wire's host over `held`, asking the domain's kind at every call.
+fn wire_host(state: &Path, policy: WirePolicy, held: Vec<HeldDomain>) -> GraphWireHost {
+    let kept = state.to_path_buf();
+    GraphWireHost::new(
+        move || policy.clone(),
+        held,
+        move |d: &DomainRef| keeper_accounts::listable_now(&kept, &d.server, &d.domain),
+        state.to_path_buf(),
+        Arc::new(system_now_ms),
+    )
+}
+
 async fn serve(args: Args, writes: WriteMode, lock: Arc<DataLock>, printer: &Printer) -> u8 {
     let (_, bindings) = match crate::graph::open_domains(
         &args.state,
@@ -137,15 +157,16 @@ async fn serve(args: Args, writes: WriteMode, lock: Arc<DataLock>, printer: &Pri
             })
         })
         .collect();
-    // The reach list, checked once here and again at every call (MA/OQ-3).
+    // The reach list, checked once here and again at every call (MA/OQ-3):
+    // the replica's half, then the domain's kind (123.7, A-9, A-22 d).
     let mut listed = Vec::with_capacity(args.domain.len());
     for name in &args.domain {
         let pair = DomainRef::new(&args.url, name);
         let refusal = match held.iter().find(|h| h.domain == pair) {
             None => Some(format!("{name} cannot be served: it is not opened here")),
-            Some(h) => eligibility(&h.source)
+            Some(h) => listable(&args.state, &h.source, &pair)
                 .err()
-                .map(|why| format!("{name} cannot be served: {}", why.sentence())),
+                .map(|why| format!("{name} cannot be served: {why}")),
         };
         if let Some(detail) = refusal {
             return refuse(printer, "not_listable", &detail);
@@ -157,14 +178,15 @@ async fn serve(args: Args, writes: WriteMode, lock: Arc<DataLock>, printer: &Pri
         domains: listed,
         writes,
     };
-    let host = GraphWireHost::new(
-        Box::new(move || policy.clone()),
-        held,
-        args.state.clone(),
-        Arc::new(system_now_ms),
-    );
+    // The jobs and files modules act on the same replicas (story 123.7): one
+    // per domain; the files' transfer under the token the replicas link with.
+    let sources: Vec<Source> = held.iter().map(|h| h.source.clone()).collect();
+    let jobs = crate::jobs::bindings_over(&args.state, &args.url, &sources);
+    let token = std::env::var("KEEPER_GRAPH_TOKEN").ok();
+    let files = crate::files::bindings_over(&args.state, &args.url, &sources, token.as_deref());
+    let host = wire_host(&args.state, policy, held);
     let config = crate::graph::serve_config(&args.state);
-    let runtime = match crate::compose::build(config, bindings) {
+    let runtime = match crate::compose::build(config, Some(&args.url), bindings, jobs, files) {
         Ok((runtime, _)) => runtime,
         Err(error) => {
             let answer =
@@ -209,5 +231,540 @@ fn stop_signal() -> impl Future<Output = ()> {
             _ = interrupt.recv() => {}
             _ = terminate.recv() => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use keeper_accounts::{DomainsVm, NotListable};
+    use keeper_accounts_api::discovery::DomainEntry;
+    use keeper_accounts_api::DomainKind;
+    use keeper_graph::module::DomainBinding;
+    use keeper_ports::server::ServerUrl;
+    use keeper_ports::{Replica, ReplicaSpec, RowOp};
+    use keeper_replica::SyncularReplica;
+    use keeper_testkit::scripted::Scripted;
+    use keeper_wire_api::client::Client;
+    use serde_json::Value;
+
+    use super::*;
+
+    const URL: &str = "http://127.0.0.1:9/";
+
+    /// A replica of `db` whose directory reached this device and names `a1`
+    /// alone: the replica's half of the rule passes.
+    fn synced(state: &Path, db: &str) -> Source {
+        let raw = SyncularReplica::open(ReplicaSpec {
+            database: db.to_owned(),
+            path: state.join(format!("{db}.sqlite")),
+            client_id: Some("c1".to_owned()),
+            link: None,
+            units: Vec::new(),
+            watch_presence: None,
+        })
+        .unwrap();
+        let scripted = Arc::new(Scripted::new(Arc::new(raw)));
+        scripted.set_granted(&[db]);
+        let Value::Object(values) = json!({
+            "id": "a1", "kind": "person", "display_name": "a1", "family": null, "dir": db,
+            "created_at_ms": 1, "author_actor": "server", "author_client": "server",
+        }) else {
+            unreachable!()
+        };
+        scripted
+            .mutate(vec![RowOp::Upsert {
+                table: "actors".to_owned(),
+                values,
+                base_version: None,
+            }])
+            .unwrap();
+        Source {
+            database: db.to_owned(),
+            replica: scripted,
+            actor: "a1".to_owned(),
+            client: "c1".to_owned(),
+        }
+    }
+
+    /// Keep the accounts view for [`URL`] under `state`, as keeper-core does.
+    fn keep(state: &Path, kinds: &[(&str, DomainKind)], at_ms: i64) {
+        let entries: Vec<DomainEntry> = kinds
+            .iter()
+            .map(|(name, kind)| DomainEntry {
+                name: (*name).to_owned(),
+                mount: format!("/{name}"),
+                kind: *kind,
+                display_name: (*name).to_owned(),
+                replaced_repository: None,
+                graph_root: None,
+                files_writes: None,
+                store: None,
+            })
+            .collect();
+        let mut view = DomainsVm::default();
+        view.discovered(&entries, at_ms);
+        let server = ServerUrl::parse(URL).unwrap().unwrap();
+        let path = keeper_accounts::kept_view_path(state, &server);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, serde_json::to_vec(&view).unwrap()).unwrap();
+    }
+
+    /// 123.7-AC4 and AC7 (accounts), over a real socket on the composition
+    /// `serve` builds: with three domains whose replicas would all be listed,
+    /// only the person's personal domain is offered and answers a read; a
+    /// group's and the general domain answer the bytes of an unknown id,
+    /// each refused with its own reason; and the personal domain, made a
+    /// group's in the kept view, answers `NOT_FOUND` at the next call.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn only_the_person_s_personal_domain_is_reached_and_at_every_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        std::fs::set_permissions(state, std::fs::Permissions::from_mode(0o700)).unwrap();
+        keep(
+            state,
+            &[
+                ("mine", DomainKind::Personal),
+                ("team", DomainKind::Group),
+                ("org", DomainKind::General),
+            ],
+            1,
+        );
+        let names = ["mine", "team", "org"];
+        let sources: Vec<Source> = names.iter().map(|db| synced(state, db)).collect();
+        let held: Vec<HeldDomain> = sources
+            .iter()
+            .map(|source| HeldDomain {
+                domain: DomainRef::new(URL, &source.database),
+                source: source.clone(),
+            })
+            .collect();
+        for h in &held {
+            assert!(eligibility(&h.source).is_ok(), "{}", h.domain.domain);
+        }
+        // The start-time check refuses what the per-call rule refuses.
+        let refused: Vec<Option<String>> = held
+            .iter()
+            .map(|h| listable(state, &h.source, &h.domain).err())
+            .collect();
+        assert_eq!(
+            refused,
+            [
+                None,
+                Some(NotListable::Group.sentence().to_owned()),
+                Some(NotListable::General.sentence().to_owned()),
+            ]
+        );
+
+        let policy = WirePolicy {
+            listener: Listener::Serve,
+            domains: held.iter().map(|h| h.domain.clone()).collect(),
+            writes: WriteMode::Refuse,
+        };
+        let host = Arc::new(wire_host(state, policy, held));
+        for (name, reason) in [
+            ("team", NotListable::Group.sentence()),
+            ("org", NotListable::General.sentence()),
+        ] {
+            assert_eq!(
+                keeper_runtime_api::WireHost::eligible(&*host, &DomainRef::new(URL, name)),
+                Err(reason.to_owned())
+            );
+        }
+        let bindings = sources
+            .into_iter()
+            .map(|source| DomainBinding {
+                server: URL.to_owned(),
+                database: source.database.clone(),
+                actor: source.actor.clone(),
+                client: source.client.clone(),
+                source: Ok(source),
+            })
+            .collect();
+        let (runtime, _) = crate::compose::build(
+            crate::graph::serve_config(state),
+            Some(URL),
+            bindings,
+            Vec::new(),
+            Vec::new(),
+        )
+        .unwrap();
+        let dispatch = Arc::new(runtime.wire_dispatcher(host));
+        let lock = Arc::new(DataLock::acquire(state, "serve test").unwrap());
+        let server = Server::start(lock, dispatch, Limits::default(), Hooks::default()).unwrap();
+        let client = Client::connect(state, "test").await.unwrap();
+
+        let unknown = client
+            .call("nope.nothing", json!({}), Default::default())
+            .await
+            .unwrap_err();
+        let read = |name: &'static str| {
+            let client = &client;
+            async move {
+                client
+                    .call(
+                        "accounts.domains",
+                        json!({"target": {"server": URL, "domain": name}}),
+                        Default::default(),
+                    )
+                    .await
+            }
+        };
+        let offered = |answer: Value| -> Vec<String> {
+            answer["domains"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|d| d["domain"].as_str().unwrap().to_owned())
+                .collect()
+        };
+
+        let domains = client
+            .call("app.domains", json!({}), Default::default())
+            .await
+            .unwrap();
+        assert_eq!(offered(domains), ["mine"]);
+        let mine = read("mine").await.unwrap();
+        assert_eq!(mine["domains"][0]["name"], "mine");
+        assert_eq!(mine["domains"][0]["kind"], "personal");
+        assert_eq!(mine["domains"].as_array().unwrap().len(), 1);
+        for name in ["team", "org"] {
+            assert_eq!(read(name).await.unwrap_err(), unknown, "{name}");
+        }
+
+        keep(state, &[("mine", DomainKind::Group)], 2);
+        assert_eq!(read("mine").await.unwrap_err(), unknown);
+        let domains = client
+            .call("app.domains", json!({}), Default::default())
+            .await
+            .unwrap();
+        assert!(offered(domains).is_empty());
+
+        drop(client);
+        server.stop().await;
+    }
+
+    /// 123.7-AC4 and AC7 (jobs), over a real socket on keeper-cli's list:
+    /// `jobs.ls` answers for the listed domain; for a held domain that is
+    /// not listed, and for no domain at all, it answers the bytes of an
+    /// unknown id; `jobs.submit` is `REFUSED` under `refuse`, `REFUSED`
+    /// (`no_proposal_form`) under `propose` with nothing queued or sent, and
+    /// under `apply` it submits (the server accepts it); an unlisted domain's
+    /// submit is an unknown id under `apply` too. The jobs module has no
+    /// `decide` or `secret` operation to be absent.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn jobs_answer_a_listed_domain_and_follow_the_write_matrix() {
+        use keeper_jobs::module::JobsBinding;
+        use keeper_jobs::Jobs;
+        use keeper_testkit::jobs::{JobsServer, Role};
+        use keeper_wire_api::Code;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        std::fs::set_permissions(state, std::fs::Permissions::from_mode(0o700)).unwrap();
+        keep(
+            state,
+            &[
+                ("mine", DomainKind::Personal),
+                ("hidden", DomainKind::Personal),
+            ],
+            1,
+        );
+        let names = ["mine", "hidden"];
+        let held: Vec<HeldDomain> = names
+            .iter()
+            .map(|db| HeldDomain {
+                domain: DomainRef::new(URL, *db),
+                source: synced(state, db),
+            })
+            .collect();
+        let mode = Arc::new(std::sync::Mutex::new(WriteMode::Refuse));
+        let policy = {
+            let mode = Arc::clone(&mode);
+            move || WirePolicy {
+                listener: Listener::App,
+                domains: vec![DomainRef::new(URL, "mine")],
+                writes: *mode.lock().unwrap(),
+            }
+        };
+        let kept = state.to_path_buf();
+        let host = Arc::new(GraphWireHost::new(
+            policy,
+            held,
+            move |d: &DomainRef| keeper_accounts::listable_now(&kept, &d.server, &d.domain),
+            state.to_path_buf(),
+            Arc::new(system_now_ms),
+        ));
+        // Each domain's jobs on a jobs server that judges as keeper-hq does:
+        // the hidden one would answer too, were it reached.
+        let servers: Vec<JobsServer> = names.iter().map(|db| JobsServer::new(db)).collect();
+        let jobs = servers
+            .iter()
+            .zip(names)
+            .map(|(server, db)| JobsBinding {
+                server: URL.to_owned(),
+                jobs: Jobs::new(
+                    server.device("a1", "c1", Role::Editor).0,
+                    &state.join(format!("{db}.jobs")),
+                ),
+            })
+            .collect();
+        let (runtime, _) = crate::compose::build(
+            crate::graph::serve_config(state),
+            Some(URL),
+            Vec::new(),
+            jobs,
+            Vec::new(),
+        )
+        .unwrap();
+        let dispatch = Arc::new(runtime.wire_dispatcher(host));
+        let lock = Arc::new(DataLock::acquire(state, "serve test").unwrap());
+        let server = Server::start(lock, dispatch, Limits::default(), Hooks::default()).unwrap();
+        let client = Client::connect(state, "test").await.unwrap();
+        let call = |id: &'static str, input: Value| {
+            let client = &client;
+            async move { client.call(id, input, Default::default()).await }
+        };
+        let target = |name: &str| json!({"server": URL, "domain": name});
+        let submit = |name: &str| {
+            json!({"target": target(name), "kind": "test.annotate",
+                   "input": {"refs": [], "params": {"tag": "x"}}})
+        };
+
+        let unknown = call("nope.nothing", json!({})).await.unwrap_err();
+        let listed = call("jobs.ls", json!({"target": target("mine")}))
+            .await
+            .unwrap();
+        assert_eq!(listed["domains"][0]["domain"], "mine", "{listed}");
+        assert_eq!(listed["domains"].as_array().unwrap().len(), 1);
+        for name in ["hidden", "nowhere"] {
+            let answer = call("jobs.ls", json!({"target": target(name)})).await;
+            assert_eq!(answer.unwrap_err(), unknown, "{name}");
+        }
+
+        let refused = call("jobs.submit", submit("mine")).await.unwrap_err();
+        assert_eq!(refused.code, Code::Refused, "{refused:?}");
+        *mode.lock().unwrap() = WriteMode::Propose;
+        let proposed = call("jobs.submit", submit("mine")).await.unwrap_err();
+        assert_eq!(proposed.code, Code::Refused, "{proposed:?}");
+        assert_eq!(proposed.reason.as_deref(), Some("no_proposal_form"));
+        let after = call("jobs.ls", json!({"target": target("mine")}))
+            .await
+            .unwrap();
+        assert_eq!(after["domains"][0]["jobs"], json!([]), "{after}");
+        assert_eq!(after["domains"][0]["pending"], json!([]), "{after}");
+
+        *mode.lock().unwrap() = WriteMode::Apply;
+        let sent = call("jobs.submit", submit("mine")).await.unwrap();
+        assert_eq!(sent["outcome"], "accepted", "{sent}");
+        assert_eq!(sent["domain"], "mine");
+        assert!(servers[0].job(sent["job_id"].as_str().unwrap()).is_some());
+        let hidden = call("jobs.submit", submit("hidden")).await.unwrap_err();
+        assert_eq!(hidden, unknown);
+
+        drop(client);
+        server.stop().await;
+    }
+
+    /// 123.7-AC4 and AC7 (files), over a real socket on keeper-cli's list:
+    /// `files.drives` answers for the listed domain; for a held domain that
+    /// is not listed, and for no domain at all, it answers the bytes of an
+    /// unknown id; a wire caller may not name where `files.get` writes a
+    /// copy, nor a device path for `files.put` to read (its bytes come
+    /// inline), nor make a put a proposal itself, in any mode; `files.put`
+    /// is `REFUSED` under `refuse`; under `propose` it is proposed through
+    /// `files.propose`, which needs the store (none here: `UNAVAILABLE`, and
+    /// nothing queued or recorded; `files::tests` proposes against one);
+    /// under `apply` it puts its inline bytes (queued: no store here); an
+    /// unlisted domain's put is an unknown id under `apply` too.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn files_answer_a_listed_domain_and_follow_the_write_matrix() {
+        use keeper_accounts_api::Role;
+        use keeper_files::module::{FilesBinding, Opener};
+        use keeper_files::{Files, Layout};
+        use keeper_testkit::files::{FilesReplica, FilesServer};
+        use keeper_wire_api::Code;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        std::fs::set_permissions(state, std::fs::Permissions::from_mode(0o700)).unwrap();
+        keep(
+            state,
+            &[
+                ("mine", DomainKind::Personal),
+                ("hidden", DomainKind::Personal),
+            ],
+            1,
+        );
+        let names = ["mine", "hidden"];
+        let held: Vec<HeldDomain> = names
+            .iter()
+            .map(|db| HeldDomain {
+                domain: DomainRef::new(URL, *db),
+                source: synced(state, db),
+            })
+            .collect();
+        let mode = Arc::new(std::sync::Mutex::new(WriteMode::Refuse));
+        let policy = {
+            let mode = Arc::clone(&mode);
+            move || WirePolicy {
+                listener: Listener::App,
+                domains: vec![DomainRef::new(URL, "mine")],
+                writes: *mode.lock().unwrap(),
+            }
+        };
+        let kept = state.to_path_buf();
+        let host = Arc::new(GraphWireHost::new(
+            policy,
+            held,
+            move |d: &DomainRef| keeper_accounts::listable_now(&kept, &d.server, &d.domain),
+            state.to_path_buf(),
+            Arc::new(system_now_ms),
+        ));
+        // Each domain's drive on a files server that judges as keeper-hq
+        // does: the hidden one would answer too, were it reached.
+        let layout = |db: &str| Layout::under(&state.join(format!("{db}.files")));
+        let files: Vec<FilesBinding> = names
+            .iter()
+            .map(|db| {
+                let server = FilesServer::new(db);
+                server.create_drive("owner", "notes");
+                let replica = FilesReplica::new(server, "a1", "c1", Role::Editor);
+                for unit in keeper_files::units(db, "a1", "c1") {
+                    replica.subscribe(unit).unwrap();
+                }
+                replica.pull();
+                let source = replica.source(db);
+                let first = Files::new(URL, source.clone(), None, &layout(db)).unwrap();
+                first.subscribe_drives().unwrap();
+                replica.pull();
+                let at = layout(db);
+                let open: Opener = Arc::new(move || {
+                    Files::new(URL, source.clone(), None, &at).map_err(|e| e.to_string())
+                });
+                FilesBinding {
+                    server: URL.to_owned(),
+                    domain: (*db).to_owned(),
+                    open,
+                }
+            })
+            .collect();
+        let (runtime, _) = crate::compose::build(
+            crate::graph::serve_config(state),
+            Some(URL),
+            Vec::new(),
+            Vec::new(),
+            files,
+        )
+        .unwrap();
+        let dispatch = Arc::new(runtime.wire_dispatcher(host));
+        let lock = Arc::new(DataLock::acquire(state, "serve test").unwrap());
+        let server = Server::start(lock, dispatch, Limits::default(), Hooks::default()).unwrap();
+        let client = Client::connect(state, "test").await.unwrap();
+        let call = |id: &'static str, input: Value| {
+            let client = &client;
+            async move { client.call(id, input, Default::default()).await }
+        };
+        let target = |name: &str| json!({"server": URL, "domain": name});
+        let secret = state.join("secret.txt");
+        std::fs::write(&secret, b"a file of this device").unwrap();
+        let put = |name: &str| {
+            json!({"target": target(name), "content": "cHV0IG92ZXIgdGhlIHNvY2tldA==",
+                   "drive": "notes", "path": "p.txt"})
+        };
+        let queued = |db: &str| layout(db).queue_file.exists();
+
+        let unknown = call("nope.nothing", json!({})).await.unwrap_err();
+        let listed = call("files.drives", json!({"target": target("mine")}))
+            .await
+            .unwrap();
+        assert_eq!(listed["drives"][0]["name"], "notes", "{listed}");
+        assert_eq!(listed["at"]["domain"], "mine", "{listed}");
+        for name in ["hidden", "nowhere"] {
+            let answer = call("files.drives", json!({"target": target(name)})).await;
+            assert_eq!(answer.unwrap_err(), unknown, "{name}");
+        }
+        let out = state.join("copy.txt");
+        let get = json!({"target": target("mine"), "drive": "notes", "path": "p.txt",
+                         "out": out.to_str().unwrap()});
+        let forbidden = call("files.get", get).await.unwrap_err();
+        assert_eq!(forbidden.code, Code::InvalidArgument, "{forbidden:?}");
+        assert_eq!(forbidden.field.as_deref(), Some("/out"), "{forbidden:?}");
+        assert!(!out.exists(), "a wire caller chose where a copy is written");
+
+        let refused = call("files.put", put("mine")).await.unwrap_err();
+        assert_eq!(refused.code, Code::Refused, "{refused:?}");
+        *mode.lock().unwrap() = WriteMode::Propose;
+        let proposed = call("files.put", put("mine")).await.unwrap_err();
+        assert_eq!(proposed.code, Code::Unavailable, "{proposed:?}");
+        // A proposal from the wire carries at most 768 KiB inline (its
+        // base64, 1 MiB): one put never fills the open bytes (DR-11).
+        let sized = |base64_len: usize| {
+            let mut input = put("mine");
+            input["content"] = json!("A".repeat(base64_len));
+            input
+        };
+        let at_bound = call("files.put", sized(1024 * 1024)).await.unwrap_err();
+        assert_eq!(at_bound.code, Code::Unavailable, "{at_bound:?}");
+        let over = call("files.put", sized(1024 * 1024 + 4)).await.unwrap_err();
+        assert_eq!(over.code, Code::InvalidArgument, "{over:?}");
+        assert_eq!(over.field.as_deref(), Some("/content"), "{over:?}");
+        assert!(!queued("mine"), "a proposed put reached the queue");
+        assert!(
+            keeper_graph::wire_host::read_record(state).is_empty(),
+            "a proposal that was not made is recorded"
+        );
+
+        *mode.lock().unwrap() = WriteMode::Apply;
+        // A device path is never the wire's to name, nor a proposal's
+        // reviewers, nor a change set the person decides in bulk: refused
+        // before anything is read or queued.
+        for (field, value) in [
+            ("file", json!(secret.to_str().unwrap())),
+            ("propose", json!(true)),
+            ("reviewers", json!(["a1"])),
+            ("change_set", json!("01JCHANGESET0000000000000")),
+        ] {
+            let mut input = put("mine");
+            if field == "file" {
+                // Its bytes only at that path: without the rule it is read.
+                input.as_object_mut().unwrap().remove("content");
+            }
+            input[field] = value;
+            let forbidden = call("files.put", input).await.unwrap_err();
+            assert_eq!(forbidden.code, Code::InvalidArgument, "{forbidden:?}");
+            assert_eq!(
+                forbidden.field.as_deref(),
+                Some(format!("/{field}").as_str()),
+                "{forbidden:?}"
+            );
+        }
+        assert!(!queued("mine"), "a forbidden put reached the queue");
+        let mut joined = put("mine");
+        joined["change_set"] = json!("01JCHANGESET0000000000000");
+        let forbidden = call("files.propose", joined).await.unwrap_err();
+        assert_eq!(forbidden.code, Code::InvalidArgument, "{forbidden:?}");
+        assert_eq!(forbidden.field.as_deref(), Some("/change_set"));
+        let sent = call("files.put", put("mine")).await.unwrap();
+        assert_eq!(sent["outcome"], "queued", "{sent}");
+        assert_eq!(sent["at"]["domain"], "mine");
+        assert!(queued("mine"));
+        // Applied, not proposed: the wire proposal's bound does not apply.
+        let big = call("files.put", sized(1024 * 1024 + 4)).await.unwrap();
+        assert_eq!(big["outcome"], "queued", "{big}");
+        let queue = std::fs::read_to_string(layout("mine").queue_file).unwrap();
+        assert!(
+            !queue.contains("secret.txt"),
+            "the wire's put read a device path: {queue}"
+        );
+        let hidden = call("files.put", put("hidden")).await.unwrap_err();
+        assert_eq!(hidden, unknown);
+        assert!(!queued("hidden"));
+
+        drop(client);
+        server.stop().await;
     }
 }

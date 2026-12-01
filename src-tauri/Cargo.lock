@@ -4852,6 +4852,7 @@ version = "0.12.0"
 dependencies = [
  "keeper-accounts-api",
  "keeper-ports",
+ "keeper-runtime-api",
  "keeper-testkit",
  "serde",
  "serde_json",
@@ -4862,6 +4863,8 @@ dependencies = [
 name = "keeper-accounts-api"
 version = "0.12.0"
 dependencies = [
+ "keeper-runtime-api",
+ "schemars 1.2.1",
  "serde",
  "serde_json",
 ]
@@ -5008,14 +5011,17 @@ dependencies = [
 name = "keeper-files"
 version = "0.12.0"
 dependencies = [
+ "base64 0.22.1",
  "fs4",
  "hex",
  "keeper-accounts-api",
+ "keeper-app-api",
  "keeper-files-api",
  "keeper-folder",
  "keeper-paths",
  "keeper-ports",
  "keeper-replica",
+ "keeper-runtime-api",
  "keeper-testkit",
  "rusqlite",
  "rustix",
@@ -5037,6 +5043,8 @@ dependencies = [
  "globset",
  "keeper-accounts-api",
  "keeper-paths",
+ "keeper-runtime-api",
+ "schemars 1.2.1",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -5139,6 +5147,7 @@ dependencies = [
  "keeper-accounts-api",
  "keeper-jobs-api",
  "keeper-ports",
+ "keeper-runtime-api",
  "keeper-testkit",
  "serde",
  "serde_json",
@@ -5153,6 +5162,8 @@ dependencies = [
 name = "keeper-jobs-api"
 version = "0.12.0"
 dependencies = [
+ "keeper-runtime-api",
+ "schemars 1.2.1",
  "serde",
  "serde_jcs",
  "serde_json",

@@ -528,7 +528,7 @@
   "slots": [
     {
       "id": "files/selection-actions/v1",
-      "module": "app",
+      "module": "files",
       "fills": [
         {
           "id": "notes.attach-to-note",

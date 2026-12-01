@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   LocalApiSection,
   WIRE_EGRESS,
+  WIRE_FILE_KIND,
   WIRE_GATED,
   WIRE_LIMITS,
   WIRE_LOCK_HELD,
@@ -91,6 +92,7 @@ function makeOperation(overrides: Partial<WireOperationVm> = {}): WireOperationV
 
 function makeProposal(overrides: Partial<WireProposalVm> = {}): WireProposalVm {
   return {
+    module: "graph",
     proposalId: "p1",
     revision: "1",
     server: "srv-a",
@@ -366,6 +368,43 @@ describe("LocalApiSection", () => {
 
     const note = await within(article).findByRole("status");
     expect(note.textContent).toBe(pending);
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("lists a file put through the socket beside a graph proposal and approves it there (123.7)", async () => {
+    await renderEnabledAndWaitForSubscription();
+    emit({
+      entries: [
+        makeProposal({
+          module: "files",
+          proposalId: "pf",
+          operations: [
+            makeOperation({
+              kind: "create",
+              names: [
+                { id: "01ARZ3NDEKTSV4RRFFQ69G5FB1", title: "w.txt" },
+                { id: "01ARZ3NDEKTSV4RRFFQ69G5FB2", title: "A" },
+              ],
+              values: [{ field: "size", old: null, new: "25" }],
+            }),
+          ],
+          counts: [{ kind: "create", count: 1 }],
+        }),
+        makeProposal({ proposalId: "pg" }),
+      ],
+    });
+
+    const file = screen.getByRole("article", { name: "File proposal pf" });
+    expect(within(file).getByText(WIRE_FILE_KIND)).toBeTruthy();
+    expect(within(file).getByText(/w\.txt/)).toBeTruthy();
+    expect(within(file).getByText("1 × create")).toBeTruthy();
+    const graph = screen.getByRole("article", { name: "Proposal pg" });
+    expect(within(graph).queryByText(WIRE_FILE_KIND)).toBeNull();
+
+    fireEvent.click(within(file).getByRole("button", { name: "Approve" }));
+    await waitFor(() => {
+      expect(mockWireProposalDecide).toHaveBeenCalledWith("pf", "1", "approve");
+    });
     expect(screen.queryByRole("alert")).toBeNull();
   });
 

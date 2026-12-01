@@ -16,6 +16,9 @@
 //! it accepts, stores and sends nothing.
 
 pub mod admin;
+/// The module's catalogue (story 123.7), behind the `catalogue` feature.
+#[cfg(feature = "catalogue")]
+pub mod catalogue;
 pub mod discovery;
 pub mod grant;
 pub mod refusal;
@@ -54,6 +57,7 @@ impl Role {
 /// What a domain is for: the organisation's one general domain (`makidrive`),
 /// one person's own, or a group's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "catalogue", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum DomainKind {
     General,
@@ -65,6 +69,7 @@ pub enum DomainKind {
 /// while git is still the truth, `open` once writes go to the manifest. The
 /// record is the domain's, changed only on the admin path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "catalogue", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum FilesWrites {
     Shadow,

@@ -25,13 +25,16 @@ url = { workspace = true }
 keeper-paths = { path = "../keeper-paths" }
 keeper-core = { path = "../keeper-core" }
 # The domains view model `hq_domains_subscribe` streams (story 114.5).
-keeper-accounts = { path = "../keeper-accounts" }
+keeper-accounts = { path = "../keeper-accounts", features = ["module"] }
 keeper-replica = { path = "../keeper-replica" }
 # A fenced drive's read-only root (118.4): listings, the cache, the
-# `keeper-hq-file://` scheme — on every target, the phone's pane included.
-keeper-files = { path = "../keeper-files" }
-# The jobs view (story 122.4): its view model and the domains' queues.
-keeper-jobs = { path = "../keeper-jobs" }
+# `keeper-hq-file://` scheme — on every target, the phone's pane included;
+# since story 123.7 also the files module (the interface's list on every
+# target, Files' header slot; the socket's list on the desktop).
+keeper-files = { path = "../keeper-files", features = ["module"] }
+# The jobs view (story 122.4): its view model and the domains' queues; since
+# story 123.7 also the jobs module on the socket's list.
+keeper-jobs = { path = "../keeper-jobs", features = ["module"] }
 # The device-local state vocabulary of a drive's files (119.1).
 keeper-files-api = { path = "../keeper-files-api" }
 keeper-ports = { path = "../keeper-ports" }

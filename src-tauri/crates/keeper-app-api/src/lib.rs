@@ -30,12 +30,17 @@ mod contributions;
 pub use contributions::{
     PanelKind, PrimaryView, SettingsCategoryId, SettingsSectionId, ATTACH_TO_NOTE_FILL,
     CONTRIBUTIONS, EXPORT_FILE_FILL, FILES_SELECTION_ACTIONS_SLOT, PANEL_FILE_ACTIONS_SLOT,
+    REQUIRES,
 };
 
 /// The `app` module adds nothing to the interface without `catalogue`.
 #[cfg(not(feature = "catalogue"))]
 pub static CONTRIBUTIONS: keeper_runtime_api::Contributions =
     keeper_runtime_api::Contributions::NONE;
+
+/// The `app` module fills no other module's slot without `catalogue`.
+#[cfg(not(feature = "catalogue"))]
+pub static REQUIRES: &[keeper_runtime_api::Requirement] = &[];
 
 /// The module's id.
 pub const MODULE: &str = "app";

@@ -3,17 +3,20 @@
 //! agent who drives keeper on a server, from a script or from a test. Its
 //! first module is `graph` (`keeper-cli graph <verb>`): a person's device's
 //! graph against a real keeper-hq. Since story 123.2 the binary composes
-//! keeper's runtime with the `app` and `graph` modules ([`compose`]) and
-//! every graph verb reaches its operation through the runtime's dispatcher.
+//! keeper's runtime with its modules ([`compose`]: `app`, `graph` and, since
+//! story 123.7, `accounts`, `jobs` and `files`) and every generated verb
+//! reaches its operation through the runtime's dispatcher.
 //!
 //! # One command line over the list (story 123.5, MA/AD-7)
 //!
-//! Every verb but the hand-written `files`, `accounts`, `jobs`, `serve`, `mcp` and
-//! `debug` is generated from the catalogue ([`grammar`]); `describe [words…]`
-//! lists the operations. The mode ([`modes`]): connected to the listener of
-//! `--state`'s (else the app's) data directory, a thin client of its list
-//! ([`thin`]); otherwise in-process, only on a state of keeper-cli's own and
-//! under its lock, as `Caller::Local`; never on the app's data.
+//! Every verb but the hand-written `serve`, `mcp`, `debug` and the `files`
+//! verbs not on the files catalogue yet ([`files::Command`], parsed under
+//! the same `files` word) is generated from the catalogue ([`grammar`]);
+//! `describe [words…]` lists the operations. The mode ([`modes`]): connected
+//! to the listener of `--state`'s (else the app's) data directory, a thin
+//! client of its list ([`thin`]); otherwise in-process, only on a state of
+//! keeper-cli's own and under its lock, as `Caller::Local`; never on the
+//! app's data.
 //!
 //! # Output
 //!
@@ -83,13 +86,6 @@ mod cli {
     /// ([`super::grammar`]).
     #[derive(Subcommand)]
     pub enum Fixed {
-        /// A domain's drives: list, fetch on demand, put.
-        Files(super::files::Args),
-        /// The person's domains, as a device last showed them.
-        #[command(subcommand)]
-        Accounts(super::accounts::Args),
-        /// The jobs of the domains you hold: list, show, submit, cancel.
-        Jobs(super::jobs::Args),
         /// Serve keeper's local socket on this state until Ctrl-C.
         Serve(super::serve::Args),
         /// An MCP server over stdio onto keeper's socket: reads, and
@@ -101,11 +97,12 @@ mod cli {
     }
 
     /// Their names: an invocation naming one never dials.
-    pub const FIXED: &[&str] = &["files", "accounts", "jobs", "serve", "mcp", "debug"];
+    pub const FIXED: &[&str] = &["serve", "mcp", "debug"];
 }
 
 /// The whole command tree over `verbs`: the hand-written commands,
-/// `describe`, and one command per module of `verbs`.
+/// `describe`, and one command per module of `verbs`; the `files` command
+/// also holds the files verbs not on the catalogue yet.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn root(verbs: &[grammar::Verb]) -> clap::Command {
     use clap::{Arg, ArgAction, Subcommand as _};
@@ -127,6 +124,13 @@ pub(crate) fn root(verbs: &[grammar::Verb]) -> clap::Command {
         .collect();
     grammar::modules(verbs, &taken)
         .into_iter()
+        .map(|module| {
+            if module.get_name() == keeper_files_api::catalogue::MODULE {
+                files::Command::augment_subcommands(module)
+            } else {
+                module
+            }
+        })
         .fold(cmd, clap::Command::subcommand)
 }
 
@@ -196,10 +200,14 @@ impl Scan {
             let text = arg.to_string_lossy();
             match text.as_ref() {
                 "--json" => scan.json = true,
-                "--state" => scan.state = words.next().map(std::path::PathBuf::from),
+                // `--data-dir`: 114.5's name for it, on `accounts domains`.
+                "--state" | "--data-dir" => {
+                    scan.state = words.next().map(std::path::PathBuf::from);
+                }
                 "-h" | "--help" | "-V" | "--version" => scan.help = true,
-                t if t.starts_with("--state=") => {
-                    scan.state = Some(std::path::PathBuf::from(&t["--state=".len()..]));
+                t if t.starts_with("--state=") || t.starts_with("--data-dir=") => {
+                    let value = t.split_once('=').map_or("", |(_, v)| v);
+                    scan.state = Some(std::path::PathBuf::from(value));
                 }
                 t if !t.starts_with('-') && scan.first.is_none() => {
                     scan.first = Some(t.to_owned());
@@ -233,19 +241,44 @@ fn fixed(args: &[std::ffi::OsString], printer: &output::Printer) -> u8 {
         }
     };
     match command {
-        cli::Fixed::Files(args) => files::main(args, printer),
-        cli::Fixed::Accounts(args) => accounts::main(args, printer),
-        cli::Fixed::Jobs(args) => jobs::main(args, printer),
         cli::Fixed::Serve(args) => serve::main(args, printer),
         cli::Fixed::Mcp(args) => mcp::main(args),
         cli::Fixed::Debug(args) => debug::main(args, printer),
     }
 }
 
+/// Operations whose in-process half reads one file a device keeps and opens
+/// nothing else: on a named data directory they run in-process on any
+/// device's (the app's too) without claiming it, taking its lock or dialling
+/// its listener, as 114.5's `accounts domains --data-dir` read the kept view.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const KEPT_READS: &[&str] = &["accounts.domains"];
+
+/// The linked verb `args` call, if they parse.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn linked_verb(args: &[std::ffi::OsString]) -> Option<grammar::Verb> {
+    let verbs: Vec<grammar::Verb> = compose::linked()
+        .into_iter()
+        .map(grammar::Verb::linked)
+        .collect();
+    let matches = root(&verbs).try_get_matches_from(args).ok()?;
+    let (module, mm) = matches.subcommand()?;
+    let (word, _) = mm.subcommand()?;
+    verbs
+        .into_iter()
+        .find(|v| v.module == module && v.word == word)
+}
+
 /// A generated verb or `describe`: choose the mode, then build the tree from
-/// the listener's list or from the linked one (MA/AD-7).
+/// the listener's list or from the linked one (MA/AD-7). A [`KEPT_READS`]
+/// verb on a named data directory reads it in-process, whatever listens.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 async fn generated(args: &[std::ffi::OsString], scan: &Scan, printer: &output::Printer) -> u8 {
+    if let Some(state) = scan.state.as_deref().filter(|_| !scan.help) {
+        if linked_verb(args).is_some_and(|v| KEPT_READS.contains(&v.id.as_str())) {
+            return local(state, args, printer).await;
+        }
+    }
     match modes::decide(scan.state.as_deref(), !scan.help).await {
         Ok(modes::Mode::Thin(client)) => thin::run(client, args, printer).await,
         Ok(modes::Mode::Local(state)) => local(&state, args, printer).await,
@@ -264,9 +297,19 @@ async fn generated(args: &[std::ffi::OsString], scan: &Scan, printer: &output::P
     }
 }
 
+/// How a module whose verbs were hand-written before opens its domains
+/// in-process: its own arguments, read before the state is locked.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+enum Opened {
+    Graph,
+    Jobs(jobs::Opening),
+    Files(files::Opening),
+}
+
 /// In-process on a state of keeper-cli's own: parse against the linked list
 /// (nothing is written before the arguments are sound), then claim and lock
-/// the state, and dispatch as `Caller::Local`.
+/// the state, and dispatch as `Caller::Local`. A [`KEPT_READS`] verb claims
+/// and locks nothing: it reads its file on any data directory.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 async fn local(
     state: &std::path::Path,
@@ -331,8 +374,12 @@ async fn local(
         Ok(parsed) => parsed,
         Err(sentence) => return usage_text(printer, &sentence),
     };
+    // A flag the module takes before its verb only (`files --actor`) is the
+    // module's, not the verb's.
     let many = |name: &str| -> Vec<String> {
-        vm.get_many::<String>(name)
+        [vm, mm]
+            .into_iter()
+            .find_map(|m| m.try_get_many::<String>(name).ok().flatten())
             .map(|v| v.cloned().collect())
             .unwrap_or_default()
     };
@@ -346,8 +393,12 @@ async fn local(
             .get_one::<String>(grammar::WORKER)
             .map(std::path::PathBuf::from),
         macos_evidence: vm.get_flag(grammar::MACOS_EVIDENCE),
+        kept: KEPT_READS.contains(&verb.id.as_str()),
     };
-    if verb.domain.is_some() && !local.addresses_a_domain() {
+    if local.kept {
+        return graph::run_verb(&local, verb, parsed, deadline_ms, printer).await;
+    }
+    if verb.domain_required() && !local.addresses_a_domain() {
         return usage_text(
             printer,
             &format!(
@@ -361,10 +412,27 @@ async fn local(
             &format!("{} is a stream: it is followed through a listener", verb.id),
         );
     }
+    let opened = match verb.module.as_str() {
+        keeper_jobs_api::catalogue::MODULE => jobs::Opening::of(vm).map(Opened::Jobs),
+        keeper_files_api::catalogue::MODULE => files::Opening::of(vm).map(Opened::Files),
+        _ => Ok(Opened::Graph),
+    };
+    let opened = match opened {
+        Ok(opened) => opened,
+        Err(sentence) => return usage_text(printer, &sentence),
+    };
     let holder = format!("keeper-cli {module} {word}, pid {}", std::process::id());
     match modes::lock_local(state, &holder).await {
         Ok(modes::Local::Locked(lock)) => {
-            let code = graph::run_verb(&local, verb, parsed, deadline_ms, printer).await;
+            let code = match opened {
+                Opened::Jobs(opening) => {
+                    jobs::run_verb(&local, &opening, verb, parsed, deadline_ms, printer).await
+                }
+                Opened::Files(opening) => {
+                    files::run_verb(&local, opening, verb, parsed, deadline_ms, printer).await
+                }
+                Opened::Graph => graph::run_verb(&local, verb, parsed, deadline_ms, printer).await,
+            };
             drop(lock);
             code
         }
@@ -384,6 +452,13 @@ fn main() -> std::process::ExitCode {
         .is_some_and(|w| cli::FIXED.contains(&w))
     {
         fixed(&args, &printer)
+    } else if let Some(code) = scan
+        .first
+        .as_deref()
+        .filter(|w| *w == keeper_files_api::catalogue::MODULE)
+        .and_then(|_| files::fixed(&args, &printer))
+    {
+        code
     } else {
         match tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -408,4 +483,117 @@ fn main() -> std::process::ExitCode {
     // A diagnostic, on stderr: there is no answer to print and no logging here.
     eprintln!("keeper-cli runs on Linux and macOS only");
     std::process::ExitCode::from(EXIT_PREREQUISITE)
+}
+
+/// [`KEPT_READS`] is pinned (story 123.7, review note 1): an entry runs
+/// in-process on any device's data directory, the app's too, claiming
+/// nothing and taking no lock, so each must be a linked read that opens no
+/// replica there. Adding a write, or a read of a module built from replicas,
+/// fails here.
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod kept_reads {
+    use super::{compose, KEPT_READS};
+    use keeper_graph::module::GraphConfig;
+    use keeper_runtime_api::{Effect, Kind, ProposalForm};
+    use std::collections::BTreeMap;
+    use std::path::{Path, PathBuf};
+    use std::time::SystemTime;
+
+    const URL: &str = "https://hq.example.org";
+
+    /// The modules `compose::modules` builds from the data directory and the
+    /// server alone (accounts reads `config.state`). graph, jobs and files are
+    /// built from the replicas `--database` opens, so none of their
+    /// operations is ever a kept read.
+    const DIRECTORY_ONLY: &[&str] = &[keeper_accounts_api::catalogue::MODULE];
+
+    /// Every entry under `dir`: its size, modification time and bytes.
+    type Tree = BTreeMap<PathBuf, (u64, Option<SystemTime>, Vec<u8>)>;
+
+    fn tree(dir: &Path) -> Tree {
+        let mut found = Tree::new();
+        let mut stack = vec![dir.to_path_buf()];
+        while let Some(at) = stack.pop() {
+            for entry in std::fs::read_dir(&at).expect("read_dir") {
+                let path = entry.expect("entry").path();
+                let meta = std::fs::symlink_metadata(&path).expect("metadata");
+                let bytes = if meta.is_dir() {
+                    stack.push(path.clone());
+                    Vec::new()
+                } else {
+                    std::fs::read(&path).expect("read")
+                };
+                found.insert(path, (meta.len(), meta.modified().ok(), bytes));
+            }
+        }
+        found
+    }
+
+    /// Each entry is a linked operation, a query, a read with no proposal
+    /// form, of a module built from the data directory alone.
+    #[test]
+    fn every_kept_read_is_a_linked_read_of_a_directory_only_module() {
+        let linked = compose::linked();
+        assert!(!KEPT_READS.is_empty());
+        for id in KEPT_READS {
+            let spec = linked
+                .iter()
+                .find(|s| s.id == *id)
+                .unwrap_or_else(|| panic!("{id} is not a linked operation"));
+            assert_eq!(spec.kind, Kind::Query, "{id} must be a query");
+            assert_eq!(spec.effect, Effect::Read, "{id} must be a read");
+            assert_eq!(spec.proposal, ProposalForm::None, "{id} proposes nothing");
+            assert!(
+                DIRECTORY_ONLY.contains(&spec.module()),
+                "{id}: module {} is built from the replicas it opens",
+                spec.module()
+            );
+        }
+    }
+
+    /// Composed as a kept read runs (`graph::run`: no replica bound for any
+    /// module, the state the device's own directory), each entry answers
+    /// from a device directory holding its database and the kept view, and
+    /// leaves every entry of it as it was: no replica, journal or lock file
+    /// appears, nothing is rewritten.
+    #[test]
+    fn every_kept_read_answers_from_the_directory_and_leaves_it_as_it_was() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("keeper.db"), b"").expect("keeper.db");
+        let server = keeper_ports::server::ServerUrl::parse(URL)
+            .expect("parses")
+            .expect("an address");
+        let view = keeper_accounts::DomainsVm {
+            state: keeper_accounts::DomainsState::Current,
+            ..keeper_accounts::DomainsVm::default()
+        };
+        let path = keeper_accounts::kept_view_path(dir.path(), &server);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("hq/servers/…");
+        std::fs::write(&path, serde_json::to_vec(&view).expect("json")).expect("kept view");
+        let before = tree(dir.path());
+
+        let config = GraphConfig {
+            state: dir.path().to_path_buf(),
+            worker: None,
+            macos_evidence: false,
+            worker_sha256: None,
+            ledger: None,
+        };
+        let (_runtime, dispatcher) =
+            compose::build(config, Some(URL), Vec::new(), Vec::new(), Vec::new())
+                .expect("composes");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        for id in KEPT_READS {
+            let reply = runtime.block_on(dispatcher.call(id, serde_json::json!({})));
+            assert!(reply.is_ok(), "{id} did not answer: {reply:?}");
+        }
+        assert_eq!(
+            tree(dir.path()),
+            before,
+            "a kept read changed the directory"
+        );
+    }
 }

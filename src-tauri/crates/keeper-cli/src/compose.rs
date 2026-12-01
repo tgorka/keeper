@@ -1,12 +1,16 @@
 //! keeper-cli's composition (story 123.2, MA/AD-2): the explicit list of
-//! modules this binary hosts — `app` and `graph` — built by keeper-runtime,
-//! whose start check runs every time the binary starts. Every graph verb is
-//! reached through the local dispatcher this hands out, by operation id.
+//! modules this binary hosts — `app`, `graph`, `accounts`, `jobs` and
+//! `files` (story 123.7) — built by keeper-runtime, whose start check runs
+//! every time the binary starts. Every generated verb is reached through the
+//! local dispatcher this hands out, by operation id.
 
 use std::sync::Arc;
 
+use keeper_accounts::module::{AccountsConfig, AccountsModule};
 use keeper_app_api::DomainVm;
+use keeper_files::module::{FilesBinding, FilesModule};
 use keeper_graph::module::{DomainBinding, GraphConfig, GraphModule};
+use keeper_jobs::module::{JobsBinding, JobsModule};
 use keeper_runtime::{AppInfo, LocalDispatcher, Runtime, StartError};
 use keeper_runtime_api::Module;
 use sha2::{Digest as _, Sha256};
@@ -19,11 +23,26 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
-/// The modules this binary lists, in order.
-fn modules(config: GraphConfig, domains: Vec<DomainBinding>) -> Vec<Arc<dyn Module>> {
+/// The modules this binary lists, in order. The accounts module reads the
+/// view kept under the graph's state for `server`; the jobs and files
+/// modules act on the domains `jobs` and `files` opened (story 123.7).
+fn modules(
+    config: GraphConfig,
+    server: Option<&str>,
+    domains: Vec<DomainBinding>,
+    jobs: Vec<JobsBinding>,
+    files: Vec<FilesBinding>,
+) -> Vec<Arc<dyn Module>> {
+    let accounts = AccountsConfig {
+        data_dir: config.state.clone(),
+        server: server.map(str::to_owned),
+    };
     vec![
         keeper_runtime::app_module(),
         Arc::new(GraphModule::new(config, domains)),
+        Arc::new(AccountsModule::new(accounts)),
+        Arc::new(JobsModule::new(jobs)),
+        Arc::new(FilesModule::new(files)),
     ]
 }
 
@@ -49,11 +68,19 @@ fn info(domains: &[DomainBinding]) -> AppInfo {
 /// Build the runtime over this binary's list. The start check covers what
 /// each module adds to the interface too (story 124.1): keeper-cli carries
 /// those contributions as `&'static` data and builds no view model of them.
+/// `server`: the agents server the command line names (`--url`); `jobs` and
+/// `files`: the domains opened for the jobs and files modules.
 pub fn build(
     config: GraphConfig,
+    server: Option<&str>,
     domains: Vec<DomainBinding>,
+    jobs: Vec<JobsBinding>,
+    files: Vec<FilesBinding>,
 ) -> Result<(Runtime, LocalDispatcher), StartError> {
-    Runtime::build(info(&domains), modules(config, domains))
+    Runtime::build(
+        info(&domains),
+        modules(config, server, domains, jobs, files),
+    )
 }
 
 /// The digest of the snapshot this binary embeds: what a listener of the
@@ -73,7 +100,7 @@ pub fn linked() -> Vec<&'static keeper_runtime_api::OperationSpec> {
         worker_sha256: None,
         ledger: None,
     };
-    modules(config, Vec::new())
+    modules(config, None, Vec::new(), Vec::new(), Vec::new())
         .iter()
         .flat_map(|module| module.manifest().operations.iter())
         .collect()
@@ -82,7 +109,7 @@ pub fn linked() -> Vec<&'static keeper_runtime_api::OperationSpec> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use keeper_runtime_api::{Effect, ErrorCode, OpError};
+    use keeper_runtime_api::{Effect, ErrorCode, OpError, OperationSpec};
     use serde_json::{json, Value};
     use std::path::{Path, PathBuf};
 
@@ -94,7 +121,14 @@ mod tests {
     /// the composition needs no server to start.
     fn composed() -> (Runtime, LocalDispatcher) {
         let (config, domains) = list_inputs();
-        build(config, domains).expect("keeper-cli's own list starts")
+        build(
+            config,
+            Some("https://hq.example"),
+            domains,
+            Vec::new(),
+            Vec::new(),
+        )
+        .expect("keeper-cli's own list starts")
     }
 
     /// The real list's inputs: one domain whose replica could not be opened.
@@ -160,23 +194,33 @@ mod tests {
         assert_eq!(
             modules,
             vec![
+                ("accounts".to_owned(), keeper_app_api::ModuleState::Ready),
                 ("app".to_owned(), keeper_app_api::ModuleState::Ready),
+                ("files".to_owned(), keeper_app_api::ModuleState::Ready),
                 ("graph".to_owned(), keeper_app_api::ModuleState::Ready),
+                ("jobs".to_owned(), keeper_app_api::ModuleState::Ready),
             ]
         );
     }
 
-    /// AC1: through the dispatcher, `app.modules` lists `app` and `graph`
-    /// ready; the catalogue holds the 5 `app` and 18 `graph` operations with
-    /// every field; the four `decide` operations are `decide`; the snapshot
-    /// carries the epic's wire rules.
+    /// AC1: through the dispatcher, `app.modules` lists `app`, `graph`,
+    /// `accounts`, `jobs` and `files` ready; the catalogue holds the 5 `app`,
+    /// 20 `graph`, 1 `accounts`, 4 `jobs` and 4 `files` operations with every
+    /// field; the four `decide` operations are `decide`; the snapshot carries
+    /// the epic's wire rules.
     #[test]
     fn the_dispatcher_answers_the_catalogue() {
         let (runtime, dispatcher) = composed();
         let modules = block_on(dispatcher.call("app.modules", json!({}))).expect("app.modules");
         assert_eq!(
             modules,
-            json!({"modules": [{"id": "app", "state": "ready"}, {"id": "graph", "state": "ready"}]})
+            json!({"modules": [
+                {"id": "accounts", "state": "ready"},
+                {"id": "app", "state": "ready"},
+                {"id": "files", "state": "ready"},
+                {"id": "graph", "state": "ready"},
+                {"id": "jobs", "state": "ready"},
+            ]})
         );
         let version = block_on(dispatcher.call("app.version", json!({}))).expect("app.version");
         let on_disk = std::fs::read(repo_root().join("catalogue/snapshot.json")).expect("snapshot");
@@ -211,7 +255,131 @@ mod tests {
             ]
         );
         assert_eq!(graph.len(), 20, "{graph:?}");
-        assert_eq!(ids.len(), 25);
+        // 123.7-AC2 (accounts): one read, addressing a domain at `/target`,
+        // with no proposal form and no wire rule of its own.
+        let accounts: Vec<&OperationSpec> = catalogue
+            .iter()
+            .copied()
+            .filter(|s| s.module() == "accounts")
+            .collect();
+        assert_eq!(accounts.len(), 1);
+        assert_eq!(accounts[0].id, "accounts.domains");
+        assert_eq!(accounts[0].effect, Effect::Read);
+        assert_eq!(accounts[0].proposal, keeper_runtime_api::ProposalForm::None);
+        assert!(accounts[0].wire_forbid.is_empty() && accounts[0].wire_gate.is_none());
+        // 123.7-AC2 (jobs): two reads and two writes, each addressing a
+        // domain at `/target`, none with a proposal form or a wire rule.
+        let mut jobs: Vec<(&str, Effect)> = catalogue
+            .iter()
+            .filter(|s| s.module() == "jobs")
+            .map(|s| {
+                assert_eq!(
+                    s.proposal,
+                    keeper_runtime_api::ProposalForm::None,
+                    "{}",
+                    s.id
+                );
+                assert!(
+                    s.wire_forbid.is_empty() && s.wire_fix.is_empty(),
+                    "{}",
+                    s.id
+                );
+                assert!(s.wire_gate.is_none() && s.to_proposal.is_none(), "{}", s.id);
+                (s.id, s.effect)
+            })
+            .collect();
+        jobs.sort_unstable_by_key(|(id, _)| *id);
+        assert_eq!(
+            jobs,
+            [
+                ("jobs.cancel", Effect::Write),
+                ("jobs.ls", Effect::Read),
+                ("jobs.show", Effect::Read),
+                ("jobs.submit", Effect::Write),
+            ]
+        );
+        // 123.7-AC2 (files): eight reads, two writes and three decisions,
+        // each addressing a domain at `/target`. `files.put` is proposed
+        // through `files.propose` (`Itself`, addressed to the device's
+        // person for a week); a wire caller may not name `files.get`'s
+        // copy, nor a device path or a proposal's reviewers and expiry.
+        use keeper_runtime_api::{Fixed, ProposalForm};
+        type Row<'a> = (&'a str, Effect, ProposalForm, &'a [&'a str]);
+        let mut files: Vec<Row<'_>> = catalogue
+            .iter()
+            .filter(|s| s.module() == "files")
+            .map(|s| {
+                assert!(s.wire_gate.is_none(), "{}", s.id);
+                (s.id, s.effect, s.proposal, s.wire_forbid)
+            })
+            .collect();
+        files.sort_unstable_by_key(|(id, ..)| *id);
+        let none: &[&str] = &[];
+        let put_forbid: &[&str] = &[
+            "/file",
+            "/propose",
+            "/reviewers",
+            "/reviewers_role",
+            "/expires_at_ms",
+            "/change_set",
+        ];
+        let propose_forbid: &[&str] = &[
+            "/file",
+            "/reviewers",
+            "/reviewers_role",
+            "/expires_at_ms",
+            "/change_set",
+        ];
+        assert_eq!(
+            files,
+            [
+                (
+                    "files.acknowledge",
+                    Effect::Decide,
+                    ProposalForm::None,
+                    none
+                ),
+                ("files.decide", Effect::Decide, ProposalForm::None, none),
+                ("files.drives", Effect::Read, ProposalForm::None, none),
+                ("files.get", Effect::Read, ProposalForm::None, &["/out"][..]),
+                ("files.history", Effect::Read, ProposalForm::None, none),
+                ("files.ls", Effect::Read, ProposalForm::None, none),
+                (
+                    "files.preview_reversal",
+                    Effect::Read,
+                    ProposalForm::None,
+                    none
+                ),
+                ("files.proposal", Effect::Read, ProposalForm::None, none),
+                ("files.proposals", Effect::Read, ProposalForm::None, none),
+                (
+                    "files.propose",
+                    Effect::Write,
+                    ProposalForm::Itself,
+                    propose_forbid
+                ),
+                (
+                    "files.put",
+                    Effect::Write,
+                    ProposalForm::Via("files.propose"),
+                    put_forbid
+                ),
+                ("files.reverse", Effect::Decide, ProposalForm::None, none),
+                ("files.unreviewed", Effect::Read, ProposalForm::None, none),
+            ]
+        );
+        let propose = catalogue
+            .iter()
+            .find(|s| s.id == "files.propose")
+            .expect("files.propose");
+        assert_eq!(
+            propose.wire_fix,
+            [
+                ("/reviewers", Fixed::DeviceActor),
+                ("/expires_at_ms", Fixed::ExpiresIn(604_800_000)),
+            ]
+        );
+        assert_eq!(ids.len(), 43);
         for spec in &catalogue {
             assert!(!spec.summary.is_empty(), "{}: summary", spec.id);
             assert!(
@@ -239,6 +407,9 @@ mod tests {
         assert_eq!(
             decide,
             [
+                "files.acknowledge",
+                "files.decide",
+                "files.reverse",
                 "graph.acknowledge",
                 "graph.decide",
                 "graph.discard",
@@ -400,7 +571,7 @@ mod tests {
     fn a_fill_of_an_undeclared_slot_refuses_keeper_cli_s_start() {
         let (config, domains) = list_inputs();
         let info = info(&domains);
-        let mut list = modules(config, domains);
+        let mut list = modules(config, None, domains, Vec::new(), Vec::new());
         list.push(Arc::new(Misfiller));
         let Err(error) = Runtime::build(info, list) else {
             panic!("a misdeclared fill must refuse the start");

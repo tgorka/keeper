@@ -15,8 +15,15 @@
 //! and the HTTP route (DW-E114-9) and asks this crate what to do; the shell
 //! and `keeper-cli accounts domains` render [`view::DomainsVm`] as it is.
 
+pub mod kept;
+/// The accounts module of keeper's runtime (story 123.7), behind `module`.
+#[cfg(feature = "module")]
+pub mod module;
 pub mod plan;
 pub mod view;
 
+pub use kept::{
+    kept_view_path, listable, listable_in, listable_now, read_kept_view, KeptViewError, NotListable,
+};
 pub use plan::{plan, Answer, Fate};
 pub use view::{members, DomainMemberVm, DomainVm, DomainsState, DomainsVm, LeftDomainVm, Unsent};

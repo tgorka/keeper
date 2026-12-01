@@ -253,6 +253,9 @@ pub(crate) struct Local {
     pub client: Vec<String>,
     pub worker: Option<PathBuf>,
     pub macos_evidence: bool,
+    /// A read of a file the device keeps (`main`'s `KEPT_READS`): the state
+    /// is neither claimed nor locked, so no replica of it is opened.
+    pub kept: bool,
 }
 
 impl Local {
@@ -268,7 +271,9 @@ impl Local {
 
 /// The run: open, compose, dispatch once. The answer, whether the operation
 /// answered (rather than refused), and the dispatch count. The state is
-/// claimed and locked by the caller ([`crate::modes::lock_local`]).
+/// claimed and locked by the caller ([`crate::modes::lock_local`]), except
+/// for a kept read, which opens no replica: its `--database` only names the
+/// domain it asks about.
 async fn run(
     local: &Local,
     verb: &Verb,
@@ -276,7 +281,7 @@ async fn run(
     deadline_ms: Option<u64>,
 ) -> (Value, bool, u64) {
     let url = local.url.clone().unwrap_or_default();
-    let (triples, bindings) = if local.database.is_empty() {
+    let (triples, bindings) = if local.database.is_empty() || local.kept {
         (Vec::new(), Vec::new())
     } else {
         match open_domains(
@@ -290,9 +295,13 @@ async fn run(
             Err(error) => return (error, false, 0),
         }
     };
-    let opened = bindings.first().is_some_and(|b| b.source.is_ok());
-    let target = match (&verb.domain, triples.first()) {
-        (Some(_), Some((database, _, _))) => Some(json!({"server": url, "domain": database})),
+    let opened = local.kept || bindings.first().is_some_and(|b| b.source.is_ok());
+    let named = triples
+        .first()
+        .map(|(database, _, _)| database)
+        .or_else(|| local.database.first().filter(|_| local.kept));
+    let target = match (&verb.domain, named) {
+        (Some(_), Some(database)) => Some(json!({"server": url, "domain": database})),
         _ => None,
     };
     let mut input = match &parsed.payload {
@@ -315,7 +324,13 @@ async fn run(
         worker_sha256: option_env!("KEEPER_GRAPH_WORKER_SHA256"),
         ledger: embedded::LEDGER,
     };
-    let dispatcher = match crate::compose::build(config, bindings) {
+    let dispatcher = match crate::compose::build(
+        config,
+        local.url.as_deref(),
+        bindings,
+        Vec::new(),
+        Vec::new(),
+    ) {
         Ok((_, dispatcher)) => dispatcher,
         Err(error) => return (fail("start_refused", &error.to_string()), false, 0),
     };
@@ -355,10 +370,8 @@ pub(crate) async fn run_verb(
     }
     let graph = verb.module == MODULE;
     printer.answer(&answer, |answer| {
-        if graph {
-            human::sentence(&verb.word, answer)
-        } else if answered {
-            answer.to_string()
+        if graph || answered {
+            answer_sentence(verb, answer)
         } else {
             human::failure(answer)
         }
@@ -367,6 +380,20 @@ pub(crate) async fn run_verb(
         return EXIT_OK;
     }
     exit_code(&answer, address_valid)
+}
+
+/// The sentence of a generated verb's answer: the graph's, the accounts
+/// module's and the jobs module's as their hand-written verbs printed them
+/// (113.5, 114.5, 122.4); another module's answer as its JSON.
+pub(crate) fn answer_sentence(verb: &Verb, answer: &Value) -> String {
+    match verb.module.as_str() {
+        MODULE => human::sentence(&verb.word, answer),
+        keeper_accounts_api::catalogue::MODULE => crate::accounts::sentence(answer),
+        keeper_jobs_api::catalogue::MODULE => {
+            crate::jobs::sentence(&crate::jobs::shaped(Ok(answer.clone())))
+        }
+        _ => answer.to_string(),
+    }
 }
 
 /// The exit code an answer earns (keeper-syncd's five; the table is the
@@ -384,7 +411,7 @@ fn exit_code(answer: &Value, address_valid: bool) -> u8 {
     let detail = answer["detail"].as_str().unwrap_or_default();
     match answer["error"].as_str().unwrap_or_default() {
         // Not a state directory of keeper-cli's own (XR-11).
-        "state_not_ours" => EXIT_PREREQUISITE,
+        "state_not_ours" | "no_view" => EXIT_PREREQUISITE,
         "approval_required" => EXIT_DEFERRED,
         // Made here only, before anything is opened: no token, no address.
         "unauthorised" | "invalid_server" | "invalid_arguments" => EXIT_CONFIG,

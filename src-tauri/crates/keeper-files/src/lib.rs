@@ -49,6 +49,9 @@ mod folder;
 pub mod graph;
 pub mod local;
 pub mod log;
+/// The module of keeper's runtime (story 123.7), behind the `module` feature.
+#[cfg(feature = "module")]
+pub mod module;
 mod put;
 pub mod queue;
 pub mod readonly;

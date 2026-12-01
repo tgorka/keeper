@@ -9,11 +9,12 @@
 //!
 //! The app composes its runtime once, in `run()`, before any window exists,
 //! on every target that has a webview: the `app` module, whose contributions
-//! are today's views, settings and panel kinds. `graph` is hosted on the
-//! desktop by the local socket's own composition (story 123.3) and adds
-//! nothing to the interface (F15), so the registry is the same on every
-//! target. The start check refuses a contributed action that takes one of
-//! `palette_actions()`' ids; a refusal stops keeper.
+//! are today's views, settings and panel kinds, and the `files` module,
+//! which hosts Files' header slot (story 123.7; no domain is bound here).
+//! `graph` is hosted on the desktop by the local socket's own composition
+//! (story 123.3) and adds nothing to the interface (F15), so the registry
+//! is the same on every target. The start check refuses a contributed action
+//! that takes one of `palette_actions()`' ids; a refusal stops keeper.
 
 use std::sync::{Arc, OnceLock};
 
@@ -31,7 +32,10 @@ static RUNTIME: OnceLock<Runtime> = OnceLock::new();
 
 /// The modules the app lists for its interface, in order.
 fn modules() -> Vec<Arc<dyn Module>> {
-    vec![keeper_runtime::app_module()]
+    vec![
+        keeper_runtime::app_module(),
+        Arc::new(keeper_files::module::FilesModule::new(Vec::new())),
+    ]
 }
 
 /// Build the app's runtime: the start check over every listed module's

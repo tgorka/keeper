@@ -10348,6 +10348,7 @@ const wireOp = (kind: string, title: string | null, id: string): WireOperationVm
   values: [],
 });
 const wireEntry = (id: string, over: Partial<WireProposalVm>): WireProposalVm => ({
+  module: "graph",
   proposalId: id,
   revision: "1",
   server: WIRE_SERVER,
@@ -10418,6 +10419,25 @@ let wireProposals: WireProposalsVm = {
             status: "expired",
             expiresAtMs: Date.now() - 1_000,
             approvable: false,
+          }),
+          // A file put through the socket under propose (123.7), as
+          // `wire_list` renders it: the entry it creates and its folder.
+          wireEntry("01J00000000000000000000007", {
+            module: "files",
+            operations: [
+              {
+                kind: "create",
+                names: [
+                  { id: "01J0000000000000000000000E", title: "w.txt" },
+                  { id: "01J0000000000000000000000F", title: "A" },
+                ],
+                values: [
+                  { field: "name", old: null, new: JSON.stringify("w.txt") },
+                  { field: "size", old: null, new: "25" },
+                ],
+              },
+            ],
+            counts: [{ kind: "create", count: 1 }],
           }),
         ]
       : [],

@@ -15,6 +15,9 @@ use keeper_testkit::store::StandIn;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
+mod reaped;
+use reaped::Reaped;
+
 const BIN: &str = env!("CARGO_BIN_EXE_keeper-cli");
 const DEAD_URL: &str = "http://127.0.0.1:9";
 const EVENT_ID: &str = "01J00000000000000000000099";
@@ -361,12 +364,14 @@ fn a_killed_get_continues_from_the_bytes_on_disk() {
     seed(&state, &store.server_url(), &[("big.bin", &bytes)]);
 
     store.throttle(Some((16_384, Duration::from_millis(20))));
-    let mut child = files_cmd(&state, &store.server_url(), store.token())
-        .args(["get", "--drive", "notes", "Docs/big.bin"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn first get");
+    let mut child = Reaped(
+        files_cmd(&state, &store.server_url(), store.token())
+            .args(["get", "--drive", "notes", "Docs/big.bin"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn first get"),
+    );
 
     let deadline = Instant::now() + Duration::from_secs(30);
     while store.store_bytes_served() < (4 * PART) as u64 {
@@ -447,11 +452,13 @@ fn a_killed_put_continues_from_its_plan_file() {
     };
 
     store.throttle(Some((16_384, Duration::from_millis(20))));
-    let mut child = build_put()
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn first put");
+    let mut child = Reaped(
+        build_put()
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn first put"),
+    );
 
     let deadline = Instant::now() + Duration::from_secs(30);
     while store.store_bytes_received() < (4 * PART) as u64 {

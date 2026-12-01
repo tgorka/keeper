@@ -74,6 +74,7 @@ impl Descriptor {
 /// A job's inline input: the references it works on and its kind's small
 /// parameters (an object the contract does not read).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "catalogue", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct JobInput {
     pub refs: Vec<JobRef>,

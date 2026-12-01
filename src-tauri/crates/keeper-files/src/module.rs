@@ -1,0 +1,749 @@
+//! The files module of keeper's runtime (story 123.7, rung `files-read`):
+//! the operations of `keeper-files-api`'s catalogue bound to one opener of
+//! [`Files`] per domain the composition root holds.
+//!
+//! The composition root opens (SR-5): it links the domain's replica, finds
+//! its store and hands this module a [`FilesBinding`] whose opener gives a
+//! [`Files`] at every call. A domain with no binding here is not held:
+//! asking for it is `NOT_FOUND`, and the answer does not name it
+//! (DF/OQ-16, DF/OQ-18). Every call first commits what waits in the queue
+//! and runs the device's round, as 116.4's verbs did; the answers are the
+//! JSON those verbs printed, without `ok`.
+
+mod review;
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use keeper_app_api::{ATTACH_TO_NOTE_FILL, FILES_SELECTION_ACTIONS_SLOT};
+use keeper_files_api::catalogue::{
+    AcknowledgeInput, DecideInput, DomainTarget, DrivesInput, EventInput, FilesWritesInput,
+    GetInput, HistoryInput, LsInput, ProposalInput, ProposalsInput, ProposeInput, PutInput,
+    UnreviewedInput, MODULE, OPERATIONS, PUT_INLINE_MAX_BYTES, WIRE_PROPOSAL_INLINE_MAX_BYTES,
+};
+use keeper_files_api::wire::{ReviewerRole, Reviewers, RoleReviewers};
+use keeper_ports::ReplicaError;
+use keeper_runtime_api::{
+    Bindings, CallContext, Contributions, Decide, ErrorCode, Manifest, Module, OpError, Read,
+    SlotDecl, Write,
+};
+use serde_json::{json, Value};
+use sha2::{Digest as _, Sha256};
+
+use crate::readonly::Writes;
+use crate::{Change, Files, FilesError, Proposed, PutOutcome, PutReport, Target};
+
+/// What the module adds to the interface: Files' header, acting on the
+/// current selection and given `{ sources }` (story 124.3). The `app` module
+/// declared it while files was no module (MA/AD-10); its fill, *Attach to
+/// note*, stays the app's.
+static CONTRIBUTIONS: Contributions = Contributions {
+    slots: &[SlotDecl {
+        id: FILES_SELECTION_ACTIONS_SLOT,
+        order: &[ATTACH_TO_NOTE_FILL],
+    }],
+    ..Contributions::NONE
+};
+
+/// Opens the domain's [`Files`] for one call; the error is a sentence.
+pub type Opener = Arc<dyn Fn() -> Result<Files, String> + Send + Sync>;
+
+/// One domain of one server, as the composition root holds it.
+pub struct FilesBinding {
+    /// keeper-hq's base URL, as the device was paired with it.
+    pub server: String,
+    /// The domain's name.
+    pub domain: String,
+    pub open: Opener,
+}
+
+/// The files module.
+pub struct FilesModule {
+    bindings: Arc<Vec<FilesBinding>>,
+}
+
+impl FilesModule {
+    /// The module over `bindings`.
+    #[must_use]
+    pub fn new(bindings: Vec<FilesBinding>) -> Self {
+        Self {
+            bindings: Arc::new(bindings),
+        }
+    }
+}
+
+/// The sentence a domain this device does not hold is refused with: it
+/// never names the domain.
+pub const NOT_HELD: &str = "This device holds no such domain.";
+
+fn not_held() -> OpError {
+    OpError::new(ErrorCode::NotFound, "not_held", NOT_HELD)
+}
+
+fn usage(detail: &str) -> OpError {
+    OpError::new(ErrorCode::InvalidArgument, "usage", detail)
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|elapsed| i64::try_from(elapsed.as_millis()).ok())
+        .unwrap_or_default()
+}
+
+fn replica_code(error: &ReplicaError) -> String {
+    match error {
+        ReplicaError::Remote { code, .. }
+        | ReplicaError::Rejected { code, .. }
+        | ReplicaError::Unheard { code, .. } => code.clone(),
+        ReplicaError::Client(_) => "client.error".to_owned(),
+        ReplicaError::NotSyncing => "client.not_syncing".to_owned(),
+        ReplicaError::Closed => "client.closed".to_owned(),
+    }
+}
+
+/// The code 116.4's verbs printed for `error`.
+#[must_use]
+pub fn code_of(error: &FilesError) -> String {
+    match error {
+        FilesError::PathRefused(_) => "path_refused".to_owned(),
+        FilesError::NameRefused(_) => "name_refused".to_owned(),
+        FilesError::NotFound(_) => "not_found".to_owned(),
+        FilesError::NotAFolder(_) => "not_a_folder".to_owned(),
+        FilesError::NotAFile(_) => "not_a_file".to_owned(),
+        FilesError::Offline(_) => "offline".to_owned(),
+        FilesError::Unanswered(_) => "unanswered".to_owned(),
+        FilesError::Refused { code, .. } => serde_json::to_value(code)
+            .ok()
+            .and_then(|code| code.as_str().map(str::to_owned))
+            .unwrap_or_else(|| "refused".to_owned()),
+        FilesError::Row(_) => "row".to_owned(),
+        FilesError::Storage(_) => "storage".to_owned(),
+        FilesError::Replica(error) => replica_code(error),
+        FilesError::Local(refusal) => serde_json::to_value(refusal)
+            .ok()
+            .and_then(|value| value["refusal"].as_str().map(str::to_owned))
+            .unwrap_or_else(|| "local".to_owned()),
+        FilesError::Declined(_) => "declined".to_owned(),
+    }
+}
+
+/// `error`'s structured detail, as 116.4's and 119.1's verbs printed it
+/// beside its code and sentence: a refusal's detail, a local refusal, a
+/// declined release.
+fn detail_of(error: &FilesError) -> Option<Value> {
+    match error {
+        FilesError::Refused {
+            detail: Some(detail),
+            ..
+        } => Some(detail.clone()),
+        FilesError::Local(refusal) => Some(json!(refusal)),
+        FilesError::Declined(declined) => Some(json!(declined)),
+        _ => None,
+    }
+}
+
+/// `error` as 116.4's verbs printed it: `ok: false`, its code, its sentence
+/// and, where it has one, its detail.
+#[must_use]
+pub fn failure_answer(error: &FilesError) -> Value {
+    let mut answer = json!({"ok": false, "code": code_of(error), "error": error.to_string()});
+    if let Some(detail) = detail_of(error) {
+        answer["detail"] = detail;
+    }
+    answer
+}
+
+/// `error` as an operation's error: its reason is the code 116.4's verbs
+/// printed, its detail their sentence, and its data their structured
+/// `detail`, so the command line prints the same JSON (123.7).
+#[must_use]
+pub fn op_error(error: &FilesError) -> OpError {
+    let code = match error {
+        FilesError::NotFound(_) => ErrorCode::NotFound,
+        FilesError::PathRefused(_)
+        | FilesError::NameRefused(_)
+        | FilesError::NotAFolder(_)
+        | FilesError::NotAFile(_) => ErrorCode::InvalidArgument,
+        FilesError::Offline(_)
+        | FilesError::Unanswered(_)
+        | FilesError::Replica(ReplicaError::Unheard { .. } | ReplicaError::NotSyncing) => {
+            ErrorCode::Unavailable
+        }
+        FilesError::Refused { .. }
+        | FilesError::Local(_)
+        | FilesError::Declined(_)
+        | FilesError::Replica(ReplicaError::Remote { .. } | ReplicaError::Rejected { .. }) => {
+            ErrorCode::Refused
+        }
+        FilesError::Row(_) | FilesError::Storage(_) | FilesError::Replica(_) => ErrorCode::Internal,
+    };
+    let op = OpError::new(code, code_of(error), error.to_string());
+    match detail_of(error) {
+        Some(detail) => op.with_data(json!({ "detail": detail })),
+        None => op,
+    }
+}
+
+/// A put's report as 116.4's verbs printed it.
+#[must_use]
+pub fn put_answer(report: &PutReport) -> Value {
+    let mut answer = json!({
+        "request_id": report.request_id,
+        "entry_id": report.entry_id,
+        "content_id": report.content_id,
+        "size": report.size,
+        "bytes_sent": report.bytes_sent,
+        "parts_sent": report.parts_sent,
+        "parts_skipped": report.parts_skipped,
+    });
+    answer["outcome"] = json!(match &report.outcome {
+        PutOutcome::Accepted => "accepted",
+        PutOutcome::ConflictCopy { .. } => "conflict_copy",
+        PutOutcome::Recreated { .. } => "recreated",
+        PutOutcome::Queued => "queued",
+        PutOutcome::Sent => "sent",
+        PutOutcome::Refused { .. } => "refused",
+        PutOutcome::Dropped(_) => "dropped",
+    });
+    match &report.outcome {
+        PutOutcome::ConflictCopy { of, entry_id, name } => {
+            answer["conflict"] = json!({"of": of, "entry_id": entry_id, "name": name});
+        }
+        PutOutcome::Recreated { of, entry_id } => {
+            answer["recreated"] = json!({"of": of, "entry_id": entry_id});
+        }
+        PutOutcome::Refused { reason } => {
+            answer["refused"] = json!(reason);
+        }
+        PutOutcome::Dropped(reason) => {
+            answer["dropped"] = json!(reason.word());
+        }
+        PutOutcome::Accepted | PutOutcome::Queued | PutOutcome::Sent => {}
+    }
+    answer
+}
+
+/// A proposal as 116.6's verbs printed it.
+#[must_use]
+pub fn proposed_answer(proposed: &Proposed) -> Value {
+    json!({
+        "outcome": "proposed",
+        "request_id": proposed.request_id,
+        "proposal_id": proposed.detail.proposal_id,
+        "proposal_revision": proposed.detail.proposal_revision,
+        "proposal_digest": proposed.detail.proposal_digest,
+        "operations": proposed.operations,
+    })
+}
+
+/// Who may decide a proposal: the domain's reviewer role, or the named
+/// actors (sorted, once each); one of the two, never both.
+///
+/// # Errors
+/// `INVALID_ARGUMENT` (`usage`) when both or neither are given.
+pub fn reviewers(role: bool, actors: &[String]) -> Result<Reviewers, OpError> {
+    if role {
+        if !actors.is_empty() {
+            return Err(usage(
+                "pass either --reviewer <actor> or --reviewers-role, not both",
+            ));
+        }
+        return Ok(Reviewers::Role(RoleReviewers {
+            role: ReviewerRole::Reviewer,
+        }));
+    }
+    if actors.is_empty() {
+        return Err(usage(
+            "proposing requires --reviewer <actor> or --reviewers-role",
+        ));
+    }
+    let mut actors = actors.to_vec();
+    actors.sort();
+    actors.dedup();
+    Ok(Reviewers::Actors(actors))
+}
+
+/// A drive and a path in it, or an entry by id.
+fn target(
+    drive: Option<&String>,
+    entry: Option<&String>,
+    path: Option<&String>,
+) -> Result<Target, OpError> {
+    match (entry, drive) {
+        (Some(entry), None) if path.is_none() => Ok(Target::Entry(entry.clone())),
+        (None, Some(drive)) => Ok(Target::Path {
+            drive: drive.clone(),
+            path: path.cloned().unwrap_or_default(),
+        }),
+        _ => Err(usage("name --drive <drive> [path], or --entry <id> alone")),
+    }
+}
+
+/// `files.drives`.
+///
+/// # Errors
+/// The drives cannot be read from the replica.
+pub fn drives(files: &Files) -> Result<Value, OpError> {
+    let drives = files.drives().map_err(|e| op_error(&e))?;
+    Ok(json!({ "drives": drives }))
+}
+
+/// `files.ls`: a folder's entries, or, with no drive or entry named, the
+/// domain's read-only roots.
+///
+/// # Errors
+/// A usage error, or the folder cannot be listed.
+pub fn ls(files: &Files, input: &LsInput) -> Result<Value, OpError> {
+    if input.drive.is_none() && input.entry.is_none() {
+        if input.path.is_some() {
+            return Err(usage("name --drive <drive> [path], or --entry <id> alone"));
+        }
+        let writes = input.files_writes.map(|w| match w {
+            FilesWritesInput::Shadow => Writes::Shadow,
+            FilesWritesInput::Open => Writes::Open,
+        });
+        let roots = files
+            .read_only_root_vms(writes, now_ms())
+            .map_err(|e| op_error(&e))?;
+        return Ok(json!({ "read_only_roots": roots }));
+    }
+    let at = target(
+        input.drive.as_ref(),
+        input.entry.as_ref(),
+        input.path.as_ref(),
+    )?;
+    let listing = files.list(&at).map_err(|e| op_error(&e))?;
+    Ok(json!({
+        "folder": listing.folder,
+        "entries": listing.entries,
+        "collection": listing.collection,
+    }))
+}
+
+/// `files.get`: the file into the cache, and a copy to `out`.
+///
+/// # Errors
+/// A usage error, or the file cannot be fetched or copied.
+pub fn get(files: &Files, input: &GetInput) -> Result<Value, OpError> {
+    let at = target(
+        input.drive.as_ref(),
+        input.entry.as_ref(),
+        input.path.as_ref(),
+    )?;
+    let fetched = files.get(&at, &mut |_| {}).map_err(|e| op_error(&e))?;
+    if let Some(out) = &input.out {
+        std::fs::copy(&fetched.file, out)
+            .map_err(|e| OpError::new(ErrorCode::Internal, "storage", e.to_string()))?;
+    }
+    Ok(json!({
+        "entry": fetched.entry,
+        "file": fetched.file,
+        "out": input.out,
+        "fetched": fetched.fetched,
+        "bytes_fetched": fetched.bytes_fetched,
+        "grants": fetched.grants,
+    }))
+}
+
+/// A put's inline bytes (`content`), decoded: base64, at most
+/// [`PUT_INLINE_MAX_BYTES`]. The length is checked before decoding, so no
+/// more than the bound is ever held.
+///
+/// # Errors
+/// `INVALID_ARGUMENT` naming `content`: not base64, or over the bound.
+pub fn inline_bytes(content: &str) -> Result<Vec<u8>, OpError> {
+    use base64::Engine as _;
+    let over = || {
+        OpError::invalid_argument(
+            "content",
+            format!("at most {PUT_INLINE_MAX_BYTES} bytes travel inline"),
+        )
+    };
+    if content.len() > PUT_INLINE_MAX_BYTES.div_ceil(3) * 4 {
+        return Err(over());
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(content)
+        .map_err(|e| OpError::invalid_argument("content", format!("not base64: {e}")))?;
+    if bytes.len() > PUT_INLINE_MAX_BYTES {
+        return Err(over());
+    }
+    Ok(bytes)
+}
+
+/// A file proposal made from the wire carries at most
+/// [`WIRE_PROPOSAL_INLINE_MAX_BYTES`] inline, checked on its base64 before
+/// the domain is opened, so one proposal never fills the device's open
+/// wire-proposal bytes (DR-11).
+///
+/// # Errors
+/// `INVALID_ARGUMENT` naming `content`, over the bound.
+fn wire_proposal_bound(content: Option<&str>) -> Result<(), OpError> {
+    if content.is_some_and(|c| c.len() > WIRE_PROPOSAL_INLINE_MAX_BYTES.div_ceil(3) * 4) {
+        return Err(OpError::invalid_argument(
+            "content",
+            format!(
+                "a proposal from the wire carries at most {WIRE_PROPOSAL_INLINE_MAX_BYTES} bytes \
+                 inline"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn storage(error: &std::io::Error) -> OpError {
+    OpError::new(ErrorCode::Internal, "storage", error.to_string())
+}
+
+/// Inline bytes kept in the domain's cache under their content id, where
+/// the cache keeps a body: a put queued while offline finds them there at
+/// its flush. Written beside it, then renamed into place.
+fn stage(files: &Files, bytes: &[u8]) -> Result<PathBuf, OpError> {
+    let content_id = format!("sha256:{}", hex::encode(Sha256::digest(bytes)));
+    let path = files.cache().path(&content_id).map_err(|e| op_error(&e))?;
+    let size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    if let Some(kept) = files
+        .cache()
+        .valid(&content_id, size)
+        .map_err(|e| op_error(&e))?
+    {
+        return Ok(kept);
+    }
+    let staging = path.with_extension("inline");
+    std::fs::write(&staging, bytes).map_err(|e| storage(&e))?;
+    std::fs::rename(&staging, &path).map_err(|e| storage(&e))?;
+    Ok(path)
+}
+
+/// Where a put's bytes are read from: its local file (the device's own
+/// command line; a wire caller may not name one), or its inline bytes.
+fn source_of(
+    files: &Files,
+    file: Option<&String>,
+    content: Option<&String>,
+) -> Result<PathBuf, OpError> {
+    match (file, content) {
+        (Some(file), None) => Ok(PathBuf::from(file)),
+        (None, Some(content)) => stage(files, &inline_bytes(content)?),
+        _ => Err(usage(
+            "name the bytes: --file <path>, or --content <base64>; one of the two",
+        )),
+    }
+}
+
+/// `files.put`: upload then commit (queued while offline), or propose.
+///
+/// # Errors
+/// A usage error, or the put or the proposal fails.
+pub fn put(files: &Files, input: &PutInput) -> Result<Value, OpError> {
+    let at = target(
+        input.drive.as_ref(),
+        input.entry.as_ref(),
+        input.path.as_ref(),
+    )?;
+    let file = source_of(files, input.file.as_ref(), input.content.as_ref())?;
+    if input.propose {
+        let reviewers = reviewers(input.reviewers_role, &input.reviewers)?;
+        let change = Change::Put { file, target: at };
+        let proposed = files
+            .propose(
+                &change,
+                &reviewers,
+                input.expires_at_ms,
+                input.change_set.as_deref(),
+            )
+            .map_err(|e| op_error(&e))?;
+        return Ok(proposed_answer(&proposed));
+    }
+    let report = files
+        .put(&file, &at, &mut |_| {})
+        .map_err(|e| op_error(&e))?;
+    Ok(put_answer(&report))
+}
+
+/// One operation's own answer, by id, over an opened [`Files`].
+///
+/// # Errors
+/// `input` is not the operation's, the id is not the module's, or the
+/// operation fails.
+pub fn answer(files: &Files, id: &str, input: Value) -> Result<Value, OpError> {
+    fn read<T: serde::de::DeserializeOwned>(input: Value) -> Result<T, OpError> {
+        serde_json::from_value(input).map_err(|e| usage(&e.to_string()))
+    }
+    match id {
+        "files.drives" => read::<DrivesInput>(input).and_then(|_| drives(files)),
+        "files.ls" => ls(files, &read(input)?),
+        "files.get" => get(files, &read(input)?),
+        "files.put" => put(files, &read(input)?),
+        "files.propose" => review::propose(files, &read(input)?),
+        "files.history" => review::history(files, &read(input)?),
+        "files.proposals" => review::proposals(files, &read(input)?),
+        "files.proposal" => review::proposal(files, &read(input)?),
+        "files.unreviewed" => review::unreviewed(files, &read(input)?),
+        "files.preview_reversal" => review::preview_reversal(files, &read(input)?),
+        "files.decide" => review::decide(files, &read(input)?),
+        "files.acknowledge" => review::acknowledge(files, &read(input)?),
+        "files.reverse" => review::reverse(files, &read(input)?),
+        _ => Err(OpError::new(
+            ErrorCode::NotFound,
+            "unknown_operation",
+            format!("{id} is not an operation of the files module"),
+        )),
+    }
+}
+
+/// `verb`'s answer beside what every files answer carries: first the queue
+/// is committed (`flushed`, or `flush_error`), then the round runs (`round`,
+/// or `round_error`), as 116.4's verbs did.
+///
+/// # Errors
+/// `verb`'s own error; the queue's and the round's are part of the answer.
+pub fn call(
+    files: &Files,
+    verb: impl FnOnce(&Files) -> Result<Value, OpError>,
+) -> Result<Value, OpError> {
+    let (flushed, flush_error) = match files.flush() {
+        Ok(reports) => (reports.iter().map(put_answer).collect::<Vec<_>>(), None),
+        Err(e) => (Vec::new(), Some(failure_answer(&e))),
+    };
+    let at = json!(files.at());
+    let round = files.on_round();
+    let mut answer = verb(files)?;
+    answer["at"] = at;
+    answer["flushed"] = json!(flushed);
+    if let Some(flush_error) = flush_error {
+        answer["flush_error"] = flush_error;
+    }
+    match round {
+        Ok(round) => answer["round"] = json!(round),
+        Err(error) => answer["round_error"] = failure_answer(&error),
+    }
+    Ok(answer)
+}
+
+/// The binding of the asked domain.
+fn chosen<'a>(
+    bindings: &'a [FilesBinding],
+    target: &DomainTarget,
+) -> Result<&'a FilesBinding, OpError> {
+    bindings
+        .iter()
+        .find(|b| b.server == target.server && b.domain == target.domain)
+        .ok_or_else(not_held)
+}
+
+/// Open the asked domain and run `verb` through [`call`], off the async
+/// workers: the replica's commands and the transfer block.
+async fn blocking<F>(
+    bindings: &Arc<Vec<FilesBinding>>,
+    target: DomainTarget,
+    verb: F,
+) -> Result<Value, OpError>
+where
+    F: FnOnce(&Files) -> Result<Value, OpError> + Send + 'static,
+{
+    let bindings = Arc::clone(bindings);
+    tokio::task::spawn_blocking(move || {
+        let binding = chosen(&bindings, &target)?;
+        let files = (binding.open)()
+            .map_err(|sentence| OpError::new(ErrorCode::Unavailable, "not_open", sentence))?;
+        call(&files, verb)
+    })
+    .await
+    .map_err(|e| OpError::new(ErrorCode::Internal, "client.error", e.to_string()))?
+}
+
+impl Module for FilesModule {
+    fn manifest(&self) -> Manifest {
+        Manifest {
+            id: MODULE,
+            requires: &[],
+            operations: OPERATIONS,
+            contributions: &CONTRIBUTIONS,
+        }
+    }
+
+    fn bind(&self, bindings: &mut Bindings) {
+        /// Bind `$id` as `$method` (its class's facade): open the asked
+        /// domain and run `$verb` on the decoded input through [`call`].
+        macro_rules! bind {
+            ($method:ident, $witness:ty, $id:literal, $input:ty, $verb:path) => {{
+                let held = Arc::clone(&self.bindings);
+                bindings.$method($id, move |_: CallContext<$witness>, input: $input| {
+                    let held = Arc::clone(&held);
+                    async move {
+                        let target = input.target.clone();
+                        blocking(&held, target, move |files| $verb(files, &input)).await
+                    }
+                });
+            }};
+        }
+        let held = Arc::clone(&self.bindings);
+        bindings.read(
+            "files.drives",
+            move |_: CallContext<Read>, input: DrivesInput| {
+                let held = Arc::clone(&held);
+                async move { blocking(&held, input.target, drives).await }
+            },
+        );
+        bind!(read, Read, "files.ls", LsInput, ls);
+        bind!(read, Read, "files.get", GetInput, get);
+        bind!(read, Read, "files.history", HistoryInput, review::history);
+        bind!(
+            read,
+            Read,
+            "files.proposals",
+            ProposalsInput,
+            review::proposals
+        );
+        bind!(
+            read,
+            Read,
+            "files.proposal",
+            ProposalInput,
+            review::proposal
+        );
+        bind!(
+            read,
+            Read,
+            "files.unreviewed",
+            UnreviewedInput,
+            review::unreviewed
+        );
+        bind!(
+            read,
+            Read,
+            "files.preview_reversal",
+            EventInput,
+            review::preview_reversal
+        );
+        bind!(write, Write, "files.put", PutInput, put);
+        // A wire caller's proposal (`files.propose`, or `files.put` proposed
+        // through it) is bounded before the domain is opened.
+        let held = Arc::clone(&self.bindings);
+        bindings.write(
+            "files.propose",
+            move |ctx: CallContext<Write>, input: ProposeInput| {
+                let held = Arc::clone(&held);
+                let bound = if ctx.caller().is_local() {
+                    Ok(())
+                } else {
+                    wire_proposal_bound(input.content.as_deref())
+                };
+                async move {
+                    bound?;
+                    let target = input.target.clone();
+                    blocking(&held, target, move |files| review::propose(files, &input)).await
+                }
+            },
+        );
+        bind!(decide, Decide, "files.decide", DecideInput, review::decide);
+        bind!(
+            decide,
+            Decide,
+            "files.acknowledge",
+            AcknowledgeInput,
+            review::acknowledge
+        );
+        bind!(decide, Decide, "files.reverse", EventInput, review::reverse);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn binding(domain: &str) -> FilesBinding {
+        FilesBinding {
+            server: "https://hq.example".to_owned(),
+            domain: domain.to_owned(),
+            open: Arc::new(|| Err("never opened in this test".to_owned())),
+        }
+    }
+
+    /// A domain this device holds no binding for is `NOT_FOUND`, and the
+    /// answer never names it (DF/OQ-16, DF/OQ-18); a held one is found.
+    #[test]
+    fn a_domain_not_held_is_not_found_without_its_name() {
+        let bindings = vec![binding("mine")];
+        let asked = DomainTarget {
+            server: "https://hq.example".to_owned(),
+            domain: "theirs-secret".to_owned(),
+        };
+        let Err(error) = chosen(&bindings, &asked) else {
+            panic!("a domain not held was found");
+        };
+        assert_eq!(error.code, ErrorCode::NotFound);
+        assert_eq!(error.detail, NOT_HELD);
+        assert!(!error.to_string().contains("theirs-secret"), "{error}");
+        let held = DomainTarget {
+            server: "https://hq.example".to_owned(),
+            domain: "mine".to_owned(),
+        };
+        assert!(chosen(&bindings, &held).is_ok());
+    }
+
+    /// Reviewers: the role or the actors, never both, never neither;
+    /// actors sorted and once each.
+    #[test]
+    fn reviewers_are_the_role_or_the_actors() {
+        let both = reviewers(true, &["a".to_owned()]).expect_err("both");
+        let neither = reviewers(false, &[]).expect_err("neither");
+        for refused in [both, neither] {
+            assert_eq!(refused.code, ErrorCode::InvalidArgument);
+            assert_eq!(refused.reason, "usage");
+        }
+        assert!(matches!(reviewers(true, &[]), Ok(Reviewers::Role(_))));
+        let actors =
+            reviewers(false, &["b".to_owned(), "a".to_owned(), "b".to_owned()]).expect("actors");
+        assert!(matches!(actors, Reviewers::Actors(a) if a == ["a", "b"]));
+    }
+
+    /// A put's inline bytes: base64 up to the bound decode; one byte over
+    /// it, or text that is not base64, is `INVALID_ARGUMENT` naming
+    /// `content`.
+    #[test]
+    fn inline_bytes_are_bounded() {
+        use base64::Engine as _;
+        let encode = |n: usize| base64::engine::general_purpose::STANDARD.encode(vec![7_u8; n]);
+        assert_eq!(
+            inline_bytes(&encode(PUT_INLINE_MAX_BYTES)).map(|b| b.len()),
+            Ok(PUT_INLINE_MAX_BYTES)
+        );
+        for refused in [
+            inline_bytes(&encode(PUT_INLINE_MAX_BYTES + 1)),
+            inline_bytes("not base64!"),
+        ] {
+            let error = refused.expect_err("refused");
+            assert_eq!(error.code, ErrorCode::InvalidArgument);
+            assert_eq!(error.reason, "content");
+        }
+    }
+
+    /// CR-5: `files.put`'s `to_proposal` over its committed vectors is the
+    /// committed output, which, once the dispatcher's fixed fields are
+    /// set, is a `files.propose` input; the put's `propose` never travels.
+    #[test]
+    fn to_proposal_over_its_vectors() {
+        use keeper_files_api::catalogue::{put_to_proposal, PUT_TO_PROPOSAL_VECTORS};
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../..")
+            .join(PUT_TO_PROPOSAL_VECTORS);
+        let text = std::fs::read_to_string(&path).expect("the vectors file");
+        let vectors: Value = serde_json::from_str(&text).expect("json");
+        let cases = vectors["cases"].as_array().expect("cases");
+        assert!(!cases.is_empty());
+        for case in cases {
+            let output = put_to_proposal(&case["input"]).expect("to_proposal");
+            assert_eq!(output, case["expect"], "{}", case["id"]);
+            assert!(output.get("propose").is_none(), "{}", case["id"]);
+            let mut fixed = output.clone();
+            fixed["reviewers"] = json!(["ana"]);
+            fixed["expires_at_ms"] = json!(1_700_000_000_000_u64);
+            let parsed: Result<ProposeInput, _> = serde_json::from_value(fixed);
+            assert!(parsed.is_ok(), "{}: {parsed:?}", case["id"]);
+        }
+    }
+}

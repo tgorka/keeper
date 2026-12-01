@@ -54,7 +54,9 @@ mod linked {
 
     use keeper_core::platform::Platform as _;
     use keeper_core::vm::{IpcError, IpcErrorCode};
-    use keeper_graph::wire_list::{decide_input, decision_vm, wire_proposals};
+    use keeper_graph::wire_list::{
+        decide_input, decide_operation, decision_vm, file_decision_vm, wire_proposals,
+    };
     use keeper_graph_api::{WireDecisionVm, WireProposalsVm, WireReachVm, WireSettingsVm};
     use keeper_runtime::system_now_ms;
     use keeper_runtime_api::{WireHost as _, WriteMode};
@@ -219,9 +221,15 @@ mod linked {
         };
         let input = decide_input(&entry, approve).map_err(internal)?;
         // The person's act, in keeper's window: the local dispatcher with
-        // its `decide` witness, never the wire (A-18).
-        let answer = composed.local.call("graph.decide", input).await;
-        Ok(decision_vm(&answer))
+        // its `decide` witness, never the wire (A-18); a file proposal
+        // through `files.decide` (123.7).
+        let operation = decide_operation(&entry);
+        let answer = composed.local.call(operation, input).await;
+        Ok(if operation == "files.decide" {
+            file_decision_vm(&answer)
+        } else {
+            decision_vm(&answer)
+        })
     }
 }
 

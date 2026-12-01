@@ -10,6 +10,7 @@ use crate::{is_capability, is_ulid};
 
 /// A job's state. The last four are terminal: a job in one never changes again.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "catalogue", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum JobState {
     Queued,
@@ -139,6 +140,7 @@ impl BlobRef {
 
 /// Which of a job's three blob columns a [`JobRef::JobBlob`] names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "catalogue", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum JobBlobColumn {
     InputBlob,
@@ -148,6 +150,7 @@ pub enum JobBlobColumn {
 
 /// What a job's input may name. Never bytes: a reference only.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "catalogue", derive(schemars::JsonSchema))]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum JobRef {
     /// A row of this domain's contract.

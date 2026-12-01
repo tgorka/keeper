@@ -17,6 +17,9 @@
 //! server tests read the same vectors. The server is the judge: this crate
 //! stores, sends and accepts nothing.
 
+/// The module's catalogue (story 123.7), behind the `catalogue` feature.
+#[cfg(feature = "catalogue")]
+pub mod catalogue;
 pub mod command;
 pub mod model;
 pub mod page;

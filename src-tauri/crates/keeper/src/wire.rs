@@ -174,10 +174,49 @@ pub(crate) struct Composed {
 /// Compose the runtime over `Hq::sources()`: worker-free, with the person as
 /// caller and no `human-reads` (A-5).
 pub(crate) fn compose_runtime(data_dir: &Path) -> Result<Composed, String> {
-    let sources = crate::hq_ipc::service()
-        .map(|hq| hq.sources())
-        .unwrap_or_default();
+    let hq = crate::hq_ipc::service();
+    let sources = hq.as_ref().map(|hq| hq.sources()).unwrap_or_default();
     let (server, state) = server_and_state(data_dir);
+    // Story 123.7: the jobs module over the same domains, each with the jobs
+    // view's queue (`<replica>.jobs`, `jobs_ipc`) and subscribed to its units.
+    let now = system_now_ms();
+    let jobs: Vec<keeper_jobs::module::JobsBinding> = hq
+        .iter()
+        .flat_map(|hq| {
+            sources
+                .iter()
+                .filter_map(move |source| hq.domain_link(&source.database))
+        })
+        .map(|link| {
+            let jobs = keeper_jobs::Jobs::new(link.source, &link.state_dir.with_extension("jobs"));
+            if let Err(error) = jobs.subscribe(now) {
+                tracing::info!(domain = %jobs.domain(), %error, "wire: a domain's jobs are not subscribed");
+            }
+            keeper_jobs::module::JobsBinding {
+                server: server.clone(),
+                jobs,
+            }
+        })
+        .collect();
+    // Story 123.7: the files module over the same domains, each opened with
+    // its transfer at every call as the Files view opens it.
+    let files: Vec<keeper_files::module::FilesBinding> = hq
+        .iter()
+        .flat_map(|hq| {
+            sources.iter().map(move |source| {
+                let hq = Arc::clone(hq);
+                let domain = source.database.clone();
+                let open: keeper_files::module::Opener =
+                    Arc::new(move || crate::files_readonly_ipc::open(&hq, &domain, true));
+                (source.database.clone(), open)
+            })
+        })
+        .map(|(domain, open)| keeper_files::module::FilesBinding {
+            server: server.clone(),
+            domain,
+            open,
+        })
+        .collect();
     let held = sources
         .iter()
         .map(|source| HeldDomain {
@@ -186,9 +225,13 @@ pub(crate) fn compose_runtime(data_dir: &Path) -> Result<Composed, String> {
         })
         .collect();
     let policy_dir = data_dir.to_path_buf();
+    // The domain's kind, from the view keeper-core keeps for the paired
+    // server (123.7, A-9, A-22 d): Settings shows its sentence as the reason.
+    let kept_dir = data_dir.to_path_buf();
     let host = Arc::new(GraphWireHost::new(
         move || policy(&policy_dir),
         held,
+        move |d: &DomainRef| keeper_accounts::listable_now(&kept_dir, &d.server, &d.domain),
         data_dir.to_path_buf(),
         Arc::new(system_now_ms),
     ));
@@ -223,9 +266,18 @@ pub(crate) fn compose_runtime(data_dir: &Path) -> Result<Composed, String> {
         worker_sha256: None,
         ledger: None,
     };
+    // Story 123.7: the accounts module reads the view keeper-core keeps under
+    // the data directory for this device's agents server.
+    let accounts = keeper_accounts::module::AccountsConfig {
+        data_dir: data_dir.to_path_buf(),
+        server: Some(server.clone()),
+    };
     let modules: Vec<Arc<dyn Module>> = vec![
         keeper_runtime::app_module(),
         Arc::new(GraphModule::new(config, domains)),
+        Arc::new(keeper_accounts::module::AccountsModule::new(accounts)),
+        Arc::new(keeper_jobs::module::JobsModule::new(jobs)),
+        Arc::new(keeper_files::module::FilesModule::new(files)),
     ];
     let (runtime, local) = Runtime::build(info, modules).map_err(|error| error.to_string())?;
     Ok(Composed {

@@ -10,6 +10,9 @@ use std::time::{Duration, Instant};
 use keeper_testkit::store::StandIn;
 use serde_json::Value;
 
+mod reaped;
+use reaped::Reaped;
+
 const BIN: &str = env!("CARGO_BIN_EXE_keeper-cli");
 const PART: usize = 65_536;
 const FILE_SIZE: usize = 10 * PART + 7;
@@ -125,9 +128,11 @@ fn killed_put_resumes_from_plan_without_resending_held_parts() {
     std::fs::write(&src, &data).expect("write fixture");
 
     let hold = stand_in.hold_next_part();
-    let mut child = put_cmd(&stand_in.server_url(), stand_in.token(), &plan_dir, &src)
-        .spawn()
-        .expect("spawn put");
+    let mut child = Reaped(
+        put_cmd(&stand_in.server_url(), stand_in.token(), &plan_dir, &src)
+            .spawn()
+            .expect("spawn put"),
+    );
     assert!(
         hold.wait_held(Duration::from_secs(10)),
         "stand-in did not hold a part within 10s"
@@ -184,15 +189,17 @@ fn killed_get_resumes_from_its_part_file() {
     let half = FILE_SIZE as u64 / 2;
 
     stand_in.silence_next(half, Duration::from_secs(30));
-    let mut child = get_cmd(
-        &stand_in.server_url(),
-        stand_in.token(),
-        &content_id,
-        FILE_SIZE as u64,
-        &dst,
-    )
-    .spawn()
-    .expect("spawn get");
+    let mut child = Reaped(
+        get_cmd(
+            &stand_in.server_url(),
+            stand_in.token(),
+            &content_id,
+            FILE_SIZE as u64,
+            &dst,
+        )
+        .spawn()
+        .expect("spawn get"),
+    );
 
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {

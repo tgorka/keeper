@@ -12,12 +12,18 @@
 //! - anything nested goes through `--input <json | @file | ->`;
 //! - the entry's `cli` hint keeps 113.5's positional arguments: an input
 //!   pointer is a positional value, and the empty pointer is the whole input
-//!   read from a JSON file (`graph apply <payload.json>`).
+//!   read from a JSON file (`graph apply <payload.json>`);
+//! - a nested property whose schema names its flag (`x-cli-flag`) takes its
+//!   JSON on that flag; named `--input`, it stands in for the whole-input
+//!   flag on that verb (122.4's `jobs submit --input`).
 //!
 //! Every module takes `--state`, `--deadline <seconds>` and 113.5's in-process
 //! arguments (`--url`, `--database`, `--actor`, `--client`, `--worker`,
-//! `--macos-evidence`) anywhere after its name; a stream operation takes
-//! `--follow`. No verb is written here by hand.
+//! `--macos-evidence`) anywhere after its name, and a module whose verbs were
+//! hand-written before keeps their in-process arguments ([`OWN_ARGS`]:
+//! `jobs`' `--domain`, `--token-env` and `--wait-ms`; `files`' `--token-env`,
+//! `--wait-ms` and its hidden `--threshold` and `--part-bytes`); a stream
+//! operation takes `--follow`. No verb is written here by hand.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -38,6 +44,14 @@ pub const ACTOR: &str = "actor";
 pub const CLIENT: &str = "client";
 pub const WORKER: &str = "worker";
 pub const MACOS_EVIDENCE: &str = "macos-evidence";
+/// 122.4's and 116.4's in-process arguments of `jobs` and `files` ([`OWN_ARGS`]).
+pub const TOKEN_ENV: &str = "token-env";
+pub const WAIT_MS: &str = "wait-ms";
+/// 116.4's test-only transfer sizes of `files` (hidden, [`OWN_ARGS`]).
+pub const THRESHOLD: &str = "threshold";
+pub const PART_BYTES: &str = "part-bytes";
+/// 122.4's name for `--database` on `jobs`.
+const DOMAIN: &str = "domain";
 /// A verb's own arguments besides its properties.
 pub const INPUT: &str = "input";
 pub const FOLLOW: &str = "follow";
@@ -53,15 +67,89 @@ const RESERVED: &[&str] = &[
     CLIENT,
     WORKER,
     MACOS_EVIDENCE,
+    TOKEN_ENV,
+    WAIT_MS,
+    THRESHOLD,
+    PART_BYTES,
+    DOMAIN,
     INPUT,
     FOLLOW,
     "json",
     "help",
 ];
 
-/// The flags that name a server, an actor, a client or a worker: in-process
-/// only; a thin client refuses them (MA/AD-7).
-pub const IN_PROCESS_ONLY: &[&str] = &[URL, ACTOR, CLIENT, WORKER, MACOS_EVIDENCE];
+/// The flags that name a server, an actor, a client, a worker or how the
+/// device opens a domain: in-process only; a thin client refuses them
+/// (MA/AD-7).
+pub const IN_PROCESS_ONLY: &[&str] = &[
+    URL,
+    ACTOR,
+    CLIENT,
+    WORKER,
+    MACOS_EVIDENCE,
+    TOKEN_ENV,
+    WAIT_MS,
+    THRESHOLD,
+    PART_BYTES,
+];
+
+/// A module's in-process arguments beyond every module's: the arguments its
+/// hand-written verbs took before them, kept with the same names (story
+/// 123.7). Each takes one value, before or after the verb.
+pub struct OwnArgs {
+    pub module: &'static str,
+    /// Another name of `--database`.
+    pub database_alias: Option<&'static str>,
+    /// `(flag, help)`.
+    pub values: &'static [(&'static str, &'static str)],
+    /// Flags kept for tests, not shown in help.
+    pub hidden: &'static [&'static str],
+    /// Every module's flags this module takes before its verb only, because
+    /// one of its hand-written verbs has a flag of the same name (`files
+    /// history --actor` filters; `files --actor` is the person).
+    pub before_verb: &'static [&'static str],
+}
+
+/// The modules that keep arguments of their own.
+pub const OWN_ARGS: &[OwnArgs] = &[
+    OwnArgs {
+        module: "jobs",
+        database_alias: Some(DOMAIN),
+        values: &[
+            (
+                TOKEN_ENV,
+                "In-process: the environment variable holding the bearer token \
+                 (default KEEPER_JOBS_TOKEN)",
+            ),
+            (
+                WAIT_MS,
+                "In-process: how long to wait for the server's first answers, in \
+                 milliseconds (default 5000)",
+            ),
+        ],
+        hidden: &[],
+        before_verb: &[],
+    },
+    OwnArgs {
+        module: "files",
+        database_alias: None,
+        values: &[
+            (
+                TOKEN_ENV,
+                "In-process: the environment variable holding the bearer token \
+                 (default KEEPER_FILES_TOKEN)",
+            ),
+            (
+                WAIT_MS,
+                "In-process: how long to wait for the server's first answers, in \
+                 milliseconds (default 5000)",
+            ),
+        ],
+        // Override the single-PUT threshold and the part size, in bytes (tests).
+        hidden: &[THRESHOLD, PART_BYTES],
+        before_verb: &[ACTOR],
+    },
+];
 
 /// One verb of the command line.
 #[derive(Clone, Debug)]
@@ -169,6 +257,34 @@ impl Verb {
         verb.input = input;
         verb
     }
+
+    /// Whether the verb needs its `(server, domain)` pair: always for a
+    /// payload verb; otherwise unless its schema leaves the pair optional
+    /// (`accounts.domains` answers every domain without one, 123.7).
+    #[must_use]
+    pub fn domain_required(&self) -> bool {
+        let Some(key) = self
+            .domain
+            .as_deref()
+            .and_then(|p| p.strip_prefix('/'))
+            .and_then(|p| p.split('/').next())
+        else {
+            return false;
+        };
+        if self.positional.iter().any(String::is_empty) {
+            return true;
+        }
+        let body = resolve(&self.input, &self.input);
+        let declared = body
+            .get("properties")
+            .and_then(Value::as_object)
+            .is_some_and(|p| p.contains_key(key));
+        let required = body
+            .get("required")
+            .and_then(Value::as_array)
+            .is_some_and(|r| r.iter().any(|k| k == key));
+        !declared || required
+    }
 }
 
 /// A scalar's type, as the schema says it.
@@ -193,6 +309,10 @@ struct Property {
     name: String,
     /// `None`: reached through `--input` only (or a positional value).
     flag: Option<String>,
+    /// Another spelling of the flag (`x-cli-alias`), kept from a verb once
+    /// written by hand; one of every module's flags only where the module
+    /// takes that flag before its verb alone ([`OwnArgs::before_verb`]).
+    alias: Option<String>,
     shape: Shape,
     choices: Vec<String>,
     help: Option<String>,
@@ -333,15 +453,32 @@ fn properties(verb: &Verb) -> Vec<Property> {
         }
         let shape = shape(root, node);
         let positional = verb.positional.iter().any(|p| *p == format!("/{name}"));
-        let flag = node
-            .get("x-cli-flag")
+        let named = node.get("x-cli-flag").and_then(Value::as_str);
+        let flag = match shape {
+            // A nested property is `--input`'s, unless its schema names its
+            // own flag: that flag takes its JSON (122.4's `jobs submit --input`).
+            Shape::Nested => named
+                .filter(|f| !positional && (*f == INPUT || !RESERVED.contains(f)))
+                .map(str::to_owned),
+            _ => {
+                let flag = named.map_or_else(|| name.replace('_', "-"), str::to_owned);
+                (!positional && !RESERVED.contains(&flag.as_str())).then_some(flag)
+            }
+        };
+        let before_verb = |name: &str| {
+            OWN_ARGS
+                .iter()
+                .any(|o| o.module == verb.module && o.before_verb.contains(&name))
+        };
+        let alias = node
+            .get("x-cli-alias")
             .and_then(Value::as_str)
-            .map_or_else(|| name.replace('_', "-"), str::to_owned);
-        let flag = (!positional && shape != Shape::Nested && !RESERVED.contains(&flag.as_str()))
-            .then_some(flag);
+            .filter(|a| flag.is_some() && (!RESERVED.contains(a) || before_verb(a)))
+            .map(str::to_owned);
         out.push(Property {
             name: name.clone(),
             flag,
+            alias,
             shape,
             choices: choices(root, node),
             help: node
@@ -366,6 +503,15 @@ pub fn verb_command(verb: &Verb) -> Command {
     let mut cmd = Command::new(verb.word.clone()).about(verb.summary.clone());
     let props = properties(verb);
     let payload = verb.positional.iter().any(String::is_empty);
+    let owned = owns_input(&props);
+    // A required value may be left to `--input`, unless a property owns it.
+    let required = |arg: Arg| {
+        if owned {
+            arg.required(true)
+        } else {
+            arg.required_unless_present(INPUT)
+        }
+    };
     for (i, pointer) in verb.positional.iter().enumerate() {
         if pointer.is_empty() {
             cmd = cmd.arg(
@@ -385,7 +531,7 @@ pub fn verb_command(verb: &Verb) -> Command {
             .value_name(p.name.to_uppercase())
             .index(i + 1);
         if p.required {
-            arg = arg.required_unless_present(INPUT);
+            arg = required(arg);
         }
         if let Some(help) = &p.help {
             arg = arg.help(help.clone());
@@ -402,15 +548,14 @@ pub fn verb_command(verb: &Verb) -> Command {
         let mut arg = Arg::new(arg_id(&p.name)).long(flag.clone());
         arg = match p.shape {
             Shape::One(Scalar::Boolean) => arg.action(ArgAction::SetTrue),
-            Shape::One(_) if p.required => arg
-                .action(ArgAction::Set)
-                .value_name(p.name.to_uppercase())
-                .required_unless_present(INPUT),
+            Shape::One(_) if p.required => {
+                required(arg.action(ArgAction::Set).value_name(p.name.to_uppercase()))
+            }
             Shape::One(_) => arg.action(ArgAction::Set).value_name(p.name.to_uppercase()),
             Shape::Many(_) => arg
                 .action(ArgAction::Append)
                 .value_name(p.name.to_uppercase()),
-            Shape::Nested => continue,
+            Shape::Nested => arg.action(ArgAction::Set).value_name("JSON"),
         };
         if !p.choices.is_empty() && !matches!(p.shape, Shape::One(Scalar::Boolean)) {
             arg = arg.value_parser(PossibleValuesParser::new(p.choices.clone()));
@@ -418,9 +563,12 @@ pub fn verb_command(verb: &Verb) -> Command {
         if let Some(help) = &p.help {
             arg = arg.help(help.clone());
         }
+        if let Some(alias) = &p.alias {
+            arg = arg.alias(alias.clone());
+        }
         cmd = cmd.arg(arg);
     }
-    if !payload {
+    if !payload && !owned {
         cmd = cmd.arg(
             Arg::new(INPUT)
                 .long(INPUT)
@@ -439,27 +587,46 @@ pub fn verb_command(verb: &Verb) -> Command {
     cmd
 }
 
-/// The arguments every module takes, before or after its verb.
-fn module_args(cmd: Command) -> Command {
-    let value =
-        |name: &'static str, help: &'static str| Arg::new(name).long(name).global(true).help(help);
+/// Whether a property's flag is `--input`: the verb then has no whole-input flag.
+fn owns_input(props: &[Property]) -> bool {
+    props.iter().any(|p| p.flag.as_deref() == Some(INPUT))
+}
+
+/// The arguments `module` takes, before or after its verb: every module's,
+/// and its own ([`OWN_ARGS`]).
+fn module_args(cmd: Command, module: &str) -> Command {
+    let own = OWN_ARGS.iter().find(|o| o.module == module);
+    let global = |name: &'static str| !own.is_some_and(|o| o.before_verb.contains(&name));
+    let value = |name: &'static str, help: &'static str| {
+        Arg::new(name).long(name).global(global(name)).help(help)
+    };
     let many = |name: &'static str, help: &'static str| {
         Arg::new(name)
             .long(name)
-            .global(true)
+            .global(global(name))
             .action(ArgAction::Append)
             .help(help)
     };
-    cmd.arg(value(
-        STATE,
-        "A keeper-cli state directory: its listener, else in-process on it",
-    ))
+    cmd.arg(
+        value(
+            STATE,
+            "A keeper-cli state directory: its listener, else in-process on it",
+        )
+        // 114.5's `accounts domains --data-dir` (story 123.7: same arguments).
+        .alias("data-dir"),
+    )
     .arg(value(DEADLINE, "Seconds the call may take"))
     .arg(value(URL, "In-process: keeper-hq's base URL"))
-    .arg(many(
-        DATABASE,
-        "The domain the verb addresses; repeat it to open more",
-    ))
+    .arg({
+        let database = many(
+            DATABASE,
+            "The domain the verb addresses; repeat it to open more",
+        );
+        match own.and_then(|o| o.database_alias) {
+            Some(alias) => database.visible_alias(alias),
+            None => database,
+        }
+    })
     .arg(many(ACTOR, "In-process: the person's actor id"))
     .arg(many(CLIENT, "In-process: this device's client id"))
     .arg(value(WORKER, "In-process: the graph worker executable"))
@@ -469,6 +636,16 @@ fn module_args(cmd: Command) -> Command {
             .global(true)
             .action(ArgAction::SetTrue)
             .help("In-process, macOS only: the worker's evidence-only sandbox"),
+    )
+    .args(
+        own.into_iter()
+            .flat_map(|o| o.values)
+            .map(|(name, help)| value(name, help)),
+    )
+    .args(
+        own.into_iter()
+            .flat_map(|o| o.hidden)
+            .map(|name| Arg::new(*name).long(*name).global(true).hide(true)),
     )
 }
 
@@ -490,6 +667,7 @@ pub fn modules(verbs: &[Verb], taken: &[String]) -> Vec<Command> {
                     .about(format!("keeper's `{module}` operations"))
                     .subcommand_required(true)
                     .arg_required_else_help(true),
+                module,
             );
             for verb in verbs {
                 cmd = cmd.subcommand(verb_command(verb));
@@ -581,12 +759,15 @@ pub fn input(verb: &Verb, matches: &ArgMatches) -> Result<Parsed, String> {
         follow: verb.kind == Kind::Stream && matches.get_flag(FOLLOW),
         ..Parsed::default()
     };
+    let props = properties(verb);
     if verb.positional.iter().any(String::is_empty) {
         parsed.payload = matches.get_one::<String>(PAYLOAD).map(PathBuf::from);
+    } else if owns_input(&props) {
+        // `--input` is a property's (below), not the whole input.
     } else if let Some(text) = matches.get_one::<String>(INPUT) {
         parsed.input = read_input(text)?;
     }
-    for p in properties(verb) {
+    for p in props {
         if p.flag.is_none() && !p.positional {
             continue;
         }
@@ -614,7 +795,10 @@ pub fn input(verb: &Verb, matches: &ArgMatches) -> Result<Parsed, String> {
                 ),
                 None => continue,
             },
-            Shape::Nested => continue,
+            Shape::Nested => match matches.get_one::<String>(&id) {
+                Some(text) => serde_json::from_str(text).map_err(|e| format!("{label}: {e}"))?,
+                None => continue,
+            },
         };
         parsed.input.insert(p.name, value);
     }
@@ -987,7 +1171,7 @@ mod tests {
 
     #[test]
     fn deadline_is_seconds() {
-        let cmd = module_args(Command::new("m"));
+        let cmd = module_args(Command::new("m"), "m");
         let m = cmd
             .clone()
             .try_get_matches_from(["m", "--deadline", "1.5"])

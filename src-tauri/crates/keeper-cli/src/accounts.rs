@@ -1,5 +1,6 @@
 //! `keeper-cli accounts`: the accounts module without a window (story
-//! 114.5). One verb:
+//! 114.5). One verb, generated from the catalogue since story 123.7
+//! (`accounts.domains`, bound in `keeper-accounts`' `module` feature):
 //!
 //! - `domains --data-dir <dir> --url <server>` — the person's domains as a
 //!   keeper device with that data directory last showed them: each domain's
@@ -10,90 +11,34 @@
 //!   line; otherwise one sentence per domain.
 //!
 //! It reads the view the device keeps beside its replicas and contacts no
-//! server, so it reads a running app's state without disturbing it.
+//! server. `--data-dir` (or `--state`) names any device's data directory,
+//! the app's included: the verb runs in-process on it, claims nothing, takes
+//! no lock and dials no listener, so it reads a running app's state without
+//! disturbing it (`main`'s `KEPT_READS`).
 //!
 //! Exit codes: `0` the view was read; `2` the address is not one keeper
 //! contacts; `3` the device keeps no view for that server (never paired with
 //! it, or it never answered); `1` the kept view cannot be read.
 
+#[cfg(test)]
 use std::path::{Path, PathBuf};
 
-use crate::output::Printer;
-use crate::{EXIT_CONFIG, EXIT_FAILURE, EXIT_OK, EXIT_PREREQUISITE};
-
 use keeper_accounts::{DomainsState, DomainsVm};
+#[cfg(test)]
 use keeper_ports::server::ServerUrl;
+use serde_json::Value;
 
-/// `keeper-cli accounts`'s verbs.
-#[derive(clap::Subcommand)]
-pub enum Args {
-    /// The person's domains, as the device last showed them.
-    Domains {
-        /// The keeper data directory of the device.
-        #[arg(long)]
-        data_dir: PathBuf,
-        /// The agents server's base URL, as set in the app.
-        #[arg(long)]
-        url: String,
-    },
-}
-
-pub fn main(args: Args, printer: &Printer) -> u8 {
-    match args {
-        Args::Domains { data_dir, url } => domains(&data_dir, &url, printer),
-    }
-}
-
-/// Where keeper-core's `hq::databases::domains_file` keeps the view: its
-/// replica layout, `hq/servers/<server>/`, and the file beside them.
+/// Where keeper-core's `hq::databases::domains_file` keeps the view.
+#[cfg(test)]
 fn kept_view(data_dir: &Path, server: &ServerUrl) -> PathBuf {
-    data_dir
-        .join("hq")
-        .join("servers")
-        .join(server.dir_name())
-        .join("domains.json")
+    keeper_accounts::kept_view_path(data_dir, server)
 }
 
-fn domains(data_dir: &Path, url: &str, printer: &Printer) -> u8 {
-    let server = match ServerUrl::parse(url) {
-        Ok(Some(server)) => server,
-        Ok(None) | Err(_) => {
-            eprintln!("keeper-cli: {url:?} is not an agents server address keeper contacts");
-            return EXIT_CONFIG;
-        }
-    };
-    let path = kept_view(data_dir, &server);
-    let bytes = match std::fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            eprintln!(
-                "keeper-cli: this device keeps no domains for {} ({})",
-                server.as_str(),
-                path.display()
-            );
-            return EXIT_PREREQUISITE;
-        }
-        Err(error) => {
-            eprintln!("keeper-cli: {}: {error}", path.display());
-            return EXIT_FAILURE;
-        }
-    };
-    let view: DomainsVm = match serde_json::from_slice(&bytes) {
-        Ok(view) => view,
-        Err(error) => {
-            eprintln!("keeper-cli: {}: {error}", path.display());
-            return EXIT_FAILURE;
-        }
-    };
-    match serde_json::to_value(&view) {
-        Ok(answer) => {
-            printer.answer(&answer, |_| human(&view));
-            EXIT_OK
-        }
-        Err(error) => {
-            eprintln!("keeper-cli: {error}");
-            EXIT_FAILURE
-        }
+/// The sentence of an `accounts.domains` answer: the view's, when it is one.
+pub(crate) fn sentence(answer: &Value) -> String {
+    match serde_json::from_value::<DomainsVm>(answer.clone()) {
+        Ok(view) => human(&view),
+        Err(_) => answer.to_string(),
     }
 }
 

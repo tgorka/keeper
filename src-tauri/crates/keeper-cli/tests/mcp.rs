@@ -32,6 +32,9 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::process::{Child, Command};
 
+mod reaped;
+use reaped::Reaped;
+
 const URL: &str = "http://127.0.0.1:9/";
 const NOT_RUNNING: &str = "keeper is not running with its wire on";
 const SERVE_SENTENCE: &str =
@@ -329,16 +332,17 @@ fn private_dir() -> tempfile::TempDir {
 
 // ------------------------------------------------------------- the listeners
 
-/// `keeper-cli serve` on a fresh state; killed on drop.
+/// `keeper-cli serve` on a fresh state; killed and reaped on drop, a
+/// failed start included.
 struct Serve {
-    child: std::process::Child,
+    _child: Reaped,
     state: tempfile::TempDir,
 }
 
 impl Serve {
     fn start(writes: &str) -> Self {
         let state = private_dir();
-        let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_keeper-cli"))
+        let child = std::process::Command::new(env!("CARGO_BIN_EXE_keeper-cli"))
             .args(["--json", "serve", "--state"])
             .arg(state.path())
             .args([
@@ -357,12 +361,16 @@ impl Serve {
             .stderr(Stdio::null())
             .spawn()
             .expect("spawn serve");
+        let mut child = Reaped(child);
         let mut line = String::new();
         BufReader::new(child.stdout.take().unwrap())
             .read_line(&mut line)
             .unwrap();
         assert!(line.contains("\"serving\""), "serve did not start: {line}");
-        Self { child, state }
+        Self {
+            _child: child,
+            state,
+        }
     }
 
     fn path(&self) -> &Path {
@@ -370,16 +378,10 @@ impl Serve {
     }
 }
 
-impl Drop for Serve {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-/// The app's runtime in its test composition (SR-14), its wire on.
+/// The app's runtime in its test composition (SR-14), its wire on; killed
+/// and reaped on drop, a failed start included.
 struct AppStart {
-    child: std::process::Child,
+    _child: Reaped,
     data: tempfile::TempDir,
 }
 
@@ -413,20 +415,17 @@ impl AppStart {
             .stderr(Stdio::null())
             .spawn()
             .expect("spawn app-start");
+        let child = Reaped(child);
         let socket = data.path().join("wire/wire.sock");
         let deadline = Instant::now() + Duration::from_secs(15);
         while !socket.exists() {
             assert!(Instant::now() < deadline, "the app's socket never appeared");
             std::thread::sleep(Duration::from_millis(50));
         }
-        Self { child, data }
-    }
-}
-
-impl Drop for AppStart {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        Self {
+            _child: child,
+            data,
+        }
     }
 }
 
@@ -944,6 +943,85 @@ async fn b2_a_search_page() {
     let text = counted(&door.last_call_line());
     print_figure("B2 search page", text.len(), &text);
     assert!(text.len() <= 2_400, "B2: {} > 2400", text.len());
+    door.close().await;
+}
+
+/// 123.7-AC5 (accounts): `search_operations` finds the accounts module's
+/// operation, a read, through the same door whose tool list did not grow.
+#[tokio::test(flavor = "multi_thread")]
+async fn search_finds_the_accounts_module() {
+    let serve = Serve::start("refuse");
+    let door = McpDoor::start(serve.path(), Mode::Discover).await;
+    let page = structured(
+        &door
+            .call("search_operations", json!({"query": "accounts domains"}))
+            .await,
+    );
+    let found: Vec<(&str, &str)> = page["operations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|op| (op["id"].as_str().unwrap(), op["effect"].as_str().unwrap()))
+        .collect();
+    assert!(found.contains(&("accounts.domains", "read")), "{found:?}");
+    door.close().await;
+}
+
+/// 123.7-AC5 (jobs): `search_operations` finds the jobs module's four
+/// operations with their effects, through the same door whose tool list did
+/// not grow.
+#[tokio::test(flavor = "multi_thread")]
+async fn search_finds_the_jobs_module() {
+    let serve = Serve::start("refuse");
+    let door = McpDoor::start(serve.path(), Mode::Discover).await;
+    let page = structured(
+        &door
+            .call("search_operations", json!({"query": "jobs"}))
+            .await,
+    );
+    let found: Vec<(&str, &str)> = page["operations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|op| (op["id"].as_str().unwrap(), op["effect"].as_str().unwrap()))
+        .collect();
+    for expected in [
+        ("jobs.ls", "read"),
+        ("jobs.show", "read"),
+        ("jobs.submit", "write"),
+        ("jobs.cancel", "write"),
+    ] {
+        assert!(found.contains(&expected), "{expected:?} not in {found:?}");
+    }
+    door.close().await;
+}
+
+/// 123.7-AC5 (files): `search_operations` finds the files module's
+/// operations with their effects, through the same door whose tool list did
+/// not grow.
+#[tokio::test(flavor = "multi_thread")]
+async fn search_finds_the_files_module() {
+    let serve = Serve::start("refuse");
+    let door = McpDoor::start(serve.path(), Mode::Discover).await;
+    let page = structured(
+        &door
+            .call("search_operations", json!({"query": "files"}))
+            .await,
+    );
+    let found: Vec<(&str, &str)> = page["operations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|op| (op["id"].as_str().unwrap(), op["effect"].as_str().unwrap()))
+        .collect();
+    for expected in [
+        ("files.drives", "read"),
+        ("files.ls", "read"),
+        ("files.get", "read"),
+        ("files.put", "write"),
+    ] {
+        assert!(found.contains(&expected), "{expected:?} not in {found:?}");
+    }
     door.close().await;
 }
 

@@ -23,6 +23,9 @@
 //! An implementation (DF/AD-2): the jobs and accounts contracts and the
 //! replica port only.
 
+/// The jobs module of keeper's runtime (story 123.7), behind the `module` feature.
+#[cfg(feature = "module")]
+pub mod module;
 pub mod queue;
 pub mod vm;
 

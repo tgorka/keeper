@@ -33,212 +33,13 @@ use crate::wire_list::{
     DECISION_UNREACHED,
 };
 
-use scripted::Scripted;
+use keeper_testkit::scripted::Scripted;
 
 const SERVER: &str = "https://hq.example";
 const P1: &str = "01JF0000000000000000000009";
 const P2: &str = "01JF0000000000000000000008";
 const N1: &str = "01JF0000000000000000000001";
 const N2: &str = "01JF0000000000000000000002";
-
-mod scripted {
-    use std::collections::HashMap;
-    use std::sync::{Arc, Mutex};
-
-    use keeper_ports::{
-        BlobBody, CommandResult, Covered, Delivery, LinkState, Peer, RefusedCommit, Replica,
-        ReplicaError, ReplicaState, RowOp, RowWrites, Unit, UploadRefusal, WindowBase, WindowState,
-    };
-    use serde_json::{Map, Value};
-
-    pub struct Scripted {
-        inner: Arc<dyn Replica>,
-        granted: Mutex<Vec<String>>,
-        remote: Mutex<Vec<(String, Value)>>,
-        answers: Mutex<HashMap<String, Vec<Map<String, Value>>>>,
-    }
-
-    impl Scripted {
-        pub fn new(inner: Arc<dyn Replica>) -> Self {
-            Self {
-                inner,
-                granted: Mutex::new(Vec::new()),
-                remote: Mutex::new(Vec::new()),
-                answers: Mutex::new(HashMap::new()),
-            }
-        }
-
-        pub fn set_granted(&self, dirs: &[&str]) {
-            let mut guard = self.granted.lock().unwrap();
-            *guard = dirs.iter().map(|dir| (*dir).to_string()).collect();
-        }
-
-        pub fn set_answer(&self, key: &str, rows: Vec<Map<String, Value>>) {
-            self.answers.lock().unwrap().insert(key.to_string(), rows);
-        }
-
-        pub fn remote_calls(&self) -> Vec<(String, Value)> {
-            self.remote.lock().unwrap().clone()
-        }
-    }
-
-    impl Replica for Scripted {
-        fn mutate(&self, ops: Vec<RowOp>) -> Result<String, ReplicaError> {
-            self.inner.mutate(ops)
-        }
-
-        fn query(
-            &self,
-            sql: &str,
-            params: &[Value],
-        ) -> Result<Vec<Map<String, Value>>, ReplicaError> {
-            self.inner.query(sql, params)
-        }
-
-        fn query_covered(
-            &self,
-            sql: &str,
-            params: &[Value],
-            base: &WindowBase,
-            units: &[String],
-        ) -> Result<Covered, ReplicaError> {
-            self.inner.query_covered(sql, params, base, units)
-        }
-
-        fn subscribe(&self, unit: Unit) -> Result<(), ReplicaError> {
-            self.inner.subscribe(unit)
-        }
-
-        fn set_window(&self, base: &WindowBase, units: &[String]) -> Result<(), ReplicaError> {
-            self.inner.set_window(base, units)
-        }
-
-        fn window_state(&self, base: &WindowBase) -> Result<WindowState, ReplicaError> {
-            self.inner.window_state(base)
-        }
-
-        fn set_presence(&self, scope_key: &str, doc: Option<Value>) -> Result<(), ReplicaError> {
-            self.inner.set_presence(scope_key, doc)
-        }
-
-        fn presence(&self, scope_key: &str) -> Result<Vec<Peer>, ReplicaError> {
-            self.inner.presence(scope_key)
-        }
-
-        fn commit_with_blobs(
-            &self,
-            blobs: Vec<BlobBody>,
-            ops: Vec<RowOp>,
-        ) -> Result<String, ReplicaError> {
-            self.inner.commit_with_blobs(blobs, ops)
-        }
-
-        fn fetch_blob(&self, blob: &str) -> Result<Vec<u8>, ReplicaError> {
-            self.inner.fetch_blob(blob)
-        }
-
-        fn cached_blob(&self, blob: &str) -> Result<Vec<u8>, ReplicaError> {
-            self.inner.cached_blob(blob)
-        }
-
-        fn delivery(&self, commit_id: &str) -> Result<Delivery, ReplicaError> {
-            self.inner.delivery(commit_id)
-        }
-
-        fn row_writes(
-            &self,
-            table: &str,
-            row_id: &str,
-            field: Option<&str>,
-        ) -> Result<RowWrites, ReplicaError> {
-            self.inner.row_writes(table, row_id, field)
-        }
-
-        fn refused_commits(&self, table: &str) -> Result<Vec<RefusedCommit>, ReplicaError> {
-            self.inner.refused_commits(table)
-        }
-
-        fn granted(&self, table: &str, variable: &str) -> Result<Vec<String>, ReplicaError> {
-            if table == "actors" && variable == "dir" {
-                Ok(self.granted.lock().unwrap().clone())
-            } else {
-                self.inner.granted(table, variable)
-            }
-        }
-
-        fn revoked_units(&self, base: &WindowBase) -> Result<Vec<String>, ReplicaError> {
-            self.inner.revoked_units(base)
-        }
-
-        fn upload_refusals(&self) -> Vec<UploadRefusal> {
-            self.inner.upload_refusals()
-        }
-
-        fn blob_cache_bytes(&self) -> Result<u64, ReplicaError> {
-            self.inner.blob_cache_bytes()
-        }
-
-        fn mutate_superseding(
-            &self,
-            ops: Vec<RowOp>,
-            earlier: Vec<String>,
-        ) -> Result<String, ReplicaError> {
-            self.inner.mutate_superseding(ops, earlier)
-        }
-
-        fn remote_query(
-            &self,
-            name: &str,
-            params: Value,
-        ) -> Result<Vec<Map<String, Value>>, ReplicaError> {
-            let id = params["proposal_id"]
-                .as_str()
-                .or_else(|| params["id"].as_str())
-                .unwrap_or("");
-            let key = format!("{name}:{id}");
-            self.remote.lock().unwrap().push((name.to_string(), params));
-            Ok(self
-                .answers
-                .lock()
-                .unwrap()
-                .get(&key)
-                .cloned()
-                .unwrap_or_default())
-        }
-
-        fn remote_command(
-            &self,
-            descriptor: &str,
-            request_id: &str,
-            envelope: Value,
-        ) -> Result<CommandResult, ReplicaError> {
-            self.inner.remote_command(descriptor, request_id, envelope)
-        }
-
-        fn sync_now(&self) {
-            self.inner.sync_now();
-        }
-
-        fn state(&self) -> ReplicaState {
-            ReplicaState {
-                link: LinkState::Connected,
-                ..self.inner.state()
-            }
-        }
-
-        fn watch(&self) -> tokio::sync::watch::Receiver<ReplicaState> {
-            self.inner.watch()
-        }
-
-        fn close(&self) {
-            self.inner.close();
-        }
-
-        fn join(&self) -> bool {
-            self.inner.join()
-        }
-    }
-}
 
 trait ReasonText {
     fn reason_str(&self) -> Option<&str>;
@@ -391,6 +192,15 @@ fn proposal_row(
 }
 
 fn host(dir: &Path, sources: Vec<(DomainRef, Source)>, clock: Arc<AtomicU64>) -> GraphWireHost {
+    host_with(dir, sources, clock, |_| Ok(()))
+}
+
+fn host_with(
+    dir: &Path,
+    sources: Vec<(DomainRef, Source)>,
+    clock: Arc<AtomicU64>,
+    listable: impl Fn(&DomainRef) -> Result<(), String> + Send + Sync + 'static,
+) -> GraphWireHost {
     let listed: Vec<DomainRef> = sources.iter().map(|(domain, _)| domain.clone()).collect();
     let domains: Vec<HeldDomain> = sources
         .into_iter()
@@ -405,6 +215,7 @@ fn host(dir: &Path, sources: Vec<(DomainRef, Source)>, clock: Arc<AtomicU64>) ->
             writes: WriteMode::Propose,
         },
         domains,
+        listable,
         dir.to_path_buf(),
         clock_fn,
     )
@@ -512,6 +323,41 @@ fn eligibility_needs_a_synced_directory_naming_this_person_alone() {
         message.contains("another person"),
         "expected refusal mentioning another person, got: {message}"
     );
+}
+
+/// 123.7 (A-9, A-22 d): the composition's listing rule is asked after the
+/// replica's half, at every call: a domain the replica would list is refused
+/// with the rule's sentence while the rule says no, and the replica's
+/// sentence wins while the replica says no.
+#[test]
+fn the_composition_s_listing_rule_is_asked_at_every_call() {
+    use std::sync::atomic::AtomicBool;
+    let dir = tempdir().unwrap();
+    let (src, scripted) = open(dir.path(), "tgdrive", "ana");
+    let domain = domain_ref("tgdrive");
+    let personal = Arc::new(AtomicBool::new(true));
+    let rule = Arc::clone(&personal);
+    let wire_host = host_with(
+        dir.path(),
+        vec![(domain.clone(), src.clone())],
+        Arc::new(AtomicU64::new(10)),
+        move |_| {
+            if rule.load(Ordering::SeqCst) {
+                Ok(())
+            } else {
+                Err("a group's domain".to_owned())
+            }
+        },
+    );
+    personal.store(false, Ordering::SeqCst);
+    let first = wire_host.eligible(&domain).unwrap_err();
+    assert!(first.contains("not reached"), "replica first: {first}");
+
+    scripted.set_granted(&["tgdrive"]);
+    actors(&src, &[("ana", "person")]);
+    assert_eq!(wire_host.eligible(&domain).unwrap_err(), "a group's domain");
+    personal.store(true, Ordering::SeqCst);
+    assert!(wire_host.eligible(&domain).is_ok());
 }
 
 #[test]

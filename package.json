@@ -43,7 +43,7 @@
     "check:graph-boundary": "python3 scripts/check-graph-boundary.py",
     "check:core-frozen": "python3 scripts/check-core-frozen.py",
     "check:module-edges": "python3 scripts/check-module-edges.py",
-    "check:catalogue": "python3 scripts/check-catalogue.py && python3 scripts/check-catalogue-test.py",
+    "check:catalogue": "python3 scripts/check-catalogue.py && python3 scripts/check-catalogue-test.py && python3 scripts/check-catalogue-coverage.py && python3 scripts/check-catalogue-coverage-test.py",
     "check:locator-parsers": "python3 scripts/check-locator-parsers.py",
     "check:one-sqlite": "tree=$(cargo tree --manifest-path src-tauri/Cargo.toml -e normal,build -i libsqlite3-sys --depth 0 --prefix none) && [ \"$(printf '%s\\n' \"$tree\" | grep -cE '^libsqlite3-sys v')\" -eq 1 ]",
     "check:one-listener": "python3 scripts/check-one-listener.py && python3 scripts/check-one-listener-test.py",
