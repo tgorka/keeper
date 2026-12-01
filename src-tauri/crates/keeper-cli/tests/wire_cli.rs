@@ -333,46 +333,63 @@ fn state_arg(dir: &Path) -> String {
     dir.to_string_lossy().into_owned()
 }
 
-/// A `keeper-cli serve` stopped (SIGTERM, then reaped) when dropped, so a
-/// failing assertion leaves no listener behind.
-struct Serve(Child);
+/// A spawned `keeper-cli` killed and reaped when dropped, so a failing
+/// assertion leaves no listener or follower behind (nor the build lock a
+/// child may have inherited).
+struct Reaped(Child);
 
-impl Drop for Serve {
+impl Drop for Reaped {
     fn drop(&mut self) {
-        let _ = Command::new("kill")
-            .args(["-TERM", &self.0.id().to_string()])
-            .status();
+        let _ = self.0.kill();
         let _ = self.0.wait();
     }
 }
 
-fn spawn_serve(state: &Path) -> (Serve, String) {
-    let mut child = Command::new(BIN)
-        .args(["--json", "serve", "--state"])
-        .arg(state)
-        .args([
-            "--url",
-            "http://127.0.0.1:9/",
-            "--database",
-            "d1",
-            "--actor",
-            "a1",
-            "--client",
-            "c1",
-        ])
-        .env("KEEPER_GRAPH_TOKEN", TOKEN)
-        .stdout(Stdio::piped())
-        .spawn()
-        .expect("serve");
+impl std::ops::Deref for Reaped {
+    type Target = Child;
+    fn deref(&self) -> &Child {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Reaped {
+    fn deref_mut(&mut self) -> &mut Child {
+        &mut self.0
+    }
+}
+
+fn spawn_serve(state: &Path) -> (Reaped, String) {
+    let mut child = Reaped(
+        Command::new(BIN)
+            .args(["--json", "serve", "--state"])
+            .arg(state)
+            .args([
+                "--url",
+                "http://127.0.0.1:9/",
+                "--database",
+                "d1",
+                "--actor",
+                "a1",
+                "--client",
+                "c1",
+            ])
+            .env("KEEPER_GRAPH_TOKEN", TOKEN)
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("serve"),
+    );
     let mut line = String::new();
     BufReader::new(child.stdout.take().expect("stdout"))
         .read_line(&mut line)
         .expect("serving line");
     assert!(line.contains("\"serving\""), "{line}");
-    (Serve(child), line)
+    (child, line)
 }
 
-fn stop(serve: Serve) {
+fn stop(serve: Reaped) {
+    let _ = Command::new("kill")
+        .args(["-TERM", &serve.id().to_string()])
+        .status();
     drop(serve);
 }
 
@@ -548,31 +565,33 @@ async fn ac3_a_held_lock_with_nothing_listening_is_the_wire_off() {
     // By a second in-process run: a graph sync waiting for an unreachable server.
     let dir = state_dir();
     let state = state_arg(dir.path());
-    let mut first = Command::new(BIN)
-        .args([
-            "--json",
-            "graph",
-            "sync",
-            "--wait-secs",
-            "6",
-            "--state",
-            &state,
-        ])
-        .args([
-            "--url",
-            "http://127.0.0.1:9/",
-            "--database",
-            "d1",
-            "--actor",
-            "a1",
-            "--client",
-            "c1",
-        ])
-        .env("KEEPER_GRAPH_TOKEN", TOKEN)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("first run");
+    let mut first = Reaped(
+        Command::new(BIN)
+            .args([
+                "--json",
+                "graph",
+                "sync",
+                "--wait-secs",
+                "6",
+                "--state",
+                &state,
+            ])
+            .args([
+                "--url",
+                "http://127.0.0.1:9/",
+                "--database",
+                "d1",
+                "--actor",
+                "a1",
+                "--client",
+                "c1",
+            ])
+            .env("KEEPER_GRAPH_TOKEN", TOKEN)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("first run"),
+    );
     // Until the first run holds the lock.
     let deadline = Instant::now() + Duration::from_secs(5);
     while DataLock::acquire(dir.path(), "probe").is_ok() {
@@ -708,12 +727,14 @@ async fn ac4_follow_prints_each_event_and_sigint_ends_the_stream() {
     assert_eq!(code, Some(2), "{out}");
     assert_eq!(doc(&out)["error"], "usage");
 
-    let mut child = Command::new(BIN)
-        .args(["--json", "fixture", "ticks", "--follow", "--state", &state])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("follow");
+    let mut child = Reaped(
+        Command::new(BIN)
+            .args(["--json", "fixture", "ticks", "--follow", "--state", &state])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("follow"),
+    );
     let stdout = child.stdout.take().expect("stdout");
     let lines = tokio::task::spawn_blocking(move || {
         let mut reader = BufReader::new(stdout);
@@ -837,11 +858,13 @@ async fn ac4_sigint_sends_cancel_for_the_stream_before_the_connection_ends() {
         seen
     })
     .await;
-    let mut child = Command::new(BIN)
-        .args(["--json", "fixture", "op", "--follow", "--state", &state])
-        .stdout(Stdio::piped())
-        .spawn()
-        .expect("follow");
+    let mut child = Reaped(
+        Command::new(BIN)
+            .args(["--json", "fixture", "op", "--follow", "--state", &state])
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("follow"),
+    );
     let stdout = child.stdout.take().expect("stdout");
     let line = tokio::task::spawn_blocking(move || {
         let mut line = String::new();
@@ -1087,53 +1110,69 @@ async fn ac7_no_token_on_the_command_line_or_in_the_output() {
     // In-process: the token comes from the environment only.
     let dir = state_dir();
     let state = state_arg(dir.path());
-    let mut child = Command::new(BIN)
-        .args([
-            "--json",
-            "graph",
-            "sync",
-            "--wait-secs",
-            "2",
-            "--state",
-            &state,
-        ])
-        .args([
-            "--url",
-            "http://127.0.0.1:9/",
-            "--database",
-            "d1",
-            "--actor",
-            "a1",
-            "--client",
-            "c1",
-        ])
-        .env("KEEPER_GRAPH_TOKEN", TOKEN)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("in-process");
+    let mut child = Reaped(
+        Command::new(BIN)
+            .args([
+                "--json",
+                "graph",
+                "sync",
+                "--wait-secs",
+                "2",
+                "--state",
+                &state,
+            ])
+            .args([
+                "--url",
+                "http://127.0.0.1:9/",
+                "--database",
+                "d1",
+                "--actor",
+                "a1",
+                "--client",
+                "c1",
+            ])
+            .env("KEEPER_GRAPH_TOKEN", TOKEN)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("in-process"),
+    );
     tokio::time::sleep(Duration::from_millis(300)).await;
     let args = cmdline(child.id());
+    let _ = child.kill();
+    let out = tokio::task::spawn_blocking(move || {
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        use std::io::Read as _;
+        if let Some(mut o) = child.stdout.take() {
+            let _ = o.read_to_end(&mut stdout);
+        }
+        if let Some(mut e) = child.stderr.take() {
+            let _ = e.read_to_end(&mut stderr);
+        }
+        let _ = child.wait();
+        (stdout, stderr)
+    })
+    .await
+    .expect("join");
     assert!(args.contains("graph sync"), "{args}");
     assert!(!args.contains(TOKEN), "{args}");
-    let _ = child.kill();
-    let out = tokio::task::spawn_blocking(move || child.wait_with_output().expect("out"))
-        .await
-        .expect("join");
-    assert!(!String::from_utf8_lossy(&out.stdout).contains(TOKEN));
-    assert!(!String::from_utf8_lossy(&out.stderr).contains(TOKEN));
+    assert!(!String::from_utf8_lossy(&out.0).contains(TOKEN));
+    assert!(!String::from_utf8_lossy(&out.1).contains(TOKEN));
 
     // A thin client: an empty environment but PATH, following a stream.
     let dir = state_dir();
     let state = state_arg(dir.path());
     let listening = listen(dir.path(), FIXTURE_OPS, true, "fixture-digest");
-    let mut child = Command::new(BIN)
-        .args(["--json", "fixture", "ticks", "--follow", "--state", &state])
-        .env_clear()
-        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-        .stdout(Stdio::piped())
-        .spawn()
-        .expect("thin");
+    let mut child = Reaped(
+        Command::new(BIN)
+            .args(["--json", "fixture", "ticks", "--follow", "--state", &state])
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("thin"),
+    );
     let stdout = child.stdout.take().expect("stdout");
     let first = tokio::task::spawn_blocking(move || {
         let mut line = String::new();
