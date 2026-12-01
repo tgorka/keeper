@@ -266,26 +266,37 @@ fn door_name(door: Door) -> &'static str {
     }
 }
 
+/// The composition's half of the listing rule: whether a domain this device
+/// holds may be listed, beside the replica's half ([`eligibility`]). Since
+/// story 123.7 (A-9, A-22 d) it reads the domain's kind from the accounts
+/// view the device keeps; keeper-graph does not know where that lives.
+pub type ListingRule = Box<dyn Fn(&DomainRef) -> Result<(), String> + Send + Sync>;
+
 /// [`WireHost`] implementation backed by held graph domain replicas and a local proposal ledger.
 pub struct GraphWireHost {
     policy: Box<dyn Fn() -> WirePolicy + Send + Sync>,
     domains: Vec<HeldDomain>,
+    listable: ListingRule,
     data_dir: PathBuf,
     clock: Arc<dyn Fn() -> u64 + Send + Sync>,
 }
 
 impl GraphWireHost {
-    /// Creates a new [`GraphWireHost`] from a policy supplier, held domains, data directory, and clock.
+    /// Creates a new [`GraphWireHost`] from a policy supplier, held domains,
+    /// the composition's listing rule (asked at every call, after the
+    /// replica's half), data directory, and clock.
     #[must_use]
     pub fn new(
         policy: impl Fn() -> WirePolicy + Send + Sync + 'static,
         domains: Vec<HeldDomain>,
+        listable: impl Fn(&DomainRef) -> Result<(), String> + Send + Sync + 'static,
         data_dir: PathBuf,
         clock: Arc<dyn Fn() -> u64 + Send + Sync>,
     ) -> Self {
         Self {
             policy: Box::new(policy),
             domains,
+            listable: Box::new(listable),
             data_dir,
             clock,
         }
@@ -323,7 +334,8 @@ impl WireHost for GraphWireHost {
         let Some(source) = self.source(domain) else {
             return Err("this device does not hold this domain".to_owned());
         };
-        eligibility(source).map_err(|err| err.sentence().to_owned())
+        eligibility(source).map_err(|err| err.sentence().to_owned())?;
+        (self.listable)(domain)
     }
 
     fn facts(&self, domain: &DomainRef) -> Box<dyn Facts + Send + '_> {

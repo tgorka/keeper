@@ -168,8 +168,23 @@ pub fn listable(view: &DomainsVm, domain: &str) -> Result<(), NotListable> {
 /// The sentence of the [`NotListable`] reason; a view that cannot be read
 /// knows no kind.
 pub fn listable_now(data_dir: &Path, server: &str, domain: &str) -> Result<(), String> {
-    let view = read_kept_view(data_dir, server)
-        .map_err(|_| NotListable::KindUnknown.sentence().to_owned())?;
+    match ServerUrl::parse(server) {
+        Ok(Some(server)) => listable_in(&kept_view_path(data_dir, &server), domain),
+        Ok(None) | Err(_) => Err(NotListable::KindUnknown.sentence().to_owned()),
+    }
+}
+
+/// [`listable_now`] over the view kept at `path`, for a composition whose
+/// server is no address (`keeper-cli debug app-start`'s `local`).
+///
+/// # Errors
+///
+/// As [`listable_now`].
+pub fn listable_in(path: &Path, domain: &str) -> Result<(), String> {
+    let view = std::fs::read(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<DomainsVm>(&bytes).ok())
+        .ok_or_else(|| NotListable::KindUnknown.sentence().to_owned())?;
     listable(&view, domain).map_err(|why| why.sentence().to_owned())
 }
 

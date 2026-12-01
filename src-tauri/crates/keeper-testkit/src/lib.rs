@@ -15,6 +15,7 @@ pub mod files;
 pub mod harness;
 pub mod hub;
 pub mod jobs;
+pub mod scripted;
 pub mod store;
 
 pub use harness::{harness, Harness, Over};

@@ -186,9 +186,13 @@ pub(crate) fn compose_runtime(data_dir: &Path) -> Result<Composed, String> {
         })
         .collect();
     let policy_dir = data_dir.to_path_buf();
+    // The domain's kind, from the view keeper-core keeps for the paired
+    // server (123.7, A-9, A-22 d): Settings shows its sentence as the reason.
+    let kept_dir = data_dir.to_path_buf();
     let host = Arc::new(GraphWireHost::new(
         move || policy(&policy_dir),
         held,
+        move |d: &DomainRef| keeper_accounts::listable_now(&kept_dir, &d.server, &d.domain),
         data_dir.to_path_buf(),
         Arc::new(system_now_ms),
     ));

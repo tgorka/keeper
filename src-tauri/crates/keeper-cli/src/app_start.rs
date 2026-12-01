@@ -243,9 +243,17 @@ pub fn main(args: Args, printer: &Printer) -> u8 {
                         source: source.clone(),
                     })
                     .collect();
+                // The domain's kind (123.7, A-9, A-22 d), from the view kept
+                // for this composition's server, as the app reads its own.
+                let kept = data_dir
+                    .join("hq")
+                    .join("servers")
+                    .join(LOCAL_SERVER)
+                    .join("domains.json");
                 let host = GraphWireHost::new(
                     Box::new(policy),
                     held,
+                    move |d: &DomainRef| keeper_accounts::listable_in(&kept, &d.domain),
                     data_dir.clone(),
                     Arc::new(system_now_ms),
                 );
