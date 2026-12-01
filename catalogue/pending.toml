@@ -1,0 +1,26 @@
+# Contract crates whose catalogue a rung of story 123.7 adds (MA-G11, SR-20;
+# scripts/check-catalogue-coverage.py). The list only shrinks: an entry whose
+# crate has a catalogue fails the guard.
+#
+# [[pending]]   crate = "<contract crate>"   rung = "<the rung that adds its catalogue>"
+# [[covered]]   crate = "<contract crate>"   by = "<a crate that has the catalogue>"
+
+[[pending]]
+crate = "keeper-accounts-api"
+rung = "123.7 accounts (after 114.5)"
+
+[[pending]]
+crate = "keeper-files-api"
+rung = "123.7 files-read (after 116.4) and files-propose (after 116.6)"
+
+[[pending]]
+crate = "keeper-jobs-api"
+rung = "123.7 jobs (after 122.4)"
+
+[[pending]]
+crate = "keeper-settings-api"
+rung = "123.7 settings (after 121.1 and 123.8)"
+
+[[covered]]
+crate = "keeper-graph-protocol"
+by = "keeper-graph-api"
