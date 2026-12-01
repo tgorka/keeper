@@ -385,10 +385,13 @@ pub(crate) fn history(
         Some(value) => Some(parse_origin(value)?),
         None => None,
     };
+    // The change set is filtered client-side (`change_set_history`), so this works against a
+    // server older than `files.history`'s `change_set_id` filter.
     let filter = HistoryFilter {
         entity_id: entity.map(str::to_owned),
         actor_id: actor.map(str::to_owned),
         origin_class,
+        change_set_id: None,
     };
     if let Some(cs_id) = change_set {
         let page = files
