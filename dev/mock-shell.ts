@@ -125,6 +125,7 @@ import type {
   LogUploadVm,
   ModelProviderVm,
   NetworksSnapshot,
+  NoteAttachTargetVm,
   NoteBodyBatch,
   NoteIntentVm,
   OldAgentRoomsVm,
@@ -11909,6 +11910,15 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
           : (MEDIA_BLOCK_FRONTMATTER[id] ?? ""),
       conflictCopy: null,
     };
+  },
+  // Attach to note's search (Story 45.13): the vault's notes whose title holds
+  // the query, none of them already embedding a file. Without it the dialog
+  // read an unanswered command and threw, so the harness could not open it.
+  notes_attach_targets: (payload): NoteAttachTargetVm[] => {
+    const query = String(payload.query ?? "").toLowerCase();
+    return NOTES.filter(([, title]) => String(title).toLowerCase().includes(query)).map(
+      ([id, title]) => ({ id: String(id), title: String(title), path: `${title}.md`, holds: [] }),
+    );
   },
   notes_body_read: (payload) => {
     const row = NOTES.find(([id]) => id === payload.noteId);

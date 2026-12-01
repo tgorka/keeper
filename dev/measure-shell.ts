@@ -18,6 +18,9 @@
  * - the separate windows — quick capture (the draft and a `note` target), the
  *   voice pill and the print window — with the `[mock-shell]` commands each
  *   asked for;
+ * - the places story 124.3 made fillable (`slotsPass`, `PASSES=slots` alone):
+ *   Export… on a file panel, a note beside it, a task run in a panel, Attach
+ *   to note and its dialog;
  * - and the time from navigation to the shell's first paint (NFR-E124-4).
  *
  * Same rig as `measure-files.ts`: the real app over `dev/mock-shell.ts`,
@@ -50,6 +53,8 @@ const OUT = process.env.OUT ?? "/tmp/measure-shell";
 /** 2026-01-01T00:00:00Z: every clock the page reads says this. */
 const PINNED_NOW = 1_767_225_600_000;
 const SETTLE_MS = 600;
+/** `PASSES=slots,windows` records only those passes; every pass by default. */
+const PASSES = process.env.PASSES?.split(",") ?? null;
 
 interface Target {
   id: string;
@@ -194,6 +199,9 @@ const MEASURE = `(() => {
   add('row', document.querySelectorAll('#sidebar-views button'));
   add('landmark', document.querySelectorAll('main, nav[aria-label], section[aria-label], [role=region], [role=dialog], aside[aria-label]'));
   add('strip', document.querySelectorAll('[aria-label="Open panels"]'));
+  // Every control a panel or a pane header carries (124.3): Export, fold and
+  // close on a panel, Attach beside Delete and Refresh in Files' header.
+  add('control', document.querySelectorAll('[aria-label="Open panels"] button, header button'));
   add('settings-category', document.querySelectorAll('[data-settings-category]'));
   add('settings-section', document.querySelectorAll('[data-settings-section]'));
   return out;
@@ -453,6 +461,138 @@ async function windowsPass(rig: Rig, rec: Recording) {
   }
 }
 
+/**
+ * The places 124.3 made fillable, walked as a person walks them at 1280×800
+ * (124.3-AC8), in one document from a fresh cookie jar (the panel list and
+ * the tree's expansion live in cookies): a PDF opened from Files (Export… in
+ * the file panel's own row), a note beside it (its editor owning the row),
+ * Sessions and back, a task run opened in a panel, two files selected with a
+ * vault open (Attach to note), and its dialog.
+ */
+async function slotsPass(rig: Rig, rec: Recording) {
+  const s = rig.session;
+  const step = async (what: string, expression: string) => {
+    try {
+      await s.evaluate(`(() => { ${expression}; })()`);
+    } catch (cause) {
+      throw new Error(`the slots scenario could not ${what}: ${String(cause)}`);
+    }
+    await rig.settle();
+  };
+  const row = (name: string) =>
+    `[...document.querySelectorAll('[role=treeitem]')].find((t) => t.getAttribute('aria-label') === ${JSON.stringify(name)})`;
+  const until = async (what: string, expression: string) => waitFor(s, what, expression);
+  const nav = (name: string) => rig.click("#sidebar-views", name);
+
+  await s.send("Network.clearBrowserCookies");
+  await rig.viewport(1280, 800, false);
+  await rig.open("/", DESKTOP_READY);
+
+  await nav("Files");
+  await until("the tgdrive row", row("tgdrive"));
+  await step("expand tgdrive", `${row("tgdrive")}.querySelector('button').click()`);
+  await until("the drive's rows", row("00-inbox"));
+  for (let tries = 0; tries < 40; tries += 1) {
+    if (await s.evaluate<boolean>(`Boolean(${row("deck-v10-complete.pdf")})`)) {
+      break;
+    }
+    await s.evaluate(`(() => {
+      let box = document.querySelector('[role=tree]');
+      while (box && box.scrollHeight <= box.clientHeight) box = box.parentElement;
+      if (box) box.scrollTop += 120;
+    })()`);
+    await sleep(150);
+  }
+  // Presses as real input at the element's centre, so a double click's first
+  // click is the browser's own (a single click only previews, and a previewed
+  // panel is what the next single click replaces), and a press moves focus as
+  // a pointer does (a modal opened with focus left outside it closes).
+  const press = async (what: string, element: string, clicks: 1 | 2) => {
+    const at = await s.evaluate<[number, number] | null>(`(() => {
+      const el = ${element};
+      if (!el) return null;
+      el.scrollIntoView({ block: "nearest" });
+      const r = el.getBoundingClientRect();
+      return [r.x + r.width / 2, r.y + r.height / 2];
+    })()`);
+    if (at === null) {
+      throw new Error(`the slots scenario found nothing to ${what}`);
+    }
+    const [x, y] = at;
+    // No hover first: a note row's hover hint answers a resting pointer.
+    for (let clickCount = 1; clickCount <= clicks; clickCount += 1) {
+      for (const type of ["mousePressed", "mouseReleased"]) {
+        await s.send("Input.dispatchMouseEvent", { type, x, y, button: "left", clickCount });
+      }
+    }
+    await rig.settle();
+  };
+  // On the file's name: a press on one of the row's own buttons opens nothing.
+  await press(
+    "open the PDF",
+    `[...${row("deck-v10-complete.pdf")}.querySelectorAll('span')].find((e) => e.textContent.trim() === 'deck-v10-complete.pdf' && e.children.length === 0)`,
+    2,
+  );
+  await until(
+    "the PDF's panel",
+    `document.querySelector('[aria-label="Open panels"] button[aria-label="Export…"]')`,
+  );
+  rec.states["slots-1-file-panel"] = await rig.record("slots-1-file-panel");
+
+  await nav("Notes");
+  await until("the note list", `document.querySelector('[aria-label="Notes"] li button')`);
+  // Dispatched rather than pressed: the note row answers a real pointer with
+  // its hover hint. The PDF is pinned now, so the double click's first click
+  // displaces it and the double click puts it back with the note beside it.
+  await step(
+    "open a note beside the PDF",
+    `const note = document.querySelector('[aria-label="Notes"] li button');
+     note.dispatchEvent(new MouseEvent('click', { bubbles: true, detail: 1 }));
+     note.dispatchEvent(new MouseEvent('click', { bubbles: true, detail: 2 }));
+     note.dispatchEvent(new MouseEvent('dblclick', { bubbles: true, detail: 2 }))`,
+  );
+  await nav("Files");
+  await until(
+    "two panels",
+    `document.querySelectorAll('[aria-label="Open panels"] > section').length === 2`,
+  );
+  rec.states["slots-2-note-beside"] = await rig.record("slots-2-note-beside");
+
+  await nav("Sessions");
+  rec.states["slots-3-sessions"] = await rig.record("slots-3-sessions");
+  await nav("Files");
+  rec.states["slots-4-files-again"] = await rig.record("slots-4-files-again");
+
+  await nav("Tasks");
+  await rig.click("main, body", "Runs: nightly backup of the photos");
+  await until("a run row", `document.querySelector('[data-testid="task-run"] button')`);
+  await step("open a run", `document.querySelector('[data-testid="task-run"] button').click()`);
+  await until("the run's panel", `document.querySelector('[aria-label="Open panels"] h2')`);
+  rec.states["slots-5-run-panel"] = await rig.record("slots-5-run-panel");
+
+  await nav("Files");
+  await until("the README row", row("README.md"));
+  await step(
+    "select two files",
+    `${row("README.md")}.dispatchEvent(new MouseEvent('click', { bubbles: true, ctrlKey: true, metaKey: true }));
+     ${row("AGENTS.md")}.dispatchEvent(new MouseEvent('click', { bubbles: true, ctrlKey: true, metaKey: true }))`,
+  );
+  await until(
+    "Attach to note",
+    `document.querySelector('header button[aria-label="Attach to note"]')`,
+  );
+  rec.states["slots-6-selection"] = await rig.record("slots-6-selection");
+
+  await step(
+    "press Attach to note",
+    `const attach = document.querySelector('header button[aria-label="Attach to note"]');
+     attach.focus();
+     attach.click()`,
+  );
+  await until("the dialog", `document.querySelector('[role="dialog"]')`);
+  rec.states["slots-7-attach-dialog"] = await rig.record("slots-7-attach-dialog");
+}
+
 /** Navigation to the shell's first paint, on the desktop and the phone tier (AC9). */
 async function bootPass(rig: Rig, rec: Recording) {
   for (const [name, path, ready, mobile] of [
@@ -503,14 +643,22 @@ async function record(label: string): Promise<void> {
       boot: {},
     };
     process.stdout.write(`${label} in ${version.Browser} at ${APP_URL}\n`);
-    await desktopPass(rig, rec, 1280, 800);
-    await desktopPass(rig, rec, 1024, 768);
-    await dialogPass(rig, rec);
-    await phonePass(rig, rec, 430, 932);
-    await phonePass(rig, rec, 932, 430);
-    await tabletPass(rig, rec);
-    await windowsPass(rig, rec);
-    await bootPass(rig, rec);
+    const passes: ReadonlyArray<readonly [string, () => Promise<void>]> = [
+      ["desktop", () => desktopPass(rig, rec, 1280, 800)],
+      ["rail", () => desktopPass(rig, rec, 1024, 768)],
+      ["dialog", () => dialogPass(rig, rec)],
+      ["phone", () => phonePass(rig, rec, 430, 932)],
+      ["phone-landscape", () => phonePass(rig, rec, 932, 430)],
+      ["tablet", () => tabletPass(rig, rec)],
+      ["windows", () => windowsPass(rig, rec)],
+      ["slots", () => slotsPass(rig, rec)],
+      ["boot", () => bootPass(rig, rec)],
+    ];
+    for (const [name, pass] of passes) {
+      if (PASSES === null || PASSES.includes(name)) {
+        await pass();
+      }
+    }
     const file = join(OUT, `${label}.json`);
     writeFileSync(file, `${JSON.stringify(rec, null, 2)}\n`);
     process.stdout.write(`wrote ${file}: ${Object.keys(rec.states).length} states\n`);
