@@ -195,6 +195,36 @@ pub fn untrusted_globs(configured: &[String]) -> Vec<String> {
     out
 }
 
+/// Whether the drive-relative path `rel` is outside content under `globs`
+/// (the drive's [`untrusted_globs`]): read as `keeper-ported::okf::matcher`
+/// reads a pattern. `<folder>/**` and `<folder>/` are literal prefixes, so the
+/// folder itself is not inside them; a pattern with no wildcard is the whole
+/// path; one with a wildcard and a `/` is matched against the whole path, one
+/// without a `/` against the file name. A pattern `globset` refuses matches
+/// nothing (the reader refused it already).
+#[must_use]
+pub fn is_untrusted(globs: &[String], rel: &str) -> bool {
+    globs.iter().any(|pattern| {
+        if let Some(prefix) = pattern.strip_suffix("**").filter(|p| p.ends_with('/')) {
+            return rel.starts_with(prefix);
+        }
+        if pattern.ends_with('/') {
+            return rel.starts_with(pattern.as_str());
+        }
+        if !pattern.contains(['*', '?', '[']) {
+            return rel == pattern;
+        }
+        let subject = if pattern.contains('/') {
+            rel
+        } else {
+            rel.rsplit('/').next().unwrap_or(rel)
+        };
+        globset::Glob::new(pattern)
+            .map(|glob| glob.compile_matcher().is_match(subject))
+            .unwrap_or(false)
+    })
+}
+
 fn describe(value: &toml::Value) -> &'static str {
     match value {
         toml::Value::String(_) => "text",

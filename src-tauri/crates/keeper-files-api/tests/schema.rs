@@ -90,6 +90,7 @@ fn files_tables_and_exact_scopes() {
             ("files_reviewer", "reviewer_actor"),
         ),
         ("files_reviews", ("files_page", "page_key")),
+        ("files_facts", ("files_facts", "facts_key")),
     ]);
 
     let actual_files_tables: BTreeSet<&str> = ir
@@ -277,39 +278,66 @@ fn reserved_governance_and_op_columns_present() {
 }
 
 #[test]
-fn deferred_tables_and_facts_scopes_absent() {
+fn facts_table_scope_and_no_trust_mark() {
     let ir = parse_ir();
-    let table_names: BTreeSet<&str> = ir.tables.iter().map(|t| t.name.as_str()).collect();
-    assert!(
-        !table_names.contains("files_facts"),
-        "table 'files_facts' must not exist yet"
-    );
+    let facts = table_by_name(&ir, "files_facts");
+    assert_eq!(facts.primary_key, "id");
+    assert_eq!(facts.scopes.len(), 1);
+    assert_eq!(facts.scopes[0].variable, "files_facts");
+    assert_eq!(facts.scopes[0].column, "facts_key");
+    let cols = column_names(facts);
+    let expected: BTreeSet<&str> = [
+        "id",
+        "domain",
+        "facts_key",
+        "content_id",
+        "extractor",
+        "extractor_version",
+        "media_type",
+        "status",
+        "reason",
+        "facts",
+        "bytes_read",
+        "extracted_at_ms",
+        "job_id",
+    ]
+    .into_iter()
+    .collect();
+    // No trust mark and no entry id: the mark is the entry's, at read (H-11).
+    assert_eq!(cols, expected);
 
-    for table in &ir.tables {
+    // No other table declares the variable, and `files_entries` gained nothing.
+    for table in ir.tables.iter().filter(|t| t.name != "files_facts") {
         for scope in &table.scopes {
-            assert_ne!(
-                scope.variable, "files_facts",
-                "table '{}' must not declare files_facts scope",
-                table.name
-            );
+            assert_ne!(scope.variable, "files_facts", "table '{}'", table.name);
         }
     }
+    assert!(!column_names(table_by_name(&ir, "files_entries")).contains("facts"));
 
-    for sub in &ir.subscriptions {
-        assert!(
-            !sub.name.to_ascii_lowercase().contains("files_facts")
-                && !sub.name.to_ascii_lowercase().contains("filesfacts"),
-            "subscription '{}' must not name files_facts",
-            sub.name
-        );
-        for scope in &sub.scopes {
-            assert_ne!(
-                scope.variable, "files_facts",
-                "subscription '{}' must not use files_facts scope variable",
-                sub.name
-            );
-        }
-    }
+    // One subscription names the variable: `filesFacts`, with it alone.
+    let subs: Vec<(&str, Vec<&str>)> = ir
+        .subscriptions
+        .iter()
+        .filter(|sub| sub.scopes.iter().any(|s| s.variable == "files_facts"))
+        .map(|sub| {
+            (
+                sub.name.as_str(),
+                sub.scopes.iter().map(|s| s.variable.as_str()).collect(),
+            )
+        })
+        .collect();
+    assert_eq!(subs, vec![("filesFacts", vec!["files_facts"])]);
+    let manifest = parse_manifest();
+    let sub = manifest["subscriptions"]
+        .as_array()
+        .expect("manifest.subscriptions")
+        .iter()
+        .find(|entry| entry["name"].as_str() == Some("filesFacts"))
+        .expect("filesFacts subscription");
+    assert_eq!(
+        sub["scopes"],
+        serde_json::json!({ "files_facts": "{factsKey}" })
+    );
 }
 
 #[test]
@@ -393,10 +421,10 @@ fn review_tables_and_exact_scopes() {
     let last = schema_versions
         .last()
         .expect("manifest.schemaVersions non-empty");
-    assert_eq!(last["version"].as_u64(), Some(14), "last schema version");
+    assert_eq!(last["version"].as_u64(), Some(15), "last schema version");
     assert_eq!(
         last["through"].as_str(),
-        Some("0014_files_review"),
+        Some("0015_files_facts"),
         "last schema through"
     );
 }

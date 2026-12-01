@@ -366,6 +366,23 @@ pub(crate) fn failure(code: &str, message: &str) -> Value {
     json!({"ok": false, "code": code, "error": message})
 }
 
+/// A test build's facts overlay (122.6-AC13): the data file at the path in
+/// `KEEPER_FACTS_OVERLAY` is added to the shipped one, so a listing shows a
+/// fixture extractor's facts. Built only with `test-facts-overlay`.
+#[cfg(feature = "test-facts-overlay")]
+fn with_facts_overlay(files: Files) -> Result<Files, Value> {
+    let Some(path) = std::env::var_os("KEEPER_FACTS_OVERLAY") else {
+        return Ok(files);
+    };
+    let text = std::fs::read_to_string(&path)
+        .map_err(|error| failure("facts_overlay", &error.to_string()))?;
+    let catalogue = keeper_files_api::facts::Catalogue::contract()
+        .map_err(|error| failure("facts_overlay", &error.to_string()))?
+        .with_overlay(&text)
+        .map_err(|error| failure("facts_overlay", &error.to_string()))?;
+    Ok(files.with_facts_catalogue(catalogue))
+}
+
 pub(crate) fn files_failure(error: &FilesError) -> Value {
     let code = match error {
         FilesError::PathRefused(_) => "path_refused".to_owned(),
@@ -791,6 +808,8 @@ fn run(args: &Args) -> Value {
             &Layout::under(&args.state),
         )
         .map_err(|e| files_failure(&e))?;
+        #[cfg(feature = "test-facts-overlay")]
+        let files = with_facts_overlay(files)?;
         settle(&source, &files, Duration::from_millis(args.wait_ms));
         let (flushed, flush_error) = match files.flush() {
             Ok(reports) => (reports.iter().map(put_answer).collect::<Vec<_>>(), None),

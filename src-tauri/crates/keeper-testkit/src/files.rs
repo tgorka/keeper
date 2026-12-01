@@ -9,6 +9,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use keeper_accounts_api::Role;
 use keeper_files_api::caller::Caller;
+use keeper_files_api::facts::{
+    self, Attempt, Catalogue, FactsRefusal, FactsRow, FactsState, Recorded,
+};
 use keeper_files_api::refusal::{Code, Refusal};
 use keeper_files_api::rows::{Entry, Event, Head, Op, Proposal, ProposalReviewer, Review};
 use keeper_files_api::rules::{self, evaluate, Accepted, Manifest, Server};
@@ -131,6 +134,32 @@ CREATE TABLE kg_tags (id TEXT PRIMARY KEY, graph TEXT, text TEXT);
 CREATE TABLE kg_node_tags (id TEXT PRIMARY KEY, graph TEXT, node_id TEXT, tag_id TEXT);
 CREATE TABLE kg_file_refs (entry_id TEXT PRIMARY KEY, graph TEXT, node_id TEXT, node_kind TEXT)";
 
+/// `files_facts` (story 122.6) as a device replicates it.
+const CREATE_FILES_FACTS: &str = "
+CREATE TABLE files_facts (
+    id TEXT PRIMARY KEY,
+    domain TEXT,
+    facts_key TEXT,
+    content_id TEXT,
+    extractor TEXT,
+    extractor_version INTEGER,
+    media_type TEXT,
+    status TEXT,
+    reason TEXT,
+    facts TEXT,
+    bytes_read INTEGER,
+    extracted_at_ms INTEGER,
+    job_id TEXT
+)";
+
+/// The facts half the server holds (122.6): its rows, and the entries a
+/// labelling write marked (120.2's writer, stood in for here).
+#[derive(Default, Clone)]
+struct FactsHalf {
+    rows: BTreeMap<String, FactsRow>,
+    labelled: BTreeSet<String>,
+}
+
 /// The graph half a files listing reads, as the server holds it.
 #[derive(Default, Clone)]
 struct GraphRows {
@@ -236,6 +265,7 @@ fn collect_content_ids(params: &Value) -> Vec<String> {
 pub struct FilesServer {
     state: Mutex<ServerState>,
     graph: Mutex<GraphRows>,
+    facts: Mutex<FactsHalf>,
     next_id: AtomicU64,
 }
 
@@ -257,6 +287,7 @@ impl FilesServer {
                 freshness: None,
             }),
             graph: Mutex::new(GraphRows::default()),
+            facts: Mutex::new(FactsHalf::default()),
             next_id: AtomicU64::new(1),
         })
     }
@@ -289,6 +320,62 @@ impl FilesServer {
         if let Some(node) = graph.nodes.get_mut(node_id) {
             lifecycle.clone_into(&mut node.2);
         }
+    }
+
+    /// `files.record_facts` judged by the contract's reference rule against
+    /// this server's manifest, labelled entries and rows; `current` is the
+    /// attempt the registration point would judge current. An accepted call
+    /// writes and deletes `files_facts` rows only: no event, no head.
+    pub fn record_facts(
+        &self,
+        catalogue: &Catalogue,
+        current: Option<&Attempt>,
+        params: &Value,
+    ) -> Result<Recorded, FactsRefusal> {
+        let mut state = self.lock();
+        let now_ms = state.next_time_ms;
+        state.next_time_ms += RECORDED_AT_STEP_MS;
+        let mut half = self.facts.lock().unwrap_or_else(PoisonError::into_inner);
+        let recorded = facts::record(
+            catalogue,
+            &FactsState {
+                manifest: &state.manifest,
+                labelled: &half.labelled,
+                rows: &half.rows,
+            },
+            current,
+            params,
+            now_ms,
+        )?;
+        for id in &recorded.deletes {
+            half.rows.remove(id);
+        }
+        for row in &recorded.writes {
+            half.rows.insert(row.id.clone(), row.clone());
+        }
+        Ok(recorded)
+    }
+
+    /// Label entry `entry_id` (its `sources` set), deleting its content's
+    /// facts in the same step: the stand-in for 120.2's labelling writer
+    /// (122.6-AC7 (a)).
+    pub fn label_entry(&self, entry_id: &str) {
+        let content = self.entry(entry_id).and_then(|entry| entry.content_id);
+        let mut half = self.facts.lock().unwrap_or_else(PoisonError::into_inner);
+        half.labelled.insert(entry_id.to_owned());
+        if let Some(content) = content {
+            half.rows.retain(|_, row| row.content_id != content);
+        }
+    }
+
+    /// Every `files_facts` row the server holds, by id.
+    #[must_use]
+    pub fn facts_rows(&self) -> BTreeMap<String, FactsRow> {
+        self.facts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .rows
+            .clone()
     }
 
     fn graph_rows(&self) -> GraphRows {
@@ -914,6 +1001,36 @@ impl FilesServer {
     }
 }
 
+/// Replace the replica's `files_facts` rows with the server's rows whose
+/// `facts_key` a held `files_facts` unit names (122.6).
+fn replicate_facts(db: &rusqlite::Connection, keys: &BTreeSet<String>, rows: &[FactsRow]) {
+    db.execute_batch("DELETE FROM files_facts;")
+        .expect("clear files_facts");
+    for row in rows.iter().filter(|row| keys.contains(&row.facts_key)) {
+        db.execute(
+            "INSERT INTO files_facts (id, domain, facts_key, content_id, extractor, \
+             extractor_version, media_type, status, reason, facts, bytes_read, extracted_at_ms, \
+             job_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            rusqlite::params![
+                row.id,
+                row.domain,
+                row.facts_key,
+                row.content_id,
+                row.extractor,
+                row.extractor_version,
+                row.media_type,
+                enum_word(row.status),
+                row.reason.map(enum_word),
+                row.facts.as_ref().map(Value::to_string),
+                i64::try_from(row.bytes_read).expect("bytes_read fits i64"),
+                row.extracted_at_ms,
+                row.job_id,
+            ],
+        )
+        .expect("insert files_facts");
+    }
+}
+
 /// Replace the replica's graph rows with the server's when a unit of the
 /// server's `kg_graph` scope is held, else leave none (a profile with no
 /// graph unit holds no graph rows).
@@ -1008,7 +1125,7 @@ impl FilesReplica {
     pub fn with_caller(server: Arc<FilesServer>, caller: Caller, client: &str) -> Arc<Self> {
         let conn = rusqlite::Connection::open_in_memory().expect("open in-memory sqlite");
         conn.execute_batch(&format!(
-            "{CREATE_FILES_ENTRIES};{CREATE_FILES_HEAD};{CREATE_FILES_RECEIPTS};{CREATE_FILES_PROPOSALS};{CREATE_FILES_PROPOSAL_REVIEWERS};{CREATE_GRAPH_TABLES};"
+            "{CREATE_FILES_ENTRIES};{CREATE_FILES_HEAD};{CREATE_FILES_RECEIPTS};{CREATE_FILES_PROPOSALS};{CREATE_FILES_PROPOSAL_REVIEWERS};{CREATE_GRAPH_TABLES};{CREATE_FILES_FACTS};"
         ))
         .expect("create files tables");
         let (state, _) = watch::channel(ReplicaState {
@@ -1150,6 +1267,7 @@ impl FilesReplica {
         let mut proposers = BTreeSet::new();
         let mut reviewers = BTreeSet::new();
         let mut graphs = BTreeSet::new();
+        let mut facts_keys = BTreeSet::new();
         for unit in &units {
             if let Some(drive) = unit.scopes.get("files_drive") {
                 drives.insert(drive.clone());
@@ -1169,6 +1287,9 @@ impl FilesReplica {
             if let Some(graph) = unit.scopes.get("kg_graph") {
                 graphs.insert(graph.clone());
             }
+            if let Some(key) = unit.scopes.get(facts::VARIABLE) {
+                facts_keys.insert(key.clone());
+            }
         }
 
         let snapshot = self
@@ -1185,6 +1306,8 @@ impl FilesReplica {
             &graphs,
             &self.server.graph_rows(),
         );
+        let facts_rows: Vec<FactsRow> = self.server.facts_rows().into_values().collect();
+        replicate_facts(&db, &facts_keys, &facts_rows);
 
         {
             let mut stmt = db

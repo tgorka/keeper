@@ -28,6 +28,9 @@ keeper ships no server URL).
 | `graph-capacity.vectors.json` | the knowledge graph's domain-capacity vectors (*Domain capacity*): event frames with their line lengths and SHA-256 digests, and histories with each step's cumulative creates, review creates, removals and export bytes and the worker's and the consumer's entity counts; hand-written, never generated, and reproduced by every implementation (keeper's in `keeper-graph-protocol` and `keeper-graph` tests, the latter through the real exporter and worker) |
 | `files.vectors.json` | the drive contract's shared vectors (*The drive*): names, folds, media types, git modes, content ids, page keys, locators, default modes, roots, narrower-or-equal, event-row checks, reserved facts and end-to-end command cases, each accepted or refused with a stable code; hand-written, never generated, and reproduced by every implementation (keeper's in `keeper-files-api`) |
 | `files.media-types.json` | the closed extension-to-media-type table (*The drive*, decision 9) both sides read, with `default` (`application/octet-stream`) and `extensions`; hand-written, never generated |
+| `files-facts.json` | the extractors' data file (*What a file says about itself*, story 122.6): per extractor and version its media types by signature, budget family and closed keys with type and bound, the marker, and the bounds (sniff bytes, budgets, time, concurrency, rows a call, text and facts sizes); hand-written, never generated; a version is never edited, only added |
+| `files-facts.vectors.json` | the facts contract's shared vectors: selections, overlays, facts accepted and refused, cut text values, untrusted paths, listing order and `files.record_facts` cases with every refusal code; hand-written, never generated, and reproduced by every implementation (keeper's in `keeper-files-api`) |
+| `files-facts.test-overlay.json` | a test-only overlay of `files-facts.json` adding the fixture extractor `test_text` (122.6-AC13); loaded by tests on both sides, never by a release build |
 | `settings.vectors.json` | the settings contract's shared vectors (*Settings*): record ids and keys, who may write a record, a device record and shared configuration, adoption, the `settings_owner` scope, credential-shaped values, the domain-name check and the blob rule, each accepted or refused with a stable code; hand-written, never generated, and reproduced by every implementation (keeper's in `keeper-settings-api`) |
 | `settings.travel.json` | every settings key's travel class (`every_device`, `this_device`, `never`) and which layer file may set it, generated from the key registry in `keeper-settings-api` (`keys::tests::travel::regenerate`) and pinned by its test |
 | `jobs.vectors.json` | the jobs contract's shared vectors (*Jobs*): envelopes and bound checks accepted or refused with a stable code, and command transitions over a job and its claim, including the attempt cases, a second plan, two fixture kinds and the move of an ended job to its month; hand-written, never generated, and reproduced by every implementation (keeper's in `keeper-jobs-api`, keeper-hq's server tests after 122.2's re-pin) |
@@ -167,6 +170,15 @@ Schema 14 (`0014_files_review`, story 116.6) adds the three drive review tables
 (`files_proposal`, `files_reviewer`). It changes no existing table, column, index or scope variable;
 migrations `0001` through `0013` are unchanged. The server serves earlier schemas beside 14 with
 these three tables omitted.
+
+### Schema 15 release prerequisite
+
+Schema 15 (`0015_files_facts`, story 122.6) adds `files_facts` under a new variable, `files_facts`
+(column `facts_key`), and changes nothing else; migrations `0001` through `0014` are unchanged and
+no column is added to `files_entries`. The server serves earlier schemas beside 15 with the table
+omitted, refuses every raw write of it (service writes included), writes it only through
+`files.record_facts` (*What a file says about itself*), and grants `files_facts` = `<domain>` to a
+person at `reader` or above before a schema-15 keeper asks for that unit.
 
 ## Settings
 
@@ -1742,15 +1754,73 @@ through `files.releases` per caller.
     kinds in one atomic event; `files.put`, `files.move`, `files.delete` and `files.restore` are
     one-operation shorthands. Callers may attach a ULID `change_set_id` to group related changes and
     proposals while each change remains atomic on its own. Vectors: `cases: mixed-change-and-reverse`, `cases: mixed-change-stale-revision-atomic`, `cases: mixed-change-set-id-grouping`.
-18. **Reserved `files_facts` table.** Reserved here, not created until 122.6's contract rung: keyed
-    by `(content_id, extractor, extractor_version)` with primary key `id` =
-    `<content_id>/<extractor>/<extractor_version>`, columns `domain`, `media_type`, `facts` (bounded
-    JSON), `extracted_at_ms` and `job_id`. Its scope variable `files_facts` is granted to people at
-    `reader` or above and to the extraction kind's own tool identity only (no agent instance or
-    other tool), and rows are written only by a command, never a raw sync write. The row carries no
-    trust mark (untrusted-path labelling is applied on read, never stored — one row serves both
-    trusted and untrusted paths). Extraction is modular (J-4): adding an extractor, media type or
-    key is a new version of the extractors' data file, never a migration. Vectors: `facts_reserved: facts-reserved-shared-content-two-paths`.
+18. **`files_facts` (created by 122.6, schema 15).** Keyed by `(content_id, extractor,
+    extractor_version)` with primary key `id` = `<content_id>/<extractor>/<extractor_version>`.
+    The row carries no trust mark (untrusted-path labelling is applied on read, never stored — one
+    row serves both trusted and untrusted paths). Extraction is modular (J-4): adding an extractor,
+    media type or key is a new version of the extractors' data file, never a migration. The rest
+    is *What a file says about itself* below. Vectors: `facts_reserved: facts-reserved-shared-content-two-paths`.
+
+### What a file says about itself
+
+Story 122.6. An image's size and capture time, a recording's length, a PDF's pages, title and
+author: what a file's own bytes say, one derived row per content and extractor version, in no
+ledger. A fact is never an event, never moves a head, never touches a graph table and spends none
+of the graph's budget (G-26); like the notes index it is disposable (D-21).
+
+**The row.** `files_facts`: `id`, `domain`, `facts_key`, `content_id`, `extractor`,
+`extractor_version` (an integer), `media_type` (decided by the file's signature, never its name),
+`status` (`extracted` | `not_extracted`), `reason` (null when `extracted`; `unsupported_type`,
+`byte_budget`, `time_budget` or `unreadable`), `facts` (the closed keys of the extractor's version,
+at most 4 KiB of canonical JSON; null unless `extracted`), `bytes_read`, `extracted_at_ms` and
+`job_id`. `status`, `reason` and `bytes_read` are written only by the command. A content no
+extractor reads gets a **marker**: extractor `sniff` version 1, `not_extracted`,
+`unsupported_type`, its media type kept so a later extractor finds it.
+
+**The scope.** `files_facts` on `facts_key`: `<domain>` for every row a reader may hold,
+`<domain>/none` for a marker. A person at `reader` or above is granted `<domain>` (never `'*'`,
+never from membership alone); the `files.extract` kind's own tool identity both values for a
+domain its ceiling names; no agent instance or other tool either value, and the service client's
+`'*'` grant holds neither. keeper on macOS and Linux and `keeper-cli` subscribe `<domain>` for each
+domain whose drives they list; the phone does not, and no device subscribes `<domain>/none` (M-12).
+
+**The data file.** `files-facts.json` names per extractor and version its media types, its budget
+family and its keys with type (`integer` with `min`/`max`, `text`, `boolean`) and bound. A text
+value is at most 256 bytes, or cut at a character boundary at most 256 bytes long and written
+`{"text": …, "cut": true}`. The first key set: `image` (`width`, `height`, `orientation`,
+`captured_at` as written, `camera_make`, `camera_model`), `audio` (`duration_ms`, `container`,
+`codec`, `sample_rate_hz`, `channels`), `video` (`duration_ms`, `container`, `width`, `height`,
+`video_codec`, `audio_codec`, `captured_at`), `pdf` (`page_count`, `title`, `author`,
+`created_at`, `pdf_version`, `encrypted`). No key holds a location. Adding an extractor: (1) an
+entry with vectors in a keeper contract rung, (2) a module behind keeper-hq's extractor interface,
+(3) a re-pin, (4) `files.extract` with `extractor: <name>`, or the next ordinary pass. A reader
+skips an extractor or version it does not know, and fails nothing.
+
+**`files.record_facts`.** The envelope is the files commands' with `context_id`, `approval_id` and
+`job` null; the payload `{job_id, attempt_id, upserts: [{content_id, extractor,
+extractor_version, media_type, status, reason?, facts?, bytes_read}…], deletes: [<id>…]}`, at most
+100 rows. `facts::record` in `keeper-files-api` is the reference rule, in this order: `version` ≠ 1
+→ `unsupported_version`; a non-null `context_id`, `approval_id` or `job` → `reserved_field`; a
+malformed payload → `invalid_change`; not the current attempt of a `files.extract` job of this
+domain → `stale_attempt` (keeper-hq: `hq.job.stale_attempt`); no row → `invalid_change`, past 100
+→ `change_limit`; an upsert whose extractor, version, media type, status, reason or facts its data
+file entry does not admit → `invalid_change` with `{row, reason, key?}`; a content no live entry of
+the domain holds → `content_absent`; a content any live labelled entry holds (its `sources` set,
+H-11) → `labelled`; a content a newer version of the same extractor holds → `conflict`; a delete of
+a row whose content a live unlabelled entry still holds → `invalid_change`. Accepted, it writes each
+upsert (one identical to its stored row is not written again, so `extracted_at_ms` stays), deletes
+in the same transaction the content's marker and the same extractor's older versions (J-9) and the
+named deletes, and writes its receipt: no `files_events`, no `files_event_ops`, no head, no graph
+table. A raw `files_facts` row write is refused from every caller. Labelling an entry deletes its
+content's facts in the labelling transaction (120.2's writer).
+
+**A listing.** `keeper-files` joins a folder's entries to the replica's `files_facts` rows of
+`<domain>` by content id: `extracted` rows of a known extractor and version, each extractor's
+highest version first. Each entry's facts are marked `outside_content` by its own path against the
+drive's untrusted globs (`_drive.toml`'s `[integrity]` with `DEFAULT_UNTRUSTED`, read from the
+device's cache when held), so one row is outside content under `00-inbox/` and not under
+`10-notes/`. `keeper-cli files ls --json` shows it as each entry's `facts`:
+`{"outside_content", "sets": [{"extractor", "version", "values"}…]}`.
 
 ## Objects in parts
 

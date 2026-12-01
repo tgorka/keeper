@@ -23,7 +23,8 @@
     { "version": 11, "through": "0011_settings" },
     { "version": 12, "through": "0012_jobs" },
     { "version": 13, "through": "0013_knowledge_graph_file_refs" },
-    { "version": 14, "through": "0014_files_review" }
+    { "version": 14, "through": "0014_files_review" },
+    { "version": 15, "through": "0015_files_facts" }
   ],
   "tables": [
     { "name": "actors", "scopes": ["dir:{dir}"] },
@@ -160,6 +161,10 @@
     {
       "name": "job_capabilities",
       "scopes": [{ "pattern": "jobs_nodes:{jobs_nodes}", "column": "domain" }]
+    },
+    {
+      "name": "files_facts",
+      "scopes": [{ "pattern": "files_facts:{files_facts}", "column": "facts_key" }]
     }
   ],
   "subscriptions": [
@@ -185,6 +190,7 @@
     { "name": "filesReviewer", "scopes": { "files_reviewer": "{actorId}" } },
     { "name": "settingsOwn", "scopes": { "settings_owner": "{actorId}" } },
     { "name": "jobsPage", "scopes": { "jobs_page": "{pageKey}" } },
-    { "name": "jobsNodes", "scopes": { "jobs_nodes": "{database}" } }
+    { "name": "jobsNodes", "scopes": { "jobs_nodes": "{database}" } },
+    { "name": "filesFacts", "scopes": { "files_facts": "{factsKey}" } }
   ]
 }
