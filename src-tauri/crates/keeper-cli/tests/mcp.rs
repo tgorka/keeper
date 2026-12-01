@@ -947,6 +947,27 @@ async fn b2_a_search_page() {
     door.close().await;
 }
 
+/// 123.7-AC5 (accounts): `search_operations` finds the accounts module's
+/// operation, a read, through the same door whose tool list did not grow.
+#[tokio::test(flavor = "multi_thread")]
+async fn search_finds_the_accounts_module() {
+    let serve = Serve::start("refuse");
+    let door = McpDoor::start(serve.path(), Mode::Discover).await;
+    let page = structured(
+        &door
+            .call("search_operations", json!({"query": "accounts domains"}))
+            .await,
+    );
+    let found: Vec<(&str, &str)> = page["operations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|op| (op["id"].as_str().unwrap(), op["effect"].as_str().unwrap()))
+        .collect();
+    assert!(found.contains(&("accounts.domains", "read")), "{found:?}");
+    door.close().await;
+}
+
 /// B3's ceiling for every operation but those below.
 const B3: usize = 6_000;
 
