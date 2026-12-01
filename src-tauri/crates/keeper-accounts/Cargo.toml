@@ -19,6 +19,14 @@ keeper-ports = { path = "../keeper-ports" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 ts-rs = { workspace = true }
+# The module's handlers (story 123.7): only the `module` feature, which turns
+# the contract's catalogue on, links keeper's runtime contract.
+keeper-runtime-api = { path = "../keeper-runtime-api", optional = true }
+
+[features]
+# The accounts module of keeper's runtime: `accounts.domains` bound to the
+# kept view. Off by default; a composition root (keeper-cli, the shell) turns it on.
+module = ["keeper-accounts-api/catalogue", "dep:keeper-runtime-api"]
 
 [dev-dependencies]
 keeper-testkit = { path = "../keeper-testkit" }

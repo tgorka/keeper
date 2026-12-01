@@ -3,6 +3,13 @@
 # snapshot entry; the check prints the expected digest for every unclassified change.
 
 [[classified]]
+id = "accounts.domains"
+change = "added"
+reviewer = "123.7 accounts rung, Opus 5.5 implementer; the audit lane's review against the built code is owed (DR-9 a)"
+reason = "read: the kept view of the person's domains (114.5), no server contacted; a wire caller names one listed domain at /target and gets that domain alone, no left domain; proposal \"none\", wire_forbid []"
+sha256 = "f1198e5a737d8d63949f82880cb65e0ea9ed114d55a68ac8b7e7ae6d1d42401c"
+
+[[classified]]
 id = "app.capabilities"
 change = "added"
 reviewer = "123.2 rung review, Opus 5.5, keeper#651 @3586973c"

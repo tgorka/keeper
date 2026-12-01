@@ -6,10 +6,6 @@
 # [[covered]]   crate = "<contract crate>"   by = "<a crate that has the catalogue>"
 
 [[pending]]
-crate = "keeper-accounts-api"
-rung = "123.7 accounts (after 114.5)"
-
-[[pending]]
 crate = "keeper-files-api"
 rung = "123.7 files-read (after 116.4) and files-propose (after 116.6)"
 

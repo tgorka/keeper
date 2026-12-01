@@ -164,7 +164,7 @@ async fn serve(args: Args, writes: WriteMode, lock: Arc<DataLock>, printer: &Pri
         Arc::new(system_now_ms),
     );
     let config = crate::graph::serve_config(&args.state);
-    let runtime = match crate::compose::build(config, bindings) {
+    let runtime = match crate::compose::build(config, Some(&args.url), bindings) {
         Ok((runtime, _)) => runtime,
         Err(error) => {
             let answer =

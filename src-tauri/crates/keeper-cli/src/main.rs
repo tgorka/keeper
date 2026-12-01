@@ -3,12 +3,13 @@
 //! agent who drives keeper on a server, from a script or from a test. Its
 //! first module is `graph` (`keeper-cli graph <verb>`): a person's device's
 //! graph against a real keeper-hq. Since story 123.2 the binary composes
-//! keeper's runtime with the `app` and `graph` modules ([`compose`]) and
-//! every graph verb reaches its operation through the runtime's dispatcher.
+//! keeper's runtime with its modules ([`compose`]: `app`, `graph` and, since
+//! story 123.7, `accounts`) and every generated verb reaches its operation
+//! through the runtime's dispatcher.
 //!
 //! # One command line over the list (story 123.5, MA/AD-7)
 //!
-//! Every verb but the hand-written `files`, `accounts`, `jobs`, `serve`, `mcp` and
+//! Every verb but the hand-written `files`, `jobs`, `serve`, `mcp` and
 //! `debug` is generated from the catalogue ([`grammar`]); `describe [words…]`
 //! lists the operations. The mode ([`modes`]): connected to the listener of
 //! `--state`'s (else the app's) data directory, a thin client of its list
@@ -85,9 +86,6 @@ mod cli {
     pub enum Fixed {
         /// A domain's drives: list, fetch on demand, put.
         Files(super::files::Args),
-        /// The person's domains, as a device last showed them.
-        #[command(subcommand)]
-        Accounts(super::accounts::Args),
         /// The jobs of the domains you hold: list, show, submit, cancel.
         Jobs(super::jobs::Args),
         /// Serve keeper's local socket on this state until Ctrl-C.
@@ -101,7 +99,7 @@ mod cli {
     }
 
     /// Their names: an invocation naming one never dials.
-    pub const FIXED: &[&str] = &["files", "accounts", "jobs", "serve", "mcp", "debug"];
+    pub const FIXED: &[&str] = &["files", "jobs", "serve", "mcp", "debug"];
 }
 
 /// The whole command tree over `verbs`: the hand-written commands,
@@ -196,10 +194,14 @@ impl Scan {
             let text = arg.to_string_lossy();
             match text.as_ref() {
                 "--json" => scan.json = true,
-                "--state" => scan.state = words.next().map(std::path::PathBuf::from),
+                // `--data-dir`: 114.5's name for it, on `accounts domains`.
+                "--state" | "--data-dir" => {
+                    scan.state = words.next().map(std::path::PathBuf::from);
+                }
                 "-h" | "--help" | "-V" | "--version" => scan.help = true,
-                t if t.starts_with("--state=") => {
-                    scan.state = Some(std::path::PathBuf::from(&t["--state=".len()..]));
+                t if t.starts_with("--state=") || t.starts_with("--data-dir=") => {
+                    let value = t.split_once('=').map_or("", |(_, v)| v);
+                    scan.state = Some(std::path::PathBuf::from(value));
                 }
                 t if !t.starts_with('-') && scan.first.is_none() => {
                     scan.first = Some(t.to_owned());
@@ -234,7 +236,6 @@ fn fixed(args: &[std::ffi::OsString], printer: &output::Printer) -> u8 {
     };
     match command {
         cli::Fixed::Files(args) => files::main(args, printer),
-        cli::Fixed::Accounts(args) => accounts::main(args, printer),
         cli::Fixed::Jobs(args) => jobs::main(args, printer),
         cli::Fixed::Serve(args) => serve::main(args, printer),
         cli::Fixed::Mcp(args) => mcp::main(args),
@@ -347,7 +348,7 @@ async fn local(
             .map(std::path::PathBuf::from),
         macos_evidence: vm.get_flag(grammar::MACOS_EVIDENCE),
     };
-    if verb.domain.is_some() && !local.addresses_a_domain() {
+    if verb.domain_required() && !local.addresses_a_domain() {
         return usage_text(
             printer,
             &format!(

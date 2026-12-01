@@ -1,0 +1,248 @@
+//! The view a device keeps beside its replicas, and the rule that reads a
+//! domain's kind from it (story 123.7, rung `accounts`; A-9, A-22 d).
+//!
+//! keeper-core's `hq::databases::domains_file` keeps [`DomainsVm`] as
+//! `hq/servers/<server>/domains.json` under the data directory, the layout of
+//! the server's replicas. `keeper-cli accounts domains` and the accounts
+//! module read it as it was last written, without contacting any server.
+//!
+//! **Which domains a person may list on keeper's socket** ([`listable`]): no
+//! role reaches a device (F16), so from this rung on a domain may be listed
+//! only if it is the person's own personal domain, read from its kind. A
+//! `group` domain and the `general` domain are not listable, even by their
+//! owner; a domain this device keeps no kind for is not either.
+
+use std::path::{Path, PathBuf};
+
+use keeper_accounts_api::DomainKind;
+use keeper_ports::server::ServerUrl;
+
+use crate::view::DomainsVm;
+
+/// Where the view for `server` is kept under `data_dir`.
+#[must_use]
+pub fn kept_view_path(data_dir: &Path, server: &ServerUrl) -> PathBuf {
+    data_dir
+        .join("hq")
+        .join("servers")
+        .join(server.dir_name())
+        .join("domains.json")
+}
+
+/// Why the kept view could not be read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeptViewError {
+    /// The address is not one keeper contacts.
+    InvalidServer(String),
+    /// The device keeps no view for that server: never paired with it, or it
+    /// never answered.
+    Absent { server: String, path: PathBuf },
+    /// The kept view cannot be read.
+    Unreadable { path: PathBuf, detail: String },
+}
+
+impl KeptViewError {
+    /// A stable reason, for an operation's error.
+    #[must_use]
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::InvalidServer(_) => "invalid_server",
+            Self::Absent { .. } => "no_view",
+            Self::Unreadable { .. } => "view_unreadable",
+        }
+    }
+}
+
+impl std::fmt::Display for KeptViewError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidServer(url) => {
+                write!(f, "{url:?} is not an agents server address keeper contacts")
+            }
+            Self::Absent { server, path } => write!(
+                f,
+                "this device keeps no domains for {server} ({})",
+                path.display()
+            ),
+            Self::Unreadable { path, detail } => write!(f, "{}: {detail}", path.display()),
+        }
+    }
+}
+
+impl std::error::Error for KeptViewError {}
+
+/// Read the view kept under `data_dir` for the server at `url`, as it is.
+///
+/// # Errors
+///
+/// [`KeptViewError`]: the address, an absent view, or an unreadable one.
+pub fn read_kept_view(data_dir: &Path, url: &str) -> Result<DomainsVm, KeptViewError> {
+    let server = match ServerUrl::parse(url) {
+        Ok(Some(server)) => server,
+        Ok(None) | Err(_) => return Err(KeptViewError::InvalidServer(url.to_owned())),
+    };
+    let path = kept_view_path(data_dir, &server);
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(KeptViewError::Absent {
+                server: server.as_str().to_owned(),
+                path,
+            })
+        }
+        Err(error) => {
+            return Err(KeptViewError::Unreadable {
+                path,
+                detail: error.to_string(),
+            })
+        }
+    };
+    serde_json::from_slice(&bytes).map_err(|error| KeptViewError::Unreadable {
+        path,
+        detail: error.to_string(),
+    })
+}
+
+/// Why a domain may not be listed on keeper's socket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotListable {
+    /// This device keeps no kind for it.
+    KindUnknown,
+    /// A group's domain.
+    Group,
+    /// The organisation's general domain.
+    General,
+}
+
+impl NotListable {
+    /// The sentence Settings shows beside the domain.
+    #[must_use]
+    pub fn sentence(self) -> &'static str {
+        match self {
+            Self::KindUnknown => "this device does not know this domain's kind yet",
+            Self::Group => "a group's domain cannot be listed; only your own personal domain can",
+            Self::General => {
+                "the organisation's general domain cannot be listed; only your own personal \
+                 domain can"
+            }
+        }
+    }
+
+    /// A stable code.
+    #[must_use]
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::KindUnknown => "kind_unknown",
+            Self::Group => "group_domain",
+            Self::General => "general_domain",
+        }
+    }
+}
+
+/// Whether `domain` may be listed: it is in `view` and its kind is
+/// `personal`. Whether its directory names this device's person is the
+/// replica's half of the rule, checked beside this one.
+///
+/// # Errors
+///
+/// [`NotListable`]: the kind is not known here, or not `personal`.
+pub fn listable(view: &DomainsVm, domain: &str) -> Result<(), NotListable> {
+    match view
+        .domains
+        .iter()
+        .find(|d| d.name == domain)
+        .map(|d| d.kind)
+    {
+        None => Err(NotListable::KindUnknown),
+        Some(DomainKind::Personal) => Ok(()),
+        Some(DomainKind::Group) => Err(NotListable::Group),
+        Some(DomainKind::General) => Err(NotListable::General),
+    }
+}
+
+/// [`listable`] over the view kept now under `data_dir` for `server`: read at
+/// every call, so a domain that stopped being eligible stops at the next one.
+///
+/// # Errors
+///
+/// The sentence of the [`NotListable`] reason; a view that cannot be read
+/// knows no kind.
+pub fn listable_now(data_dir: &Path, server: &str, domain: &str) -> Result<(), String> {
+    let view = read_kept_view(data_dir, server)
+        .map_err(|_| NotListable::KindUnknown.sentence().to_owned())?;
+    listable(&view, domain).map_err(|why| why.sentence().to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use keeper_accounts_api::discovery::DomainEntry;
+
+    fn entry(name: &str, kind: DomainKind) -> DomainEntry {
+        DomainEntry {
+            name: name.to_owned(),
+            mount: format!("/{name}"),
+            kind,
+            display_name: name.to_owned(),
+            replaced_repository: None,
+            graph_root: None,
+            files_writes: None,
+            store: None,
+        }
+    }
+
+    /// 123.7-AC7 (accounts): for tgorka, tgdrive (personal) is listable;
+    /// neuradrive (group) and makidrive (general) are not, each with its
+    /// reason; a domain the view does not hold has no kind here.
+    #[test]
+    fn only_the_person_s_own_personal_domain_is_listable() {
+        let mut view = DomainsVm::default();
+        view.discovered(
+            &[
+                entry("tgdrive", DomainKind::Personal),
+                entry("neuradrive", DomainKind::Group),
+                entry("makidrive", DomainKind::General),
+            ],
+            1,
+        );
+        assert_eq!(listable(&view, "tgdrive"), Ok(()));
+        assert_eq!(listable(&view, "neuradrive"), Err(NotListable::Group));
+        assert_eq!(listable(&view, "makidrive"), Err(NotListable::General));
+        assert_eq!(listable(&view, "other"), Err(NotListable::KindUnknown));
+        let sentences = [
+            NotListable::Group.sentence(),
+            NotListable::General.sentence(),
+            NotListable::KindUnknown.sentence(),
+        ];
+        assert!(sentences.iter().all(|s| !s.is_empty()));
+        assert_ne!(sentences[0], sentences[1]);
+    }
+
+    /// The kept view is read at every call: a domain whose kind changed in the
+    /// kept view stops being listable at the next read, and a server with no
+    /// view lists nothing.
+    #[test]
+    fn the_kept_view_decides_at_every_call() {
+        let dir = std::env::temp_dir().join(format!("keeper-accounts-kept-{}", std::process::id()));
+        let url = "https://hq.example.org";
+        assert!(listable_now(&dir, url, "tgdrive").is_err());
+        let server = ServerUrl::parse(url).ok().flatten().expect("an address");
+        let path = kept_view_path(&dir, &server);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        let mut view = DomainsVm::default();
+        view.discovered(&[entry("tgdrive", DomainKind::Personal)], 1);
+        std::fs::write(&path, serde_json::to_vec(&view).expect("json")).expect("keep");
+        assert_eq!(listable_now(&dir, url, "tgdrive"), Ok(()));
+        view.discovered(&[entry("tgdrive", DomainKind::Group)], 2);
+        std::fs::write(&path, serde_json::to_vec(&view).expect("json")).expect("keep");
+        assert_eq!(
+            listable_now(&dir, url, "tgdrive"),
+            Err(NotListable::Group.sentence().to_owned())
+        );
+        assert_eq!(
+            read_kept_view(&dir, "not a url").map(|_| ()),
+            Err(KeptViewError::InvalidServer("not a url".to_owned()))
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

@@ -259,9 +259,12 @@ pub fn main(args: Args, printer: &Printer) -> u8 {
                         source: Ok(source.clone()),
                     })
                     .collect();
-                let (runtime, _) =
-                    crate::compose::build(crate::graph::serve_config(&data_dir), bindings)
-                        .map_err(|error| error.to_string())?;
+                let (runtime, _) = crate::compose::build(
+                    crate::graph::serve_config(&data_dir),
+                    Some(LOCAL_SERVER),
+                    bindings,
+                )
+                .map_err(|error| error.to_string())?;
                 Ok(Arc::new(runtime.wire_dispatcher(Arc::new(host))) as Arc<dyn Dispatch>)
             };
 

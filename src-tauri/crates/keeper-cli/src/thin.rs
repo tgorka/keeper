@@ -274,11 +274,7 @@ async fn call(client: Box<Client>, verb: &Verb, vm: &ArgMatches, printer: &Print
 }
 
 fn human(verb: &Verb, answer: &Value) -> String {
-    if verb.module == keeper_graph_api::MODULE {
-        crate::graph::human::sentence(&verb.word, answer)
-    } else {
-        answer.to_string()
-    }
+    crate::graph::answer_sentence(verb, answer)
 }
 
 /// `--follow`: one line per event as it comes. Ctrl-C ends the stream: the

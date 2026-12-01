@@ -25,7 +25,7 @@ url = { workspace = true }
 keeper-paths = { path = "../keeper-paths" }
 keeper-core = { path = "../keeper-core" }
 # The domains view model `hq_domains_subscribe` streams (story 114.5).
-keeper-accounts = { path = "../keeper-accounts" }
+keeper-accounts = { path = "../keeper-accounts", features = ["module"] }
 keeper-replica = { path = "../keeper-replica" }
 # A fenced drive's read-only root (118.4): listings, the cache, the
 # `keeper-hq-file://` scheme — on every target, the phone's pane included.

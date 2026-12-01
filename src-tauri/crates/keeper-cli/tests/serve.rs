@@ -358,7 +358,12 @@ async fn ac6_serve_follows_the_wire_rule() {
         "app.modules".to_owned(),
         "app.version".to_owned(),
     ];
-    for spec in keeper_graph_api::OPERATIONS {
+    // 123.7-AC4: the accounts module's read follows the same rule as the
+    // graph's: an unlisted domain is the bytes of an unknown id.
+    for spec in keeper_graph_api::OPERATIONS
+        .iter()
+        .chain(keeper_accounts_api::catalogue::OPERATIONS)
+    {
         let answer = client
             .call(spec.id, target.clone(), Default::default())
             .await;

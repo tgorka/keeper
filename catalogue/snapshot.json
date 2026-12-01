@@ -5,6 +5,258 @@
       "cli": {
         "positional": [],
         "words": [
+          "accounts",
+          "domains"
+        ]
+      },
+      "concise": [],
+      "effect": "read",
+      "id": "accounts.domains",
+      "input": {
+        "$defs": {
+          "DomainTarget": {
+            "additionalProperties": false,
+            "description": "`(server, domain)`: the one domain a caller asks about (SR-7).",
+            "properties": {
+              "domain": {
+                "description": "The domain's name.",
+                "type": "string"
+              },
+              "server": {
+                "description": "The agents server's base URL, as the device was paired with it.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`accounts.domains`' input.",
+        "properties": {
+          "target": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/DomainTarget"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "One domain only. A caller on keeper's socket always names it (the\ndomains it may read are the ones the person listed); from inside\nkeeper, none answers every domain of the device's server."
+          }
+        },
+        "title": "DomainsInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "query",
+      "output": {
+        "$defs": {
+          "DomainAnswer": {
+            "additionalProperties": false,
+            "description": "One domain the device opens.",
+            "properties": {
+              "displayName": {
+                "type": "string"
+              },
+              "filesWrites": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/FilesWrites"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "graphRoot": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "kind": {
+                "$ref": "#/$defs/DomainKind"
+              },
+              "members": {
+                "description": "`null` until the domain's directory is on this device.",
+                "items": {
+                  "$ref": "#/$defs/DomainMemberAnswer"
+                },
+                "type": [
+                  "array",
+                  "null"
+                ]
+              },
+              "name": {
+                "type": "string"
+              },
+              "replacedRepository": {
+                "description": "The git repository the domain replaces; never a drive already cut over.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "name",
+              "displayName",
+              "kind"
+            ],
+            "type": "object"
+          },
+          "DomainKind": {
+            "description": "What a domain is for: the organisation's one general domain (`makidrive`),\none person's own, or a group's.",
+            "enum": [
+              "general",
+              "personal",
+              "group"
+            ],
+            "type": "string"
+          },
+          "DomainMemberAnswer": {
+            "additionalProperties": false,
+            "description": "One person in a domain, from that domain's own directory.",
+            "properties": {
+              "actorId": {
+                "type": "string"
+              },
+              "me": {
+                "description": "The person using this device.",
+                "type": "boolean"
+              },
+              "name": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "actorId",
+              "name",
+              "me"
+            ],
+            "type": "object"
+          },
+          "DomainsStateAnswer": {
+            "description": "How current the view is.",
+            "enum": [
+              "notConnected",
+              "reading",
+              "current",
+              "offline",
+              "removed"
+            ],
+            "type": "string"
+          },
+          "FilesWrites": {
+            "description": "Whether a domain's files are written through its manifest yet: `shadow`\nwhile git is still the truth, `open` once writes go to the manifest. The\nrecord is the domain's, changed only on the admin path.",
+            "enum": [
+              "shadow",
+              "open"
+            ],
+            "type": "string"
+          },
+          "LeftDomainAnswer": {
+            "additionalProperties": false,
+            "description": "A domain the person left.",
+            "properties": {
+              "displayName": {
+                "type": "string"
+              },
+              "graphIntents": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "kept": {
+                "type": "boolean"
+              },
+              "kind": {
+                "$ref": "#/$defs/DomainKind"
+              },
+              "leftAtMs": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "name": {
+                "type": "string"
+              },
+              "unsent": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "name",
+              "displayName",
+              "kind",
+              "unsent",
+              "graphIntents",
+              "kept",
+              "leftAtMs"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`accounts.domains`' answer: the person's domains as the device last showed\nthem (114.5's view model).",
+        "properties": {
+          "domains": {
+            "items": {
+              "$ref": "#/$defs/DomainAnswer"
+            },
+            "type": "array"
+          },
+          "left": {
+            "description": "The domains the person left; none when one domain is asked for.",
+            "items": {
+              "$ref": "#/$defs/LeftDomainAnswer"
+            },
+            "type": "array"
+          },
+          "readAtMs": {
+            "description": "When discovery last answered, in ms since the epoch.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "state": {
+            "$ref": "#/$defs/DomainsStateAnswer"
+          }
+        },
+        "required": [
+          "state",
+          "domains",
+          "left"
+        ],
+        "title": "DomainsAnswer",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": {
+        "domain": "/target"
+      },
+      "summary": "the person's domains as this device last showed them: kind, name, people, the repository each replaces, and the domains left",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false
+    },
+    {
+      "cli": {
+        "positional": [],
+        "words": [
           "app",
           "capabilities"
         ]

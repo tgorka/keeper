@@ -37,7 +37,7 @@ keeper-ports = { path = "../keeper-ports" }
 sha2 = { workspace = true }
 # `accounts domains` (story 114.5): the view model it prints, and the
 # contract's entry types its tests read the vectors with.
-keeper-accounts = { path = "../keeper-accounts" }
+keeper-accounts = { path = "../keeper-accounts", features = ["module"] }
 keeper-accounts-api = { path = "../keeper-accounts-api" }
 keeper-replica = { path = "../keeper-replica" }
 # `files` (stories 116.4, 116.6): drives, ls, get, put; proposals, decisions, reviews, history.

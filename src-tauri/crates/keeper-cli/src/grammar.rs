@@ -169,6 +169,34 @@ impl Verb {
         verb.input = input;
         verb
     }
+
+    /// Whether the verb needs its `(server, domain)` pair: always for a
+    /// payload verb; otherwise unless its schema leaves the pair optional
+    /// (`accounts.domains` answers every domain without one, 123.7).
+    #[must_use]
+    pub fn domain_required(&self) -> bool {
+        let Some(key) = self
+            .domain
+            .as_deref()
+            .and_then(|p| p.strip_prefix('/'))
+            .and_then(|p| p.split('/').next())
+        else {
+            return false;
+        };
+        if self.positional.iter().any(String::is_empty) {
+            return true;
+        }
+        let body = resolve(&self.input, &self.input);
+        let declared = body
+            .get("properties")
+            .and_then(Value::as_object)
+            .is_some_and(|p| p.contains_key(key));
+        let required = body
+            .get("required")
+            .and_then(Value::as_array)
+            .is_some_and(|r| r.iter().any(|k| k == key));
+        !declared || required
+    }
 }
 
 /// A scalar's type, as the schema says it.
@@ -450,10 +478,14 @@ fn module_args(cmd: Command) -> Command {
             .action(ArgAction::Append)
             .help(help)
     };
-    cmd.arg(value(
-        STATE,
-        "A keeper-cli state directory: its listener, else in-process on it",
-    ))
+    cmd.arg(
+        value(
+            STATE,
+            "A keeper-cli state directory: its listener, else in-process on it",
+        )
+        // 114.5's `accounts domains --data-dir` (story 123.7: same arguments).
+        .alias("data-dir"),
+    )
     .arg(value(DEADLINE, "Seconds the call may take"))
     .arg(value(URL, "In-process: keeper-hq's base URL"))
     .arg(many(

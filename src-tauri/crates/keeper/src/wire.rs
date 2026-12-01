@@ -223,9 +223,16 @@ pub(crate) fn compose_runtime(data_dir: &Path) -> Result<Composed, String> {
         worker_sha256: None,
         ledger: None,
     };
+    // Story 123.7: the accounts module reads the view keeper-core keeps under
+    // the data directory for this device's agents server.
+    let accounts = keeper_accounts::module::AccountsConfig {
+        data_dir: data_dir.to_path_buf(),
+        server: Some(server.clone()),
+    };
     let modules: Vec<Arc<dyn Module>> = vec![
         keeper_runtime::app_module(),
         Arc::new(GraphModule::new(config, domains)),
+        Arc::new(keeper_accounts::module::AccountsModule::new(accounts)),
     ];
     let (runtime, local) = Runtime::build(info, modules).map_err(|error| error.to_string())?;
     Ok(Composed {
