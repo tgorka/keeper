@@ -144,6 +144,8 @@ struct Server {
     held: HashSet<String>,
     /// Whether a redaction is refused (403, unrecoverable) or accepted.
     refuse_redactions: bool,
+    /// Whether a redaction's answer waits until released.
+    redactions_held: bool,
 }
 
 type Shared = Arc<(Mutex<Server>, Condvar)>;
@@ -160,8 +162,12 @@ fn answer(shared: &Shared, seen: &Seen) -> Reply {
         return Reply::json(200, &next.to_string());
     }
     if path.contains("/redact/") {
-        let refused = shared.0.lock().expect("server").refuse_redactions;
-        return if refused {
+        let (lock, wake) = &**shared;
+        let mut server = lock.lock().expect("server");
+        while server.redactions_held {
+            server = wake.wait(server).expect("server");
+        }
+        return if server.refuse_redactions {
             Reply::json(403, r#"{"errcode":"M_FORBIDDEN","error":"not yours"}"#)
         } else {
             Reply::json(200, r#"{"event_id":"$redaction:h"}"#)
@@ -273,6 +279,7 @@ impl Device {
                 pages,
                 held: HashSet::new(),
                 refuse_redactions: false,
+                redactions_held: false,
             }),
             Condvar::new(),
         ));
@@ -354,6 +361,12 @@ impl Device {
         self.shared.1.notify_all();
     }
 
+    /// Hold every redaction's answer, or let them through.
+    fn hold_redactions(&self, held: bool) {
+        self.shared.0.lock().expect("server").redactions_held = held;
+        self.shared.1.notify_all();
+    }
+
     /// How often the fill asked for the page at `from`.
     fn asked(&self, from: &str) -> usize {
         self.fake
@@ -394,8 +407,9 @@ impl Device {
 
 impl Drop for Device {
     fn drop(&mut self) {
-        // A held search never outlives its test.
+        // A held search or redaction never outlives its test.
         self.release_search();
+        self.hold_redactions(false);
     }
 }
 
@@ -702,6 +716,27 @@ fn requests_to(device: &Device, segment: &str) -> usize {
         .count()
 }
 
+/// Answer the held deletion of `key` once its stub says it is sending.
+///
+/// matrix-sdk 0.19.1's `RoomSendQueue::redact` wakes the room's sending task
+/// before it broadcasts the deletion's local echo (upstream main still does).
+/// A server that answers inside that gap gets its `SendError` broadcast first;
+/// the timeline cannot place it ("Timeline item not found, can't update send
+/// state") and the stub then stays `Sending` for good. The fake server can
+/// answer inside that gap on a busy runner (keeper CI on macOS; 24 of 100 runs
+/// pinned to one contended CPU). Holding the answer until the local echo is
+/// drawn keeps this test on what it claims, keeper's refused-deletion
+/// handling; the SDK race itself is a product defect, not fixed here.
+async fn answer_once_sending(device: &Device, drawn: &Drawn, key: &str) {
+    use crate::vm::SendState;
+    drawn
+        .until("the deletion sending", |drawn| {
+            redacted(drawn, key) == Some(Some(SendState::Sending))
+        })
+        .await;
+    device.hold_redactions(false);
+}
+
 /// matrix-sdk-ui 0.19 queues a deletion (#6428), and a refused request
 /// holds the room's later sends behind it (#6843). The stub shows a refused
 /// deletion as failed, never as deleted; Cancel restores the message and the
@@ -740,7 +775,9 @@ async fn a_refused_deletion_says_so_and_cancel_or_retry_resolve_it() {
         })
         .expect("my message's key");
 
+    device.hold_redactions(true);
     send::redact(&timeline, &key, None).await.expect("queued");
+    answer_once_sending(&device, &drawn, &key).await;
     drawn
         .until("the refused deletion", |drawn| {
             redacted(drawn, &key) == Some(Some(SendState::Failed))
@@ -770,7 +807,9 @@ async fn a_refused_deletion_says_so_and_cancel_or_retry_resolve_it() {
         })
         .await;
 
+    device.hold_redactions(true);
     send::redact(&timeline, &key, None).await.expect("queued");
+    answer_once_sending(&device, &drawn, &key).await;
     drawn
         .until("refused again", |drawn| {
             redacted(drawn, &key) == Some(Some(SendState::Failed))
@@ -778,7 +817,9 @@ async fn a_refused_deletion_says_so_and_cancel_or_retry_resolve_it() {
         .await;
     let refused = requests_to(&device, "/redact/");
     device.shared.0.lock().expect("server").refuse_redactions = false;
+    device.hold_redactions(true);
     send::retry(&timeline, &key).await.expect("retried");
+    answer_once_sending(&device, &drawn, &key).await;
     drawn
         .until("deleted once the server took it", |drawn| {
             matches!(redacted(drawn, &key), Some(None | Some(SendState::Sent)))
