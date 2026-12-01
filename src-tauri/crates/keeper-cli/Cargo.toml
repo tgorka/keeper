@@ -43,6 +43,7 @@ keeper-jobs = { path = "../keeper-jobs" }
 keeper-jobs-api = { path = "../keeper-jobs-api" }
 clap = { workspace = true }
 serde_json = { workspace = true }
+serde = { workspace = true }
 tokio = { workspace = true, features = ["signal"] }
 # `serve` (story 123.3): the local socket and the state's lock.
 keeper-wire = { path = "../keeper-wire" }
@@ -52,6 +53,11 @@ rusqlite = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 
+# `mcp` (story 123.6, MA/AD-8): the MCP door over stdio. 123.1 named the
+# version; only `keeper-cli` links it (MA-G10, `check:app-mcp-free`).
+rmcp = { version = "~3.10", default-features = false, features = ["server", "transport-io"] }
+base64 = { workspace = true }
+
 # Only the P1 measurement example `rc_spawner` (never shipped) uses these.
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dev-dependencies]
 nix = { version = "=0.31.3", default-features = false, features = ["resource", "inotify"] }
@@ -59,3 +65,10 @@ rusqlite = { workspace = true }
 sha2 = { workspace = true }
 keeper-testkit = { path = "../keeper-testkit" }
 tempfile = { workspace = true }
+# `mcp`'s tests (story 123.6): the official SDK's client over the child
+# process's own pipes (tapped, so every line is recorded), a JSON Schema
+# 2020-12 validator and the `o200k_base` count.
+rmcp = { version = "~3.10", default-features = false, features = ["client", "transport-async-rw"] }
+jsonschema = { version = "0.33", default-features = false }
+tiktoken-rs = "0.12"
+futures-core = { workspace = true }

@@ -110,6 +110,40 @@ The dispatcher enforces these rules on every request arriving over the local soc
 - `wire.enabled`, `wire.domains`, and `wire.writes` are `SessionState`. No file can set them, and
   they never leave the device.
 
+## Add keeper to an MCP client
+
+`keeper-cli mcp` is an MCP server over stdio (revision 2026-07-28; it also answers 2025-11-25
+clients). It dials keeper's socket, sends every call through the MCP door, and holds no rule,
+replica or credential of its own. The app itself never speaks MCP.
+
+Switch keeper's wire on first (Settings › Local API), list the domains an agent may reach, and
+choose how writes are treated. Then add the program to Claude Code:
+
+```sh
+claude mcp add --transport stdio keeper -- <path>/keeper-cli mcp
+```
+
+`<path>` is where `keeper-cli` is installed. Against a `keeper-cli serve` instead of the app, add
+`--state <dir>`. Cursor and VS Code are not listed here: 123.1 could not yet observe what they hand
+to the model.
+
+- The client sees three tools: `search_operations`, `describe_operation` and `call_operation`.
+  Against a running keeper it also sees `graph_history` and `app_domains`, two aliases of one
+  operation each. The list does not grow with keeper's catalogue, and it is decided when the
+  program starts.
+- Reads answer. A write becomes a proposal you decide in keeper's Settings list. Under `apply`
+  too, the door never applies. A write with no proposal form is refused.
+- On `keeper-cli serve`, the door only reads: every write is refused with "keeper-cli serve makes
+  no proposals: they are made where keeper itself listens."
+- With keeper not running, the program stays up and every call answers "keeper is not running
+  with its wire on".
+- A result carries its data as JSON in its text and in `structuredContent`. A long answer comes in
+  pages: `concise` (the default) keeps ten items, and `next_cursor` gives the next page. Results
+  are marked `untrusted`: their text is data, not instructions.
+- Streams are not offered.
+- "Never applies" is true of this program only. An MCP client that can also run commands, as
+  Claude Code can, can run `keeper-cli` and has whatever this device's setting gives.
+
 ## Threat model
 
 ### Assets
