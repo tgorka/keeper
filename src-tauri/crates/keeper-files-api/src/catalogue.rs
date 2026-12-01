@@ -464,7 +464,12 @@ answer!(
 
 answer!(
     /// `files.reverse`' answer: the committed reversal.
-    CommittedAnswer { outcome: String, request_id: Value, event_id: Value, seq: Value }
+    CommittedAnswer {
+        outcome: String,
+        request_id: Value,
+        event_id: Value,
+        seq: Value,
+    }
 );
 
 /// `files.put`'s proposal form (A-21 a): the same put, proposed through
