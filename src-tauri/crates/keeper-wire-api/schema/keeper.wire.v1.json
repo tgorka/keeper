@@ -300,6 +300,17 @@
             "type": "string"
           },
           "output_schema": true,
+          "page": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/OperationPage"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "How a listing pages, for an operation that pages (any detail)."
+          },
           "summary": {
             "type": "string"
           },
@@ -316,6 +327,29 @@
           "kind",
           "effect",
           "summary"
+        ],
+        "type": "object"
+      },
+      "OperationPage": {
+        "description": "How a listing pages: JSON pointers into its input and its output.",
+        "properties": {
+          "cursor": {
+            "description": "The input's cursor.",
+            "type": "string"
+          },
+          "limit": {
+            "description": "The input's page size.",
+            "type": "string"
+          },
+          "next": {
+            "description": "The output's cursor for the next page: none when it is absent,\n`null` or the cursor the page was asked with.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "cursor",
+          "limit",
+          "next"
         ],
         "type": "object"
       }

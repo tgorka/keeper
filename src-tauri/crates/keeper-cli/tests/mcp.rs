@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 
 use keeper_runtime_api::{Door as RtDoor, ErrorCode, Kind, OpError, Reply};
 use keeper_wire::{Dispatch, Hooks, Limits, Server, Stream};
-use keeper_wire_api::{DataLock, Detail, OperationEntry};
+use keeper_wire_api::{DataLock, Detail, OperationEntry, OperationPage};
 use rmcp::model::{
     CallToolRequestParams, CallToolResult, ClientCapabilities, ClientConfig, Implementation,
     ProtocolVersion,
@@ -440,6 +440,8 @@ struct Fixture {
     /// The doors calls came through.
     doors: Mutex<Vec<RtDoor>>,
     barrier: Option<tokio::sync::Barrier>,
+    /// The `limit` of every `graph.history` call, as asked.
+    asked: Mutex<Vec<Option<u64>>>,
 }
 
 const ROWS: usize = 120;
@@ -448,6 +450,31 @@ const BODY_CHARS: usize = 30_000;
 fn body() -> String {
     // Multi-byte characters, so a page must cut on a character boundary.
     "keeper ż🙂 ".repeat(BODY_CHARS / 10)
+}
+
+/// The fixture's retained history: more events than `graph.history`'s
+/// default page of 100, each about a kilobyte.
+const EVENTS: u64 = 120;
+
+/// One page of the fixture's history, as `graph.history` pages: every
+/// event in `(after, scanned_through]`, at most `limit`; a full page ends
+/// at its last event, a short one at the head.
+fn history(after: u64, limit: u64) -> Value {
+    let last = after.saturating_add(limit).min(EVENTS);
+    let events: Vec<Value> = (after + 1..=last)
+        .map(|seq| {
+            json!({
+                "event": {"graph_seq": seq.to_string(), "id": format!("e{seq}")},
+                "ops": [{"note": "history ".repeat(120)}],
+            })
+        })
+        .collect();
+    let scanned = if events.len() as u64 == limit {
+        last
+    } else {
+        after.max(EVENTS)
+    };
+    json!({"ok": true, "page": {"events": events, "scanned_through": scanned.to_string()}})
 }
 
 const FX_OPS: &[(&str, Kind, &str, &str)] = &[
@@ -538,7 +565,12 @@ impl Dispatch for FixtureDispatch {
                 "app.capabilities" => Ok(json!({"platform": "linux", "operations": available})),
                 "app.domains" => Ok(json!({"domains": [{"server": "local", "domain": "a"}]})),
                 "graph.history" => match input.pointer("/target/domain").and_then(Value::as_str) {
-                    Some("a") => Ok(json!({"ok": true, "page": {"rows": [{"seq": 1}]}})),
+                    Some("a") => {
+                        let after = input["after"].as_str().map_or(0, |a| a.parse().unwrap());
+                        let limit = input["limit"].as_u64();
+                        fx.asked.lock().unwrap().push(limit);
+                        Ok(history(after, limit.unwrap_or(100)))
+                    }
                     _ => Err(OpError::new(ErrorCode::NotFound, "unknown_domain", "")),
                 },
                 "graph.apply" => Err(OpError::new(ErrorCode::Refused, "serve_no_proposals", "")),
@@ -565,6 +597,11 @@ impl Dispatch for FixtureDispatch {
             .into_iter()
             .map(|(id, kind, effect, summary)| OperationEntry {
                 write_as: (effect == "write").then(|| "refused".to_owned()),
+                page: (id == "graph.history").then(|| OperationPage {
+                    cursor: "/after".to_owned(),
+                    limit: "/limit".to_owned(),
+                    next: "/page/scanned_through".to_owned(),
+                }),
                 input_schema: full.then(|| json!({"type": "object"})),
                 output_schema: full.then(|| json!({"type": "object"})),
                 id,
@@ -910,11 +947,16 @@ async fn b2_a_search_page() {
     door.close().await;
 }
 
-/// The operations whose `describe_operation` exceeds B3 at this rung: the
-/// change payload's schema alone is larger than the ceiling. Raised to the
-/// coordinator; listed here so the test still fails for any other
-/// operation, and fails if one of these shrinks under the ceiling.
-const OVER_B3: &[&str] = &["graph.apply", "graph.enqueue", "graph.propose"];
+/// B3's ceiling for every operation but those below.
+const B3: usize = 6_000;
+
+/// B3's ceiling for an operation whose input carries graph's change schema
+/// (coordinator's interim ruling, pending the owner's): that schema alone is
+/// over [`B3`].
+const B3_CHANGE: usize = 7_168;
+
+/// The operations whose input carries graph's change schema.
+const CHANGE_CARRYING: &[&str] = &["graph.apply", "graph.enqueue", "graph.propose"];
 
 /// B3: `describe_operation` of every operation in the catalogue.
 #[tokio::test(flavor = "multi_thread")]
@@ -943,13 +985,18 @@ async fn b3_describe_every_operation() {
             .await;
         let bytes = counted(&door.last_call_line());
         print_figure(&format!("B3 describe {id}"), bytes.len(), &bytes);
-        if OVER_B3.contains(&id.as_str()) {
+        if CHANGE_CARRYING.contains(&id.as_str()) {
             assert!(
-                bytes.len() > 6_000,
-                "B3: {id} now fits; drop it from OVER_B3"
+                bytes.len() > B3,
+                "B3: {id} now fits {B3}; drop it from CHANGE_CARRYING"
+            );
+            assert!(
+                bytes.len() <= B3_CHANGE,
+                "B3: {id} {} > {B3_CHANGE}",
+                bytes.len()
             );
         } else {
-            assert!(bytes.len() <= 6_000, "B3: {id} {} > 6000", bytes.len());
+            assert!(bytes.len() <= B3, "B3: {id} {} > {B3}", bytes.len());
         }
     }
     door.close().await;
@@ -1158,6 +1205,94 @@ async fn ac4_paging_by_cursor() {
     door.close().await;
 }
 
+/// The `graph_seq` of every event of a `graph.history` answer.
+fn seqs(answer: &Value) -> Vec<u64> {
+    answer["page"]["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["event"]["graph_seq"].as_str().unwrap().parse().unwrap())
+        .collect()
+}
+
+/// AC4 (T1): an operation that pages itself is paged by its own cursor,
+/// through its pinned tool and through `call_operation`. `concise` asks it
+/// for at most ten items, a page over the bytes is asked again with fewer,
+/// and all 120 events come back once each, past the operation's default
+/// page of 100.
+#[tokio::test(flavor = "multi_thread")]
+async fn ac4_an_operation_that_pages_itself() {
+    let fx = FixtureListener::start(Fixture::default());
+    let door = McpDoor::start(fx.path(), Mode::Discover).await;
+    let list = door.tools().await;
+    let target = json!({"server": "local", "domain": "a"});
+    let every: Vec<u64> = (1..=EVENTS).collect();
+
+    // The pinned tool answers the operation's own page; its
+    // `scanned_through` is the next page's `after`.
+    let mut seen = Vec::new();
+    let mut after: Option<Value> = None;
+    for pages in 1.. {
+        assert!(pages <= 60, "graph_history never ends");
+        let mut args = json!({"target": target});
+        if let Some(after) = &after {
+            args["after"] = after.clone();
+        }
+        let result = door.call("graph_history", args).await;
+        assert!(!is_error(&result), "{}", text(&result));
+        check_shape(&list, "graph_history", &result);
+        let bytes = text(&result).len();
+        assert!(bytes <= 8_000, "graph_history: {bytes} > 8000");
+        let page = structured(&result);
+        let got = seqs(&page);
+        assert!(got.len() <= 10, "graph_history: {} events > 10", got.len());
+        if got.is_empty() {
+            break;
+        }
+        seen.extend(got);
+        after = Some(page["page"]["scanned_through"].clone());
+    }
+    assert_eq!(seen, every, "graph_history: no event lost or repeated");
+
+    for (detail, items, ceiling) in [("concise", 10, 8_000), ("full", usize::MAX, 40_000)] {
+        if detail == "full" {
+            let asked = std::mem::take(&mut *fx.fixture.asked.lock().unwrap());
+            assert!(
+                asked.iter().all(|limit| limit.is_some_and(|l| l <= 10)),
+                "concise asks the operation for at most ten: {asked:?}"
+            );
+        }
+        let mut seen = Vec::new();
+        let mut cursor: Option<String> = None;
+        for pages in 1.. {
+            assert!(pages <= 60, "{detail}: the cursor never ends");
+            let mut args = json!({
+                "operation": "graph.history",
+                "arguments": {"target": target},
+                "detail": detail,
+            });
+            if let Some(c) = &cursor {
+                args["cursor"] = json!(c);
+            }
+            let result = door.call("call_operation", args).await;
+            assert!(!is_error(&result), "{detail}: {}", text(&result));
+            check_shape(&list, "call_operation", &result);
+            let bytes = text(&result).len();
+            assert!(bytes <= ceiling, "{detail}: {bytes} > {ceiling}");
+            let page = structured(&result);
+            let got = seqs(&page["result"]);
+            assert!(got.len() <= items, "{detail}: {} events", got.len());
+            seen.extend(got);
+            match page["next_cursor"].as_str() {
+                Some(next) => cursor = Some(next.to_owned()),
+                None => break,
+            }
+        }
+        assert_eq!(seen, every, "{detail}: no event lost or repeated");
+    }
+    door.close().await;
+}
+
 // ----------------------------------------------------------------------- AC5
 
 fn search_lines(page: &Value) -> Vec<Value> {
@@ -1360,24 +1495,37 @@ async fn ac6_holds_no_credential() {
 
     let mut cmd = door_command(serve.path(), None);
     cmd.env("KEEPER_GRAPH_TOKEN", "t-secret")
-        .env("OTHER_API_KEY", "k-secret");
+        .env("OTHER_API_KEY", "k-secret")
+        // Names no list of credential words would match.
+        .env("DATABASE_URL", "postgres://u:db-secret@h/db")
+        .env("GH_PAT", "pat-secret")
+        .env("KEEPER_HQ_KEY", "hq-secret");
     let door = McpDoor::start_with(cmd, Mode::Discover).await;
     let _ = door.tools().await;
     let pid = door.child.id().unwrap();
     let environ = fs::read(format!("/proc/{pid}/environ")).unwrap();
     let environ = String::from_utf8_lossy(&environ);
-    assert!(
-        !environ.contains("t-secret"),
-        "the token reached the program's environment"
-    );
-    assert!(
-        !environ.contains("k-secret"),
-        "a key reached the program's environment"
-    );
-    assert!(
-        environ.contains("PATH="),
-        "the rest of the environment stays"
-    );
+    for secret in [
+        "t-secret",
+        "k-secret",
+        "db-secret",
+        "pat-secret",
+        "hq-secret",
+    ] {
+        assert!(
+            !environ.contains(secret),
+            "{secret} reached the program's environment"
+        );
+    }
+    for entry in environ.split('\0').filter(|e| !e.is_empty()) {
+        let name = entry.split('=').next().unwrap();
+        assert!(
+            ["HOME", "XDG_DATA_HOME", "PATH", "LANG", "TMPDIR", "TZ"].contains(&name)
+                || name.starts_with("LC_"),
+            "{name} is outside the environment the program keeps"
+        );
+    }
+    assert!(environ.contains("PATH="), "what the program keeps stays");
     door.close().await;
 }
 

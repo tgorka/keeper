@@ -2117,7 +2117,8 @@
       },
       "page": {
         "cursor": "/after",
-        "limit": "/limit"
+        "limit": "/limit",
+        "next": "/page/scanned_through"
       },
       "proposal": "none",
       "scope": {
@@ -2373,7 +2374,8 @@
       },
       "page": {
         "cursor": "/after",
-        "limit": "/limit"
+        "limit": "/limit",
+        "next": "/page/after"
       },
       "proposal": "none",
       "scope": {
@@ -2481,7 +2483,8 @@
       },
       "page": {
         "cursor": "/after",
-        "limit": "/limit"
+        "limit": "/limit",
+        "next": "/page/after"
       },
       "proposal": "none",
       "scope": {
@@ -3982,7 +3985,8 @@
       },
       "page": {
         "cursor": "/after",
-        "limit": "/limit"
+        "limit": "/limit",
+        "next": "/page/scanned_through"
       },
       "proposal": "none",
       "scope": {

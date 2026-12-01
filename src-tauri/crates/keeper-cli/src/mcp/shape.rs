@@ -29,13 +29,15 @@ pub const CONCISE_BYTES: usize = 7_000;
 /// envelope around it.
 pub const FULL_BYTES: usize = 38_000;
 
-/// Where the next page starts: an item of the list at `pointer`, or a byte
-/// of the string at `pointer`.
+/// Where the next page starts: an item of the list at `pointer`, a byte of
+/// the string at `pointer`, or, for an operation that pages itself, the
+/// operation's own cursor.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "m", rename_all = "snake_case")]
 pub enum Position {
     Items { p: String, o: usize },
     Text { p: String, o: usize },
+    Op { c: Value },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -88,6 +90,33 @@ pub struct Page {
 
 fn size(value: &Value) -> usize {
     serde_json::to_vec(value).map_or(usize::MAX, |bytes| bytes.len())
+}
+
+/// The bytes and the item cap of a page at `detail`.
+fn bounds(detail: Detail) -> (usize, Option<usize>) {
+    match detail {
+        Detail::Concise => (CONCISE_BYTES, Some(CONCISE_ITEMS)),
+        Detail::Full => (FULL_BYTES, None),
+    }
+}
+
+/// For an operation that pages itself: how many leading items of the
+/// answer's longest list fit the page at `detail`, when that is fewer than
+/// it holds (at least one); `None` when the answer fits as it is.
+#[must_use]
+pub fn fitting(answer: &Value, detail: Detail) -> Option<usize> {
+    let (budget, cap) = bounds(detail);
+    let pointer = longest_list(answer)?;
+    let items = answer.pointer(&pointer)?.as_array()?;
+    let over = cap.is_some_and(|cap| items.len() > cap) || size(answer) > budget;
+    if !over || items.len() <= 1 {
+        return None;
+    }
+    let max = cap.map_or(items.len(), |cap| cap.min(items.len()));
+    let n = largest(max, |n| {
+        size(&with_items(answer, &pointer, &items[..n])) <= budget
+    });
+    (n < items.len()).then_some(n)
 }
 
 /// The list to page: the answer itself, or the longest list among its
@@ -182,13 +211,12 @@ fn with_text(answer: &Value, pointer: &str, text: &str) -> Value {
 /// the cursor. `None` when `at` does not fit `answer`.
 #[must_use]
 pub fn page(answer: Value, detail: Detail, at: Option<&Position>) -> Option<Page> {
-    let (budget, cap) = match detail {
-        Detail::Concise => (CONCISE_BYTES, Some(CONCISE_ITEMS)),
-        Detail::Full => (FULL_BYTES, None),
-    };
+    let (budget, cap) = bounds(detail);
     let list = match at {
         Some(Position::Items { p, .. }) => Some(p.clone()),
         Some(Position::Text { .. }) => None,
+        // Only an operation that pages itself is resumed by its cursor.
+        Some(Position::Op { .. }) => return None,
         None => longest_list(&answer),
     };
     if let Some(pointer) = list {

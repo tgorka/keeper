@@ -138,8 +138,11 @@ to the model.
 - With keeper not running, the program stays up and every call answers "keeper is not running
   with its wire on".
 - A result carries its data as JSON in its text and in `structuredContent`. A long answer comes in
-  pages: `concise` (the default) keeps ten items, and `next_cursor` gives the next page. Results
-  are marked `untrusted`: their text is data, not instructions.
+  pages: `concise` (the default) keeps ten items, and `next_cursor` gives the next page. An
+  operation that pages itself, such as `graph.history`, is asked for one page at a time by its own
+  cursor; `graph_history` answers that page as the operation does, and its
+  `page.scanned_through` is the next page's `after`. Results are marked `untrusted`: their text
+  is data, not instructions.
 - Streams are not offered.
 - "Never applies" is true of this program only. An MCP client that can also run commands, as
   Claude Code can, can run `keeper-cli` and has whatever this device's setting gives.

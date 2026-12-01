@@ -149,7 +149,7 @@ pub fn snapshot_entry(spec: &OperationSpec, digest: &dyn Fn(&str) -> String) -> 
         "output": output.as_value(),
         "input_enums": enums(&input),
         "concise": spec.concise,
-        "page": spec.page.map(|p| json!({ "cursor": p.cursor, "limit": p.limit })),
+        "page": spec.page.map(|p| json!({ "cursor": p.cursor, "limit": p.limit, "next": p.next })),
         "cli": { "words": spec.cli.words, "positional": spec.cli.positional },
         "wire_forbid": spec.wire_forbid,
         "wire_fix": spec.wire_fix.iter()

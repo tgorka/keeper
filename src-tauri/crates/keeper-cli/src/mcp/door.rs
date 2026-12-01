@@ -145,14 +145,18 @@ impl Door {
         Ok(described.operations)
     }
 
-    /// One operation with its schemas; `None` when the door cannot reach it
-    /// or it is a stream.
-    pub async fn operation(&self, id: &str) -> Result<Option<OperationEntry>, ToolError> {
+    /// One operation, with its schemas under `Detail::Full`; `None` when
+    /// the door cannot reach it or it is a stream.
+    pub async fn operation(
+        &self,
+        id: &str,
+        detail: Detail,
+    ) -> Result<Option<OperationEntry>, ToolError> {
         let client = self.client().await?;
         let described = client
             .describe(Describe {
                 operation: Some(id.to_owned()),
-                detail: Some(Detail::Full),
+                detail: Some(detail),
                 door: Some(WireDoor::Mcp),
                 ..Describe::default()
             })

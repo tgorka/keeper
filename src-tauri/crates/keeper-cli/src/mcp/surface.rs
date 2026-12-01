@@ -170,8 +170,8 @@ pub struct Surface {
     pub tools: Vec<Tool>,
     /// `ttlMs` of `tools/list`.
     pub ttl_ms: u64,
-    /// A pinned tool's name and the operation it aliases.
-    pinned: Vec<(&'static str, String)>,
+    /// A pinned tool's name and the operation it aliases, as described.
+    pinned: Vec<(&'static str, OperationEntry)>,
 }
 
 impl Surface {
@@ -193,7 +193,7 @@ impl Surface {
         let mut pinned = Vec::with_capacity(described.len());
         for (name, entry) in described {
             tools.push(self::pinned(name, entry));
-            pinned.push((*name, entry.id.clone()));
+            pinned.push((*name, entry.clone()));
         }
         Self {
             tools,
@@ -204,10 +204,10 @@ impl Surface {
 
     /// The operation a pinned tool aliases.
     #[must_use]
-    pub fn pinned_operation(&self, name: &str) -> Option<&str> {
+    pub fn pinned_operation(&self, name: &str) -> Option<&OperationEntry> {
         self.pinned
             .iter()
             .find(|(tool, _)| *tool == name)
-            .map(|(_, operation)| operation.as_str())
+            .map(|(_, entry)| entry)
     }
 }

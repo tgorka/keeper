@@ -16,12 +16,12 @@ mod door;
 mod shape;
 mod surface;
 
-use std::ffi::OsString;
+use std::ffi::OsStr;
 use std::future::Future;
 use std::os::unix::process::CommandExt as _;
 use std::path::PathBuf;
 
-use keeper_wire_api::{Code, Detail};
+use keeper_wire_api::{Code, Detail, OperationEntry, OperationPage};
 use rmcp::model::{
     CacheScope, CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock,
     Implementation, JsonObject, ListToolsResult, MetaObject, PaginatedRequestParams,
@@ -57,46 +57,40 @@ pub struct Args {
     state: Option<PathBuf>,
 }
 
-/// Whether an environment variable's name is a credential's.
-fn holds_credential(name: &OsString) -> bool {
-    let name = name.to_string_lossy().to_ascii_uppercase();
-    [
-        "TOKEN",
-        "SECRET",
-        "PASSWORD",
-        "PASSWD",
-        "API_KEY",
-        "PRIVATE_KEY",
-    ]
-    .iter()
-    .any(|word| name.contains(word))
+/// Whether the program keeps an environment variable (m4): only what it
+/// reads (`HOME`, `XDG_DATA_HOME`) and what a process needs to run. Any
+/// other may carry a credential, whatever its name.
+fn kept(name: &OsStr) -> bool {
+    name.to_str().is_some_and(|name| {
+        matches!(
+            name,
+            "HOME" | "XDG_DATA_HOME" | "PATH" | "LANG" | "TMPDIR" | "TZ"
+        ) || name.starts_with("LC_")
+    })
 }
 
 /// m4: the program holds no credential, not even one it was handed. When
-/// its environment names one, it runs itself again without it; this
-/// returns only when that failed.
-fn drop_credentials() -> std::io::Error {
-    let held: Vec<OsString> = std::env::vars_os()
-        .map(|(name, _)| name)
-        .filter(holds_credential)
-        .collect();
+/// its environment holds anything it does not keep, it runs itself again on
+/// an empty environment plus what it keeps; this returns only when that
+/// failed.
+fn clear_environment() -> std::io::Error {
     let exe = match std::env::current_exe() {
         Ok(exe) => exe,
         Err(error) => return error,
     };
     let mut command = std::process::Command::new(exe);
-    command.args(std::env::args_os().skip(1));
-    for name in held {
-        command.env_remove(name);
-    }
+    command
+        .args(std::env::args_os().skip(1))
+        .env_clear()
+        .envs(std::env::vars_os().filter(|(name, _)| kept(name)));
     command.exec()
 }
 
 /// Serve MCP on stdio until stdin closes; the exit code.
 pub fn main(args: Args) -> u8 {
-    if std::env::vars_os().any(|(name, _)| holds_credential(&name)) {
-        let error = drop_credentials();
-        tracing::error!(%error, "keeper-cli mcp could not drop its credentials");
+    if std::env::vars_os().any(|(name, _)| !kept(&name)) {
+        let error = clear_environment();
+        tracing::error!(%error, "keeper-cli mcp could not clear its environment");
         return EXIT_FAILURE;
     }
     let data_dir = match args.state {
@@ -145,7 +139,7 @@ async fn decide(door: &Door) -> Surface {
     };
     let mut described = Vec::with_capacity(PINNED.len());
     for (name, id) in PINNED {
-        match door.operation(id).await {
+        match door.operation(id, Detail::Full).await {
             Ok(Some(entry)) if available(id) => described.push((*name, entry)),
             Ok(_) => {}
             Err(_) => return Surface::without_listener(),
@@ -189,6 +183,27 @@ fn text_of<'a>(args: &'a JsonObject, field: &str) -> Result<Option<&'a str>, Too
 
 fn required<'a>(args: &'a JsonObject, field: &str) -> Result<&'a str, ToolError> {
     text_of(args, field)?.ok_or_else(|| invalid(field, "required"))
+}
+
+/// Set the member at the JSON pointer `pointer` of `value` to `to`, making
+/// the objects on its way.
+fn set(value: &mut Value, pointer: &str, to: Value) {
+    let mut keys = pointer
+        .split('/')
+        .skip(1)
+        .map(|key| key.replace("~1", "/").replace("~0", "~"))
+        .peekable();
+    let mut at = value;
+    while let Some(key) = keys.next() {
+        let Value::Object(members) = at else {
+            return;
+        };
+        if keys.peek().is_none() {
+            members.insert(key, to);
+            return;
+        }
+        at = members.entry(key).or_insert_with(|| json!({}));
+    }
 }
 
 struct McpDoor {
@@ -274,7 +289,7 @@ impl McpDoor {
         let id = required(args, "operation")?;
         let entry = self
             .door
-            .operation(id)
+            .operation(id, Detail::Full)
             .await?
             .ok_or_else(|| ToolError::fixed(Code::NotFound))?;
         let mut structured = json!({
@@ -311,37 +326,120 @@ impl McpDoor {
         let key = shape::call_key(&[CALL, operation, &arguments.to_string(), detail_name]);
         let at = match text_of(args, "cursor")? {
             None => None,
-            Some(cursor) => {
-                let at = shape::decode(&key, cursor).ok_or_else(unknown_cursor)?;
-                // A cursor runs the call again: only a read may be.
-                let read = self
-                    .door
-                    .operation(operation)
-                    .await?
-                    .is_some_and(|entry| entry.effect == "read");
-                if !read {
-                    return Err(unknown_cursor());
-                }
-                Some(at)
+            Some(cursor) => Some(shape::decode(&key, cursor).ok_or_else(unknown_cursor)?),
+        };
+        // The entry says whether the operation pages itself, and whether a
+        // cursor may run it again: only a read may.
+        let entry = self.door.operation(operation, Detail::Concise).await?;
+        if at.is_some() && !entry.as_ref().is_some_and(|e| e.effect == "read") {
+            return Err(unknown_cursor());
+        }
+        let (result, next) = match entry.and_then(|entry| entry.page) {
+            Some(page) => {
+                let from = match at {
+                    None => None,
+                    Some(shape::Position::Op { c }) => Some(c),
+                    Some(_) => return Err(unknown_cursor()),
+                };
+                let (answer, next) = self
+                    .paged(operation, arguments, &page, detail, from)
+                    .await?;
+                (answer, next.map(|c| shape::Position::Op { c }))
+            }
+            None => {
+                let answer = self.door.call(operation, arguments, detail).await?;
+                let page = shape::page(answer, detail, at.as_ref()).ok_or_else(unknown_cursor)?;
+                (page.result, page.next)
             }
         };
-        let answer = self.door.call(operation, arguments, detail).await?;
-        let page = shape::page(answer, detail, at.as_ref()).ok_or_else(unknown_cursor)?;
         let mut structured = json!({
             "operation": operation,
-            "result": page.result,
+            "result": result,
         });
-        if let Some(next) = page.next {
+        if let Some(next) = next {
             structured["next_cursor"] = Value::from(shape::encode(&key, &next));
         }
         structured["meta"] = json!({"trust": TRUST});
         Ok(structured)
     }
 
-    async fn pinned(&self, operation: &str, args: JsonObject) -> Result<Value, ToolError> {
-        self.door
-            .call(operation, Value::Object(args), Detail::Concise)
-            .await
+    /// One page of an operation that pages itself, by its own cursor
+    /// (MA/AD-8): `concise` asks at most [`shape::CONCISE_ITEMS`] items, and
+    /// a page over the detail's bytes is asked again with fewer, so the
+    /// operation's own cursor skips nothing. The answer, and the cursor its
+    /// next page starts at when there is one.
+    async fn paged(
+        &self,
+        operation: &str,
+        mut arguments: Value,
+        page: &OperationPage,
+        detail: Detail,
+        from: Option<Value>,
+    ) -> Result<(Value, Option<Value>), ToolError> {
+        if let Some(from) = from {
+            set(&mut arguments, &page.cursor, from);
+        }
+        let asked = arguments.pointer(&page.cursor).cloned();
+        let mut limit = match arguments.pointer(&page.limit) {
+            None | Some(Value::Null) => None,
+            Some(given) => match given.as_u64() {
+                Some(given) => Some(given),
+                // Not a size: the operation answers that itself.
+                None => {
+                    let answer = self.door.call(operation, arguments, detail).await?;
+                    return Ok((answer, None));
+                }
+            },
+        };
+        if detail == Detail::Concise {
+            let cap = u64::try_from(shape::CONCISE_ITEMS).unwrap_or(u64::MAX);
+            limit = Some(limit.map_or(cap, |given| given.min(cap)));
+        }
+        loop {
+            if let Some(limit) = limit {
+                set(&mut arguments, &page.limit, Value::from(limit));
+            }
+            let answer = self.door.call(operation, arguments.clone(), detail).await?;
+            match shape::fitting(&answer, detail).map(|n| u64::try_from(n).unwrap_or(u64::MAX)) {
+                // Fewer each time, and never under one: this ends.
+                Some(fits) if limit.is_none_or(|limit| fits < limit) => limit = Some(fits),
+                _ => {
+                    let next = answer
+                        .pointer(&page.next)
+                        .filter(|next| !next.is_null() && Some(*next) != asked.as_ref())
+                        .cloned();
+                    return Ok((answer, next));
+                }
+            }
+        }
+    }
+
+    /// A pinned tool: the operation's own answer, under `concise` and the
+    /// same bytes as `call_operation`. One that pages itself is paged by its
+    /// own cursor; any other answer cut to fit names `call_operation`'s
+    /// `next_cursor` for the same arguments.
+    async fn pinned(&self, entry: &OperationEntry, args: JsonObject) -> Result<Value, ToolError> {
+        let arguments = Value::Object(args);
+        if let Some(page) = &entry.page {
+            let (answer, _) = self
+                .paged(&entry.id, arguments, page, Detail::Concise, None)
+                .await?;
+            return Ok(answer);
+        }
+        let key = shape::call_key(&[CALL, &entry.id, &arguments.to_string(), "concise"]);
+        let answer = self
+            .door
+            .call(&entry.id, arguments, Detail::Concise)
+            .await?;
+        let page = shape::page(answer, Detail::Concise, None).ok_or_else(unknown_cursor)?;
+        let mut result = page.result;
+        if let (Some(next), Value::Object(fields)) = (page.next, &mut result) {
+            fields.insert(
+                "next_cursor".to_owned(),
+                Value::from(shape::encode(&key, &next)),
+            );
+        }
+        Ok(result)
     }
 
     async fn tool(&self, request: CallToolRequestParams) -> Result<CallToolResult, McpError> {
@@ -351,7 +449,7 @@ impl McpDoor {
             DESCRIBE => self.describe(&args).await,
             CALL => self.call(&args).await,
             name => match self.surface.pinned_operation(name) {
-                Some(operation) => self.pinned(operation, args).await,
+                Some(entry) => self.pinned(entry, args).await,
                 // Only an unknown tool is a protocol error.
                 None => return Err(McpError::invalid_params("unknown tool", None)),
             },

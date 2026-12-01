@@ -101,6 +101,10 @@ pub struct PageSpec {
     pub cursor: &'static str,
     /// The input's page size.
     pub limit: &'static str,
+    /// The output's next cursor: the value to give `cursor` for the next
+    /// page. The listing has no further page when it is absent, `null` or
+    /// the cursor the page was asked with.
+    pub next: &'static str,
 }
 
 /// How the command line spells an operation.

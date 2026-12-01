@@ -7,7 +7,7 @@ use std::pin::Pin;
 
 use keeper_runtime::WireDispatcher;
 use keeper_runtime_api::{Door, ErrorCode, Kind, OpError, Reply};
-use keeper_wire_api::{Detail, OperationEntry};
+use keeper_wire_api::{Detail, OperationEntry, OperationPage};
 use serde_json::Value;
 
 /// A boxed future.
@@ -86,6 +86,11 @@ impl Dispatch for WireDispatcher {
                 input_schema: schema(spec.input),
                 output_schema: schema(spec.output),
                 write_as: self.write_as(door, spec).map(str::to_owned),
+                page: spec.page.map(|page| OperationPage {
+                    cursor: page.cursor.to_owned(),
+                    limit: page.limit.to_owned(),
+                    next: page.next.to_owned(),
+                }),
             })
             .collect()
     }
