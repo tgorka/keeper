@@ -490,12 +490,17 @@ fn a_save_after_a_conflict_moved_aside_is_never_removed() {
 
 /// The owner deletes `id` on the server.
 fn delete_on_server(world: &World, id: &str) {
+    on_server(world, id, "delete");
+}
+
+/// The owner applies `op` (`delete`, `restore`) to `id` on the server.
+fn on_server(world: &World, id: &str, op: &str) {
     let revision = world.server.entry(id).expect("entry").revision;
     let params = serde_json::json!({
         "version": 1,
         "request_id": ulid::Ulid::new().to_string(),
         "context_id": null,
-        "payload": {"operation": {"op": "delete", "id": id, "expected_revision": revision}},
+        "payload": {"operation": {"op": op, "id": id, "expected_revision": revision}},
     });
     let caller = keeper_files_api::caller::Caller::Person {
         actor_id: "owner".to_owned(),
@@ -504,8 +509,8 @@ fn delete_on_server(world: &World, id: &str) {
     };
     world
         .server
-        .apply(&caller, "seed", "files.delete", params)
-        .expect("delete");
+        .apply(&caller, "seed", &format!("files.{op}"), params)
+        .expect(op);
 }
 
 /// `a.txt`, fetched and recorded here, is deleted on the server. `during`
@@ -637,4 +642,132 @@ fn a_folder_of_files_deleted_elsewhere_is_listed_once() {
         1,
         "the folder was listed once"
     );
+}
+
+/// `a.txt`, fetched and recorded here, is deleted on the server, and keeper
+/// stops right after its local delete moved the file into keeper's own
+/// folder (`during` runs inside the open-file probe, before the move).
+fn crashed_delete(
+    during: impl Fn(&Path) + Send + Sync + 'static,
+) -> (World, TempDir, Device, String) {
+    let world = World::new();
+    let folder = TempDir::new().expect("folder");
+    let fired = AtomicBool::new(false);
+    let open: crate::local::OpenProbe = Arc::new(move |path: &Path| {
+        if path.ends_with("a.txt") && !fired.swap(true, Ordering::SeqCst) {
+            during(path);
+        }
+        OpenFileState::Closed
+    });
+    let dev = device_probing(&world, folder.path(), open);
+    let (a, _) = two_files(&world, &dev);
+    crash_after_move(&world, folder.path(), &dev, &a, "a.txt");
+    (world, folder, dev, a)
+}
+
+/// `id`, fetched here at `rel` in `folder`, is deleted on the server, and
+/// keeper stops right after its local delete moved the file into keeper's
+/// own folder.
+fn crash_after_move(world: &World, folder: &Path, dev: &Device, id: &str, rel: &str) {
+    delete_on_server(world, id);
+    dev._replica.pull();
+    dev.files
+        .seam
+        .crash_after_move
+        .store(true, Ordering::SeqCst);
+    dev.files.follow_remote().expect("follow");
+    dev.files
+        .seam
+        .crash_after_move
+        .store(false, Ordering::SeqCst);
+    assert!(!folder.join(rel).exists(), "moved aside");
+    assert_eq!(set_aside(folder), 2, "the file and its note");
+}
+
+/// Rounds and passes after the crash.
+fn passes(dev: &Device, n: usize) {
+    let mut wb = wb();
+    for _ in 0..n {
+        dev._replica.pull();
+        let _ = dev.files.on_round();
+        let _ = dev.files.write_back(&mut wb).expect("pass");
+    }
+}
+
+/// Deleted on the server and still exactly as seen: the next pass finishes
+/// the delete, and nothing is left in keeper's own folder.
+#[test]
+fn a_delete_cut_after_its_move_aside_is_finished_by_the_next_pass() {
+    let (world, folder, dev, _) = crashed_delete(|_| {});
+    passes(&dev, 3);
+    assert_eq!(set_aside(folder.path()), 0, "nothing stays hidden");
+    assert!(!folder.path().join("a.txt").exists());
+    assert_eq!(contents(folder.path()), vec![b"beta".to_vec()]);
+    assert_eq!(live_with(&world, b"alpha"), 0, "the delete stands");
+}
+
+/// Live again on the server: the file goes back to its path, and is the
+/// entry there, not a new one.
+#[test]
+fn a_file_set_aside_whose_entry_is_live_again_goes_back_to_its_path() {
+    let (world, folder, dev, a) = crashed_delete(|_| {});
+    on_server(&world, &a, "restore");
+    passes(&dev, 3);
+    assert_eq!(set_aside(folder.path()), 0, "nothing stays hidden");
+    assert_eq!(fs::read(folder.path().join("a.txt")).expect("a"), b"alpha");
+    assert!(world.live(&a), "the entry stays live");
+    assert_eq!(live_with(&world, b"alpha"), 1, "and is not sent again");
+}
+
+/// A save that was what moved aside: never deleted, it goes back beside its
+/// path under a conflict-copy name and reaches the drive.
+#[test]
+fn a_changed_file_set_aside_goes_back_beside_its_path() {
+    let (world, folder, dev, _) = crashed_delete(|path| save_by_rename(path, b"saved"));
+    passes(&dev, 3);
+    assert_eq!(set_aside(folder.path()), 0, "nothing stays hidden");
+    assert!(
+        !folder.path().join("a.txt").exists(),
+        "not at the deleted path"
+    );
+    assert!(
+        contents(folder.path()).contains(&b"saved".to_vec()),
+        "beside it"
+    );
+    assert_eq!(live_with(&world, b"saved"), 1, "the save reached the drive");
+    assert_eq!(live_with(&world, b"alpha"), 0, "the delete stands");
+}
+
+/// Live again on the server while the file cannot go back yet (its folder
+/// refuses the move in): it waits in keeper's own folder with its note,
+/// its absence is not a delete, and it goes back to its path once it can.
+#[cfg(unix)]
+#[test]
+fn a_file_set_aside_that_cannot_go_back_yet_waits_and_goes_back_to_its_path() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let world = World::new();
+    let folder = TempDir::new().expect("folder");
+    let dev = device(&world, folder.path());
+    let sub = world.server.mkdir("owner", &world.root, "sub");
+    let cid = world.store.seed(b"alpha");
+    let a = world.server.create_file("owner", &sub, "a.txt", &cid, 5);
+    dev._replica.pull();
+    dev.files
+        .materialize(&at("sub/a.txt"), &mut |_| {})
+        .expect("fetch");
+    let _ = dev.files.write_back(&mut wb()).expect("pass");
+    crash_after_move(&world, folder.path(), &dev, &a, "sub/a.txt");
+    on_server(&world, &a, "restore");
+    let place = folder.path().join("sub");
+    fs::set_permissions(&place, fs::Permissions::from_mode(0o555)).expect("read-only");
+    passes(&dev, 2);
+    fs::set_permissions(&place, fs::Permissions::from_mode(0o755)).expect("writable");
+    assert!(!place.join("a.txt").exists(), "it could not go back");
+    assert!(world.live(&a), "no delete was sent");
+    assert_eq!(set_aside(folder.path()), 2, "it waits with its note");
+    passes(&dev, 2);
+    assert_eq!(fs::read(place.join("a.txt")).expect("a"), b"alpha");
+    assert_eq!(set_aside(folder.path()), 0, "nothing stays hidden");
+    assert!(world.live(&a));
+    assert_eq!(live_with(&world, b"alpha"), 1, "and is not sent again");
 }

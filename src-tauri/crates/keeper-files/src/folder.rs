@@ -389,6 +389,44 @@ impl DirHandle {
         Ok(false)
     }
 
+    /// Write `bytes` to a new file `name` here, never over anything there
+    /// and never through a link, and flush it to the disk.
+    pub(crate) fn write_new(&self, name: &OsStr, bytes: &[u8]) -> io::Result<()> {
+        use std::io::Write as _;
+
+        use rustix::fs::{openat, Mode, OFlags};
+        let fd = openat(
+            &self.fd,
+            name,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::from_bits_truncate(0o600),
+        )?;
+        let mut file = std::fs::File::from(fd);
+        file.write_all(bytes)?;
+        file.sync_all()
+    }
+
+    /// The regular file `name` here, at most `limit` bytes of it, never
+    /// read through a link.
+    pub(crate) fn read_small(&self, name: &OsStr, limit: u64) -> io::Result<Vec<u8>> {
+        use std::io::Read as _;
+
+        use rustix::fs::{openat, Mode, OFlags};
+        let fd = openat(
+            &self.fd,
+            name,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        let file = std::fs::File::from(fd);
+        if !file.metadata()?.is_file() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a file"));
+        }
+        let mut bytes = Vec::new();
+        file.take(limit).read_to_end(&mut bytes)?;
+        Ok(bytes)
+    }
+
     /// The marker `name`, read through this directory's handle.
     pub(crate) fn marker(&self, name: &str) -> Marker {
         use rustix::fs::{openat, Mode, OFlags};
@@ -601,6 +639,33 @@ impl DirHandle {
             return Err(error);
         }
         Ok(false)
+    }
+
+    /// Write `bytes` to a new file `name` here, never over anything there,
+    /// and flush it to the disk.
+    pub(crate) fn write_new(&self, name: &OsStr, bytes: &[u8]) -> io::Result<()> {
+        use std::io::Write as _;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(self.path.join(name))?;
+        file.write_all(bytes)?;
+        file.sync_all()
+    }
+
+    /// The regular file `name` here, at most `limit` bytes of it, never
+    /// read through a link.
+    pub(crate) fn read_small(&self, name: &OsStr, limit: u64) -> io::Result<Vec<u8>> {
+        use std::io::Read as _;
+        let path = self.path.join(name);
+        if !std::fs::symlink_metadata(&path)?.is_file() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a file"));
+        }
+        let mut bytes = Vec::new();
+        std::fs::File::open(path)?
+            .take(limit)
+            .read_to_end(&mut bytes)?;
+        Ok(bytes)
     }
 
     /// The marker `name` in this folder.

@@ -156,6 +156,25 @@ impl Files {
         rows.first().map(entry_of).transpose()
     }
 
+    /// Every child of `parent_id` whose stored fold is `fold`, whatever its
+    /// lifecycle.
+    pub(crate) fn children_by_fold_ever(
+        &self,
+        parent_id: &str,
+        fold: &str,
+    ) -> Result<Vec<Entry>, FilesError> {
+        self.source
+            .replica
+            .query(
+                "SELECT * FROM files_entries WHERE parent_id = ? AND id <> parent_id \
+                 AND name_fold = ? ORDER BY id",
+                &[json!(parent_id), json!(fold)],
+            )?
+            .iter()
+            .map(entry_of)
+            .collect()
+    }
+
     /// The drive named `drive` (exactly, or under the fold).
     pub(crate) fn drive(&self, drive: &str) -> Result<DriveVm, FilesError> {
         let drives = self.drives()?;

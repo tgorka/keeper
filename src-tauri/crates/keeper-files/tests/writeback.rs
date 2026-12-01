@@ -3575,3 +3575,121 @@ fn s1193_n4_a_delete_held_for_an_unknown_open_state_is_named() {
     );
     assert!(problems(&reports, DRIVE).is_empty(), "and the line with it");
 }
+
+/// Finder's files in `rel` on `dev`: `.DS_Store`, a folder icon and the
+/// AppleDouble of `d.md`.
+fn finder_was_here(dev: &Device, rel: &str) {
+    for name in [".DS_Store", "Icon\r", "._d.md"] {
+        fs::write(dev.path(rel).join(name), b"finder").expect("finder's file");
+    }
+}
+
+/// The live folders named `name` under `parent` on the drive.
+fn live_folders(world: &World, parent: &str, name: &str) -> Vec<keeper_files_api::rows::Entry> {
+    live_named(world, name)
+        .into_iter()
+        .filter(|e| e.parent_id == parent)
+        .collect()
+}
+
+/// a deletes the folder `notes/sub`; on b, Finder left its files in it. b
+/// takes the delete and the folder with Finder's files, and the folder
+/// does not come back.
+#[test]
+fn s1193_r1_a_folder_deleted_elsewhere_holding_finders_files_here_stays_deleted() {
+    let (world, notes, _sub, _id) = folder_world();
+    let (a, mut wb_a, b, mut wb_b) = two_pinned(&world);
+    finder_was_here(&b, "notes/sub");
+    fs::remove_dir_all(a.path("notes/sub")).expect("a deletes the folder");
+    let _ = settle(&a, &mut wb_a);
+    let _ = settle(&a, &mut wb_a);
+    for _ in 0..3 {
+        converge(&a, &mut wb_a, &b, &mut wb_b);
+    }
+    assert!(
+        !b.path("notes/sub").exists(),
+        "b took the folder, Finder's files with it"
+    );
+    assert!(b.path("notes/keep.md").exists(), "and nothing beside it");
+    let revived = live_folders(&world, &notes, "sub");
+    assert!(revived.is_empty(), "the folder came back: {revived:?}");
+}
+
+/// While b keeps the file deleted elsewhere (it cannot tell whether it is
+/// open), its folder holds that file and Finder's: write-back does not make
+/// the folder again. Once the file goes, so does the folder.
+#[test]
+fn s1193_r1_write_back_does_not_make_again_a_deleted_folder_holding_only_finders_files() {
+    let (world, notes, _sub, _id) = folder_world();
+    let (a, mut wb_a, b, mut wb_b) = two_pinned(&world);
+    b.knobs.unknown.store(true, Ordering::SeqCst);
+    finder_was_here(&b, "notes/sub");
+    fs::remove_dir_all(a.path("notes/sub")).expect("a deletes the folder");
+    let _ = settle(&a, &mut wb_a);
+    let _ = settle(&a, &mut wb_a);
+    for _ in 0..3 {
+        converge(&a, &mut wb_a, &b, &mut wb_b);
+    }
+    assert!(b.path("notes/sub/d.md").exists(), "held on b");
+    let revived = live_folders(&world, &notes, "sub");
+    assert!(revived.is_empty(), "the folder came back: {revived:?}");
+
+    b.knobs.unknown.store(false, Ordering::SeqCst);
+    for _ in 0..2 {
+        converge(&a, &mut wb_a, &b, &mut wb_b);
+    }
+    assert!(!b.path("notes/sub").exists(), "the folder went with it");
+    assert!(live_folders(&world, &notes, "sub").is_empty());
+}
+
+/// What a walk excludes and is not the system's own — a `node_modules`, an
+/// editor's `draft~` — keeps the folder a delete elsewhere emptied, and is
+/// never removed.
+#[test]
+fn s1193_r1_excluded_content_keeps_a_folder_deleted_elsewhere() {
+    let (world, _notes, _sub, id) = folder_world();
+    let (a, mut wb_a, b, mut wb_b) = two_pinned(&world);
+    finder_was_here(&b, "notes/sub");
+    fs::create_dir_all(b.path("notes/sub/node_modules")).expect("node_modules");
+    fs::write(b.path("notes/sub/node_modules/x.js"), b"x").expect("x");
+    fs::write(b.path("notes/sub/draft~"), b"draft").expect("draft");
+    fs::remove_dir_all(a.path("notes/sub")).expect("a deletes the folder");
+    let _ = settle(&a, &mut wb_a);
+    let _ = settle(&a, &mut wb_a);
+    for _ in 0..3 {
+        converge(&a, &mut wb_a, &b, &mut wb_b);
+    }
+    assert!(
+        world.server.entry(&id).expect("d").lifecycle == Lifecycle::Deleted,
+        "the delete stands"
+    );
+    assert!(!b.path("notes/sub/d.md").exists(), "b took the file");
+    assert_eq!(
+        fs::read(b.path("notes/sub/node_modules/x.js"))
+            .ok()
+            .as_deref(),
+        Some(&b"x"[..]),
+        "node_modules stays"
+    );
+    assert_eq!(
+        fs::read(b.path("notes/sub/draft~")).ok().as_deref(),
+        Some(&b"draft"[..]),
+        "and the draft"
+    );
+    assert!(
+        b.path("notes/sub/.DS_Store").exists(),
+        "a folder that stays keeps Finder's files too"
+    );
+}
+
+/// A folder the person made, which Finder opened, holds only Finder's
+/// files: it is still the person's new folder and reaches the drive.
+#[test]
+fn s1193_r1_a_new_folder_holding_only_finders_files_reaches_the_drive() {
+    let (world, notes, _sub, _id) = folder_world();
+    let (_a, _wb_a, b, mut wb_b) = two_pinned(&world);
+    fs::create_dir(b.path("notes/new")).expect("b makes a folder");
+    fs::write(b.path("notes/new/.DS_Store"), b"finder").expect("finder");
+    let _ = settle(&b, &mut wb_b);
+    assert_eq!(live_folders(&world, &notes, "new").len(), 1, "sent");
+}
