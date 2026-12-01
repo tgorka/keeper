@@ -16,9 +16,11 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 GUARD = ROOT / "scripts/check-catalogue-coverage.py"
 
-DONE_LIB = """#[cfg(feature = "catalogue")]
-pub static OPERATIONS: &[keeper_runtime_api::OperationSpec] = &[];
+DONE_LIB = """pub const MODULE: &str = "done";
+#[cfg(feature = "catalogue")]
+pub static OPERATIONS: &[keeper_runtime_api::OperationSpec] = &[keeper_runtime_api::OperationSpec];
 """
+ON_LIST = '{"operations": [{"id": "done.x"}]}'
 
 
 def crate(base, name, manifest_tail="", lib=""):
@@ -43,6 +45,7 @@ def workspace(base, done_default=False):
     roles = {name: "contract" for name in
              ("keeper-runtime-api", "keeper-done-api", "keeper-scratch-api")}
     (base / "roles.json").write_text(json.dumps(roles))
+    (base / "snapshot.json").write_text(ON_LIST)
 
 
 def run(label, base, pending, expected=None):
@@ -50,7 +53,8 @@ def run(label, base, pending, expected=None):
     env = dict(os.environ,
                KEEPER_CATALOGUE_MANIFEST=str(base / "Cargo.toml"),
                KEEPER_CATALOGUE_ROLES=str(base / "roles.json"),
-               KEEPER_CATALOGUE_PENDING=str(base / "pending.toml"))
+               KEEPER_CATALOGUE_PENDING=str(base / "pending.toml"),
+               KEEPER_CATALOGUE_SNAPSHOT=str(base / "snapshot.json"))
     result = subprocess.run([sys.executable, str(GUARD)], env=env, text=True,
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     print(f"=== {label}: exit {result.returncode} ===\n{result.stdout}", flush=True)
@@ -78,6 +82,32 @@ with tempfile.TemporaryDirectory(prefix="catalogue-coverage-") as tmp:
         "keeper-gone-api: pending.toml lists a crate")
     run("covered by a crate with a catalogue GREEN", base,
         '[[covered]]\ncrate = "keeper-scratch-api"\nby = "keeper-done-api"\n')
+
+    # Review 123.7 note 1: the three dodges.
+    lib = base / "keeper-done-api/src/lib.rs"
+    no_catalogue = "keeper-done-api: a module contract crate with no catalogue"
+    lib.write_text(DONE_LIB.replace("= &[keeper_runtime_api::OperationSpec]", "= &[ ]"))
+    run("an empty OPERATIONS RED", base, SCRATCH_PENDING, no_catalogue)
+    lib.write_text('pub const MODULE: &str = "done";\n'
+                   "// pub static OPERATIONS: &[keeper_runtime_api::OperationSpec] = "
+                   "&[keeper_runtime_api::OperationSpec];\n"
+                   "/* pub static OPERATIONS: &[keeper_runtime_api::OperationSpec] =\n"
+                   "   &[keeper_runtime_api::OperationSpec]; */\n"
+                   "pub const NOTE: &str = \"// not a comment\";\n")
+    run("OPERATIONS only in comments RED", base, SCRATCH_PENDING, no_catalogue)
+    lib.write_text(DONE_LIB.replace('pub const MODULE: &str = "done";\n', ""))
+    run("a catalogue naming no module RED", base, SCRATCH_PENDING, "names no module")
+    lib.write_text(DONE_LIB)
+    run("the catalogue back GREEN", base, SCRATCH_PENDING)
+    (base / "snapshot.json").write_text('{"operations": [{"id": "other.x"}]}')
+    run("a catalogued module missing from keeper-cli's list RED", base, SCRATCH_PENDING,
+        "keeper-done-api: module 'done' is not on keeper-cli's list")
+    (base / "snapshot.json").write_text(ON_LIST)
+    roles = json.loads((base / "roles.json").read_text())
+    roles["keeper-done-api"] = "port"
+    (base / "roles.json").write_text(json.dumps(roles))
+    run("a crate declared port that exposes operations RED", base, SCRATCH_PENDING,
+        "keeper-done-api: exposes operations, but is a 'port' crate")
 
 with tempfile.TemporaryDirectory(prefix="catalogue-coverage-") as tmp:
     base = Path(tmp)
