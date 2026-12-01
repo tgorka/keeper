@@ -484,3 +484,116 @@ fn main() -> std::process::ExitCode {
     eprintln!("keeper-cli runs on Linux and macOS only");
     std::process::ExitCode::from(EXIT_PREREQUISITE)
 }
+
+/// [`KEPT_READS`] is pinned (story 123.7, review note 1): an entry runs
+/// in-process on any device's data directory, the app's too, claiming
+/// nothing and taking no lock, so each must be a linked read that opens no
+/// replica there. Adding a write, or a read of a module built from replicas,
+/// fails here.
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod kept_reads {
+    use super::{compose, KEPT_READS};
+    use keeper_graph::module::GraphConfig;
+    use keeper_runtime_api::{Effect, Kind, ProposalForm};
+    use std::collections::BTreeMap;
+    use std::path::{Path, PathBuf};
+    use std::time::SystemTime;
+
+    const URL: &str = "https://hq.example.org";
+
+    /// The modules `compose::modules` builds from the data directory and the
+    /// server alone (accounts reads `config.state`). graph, jobs and files are
+    /// built from the replicas `--database` opens, so none of their
+    /// operations is ever a kept read.
+    const DIRECTORY_ONLY: &[&str] = &[keeper_accounts_api::catalogue::MODULE];
+
+    /// Every entry under `dir`: its size, modification time and bytes.
+    type Tree = BTreeMap<PathBuf, (u64, Option<SystemTime>, Vec<u8>)>;
+
+    fn tree(dir: &Path) -> Tree {
+        let mut found = Tree::new();
+        let mut stack = vec![dir.to_path_buf()];
+        while let Some(at) = stack.pop() {
+            for entry in std::fs::read_dir(&at).expect("read_dir") {
+                let path = entry.expect("entry").path();
+                let meta = std::fs::symlink_metadata(&path).expect("metadata");
+                let bytes = if meta.is_dir() {
+                    stack.push(path.clone());
+                    Vec::new()
+                } else {
+                    std::fs::read(&path).expect("read")
+                };
+                found.insert(path, (meta.len(), meta.modified().ok(), bytes));
+            }
+        }
+        found
+    }
+
+    /// Each entry is a linked operation, a query, a read with no proposal
+    /// form, of a module built from the data directory alone.
+    #[test]
+    fn every_kept_read_is_a_linked_read_of_a_directory_only_module() {
+        let linked = compose::linked();
+        assert!(!KEPT_READS.is_empty());
+        for id in KEPT_READS {
+            let spec = linked
+                .iter()
+                .find(|s| s.id == *id)
+                .unwrap_or_else(|| panic!("{id} is not a linked operation"));
+            assert_eq!(spec.kind, Kind::Query, "{id} must be a query");
+            assert_eq!(spec.effect, Effect::Read, "{id} must be a read");
+            assert_eq!(spec.proposal, ProposalForm::None, "{id} proposes nothing");
+            assert!(
+                DIRECTORY_ONLY.contains(&spec.module()),
+                "{id}: module {} is built from the replicas it opens",
+                spec.module()
+            );
+        }
+    }
+
+    /// Composed as a kept read runs (`graph::run`: no replica bound for any
+    /// module, the state the device's own directory), each entry answers
+    /// from a device directory holding its database and the kept view, and
+    /// leaves every entry of it as it was: no replica, journal or lock file
+    /// appears, nothing is rewritten.
+    #[test]
+    fn every_kept_read_answers_from_the_directory_and_leaves_it_as_it_was() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("keeper.db"), b"").expect("keeper.db");
+        let server = keeper_ports::server::ServerUrl::parse(URL)
+            .expect("parses")
+            .expect("an address");
+        let view = keeper_accounts::DomainsVm {
+            state: keeper_accounts::DomainsState::Current,
+            ..keeper_accounts::DomainsVm::default()
+        };
+        let path = keeper_accounts::kept_view_path(dir.path(), &server);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("hq/servers/…");
+        std::fs::write(&path, serde_json::to_vec(&view).expect("json")).expect("kept view");
+        let before = tree(dir.path());
+
+        let config = GraphConfig {
+            state: dir.path().to_path_buf(),
+            worker: None,
+            macos_evidence: false,
+            worker_sha256: None,
+            ledger: None,
+        };
+        let (_runtime, dispatcher) =
+            compose::build(config, Some(URL), Vec::new(), Vec::new(), Vec::new())
+                .expect("composes");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        for id in KEPT_READS {
+            let reply = runtime.block_on(dispatcher.call(id, serde_json::json!({})));
+            assert!(reply.is_ok(), "{id} did not answer: {reply:?}");
+        }
+        assert_eq!(
+            tree(dir.path()),
+            before,
+            "a kept read changed the directory"
+        );
+    }
+}
