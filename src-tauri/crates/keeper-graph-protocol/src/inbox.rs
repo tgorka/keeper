@@ -34,6 +34,8 @@
 //! device sending a non-null `context_id`, an agent sending no context, or
 //! a caller who may not read this graph now: `forbidden`, whatever exists.
 
+use std::collections::BTreeSet;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -114,6 +116,52 @@ pub fn reviewer_rows(revision: &Revision) -> Vec<ReviewerRow> {
             op_count: revision.op_count,
         })
         .collect()
+}
+
+/// One command's own push of `kg_proposal_reviewers` rows, by the revisions
+/// it writes them for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InboxPush<'a> {
+    /// `graph.propose`: the new revision, and the open revision it
+    /// supersedes (its `base_revision`), if any.
+    Propose {
+        revision: &'a Revision,
+        superseded: Option<&'a Revision>,
+    },
+    /// `graph.decide`: the decided revision, whether it is approved,
+    /// rejected, or found expired or stale.
+    Decide { revision: &'a Revision },
+}
+
+/// The `kg_reviewer` values one command's own push may write: a
+/// `graph.propose` push exactly the new revision's reviewers and the
+/// superseded revision's, a `graph.decide` push exactly the decided
+/// revision's. The same whoever pushes — a person, an agent or a tool —
+/// and only for that command's own push: never a read scope, never any
+/// other actor's value (the pusher's own included, unless enumerated).
+#[must_use]
+pub fn push_reviewer_values<'a>(push: &InboxPush<'a>) -> BTreeSet<&'a str> {
+    let (revision, superseded) = match *push {
+        InboxPush::Propose {
+            revision,
+            superseded,
+        } => (revision, superseded),
+        InboxPush::Decide { revision } => (revision, None),
+    };
+    revision
+        .reviewers
+        .iter()
+        .chain(superseded.into_iter().flat_map(|r| r.reviewers.iter()))
+        .map(String::as_str)
+        .collect()
+}
+
+/// Whether `push` may write rows under every one of `writes` (`kg_reviewer`
+/// values): each must be one of [`push_reviewer_values`].
+#[must_use]
+pub fn push_allows(push: &InboxPush<'_>, writes: &[String]) -> bool {
+    let allowed = push_reviewer_values(push);
+    writes.iter().all(|value| allowed.contains(value.as_str()))
 }
 
 /// What kind of caller asks.

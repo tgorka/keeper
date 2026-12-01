@@ -4,7 +4,7 @@
 //! client's decoding of its answer. keeper-hq's server copies the same
 //! entries.
 
-use keeper_graph_protocol::inbox::{self, Caller, ReviewerRow, Revision};
+use keeper_graph_protocol::inbox::{self, Caller, InboxPush, ReviewerRow, Revision};
 use keeper_graph_protocol::wire::{self, ProposalsPage};
 use keeper_graph_protocol::Refusal;
 use serde_json::{Map, Value};
@@ -125,6 +125,45 @@ fn inbox_vectors_hold() {
                 "{}",
                 id(&entry)
             );
+        }
+    }
+}
+
+/// A command's own push writes `kg_proposal_reviewers` rows under exactly
+/// the reviewers of the revisions it moves — whoever pushes — and no other
+/// `kg_reviewer` value: a propose the new revision's and the superseded
+/// one's, a decide the decided revision's.
+#[test]
+fn push_vectors_hold() {
+    let block = block();
+    for entry in entries(&block, "pushes") {
+        let revision: Revision =
+            serde_json::from_value(entry["revision"].clone()).expect("revision");
+        let superseded: Option<Revision> =
+            serde_json::from_value(entry["superseded"].clone()).expect("superseded");
+        let push = match entry["command"].as_str().expect("command") {
+            "propose" => InboxPush::Propose {
+                revision: &revision,
+                superseded: superseded.as_ref(),
+            },
+            "decide" => {
+                assert!(entry.get("superseded").is_none(), "{}", id(&entry));
+                InboxPush::Decide {
+                    revision: &revision,
+                }
+            }
+            other => panic!("{}: command {other}", id(&entry)),
+        };
+        let writes: Vec<String> = serde_json::from_value(entry["writes"].clone()).expect("writes");
+        let ok = entry["ok"].as_bool().expect("ok");
+        assert_eq!(inbox::push_allows(&push, &writes), ok, "{}", id(&entry));
+        if ok {
+            // An allowed push writes exactly the rows of the revisions it moves.
+            let mut want: Vec<&str> = writes.iter().map(String::as_str).collect();
+            want.sort_unstable();
+            want.dedup();
+            let got: Vec<&str> = inbox::push_reviewer_values(&push).into_iter().collect();
+            assert_eq!(got, want, "{}", id(&entry));
         }
     }
 }

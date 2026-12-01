@@ -187,8 +187,9 @@ RG C-03, before story 117.4) adds `kg_proposal_reviewers` under a new variable, 
 (column `reviewer_actor`), and the read `graph.proposals`; it changes nothing else: migrations
 `0001` through `0015` are unchanged and no column of `kg_proposals` changes. The server serves
 earlier schemas beside 16 with the table omitted, refuses every raw write of it (V19), and before it
-answers `graph.proposals` back-fills one row per enumerated reviewer of every stored revision, with
-that revision's status, in one transaction (*Proposals and decisions*).
+serves schema 16 at all back-fills one row per enumerated reviewer of every stored revision, with
+that revision's status, in one transaction (*Proposals and decisions*): a device that bootstraps
+`kgReviewer` never sees a partial inbox.
 
 ## Settings
 
@@ -412,7 +413,7 @@ request a single variable alone, so a wildcard would be a public read of every t
 | `kg_history` | the name of the database (its graph's domain) | as `kg_graph` | as `kg_graph` | `kg_events`, `kg_event_ops`, `kg_head`, `kg_reviews` (the ledger; schema 9; through schema 8 these were under `kg_graph`) |
 | `kg_client` | a client scope (*Ids*) | its own (actor, client) | its own (actor, client) | `kg_receipts` |
 | `kg_proposal` | a proposer's actor id | itself | itself | `kg_proposals` |
-| `kg_reviewer` | a reviewer's actor id | itself | never (no value) | `kg_proposal_reviewers` (schema 16) |
+| `kg_reviewer` | a reviewer's actor id | itself | never (no value) | `kg_proposal_reviewers` (schema 16; a propose's or decide's own push writes other actors' values, *The reviewer's inbox and list*) |
 | `files_drive` | `<domain>/<drive>` (`drive_key`) | every live drive of a domain where the person holds `reader` or above (never `'*'`, never from membership alone; a device holds a whole drive or none) | the drives of a domain covering the instance's file capability roots (and tools with a file class) | `files_entries` (schema 10) |
 | `files_domain` | the name of the database (its drive's domain) | when the person holds `reader` or above in the domain | when the instance or tool holds a file class in the domain | `files_head` (schema 10) |
 | `files_page` | `<domain>/<yyyy-mm>` (UTC month of `recorded_at_ms`), `<domain>/logs/<yyyy-mm>` (the reserved drive's events, story 121.2) or `<domain>/import` | as `files_domain`; the `logs` months only to the domain's own person (`domain_person`) | as `files_domain`, never the `logs` months | `files_events`, `files_event_ops` (schema 10), `files_reviews` (schema 14) |
@@ -1230,12 +1231,24 @@ than 1 `unsupported_version`; an unknown member, `context_id` absent, `after` no
 person's device with a non-null `context_id`, an agent without its admitted context, or a caller
 who may not read this graph now `forbidden`, whatever exists. The server reads one reviewer's open
 rows through `kg_proposal_reviewers_open` (`reviewer_actor`, `status`, `proposal_id`, `revision`),
-joins each to its `kg_proposals` row by `kg_proposals_revision` for the expiry and the labels, and
-keeps scanning past a hidden row until the page is full or the rows end; a transition updates by
+drops a row whose own `expires_at_ms` is at or before now before it joins anything, joins each
+remaining row to its `kg_proposals` row by `kg_proposals_revision` for the labels, compares ids in
+byte order (Postgres `COLLATE "C"`, never a locale's collation), and keeps scanning past a hidden
+row until the page is full or the rows end; a transition updates by
 `kg_proposal_reviewers_revision`. `kg_reviewer` is granted to a person for their own actor id only
-and to no agent or tool: the synced rows are a convenience, the read is the authority. The
-`proposal_inbox` block of the vectors pins the rows (`inboxes[]`), the read (`lists[]`) and a
-client's decoding of its answer (`answers[]`).
+and to no agent or tool, as a read scope. A command's own push is checked apart from that grant: a
+`graph.propose` push is allowed exactly the `kg_reviewer` values of the new revision's reviewers
+and of the revision it supersedes, and a `graph.decide` push (an approval, a rejection, or an
+expiry or staleness it finds) exactly those of the decided revision, beside the proposer's
+`kg_proposal` value — whoever pushes, a person, an agent or a tool, never for any other value
+(the pusher's own included unless enumerated), and never as a read scope
+(`keeper-graph-protocol::inbox::push_allows`). The synced rows are a convenience, the read is the
+authority: a row already synced is not withdrawn when its reviewer later loses the reviewer role or
+a source label, so that reviewer keeps receiving the revision's status, proposer and `op_count`
+(never its change or labels) as it moves; `graph.proposals` lists it no more. The
+files inbox accepts the same; withdrawing such rows is a follow-up for both. The
+`proposal_inbox` block of the vectors pins the rows (`inboxes[]`), the read (`lists[]`), a
+client's decoding of its answer (`answers[]`) and a command's own push (`pushes[]`).
 
 **Reviews and reversals** (`review`, `inverse`). `graph.acknowledge` (`{target_event_id,
 target_delta_digest}`, a person with the reviewer role) adds one event of one `review` creation

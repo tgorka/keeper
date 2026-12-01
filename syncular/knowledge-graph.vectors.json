@@ -49545,7 +49545,7 @@
     ]
   },
   "proposal_inbox": {
-    "about": "Schema 16 (kg_proposal_reviewers, RG C-03): the reviewer's inbox and graph.proposals. revisions: kg_proposals rows (op_count the length of change.ops) on graph `graph` at now_ms. lists[]: caller {actor_id, kind person|agent, reads_graph (may read this graph now), reviewer (holds the reviewer role now), labels (source labels read now)} and params; expect {proposals, next} exactly, or {refusal} (invalid_request is operation.invalid_request, forbidden and unsupported_version are operation.forbidden codes). inboxes[]: after the command's transaction, the kg_proposal_reviewers rows of the revisions shown (author stamp excluded), whole. answers[]: a client decoding a graph.proposals answer to (after, limit) accepts it or refuses it unsupported_version.",
+    "about": "Schema 16 (kg_proposal_reviewers, RG C-03): the reviewer's inbox and graph.proposals. revisions: kg_proposals rows (op_count the length of change.ops) on graph `graph` at now_ms. lists[]: caller {actor_id, kind person|agent, reads_graph (may read this graph now), reviewer (holds the reviewer role now), labels (source labels read now)} and params; expect {proposals, next} exactly, or {refusal} (invalid_request is operation.invalid_request, forbidden and unsupported_version are operation.forbidden codes). inboxes[]: after the command's transaction, the kg_proposal_reviewers rows of the revisions shown (author stamp excluded), whole. answers[]: a client decoding a graph.proposals answer to (after, limit) accepts it or refuses it unsupported_version. pushes[]: one command's own push (pusher {actor_id, kind person|agent|tool}, command propose with its revision and the revision it supersedes or null, or decide with the decided revision) writing kg_proposal_reviewers rows under the kg_reviewer values `writes`; ok whether that push is allowed (exactly the reviewers of those revisions, whoever pushes; never a read scope).",
     "graph": "notes",
     "now_ms": 10000,
     "revisions": [
@@ -51565,6 +51565,367 @@
             "next": null
           }
         ],
+        "ok": false
+      }
+    ],
+    "pushes": [
+      {
+        "id": "propose-writes-the-new-revisions-reviewers",
+        "about": "An agent's graph.propose writes one row per enumerated reviewer: none of the values is the pusher's own.",
+        "pusher": {
+          "actor_id": "agent-p",
+          "kind": "agent"
+        },
+        "command": "propose",
+        "revision": {
+          "id": "01JP0000000000000000000021/1",
+          "graph": "notes",
+          "proposal_id": "01JP0000000000000000000021",
+          "revision": "1",
+          "status": "open",
+          "digest": "2442c95a890ddca98d670cf5d1ede8b02ddc16186d4a9ea42acdbf299d65996b",
+          "reviewers": ["person-a", "person-b"],
+          "expires_at_ms": 50000,
+          "proposer_actor": "agent-p",
+          "created_at_ms": 3000,
+          "source_labels": [],
+          "op_count": 4
+        },
+        "superseded": null,
+        "writes": ["person-a", "person-b"],
+        "ok": true
+      },
+      {
+        "id": "propose-by-a-tool-writes-the-same",
+        "about": "The same push from a tool identity (117.4's placement proposals): the rule does not depend on who pushes.",
+        "pusher": {
+          "actor_id": "tool-t",
+          "kind": "tool"
+        },
+        "command": "propose",
+        "revision": {
+          "id": "01JP0000000000000000000021/1",
+          "graph": "notes",
+          "proposal_id": "01JP0000000000000000000021",
+          "revision": "1",
+          "status": "open",
+          "digest": "2442c95a890ddca98d670cf5d1ede8b02ddc16186d4a9ea42acdbf299d65996b",
+          "reviewers": ["person-a", "person-b"],
+          "expires_at_ms": 50000,
+          "proposer_actor": "agent-p",
+          "created_at_ms": 3000,
+          "source_labels": [],
+          "op_count": 4
+        },
+        "superseded": null,
+        "writes": ["person-a", "person-b"],
+        "ok": true
+      },
+      {
+        "id": "propose-by-a-person-writes-the-same",
+        "about": "The same push from a person who is not a reviewer of the revision.",
+        "pusher": {
+          "actor_id": "person-z",
+          "kind": "person"
+        },
+        "command": "propose",
+        "revision": {
+          "id": "01JP0000000000000000000021/1",
+          "graph": "notes",
+          "proposal_id": "01JP0000000000000000000021",
+          "revision": "1",
+          "status": "open",
+          "digest": "2442c95a890ddca98d670cf5d1ede8b02ddc16186d4a9ea42acdbf299d65996b",
+          "reviewers": ["person-a", "person-b"],
+          "expires_at_ms": 50000,
+          "proposer_actor": "agent-p",
+          "created_at_ms": 3000,
+          "source_labels": [],
+          "op_count": 4
+        },
+        "superseded": null,
+        "writes": ["person-a", "person-b"],
+        "ok": true
+      },
+      {
+        "id": "propose-writes-the-superseded-revisions-reviewers",
+        "about": "The next revision's push writes its own reviewers' rows (person-b, person-c) and moves the superseded revision's (person-a, person-b).",
+        "pusher": {
+          "actor_id": "agent-p",
+          "kind": "agent"
+        },
+        "command": "propose",
+        "revision": {
+          "id": "01JP0000000000000000000021/2",
+          "graph": "notes",
+          "proposal_id": "01JP0000000000000000000021",
+          "revision": "2",
+          "status": "open",
+          "digest": "5f1a08853ac0060cebb8871332f9607e71e6a4fc10feaf7d6bea27f40a0ac9ee",
+          "reviewers": ["person-b", "person-c"],
+          "expires_at_ms": null,
+          "proposer_actor": "agent-p",
+          "created_at_ms": 3100,
+          "source_labels": [],
+          "op_count": 5
+        },
+        "superseded": {
+          "id": "01JP0000000000000000000021/1",
+          "graph": "notes",
+          "proposal_id": "01JP0000000000000000000021",
+          "revision": "1",
+          "status": "superseded",
+          "digest": "2442c95a890ddca98d670cf5d1ede8b02ddc16186d4a9ea42acdbf299d65996b",
+          "reviewers": ["person-a", "person-b"],
+          "expires_at_ms": 50000,
+          "proposer_actor": "agent-p",
+          "created_at_ms": 3000,
+          "source_labels": [],
+          "op_count": 4
+        },
+        "writes": ["person-a", "person-b", "person-c"],
+        "ok": true
+      },
+      {
+        "id": "propose-without-a-base-may-not-write-another-revisions-reviewer",
+        "about": "Revision 2 pushed with no superseded revision: person-a enumerates only revision 1, so the value is refused.",
+        "pusher": {
+          "actor_id": "agent-p",
+          "kind": "agent"
+        },
+        "command": "propose",
+        "revision": {
+          "id": "01JP0000000000000000000021/2",
+          "graph": "notes",
+          "proposal_id": "01JP0000000000000000000021",
+          "revision": "2",
+          "status": "open",
+          "digest": "5f1a08853ac0060cebb8871332f9607e71e6a4fc10feaf7d6bea27f40a0ac9ee",
+          "reviewers": ["person-b", "person-c"],
+          "expires_at_ms": null,
+          "proposer_actor": "agent-p",
+          "created_at_ms": 3100,
+          "source_labels": [],
+          "op_count": 5
+        },
+        "superseded": null,
+        "writes": ["person-b", "person-c", "person-a"],
+        "ok": false
+      },
+      {
+        "id": "propose-may-not-write-the-pushers-own-value",
+        "about": "A pusher who is not enumerated gets no kg_reviewer value of its own, person or not.",
+        "pusher": {
+          "actor_id": "person-z",
+          "kind": "person"
+        },
+        "command": "propose",
+        "revision": {
+          "id": "01JP0000000000000000000021/1",
+          "graph": "notes",
+          "proposal_id": "01JP0000000000000000000021",
+          "revision": "1",
+          "status": "open",
+          "digest": "2442c95a890ddca98d670cf5d1ede8b02ddc16186d4a9ea42acdbf299d65996b",
+          "reviewers": ["person-a", "person-b"],
+          "expires_at_ms": 50000,
+          "proposer_actor": "agent-p",
+          "created_at_ms": 3000,
+          "source_labels": [],
+          "op_count": 4
+        },
+        "superseded": null,
+        "writes": ["person-a", "person-b", "person-z"],
+        "ok": false
+      },
+      {
+        "id": "propose-may-not-write-the-proposers-value",
+        "about": "The proposer's own actor id is not a reviewer value of the push.",
+        "pusher": {
+          "actor_id": "agent-p",
+          "kind": "agent"
+        },
+        "command": "propose",
+        "revision": {
+          "id": "01JP0000000000000000000021/1",
+          "graph": "notes",
+          "proposal_id": "01JP0000000000000000000021",
+          "revision": "1",
+          "status": "open",
+          "digest": "2442c95a890ddca98d670cf5d1ede8b02ddc16186d4a9ea42acdbf299d65996b",
+          "reviewers": ["person-a", "person-b"],
+          "expires_at_ms": 50000,
+          "proposer_actor": "agent-p",
+          "created_at_ms": 3000,
+          "source_labels": [],
+          "op_count": 4
+        },
+        "superseded": null,
+        "writes": ["agent-p"],
+        "ok": false
+      },
+      {
+        "id": "propose-may-not-write-an-unrelated-reviewer",
+        "about": "An actor enumerated on neither revision is refused.",
+        "pusher": {
+          "actor_id": "tool-t",
+          "kind": "tool"
+        },
+        "command": "propose",
+        "revision": {
+          "id": "01JP0000000000000000000021/2",
+          "graph": "notes",
+          "proposal_id": "01JP0000000000000000000021",
+          "revision": "2",
+          "status": "open",
+          "digest": "5f1a08853ac0060cebb8871332f9607e71e6a4fc10feaf7d6bea27f40a0ac9ee",
+          "reviewers": ["person-b", "person-c"],
+          "expires_at_ms": null,
+          "proposer_actor": "agent-p",
+          "created_at_ms": 3100,
+          "source_labels": [],
+          "op_count": 5
+        },
+        "superseded": {
+          "id": "01JP0000000000000000000021/1",
+          "graph": "notes",
+          "proposal_id": "01JP0000000000000000000021",
+          "revision": "1",
+          "status": "superseded",
+          "digest": "2442c95a890ddca98d670cf5d1ede8b02ddc16186d4a9ea42acdbf299d65996b",
+          "reviewers": ["person-a", "person-b"],
+          "expires_at_ms": 50000,
+          "proposer_actor": "agent-p",
+          "created_at_ms": 3000,
+          "source_labels": [],
+          "op_count": 4
+        },
+        "writes": ["person-b", "person-c", "person-d"],
+        "ok": false
+      },
+      {
+        "id": "decide-approve-writes-that-revisions-reviewers",
+        "about": "An approval moves the decided revision's rows only.",
+        "pusher": {
+          "actor_id": "person-a",
+          "kind": "person"
+        },
+        "command": "decide",
+        "revision": {
+          "id": "01JP0000000000000000000022/1",
+          "graph": "notes",
+          "proposal_id": "01JP0000000000000000000022",
+          "revision": "1",
+          "status": "approved",
+          "digest": "3ef333c12312fb70c2337c88a77fb6fe2b4e992a64c17aa791406dc8eb8e1fcb",
+          "reviewers": ["person-a"],
+          "expires_at_ms": null,
+          "proposer_actor": "agent-p",
+          "created_at_ms": 3200,
+          "source_labels": [],
+          "op_count": 1
+        },
+        "writes": ["person-a"],
+        "ok": true
+      },
+      {
+        "id": "decide-writes-every-reviewer-not-only-the-decider",
+        "about": "person-b rejects revision 2: the push moves person-c's row as well as its own.",
+        "pusher": {
+          "actor_id": "person-b",
+          "kind": "person"
+        },
+        "command": "decide",
+        "revision": {
+          "id": "01JP0000000000000000000021/2",
+          "graph": "notes",
+          "proposal_id": "01JP0000000000000000000021",
+          "revision": "2",
+          "status": "rejected",
+          "digest": "5f1a08853ac0060cebb8871332f9607e71e6a4fc10feaf7d6bea27f40a0ac9ee",
+          "reviewers": ["person-b", "person-c"],
+          "expires_at_ms": null,
+          "proposer_actor": "agent-p",
+          "created_at_ms": 3100,
+          "source_labels": [],
+          "op_count": 5
+        },
+        "writes": ["person-b", "person-c"],
+        "ok": true
+      },
+      {
+        "id": "decide-finding-expiry-writes-that-revisions-reviewers",
+        "about": "A decision that finds the revision expired moves its rows.",
+        "pusher": {
+          "actor_id": "person-a",
+          "kind": "person"
+        },
+        "command": "decide",
+        "revision": {
+          "id": "01JP0000000000000000000023/1",
+          "graph": "notes",
+          "proposal_id": "01JP0000000000000000000023",
+          "revision": "1",
+          "status": "expired",
+          "digest": "126ec2d8534dcbbf0c582a9f1a79ca7a6db904623afd6c697aba300ae41c2f5b",
+          "reviewers": ["person-a", "person-d"],
+          "expires_at_ms": 4000,
+          "proposer_actor": "agent-p",
+          "created_at_ms": 3300,
+          "source_labels": [],
+          "op_count": 1
+        },
+        "writes": ["person-a", "person-d"],
+        "ok": true
+      },
+      {
+        "id": "decide-may-not-write-the-superseded-revisions-reviewers",
+        "about": "A decide on revision 2 may not touch person-a, a reviewer of revision 1 only.",
+        "pusher": {
+          "actor_id": "person-b",
+          "kind": "person"
+        },
+        "command": "decide",
+        "revision": {
+          "id": "01JP0000000000000000000021/2",
+          "graph": "notes",
+          "proposal_id": "01JP0000000000000000000021",
+          "revision": "2",
+          "status": "rejected",
+          "digest": "5f1a08853ac0060cebb8871332f9607e71e6a4fc10feaf7d6bea27f40a0ac9ee",
+          "reviewers": ["person-b", "person-c"],
+          "expires_at_ms": null,
+          "proposer_actor": "agent-p",
+          "created_at_ms": 3100,
+          "source_labels": [],
+          "op_count": 5
+        },
+        "writes": ["person-b", "person-c", "person-a"],
+        "ok": false
+      },
+      {
+        "id": "decide-may-not-write-the-proposers-kg-reviewer-value",
+        "about": "The proposer's kg_proposal value rides the decide's push; a kg_reviewer value for the proposer does not.",
+        "pusher": {
+          "actor_id": "person-a",
+          "kind": "person"
+        },
+        "command": "decide",
+        "revision": {
+          "id": "01JP0000000000000000000023/1",
+          "graph": "notes",
+          "proposal_id": "01JP0000000000000000000023",
+          "revision": "1",
+          "status": "expired",
+          "digest": "126ec2d8534dcbbf0c582a9f1a79ca7a6db904623afd6c697aba300ae41c2f5b",
+          "reviewers": ["person-a", "person-d"],
+          "expires_at_ms": 4000,
+          "proposer_actor": "agent-p",
+          "created_at_ms": 3300,
+          "source_labels": [],
+          "op_count": 1
+        },
+        "writes": ["person-a", "person-d", "agent-p"],
         "ok": false
       }
     ]
