@@ -951,8 +951,8 @@ async fn b2_a_search_page() {
 const B3: usize = 6_000;
 
 /// B3's ceiling for an operation whose input carries graph's change schema
-/// (coordinator's interim ruling, pending the owner's): that schema alone is
-/// over [`B3`].
+/// (owner's ruling, 2026-12-01: 7 168 for these, 6 000 for the rest): that
+/// schema alone is over [`B3`].
 const B3_CHANGE: usize = 7_168;
 
 /// The operations whose input carries graph's change schema.
@@ -1213,6 +1213,49 @@ fn seqs(answer: &Value) -> Vec<u64> {
         .iter()
         .map(|e| e["event"]["graph_seq"].as_str().unwrap().parse().unwrap())
         .collect()
+}
+
+/// AC4 (T1) on the real dispatcher: what the door asks before every call,
+/// `describe` of one operation at `concise` through `door: mcp`, says how
+/// each graph read pages, in `keeper-cli serve` and in the app's
+/// composition alike; an operation that does not page says nothing. Without
+/// it the door falls back to slicing one default page of the answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn ac4_the_dispatcher_says_how_an_operation_pages() {
+    use keeper_wire_api::client::Client;
+    use keeper_wire_api::{Describe, Door as WireDoor};
+
+    let serve = Serve::start("refuse");
+    let app = AppStart::start("refuse");
+    let page = |next: &str| OperationPage {
+        cursor: "/after".to_owned(),
+        limit: "/limit".to_owned(),
+        next: next.to_owned(),
+    };
+    for (listener, data) in [("serve", serve.path()), ("app", app.data.path())] {
+        let client = Client::connect(data, "ac4").await.expect("dial");
+        for (id, expected) in [
+            ("graph.history", Some(page("/page/scanned_through"))),
+            ("graph.outline", Some(page("/page/after"))),
+            ("app.domains", None),
+        ] {
+            let described = client
+                .describe(Describe {
+                    operation: Some(id.to_owned()),
+                    detail: Some(Detail::Concise),
+                    door: Some(WireDoor::Mcp),
+                    ..Describe::default()
+                })
+                .await
+                .expect("describe");
+            let entry = described
+                .operations
+                .into_iter()
+                .find(|entry| entry.id == id)
+                .unwrap_or_else(|| panic!("{listener}: {id} is not described"));
+            assert_eq!(entry.page, expected, "{listener}: {id}'s page");
+        }
+    }
 }
 
 /// AC4 (T1): an operation that pages itself is paged by its own cursor,
@@ -1499,7 +1542,11 @@ async fn ac6_holds_no_credential() {
         // Names no list of credential words would match.
         .env("DATABASE_URL", "postgres://u:db-secret@h/db")
         .env("GH_PAT", "pat-value")
-        .env("KEEPER_HQ_KEY", "hq-secret");
+        .env("KEEPER_HQ_KEY", "hq-secret")
+        // A locale-shaped name: SSH's stock `AcceptEnv LANG LC_*` forwards it.
+        .env("LC_GH_TOKEN", "lc-secret")
+        // A real locale category, which the program keeps.
+        .env("LC_TIME", "C");
     let door = McpDoor::start_with(cmd, Mode::Discover).await;
     let _ = door.tools().await;
     let pid = door.child.id().unwrap();
@@ -1511,20 +1558,36 @@ async fn ac6_holds_no_credential() {
         "db-secret",
         "pat-value",
         "hq-secret",
+        "lc-secret",
     ] {
         assert!(
             !environ.contains(secret),
             "{secret} reached the program's environment"
         );
     }
+    let kept = [
+        "HOME",
+        "XDG_DATA_HOME",
+        "PATH",
+        "TMPDIR",
+        "TZ",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "LC_COLLATE",
+        "LC_MESSAGES",
+        "LC_MONETARY",
+        "LC_NUMERIC",
+        "LC_TIME",
+    ];
     for entry in environ.split('\0').filter(|e| !e.is_empty()) {
         let name = entry.split('=').next().unwrap();
         assert!(
-            ["HOME", "XDG_DATA_HOME", "PATH", "LANG", "TMPDIR", "TZ"].contains(&name)
-                || name.starts_with("LC_"),
+            kept.contains(&name),
             "{name} is outside the environment the program keeps"
         );
     }
+    assert!(environ.contains("LC_TIME=C"), "a locale category stays");
     assert!(environ.contains("PATH="), "what the program keeps stays");
     door.close().await;
 }

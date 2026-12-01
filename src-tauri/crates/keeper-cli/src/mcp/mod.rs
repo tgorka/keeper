@@ -58,14 +58,28 @@ pub struct Args {
 }
 
 /// Whether the program keeps an environment variable (m4): only what it
-/// reads (`HOME`, `XDG_DATA_HOME`) and what a process needs to run. Any
-/// other may carry a credential, whatever its name.
+/// reads (`HOME`, `XDG_DATA_HOME`) and what a process needs to run, the
+/// POSIX locale categories by exact name. Any other may carry a credential,
+/// whatever its name: `LC_*` as a pattern would pass `LC_GH_TOKEN`, which
+/// SSH's stock `AcceptEnv LANG LC_*` forwards.
 fn kept(name: &OsStr) -> bool {
     name.to_str().is_some_and(|name| {
         matches!(
             name,
-            "HOME" | "XDG_DATA_HOME" | "PATH" | "LANG" | "TMPDIR" | "TZ"
-        ) || name.starts_with("LC_")
+            "HOME"
+                | "XDG_DATA_HOME"
+                | "PATH"
+                | "TMPDIR"
+                | "TZ"
+                | "LANG"
+                | "LC_ALL"
+                | "LC_CTYPE"
+                | "LC_COLLATE"
+                | "LC_MESSAGES"
+                | "LC_MONETARY"
+                | "LC_NUMERIC"
+                | "LC_TIME"
+        )
     })
 }
 
@@ -89,8 +103,11 @@ fn clear_environment() -> std::io::Error {
 /// Serve MCP on stdio until stdin closes; the exit code.
 pub fn main(args: Args) -> u8 {
     if std::env::vars_os().any(|(name, _)| !kept(&name)) {
-        let error = clear_environment();
-        tracing::error!(%error, "keeper-cli mcp could not clear its environment");
+        // Returns only when the re-exec failed. No tracing subscriber runs
+        // on this path, so the one sign is a fixed line on stderr (stdout
+        // is the MCP stream).
+        let _ = clear_environment();
+        eprintln!("keeper-cli mcp: could not clear its environment");
         return EXIT_FAILURE;
     }
     let data_dir = match args.state {
