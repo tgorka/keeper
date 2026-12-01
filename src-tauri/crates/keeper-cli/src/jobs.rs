@@ -1,5 +1,13 @@
 //! `keeper-cli jobs`: the jobs of the domains a person holds, from a shell (story 122.4).
 //!
+//! Since story 123.7 the verbs are generated from the jobs module's catalogue
+//! (`jobs.ls`, `jobs.show`, `jobs.submit`, `jobs.cancel`; [`crate::grammar`]),
+//! with 122.4's names and arguments: `--state --url --actor --client
+//! [--token-env] [--wait-ms]` before or after the verb, `--domain` for the
+//! domain. This file is the composition root's part in-process (SR-5): it
+//! reads discovery, opens each asked domain the credential holds, hands them
+//! to the module and prints its answer as 122.4's verbs did.
+//!
 //! `ls`, `show`, `submit` and `cancel` act on the domains discovery (`GET /databases`)
 //! says the credential opens, and on no other: a domain it does not open is refused
 //! without being named (DF/OQ-16, DF/OQ-18).
@@ -21,93 +29,77 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use clap::ArgMatches;
 use keeper_accounts_api::discovery::Discovery;
-use keeper_jobs::{held, Jobs, JobsError, Outcome, Sent, SubmitRequest};
-use keeper_jobs_api::command::JobInput;
-use keeper_jobs_api::model::RunsOn;
+use keeper_jobs::module::JobsBinding;
+use keeper_jobs::{held, Jobs};
 use keeper_ports::{Link, LinkState, Replica, ReplicaError, ReplicaSpec, Source, StoreSlot};
 use keeper_replica::transfer::discovery_body;
 use keeper_replica::SyncularReplica;
-use serde_json::{json, Value};
+use keeper_runtime_api::{ErrorCode, OpError};
+use serde_json::{json, Map, Value};
 
+use crate::grammar::{Parsed, Verb, TOKEN_ENV, WAIT_MS};
+use crate::graph::Local;
 use crate::output::Printer;
 use crate::{EXIT_CONFIG, EXIT_DEFERRED, EXIT_FAILURE, EXIT_OK};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const DOMAINS_FILE: &str = "jobs-domains.json";
+/// `--token-env`'s default.
+const TOKEN_ENV_DEFAULT: &str = "KEEPER_JOBS_TOKEN";
+/// `--wait-ms`' default.
+const WAIT_MS_DEFAULT: u64 = 5000;
 
-/// Command-line arguments for `keeper-cli jobs`.
-#[derive(clap::Args)]
-pub struct Args {
-    /// Where the replicas, the queues and the last list of domains persist.
-    #[arg(long)]
-    state: PathBuf,
-    /// keeper-hq's base URL (`<url>/<domain>` is a domain's mount).
-    #[arg(long)]
-    url: String,
-    #[arg(long)]
-    actor: String,
-    #[arg(long)]
-    client: String,
-    #[arg(long, default_value = "KEEPER_JOBS_TOKEN")]
+/// How the domains are opened in-process: 122.4's `--token-env` and `--wait-ms`.
+pub(crate) struct Opening {
     token_env: String,
-    /// How long to wait for the server's first answers (milliseconds).
-    #[arg(long, default_value_t = 5000)]
-    wait_ms: u64,
-    #[command(subcommand)]
-    command: Command,
+    wait: Duration,
 }
 
-#[derive(clap::Subcommand)]
-enum Command {
-    /// The jobs of every domain you hold, or of one.
-    Ls {
-        #[arg(long)]
-        domain: Option<String>,
-    },
-    /// One job, with its input, plan, note, result and effects.
-    Show {
-        job_id: String,
-        #[arg(long)]
-        domain: Option<String>,
-    },
-    /// Ask a domain to run a job of KIND (a name, as data).
-    Submit {
-        kind: String,
-        #[arg(long)]
-        domain: String,
-        /// The input, JSON `{"refs": [...], "params": {...}}`.
-        #[arg(long)]
-        input: Option<String>,
-        #[arg(long, default_value = "server")]
-        runs_on: String,
-        #[arg(long, default_value_t = 3)]
-        max_attempts: u32,
-    },
-    /// Cancel a job you submitted.
-    Cancel {
-        job_id: String,
-        #[arg(long)]
-        domain: Option<String>,
-    },
+impl Opening {
+    /// Read from the module's arguments; the error is a usage error's sentence.
+    pub(crate) fn of(matches: &ArgMatches) -> Result<Self, String> {
+        let token_env = matches
+            .get_one::<String>(TOKEN_ENV)
+            .cloned()
+            .unwrap_or_else(|| TOKEN_ENV_DEFAULT.to_owned());
+        let wait_ms = match matches.get_one::<String>(WAIT_MS) {
+            None => WAIT_MS_DEFAULT,
+            Some(text) => text
+                .parse::<u64>()
+                .map_err(|_| format!("--{WAIT_MS}: `{text}` is not a whole number"))?,
+        };
+        Ok(Self {
+            token_env,
+            wait: Duration::from_millis(wait_ms),
+        })
+    }
 }
 
-struct Opened(Vec<(Jobs, Arc<dyn Replica>)>);
+/// The replicas this run opened, closed when it ends.
+struct Opened(Vec<Arc<dyn Replica>>);
 
 impl Drop for Opened {
     fn drop(&mut self) {
-        for (jobs, replica) in self.0.drain(..) {
-            drop(jobs);
+        for replica in self.0.drain(..) {
             replica.close();
             let _ = replica.join();
         }
     }
 }
 
-/// Run a `keeper-cli jobs` command, write its answer through `printer`, and return the exit code.
-#[allow(clippy::needless_pass_by_value)]
-pub fn main(args: Args, printer: &Printer) -> u8 {
-    let answer = run(&args);
+/// Run one generated `jobs` verb in-process on `local`'s state (claimed and
+/// locked by the caller), print its answer and return its exit code.
+pub(crate) async fn run_verb(
+    local: &Local,
+    opening: &Opening,
+    verb: &Verb,
+    parsed: Parsed,
+    deadline_ms: Option<u64>,
+    printer: &Printer,
+) -> u8 {
+    let answer = run(local, opening, verb, parsed, deadline_ms).await;
     printer.answer(&answer, sentence);
     exit_code(&answer)
 }
@@ -144,18 +136,19 @@ fn read_domains(state: &Path) -> Result<Option<Vec<String>>, Value> {
     }
 }
 
-fn domains(args: &Args, token: &str) -> Result<Vec<String>, Value> {
-    let base = args.url.trim_end_matches('/');
+/// The domains discovery says the credential opens; offline, the last list held.
+fn domains(state: &Path, url: &str, token: &str) -> Result<Vec<String>, Value> {
+    let base = url.trim_end_matches('/');
     match discovery_body(base, token, REQUEST_TIMEOUT) {
         Ok(body) => {
             let discovery: Discovery =
                 serde_json::from_value(body).map_err(|e| failure("unreadable", &e.to_string()))?;
             let names = held(&discovery);
-            write_domains(&args.state, &names)?;
+            write_domains(state, &names)?;
             Ok(names)
         }
         Err(ReplicaError::Unheard { .. } | ReplicaError::NotSyncing) => {
-            match read_domains(&args.state)? {
+            match read_domains(state)? {
                 Some(names) => Ok(names),
                 None => Err(failure(
                     "offline",
@@ -170,29 +163,26 @@ fn domains(args: &Args, token: &str) -> Result<Vec<String>, Value> {
     }
 }
 
-fn chosen(held_domains: &[String], domain: Option<&str>) -> Result<Vec<String>, Value> {
-    match domain {
-        None => Ok(held_domains.to_vec()),
-        Some(d) => {
-            if held_domains.iter().any(|h| h == d) {
-                Ok(vec![d.to_owned()])
-            } else {
-                Err(failure("not_held", "This device holds no such domain."))
-            }
-        }
-    }
+/// The person and device a run acts as, and where.
+struct Device<'a> {
+    state: &'a Path,
+    url: &'a str,
+    actor: &'a str,
+    client: &'a str,
+    token: &'a str,
 }
 
-fn open(args: &Args, token: &str, domain: &str) -> Result<(Jobs, Arc<dyn Replica>), Value> {
-    std::fs::create_dir_all(&args.state).map_err(|e| failure("storage", &e.to_string()))?;
-    let base = args.url.trim_end_matches('/');
+/// Open `domain`'s replica beside the state with the jobs' units, and its jobs.
+fn open(device: &Device<'_>, domain: &str) -> Result<(Jobs, Arc<dyn Replica>), Value> {
+    std::fs::create_dir_all(device.state).map_err(|e| failure("storage", &e.to_string()))?;
+    let base = device.url.trim_end_matches('/');
     let replica = SyncularReplica::open(ReplicaSpec {
         database: domain.to_owned(),
-        path: args.state.join(format!("{domain}.sqlite")),
-        client_id: Some(args.client.clone()),
+        path: device.state.join(format!("{domain}.sqlite")),
+        client_id: Some(device.client.to_owned()),
         link: Some(Link {
             base_url: format!("{base}/{domain}"),
-            token: token.to_owned(),
+            token: device.token.to_owned(),
             store: StoreSlot::default(),
         }),
         units: Jobs::units(domain, now_ms()),
@@ -203,13 +193,14 @@ fn open(args: &Args, token: &str, domain: &str) -> Result<(Jobs, Arc<dyn Replica
     let source = Source {
         database: domain.to_owned(),
         replica: Arc::clone(&replica),
-        actor: args.actor.clone(),
-        client: args.client.clone(),
+        actor: device.actor.to_owned(),
+        client: device.client.to_owned(),
     };
-    let jobs = Jobs::new(source, &args.state.join(format!("{domain}.jobs")));
+    let jobs = Jobs::new(source, &device.state.join(format!("{domain}.jobs")));
     Ok((jobs, replica))
 }
 
+/// Wait, at most `limit`, for the server's first answer to `replica`.
 fn settle(replica: &dyn Replica, limit: Duration) {
     let since = replica.state().rows;
     replica.sync_now();
@@ -232,184 +223,151 @@ fn settle(replica: &dyn Replica, limit: Duration) {
     }
 }
 
-fn jobs_failure(err: &JobsError) -> Value {
-    match err {
-        JobsError::Invalid(refusal) => failure(refusal.code(), &err.to_string()),
-        JobsError::UnknownJob => failure("unknown_job", "No such job in your domains."),
-        JobsError::Storage(msg) => failure("storage", msg),
-        JobsError::Replica(replica_err) => failure("replica", &replica_err.to_string()),
+/// The jobs module of every domain the person serves over `sources` (the
+/// replicas `serve` keeps linked): each opened for its jobs beside the
+/// state, as the in-process verbs open it, and subscribed to the jobs' units.
+pub(crate) fn bindings_over(state: &Path, server: &str, sources: &[Source]) -> Vec<JobsBinding> {
+    let now = now_ms();
+    sources
+        .iter()
+        .map(|source| {
+            let jobs = Jobs::new(
+                source.clone(),
+                &state.join(format!("{}.jobs", source.database)),
+            );
+            if let Err(error) = jobs.subscribe(now) {
+                tracing::info!(domain = %source.database, %error, "jobs: a domain's jobs are not subscribed");
+            }
+            JobsBinding {
+                server: server.to_owned(),
+                jobs,
+            }
+        })
+        .collect()
+}
+
+/// The answer as 122.4's verbs printed it: `ok`, and a refused command's
+/// `code` and `error` (the server's sentence); an error as `code` and `error`.
+pub(crate) fn shaped(reply: Result<Value, OpError>) -> Value {
+    match reply {
+        Ok(Value::Object(mut map)) => {
+            let refused = map.get("outcome").and_then(Value::as_str) == Some("refused");
+            if refused {
+                map.remove("flush_error");
+                let code = map
+                    .get("code")
+                    .and_then(Value::as_str)
+                    .unwrap_or("refused")
+                    .to_owned();
+                let error = map.get("sentence").cloned().unwrap_or_default();
+                map.insert("code".to_owned(), Value::String(code));
+                map.insert("error".to_owned(), error);
+            }
+            map.insert("ok".to_owned(), Value::Bool(!refused));
+            Value::Object(map)
+        }
+        Ok(other) => json!({"ok": true, "answer": other}),
+        Err(error) => failure(&error.reason, &error.detail),
     }
 }
 
-fn sent_answer(domain: &str, sent: &Sent) -> Value {
-    let mut obj = match serde_json::to_value(sent) {
-        Ok(Value::Object(map)) => map,
-        Ok(_) => serde_json::Map::new(),
-        Err(err) => return failure("client.error", &err.to_string()),
+async fn run(
+    local: &Local,
+    opening: &Opening,
+    verb: &Verb,
+    parsed: Parsed,
+    deadline_ms: Option<u64>,
+) -> Value {
+    let (Some(url), Some(actor), Some(client)) = (
+        local.url.as_deref(),
+        local.actor.first(),
+        local.client.first(),
+    ) else {
+        return failure(
+            "usage",
+            &format!(
+                "jobs {} runs in-process with --url, --actor and --client",
+                verb.word
+            ),
+        );
     };
-    let refused = matches!(sent.outcome, Outcome::Refused);
-    obj.insert("domain".to_owned(), Value::String(domain.to_owned()));
-    obj.insert("ok".to_owned(), Value::Bool(!refused));
-    if refused {
-        let code = sent.code.as_deref().unwrap_or("refused");
-        obj.insert("code".to_owned(), Value::String(code.to_owned()));
-        obj.insert("error".to_owned(), Value::String(sent.sentence.clone()));
-    }
-    Value::Object(obj)
-}
-
-fn run(args: &Args) -> Value {
-    let token = match std::env::var(&args.token_env) {
+    let token = match std::env::var(&opening.token_env) {
         Ok(val) if !val.trim().is_empty() => val,
         _ => {
             return failure(
                 "config",
                 &format!(
                     "environment variable {} is not set or empty",
-                    args.token_env
+                    opening.token_env
                 ),
             );
         }
     };
-
-    let held_domains = match domains(args, &token) {
+    let device = Device {
+        state: &local.state,
+        url,
+        actor,
+        client,
+        token: &token,
+    };
+    let held_domains = match domains(device.state, url, &token) {
         Ok(list) => list,
         Err(err) => return err,
     };
-
-    let asked_domain = match &args.command {
-        Command::Ls { domain } | Command::Show { domain, .. } | Command::Cancel { domain, .. } => {
-            domain.as_deref()
-        }
-        Command::Submit { domain, .. } => Some(domain.as_str()),
-    };
-
-    let selected = match chosen(&held_domains, asked_domain) {
-        Ok(list) => list,
-        Err(err) => return err,
-    };
-
+    // The asked domain, when the credential holds it; every one when none
+    // is asked. One it does not hold is opened nowhere: the module answers
+    // `not_held` without naming it.
+    let asked = local.database.first();
+    let selected: Vec<&String> = held_domains
+        .iter()
+        .filter(|d| asked.is_none_or(|a| a == *d))
+        .collect();
     let mut opened = Opened(Vec::with_capacity(selected.len()));
-    for domain in &selected {
-        match open(args, &token, domain) {
-            Ok(pair) => opened.0.push(pair),
+    let mut bindings = Vec::with_capacity(selected.len());
+    for domain in selected {
+        match open(&device, domain) {
+            Ok((jobs, replica)) => {
+                opened.0.push(replica);
+                bindings.push(JobsBinding {
+                    server: url.to_owned(),
+                    jobs,
+                });
+            }
             Err(err) => return err,
         }
     }
-
-    let wait = Duration::from_millis(args.wait_ms);
-    for (_, replica) in &opened.0 {
-        settle(replica.as_ref(), wait);
+    for replica in &opened.0 {
+        settle(replica.as_ref(), opening.wait);
     }
 
-    let mut flush_errors: Vec<String> = Vec::new();
-    for (jobs, _) in &opened.0 {
-        if let Err(err) = jobs.flush(now_ms()) {
-            flush_errors.push(format!("{}: {err}", jobs.domain()));
-        }
+    let mut input: Map<String, Value> = parsed.input;
+    if let (Some(pointer), Some(domain)) = (&verb.domain, asked) {
+        input.insert(
+            pointer.trim_start_matches('/').to_owned(),
+            json!({"server": url, "domain": domain}),
+        );
     }
-
-    let mut answer = match &args.command {
-        Command::Ls { .. } => {
-            let now = now_ms();
-            let mut views = Vec::with_capacity(opened.0.len());
-            for (jobs, _) in &opened.0 {
-                match jobs.view(now) {
-                    Ok(vm) => match serde_json::to_value(vm) {
-                        Ok(v) => views.push(v),
-                        Err(err) => views.push(failure("client.error", &err.to_string())),
-                    },
-                    Err(err) => views.push(jobs_failure(&err)),
-                }
-            }
-            json!({"ok": true, "domains": views})
-        }
-        Command::Show { job_id, .. } => {
-            let mut result = None;
-            for (jobs, _) in &opened.0 {
-                match jobs.show(job_id) {
-                    Ok(detail) => {
-                        result = Some(match serde_json::to_value(detail) {
-                            Ok(v) => json!({"ok": true, "domain": jobs.domain(), "job": v}),
-                            Err(err) => failure("client.error", &err.to_string()),
-                        });
-                        break;
-                    }
-                    Err(JobsError::UnknownJob) => {}
-                    Err(err) => {
-                        result = Some(jobs_failure(&err));
-                        break;
-                    }
-                }
-            }
-            result.unwrap_or_else(|| failure("unknown_job", "No such job in your domains."))
-        }
-        Command::Submit {
-            kind,
-            input,
-            runs_on,
-            max_attempts,
-            ..
-        } => {
-            let parsed_input = match input {
-                None => None,
-                Some(raw) => match serde_json::from_str::<JobInput>(raw) {
-                    Ok(parsed) => Some(parsed),
-                    Err(_) => {
-                        return failure(
-                            "usage",
-                            "--input is not {\"refs\": [...], \"params\": {...}}",
-                        );
-                    }
-                },
-            };
-            let Some(parsed_runs_on) = RunsOn::parse(runs_on) else {
-                return failure("usage", "--runs-on is server, any or node:<capability>");
-            };
-            let Some((jobs, _)) = opened.0.first() else {
-                return failure("not_held", "This device holds no such domain.");
-            };
-            let req = SubmitRequest {
-                kind: kind.clone(),
-                input: parsed_input,
-                runs_on: parsed_runs_on,
-                max_attempts: *max_attempts,
-            };
-            match jobs.submit(req, now_ms()) {
-                Ok(sent) => sent_answer(jobs.domain(), &sent),
-                Err(err) => jobs_failure(&err),
-            }
-        }
-        Command::Cancel { job_id, .. } => {
-            let mut result = None;
-            for (jobs, _) in &opened.0 {
-                match jobs.show(job_id) {
-                    Ok(_) => {
-                        result = Some(match jobs.cancel(job_id, now_ms()) {
-                            Ok(sent) => sent_answer(jobs.domain(), &sent),
-                            Err(err) => jobs_failure(&err),
-                        });
-                        break;
-                    }
-                    Err(JobsError::UnknownJob) => {}
-                    Err(err) => {
-                        result = Some(jobs_failure(&err));
-                        break;
-                    }
-                }
-            }
-            result.unwrap_or_else(|| failure("unknown_job", "No such job in your domains."))
-        }
+    let config = crate::graph::serve_config(&local.state);
+    let dispatcher = match crate::compose::build(config, Some(url), Vec::new(), bindings) {
+        Ok((_, dispatcher)) => dispatcher,
+        Err(error) => return failure("start_refused", &error.to_string()),
     };
-
-    if let Value::Object(map) = &mut answer {
-        if !flush_errors.is_empty() && map.get("ok").and_then(Value::as_bool) == Some(true) {
-            map.insert("flush_error".to_owned(), json!(flush_errors));
-        }
-    }
-
+    let call = dispatcher.call(&verb.id, Value::Object(input));
+    let reply = match deadline_ms {
+        Some(ms) => tokio::time::timeout(Duration::from_millis(ms), call)
+            .await
+            .unwrap_or_else(|_| {
+                Err(OpError::new(
+                    ErrorCode::DeadlineExceeded,
+                    "deadline_exceeded",
+                    "the deadline passed",
+                ))
+            }),
+        None => call.await,
+    };
+    drop(dispatcher);
     drop(opened);
-    answer
+    shaped(reply)
 }
 
 pub(crate) fn exit_code(answer: &Value) -> u8 {
@@ -541,29 +499,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn chosen_refuses_unheld_without_naming_it() {
-        let held_domains = vec!["neuradrive".to_owned()];
-        let result = chosen(&held_domains, Some("tgdrive"));
-        assert!(result.is_err());
-        if let Err(err) = result {
-            assert_eq!(err.get("ok").and_then(Value::as_bool), Some(false));
-            assert_eq!(err.get("code").and_then(Value::as_str), Some("not_held"));
-            let rendered = err.to_string();
-            assert!(!rendered.contains("tgdrive"));
-        }
-    }
-
-    #[test]
-    fn chosen_none_returns_all_held() {
-        let held_domains = vec!["neuradrive".to_owned(), "personal".to_owned()];
-        assert_eq!(chosen(&held_domains, None), Ok(held_domains.clone()));
-        assert_eq!(
-            chosen(&held_domains, Some("neuradrive")),
-            Ok(vec!["neuradrive".to_owned()])
-        );
-    }
-
-    #[test]
     fn exit_code_maps_outcomes_and_errors() {
         assert_eq!(
             exit_code(&json!({
@@ -596,5 +531,40 @@ mod tests {
             EXIT_CONFIG
         );
         assert_eq!(exit_code(&failure("forbidden", "forbidden")), EXIT_CONFIG);
+    }
+
+    /// The module's answers print as 122.4's verbs printed them: `ok`; a
+    /// refused command `ok: false` with the server's code and sentence and
+    /// no flush error; an error as `code` and `error`.
+    #[test]
+    fn answers_keep_122_4_s_shapes() {
+        let listed = shaped(Ok(json!({"domains": [], "flush_error": ["t: x"]})));
+        assert_eq!(
+            listed,
+            json!({"ok": true, "domains": [], "flush_error": ["t: x"]})
+        );
+        let refused = shaped(Ok(json!({
+            "domain": "t", "descriptor": "jobs.submit", "request_id": "r", "job_id": "j",
+            "outcome": "refused", "code": "forbidden", "sentence": "not yours",
+            "flush_error": ["t: x"],
+        })));
+        assert_eq!(
+            refused,
+            json!({
+                "ok": false, "domain": "t", "descriptor": "jobs.submit", "request_id": "r",
+                "job_id": "j", "outcome": "refused", "code": "forbidden", "sentence": "not yours",
+                "error": "not yours",
+            })
+        );
+        assert_eq!(exit_code(&refused), EXIT_CONFIG);
+        let not_held = shaped(Err(OpError::new(
+            ErrorCode::NotFound,
+            "not_held",
+            keeper_jobs::module::NOT_HELD,
+        )));
+        assert_eq!(
+            not_held,
+            failure("not_held", "This device holds no such domain.")
+        );
     }
 }

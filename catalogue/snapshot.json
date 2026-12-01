@@ -4261,6 +4261,1256 @@
       "wire_fix": [],
       "wire_forbid": [],
       "wire_gate": false
+    },
+    {
+      "cli": {
+        "positional": [
+          "/job_id"
+        ],
+        "words": [
+          "jobs",
+          "cancel"
+        ]
+      },
+      "concise": [],
+      "effect": "write",
+      "id": "jobs.cancel",
+      "input": {
+        "$defs": {
+          "DomainTarget": {
+            "additionalProperties": false,
+            "description": "`(server, domain)`: the one domain a caller asks about (SR-7).",
+            "properties": {
+              "domain": {
+                "description": "The domain's name.",
+                "type": "string"
+              },
+              "server": {
+                "description": "The agents server's base URL, as the device was paired with it.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`jobs.show`' and `jobs.cancel`'s input: one job, looked for in the named\ndomain, or in every domain held when none is named.",
+        "properties": {
+          "job_id": {
+            "description": "The job's id.",
+            "type": "string"
+          },
+          "target": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/DomainTarget"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "job_id"
+        ],
+        "title": "JobIdInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "command",
+      "output": {
+        "$defs": {
+          "OutcomeAnswer": {
+            "description": "What became of a command when it was last sent.",
+            "oneOf": [
+              {
+                "enum": [
+                  "accepted"
+                ],
+                "type": "string"
+              },
+              {
+                "const": "pending",
+                "description": "No receipt: queued here, or sent and not answered.",
+                "type": "string"
+              },
+              {
+                "const": "refused",
+                "description": "The server refused it: `code` and `sentence` are the server's.",
+                "type": "string"
+              }
+            ]
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`jobs.submit`'s and `jobs.cancel`'s answer: the command's request and\noutcome.",
+        "properties": {
+          "code": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "descriptor": {
+            "description": "`jobs.submit` or `jobs.cancel`.",
+            "type": "string"
+          },
+          "domain": {
+            "type": "string"
+          },
+          "flush_error": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "job_id": {
+            "type": "string"
+          },
+          "outcome": {
+            "$ref": "#/$defs/OutcomeAnswer"
+          },
+          "request_id": {
+            "type": "string"
+          },
+          "sentence": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "domain",
+          "descriptor",
+          "request_id",
+          "job_id",
+          "outcome",
+          "sentence"
+        ],
+        "title": "SentAnswer",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": {
+        "domain": "/target"
+      },
+      "summary": "cancel a job the person submitted; pending until the server's receipt",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false
+    },
+    {
+      "cli": {
+        "positional": [],
+        "words": [
+          "jobs",
+          "ls"
+        ]
+      },
+      "concise": [],
+      "effect": "read",
+      "id": "jobs.ls",
+      "input": {
+        "$defs": {
+          "DomainTarget": {
+            "additionalProperties": false,
+            "description": "`(server, domain)`: the one domain a caller asks about (SR-7).",
+            "properties": {
+              "domain": {
+                "description": "The domain's name.",
+                "type": "string"
+              },
+              "server": {
+                "description": "The agents server's base URL, as the device was paired with it.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`jobs.ls`' input.",
+        "properties": {
+          "target": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/DomainTarget"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "One domain only. A caller on keeper's socket always names it; from\ninside keeper, none lists every domain the device holds."
+          }
+        },
+        "title": "LsInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "query",
+      "output": {
+        "$defs": {
+          "ClientAnswer": {
+            "additionalProperties": false,
+            "description": "A client of the domain's directory.",
+            "properties": {
+              "clientId": {
+                "type": "string"
+              },
+              "name": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "clientId"
+            ],
+            "type": "object"
+          },
+          "CommandStateAnswer": {
+            "description": "Where a command written on this device stands.",
+            "enum": [
+              "pending",
+              "accepted",
+              "refused"
+            ],
+            "type": "string"
+          },
+          "DomainJobsAnswer": {
+            "additionalProperties": false,
+            "description": "One domain's jobs, from its replica alone.",
+            "properties": {
+              "asOfMs": {
+                "description": "When this device last held the server's state; never, `null`.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "domain": {
+                "type": "string"
+              },
+              "freshness": {
+                "$ref": "#/$defs/FreshnessAnswer"
+              },
+              "jobs": {
+                "description": "Most recently submitted first.",
+                "items": {
+                  "$ref": "#/$defs/JobAnswer"
+                },
+                "type": "array"
+              },
+              "pending": {
+                "items": {
+                  "$ref": "#/$defs/PendingAnswer"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "domain",
+              "freshness",
+              "jobs",
+              "pending"
+            ],
+            "type": "object"
+          },
+          "FailureAnswer": {
+            "additionalProperties": false,
+            "description": "A failure's code and the worker's sentence.",
+            "properties": {
+              "code": {
+                "type": "string"
+              },
+              "sentence": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "code"
+            ],
+            "type": "object"
+          },
+          "FreshnessAnswer": {
+            "description": "How current a domain's list is.",
+            "enum": [
+              "current",
+              "offline",
+              "local"
+            ],
+            "type": "string"
+          },
+          "JobAnswer": {
+            "additionalProperties": false,
+            "description": "One job.",
+            "properties": {
+              "attempts": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "cancel": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "cancelRequestedAtMs": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "endedAtMs": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "failure": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/FailureAnswer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "id": {
+                "type": "string"
+              },
+              "kind": {
+                "type": "string"
+              },
+              "maxAttempts": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "ranOn": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/ClientAnswer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "result": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/ResultRefAnswer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "runsOn": {
+                "type": "string"
+              },
+              "state": {
+                "$ref": "#/$defs/JobState"
+              },
+              "submittedAtMs": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "submitter": {
+                "$ref": "#/$defs/SubmitterAnswer"
+              },
+              "updatedAtMs": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "waiting": {
+                "description": "What it waits on that no claimant can take.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "id",
+              "kind",
+              "state",
+              "attempts",
+              "maxAttempts",
+              "runsOn",
+              "submitter",
+              "submittedAtMs",
+              "updatedAtMs"
+            ],
+            "type": "object"
+          },
+          "JobState": {
+            "description": "A job's state. The last four are terminal: a job in one never changes again.",
+            "enum": [
+              "queued",
+              "claimed",
+              "succeeded",
+              "failed",
+              "cancelled",
+              "dead"
+            ],
+            "type": "string"
+          },
+          "ListingAnswer": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/DomainJobsAnswer"
+              },
+              {
+                "$ref": "#/$defs/UnreadAnswer"
+              }
+            ],
+            "description": "One domain of `jobs.ls`' answer."
+          },
+          "PendingAnswer": {
+            "additionalProperties": false,
+            "description": "A submit or cancel written on this device, its outcome not yet listed.",
+            "properties": {
+              "code": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "descriptor": {
+                "type": "string"
+              },
+              "jobId": {
+                "type": "string"
+              },
+              "kind": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "queuedAtMs": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "requestId": {
+                "type": "string"
+              },
+              "sentence": {
+                "type": "string"
+              },
+              "state": {
+                "$ref": "#/$defs/CommandStateAnswer"
+              }
+            },
+            "required": [
+              "requestId",
+              "descriptor",
+              "jobId",
+              "state",
+              "sentence",
+              "queuedAtMs"
+            ],
+            "type": "object"
+          },
+          "ResultRefAnswer": {
+            "additionalProperties": false,
+            "description": "A job's result, by reference; never its bytes.",
+            "properties": {
+              "blobId": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "bytes": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "bytes"
+            ],
+            "type": "object"
+          },
+          "SubmitterAnswer": {
+            "additionalProperties": false,
+            "description": "Who submitted a job.",
+            "properties": {
+              "actorId": {
+                "type": "string"
+              },
+              "client": {
+                "$ref": "#/$defs/ClientAnswer"
+              },
+              "name": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "actorId",
+              "client"
+            ],
+            "type": "object"
+          },
+          "UnreadAnswer": {
+            "additionalProperties": false,
+            "description": "A domain whose list could not be read.",
+            "properties": {
+              "code": {
+                "type": "string"
+              },
+              "error": {
+                "type": "string"
+              },
+              "ok": {
+                "description": "Always `false`.",
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "ok",
+              "code",
+              "error"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`jobs.ls`' answer: each domain asked for, in the order discovery gave.",
+        "properties": {
+          "domains": {
+            "items": {
+              "$ref": "#/$defs/ListingAnswer"
+            },
+            "type": "array"
+          },
+          "flush_error": {
+            "description": "The domains whose owed commands could not be sent first.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "domains"
+        ],
+        "title": "LsAnswer",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": {
+        "domain": "/target"
+      },
+      "summary": "the jobs of the domains the person holds, from their replicas: state, attempts, where each runs and ran, who submitted it, times, result, and the commands still owed",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false
+    },
+    {
+      "cli": {
+        "positional": [
+          "/job_id"
+        ],
+        "words": [
+          "jobs",
+          "show"
+        ]
+      },
+      "concise": [],
+      "effect": "read",
+      "id": "jobs.show",
+      "input": {
+        "$defs": {
+          "DomainTarget": {
+            "additionalProperties": false,
+            "description": "`(server, domain)`: the one domain a caller asks about (SR-7).",
+            "properties": {
+              "domain": {
+                "description": "The domain's name.",
+                "type": "string"
+              },
+              "server": {
+                "description": "The agents server's base URL, as the device was paired with it.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`jobs.show`' and `jobs.cancel`'s input: one job, looked for in the named\ndomain, or in every domain held when none is named.",
+        "properties": {
+          "job_id": {
+            "description": "The job's id.",
+            "type": "string"
+          },
+          "target": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/DomainTarget"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "job_id"
+        ],
+        "title": "JobIdInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "query",
+      "output": {
+        "$defs": {
+          "ClientAnswer": {
+            "additionalProperties": false,
+            "description": "A client of the domain's directory.",
+            "properties": {
+              "clientId": {
+                "type": "string"
+              },
+              "name": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "clientId"
+            ],
+            "type": "object"
+          },
+          "FailureAnswer": {
+            "additionalProperties": false,
+            "description": "A failure's code and the worker's sentence.",
+            "properties": {
+              "code": {
+                "type": "string"
+              },
+              "sentence": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "code"
+            ],
+            "type": "object"
+          },
+          "JobAnswer": {
+            "additionalProperties": false,
+            "description": "One job.",
+            "properties": {
+              "attempts": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "cancel": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "cancelRequestedAtMs": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "endedAtMs": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "failure": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/FailureAnswer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "id": {
+                "type": "string"
+              },
+              "kind": {
+                "type": "string"
+              },
+              "maxAttempts": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "ranOn": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/ClientAnswer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "result": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/ResultRefAnswer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "runsOn": {
+                "type": "string"
+              },
+              "state": {
+                "$ref": "#/$defs/JobState"
+              },
+              "submittedAtMs": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "submitter": {
+                "$ref": "#/$defs/SubmitterAnswer"
+              },
+              "updatedAtMs": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "waiting": {
+                "description": "What it waits on that no claimant can take.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "id",
+              "kind",
+              "state",
+              "attempts",
+              "maxAttempts",
+              "runsOn",
+              "submitter",
+              "submittedAtMs",
+              "updatedAtMs"
+            ],
+            "type": "object"
+          },
+          "JobDetailAnswer": {
+            "additionalProperties": false,
+            "description": "One job with what is read of it on demand.",
+            "properties": {
+              "effects": true,
+              "input": true,
+              "input_blob": true,
+              "job": {
+                "$ref": "#/$defs/JobAnswer"
+              },
+              "note": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "plan_blob": true,
+              "result": true
+            },
+            "required": [
+              "job"
+            ],
+            "type": "object"
+          },
+          "JobState": {
+            "description": "A job's state. The last four are terminal: a job in one never changes again.",
+            "enum": [
+              "queued",
+              "claimed",
+              "succeeded",
+              "failed",
+              "cancelled",
+              "dead"
+            ],
+            "type": "string"
+          },
+          "ResultRefAnswer": {
+            "additionalProperties": false,
+            "description": "A job's result, by reference; never its bytes.",
+            "properties": {
+              "blobId": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "bytes": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "bytes"
+            ],
+            "type": "object"
+          },
+          "SubmitterAnswer": {
+            "additionalProperties": false,
+            "description": "Who submitted a job.",
+            "properties": {
+              "actorId": {
+                "type": "string"
+              },
+              "client": {
+                "$ref": "#/$defs/ClientAnswer"
+              },
+              "name": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "actorId",
+              "client"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`jobs.show`' answer.",
+        "properties": {
+          "domain": {
+            "type": "string"
+          },
+          "flush_error": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "job": {
+            "$ref": "#/$defs/JobDetailAnswer"
+          }
+        },
+        "required": [
+          "domain",
+          "job"
+        ],
+        "title": "ShowAnswer",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": {
+        "domain": "/target"
+      },
+      "summary": "one job with its input, plan, note, result and effects",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false
+    },
+    {
+      "cli": {
+        "positional": [
+          "/kind"
+        ],
+        "words": [
+          "jobs",
+          "submit"
+        ]
+      },
+      "concise": [],
+      "effect": "write",
+      "id": "jobs.submit",
+      "input": {
+        "$defs": {
+          "DomainTarget": {
+            "additionalProperties": false,
+            "description": "`(server, domain)`: the one domain a caller asks about (SR-7).",
+            "properties": {
+              "domain": {
+                "description": "The domain's name.",
+                "type": "string"
+              },
+              "server": {
+                "description": "The agents server's base URL, as the device was paired with it.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          },
+          "JobBlobColumn": {
+            "description": "Which of a job's three blob columns a [`JobRef::JobBlob`] names.",
+            "enum": [
+              "input_blob",
+              "plan_blob",
+              "result_blob"
+            ],
+            "type": "string"
+          },
+          "JobInput": {
+            "additionalProperties": false,
+            "description": "A job's inline input: the references it works on and its kind's small\nparameters (an object the contract does not read).",
+            "properties": {
+              "params": {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              "refs": {
+                "items": {
+                  "$ref": "#/$defs/JobRef"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "refs",
+              "params"
+            ],
+            "type": "object"
+          },
+          "JobRef": {
+            "description": "What a job's input may name. Never bytes: a reference only.",
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "description": "A row of this domain's contract.",
+                "properties": {
+                  "id": {
+                    "type": "string"
+                  },
+                  "table": {
+                    "type": "string"
+                  },
+                  "type": {
+                    "const": "row",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "type",
+                  "table",
+                  "id"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "A blob of a job (its own or another's), by column.",
+                "properties": {
+                  "column": {
+                    "$ref": "#/$defs/JobBlobColumn"
+                  },
+                  "job_id": {
+                    "type": "string"
+                  },
+                  "type": {
+                    "const": "job_blob",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "type",
+                  "job_id",
+                  "column"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "A file, by its entry id and content id as plain strings (116.1).",
+                "properties": {
+                  "content_id": {
+                    "type": "string"
+                  },
+                  "entry_id": {
+                    "type": "string"
+                  },
+                  "type": {
+                    "const": "file",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "type",
+                  "entry_id",
+                  "content_id"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "A graph node at a revision.",
+                "properties": {
+                  "id": {
+                    "type": "string"
+                  },
+                  "revision": {
+                    "type": "string"
+                  },
+                  "type": {
+                    "const": "graph_node",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "type",
+                  "id",
+                  "revision"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "A graph event.",
+                "properties": {
+                  "id": {
+                    "type": "string"
+                  },
+                  "type": {
+                    "const": "graph_event",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "type",
+                  "id"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "A proposal.",
+                "properties": {
+                  "id": {
+                    "type": "string"
+                  },
+                  "type": {
+                    "const": "proposal",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "type",
+                  "id"
+                ],
+                "type": "object"
+              }
+            ]
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`jobs.submit`'s input: ask a domain to run a job of `kind`.",
+        "properties": {
+          "input": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/JobInput"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The job's input, `{\"refs\": [...], \"params\": {...}}`.",
+            "x-cli-flag": "input"
+          },
+          "kind": {
+            "description": "The kind's name, as data.",
+            "type": "string"
+          },
+          "max_attempts": {
+            "default": 3,
+            "description": "How many attempts it may take.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "runs_on": {
+            "default": "server",
+            "description": "Where it may run: `server`, `any` or `node:<capability>`.",
+            "type": "string"
+          },
+          "target": {
+            "$ref": "#/$defs/DomainTarget"
+          }
+        },
+        "required": [
+          "target",
+          "kind"
+        ],
+        "title": "SubmitInput",
+        "type": "object"
+      },
+      "input_enums": {
+        "/input/refs/-/column": [
+          "input_blob",
+          "plan_blob",
+          "result_blob"
+        ],
+        "/input/refs/-/type": [
+          "row",
+          "job_blob",
+          "file",
+          "graph_node",
+          "graph_event",
+          "proposal"
+        ]
+      },
+      "kind": "command",
+      "output": {
+        "$defs": {
+          "OutcomeAnswer": {
+            "description": "What became of a command when it was last sent.",
+            "oneOf": [
+              {
+                "enum": [
+                  "accepted"
+                ],
+                "type": "string"
+              },
+              {
+                "const": "pending",
+                "description": "No receipt: queued here, or sent and not answered.",
+                "type": "string"
+              },
+              {
+                "const": "refused",
+                "description": "The server refused it: `code` and `sentence` are the server's.",
+                "type": "string"
+              }
+            ]
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`jobs.submit`'s and `jobs.cancel`'s answer: the command's request and\noutcome.",
+        "properties": {
+          "code": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "descriptor": {
+            "description": "`jobs.submit` or `jobs.cancel`.",
+            "type": "string"
+          },
+          "domain": {
+            "type": "string"
+          },
+          "flush_error": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "job_id": {
+            "type": "string"
+          },
+          "outcome": {
+            "$ref": "#/$defs/OutcomeAnswer"
+          },
+          "request_id": {
+            "type": "string"
+          },
+          "sentence": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "domain",
+          "descriptor",
+          "request_id",
+          "job_id",
+          "outcome",
+          "sentence"
+        ],
+        "title": "SentAnswer",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": {
+        "domain": "/target"
+      },
+      "summary": "ask a domain to run a job of a kind; pending until the server's receipt",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false
     }
   ]
 }

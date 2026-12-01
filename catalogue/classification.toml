@@ -155,3 +155,31 @@ change = "added"
 reviewer = "123.2 rung review, Opus 5.5, keeper#651 @3586973c"
 reason = "graph read as the epic's table gives it (123.2); proposal \"none\", wire_forbid []"
 sha256 = "f1198e5a737d8d63949f82880cb65e0ea9ed114d55a68ac8b7e7ae6d1d42401c"
+
+[[classified]]
+id = "jobs.cancel"
+change = "added"
+reviewer = "123.7 jobs rung, Opus 5.5 implementer; the audit lane's review against the built code is owed (DR-9 a)"
+reason = "write: queues and sends 122.4's jobs.cancel of a job the person submitted, in a domain the device holds at /target (or every one held, in-process); no proposal form, so refused under propose (A-21 a); wire_forbid []"
+sha256 = "70bbf01ca32d194d9aeb476b14457723b25243b7bd95491c63355d09c614c537"
+
+[[classified]]
+id = "jobs.ls"
+change = "added"
+reviewer = "123.7 jobs rung, Opus 5.5 implementer; the audit lane's review against the built code is owed (DR-9 a)"
+reason = "read: a held domain's jobs from its replica alone (122.4's view model), after sending what its queue owes; a wire caller names one listed domain at /target; proposal \"none\", wire_forbid []"
+sha256 = "f1198e5a737d8d63949f82880cb65e0ea9ed114d55a68ac8b7e7ae6d1d42401c"
+
+[[classified]]
+id = "jobs.show"
+change = "added"
+reviewer = "123.7 jobs rung, Opus 5.5 implementer; the audit lane's review against the built code is owed (DR-9 a)"
+reason = "read: one job of a held domain with its input, plan, note, result and effects, from the replica; proposal \"none\", wire_forbid []"
+sha256 = "f1198e5a737d8d63949f82880cb65e0ea9ed114d55a68ac8b7e7ae6d1d42401c"
+
+[[classified]]
+id = "jobs.submit"
+change = "added"
+reviewer = "123.7 jobs rung, Opus 5.5 implementer; the audit lane's review against the built code is owed (DR-9 a)"
+reason = "write: checks 122.1's contract, queues and sends a jobs.submit in the domain at /target, as the device's actor and client; the server judges the role; no proposal form, so refused under propose (A-21 a); wire_forbid []"
+sha256 = "1e0adfd2327b6f854b2368179e39c5d0046d34f580ac515ccc10ca5cc1dd1668"

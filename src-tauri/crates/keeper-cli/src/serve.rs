@@ -178,9 +178,12 @@ async fn serve(args: Args, writes: WriteMode, lock: Arc<DataLock>, printer: &Pri
         domains: listed,
         writes,
     };
+    // The jobs module acts on the same replicas (story 123.7): one per domain.
+    let sources: Vec<Source> = held.iter().map(|h| h.source.clone()).collect();
+    let jobs = crate::jobs::bindings_over(&args.state, &args.url, &sources);
     let host = wire_host(&args.state, policy, held);
     let config = crate::graph::serve_config(&args.state);
-    let runtime = match crate::compose::build(config, Some(&args.url), bindings) {
+    let runtime = match crate::compose::build(config, Some(&args.url), bindings, jobs) {
         Ok((runtime, _)) => runtime,
         Err(error) => {
             let answer =
@@ -378,8 +381,13 @@ mod tests {
                 source: Ok(source),
             })
             .collect();
-        let (runtime, _) =
-            crate::compose::build(crate::graph::serve_config(state), Some(URL), bindings).unwrap();
+        let (runtime, _) = crate::compose::build(
+            crate::graph::serve_config(state),
+            Some(URL),
+            bindings,
+            Vec::new(),
+        )
+        .unwrap();
         let dispatch = Arc::new(runtime.wire_dispatcher(host));
         let lock = Arc::new(DataLock::acquire(state, "serve test").unwrap());
         let server = Server::start(lock, dispatch, Limits::default(), Hooks::default()).unwrap();
@@ -430,6 +438,127 @@ mod tests {
             .await
             .unwrap();
         assert!(offered(domains).is_empty());
+
+        drop(client);
+        server.stop().await;
+    }
+
+    /// 123.7-AC4 and AC7 (jobs), over a real socket on keeper-cli's list:
+    /// `jobs.ls` answers for the listed domain; for a held domain that is
+    /// not listed, and for no domain at all, it answers the bytes of an
+    /// unknown id; `jobs.submit` is `REFUSED` under `refuse`, `REFUSED`
+    /// (`no_proposal_form`) under `propose` with nothing queued or sent, and
+    /// under `apply` it submits (the server accepts it); an unlisted domain's
+    /// submit is an unknown id under `apply` too. The jobs module has no
+    /// `decide` or `secret` operation to be absent.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn jobs_answer_a_listed_domain_and_follow_the_write_matrix() {
+        use keeper_jobs::module::JobsBinding;
+        use keeper_jobs::Jobs;
+        use keeper_testkit::jobs::{JobsServer, Role};
+        use keeper_wire_api::Code;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        std::fs::set_permissions(state, std::fs::Permissions::from_mode(0o700)).unwrap();
+        keep(
+            state,
+            &[
+                ("mine", DomainKind::Personal),
+                ("hidden", DomainKind::Personal),
+            ],
+            1,
+        );
+        let names = ["mine", "hidden"];
+        let held: Vec<HeldDomain> = names
+            .iter()
+            .map(|db| HeldDomain {
+                domain: DomainRef::new(URL, *db),
+                source: synced(state, db),
+            })
+            .collect();
+        let mode = Arc::new(std::sync::Mutex::new(WriteMode::Refuse));
+        let policy = {
+            let mode = Arc::clone(&mode);
+            move || WirePolicy {
+                listener: Listener::App,
+                domains: vec![DomainRef::new(URL, "mine")],
+                writes: *mode.lock().unwrap(),
+            }
+        };
+        let kept = state.to_path_buf();
+        let host = Arc::new(GraphWireHost::new(
+            policy,
+            held,
+            move |d: &DomainRef| keeper_accounts::listable_now(&kept, &d.server, &d.domain),
+            state.to_path_buf(),
+            Arc::new(system_now_ms),
+        ));
+        // Each domain's jobs on a jobs server that judges as keeper-hq does:
+        // the hidden one would answer too, were it reached.
+        let servers: Vec<JobsServer> = names.iter().map(|db| JobsServer::new(db)).collect();
+        let jobs = servers
+            .iter()
+            .zip(names)
+            .map(|(server, db)| JobsBinding {
+                server: URL.to_owned(),
+                jobs: Jobs::new(
+                    server.device("a1", "c1", Role::Editor).0,
+                    &state.join(format!("{db}.jobs")),
+                ),
+            })
+            .collect();
+        let (runtime, _) = crate::compose::build(
+            crate::graph::serve_config(state),
+            Some(URL),
+            Vec::new(),
+            jobs,
+        )
+        .unwrap();
+        let dispatch = Arc::new(runtime.wire_dispatcher(host));
+        let lock = Arc::new(DataLock::acquire(state, "serve test").unwrap());
+        let server = Server::start(lock, dispatch, Limits::default(), Hooks::default()).unwrap();
+        let client = Client::connect(state, "test").await.unwrap();
+        let call = |id: &'static str, input: Value| {
+            let client = &client;
+            async move { client.call(id, input, Default::default()).await }
+        };
+        let target = |name: &str| json!({"server": URL, "domain": name});
+        let submit = |name: &str| {
+            json!({"target": target(name), "kind": "test.annotate",
+                   "input": {"refs": [], "params": {"tag": "x"}}})
+        };
+
+        let unknown = call("nope.nothing", json!({})).await.unwrap_err();
+        let listed = call("jobs.ls", json!({"target": target("mine")}))
+            .await
+            .unwrap();
+        assert_eq!(listed["domains"][0]["domain"], "mine", "{listed}");
+        assert_eq!(listed["domains"].as_array().unwrap().len(), 1);
+        for name in ["hidden", "nowhere"] {
+            let answer = call("jobs.ls", json!({"target": target(name)})).await;
+            assert_eq!(answer.unwrap_err(), unknown, "{name}");
+        }
+
+        let refused = call("jobs.submit", submit("mine")).await.unwrap_err();
+        assert_eq!(refused.code, Code::Refused, "{refused:?}");
+        *mode.lock().unwrap() = WriteMode::Propose;
+        let proposed = call("jobs.submit", submit("mine")).await.unwrap_err();
+        assert_eq!(proposed.code, Code::Refused, "{proposed:?}");
+        assert_eq!(proposed.reason.as_deref(), Some("no_proposal_form"));
+        let after = call("jobs.ls", json!({"target": target("mine")}))
+            .await
+            .unwrap();
+        assert_eq!(after["domains"][0]["jobs"], json!([]), "{after}");
+        assert_eq!(after["domains"][0]["pending"], json!([]), "{after}");
+
+        *mode.lock().unwrap() = WriteMode::Apply;
+        let sent = call("jobs.submit", submit("mine")).await.unwrap();
+        assert_eq!(sent["outcome"], "accepted", "{sent}");
+        assert_eq!(sent["domain"], "mine");
+        assert!(servers[0].job(sent["job_id"].as_str().unwrap()).is_some());
+        let hidden = call("jobs.submit", submit("hidden")).await.unwrap_err();
+        assert_eq!(hidden, unknown);
 
         drop(client);
         server.stop().await;

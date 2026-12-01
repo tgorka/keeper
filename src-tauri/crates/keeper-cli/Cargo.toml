@@ -44,7 +44,8 @@ keeper-replica = { path = "../keeper-replica" }
 keeper-files = { path = "../keeper-files" }
 keeper-files-api = { path = "../keeper-files-api" }
 # `jobs` (story 122.4): ls, show, submit, cancel through keeper-jobs.
-keeper-jobs = { path = "../keeper-jobs" }
+# Since story 123.7 the module (`jobs.*` on the list; the verbs are generated).
+keeper-jobs = { path = "../keeper-jobs", features = ["module"] }
 keeper-jobs-api = { path = "../keeper-jobs-api" }
 clap = { workspace = true, features = ["string"] }
 # The app's data directory, which a thin client dials (story 123.5).

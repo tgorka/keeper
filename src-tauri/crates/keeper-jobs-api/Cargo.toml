@@ -18,3 +18,11 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 serde_jcs = { workspace = true }
 sha2 = { workspace = true }
+# The catalogue (story 123.7, DR-14): only the `catalogue` feature, off by
+# default, links these, so keeper-hq — which pins this crate — builds neither.
+keeper-runtime-api = { path = "../keeper-runtime-api", optional = true }
+schemars = { workspace = true, optional = true }
+
+[features]
+# The jobs module's operations and their schemas (story 123.7).
+catalogue = ["dep:keeper-runtime-api", "dep:schemars"]

@@ -24,6 +24,15 @@ ulid = { workspace = true }
 # The view model reaches the webview as generated types (`src/lib/ipc/gen/`).
 ts-rs = { workspace = true }
 tokio = { workspace = true }
+# The module's handlers (story 123.7): only the `module` feature, which turns
+# the contract's catalogue on, links keeper's runtime contract.
+keeper-runtime-api = { path = "../keeper-runtime-api", optional = true }
+
+[features]
+# The jobs module of keeper's runtime: the four `jobs.*` operations bound to
+# the domains a composition root opened. Off by default; keeper-cli and the
+# shell turn it on.
+module = ["keeper-jobs-api/catalogue", "dep:keeper-runtime-api"]
 
 [dev-dependencies]
 keeper-testkit = { path = "../keeper-testkit" }

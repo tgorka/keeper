@@ -315,7 +315,8 @@ async fn run(
         worker_sha256: option_env!("KEEPER_GRAPH_WORKER_SHA256"),
         ledger: embedded::LEDGER,
     };
-    let dispatcher = match crate::compose::build(config, local.url.as_deref(), bindings) {
+    let dispatcher = match crate::compose::build(config, local.url.as_deref(), bindings, Vec::new())
+    {
         Ok((_, dispatcher)) => dispatcher,
         Err(error) => return (fail("start_refused", &error.to_string()), false, 0),
     };
@@ -367,13 +368,16 @@ pub(crate) async fn run_verb(
     exit_code(&answer, address_valid)
 }
 
-/// The sentence of a generated verb's answer: the graph's and the accounts
-/// module's as their hand-written verbs printed them (113.5, 114.5); another
-/// module's answer as its JSON.
+/// The sentence of a generated verb's answer: the graph's, the accounts
+/// module's and the jobs module's as their hand-written verbs printed them
+/// (113.5, 114.5, 122.4); another module's answer as its JSON.
 pub(crate) fn answer_sentence(verb: &Verb, answer: &Value) -> String {
     match verb.module.as_str() {
         MODULE => human::sentence(&verb.word, answer),
         keeper_accounts_api::catalogue::MODULE => crate::accounts::sentence(answer),
+        keeper_jobs_api::catalogue::MODULE => {
+            crate::jobs::sentence(&crate::jobs::shaped(Ok(answer.clone())))
+        }
         _ => answer.to_string(),
     }
 }

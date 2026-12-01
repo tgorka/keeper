@@ -4,13 +4,13 @@
 //! first module is `graph` (`keeper-cli graph <verb>`): a person's device's
 //! graph against a real keeper-hq. Since story 123.2 the binary composes
 //! keeper's runtime with its modules ([`compose`]: `app`, `graph` and, since
-//! story 123.7, `accounts`) and every generated verb reaches its operation
-//! through the runtime's dispatcher.
+//! story 123.7, `accounts` and `jobs`) and every generated verb reaches its
+//! operation through the runtime's dispatcher.
 //!
 //! # One command line over the list (story 123.5, MA/AD-7)
 //!
-//! Every verb but the hand-written `files`, `jobs`, `serve`, `mcp` and
-//! `debug` is generated from the catalogue ([`grammar`]); `describe [words…]`
+//! Every verb but the hand-written `files`, `serve`, `mcp` and `debug` is
+//! generated from the catalogue ([`grammar`]); `describe [words…]`
 //! lists the operations. The mode ([`modes`]): connected to the listener of
 //! `--state`'s (else the app's) data directory, a thin client of its list
 //! ([`thin`]); otherwise in-process, only on a state of keeper-cli's own and
@@ -86,8 +86,6 @@ mod cli {
     pub enum Fixed {
         /// A domain's drives: list, fetch on demand, put.
         Files(super::files::Args),
-        /// The jobs of the domains you hold: list, show, submit, cancel.
-        Jobs(super::jobs::Args),
         /// Serve keeper's local socket on this state until Ctrl-C.
         Serve(super::serve::Args),
         /// An MCP server over stdio onto keeper's socket: reads, and
@@ -99,7 +97,7 @@ mod cli {
     }
 
     /// Their names: an invocation naming one never dials.
-    pub const FIXED: &[&str] = &["files", "jobs", "serve", "mcp", "debug"];
+    pub const FIXED: &[&str] = &["files", "serve", "mcp", "debug"];
 }
 
 /// The whole command tree over `verbs`: the hand-written commands,
@@ -236,7 +234,6 @@ fn fixed(args: &[std::ffi::OsString], printer: &output::Printer) -> u8 {
     };
     match command {
         cli::Fixed::Files(args) => files::main(args, printer),
-        cli::Fixed::Jobs(args) => jobs::main(args, printer),
         cli::Fixed::Serve(args) => serve::main(args, printer),
         cli::Fixed::Mcp(args) => mcp::main(args),
         cli::Fixed::Debug(args) => debug::main(args, printer),
@@ -362,10 +359,23 @@ async fn local(
             &format!("{} is a stream: it is followed through a listener", verb.id),
         );
     }
+    let opening = if verb.module == keeper_jobs_api::catalogue::MODULE {
+        match jobs::Opening::of(vm) {
+            Ok(opening) => Some(opening),
+            Err(sentence) => return usage_text(printer, &sentence),
+        }
+    } else {
+        None
+    };
     let holder = format!("keeper-cli {module} {word}, pid {}", std::process::id());
     match modes::lock_local(state, &holder).await {
         Ok(modes::Local::Locked(lock)) => {
-            let code = graph::run_verb(&local, verb, parsed, deadline_ms, printer).await;
+            let code = match &opening {
+                Some(opening) => {
+                    jobs::run_verb(&local, opening, verb, parsed, deadline_ms, printer).await
+                }
+                None => graph::run_verb(&local, verb, parsed, deadline_ms, printer).await,
+            };
             drop(lock);
             code
         }

@@ -174,10 +174,30 @@ pub(crate) struct Composed {
 /// Compose the runtime over `Hq::sources()`: worker-free, with the person as
 /// caller and no `human-reads` (A-5).
 pub(crate) fn compose_runtime(data_dir: &Path) -> Result<Composed, String> {
-    let sources = crate::hq_ipc::service()
-        .map(|hq| hq.sources())
-        .unwrap_or_default();
+    let hq = crate::hq_ipc::service();
+    let sources = hq.as_ref().map(|hq| hq.sources()).unwrap_or_default();
     let (server, state) = server_and_state(data_dir);
+    // Story 123.7: the jobs module over the same domains, each with the jobs
+    // view's queue (`<replica>.jobs`, `jobs_ipc`) and subscribed to its units.
+    let now = system_now_ms();
+    let jobs: Vec<keeper_jobs::module::JobsBinding> = hq
+        .iter()
+        .flat_map(|hq| {
+            sources
+                .iter()
+                .filter_map(move |source| hq.domain_link(&source.database))
+        })
+        .map(|link| {
+            let jobs = keeper_jobs::Jobs::new(link.source, &link.state_dir.with_extension("jobs"));
+            if let Err(error) = jobs.subscribe(now) {
+                tracing::info!(domain = %jobs.domain(), %error, "wire: a domain's jobs are not subscribed");
+            }
+            keeper_jobs::module::JobsBinding {
+                server: server.clone(),
+                jobs,
+            }
+        })
+        .collect();
     let held = sources
         .iter()
         .map(|source| HeldDomain {
@@ -237,6 +257,7 @@ pub(crate) fn compose_runtime(data_dir: &Path) -> Result<Composed, String> {
         keeper_runtime::app_module(),
         Arc::new(GraphModule::new(config, domains)),
         Arc::new(keeper_accounts::module::AccountsModule::new(accounts)),
+        Arc::new(keeper_jobs::module::JobsModule::new(jobs)),
     ];
     let (runtime, local) = Runtime::build(info, modules).map_err(|error| error.to_string())?;
     Ok(Composed {

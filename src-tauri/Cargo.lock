@@ -5142,6 +5142,7 @@ dependencies = [
  "keeper-accounts-api",
  "keeper-jobs-api",
  "keeper-ports",
+ "keeper-runtime-api",
  "keeper-testkit",
  "serde",
  "serde_json",
@@ -5156,6 +5157,8 @@ dependencies = [
 name = "keeper-jobs-api"
 version = "0.12.0"
 dependencies = [
+ "keeper-runtime-api",
+ "schemars 1.2.1",
  "serde",
  "serde_jcs",
  "serde_json",

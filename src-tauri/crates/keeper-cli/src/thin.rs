@@ -189,7 +189,10 @@ async fn target(client: &Client, database: Option<&String>) -> Option<Value> {
 
 async fn call(client: Box<Client>, verb: &Verb, vm: &ArgMatches, printer: &Printer) -> u8 {
     for flag in grammar::IN_PROCESS_ONLY {
-        if vm.value_source(flag) == Some(ValueSource::CommandLine) {
+        // A module's own flags (`jobs`' `--token-env`) exist on its verbs only.
+        let given = vm.try_contains_id(flag).unwrap_or(false)
+            && vm.value_source(flag) == Some(ValueSource::CommandLine);
+        if given {
             let document = json!({
                 "ok": false,
                 "error": "flag_refused",

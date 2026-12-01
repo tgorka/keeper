@@ -10,10 +10,6 @@ crate = "keeper-files-api"
 rung = "123.7 files-read (after 116.4) and files-propose (after 116.6)"
 
 [[pending]]
-crate = "keeper-jobs-api"
-rung = "123.7 jobs (after 122.4)"
-
-[[pending]]
 crate = "keeper-settings-api"
 rung = "123.7 settings (after 121.1 and 123.8)"
 
