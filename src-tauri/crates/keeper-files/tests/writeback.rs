@@ -526,6 +526,23 @@ fn ac4_a_moved_folder_of_1000_files_is_one_row_and_the_other_side_follows() {
     assert_eq!(after[events + 1].1[0].operation, Operation::Replace);
 }
 
+/// Whether `err` is the filesystem refusing a name that is not UTF-8:
+/// APFS answers `EILSEQ`, where ext4 and tmpfs keep any bytes.
+fn refused_as_not_text(err: &std::io::Error) -> bool {
+    err.raw_os_error() == Some(rustix::io::Errno::ILSEQ.raw_os_error())
+}
+
+/// Whether the volume the test folders are made on keeps two names that
+/// differ only in case (APFS, by default, takes them for one).
+fn keeps_case_pairs() -> bool {
+    let probe = TempDir::new().expect("probe");
+    fs::write(probe.path().join("case"), b"").expect("probe");
+    matches!(
+        fs::symlink_metadata(probe.path().join("CASE")),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound
+    )
+}
+
 #[test]
 fn ac5_names_keeper_cannot_carry_stay_on_disk_and_the_rest_go_up() {
     let world = World::new();
@@ -535,9 +552,17 @@ fn ac5_names_keeper_cannot_carry_stay_on_disk_and_the_rest_go_up() {
         .folder
         .path()
         .join(std::ffi::OsStr::from_bytes(b"bad\xff.txt"));
-    fs::write(&unspellable, b"not text").expect("unspellable");
-    fs::write(a.path("Notes.txt"), b"one").expect("Notes");
-    fs::write(a.path("NOTES.txt"), b"two").expect("NOTES");
+    // Each name keeper cannot carry is made only where the disk can hold it.
+    let not_text = match fs::write(&unspellable, b"not text") {
+        Ok(()) => true,
+        Err(err) if refused_as_not_text(&err) => false,
+        Err(err) => panic!("unspellable: {err:?}"),
+    };
+    let case_pair = keeps_case_pairs();
+    if case_pair {
+        fs::write(a.path("Notes.txt"), b"one").expect("Notes");
+        fs::write(a.path("NOTES.txt"), b"two").expect("NOTES");
+    }
     fs::write(a.path("ok.txt"), b"fine").expect("ok");
 
     let reports = settle(&a, &mut wb);
@@ -551,9 +576,14 @@ fn ac5_names_keeper_cannot_carry_stay_on_disk_and_the_rest_go_up() {
             .collect::<Vec<_>>()
     };
     let bad = line(WriteBackProblem::Unspellable);
-    assert_eq!(bad.len(), 1);
-    assert_eq!(bad[0].escaped.as_deref(), Some("bad\\xff.txt"));
-    assert_eq!(bad[0].sentence, UNSPELLABLE_SENTENCE);
+    if not_text {
+        assert_eq!(bad.len(), 1);
+        assert_eq!(bad[0].escaped.as_deref(), Some("bad\\xff.txt"));
+        assert_eq!(bad[0].sentence, UNSPELLABLE_SENTENCE);
+        assert!(unspellable.exists());
+    } else {
+        assert!(bad.is_empty());
+    }
     let mut cased: Vec<String> = line(WriteBackProblem::CaseCollision)
         .into_iter()
         .map(|p| {
@@ -562,8 +592,12 @@ fn ac5_names_keeper_cannot_carry_stay_on_disk_and_the_rest_go_up() {
         })
         .collect();
     cased.sort();
-    assert_eq!(cased, vec!["NOTES.txt".to_owned(), "Notes.txt".to_owned()]);
-    assert!(unspellable.exists() && a.path("Notes.txt").exists() && a.path("NOTES.txt").exists());
+    if case_pair {
+        assert_eq!(cased, vec!["NOTES.txt".to_owned(), "Notes.txt".to_owned()]);
+        assert!(a.path("Notes.txt").exists() && a.path("NOTES.txt").exists());
+    } else {
+        assert!(cased.is_empty());
+    }
     let names: Vec<String> = world
         .server
         .entries()
@@ -1051,6 +1085,10 @@ fn a_case_collision_does_not_delete_the_named_entry() {
         "case-only rename alone"
     );
 
+    if !keeps_case_pairs() {
+        eprintln!("this filesystem takes REPORT.txt for report.txt: no second spelling to show");
+        return;
+    }
     fs::write(a.path("REPORT.txt"), b"another").expect("second spelling");
     let _ = settle(&a, &mut wb);
     assert!(a.path("report.txt").exists() && a.path("REPORT.txt").exists());
@@ -1793,7 +1831,13 @@ fn an_unspellable_file_holds_back_only_the_file_it_may_be() {
     let _ = settle(&a, &mut wb);
 
     let unspellable = std::ffi::OsStr::from_bytes(b"a-\xff.txt");
-    fs::rename(a.path("a.txt"), a.folder.path().join(unspellable)).expect("rename");
+    match fs::rename(a.path("a.txt"), a.folder.path().join(unspellable)) {
+        Err(err) if refused_as_not_text(&err) => {
+            eprintln!("this filesystem keeps no name that is not text: nothing to show");
+            return;
+        }
+        renamed => renamed.expect("rename"),
+    }
     fs::remove_file(a.path("b.txt")).expect("b deleted");
     let reports = settle(&a, &mut wb);
     assert!(problems(&reports, DRIVE)

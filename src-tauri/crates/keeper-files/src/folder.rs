@@ -176,6 +176,14 @@ pub(crate) struct DirHandle {
     path: PathBuf,
 }
 
+/// `faccessat` by the effective ids. Bionic refuses `AT_EACCESS` (an app
+/// never runs with an effective uid other than its real one, so the plain
+/// check is the same question there), and rustix does not offer it.
+#[cfg(all(unix, not(target_os = "android")))]
+const BY_EFFECTIVE_IDS: rustix::fs::AtFlags = rustix::fs::AtFlags::EACCESS;
+#[cfg(target_os = "android")]
+const BY_EFFECTIVE_IDS: rustix::fs::AtFlags = rustix::fs::AtFlags::empty();
+
 #[cfg(unix)]
 impl DirHandle {
     /// Open `path` as a directory (following a symlink the person chose).
@@ -252,14 +260,14 @@ impl DirHandle {
     /// (read and search, by the effective ids): the system's own folders
     /// at a volume's root are. Any other failure is not a refusal.
     pub(crate) fn listing_denied(&self, name: &OsStr) -> bool {
-        use rustix::fs::{accessat, Access, AtFlags};
+        use rustix::fs::{accessat, Access};
         use rustix::io::Errno;
         matches!(
             accessat(
                 &self.fd,
                 name,
                 Access::READ_OK | Access::EXEC_OK,
-                AtFlags::EACCESS
+                BY_EFFECTIVE_IDS
             ),
             Err(Errno::ACCESS | Errno::PERM)
         )
@@ -277,7 +285,7 @@ impl DirHandle {
             &self.fd,
             name,
             Access::WRITE_OK | Access::EXEC_OK,
-            AtFlags::EACCESS,
+            BY_EFFECTIVE_IDS,
         )
         .is_ok();
         Ok(Some(FolderStamp {
