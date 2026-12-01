@@ -52,7 +52,9 @@ pub struct Annotate {
     pub entry_id: String,
     #[serde(default)]
     pub note: Option<String>,
+    /// One `--tag` per tag on the command line (`x-cli-flag`, story 123.5).
     #[serde(default)]
+    #[schemars(extend("x-cli-flag" = "tag"))]
     pub tags: Vec<String>,
 }
 
@@ -196,7 +198,9 @@ pub struct Neighbours {
     #[serde(default)]
     pub direction: Direction,
     /// Edge types to follow (`HAS_TAG` for tags); every type when empty.
+    /// One `--type` per type on the command line (`x-cli-flag`, story 123.5).
     #[serde(default)]
+    #[schemars(extend("x-cli-flag" = "type"))]
     pub types: Vec<String>,
     #[serde(default)]
     pub after: Option<String>,

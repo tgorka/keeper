@@ -472,10 +472,12 @@
           },
           "tags": {
             "default": [],
+            "description": "One `--tag` per tag on the command line (`x-cli-flag`, story 123.5).",
             "items": {
               "type": "string"
             },
-            "type": "array"
+            "type": "array",
+            "x-cli-flag": "tag"
           },
           "target": {
             "$ref": "#/$defs/Target"
@@ -540,7 +542,9 @@
     },
     {
       "cli": {
-        "positional": [],
+        "positional": [
+          ""
+        ],
         "words": [
           "graph",
           "apply"
@@ -1203,7 +1207,9 @@
     },
     {
       "cli": {
-        "positional": [],
+        "positional": [
+          ""
+        ],
         "words": [
           "graph",
           "decide"
@@ -1394,7 +1400,9 @@
     },
     {
       "cli": {
-        "positional": [],
+        "positional": [
+          ""
+        ],
         "words": [
           "graph",
           "enqueue"
@@ -2338,11 +2346,12 @@
           },
           "types": {
             "default": [],
-            "description": "Edge types to follow (`HAS_TAG` for tags); every type when empty.",
+            "description": "Edge types to follow (`HAS_TAG` for tags); every type when empty.\nOne `--type` per type on the command line (`x-cli-flag`, story 123.5).",
             "items": {
               "type": "string"
             },
-            "type": "array"
+            "type": "array",
+            "x-cli-flag": "type"
           }
         },
         "required": [
@@ -2739,7 +2748,9 @@
     },
     {
       "cli": {
-        "positional": [],
+        "positional": [
+          ""
+        ],
         "words": [
           "graph",
           "propose"
