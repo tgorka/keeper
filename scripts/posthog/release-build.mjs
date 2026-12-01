@@ -26,7 +26,11 @@ try {
   }
   execute("bun", ["run", "tauri", ...args]);
   const app = "src-tauri/target/aarch64-apple-darwin/release/bundle/macos/keeper.app";
-  const executables = [`${app}/Contents/MacOS/keeper`, `${app}/Contents/MacOS/keeper-rec`];
+  const executables = [
+    `${app}/Contents/MacOS/keeper`,
+    `${app}/Contents/MacOS/keeper-rec`,
+    `${app}/Contents/MacOS/keeper-cli`,
+  ];
   for (const executable of executables) {
     const entry = await lstat(executable);
     if (!entry.isFile() || entry.size === 0 || (entry.mode & 0o111) === 0) {
@@ -35,7 +39,7 @@ try {
   }
   execute("bun", ["scripts/check-client-secrets.ts", "dist", app, ...executables]);
   console.info(
-    "Pre-upload gate passed for frontend assets and uncompressed .app contents, including keeper-rec. Compressed DMG/tar archives are not scanned.",
+    "Pre-upload gate passed for frontend assets and uncompressed .app contents, including keeper-rec and keeper-cli. Compressed DMG/tar archives are not scanned.",
   );
 } catch {
   console.error(
