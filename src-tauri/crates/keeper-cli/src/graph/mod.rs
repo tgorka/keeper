@@ -253,6 +253,9 @@ pub(crate) struct Local {
     pub client: Vec<String>,
     pub worker: Option<PathBuf>,
     pub macos_evidence: bool,
+    /// A read of a file the device keeps (`main`'s `KEPT_READS`): the state
+    /// is neither claimed nor locked, so no replica of it is opened.
+    pub kept: bool,
 }
 
 impl Local {
@@ -268,7 +271,9 @@ impl Local {
 
 /// The run: open, compose, dispatch once. The answer, whether the operation
 /// answered (rather than refused), and the dispatch count. The state is
-/// claimed and locked by the caller ([`crate::modes::lock_local`]).
+/// claimed and locked by the caller ([`crate::modes::lock_local`]), except
+/// for a kept read, which opens no replica: its `--database` only names the
+/// domain it asks about.
 async fn run(
     local: &Local,
     verb: &Verb,
@@ -276,7 +281,7 @@ async fn run(
     deadline_ms: Option<u64>,
 ) -> (Value, bool, u64) {
     let url = local.url.clone().unwrap_or_default();
-    let (triples, bindings) = if local.database.is_empty() {
+    let (triples, bindings) = if local.database.is_empty() || local.kept {
         (Vec::new(), Vec::new())
     } else {
         match open_domains(
@@ -290,9 +295,13 @@ async fn run(
             Err(error) => return (error, false, 0),
         }
     };
-    let opened = bindings.first().is_some_and(|b| b.source.is_ok());
-    let target = match (&verb.domain, triples.first()) {
-        (Some(_), Some((database, _, _))) => Some(json!({"server": url, "domain": database})),
+    let opened = local.kept || bindings.first().is_some_and(|b| b.source.is_ok());
+    let named = triples
+        .first()
+        .map(|(database, _, _)| database)
+        .or_else(|| local.database.first().filter(|_| local.kept));
+    let target = match (&verb.domain, named) {
+        (Some(_), Some(database)) => Some(json!({"server": url, "domain": database})),
         _ => None,
     };
     let mut input = match &parsed.payload {

@@ -247,10 +247,38 @@ fn fixed(args: &[std::ffi::OsString], printer: &output::Printer) -> u8 {
     }
 }
 
+/// Operations whose in-process half reads one file a device keeps and opens
+/// nothing else: on a named data directory they run in-process on any
+/// device's (the app's too) without claiming it, taking its lock or dialling
+/// its listener, as 114.5's `accounts domains --data-dir` read the kept view.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const KEPT_READS: &[&str] = &["accounts.domains"];
+
+/// The linked verb `args` call, if they parse.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn linked_verb(args: &[std::ffi::OsString]) -> Option<grammar::Verb> {
+    let verbs: Vec<grammar::Verb> = compose::linked()
+        .into_iter()
+        .map(grammar::Verb::linked)
+        .collect();
+    let matches = root(&verbs).try_get_matches_from(args).ok()?;
+    let (module, mm) = matches.subcommand()?;
+    let (word, _) = mm.subcommand()?;
+    verbs
+        .into_iter()
+        .find(|v| v.module == module && v.word == word)
+}
+
 /// A generated verb or `describe`: choose the mode, then build the tree from
-/// the listener's list or from the linked one (MA/AD-7).
+/// the listener's list or from the linked one (MA/AD-7). A [`KEPT_READS`]
+/// verb on a named data directory reads it in-process, whatever listens.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 async fn generated(args: &[std::ffi::OsString], scan: &Scan, printer: &output::Printer) -> u8 {
+    if let Some(state) = scan.state.as_deref().filter(|_| !scan.help) {
+        if linked_verb(args).is_some_and(|v| KEPT_READS.contains(&v.id.as_str())) {
+            return local(state, args, printer).await;
+        }
+    }
     match modes::decide(scan.state.as_deref(), !scan.help).await {
         Ok(modes::Mode::Thin(client)) => thin::run(client, args, printer).await,
         Ok(modes::Mode::Local(state)) => local(&state, args, printer).await,
@@ -280,7 +308,8 @@ enum Opened {
 
 /// In-process on a state of keeper-cli's own: parse against the linked list
 /// (nothing is written before the arguments are sound), then claim and lock
-/// the state, and dispatch as `Caller::Local`.
+/// the state, and dispatch as `Caller::Local`. A [`KEPT_READS`] verb claims
+/// and locks nothing: it reads its file on any data directory.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 async fn local(
     state: &std::path::Path,
@@ -364,7 +393,11 @@ async fn local(
             .get_one::<String>(grammar::WORKER)
             .map(std::path::PathBuf::from),
         macos_evidence: vm.get_flag(grammar::MACOS_EVIDENCE),
+        kept: KEPT_READS.contains(&verb.id.as_str()),
     };
+    if local.kept {
+        return graph::run_verb(&local, verb, parsed, deadline_ms, printer).await;
+    }
     if verb.domain_required() && !local.addresses_a_domain() {
         return usage_text(
             printer,

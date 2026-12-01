@@ -11,9 +11,10 @@
 //!   line; otherwise one sentence per domain.
 //!
 //! It reads the view the device keeps beside its replicas and contacts no
-//! server. `--data-dir` is `--state` (123.5's modes): the app's data
-//! directory is read through its listener, a state of keeper-cli's own
-//! in-process.
+//! server. `--data-dir` (or `--state`) names any device's data directory,
+//! the app's included: the verb runs in-process on it, claims nothing, takes
+//! no lock and dials no listener, so it reads a running app's state without
+//! disturbing it (`main`'s `KEPT_READS`).
 //!
 //! Exit codes: `0` the view was read; `2` the address is not one keeper
 //! contacts; `3` the device keeps no view for that server (never paired with
