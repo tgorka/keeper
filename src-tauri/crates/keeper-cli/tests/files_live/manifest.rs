@@ -61,6 +61,52 @@ fn offline_writers_converge_on_both_versions() {
     }
 }
 
+/// 119.3: a delete made elsewhere while an edit waits in an outbox never
+/// wins; the edit comes back at its own path, as a new entry, with no copy.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "needs two scratch devices and Linux network namespaces"]
+fn an_offline_edit_beats_a_delete_made_elsewhere() {
+    let cfg = live();
+    let a = Device::new(&cfg, "EDITOR");
+    let b = Device::new(&cfg, "PEER");
+    assert!(a.client != b.client);
+    let stem = unique("edit-beats-delete");
+    let name = format!("{stem}.txt");
+    let original = a.put(&name, b"base");
+    b.get(&name, b"base");
+    let file = b.body(b"edited apart");
+    let queued = b.call(
+        &["put", "--file", &file, "--drive", &cfg.drive, &name],
+        4,
+        true,
+    );
+    assert!(queued["outcome"] == "queued");
+    let deleted = a.ok(&["delete", "--drive", &cfg.drive, &name]);
+    assert!(deleted["outcome"] == "accepted");
+    let list = ["ls", "--drive", &cfg.drive];
+    let flushed = b.ok(&list);
+    let [recreated] = rows(&flushed, "flushed") else {
+        panic!("expected one flush")
+    };
+    assert!(recreated["outcome"] == "recreated");
+    let original_id = text(&original, "entry_id");
+    assert!(text(&recreated["recreated"], "of") == original_id);
+    let new_id = text(&recreated["recreated"], "entry_id");
+    assert!(new_id != original_id);
+    for d in [&a, &b] {
+        let listing = d.ok(&list);
+        let named: Vec<&Value> = rows(&listing, "entries")
+            .iter()
+            .filter(|v| text(v, "name").starts_with(&stem))
+            .collect();
+        assert!(named.len() == 1, "the edit, at its path, and no copy");
+        assert!(text(named[0], "name") == name);
+        assert!(text(named[0], "id") == new_id);
+        assert!(text(named[0], "content_id") == text(&queued, "content_id"));
+    }
+}
+
 #[test]
 #[ignore = "needs two scratch devices and a fresh per-run move folder"]
 fn stable_folder_id_survives_remote_move_and_rename() {

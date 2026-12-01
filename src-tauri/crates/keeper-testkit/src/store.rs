@@ -78,6 +78,9 @@ struct Shared {
     state: Mutex<State>,
 }
 
+/// What [`StandIn::set_target_check`] asks of an upload grant's target.
+type TargetCheck = Arc<dyn Fn(&Value) -> bool + Send + Sync>;
+
 struct State {
     objects: BTreeMap<String, Arc<Vec<u8>>>,
     blobs: BTreeMap<String, Arc<Vec<u8>>>,
@@ -97,6 +100,8 @@ struct State {
     pace: Option<(usize, Duration)>,
     unpaced_upload_tail: u64,
     pending_hold: Option<Arc<(Mutex<HoldState>, Condvar)>>,
+    unreachable: bool,
+    target_check: Option<TargetCheck>,
 }
 
 struct Plan {
@@ -168,6 +173,8 @@ impl StandIn {
                 pace: None,
                 unpaced_upload_tail: 0,
                 pending_hold: None,
+                unreachable: false,
+                target_check: None,
             }),
         });
 
@@ -255,6 +262,20 @@ impl StandIn {
     /// While `on`, the blob route answers every id as absent (`404 blob.not_found`).
     pub fn refuse_blobs(&self, on: bool) {
         self.shared.state.lock().expect("state lock").refuse_blobs = on;
+    }
+
+    /// While `false`, every request to the server half (grants, plans) is
+    /// answered `503`, as a server the device cannot reach is: the upload
+    /// never starts and the put waits with its source.
+    pub fn set_reachable(&self, reachable: bool) {
+        self.shared.state.lock().expect("state lock").unreachable = !reachable;
+    }
+
+    /// An upload grant whose `target` `check` refuses is answered `400
+    /// files.invalid_request` ("unknown target"), as the server answers a
+    /// replace of an entry that is no longer live.
+    pub fn set_target_check(&self, check: impl Fn(&Value) -> bool + Send + Sync + 'static) {
+        self.shared.state.lock().expect("state lock").target_check = Some(Arc::new(check));
     }
 
     /// Read back a stored object by content id.
@@ -669,6 +690,15 @@ fn handle_server_conn(mut stream: TcpStream, shared: &Shared) {
         return;
     }
 
+    if shared.state.lock().expect("state lock").unreachable {
+        write_json(
+            &mut stream,
+            503,
+            &json!({"code": "unavailable", "message": "unreachable"}),
+        );
+        return;
+    }
+
     if req.method == "GET" && path == "/databases" {
         let origin = shared
             .state
@@ -782,6 +812,22 @@ fn handle_upload_grant(stream: &mut TcpStream, shared: &Shared, body: &[u8]) {
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
+    let check = shared
+        .state
+        .lock()
+        .expect("state lock")
+        .target_check
+        .clone();
+    if let (Some(target), Some(check)) = (val.get("target"), check) {
+        if !check(target) {
+            write_json(
+                stream,
+                400,
+                &json!({"code": "files.invalid_request", "message": "unknown target"}),
+            );
+            return;
+        }
+    }
 
     let mut state = shared.state.lock().expect("state lock");
     if !state.hide_presence && state.objects.contains_key(content_id) {

@@ -84,6 +84,16 @@ pub struct Pending {
     /// The entry this put is a conflict copy of.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conflict_of: Option<String>,
+    /// The conflict copy takes the original's own name and folder: the
+    /// original was deleted elsewhere, and a change beats a delete (119.3).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub recreates: bool,
+    /// What the server last answered when it refused this conflict copy or
+    /// re-created file (119.3). It stays in the queue and is sent again by
+    /// every flush: the person's bytes are never settled away, and the
+    /// card names the path while it waits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused: Option<String>,
 }
 
 impl Pending {

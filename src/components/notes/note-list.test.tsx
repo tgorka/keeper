@@ -132,6 +132,22 @@ describe("NoteList affordances", () => {
     expect(plain).not.toHaveAttribute("data-conflict");
   });
 
+  it("keeps a conflict copy above pins in the order Rust composed (119.3)", () => {
+    const copy = row({
+      id: "copy",
+      title: "a",
+      path: "notes/a.sync-conflict-20270115-080000-ana.2.md",
+      conflict: true,
+    });
+    renderList([copy, PINNED, PLAIN]);
+
+    const names = screen
+      .getAllByRole("button", { name: /^Note, / })
+      .map((button) => button.getAttribute("aria-label") ?? button.textContent ?? "");
+    expect(names.findIndex((name) => /conflicted/.test(name))).toBe(0);
+    expect(names.findIndex((name) => /Kept/.test(name))).toBe(1);
+  });
+
   it("shows provenance instead of the excerpt on an unread row", () => {
     renderList([PLAIN, UNREAD]);
 

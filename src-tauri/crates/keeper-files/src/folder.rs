@@ -28,6 +28,56 @@ use sha2::{Digest, Sha256};
 /// The largest marker keeper reads; a bigger file is not one it wrote.
 const MARKER_LIMIT: u64 = 4096;
 
+/// The name a copy is written under, beside where it goes, before it takes
+/// that name: keeper's own, and never sent (every walk excludes `*.part`).
+fn copy_temp_name() -> OsString {
+    OsString::from(format!(".keeper-{}.part", ulid::Ulid::new()))
+}
+
+/// What a test makes of this thread's file system calls: a volume without
+/// a no-clobber rename or hard links (exFAT), a look at a copy before it
+/// takes its name, and which directories were flushed.
+#[cfg(test)]
+pub(crate) mod seam {
+    use std::cell::{Cell, RefCell};
+    use std::path::{Path, PathBuf};
+
+    /// A look at a copy's name, given its path.
+    pub(crate) type Look = Box<dyn Fn(&Path)>;
+
+    thread_local! {
+        /// No rename here can refuse a taken name.
+        pub(crate) static NO_CLOBBER: Cell<bool> = const { Cell::new(false) };
+        /// No hard link can be made here.
+        pub(crate) static NO_LINK: Cell<bool> = const { Cell::new(false) };
+        /// Runs once a copy's bytes are written and flushed, before they
+        /// take their name; given the name's path.
+        pub(crate) static MID_COPY: RefCell<Option<Look>> = const { RefCell::new(None) };
+        /// Each directory flushed, in order.
+        pub(crate) static DIR_SYNCS: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub(crate) fn no_clobber() -> bool {
+        NO_CLOBBER.with(Cell::get)
+    }
+
+    pub(crate) fn no_link() -> bool {
+        NO_LINK.with(Cell::get)
+    }
+
+    pub(crate) fn mid_copy(target: &Path) {
+        MID_COPY.with(|hook| {
+            if let Some(hook) = hook.borrow().as_ref() {
+                hook(target);
+            }
+        });
+    }
+
+    pub(crate) fn synced(dir: &Path) {
+        DIR_SYNCS.with(|syncs| syncs.borrow_mut().push(dir.to_path_buf()));
+    }
+}
+
 /// What an entry of a listed directory is (never through a symlink).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ItemKind {
@@ -302,6 +352,189 @@ impl DirHandle {
         Ok((item.dev, item.ino))
     }
 
+    /// Remove the file `name` in this directory, never through a link
+    /// above it: the name is unlinked from the directory this handle opened.
+    pub(crate) fn remove_file(&self, name: &OsStr) -> io::Result<()> {
+        rustix::fs::unlinkat(&self.fd, name, rustix::fs::AtFlags::empty())?;
+        Ok(())
+    }
+
+    /// Remove the empty directory `name` in this directory (never through
+    /// a link): refused when anything is in it.
+    pub(crate) fn remove_dir(&self, name: &OsStr) -> io::Result<()> {
+        rustix::fs::unlinkat(&self.fd, name, rustix::fs::AtFlags::REMOVEDIR)?;
+        Ok(())
+    }
+
+    /// Move `name` here to `to_name` in `to`, refused when anything holds
+    /// `to_name` there; [`no_clobber_unsupported`] when the system or the
+    /// volume cannot refuse it.
+    pub(crate) fn rename_no_clobber(
+        &self,
+        name: &OsStr,
+        to: &DirHandle,
+        to_name: &OsStr,
+    ) -> io::Result<()> {
+        #[cfg(test)]
+        if seam::no_clobber() {
+            let _ = (name, to, to_name);
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+        {
+            use rustix::fs::{renameat_with, RenameFlags};
+            renameat_with(&self.fd, name, &to.fd, to_name, RenameFlags::NOREPLACE)?;
+            Ok(())
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+        {
+            let _ = (name, to, to_name);
+            Err(io::ErrorKind::Unsupported.into())
+        }
+    }
+
+    /// Move `name` here to `to_name` in `to`, over whatever holds it there:
+    /// only for a name keeper owns.
+    pub(crate) fn rename_over(
+        &self,
+        name: &OsStr,
+        to: &DirHandle,
+        to_name: &OsStr,
+    ) -> io::Result<()> {
+        rustix::fs::renameat(&self.fd, name, &to.fd, to_name)?;
+        Ok(())
+    }
+
+    /// Move `name` here to `to_name` in `to` only while nothing holds
+    /// `to_name` there: a no-clobber rename, or where the volume has none
+    /// a plain one right after a look finds the name free. Never across
+    /// volumes.
+    pub(crate) fn rename_if_absent(
+        &self,
+        name: &OsStr,
+        to: &DirHandle,
+        to_name: &OsStr,
+    ) -> io::Result<()> {
+        match self.rename_no_clobber(name, to, to_name) {
+            Err(error)
+                if no_clobber_unsupported(&error)
+                    && error.kind() != io::ErrorKind::CrossesDevices =>
+            {
+                use rustix::fs::{statat, AtFlags};
+                match statat(&to.fd, to_name, AtFlags::SYMLINK_NOFOLLOW) {
+                    Ok(_) => Err(io::ErrorKind::AlreadyExists.into()),
+                    Err(rustix::io::Errno::NOENT) => self.rename_over(name, to, to_name),
+                    Err(error) => Err(error.into()),
+                }
+            }
+            renamed => renamed,
+        }
+    }
+
+    /// The regular file `name` here as `to_name` in `to` too, never over
+    /// anything there: a hard link (`true`), or a copy where the volume
+    /// cannot link (`false`). A copy is written under a name of keeper's
+    /// beside `to_name` and flushed, and only then takes `to_name`
+    /// ([`Self::rename_if_absent`]): nothing partial is ever at `to_name`.
+    pub(crate) fn link_or_copy(
+        &self,
+        name: &OsStr,
+        to: &DirHandle,
+        to_name: &OsStr,
+    ) -> io::Result<bool> {
+        use rustix::fs::{fstat, linkat, openat, AtFlags, FileType, Mode, OFlags};
+        #[cfg(test)]
+        let link = !seam::no_link();
+        #[cfg(not(test))]
+        let link = true;
+        if link {
+            match linkat(&self.fd, name, &to.fd, to_name, AtFlags::empty()) {
+                Ok(()) => return Ok(true),
+                Err(rustix::io::Errno::EXIST) => return Err(rustix::io::Errno::EXIST.into()),
+                Err(_) => {}
+            }
+        }
+        let source = openat(
+            &self.fd,
+            name,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        let stat = fstat(&source)?;
+        if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a file"));
+        }
+        let mode = Mode::from_raw_mode(stat.st_mode) & Mode::from_bits_truncate(0o777);
+        let temp = copy_temp_name();
+        let target = openat(
+            &to.fd,
+            &temp,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            mode,
+        )?;
+        let mut source = std::fs::File::from(source);
+        let mut target = std::fs::File::from(target);
+        let copied = io::copy(&mut source, &mut target).and_then(|_| target.sync_all());
+        drop(target);
+        #[cfg(test)]
+        if copied.is_ok() {
+            seam::mid_copy(&to.path.join(to_name));
+        }
+        let placed = copied.and_then(|()| to.rename_if_absent(&temp, to, to_name));
+        if let Err(error) = placed {
+            let _ = rustix::fs::unlinkat(&to.fd, &temp, AtFlags::empty());
+            return Err(error);
+        }
+        Ok(false)
+    }
+
+    /// Flush this directory's entries to the disk: a name made or removed
+    /// in it survives a crash.
+    pub(crate) fn sync(&self) -> io::Result<()> {
+        #[cfg(test)]
+        seam::synced(&self.path);
+        rustix::fs::fsync(&self.fd)?;
+        Ok(())
+    }
+
+    /// Write `bytes` to a new file `name` here, never over anything there
+    /// and never through a link, and flush it to the disk.
+    pub(crate) fn write_new(&self, name: &OsStr, bytes: &[u8]) -> io::Result<()> {
+        use std::io::Write as _;
+
+        use rustix::fs::{openat, Mode, OFlags};
+        let fd = openat(
+            &self.fd,
+            name,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::from_bits_truncate(0o600),
+        )?;
+        let mut file = std::fs::File::from(fd);
+        file.write_all(bytes)?;
+        file.sync_all()
+    }
+
+    /// The regular file `name` here, at most `limit` bytes of it, never
+    /// read through a link.
+    pub(crate) fn read_small(&self, name: &OsStr, limit: u64) -> io::Result<Vec<u8>> {
+        use std::io::Read as _;
+
+        use rustix::fs::{openat, Mode, OFlags};
+        let fd = openat(
+            &self.fd,
+            name,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        let file = std::fs::File::from(fd);
+        if !file.metadata()?.is_file() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a file"));
+        }
+        let mut bytes = Vec::new();
+        file.take(limit).read_to_end(&mut bytes)?;
+        Ok(bytes)
+    }
+
     /// The marker `name`, read through this directory's handle.
     pub(crate) fn marker(&self, name: &str) -> Marker {
         use rustix::fs::{openat, Mode, OFlags};
@@ -443,6 +676,136 @@ impl DirHandle {
         Ok((0, 0))
     }
 
+    /// Remove the regular file `name` in this directory.
+    pub(crate) fn remove_file(&self, name: &OsStr) -> io::Result<()> {
+        let path = self.path.join(name);
+        if !std::fs::symlink_metadata(&path)?.is_file() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a file"));
+        }
+        std::fs::remove_file(path)
+    }
+
+    /// Remove the empty directory `name` in this directory: refused when
+    /// anything is in it, or when it is not a directory.
+    pub(crate) fn remove_dir(&self, name: &OsStr) -> io::Result<()> {
+        let path = self.path.join(name);
+        if !std::fs::symlink_metadata(&path)?.is_dir() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a folder"));
+        }
+        std::fs::remove_dir(path)
+    }
+
+    /// No rename here can refuse a name that is taken.
+    pub(crate) fn rename_no_clobber(
+        &self,
+        _name: &OsStr,
+        _to: &DirHandle,
+        _to_name: &OsStr,
+    ) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    /// Move `name` here to `to_name` in `to`, over whatever holds it there:
+    /// only for a name keeper owns.
+    pub(crate) fn rename_over(
+        &self,
+        name: &OsStr,
+        to: &DirHandle,
+        to_name: &OsStr,
+    ) -> io::Result<()> {
+        let target = to.path.join(to_name);
+        if std::fs::symlink_metadata(&target).is_ok() {
+            std::fs::remove_file(&target)?;
+        }
+        std::fs::rename(self.path.join(name), target)
+    }
+
+    /// Move `name` here to `to_name` in `to` right after a look finds
+    /// nothing holding `to_name` there.
+    pub(crate) fn rename_if_absent(
+        &self,
+        name: &OsStr,
+        to: &DirHandle,
+        to_name: &OsStr,
+    ) -> io::Result<()> {
+        let target = to.path.join(to_name);
+        match std::fs::symlink_metadata(&target) {
+            Ok(_) => Err(io::ErrorKind::AlreadyExists.into()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                std::fs::rename(self.path.join(name), target)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// The regular file `name` here as `to_name` in `to` too, never over
+    /// anything there: a hard link (`true`), or a copy (`false`), written
+    /// under a name of keeper's beside `to_name`, flushed, and only then
+    /// moved to `to_name`: nothing partial is ever at `to_name`.
+    pub(crate) fn link_or_copy(
+        &self,
+        name: &OsStr,
+        to: &DirHandle,
+        to_name: &OsStr,
+    ) -> io::Result<bool> {
+        let (from, target) = (self.path.join(name), to.path.join(to_name));
+        match std::fs::hard_link(&from, &target) {
+            Ok(()) => return Ok(true),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => return Err(error),
+            Err(_) => {}
+        }
+        if !std::fs::symlink_metadata(&from)?.is_file() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a file"));
+        }
+        let temp = copy_temp_name();
+        let mut source = std::fs::File::open(&from)?;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(to.path.join(&temp))?;
+        let copied = io::copy(&mut source, &mut file).and_then(|_| file.sync_all());
+        drop(file);
+        let placed = copied.and_then(|()| to.rename_if_absent(&temp, to, to_name));
+        if let Err(error) = placed {
+            let _ = std::fs::remove_file(to.path.join(&temp));
+            return Err(error);
+        }
+        Ok(false)
+    }
+
+    /// Directory entries are flushed with their files here.
+    #[allow(clippy::unused_self, clippy::unnecessary_wraps)]
+    pub(crate) fn sync(&self) -> io::Result<()> {
+        Ok(())
+    }
+
+    /// Write `bytes` to a new file `name` here, never over anything there,
+    /// and flush it to the disk.
+    pub(crate) fn write_new(&self, name: &OsStr, bytes: &[u8]) -> io::Result<()> {
+        use std::io::Write as _;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(self.path.join(name))?;
+        file.write_all(bytes)?;
+        file.sync_all()
+    }
+
+    /// The regular file `name` here, at most `limit` bytes of it, never
+    /// read through a link.
+    pub(crate) fn read_small(&self, name: &OsStr, limit: u64) -> io::Result<Vec<u8>> {
+        use std::io::Read as _;
+        let path = self.path.join(name);
+        if !std::fs::symlink_metadata(&path)?.is_file() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a file"));
+        }
+        let mut bytes = Vec::new();
+        std::fs::File::open(path)?
+            .take(limit)
+            .read_to_end(&mut bytes)?;
+        Ok(bytes)
+    }
+
     /// The marker `name` in this folder.
     pub(crate) fn marker(&self, name: &str) -> Marker {
         let path = self.path.join(MARKER_DIR).join(name);
@@ -485,6 +848,16 @@ impl DirHandle {
             path: self.path.clone(),
         })
     }
+}
+
+/// Whether a no-clobber rename failed for want of one (the system or the
+/// volume has none, or the names lie on two volumes), not because the name
+/// is taken.
+pub(crate) fn no_clobber_unsupported(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::Unsupported | io::ErrorKind::InvalidInput | io::ErrorKind::CrossesDevices
+    )
 }
 
 /// The most directories a [`Descent`] holds open at once.
@@ -641,6 +1014,51 @@ impl<T> Descent<T> {
 mod tests {
     use super::{marker_name, write_marker, DirHandle, ItemKind, Marker};
     use keeper_folder::volume::MARKER_DIR;
+
+    /// Where a volume cannot link (exFAT), the copy is written beside its
+    /// name and takes it only whole: a crash mid-copy never leaves a part of
+    /// the file at the name, and a name taken meanwhile is never written
+    /// over nor left with keeper's part beside it.
+    #[test]
+    fn a_copy_reaches_its_name_only_whole() {
+        use super::seam::{MID_COPY, NO_CLOBBER, NO_LINK};
+        let folder = tempfile::TempDir::new().expect("folder");
+        std::fs::create_dir(folder.path().join("from")).expect("from");
+        std::fs::create_dir(folder.path().join("to")).expect("to");
+        std::fs::write(folder.path().join("from/a.txt"), b"all of it").expect("a");
+        let from = DirHandle::open(&folder.path().join("from")).expect("from");
+        let to = DirHandle::open(&folder.path().join("to")).expect("to");
+        NO_LINK.with(|on| on.set(true));
+        NO_CLOBBER.with(|on| on.set(true));
+        let partial = std::rc::Rc::new(std::cell::Cell::new(None));
+        let seen = std::rc::Rc::clone(&partial);
+        MID_COPY.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |target: &std::path::Path| {
+                seen.set(Some(target.exists()));
+            }));
+        });
+        let copied = from
+            .link_or_copy("a.txt".as_ref(), &to, "a.txt".as_ref())
+            .expect("copy");
+        assert!(!copied, "a copy, not a link");
+        assert_eq!(partial.get(), Some(false), "nothing at the name mid-copy");
+        assert_eq!(
+            std::fs::read(folder.path().join("to/a.txt")).expect("copied"),
+            b"all of it"
+        );
+        std::fs::write(folder.path().join("to/b.txt"), b"a save").expect("b");
+        let taken = from.link_or_copy("a.txt".as_ref(), &to, "b.txt".as_ref());
+        assert!(taken.is_err_and(|error| error.kind() == std::io::ErrorKind::AlreadyExists));
+        assert_eq!(
+            std::fs::read(folder.path().join("to/b.txt")).expect("b"),
+            b"a save"
+        );
+        let names: Vec<_> = std::fs::read_dir(folder.path().join("to"))
+            .expect("to")
+            .map(|item| item.expect("item").file_name())
+            .collect();
+        assert_eq!(names.len(), 2, "no part left beside them: {names:?}");
+    }
 
     #[test]
     fn a_written_marker_reads_back_through_the_handle() {

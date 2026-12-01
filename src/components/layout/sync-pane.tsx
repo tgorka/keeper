@@ -96,6 +96,11 @@ import {
   SYNC_EDIT_TITLE,
 } from "@/components/sync/add-folder-form";
 import { BrowseReposEntry } from "@/components/sync/browse-repos-sheet";
+import {
+  SYNC_CONFLICT_NOTE,
+  SYNC_CONFLICT_SENTENCE,
+  SYNC_CONFLICT_TITLE,
+} from "@/components/sync/conflict-copies";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import {
   AlertDialog,
@@ -223,13 +228,6 @@ export const SYNC_SETTLING_SENTENCE = "Waiting for writes to stop";
  */
 export const SYNC_SETTLING_NOTE =
   "keeper waits for a file to stop changing before it copies it. Every new write starts that wait over, so there is no finish time to show.";
-
-/** Conflict-copy copy. Explains what happened to both versions, plainly. */
-export const SYNC_CONFLICT_TITLE = "Conflict copies";
-export const SYNC_CONFLICT_SENTENCE =
-  "This folder and the remote changed the same file. The remote version kept the original name, and your version was saved beside it under the name below. Nothing was overwritten.";
-export const SYNC_CONFLICT_NOTE =
-  "Delete a copy once you have taken what you need from it — it leaves this list on its own.";
 
 /** Parked-work copy. */
 export const SYNC_PARKED_TITLE = "Stopped retrying";

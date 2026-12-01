@@ -3,4 +3,4 @@
 /**
  * What is wrong with one path of a folder.
  */
-export type WriteBackProblem = "unspellable" | "caseCollision" | "nameRefused" | "changedWhileUploading" | "waitingForNetwork" | "movedAsNew" | "failed" | "keptOnDisk" | "unlistable";
+export type WriteBackProblem = "unspellable" | "caseCollision" | "nameRefused" | "changedWhileUploading" | "waitingForNetwork" | "movedAsNew" | "failed" | "keptOnDisk" | "unlistable" | "openUnknown" | "keptLocally" | "heldDeleted";

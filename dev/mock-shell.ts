@@ -12030,6 +12030,8 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
             total: 6_442_450_944,
             sentence: "Uploading.",
           },
+          // A conflict copy the drive holds (119.3).
+          conflicts: ["plan.sync-conflict-20261201-091500-mac2.md"],
         },
       },
     };

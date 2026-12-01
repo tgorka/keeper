@@ -576,13 +576,21 @@ fn put_answer(report: &PutReport) -> Value {
     answer["outcome"] = json!(match &report.outcome {
         PutOutcome::Accepted => "accepted",
         PutOutcome::ConflictCopy { .. } => "conflict_copy",
+        PutOutcome::Recreated { .. } => "recreated",
         PutOutcome::Queued => "queued",
         PutOutcome::Sent => "sent",
+        PutOutcome::Refused { .. } => "refused",
         PutOutcome::Dropped(_) => "dropped",
     });
     match &report.outcome {
         PutOutcome::ConflictCopy { of, entry_id, name } => {
             answer["conflict"] = json!({"of": of, "entry_id": entry_id, "name": name});
+        }
+        PutOutcome::Recreated { of, entry_id } => {
+            answer["recreated"] = json!({"of": of, "entry_id": entry_id});
+        }
+        PutOutcome::Refused { reason } => {
+            answer["refused"] = json!(reason);
         }
         PutOutcome::Dropped(reason) => {
             answer["dropped"] = json!(reason.word());

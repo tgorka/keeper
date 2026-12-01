@@ -99,6 +99,12 @@ fn transfer(world: &World, state: &Path) -> Arc<dyn ScopedFileTransfer> {
 
 /// A device whose drive folder is `folder`.
 fn device(world: &World, folder: &Path) -> Device {
+    device_probing(world, folder, Arc::new(|_: &Path| OpenFileState::Closed))
+}
+
+/// A device whose drive folder is `folder`, asking `open` whether a file is
+/// open.
+fn device_probing(world: &World, folder: &Path, open: crate::local::OpenProbe) -> Device {
     let replica = FilesReplica::new(Arc::clone(&world.server), "ana", "ana.1", Role::Editor);
     for unit in crate::units(DOMAIN, "ana", "ana.1") {
         replica.subscribe(unit).expect("subscribe");
@@ -108,7 +114,7 @@ fn device(world: &World, folder: &Path) -> Device {
     let probes = Probes {
         clock: Arc::new(|| T0),
         space: Arc::new(|_| Ok(u64::MAX)),
-        open: Arc::new(|_: &Path| OpenFileState::Closed),
+        open,
         ..Probes::default()
     };
     let files = Files::new(
@@ -371,4 +377,554 @@ fn a_file_kept_below_an_excluded_folder_is_not_searched_for_every_pass() {
         1,
         "node_modules was read on the first pass only"
     );
+}
+
+/// The owner writes `bytes` over `id` on the server.
+fn replace_on_server(world: &World, id: &str, bytes: &[u8]) {
+    let cid = world.store.seed(bytes);
+    world.server.add_object(&cid);
+    let revision = world.server.entry(id).expect("entry").revision;
+    let params = serde_json::json!({
+        "version": 1,
+        "request_id": ulid::Ulid::new().to_string(),
+        "context_id": null,
+        "payload": {"operation": {
+            "op": "replace",
+            "id": id,
+            "expected_revision": revision,
+            "content_id": cid,
+            "size": bytes.len(),
+        }},
+    });
+    let caller = keeper_files_api::caller::Caller::Person {
+        actor_id: "owner".to_owned(),
+        role: Role::Owner,
+        domain_person: false,
+    };
+    world
+        .server
+        .apply(&caller, "seed", "files.put", params)
+        .expect("replace");
+}
+
+/// An editor's save: new bytes renamed over `path`.
+fn save_by_rename(path: &Path, bytes: &[u8]) {
+    let tmp = path.with_extension("swp");
+    fs::write(&tmp, bytes).expect("write");
+    fs::rename(&tmp, path).expect("rename over");
+}
+
+/// `a.txt` is edited here while the server took another revision; `hook`
+/// runs inside the placement of the conflict copy. Passes and rounds until
+/// nothing is left to send.
+fn conflict_with(place: impl FnOnce(&mut Files, Hook)) -> (World, TempDir, String) {
+    let world = World::new();
+    let folder = TempDir::new().expect("folder");
+    let mut dev = device(&world, folder.path());
+    let (a, _) = two_files(&world, &dev);
+    replace_on_server(&world, &a, b"theirs");
+    let path = folder.path().join("a.txt");
+    fs::write(&path, b"mine").expect("the person edits");
+    place(
+        &mut dev.files,
+        once(move |_| save_by_rename(&path, b"newest")),
+    );
+    let mut wb = wb();
+    for _ in 0..6 {
+        dev._replica.pull();
+        let _ = dev.files.on_round();
+        let _ = dev.files.write_back(&mut wb).expect("pass");
+    }
+    (world, folder, a)
+}
+
+fn cid(bytes: &[u8]) -> String {
+    use sha2::Digest as _;
+    format!("sha256:{}", hex::encode(sha2::Sha256::digest(bytes)))
+}
+
+fn live_with(world: &World, bytes: &[u8]) -> usize {
+    let cid = cid(bytes);
+    world
+        .server
+        .entries()
+        .into_iter()
+        .filter(|e| e.lifecycle == Lifecycle::Live && e.content_id.as_deref() == Some(&cid))
+        .count()
+}
+
+/// An editor's save landing after the conflicted file was read and before
+/// it moved to the copy's name is not recorded as the copy: its bytes go up.
+#[test]
+fn a_save_between_the_read_and_the_move_of_a_conflict_is_sent_not_recorded() {
+    let (world, _folder, a) = conflict_with(|files, hook| files.seam.place_read = Some(hook));
+    assert_eq!(live_with(&world, b"mine"), 1, "the conflict copy");
+    assert_eq!(
+        world.server.entry(&a).expect("a").content_id,
+        Some(cid(b"theirs"))
+    );
+    assert_eq!(
+        live_with(&world, b"newest"),
+        1,
+        "the newest save reached the drive"
+    );
+}
+
+/// An editor's save landing after the copy took its name is never removed
+/// from the path: it stays, and goes up.
+#[test]
+fn a_save_after_a_conflict_moved_aside_is_never_removed() {
+    let (world, folder, _) = conflict_with(|files, hook| files.seam.place_moved = Some(hook));
+    assert_eq!(live_with(&world, b"mine"), 1, "the conflict copy");
+    assert_eq!(
+        live_with(&world, b"newest"),
+        1,
+        "the newest save reached the drive"
+    );
+    let kept = fs::read_dir(folder.path())
+        .expect("folder")
+        .filter_map(Result::ok)
+        .any(|item| fs::read(item.path()).is_ok_and(|bytes| bytes == b"newest"));
+    assert!(kept, "the save is still on this disk");
+}
+
+/// The owner deletes `id` on the server.
+fn delete_on_server(world: &World, id: &str) {
+    on_server(world, id, "delete");
+}
+
+/// The owner applies `op` (`delete`, `restore`) to `id` on the server.
+fn on_server(world: &World, id: &str, op: &str) {
+    let revision = world.server.entry(id).expect("entry").revision;
+    let params = serde_json::json!({
+        "version": 1,
+        "request_id": ulid::Ulid::new().to_string(),
+        "context_id": null,
+        "payload": {"operation": {"op": op, "id": id, "expected_revision": revision}},
+    });
+    let caller = keeper_files_api::caller::Caller::Person {
+        actor_id: "owner".to_owned(),
+        role: Role::Owner,
+        domain_person: false,
+    };
+    world
+        .server
+        .apply(&caller, "seed", &format!("files.{op}"), params)
+        .expect(op);
+}
+
+/// `a.txt`, fetched and recorded here, is deleted on the server. `during`
+/// runs inside the open-file probe of its local delete (after the file was
+/// found as seen), `moved` once the file moved into keeper's own folder.
+/// Rounds and passes until nothing is left to send.
+fn delete_elsewhere_with(
+    during: impl Fn(&Path) + Send + Sync + 'static,
+    moved: impl Fn(&Path) + Send + Sync + 'static,
+) -> (World, TempDir) {
+    let world = World::new();
+    let folder = TempDir::new().expect("folder");
+    let fired = AtomicBool::new(false);
+    let open: crate::local::OpenProbe = Arc::new(move |path: &Path| {
+        if path.ends_with("a.txt") && !fired.swap(true, Ordering::SeqCst) {
+            during(path);
+        }
+        OpenFileState::Closed
+    });
+    let mut dev = device_probing(&world, folder.path(), open);
+    let (a, _) = two_files(&world, &dev);
+    delete_on_server(&world, &a);
+    let path = folder.path().join("a.txt");
+    dev.files.seam.delete_moved = Some(once(move |_| moved(&path)));
+    let mut wb = wb();
+    for _ in 0..6 {
+        dev._replica.pull();
+        let _ = dev.files.on_round();
+        let _ = dev.files.write_back(&mut wb).expect("pass");
+    }
+    (world, folder)
+}
+
+/// The bytes of every file in `folder` (not keeper's own).
+fn contents(folder: &Path) -> Vec<Vec<u8>> {
+    let mut all: Vec<Vec<u8>> = fs::read_dir(folder)
+        .expect("folder")
+        .filter_map(Result::ok)
+        .filter(|item| item.path().is_file())
+        .filter_map(|item| fs::read(item.path()).ok())
+        .collect();
+    all.sort();
+    all
+}
+
+fn set_aside(folder: &Path) -> usize {
+    fs::read_dir(folder.join(keeper_folder::volume::MARKER_DIR))
+        .expect("keeper's folder")
+        .filter_map(Result::ok)
+        .filter(|item| item.file_name().to_string_lossy().starts_with("deleted."))
+        .count()
+}
+
+/// A save during the delete's probe is what moved aside; another save took
+/// the path before it went back: both stay on this disk and reach the drive.
+#[test]
+fn a_save_during_a_delete_elsewhere_and_another_after_its_move_both_stay() {
+    let (world, folder) = delete_elsewhere_with(
+        |path| save_by_rename(path, b"first save"),
+        |path| fs::write(path, b"second save").expect("second save"),
+    );
+    assert_eq!(
+        fs::read(folder.path().join("a.txt")).expect("a"),
+        b"second save"
+    );
+    assert!(
+        contents(folder.path()).contains(&b"first save".to_vec()),
+        "the first save stays beside it"
+    );
+    assert_eq!(
+        set_aside(folder.path()),
+        0,
+        "nothing waits in keeper's folder"
+    );
+    assert_eq!(
+        live_with(&world, b"first save"),
+        1,
+        "the first save reached the drive"
+    );
+    assert_eq!(
+        live_with(&world, b"second save"),
+        1,
+        "the second save reached the drive"
+    );
+}
+
+/// A save landing at the path after the file deleted elsewhere moved aside
+/// stays: only the file as it was seen is removed.
+#[test]
+fn a_save_after_a_delete_elsewhere_moved_the_file_aside_stays() {
+    let (world, folder) =
+        delete_elsewhere_with(|_| {}, |path| fs::write(path, b"after").expect("save"));
+    assert_eq!(fs::read(folder.path().join("a.txt")).expect("a"), b"after");
+    assert_eq!(set_aside(folder.path()), 0, "the deleted bytes are gone");
+    assert_eq!(live_with(&world, b"after"), 1, "the save reached the drive");
+    assert_eq!(live_with(&world, b"alpha"), 0, "the delete stands");
+}
+
+/// N files of one folder deleted elsewhere list that folder once, not once
+/// per file.
+#[test]
+fn a_folder_of_files_deleted_elsewhere_is_listed_once() {
+    const FILES: usize = 20;
+    let world = World::new();
+    let folder = TempDir::new().expect("folder");
+    let dev = device(&world, folder.path());
+    let ids: Vec<String> = (0..FILES)
+        .map(|i| world.file(&format!("f{i}.txt"), format!("bytes {i}").as_bytes()))
+        .collect();
+    dev._replica.pull();
+    for i in 0..FILES {
+        dev.files
+            .materialize(&at(&format!("f{i}.txt")), &mut |_| {})
+            .expect("fetch");
+    }
+    let _ = dev.files.write_back(&mut wb()).expect("pass");
+    for id in &ids {
+        delete_on_server(&world, id);
+    }
+    dev._replica.pull();
+    let before = dev.files.seam.listed.load(Ordering::SeqCst);
+    dev.files.follow_remote().expect("follow");
+    assert!(
+        (0..FILES).all(|i| !folder.path().join(format!("f{i}.txt")).exists()),
+        "every file deleted elsewhere went"
+    );
+    assert_eq!(
+        dev.files.seam.listed.load(Ordering::SeqCst) - before,
+        1,
+        "the folder was listed once"
+    );
+}
+
+/// `a.txt`, fetched and recorded here, is deleted on the server, and keeper
+/// stops right after its local delete moved the file into keeper's own
+/// folder (`during` runs inside the open-file probe, before the move).
+fn crashed_delete(
+    during: impl Fn(&Path) + Send + Sync + 'static,
+) -> (World, TempDir, Device, String) {
+    let world = World::new();
+    let folder = TempDir::new().expect("folder");
+    let fired = AtomicBool::new(false);
+    let open: crate::local::OpenProbe = Arc::new(move |path: &Path| {
+        if path.ends_with("a.txt") && !fired.swap(true, Ordering::SeqCst) {
+            during(path);
+        }
+        OpenFileState::Closed
+    });
+    let dev = device_probing(&world, folder.path(), open);
+    let (a, _) = two_files(&world, &dev);
+    crash_after_move(&world, folder.path(), &dev, &a, "a.txt");
+    (world, folder, dev, a)
+}
+
+/// `id`, fetched here at `rel` in `folder`, is deleted on the server, and
+/// keeper stops right after its local delete moved the file into keeper's
+/// own folder.
+fn crash_after_move(world: &World, folder: &Path, dev: &Device, id: &str, rel: &str) {
+    delete_on_server(world, id);
+    dev._replica.pull();
+    dev.files
+        .seam
+        .crash_after_move
+        .store(true, Ordering::SeqCst);
+    dev.files.follow_remote().expect("follow");
+    dev.files
+        .seam
+        .crash_after_move
+        .store(false, Ordering::SeqCst);
+    assert!(!folder.join(rel).exists(), "moved aside");
+    assert_eq!(set_aside(folder), 2, "the file and its note");
+}
+
+/// Rounds and passes after the crash.
+fn passes(dev: &Device, n: usize) {
+    let mut wb = wb();
+    for _ in 0..n {
+        dev._replica.pull();
+        let _ = dev.files.on_round();
+        let _ = dev.files.write_back(&mut wb).expect("pass");
+    }
+}
+
+/// Deleted on the server and still exactly as seen: the next pass finishes
+/// the delete, and nothing is left in keeper's own folder.
+#[test]
+fn a_delete_cut_after_its_move_aside_is_finished_by_the_next_pass() {
+    let (world, folder, dev, _) = crashed_delete(|_| {});
+    passes(&dev, 3);
+    assert_eq!(set_aside(folder.path()), 0, "nothing stays hidden");
+    assert!(!folder.path().join("a.txt").exists());
+    assert_eq!(contents(folder.path()), vec![b"beta".to_vec()]);
+    assert_eq!(live_with(&world, b"alpha"), 0, "the delete stands");
+}
+
+/// Live again on the server: the file goes back to its path, and is the
+/// entry there, not a new one.
+#[test]
+fn a_file_set_aside_whose_entry_is_live_again_goes_back_to_its_path() {
+    let (world, folder, dev, a) = crashed_delete(|_| {});
+    on_server(&world, &a, "restore");
+    passes(&dev, 3);
+    assert_eq!(set_aside(folder.path()), 0, "nothing stays hidden");
+    assert_eq!(fs::read(folder.path().join("a.txt")).expect("a"), b"alpha");
+    assert!(world.live(&a), "the entry stays live");
+    assert_eq!(live_with(&world, b"alpha"), 1, "and is not sent again");
+}
+
+/// A save that was what moved aside: never deleted, it goes back beside its
+/// path under a conflict-copy name and reaches the drive.
+#[test]
+fn a_changed_file_set_aside_goes_back_beside_its_path() {
+    let (world, folder, dev, _) = crashed_delete(|path| save_by_rename(path, b"saved"));
+    passes(&dev, 3);
+    assert_eq!(set_aside(folder.path()), 0, "nothing stays hidden");
+    assert!(
+        !folder.path().join("a.txt").exists(),
+        "not at the deleted path"
+    );
+    assert!(
+        contents(folder.path()).contains(&b"saved".to_vec()),
+        "beside it"
+    );
+    assert_eq!(live_with(&world, b"saved"), 1, "the save reached the drive");
+    assert_eq!(live_with(&world, b"alpha"), 0, "the delete stands");
+}
+
+/// Live again on the server while the file cannot go back yet (its folder
+/// refuses the move in): it waits in keeper's own folder with its note,
+/// its absence is not a delete, and it goes back to its path once it can.
+#[cfg(unix)]
+#[test]
+fn a_file_set_aside_that_cannot_go_back_yet_waits_and_goes_back_to_its_path() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let world = World::new();
+    let folder = TempDir::new().expect("folder");
+    let dev = device(&world, folder.path());
+    let sub = world.server.mkdir("owner", &world.root, "sub");
+    let cid = world.store.seed(b"alpha");
+    let a = world.server.create_file("owner", &sub, "a.txt", &cid, 5);
+    dev._replica.pull();
+    dev.files
+        .materialize(&at("sub/a.txt"), &mut |_| {})
+        .expect("fetch");
+    let _ = dev.files.write_back(&mut wb()).expect("pass");
+    crash_after_move(&world, folder.path(), &dev, &a, "sub/a.txt");
+    on_server(&world, &a, "restore");
+    let place = folder.path().join("sub");
+    fs::set_permissions(&place, fs::Permissions::from_mode(0o555)).expect("read-only");
+    passes(&dev, 2);
+    fs::set_permissions(&place, fs::Permissions::from_mode(0o755)).expect("writable");
+    assert!(!place.join("a.txt").exists(), "it could not go back");
+    assert!(world.live(&a), "no delete was sent");
+    assert_eq!(set_aside(folder.path()), 2, "it waits with its note");
+    passes(&dev, 2);
+    assert_eq!(fs::read(place.join("a.txt")).expect("a"), b"alpha");
+    assert_eq!(set_aside(folder.path()), 0, "nothing stays hidden");
+    assert!(world.live(&a));
+    assert_eq!(live_with(&world, b"alpha"), 1, "and is not sent again");
+}
+
+/// A folder holding a file, put where `a.txt` was just before its move.
+fn folder_at(path: &Path) {
+    fs::remove_file(path).expect("a.txt goes");
+    fs::create_dir(path).expect("a folder takes its name");
+    fs::write(path.join("inside.md"), b"inside").expect("a file in it");
+}
+
+/// A folder that took the path before the move aside, after which keeper
+/// stopped, is not keeper's to judge: the next pass puts it back at its
+/// path, whole, and nothing stays in keeper's own folder.
+#[test]
+fn a_folder_moved_aside_before_a_crash_goes_back_to_its_path() {
+    let (_world, folder, dev, _) = crashed_delete(folder_at);
+    passes(&dev, 3);
+    assert_eq!(set_aside(folder.path()), 0, "nothing stays hidden");
+    assert_eq!(
+        fs::read(folder.path().join("a.txt/inside.md")).expect("inside"),
+        b"inside"
+    );
+}
+
+/// On a volume without a no-clobber rename or links (exFAT), a folder that
+/// took the path before the move aside goes back by a rename onto its free
+/// path, never by a copy, and nothing stays in keeper's own folder.
+#[test]
+fn a_folder_moved_aside_on_a_volume_without_no_clobber_goes_back_whole() {
+    crate::folder::seam::NO_CLOBBER.with(|on| on.set(true));
+    crate::folder::seam::NO_LINK.with(|on| on.set(true));
+    let (_world, folder) = delete_elsewhere_with(folder_at, |_| {});
+    assert_eq!(set_aside(folder.path()), 0, "nothing stays hidden");
+    assert_eq!(
+        fs::read(folder.path().join("a.txt/inside.md")).expect("inside"),
+        b"inside"
+    );
+}
+
+/// Rewrite every field `key` of the notes in keeper's own folder.
+fn rewrite_notes(folder: &Path, key: &str, value: &str) {
+    for item in fs::read_dir(folder.join(keeper_folder::volume::MARKER_DIR)).expect("own") {
+        let path = item.expect("item").path();
+        if path.extension().is_some_and(|ext| ext == "json")
+            && path
+                .file_name()
+                .is_some_and(|name| name.to_string_lossy().starts_with("deleted."))
+        {
+            let mut note: serde_json::Value =
+                serde_json::from_slice(&fs::read(&path).expect("note")).expect("json");
+            note[key] = serde_json::Value::from(value);
+            fs::write(&path, serde_json::to_vec(&note).expect("json")).expect("note");
+        }
+    }
+}
+
+/// A file set aside whose entry this replica does not know (a reset, a
+/// re-pair, a bootstrap still running) is never deleted: it goes back
+/// beside its path as a conflict copy.
+#[test]
+fn a_file_set_aside_whose_entry_is_unknown_is_never_deleted() {
+    let (_world, folder, dev, _) = crashed_delete(|_| {});
+    rewrite_notes(folder.path(), "entry_id", "01JUNKNOWNENTRY0000000000000");
+    passes(&dev, 3);
+    assert_eq!(set_aside(folder.path()), 0, "nothing stays hidden");
+    assert!(
+        contents(folder.path()).contains(&b"alpha".to_vec()),
+        "its bytes are back beside its path"
+    );
+    assert!(
+        !folder.path().join("a.txt").exists(),
+        "as a conflict copy, not at the path"
+    );
+}
+
+/// What a file set aside left behind, now beside `a.txt` in `folder` as a
+/// conflict copy: nothing stays hidden, its bytes are back, and it was
+/// never deleted nor put back at its path.
+fn back_beside_as_a_copy(folder: &Path) {
+    assert_eq!(set_aside(folder), 0, "nothing stays hidden");
+    assert!(
+        contents(folder).contains(&b"alpha".to_vec()),
+        "its bytes are back beside its path"
+    );
+    assert!(!folder.join("a.txt").exists(), "as a conflict copy");
+}
+
+/// A note another drive wrote is not this drive's to judge: what it names
+/// is never deleted, and never left hidden — it goes back beside its path
+/// as a conflict copy.
+#[test]
+fn a_file_set_aside_for_another_drive_goes_back_as_a_copy() {
+    let (_world, folder, dev, _) = crashed_delete(|_| {});
+    rewrite_notes(folder.path(), "drive", "elsewhere");
+    passes(&dev, 3);
+    back_beside_as_a_copy(folder.path());
+}
+
+/// A note an earlier binding of the folder wrote (the folder was chosen
+/// again since) is never judged: it goes back beside its path as a copy.
+#[test]
+fn a_file_set_aside_under_an_earlier_binding_goes_back_as_a_copy() {
+    let (_world, folder, dev, _) = crashed_delete(|_| {});
+    rewrite_notes(folder.path(), "generation", "01JEARLIERBINDING000000000");
+    passes(&dev, 3);
+    back_beside_as_a_copy(folder.path());
+}
+
+/// The drive is bound to another folder after the crash: what its delete
+/// left in the folder it left goes back into that folder as a copy, and
+/// nothing of it reaches the new folder.
+#[test]
+fn a_file_set_aside_in_a_folder_the_drive_leaves_goes_back_there_as_a_copy() {
+    let (world, folder, dev, _) = crashed_delete(|_| {});
+    let other = TempDir::new().expect("other");
+    dev.files
+        .set_folder(DRIVE, other.path())
+        .expect("chosen elsewhere");
+    back_beside_as_a_copy(folder.path());
+    passes(&dev, 2);
+    assert!(
+        !contents(other.path()).contains(&b"alpha".to_vec()),
+        "the new folder does not get it"
+    );
+    assert_eq!(live_with(&world, b"alpha"), 0, "the delete stands");
+}
+
+/// How many times keeper's own folder in `folder` was flushed on this
+/// thread.
+fn own_folder_syncs(folder: &Path) -> usize {
+    let own = folder.join(keeper_folder::volume::MARKER_DIR);
+    crate::folder::seam::DIR_SYNCS
+        .with(|syncs| syncs.borrow().iter().filter(|dir| **dir == own).count())
+}
+
+/// A local delete's note is flushed into keeper's own folder before the
+/// file moves there, and its removal is flushed too.
+#[test]
+fn a_local_deletes_note_and_its_removal_reach_the_disk_through_their_folder() {
+    let at_move = Arc::new(std::sync::Mutex::new(None));
+    let seen = Arc::clone(&at_move);
+    let (_world, folder) = delete_elsewhere_with(
+        |_| {},
+        move |path| {
+            let folder = path.parent().expect("folder").to_path_buf();
+            *seen.lock().expect("lock") = Some(own_folder_syncs(&folder));
+        },
+    );
+    assert_eq!(
+        *at_move.lock().expect("lock"),
+        Some(1),
+        "the note's entry was flushed before the move"
+    );
+    assert!(
+        own_folder_syncs(folder.path()) >= 2,
+        "and its removal after the judgement"
+    );
+    assert_eq!(set_aside(folder.path()), 0);
 }
