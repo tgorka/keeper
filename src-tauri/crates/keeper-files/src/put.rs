@@ -113,8 +113,40 @@ impl Files {
     ) -> Result<PutReport, FilesError> {
         self.guard_left()?;
         let (drive, op) = self.plan(target)?;
+        self.put_planned(file, drive, op, None, progress, &|| true)
+    }
+
+    /// [`Files::put`] of an operation already planned. `still` is asked after
+    /// the bytes went up (or were read to be queued) and before anything
+    /// names them: `false` means the file is no longer the one that was read
+    /// (tier 4, 119.2), and nothing is queued or sent — the put answers
+    /// [`Dropped::SourceChanged`]. A failed upload of a file that moved is the
+    /// same answer, not an error.
+    pub(crate) fn put_planned(
+        &self,
+        file: &Path,
+        drive: String,
+        op: PendingOp,
+        conflict_of: Option<String>,
+        progress: &mut dyn FnMut(Progress),
+        still: &dyn Fn() -> bool,
+    ) -> Result<PutReport, FilesError> {
         let mut sent = (0, 0, 0);
         let modified = mtime_ms(file);
+        let changed = |op: &PendingOp, content_id: String, size: u64| PutReport {
+            request_id: String::new(),
+            entry_id: match op {
+                PendingOp::Create { entry_id, .. } | PendingOp::Replace { entry_id, .. } => {
+                    entry_id.clone()
+                }
+            },
+            content_id,
+            size,
+            outcome: PutOutcome::Dropped(Dropped::SourceChanged),
+            bytes_sent: 0,
+            parts_sent: 0,
+            parts_skipped: 0,
+        };
         let uploaded = match &self.transfer {
             Some(transfer) => match transfer.stage_put(
                 file,
@@ -124,6 +156,7 @@ impl Files {
                 progress,
             ) {
                 Ok(uploaded) => Some(uploaded),
+                Err(_) if !still() => return Ok(changed(&op, String::new(), 0)),
                 Err(error) if unreachable(&error) => None,
                 Err(error) => return Err(error.into()),
             },
@@ -154,6 +187,11 @@ impl Files {
                 )
             }
         };
+        if !still() {
+            let mut report = changed(&op, content_id, size);
+            (report.bytes_sent, report.parts_sent, report.parts_skipped) = sent;
+            return Ok(report);
+        }
         let pending = Pending {
             request_id: ulid::Ulid::new().to_string(),
             drive,
@@ -162,11 +200,16 @@ impl Files {
             size,
             mtime_ms: modified,
             body,
-            conflict_of: None,
+            conflict_of,
         };
         // A put to the same place that never reached the store (its upload
         // cut, or made offline) was never sent: this put replaces it rather
         // than racing it into a conflict copy of the person's own bytes.
+        let _queue_guard = self
+            .locks
+            .queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut waiting = self.queue.load()?;
         waiting.retain(|earlier| {
             !matches!(earlier.body, Some(PendingBody::Source(_)))
@@ -193,6 +236,11 @@ impl Files {
     /// dropped and does not stop the flush.
     pub fn flush(&self) -> Result<Vec<PutReport>, FilesError> {
         self.guard_left()?;
+        let _queue_guard = self
+            .locks
+            .queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut reports = Vec::new();
         for pending in self.queue.load()? {
             let report = self.commit(pending)?;

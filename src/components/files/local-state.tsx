@@ -9,6 +9,7 @@ import type { LocalState } from "@/lib/ipc/gen/LocalState";
 import type { NodeMark } from "@/lib/ipc/gen/NodeMark";
 import type { PinSource } from "@/lib/ipc/gen/PinSource";
 import type { ReleaseMode } from "@/lib/ipc/gen/ReleaseMode";
+import type { WriteBackVm } from "@/lib/ipc/gen/WriteBackVm";
 
 export const LOCAL_VIRTUAL_TEXT = "Not on this device";
 export const LOCAL_VIRTUAL_SENTENCE =
@@ -23,6 +24,8 @@ export const PIN_LABEL = "Pin";
 export const UNPIN_LABEL = "Unpin";
 export const DOWNLOAD_LABEL = "Download";
 export const RELEASE_LABEL = "Release";
+export const WRITE_BACK_SETTLING_LABEL = "Still being written";
+export const WRITE_BACK_PROBLEMS_LABEL = "Not sent from this folder";
 
 /**
  * What a row says of its bytes here. A folder holds none, so it says only
@@ -263,6 +266,7 @@ export function DriveCard({
           {card.error}
         </p>
       ) : null}
+      {card.writeBack !== null ? <WriteBackLines writeBack={card.writeBack} /> : null}
       {card.folder !== null && card.error === null ? (
         <Button
           type="button"
@@ -276,5 +280,55 @@ export function DriveCard({
         </Button>
       ) : null}
     </section>
+  );
+}
+
+/**
+ * Write-back in the drive's folder (119.2): a paused folder, the upload in
+ * flight, the paths still being written (named, never a failure) and what
+ * cannot be sent, each with its sentence. Rust decides every line.
+ */
+export function WriteBackLines({ writeBack }: { writeBack: WriteBackVm }) {
+  const { uploading } = writeBack;
+  const percent =
+    uploading === null || uploading.total === 0
+      ? 100
+      : Math.floor((uploading.done * 100) / uploading.total);
+  return (
+    <>
+      {writeBack.warning !== null ? <p role="status">{writeBack.warning}</p> : null}
+      {writeBack.error !== null ? (
+        <p role="alert" className="text-destructive">
+          {writeBack.error}
+        </p>
+      ) : null}
+      {uploading !== null ? (
+        <p role="status">
+          {uploading.sentence} {uploading.path}: {percent}%
+        </p>
+      ) : null}
+      {writeBack.settling.length > 0 ? (
+        <div className="text-muted-foreground">
+          <p>{WRITE_BACK_SETTLING_LABEL}</p>
+          <ul aria-label={WRITE_BACK_SETTLING_LABEL}>
+            {writeBack.settling.map((path) => (
+              <li key={path} className="break-all">
+                {path}
+              </li>
+            ))}
+          </ul>
+        </div>
+      ) : null}
+      {writeBack.problems.length > 0 ? (
+        <ul aria-label={WRITE_BACK_PROBLEMS_LABEL} className="flex flex-col gap-1">
+          {writeBack.problems.map((line) => (
+            <li key={`${line.problem}:${line.escaped ?? line.path}`}>
+              <span className="font-medium break-all">{line.escaped ?? line.path}</span>
+              <span className="block text-muted-foreground">{line.sentence}</span>
+            </li>
+          ))}
+        </ul>
+      ) : null}
+    </>
   );
 }

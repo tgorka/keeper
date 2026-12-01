@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { DriveCardVm } from "@/lib/ipc/gen/DriveCardVm";
@@ -18,6 +18,8 @@ import {
   RELEASE_LABEL,
   RELEASE_NOW_LABEL,
   UNPIN_LABEL,
+  WRITE_BACK_PROBLEMS_LABEL,
+  WRITE_BACK_SETTLING_LABEL,
 } from "./local-state";
 
 afterEach(() => {
@@ -46,6 +48,7 @@ function makeDriveCard(overrides: Partial<DriveCardVm> = {}): DriveCardVm {
     pinned: 3,
     warning: null,
     error: null,
+    writeBack: null,
     ...overrides,
   };
 }
@@ -234,5 +237,73 @@ describe("DriveCard", () => {
     );
 
     expect(screen.getByText("Release: daily at 03:00")).toBeTruthy();
+  });
+
+  it("names what write-back could not send, each with its sentence, and settling paths apart", () => {
+    render(
+      <DriveCard
+        card={makeDriveCard({
+          writeBack: {
+            domain: "acme",
+            drive: "Shared",
+            warning: null,
+            error: null,
+            problems: [
+              {
+                path: "bad\uFFFD.txt",
+                escaped: "bad\\xff.txt",
+                problem: "unspellable",
+                sentence: "This name is not text.",
+              },
+              {
+                path: "Notes.txt",
+                escaped: null,
+                problem: "caseCollision",
+                sentence: "You must rename one of them.",
+              },
+            ],
+            settling: ["recording.m4a"],
+            uploading: { path: "video.mov", done: 25, total: 100, sentence: "Uploading." },
+          },
+        })}
+        busy={false}
+        onReleaseNow={vi.fn()}
+      />,
+    );
+
+    const problems = screen.getByRole("list", { name: WRITE_BACK_PROBLEMS_LABEL });
+    const items = within(problems).getAllByRole("listitem");
+    expect(items.map((item) => item.textContent)).toEqual([
+      "bad\\xff.txtThis name is not text.",
+      "Notes.txtYou must rename one of them.",
+    ]);
+    const settling = screen.getByRole("list", { name: WRITE_BACK_SETTLING_LABEL });
+    expect(settling.textContent).toBe("recording.m4a");
+    expect(screen.getByText("Uploading. video.mov: 25%")).toBeTruthy();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("shows a paused folder's sentence", () => {
+    render(
+      <DriveCard
+        card={makeDriveCard({
+          writeBack: {
+            domain: "acme",
+            drive: "Shared",
+            warning: "The disk that holds this folder is not here.",
+            error: null,
+            problems: [],
+            settling: [],
+            uploading: null,
+          },
+        })}
+        busy={false}
+        onReleaseNow={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByRole("status").textContent).toBe(
+      "The disk that holds this folder is not here.",
+    );
   });
 });

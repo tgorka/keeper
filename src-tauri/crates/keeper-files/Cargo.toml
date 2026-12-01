@@ -34,6 +34,15 @@ keeper-folder = { path = "../keeper-folder" }
 rusqlite = { workspace = true }
 # Free space before a fetch (119.1).
 fs4 = { workspace = true }
+# Write-back (119.2): the folder watcher's channel, and its warnings.
+tokio = { workspace = true }
+tracing = { workspace = true }
+
+# Write-back (119.2): a drive folder is checked and walked through one open
+# directory handle (`openat`/`fstatat`), so a folder replaced at its path
+# between the check and the walk is not the one walked.
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true }
 
 [dev-dependencies]
 keeper-testkit = { path = "../keeper-testkit" }

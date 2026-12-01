@@ -48,15 +48,17 @@ pub use keeper_folder::platform::{dev_ino_matches_u32, dev_u32, OpenFileState};
 use keeper_folder::release::{
     release_due_at, MaterializedRow, RELEASE_BUDGET_BYTES, RELEASE_BUDGET_OBJECTS,
 };
+use keeper_folder::volume::{self, VolumeStatus};
 use keeper_ports::transfer::{DownloadReference, Progress};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
+use crate::folder::{DirHandle, Marker};
 use crate::queue::PendingOp;
 use crate::tree::Listed;
 use crate::{Files, FilesError, Layout, Target};
 
-pub use store::{DriveRow, LocalStore, PendingRow, Row};
+pub use store::{DriveRow, FolderBinding, LocalStore, PendingRow, Row, Seen};
 
 /// The release window a drive has when none is set: `keeper-sync`'s default.
 pub const DEFAULT_RELEASE_TTL_MS: u64 = 24 * 60 * 60 * 1000;
@@ -165,10 +167,36 @@ pub struct DriveCardVm {
     pub pinned: u32,
     pub warning: Option<String>,
     pub error: Option<String>,
+    /// What write-back is doing in the drive's folder (119.2): filled in by
+    /// the shell from the domain's [`crate::writeback::WriteBack`] cards.
+    pub write_back: Option<crate::writeback::WriteBackVm>,
 }
 
 fn local(refusal: LocalRefusal) -> FilesError {
     FilesError::Local(refusal)
+}
+
+/// Work begun under a folder since chosen again: what it found is not
+/// recorded against the new one.
+fn chosen_again(drive: &str) -> FilesError {
+    FilesError::PathRefused(format!("the folder of {drive} was chosen again"))
+}
+
+/// Why a drive's folder is not its bound folder now (119.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Unbound {
+    /// The folder, or the volume it is bound to, is not here.
+    Gone,
+    /// A folder is at the path, but not the one chosen: its marker is
+    /// missing, another generation's, or unreadable.
+    Foreign,
+}
+
+/// A drive's folder proven to be its bound folder: the generation it is
+/// bound at, and the handle the proof was read through.
+pub(crate) struct Bound {
+    pub(crate) generation: String,
+    pub(crate) dir: DirHandle,
 }
 
 fn io(what: &str) -> impl Fn(std::io::Error) -> FilesError + '_ {
@@ -309,6 +337,12 @@ impl Files {
 
     /// Choose `folder` (absolute; created if absent) as `drive`'s folder on
     /// this device. Never inside the drive's state directory.
+    ///
+    /// Choosing binds the folder at a new generation (written into the
+    /// folder's own marker, `crate::folder`, whose file identity is recorded
+    /// with it) and retires what this device knew of the folder before: no
+    /// delete follows from a baseline older than the binding. Choosing the
+    /// folder that is still the bound one keeps it as it is.
     pub fn set_folder(&self, drive: &str, folder: &Path) -> Result<(), FilesError> {
         self.guard_left()?;
         let drive = self.drive_named(drive)?;
@@ -325,8 +359,149 @@ impl Files {
                 folder.display()
             )));
         }
+        let previous = self.local.drive(&drive)?.and_then(|row| row.folder);
+        if previous.as_deref() == Some(folder) && self.bound_folder(&drive, folder)?.is_ok() {
+            return Ok(());
+        }
         std::fs::create_dir_all(folder).map_err(io("folder"))?;
-        self.local.set_folder(&drive, folder)
+        let name = self.marker_name(&drive);
+        let generation = ulid::Ulid::new().to_string();
+        crate::folder::write_marker(folder, &name, &generation).map_err(io("folder"))?;
+        // The marker's identity as a pass will read it: through the folder.
+        let identity = match DirHandle::open(folder).map(|dir| dir.marker(&name)) {
+            Ok(Marker::Here {
+                generation: found,
+                identity,
+            }) if found == generation => identity,
+            _ => {
+                return Err(io("folder")(std::io::Error::other(
+                    "the folder's marker does not read back",
+                )))
+            }
+        };
+        self.local
+            .rebind_folder(&drive, folder, &generation, &identity)
+    }
+
+    /// The file name of `drive`'s folder marker.
+    fn marker_name(&self, drive: &str) -> String {
+        crate::folder::marker_name(&self.at.server, &self.at.domain, drive)
+    }
+
+    /// Whether `folder` is `drive`'s bound folder now: it is the folder the
+    /// store binds, it opens, its bound volume (if any) is here, and its own
+    /// marker names the generation the store recorded — read from the very
+    /// marker file recorded with it, so a copy or a restore of the folder,
+    /// which carries the generation in a new file, is not the bound folder.
+    /// Missing, foreign or unreadable proof is never accepted; only choosing
+    /// the folder again binds it.
+    pub(crate) fn bound_folder(
+        &self,
+        drive: &str,
+        folder: &Path,
+    ) -> Result<Result<Bound, Unbound>, FilesError> {
+        let Ok(dir) = DirHandle::open(folder) else {
+            return Ok(Err(Unbound::Gone));
+        };
+        if let Some(id) = self.local.volume(drive)? {
+            if !matches!(
+                volume::scan(folder, Some(&id)),
+                Ok(VolumeStatus::Present { .. })
+            ) {
+                return Ok(Err(Unbound::Gone));
+            }
+        }
+        let name = self.marker_name(drive);
+        let binding = self.local.folder_binding(drive)?;
+        if binding.folder.as_deref() != Some(folder) {
+            // Chosen again since `folder` was read: its binding is not this.
+            return Ok(Err(Unbound::Foreign));
+        }
+        let (generation, identity) = match (binding.generation, binding.marker) {
+            (Some(generation), Some(identity)) => (generation, identity),
+            _ => match self.adopt(drive, &dir, &name)? {
+                Some(adopted) => adopted,
+                None => return Ok(Err(Unbound::Foreign)),
+            },
+        };
+        Ok(match dir.marker(&name) {
+            Marker::Here {
+                generation: found,
+                identity: file,
+            } if found == generation && file == identity => Ok(Bound { generation, dir }),
+            Marker::Here { .. } | Marker::Missing | Marker::Unreadable => Err(Unbound::Foreign),
+        })
+    }
+
+    /// Bind the folder `dir` whose binding is not complete — chosen before
+    /// folders carried a generation and a marker identity, or left half
+    /// bound by a cut — at a fresh generation, with the baseline it had
+    /// retired. Its generation and marker identity, or `None` when it could
+    /// not be bound now (another call bound it first, or its marker cannot
+    /// be written or read back).
+    fn adopt(
+        &self,
+        drive: &str,
+        dir: &DirHandle,
+        name: &str,
+    ) -> Result<Option<(String, String)>, FilesError> {
+        let generation = ulid::Ulid::new().to_string();
+        if !self.local.adopt_generation(drive, &generation)? {
+            return Ok(None);
+        }
+        if crate::folder::write_marker(dir.path(), name, &generation).is_err() {
+            return Ok(None);
+        }
+        let Marker::Here {
+            generation: found,
+            identity,
+        } = dir.marker(name)
+        else {
+            return Ok(None);
+        };
+        if found != generation
+            || !self
+                .local
+                .set_marker_identity(drive, &generation, &identity)?
+        {
+            return Ok(None);
+        }
+        Ok(Some((generation, identity)))
+    }
+
+    /// The generation `drive`'s folder is bound at, when `folder` is it now.
+    pub(crate) fn generation_of(
+        &self,
+        drive: &str,
+        folder: &Path,
+    ) -> Result<Option<String>, FilesError> {
+        Ok(self
+            .bound_folder(drive, folder)?
+            .ok()
+            .map(|bound| bound.generation))
+    }
+
+    /// `drive`'s folder and the generation it is bound at, both from one
+    /// snapshot of the binding; the folder must be the bound one now.
+    fn bound_for_fetch(&self, drive: &str) -> Result<(PathBuf, String), FilesError> {
+        let folder = self.local.folder_binding(drive)?.folder.ok_or_else(|| {
+            local(LocalRefusal::NoFolder {
+                drive: drive.to_owned(),
+            })
+        })?;
+        let generation = self.generation_of(drive, &folder)?.ok_or_else(|| {
+            FilesError::PathRefused(format!("{} is unavailable", folder.display()))
+        })?;
+        Ok((folder, generation))
+    }
+
+    /// Write `row` while its drive's folder is still at `generation`.
+    fn ledger(&self, row: &Row, generation: &str) -> Result<(), FilesError> {
+        if self.local.upsert_in(row, generation)? {
+            Ok(())
+        } else {
+            Err(chosen_again(&row.drive))
+        }
     }
 
     /// Set `drive`'s release mode (`DOMAIN_WIDE` for every drive of the
@@ -538,8 +713,27 @@ impl Files {
         };
         let drive = listed.entry.drive.clone();
         let path = listed.path.clone();
-        let dest = self.local_path(&drive, &path)?;
+        if path
+            .split('/')
+            .next()
+            .is_some_and(crate::folder::is_marker_dir)
+        {
+            return Err(FilesError::PathRefused(format!(
+                "{path} is inside keeper's own folder"
+            )));
+        }
+        // One snapshot of the binding names both the folder the file is
+        // written into and the generation every ledger write below is fenced
+        // on: a fetch that outlives the folder being chosen again records
+        // nothing against the new one.
+        let (folder, generation) = self.bound_for_fetch(&drive)?;
         let row = self.local.row(&entry.id)?;
+        #[cfg(test)]
+        if let Some(hook) = &self.seam.fetch_bound {
+            hook(self);
+        }
+        let dest = keeper_paths::lexical_join(&folder, &path)
+            .map_err(|refusal| FilesError::PathRefused(format!("{refusal:?}")))?;
         let now = self.now();
         // What is at the path now, and whether keeper may replace it.
         let before = content_at(&dest)?;
@@ -550,16 +744,15 @@ impl Files {
                     .is_none_or(|row| row.content_id != content_id || row.fetch_tmp.is_some());
                 if fresh {
                     self.discard_tmp(&dest, row.as_ref());
-                    self.local.upsert(&arrived(
-                        entry,
-                        &drive,
-                        &content_id,
-                        size,
-                        now,
-                        row.as_ref(),
-                    ))?;
+                    self.ledger(
+                        &arrived(entry, &drive, &content_id, size, now, row.as_ref()),
+                        &generation,
+                    )?;
                 } else {
                     self.local.note_use(&entry.id, now)?;
+                }
+                if !self.record_seen(&entry.id, &drive, &path, &content_id, &dest, &generation)? {
+                    return Err(chosen_again(&drive));
                 }
                 return Ok(Materialized {
                     entry: listed,
@@ -613,7 +806,7 @@ impl Files {
             flight.content_id.clone_from(&previous.content_id);
             flight.revision.clone_from(&previous.revision);
         }
-        self.local.upsert(&flight)?;
+        self.ledger(&flight, &generation)?;
         let complete = file_len(&tmp) == Some(size)
             && content_at(&tmp)?.as_deref() == Some(content_id.as_str());
         let bytes_fetched = if complete {
@@ -647,12 +840,19 @@ impl Files {
             let mut settled = flight.clone();
             settled.fetch_tmp = None;
             settled.fetch_done = None;
-            self.local.upsert(&settled)?;
+            self.ledger(&settled, &generation)?;
             return Err(local(LocalRefusal::Modified { path }));
+        }
+        if self.local.folder_generation(&drive)?.as_deref() != Some(generation.as_str()) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(chosen_again(&drive));
         }
         std::fs::rename(&tmp, &dest).map_err(io("publish"))?;
         let done = arrived(entry, &drive, &content_id, size, self.now(), row.as_ref());
-        self.local.upsert(&done)?;
+        self.ledger(&done, &generation)?;
+        if !self.record_seen(&entry.id, &drive, &path, &content_id, &dest, &generation)? {
+            return Err(chosen_again(&drive));
+        }
         Ok(Materialized {
             entry: listed,
             file: dest,
@@ -700,7 +900,7 @@ impl Files {
             refused: Vec::new(),
             failed: Vec::new(),
         };
-        self.fetch_under(&entry, listed, &mut report, progress)?;
+        self.fetch_under(&entry, listed, false, &mut report, progress)?;
         Ok(report)
     }
 
@@ -726,6 +926,7 @@ impl Files {
         &self,
         root: &Entry,
         listed: Listed,
+        from_sweep: bool,
         report: &mut Pinned,
         progress: &mut dyn FnMut(Progress),
     ) -> Result<(), FilesError> {
@@ -742,7 +943,7 @@ impl Files {
                         stack.push((child, child_listed));
                     }
                 }
-                Kind::File => self.fetch_one(&entry, listed, report, progress)?,
+                Kind::File => self.fetch_one(&entry, listed, from_sweep, report, progress)?,
             }
         }
         Ok(())
@@ -752,6 +953,7 @@ impl Files {
         &self,
         entry: &Entry,
         listed: Listed,
+        from_sweep: bool,
         report: &mut Pinned,
         progress: &mut dyn FnMut(Progress),
     ) -> Result<(), FilesError> {
@@ -765,6 +967,18 @@ impl Files {
             if row.fetch_tmp.is_none()
                 && entry.content_id.as_deref() == Some(row.content_id.as_str())
                 && file_len(&dest) == entry.size
+            {
+                return Ok(());
+            }
+            if from_sweep
+                && row.fetch_tmp.is_none()
+                && std::fs::symlink_metadata(&dest).is_err()
+                && self.local.seen(&entry.id)?.is_some_and(|seen| {
+                    seen.drive == listed.entry.drive
+                        && crate::writeback::fold_path(&seen.path)
+                            == crate::writeback::fold_path(&path)
+                        && entry.content_id.as_deref() == Some(seen.content_id.as_str())
+                })
             {
                 return Ok(());
             }
@@ -788,7 +1002,10 @@ impl Files {
         self.guard_left()?;
         let mut reports = Vec::new();
         for drive in self.local.drives()? {
-            if drive.folder.is_none() || drive.drive == DOMAIN_WIDE {
+            let Some(folder) = drive.folder.as_deref() else {
+                continue;
+            };
+            if drive.drive == DOMAIN_WIDE || self.generation_of(&drive.drive, folder)?.is_none() {
                 continue;
             }
             let mut roots: Vec<String> = self.local.pins(&drive.drive)?;
@@ -810,7 +1027,7 @@ impl Files {
                     failed: Vec::new(),
                 };
                 if self.local.pins(&drive.drive)?.contains(&id) {
-                    self.fetch_under(&entry, listed, &mut report, progress)?;
+                    self.fetch_under(&entry, listed, true, &mut report, progress)?;
                 } else {
                     self.fetch_ruled(&drive.drive, &entry, listed, &mut report, progress)?;
                 }
@@ -840,7 +1057,7 @@ impl Files {
                     Kind::Dir => stack.push((child, child_listed)),
                     Kind::File => {
                         if self.rule_pin_of(drive, &path)? == PinSource::Rule {
-                            self.fetch_one(&child, child_listed, report, progress)?;
+                            self.fetch_one(&child, child_listed, true, report, progress)?;
                         }
                     }
                 }
@@ -946,7 +1163,10 @@ impl Files {
             });
         }
         // Unlinked, never truncated: a reader of the old inode keeps its bytes.
+        // A release is keeper's own absence, never the person's delete: the
+        // `seen` row goes with the file (119.2), so write-back sends nothing.
         std::fs::remove_file(&dest).map_err(|_| LocalRefusal::Modified { path: owned() })?;
+        let _ = self.local.forget_seen(&row.entry_id);
         let _ = self.local.delete_row(&row.entry_id);
         Ok(())
     }
@@ -1065,14 +1285,16 @@ impl Files {
     }
 
     /// What follows a completed round with the server for this domain (the
-    /// success edge): waiting puts are committed, pinned files that are not
-    /// here are fetched, a release pass runs under each drive's mode, and a
-    /// scheduled drive whose slot has come runs its pass.
+    /// success edge): waiting puts are committed, files another device moved
+    /// follow the move here (119.2), pinned files that are not here are
+    /// fetched, a release pass runs under each drive's mode, and a scheduled
+    /// drive whose slot has come runs its pass.
     pub fn on_round(&self) -> Result<RoundReport, FilesError> {
         self.guard_left()?;
         if self.transfer.is_some() {
             self.flush()?;
         }
+        self.follow_remote()?;
         let pins = self.sync_pins(&mut |_| {})?;
         let edge = self.release(Trigger::Edge)?;
         let scheduled = self.release(Trigger::Schedule)?;
@@ -1177,6 +1399,7 @@ impl Files {
             pinned: u32::try_from(self.local.pins(drive)?.len()).unwrap_or(u32::MAX),
             warning: None,
             error,
+            write_back: None,
         })
     }
 }

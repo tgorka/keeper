@@ -1,0 +1,374 @@
+//! Write-back's races and volume probe, reached through `writeback::Seam`
+//! (119.2): a folder replaced between its proof and its walk, a folder
+//! chosen again between the walk and a destructive batch, and a volume
+//! keeper cannot mark. The stand-in server and store of `keeper-testkit`.
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use keeper_accounts_api::Role;
+use keeper_files_api::rows::{Lifecycle, Operation};
+use keeper_folder::platform::OpenFileState;
+use keeper_ports::transfer::ScopedFileTransfer;
+use keeper_ports::{Replica, StoreSlot};
+use keeper_replica::transfer::{announced_store, HttpGrants, StoreTransfer, TransferConfig};
+use keeper_testkit::files::{FilesReplica, FilesServer};
+use keeper_testkit::store::StandIn;
+use tempfile::TempDir;
+
+use crate::local::Probes;
+use crate::writeback::{Hook, WriteBack};
+use crate::{Files, Layout, Target};
+
+const DOMAIN: &str = "alpha";
+const DRIVE: &str = "notes";
+const T0: i64 = 1_800_000_000_000;
+
+struct World {
+    server: Arc<FilesServer>,
+    store: Arc<StandIn>,
+    root: String,
+}
+
+impl World {
+    fn new() -> Self {
+        let store = Arc::new(StandIn::start(DOMAIN));
+        let server = FilesServer::new(DOMAIN);
+        let check = Arc::clone(&store);
+        server.set_objects(move |cid| check.prepare_naming(cid));
+        let root = server.create_drive("owner", DRIVE);
+        Self {
+            server,
+            store,
+            root,
+        }
+    }
+
+    fn file(&self, name: &str, bytes: &[u8]) -> String {
+        let cid = self.store.seed(bytes);
+        let size = u64::try_from(bytes.len()).expect("size");
+        self.server
+            .create_file("owner", &self.root, name, &cid, size)
+    }
+
+    fn destructive_since(&self, since: usize) -> Vec<Operation> {
+        self.server.events()[since..]
+            .iter()
+            .flat_map(|(_, ops)| ops.iter().map(|op| op.operation))
+            .filter(|op| matches!(op, Operation::Delete | Operation::Move))
+            .collect()
+    }
+
+    fn live(&self, id: &str) -> bool {
+        self.server.entry(id).expect("entry").lifecycle == Lifecycle::Live
+    }
+}
+
+struct Device {
+    _replica: Arc<FilesReplica>,
+    files: Files,
+    _state: TempDir,
+}
+
+fn transfer(world: &World, state: &Path) -> Arc<dyn ScopedFileTransfer> {
+    let slot = StoreSlot::default();
+    slot.set(
+        announced_store(
+            &world.store.server_url(),
+            DOMAIN,
+            world.store.token(),
+            Duration::from_secs(5),
+        )
+        .expect("store"),
+    );
+    let grants = Arc::new(
+        HttpGrants::new(
+            &world.store.base_url(),
+            world.store.token(),
+            Duration::from_secs(5),
+        )
+        .expect("grants"),
+    );
+    let config = TransferConfig::contract(state.join("plans"));
+    Arc::new(StoreTransfer::new(grants, &world.store.base_url(), slot, config).expect("transfer"))
+}
+
+/// A device whose drive folder is `folder`.
+fn device(world: &World, folder: &Path) -> Device {
+    let replica = FilesReplica::new(Arc::clone(&world.server), "ana", "ana.1", Role::Editor);
+    for unit in crate::units(DOMAIN, "ana", "ana.1") {
+        replica.subscribe(unit).expect("subscribe");
+    }
+    replica.pull();
+    let state = TempDir::new().expect("state");
+    let probes = Probes {
+        clock: Arc::new(|| T0),
+        space: Arc::new(|_| Ok(u64::MAX)),
+        open: Arc::new(|_: &Path| OpenFileState::Closed),
+        ..Probes::default()
+    };
+    let files = Files::new(
+        "http://stand-in",
+        replica.source(DOMAIN),
+        Some(transfer(world, state.path())),
+        &Layout::under(state.path()),
+    )
+    .expect("files")
+    .with_receipt_wait(Duration::from_millis(500))
+    .with_probes(probes);
+    files.subscribe_drives().expect("drives");
+    replica.pull();
+    files.set_folder(DRIVE, folder).expect("folder");
+    Device {
+        _replica: replica,
+        files,
+        _state: state,
+    }
+}
+
+fn at(path: &str) -> Target {
+    Target::Path {
+        drive: DRIVE.to_owned(),
+        path: path.to_owned(),
+    }
+}
+
+fn wb() -> WriteBack {
+    WriteBack::new().without_watcher().with_settle_ms(0)
+}
+
+/// Two files fetched here and one pass that records them.
+fn two_files(world: &World, dev: &Device) -> (String, String) {
+    let a = world.file("a.txt", b"alpha");
+    let b = world.file("b.txt", b"beta");
+    dev._replica.pull();
+    dev.files.materialize(&at("a.txt"), &mut |_| {}).expect("a");
+    dev.files.materialize(&at("b.txt"), &mut |_| {}).expect("b");
+    let _ = dev.files.write_back(&mut wb()).expect("pass");
+    (a, b)
+}
+
+/// A hook that runs `act` on its first call only.
+fn once(act: impl Fn(&Files) + Send + Sync + 'static) -> Hook {
+    let done = AtomicBool::new(false);
+    Box::new(move |files: &Files| {
+        if !done.swap(true, Ordering::SeqCst) {
+            act(files);
+        }
+    })
+}
+
+fn copy_dir(from: &Path, to: &Path) {
+    fs::create_dir_all(to).expect("dir");
+    for item in fs::read_dir(from).expect("list") {
+        let item = item.expect("item");
+        fs::copy(item.path(), to.join(item.file_name())).expect("copy");
+    }
+}
+
+#[test]
+fn a_folder_replaced_between_its_proof_and_its_walk_deletes_nothing() {
+    let world = World::new();
+    let base = TempDir::new().expect("base");
+    let folder = base.path().join("Drive");
+    let mut dev = device(&world, &folder);
+    let (a, b) = two_files(&world, &dev);
+    let events = world.server.events().len();
+
+    // Right after the binding was proven: the folder goes aside, and an
+    // empty one carrying a copy of its markers takes the path.
+    let path = folder.clone();
+    let aside = base.path().join("Drive.aside");
+    dev.files.seam.after_check = Some(once(move |_| {
+        fs::rename(&path, &aside).expect("aside");
+        fs::create_dir(&path).expect("replacement");
+        let markers = keeper_folder::volume::MARKER_DIR;
+        copy_dir(&aside.join(markers), &path.join(markers));
+    }));
+    let _ = dev.files.write_back(&mut wb()).expect("pass");
+    assert!(
+        world.destructive_since(events).is_empty(),
+        "the walk lists the folder that was proven, not the path"
+    );
+    assert!(world.live(&a) && world.live(&b));
+}
+
+#[test]
+fn a_folder_chosen_again_before_a_delete_batch_sends_no_delete() {
+    let world = World::new();
+    let folder = TempDir::new().expect("folder");
+    let mut dev = device(&world, folder.path());
+    let (a, _) = two_files(&world, &dev);
+    let events = world.server.events().len();
+
+    fs::remove_file(folder.path().join("a.txt")).expect("a deleted");
+    let elsewhere = TempDir::new().expect("elsewhere");
+    let target: PathBuf = elsewhere.path().to_path_buf();
+    dev.files.seam.before_send = Some(once(move |files: &Files| {
+        files.set_folder(DRIVE, &target).expect("chosen again");
+    }));
+    let _ = dev.files.write_back(&mut wb()).expect("pass");
+    assert!(
+        world.destructive_since(events).is_empty(),
+        "a scan older than the binding sends no delete"
+    );
+    assert!(world.live(&a));
+}
+
+#[test]
+fn a_folder_chosen_again_before_a_move_batch_sends_no_move() {
+    let world = World::new();
+    let folder = TempDir::new().expect("folder");
+    let mut dev = device(&world, folder.path());
+    let (a, _) = two_files(&world, &dev);
+    let events = world.server.events().len();
+
+    fs::rename(folder.path().join("a.txt"), folder.path().join("c.txt")).expect("renamed");
+    let elsewhere = TempDir::new().expect("elsewhere");
+    let target: PathBuf = elsewhere.path().to_path_buf();
+    dev.files.seam.before_send = Some(once(move |files: &Files| {
+        files.set_folder(DRIVE, &target).expect("chosen again");
+    }));
+    let _ = dev.files.write_back(&mut wb()).expect("pass");
+    assert!(
+        world.destructive_since(events).is_empty(),
+        "a scan older than the binding sends no move"
+    );
+    assert_eq!(world.server.entry(&a).expect("a").name, "a.txt");
+}
+
+#[test]
+fn a_volume_keeper_cannot_mark_moves_and_deletes_nothing() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let world = World::new();
+    let disk = TempDir::new().expect("disk");
+    let folder = disk.path().join("Drive");
+    let mut dev = device(&world, &folder);
+    // The folder sits on its own volume, whose root keeper cannot write.
+    dev.files.seam.mount_root = Some(disk.path().to_path_buf());
+    fs::set_permissions(disk.path(), fs::Permissions::from_mode(0o555)).expect("read-only");
+    let (a, b) = two_files(&world, &dev);
+    assert!(
+        dev.files.local_store().seen(&a).expect("seen").is_some(),
+        "the pass recorded what is here"
+    );
+    assert!(
+        dev.files
+            .local_store()
+            .volume(DRIVE)
+            .expect("volume")
+            .is_none(),
+        "the volume could not be marked"
+    );
+    let events = world.server.events().len();
+
+    fs::remove_file(folder.join("a.txt")).expect("a gone");
+    fs::rename(folder.join("b.txt"), folder.join("c.txt")).expect("b renamed");
+    let mut wb = wb();
+    for _ in 0..3 {
+        let _ = dev.files.write_back(&mut wb).expect("pass");
+    }
+    fs::set_permissions(disk.path(), fs::Permissions::from_mode(0o755)).expect("restore");
+    assert!(
+        world.destructive_since(events).is_empty(),
+        "absence on an unproven volume removes and moves nothing"
+    );
+    assert!(world.live(&a) && world.live(&b));
+    assert_eq!(world.server.entry(&b).expect("b").name, "b.txt");
+}
+
+/// A hook that chooses `to` as the drive's folder, once.
+fn repoint(to: PathBuf) -> Hook {
+    once(move |files: &Files| files.set_folder(DRIVE, &to).expect("chosen again"))
+}
+
+#[test]
+fn a_fetch_whose_folder_is_chosen_again_after_it_read_the_binding_records_nothing() {
+    let world = World::new();
+    let base = TempDir::new().expect("base");
+    let old = base.path().join("Drive");
+    let new = base.path().join("Elsewhere");
+    let mut dev = device(&world, &old);
+    let a = world.file("a.txt", b"alpha");
+    let b = world.file("b.txt", b"beta");
+    dev._replica.pull();
+    let events = world.server.events().len();
+
+    // b's bytes are in the folder already: its fetch only records them, and
+    // the folder is chosen again right after the fetch read the binding.
+    fs::write(old.join("b.txt"), b"beta").expect("b here");
+    dev.files.seam.fetch_bound = Some(repoint(new.clone()));
+    assert!(
+        dev.files.materialize(&at("b.txt"), &mut |_| {}).is_err(),
+        "a fetch into a folder chosen away completes nothing"
+    );
+    assert!(
+        dev.files.local_store().row(&b).expect("row").is_none(),
+        "no ledger row for the new folder"
+    );
+    assert!(
+        dev.files.local_store().seen(&b).expect("seen").is_none(),
+        "no seen row for the new folder"
+    );
+
+    // a is here and recorded; asked for again while the folder is chosen
+    // again, it records nothing.
+    dev.files.seam.fetch_bound = None;
+    dev.files.set_folder(DRIVE, &old).expect("old again");
+    dev.files.materialize(&at("a.txt"), &mut |_| {}).expect("a");
+    dev.files.seam.fetch_bound = Some(repoint(new.clone()));
+    assert!(
+        dev.files.materialize(&at("a.txt"), &mut |_| {}).is_err(),
+        "a file already here records nothing for a folder chosen away"
+    );
+    assert!(
+        dev.files.local_store().seen(&a).expect("seen").is_none(),
+        "no seen row for the new folder"
+    );
+    assert!(
+        dev.files.local_store().row(&a).expect("row").is_none(),
+        "no ledger row for the new folder"
+    );
+
+    // The new folder never held either file: a pass over it deletes nothing.
+    dev.files.seam.fetch_bound = None;
+    let mut wb = wb();
+    for _ in 0..3 {
+        let _ = dev.files.write_back(&mut wb).expect("pass");
+    }
+    assert!(
+        world.destructive_since(events).is_empty(),
+        "no delete follows from a file the new folder never held"
+    );
+    assert!(world.live(&a) && world.live(&b));
+}
+
+/// A file moved below an excluded folder is found there once; every later
+/// pass looks where it was found, not through the whole folder again.
+#[test]
+fn a_file_kept_below_an_excluded_folder_is_not_searched_for_every_pass() {
+    let world = World::new();
+    let folder = TempDir::new().expect("folder");
+    let dev = device(&world, folder.path());
+    let (a, _) = two_files(&world, &dev);
+    let package = folder.path().join("node_modules/pkg");
+    fs::create_dir_all(&package).expect("package");
+    for other in 0..50 {
+        fs::write(package.join(format!("o{other}.js")), b"o").expect("other");
+    }
+    fs::rename(folder.path().join("a.txt"), package.join("a.txt")).expect("move in");
+    let mut wb = wb();
+    for _ in 0..4 {
+        let _ = dev.files.write_back(&mut wb).expect("pass");
+    }
+    assert!(world.live(&a), "kept below node_modules");
+    assert_eq!(
+        dev.files.seam.reads.load(Ordering::SeqCst),
+        1,
+        "node_modules was read on the first pass only"
+    );
+}

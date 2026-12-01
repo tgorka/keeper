@@ -4,21 +4,46 @@
 //! drives pins and release. Each call is addressed `(domain, drive, path)`,
 //! the path drive-relative and resolved by `keeper-files` through
 //! `keeper-paths`; every decision is `keeper-files`'. Opens the domain as
-//! [`crate::files_readonly_ipc::open`] does.
+//! [`crate::files_readonly_ipc::open`] does. Write-back (story 119.2): one
+//! [`WriteBack`] per held domain on its own thread, and its folder cards.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use keeper_core::hq::Hq;
 use keeper_core::vm::{IpcError, IpcErrorCode};
 use keeper_files::local::{DriveRelease, Materialized, Pinned};
+use keeper_files::writeback::{Cards, WriteBack, WriteBackVm};
 use keeper_files::{Files, Listed, Target};
 use keeper_files_api::local::{ReleaseMode, Trigger};
 use keeper_ports::LinkState;
 
 /// How often the success edge is looked for.
 const ROUND_POLL: Duration = Duration::from_secs(30);
+
+/// How often write-back asks whether a pass is due (an event, a settling
+/// path's window), and the longest it goes without a full look.
+const WRITE_BACK_TICK: Duration = Duration::from_secs(1);
+const WRITE_BACK_SWEEP: Duration = Duration::from_secs(60);
+
+/// Each held domain's write-back cards, by domain.
+static WRITE_BACK_CARDS: LazyLock<Mutex<HashMap<String, Cards>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn write_back_cards() -> std::sync::MutexGuard<'static, HashMap<String, Cards>> {
+    WRITE_BACK_CARDS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
+/// `drive`'s write-back card in `domain`, after the last pass.
+pub(crate) fn write_back_card(domain: &str, drive: &str) -> Option<WriteBackVm> {
+    let cards = write_back_cards().get(domain).cloned()?;
+    let cards = cards.lock().unwrap_or_else(PoisonError::into_inner);
+    cards.get(drive).cloned()
+}
 
 fn refusal(message: String) -> IpcError {
     IpcError {
@@ -162,4 +187,66 @@ pub fn spawn_round_driver() {
             }
         }
     });
+}
+
+/// Write-back (119.2): one [`WriteBack`] per held domain, kept for the
+/// app's life on its own thread (a pass blocks on uploads). A pass runs
+/// when the watcher names a change, when a settling path's window is over,
+/// and at least every [`WRITE_BACK_SWEEP`].
+pub fn spawn_write_back_driver() {
+    let spawned = std::thread::Builder::new()
+        .name("files-write-back".to_owned())
+        .spawn(|| {
+            let mut domains: HashMap<String, (WriteBack, Option<Instant>)> = HashMap::new();
+            loop {
+                std::thread::sleep(WRITE_BACK_TICK);
+                let Some(hq) = crate::hq_ipc::service() else {
+                    continue;
+                };
+                let names: Vec<String> = hq
+                    .domains()
+                    .borrow()
+                    .domains
+                    .iter()
+                    .map(|entry| entry.name.clone())
+                    .collect();
+                domains.retain(|name, _| names.contains(name));
+                write_back_cards().retain(|name, _| names.contains(name));
+                for domain in names {
+                    write_back_domain(&hq, &domain, &mut domains);
+                }
+            }
+        });
+    if let Err(error) = spawned {
+        tracing::warn!(%error, "files: write-back did not start");
+    }
+}
+
+fn write_back_domain(
+    hq: &Arc<Hq>,
+    domain: &str,
+    domains: &mut HashMap<String, (WriteBack, Option<Instant>)>,
+) {
+    let (wb, last) = domains.entry(domain.to_owned()).or_insert_with(|| {
+        let wb = WriteBack::new();
+        write_back_cards().insert(domain.to_owned(), wb.cards());
+        (wb, None)
+    });
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|since| i64::try_from(since.as_millis()).ok())
+        .unwrap_or_default();
+    let due = wb.wait(Duration::ZERO)
+        || wb.next_settle_ms(now_ms).is_some_and(|at| at <= now_ms)
+        || last.is_none_or(|at| at.elapsed() >= WRITE_BACK_SWEEP);
+    if !due {
+        return;
+    }
+    *last = Some(Instant::now());
+    let ran = crate::files_readonly_ipc::open(hq, domain, true)
+        .and_then(|files| files.write_back(wb).map_err(|error| error.to_string()));
+    if let Err(error) = ran {
+        tracing::debug!(%error, "files: a write-back pass did not run");
+    }
 }

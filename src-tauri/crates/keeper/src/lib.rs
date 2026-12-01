@@ -495,6 +495,9 @@ pub fn run() {
             // The files success edge: pins and release under each drive's
             // mode, inside keeper-files (119.1).
             files_ipc::spawn_round_driver();
+            // Write-back: a pinned folder is real files; what a person saves,
+            // moves or deletes there reaches the drive (119.2).
+            files_ipc::spawn_write_back_driver();
             // The Android voice port's plugin calls and its event channel
             // (98.4), before `voice_ipc::boot` hands the port its language.
             #[cfg(target_os = "android")]

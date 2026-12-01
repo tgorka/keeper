@@ -32,6 +32,9 @@
 //! - [`local`]: pinned, cached, placeholder (story 119.1): a drive's folder on
 //!   this device, the files materialized there, pins, release and leaving.
 //! - [`graph`]: a listing's graph node and tags, from replicated rows.
+//! - [`writeback`]: a pinned folder is real files (story 119.2): a watcher
+//!   and the completeness gate per drive folder; what a person saves, moves
+//!   or deletes there is uploaded, then named in the manifest.
 //! - [`Files`]: one domain of one server, as one device holds it.
 //!
 //! An implementation (DF/AD-2/3): it depends on the files contract, the
@@ -40,6 +43,7 @@
 pub mod cache;
 mod command;
 mod fetch;
+mod folder;
 pub mod graph;
 pub mod local;
 pub mod log;
@@ -48,9 +52,13 @@ pub mod queue;
 pub mod readonly;
 pub mod review;
 pub mod tree;
+pub mod writeback;
+#[cfg(test)]
+mod writeback_seam_tests;
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::Duration;
 
 use keeper_files_api::refusal::Code;
@@ -197,6 +205,27 @@ impl Layout {
     }
 }
 
+pub(crate) struct LayoutLocks {
+    pub(crate) queue: Mutex<()>,
+    pub(crate) follow: Mutex<()>,
+}
+
+fn layout_locks(local_db: &Path) -> Arc<LayoutLocks> {
+    static LOCKS: LazyLock<Mutex<HashMap<PathBuf, Arc<LayoutLocks>>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+    let key = std::path::absolute(local_db).unwrap_or_else(|_| local_db.to_path_buf());
+    let mut guard = LOCKS.lock().unwrap_or_else(PoisonError::into_inner);
+    guard
+        .entry(key)
+        .or_insert_with(|| {
+            Arc::new(LayoutLocks {
+                queue: Mutex::new(()),
+                follow: Mutex::new(()),
+            })
+        })
+        .clone()
+}
+
 /// One domain of one server, as this device holds it.
 pub struct Files {
     at: DomainRef,
@@ -208,6 +237,10 @@ pub struct Files {
     layout: Layout,
     local: LocalStore,
     probes: Probes,
+    locks: Arc<LayoutLocks>,
+    /// This crate's tests' hooks into a write-back pass (never in a build).
+    #[cfg(test)]
+    pub(crate) seam: writeback::Seam,
 }
 
 impl Files {
@@ -235,6 +268,9 @@ impl Files {
             transfer,
             receipt_wait: Duration::from_secs(10),
             probes: Probes::default(),
+            locks: layout_locks(&layout.local_db),
+            #[cfg(test)]
+            seam: writeback::Seam::default(),
         })
     }
 
