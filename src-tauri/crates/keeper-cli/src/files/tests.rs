@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use clap::Parser;
+use clap::FromArgMatches as _;
 use keeper_accounts_api::grant::FileItem;
 use keeper_accounts_api::Role;
 use keeper_files::{Files, Layout};
@@ -17,21 +17,29 @@ use serde_json::{json, Value};
 use tempfile::TempDir;
 
 use super::*;
+use crate::grammar::{self, Verb};
 
 const SERVER_URL: &str = "http://stand-in";
 const DOMAIN: &str = "alpha";
 const DRIVE: &str = "notes";
 const PART_BYTES: u64 = 65_536;
 
-#[derive(Parser)]
-struct T {
-    #[command(flatten)]
-    args: Args,
+/// A verb as the command line gives it (story 123.7): a generated one, as
+/// its operation's id and input, or one not on the catalogue yet.
+enum Call {
+    Op(String, Value),
+    Fixed(Command),
 }
 
-fn command(verb: &[&str]) -> Command {
+/// `keeper-cli files … <verb>` parsed by keeper-cli's own tree.
+fn command(verb: &[&str]) -> Call {
+    let verbs: Vec<Verb> = crate::compose::linked()
+        .into_iter()
+        .map(Verb::linked)
+        .collect();
     let mut argv = vec![
-        "t",
+        "keeper-cli",
+        "files",
         "--state",
         "/x",
         "--url",
@@ -44,7 +52,32 @@ fn command(verb: &[&str]) -> Command {
         "a.1",
     ];
     argv.extend_from_slice(verb);
-    T::try_parse_from(argv).expect("parse cli").args.command
+    let matches = crate::root(&verbs)
+        .try_get_matches_from(argv)
+        .expect("parse cli");
+    let (_, module) = matches.subcommand().expect("the files module");
+    let (word, vm) = module.subcommand().expect("a verb");
+    match verbs.iter().find(|v| v.module == MODULE && v.word == word) {
+        Some(v) => {
+            let mut input = grammar::input(v, vm).expect("input").input;
+            input.insert(
+                "target".to_owned(),
+                json!({"server": SERVER_URL, "domain": DOMAIN}),
+            );
+            Call::Op(v.id.clone(), Value::Object(input))
+        }
+        None => Call::Fixed(Command::from_arg_matches(module).expect("command")),
+    }
+}
+
+/// Run one verb against an already-opened [`Files`]: a generated one
+/// through the module's operation, as the dispatcher runs it once decoded.
+fn answer(files: &Files, call: &Call) -> Result<Value, Value> {
+    match call {
+        Call::Op(id, input) => keeper_files::module::answer(files, id, input.clone())
+            .map_err(|error| shaped(Err(error))),
+        Call::Fixed(command) => super::answer(files, command),
+    }
 }
 
 struct World {
@@ -1180,4 +1213,91 @@ fn ls_json_carries_each_files_facts() {
         })
     );
     assert!(by_name("note.txt").get("facts").is_none(), "{listed}");
+}
+
+/// The answer of `verb` as the module answers a call: its own fields beside
+/// the domain, the flush and the round.
+fn called(files: &Files, verb: &[&str]) -> Value {
+    let Call::Op(id, input) = command(verb) else {
+        panic!("{verb:?} is not a generated verb");
+    };
+    keeper_files::module::call(files, |files| {
+        keeper_files::module::answer(files, &id, input)
+    })
+    .expect("the module answers")
+}
+
+/// `value` reads back through `T` (unknown fields refused) to the same JSON.
+fn mirrors<T: serde::de::DeserializeOwned + serde::Serialize>(value: &Value) {
+    let read: T = serde_json::from_value(value.clone()).unwrap_or_else(|e| panic!("{e}: {value}"));
+    assert_eq!(&serde_json::to_value(read).expect("json"), value);
+}
+
+/// 123.7 (files-read): the catalogue's answer schemas are the module's
+/// answers. Each operation's real answer — the drives, a folder, the
+/// read-only roots, a fetched file with its copy, a direct put and a
+/// proposed one — reads back through its `*Answer` (unknown fields refused)
+/// to the same JSON.
+#[test]
+fn the_answer_schemas_are_the_module_s_answers() {
+    use keeper_files_api::catalogue::{DrivesAnswer, GetAnswer, LsAnswer, PutOrProposedAnswer};
+
+    let world = World::new();
+    let ed = person(&world, "ed", "ed.1", Role::Editor);
+    let local = write_local(ed.dir.path(), "m.txt", b"mirrored\n");
+    let put = called(
+        &ed.files,
+        &[
+            "put",
+            "--file",
+            local.to_str().expect("utf8"),
+            "--drive",
+            DRIVE,
+            "A/m.txt",
+        ],
+    );
+    assert_eq!(put["outcome"], "accepted", "{put}");
+    mirrors::<PutOrProposedAnswer>(&put);
+    ed.replica.pull();
+
+    mirrors::<DrivesAnswer>(&called(&ed.files, &["drives"]));
+    let folder = called(&ed.files, &["ls", "--drive", DRIVE, "A"]);
+    assert!(folder["entries"].is_array(), "{folder}");
+    mirrors::<LsAnswer>(&folder);
+    let roots = called(&ed.files, &["ls"]);
+    assert!(roots["read_only_roots"].is_array(), "{roots}");
+    mirrors::<LsAnswer>(&roots);
+    let out = ed.dir.path().join("copy.txt");
+    let got = called(
+        &ed.files,
+        &[
+            "get",
+            "--drive",
+            DRIVE,
+            "A/m.txt",
+            "--out",
+            out.to_str().expect("utf8"),
+        ],
+    );
+    assert_eq!(fs::read(&out).expect("the copy"), b"mirrored\n");
+    mirrors::<GetAnswer>(&got);
+
+    let tool = tool_device(&world, "propose");
+    let proposal = write_local(tool.dir.path(), "q.txt", b"proposed\n");
+    let proposed = called(
+        &tool.files,
+        &[
+            "put",
+            "--file",
+            proposal.to_str().expect("utf8"),
+            "--drive",
+            DRIVE,
+            "A/q.txt",
+            "--propose",
+            "--reviewer",
+            "r",
+        ],
+    );
+    assert_eq!(proposed["outcome"], "proposed", "{proposed}");
+    mirrors::<PutOrProposedAnswer>(&proposed);
 }

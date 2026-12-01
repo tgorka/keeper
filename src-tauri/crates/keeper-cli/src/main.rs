@@ -4,17 +4,19 @@
 //! first module is `graph` (`keeper-cli graph <verb>`): a person's device's
 //! graph against a real keeper-hq. Since story 123.2 the binary composes
 //! keeper's runtime with its modules ([`compose`]: `app`, `graph` and, since
-//! story 123.7, `accounts` and `jobs`) and every generated verb reaches its
-//! operation through the runtime's dispatcher.
+//! story 123.7, `accounts`, `jobs` and `files`) and every generated verb
+//! reaches its operation through the runtime's dispatcher.
 //!
 //! # One command line over the list (story 123.5, MA/AD-7)
 //!
-//! Every verb but the hand-written `files`, `serve`, `mcp` and `debug` is
-//! generated from the catalogue ([`grammar`]); `describe [words…]`
-//! lists the operations. The mode ([`modes`]): connected to the listener of
-//! `--state`'s (else the app's) data directory, a thin client of its list
-//! ([`thin`]); otherwise in-process, only on a state of keeper-cli's own and
-//! under its lock, as `Caller::Local`; never on the app's data.
+//! Every verb but the hand-written `serve`, `mcp`, `debug` and the `files`
+//! verbs not on the files catalogue yet ([`files::Command`], parsed under
+//! the same `files` word) is generated from the catalogue ([`grammar`]);
+//! `describe [words…]` lists the operations. The mode ([`modes`]): connected
+//! to the listener of `--state`'s (else the app's) data directory, a thin
+//! client of its list ([`thin`]); otherwise in-process, only on a state of
+//! keeper-cli's own and under its lock, as `Caller::Local`; never on the
+//! app's data.
 //!
 //! # Output
 //!
@@ -84,8 +86,6 @@ mod cli {
     /// ([`super::grammar`]).
     #[derive(Subcommand)]
     pub enum Fixed {
-        /// A domain's drives: list, fetch on demand, put.
-        Files(super::files::Args),
         /// Serve keeper's local socket on this state until Ctrl-C.
         Serve(super::serve::Args),
         /// An MCP server over stdio onto keeper's socket: reads, and
@@ -97,11 +97,12 @@ mod cli {
     }
 
     /// Their names: an invocation naming one never dials.
-    pub const FIXED: &[&str] = &["files", "serve", "mcp", "debug"];
+    pub const FIXED: &[&str] = &["serve", "mcp", "debug"];
 }
 
 /// The whole command tree over `verbs`: the hand-written commands,
-/// `describe`, and one command per module of `verbs`.
+/// `describe`, and one command per module of `verbs`; the `files` command
+/// also holds the files verbs not on the catalogue yet.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn root(verbs: &[grammar::Verb]) -> clap::Command {
     use clap::{Arg, ArgAction, Subcommand as _};
@@ -123,6 +124,13 @@ pub(crate) fn root(verbs: &[grammar::Verb]) -> clap::Command {
         .collect();
     grammar::modules(verbs, &taken)
         .into_iter()
+        .map(|module| {
+            if module.get_name() == keeper_files_api::catalogue::MODULE {
+                files::Command::augment_subcommands(module)
+            } else {
+                module
+            }
+        })
         .fold(cmd, clap::Command::subcommand)
 }
 
@@ -233,7 +241,6 @@ fn fixed(args: &[std::ffi::OsString], printer: &output::Printer) -> u8 {
         }
     };
     match command {
-        cli::Fixed::Files(args) => files::main(args, printer),
         cli::Fixed::Serve(args) => serve::main(args, printer),
         cli::Fixed::Mcp(args) => mcp::main(args),
         cli::Fixed::Debug(args) => debug::main(args, printer),
@@ -260,6 +267,15 @@ async fn generated(args: &[std::ffi::OsString], scan: &Scan, printer: &output::P
         }
         Err(refusal) => refusal.print(printer),
     }
+}
+
+/// How a module whose verbs were hand-written before opens its domains
+/// in-process: its own arguments, read before the state is locked.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+enum Opened {
+    Graph,
+    Jobs(jobs::Opening),
+    Files(files::Opening),
 }
 
 /// In-process on a state of keeper-cli's own: parse against the linked list
@@ -329,8 +345,12 @@ async fn local(
         Ok(parsed) => parsed,
         Err(sentence) => return usage_text(printer, &sentence),
     };
+    // A flag the module takes before its verb only (`files --actor`) is the
+    // module's, not the verb's.
     let many = |name: &str| -> Vec<String> {
-        vm.get_many::<String>(name)
+        [vm, mm]
+            .into_iter()
+            .find_map(|m| m.try_get_many::<String>(name).ok().flatten())
             .map(|v| v.cloned().collect())
             .unwrap_or_default()
     };
@@ -359,22 +379,26 @@ async fn local(
             &format!("{} is a stream: it is followed through a listener", verb.id),
         );
     }
-    let opening = if verb.module == keeper_jobs_api::catalogue::MODULE {
-        match jobs::Opening::of(vm) {
-            Ok(opening) => Some(opening),
-            Err(sentence) => return usage_text(printer, &sentence),
-        }
-    } else {
-        None
+    let opened = match verb.module.as_str() {
+        keeper_jobs_api::catalogue::MODULE => jobs::Opening::of(vm).map(Opened::Jobs),
+        keeper_files_api::catalogue::MODULE => files::Opening::of(vm).map(Opened::Files),
+        _ => Ok(Opened::Graph),
+    };
+    let opened = match opened {
+        Ok(opened) => opened,
+        Err(sentence) => return usage_text(printer, &sentence),
     };
     let holder = format!("keeper-cli {module} {word}, pid {}", std::process::id());
     match modes::lock_local(state, &holder).await {
         Ok(modes::Local::Locked(lock)) => {
-            let code = match &opening {
-                Some(opening) => {
-                    jobs::run_verb(&local, opening, verb, parsed, deadline_ms, printer).await
+            let code = match opened {
+                Opened::Jobs(opening) => {
+                    jobs::run_verb(&local, &opening, verb, parsed, deadline_ms, printer).await
                 }
-                None => graph::run_verb(&local, verb, parsed, deadline_ms, printer).await,
+                Opened::Files(opening) => {
+                    files::run_verb(&local, opening, verb, parsed, deadline_ms, printer).await
+                }
+                Opened::Graph => graph::run_verb(&local, verb, parsed, deadline_ms, printer).await,
             };
             drop(lock);
             code
@@ -395,6 +419,13 @@ fn main() -> std::process::ExitCode {
         .is_some_and(|w| cli::FIXED.contains(&w))
     {
         fixed(&args, &printer)
+    } else if let Some(code) = scan
+        .first
+        .as_deref()
+        .filter(|w| *w == keeper_files_api::catalogue::MODULE)
+        .and_then(|_| files::fixed(&args, &printer))
+    {
+        code
     } else {
         match tokio::runtime::Builder::new_current_thread()
             .enable_all()

@@ -178,12 +178,15 @@ async fn serve(args: Args, writes: WriteMode, lock: Arc<DataLock>, printer: &Pri
         domains: listed,
         writes,
     };
-    // The jobs module acts on the same replicas (story 123.7): one per domain.
+    // The jobs and files modules act on the same replicas (story 123.7): one
+    // per domain; the files' transfer under the token the replicas link with.
     let sources: Vec<Source> = held.iter().map(|h| h.source.clone()).collect();
     let jobs = crate::jobs::bindings_over(&args.state, &args.url, &sources);
+    let token = std::env::var("KEEPER_GRAPH_TOKEN").ok();
+    let files = crate::files::bindings_over(&args.state, &args.url, &sources, token.as_deref());
     let host = wire_host(&args.state, policy, held);
     let config = crate::graph::serve_config(&args.state);
-    let runtime = match crate::compose::build(config, Some(&args.url), bindings, jobs) {
+    let runtime = match crate::compose::build(config, Some(&args.url), bindings, jobs, files) {
         Ok((runtime, _)) => runtime,
         Err(error) => {
             let answer =
@@ -386,6 +389,7 @@ mod tests {
             Some(URL),
             bindings,
             Vec::new(),
+            Vec::new(),
         )
         .unwrap();
         let dispatch = Arc::new(runtime.wire_dispatcher(host));
@@ -513,6 +517,7 @@ mod tests {
             Some(URL),
             Vec::new(),
             jobs,
+            Vec::new(),
         )
         .unwrap();
         let dispatch = Arc::new(runtime.wire_dispatcher(host));
@@ -559,6 +564,149 @@ mod tests {
         assert!(servers[0].job(sent["job_id"].as_str().unwrap()).is_some());
         let hidden = call("jobs.submit", submit("hidden")).await.unwrap_err();
         assert_eq!(hidden, unknown);
+
+        drop(client);
+        server.stop().await;
+    }
+
+    /// 123.7-AC4 and AC7 (files, first half), over a real socket on
+    /// keeper-cli's list: `files.drives` answers for the listed domain; for a
+    /// held domain that is not listed, and for no domain at all, it answers
+    /// the bytes of an unknown id; a wire caller may not name where
+    /// `files.get` writes a copy; `files.put` is `REFUSED` under `refuse`,
+    /// `REFUSED` (`no_proposal_form`) under `propose` with nothing queued or
+    /// proposed, and under `apply` it puts (queued: no store here); an
+    /// unlisted domain's put is an unknown id under `apply` too. The files
+    /// module has no `decide` or `secret` operation in this rung.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn files_answer_a_listed_domain_and_follow_the_write_matrix() {
+        use keeper_accounts_api::Role;
+        use keeper_files::module::{FilesBinding, Opener};
+        use keeper_files::{Files, Layout};
+        use keeper_testkit::files::{FilesReplica, FilesServer};
+        use keeper_wire_api::Code;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        std::fs::set_permissions(state, std::fs::Permissions::from_mode(0o700)).unwrap();
+        keep(
+            state,
+            &[
+                ("mine", DomainKind::Personal),
+                ("hidden", DomainKind::Personal),
+            ],
+            1,
+        );
+        let names = ["mine", "hidden"];
+        let held: Vec<HeldDomain> = names
+            .iter()
+            .map(|db| HeldDomain {
+                domain: DomainRef::new(URL, *db),
+                source: synced(state, db),
+            })
+            .collect();
+        let mode = Arc::new(std::sync::Mutex::new(WriteMode::Refuse));
+        let policy = {
+            let mode = Arc::clone(&mode);
+            move || WirePolicy {
+                listener: Listener::App,
+                domains: vec![DomainRef::new(URL, "mine")],
+                writes: *mode.lock().unwrap(),
+            }
+        };
+        let kept = state.to_path_buf();
+        let host = Arc::new(GraphWireHost::new(
+            policy,
+            held,
+            move |d: &DomainRef| keeper_accounts::listable_now(&kept, &d.server, &d.domain),
+            state.to_path_buf(),
+            Arc::new(system_now_ms),
+        ));
+        // Each domain's drive on a files server that judges as keeper-hq
+        // does: the hidden one would answer too, were it reached.
+        let layout = |db: &str| Layout::under(&state.join(format!("{db}.files")));
+        let files: Vec<FilesBinding> = names
+            .iter()
+            .map(|db| {
+                let server = FilesServer::new(db);
+                server.create_drive("owner", "notes");
+                let replica = FilesReplica::new(server, "a1", "c1", Role::Editor);
+                for unit in keeper_files::units(db, "a1", "c1") {
+                    replica.subscribe(unit).unwrap();
+                }
+                replica.pull();
+                let source = replica.source(db);
+                let first = Files::new(URL, source.clone(), None, &layout(db)).unwrap();
+                first.subscribe_drives().unwrap();
+                replica.pull();
+                let at = layout(db);
+                let open: Opener = Arc::new(move || {
+                    Files::new(URL, source.clone(), None, &at).map_err(|e| e.to_string())
+                });
+                FilesBinding {
+                    server: URL.to_owned(),
+                    domain: (*db).to_owned(),
+                    open,
+                }
+            })
+            .collect();
+        let (runtime, _) = crate::compose::build(
+            crate::graph::serve_config(state),
+            Some(URL),
+            Vec::new(),
+            Vec::new(),
+            files,
+        )
+        .unwrap();
+        let dispatch = Arc::new(runtime.wire_dispatcher(host));
+        let lock = Arc::new(DataLock::acquire(state, "serve test").unwrap());
+        let server = Server::start(lock, dispatch, Limits::default(), Hooks::default()).unwrap();
+        let client = Client::connect(state, "test").await.unwrap();
+        let call = |id: &'static str, input: Value| {
+            let client = &client;
+            async move { client.call(id, input, Default::default()).await }
+        };
+        let target = |name: &str| json!({"server": URL, "domain": name});
+        let local = state.join("p.txt");
+        std::fs::write(&local, b"put over the socket").unwrap();
+        let put = |name: &str| {
+            json!({"target": target(name), "file": local.to_str().unwrap(),
+                   "drive": "notes", "path": "p.txt"})
+        };
+        let queued = |db: &str| layout(db).queue_file.exists();
+
+        let unknown = call("nope.nothing", json!({})).await.unwrap_err();
+        let listed = call("files.drives", json!({"target": target("mine")}))
+            .await
+            .unwrap();
+        assert_eq!(listed["drives"][0]["name"], "notes", "{listed}");
+        assert_eq!(listed["at"]["domain"], "mine", "{listed}");
+        for name in ["hidden", "nowhere"] {
+            let answer = call("files.drives", json!({"target": target(name)})).await;
+            assert_eq!(answer.unwrap_err(), unknown, "{name}");
+        }
+        let out = state.join("copy.txt");
+        let get = json!({"target": target("mine"), "drive": "notes", "path": "p.txt",
+                         "out": out.to_str().unwrap()});
+        assert!(call("files.get", get).await.is_err());
+        assert!(!out.exists(), "a wire caller chose where a copy is written");
+
+        let refused = call("files.put", put("mine")).await.unwrap_err();
+        assert_eq!(refused.code, Code::Refused, "{refused:?}");
+        *mode.lock().unwrap() = WriteMode::Propose;
+        let proposed = call("files.put", put("mine")).await.unwrap_err();
+        assert_eq!(proposed.code, Code::Refused, "{proposed:?}");
+        assert_eq!(proposed.reason.as_deref(), Some("no_proposal_form"));
+        assert!(!queued("mine"), "a refused put reached the queue");
+
+        *mode.lock().unwrap() = WriteMode::Apply;
+        let sent = call("files.put", put("mine")).await.unwrap();
+        assert_eq!(sent["outcome"], "queued", "{sent}");
+        assert_eq!(sent["at"]["domain"], "mine");
+        assert!(queued("mine"));
+        let hidden = call("files.put", put("hidden")).await.unwrap_err();
+        assert_eq!(hidden, unknown);
+        assert!(!queued("hidden"));
 
         drop(client);
         server.stop().await;

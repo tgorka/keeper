@@ -45,6 +45,34 @@ reason = "keeper's own version and catalogue digest; no person's data"
 sha256 = "f1198e5a737d8d63949f82880cb65e0ea9ed114d55a68ac8b7e7ae6d1d42401c"
 
 [[classified]]
+id = "files.drives"
+change = "added"
+reviewer = "123.7 files-read rung, Opus 5.5 implementer; the audit lane's review against the built code is owed (DR-9 a)"
+reason = "read: a held domain's drives and their root entry ids from its replica (116.4), after committing what its queue owes; a wire caller names one listed domain at /target; proposal \"none\", wire_forbid []"
+sha256 = "f1198e5a737d8d63949f82880cb65e0ea9ed114d55a68ac8b7e7ae6d1d42401c"
+
+[[classified]]
+id = "files.get"
+change = "added"
+reviewer = "123.7 files-read rung, Opus 5.5 implementer; the audit lane's review against the built code is owed (DR-9 a)"
+reason = "read: a file of a held domain into the device's cache, fetched only when not cached (a local cache, Effect::Read); answers the cached file's path, never its bytes; wire_forbid ['/out']: where a copy is written on the device is the person's to say; proposal \"none\""
+sha256 = "93e54f8fee4cec2e65af573b357a536999030ee5eab04f8409eaa000345ae945"
+
+[[classified]]
+id = "files.ls"
+change = "added"
+reviewer = "123.7 files-read rung, Opus 5.5 implementer; the audit lane's review against the built code is owed (DR-9 a)"
+reason = "read: a folder's entries of a held domain from its replica, or with no drive or entry its read-only roots (118.4); files_writes only narrows what is shown; proposal \"none\", wire_forbid []"
+sha256 = "af0c1b69554e9817fd4648cbf96adc6bc504824c179e83af67d52383758bbbc0"
+
+[[classified]]
+id = "files.put"
+change = "added"
+reviewer = "123.7 files-read rung, Opus 5.5 implementer; the audit lane's review against the built code is owed (DR-9 a)"
+reason = "write: uploads a local file and commits it (queued while offline), or with propose submits a proposal, as the device's actor in the domain at /target; the server judges the grant; no proposal form in this rung, so refused under propose (A-21 a); wire_forbid []"
+sha256 = "70bbf01ca32d194d9aeb476b14457723b25243b7bd95491c63355d09c614c537"
+
+[[classified]]
 id = "graph.annotate"
 change = "added"
 reviewer = "116.5 client rung, Opus 5.5 integrator; confirmed by the rung's review"

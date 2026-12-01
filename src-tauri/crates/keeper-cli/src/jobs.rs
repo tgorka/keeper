@@ -348,10 +348,11 @@ async fn run(
         );
     }
     let config = crate::graph::serve_config(&local.state);
-    let dispatcher = match crate::compose::build(config, Some(url), Vec::new(), bindings) {
-        Ok((_, dispatcher)) => dispatcher,
-        Err(error) => return failure("start_refused", &error.to_string()),
-    };
+    let dispatcher =
+        match crate::compose::build(config, Some(url), Vec::new(), bindings, Vec::new()) {
+            Ok((_, dispatcher)) => dispatcher,
+            Err(error) => return failure("start_refused", &error.to_string()),
+        };
     let call = dispatcher.call(&verb.id, Value::Object(input));
     let reply = match deadline_ms {
         Some(ms) => tokio::time::timeout(Duration::from_millis(ms), call)

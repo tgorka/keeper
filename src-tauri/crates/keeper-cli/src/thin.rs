@@ -138,7 +138,7 @@ pub async fn run(client: Box<Client>, args: &[OsString], printer: &Printer) -> u
             let Some(verb) = verbs.iter().find(|v| v.module == module && v.word == word) else {
                 return EXIT_CONFIG;
             };
-            call(client, verb, vm, printer).await
+            call(client, verb, mm, vm, printer).await
         }
         None => EXIT_CONFIG,
     }
@@ -187,11 +187,21 @@ async fn target(client: &Client, database: Option<&String>) -> Option<Value> {
     }
 }
 
-async fn call(client: Box<Client>, verb: &Verb, vm: &ArgMatches, printer: &Printer) -> u8 {
+async fn call(
+    client: Box<Client>,
+    verb: &Verb,
+    mm: &ArgMatches,
+    vm: &ArgMatches,
+    printer: &Printer,
+) -> u8 {
     for flag in grammar::IN_PROCESS_ONLY {
-        // A module's own flags (`jobs`' `--token-env`) exist on its verbs only.
-        let given = vm.try_contains_id(flag).unwrap_or(false)
-            && vm.value_source(flag) == Some(ValueSource::CommandLine);
+        // A module's own flags (`jobs`' `--token-env`) exist on its verbs only;
+        // one it takes before its verb alone (`files`' `--actor`) on the module.
+        let given = |m: &ArgMatches| {
+            m.try_contains_id(flag).unwrap_or(false)
+                && m.value_source(flag) == Some(ValueSource::CommandLine)
+        };
+        let given = given(vm) || given(mm);
         if given {
             let document = json!({
                 "ok": false,

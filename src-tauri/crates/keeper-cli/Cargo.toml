@@ -41,7 +41,8 @@ keeper-accounts = { path = "../keeper-accounts", features = ["module"] }
 keeper-accounts-api = { path = "../keeper-accounts-api" }
 keeper-replica = { path = "../keeper-replica" }
 # `files` (stories 116.4, 116.6): drives, ls, get, put; proposals, decisions, reviews, history.
-keeper-files = { path = "../keeper-files" }
+# Since story 123.7 the module (`files.*` on the list; those verbs are generated).
+keeper-files = { path = "../keeper-files", features = ["module"] }
 keeper-files-api = { path = "../keeper-files-api" }
 # `jobs` (story 122.4): ls, show, submit, cancel through keeper-jobs.
 # Since story 123.7 the module (`jobs.*` on the list; the verbs are generated).

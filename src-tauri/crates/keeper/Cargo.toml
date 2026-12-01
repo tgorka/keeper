@@ -28,8 +28,10 @@ keeper-core = { path = "../keeper-core" }
 keeper-accounts = { path = "../keeper-accounts", features = ["module"] }
 keeper-replica = { path = "../keeper-replica" }
 # A fenced drive's read-only root (118.4): listings, the cache, the
-# `keeper-hq-file://` scheme — on every target, the phone's pane included.
-keeper-files = { path = "../keeper-files" }
+# `keeper-hq-file://` scheme — on every target, the phone's pane included;
+# since story 123.7 also the files module (the interface's list on every
+# target, Files' header slot; the socket's list on the desktop).
+keeper-files = { path = "../keeper-files", features = ["module"] }
 # The jobs view (story 122.4): its view model and the domains' queues; since
 # story 123.7 also the jobs module on the socket's list.
 keeper-jobs = { path = "../keeper-jobs", features = ["module"] }

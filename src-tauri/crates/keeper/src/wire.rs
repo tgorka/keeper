@@ -198,6 +198,25 @@ pub(crate) fn compose_runtime(data_dir: &Path) -> Result<Composed, String> {
             }
         })
         .collect();
+    // Story 123.7: the files module over the same domains, each opened with
+    // its transfer at every call as the Files view opens it.
+    let files: Vec<keeper_files::module::FilesBinding> = hq
+        .iter()
+        .flat_map(|hq| {
+            sources.iter().map(move |source| {
+                let hq = Arc::clone(hq);
+                let domain = source.database.clone();
+                let open: keeper_files::module::Opener =
+                    Arc::new(move || crate::files_readonly_ipc::open(&hq, &domain, true));
+                (source.database.clone(), open)
+            })
+        })
+        .map(|(domain, open)| keeper_files::module::FilesBinding {
+            server: server.clone(),
+            domain,
+            open,
+        })
+        .collect();
     let held = sources
         .iter()
         .map(|source| HeldDomain {
@@ -258,6 +277,7 @@ pub(crate) fn compose_runtime(data_dir: &Path) -> Result<Composed, String> {
         Arc::new(GraphModule::new(config, domains)),
         Arc::new(keeper_accounts::module::AccountsModule::new(accounts)),
         Arc::new(keeper_jobs::module::JobsModule::new(jobs)),
+        Arc::new(keeper_files::module::FilesModule::new(files)),
     ];
     let (runtime, local) = Runtime::build(info, modules).map_err(|error| error.to_string())?;
     Ok(Composed {

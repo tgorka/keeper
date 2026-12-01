@@ -25,6 +25,9 @@
 //! The server enforces; this crate stores and sends nothing.
 
 pub mod caller;
+/// The module's catalogue (story 123.7), behind the `catalogue` feature.
+#[cfg(feature = "catalogue")]
+pub mod catalogue;
 pub mod drive_file;
 pub mod facts;
 pub mod history;

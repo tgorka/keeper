@@ -576,6 +576,697 @@
     },
     {
       "cli": {
+        "positional": [],
+        "words": [
+          "files",
+          "drives"
+        ]
+      },
+      "concise": [],
+      "effect": "read",
+      "id": "files.drives",
+      "input": {
+        "$defs": {
+          "DomainTarget": {
+            "additionalProperties": false,
+            "description": "`(server, domain)`: the one domain a caller asks about (SR-7).",
+            "properties": {
+              "domain": {
+                "description": "The domain's name.",
+                "type": "string"
+              },
+              "server": {
+                "description": "keeper-hq's base URL, as the device was paired with it.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`files.drives`' input.",
+        "properties": {
+          "target": {
+            "$ref": "#/$defs/DomainTarget"
+          }
+        },
+        "required": [
+          "target"
+        ],
+        "title": "DrivesInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "query",
+      "output": {
+        "$defs": {
+          "AtAnswer": {
+            "additionalProperties": false,
+            "description": "The domain an answer is about.",
+            "properties": {
+              "domain": {
+                "type": "string"
+              },
+              "server": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`files.drives`' answer: the domain's drives and their root entry ids.",
+        "properties": {
+          "at": {
+            "$ref": "#/$defs/AtAnswer"
+          },
+          "drives": {
+            "items": true,
+            "type": "array"
+          },
+          "flush_error": true,
+          "flushed": {
+            "items": true,
+            "type": "array"
+          },
+          "round": true,
+          "round_error": true
+        },
+        "required": [
+          "at",
+          "flushed",
+          "drives"
+        ],
+        "title": "DrivesAnswer",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": {
+        "domain": "/target"
+      },
+      "summary": "a domain's drives and their root entry ids, from its replica",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false
+    },
+    {
+      "cli": {
+        "positional": [
+          "/path"
+        ],
+        "words": [
+          "files",
+          "get"
+        ]
+      },
+      "concise": [],
+      "effect": "read",
+      "id": "files.get",
+      "input": {
+        "$defs": {
+          "DomainTarget": {
+            "additionalProperties": false,
+            "description": "`(server, domain)`: the one domain a caller asks about (SR-7).",
+            "properties": {
+              "domain": {
+                "description": "The domain's name.",
+                "type": "string"
+              },
+              "server": {
+                "description": "keeper-hq's base URL, as the device was paired with it.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`files.get`'s input: one file, by drive and path or by entry id.",
+        "properties": {
+          "drive": {
+            "description": "The drive's name.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "entry": {
+            "description": "An entry's id, in place of a drive and path.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "out": {
+            "description": "Where to write a copy of the file. A wire caller may not set it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "path": {
+            "description": "The drive-relative path.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "target": {
+            "$ref": "#/$defs/DomainTarget"
+          }
+        },
+        "required": [
+          "target"
+        ],
+        "title": "GetInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "query",
+      "output": {
+        "$defs": {
+          "AtAnswer": {
+            "additionalProperties": false,
+            "description": "The domain an answer is about.",
+            "properties": {
+              "domain": {
+                "type": "string"
+              },
+              "server": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`files.get`'s answer: the file is named by the path of the cached\ncopy it wrote (and of `out`), never carried inline.",
+        "properties": {
+          "at": {
+            "$ref": "#/$defs/AtAnswer"
+          },
+          "bytes_fetched": true,
+          "entry": true,
+          "fetched": {
+            "type": "boolean"
+          },
+          "file": {
+            "type": "string"
+          },
+          "flush_error": true,
+          "flushed": {
+            "items": true,
+            "type": "array"
+          },
+          "grants": true,
+          "out": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "round": true,
+          "round_error": true
+        },
+        "required": [
+          "at",
+          "flushed",
+          "entry",
+          "file",
+          "fetched",
+          "bytes_fetched",
+          "grants"
+        ],
+        "title": "GetAnswer",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": {
+        "domain": "/target"
+      },
+      "summary": "a file into the device's cache, fetched only when not cached; answers the cached file's path, never its bytes",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [
+        "/out"
+      ],
+      "wire_gate": false
+    },
+    {
+      "cli": {
+        "positional": [
+          "/path"
+        ],
+        "words": [
+          "files",
+          "ls"
+        ]
+      },
+      "concise": [],
+      "effect": "read",
+      "id": "files.ls",
+      "input": {
+        "$defs": {
+          "DomainTarget": {
+            "additionalProperties": false,
+            "description": "`(server, domain)`: the one domain a caller asks about (SR-7).",
+            "properties": {
+              "domain": {
+                "description": "The domain's name.",
+                "type": "string"
+              },
+              "server": {
+                "description": "keeper-hq's base URL, as the device was paired with it.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          },
+          "FilesWritesInput": {
+            "description": "A domain's `files_writes`, as discovery names it.",
+            "enum": [
+              "shadow",
+              "open"
+            ],
+            "type": "string"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`files.ls`' input: a folder by drive and path, or by entry id; with\nneither, the domain's read-only roots (118.4).",
+        "properties": {
+          "drive": {
+            "description": "The drive's name.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "entry": {
+            "description": "An entry's id, in place of a drive and path.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "files_writes": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/FilesWritesInput"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The domain's `files_writes` as discovery names it; unknown is\ntreated as fenced. Read only when no drive or entry is named."
+          },
+          "path": {
+            "description": "The drive-relative path (`\"\"` is the drive's root).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "target": {
+            "$ref": "#/$defs/DomainTarget"
+          }
+        },
+        "required": [
+          "target"
+        ],
+        "title": "LsInput",
+        "type": "object"
+      },
+      "input_enums": {
+        "/files_writes": [
+          "shadow",
+          "open"
+        ]
+      },
+      "kind": "query",
+      "output": {
+        "$defs": {
+          "AtAnswer": {
+            "additionalProperties": false,
+            "description": "The domain an answer is about.",
+            "properties": {
+              "domain": {
+                "type": "string"
+              },
+              "server": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          },
+          "FolderAnswer": {
+            "additionalProperties": false,
+            "description": "`files.ls`' answer for a folder: the folder, its entries and the\ncollection it is.",
+            "properties": {
+              "at": {
+                "$ref": "#/$defs/AtAnswer"
+              },
+              "collection": true,
+              "entries": {
+                "items": true,
+                "type": "array"
+              },
+              "flush_error": true,
+              "flushed": {
+                "items": true,
+                "type": "array"
+              },
+              "folder": true,
+              "round": true,
+              "round_error": true
+            },
+            "required": [
+              "at",
+              "flushed",
+              "folder",
+              "entries",
+              "collection"
+            ],
+            "type": "object"
+          },
+          "RootsAnswer": {
+            "additionalProperties": false,
+            "description": "`files.ls`' answer with no drive or entry named: the read-only roots.",
+            "properties": {
+              "at": {
+                "$ref": "#/$defs/AtAnswer"
+              },
+              "flush_error": true,
+              "flushed": {
+                "items": true,
+                "type": "array"
+              },
+              "read_only_roots": {
+                "items": true,
+                "type": "array"
+              },
+              "round": true,
+              "round_error": true
+            },
+            "required": [
+              "at",
+              "flushed",
+              "read_only_roots"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "anyOf": [
+          {
+            "$ref": "#/$defs/RootsAnswer"
+          },
+          {
+            "$ref": "#/$defs/FolderAnswer"
+          }
+        ],
+        "description": "`files.ls`' answer.",
+        "title": "LsAnswer"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": {
+        "domain": "/target"
+      },
+      "summary": "a folder's entries from the replica, offline as online; with no drive or entry, the domain's read-only roots",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false
+    },
+    {
+      "cli": {
+        "positional": [
+          "/path"
+        ],
+        "words": [
+          "files",
+          "put"
+        ]
+      },
+      "concise": [],
+      "effect": "write",
+      "id": "files.put",
+      "input": {
+        "$defs": {
+          "DomainTarget": {
+            "additionalProperties": false,
+            "description": "`(server, domain)`: the one domain a caller asks about (SR-7).",
+            "properties": {
+              "domain": {
+                "description": "The domain's name.",
+                "type": "string"
+              },
+              "server": {
+                "description": "keeper-hq's base URL, as the device was paired with it.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`files.put`'s input: a local file put at a drive and path (or over an\nentry), uploaded then committed, or, with `propose`, proposed.",
+        "properties": {
+          "change_set": {
+            "description": "A change-set ULID grouping related changes or proposals.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "drive": {
+            "description": "The drive's name.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "entry": {
+            "description": "An entry's id, in place of a drive and path.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "expires_at_ms": {
+            "description": "The proposal's expiry, in milliseconds since the Unix epoch.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "file": {
+            "description": "The local file.",
+            "type": "string"
+          },
+          "path": {
+            "description": "The drive-relative path.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "propose": {
+            "default": false,
+            "description": "Submit the change as a proposal instead of applying it directly.",
+            "type": "boolean"
+          },
+          "reviewers": {
+            "description": "Actor ids allowed to decide the proposal.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "x-cli-flag": "reviewer"
+          },
+          "reviewers_role": {
+            "default": false,
+            "description": "Address the proposal to the domain's reviewer role.",
+            "type": "boolean"
+          },
+          "target": {
+            "$ref": "#/$defs/DomainTarget"
+          }
+        },
+        "required": [
+          "target",
+          "file"
+        ],
+        "title": "PutInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "command",
+      "output": {
+        "$defs": {
+          "AtAnswer": {
+            "additionalProperties": false,
+            "description": "The domain an answer is about.",
+            "properties": {
+              "domain": {
+                "type": "string"
+              },
+              "server": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          },
+          "ProposedAnswer": {
+            "additionalProperties": false,
+            "description": "A change submitted as a proposal.",
+            "properties": {
+              "at": {
+                "$ref": "#/$defs/AtAnswer"
+              },
+              "flush_error": true,
+              "flushed": {
+                "items": true,
+                "type": "array"
+              },
+              "operations": true,
+              "outcome": {
+                "type": "string"
+              },
+              "proposal_digest": true,
+              "proposal_id": true,
+              "proposal_revision": true,
+              "request_id": true,
+              "round": true,
+              "round_error": true
+            },
+            "required": [
+              "at",
+              "flushed",
+              "outcome",
+              "request_id",
+              "proposal_id",
+              "proposal_revision",
+              "proposal_digest",
+              "operations"
+            ],
+            "type": "object"
+          },
+          "PutAnswer": {
+            "additionalProperties": false,
+            "description": "`files.put`'s answer for a direct put: what was sent, and its outcome.",
+            "properties": {
+              "at": {
+                "$ref": "#/$defs/AtAnswer"
+              },
+              "bytes_sent": true,
+              "conflict": true,
+              "content_id": true,
+              "dropped": true,
+              "entry_id": true,
+              "flush_error": true,
+              "flushed": {
+                "items": true,
+                "type": "array"
+              },
+              "outcome": {
+                "type": "string"
+              },
+              "parts_sent": true,
+              "parts_skipped": true,
+              "recreated": true,
+              "refused": true,
+              "request_id": true,
+              "round": true,
+              "round_error": true,
+              "size": true
+            },
+            "required": [
+              "at",
+              "flushed",
+              "outcome",
+              "request_id",
+              "entry_id",
+              "content_id",
+              "size",
+              "bytes_sent",
+              "parts_sent",
+              "parts_skipped"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "anyOf": [
+          {
+            "$ref": "#/$defs/PutAnswer"
+          },
+          {
+            "$ref": "#/$defs/ProposedAnswer"
+          }
+        ],
+        "description": "`files.put`'s answer.",
+        "title": "PutOrProposedAnswer"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": {
+        "domain": "/target"
+      },
+      "summary": "put a local file in a drive: uploaded, then committed (queued while offline), or proposed",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false
+    },
+    {
+      "cli": {
         "positional": [
           "/event_id",
           "/delta_digest"

@@ -997,6 +997,35 @@ async fn search_finds_the_jobs_module() {
     door.close().await;
 }
 
+/// 123.7-AC5 (files): `search_operations` finds the files module's
+/// operations with their effects, through the same door whose tool list did
+/// not grow.
+#[tokio::test(flavor = "multi_thread")]
+async fn search_finds_the_files_module() {
+    let serve = Serve::start("refuse");
+    let door = McpDoor::start(serve.path(), Mode::Discover).await;
+    let page = structured(
+        &door
+            .call("search_operations", json!({"query": "files"}))
+            .await,
+    );
+    let found: Vec<(&str, &str)> = page["operations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|op| (op["id"].as_str().unwrap(), op["effect"].as_str().unwrap()))
+        .collect();
+    for expected in [
+        ("files.drives", "read"),
+        ("files.ls", "read"),
+        ("files.get", "read"),
+        ("files.put", "write"),
+    ] {
+        assert!(found.contains(&expected), "{expected:?} not in {found:?}");
+    }
+    door.close().await;
+}
+
 /// B3's ceiling for every operation but those below.
 const B3: usize = 6_000;
 

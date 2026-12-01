@@ -315,8 +315,13 @@ async fn run(
         worker_sha256: option_env!("KEEPER_GRAPH_WORKER_SHA256"),
         ledger: embedded::LEDGER,
     };
-    let dispatcher = match crate::compose::build(config, local.url.as_deref(), bindings, Vec::new())
-    {
+    let dispatcher = match crate::compose::build(
+        config,
+        local.url.as_deref(),
+        bindings,
+        Vec::new(),
+        Vec::new(),
+    ) {
         Ok((_, dispatcher)) => dispatcher,
         Err(error) => return (fail("start_refused", &error.to_string()), false, 0),
     };

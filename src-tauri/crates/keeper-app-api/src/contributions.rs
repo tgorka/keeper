@@ -1,8 +1,8 @@
 //! App-module UI contribution identifiers and static contribution catalogue.
 
 use keeper_runtime_api::{
-    CapabilityFlag, Condition, Contributions, DocumentArea, PanelKindDecl, SettingsCategoryDecl,
-    SettingsSectionContribution, SlotDecl, SlotFill, ViewContribution,
+    CapabilityFlag, Condition, Contributions, DocumentArea, PanelKindDecl, Requirement,
+    SettingsCategoryDecl, SettingsSectionContribution, SlotDecl, SlotFill, ViewContribution,
 };
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
@@ -314,6 +314,8 @@ impl PanelKind {
 pub const PANEL_FILE_ACTIONS_SLOT: &str = "panels/file-actions/v1";
 
 /// Slot: Files' header, acting on the current selection (story 124.3).
+/// Declared by the `files` module since it is one (story 123.7, MA/AD-10):
+/// the `app` module declares only for features that are not modules.
 pub const FILES_SELECTION_ACTIONS_SLOT: &str = "files/selection-actions/v1";
 
 /// Fill: Export… on a file panel; its component id is its own id.
@@ -321,6 +323,13 @@ pub const EXPORT_FILE_FILL: &str = "export.file";
 
 /// Fill: Attach to note on Files' selection; its component id is its own id.
 pub const ATTACH_TO_NOTE_FILL: &str = "notes.attach-to-note";
+
+/// The modules whose slots the app module fills: `files`, the host of
+/// Files' header (story 123.7), optional so a list without it still starts.
+pub static REQUIRES: &[Requirement] = &[Requirement {
+    module: "files",
+    optional: true,
+}];
 
 /// The app module's contributions: today's interface, declared on behalf of features that are not modules (MA/AD-10).
 pub static CONTRIBUTIONS: Contributions = Contributions {
@@ -755,11 +764,6 @@ pub static CONTRIBUTIONS: Contributions = Contributions {
             id: PANEL_FILE_ACTIONS_SLOT,
             order: &[EXPORT_FILE_FILL],
         },
-        // Files' header, for the current selection; given `{ sources }`.
-        SlotDecl {
-            id: FILES_SELECTION_ACTIONS_SLOT,
-            order: &[ATTACH_TO_NOTE_FILL],
-        },
     ],
     fills: &[
         SlotFill {
@@ -849,7 +853,8 @@ mod tests {
         assert_eq!(CONTRIBUTIONS.sections.len(), 30);
         assert_eq!(PanelKind::ALL.len(), 4);
         assert_eq!(CONTRIBUTIONS.panel_kinds.len(), 4);
-        assert_eq!(CONTRIBUTIONS.slots.len(), 2);
+        // Files' header slot is the files module's since 123.7.
+        assert_eq!(CONTRIBUTIONS.slots.len(), 1);
         assert_eq!(CONTRIBUTIONS.fills.len(), 2);
     }
 }

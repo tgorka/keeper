@@ -5,7 +5,7 @@ use std::sync::{Arc, LazyLock, Mutex, OnceLock, Weak};
 
 use keeper_app_api::{
     AppCapabilitiesVm, DomainsVm, HealthState, HealthVm, ModuleStatusVm, ModulesVm, NoInput,
-    OperationAvailabilityVm, VersionVm, CONTRIBUTIONS, MODULE, OPERATIONS,
+    OperationAvailabilityVm, VersionVm, CONTRIBUTIONS, MODULE, OPERATIONS, REQUIRES,
 };
 use keeper_runtime_api::{Bindings, ErrorCode, Manifest, Module, OpError};
 
@@ -72,7 +72,8 @@ impl Module for AppModule {
     fn manifest(&self) -> Manifest {
         Manifest {
             id: MODULE,
-            requires: &[],
+            // The hosts of the slots its contributions fill (`files`).
+            requires: REQUIRES,
             operations: OPERATIONS,
             // Today's interface, declared under `keeper-app-api`'s
             // `catalogue` feature (DR-14); nothing without it.

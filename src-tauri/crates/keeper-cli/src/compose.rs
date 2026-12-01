@@ -1,13 +1,14 @@
 //! keeper-cli's composition (story 123.2, MA/AD-2): the explicit list of
-//! modules this binary hosts — `app`, `graph`, `accounts` and `jobs` (story
-//! 123.7) — built by keeper-runtime, whose start check runs every time the
-//! binary starts. Every generated verb is reached through the local
-//! dispatcher this hands out, by operation id.
+//! modules this binary hosts — `app`, `graph`, `accounts`, `jobs` and
+//! `files` (story 123.7) — built by keeper-runtime, whose start check runs
+//! every time the binary starts. Every generated verb is reached through the
+//! local dispatcher this hands out, by operation id.
 
 use std::sync::Arc;
 
 use keeper_accounts::module::{AccountsConfig, AccountsModule};
 use keeper_app_api::DomainVm;
+use keeper_files::module::{FilesBinding, FilesModule};
 use keeper_graph::module::{DomainBinding, GraphConfig, GraphModule};
 use keeper_jobs::module::{JobsBinding, JobsModule};
 use keeper_runtime::{AppInfo, LocalDispatcher, Runtime, StartError};
@@ -23,13 +24,14 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 /// The modules this binary lists, in order. The accounts module reads the
-/// view kept under the graph's state for `server`; the jobs module acts on
-/// the domains `jobs` opened (story 123.7).
+/// view kept under the graph's state for `server`; the jobs and files
+/// modules act on the domains `jobs` and `files` opened (story 123.7).
 fn modules(
     config: GraphConfig,
     server: Option<&str>,
     domains: Vec<DomainBinding>,
     jobs: Vec<JobsBinding>,
+    files: Vec<FilesBinding>,
 ) -> Vec<Arc<dyn Module>> {
     let accounts = AccountsConfig {
         data_dir: config.state.clone(),
@@ -40,6 +42,7 @@ fn modules(
         Arc::new(GraphModule::new(config, domains)),
         Arc::new(AccountsModule::new(accounts)),
         Arc::new(JobsModule::new(jobs)),
+        Arc::new(FilesModule::new(files)),
     ]
 }
 
@@ -65,15 +68,19 @@ fn info(domains: &[DomainBinding]) -> AppInfo {
 /// Build the runtime over this binary's list. The start check covers what
 /// each module adds to the interface too (story 124.1): keeper-cli carries
 /// those contributions as `&'static` data and builds no view model of them.
-/// `server`: the agents server the command line names (`--url`); `jobs`:
-/// the domains opened for the jobs module.
+/// `server`: the agents server the command line names (`--url`); `jobs` and
+/// `files`: the domains opened for the jobs and files modules.
 pub fn build(
     config: GraphConfig,
     server: Option<&str>,
     domains: Vec<DomainBinding>,
     jobs: Vec<JobsBinding>,
+    files: Vec<FilesBinding>,
 ) -> Result<(Runtime, LocalDispatcher), StartError> {
-    Runtime::build(info(&domains), modules(config, server, domains, jobs))
+    Runtime::build(
+        info(&domains),
+        modules(config, server, domains, jobs, files),
+    )
 }
 
 /// The digest of the snapshot this binary embeds: what a listener of the
@@ -93,7 +100,7 @@ pub fn linked() -> Vec<&'static keeper_runtime_api::OperationSpec> {
         worker_sha256: None,
         ledger: None,
     };
-    modules(config, None, Vec::new(), Vec::new())
+    modules(config, None, Vec::new(), Vec::new(), Vec::new())
         .iter()
         .flat_map(|module| module.manifest().operations.iter())
         .collect()
@@ -114,8 +121,14 @@ mod tests {
     /// the composition needs no server to start.
     fn composed() -> (Runtime, LocalDispatcher) {
         let (config, domains) = list_inputs();
-        build(config, Some("https://hq.example"), domains, Vec::new())
-            .expect("keeper-cli's own list starts")
+        build(
+            config,
+            Some("https://hq.example"),
+            domains,
+            Vec::new(),
+            Vec::new(),
+        )
+        .expect("keeper-cli's own list starts")
     }
 
     /// The real list's inputs: one domain whose replica could not be opened.
@@ -183,6 +196,7 @@ mod tests {
             vec![
                 ("accounts".to_owned(), keeper_app_api::ModuleState::Ready),
                 ("app".to_owned(), keeper_app_api::ModuleState::Ready),
+                ("files".to_owned(), keeper_app_api::ModuleState::Ready),
                 ("graph".to_owned(), keeper_app_api::ModuleState::Ready),
                 ("jobs".to_owned(), keeper_app_api::ModuleState::Ready),
             ]
@@ -190,10 +204,10 @@ mod tests {
     }
 
     /// AC1: through the dispatcher, `app.modules` lists `app`, `graph`,
-    /// `accounts` and `jobs` ready; the catalogue holds the 5 `app`, 20
-    /// `graph`, 1 `accounts` and 4 `jobs` operations with every field; the
-    /// four `decide` operations are `decide`; the snapshot carries the epic's
-    /// wire rules.
+    /// `accounts`, `jobs` and `files` ready; the catalogue holds the 5 `app`,
+    /// 20 `graph`, 1 `accounts`, 4 `jobs` and 4 `files` operations with every
+    /// field; the four `decide` operations are `decide`; the snapshot carries
+    /// the epic's wire rules.
     #[test]
     fn the_dispatcher_answers_the_catalogue() {
         let (runtime, dispatcher) = composed();
@@ -203,6 +217,7 @@ mod tests {
             json!({"modules": [
                 {"id": "accounts", "state": "ready"},
                 {"id": "app", "state": "ready"},
+                {"id": "files", "state": "ready"},
                 {"id": "graph", "state": "ready"},
                 {"id": "jobs", "state": "ready"},
             ]})
@@ -283,7 +298,34 @@ mod tests {
                 ("jobs.submit", Effect::Write),
             ]
         );
-        assert_eq!(ids.len(), 30);
+        // 123.7-AC2 (files, first half): three reads and one write, each
+        // addressing a domain at `/target`, none with a proposal form; a
+        // wire caller may not name `files.get`'s copy.
+        let mut files: Vec<(&str, Effect, &[&str])> = catalogue
+            .iter()
+            .filter(|s| s.module() == "files")
+            .map(|s| {
+                assert_eq!(
+                    s.proposal,
+                    keeper_runtime_api::ProposalForm::None,
+                    "{}",
+                    s.id
+                );
+                assert!(s.wire_fix.is_empty() && s.wire_gate.is_none(), "{}", s.id);
+                (s.id, s.effect, s.wire_forbid)
+            })
+            .collect();
+        files.sort_unstable_by_key(|(id, _, _)| *id);
+        assert_eq!(
+            files,
+            [
+                ("files.drives", Effect::Read, &[][..]),
+                ("files.get", Effect::Read, &["/out"][..]),
+                ("files.ls", Effect::Read, &[][..]),
+                ("files.put", Effect::Write, &[][..]),
+            ]
+        );
+        assert_eq!(ids.len(), 34);
         for spec in &catalogue {
             assert!(!spec.summary.is_empty(), "{}: summary", spec.id);
             assert!(
@@ -472,7 +514,7 @@ mod tests {
     fn a_fill_of_an_undeclared_slot_refuses_keeper_cli_s_start() {
         let (config, domains) = list_inputs();
         let info = info(&domains);
-        let mut list = modules(config, None, domains, Vec::new());
+        let mut list = modules(config, None, domains, Vec::new(), Vec::new());
         list.push(Arc::new(Misfiller));
         let Err(error) = Runtime::build(info, list) else {
             panic!("a misdeclared fill must refuse the start");

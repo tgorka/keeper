@@ -21,8 +21,9 @@
 //! arguments (`--url`, `--database`, `--actor`, `--client`, `--worker`,
 //! `--macos-evidence`) anywhere after its name, and a module whose verbs were
 //! hand-written before keeps their in-process arguments ([`OWN_ARGS`]:
-//! `jobs`' `--domain`, `--token-env` and `--wait-ms`); a stream operation
-//! takes `--follow`. No verb is written here by hand.
+//! `jobs`' `--domain`, `--token-env` and `--wait-ms`; `files`' `--token-env`,
+//! `--wait-ms` and its hidden `--threshold` and `--part-bytes`); a stream
+//! operation takes `--follow`. No verb is written here by hand.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -43,9 +44,12 @@ pub const ACTOR: &str = "actor";
 pub const CLIENT: &str = "client";
 pub const WORKER: &str = "worker";
 pub const MACOS_EVIDENCE: &str = "macos-evidence";
-/// 122.4's in-process arguments of `jobs` ([`OWN_ARGS`]).
+/// 122.4's and 116.4's in-process arguments of `jobs` and `files` ([`OWN_ARGS`]).
 pub const TOKEN_ENV: &str = "token-env";
 pub const WAIT_MS: &str = "wait-ms";
+/// 116.4's test-only transfer sizes of `files` (hidden, [`OWN_ARGS`]).
+pub const THRESHOLD: &str = "threshold";
+pub const PART_BYTES: &str = "part-bytes";
 /// 122.4's name for `--database` on `jobs`.
 const DOMAIN: &str = "domain";
 /// A verb's own arguments besides its properties.
@@ -65,6 +69,8 @@ const RESERVED: &[&str] = &[
     MACOS_EVIDENCE,
     TOKEN_ENV,
     WAIT_MS,
+    THRESHOLD,
+    PART_BYTES,
     DOMAIN,
     INPUT,
     FOLLOW,
@@ -83,6 +89,8 @@ pub const IN_PROCESS_ONLY: &[&str] = &[
     MACOS_EVIDENCE,
     TOKEN_ENV,
     WAIT_MS,
+    THRESHOLD,
+    PART_BYTES,
 ];
 
 /// A module's in-process arguments beyond every module's: the arguments its
@@ -94,25 +102,54 @@ pub struct OwnArgs {
     pub database_alias: Option<&'static str>,
     /// `(flag, help)`.
     pub values: &'static [(&'static str, &'static str)],
+    /// Flags kept for tests, not shown in help.
+    pub hidden: &'static [&'static str],
+    /// Every module's flags this module takes before its verb only, because
+    /// one of its hand-written verbs has a flag of the same name (`files
+    /// history --actor` filters; `files --actor` is the person).
+    pub before_verb: &'static [&'static str],
 }
 
 /// The modules that keep arguments of their own.
-pub const OWN_ARGS: &[OwnArgs] = &[OwnArgs {
-    module: "jobs",
-    database_alias: Some(DOMAIN),
-    values: &[
-        (
-            TOKEN_ENV,
-            "In-process: the environment variable holding the bearer token \
-             (default KEEPER_JOBS_TOKEN)",
-        ),
-        (
-            WAIT_MS,
-            "In-process: how long to wait for the server's first answers, in \
-             milliseconds (default 5000)",
-        ),
-    ],
-}];
+pub const OWN_ARGS: &[OwnArgs] = &[
+    OwnArgs {
+        module: "jobs",
+        database_alias: Some(DOMAIN),
+        values: &[
+            (
+                TOKEN_ENV,
+                "In-process: the environment variable holding the bearer token \
+                 (default KEEPER_JOBS_TOKEN)",
+            ),
+            (
+                WAIT_MS,
+                "In-process: how long to wait for the server's first answers, in \
+                 milliseconds (default 5000)",
+            ),
+        ],
+        hidden: &[],
+        before_verb: &[],
+    },
+    OwnArgs {
+        module: "files",
+        database_alias: None,
+        values: &[
+            (
+                TOKEN_ENV,
+                "In-process: the environment variable holding the bearer token \
+                 (default KEEPER_FILES_TOKEN)",
+            ),
+            (
+                WAIT_MS,
+                "In-process: how long to wait for the server's first answers, in \
+                 milliseconds (default 5000)",
+            ),
+        ],
+        // Override the single-PUT threshold and the part size, in bytes (tests).
+        hidden: &[THRESHOLD, PART_BYTES],
+        before_verb: &[ACTOR],
+    },
+];
 
 /// One verb of the command line.
 #[derive(Clone, Debug)]
@@ -541,12 +578,14 @@ fn owns_input(props: &[Property]) -> bool {
 /// and its own ([`OWN_ARGS`]).
 fn module_args(cmd: Command, module: &str) -> Command {
     let own = OWN_ARGS.iter().find(|o| o.module == module);
-    let value =
-        |name: &'static str, help: &'static str| Arg::new(name).long(name).global(true).help(help);
+    let global = |name: &'static str| !own.is_some_and(|o| o.before_verb.contains(&name));
+    let value = |name: &'static str, help: &'static str| {
+        Arg::new(name).long(name).global(global(name)).help(help)
+    };
     let many = |name: &'static str, help: &'static str| {
         Arg::new(name)
             .long(name)
-            .global(true)
+            .global(global(name))
             .action(ArgAction::Append)
             .help(help)
     };
@@ -584,6 +623,11 @@ fn module_args(cmd: Command, module: &str) -> Command {
         own.into_iter()
             .flat_map(|o| o.values)
             .map(|(name, help)| value(name, help)),
+    )
+    .args(
+        own.into_iter()
+            .flat_map(|o| o.hidden)
+            .map(|name| Arg::new(*name).long(*name).global(true).hide(true)),
     )
 }
 

@@ -272,6 +272,7 @@ pub fn main(args: Args, printer: &Printer) -> u8 {
                     Some(LOCAL_SERVER),
                     bindings,
                     Vec::new(),
+                    Vec::new(),
                 )
                 .map_err(|error| error.to_string())?;
                 Ok(Arc::new(runtime.wire_dispatcher(Arc::new(host))) as Arc<dyn Dispatch>)

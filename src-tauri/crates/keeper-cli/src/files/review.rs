@@ -3,48 +3,18 @@
 
 use std::path::Path;
 
-use keeper_files::{Change, Committed, Files, Proposed, Target};
+use keeper_files::module::{failure_answer as files_failure, proposed_answer, reviewers};
+use keeper_files::{Change, Committed, Files, Target};
 use keeper_files_api::history::{HistoryFilter, HistoryParams};
 use keeper_files_api::review::PAGE_MAX;
 use keeper_files_api::rows::{OriginClass, Outcome, Proposal};
-use keeper_files_api::wire::{Decision, ReviewerRole, Reviewers, RoleReviewers, Verdict};
+use keeper_files_api::wire::{Decision, Reviewers, Verdict};
 use serde_json::{json, Value};
 
-use super::{failure, files_failure, ProposeFlags};
+use super::{failure, ProposeFlags};
 
 fn reviewers_of(flags: &ProposeFlags) -> Result<Reviewers, Value> {
-    if flags.reviewers_role {
-        if !flags.reviewer.is_empty() {
-            return Err(failure(
-                "usage",
-                "pass either --reviewer <actor> or --reviewers-role, not both",
-            ));
-        }
-        return Ok(Reviewers::Role(RoleReviewers {
-            role: ReviewerRole::Reviewer,
-        }));
-    }
-    if flags.reviewer.is_empty() {
-        return Err(failure(
-            "usage",
-            "proposing requires --reviewer <actor> or --reviewers-role",
-        ));
-    }
-    let mut actors = flags.reviewer.clone();
-    actors.sort();
-    actors.dedup();
-    Ok(Reviewers::Actors(actors))
-}
-
-fn proposed_answer(proposed: &Proposed) -> Value {
-    json!({
-        "outcome": "proposed",
-        "request_id": proposed.request_id,
-        "proposal_id": proposed.detail.proposal_id,
-        "proposal_revision": proposed.detail.proposal_revision,
-        "proposal_digest": proposed.detail.proposal_digest,
-        "operations": proposed.operations,
-    })
+    reviewers(flags.reviewers_role, &flags.reviewer).map_err(|e| failure(&e.reason, &e.detail))
 }
 
 fn committed_answer(committed: &Committed) -> Value {

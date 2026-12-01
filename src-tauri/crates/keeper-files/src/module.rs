@@ -1,0 +1,545 @@
+//! The files module of keeper's runtime (story 123.7, rung `files-read`):
+//! the operations of `keeper-files-api`'s catalogue bound to one opener of
+//! [`Files`] per domain the composition root holds.
+//!
+//! The composition root opens (SR-5): it links the domain's replica, finds
+//! its store and hands this module a [`FilesBinding`] whose opener gives a
+//! [`Files`] at every call. A domain with no binding here is not held:
+//! asking for it is `NOT_FOUND`, and the answer does not name it
+//! (DF/OQ-16, DF/OQ-18). Every call first commits what waits in the queue
+//! and runs the device's round, as 116.4's verbs did; the answers are the
+//! JSON those verbs printed, without `ok`.
+
+use std::path::Path;
+use std::sync::Arc;
+
+use keeper_app_api::{ATTACH_TO_NOTE_FILL, FILES_SELECTION_ACTIONS_SLOT};
+use keeper_files_api::catalogue::{
+    DomainTarget, DrivesInput, FilesWritesInput, GetInput, LsInput, PutInput, MODULE, OPERATIONS,
+};
+use keeper_files_api::wire::{ReviewerRole, Reviewers, RoleReviewers};
+use keeper_ports::ReplicaError;
+use keeper_runtime_api::{
+    Bindings, CallContext, Contributions, ErrorCode, Manifest, Module, OpError, Read, SlotDecl,
+    Write,
+};
+use serde_json::{json, Value};
+
+use crate::readonly::Writes;
+use crate::{Change, Files, FilesError, Proposed, PutOutcome, PutReport, Target};
+
+/// What the module adds to the interface: Files' header, acting on the
+/// current selection and given `{ sources }` (story 124.3). The `app` module
+/// declared it while files was no module (MA/AD-10); its fill, *Attach to
+/// note*, stays the app's.
+static CONTRIBUTIONS: Contributions = Contributions {
+    slots: &[SlotDecl {
+        id: FILES_SELECTION_ACTIONS_SLOT,
+        order: &[ATTACH_TO_NOTE_FILL],
+    }],
+    ..Contributions::NONE
+};
+
+/// Opens the domain's [`Files`] for one call; the error is a sentence.
+pub type Opener = Arc<dyn Fn() -> Result<Files, String> + Send + Sync>;
+
+/// One domain of one server, as the composition root holds it.
+pub struct FilesBinding {
+    /// keeper-hq's base URL, as the device was paired with it.
+    pub server: String,
+    /// The domain's name.
+    pub domain: String,
+    pub open: Opener,
+}
+
+/// The files module.
+pub struct FilesModule {
+    bindings: Arc<Vec<FilesBinding>>,
+}
+
+impl FilesModule {
+    /// The module over `bindings`.
+    #[must_use]
+    pub fn new(bindings: Vec<FilesBinding>) -> Self {
+        Self {
+            bindings: Arc::new(bindings),
+        }
+    }
+}
+
+/// The sentence a domain this device does not hold is refused with: it
+/// never names the domain.
+pub const NOT_HELD: &str = "This device holds no such domain.";
+
+fn not_held() -> OpError {
+    OpError::new(ErrorCode::NotFound, "not_held", NOT_HELD)
+}
+
+fn usage(detail: &str) -> OpError {
+    OpError::new(ErrorCode::InvalidArgument, "usage", detail)
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|elapsed| i64::try_from(elapsed.as_millis()).ok())
+        .unwrap_or_default()
+}
+
+fn replica_code(error: &ReplicaError) -> String {
+    match error {
+        ReplicaError::Remote { code, .. }
+        | ReplicaError::Rejected { code, .. }
+        | ReplicaError::Unheard { code, .. } => code.clone(),
+        ReplicaError::Client(_) => "client.error".to_owned(),
+        ReplicaError::NotSyncing => "client.not_syncing".to_owned(),
+        ReplicaError::Closed => "client.closed".to_owned(),
+    }
+}
+
+/// The code 116.4's verbs printed for `error`.
+#[must_use]
+pub fn code_of(error: &FilesError) -> String {
+    match error {
+        FilesError::PathRefused(_) => "path_refused".to_owned(),
+        FilesError::NameRefused(_) => "name_refused".to_owned(),
+        FilesError::NotFound(_) => "not_found".to_owned(),
+        FilesError::NotAFolder(_) => "not_a_folder".to_owned(),
+        FilesError::NotAFile(_) => "not_a_file".to_owned(),
+        FilesError::Offline(_) => "offline".to_owned(),
+        FilesError::Unanswered(_) => "unanswered".to_owned(),
+        FilesError::Refused { code, .. } => serde_json::to_value(code)
+            .ok()
+            .and_then(|code| code.as_str().map(str::to_owned))
+            .unwrap_or_else(|| "refused".to_owned()),
+        FilesError::Row(_) => "row".to_owned(),
+        FilesError::Storage(_) => "storage".to_owned(),
+        FilesError::Replica(error) => replica_code(error),
+        FilesError::Local(refusal) => serde_json::to_value(refusal)
+            .ok()
+            .and_then(|value| value["refusal"].as_str().map(str::to_owned))
+            .unwrap_or_else(|| "local".to_owned()),
+        FilesError::Declined(_) => "declined".to_owned(),
+    }
+}
+
+/// `error` as 116.4's verbs printed it: `ok: false`, its code, its sentence
+/// and, where it has one, its detail.
+#[must_use]
+pub fn failure_answer(error: &FilesError) -> Value {
+    let mut answer = json!({"ok": false, "code": code_of(error), "error": error.to_string()});
+    match error {
+        FilesError::Refused {
+            detail: Some(detail),
+            ..
+        } => answer["detail"] = detail.clone(),
+        FilesError::Local(refusal) => answer["detail"] = json!(refusal),
+        FilesError::Declined(declined) => answer["detail"] = json!(declined),
+        _ => {}
+    }
+    answer
+}
+
+/// `error` as an operation's error: its reason is the code 116.4's verbs
+/// printed, its detail their sentence.
+#[must_use]
+pub fn op_error(error: &FilesError) -> OpError {
+    let code = match error {
+        FilesError::NotFound(_) => ErrorCode::NotFound,
+        FilesError::PathRefused(_)
+        | FilesError::NameRefused(_)
+        | FilesError::NotAFolder(_)
+        | FilesError::NotAFile(_) => ErrorCode::InvalidArgument,
+        FilesError::Offline(_)
+        | FilesError::Unanswered(_)
+        | FilesError::Replica(ReplicaError::Unheard { .. } | ReplicaError::NotSyncing) => {
+            ErrorCode::Unavailable
+        }
+        FilesError::Refused { .. }
+        | FilesError::Local(_)
+        | FilesError::Declined(_)
+        | FilesError::Replica(ReplicaError::Remote { .. } | ReplicaError::Rejected { .. }) => {
+            ErrorCode::Refused
+        }
+        FilesError::Row(_) | FilesError::Storage(_) | FilesError::Replica(_) => ErrorCode::Internal,
+    };
+    OpError::new(code, code_of(error), error.to_string())
+}
+
+/// A put's report as 116.4's verbs printed it.
+#[must_use]
+pub fn put_answer(report: &PutReport) -> Value {
+    let mut answer = json!({
+        "request_id": report.request_id,
+        "entry_id": report.entry_id,
+        "content_id": report.content_id,
+        "size": report.size,
+        "bytes_sent": report.bytes_sent,
+        "parts_sent": report.parts_sent,
+        "parts_skipped": report.parts_skipped,
+    });
+    answer["outcome"] = json!(match &report.outcome {
+        PutOutcome::Accepted => "accepted",
+        PutOutcome::ConflictCopy { .. } => "conflict_copy",
+        PutOutcome::Recreated { .. } => "recreated",
+        PutOutcome::Queued => "queued",
+        PutOutcome::Sent => "sent",
+        PutOutcome::Refused { .. } => "refused",
+        PutOutcome::Dropped(_) => "dropped",
+    });
+    match &report.outcome {
+        PutOutcome::ConflictCopy { of, entry_id, name } => {
+            answer["conflict"] = json!({"of": of, "entry_id": entry_id, "name": name});
+        }
+        PutOutcome::Recreated { of, entry_id } => {
+            answer["recreated"] = json!({"of": of, "entry_id": entry_id});
+        }
+        PutOutcome::Refused { reason } => {
+            answer["refused"] = json!(reason);
+        }
+        PutOutcome::Dropped(reason) => {
+            answer["dropped"] = json!(reason.word());
+        }
+        PutOutcome::Accepted | PutOutcome::Queued | PutOutcome::Sent => {}
+    }
+    answer
+}
+
+/// A proposal as 116.6's verbs printed it.
+#[must_use]
+pub fn proposed_answer(proposed: &Proposed) -> Value {
+    json!({
+        "outcome": "proposed",
+        "request_id": proposed.request_id,
+        "proposal_id": proposed.detail.proposal_id,
+        "proposal_revision": proposed.detail.proposal_revision,
+        "proposal_digest": proposed.detail.proposal_digest,
+        "operations": proposed.operations,
+    })
+}
+
+/// Who may decide a proposal: the domain's reviewer role, or the named
+/// actors (sorted, once each); one of the two, never both.
+///
+/// # Errors
+/// `INVALID_ARGUMENT` (`usage`) when both or neither are given.
+pub fn reviewers(role: bool, actors: &[String]) -> Result<Reviewers, OpError> {
+    if role {
+        if !actors.is_empty() {
+            return Err(usage(
+                "pass either --reviewer <actor> or --reviewers-role, not both",
+            ));
+        }
+        return Ok(Reviewers::Role(RoleReviewers {
+            role: ReviewerRole::Reviewer,
+        }));
+    }
+    if actors.is_empty() {
+        return Err(usage(
+            "proposing requires --reviewer <actor> or --reviewers-role",
+        ));
+    }
+    let mut actors = actors.to_vec();
+    actors.sort();
+    actors.dedup();
+    Ok(Reviewers::Actors(actors))
+}
+
+/// A drive and a path in it, or an entry by id.
+fn target(
+    drive: Option<&String>,
+    entry: Option<&String>,
+    path: Option<&String>,
+) -> Result<Target, OpError> {
+    match (entry, drive) {
+        (Some(entry), None) if path.is_none() => Ok(Target::Entry(entry.clone())),
+        (None, Some(drive)) => Ok(Target::Path {
+            drive: drive.clone(),
+            path: path.cloned().unwrap_or_default(),
+        }),
+        _ => Err(usage("name --drive <drive> [path], or --entry <id> alone")),
+    }
+}
+
+/// `files.drives`.
+///
+/// # Errors
+/// The drives cannot be read from the replica.
+pub fn drives(files: &Files) -> Result<Value, OpError> {
+    let drives = files.drives().map_err(|e| op_error(&e))?;
+    Ok(json!({ "drives": drives }))
+}
+
+/// `files.ls`: a folder's entries, or, with no drive or entry named, the
+/// domain's read-only roots.
+///
+/// # Errors
+/// A usage error, or the folder cannot be listed.
+pub fn ls(files: &Files, input: &LsInput) -> Result<Value, OpError> {
+    if input.drive.is_none() && input.entry.is_none() {
+        if input.path.is_some() {
+            return Err(usage("name --drive <drive> [path], or --entry <id> alone"));
+        }
+        let writes = input.files_writes.map(|w| match w {
+            FilesWritesInput::Shadow => Writes::Shadow,
+            FilesWritesInput::Open => Writes::Open,
+        });
+        let roots = files
+            .read_only_root_vms(writes, now_ms())
+            .map_err(|e| op_error(&e))?;
+        return Ok(json!({ "read_only_roots": roots }));
+    }
+    let at = target(
+        input.drive.as_ref(),
+        input.entry.as_ref(),
+        input.path.as_ref(),
+    )?;
+    let listing = files.list(&at).map_err(|e| op_error(&e))?;
+    Ok(json!({
+        "folder": listing.folder,
+        "entries": listing.entries,
+        "collection": listing.collection,
+    }))
+}
+
+/// `files.get`: the file into the cache, and a copy to `out`.
+///
+/// # Errors
+/// A usage error, or the file cannot be fetched or copied.
+pub fn get(files: &Files, input: &GetInput) -> Result<Value, OpError> {
+    let at = target(
+        input.drive.as_ref(),
+        input.entry.as_ref(),
+        input.path.as_ref(),
+    )?;
+    let fetched = files.get(&at, &mut |_| {}).map_err(|e| op_error(&e))?;
+    if let Some(out) = &input.out {
+        std::fs::copy(&fetched.file, out)
+            .map_err(|e| OpError::new(ErrorCode::Internal, "storage", e.to_string()))?;
+    }
+    Ok(json!({
+        "entry": fetched.entry,
+        "file": fetched.file,
+        "out": input.out,
+        "fetched": fetched.fetched,
+        "bytes_fetched": fetched.bytes_fetched,
+        "grants": fetched.grants,
+    }))
+}
+
+/// `files.put`: upload then commit (queued while offline), or propose.
+///
+/// # Errors
+/// A usage error, or the put or the proposal fails.
+pub fn put(files: &Files, input: &PutInput) -> Result<Value, OpError> {
+    let at = target(
+        input.drive.as_ref(),
+        input.entry.as_ref(),
+        input.path.as_ref(),
+    )?;
+    let file = Path::new(&input.file);
+    if input.propose {
+        let reviewers = reviewers(input.reviewers_role, &input.reviewers)?;
+        let change = Change::Put {
+            file: file.to_path_buf(),
+            target: at,
+        };
+        let proposed = files
+            .propose(
+                &change,
+                &reviewers,
+                input.expires_at_ms,
+                input.change_set.as_deref(),
+            )
+            .map_err(|e| op_error(&e))?;
+        return Ok(proposed_answer(&proposed));
+    }
+    let report = files
+        .put(file, &at, &mut |_| {})
+        .map_err(|e| op_error(&e))?;
+    Ok(put_answer(&report))
+}
+
+/// One operation's own answer, by id, over an opened [`Files`].
+///
+/// # Errors
+/// `input` is not the operation's, the id is not the module's, or the
+/// operation fails.
+pub fn answer(files: &Files, id: &str, input: Value) -> Result<Value, OpError> {
+    fn read<T: serde::de::DeserializeOwned>(input: Value) -> Result<T, OpError> {
+        serde_json::from_value(input).map_err(|e| usage(&e.to_string()))
+    }
+    match id {
+        "files.drives" => read::<DrivesInput>(input).and_then(|_| drives(files)),
+        "files.ls" => ls(files, &read(input)?),
+        "files.get" => get(files, &read(input)?),
+        "files.put" => put(files, &read(input)?),
+        _ => Err(OpError::new(
+            ErrorCode::NotFound,
+            "unknown_operation",
+            format!("{id} is not an operation of the files module"),
+        )),
+    }
+}
+
+/// `verb`'s answer beside what every files answer carries: first the queue
+/// is committed (`flushed`, or `flush_error`), then the round runs (`round`,
+/// or `round_error`), as 116.4's verbs did.
+///
+/// # Errors
+/// `verb`'s own error; the queue's and the round's are part of the answer.
+pub fn call(
+    files: &Files,
+    verb: impl FnOnce(&Files) -> Result<Value, OpError>,
+) -> Result<Value, OpError> {
+    let (flushed, flush_error) = match files.flush() {
+        Ok(reports) => (reports.iter().map(put_answer).collect::<Vec<_>>(), None),
+        Err(e) => (Vec::new(), Some(failure_answer(&e))),
+    };
+    let at = json!(files.at());
+    let round = files.on_round();
+    let mut answer = verb(files)?;
+    answer["at"] = at;
+    answer["flushed"] = json!(flushed);
+    if let Some(flush_error) = flush_error {
+        answer["flush_error"] = flush_error;
+    }
+    match round {
+        Ok(round) => answer["round"] = json!(round),
+        Err(error) => answer["round_error"] = failure_answer(&error),
+    }
+    Ok(answer)
+}
+
+/// The binding of the asked domain.
+fn chosen<'a>(
+    bindings: &'a [FilesBinding],
+    target: &DomainTarget,
+) -> Result<&'a FilesBinding, OpError> {
+    bindings
+        .iter()
+        .find(|b| b.server == target.server && b.domain == target.domain)
+        .ok_or_else(not_held)
+}
+
+/// Open the asked domain and run `verb` through [`call`], off the async
+/// workers: the replica's commands and the transfer block.
+async fn blocking<F>(
+    bindings: &Arc<Vec<FilesBinding>>,
+    target: DomainTarget,
+    verb: F,
+) -> Result<Value, OpError>
+where
+    F: FnOnce(&Files) -> Result<Value, OpError> + Send + 'static,
+{
+    let bindings = Arc::clone(bindings);
+    tokio::task::spawn_blocking(move || {
+        let binding = chosen(&bindings, &target)?;
+        let files = (binding.open)()
+            .map_err(|sentence| OpError::new(ErrorCode::Unavailable, "not_open", sentence))?;
+        call(&files, verb)
+    })
+    .await
+    .map_err(|e| OpError::new(ErrorCode::Internal, "client.error", e.to_string()))?
+}
+
+impl Module for FilesModule {
+    fn manifest(&self) -> Manifest {
+        Manifest {
+            id: MODULE,
+            requires: &[],
+            operations: OPERATIONS,
+            contributions: &CONTRIBUTIONS,
+        }
+    }
+
+    fn bind(&self, bindings: &mut Bindings) {
+        let held = Arc::clone(&self.bindings);
+        bindings.read(
+            "files.drives",
+            move |_: CallContext<Read>, input: DrivesInput| {
+                let held = Arc::clone(&held);
+                async move { blocking(&held, input.target, drives).await }
+            },
+        );
+        let held = Arc::clone(&self.bindings);
+        bindings.read("files.ls", move |_: CallContext<Read>, input: LsInput| {
+            let held = Arc::clone(&held);
+            async move {
+                let target = input.target.clone();
+                blocking(&held, target, move |files| ls(files, &input)).await
+            }
+        });
+        let held = Arc::clone(&self.bindings);
+        bindings.read("files.get", move |_: CallContext<Read>, input: GetInput| {
+            let held = Arc::clone(&held);
+            async move {
+                let target = input.target.clone();
+                blocking(&held, target, move |files| get(files, &input)).await
+            }
+        });
+        let held = Arc::clone(&self.bindings);
+        bindings.write(
+            "files.put",
+            move |_: CallContext<Write>, input: PutInput| {
+                let held = Arc::clone(&held);
+                async move {
+                    let target = input.target.clone();
+                    blocking(&held, target, move |files| put(files, &input)).await
+                }
+            },
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn binding(domain: &str) -> FilesBinding {
+        FilesBinding {
+            server: "https://hq.example".to_owned(),
+            domain: domain.to_owned(),
+            open: Arc::new(|| Err("never opened in this test".to_owned())),
+        }
+    }
+
+    /// A domain this device holds no binding for is `NOT_FOUND`, and the
+    /// answer never names it (DF/OQ-16, DF/OQ-18); a held one is found.
+    #[test]
+    fn a_domain_not_held_is_not_found_without_its_name() {
+        let bindings = vec![binding("mine")];
+        let asked = DomainTarget {
+            server: "https://hq.example".to_owned(),
+            domain: "theirs-secret".to_owned(),
+        };
+        let Err(error) = chosen(&bindings, &asked) else {
+            panic!("a domain not held was found");
+        };
+        assert_eq!(error.code, ErrorCode::NotFound);
+        assert_eq!(error.detail, NOT_HELD);
+        assert!(!error.to_string().contains("theirs-secret"), "{error}");
+        let held = DomainTarget {
+            server: "https://hq.example".to_owned(),
+            domain: "mine".to_owned(),
+        };
+        assert!(chosen(&bindings, &held).is_ok());
+    }
+
+    /// Reviewers: the role or the actors, never both, never neither;
+    /// actors sorted and once each.
+    #[test]
+    fn reviewers_are_the_role_or_the_actors() {
+        let both = reviewers(true, &["a".to_owned()]).expect_err("both");
+        let neither = reviewers(false, &[]).expect_err("neither");
+        for refused in [both, neither] {
+            assert_eq!(refused.code, ErrorCode::InvalidArgument);
+            assert_eq!(refused.reason, "usage");
+        }
+        assert!(matches!(reviewers(true, &[]), Ok(Reviewers::Role(_))));
+        let actors =
+            reviewers(false, &["b".to_owned(), "a".to_owned(), "b".to_owned()]).expect("actors");
+        assert!(matches!(actors, Reviewers::Actors(a) if a == ["a", "b"]));
+    }
+}
