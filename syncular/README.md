@@ -1811,13 +1811,20 @@ live entry of the domain holds → `content_absent`; a content any live labelled
 `sources` set, H-11) → `content_labelled`; a content a newer version of the same extractor holds →
 `conflict` (`precondition: version`); a marker for a content a real extractor's row holds →
 `conflict` (`precondition: facts`); a delete of a row whose content a live unlabelled entry still
-holds → `invalid_change`. So a content holds its marker or its facts, never both, and one version of
-each extractor (J-9). Accepted, it writes each upsert (one identical to its stored row is not
-written again, so `extracted_at_ms` stays), deletes in the same transaction the content's marker and
-the same extractor's older versions (J-9) and the named deletes, and writes its receipt: no
-`files_events`, no `files_event_ops`, no head, no graph table. A raw `files_facts` row write is
-refused from every caller. Labelling an entry deletes its content's facts in the labelling
-transaction (120.2's writer).
+holds → `invalid_change` `{delete, reason: "held"}`. The first failing check decides, and the
+per-row checks run in three passes, each row by row in payload order with every check of one row
+before the next row: first the call's own upserts (the data file's admission, then `duplicate`,
+then `marker_beside_facts`), then the upserts against stored rows (`content_absent`,
+`content_labelled`, `version`, `facts`), then the deletes. So `[ok, a duplicate of it, a malformed
+row]` is refused at row 1 as `duplicate`, and a malformed row is refused before an earlier row's
+absent content. When several stored rows could be named (`entity_id` of `version` or `facts`), the
+one with the lowest id is named. So a content holds its marker or its facts, never both, and one
+version of each extractor (J-9). Accepted, it writes each upsert (one identical to its stored row
+is not written again, so `extracted_at_ms` stays), deletes in the same transaction the content's
+marker and the same extractor's older versions (J-9) and the named deletes, and writes its
+receipt: no `files_events`, no `files_event_ops`, no head, no graph table. A raw `files_facts` row
+write is refused from every caller. Labelling an entry deletes its content's facts in the
+labelling transaction (120.2's writer).
 
 **A listing.** `keeper-files` joins a folder's entries to the replica's `files_facts` rows of
 `<domain>` by content id: `extracted` rows of a known extractor and version, each extractor's

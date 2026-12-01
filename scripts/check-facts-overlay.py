@@ -12,7 +12,9 @@ it on. Refused:
   dev-dependency may enable it, a test build is not a release;
 - a release surface (the release workflow, `scripts/release-*.sh`,
   `scripts/build-*.sh`, `scripts/install-*.sh`, the app's `tauri*.conf.json`)
-  naming the feature or building with `--all-features`.
+  or a repository cargo configuration (`.cargo/config.toml` or `.cargo/config`
+  at the root, in `src-tauri/` or in a crate, whose `rustflags` or `[alias]`
+  every build there reads) naming the feature or building with `--all-features`.
 
 The guard proves itself on planted cases before it reads the repository.
 Set `KEEPER_FACTS_OVERLAY_ROOT` to check another tree.
@@ -21,6 +23,7 @@ import os
 from pathlib import Path
 import re
 import sys
+import tempfile
 import tomllib
 
 ROOT = Path(os.environ.get("KEEPER_FACTS_OVERLAY_ROOT", Path(__file__).resolve().parents[1]))
@@ -93,6 +96,8 @@ def release_surfaces(root):
     for pattern in ("release-*.sh", "build-*.sh", "install-*.sh"):
         paths.extend(sorted((root / "scripts").glob(pattern)))
     paths.extend(sorted((root / "src-tauri" / "crates" / "keeper").glob("tauri*.conf.json")))
+    for base in [root, root / "src-tauri", *sorted((root / "src-tauri" / "crates").glob("*"))]:
+        paths.extend(base / ".cargo" / name for name in ("config.toml", "config"))
     return [path for path in paths if path.is_file()]
 
 
@@ -127,12 +132,20 @@ SELF_TEST = [
      f'[package]\nname = "keeper"\n\n[features]\nfull = ["keeper-cli?/{FEATURE}"]\n', None),
     ("release build with the feature", None, f"cargo build -p keeper-cli --features {FEATURE}\n"),
     ("release build with every feature", None, "cargo build --release --all-features\n"),
+    ("cargo config rustflags", None,
+     f'[build]\nrustflags = ["--cfg", \'feature="{FEATURE}"\']\n'),
+    ("cargo config target rustflags", None,
+     f'[target.x86_64-unknown-linux-gnu]\nrustflags = ["--cfg", \'feature="{FEATURE}"\']\n'),
+    ("cargo config alias", None,
+     f'[alias]\ncli = "build --release -p keeper-cli --features keeper-cli/{FEATURE}"\n'),
 ]
 ALLOWED = [
     ("cli declaring it", CLI_MANIFEST, None),
     ("dev-dependency", f'[package]\nname = "keeper"\n\n[dev-dependencies]\n'
      f'keeper-cli = {{ path = "../keeper-cli", features = ["{FEATURE}"] }}\n', None),
     ("release build", None, "cargo build --release -p keeper-cli\n"),
+    ("cargo config", None, '[env]\nTS_RS_EXPORT_DIR = { value = "src/lib/ipc/gen", relative = true }\n'
+     '[alias]\ncli = "run -p keeper-cli --"\n'),
 ]
 
 
@@ -149,6 +162,17 @@ def self_test():
     for label, manifest, release in ALLOWED:
         if judge(manifest, release):
             raise SystemExit(f"{FEATURE} guard self-test refused an allowed case: {label}")
+    # The files the guard reads: a cargo configuration planted in each place
+    # cargo reads one from is found in a tree.
+    for where in (".", "src-tauri", "src-tauri/crates/keeper-cli"):
+        for name in ("config.toml", "config"):
+            with tempfile.TemporaryDirectory() as tree:
+                config = Path(tree, where, ".cargo", name)
+                config.parent.mkdir(parents=True)
+                config.write_text(f'[build]\nrustflags = ["--cfg", \'feature="{FEATURE}"\']\n',
+                                  encoding="utf-8")
+                if not all_violations(Path(tree)):
+                    raise SystemExit(f"{FEATURE} guard self-test not caught: {where}/.cargo/{name}")
 
 
 def main():

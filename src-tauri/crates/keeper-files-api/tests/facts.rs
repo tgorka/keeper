@@ -247,6 +247,28 @@ fn untrusted_paths() {
     }
 }
 
+/// keeper-ported's probe table, every `(pattern, path)` the drive's tools'
+/// `_match` answered, read as a file (no crate edge to `keeper-ported`): the
+/// copied matcher behind `is_untrusted` gives the drive's answer on each row,
+/// so neither copy drifts from the table unnoticed.
+#[test]
+fn untrusted_matches_the_drives_probe_table() {
+    const MATCH: &str = include_str!("../../keeper-ported/tests/fixtures/okf/match.jsonl");
+    let mut checked = 0;
+    for line in MATCH.lines().filter(|line| !line.trim().is_empty()) {
+        let row: Value = serde_json::from_str(line).expect("match.jsonl row");
+        let pattern = row["pattern"].as_str().expect("pattern");
+        let path = row["path"].as_str().expect("path");
+        assert_eq!(
+            drive_file::is_untrusted(&[pattern.to_owned()], path),
+            row["match"].as_bool().expect("match"),
+            "{pattern:?} on {path:?}"
+        );
+        checked += 1;
+    }
+    assert!(checked > 4000, "{checked}");
+}
+
 #[test]
 fn listing() {
     for item in section("listing") {
