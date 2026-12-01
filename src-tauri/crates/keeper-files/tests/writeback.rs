@@ -99,6 +99,8 @@ impl World {
 struct Knobs {
     now: Arc<AtomicI64>,
     real: bool,
+    /// The open-file probe answers that every file is open.
+    open: Arc<AtomicBool>,
 }
 
 impl Knobs {
@@ -106,12 +108,14 @@ impl Knobs {
         Self {
             now: Arc::new(AtomicI64::new(T0)),
             real: false,
+            open: Arc::new(AtomicBool::new(false)),
         }
     }
     fn real() -> Self {
         Self {
             now: Arc::new(AtomicI64::new(T0)),
             real: true,
+            open: Arc::new(AtomicBool::new(false)),
         }
     }
     fn advance(&self, ms: u64) {
@@ -125,7 +129,14 @@ impl Knobs {
             probes.clock = Arc::new(move || now.load(Ordering::SeqCst));
         }
         probes.space = Arc::new(|_| Ok(u64::MAX));
-        probes.open = Arc::new(|_: &Path| OpenFileState::Closed);
+        let open = Arc::clone(&self.open);
+        probes.open = Arc::new(move |_: &Path| {
+            if open.load(Ordering::SeqCst) {
+                OpenFileState::Open
+            } else {
+                OpenFileState::Closed
+            }
+        });
         probes
     }
 }
@@ -3007,4 +3018,339 @@ fn s1193_ac2_an_edit_held_before_its_upload_comes_back_at_its_path_after_a_delet
             dev.client
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// 119.3 fix round 1: a folder deleted elsewhere (M1), a local delete reached
+// only the way a walk reaches it (M3).
+// ---------------------------------------------------------------------------
+
+/// `notes/sub/d.md` and `notes/keep.md` on the server, both devices pinned.
+fn folder_world() -> (World, String, String, String) {
+    let world = World::new();
+    let notes = world.server.mkdir("owner", &world.root, "notes");
+    let sub = world.server.mkdir("owner", &notes, "sub");
+    let id = world.file(&sub, "d.md", b"base");
+    let _keep = world.file(&notes, "keep.md", b"keep");
+    (world, notes, sub, id)
+}
+
+/// Delete `id` on the server as its owner.
+fn delete_on_server(world: &World, id: &str) {
+    let entry = world.server.entry(id).expect("entry");
+    let params = serde_json::json!({
+        "version": 1,
+        "request_id": ulid::Ulid::new().to_string(),
+        "context_id": null,
+        "payload": {"operation": {
+            "op": "delete",
+            "id": id,
+            "expected_revision": entry.revision,
+        }},
+    });
+    let caller = keeper_files_api::caller::Caller::Person {
+        actor_id: "owner".to_owned(),
+        role: Role::Owner,
+        domain_person: false,
+    };
+    world
+        .server
+        .apply(&caller, "seed", "files.delete", params)
+        .expect("delete");
+}
+
+/// The edit is one live entry at `notes/sub/d.md` (in a live `sub` under
+/// `notes`), on disk there on both devices, and nothing waits on b.
+fn edit_is_back_at_its_path(world: &World, notes: &str, a: &Device, b: &Device, bytes: &[u8]) {
+    let live = world.live_with(&sha(bytes));
+    assert_eq!(live.len(), 1, "the edit is in the manifest once");
+    assert_eq!(live[0].name, "d.md");
+    let folder = world.server.entry(&live[0].parent_id).expect("its folder");
+    assert_eq!(folder.lifecycle, Lifecycle::Live);
+    assert_eq!(folder.name, "sub");
+    assert_eq!(folder.parent_id, notes, "the folder came back where it was");
+    assert!(
+        live_copies(world).is_empty(),
+        "no copy: a delete has no bytes"
+    );
+    for dev in [a, b] {
+        assert_eq!(
+            fs::read(dev.path("notes/sub/d.md")).expect("the edit"),
+            bytes,
+            "{}: the edit is on disk at its path",
+            dev.client
+        );
+    }
+    assert!(
+        b.files.pending().expect("queue").is_empty(),
+        "nothing waits"
+    );
+}
+
+#[test]
+fn s1193_m1_an_edit_held_with_its_bytes_survives_its_folder_deleted_elsewhere() {
+    let (world, notes, sub, id) = folder_world();
+    let (a, mut wb_a, b, mut wb_b) = two_pinned(&world);
+
+    // b is wholly apart: its edit waits with its source.
+    b.replica.set_online(false);
+    world.store.set_reachable(false);
+    fs::write(b.path("notes/sub/d.md"), b"edited on b").expect("b edits");
+    let _ = settle(&b, &mut wb_b);
+    world.store.set_reachable(true);
+    fs::remove_dir_all(a.path("notes/sub")).expect("a deletes the folder");
+    let _ = settle(&a, &mut wb_a);
+    let _ = settle(&a, &mut wb_a);
+    assert_eq!(
+        world.server.entry(&id).expect("d").lifecycle,
+        Lifecycle::Deleted
+    );
+    assert_eq!(
+        world.server.entry(&sub).expect("sub").lifecycle,
+        Lifecycle::Deleted
+    );
+
+    b.replica.set_online(true);
+    b.replica.pull();
+    let flushed = b.files.flush().expect("b's flush");
+    assert!(
+        matches!(&flushed[..], [report]
+            if matches!(&report.outcome, keeper_files::PutOutcome::Recreated { of, .. } if *of == id)),
+        "got {flushed:?}"
+    );
+    converge(&a, &mut wb_a, &b, &mut wb_b);
+    converge(&a, &mut wb_a, &b, &mut wb_b);
+    edit_is_back_at_its_path(&world, &notes, &a, &b, b"edited on b");
+}
+
+#[test]
+fn s1193_m1_an_uploaded_edit_survives_its_folder_deleted_elsewhere() {
+    let (world, notes, sub, id) = folder_world();
+    let (a, mut wb_a, b, mut wb_b) = two_pinned(&world);
+
+    // b's bytes reach the store; its commit is held.
+    b.replica.set_online(false);
+    fs::write(b.path("notes/sub/d.md"), b"edited on b").expect("b edits");
+    let _ = settle(&b, &mut wb_b);
+    fs::remove_dir_all(a.path("notes/sub")).expect("a deletes the folder");
+    let _ = settle(&a, &mut wb_a);
+    let _ = settle(&a, &mut wb_a);
+    assert_eq!(
+        world.server.entry(&id).expect("d").lifecycle,
+        Lifecycle::Deleted
+    );
+    assert_eq!(
+        world.server.entry(&sub).expect("sub").lifecycle,
+        Lifecycle::Deleted
+    );
+
+    b.replica.set_online(true);
+    b.replica.pull();
+    let flushed = b.files.flush().expect("b's flush");
+    assert!(
+        matches!(&flushed[..], [report]
+            if matches!(&report.outcome, keeper_files::PutOutcome::Recreated { of, .. } if *of == id)),
+        "got {flushed:?}"
+    );
+    converge(&a, &mut wb_a, &b, &mut wb_b);
+    converge(&a, &mut wb_a, &b, &mut wb_b);
+    edit_is_back_at_its_path(&world, &notes, &a, &b, b"edited on b");
+}
+
+#[test]
+fn s1193_m1_a_refused_recreate_stays_queued_named_and_goes_once_it_can() {
+    let (world, notes, sub, id) = folder_world();
+    let (a, mut wb_a, b, mut wb_b) = two_pinned(&world);
+    b.replica.set_online(false);
+    fs::write(b.path("notes/sub/d.md"), b"edited on b").expect("b edits");
+    let _ = settle(&b, &mut wb_b);
+    fs::remove_dir_all(a.path("notes/sub")).expect("a deletes the folder");
+    let _ = settle(&a, &mut wb_a);
+    let _ = settle(&a, &mut wb_a);
+    assert_eq!(
+        world.server.entry(&sub).expect("sub").lifecycle,
+        Lifecycle::Deleted
+    );
+    // A file now holds the folder's name: it cannot come back yet.
+    let holder = world.file(&notes, "sub", b"a file named sub");
+
+    b.replica.set_online(true);
+    b.replica.pull();
+    for _ in 0..2 {
+        let flushed = b.files.flush().expect("a refusal does not stop the flush");
+        assert!(
+            matches!(&flushed[..], [report]
+                if matches!(report.outcome, keeper_files::PutOutcome::Refused { .. })),
+            "got {flushed:?}"
+        );
+        assert_eq!(
+            b.files.pending().expect("queue").len(),
+            1,
+            "it stays queued"
+        );
+    }
+    let report = pass(&b, &mut wb_b);
+    let lines = &report.drive(DRIVE).expect("drive").problems;
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.path == "notes/sub/d.md" && line.problem == WriteBackProblem::Failed),
+        "the card names the path while it waits: {lines:?}"
+    );
+    assert!(world.live_with(&sha(b"edited on b")).is_empty());
+    assert_eq!(
+        fs::read(b.path("notes/sub/d.md")).expect("kept"),
+        b"edited on b"
+    );
+
+    // The name is free again: the next flush brings the folder and the edit back.
+    world
+        .server
+        .move_entry("owner", &holder, &notes, "sub-was-a-file");
+    b.replica.pull();
+    let flushed = b.files.flush().expect("b's flush");
+    assert!(
+        matches!(&flushed[..], [report]
+            if matches!(&report.outcome, keeper_files::PutOutcome::Recreated { of, .. } if *of == id)),
+        "got {flushed:?}"
+    );
+    converge(&a, &mut wb_a, &b, &mut wb_b);
+    converge(&a, &mut wb_a, &b, &mut wb_b);
+    edit_is_back_at_its_path(&world, &notes, &a, &b, b"edited on b");
+}
+
+#[test]
+fn s1193_m1_a_recreate_the_server_refuses_is_never_settled_away() {
+    let world = World::new();
+    let notes = world.server.mkdir("owner", &world.root, "notes");
+    let id = world.file(&notes, "d.md", b"base");
+    let _keep = world.file(&notes, "keep.md", b"keep");
+    let (a, mut wb_a, b, mut wb_b) = two_pinned(&world);
+    b.replica.set_online(false);
+    fs::write(b.path("notes/d.md"), b"edited on b").expect("b edits");
+    let _ = settle(&b, &mut wb_b);
+    fs::remove_file(a.path("notes/d.md")).expect("a deletes");
+    let _ = settle(&a, &mut wb_a);
+    assert_eq!(
+        world.server.entry(&id).expect("d").lifecycle,
+        Lifecycle::Deleted
+    );
+
+    // The server holds the bytes as absent: the replace meets the delete
+    // (a conflict), and the create that would bring the edit back is refused.
+    world.server.set_objects(|_| false);
+    b.replica.set_online(true);
+    b.replica.pull();
+    let flushed = b.files.flush().expect("a refusal does not stop the flush");
+    assert!(
+        matches!(&flushed[..], [report]
+            if matches!(report.outcome, keeper_files::PutOutcome::Refused { .. })),
+        "got {flushed:?}"
+    );
+    assert_eq!(
+        b.files.pending().expect("queue").len(),
+        1,
+        "it stays queued"
+    );
+    let report = pass(&b, &mut wb_b);
+    assert!(
+        report
+            .drive(DRIVE)
+            .expect("drive")
+            .problems
+            .iter()
+            .any(|line| line.path == "notes/d.md" && line.problem == WriteBackProblem::Failed),
+        "the card names the path while it waits"
+    );
+
+    let store = Arc::clone(&world.store);
+    world
+        .server
+        .set_objects(move |cid| store.prepare_naming(cid));
+    let flushed = b.files.flush().expect("b's flush");
+    assert!(
+        matches!(&flushed[..], [report]
+            if matches!(&report.outcome, keeper_files::PutOutcome::Recreated { of, .. } if *of == id)),
+        "got {flushed:?}"
+    );
+    converge(&a, &mut wb_a, &b, &mut wb_b);
+    let at_path = live_named(&world, "d.md");
+    assert_eq!(at_path.len(), 1);
+    assert_eq!(at_path[0].content_id, Some(sha(b"edited on b")));
+    assert_eq!(
+        fs::read(a.path("notes/d.md")).expect("arrived"),
+        b"edited on b"
+    );
+}
+
+#[test]
+fn s1193_m3_a_delete_elsewhere_never_reaches_through_a_linked_folder() {
+    let (world, _notes, _sub, id) = folder_world();
+    let (a, mut wb_a, b, mut wb_b) = two_pinned(&world);
+
+    // On b, the folder moves outside the bound folder and a link takes its place.
+    let outside = TempDir::new().expect("outside");
+    let moved = outside.path().join("sub");
+    fs::rename(b.path("notes/sub"), &moved).expect("move out");
+    std::os::unix::fs::symlink(&moved, b.path("notes/sub")).expect("link back");
+    let _ = settle(&b, &mut wb_b);
+    fs::remove_file(a.path("notes/sub/d.md")).expect("a deletes");
+    let _ = settle(&a, &mut wb_a);
+    assert_eq!(
+        world.server.entry(&id).expect("d").lifecycle,
+        Lifecycle::Deleted
+    );
+
+    b.replica.pull();
+    let _ = b.files.on_round().expect("round");
+    let _ = settle(&b, &mut wb_b);
+    assert_eq!(
+        fs::read(moved.join("d.md")).expect("outside the folder"),
+        b"base",
+        "nothing outside the bound folder is deleted"
+    );
+}
+
+#[test]
+fn s1193_m3_a_delete_elsewhere_leaves_a_place_the_walk_skips_alone() {
+    let world = World::new();
+    let notes = world.server.mkdir("owner", &world.root, "notes");
+    let modules = world.server.mkdir("owner", &notes, "node_modules");
+    let id = world.file(&modules, "x.js", b"module");
+    let _keep = world.file(&notes, "keep.md", b"keep");
+    let (_a, _wb_a, b, mut wb_b) = two_pinned(&world);
+    assert_eq!(
+        fs::read(b.path("notes/node_modules/x.js")).expect("fetched"),
+        b"module"
+    );
+
+    delete_on_server(&world, &id);
+    b.replica.pull();
+    let _ = b.files.on_round().expect("round");
+    let _ = settle(&b, &mut wb_b);
+    assert!(
+        b.path("notes/node_modules/x.js").exists(),
+        "a folder the walk does not judge is not deleted from"
+    );
+}
+
+#[test]
+fn s1193_a_file_held_open_is_not_taken_by_a_delete_elsewhere_until_it_closes() {
+    let (world, _notes, _sub, id) = folder_world();
+    let (a, mut wb_a, b, mut wb_b) = two_pinned(&world);
+    b.knobs.open.store(true, Ordering::SeqCst);
+    fs::remove_file(a.path("notes/sub/d.md")).expect("a deletes");
+    let _ = settle(&a, &mut wb_a);
+    assert_eq!(
+        world.server.entry(&id).expect("d").lifecycle,
+        Lifecycle::Deleted
+    );
+
+    b.replica.pull();
+    let _ = b.files.on_round().expect("round");
+    assert!(b.path("notes/sub/d.md").exists(), "an open file stays");
+    b.knobs.open.store(false, Ordering::SeqCst);
+    let _ = b.files.on_round().expect("round");
+    let _ = settle(&b, &mut wb_b);
+    assert!(!b.path("notes/sub/d.md").exists(), "it goes once closed");
 }

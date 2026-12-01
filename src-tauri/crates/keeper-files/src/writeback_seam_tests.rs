@@ -372,3 +372,112 @@ fn a_file_kept_below_an_excluded_folder_is_not_searched_for_every_pass() {
         "node_modules was read on the first pass only"
     );
 }
+
+/// The owner writes `bytes` over `id` on the server.
+fn replace_on_server(world: &World, id: &str, bytes: &[u8]) {
+    let cid = world.store.seed(bytes);
+    world.server.add_object(&cid);
+    let revision = world.server.entry(id).expect("entry").revision;
+    let params = serde_json::json!({
+        "version": 1,
+        "request_id": ulid::Ulid::new().to_string(),
+        "context_id": null,
+        "payload": {"operation": {
+            "op": "replace",
+            "id": id,
+            "expected_revision": revision,
+            "content_id": cid,
+            "size": bytes.len(),
+        }},
+    });
+    let caller = keeper_files_api::caller::Caller::Person {
+        actor_id: "owner".to_owned(),
+        role: Role::Owner,
+        domain_person: false,
+    };
+    world
+        .server
+        .apply(&caller, "seed", "files.put", params)
+        .expect("replace");
+}
+
+/// An editor's save: new bytes renamed over `path`.
+fn save_by_rename(path: &Path, bytes: &[u8]) {
+    let tmp = path.with_extension("swp");
+    fs::write(&tmp, bytes).expect("write");
+    fs::rename(&tmp, path).expect("rename over");
+}
+
+/// `a.txt` is edited here while the server took another revision; `hook`
+/// runs inside the placement of the conflict copy. Passes and rounds until
+/// nothing is left to send.
+fn conflict_with(place: impl FnOnce(&mut Files, Hook)) -> (World, TempDir, String) {
+    let world = World::new();
+    let folder = TempDir::new().expect("folder");
+    let mut dev = device(&world, folder.path());
+    let (a, _) = two_files(&world, &dev);
+    replace_on_server(&world, &a, b"theirs");
+    let path = folder.path().join("a.txt");
+    fs::write(&path, b"mine").expect("the person edits");
+    place(
+        &mut dev.files,
+        once(move |_| save_by_rename(&path, b"newest")),
+    );
+    let mut wb = wb();
+    for _ in 0..6 {
+        dev._replica.pull();
+        let _ = dev.files.on_round();
+        let _ = dev.files.write_back(&mut wb).expect("pass");
+    }
+    (world, folder, a)
+}
+
+fn cid(bytes: &[u8]) -> String {
+    use sha2::Digest as _;
+    format!("sha256:{}", hex::encode(sha2::Sha256::digest(bytes)))
+}
+
+fn live_with(world: &World, bytes: &[u8]) -> usize {
+    let cid = cid(bytes);
+    world
+        .server
+        .entries()
+        .into_iter()
+        .filter(|e| e.lifecycle == Lifecycle::Live && e.content_id.as_deref() == Some(&cid))
+        .count()
+}
+
+/// An editor's save landing after the conflicted file was read and before
+/// it moved to the copy's name is not recorded as the copy: its bytes go up.
+#[test]
+fn a_save_between_the_read_and_the_move_of_a_conflict_is_sent_not_recorded() {
+    let (world, _folder, a) = conflict_with(|files, hook| files.seam.place_read = Some(hook));
+    assert_eq!(live_with(&world, b"mine"), 1, "the conflict copy");
+    assert_eq!(
+        world.server.entry(&a).expect("a").content_id,
+        Some(cid(b"theirs"))
+    );
+    assert_eq!(
+        live_with(&world, b"newest"),
+        1,
+        "the newest save reached the drive"
+    );
+}
+
+/// An editor's save landing after the copy took its name is never removed
+/// from the path: it stays, and goes up.
+#[test]
+fn a_save_after_a_conflict_moved_aside_is_never_removed() {
+    let (world, folder, _) = conflict_with(|files, hook| files.seam.place_moved = Some(hook));
+    assert_eq!(live_with(&world, b"mine"), 1, "the conflict copy");
+    assert_eq!(
+        live_with(&world, b"newest"),
+        1,
+        "the newest save reached the drive"
+    );
+    let kept = fs::read_dir(folder.path())
+        .expect("folder")
+        .filter_map(Result::ok)
+        .any(|item| fs::read(item.path()).is_ok_and(|bytes| bytes == b"newest"));
+    assert!(kept, "the save is still on this disk");
+}

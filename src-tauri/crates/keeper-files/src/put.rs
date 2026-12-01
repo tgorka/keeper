@@ -7,7 +7,10 @@
 //! person put is lost. Where that entry goes is `keeper-folder`'s matrix
 //! over the kinds the manifest holds (119.3): beside the path under
 //! `keeper-files-api`'s conflict-copy name when the server's side holds
-//! bytes, at the path itself when the server's side deleted it.
+//! bytes, at the path itself when the server's side deleted it — the
+//! folders above it brought back first when they were deleted too. Such a
+//! put the server refuses stays in the queue, named on the card, and goes
+//! again with every flush.
 
 use std::path::Path;
 use std::time::UNIX_EPOCH;
@@ -19,6 +22,7 @@ use serde_json::json;
 
 use crate::command::{refusal, unreachable, Delivered, ReceiptRow};
 use crate::queue::{Pending, PendingBody, PendingOp};
+use crate::writeback::ChangeSent;
 use crate::{Files, FilesError, Target};
 
 /// How many conflict copies one put may need before it gives up (each is
@@ -45,6 +49,9 @@ pub enum PutOutcome {
     /// Sent, and its receipt has not reached the replica yet; it stays in
     /// the queue and the next flush asks again under the same request id.
     Sent,
+    /// A conflict copy or a re-created file the server refused: it stays
+    /// in the queue and goes again with the next flush.
+    Refused { reason: String },
     /// Its source file is gone or no longer holds the bytes it was queued
     /// with: it was taken out of the queue unsent, so it can never hold
     /// the puts behind it.
@@ -90,6 +97,16 @@ pub(crate) fn mtime_ms(file: &Path) -> Option<i64> {
     let modified = std::fs::metadata(file).ok()?.modified().ok()?;
     let since = modified.duration_since(UNIX_EPOCH).ok()?;
     i64::try_from(since.as_millis()).ok()
+}
+
+/// Where a create's folder stands before it is sent.
+enum Parent {
+    /// Live, or brought back: the create may go.
+    Ready,
+    /// Its folder's change did not reach the server; it waits.
+    Waiting,
+    /// The server refused bringing it back.
+    Refused(String),
 }
 
 /// How a send ended.
@@ -201,6 +218,7 @@ impl Files {
             body,
             conflict_of,
             recreates: false,
+            refused: None,
         };
         // A put to the same place that never reached the store (its upload
         // cut, or made offline) was never sent: this put replaces it rather
@@ -233,7 +251,8 @@ impl Files {
     /// Commit every waiting put, oldest first; what became of each. Stops
     /// at the first that cannot reach the server (the rest wait behind it,
     /// in order). A queued put whose source disappeared or changed is
-    /// dropped and does not stop the flush.
+    /// dropped, and a refused conflict copy stays queued; neither stops
+    /// the flush.
     pub fn flush(&self) -> Result<Vec<PutReport>, FilesError> {
         self.guard_left()?;
         let _queue_guard = self
@@ -338,6 +357,11 @@ impl Files {
                 crate::queue::Queue::release_handoff(&self.queue.handoff(&pending.request_id))?;
                 self.queue.settle(&pending.request_id, Some(&copy))?;
                 pending = copy;
+            }
+            match self.revive_parent(&mut pending)? {
+                Parent::Ready => {}
+                Parent::Waiting => return Ok(report),
+                Parent::Refused(reason) => return self.keep_refused(pending, report, reason),
             }
             let handoff = self.queue.handoff(&pending.request_id);
             if matches!(pending.body, Some(PendingBody::Source(_))) {
@@ -460,6 +484,13 @@ impl Files {
                         }
                         return Ok(report);
                     }
+                    // A conflict copy or a re-created file holds bytes the
+                    // path no longer offers write-back: it is never settled
+                    // away, only named and sent again.
+                    Outcome::Rejected if pending.conflict_of.is_some() => {
+                        let reason = receipt.reason.unwrap_or_else(|| "rejected".to_owned());
+                        return self.keep_refused(pending, report, reason);
+                    }
                     Outcome::Rejected => {
                         self.queue.settle(&pending.request_id, None)?;
                         return Err(refusal(receipt.reason.as_deref(), receipt.detail));
@@ -555,7 +586,114 @@ impl Files {
             body: None,
             conflict_of: Some(original_id),
             recreates,
+            refused: None,
         })
+    }
+
+    /// A create whose folder was deleted elsewhere (119.3): a change beats a
+    /// delete, so the deleted folders between it and the nearest live one
+    /// come back under the names the manifest held, in one `files.change`,
+    /// before the create goes. A live folder that already holds a name
+    /// (another device brought it back, or a change of ours whose receipt
+    /// did not arrive) is used as it is; anything else holding it is the
+    /// server's to refuse.
+    fn revive_parent(&self, pending: &mut Pending) -> Result<Parent, FilesError> {
+        let PendingOp::Create { parent_id, .. } = &pending.op else {
+            return Ok(Parent::Ready);
+        };
+        let mut deleted: Vec<keeper_files_api::rows::Entry> = Vec::new();
+        let mut current = parent_id.clone();
+        let anchor = loop {
+            // An entry the manifest does not hold is the server's to judge.
+            let Some(folder) = self.entry(&current)? else {
+                return Ok(Parent::Ready);
+            };
+            if folder.lifecycle == Lifecycle::Live {
+                break folder.id;
+            }
+            if folder.is_root() || deleted.len() > keeper_files_api::MAX_DEPTH {
+                return Ok(Parent::Ready);
+            }
+            current.clone_from(&folder.parent_id);
+            deleted.push(folder);
+        };
+        if deleted.is_empty() {
+            return Ok(Parent::Ready);
+        }
+        let mut parent = anchor;
+        let mut creates = Vec::new();
+        for folder in deleted.iter().rev() {
+            let holder = if creates.is_empty() {
+                self.child_by_fold(&parent, &folder.name_fold)?
+                    .filter(|live| live.kind == Kind::Dir)
+            } else {
+                None
+            };
+            if let Some(live) = holder {
+                parent = live.id;
+            } else {
+                let id = ulid::Ulid::new().to_string();
+                creates.push(crate::writeback::dir_create(&id, &parent, &folder.name));
+                parent = id;
+            }
+        }
+        if !creates.is_empty() {
+            match self.send_change(creates)? {
+                ChangeSent::Accepted => {}
+                ChangeSent::Waiting => return Ok(Parent::Waiting),
+                ChangeSent::Failed(reason) => return Ok(Parent::Refused(reason)),
+            }
+        }
+        if let PendingOp::Create { parent_id, .. } = &mut pending.op {
+            *parent_id = parent;
+        }
+        self.queue.settle(&pending.request_id, Some(pending))?;
+        Ok(Parent::Ready)
+    }
+
+    /// `pending` stays in the queue under `reason`, to be sent again by the
+    /// next flush; the card names its path meanwhile. A refused request is
+    /// final on the server (asked again, it answers the same receipt), so
+    /// the retry goes under a request id of its own.
+    fn keep_refused(
+        &self,
+        mut pending: Pending,
+        mut report: PutReport,
+        reason: String,
+    ) -> Result<PutReport, FilesError> {
+        tracing::warn!(%reason, "files: a put that keeps a person's bytes was refused; it waits");
+        let refused = std::mem::replace(&mut pending.request_id, ulid::Ulid::new().to_string());
+        crate::queue::Queue::release_handoff(&self.queue.handoff(&refused))?;
+        pending.refused = Some(reason.clone());
+        self.queue.settle(&refused, Some(&pending))?;
+        report.outcome = PutOutcome::Refused { reason };
+        Ok(report)
+    }
+
+    /// The drive and drive-relative path of each waiting put the server
+    /// refused: where it writes, through its folder as the manifest last
+    /// held it, live or not.
+    pub(crate) fn refused_places(&self) -> Result<Vec<(String, String)>, FilesError> {
+        let mut places = Vec::new();
+        for pending in self.queue.load()? {
+            if pending.refused.is_none() {
+                continue;
+            }
+            let (parent_id, name) = pending.place();
+            let Some(parent) = self.entry(parent_id)? else {
+                continue;
+            };
+            let Ok((_, path)) = self.path_of(&parent) else {
+                continue;
+            };
+            let rel = if path.is_empty() {
+                name.to_owned()
+            } else {
+                format!("{path}/{name}")
+            };
+            places.push((pending.drive.clone(), rel));
+        }
+        Ok(places)
     }
 
     /// This device's folder after the server took `pending` (the person's
@@ -565,42 +703,63 @@ impl Files {
     /// outside the folder leaves the folder alone.
     ///
     /// Kept at the path (a change beat a delete): the file is the new entry.
-    /// Beside it: the bytes go to the copy's name (linked, or copied where
-    /// the volume cannot link, never over a file that is there), and the
+    /// Beside it: the file moves to the copy's name in one no-clobber
+    /// rename (or, where the volume has none, is linked or copied there and
+    /// leaves the path only while the path is still that file), and the
     /// server's revision takes the path through an ordinary fetch; until it
     /// arrives the path is virtual, and a pin fetches it again.
+    ///
+    /// The copy is recorded as this device's only while what holds its name
+    /// is the file that was read, unchanged: a save that landed between the
+    /// read and the move is recorded as nothing, so write-back sends it.
     fn place_after_conflict(&self, of: &str, pending: &Pending) -> Result<(), FilesError> {
-        let Some(seen) = self.local.seen(of)? else {
+        // Where this device had `of`: its seen row, or, once that is gone
+        // (a save landed where the path was left to the server), where the
+        // manifest holds it — a file there with the copy's bytes is the copy's.
+        let (drive, rel) = match self.local.seen(of)? {
+            Some(seen) => (seen.drive, seen.path),
+            None => match self.entry(of)?.map(|entry| self.path_of(&entry)) {
+                Some(Ok(place)) => place,
+                _ => return Ok(()),
+            },
+        };
+        let Some(folder) = self.local.drive(&drive)?.and_then(|row| row.folder) else {
             return Ok(());
         };
-        let Some(folder) = self.local.drive(&seen.drive)?.and_then(|row| row.folder) else {
+        let Some(generation) = self.generation_of(&drive, &folder)? else {
             return Ok(());
         };
-        let Some(generation) = self.generation_of(&seen.drive, &folder)? else {
+        let Ok(here) = keeper_paths::lexical_join(&folder, &rel) else {
             return Ok(());
         };
-        let Ok(here) = keeper_paths::lexical_join(&folder, &seen.path) else {
+        // The file before its bytes were read and again after: one written
+        // meanwhile is the next change, not this one.
+        let Some(before) = identity(&here) else {
             return Ok(());
         };
         match crate::cache::digest_file(&here) {
             Ok((hex, _)) if format!("sha256:{hex}") == pending.content_id => {}
             _ => return Ok(()),
         }
+        if identity(&here) != Some(before) {
+            return Ok(());
+        }
+        #[cfg(test)]
+        if let Some(hook) = &self.seam.place_read {
+            hook(self);
+        }
         let copy_id = pending.entry_id();
-        let ledger = |file: &Path, rel: &str| -> Result<(), FilesError> {
+        // Whether the ledger took the copy (`false`: the folder was chosen
+        // again, and nothing of it is recorded against the new one).
+        let ledger = |file: &Path, at: &str| -> Result<bool, FilesError> {
             let now = self.now();
-            self.record_seen(
-                copy_id,
-                &seen.drive,
-                rel,
-                &pending.content_id,
-                file,
-                &generation,
-            )?;
+            if !self.record_seen(copy_id, &drive, at, &pending.content_id, file, &generation)? {
+                return Ok(false);
+            }
             self.local.upsert_in(
                 &crate::local::Row {
                     entry_id: copy_id.to_owned(),
-                    drive: seen.drive.clone(),
+                    drive: drive.clone(),
                     content_id: pending.content_id.clone(),
                     revision: String::new(),
                     at_ms: now,
@@ -614,25 +773,31 @@ impl Files {
                     fetch_done: None,
                 },
                 &generation,
-            )?;
-            Ok(())
+            )
         };
         if pending.recreates {
-            ledger(&here, &seen.path)?;
-            self.local.forget_seen(of)?;
+            if ledger(&here, &rel)? {
+                if identity(&here) == Some(before) {
+                    self.local.forget_seen(of)?;
+                } else {
+                    // Saved over while it was recorded: what is there now
+                    // is not the bytes the server holds.
+                    self.local.forget_seen(copy_id)?;
+                }
+            }
             return Ok(());
         }
         let copy_rel = match self.entry(copy_id)? {
             Some(copy) => self
                 .path_of(&copy)
                 .ok()
-                .filter(|(drive, _)| *drive == seen.drive)
+                .filter(|(on, _)| *on == drive)
                 .map(|(_, path)| path),
             None => None,
         }
         .unwrap_or_else(|| {
             let name = pending.place().1;
-            match seen.path.rsplit_once('/') {
+            match rel.rsplit_once('/') {
                 Some((parent, _)) => format!("{parent}/{name}"),
                 None => name.to_owned(),
             }
@@ -640,18 +805,58 @@ impl Files {
         let Ok(copy_abs) = keeper_paths::lexical_join(&folder, &copy_rel) else {
             return Ok(());
         };
-        if let Err(error) = link_or_copy(&here, &copy_abs) {
-            tracing::warn!(%error, "files: a conflict copy was not written beside its file");
+        if self.local.folder_generation(&drive)?.as_deref() != Some(generation.as_str()) {
             return Ok(());
         }
-        ledger(&copy_abs, &copy_rel)?;
-        // The server's revision takes the path: the bytes there are the
-        // copy's now, so they go, and what was seen there goes with them
-        // (keeper's own absence is never the person's delete).
-        if let Err(error) = std::fs::remove_file(&here) {
-            tracing::warn!(%error, "files: a conflicted file kept its place");
+        let moved = match rename_no_clobber(&here, &copy_abs) {
+            Ok(()) => Moved::Renamed,
+            Err(error) if no_clobber_unsupported(&error) => match link_or_copy(&here, &copy_abs) {
+                Ok(true) => Moved::Linked,
+                Ok(false) => Moved::Copied,
+                Err(error) => {
+                    tracing::warn!(%error, "files: a conflict copy was not written beside its file");
+                    return Ok(());
+                }
+            },
+            Err(error) => {
+                tracing::warn!(%error, "files: a conflict copy was not written beside its file");
+                return Ok(());
+            }
+        };
+        #[cfg(test)]
+        if let Some(hook) = &self.seam.place_moved {
+            hook(self);
+        }
+        // A link or a copy leaves the path only while the path is still the
+        // file that was read: a save that replaced it since stays.
+        let left = match moved {
+            Moved::Renamed => true,
+            Moved::Linked | Moved::Copied => {
+                identity(&here) == Some(before)
+                    && match std::fs::remove_file(&here) {
+                        Ok(()) => true,
+                        Err(error) => {
+                            tracing::warn!(%error, "files: a conflicted file kept its place");
+                            false
+                        }
+                    }
+            }
+        };
+        let faithful = match moved {
+            Moved::Renamed | Moved::Linked => identity(&copy_abs) == Some(before),
+            // A copy is a new file: its bytes are the ones read only while
+            // the path stayed unchanged until it was left.
+            Moved::Copied => left,
+        };
+        if faithful {
+            ledger(&copy_abs, &copy_rel)?;
+        }
+        if !left {
             return Ok(());
         }
+        // The server's revision takes the path: what was seen there goes
+        // (keeper's own absence is never the person's delete), and a file
+        // saved there since is never overwritten by the fetch.
         self.local.forget_seen(of)?;
         if let Err(error) = self.materialize(&Target::Entry(of.to_owned()), &mut |_| {}) {
             tracing::warn!(%error, "files: the accepted revision did not arrive yet");
@@ -702,11 +907,60 @@ impl Files {
     }
 }
 
+/// How a conflict's file reached the copy's name.
+#[derive(Clone, Copy)]
+enum Moved {
+    Renamed,
+    Linked,
+    Copied,
+}
+
+/// A file's identity across a move: its device, inode, size and mtime,
+/// read without following a link; `None` when no regular file is there.
+fn identity(path: &Path) -> Option<(u64, u64, u64, i128)> {
+    let meta = std::fs::symlink_metadata(path)
+        .ok()
+        .filter(std::fs::Metadata::is_file)?;
+    let sample = keeper_folder::stability::FileSample::from_metadata(&meta);
+    #[cfg(unix)]
+    let dev = std::os::unix::fs::MetadataExt::dev(&meta);
+    #[cfg(not(unix))]
+    let dev = 0;
+    Some((dev, sample.inode, sample.size, sample.mtime_ns))
+}
+
+/// `from` renamed to `to`, refused when anything is at `to`.
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+fn rename_no_clobber(from: &Path, to: &Path) -> std::io::Result<()> {
+    use rustix::fs::{renameat_with, RenameFlags, CWD};
+    renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE)?;
+    Ok(())
+}
+
+/// No rename here can refuse a name that is taken.
+#[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+fn rename_no_clobber(_from: &Path, _to: &Path) -> std::io::Result<()> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
+/// Whether a no-clobber rename failed for want of one (the system or the
+/// volume has none, or the names lie on two volumes), not because the name
+/// is taken.
+fn no_clobber_unsupported(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::Unsupported
+            | std::io::ErrorKind::InvalidInput
+            | std::io::ErrorKind::CrossesDevices
+    )
+}
+
 /// `from`'s bytes at `to` as well, never over a file that is there: a hard
-/// link, or a copy where the volume cannot link (exFAT, FAT).
-fn link_or_copy(from: &Path, to: &Path) -> std::io::Result<()> {
+/// link (`true`), or a copy where the volume cannot link (exFAT, FAT). A
+/// copy that fails leaves nothing at `to`.
+fn link_or_copy(from: &Path, to: &Path) -> std::io::Result<bool> {
     match std::fs::hard_link(from, to) {
-        Ok(()) => Ok(()),
+        Ok(()) => Ok(true),
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Err(error),
         Err(_) => {
             let mut source = std::fs::File::open(from)?;
@@ -714,8 +968,13 @@ fn link_or_copy(from: &Path, to: &Path) -> std::io::Result<()> {
                 .write(true)
                 .create_new(true)
                 .open(to)?;
-            std::io::copy(&mut source, &mut target)?;
-            target.sync_all()
+            let copied = std::io::copy(&mut source, &mut target).and_then(|_| target.sync_all());
+            if let Err(error) = copied {
+                drop(target);
+                let _ = std::fs::remove_file(to);
+                return Err(error);
+            }
+            Ok(false)
         }
     }
 }

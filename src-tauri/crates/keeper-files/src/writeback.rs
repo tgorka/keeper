@@ -53,6 +53,7 @@ use keeper_files_api::rows::{Entry, Kind, Lifecycle, Outcome};
 use keeper_files_api::wire::WireOp;
 use keeper_files_api::CHANGE_LIMIT;
 use keeper_folder::exclude::ExcludeSet;
+use keeper_folder::platform::OpenFileState;
 use keeper_folder::stability::{verify_while_reading, FileSample, StabilityGate, StabilityVerdict};
 use keeper_folder::volume::{self, VolumeMarker};
 use keeper_folder::watch::{FolderWatcher, WatchConfig, WatchEvent};
@@ -742,47 +743,20 @@ impl Disk {
                 continue;
             };
             let rel = join(prefix, &name);
-            let link = kind == ItemKind::Symlink;
-            if prefix.is_empty() && crate::folder::is_marker_dir(&name) {
-                self.skip(dir, &rel, &item);
-                continue;
-            }
-            // Never followed, and never read as gone: a folder moved
-            // elsewhere and linked back still holds what it held.
-            if link || kind == ItemKind::Other {
-                self.skip(dir, &rel, &item);
-                continue;
-            }
-            let is_dir = kind == ItemKind::Dir;
-            let rel_path = Path::new(&rel);
-            let excluded = if is_dir {
-                excludes.is_excluded_directory(rel_path) || excludes.is_excluded(rel_path)
-            } else {
-                excludes.is_excluded(rel_path)
-            };
-            if excluded {
-                self.skip(dir, &rel, &item);
-                continue;
-            }
-            if folds.get(&name_fold(&name)).copied().unwrap_or(1) > 1 {
-                // The spelling the manifest already names keeps its place;
-                // every other one must be renamed.
-                if !tree.at(&rel).is_some_and(|entry| entry.name == name) {
-                    self.problems.push(WriteBackProblemVm::new(
-                        &rel,
-                        WriteBackProblem::CaseCollision,
-                    ));
+            let spellings = folds.get(&name_fold(&name)).copied().unwrap_or(1);
+            match verdict(prefix, &name, kind, spellings, excludes, tree) {
+                Verdict::Take => {}
+                Verdict::Skip => {
+                    self.skip(dir, &rel, &item);
+                    continue;
+                }
+                Verdict::Named(problem) => {
+                    self.problems.push(WriteBackProblemVm::new(&rel, problem));
                     self.skip(dir, &rel, &item);
                     continue;
                 }
             }
-            if keeper_files_api::names::admit_name(&name).is_err() {
-                self.problems
-                    .push(WriteBackProblemVm::new(&rel, WriteBackProblem::NameRefused));
-                self.skip(dir, &rel, &item);
-                continue;
-            }
-            if is_dir {
+            if kind == ItemKind::Dir {
                 below.push((item.name, item.dev, item.ino, rel));
             } else if let Some(sample) = item.sample {
                 self.files.push(DiskFile {
@@ -912,6 +886,91 @@ impl Disk {
         }
         true
     }
+}
+
+/// What a walk does with one item it listed under a name that is text.
+enum Verdict {
+    /// Walked: a file it judges, or a folder it lists.
+    Take,
+    /// Left where it is, unread and never read as gone.
+    Skip,
+    /// Left where it is, with this line on the card.
+    Named(WriteBackProblem),
+}
+
+/// The walk's one rule for the item `name` of `kind` listed in the folder at
+/// `prefix`, where `spellings` names of that folder fold to `name`. Whatever
+/// acts on a path by what a walk would find there asks it too (119.3's local
+/// delete), so nothing is done below a place the walk leaves alone.
+fn verdict(
+    prefix: &str,
+    name: &str,
+    kind: ItemKind,
+    spellings: usize,
+    excludes: &ExcludeSet,
+    tree: &Tree,
+) -> Verdict {
+    if prefix.is_empty() && crate::folder::is_marker_dir(name) {
+        return Verdict::Skip;
+    }
+    // Never followed, and never read as gone: a folder moved elsewhere and
+    // linked back still holds what it held.
+    if kind == ItemKind::Symlink || kind == ItemKind::Other {
+        return Verdict::Skip;
+    }
+    let rel = join(prefix, name);
+    let rel_path = Path::new(&rel);
+    let excluded = if kind == ItemKind::Dir {
+        excludes.is_excluded_directory(rel_path) || excludes.is_excluded(rel_path)
+    } else {
+        excludes.is_excluded(rel_path)
+    };
+    if excluded {
+        return Verdict::Skip;
+    }
+    // The spelling the manifest already names keeps its place; every other
+    // one must be renamed.
+    if spellings > 1 && !tree.at(&rel).is_some_and(|entry| entry.name == name) {
+        return Verdict::Named(WriteBackProblem::CaseCollision);
+    }
+    if keeper_files_api::names::admit_name(name).is_err() {
+        return Verdict::Named(WriteBackProblem::NameRefused);
+    }
+    Verdict::Take
+}
+
+/// Whether a walk listing `dir` (the folder at `prefix`) would take `name`
+/// as a `kind`: listed there as one, under [`verdict`]'s rule.
+fn walk_takes(
+    dir: &DirHandle,
+    prefix: &str,
+    name: &str,
+    kind: ItemKind,
+    excludes: &ExcludeSet,
+    tree: &Tree,
+) -> bool {
+    let Ok((items, _)) = dir.items() else {
+        return false;
+    };
+    if !items
+        .iter()
+        .any(|item| item.name == OsStr::new(name) && item.kind == kind)
+    {
+        return false;
+    }
+    let fold = name_fold(name);
+    let spellings = items
+        .iter()
+        .filter(|item| {
+            item.name
+                .to_str()
+                .is_some_and(|other| name_fold(other) == fold)
+        })
+        .count();
+    matches!(
+        verdict(prefix, name, kind, spellings, excludes, tree),
+        Verdict::Take
+    )
 }
 
 /// Walk `folder` — the handle its binding was proven through — never by its
@@ -1108,7 +1167,7 @@ struct PutItem {
 }
 
 /// What a sent change came to.
-enum ChangeSent {
+pub(crate) enum ChangeSent {
     Accepted,
     Waiting,
     Failed(String),
@@ -1139,6 +1198,12 @@ pub(crate) struct Seam {
     pub(crate) before_send: Option<Hook>,
     /// Runs after a fetch read its folder's binding, before it writes.
     pub(crate) fetch_bound: Option<Hook>,
+    /// Runs after a conflict's file was read and found unchanged, before
+    /// its bytes move to the copy's name (119.3).
+    pub(crate) place_read: Option<Hook>,
+    /// Runs after a conflict's bytes reached the copy's name, before the
+    /// path is left to the server's revision (119.3).
+    pub(crate) place_moved: Option<Hook>,
     /// How many drives' skipped folders the passes read.
     pub(crate) reads: std::sync::atomic::AtomicUsize,
 }
@@ -1227,7 +1292,7 @@ impl Plan {
     }
 }
 
-fn dir_create(id: &str, parent_id: &str, name: &str) -> WireOp {
+pub(crate) fn dir_create(id: &str, parent_id: &str, name: &str) -> WireOp {
     WireOp::Create {
         id: id.to_owned(),
         kind: Kind::Dir,
@@ -1347,6 +1412,18 @@ impl Files {
                 state.gate.forget(&abs);
             }
         }
+        // A conflict copy or a re-created file the server refused waits in
+        // the queue and goes again with every flush: its path is named
+        // while it does.
+        for (drive, rel) in self.refused_places()? {
+            if let Some(scan) = scans.iter_mut().find(|scan| scan.drive == drive) {
+                if !scan.report.problems.iter().any(|line| line.path == rel) {
+                    scan.report
+                        .problems
+                        .push(WriteBackProblemVm::new(&rel, WriteBackProblem::Failed));
+                }
+            }
+        }
         let settling = scans.iter().any(|scan| !scan.report.settling.is_empty());
         if sent_ok && !settling {
             whole &= paused.is_empty();
@@ -1410,6 +1487,8 @@ impl Files {
                 continue;
             };
             let waiting = self.waiting_places()?;
+            // What a walk of this folder would take, read once a delete needs it.
+            let mut rules: Option<(ExcludeSet, Tree)> = None;
             for seen in self.local.seen_in(&row.drive)? {
                 let Some(entry) = self.entry(&seen.entry_id)? else {
                     continue;
@@ -1418,7 +1497,18 @@ impl Files {
                     if entry.content_id.as_deref() == Some(seen.content_id.as_str())
                         && !waiting.replaces.contains_key(&entry.id)
                     {
-                        self.take_remote_delete(folder, &generation, &seen)?;
+                        if rules.is_none() {
+                            let excludes = ExcludeSet::new(&[])
+                                .map_err(|error| FilesError::Storage(error.to_string()))?;
+                            match self.tree(&row.drive) {
+                                Ok(tree) => rules = Some((excludes, tree)),
+                                Err(FilesError::NotFound(_)) => continue,
+                                Err(error) => return Err(error),
+                            }
+                        }
+                        if let Some((excludes, tree)) = &rules {
+                            self.take_remote_delete(folder, &generation, &seen, excludes, tree)?;
+                        }
                     }
                     continue;
                 }
@@ -1494,35 +1584,65 @@ impl Files {
 
     /// The file `seen` names goes from `folder` (still bound at
     /// `generation`) when it is still exactly as it was seen; its records
-    /// go with it, so write-back reads the absence as nothing.
+    /// go with it, so write-back reads the absence as nothing. It is reached
+    /// the way a walk reaches it: from the handle the binding is proven
+    /// through, one folder at a time, never through a link, and never into
+    /// a place the walk leaves alone (keeper's own folder, an excluded or
+    /// refused name, a spelling that collides) — what a walk does not judge
+    /// is never deleted, and nothing outside the folder is.
     fn take_remote_delete(
         &self,
         folder: &Path,
         generation: &str,
         seen: &Seen,
+        excludes: &ExcludeSet,
+        tree: &Tree,
     ) -> Result<(), FilesError> {
-        if seen
-            .path
-            .split('/')
-            .next()
-            .is_some_and(crate::folder::is_marker_dir)
-            || self
-                .local
-                .row(&seen.entry_id)?
-                .is_some_and(|row| row.fetch_tmp.is_some())
+        if self
+            .local
+            .row(&seen.entry_id)?
+            .is_some_and(|row| row.fetch_tmp.is_some())
         {
             return Ok(());
         }
-        let Ok(here) = keeper_paths::lexical_join(folder, &seen.path) else {
+        let Ok(bound) = self.bound_folder(&seen.drive, folder)? else {
             return Ok(());
         };
-        if !matches!(FileSample::of(&here), Ok(Some(sample)) if identity_of(seen, &sample)) {
+        if bound.generation != generation {
+            return Ok(());
+        }
+        let names: Vec<&str> = seen.path.split('/').collect();
+        let Some((leaf, folders)) = names.split_last() else {
+            return Ok(());
+        };
+        let mut dir = bound.dir;
+        let mut prefix = String::new();
+        for name in folders {
+            if !walk_takes(&dir, &prefix, name, ItemKind::Dir, excludes, tree) {
+                return Ok(());
+            }
+            let Ok(child) = dir.child(OsStr::new(name)) else {
+                return Ok(());
+            };
+            dir = child;
+            prefix = join(&prefix, name);
+        }
+        if !walk_takes(&dir, &prefix, leaf, ItemKind::File, excludes, tree) {
+            return Ok(());
+        }
+        if !matches!(dir.file(OsStr::new(leaf)), Ok(Some((_, sample))) if identity_of(seen, &sample))
+        {
+            return Ok(());
+        }
+        // A file some program holds open is in use: it stays until a later
+        // round finds it closed, as a release would leave it.
+        if (self.probes.open)(&dir.path().join(leaf)) != OpenFileState::Closed {
             return Ok(());
         }
         if self.local.folder_generation(&seen.drive)?.as_deref() != Some(generation) {
             return Ok(());
         }
-        if let Err(error) = std::fs::remove_file(&here) {
+        if let Err(error) = dir.remove_file(OsStr::new(leaf)) {
             tracing::warn!(%error, "files: a file deleted elsewhere stayed here");
             return Ok(());
         }
@@ -2423,7 +2543,7 @@ impl Files {
         // file here.
         let seen_entry = match &put.outcome {
             PutOutcome::ConflictCopy { .. } => None,
-            PutOutcome::Queued | PutOutcome::Sent => {
+            PutOutcome::Queued | PutOutcome::Sent | PutOutcome::Refused { .. } => {
                 Some(planned_copy.unwrap_or_else(|| put.entry_id.clone()))
             }
             _ => Some(put.entry_id.clone()),
@@ -2440,6 +2560,12 @@ impl Files {
                     &rel,
                     WriteBackProblem::WaitingForNetwork,
                 ));
+                false
+            }
+            PutOutcome::Refused { .. } => {
+                report
+                    .problems
+                    .push(WriteBackProblemVm::new(&rel, WriteBackProblem::Failed));
                 false
             }
             PutOutcome::Dropped(_) => {
@@ -2701,7 +2827,7 @@ impl Files {
     }
 
     /// Send one `files.change` and read its receipt.
-    fn send_change(&self, operations: Vec<WireOp>) -> Result<ChangeSent, FilesError> {
+    pub(crate) fn send_change(&self, operations: Vec<WireOp>) -> Result<ChangeSent, FilesError> {
         let request_id = ulid::Ulid::new().to_string();
         let payload = json!({ "operations": operations });
         Ok(match self.deliver("files.change", &request_id, payload)? {

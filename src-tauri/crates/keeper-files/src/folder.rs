@@ -302,6 +302,13 @@ impl DirHandle {
         Ok((item.dev, item.ino))
     }
 
+    /// Remove the file `name` in this directory, never through a link
+    /// above it: the name is unlinked from the directory this handle opened.
+    pub(crate) fn remove_file(&self, name: &OsStr) -> io::Result<()> {
+        rustix::fs::unlinkat(&self.fd, name, rustix::fs::AtFlags::empty())?;
+        Ok(())
+    }
+
     /// The marker `name`, read through this directory's handle.
     pub(crate) fn marker(&self, name: &str) -> Marker {
         use rustix::fs::{openat, Mode, OFlags};
@@ -441,6 +448,15 @@ impl DirHandle {
     /// This directory's device and inode: unknown here, so always the same.
     pub(crate) fn id(&self) -> io::Result<(u64, u64)> {
         Ok((0, 0))
+    }
+
+    /// Remove the regular file `name` in this directory.
+    pub(crate) fn remove_file(&self, name: &OsStr) -> io::Result<()> {
+        let path = self.path.join(name);
+        if !std::fs::symlink_metadata(&path)?.is_file() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a file"));
+        }
+        std::fs::remove_file(path)
     }
 
     /// The marker `name` in this folder.

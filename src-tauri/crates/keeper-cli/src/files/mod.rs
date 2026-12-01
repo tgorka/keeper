@@ -562,6 +562,7 @@ fn put_answer(report: &PutReport) -> Value {
         PutOutcome::Recreated { .. } => "recreated",
         PutOutcome::Queued => "queued",
         PutOutcome::Sent => "sent",
+        PutOutcome::Refused { .. } => "refused",
         PutOutcome::Dropped(_) => "dropped",
     });
     match &report.outcome {
@@ -570,6 +571,9 @@ fn put_answer(report: &PutReport) -> Value {
         }
         PutOutcome::Recreated { of, entry_id } => {
             answer["recreated"] = json!({"of": of, "entry_id": entry_id});
+        }
+        PutOutcome::Refused { reason } => {
+            answer["refused"] = json!(reason);
         }
         PutOutcome::Dropped(reason) => {
             answer["dropped"] = json!(reason.word());

@@ -1331,6 +1331,7 @@ impl Files {
                 crate::PutOutcome::Recreated { .. } => "recreated",
                 crate::PutOutcome::Queued => "queued",
                 crate::PutOutcome::Sent => "sent",
+                crate::PutOutcome::Refused { .. } => "refused",
                 crate::PutOutcome::Dropped(dropped) => dropped.word(),
             }
             .to_owned(),
