@@ -271,6 +271,7 @@ impl LocalStore {
             format!("volume:{}:{}:", self.server, self.domain),
             format!("folder_gen:{}:{}:", self.server, self.domain),
             format!("folder_marker:{}:{}:", self.server, self.domain),
+            format!("blind:{}:{}:", self.server, self.domain),
         ] {
             tx.execute(
                 "DELETE FROM meta WHERE substr(key, 1, length(?1)) = ?1",
@@ -404,6 +405,45 @@ impl LocalStore {
 
     fn volume_key(&self, drive: &str) -> String {
         format!("volume:{}:{}:{drive}", self.server, self.domain)
+    }
+
+    /// The change time (ns) a folder write-back cannot list (`dev`, `ino`)
+    /// had on a pass when nothing this device had on its disk was missing
+    /// (119.2), if any.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilesError::Storage`] on SQLite failure.
+    pub fn blind_clean(&self, dev: u64, ino: u64) -> Result<Option<i128>, FilesError> {
+        let conn = self.conn();
+        let value: Option<String> = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = ?1",
+                params![self.blind_key(dev, ino)],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(db_err)?;
+        Ok(value.and_then(|value| value.parse().ok()))
+    }
+
+    /// Record `ctime_ns` as [`Self::blind_clean`] of (`dev`, `ino`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilesError::Storage`] on SQLite failure.
+    pub fn set_blind_clean(&self, dev: u64, ino: u64, ctime_ns: i128) -> Result<(), FilesError> {
+        let conn = self.conn();
+        conn.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+            params![self.blind_key(dev, ino), ctime_ns.to_string()],
+        )
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    fn blind_key(&self, dev: u64, ino: u64) -> String {
+        format!("blind:{}:{}:{dev}:{ino}", self.server, self.domain)
     }
 
     /// The generation `drive`'s folder is bound at (119.2): the one keeper

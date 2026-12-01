@@ -2318,3 +2318,185 @@ fn a_whole_folder_deleted_with_its_excluded_items_goes() {
     }
     all_live(&world, &[&keep_nm, &kept], "another excluded folder stays");
 }
+
+fn chmod(path: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).expect("chmod");
+}
+
+/// A volume root's `.Trashes` is `d-wx-wx-wt`: this user may put a name
+/// into it and may not list it. It was there long before the delete (two
+/// passes saw it unchanged, then keeper restarted); a file deleted beside
+/// it is the person's delete and goes.
+#[test]
+fn a_delete_beside_an_unlistable_excluded_folder_goes() {
+    let world = World::new();
+    let gone = world.file(&world.root, "gone.txt", b"gone");
+    let a = device(&world);
+    fs::create_dir(a.path(".Trashes")).expect("trashes");
+    chmod(&a.path(".Trashes"), 0o333);
+    fetch_all(&a, &["gone.txt"]);
+    let mut wb = wb();
+    let _ = settle(&a, &mut wb);
+    let _ = settle(&a, &mut wb);
+    let a = restart(&world, a);
+    let mut wb = self::wb();
+
+    fs::remove_file(a.path("gone.txt")).expect("the person deletes");
+    let mut reports = Vec::new();
+    for _ in 0..3 {
+        reports.extend(settle(&a, &mut wb));
+    }
+    chmod(&a.path(".Trashes"), 0o755);
+    assert!(
+        deleted(&world, &gone),
+        "the person's delete reaches the server"
+    );
+    assert!(
+        !problems(&reports, DRIVE)
+            .iter()
+            .any(|(_, problem)| *problem == WriteBackProblem::Unlistable),
+        "nothing is held, so nothing is named"
+    );
+}
+
+/// Linux's `.Trash-0` is root's `0700`: this user can neither list it nor
+/// put anything into it. One in another drive's folder holds no delete.
+#[test]
+fn a_delete_beside_another_drives_unenterable_excluded_folder_goes() {
+    let world = World::new();
+    let _other_root = world.server.create_drive("owner", OTHER);
+    let gone = world.file(&world.root, "gone.txt", b"gone");
+    let a = device(&world);
+    let other_folder = TempDir::new().expect("other");
+    a.files.subscribe_drives().expect("drives");
+    a.replica.pull();
+    a.files
+        .set_folder(OTHER, other_folder.path())
+        .expect("other folder");
+    fetch_all(&a, &["gone.txt"]);
+    let mut wb = wb();
+    let _ = settle(&a, &mut wb);
+    let locked = other_folder.path().join(".Trash-0");
+    fs::create_dir(&locked).expect("trash-0");
+    chmod(&locked, 0o000);
+
+    fs::remove_file(a.path("gone.txt")).expect("the person deletes");
+    for _ in 0..3 {
+        let _ = settle(&a, &mut wb);
+    }
+    chmod(&locked, 0o755);
+    assert!(
+        deleted(&world, &gone),
+        "another drive's system folder holds nothing"
+    );
+}
+
+/// A file moved into a folder keeper may not list cannot be told from a
+/// delete; the folder's change time moved, so the file is kept and the
+/// folder named. Once the folder can be read, the file is found there.
+#[test]
+fn a_file_moved_into_an_unlistable_excluded_folder_is_kept_and_named() {
+    let world = World::new();
+    let moved = world.file(&world.root, "moved.txt", b"moved");
+    let a = device(&world);
+    fs::create_dir(a.path(".Trashes")).expect("trashes");
+    chmod(&a.path(".Trashes"), 0o333);
+    fetch_all(&a, &["moved.txt"]);
+    let mut wb = wb();
+    let _ = settle(&a, &mut wb);
+    let _ = settle(&a, &mut wb);
+
+    fs::rename(a.path("moved.txt"), a.path(".Trashes/moved.txt")).expect("move in");
+    let mut reports = Vec::new();
+    for _ in 0..3 {
+        reports.extend(settle(&a, &mut wb));
+    }
+    let held = !deleted(&world, &moved);
+    let named =
+        problems(&reports, DRIVE).contains(&(".Trashes".to_owned(), WriteBackProblem::Unlistable));
+    chmod(&a.path(".Trashes"), 0o755);
+    assert!(held, "a file that may be inside is not deleted");
+    assert!(named, "and the folder that holds it back is named");
+
+    let reports = settle(&a, &mut wb);
+    all_live(&world, &[&moved], "found inside once it can be read");
+    assert!(
+        problems(&reports, DRIVE).contains(&("moved.txt".to_owned(), WriteBackProblem::KeptOnDisk))
+    );
+}
+
+/// A freed inode taken at once by a new excluded file of the same size is
+/// not the deleted file: its mtime differs. Only a filesystem that hands a
+/// freed inode out again can show it (ext4 does at once; APFS and tmpfs
+/// never do, and there is nothing to hold).
+#[test]
+fn a_freed_inode_taken_by_an_excluded_file_holds_no_delete() {
+    use std::os::unix::fs::MetadataExt;
+    let world = World::new();
+    let gone = world.file(&world.root, "gone.txt", b"gone");
+    let a = device(&world);
+    fetch_all(&a, &["gone.txt"]);
+    let mut wb = wb();
+    let _ = settle(&a, &mut wb);
+    let inode = fs::metadata(a.path("gone.txt")).expect("meta").ino();
+
+    fs::remove_file(a.path("gone.txt")).expect("the person deletes");
+    let reused = (0..2000).any(|i| {
+        let path = a.path(&format!("scratch{i}~"));
+        fs::write(&path, b"gone").expect("write");
+        fs::metadata(&path).expect("meta").ino() == inode
+    });
+    if !reused {
+        eprintln!("this filesystem did not hand inode {inode} out again: nothing to show");
+        return;
+    }
+    for _ in 0..3 {
+        let _ = settle(&a, &mut wb);
+    }
+    assert!(
+        deleted(&world, &gone),
+        "a new file under an old inode holds nothing"
+    );
+}
+
+/// The read below an excluded folder holds few directories open however
+/// wide the folder is: 1500 packages under a descriptor limit far below
+/// that hold no delete. nextest runs each test in its own process, so the
+/// limit is this test's alone.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_wide_excluded_folder_under_a_low_descriptor_limit_holds_no_delete() {
+    use rustix::process::{getrlimit, setrlimit, Resource, Rlimit};
+    let world = World::new();
+    let gone = world.file(&world.root, "gone.txt", b"gone");
+    let a = device(&world);
+    fetch_all(&a, &["gone.txt"]);
+    let mut wb = wb();
+    let _ = settle(&a, &mut wb);
+    for package in 0..1500 {
+        let dir = a.path(&format!("node_modules/p{package}"));
+        fs::create_dir_all(&dir).expect("package");
+        fs::write(dir.join("index.js"), b"x").expect("file");
+    }
+    let _ = settle(&a, &mut wb);
+    let open = fs::read_dir("/proc/self/fd").expect("fds").count();
+    let limit = u64::try_from(open + 256).expect("limit");
+    setrlimit(
+        Resource::Nofile,
+        Rlimit {
+            current: Some(limit),
+            maximum: getrlimit(Resource::Nofile).maximum,
+        },
+    )
+    .expect("lower the limit");
+
+    fs::remove_file(a.path("gone.txt")).expect("the person deletes");
+    for _ in 0..3 {
+        let _ = settle(&a, &mut wb);
+    }
+    assert!(
+        deleted(&world, &gone),
+        "the read below node_modules finished"
+    );
+}

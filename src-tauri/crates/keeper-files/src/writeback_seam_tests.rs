@@ -346,3 +346,29 @@ fn a_fetch_whose_folder_is_chosen_again_after_it_read_the_binding_records_nothin
     );
     assert!(world.live(&a) && world.live(&b));
 }
+
+/// A file moved below an excluded folder is found there once; every later
+/// pass looks where it was found, not through the whole folder again.
+#[test]
+fn a_file_kept_below_an_excluded_folder_is_not_searched_for_every_pass() {
+    let world = World::new();
+    let folder = TempDir::new().expect("folder");
+    let dev = device(&world, folder.path());
+    let (a, _) = two_files(&world, &dev);
+    let package = folder.path().join("node_modules/pkg");
+    fs::create_dir_all(&package).expect("package");
+    for other in 0..50 {
+        fs::write(package.join(format!("o{other}.js")), b"o").expect("other");
+    }
+    fs::rename(folder.path().join("a.txt"), package.join("a.txt")).expect("move in");
+    let mut wb = wb();
+    for _ in 0..4 {
+        let _ = dev.files.write_back(&mut wb).expect("pass");
+    }
+    assert!(world.live(&a), "kept below node_modules");
+    assert_eq!(
+        dev.files.seam.reads.load(Ordering::SeqCst),
+        1,
+        "node_modules was read on the first pass only"
+    );
+}

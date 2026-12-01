@@ -43,6 +43,23 @@ pub(crate) struct Item {
     pub(crate) kind: ItemKind,
     /// A regular file's identity when it was listed.
     pub(crate) sample: Option<FileSample>,
+    /// The device it is on, and its inode there.
+    pub(crate) dev: u64,
+    pub(crate) ino: u64,
+    /// Its status change time (ns since the epoch).
+    pub(crate) ctime_ns: i128,
+}
+
+/// A folder keeper may not list, as its parent lists it: which folder it
+/// is, when a name was last put into it or taken out of it, and whether
+/// this user may put a name into it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FolderStamp {
+    pub(crate) dev: u64,
+    pub(crate) ino: u64,
+    pub(crate) ctime_ns: i128,
+    /// This user may write and search it: a file can be moved into it.
+    pub(crate) writable: bool,
 }
 
 /// What the folder's own marker says.
@@ -210,12 +227,10 @@ impl DirHandle {
             }
             match statat(&self.fd, name, AtFlags::SYMLINK_NOFOLLOW) {
                 Ok(stat) => {
-                    let (kind, sample) = of_stat(&stat);
-                    items.push(Item {
-                        name: OsStr::from_bytes(name.to_bytes()).to_os_string(),
-                        kind,
-                        sample,
-                    });
+                    items.push(item_of(
+                        OsStr::from_bytes(name.to_bytes()).to_os_string(),
+                        &stat,
+                    ));
                 }
                 Err(_) => incomplete = true,
             }
@@ -223,12 +238,60 @@ impl DirHandle {
         Ok((items, incomplete))
     }
 
-    /// The identity of the regular file `name` in this directory, stat'ed
-    /// without following a link; `None` when it is anything else.
-    pub(crate) fn sample(&self, name: &OsStr) -> io::Result<Option<FileSample>> {
+    /// The device and identity of the regular file `name` in this
+    /// directory, stat'ed without following a link; `None` when it is
+    /// anything else.
+    pub(crate) fn file(&self, name: &OsStr) -> io::Result<Option<(u64, FileSample)>> {
         use rustix::fs::{statat, AtFlags};
         let stat = statat(&self.fd, name, AtFlags::SYMLINK_NOFOLLOW)?;
-        Ok(of_stat(&stat).1)
+        let item = item_of(OsString::new(), &stat);
+        Ok(item.sample.map(|sample| (item.dev, sample)))
+    }
+
+    /// Whether this user is refused listing the directory `name` here
+    /// (read and search, by the effective ids): the system's own folders
+    /// at a volume's root are. Any other failure is not a refusal.
+    pub(crate) fn listing_denied(&self, name: &OsStr) -> bool {
+        use rustix::fs::{accessat, Access, AtFlags};
+        use rustix::io::Errno;
+        matches!(
+            accessat(
+                &self.fd,
+                name,
+                Access::READ_OK | Access::EXEC_OK,
+                AtFlags::EACCESS
+            ),
+            Err(Errno::ACCESS | Errno::PERM)
+        )
+    }
+
+    /// The directory `name` here as its stamp; `None` when it is not one.
+    pub(crate) fn stamp(&self, name: &OsStr) -> io::Result<Option<FolderStamp>> {
+        use rustix::fs::{accessat, statat, Access, AtFlags};
+        let stat = statat(&self.fd, name, AtFlags::SYMLINK_NOFOLLOW)?;
+        let item = item_of(OsString::new(), &stat);
+        if item.kind != ItemKind::Dir {
+            return Ok(None);
+        }
+        let writable = accessat(
+            &self.fd,
+            name,
+            Access::WRITE_OK | Access::EXEC_OK,
+            AtFlags::EACCESS,
+        )
+        .is_ok();
+        Ok(Some(FolderStamp {
+            dev: item.dev,
+            ino: item.ino,
+            ctime_ns: item.ctime_ns,
+            writable,
+        }))
+    }
+
+    /// This directory's device and inode.
+    pub(crate) fn id(&self) -> io::Result<(u64, u64)> {
+        let item = item_of(OsString::new(), &rustix::fs::fstat(&self.fd)?);
+        Ok((item.dev, item.ino))
     }
 
     /// The marker `name`, read through this directory's handle.
@@ -250,11 +313,12 @@ impl DirHandle {
     }
 }
 
-/// The kind and, for a regular file, the identity `stat` describes. The
-/// field widths of `struct stat` differ by platform, hence the conversions.
+/// The entry `name` as `stat` describes it: its kind, a regular file's
+/// identity, its device and inode. The field widths of `struct stat`
+/// differ by platform, hence the conversions.
 #[cfg(unix)]
 #[allow(clippy::useless_conversion)]
-fn of_stat(stat: &rustix::fs::Stat) -> (ItemKind, Option<FileSample>) {
+fn item_of(name: OsString, stat: &rustix::fs::Stat) -> Item {
     use rustix::fs::FileType;
     const NANOS_PER_SEC: i128 = 1_000_000_000;
     let kind = match FileType::from_raw_mode(stat.st_mode) {
@@ -263,13 +327,21 @@ fn of_stat(stat: &rustix::fs::Stat) -> (ItemKind, Option<FileSample>) {
         FileType::Symlink => ItemKind::Symlink,
         _ => ItemKind::Other,
     };
+    let ctime_ns = i128::from(stat.st_ctime) * NANOS_PER_SEC + i128::from(stat.st_ctime_nsec);
     let sample = (kind == ItemKind::File).then(|| FileSample {
         size: u64::try_from(stat.st_size).unwrap_or_default(),
         mtime_ns: i128::from(stat.st_mtime) * NANOS_PER_SEC + i128::from(stat.st_mtime_nsec),
-        ctime_ns: i128::from(stat.st_ctime) * NANOS_PER_SEC + i128::from(stat.st_ctime_nsec),
+        ctime_ns,
         inode: u64::from(stat.st_ino),
     });
-    (kind, sample)
+    Item {
+        name,
+        kind,
+        sample,
+        dev: u64::try_from(stat.st_dev).unwrap_or_default(),
+        ino: u64::from(stat.st_ino),
+        ctime_ns,
+    }
 }
 
 #[cfg(not(unix))]
@@ -321,16 +393,46 @@ impl DirHandle {
                 name: entry.file_name(),
                 kind,
                 sample: (kind == ItemKind::File).then(|| FileSample::from_metadata(&meta)),
+                dev: 0,
+                ino: 0,
+                ctime_ns: changed_ns(&meta),
             });
         }
         Ok((items, incomplete))
     }
 
-    /// The identity of the regular file `name` in this directory, never
-    /// through a symlink; `None` when it is anything else.
-    pub(crate) fn sample(&self, name: &OsStr) -> io::Result<Option<FileSample>> {
+    /// The device and identity of the regular file `name` in this
+    /// directory, never through a symlink; `None` when it is anything else.
+    /// Without device numbers every file is on device 0.
+    pub(crate) fn file(&self, name: &OsStr) -> io::Result<Option<(u64, FileSample)>> {
         let meta = std::fs::symlink_metadata(self.path.join(name))?;
-        Ok(meta.is_file().then(|| FileSample::from_metadata(&meta)))
+        Ok(meta
+            .is_file()
+            .then(|| (0, FileSample::from_metadata(&meta))))
+    }
+
+    /// Whether this user is refused listing the directory `name` here.
+    pub(crate) fn listing_denied(&self, name: &OsStr) -> bool {
+        matches!(
+            std::fs::read_dir(self.path.join(name)),
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied
+        )
+    }
+
+    /// The directory `name` here as its stamp; `None` when it is not one.
+    pub(crate) fn stamp(&self, name: &OsStr) -> io::Result<Option<FolderStamp>> {
+        let meta = std::fs::symlink_metadata(self.path.join(name))?;
+        Ok(meta.is_dir().then(|| FolderStamp {
+            dev: 0,
+            ino: 0,
+            ctime_ns: changed_ns(&meta),
+            writable: !meta.permissions().readonly(),
+        }))
+    }
+
+    /// This directory's device and inode: unknown here, so always the same.
+    pub(crate) fn id(&self) -> io::Result<(u64, u64)> {
+        Ok((0, 0))
     }
 
     /// The marker `name` in this folder.
@@ -349,6 +451,18 @@ impl DirHandle {
     }
 }
 
+/// When `meta`'s entry last changed (ns since the epoch), where the
+/// platform keeps no status change time.
+#[cfg(not(unix))]
+fn changed_ns(meta: &std::fs::Metadata) -> i128 {
+    meta.modified()
+        .ok()
+        .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |since| {
+            i128::try_from(since.as_nanos()).unwrap_or(i128::MAX)
+        })
+}
+
 impl DirHandle {
     /// The path this directory was opened at.
     pub(crate) fn path(&self) -> &Path {
@@ -362,6 +476,156 @@ impl DirHandle {
             fd: self.fd.try_clone()?,
             path: self.path.clone(),
         })
+    }
+}
+
+/// The most directories a [`Descent`] holds open at once.
+pub(crate) const HANDLE_BUDGET: usize = 32;
+
+/// A depth-first descent below one directory that holds at most
+/// [`HANDLE_BUDGET`] of them open, however wide or deep the tree is. The
+/// directories queued below the current one wait as names and are opened
+/// one at a time when the descent reaches them; one that is done is
+/// closed. Past the budget the shallowest open ones are closed and, when
+/// the descent comes back to them, opened again by name from the nearest
+/// open one above, each checked to be the directory that was listed (its
+/// device and inode).
+pub(crate) struct Descent<T> {
+    frames: Vec<Frame<T>>,
+}
+
+/// One directory on the descent's path.
+struct Frame<T> {
+    dir: Option<DirHandle>,
+    name: OsString,
+    id: (u64, u64),
+    queued: Vec<Queued<T>>,
+}
+
+/// A directory waiting below a frame.
+struct Queued<T> {
+    name: OsString,
+    id: (u64, u64),
+    tag: T,
+}
+
+fn lost() -> io::Error {
+    io::Error::other("a folder changed while it was walked")
+}
+
+impl<T> Descent<T> {
+    /// A descent whose current directory is `start`.
+    pub(crate) fn new(start: DirHandle) -> Self {
+        Self {
+            frames: vec![Frame {
+                dir: Some(start),
+                name: OsString::new(),
+                id: (0, 0),
+                queued: Vec::new(),
+            }],
+        }
+    }
+
+    /// The directory entered last; `None` once the descent is over.
+    pub(crate) fn current(&self) -> Option<&DirHandle> {
+        self.frames.last().and_then(|frame| frame.dir.as_ref())
+    }
+
+    /// Queue the directory `name` of the current one, listed with `dev`
+    /// and `ino`, to be entered later with `tag`.
+    pub(crate) fn queue(&mut self, name: OsString, dev: u64, ino: u64, tag: T) {
+        if let Some(frame) = self.frames.last_mut() {
+            frame.queued.push(Queued {
+                name,
+                id: (dev, ino),
+                tag,
+            });
+        }
+    }
+
+    /// Enter the next queued directory, deepest first: its name, its tag,
+    /// and whether it was opened. When it was not, the current directory
+    /// is the one it is in.
+    pub(crate) fn next(&mut self) -> Option<(OsString, T, io::Result<()>)> {
+        loop {
+            let depth = self.frames.len().checked_sub(1)?;
+            let Some(queued) = self.frames.get_mut(depth)?.queued.pop() else {
+                self.frames.pop();
+                continue;
+            };
+            let opened = self.reopen(depth).and_then(|()| {
+                self.frames
+                    .get(depth)
+                    .and_then(|frame| frame.dir.as_ref())
+                    .ok_or_else(lost)?
+                    .child(&queued.name)
+            });
+            return Some(match opened {
+                Ok(dir) => {
+                    self.make_room();
+                    self.frames.push(Frame {
+                        dir: Some(dir),
+                        name: queued.name.clone(),
+                        id: queued.id,
+                        queued: Vec::new(),
+                    });
+                    (queued.name, queued.tag, Ok(()))
+                }
+                Err(error) => (queued.name, queued.tag, Err(error)),
+            });
+        }
+    }
+
+    /// Open the frame at `index` again when the budget closed it.
+    fn reopen(&mut self, index: usize) -> io::Result<()> {
+        let open = |frame: Option<&Frame<T>>| frame.is_some_and(|frame| frame.dir.is_some());
+        if open(self.frames.get(index)) {
+            return Ok(());
+        }
+        let from = (0..index)
+            .rev()
+            .find(|&at| open(self.frames.get(at)))
+            .ok_or_else(lost)?;
+        let mut dir: Option<DirHandle> = None;
+        for step in from + 1..=index {
+            let frame = self.frames.get(step).ok_or_else(lost)?;
+            let parent = match &dir {
+                Some(dir) => dir,
+                None => self
+                    .frames
+                    .get(from)
+                    .and_then(|frame| frame.dir.as_ref())
+                    .ok_or_else(lost)?,
+            };
+            let child = parent.child(&frame.name)?;
+            if child.id()? != frame.id {
+                return Err(lost());
+            }
+            dir = Some(child);
+        }
+        self.make_room();
+        if let Some(frame) = self.frames.get_mut(index) {
+            frame.dir = dir;
+        }
+        Ok(())
+    }
+
+    /// Close the shallowest open directories (never the first) until one
+    /// more fits the budget.
+    fn make_room(&mut self) {
+        let mut open = self
+            .frames
+            .iter()
+            .filter(|frame| frame.dir.is_some())
+            .count();
+        for frame in self.frames.iter_mut().skip(1) {
+            if open < HANDLE_BUDGET {
+                break;
+            }
+            if frame.dir.take().is_some() {
+                open -= 1;
+            }
+        }
     }
 }
 
