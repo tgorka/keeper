@@ -11,7 +11,7 @@ use clap::parser::ValueSource;
 use clap::ArgMatches;
 use keeper_runtime_api::Kind;
 use keeper_wire_api::client::{CallOptions, Client};
-use keeper_wire_api::{sentence, Code, Describe, DescribeOutput, Detail, Door, WireError};
+use keeper_wire_api::{Code, Describe, DescribeOutput, Detail, Door, WireError};
 use serde_json::{json, Map, Value};
 
 use crate::grammar::{self, Verb};
@@ -32,15 +32,14 @@ pub fn unlisted_sentence(effect: &str) -> &'static str {
     }
 }
 
-/// The exit code a wire error earns (MA/AD-7 *exit codes*).
+/// The exit code a wire error earns (MA/AD-7 *exit codes*): decided on the
+/// code and keeper's `reason`, never on the sentence.
 #[must_use]
 pub fn exit_for(error: &WireError) -> u8 {
     match error.code {
         Code::NotFound | Code::InvalidArgument => EXIT_CONFIG,
         Code::Refused => EXIT_PREREQUISITE,
-        Code::Cancelled if error.message == sentence(Code::Cancelled, "not_started") => {
-            EXIT_DEFERRED
-        }
+        Code::Cancelled if error.reason.as_deref() == Some("not_started") => EXIT_DEFERRED,
         Code::Unavailable
         | Code::Conflict
         | Code::DeadlineExceeded
@@ -310,5 +309,28 @@ async fn follow(client: Box<Client>, verb: &Verb, input: Value, printer: &Printe
                 return fail(printer, &error, &detail);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Exit 4 follows keeper's `reason`, not its sentence: a reworded
+    /// sentence keeps 4, and a call cancelled once started stays 1 even if
+    /// its message read like "nothing was done".
+    #[test]
+    fn deferred_is_decided_on_the_reason_not_the_sentence() {
+        let mut reworded = WireError::fixed(Code::Cancelled, "not_started");
+        reworded.message = "stopped before it ran".to_owned();
+        assert_eq!(exit_for(&reworded), EXIT_DEFERRED);
+
+        let mut started = WireError::fixed(Code::Cancelled, "started");
+        started.message = keeper_wire_api::sentence(Code::Cancelled, "not_started").to_owned();
+        assert_eq!(exit_for(&started), EXIT_FAILURE);
+
+        let unnamed = WireError::fixed(Code::Cancelled, "a module's own words");
+        assert_eq!(unnamed.reason, None);
+        assert_eq!(exit_for(&unnamed), EXIT_FAILURE);
     }
 }

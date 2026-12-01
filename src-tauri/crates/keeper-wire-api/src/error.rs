@@ -9,7 +9,13 @@ use crate::{Code, WireError};
 /// kind gets the code's own sentence; nothing of `kind` is ever returned.
 #[must_use]
 pub fn sentence(code: Code, kind: &str) -> &'static str {
-    match (code, kind) {
+    specific(code, kind).unwrap_or_else(|| general(code))
+}
+
+/// The sentence of a kind keeper names on the wire, or `None` for a kind it
+/// does not (whose text stays the module's own and is never sent).
+fn specific(code: Code, kind: &str) -> Option<&'static str> {
+    Some(match (code, kind) {
         (Code::Refused, "writes_refused") => "this device's wire does not accept changes",
         (Code::Refused, "no_proposal_form") => "this change cannot be made as a proposal",
         (Code::Refused, "serve_no_proposals") => {
@@ -47,20 +53,27 @@ pub fn sentence(code: Code, kind: &str) -> &'static str {
         (Code::DeadlineExceeded, "started") => {
             "the deadline passed; the command runs to its end; ask again with its id"
         }
-        (Code::NotFound, _) => "no such operation, domain or entity",
-        (Code::InvalidArgument, _) => "the input or the frame is not valid",
-        (Code::Refused, _) => "this device's settings refuse it",
-        (Code::Unavailable, _) => "not available now",
-        (Code::Conflict, _) => "a precondition moved",
-        (Code::DeadlineExceeded, _) => "the deadline passed",
-        (Code::Cancelled, _) => "cancelled",
-        (Code::ResourceExhausted, _) => "too many calls in flight",
-        (Code::Internal, _) => "keeper failed",
+        _ => return None,
+    })
+}
+
+fn general(code: Code) -> &'static str {
+    match code {
+        Code::NotFound => "no such operation, domain or entity",
+        Code::InvalidArgument => "the input or the frame is not valid",
+        Code::Refused => "this device's settings refuse it",
+        Code::Unavailable => "not available now",
+        Code::Conflict => "a precondition moved",
+        Code::DeadlineExceeded => "the deadline passed",
+        Code::Cancelled => "cancelled",
+        Code::ResourceExhausted => "too many calls in flight",
+        Code::Internal => "keeper failed",
     }
 }
 
 impl WireError {
-    /// An error with keeper's fixed sentence for `code` and `kind`.
+    /// An error with keeper's fixed sentence for `code` and `kind`; `reason`
+    /// carries `kind` only when it is one of keeper's named kinds.
     #[must_use]
     pub fn fixed(code: Code, kind: &str) -> Self {
         Self {
@@ -72,6 +85,7 @@ impl WireError {
             ),
             field: None,
             request_id: None,
+            reason: specific(code, kind).map(|_| kind.to_owned()),
         }
     }
 
