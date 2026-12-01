@@ -502,31 +502,48 @@ fn transfer(args: &Args, token: &str) -> Result<Option<Arc<dyn ScopedFileTransfe
     Ok(Some(Arc::new(transfer)))
 }
 
-/// Wait at most `limit` for the replica's first round, then pull what the
-/// head names: each drive subscribed, then one more round.
+/// How often `settle` looks at the replica while it waits.
+const SETTLE_POLL: Duration = Duration::from_millis(20);
+
+/// Wait at most `limit` for the replica's first round, then for every drive
+/// the head names: each subscribed, then waited for until its rows have
+/// arrived or the server revoked it ([`Files::drives_pending`]) — not for
+/// the next round alone, which may pull one drive while another waits (the
+/// reserved `.keeper-logs` sorts, and is pulled, before `main`).
 fn settle(source: &Source, files: &Files, limit: Duration) {
     let started = Instant::now();
-    let round = |since: u64| {
+    // Until `done`, the link ends, or `limit` passes.
+    let wait = |done: &dyn Fn(u64) -> bool| {
         source.replica.sync_now();
-        while started.elapsed() < limit {
+        loop {
             let state = source.replica.state();
             if matches!(
                 state.link,
                 LinkState::Refused | LinkState::Closed | LinkState::Offline
-            ) || (matches!(state.link, LinkState::Connected) && state.rows != since)
+            ) || (matches!(state.link, LinkState::Connected) && done(state.rows))
             {
                 return;
             }
-            std::thread::sleep(Duration::from_millis(100));
+            let Some(left) = limit.checked_sub(started.elapsed()) else {
+                return;
+            };
+            std::thread::sleep(left.min(SETTLE_POLL));
         }
     };
-    round(source.replica.state().rows);
-    if matches!(source.replica.state().link, LinkState::Connected) {
-        let before = source.replica.state().rows;
-        if files.subscribe_drives().is_ok() {
-            round(before);
-        }
+    let before = source.replica.state().rows;
+    wait(&|rows| rows != before);
+    if !matches!(source.replica.state().link, LinkState::Connected) {
+        return;
     }
+    let Ok(drives) = files.subscribe_drives() else {
+        return;
+    };
+    // A drive list that cannot be read is not waited for.
+    wait(&|_| {
+        files
+            .drives_pending(&drives)
+            .map_or(true, |pending| pending.is_empty())
+    });
 }
 
 fn put_answer(report: &PutReport) -> Value {

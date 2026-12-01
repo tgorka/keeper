@@ -56,7 +56,7 @@ use std::time::Duration;
 use keeper_files_api::refusal::Code;
 use keeper_files_api::DomainRef;
 use keeper_ports::transfer::ScopedFileTransfer;
-use keeper_ports::{ReplicaError, Source, Unit};
+use keeper_ports::{ReplicaError, Source, Unit, WindowBase};
 use serde_json::Value;
 
 pub use fetch::Fetched;
@@ -272,16 +272,47 @@ impl Files {
     }
 
     /// Subscribe each drive the head names (its `files_drive` value); the
-    /// drives.
+    /// drives. Each is also held in the `files_drive` window, whose state
+    /// tells when the drives have arrived ([`Files::drives_pending`]); the
+    /// subscription keeps a drive's rows when a later head no longer names
+    /// it, as before.
     pub fn subscribe_drives(&self) -> Result<Vec<keeper_files_api::view::DriveVm>, FilesError> {
         let drives = self.drives()?;
-        for drive in &drives {
-            self.source.replica.subscribe(Unit::of(
-                DRIVE_VARIABLE,
-                &keeper_files_api::ids::drive_key(&self.at.domain, &drive.name),
-            ))?;
+        let keys: Vec<String> = drives
+            .iter()
+            .map(|drive| keeper_files_api::ids::drive_key(&self.at.domain, &drive.name))
+            .collect();
+        for key in &keys {
+            self.source
+                .replica
+                .subscribe(Unit::of(DRIVE_VARIABLE, key))?;
         }
+        self.source
+            .replica
+            .set_window(&WindowBase::along(DRIVE_VARIABLE), &keys)?;
         Ok(drives)
+    }
+
+    /// The names of `drives` (as [`Files::subscribe_drives`] answered them)
+    /// whose rows have not arrived: not held yet, or their first pull not
+    /// done. A drive whose unit the server revoked never arrives and is not
+    /// named.
+    pub fn drives_pending(
+        &self,
+        drives: &[keeper_files_api::view::DriveVm],
+    ) -> Result<Vec<String>, FilesError> {
+        let base = WindowBase::along(DRIVE_VARIABLE);
+        let state = self.source.replica.window_state(&base)?;
+        let revoked = self.source.replica.revoked_units(&base)?;
+        Ok(drives
+            .iter()
+            .filter(|drive| {
+                let key = keeper_files_api::ids::drive_key(&self.at.domain, &drive.name);
+                !revoked.contains(&key)
+                    && (!state.units.contains(&key) || state.pending.contains(&key))
+            })
+            .map(|drive| drive.name.clone())
+            .collect())
     }
 
     fn client_scope(&self) -> String {
