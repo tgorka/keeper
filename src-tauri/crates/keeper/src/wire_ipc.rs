@@ -54,7 +54,7 @@ mod linked {
 
     use keeper_core::platform::Platform as _;
     use keeper_core::vm::{IpcError, IpcErrorCode};
-    use keeper_graph::wire_list::{decide_input, wire_proposals};
+    use keeper_graph::wire_list::{decide_input, decision_vm, wire_proposals};
     use keeper_graph_api::{WireDecisionVm, WireProposalsVm, WireReachVm, WireSettingsVm};
     use keeper_runtime::system_now_ms;
     use keeper_runtime_api::{WireHost as _, WriteMode};
@@ -222,35 +222,6 @@ mod linked {
         // its `decide` witness, never the wire (A-18).
         let answer = composed.local.call("graph.decide", input).await;
         Ok(decision_vm(&answer))
-    }
-
-    /// keeper-hq's answer to a decision, as the list shows it.
-    fn decision_vm(answer: &keeper_runtime_api::Reply) -> WireDecisionVm {
-        const REFUSED: &str =
-            "keeper-hq refused it: the proposal moved or expired; nothing was applied";
-        match answer {
-            Ok(document) => {
-                let outcome = document
-                    .pointer("/outcome/outcome")
-                    .and_then(|v| v.as_str());
-                match outcome {
-                    Some("accepted") | Some("proposed") => WireDecisionVm {
-                        ok: true,
-                        sentence: None,
-                    },
-                    _ => WireDecisionVm {
-                        ok: false,
-                        sentence: Some(REFUSED.to_owned()),
-                    },
-                }
-            }
-            Err(_) => WireDecisionVm {
-                ok: false,
-                sentence: Some(
-                    "keeper could not reach the agents server; nothing was applied".to_owned(),
-                ),
-            },
-        }
     }
 }
 

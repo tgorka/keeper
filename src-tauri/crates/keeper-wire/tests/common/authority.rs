@@ -305,11 +305,15 @@ pub struct TestHost {
     /// How many times the eligibility rule was asked.
     pub eligible_calls: AtomicUsize,
     pub clock: AtomicU64,
+    /// What is open besides what this host recorded, as a test sets it.
     pub open: Mutex<OpenProposals>,
     pub proposals: Mutex<Vec<Recorded>>,
-    /// While set, a recorded proposal counts as open, as the device-local
-    /// record makes it: `open` grows by one and by its change's bytes.
+    /// While set, a recorded proposal counts as open until its expiry, as
+    /// the device-local record makes it: `open_proposals(now)` adds one, and
+    /// its change's bytes, for each one whose expiry is after `now`.
     pub records_open: AtomicBool,
+    /// The recorded proposals that count as open: `(expires_at_ms, bytes)`.
+    pub recorded_open: Mutex<Vec<(Option<u64>, u64)>>,
 }
 
 impl TestHost {
@@ -337,6 +341,7 @@ impl TestHost {
             open: Mutex::new(OpenProposals::default()),
             proposals: Mutex::new(Vec::new()),
             records_open: AtomicBool::new(false),
+            recorded_open: Mutex::new(Vec::new()),
         })
     }
 
@@ -377,14 +382,22 @@ impl WireHost for TestHost {
     fn now_ms(&self) -> u64 {
         self.clock.load(Ordering::SeqCst)
     }
-    fn open_proposals(&self, _: u64) -> OpenProposals {
-        *self.open.lock().unwrap()
+    fn open_proposals(&self, now_ms: u64) -> OpenProposals {
+        let mut open = *self.open.lock().unwrap();
+        for (expires, bytes) in self.recorded_open.lock().unwrap().iter() {
+            if expires.is_none_or(|at| at > now_ms) {
+                open.count += 1;
+                open.bytes += bytes;
+            }
+        }
+        open
     }
     fn proposed(&self, made: &ProposalMade<'_>) -> Result<(), OpError> {
         if self.records_open.load(Ordering::SeqCst) {
-            let mut open = self.open.lock().unwrap();
-            open.count += 1;
-            open.bytes += made.change_bytes;
+            self.recorded_open
+                .lock()
+                .unwrap()
+                .push((made.expires_at_ms, made.change_bytes));
         }
         self.proposals.lock().unwrap().push((
             made.requested.to_owned(),
@@ -425,6 +438,12 @@ impl Served {
 /// Serve the fixture under `host`. Must run inside a tokio runtime.
 #[must_use]
 pub fn serve(host: Arc<TestHost>) -> Served {
+    serve_with_hooks(host, Hooks::default())
+}
+
+/// [`serve`] with the server's test hooks (the start gate).
+#[must_use]
+pub fn serve_with_hooks(host: Arc<TestHost>, hooks: Hooks) -> Served {
     let recorder = Arc::new(Recorder::default());
     let info = AppInfo {
         version: "0.0.0".into(),
@@ -449,7 +468,7 @@ pub fn serve(host: Arc<TestHost>) -> Served {
         Arc::clone(&lock),
         Arc::new(runtime.wire_dispatcher(Arc::clone(&host) as Arc<dyn WireHost>)),
         limits(),
-        Hooks::default(),
+        hooks,
     )
     .unwrap();
     Served {

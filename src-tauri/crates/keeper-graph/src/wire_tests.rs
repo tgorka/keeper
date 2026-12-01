@@ -1,4 +1,4 @@
-//! 123.4: eligibility (AC11), the device-local record and its caps' count (AC5, AC6), the reviewer-role refusal (A-21 c), and the list's view model and decide input (AC12), over real replicas and a scripted server port.
+//! 123.4: eligibility (AC11), the device-local record and its caps' count (AC5, AC6), the reviewer-role refusal (A-21 c), and the list's view model, decide input and decision answer (AC4, AC12), over real replicas and a scripted server port.
 
 #![allow(clippy::unwrap_used)]
 
@@ -18,13 +18,20 @@ use keeper_runtime_api::{
 use serde_json::{json, Map, Value};
 use tempfile::tempdir;
 
+use crate::client::GraphClientError;
+use crate::module::outcome_answer;
+use crate::outcome::{GraphOutcome, PendingCause};
 use crate::protocol::tag::normalise;
+use crate::protocol::wire::ProposalRow;
 use crate::protocol::{change, proposal};
 use crate::wire_host::{
     eligibility, read_record, record_path, revision_status, GraphWireHost, HeldDomain, Ineligible,
     WireProposalRecord,
 };
-use crate::wire_list::{decide_input, wire_proposals};
+use crate::wire_list::{
+    decide_input, decision_vm, status_of, wire_proposals, DECISION_PENDING, DECISION_REFUSED,
+    DECISION_UNREACHED,
+};
 
 use scripted::Scripted;
 
@@ -963,4 +970,376 @@ fn the_replica_tells_the_gate_what_never_lands_directly() {
     assert_eq!(gate(update_edge(UNKNOWN)), propose("unknown_edge"));
     assert_eq!(gate(update_node(N1)), Gate::Pass);
     assert_eq!(gate(update_edge(E2)), Gate::Pass);
+}
+
+fn made<'a>(
+    domain: &'a DomainRef,
+    door: Door,
+    at_ms: u64,
+    gated: bool,
+    answer: &'a Value,
+) -> ProposalMade<'a> {
+    ProposalMade {
+        requested: "graph.apply",
+        operation: "graph.propose",
+        domain,
+        door,
+        at_ms,
+        expires_at_ms: Some(5000),
+        change_bytes: 64,
+        gated,
+        answer,
+    }
+}
+
+/// AC4 and AC12 (M-5, M-7): each entry carries the domain and server it
+/// was made in, the time the wire made it, the door the caller declared and
+/// whether `apply` made it a proposal, as the record says.
+#[test]
+fn each_entry_says_where_when_through_which_door_and_why_it_is_a_proposal() {
+    let dir = tempdir().unwrap();
+    let (tg, tg_scripted) = open(dir.path(), "tgdrive", "ana");
+    let (neura, neura_scripted) = open(dir.path(), "neuradrive", "ana");
+    for (src, scripted, db) in [
+        (&tg, &tg_scripted, "tgdrive"),
+        (&neura, &neura_scripted, "neuradrive"),
+    ] {
+        scripted.set_granted(&[db]);
+        actors(src, &[("ana", "person")]);
+    }
+    let (tg_ref, neura_ref) = (domain_ref("tgdrive"), domain_ref("neuradrive"));
+    let wire_host = host(
+        dir.path(),
+        vec![(tg_ref.clone(), tg), (neura_ref.clone(), neura)],
+        Arc::new(AtomicU64::new(10)),
+    );
+    let first = proposed_answer(P1, "1", &"a".repeat(64));
+    let second = proposed_answer(P2, "1", &"b".repeat(64));
+    wire_host
+        .proposed(&made(&tg_ref, Door::Mcp, 3, true, &first))
+        .unwrap();
+    wire_host
+        .proposed(&made(&neura_ref, Door::Cli, 7, false, &second))
+        .unwrap();
+
+    let ch = sample_change();
+    tg_scripted.set_answer(
+        &format!("graph.proposal:{P1}"),
+        vec![remote_proposal_row(P1, "open", 5000, &ch)],
+    );
+    neura_scripted.set_answer(
+        &format!("graph.proposal:{P2}"),
+        vec![remote_proposal_row(P2, "open", 5000, &ch)],
+    );
+
+    let vm = wire_proposals(&wire_host, 10);
+    let seen: Vec<(&str, &str, &str, u64, &str, bool, &str)> = vm
+        .entries
+        .iter()
+        .map(|e| {
+            (
+                e.proposal_id.as_str(),
+                e.server.as_str(),
+                e.domain.as_str(),
+                e.made_at_ms,
+                e.door.as_str(),
+                e.gated,
+                e.revision.as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        seen,
+        vec![
+            (P2, SERVER, "neuradrive", 7, "cli", false, "1"),
+            (P1, SERVER, "tgdrive", 3, "mcp", true, "1"),
+        ]
+    );
+    assert!(vm
+        .entries
+        .iter()
+        .all(|e| e.status == WireProposalStatus::Open));
+    assert!(vm.entries.iter().all(|e| e.expires_at_ms == Some(5000)));
+}
+
+/// M-2 (AC12, DR-12): a body edit sent under `propose` names its content by
+/// the owner node's title and can be approved with the digest of what was
+/// rendered; a content id this device cannot read stays unresolved.
+#[test]
+fn an_update_content_proposal_is_rendered_and_approvable() {
+    const C1: &str = "01JF0000000000000000000005";
+    let dir = tempdir().unwrap();
+    let (src, scripted) = open(dir.path(), "tgdrive", "ana");
+    scripted.set_granted(&["tgdrive"]);
+    actors(&src, &[("ana", "person")]);
+    let domain = domain_ref("tgdrive");
+    let wire_host = host(
+        dir.path(),
+        vec![(domain.clone(), src)],
+        Arc::new(AtomicU64::new(10)),
+    );
+    let answer = proposed_answer(P1, "1", &"a".repeat(64));
+    wire_host
+        .proposed(&made(&domain, Door::Cli, 1, false, &answer))
+        .unwrap();
+
+    let body = json!({"inline_text": "the new body"});
+    let ch = json!({"ops": [{
+        "op": "update_content",
+        "id": C1,
+        "owner_node_id": N1,
+        "expected_revision": "1",
+        "body": body,
+    }]});
+    let parsed = change::parse(&ch, normalise).expect("valid change");
+    scripted.set_answer(
+        &format!("graph.proposal:{P1}"),
+        vec![remote_proposal_row(P1, "open", 5000, &ch)],
+    );
+    scripted.set_answer(
+        &format!("graph.get_node:{N1}"),
+        vec![remote_node_row(N1, "Reading list")],
+    );
+
+    let unread = wire_proposals(&wire_host, 10);
+    let entry = &unread.entries[0];
+    assert_eq!(entry.operations[0].names[0].id, C1);
+    assert_eq!(entry.operations[0].names[0].title, None);
+    assert!(!entry.approvable);
+    assert!(decide_input(entry, true).is_err());
+
+    scripted.set_answer(
+        &format!("graph.get_content:{C1}"),
+        vec![obj(json!({
+            "id": C1,
+            "owner_node_id": N1,
+            "revision": "1",
+            "body": {"inline_text": "the old body"},
+        }))],
+    );
+    let vm = wire_proposals(&wire_host, 10);
+    let entry = &vm.entries[0];
+    assert_eq!(entry.operations.len(), 1);
+    let op = &entry.operations[0];
+    assert_eq!(op.kind, "update_content");
+    let names: Vec<(&str, Option<&str>)> = op
+        .names
+        .iter()
+        .map(|n| (n.id.as_str(), n.title.as_deref()))
+        .collect();
+    assert_eq!(
+        names,
+        vec![
+            (C1, Some("content of Reading list")),
+            (N1, Some("Reading list"))
+        ]
+    );
+    let body_text = body.to_string();
+    assert!(op
+        .values
+        .iter()
+        .any(|v| v.field == "body" && v.new == body_text));
+    assert!(entry.approvable);
+
+    let expected = proposal::Proposal::new(
+        P1.to_string(),
+        None,
+        parsed,
+        vec!["ana".to_string()],
+        Some(5000),
+    )
+    .unwrap();
+    let digest = proposal::digest("tgdrive", &expected).unwrap();
+    let approve = decide_input(entry, true).unwrap();
+    assert_eq!(approve["decision"], json!("approve"));
+    assert_eq!(approve["proposal_digest"], json!(digest));
+}
+
+fn proposal_status_row(status: &str, expires_at_ms: Option<u64>) -> ProposalRow {
+    ProposalRow {
+        id: format!("{P1}/1"),
+        proposal_id: P1.to_owned(),
+        revision: "1".to_owned(),
+        status: status.to_owned(),
+        reason: None,
+        digest: "a".repeat(64),
+        change: json!({"ops": []}),
+        reviewers: vec!["ana".to_owned()],
+        expires_at_ms,
+        proposer_actor: "ana".to_owned(),
+        created_at_ms: 1,
+        decided_at_ms: None,
+        decided_by: None,
+        decided_event_id: None,
+    }
+}
+
+/// AC12 (M-3): each revision status as the list shows it, `expired` from the
+/// clock while keeper-hq still says `open` (m2).
+#[test]
+fn the_list_shows_each_status_keeper_hq_holds() {
+    use WireProposalStatus as S;
+    let cases = [
+        ("open", Some(100), 99, S::Open),
+        ("open", None, u64::MAX, S::Open),
+        ("open", Some(100), 100, S::Expired),
+        ("approved", Some(100), 10, S::Approved),
+        ("rejected", Some(100), 10, S::Rejected),
+        ("expired", Some(100), 10, S::Expired),
+        ("superseded", Some(100), 10, S::Superseded),
+        ("withdrawn", Some(100), 10, S::Unknown),
+    ];
+    for (status, expires, now, want) in cases {
+        assert_eq!(
+            status_of(&proposal_status_row(status, expires), now),
+            want,
+            "{status} at {now}"
+        );
+    }
+}
+
+/// The `graph.decide` answer keeper's dispatcher gives for `outcome` (its
+/// stable code beside it), or for an outcome keeper could not read.
+fn decided(outcome: Result<(&GraphOutcome, Option<&str>), &GraphClientError>) -> Value {
+    json!({
+        "ok": true,
+        "request_id": "r",
+        "descriptor": "graph.decide",
+        "outcome": outcome_answer(outcome),
+        "fenced": null,
+    })
+}
+
+/// AC12 (M-3): keeper-hq's answer to a decision. Accepted is done; an answer
+/// keeper has not read yet may still land and is never shown as refused;
+/// `proposal_stale` and every coded answer are refusals; a decision that
+/// never reached keeper-hq says so.
+#[test]
+fn a_decision_is_shown_as_keeper_hq_answered() {
+    let done = |sentence: Option<&str>| keeper_graph_api::WireDecisionVm {
+        ok: true,
+        sentence: sentence.map(str::to_owned),
+    };
+    let refused = |sentence: &str| keeper_graph_api::WireDecisionVm {
+        ok: false,
+        sentence: Some(sentence.to_owned()),
+    };
+
+    let accepted = GraphOutcome::Accepted {
+        event_id: "e1".into(),
+        graph_seq: "7".into(),
+        commit_seq: Some(3),
+        detail: Map::new(),
+    };
+    assert_eq!(decision_vm(&Ok(decided(Ok((&accepted, None))))), done(None));
+
+    let stale = GraphOutcome::Rejected {
+        reason: "proposal_stale".into(),
+        detail: Map::new(),
+    };
+    assert_eq!(
+        decision_vm(&Ok(decided(Ok((&stale, Some("proposal_stale")))))),
+        refused(DECISION_REFUSED)
+    );
+
+    for pending in [
+        GraphOutcome::Pending {
+            cause: PendingCause::Unresolved,
+        },
+        GraphOutcome::Pending {
+            cause: PendingCause::Transport,
+        },
+        GraphOutcome::PendingVisibility {
+            commit_seq: Some(4),
+        },
+    ] {
+        assert_eq!(
+            decision_vm(&Ok(decided(Ok((&pending, None))))),
+            done(Some(DECISION_PENDING)),
+            "{pending:?}"
+        );
+    }
+    assert_eq!(
+        decision_vm(&Ok(decided(Err(&GraphClientError::Offline)))),
+        done(Some(DECISION_PENDING))
+    );
+
+    assert_eq!(
+        decision_vm(&Ok(decided(Ok((
+            &GraphOutcome::IdempotencyMismatch,
+            Some("idempotency_mismatch")
+        ))))),
+        refused(DECISION_REFUSED)
+    );
+    let conflict = GraphOutcome::Conflict { detail: Map::new() };
+    assert_eq!(
+        decision_vm(&Ok(decided(Ok((&conflict, Some("revision_conflict")))))),
+        refused(DECISION_REFUSED)
+    );
+    assert_eq!(
+        decision_vm(&Ok(
+            json!({"ok": false, "error": "refused", "detail": "no"})
+        )),
+        refused(DECISION_REFUSED)
+    );
+    assert_eq!(
+        decision_vm(&Err(keeper_runtime_api::OpError::new(
+            ErrorCode::Unavailable,
+            "graph",
+            "away"
+        ))),
+        refused(DECISION_UNREACHED)
+    );
+}
+
+/// AC12 (M-3): a proposal keeper still shows open, approved after keeper-hq
+/// stored it stale: the answer `proposal_stale` is a refusal, and the list
+/// then shows the revision `rejected` with no event, nothing left to
+/// decide.
+#[test]
+fn a_stale_approval_is_refused_and_leaves_the_history_unchanged() {
+    let dir = tempdir().unwrap();
+    let (src, scripted) = open(dir.path(), "tgdrive", "ana");
+    scripted.set_granted(&["tgdrive"]);
+    actors(&src, &[("ana", "person")]);
+    let domain = domain_ref("tgdrive");
+    let wire_host = host(
+        dir.path(),
+        vec![(domain.clone(), src)],
+        Arc::new(AtomicU64::new(10)),
+    );
+    let answer = proposed_answer(P1, "1", &"a".repeat(64));
+    wire_host
+        .proposed(&made(&domain, Door::Cli, 1, false, &answer))
+        .unwrap();
+    let ch = json!({"ops": [{"op": "archive_node", "id": N1, "expected_revision": "1"}]});
+    scripted.set_answer(
+        &format!("graph.proposal:{P1}"),
+        vec![remote_proposal_row(P1, "open", 5000, &ch)],
+    );
+    scripted.set_answer(
+        &format!("graph.get_node:{N1}"),
+        vec![remote_node_row(N1, "Old")],
+    );
+    let entry = wire_proposals(&wire_host, 10).entries.remove(0);
+    assert!(entry.approvable);
+    assert!(decide_input(&entry, true).is_ok());
+
+    let stale = GraphOutcome::Rejected {
+        reason: "proposal_stale".into(),
+        detail: Map::new(),
+    };
+    let shown = decision_vm(&Ok(decided(Ok((&stale, Some("proposal_stale"))))));
+    assert!(!shown.ok);
+    assert_eq!(shown.sentence.as_deref(), Some(DECISION_REFUSED));
+
+    let mut row = remote_proposal_row(P1, "rejected", 5000, &ch);
+    row.insert("reason".into(), json!("proposal_stale"));
+    row.insert("decided_at_ms".into(), json!(9));
+    scripted.set_answer(&format!("graph.proposal:{P1}"), vec![row]);
+    let after = wire_proposals(&wire_host, 10).entries.remove(0);
+    assert_eq!(after.status, WireProposalStatus::Rejected);
+    assert!(!after.approvable);
+    assert!(decide_input(&after, true).is_err());
+    assert!(decide_input(&after, false).is_err());
 }

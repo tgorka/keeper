@@ -2,10 +2,12 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 mod common;
 use common::authority::{
-    call, serve, target, Served, TestHost, ACTOR, INELIGIBLE, LISTED, NOWHERE, OTHER_SERVER,
-    SERVER, TTL_MS, UNHELD, UNLISTED,
+    call, serve, serve_with_hooks, target, Served, TestHost, ACTOR, INELIGIBLE, LISTED, NOWHERE,
+    OTHER_SERVER, SERVER, TTL_MS, UNHELD, UNLISTED,
 };
-use keeper_runtime_api::{DomainRef, Door, Listener, OpenProposals, WriteMode};
+use common::{Gate as OpenGate, Raw};
+use keeper_runtime_api::{DomainRef, Door, Listener, OpenProposals, WireHost as _, WriteMode};
+use keeper_wire::Hooks;
 use serde_json::{json, Value};
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
@@ -724,6 +726,164 @@ async fn a_command_repeated_by_call_id_runs_once() {
     assert_eq!(served.recorder.count("fx.slow"), 1);
 }
 
+/// `fx.slow` with input `{"n": 1}` under `call_id` `id`, through the CLI door.
+fn slow_call(id: &str) -> Value {
+    json!({
+        "type": "call",
+        "call_id": id,
+        "operation": "fx.slow",
+        "door": "cli",
+        "input": {"n": 1}
+    })
+}
+
+/// AC14: `req` sent again, while its one run is held, on `same` (when its
+/// connection is still open) and on a new connection, and once more after
+/// the run ended: every answer is that run's output, and the handler ran
+/// once.
+async fn sent_again_answers_the_first_outcome(served: &Served, same: Option<Raw>, req: &Value) {
+    let id = req["call_id"].as_str().unwrap();
+    let mut connections: Vec<Raw> = same.into_iter().collect();
+    connections.push(served.raw().await);
+    for raw in &mut connections {
+        raw.send(req).await;
+    }
+    assert!(
+        common::eventually(Duration::from_secs(2), || {
+            served.recorder.slow_runs.load(Ordering::SeqCst) == 1
+        })
+        .await,
+        "the command did not run"
+    );
+    served.recorder.slow_gate.open();
+    let mut outputs = Vec::new();
+    for raw in &mut connections {
+        let frame = raw.terminal(id, &mut Vec::new()).await;
+        let output = frame.get("output").cloned();
+        outputs.push(output.unwrap_or_else(|| panic!("no output: {frame}")));
+    }
+    assert_eq!(outputs[0]["ran"], "fx.slow", "{}", outputs[0]);
+    assert!(
+        outputs.iter().all(|output| output == &outputs[0]),
+        "{outputs:?}"
+    );
+
+    let mut late = served.raw().await;
+    late.send(req).await;
+    let frame = late.terminal(id, &mut Vec::new()).await;
+    assert_eq!(frame.get("output"), Some(&outputs[0]), "{frame}");
+    assert_eq!(served.recorder.slow_runs.load(Ordering::SeqCst), 1);
+    assert_eq!(served.recorder.count("fx.slow"), 1);
+}
+
+/// AC14 (M-1): a command past its deadline keeps running; sent again with
+/// the same `call_id` and input, it answers that run's outcome.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_command_past_its_deadline_sent_again_runs_once() {
+    let served = serve(TestHost::new(Listener::App, WriteMode::Apply));
+    let mut raw = served.raw().await;
+    let id = common::id();
+    let req = slow_call(&id);
+    let mut first = req.clone();
+    first["deadline_ms"] = json!(100);
+
+    raw.send(&first).await;
+    let late = raw.terminal(&id, &mut Vec::new()).await;
+    assert_eq!(late["error"]["code"], "DEADLINE_EXCEEDED", "{late}");
+    assert_eq!(served.recorder.slow_runs.load(Ordering::SeqCst), 1);
+
+    sent_again_answers_the_first_outcome(&served, Some(raw), &req).await;
+}
+
+/// AC14 (M-1): a command whose connection closed keeps running; sent again
+/// on a new connection, it answers that run's outcome.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_command_whose_connection_closed_sent_again_runs_once() {
+    let served = serve(TestHost::new(Listener::App, WriteMode::Apply));
+    let mut raw = served.raw().await;
+    let id = common::id();
+    let req = slow_call(&id);
+
+    raw.send(&req).await;
+    assert!(
+        common::eventually(Duration::from_secs(2), || {
+            served.recorder.slow_runs.load(Ordering::SeqCst) == 1
+        })
+        .await,
+        "the command did not start"
+    );
+    drop(raw);
+
+    sent_again_answers_the_first_outcome(&served, None, &req).await;
+}
+
+/// AC14 (M-1): a command cancelled before it started never ran; sent again
+/// with the same `call_id` and input, it runs once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_command_cancelled_before_it_started_sent_again_runs_once() {
+    let start = OpenGate::new();
+    let gate = start.clone();
+    let hooks = Hooks {
+        start_gate: Some(Arc::new(move || {
+            let gate = gate.clone();
+            Box::pin(async move { gate.wait().await })
+        })),
+        ..Default::default()
+    };
+    let served = serve_with_hooks(TestHost::new(Listener::App, WriteMode::Apply), hooks);
+    let mut raw = served.raw().await;
+    let id = common::id();
+    let req = slow_call(&id);
+
+    raw.send(&req).await;
+    assert!(
+        common::eventually(Duration::from_secs(2), || {
+            served.server.calls_in_flight() == 1
+        })
+        .await,
+        "the command did not take its place at the start gate"
+    );
+    raw.send(&json!({"type": "cancel", "call_id": id})).await;
+    let cancelled = raw.terminal(&id, &mut Vec::new()).await;
+    assert_eq!(cancelled["error"]["code"], "CANCELLED", "{cancelled}");
+    start.open();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(served.recorder.slow_runs.load(Ordering::SeqCst), 0);
+
+    sent_again_answers_the_first_outcome(&served, Some(raw), &req).await;
+}
+
+/// AC6 (M-4): open proposals totalling 4 MiB refuse the next one until the
+/// dispatcher's clock passes their expiry; the open set is read at that
+/// clock's time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_open_bytes_clear_when_the_clock_passes_their_expiry() {
+    let host = TestHost::new(Listener::App, WriteMode::Propose);
+    host.records_open.store(true, Ordering::SeqCst);
+    let served = serve(Arc::clone(&host));
+    let mut raw = served.raw().await;
+    let blob = "x".repeat(600 * 1024);
+    let input = |n: u32| json!({"target": target(SERVER, LISTED), "n": n, "blob": blob});
+
+    for n in 0..6 {
+        let frame = call(&mut raw, "cli", "fx.write", input(n)).await;
+        assert!(frame.get("output").is_some(), "proposal {n}: {frame}");
+    }
+    assert_eq!(host.open_proposals(host.now_ms()).count, 6);
+    let full = call(&mut raw, "cli", "fx.write", input(6)).await;
+    assert_eq!(full["error"]["message"], MSG_OPEN_CAP, "{full}");
+
+    host.advance(TTL_MS - 1);
+    let still = call(&mut raw, "cli", "fx.write", input(7)).await;
+    assert_eq!(still["error"]["message"], MSG_OPEN_CAP, "{still}");
+    assert_eq!(served.recorder.count("fx.propose"), 6);
+
+    host.advance(1);
+    let cleared = call(&mut raw, "cli", "fx.write", input(8)).await;
+    assert!(cleared.get("output").is_some(), "after expiry: {cleared}");
+    assert_eq!(served.recorder.count("fx.propose"), 7);
+}
+
 #[tokio::test]
 async fn direct_proposal_under_apply_is_recorded_and_capped() {
     let host = TestHost::new(Listener::App, WriteMode::Apply);
@@ -856,7 +1016,7 @@ async fn concurrent_proposals_never_pass_the_open_count() {
     assert_eq!(count_output(&frames), 3);
     assert_eq!(count_message(&frames, MSG_OPEN_CAP), 9);
     assert_eq!(host.proposals.lock().unwrap().len(), 3);
-    assert_eq!(host.open.lock().unwrap().count, 20);
+    assert_eq!(host.open_proposals(host.now_ms()).count, 20);
 
     let mut raw = served.raw().await;
     let next = call(
@@ -884,7 +1044,7 @@ async fn concurrent_proposals_never_pass_the_open_bytes() {
     assert_eq!(entered, 6, "handlers in flight past the open bytes");
     assert_eq!(count_output(&frames), 6);
     assert_eq!(count_message(&frames, MSG_OPEN_CAP), 4);
-    let open = *host.open.lock().unwrap();
+    let open = host.open_proposals(host.now_ms());
     assert_eq!(open.count, 6);
     assert!(open.bytes <= 4 * 1024 * 1024, "open bytes {}", open.bytes);
 }
