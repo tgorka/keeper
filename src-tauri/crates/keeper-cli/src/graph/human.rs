@@ -61,7 +61,7 @@ pub fn sentence(verb: &str, answer: &Value) -> String {
 }
 
 /// A refused or failed run: its stable code and what it said.
-fn failure(answer: &Value) -> String {
+pub(crate) fn failure(answer: &Value) -> String {
     let mut out = format!(
         "Failed: {} ({}).",
         text(&answer["error"]),

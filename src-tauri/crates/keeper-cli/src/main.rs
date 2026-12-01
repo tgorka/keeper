@@ -6,6 +6,15 @@
 //! keeper's runtime with the `app` and `graph` modules ([`compose`]) and
 //! every graph verb reaches its operation through the runtime's dispatcher.
 //!
+//! # One command line over the list (story 123.5, MA/AD-7)
+//!
+//! Every verb but the hand-written `files`, `accounts`, `jobs`, `serve`, `mcp` and
+//! `debug` is generated from the catalogue ([`grammar`]); `describe [words…]`
+//! lists the operations. The mode ([`modes`]): connected to the listener of
+//! `--state`'s (else the app's) data directory, a thin client of its list
+//! ([`thin`]); otherwise in-process, only on a state of keeper-cli's own and
+//! under its lock, as `Caller::Local`; never on the app's data.
+//!
 //! # Output
 //!
 //! Every verb has a human rendering, a sentence, and, with `--json`, one JSON
@@ -32,17 +41,23 @@ mod debug;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod files;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+mod grammar;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod graph;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod jobs;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod mcp;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+mod modes;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod output;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod serve;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod state;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod thin;
 
 /// Everything went as asked.
 #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
@@ -61,25 +76,13 @@ const EXIT_DEFERRED: u8 = 4;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod cli {
-    use clap::{Parser, Subcommand};
+    use clap::Subcommand;
 
-    #[derive(Parser)]
-    #[command(
-        name = "keeper-cli",
-        about = "keeper without a window: keeper-cli <module> <verb> [args] [--json]"
-    )]
-    pub struct Cli {
-        /// Print one JSON document instead of a sentence.
-        #[arg(long, global = true)]
-        pub json: bool,
-        #[command(subcommand)]
-        pub module: Module,
-    }
-
+    /// The commands written by hand: they are not operations of the
+    /// catalogue. Every other module and verb is generated
+    /// ([`super::grammar`]).
     #[derive(Subcommand)]
-    pub enum Module {
-        /// A person's device's graph against a real keeper-hq.
-        Graph(super::graph::Args),
+    pub enum Fixed {
         /// A domain's drives: list, fetch on demand, put.
         Files(super::files::Args),
         /// The person's domains, as a device last showed them.
@@ -96,23 +99,306 @@ mod cli {
         #[command(subcommand, hide = true)]
         Debug(super::debug::Args),
     }
+
+    /// Their names: an invocation naming one never dials.
+    pub const FIXED: &[&str] = &["files", "accounts", "jobs", "serve", "mcp", "debug"];
+}
+
+/// The whole command tree over `verbs`: the hand-written commands,
+/// `describe`, and one command per module of `verbs`.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn root(verbs: &[grammar::Verb]) -> clap::Command {
+    use clap::{Arg, ArgAction, Subcommand as _};
+    let cmd = clap::Command::new("keeper-cli")
+        .about("keeper without a window: keeper-cli <module> <verb> [args] [--json]")
+        .arg(
+            Arg::new("json")
+                .long("json")
+                .global(true)
+                .action(ArgAction::SetTrue)
+                .help("Print one JSON document instead of a sentence"),
+        )
+        .subcommand_required(true)
+        .arg_required_else_help(true);
+    let cmd = cli::Fixed::augment_subcommands(cmd).subcommand(grammar::describe_command());
+    let taken: Vec<String> = cmd
+        .get_subcommands()
+        .map(|c| c.get_name().to_owned())
+        .collect();
+    grammar::modules(verbs, &taken)
+        .into_iter()
+        .fold(cmd, clap::Command::subcommand)
+}
+
+/// A usage error from `clap`: its own text on stderr (help on stdout, exit
+/// `0`), and under `--json` the error document on stdout; exit `2`.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn usage(printer: &output::Printer, error: &clap::Error) -> u8 {
+    use clap::error::ErrorKind;
+    let _ = error.print();
+    if matches!(
+        error.kind(),
+        ErrorKind::DisplayHelp | ErrorKind::DisplayVersion
+    ) {
+        return EXIT_OK;
+    }
+    if printer.is_json() {
+        let text = error.kind().as_str().unwrap_or("usage error").to_owned();
+        let detail = error
+            .to_string()
+            .lines()
+            .next()
+            .map_or(text, |l| l.trim_start_matches("error: ").to_owned());
+        printer.answer(
+            &serde_json::json!({"ok": false, "error": "usage", "detail": detail}),
+            |_| String::new(),
+        );
+    }
+    EXIT_CONFIG
+}
+
+/// A usage error of keeper-cli's own: `sentence` on stderr, and under
+/// `--json` the error document on stdout; exit `2`.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn usage_text(printer: &output::Printer, sentence: &str) -> u8 {
+    // A diagnostic, on stderr: stdout is the answer alone.
+    eprintln!("error: {sentence}");
+    if printer.is_json() {
+        printer.answer(
+            &serde_json::json!({"ok": false, "error": "usage", "detail": sentence}),
+            |_| String::new(),
+        );
+    }
+    EXIT_CONFIG
+}
+
+/// What the command line says before any tree is built: `--json`, `--state`,
+/// a help request, and the first word.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+struct Scan {
+    json: bool,
+    state: Option<std::path::PathBuf>,
+    help: bool,
+    first: Option<String>,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl Scan {
+    fn of(args: &[std::ffi::OsString]) -> Self {
+        let mut scan = Self {
+            json: false,
+            state: None,
+            help: false,
+            first: None,
+        };
+        let mut words = args.iter().skip(1);
+        while let Some(arg) = words.next() {
+            let text = arg.to_string_lossy();
+            match text.as_ref() {
+                "--json" => scan.json = true,
+                "--state" => scan.state = words.next().map(std::path::PathBuf::from),
+                "-h" | "--help" | "-V" | "--version" => scan.help = true,
+                t if t.starts_with("--state=") => {
+                    scan.state = Some(std::path::PathBuf::from(&t["--state=".len()..]));
+                }
+                t if !t.starts_with('-') && scan.first.is_none() => {
+                    scan.first = Some(t.to_owned());
+                    scan.help |= t == "help";
+                }
+                _ => {}
+            }
+        }
+        scan.help |= scan.first.is_none();
+        scan
+    }
+}
+
+/// A hand-written command, parsed and run as before story 123.5.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn fixed(args: &[std::ffi::OsString], printer: &output::Printer) -> u8 {
+    use clap::FromArgMatches as _;
+    let verbs: Vec<grammar::Verb> = compose::linked()
+        .into_iter()
+        .map(grammar::Verb::linked)
+        .collect();
+    let parsed = root(&verbs)
+        .try_get_matches_from(args)
+        .and_then(|m| cli::Fixed::from_arg_matches(&m));
+    let command = match parsed {
+        Ok(command) => command,
+        // clap's own diagnostics and code (`2`, `0` for `--help`).
+        Err(error) => {
+            let _ = error.print();
+            return u8::try_from(error.exit_code()).unwrap_or(EXIT_CONFIG);
+        }
+    };
+    match command {
+        cli::Fixed::Files(args) => files::main(args, printer),
+        cli::Fixed::Accounts(args) => accounts::main(args, printer),
+        cli::Fixed::Jobs(args) => jobs::main(args, printer),
+        cli::Fixed::Serve(args) => serve::main(args, printer),
+        cli::Fixed::Mcp(args) => mcp::main(args),
+        cli::Fixed::Debug(args) => debug::main(args, printer),
+    }
+}
+
+/// A generated verb or `describe`: choose the mode, then build the tree from
+/// the listener's list or from the linked one (MA/AD-7).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+async fn generated(args: &[std::ffi::OsString], scan: &Scan, printer: &output::Printer) -> u8 {
+    match modes::decide(scan.state.as_deref(), !scan.help).await {
+        Ok(modes::Mode::Thin(client)) => thin::run(client, args, printer).await,
+        Ok(modes::Mode::Local(state)) => local(&state, args, printer).await,
+        // Help is answered from the linked list when nothing answers.
+        Err(_) if scan.help => {
+            let verbs: Vec<grammar::Verb> = compose::linked()
+                .into_iter()
+                .map(grammar::Verb::linked)
+                .collect();
+            match root(&verbs).try_get_matches_from(args) {
+                Ok(_) => EXIT_CONFIG,
+                Err(error) => usage(printer, &error),
+            }
+        }
+        Err(refusal) => refusal.print(printer),
+    }
+}
+
+/// In-process on a state of keeper-cli's own: parse against the linked list
+/// (nothing is written before the arguments are sound), then claim and lock
+/// the state, and dispatch as `Caller::Local`.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+async fn local(
+    state: &std::path::Path,
+    args: &[std::ffi::OsString],
+    printer: &output::Printer,
+) -> u8 {
+    let verbs: Vec<grammar::Verb> = compose::linked()
+        .into_iter()
+        .map(grammar::Verb::linked)
+        .collect();
+    let matches = match root(&verbs).try_get_matches_from(args) {
+        Ok(matches) => matches,
+        Err(error) => return usage(printer, &error),
+    };
+    let (module, mm) = match matches.subcommand() {
+        Some(("describe", m)) => {
+            let words = grammar::describe_words(m);
+            let operations: Vec<serde_json::Value> = verbs
+                .iter()
+                .filter(|v| grammar::matches_words(&v.id, &v.summary, &words))
+                .map(|v| {
+                    serde_json::json!({"id": v.id, "kind": v.kind.as_str(), "effect": v.effect,
+                                       "summary": v.summary, "input_schema": v.input})
+                })
+                .collect();
+            let document = serde_json::json!({
+                "ok": true,
+                "catalogue_digest": compose::snapshot_digest(),
+                "operations": operations,
+            });
+            printer.answer(&document, |d| {
+                d["operations"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|o| {
+                        format!(
+                            "{}  {}",
+                            o["id"].as_str().unwrap_or_default(),
+                            o["summary"].as_str().unwrap_or_default()
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            });
+            return EXIT_OK;
+        }
+        Some(pair) => pair,
+        None => return EXIT_CONFIG,
+    };
+    let Some((word, vm)) = mm.subcommand() else {
+        return EXIT_CONFIG;
+    };
+    let Some(verb) = verbs.iter().find(|v| v.module == module && v.word == word) else {
+        return EXIT_CONFIG;
+    };
+    let deadline_ms = match grammar::deadline_ms(vm) {
+        Ok(deadline) => deadline,
+        Err(sentence) => return usage_text(printer, &sentence),
+    };
+    let parsed = match grammar::input(verb, vm) {
+        Ok(parsed) => parsed,
+        Err(sentence) => return usage_text(printer, &sentence),
+    };
+    let many = |name: &str| -> Vec<String> {
+        vm.get_many::<String>(name)
+            .map(|v| v.cloned().collect())
+            .unwrap_or_default()
+    };
+    let local = graph::Local {
+        state: state.to_path_buf(),
+        url: vm.get_one::<String>(grammar::URL).cloned(),
+        database: many(grammar::DATABASE),
+        actor: many(grammar::ACTOR),
+        client: many(grammar::CLIENT),
+        worker: vm
+            .get_one::<String>(grammar::WORKER)
+            .map(std::path::PathBuf::from),
+        macos_evidence: vm.get_flag(grammar::MACOS_EVIDENCE),
+    };
+    if verb.domain.is_some() && !local.addresses_a_domain() {
+        return usage_text(
+            printer,
+            &format!(
+                "{module} {word} runs in-process with --url, --database, --actor and --client"
+            ),
+        );
+    }
+    if verb.kind == keeper_runtime_api::Kind::Stream {
+        return usage_text(
+            printer,
+            &format!("{} is a stream: it is followed through a listener", verb.id),
+        );
+    }
+    let holder = format!("keeper-cli {module} {word}, pid {}", std::process::id());
+    match modes::lock_local(state, &holder).await {
+        Ok(modes::Local::Locked(lock)) => {
+            let code = graph::run_verb(&local, verb, parsed, deadline_ms, printer).await;
+            drop(lock);
+            code
+        }
+        Ok(modes::Local::Thin(client)) => thin::run(client, args, printer).await,
+        Err(refusal) => refusal.print(printer),
+    }
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn main() -> std::process::ExitCode {
-    use clap::Parser as _;
-    // clap prints its own diagnostics to stderr and exits `2` on a usage
-    // error (`0` for `--help`).
-    let cli = cli::Cli::parse();
-    let printer = output::Printer::new(cli.json);
-    let code = match cli.module {
-        cli::Module::Graph(args) => graph::main(args, &printer),
-        cli::Module::Files(args) => files::main(args, &printer),
-        cli::Module::Mcp(args) => mcp::main(args),
-        cli::Module::Accounts(args) => accounts::main(args, &printer),
-        cli::Module::Jobs(args) => jobs::main(args, &printer),
-        cli::Module::Serve(args) => serve::main(args, &printer),
-        cli::Module::Debug(args) => debug::main(args, &printer),
+    let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    let scan = Scan::of(&args);
+    let printer = output::Printer::new(scan.json);
+    let code = if scan
+        .first
+        .as_deref()
+        .is_some_and(|w| cli::FIXED.contains(&w))
+    {
+        fixed(&args, &printer)
+    } else {
+        match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(runtime) => runtime.block_on(generated(&args, &scan, &printer)),
+            Err(error) => {
+                let detail = error.to_string();
+                printer.answer(
+                    &serde_json::json!({"ok": false, "error": "runtime", "detail": detail}),
+                    |_| detail.clone(),
+                );
+                EXIT_FAILURE
+            }
+        }
     };
     std::process::ExitCode::from(code)
 }
