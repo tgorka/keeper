@@ -630,6 +630,46 @@ async fn ac3_the_app_s_layout_without_the_marker_is_refused() {
     assert_eq!(human, NOT_OURS);
 }
 
+/// DR-4: a `--state` inside the app's own data directory (here one of its
+/// server directories, which holds neither `keeper.db` nor `hq/`) is
+/// refused with exit 3, and neither the marker nor `keeper.lock` is written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ac3_a_state_in_the_app_s_data_directory_is_refused() {
+    let home = tempfile::tempdir().expect("tempdir");
+    let server = home.path().join("data/dev.tgorka.keeper/hq/servers/srv");
+    fs::create_dir_all(&server).expect("app layout");
+    let state = state_arg(&server);
+    for argv in [
+        vec!["--json", "app", "modules", "--state", &state],
+        vec![
+            "--json",
+            "serve",
+            "--state",
+            &state,
+            "--url",
+            "http://127.0.0.1:9/",
+            "--database",
+            "d1",
+            "--actor",
+            "a1",
+            "--client",
+            "c1",
+        ],
+    ] {
+        let mut cmd = cli(&argv);
+        cmd.env("HOME", home.path())
+            .env("XDG_DATA_HOME", home.path().join("data"));
+        let (code, out, _) = run(cmd).await;
+        assert_eq!(code, Some(3), "{argv:?}: {out}");
+        assert_eq!(doc(&out)["detail"], NOT_OURS, "{argv:?}");
+        assert_eq!(
+            fs::read_dir(&server).expect("ls").count(),
+            0,
+            "{argv:?}: nothing was written"
+        );
+    }
+}
+
 fn strace_installed() -> bool {
     Command::new("strace")
         .arg("-V")

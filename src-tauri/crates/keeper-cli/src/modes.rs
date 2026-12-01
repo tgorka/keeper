@@ -8,8 +8,9 @@
 //! - **no `--state`**: dial again every 250 ms for up to 2 s, then one
 //!   answer. Under the app's data directory nothing is opened: the checks
 //!   are `stat`s, the dial a `connect`; its lock is never looked at;
-//! - **a `--state`**: claim it ([`crate::state::claim`]: one that holds the
-//!   app's layout and no marker is refused), then take its lock without
+//! - **a `--state`**: claim it ([`crate::state::claim`]: one in the app's
+//!   data directory, or holding the app's layout and no marker, is refused),
+//!   then take its lock without
 //!   waiting. Taken: in-process. Busy: dial again every 250 ms for up to 2 s
 //!   (a `serve` may be starting), then "keeper is running here and its wire
 //!   is off".
@@ -32,9 +33,6 @@ pub const WIRE_OFF_HERE: &str = "keeper is running here and its wire is off";
 pub const DIAL_EVERY: Duration = Duration::from_millis(250);
 /// For how long.
 pub const DIAL_FOR: Duration = Duration::from_secs(2);
-/// The app's data directory under the platform's data directory (the shell's
-/// `DesktopPlatform::data_dir`, keeper-core's `container::DATA_DIR_NAME`).
-const APP_DATA_DIR: &str = "dev.tgorka.keeper";
 /// The name a thin client gives in its `hello`.
 const CLIENT_NAME: &str = "keeper-cli";
 
@@ -81,11 +79,6 @@ pub enum Dialled {
     /// Nothing listens there (no directory, no `wire/`, no socket, a stale one).
     Absent,
     Refused(Refusal),
-}
-
-/// The app's data directory, when the platform has one.
-fn app_data_dir() -> Option<PathBuf> {
-    dirs::data_dir().map(|base| base.join(APP_DATA_DIR))
 }
 
 /// Check `dir` and the socket's path, and dial it once.
@@ -144,7 +137,7 @@ pub async fn decide(state: Option<&Path>, patient: bool) -> Result<Mode, Refusal
         };
     }
     let not_running = || Refusal::new("not_running", NOT_RUNNING, EXIT_PREREQUISITE);
-    let Some(dir) = app_data_dir() else {
+    let Some(dir) = crate::state::app_data_dir() else {
         return Err(not_running());
     };
     let until = Instant::now() + DIAL_FOR;
