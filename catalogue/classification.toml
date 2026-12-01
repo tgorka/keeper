@@ -96,16 +96,16 @@ sha256 = "f1198e5a737d8d63949f82880cb65e0ea9ed114d55a68ac8b7e7ae6d1d42401c"
 [[classified]]
 id = "files.propose"
 change = "added"
-reviewer = "123.7 files-propose rung, Opus 5.5 implementer; the audit lane's review against the built code is owed (DR-9 a)"
-reason = "write, proposal \"itself\" (A-21 a): proposes a put as the device's actor in the domain at /target; for a wire caller always a proposal, recorded and decided in Settings through files.decide, never over the socket; wire_fix /reviewers = the device's person, /expires_at_ms = now + 7 days (the graph's fixed fields); wire_forbid ['/file', '/reviewers', '/reviewers_role', '/expires_at_ms']: bytes inline only, no device path read; counted against the open-proposal caps by its input's size"
-sha256 = "1a37f9eb6734fb129efd4a9a5d943bccd797a371a06501214357a10bd63e38f4"
+reviewer = "123.7 files-propose rung and its fix round 1, Opus 5.5 implementer; the audit lane's review against the built code is owed (DR-9 a)"
+reason = "write, proposal \"itself\" (A-21 a): proposes a put as the device's actor in the domain at /target; for a wire caller always a proposal, recorded and decided in Settings through files.decide, never over the socket; wire_fix /reviewers = the device's person, /expires_at_ms = now + 7 days (the graph's fixed fields); wire_forbid ['/file', '/reviewers', '/reviewers_role', '/expires_at_ms', '/change_set']: bytes inline only, no device path read, no change set the person decides in bulk joined from the wire; a wire caller's content at most 768 KiB, so one proposal takes at most about a quarter of the open-proposal bytes it is counted against by its input's size"
+sha256 = "b52274f2d17e6d55458d95d8b7195033826cb53de825189e98f4eb0fdd09e55c"
 
 [[classified]]
 id = "files.put"
 change = "added"
-reviewer = "123.7 files-read rung, its wire-put fix and the files-propose rung, Opus 5.5 implementer; the audit lane's review against the built code is owed (DR-9 a)"
-reason = "write: puts a file and commits it (queued while offline), as the device's actor in the domain at /target; the server judges the grant; proposal via files.propose (to_proposal drops propose; vectors catalogue/vectors/files.put.to_proposal.json), so under propose one file proposal and nothing applied; wire_forbid ['/file', '/propose', '/reviewers', '/reviewers_role', '/expires_at_ms']: a wire caller's bytes come inline (content, base64, at most 3 MiB less 64 KiB), keeper reads no device path for it, and whether a put is a proposal and to whom is the wire rule's"
-sha256 = "5c516af2a3564b7363194d61f5427bfae870d08691d04bc486e8289bd182a26d"
+reviewer = "123.7 files-read rung, its wire-put fix, the files-propose rung and its fix round 1, Opus 5.5 implementer; the audit lane's review against the built code is owed (DR-9 a)"
+reason = "write: puts a file and commits it (queued while offline), as the device's actor in the domain at /target; the server judges the grant; proposal via files.propose (to_proposal drops propose; vectors catalogue/vectors/files.put.to_proposal.json), so under propose one file proposal and nothing applied; wire_forbid ['/file', '/propose', '/reviewers', '/reviewers_role', '/expires_at_ms', '/change_set']: a wire caller's bytes come inline (content, base64, at most 3 MiB less 64 KiB; 768 KiB when proposed), keeper reads no device path for it, whether a put is a proposal and to whom is the wire rule's, and it joins no change set"
+sha256 = "a6a7334392c0daee62885e5011e7528af543824eedc6b92ee9d4615fab69cc60"
 
 [[classified]]
 id = "files.unreviewed"

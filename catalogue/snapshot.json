@@ -1888,7 +1888,7 @@
             ]
           },
           "content": {
-            "description": "The file's bytes, base64, at most 3 MiB less 64 KiB once decoded.",
+            "description": "The file's bytes, base64, at most 3 MiB less 64 KiB once decoded;\nfrom the wire, at most 768 KiB.",
             "type": [
               "string",
               "null"
@@ -2035,7 +2035,8 @@
         "/file",
         "/reviewers",
         "/reviewers_role",
-        "/expires_at_ms"
+        "/expires_at_ms",
+        "/change_set"
       ],
       "wire_gate": false
     },
@@ -2286,7 +2287,8 @@
         "/propose",
         "/reviewers",
         "/reviewers_role",
-        "/expires_at_ms"
+        "/expires_at_ms",
+        "/change_set"
       ],
       "wire_gate": false
     },

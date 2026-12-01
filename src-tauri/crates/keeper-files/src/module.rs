@@ -19,7 +19,7 @@ use keeper_app_api::{ATTACH_TO_NOTE_FILL, FILES_SELECTION_ACTIONS_SLOT};
 use keeper_files_api::catalogue::{
     AcknowledgeInput, DecideInput, DomainTarget, DrivesInput, EventInput, FilesWritesInput,
     GetInput, HistoryInput, LsInput, ProposalInput, ProposalsInput, ProposeInput, PutInput,
-    UnreviewedInput, MODULE, OPERATIONS, PUT_INLINE_MAX_BYTES,
+    UnreviewedInput, MODULE, OPERATIONS, PUT_INLINE_MAX_BYTES, WIRE_PROPOSAL_INLINE_MAX_BYTES,
 };
 use keeper_files_api::wire::{ReviewerRole, Reviewers, RoleReviewers};
 use keeper_ports::ReplicaError;
@@ -373,6 +373,26 @@ pub fn inline_bytes(content: &str) -> Result<Vec<u8>, OpError> {
     Ok(bytes)
 }
 
+/// A file proposal made from the wire carries at most
+/// [`WIRE_PROPOSAL_INLINE_MAX_BYTES`] inline, checked on its base64 before
+/// the domain is opened, so one proposal never fills the device's open
+/// wire-proposal bytes (DR-11).
+///
+/// # Errors
+/// `INVALID_ARGUMENT` naming `content`, over the bound.
+fn wire_proposal_bound(content: Option<&str>) -> Result<(), OpError> {
+    if content.is_some_and(|c| c.len() > WIRE_PROPOSAL_INLINE_MAX_BYTES.div_ceil(3) * 4) {
+        return Err(OpError::invalid_argument(
+            "content",
+            format!(
+                "a proposal from the wire carries at most {WIRE_PROPOSAL_INLINE_MAX_BYTES} bytes \
+                 inline"
+            ),
+        ));
+    }
+    Ok(())
+}
+
 fn storage(error: &std::io::Error) -> OpError {
     OpError::new(ErrorCode::Internal, "storage", error.to_string())
 }
@@ -600,7 +620,25 @@ impl Module for FilesModule {
             review::preview_reversal
         );
         bind!(write, Write, "files.put", PutInput, put);
-        bind!(write, Write, "files.propose", ProposeInput, review::propose);
+        // A wire caller's proposal (`files.propose`, or `files.put` proposed
+        // through it) is bounded before the domain is opened.
+        let held = Arc::clone(&self.bindings);
+        bindings.write(
+            "files.propose",
+            move |ctx: CallContext<Write>, input: ProposeInput| {
+                let held = Arc::clone(&held);
+                let bound = if ctx.caller().is_local() {
+                    Ok(())
+                } else {
+                    wire_proposal_bound(input.content.as_deref())
+                };
+                async move {
+                    bound?;
+                    let target = input.target.clone();
+                    blocking(&held, target, move |files| review::propose(files, &input)).await
+                }
+            },
+        );
         bind!(decide, Decide, "files.decide", DecideInput, review::decide);
         bind!(
             decide,

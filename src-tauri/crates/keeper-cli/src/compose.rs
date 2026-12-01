@@ -321,8 +321,15 @@ mod tests {
             "/reviewers",
             "/reviewers_role",
             "/expires_at_ms",
+            "/change_set",
         ];
-        let propose_forbid: &[&str] = &["/file", "/reviewers", "/reviewers_role", "/expires_at_ms"];
+        let propose_forbid: &[&str] = &[
+            "/file",
+            "/reviewers",
+            "/reviewers_role",
+            "/expires_at_ms",
+            "/change_set",
+        ];
         assert_eq!(
             files,
             [

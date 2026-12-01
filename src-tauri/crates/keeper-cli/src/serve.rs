@@ -700,6 +700,18 @@ mod tests {
         *mode.lock().unwrap() = WriteMode::Propose;
         let proposed = call("files.put", put("mine")).await.unwrap_err();
         assert_eq!(proposed.code, Code::Unavailable, "{proposed:?}");
+        // A proposal from the wire carries at most 768 KiB inline (its
+        // base64, 1 MiB): one put never fills the open bytes (DR-11).
+        let sized = |base64_len: usize| {
+            let mut input = put("mine");
+            input["content"] = json!("A".repeat(base64_len));
+            input
+        };
+        let at_bound = call("files.put", sized(1024 * 1024)).await.unwrap_err();
+        assert_eq!(at_bound.code, Code::Unavailable, "{at_bound:?}");
+        let over = call("files.put", sized(1024 * 1024 + 4)).await.unwrap_err();
+        assert_eq!(over.code, Code::InvalidArgument, "{over:?}");
+        assert_eq!(over.field.as_deref(), Some("/content"), "{over:?}");
         assert!(!queued("mine"), "a proposed put reached the queue");
         assert!(
             keeper_graph::wire_host::read_record(state).is_empty(),
@@ -708,11 +720,13 @@ mod tests {
 
         *mode.lock().unwrap() = WriteMode::Apply;
         // A device path is never the wire's to name, nor a proposal's
-        // reviewers: refused before anything is read or queued.
+        // reviewers, nor a change set the person decides in bulk: refused
+        // before anything is read or queued.
         for (field, value) in [
             ("file", json!(secret.to_str().unwrap())),
             ("propose", json!(true)),
             ("reviewers", json!(["a1"])),
+            ("change_set", json!("01JCHANGESET0000000000000")),
         ] {
             let mut input = put("mine");
             if field == "file" {
@@ -729,10 +743,18 @@ mod tests {
             );
         }
         assert!(!queued("mine"), "a forbidden put reached the queue");
+        let mut joined = put("mine");
+        joined["change_set"] = json!("01JCHANGESET0000000000000");
+        let forbidden = call("files.propose", joined).await.unwrap_err();
+        assert_eq!(forbidden.code, Code::InvalidArgument, "{forbidden:?}");
+        assert_eq!(forbidden.field.as_deref(), Some("/change_set"));
         let sent = call("files.put", put("mine")).await.unwrap();
         assert_eq!(sent["outcome"], "queued", "{sent}");
         assert_eq!(sent["at"]["domain"], "mine");
         assert!(queued("mine"));
+        // Applied, not proposed: the wire proposal's bound does not apply.
+        let big = call("files.put", sized(1024 * 1024 + 4)).await.unwrap();
+        assert_eq!(big["outcome"], "queued", "{big}");
         let queue = std::fs::read_to_string(layout("mine").queue_file).unwrap();
         assert!(
             !queue.contains("secret.txt"),

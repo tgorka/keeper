@@ -33,6 +33,13 @@ pub const MODULE: &str = "files";
 /// of the call.
 pub const PUT_INLINE_MAX_BYTES: usize = 3 * 1024 * 1024 - 64 * 1024;
 
+/// The most bytes a file proposal made from the wire carries inline: their
+/// base64 is 1 MiB, a quarter of the device's open wire-proposal bytes
+/// (DR-11, 4 MiB, counted as sent), so one put proposed from the wire never
+/// fills them for the week it stays open and graph proposals keep room. A
+/// larger file is put by the person, or from the wire under `apply`.
+pub const WIRE_PROPOSAL_INLINE_MAX_BYTES: usize = 768 * 1024;
+
 /// `(server, domain)`: the one domain a caller asks about (SR-7).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -260,7 +267,8 @@ pub struct ProposeInput {
     /// The local file. A wire caller may not name one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file: Option<String>,
-    /// The file's bytes, base64, at most 3 MiB less 64 KiB once decoded.
+    /// The file's bytes, base64, at most 3 MiB less 64 KiB once decoded;
+    /// from the wire, at most 768 KiB.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content: Option<String>,
     /// The drive's name.
@@ -618,13 +626,15 @@ pub static OPERATIONS: &[OperationSpec] = &[
             },
             // A wire caller's bytes come inline: keeper reads no path of
             // this device for it. Whether it is a proposal, and to whom,
-            // is the wire rule's to say, never the caller's.
+            // is the wire rule's to say, never the caller's; nor may it join
+            // a change set the person decides in bulk.
             &[
                 "/file",
                 "/propose",
                 "/reviewers",
                 "/reviewers_role",
                 "/expires_at_ms",
+                "/change_set",
             ],
         )
     },
@@ -644,8 +654,15 @@ pub static OPERATIONS: &[OperationSpec] = &[
                 positional: &["/path"],
             },
             // Addressed to the device's person, for a week: the wire rule
-            // sets both. No device path is read for a wire caller.
-            &["/file", "/reviewers", "/reviewers_role", "/expires_at_ms"],
+            // sets both. No device path is read for a wire caller, and no
+            // change set is joined from the wire.
+            &[
+                "/file",
+                "/reviewers",
+                "/reviewers_role",
+                "/expires_at_ms",
+                "/change_set",
+            ],
         )
     },
     OperationSpec {
