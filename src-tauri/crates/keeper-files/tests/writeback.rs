@@ -537,10 +537,11 @@ fn refused_as_not_text(err: &std::io::Error) -> bool {
 fn keeps_case_pairs() -> bool {
     let probe = TempDir::new().expect("probe");
     fs::write(probe.path().join("case"), b"").expect("probe");
-    matches!(
-        fs::symlink_metadata(probe.path().join("CASE")),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound
-    )
+    match fs::symlink_metadata(probe.path().join("CASE")) {
+        Ok(_) => false,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
+        Err(err) => panic!("case probe: {err:?}"),
+    }
 }
 
 #[test]
@@ -559,6 +560,12 @@ fn ac5_names_keeper_cannot_carry_stay_on_disk_and_the_rest_go_up() {
         Err(err) => panic!("unspellable: {err:?}"),
     };
     let case_pair = keeps_case_pairs();
+    if cfg!(target_os = "linux") {
+        assert!(
+            not_text && case_pair,
+            "the Linux test volume keeps any bytes and both spellings"
+        );
+    }
     if case_pair {
         fs::write(a.path("Notes.txt"), b"one").expect("Notes");
         fs::write(a.path("NOTES.txt"), b"two").expect("NOTES");
@@ -1085,13 +1092,13 @@ fn a_case_collision_does_not_delete_the_named_entry() {
         "case-only rename alone"
     );
 
-    if !keeps_case_pairs() {
-        eprintln!("this filesystem takes REPORT.txt for report.txt: no second spelling to show");
-        return;
-    }
     fs::write(a.path("REPORT.txt"), b"another").expect("second spelling");
     let _ = settle(&a, &mut wb);
     assert!(a.path("report.txt").exists() && a.path("REPORT.txt").exists());
+    if !keeps_case_pairs() {
+        // The disk takes REPORT.txt for report.txt: the write changed the pinned file.
+        assert_eq!(fs::read(a.path("report.txt")).expect("read"), b"another");
+    }
     assert_eq!(
         world.server.entry(&id).expect("entry").lifecycle,
         Lifecycle::Live,
