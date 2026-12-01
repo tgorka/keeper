@@ -5,6 +5,12 @@ import type { WriteBackProblemVm } from "./WriteBackProblemVm";
 /**
  * A `keeper-files` folder card's write-back, shaped as `SyncProblemsVm`: a
  * warning when the folder is paused, its problems by path, the paths still
- * settling (named once, never a failure) and the upload in flight.
+ * settling (named once, never a failure), the upload in flight, and the
+ * conflict copies the drive holds (119.3).
  */
-export type WriteBackVm = { domain: string, drive: string, warning: string | null, error: string | null, problems: Array<WriteBackProblemVm>, settling: Array<string>, uploading: UploadingVm | null, };
+export type WriteBackVm = { domain: string, drive: string, warning: string | null, error: string | null, problems: Array<WriteBackProblemVm>, settling: Array<string>, uploading: UploadingVm | null, 
+/**
+ * Drive-relative paths of the conflict copies live in the drive, from
+ * the manifest: a copy deleted on any device leaves every device's list.
+ */
+conflicts: Array<string>, };

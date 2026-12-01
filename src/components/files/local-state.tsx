@@ -3,6 +3,11 @@
 
 import { Cloud, CloudDownload, HardDrive, Pin, PinOff, Tag } from "lucide-react";
 
+import {
+  SYNC_CONFLICT_NOTE,
+  SYNC_CONFLICT_SENTENCE,
+  SYNC_CONFLICT_TITLE,
+} from "@/components/sync/conflict-copies";
 import { Button } from "@/components/ui/button";
 import type { DriveCardVm } from "@/lib/ipc/gen/DriveCardVm";
 import type { LocalState } from "@/lib/ipc/gen/LocalState";
@@ -286,7 +291,8 @@ export function DriveCard({
 /**
  * Write-back in the drive's folder (119.2): a paused folder, the upload in
  * flight, the paths still being written (named, never a failure) and what
- * cannot be sent, each with its sentence. Rust decides every line.
+ * cannot be sent, each with its sentence; and the conflict copies the drive
+ * holds (119.3), in the Sync pane's words. Rust decides every line.
  */
 export function WriteBackLines({ writeBack }: { writeBack: WriteBackVm }) {
   const { uploading } = writeBack;
@@ -328,6 +334,25 @@ export function WriteBackLines({ writeBack }: { writeBack: WriteBackVm }) {
             </li>
           ))}
         </ul>
+      ) : null}
+      {writeBack.conflicts.length > 0 ? (
+        // Both versions survive, so the sentence takes the destructive colour
+        // as the Sync pane's outcome line does; it is a status, never an
+        // alert and never a dialog: nothing waits on it.
+        <div className="flex flex-col gap-1">
+          <p className="font-medium">{SYNC_CONFLICT_TITLE}</p>
+          <p role="status" className="text-destructive">
+            {SYNC_CONFLICT_SENTENCE}
+          </p>
+          <ul aria-label={`${SYNC_CONFLICT_TITLE}: ${writeBack.drive}`}>
+            {writeBack.conflicts.map((path) => (
+              <li key={path} className="break-all font-mono">
+                {path}
+              </li>
+            ))}
+          </ul>
+          <p className="text-muted-foreground">{SYNC_CONFLICT_NOTE}</p>
+        </div>
       ) : null}
     </>
   );

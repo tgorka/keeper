@@ -1316,11 +1316,19 @@ impl Files {
         report: &crate::PutReport,
     ) -> Result<(), FilesError> {
         let accepted = report.outcome == crate::PutOutcome::Accepted;
+        // A conflict copy or a re-created entry is committed too: the server
+        // named its content, so its release clock may run.
+        let committed = accepted
+            || matches!(
+                report.outcome,
+                crate::PutOutcome::ConflictCopy { .. } | crate::PutOutcome::Recreated { .. }
+            );
         let now = self.now();
         pending.outcome = Some(
             match &report.outcome {
                 crate::PutOutcome::Accepted => "accepted",
                 crate::PutOutcome::ConflictCopy { .. } => "conflict_copy",
+                crate::PutOutcome::Recreated { .. } => "recreated",
                 crate::PutOutcome::Queued => "queued",
                 crate::PutOutcome::Sent => "sent",
                 crate::PutOutcome::Dropped(dropped) => dropped.word(),
@@ -1348,7 +1356,7 @@ impl Files {
                 revision: String::new(),
                 at_ms: now,
                 last_used_ms: Some(now),
-                synced_at_ms: accepted.then_some(now),
+                synced_at_ms: committed.then_some(now),
                 local_origin: true,
                 pinned: previous.is_some_and(|row| row.pinned),
                 release_at_ms: None,

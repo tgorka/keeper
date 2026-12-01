@@ -82,8 +82,6 @@ import {
   PENDING_MARKS,
   SYNC_ACTIVITY_EMPTY_SENTENCE,
   SYNC_ACTIVITY_TITLE,
-  SYNC_CONFLICT_SENTENCE,
-  SYNC_CONFLICT_TITLE,
   SYNC_DELIVERY_DETAIL_LABEL,
   SYNC_DELIVERY_RETRYING_SENTENCE,
   SYNC_DELIVERY_STATES,
@@ -138,6 +136,7 @@ import {
   SYNC_TOKEN_FAILED_PREFIX,
   SYNC_TOKEN_LABEL,
 } from "@/components/sync/add-folder-form";
+import { SYNC_CONFLICT_SENTENCE, SYNC_CONFLICT_TITLE } from "@/components/sync/conflict-copies";
 import type {
   CopyJobVm,
   SyncActivityVm,

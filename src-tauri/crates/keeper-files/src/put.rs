@@ -3,13 +3,17 @@
 //! server waits in the queue under the request id it was given and is
 //! committed by a later [`Files::flush`]. A put the server answers with
 //! `conflict` (another device's change came first) keeps the person's
-//! bytes as a new entry beside it, named by `keeper-files-api`'s conflict-copy rule,
-//! through an ordinary put (116.3's rule): nothing a person put is lost.
+//! bytes as a new entry through an ordinary put (116.3's rule): nothing a
+//! person put is lost. Where that entry goes is `keeper-folder`'s matrix
+//! over the kinds the manifest holds (119.3): beside the path under
+//! `keeper-files-api`'s conflict-copy name when the server's side holds
+//! bytes, at the path itself when the server's side deleted it.
 
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::UNIX_EPOCH;
 
 use keeper_files_api::rows::{Kind, Lifecycle, Outcome};
+use keeper_folder::conflict::{resolve, ChangeKind, Resolution};
 use keeper_ports::transfer::Progress;
 use serde_json::json;
 
@@ -33,6 +37,9 @@ pub enum PutOutcome {
         entry_id: String,
         name: String,
     },
+    /// The entry it wrote was deleted elsewhere: a change beats a delete,
+    /// so the bytes are a new entry `entry_id` at the same path.
+    Recreated { of: String, entry_id: String },
     /// The server was not reached; it waits in the queue.
     Queued,
     /// Sent, and its receipt has not reached the replica yet; it stays in
@@ -77,14 +84,6 @@ pub struct PutReport {
     pub parts_sent: u32,
     /// Parts the store already held (a continued upload).
     pub parts_skipped: u32,
-}
-
-fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |since| {
-            i64::try_from(since.as_millis()).unwrap_or(i64::MAX)
-        })
 }
 
 pub(crate) fn mtime_ms(file: &Path) -> Option<i64> {
@@ -201,6 +200,7 @@ impl Files {
             mtime_ms: modified,
             body,
             conflict_of,
+            recreates: false,
         };
         // A put to the same place that never reached the store (its upload
         // cut, or made offline) was never sent: this put replaces it rather
@@ -428,6 +428,10 @@ impl Files {
                         report.request_id.clone_from(&pending.request_id);
                         report.entry_id = pending.entry_id().to_owned();
                         report.outcome = match &pending.conflict_of {
+                            Some(of) if pending.recreates => PutOutcome::Recreated {
+                                of: of.clone(),
+                                entry_id: pending.entry_id().to_owned(),
+                            },
                             Some(of) => PutOutcome::ConflictCopy {
                                 of: of.clone(),
                                 entry_id: pending.entry_id().to_owned(),
@@ -435,6 +439,9 @@ impl Files {
                             },
                             None => PutOutcome::Accepted,
                         };
+                        if let Some(of) = &pending.conflict_of {
+                            self.place_after_conflict(of, &pending)?;
+                        }
                         return Ok(report);
                     }
                     Outcome::Rejected => {
@@ -461,11 +468,17 @@ impl Files {
         )))
     }
 
-    /// The put that keeps `pending`'s bytes after a conflict: a new entry
-    /// beside the one it meant to write (where that entry lives now, if it
-    /// is still live), named by 116.3's one conflict-copy rule
-    /// (`keeper_files_api::names::conflict_copy_name`) against the folder's
-    /// live children; `None` from it is this put's refusal.
+    /// The put that keeps `pending`'s bytes after a conflict, decided by
+    /// `keeper-folder`'s matrix (AD-43) over the kinds the manifest holds
+    /// (119.3): this side's is the put itself (a replace modified, a create
+    /// added); the server's is the entry it meant to write, live (modified:
+    /// its revision moved past the base) or deleted, or the entry that took
+    /// the name first (added). Both holding bytes: a new entry beside the
+    /// original (where it lives now, if it is still live), named by 116.3's
+    /// one conflict-copy rule (`keeper_files_api::names::conflict_copy_name`)
+    /// against the folder's live children, `None` from it being this put's
+    /// refusal. Deleted on the server: a change beats a delete, so a new
+    /// entry at the original's own name and folder.
     fn conflict_copy(&self, pending: &Pending) -> Result<Pending, FilesError> {
         let (planned_parent, planned_name) = pending.place();
         let original_id = pending
@@ -473,26 +486,45 @@ impl Files {
             .clone()
             .unwrap_or_else(|| pending.entry_id().to_owned());
         let original = self.entry(&original_id)?;
-        let parent_id = match &original {
-            Some(entry) if entry.lifecycle == Lifecycle::Live && !entry.is_root() => {
-                entry.parent_id.clone()
-            }
-            _ => planned_parent.to_owned(),
-        };
+        let live = original
+            .as_ref()
+            .filter(|entry| entry.lifecycle == Lifecycle::Live && !entry.is_root());
+        let parent_id = live.map_or_else(
+            || planned_parent.to_owned(),
+            |entry| entry.parent_id.clone(),
+        );
         // A copy of a copy is still named after the original.
         let base = match (&pending.conflict_of, &original) {
             (Some(_), Some(entry)) => entry.name.clone(),
             _ => planned_name.to_owned(),
         };
-        let stamp = keeper_paths::conflict_stamp(now_ms());
-        let taken: Vec<String> = self
-            .children(&parent_id)?
-            .into_iter()
-            .map(|child| child.name_fold)
-            .collect();
-        let name =
-            keeper_files_api::names::conflict_copy_name(&base, &stamp, &self.source.client, &taken)
-                .ok_or_else(|| FilesError::Storage(format!("no free conflict name for {base}")))?;
+        let (local, remote) = match &pending.op {
+            PendingOp::Replace { .. } if live.is_some() => {
+                (ChangeKind::Modified, ChangeKind::Modified)
+            }
+            PendingOp::Replace { .. } => (ChangeKind::Modified, ChangeKind::Deleted),
+            PendingOp::Create { .. } => (ChangeKind::Added, ChangeKind::Added),
+        };
+        let stamp = keeper_paths::conflict_stamp(self.now());
+        let device = &self.source.client;
+        let (name, recreates) = match resolve(local, remote, Path::new(&base), &stamp, device) {
+            Resolution::KeepLocal => (base, true),
+            // Both sides hold bytes (the only other answer a put can get,
+            // since this side always does): the copy beside the original.
+            Resolution::ConflictCopy { .. } | Resolution::TakeRemote | Resolution::Nothing => {
+                let taken: Vec<String> = self
+                    .children(&parent_id)?
+                    .into_iter()
+                    .map(|child| child.name_fold)
+                    .collect();
+                let name =
+                    keeper_files_api::names::conflict_copy_name(&base, &stamp, device, &taken)
+                        .ok_or_else(|| {
+                            FilesError::Storage(format!("no free conflict name for {base}"))
+                        })?;
+                (name, false)
+            }
+        };
         Ok(Pending {
             request_id: ulid::Ulid::new().to_string(),
             drive: pending.drive.clone(),
@@ -506,7 +538,109 @@ impl Files {
             mtime_ms: pending.mtime_ms,
             body: None,
             conflict_of: Some(original_id),
+            recreates,
         })
+    }
+
+    /// This device's folder after the server took `pending` (the person's
+    /// bytes) as a new entry after a conflict on `of` (119.3). The bytes are
+    /// moved only while the file this device had of `of` still holds them:
+    /// a file written again since is the next change, and a put from
+    /// outside the folder leaves the folder alone.
+    ///
+    /// Kept at the path (a change beat a delete): the file is the new entry.
+    /// Beside it: the bytes go to the copy's name (linked, or copied where
+    /// the volume cannot link, never over a file that is there), and the
+    /// server's revision takes the path through an ordinary fetch; until it
+    /// arrives the path is virtual, and a pin fetches it again.
+    fn place_after_conflict(&self, of: &str, pending: &Pending) -> Result<(), FilesError> {
+        let Some(seen) = self.local.seen(of)? else {
+            return Ok(());
+        };
+        let Some(folder) = self.local.drive(&seen.drive)?.and_then(|row| row.folder) else {
+            return Ok(());
+        };
+        let Some(generation) = self.generation_of(&seen.drive, &folder)? else {
+            return Ok(());
+        };
+        let Ok(here) = keeper_paths::lexical_join(&folder, &seen.path) else {
+            return Ok(());
+        };
+        match crate::cache::digest_file(&here) {
+            Ok((hex, _)) if format!("sha256:{hex}") == pending.content_id => {}
+            _ => return Ok(()),
+        }
+        let copy_id = pending.entry_id();
+        let ledger = |file: &Path, rel: &str| -> Result<(), FilesError> {
+            let now = self.now();
+            self.record_seen(
+                copy_id,
+                &seen.drive,
+                rel,
+                &pending.content_id,
+                file,
+                &generation,
+            )?;
+            self.local.upsert_in(
+                &crate::local::Row {
+                    entry_id: copy_id.to_owned(),
+                    drive: seen.drive.clone(),
+                    content_id: pending.content_id.clone(),
+                    revision: String::new(),
+                    at_ms: now,
+                    last_used_ms: Some(now),
+                    synced_at_ms: Some(now),
+                    local_origin: true,
+                    pinned: false,
+                    release_at_ms: None,
+                    size_bytes: Some(pending.size),
+                    fetch_tmp: None,
+                    fetch_done: None,
+                },
+                &generation,
+            )?;
+            Ok(())
+        };
+        if pending.recreates {
+            ledger(&here, &seen.path)?;
+            self.local.forget_seen(of)?;
+            return Ok(());
+        }
+        let copy_rel = match self.entry(copy_id)? {
+            Some(copy) => self
+                .path_of(&copy)
+                .ok()
+                .filter(|(drive, _)| *drive == seen.drive)
+                .map(|(_, path)| path),
+            None => None,
+        }
+        .unwrap_or_else(|| {
+            let name = pending.place().1;
+            match seen.path.rsplit_once('/') {
+                Some((parent, _)) => format!("{parent}/{name}"),
+                None => name.to_owned(),
+            }
+        });
+        let Ok(copy_abs) = keeper_paths::lexical_join(&folder, &copy_rel) else {
+            return Ok(());
+        };
+        if let Err(error) = link_or_copy(&here, &copy_abs) {
+            tracing::warn!(%error, "files: a conflict copy was not written beside its file");
+            return Ok(());
+        }
+        ledger(&copy_abs, &copy_rel)?;
+        // The server's revision takes the path: the bytes there are the
+        // copy's now, so they go, and what was seen there goes with them
+        // (keeper's own absence is never the person's delete).
+        if let Err(error) = std::fs::remove_file(&here) {
+            tracing::warn!(%error, "files: a conflicted file kept its place");
+            return Ok(());
+        }
+        self.local.forget_seen(of)?;
+        if let Err(error) = self.materialize(&Target::Entry(of.to_owned()), &mut |_| {}) {
+            tracing::warn!(%error, "files: the accepted revision did not arrive yet");
+        }
+        Ok(())
     }
 
     /// Send `pending`'s `files.put` and read its answer.
@@ -548,6 +682,24 @@ impl Files {
             Delivered::Unreached => Ok(Sent::Unreached),
             Delivered::Unseen => Ok(Sent::Unseen),
             Delivered::Receipt(row) => Ok(Sent::Answer(row)),
+        }
+    }
+}
+
+/// `from`'s bytes at `to` as well, never over a file that is there: a hard
+/// link, or a copy where the volume cannot link (exFAT, FAT).
+fn link_or_copy(from: &Path, to: &Path) -> std::io::Result<()> {
+    match std::fs::hard_link(from, to) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Err(error),
+        Err(_) => {
+            let mut source = std::fs::File::open(from)?;
+            let mut target = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(to)?;
+            std::io::copy(&mut source, &mut target)?;
+            target.sync_all()
         }
     }
 }

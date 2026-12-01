@@ -84,6 +84,10 @@ pub struct Pending {
     /// The entry this put is a conflict copy of.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conflict_of: Option<String>,
+    /// The conflict copy takes the original's own name and folder: the
+    /// original was deleted elsewhere, and a change beats a delete (119.3).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub recreates: bool,
 }
 
 impl Pending {

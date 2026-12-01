@@ -1521,7 +1521,9 @@ fn deleted_elsewhere_untouched_is_not_recreated() {
         commands,
         "no command sent for untouched local copy"
     );
-    assert!(a.path("Docs/shared.txt").exists());
+    // 119.3: deleted elsewhere and untouched here, the delete applies here
+    // too (AD-43's `TakeRemote`).
+    assert!(!a.path("Docs/shared.txt").exists());
 }
 
 #[test]
@@ -2549,5 +2551,396 @@ fn a_wide_excluded_folder_under_a_low_descriptor_limit_holds_no_delete() {
     assert!(
         deleted(&world, &gone),
         "the read below node_modules finished"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Story 119.3: two devices, one path.
+// ---------------------------------------------------------------------------
+
+/// Two devices with `notes/` pinned, each with every file of it on disk.
+fn two_pinned(world: &World) -> (Device, WriteBack, Device, WriteBack) {
+    let a = device_as(world, "ana.1", Knobs::injected());
+    let b = device_as(world, "ana.2", Knobs::injected());
+    a.files.pin(&at("notes"), &mut |_| {}).expect("a pins");
+    b.files.pin(&at("notes"), &mut |_| {}).expect("b pins");
+    let (mut wb_a, mut wb_b) = (wb(), wb());
+    let _ = settle(&a, &mut wb_a);
+    let _ = settle(&b, &mut wb_b);
+    (a, wb_a, b, wb_b)
+}
+
+/// A pass on each device after both heard the server, and the round that
+/// fetches what arrived under their pins.
+fn converge(a: &Device, wb_a: &mut WriteBack, b: &Device, wb_b: &mut WriteBack) {
+    for (dev, wb) in [(a, wb_a), (b, wb_b)] {
+        dev.replica.pull();
+        let _ = dev.files.on_round().expect("round");
+        let _ = settle(dev, wb);
+    }
+}
+
+fn now_of(dev: &Device) -> i64 {
+    dev.knobs.now.load(Ordering::SeqCst)
+}
+
+fn live_named(world: &World, name: &str) -> Vec<keeper_files_api::rows::Entry> {
+    world
+        .server
+        .entries()
+        .into_iter()
+        .filter(|e| e.lifecycle == Lifecycle::Live && e.name == name)
+        .collect()
+}
+
+fn live_copies(world: &World) -> Vec<String> {
+    let mut names: Vec<String> = world
+        .server
+        .entries()
+        .into_iter()
+        .filter(|e| e.lifecycle == Lifecycle::Live && e.name.contains(".sync-conflict-"))
+        .map(|e| e.name)
+        .collect();
+    names.sort();
+    names
+}
+
+/// Both devices edit `notes/a.md` apart; b's outbox is held until a's edit
+/// is accepted. The copy is what `b` would name it at `stamp`.
+struct Conflicted {
+    world: World,
+    a: Device,
+    wb_a: WriteBack,
+    b: Device,
+    wb_b: WriteBack,
+    id: String,
+    copy: String,
+}
+
+fn conflicted() -> Conflicted {
+    let world = World::new();
+    let notes = world.server.mkdir("owner", &world.root, "notes");
+    let id = world.file(&notes, "a.md", b"base");
+    let (a, mut wb_a, b, mut wb_b) = two_pinned(&world);
+
+    a.replica.set_online(false);
+    b.replica.set_online(false);
+    fs::write(a.path("notes/a.md"), b"written on a").expect("a edits");
+    fs::write(b.path("notes/a.md"), b"written on b").expect("b edits");
+    fs::write(b.path("notes/other.md"), b"another path").expect("b writes another file");
+    let _ = settle(&a, &mut wb_a);
+    let held = settle(&b, &mut wb_b);
+    assert!(
+        problems(&held, DRIVE)
+            .iter()
+            .any(|(path, p)| path == "notes/a.md" && *p == WriteBackProblem::WaitingForNetwork),
+        "b's edit waits in its outbox"
+    );
+
+    a.replica.set_online(true);
+    let _ = settle(&a, &mut wb_a);
+    assert_eq!(
+        world.server.entry(&id).expect("a.md").content_id,
+        Some(sha(b"written on a")),
+        "a's edit is the one the server accepted first"
+    );
+    b.replica.set_online(true);
+    let stamp = keeper_paths::conflict_stamp(now_of(&b));
+    let _ = settle(&b, &mut wb_b);
+    converge(&a, &mut wb_a, &b, &mut wb_b);
+    Conflicted {
+        world,
+        a,
+        wb_a,
+        b,
+        wb_b,
+        id,
+        copy: format!("a.sync-conflict-{stamp}-ana.2.md"),
+    }
+}
+
+#[test]
+fn s1193_ac1_ac3_both_offline_edits_end_as_the_accepted_revision_and_a_copy_on_both() {
+    let Conflicted {
+        world,
+        a,
+        mut wb_a,
+        b,
+        mut wb_b,
+        id,
+        copy,
+    } = conflicted();
+    let copy_rel = format!("notes/{copy}");
+
+    // The manifest: the first-accepted revision at the path, the other as
+    // the copy beside it, one of each.
+    let original = world.server.entry(&id).expect("a.md");
+    assert_eq!(original.lifecycle, Lifecycle::Live);
+    assert_eq!(original.content_id, Some(sha(b"written on a")));
+    assert_eq!(live_copies(&world), vec![copy.clone()]);
+    let copies = live_named(&world, &copy);
+    assert_eq!(
+        copies[0].parent_id, original.parent_id,
+        "beside the original"
+    );
+    assert_eq!(copies[0].content_id, Some(sha(b"written on b")));
+    assert_eq!(world.live_with(&sha(b"written on b")).len(), 1);
+    // The readers' one shape: the copy names its original.
+    assert!(keeper_paths::conflict::originals_of(&copy_rel).contains(&"notes/a.md".to_owned()));
+
+    // On disk, where pinned, on both devices.
+    for dev in [&a, &b] {
+        assert_eq!(
+            fs::read(dev.path("notes/a.md")).expect("the path"),
+            b"written on a",
+            "{}: the accepted revision is at the path",
+            dev.client
+        );
+        assert_eq!(
+            fs::read(dev.path(&copy_rel)).expect("the copy"),
+            b"written on b",
+            "{}: the other revision is the copy",
+            dev.client
+        );
+    }
+
+    // AC3: no other path waited; the other file went up in the same round.
+    assert_eq!(world.live_with(&sha(b"another path")).len(), 1);
+    assert_eq!(
+        fs::read(a.path("notes/other.md")).expect("arrived"),
+        b"another path"
+    );
+
+    // AC3: each device's card names the copy, and nothing settles again.
+    let commands = world.server.commands();
+    for (dev, wb) in [(&a, &mut wb_a), (&b, &mut wb_b)] {
+        let report = pass(dev, wb);
+        assert_eq!(
+            report.drive(DRIVE).expect("drive").conflicts,
+            vec![copy_rel.clone()]
+        );
+        assert_eq!(
+            wb.card(DRIVE).expect("card").conflicts,
+            vec![copy_rel.clone()],
+            "{}: the card the shell shows names the copy",
+            dev.client
+        );
+    }
+    assert_eq!(
+        world.server.commands(),
+        commands,
+        "converged: nothing more is sent"
+    );
+}
+
+#[test]
+fn s1193_ac5_deleting_the_copy_on_one_device_removes_it_from_both() {
+    let Conflicted {
+        world,
+        a,
+        mut wb_a,
+        b,
+        mut wb_b,
+        copy,
+        ..
+    } = conflicted();
+    let copy_rel = format!("notes/{copy}");
+
+    fs::remove_file(a.path(&copy_rel)).expect("the person deletes the copy");
+    let deleted = settle(&a, &mut wb_a);
+    assert!(
+        deleted
+            .last()
+            .and_then(|r| r.drive(DRIVE))
+            .is_some_and(|d| d.conflicts.is_empty()),
+        "a's list drops it in the pass that deleted it"
+    );
+    assert!(live_copies(&world).is_empty());
+
+    converge(&a, &mut wb_a, &b, &mut wb_b);
+    for (dev, wb) in [(&a, &mut wb_a), (&b, &mut wb_b)] {
+        let _ = pass(dev, wb);
+        assert!(
+            wb.card(DRIVE).expect("card").conflicts.is_empty(),
+            "{}: the copy left the list",
+            dev.client
+        );
+        assert!(
+            !dev.path(&copy_rel).exists(),
+            "{}: the copy left the folder",
+            dev.client
+        );
+        assert_eq!(
+            fs::read(dev.path("notes/a.md")).expect("kept"),
+            b"written on a"
+        );
+    }
+    assert!(live_copies(&world).is_empty(), "the delete was not undone");
+}
+
+#[test]
+fn s1193_ac2_a_delete_elsewhere_never_beats_an_edit_held_in_the_outbox() {
+    let world = World::new();
+    let notes = world.server.mkdir("owner", &world.root, "notes");
+    let id = world.file(&notes, "d.md", b"base");
+    let _keep = world.file(&notes, "keep.md", b"keep");
+    let (a, mut wb_a, b, mut wb_b) = two_pinned(&world);
+
+    // The delete arrives first: b's edit is held while a deletes.
+    b.replica.set_online(false);
+    fs::write(b.path("notes/d.md"), b"edited on b").expect("b edits");
+    let _ = settle(&b, &mut wb_b);
+    fs::remove_file(a.path("notes/d.md")).expect("a deletes");
+    let _ = settle(&a, &mut wb_a);
+    assert_eq!(
+        world.server.entry(&id).expect("d.md").lifecycle,
+        Lifecycle::Deleted
+    );
+    b.replica.set_online(true);
+    let _ = settle(&b, &mut wb_b);
+    converge(&a, &mut wb_a, &b, &mut wb_b);
+
+    let at_path = live_named(&world, "d.md");
+    assert_eq!(at_path.len(), 1, "the edit is at its path");
+    assert_eq!(at_path[0].parent_id, notes);
+    assert_eq!(at_path[0].content_id, Some(sha(b"edited on b")));
+    assert!(
+        live_copies(&world).is_empty(),
+        "no copy: a delete carries no bytes"
+    );
+    for dev in [&a, &b] {
+        assert_eq!(
+            fs::read(dev.path("notes/d.md")).expect("the edit"),
+            b"edited on b",
+            "{}: the edit is on disk at its path",
+            dev.client
+        );
+    }
+}
+
+#[test]
+fn s1193_ac2_an_edit_that_arrives_first_beats_a_delete_made_apart() {
+    let world = World::new();
+    let notes = world.server.mkdir("owner", &world.root, "notes");
+    let id = world.file(&notes, "d.md", b"base");
+    let _keep = world.file(&notes, "keep.md", b"keep");
+    let (a, mut wb_a, b, mut wb_b) = two_pinned(&world);
+
+    // The edit arrives first: a deletes while apart, b's edit is accepted.
+    a.replica.set_online(false);
+    fs::remove_file(a.path("notes/d.md")).expect("a deletes");
+    let _ = settle(&a, &mut wb_a);
+    fs::write(b.path("notes/d.md"), b"edited on b").expect("b edits");
+    let _ = settle(&b, &mut wb_b);
+    a.replica.set_online(true);
+    let _ = settle(&a, &mut wb_a);
+    converge(&a, &mut wb_a, &b, &mut wb_b);
+
+    let entry = world.server.entry(&id).expect("d.md");
+    assert_eq!(entry.lifecycle, Lifecycle::Live, "the delete did not apply");
+    assert_eq!(entry.content_id, Some(sha(b"edited on b")));
+    assert!(live_copies(&world).is_empty());
+    for dev in [&a, &b] {
+        assert_eq!(
+            fs::read(dev.path("notes/d.md")).expect("the edit"),
+            b"edited on b",
+            "{}: the edit is on disk at its path",
+            dev.client
+        );
+    }
+}
+
+#[test]
+fn s1193_ac4_a_copy_is_named_from_the_path_bytes_and_a_second_in_one_second_is_numbered() {
+    let world = World::new();
+    let notes = world.server.mkdir("owner", &world.root, "notes");
+    let name = "zażółć gęślą.md";
+    let id = world.file(&notes, name, b"base");
+    let a = device_as(&world, "ana.1", Knobs::injected());
+    let b = device_as(&world, "ana.2", Knobs::injected());
+    let stamp = keeper_paths::conflict_stamp(T0);
+
+    let mut copies = Vec::new();
+    for round in 0..2_u8 {
+        a.replica.pull();
+        b.replica.pull();
+        b.replica.set_online(false);
+        let mine = b.state.path().join(format!("b{round}"));
+        fs::write(&mine, [b'b', round]).expect("b's bytes");
+        let queued = b
+            .files
+            .put(&mine, &Target::Entry(id.clone()), &mut |_| {})
+            .expect("b put");
+        assert_eq!(queued.outcome, keeper_files::PutOutcome::Queued);
+        let theirs = a.state.path().join(format!("a{round}"));
+        fs::write(&theirs, [b'a', round]).expect("a's bytes");
+        let accepted = a
+            .files
+            .put(&theirs, &Target::Entry(id.clone()), &mut |_| {})
+            .expect("a put");
+        assert_eq!(accepted.outcome, keeper_files::PutOutcome::Accepted);
+        b.replica.set_online(true);
+        let flushed = b.files.flush().expect("b flush");
+        match &flushed[0].outcome {
+            keeper_files::PutOutcome::ConflictCopy { of, name, .. } => {
+                assert_eq!(of, &id);
+                copies.push(name.clone());
+            }
+            other => panic!("expected a conflict copy, got {other:?}"),
+        }
+    }
+    // The clock did not move: both conflicts fall in one second.
+    assert_eq!(now_of(&b), T0);
+    assert_eq!(
+        copies,
+        vec![
+            format!("zażółć gęślą.sync-conflict-{stamp}-ana.2.md"),
+            format!("zażółć gęślą.sync-conflict-{stamp}-ana.2-2.md"),
+        ]
+    );
+    let built = keeper_paths::conflict::conflict_name(Path::new(name), &stamp, "ana.2");
+    assert_eq!(
+        built.as_bytes(),
+        copies[0].as_bytes(),
+        "built from the path's bytes"
+    );
+    assert_eq!(live_copies(&world), {
+        let mut sorted = copies.clone();
+        sorted.sort();
+        sorted
+    });
+}
+
+#[test]
+fn s1193_ac2_a_file_edited_here_survives_a_delete_heard_before_its_upload() {
+    let world = World::new();
+    let notes = world.server.mkdir("owner", &world.root, "notes");
+    let id = world.file(&notes, "d.md", b"base");
+    let _keep = world.file(&notes, "keep.md", b"keep");
+    let (a, mut wb_a, b, mut wb_b) = two_pinned(&world);
+
+    // b's edit is on disk only; the delete reaches b before any pass of its.
+    fs::write(b.path("notes/d.md"), b"edited here").expect("b edits");
+    fs::remove_file(a.path("notes/d.md")).expect("a deletes");
+    let _ = settle(&a, &mut wb_a);
+    assert_eq!(
+        world.server.entry(&id).expect("d.md").lifecycle,
+        Lifecycle::Deleted
+    );
+    b.replica.pull();
+    let _ = b.files.on_round().expect("round");
+    assert_eq!(
+        fs::read(b.path("notes/d.md")).expect("kept"),
+        b"edited here",
+        "a delete never removes a file changed here"
+    );
+    let _ = settle(&b, &mut wb_b);
+    converge(&a, &mut wb_a, &b, &mut wb_b);
+    let at_path = live_named(&world, "d.md");
+    assert_eq!(at_path.len(), 1);
+    assert_eq!(at_path[0].content_id, Some(sha(b"edited here")));
+    assert_eq!(
+        fs::read(a.path("notes/d.md")).expect("arrived"),
+        b"edited here"
     );
 }

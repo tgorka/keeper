@@ -178,7 +178,8 @@ pub struct UploadingVm {
 
 /// A `keeper-files` folder card's write-back, shaped as `SyncProblemsVm`: a
 /// warning when the folder is paused, its problems by path, the paths still
-/// settling (named once, never a failure) and the upload in flight.
+/// settling (named once, never a failure), the upload in flight, and the
+/// conflict copies the drive holds (119.3).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
@@ -190,6 +191,9 @@ pub struct WriteBackVm {
     pub problems: Vec<WriteBackProblemVm>,
     pub settling: Vec<String>,
     pub uploading: Option<UploadingVm>,
+    /// Drive-relative paths of the conflict copies live in the drive, from
+    /// the manifest: a copy deleted on any device leaves every device's list.
+    pub conflicts: Vec<String>,
 }
 
 impl WriteBackVm {
@@ -202,6 +206,7 @@ impl WriteBackVm {
             problems: Vec::new(),
             settling: Vec::new(),
             uploading: None,
+            conflicts: Vec::new(),
         }
     }
 }
@@ -223,6 +228,8 @@ pub struct DriveWriteBack {
     /// Paths the gate still holds.
     pub settling: Vec<String>,
     pub problems: Vec<WriteBackProblemVm>,
+    /// Conflict copies live in the drive, by path (119.3).
+    pub conflicts: Vec<String>,
 }
 
 /// What one pass did.
@@ -1062,6 +1069,32 @@ struct Scan {
     report: DriveWriteBack,
 }
 
+impl Scan {
+    /// The conflict copies live in the drive as the pass found it, less
+    /// those it deleted: files whose name carries the copy marker
+    /// (`keeper_paths::conflict::originals_of`, the readers' one shape).
+    fn conflict_copies(&self) -> Vec<String> {
+        let deleted: HashSet<String> = self.report.deleted.iter().map(|p| fold_path(p)).collect();
+        let mut copies: Vec<String> = self
+            .tree
+            .path_of
+            .iter()
+            .filter(|(id, path)| {
+                !keeper_paths::conflict::originals_of(path).is_empty()
+                    && !deleted.contains(&fold_path(path))
+                    && self
+                        .tree
+                        .by_fold
+                        .get(&fold_path(path))
+                        .is_some_and(|entry| entry.id == **id && entry.kind == Kind::File)
+            })
+            .map(|(_, path)| path.clone())
+            .collect();
+        copies.sort();
+        copies
+    }
+}
+
 /// A put the pass will make.
 struct PutItem {
     drive: String,
@@ -1338,10 +1371,12 @@ impl Files {
                 ..DriveWriteBack::default()
             });
         }
-        for scan in scans {
+        for mut scan in scans {
+            scan.report.conflicts = scan.conflict_copies();
             let mut card = WriteBackVm::empty(&self.at.domain, &scan.drive);
             card.problems.clone_from(&scan.report.problems);
             card.settling.clone_from(&scan.report.settling);
+            card.conflicts.clone_from(&scan.report.conflicts);
             cards.insert(scan.drive.clone(), card);
             report.drives.push(scan.report);
         }
@@ -1353,6 +1388,11 @@ impl Files {
     /// still the ones this device had and nothing is at the new one. A file
     /// the person changed stays where it is. Runs before the sweep that
     /// fetches pinned files, so a moved folder is not fetched again.
+    ///
+    /// A file deleted elsewhere goes from this folder too while it is
+    /// untouched here — the bytes this device had are the ones deleted, the
+    /// file is as it was seen, and no put of it waits (AD-43's `TakeRemote`,
+    /// 119.3). A file changed here stays: a change beats a delete.
     pub fn follow_remote(&self) -> Result<(), FilesError> {
         let _follow_guard = self
             .locks
@@ -1369,13 +1409,19 @@ impl Files {
             let Some(generation) = self.generation_of(&row.drive, folder)? else {
                 continue;
             };
+            let waiting = self.waiting_places()?;
             for seen in self.local.seen_in(&row.drive)? {
-                let Some(entry) = self
-                    .entry(&seen.entry_id)?
-                    .filter(|entry| entry.lifecycle == Lifecycle::Live)
-                else {
+                let Some(entry) = self.entry(&seen.entry_id)? else {
                     continue;
                 };
+                if entry.lifecycle != Lifecycle::Live {
+                    if entry.content_id.as_deref() == Some(seen.content_id.as_str())
+                        && !waiting.replaces.contains_key(&entry.id)
+                    {
+                        self.take_remote_delete(folder, &generation, &seen)?;
+                    }
+                    continue;
+                }
                 let Ok((drive, path)) = self.path_of(&entry) else {
                     continue;
                 };
@@ -1443,6 +1489,45 @@ impl Files {
                 }
             }
         }
+        Ok(())
+    }
+
+    /// The file `seen` names goes from `folder` (still bound at
+    /// `generation`) when it is still exactly as it was seen; its records
+    /// go with it, so write-back reads the absence as nothing.
+    fn take_remote_delete(
+        &self,
+        folder: &Path,
+        generation: &str,
+        seen: &Seen,
+    ) -> Result<(), FilesError> {
+        if seen
+            .path
+            .split('/')
+            .next()
+            .is_some_and(crate::folder::is_marker_dir)
+            || self
+                .local
+                .row(&seen.entry_id)?
+                .is_some_and(|row| row.fetch_tmp.is_some())
+        {
+            return Ok(());
+        }
+        let Ok(here) = keeper_paths::lexical_join(folder, &seen.path) else {
+            return Ok(());
+        };
+        if !matches!(FileSample::of(&here), Ok(Some(sample)) if identity_of(seen, &sample)) {
+            return Ok(());
+        }
+        if self.local.folder_generation(&seen.drive)?.as_deref() != Some(generation) {
+            return Ok(());
+        }
+        if let Err(error) = std::fs::remove_file(&here) {
+            tracing::warn!(%error, "files: a file deleted elsewhere stayed here");
+            return Ok(());
+        }
+        self.local.forget_seen(&seen.entry_id)?;
+        self.local.delete_row(&seen.entry_id)?;
         Ok(())
     }
 
@@ -2295,6 +2380,17 @@ impl Files {
                 return Ok(false);
             }
         };
+        // A copy planned before any send (no base known): what this device
+        // has at the path is the original's place here, so the copy's bytes
+        // can leave it once the server takes them (119.3).
+        if let Some(of) = &conflict_of {
+            if self.local.seen(of)?.is_none() {
+                if let Some(content_id) = content_of(&abs, &sample) {
+                    self.record_sample(of, &drive, &rel, &content_id, &sample, &generation)?;
+                }
+            }
+        }
+        let planned_copy = conflict_of.clone();
         // Tier 4: the bytes that went up are the file only if its identity
         // did not move between the first read and the last part.
         let still = || matches!(FileSample::of(&abs), Ok(Some(now)) if now == sample);
@@ -2321,14 +2417,21 @@ impl Files {
                 return Ok(false);
             }
         };
-        // A conflict copy keeps the person's bytes as a new entry; the file
-        // at the path is still the one this device wrote.
+        // A conflict copy keeps the person's bytes as a new entry, and the
+        // put placed it in the folder (beside the path, the server's
+        // revision at the path); a waiting copy is still the original's
+        // file here.
         let seen_entry = match &put.outcome {
-            PutOutcome::ConflictCopy { of, .. } => of.clone(),
-            _ => put.entry_id.clone(),
+            PutOutcome::ConflictCopy { .. } => None,
+            PutOutcome::Queued | PutOutcome::Sent => {
+                Some(planned_copy.unwrap_or_else(|| put.entry_id.clone()))
+            }
+            _ => Some(put.entry_id.clone()),
         };
         let accepted = match put.outcome {
-            PutOutcome::Accepted | PutOutcome::ConflictCopy { .. } => {
+            PutOutcome::Accepted
+            | PutOutcome::ConflictCopy { .. }
+            | PutOutcome::Recreated { .. } => {
                 report.uploaded.push(rel.clone());
                 true
             }
@@ -2347,14 +2450,16 @@ impl Files {
                 return Ok(false);
             }
         };
-        self.record_sample(
-            &seen_entry,
-            &drive,
-            &rel,
-            &put.content_id,
-            &sample,
-            &generation,
-        )?;
+        if let Some(seen_entry) = seen_entry {
+            self.record_sample(
+                &seen_entry,
+                &drive,
+                &rel,
+                &put.content_id,
+                &sample,
+                &generation,
+            )?;
+        }
         Ok(accepted)
     }
 

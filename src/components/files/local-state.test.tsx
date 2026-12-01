@@ -1,6 +1,11 @@
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import {
+  SYNC_CONFLICT_NOTE,
+  SYNC_CONFLICT_SENTENCE,
+  SYNC_CONFLICT_TITLE,
+} from "@/components/sync/conflict-copies";
 import type { DriveCardVm } from "@/lib/ipc/gen/DriveCardVm";
 import type { LocalState } from "@/lib/ipc/gen/LocalState";
 import type { NodeMark } from "@/lib/ipc/gen/NodeMark";
@@ -264,6 +269,7 @@ describe("DriveCard", () => {
             ],
             settling: ["recording.m4a"],
             uploading: { path: "video.mov", done: 25, total: 100, sentence: "Uploading." },
+            conflicts: [],
           },
         })}
         busy={false}
@@ -295,6 +301,7 @@ describe("DriveCard", () => {
             problems: [],
             settling: [],
             uploading: null,
+            conflicts: [],
           },
         })}
         busy={false}
@@ -305,5 +312,37 @@ describe("DriveCard", () => {
     expect(screen.getByRole("status").textContent).toBe(
       "The disk that holds this folder is not here.",
     );
+  });
+
+  it("lists the drive's conflict copies in the Sync pane's words, as a status and never an alert", () => {
+    render(
+      <DriveCard
+        card={makeDriveCard({
+          writeBack: {
+            domain: "acme",
+            drive: "Shared",
+            warning: null,
+            error: null,
+            problems: [],
+            settling: [],
+            uploading: null,
+            conflicts: ["notes/a.sync-conflict-20270115-080000-mac2.md"],
+          },
+        })}
+        busy={false}
+        onReleaseNow={vi.fn()}
+      />,
+    );
+
+    const list = screen.getByRole("list", { name: `${SYNC_CONFLICT_TITLE}: Shared` });
+    expect(
+      within(list)
+        .getAllByRole("listitem")
+        .map((item) => item.textContent),
+    ).toEqual(["notes/a.sync-conflict-20270115-080000-mac2.md"]);
+    expect(screen.getByRole("status").textContent).toBe(SYNC_CONFLICT_SENTENCE);
+    expect(screen.getByText(SYNC_CONFLICT_NOTE)).toBeTruthy();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.queryByRole("dialog")).toBeNull();
   });
 });
