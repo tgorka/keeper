@@ -3839,3 +3839,245 @@ fn s1193_f3_a_deleted_folder_holding_only_excluded_files_stays_here_only() {
     let _ = settle(&b, &mut wb_b);
     assert_eq!(live_folders(&world, &notes, "sub").len(), 1, "made again");
 }
+
+// ---------------------------------------------------------------------------
+// 119.3 fix round 5: a folder is known by its device and inode as the entry
+// it is (R1, R2); the person's new folder inside a kept one ends its hold
+// (R3).
+// ---------------------------------------------------------------------------
+
+/// a, pinned on `notes`, deletes `notes/sub`, which b holds only as the
+/// empty folder keeper left when `free` let `d.md` go; both converge.
+fn freed_then_deleted_elsewhere(free: impl FnOnce(&Device, &mut WriteBack)) -> (World, String) {
+    let (world, notes, sub, _id) = folder_world();
+    let a = device_as(&world, "ana.1", Knobs::injected());
+    a.files.pin(&at("notes"), &mut |_| {}).expect("a pins");
+    let b = device_as(&world, "ana.2", Knobs::injected());
+    let (mut wb_a, mut wb_b) = (wb(), wb());
+    let _ = settle(&a, &mut wb_a);
+    b.files
+        .materialize(&at("notes/sub/d.md"), &mut |_| {})
+        .expect("b fetches d.md");
+    free(&b, &mut wb_b);
+    assert!(b.path("notes/sub").is_dir(), "keeper left the folder");
+    assert!(!b.path("notes/sub/d.md").exists(), "freed");
+    fs::remove_dir_all(a.path("notes/sub")).expect("a deletes sub");
+    let _ = settle(&a, &mut wb_a);
+    let _ = settle(&a, &mut wb_a);
+    assert_eq!(
+        world.server.entry(&sub).expect("sub").lifecycle,
+        Lifecycle::Deleted,
+        "a's delete reached the drive"
+    );
+    for _ in 0..3 {
+        converge(&a, &mut wb_a, &b, &mut wb_b);
+    }
+    (world, notes)
+}
+
+/// b fetched `notes/sub/d.md` and freed it (a person's *Release*) after a
+/// pass saw the folder: the empty folder keeper left does not undo a's
+/// delete of `sub`.
+#[test]
+fn s1193_r1_a_folder_whose_file_was_freed_here_stays_deleted_elsewhere() {
+    let (world, notes) = freed_then_deleted_elsewhere(|b, wb_b| {
+        let _ = settle(b, wb_b);
+        b.files
+            .dehydrate(&at("notes/sub/d.md"))
+            .expect("b frees d.md");
+        let _ = settle(b, wb_b);
+    });
+    assert!(
+        live_folders(&world, &notes, "sub").is_empty(),
+        "a's delete undone by b's empty folder"
+    );
+}
+
+/// The same with no pass between the fetch and the release: the folder is
+/// known from when keeper made it.
+#[test]
+fn s1193_r1_a_folder_keeper_made_for_a_fetch_and_freed_before_any_pass_stays_deleted() {
+    let (world, notes) = freed_then_deleted_elsewhere(|b, _| {
+        b.files
+            .dehydrate(&at("notes/sub/d.md"))
+            .expect("b frees d.md");
+    });
+    assert!(live_folders(&world, &notes, "sub").is_empty());
+}
+
+/// The same when the file's time to stay ran out and the release pass let
+/// it go.
+#[test]
+fn s1193_r1_a_folder_whose_file_its_ttl_released_stays_deleted_elsewhere() {
+    let (world, notes) = freed_then_deleted_elsewhere(|b, wb_b| {
+        let _ = settle(b, wb_b);
+        b.knobs
+            .advance(2 * keeper_files::local::DEFAULT_RELEASE_TTL_MS);
+        let reports = b
+            .files
+            .release(keeper_files_api::local::Trigger::Edge)
+            .expect("release");
+        assert!(
+            reports.iter().any(|report| !report.released.is_empty()),
+            "the ttl let d.md go"
+        );
+        let _ = settle(b, wb_b);
+    });
+    assert!(live_folders(&world, &notes, "sub").is_empty());
+}
+
+/// The person on b made `notes/mine` with a file and an editor's `draft~`;
+/// a deletes `mine`. b takes the file and keeps `mine` for the draft: the
+/// folder a pass found live is known as that folder, and is not made again.
+#[test]
+fn s1193_r1_a_folder_made_here_kept_for_excluded_content_stays_deleted_elsewhere() {
+    let (world, notes, _sub, _id) = folder_world();
+    let (a, mut wb_a, b, mut wb_b) = two_pinned(&world);
+    fs::create_dir(b.path("notes/mine")).expect("mine");
+    fs::write(b.path("notes/mine/x.md"), b"x").expect("x");
+    fs::write(b.path("notes/mine/draft~"), b"draft").expect("draft");
+    let _ = settle(&b, &mut wb_b);
+    converge(&a, &mut wb_a, &b, &mut wb_b);
+    assert!(a.path("notes/mine/x.md").exists(), "a has mine");
+    fs::remove_dir_all(a.path("notes/mine")).expect("a deletes mine");
+    let _ = settle(&a, &mut wb_a);
+    for _ in 0..3 {
+        converge(&a, &mut wb_a, &b, &mut wb_b);
+    }
+    assert!(!b.path("notes/mine/x.md").exists(), "b took x.md");
+    assert!(b.path("notes/mine/draft~").exists(), "kept on b");
+    assert!(
+        live_folders(&world, &notes, "mine").is_empty(),
+        "a's delete of mine undone"
+    );
+}
+
+/// `notes/p/sub/d.md`, `notes/p/pk.md` and `notes/keep.md` on the server.
+fn deep_world() -> (World, String) {
+    let world = World::new();
+    let notes = world.server.mkdir("owner", &world.root, "notes");
+    let p = world.server.mkdir("owner", &notes, "p");
+    let sub = world.server.mkdir("owner", &p, "sub");
+    let _d = world.file(&sub, "d.md", b"base");
+    let _keep = world.file(&notes, "keep.md", b"keep");
+    let _pk = world.file(&p, "pk.md", b"pk");
+    (world, p)
+}
+
+/// b holds `notes/p/sub/draft~`; a deletes `notes/p/sub`; both converge:
+/// b keeps `sub` here, named on the card, and the drive does not hold it.
+fn kept_locally() -> (World, String, Device, WriteBack, Device, WriteBack) {
+    let (world, p) = deep_world();
+    let (a, mut wb_a, b, mut wb_b) = two_pinned(&world);
+    fs::write(b.path("notes/p/sub/draft~"), b"draft").expect("draft");
+    fs::remove_dir_all(a.path("notes/p/sub")).expect("a deletes sub");
+    let _ = settle(&a, &mut wb_a);
+    for _ in 0..3 {
+        converge(&a, &mut wb_a, &b, &mut wb_b);
+    }
+    assert!(
+        live_folders(&world, &p, "sub").is_empty(),
+        "the delete stands"
+    );
+    assert!(b.path("notes/p/sub/draft~").exists(), "kept on b");
+    assert!(!b.path("notes/p/sub/d.md").exists(), "b took d.md");
+    let reports = settle(&b, &mut wb_b);
+    assert!(
+        problems(&reports, DRIVE)
+            .contains(&("notes/p/sub".to_owned(), WriteBackProblem::KeptLocally)),
+        "named: {:?}",
+        problems(&reports, DRIVE)
+    );
+    (world, p, a, wb_a, b, wb_b)
+}
+
+/// The person on b renames the kept folder's parent `p` to `q`: the kept
+/// folder moves with it and is still what the delete left.
+#[test]
+fn s1193_r2_a_kept_folder_moved_with_its_parent_is_not_made_again() {
+    let (world, _p, a, mut wb_a, b, mut wb_b) = kept_locally();
+    fs::rename(b.path("notes/p"), b.path("notes/q")).expect("b renames p");
+    let _ = settle(&b, &mut wb_b);
+    for _ in 0..3 {
+        converge(&a, &mut wb_a, &b, &mut wb_b);
+    }
+    assert!(b.path("notes/q/sub/draft~").exists(), "still kept on b");
+    assert!(
+        live_named(&world, "sub").is_empty(),
+        "a's delete of sub undone by a rename of its parent"
+    );
+    let reports = settle(&b, &mut wb_b);
+    assert!(
+        problems(&reports, DRIVE)
+            .contains(&("notes/q/sub".to_owned(), WriteBackProblem::KeptLocally)),
+        "named where it is now: {:?}",
+        problems(&reports, DRIVE)
+    );
+}
+
+/// The person on b moves the kept folder itself to where no folder was
+/// ever deleted: it is still what the delete left, wherever it sits.
+#[test]
+fn s1193_r2_a_kept_folder_moved_elsewhere_here_is_not_made_again() {
+    let (world, _p, _a, _wb_a, b, mut wb_b) = kept_locally();
+    fs::rename(b.path("notes/p/sub"), b.path("notes/moved")).expect("b moves sub");
+    let _ = settle(&b, &mut wb_b);
+    let reports = settle(&b, &mut wb_b);
+    assert!(b.path("notes/moved/draft~").exists(), "still kept on b");
+    assert!(
+        live_named(&world, "moved").is_empty(),
+        "a's delete of sub undone under another name"
+    );
+    assert!(
+        problems(&reports, DRIVE)
+            .contains(&("notes/moved".to_owned(), WriteBackProblem::KeptLocally)),
+        "named where it is now: {:?}",
+        problems(&reports, DRIVE)
+    );
+}
+
+/// The kept folder's parent cannot be read for one pass: what this device
+/// knows of the kept folder outlives the pass.
+#[test]
+fn s1193_r2_a_kept_folder_outlives_a_pass_that_cannot_read_its_parent() {
+    use std::os::unix::fs::PermissionsExt;
+    let (world, p, _a, _wb_a, b, mut wb_b) = kept_locally();
+    fs::set_permissions(b.path("notes/p"), fs::Permissions::from_mode(0o000)).expect("chmod");
+    let _ = pass(&b, &mut wb_b);
+    fs::set_permissions(b.path("notes/p"), fs::Permissions::from_mode(0o755)).expect("chmod");
+    let _ = settle(&b, &mut wb_b);
+    let _ = settle(&b, &mut wb_b);
+    assert!(
+        live_folders(&world, &p, "sub").is_empty(),
+        "a's delete of sub undone after one unreadable pass"
+    );
+}
+
+/// The person on b makes a folder inside the kept folder: the person's
+/// create wins over the old delete — both folders reach the drive and the
+/// card line goes.
+#[test]
+fn s1193_r3_a_new_folder_inside_a_kept_folder_ends_its_hold() {
+    let (world, p, _a, _wb_a, b, mut wb_b) = kept_locally();
+    fs::create_dir(b.path("notes/p/sub/new")).expect("b makes new");
+    let _ = settle(&b, &mut wb_b);
+    let reports = settle(&b, &mut wb_b);
+    let sub = live_folders(&world, &p, "sub");
+    assert_eq!(sub.len(), 1, "the kept folder is sent");
+    assert_eq!(
+        live_folders(&world, &sub[0].id, "new").len(),
+        1,
+        "and the person's new folder in it"
+    );
+    assert!(
+        !problems(&reports, DRIVE)
+            .iter()
+            .any(|(_, problem)| *problem == WriteBackProblem::KeptLocally),
+        "the card line goes: {:?}",
+        problems(&reports, DRIVE)
+    );
+    assert!(
+        b.path("notes/p/sub/draft~").exists(),
+        "the excluded file stays"
+    );
+}

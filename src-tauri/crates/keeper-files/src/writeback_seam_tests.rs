@@ -844,15 +844,56 @@ fn a_file_set_aside_whose_entry_is_unknown_is_never_deleted() {
     );
 }
 
+/// What a file set aside left behind, now beside `a.txt` in `folder` as a
+/// conflict copy: nothing stays hidden, its bytes are back, and it was
+/// never deleted nor put back at its path.
+fn back_beside_as_a_copy(folder: &Path) {
+    assert_eq!(set_aside(folder), 0, "nothing stays hidden");
+    assert!(
+        contents(folder).contains(&b"alpha".to_vec()),
+        "its bytes are back beside its path"
+    );
+    assert!(!folder.join("a.txt").exists(), "as a conflict copy");
+}
+
 /// A note another drive wrote is not this drive's to judge: what it names
-/// stays where it is.
+/// is never deleted, and never left hidden — it goes back beside its path
+/// as a conflict copy.
 #[test]
-fn a_file_set_aside_for_another_drive_is_left_alone() {
+fn a_file_set_aside_for_another_drive_goes_back_as_a_copy() {
     let (_world, folder, dev, _) = crashed_delete(|_| {});
     rewrite_notes(folder.path(), "drive", "elsewhere");
     passes(&dev, 3);
-    assert_eq!(set_aside(folder.path()), 2, "the file and its note stay");
-    assert!(!contents(folder.path()).contains(&b"alpha".to_vec()));
+    back_beside_as_a_copy(folder.path());
+}
+
+/// A note an earlier binding of the folder wrote (the folder was chosen
+/// again since) is never judged: it goes back beside its path as a copy.
+#[test]
+fn a_file_set_aside_under_an_earlier_binding_goes_back_as_a_copy() {
+    let (_world, folder, dev, _) = crashed_delete(|_| {});
+    rewrite_notes(folder.path(), "generation", "01JEARLIERBINDING000000000");
+    passes(&dev, 3);
+    back_beside_as_a_copy(folder.path());
+}
+
+/// The drive is bound to another folder after the crash: what its delete
+/// left in the folder it left goes back into that folder as a copy, and
+/// nothing of it reaches the new folder.
+#[test]
+fn a_file_set_aside_in_a_folder_the_drive_leaves_goes_back_there_as_a_copy() {
+    let (world, folder, dev, _) = crashed_delete(|_| {});
+    let other = TempDir::new().expect("other");
+    dev.files
+        .set_folder(DRIVE, other.path())
+        .expect("chosen elsewhere");
+    back_beside_as_a_copy(folder.path());
+    passes(&dev, 2);
+    assert!(
+        !contents(other.path()).contains(&b"alpha".to_vec()),
+        "the new folder does not get it"
+    );
+    assert_eq!(live_with(&world, b"alpha"), 0, "the delete stands");
 }
 
 /// How many times keeper's own folder in `folder` was flushed on this

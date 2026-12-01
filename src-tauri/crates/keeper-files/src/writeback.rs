@@ -65,6 +65,7 @@ use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
 use crate::command::Delivered;
 use crate::folder::{Descent, DirHandle, FolderStamp, Item, ItemKind};
+use crate::local::store::FolderId;
 use crate::local::{Row, Seen, Unbound, DOMAIN_WIDE};
 use crate::queue::PendingOp;
 use crate::{Files, FilesError, PutOutcome, Target};
@@ -1482,12 +1483,15 @@ struct Leftover {
 
 /// [`Leftover`] of the folder `dir` (at `rel`): `None` when it holds
 /// anything write-back would send — a file the walk takes that is not a
-/// file deleted elsewhere and untouched here (`gone`, by folded path) — or
-/// cannot be read whole, or lies deeper than the handle budget.
+/// file deleted elsewhere and untouched here (`gone`, by folded path), or a
+/// folder the walk takes that is neither one the drive deleted (its device
+/// and inode in `held`) nor holds such a file: the person's — or cannot be
+/// read whole, or lies deeper than the handle budget.
 fn leftover(
     dir: &DirHandle,
     rel: &str,
     gone: &HashMap<String, Seen>,
+    held: &HashSet<FolderId>,
     excludes: &ExcludeSet,
     tree: &Tree,
     depth: usize,
@@ -1521,14 +1525,12 @@ fn leftover(
         match verdict(rel, name, item.kind, spellings, excludes, tree) {
             Verdict::Take => match item.kind {
                 ItemKind::Dir => {
-                    let below = leftover(
-                        &dir.child(&item.name).ok()?,
-                        &at,
-                        gone,
-                        excludes,
-                        tree,
-                        depth + 1,
-                    )?;
+                    let child = dir.child(&item.name).ok()?;
+                    let id = child.id().ok().filter(|id| *id != (0, 0));
+                    let below = leftover(&child, &at, gone, held, excludes, tree, depth + 1)?;
+                    if !below.gone && !id.is_some_and(|id| held.contains(&id)) {
+                        return None;
+                    }
                     found.gone |= below.gone;
                     found.kept |= below.kept;
                 }
@@ -1556,12 +1558,17 @@ const LOST_NAME: &str = "kept by keeper";
 
 /// What a local delete writes down in keeper's own folder before it moves
 /// a file there (`deleted.<id>.json` beside `deleted.<id>.tmp`): the file
-/// as it was seen, so a crash before its judgement loses neither its bytes
-/// nor its place.
+/// as it was seen, and the drive and folder generation it was taken
+/// under, so a crash before its judgement loses neither its bytes nor its
+/// place.
 #[derive(Serialize, serde::Deserialize)]
 struct AsideNote {
     entry_id: String,
     drive: String,
+    /// The folder generation the delete was taken under; a note of another
+    /// generation (the folder was chosen again since) is never judged.
+    #[serde(default)]
+    generation: String,
     path: String,
     content_id: String,
     size: u64,
@@ -1574,10 +1581,11 @@ impl AsideNote {
     /// The most of a note read back.
     const LIMIT: u64 = 64 * 1024;
 
-    fn of(seen: &Seen) -> Self {
+    fn of(seen: &Seen, generation: &str) -> Self {
         Self {
             entry_id: seen.entry_id.clone(),
             drive: seen.drive.clone(),
+            generation: generation.to_owned(),
             path: seen.path.clone(),
             content_id: seen.content_id.clone(),
             size: seen.size,
@@ -1822,7 +1830,7 @@ impl Files {
                         .dir
                         .child(OsStr::new(keeper_folder::volume::MARKER_DIR))
                     {
-                        self.resolve_set_aside(&row.drive, &bound.dir, &sync)?;
+                        self.resolve_set_aside(&row.drive, &generation, &bound.dir, &sync, false)?;
                     }
                 }
             }
@@ -1908,6 +1916,7 @@ impl Files {
                         if let Some(parent) = new.parent() {
                             std::fs::create_dir_all(parent)
                                 .map_err(|error| FilesError::storage("follow", &error))?;
+                            self.record_folders(&moved.drive, &entry.parent_id, parent)?;
                         }
                         if let Err(error) = std::fs::rename(&old, &new) {
                             tracing::warn!(%error, "files: a moved file did not follow");
@@ -2025,49 +2034,13 @@ impl Files {
         if self.local.folder_generation(&seen.drive)?.as_deref() != Some(generation) {
             return Ok(false);
         }
-        if !self.remove_as_seen(dir, leaf, &sync, seen) {
+        if !self.remove_as_seen(dir, leaf, &sync, seen, generation) {
             return Ok(false);
         }
         self.local.forget_seen(&seen.entry_id)?;
         self.local.delete_row(&seen.entry_id)?;
         prune_emptied(&chain, folders, &rules.tree);
-        self.record_leftovers(&seen.drive, &chain, folders, &rules.tree)?;
         Ok(false)
-    }
-
-    /// The folders above a file a delete elsewhere took (`chain[i]` is the
-    /// folder at `folders[..i]`) that the drive no longer holds live and
-    /// that stay on this disk (the prune left them): recorded as what that
-    /// delete left, by device and inode, so write-back never makes them
-    /// again while they are those folders.
-    fn record_leftovers(
-        &self,
-        drive: &str,
-        chain: &[Option<DirHandle>],
-        folders: &[&str],
-        tree: &Tree,
-    ) -> Result<(), FilesError> {
-        for depth in 1..chain.len() {
-            let (Some(Some(parent)), Some(Some(dir)), Some(above)) =
-                (chain.get(depth - 1), chain.get(depth), folders.get(..depth))
-            else {
-                continue;
-            };
-            let (Some(name), rel) = (above.last(), above.join("/")) else {
-                continue;
-            };
-            if tree.at(&rel).is_some() {
-                continue;
-            }
-            let Ok(Some(stamp)) = parent.stamp(OsStr::new(name)) else {
-                continue;
-            };
-            let id = (stamp.dev, stamp.ino);
-            if id != (0, 0) && dir.id().is_ok_and(|walked| walked == id) {
-                self.local.set_leftover(drive, id, &rel)?;
-            }
-        }
-        Ok(())
     }
 
     /// Remove `leaf` from `dir` only while it is the file `seen` names. It
@@ -2075,13 +2048,20 @@ impl Files {
     /// name of keeper's, and is judged there: a save that lands at the path
     /// meanwhile is never what is removed. The file that moved is removed
     /// when it is the one seen, else put back. Whether it was removed.
-    fn remove_as_seen(&self, dir: &DirHandle, leaf: &OsStr, sync: &DirHandle, seen: &Seen) -> bool {
+    fn remove_as_seen(
+        &self,
+        dir: &DirHandle,
+        leaf: &OsStr,
+        sync: &DirHandle,
+        seen: &Seen,
+        generation: &str,
+    ) -> bool {
         let id = ulid::Ulid::new();
         let (aside, journal) = (format!("deleted.{id}.tmp"), format!("deleted.{id}.json"));
         let (aside, journal) = (OsStr::new(&aside), OsStr::new(&journal));
         // Where the file was, written down before it moves: a crash between
         // the move and its judgement leaves bytes a later pass puts back.
-        let note = serde_json::to_vec(&AsideNote::of(seen))
+        let note = serde_json::to_vec(&AsideNote::of(seen, generation))
             .map_err(std::io::Error::other)
             .and_then(|note| sync.write_new(journal, &note))
             .and_then(|()| sync.sync());
@@ -2206,23 +2186,29 @@ impl Files {
     }
 
     /// Resolve what a local delete left in keeper's own folder `sync` of
-    /// `drive`'s folder, bound at `bound` (a crash between an item's move
-    /// there and its judgement, or a put-back that failed). Each file noted
-    /// there goes back to its path when the drive holds its entry live
-    /// (beside it under a conflict-copy name when the path is taken); goes
-    /// when the drive holds its entry deleted and the file is still exactly
-    /// as it was seen; and otherwise — changed, or its entry unknown here —
-    /// goes back beside its path under a conflict-copy name. What moved
-    /// there and is not a regular file (a folder or a link that took the
-    /// path just before the move) is the person's: it goes back to its
-    /// path, or beside it. An item with no note goes to the folder's top
-    /// under a conflict-copy name; a note another drive wrote is left
-    /// alone. No bytes are lost, and none stay hidden.
+    /// `drive`'s folder, bound at `bound` at `generation` (a crash between
+    /// an item's move there and its judgement, or a put-back that failed).
+    /// Each file noted there goes back to its path when the drive holds its
+    /// entry live (beside it under a conflict-copy name when the path is
+    /// taken); goes when the drive holds its entry deleted and the file is
+    /// still exactly as it was seen; and otherwise — changed, or its entry
+    /// unknown here — goes back beside its path under a conflict-copy name.
+    /// What moved there and is not a regular file (a folder or a link that
+    /// took the path just before the move) is the person's: it goes back to
+    /// its path, or beside it. An item with no note goes to the folder's top
+    /// under a conflict-copy name. A note another drive or an earlier
+    /// binding of the folder wrote (it was chosen again since) is never
+    /// judged: what it names goes back beside its path, or to the folder's
+    /// top, under a conflict-copy name. When `leaving` (`drive` is bound to
+    /// another folder now, at `generation`), only `drive`'s own notes are
+    /// resolved, all so. No bytes are lost, and none stay hidden.
     fn resolve_set_aside(
         &self,
         drive: &str,
+        generation: &str,
         bound: &DirHandle,
         sync: &DirHandle,
+        leaving: bool,
     ) -> Result<(), FilesError> {
         let Ok((items, _)) = sync.items() else {
             return Ok(());
@@ -2238,7 +2224,7 @@ impl Files {
             };
             if let Some(id) = stem.strip_suffix(".tmp") {
                 let journal = format!("deleted.{id}.json");
-                if !names.contains(OsStr::new(&journal)) {
+                if !leaving && !names.contains(OsStr::new(&journal)) {
                     self.put_back(sync, &item.name, bound, OsStr::new(LOST_NAME), false);
                 }
                 continue;
@@ -2259,13 +2245,16 @@ impl Files {
                 .read_small(&item.name, AsideNote::LIMIT)
                 .ok()
                 .and_then(|bytes| serde_json::from_slice::<AsideNote>(&bytes).ok());
+            if leaving && note.as_ref().is_none_or(|note| note.drive != drive) {
+                continue;
+            }
             let done = match (moved, note) {
                 // Nothing was moved, or it was resolved before the note went.
                 (None, _) => true,
                 (Some(_), None) => self.put_back(sync, aside, bound, OsStr::new(LOST_NAME), false),
-                (Some(_), Some(note)) if note.drive != drive => continue,
                 (Some(sample), Some(note)) => {
-                    self.resolve_one(bound, sync, aside, &note.seen(), sample.as_ref())?
+                    let foreign = leaving || note.drive != drive || note.generation != generation;
+                    self.resolve_one(bound, sync, aside, &note.seen(), sample.as_ref(), foreign)?
                 }
             };
             if done {
@@ -2277,8 +2266,34 @@ impl Files {
         Ok(())
     }
 
+    /// What a local delete left in `folder`, which `drive` leaves for
+    /// another folder now bound at `generation`: see
+    /// [`Self::resolve_set_aside`]. Reached through the folder's path, as
+    /// choosing a folder reaches it.
+    pub(crate) fn resolve_left_behind(
+        &self,
+        drive: &str,
+        folder: &Path,
+        generation: &str,
+    ) -> Result<(), FilesError> {
+        // One resolver at a time over a folder's notes.
+        let _follow_guard = self
+            .locks
+            .follow
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Ok(dir) = DirHandle::open(folder) else {
+            return Ok(());
+        };
+        let Ok(sync) = dir.child(OsStr::new(keeper_folder::volume::MARKER_DIR)) else {
+            return Ok(());
+        };
+        self.resolve_set_aside(drive, generation, &dir, &sync, true)
+    }
+
     /// One item `aside` a local delete left in `sync`, which was `seen`,
-    /// now the regular file `sample` (`None`: not a regular file): see
+    /// now the regular file `sample` (`None`: not a regular file), noted by
+    /// another drive or binding when `foreign`: see
     /// [`Self::resolve_set_aside`]. Whether it is resolved.
     fn resolve_one(
         &self,
@@ -2287,8 +2302,13 @@ impl Files {
         aside: &OsStr,
         seen: &Seen,
         sample: Option<&FileSample>,
+        foreign: bool,
     ) -> Result<bool, FilesError> {
-        let entry = self.entry(&seen.entry_id)?;
+        let entry = if foreign {
+            None
+        } else {
+            self.entry(&seen.entry_id)?
+        };
         let live = entry
             .as_ref()
             .is_some_and(|entry| entry.lifecycle == Lifecycle::Live);
@@ -2325,7 +2345,7 @@ impl Files {
                 aside,
                 &dir,
                 OsStr::new(leaf),
-                live || sample.is_none(),
+                !foreign && (live || sample.is_none()),
             ),
             None => self.put_back(sync, aside, bound, OsStr::new(leaf), false),
         })
@@ -2479,15 +2499,73 @@ impl Files {
         Ok(tree)
     }
 
-    /// Whether the drive held a folder at `rel` (not live now) whose live
-    /// parent is in `tree`, and it was deleted: no live entry has its place.
-    fn deleted_dir_at(&self, tree: &Tree, rel: &str) -> Result<bool, FilesError> {
+    /// The folders the drive held at `rel` (not live now) under its live
+    /// parent in `tree`, when it held one there and deleted it: no live
+    /// entry has its place. Empty otherwise.
+    fn deleted_dirs_at(&self, tree: &Tree, rel: &str) -> Result<Vec<String>, FilesError> {
         let Some(parent) = tree.at(parent_of(rel)) else {
-            return Ok(false);
+            return Ok(Vec::new());
         };
         let ever = self.children_by_fold_ever(&parent.id, &name_fold(leaf_of(rel)))?;
-        Ok(ever.iter().all(|entry| entry.lifecycle != Lifecycle::Live)
-            && ever.iter().any(|entry| entry.kind == Kind::Dir))
+        if ever.iter().any(|entry| entry.lifecycle == Lifecycle::Live) {
+            return Ok(Vec::new());
+        }
+        Ok(ever
+            .into_iter()
+            .filter(|entry| entry.kind == Kind::Dir)
+            .map(|entry| entry.id)
+            .collect())
+    }
+
+    /// The records of [`crate::local::LocalStore::folder_ids`] of `drive`, brought up to
+    /// what the walk `disk` found: a folder found live is its entry's, and
+    /// no other entry's; a record no whole walk finds goes. The identities
+    /// of the folders still recorded as entries the drive deleted.
+    fn deleted_folders(
+        &self,
+        drive: &str,
+        tree: &Tree,
+        disk: &Disk,
+    ) -> Result<HashSet<FolderId>, FilesError> {
+        let mut records = self.local.folder_ids(drive)?;
+        let mut live: HashMap<FolderId, &str> = HashMap::new();
+        let mut set = Vec::new();
+        for rel in &disk.dirs {
+            let (Some(entry), Some(id)) = (tree.at(rel), disk.dir_id(rel)) else {
+                continue;
+            };
+            if entry.kind != Kind::Dir || id == (0, 0) {
+                continue;
+            }
+            live.insert(id, &entry.id);
+            if records.get(&entry.id) != Some(&id) {
+                records.insert(entry.id.clone(), id);
+                set.push((entry.id.clone(), id));
+            }
+        }
+        let walked: HashSet<FolderId> = disk.dir_ids.values().copied().collect();
+        let mut forget = Vec::new();
+        let mut deleted = HashSet::new();
+        for (entry, id) in &records {
+            let owner = live.get(id).copied();
+            if owner.is_some_and(|owner| owner != entry.as_str())
+                || (!disk.incomplete && !walked.contains(id))
+            {
+                forget.push(entry.clone());
+                continue;
+            }
+            if owner.is_some() || tree.path_of.contains_key(entry) {
+                continue;
+            }
+            if self
+                .entry(entry)?
+                .is_some_and(|found| found.lifecycle != Lifecycle::Live)
+            {
+                deleted.insert(*id);
+            }
+        }
+        self.local.update_folder_ids(drive, &set, &forget)?;
+        Ok(deleted)
     }
 
     /// The puts waiting in the outbox: the places their creates name
@@ -2614,22 +2692,17 @@ impl Files {
             new_files.push(index);
         }
         // A folder the drive held and that was deleted is held back only on
-        // proof that it is what that delete left here — this device
-        // recorded it so (the same device and inode at the same place), or
-        // a file deleted elsewhere and untouched here is still below it —
-        // and only while it holds nothing write-back would send: it is not
-        // made again, nor any folder below it. What the walk does not send
-        // keeps it on this disk, named on the card. Any other folder missing
-        // from the drive is the person's and is made, a deleted folder's name
-        // or not. Parents come first (`disk.dirs` is sorted).
-        let mut leftovers: Vec<(String, (u64, u64))> = Vec::new();
-        for (rel, id) in self.local.leftovers(&drive)? {
-            if tree.at(&rel).is_none() && disk.dir_id(&rel) == Some(id) {
-                leftovers.push((fold_path(&rel), id));
-            } else {
-                self.local.forget_leftover(&drive, id)?;
-            }
-        }
+        // proof that it is what that delete left here — its device and inode
+        // are what this device recorded for that deleted folder (wherever it
+        // sits now), or a file deleted elsewhere and untouched here is still
+        // below it — and only while it holds nothing write-back would send:
+        // it is not made again, nor any folder below it. What the walk does
+        // not send keeps it on this disk, named on the card. Any other folder
+        // missing from the drive is the person's and is made, a deleted
+        // folder's name or not, and so is a held one once the person puts
+        // anything in it that is sent. Parents come first (`disk.dirs` is
+        // sorted).
+        let mut held = self.deleted_folders(&drive, &tree, &disk)?;
         let mut new_dirs: Vec<String> = Vec::new();
         let mut bare: Vec<String> = Vec::new();
         for rel in disk.dirs.iter().filter(|rel| tree.at(rel).is_none()) {
@@ -2637,26 +2710,31 @@ impl Files {
             if bare.iter().any(|above| under(&key, above)) {
                 continue;
             }
-            if self.deleted_dir_at(&tree, rel)? {
-                let left = disk
-                    .open_dir(rel)
-                    .ok()
-                    .and_then(|dir| leftover(&dir, rel, &gone_elsewhere, excludes, &tree, 0));
-                if let Some(left) = left {
-                    let id = disk.dir_id(rel).filter(|id| *id != (0, 0));
-                    let recorded = id.is_some_and(|id| leftovers.contains(&(key.clone(), id)));
-                    if recorded || left.gone {
-                        if let (false, Some(id)) = (recorded, id) {
-                            self.local.set_leftover(&drive, id, rel)?;
-                        }
-                        if left.kept {
-                            report
-                                .problems
-                                .push(WriteBackProblemVm::new(rel, WriteBackProblem::KeptLocally));
-                        }
-                        bare.push(key);
-                        continue;
+            let id = disk.dir_id(rel).filter(|id| *id != (0, 0));
+            let recorded = id.is_some_and(|id| held.contains(&id));
+            let place = if recorded {
+                Vec::new()
+            } else {
+                self.deleted_dirs_at(&tree, rel)?
+            };
+            if recorded || !place.is_empty() {
+                let left = disk.open_dir(rel).ok().and_then(|dir| {
+                    leftover(&dir, rel, &gone_elsewhere, &held, excludes, &tree, 0)
+                });
+                if let Some(left) = left.filter(|left| recorded || left.gone) {
+                    if let (false, Some(id)) = (recorded, id) {
+                        let set: Vec<(String, FolderId)> =
+                            place.into_iter().map(|entry| (entry, id)).collect();
+                        self.local.update_folder_ids(&drive, &set, &[])?;
+                        held.insert(id);
                     }
+                    if left.kept {
+                        report
+                            .problems
+                            .push(WriteBackProblemVm::new(rel, WriteBackProblem::KeptLocally));
+                    }
+                    bare.push(key);
+                    continue;
                 }
             }
             new_dirs.push(rel.clone());

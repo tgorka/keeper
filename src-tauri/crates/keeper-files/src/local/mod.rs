@@ -231,6 +231,20 @@ fn file_len(path: &Path) -> Option<u64> {
         .map(|metadata| metadata.len())
 }
 
+/// The device and inode of the folder at `path` (never through a link
+/// there); `None` where it is not a folder or the platform has none.
+#[cfg(unix)]
+fn dir_id_at(path: &Path) -> Option<store::FolderId> {
+    use std::os::unix::fs::MetadataExt as _;
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    meta.is_dir().then(|| (meta.dev(), meta.ino()))
+}
+
+#[cfg(not(unix))]
+fn dir_id_at(_path: &Path) -> Option<store::FolderId> {
+    None
+}
+
 /// The nearest directory at or above `path` that exists (a volume to ask).
 fn existing_ancestor(path: &Path) -> Option<&Path> {
     path.ancestors().find(|candidate| candidate.is_dir())
@@ -380,7 +394,14 @@ impl Files {
             }
         };
         self.local
-            .rebind_folder(&drive, folder, &generation, &identity)
+            .rebind_folder(&drive, folder, &generation, &identity)?;
+        // What a local delete of this drive left in the folder it leaves is
+        // never judged again there: it goes back into that folder, as a
+        // conflict copy (119.3).
+        if let Some(previous) = previous.filter(|previous| previous.as_path() != folder) {
+            self.resolve_left_behind(&drive, &previous, &generation)?;
+        }
+        Ok(())
     }
 
     /// The file name of `drive`'s folder marker.
@@ -798,6 +819,7 @@ impl Files {
             .as_ref()
             .ok_or_else(|| FilesError::Offline(format!("{path} is not on this device")))?;
         std::fs::create_dir_all(parent).map_err(io("folder"))?;
+        self.record_folders(&drive, &entry.parent_id, parent)?;
         let mut flight = arrived(entry, &drive, &content_id, size, now, row.as_ref());
         flight.fetch_tmp = Some(tmp_name);
         flight.fetch_done = Some(on_disk);
@@ -1168,7 +1190,41 @@ impl Files {
         std::fs::remove_file(&dest).map_err(|_| LocalRefusal::Modified { path: owned() })?;
         let _ = self.local.forget_seen(&row.entry_id);
         let _ = self.local.delete_row(&row.entry_id);
+        // The folders it leaves stay what keeper made (119.3).
+        if let Some(parent) = dest.parent() {
+            let _ = self.record_folders(drive, &entry.parent_id, parent);
+        }
         Ok(())
+    }
+
+    /// Record the folders from `dir` — the place of the folder entry
+    /// `parent_id` in `drive`'s folder — up to the drive's top, each as the
+    /// entry it is, by device and inode (119.3): keeper made them, or keeps
+    /// them, as those folders.
+    pub(crate) fn record_folders(
+        &self,
+        drive: &str,
+        parent_id: &str,
+        dir: &Path,
+    ) -> Result<(), FilesError> {
+        let mut set = Vec::new();
+        let mut id = parent_id.to_owned();
+        let mut at = Some(dir);
+        for _ in 0..=keeper_files_api::MAX_DEPTH {
+            let (Some(path), Some(entry)) = (at, self.entry(&id)?) else {
+                break;
+            };
+            if entry.is_root() || entry.kind != Kind::Dir {
+                break;
+            }
+            let Some(found) = dir_id_at(path) else {
+                break;
+            };
+            set.push((entry.id, found));
+            id = entry.parent_id;
+            at = path.parent();
+        }
+        self.local.update_folder_ids(drive, &set, &[])
     }
 
     /// A release pass over every drive with a folder, asked by `trigger`:

@@ -1,5 +1,6 @@
 //! Device-local SQLite store for one `(server, domain)` of `keeper-files`.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -449,15 +450,16 @@ impl LocalStore {
         format!("blind:{}:{}:{dev}:{ino}", self.server, self.domain)
     }
 
-    /// The folders of `drive` known to be what a delete elsewhere left on
-    /// this disk (119.3): each one's path when it was found, and its device
-    /// and inode.
+    /// Each folder of `drive` keeper made on this disk, or a walk found
+    /// live there (119.3), by its entry: its device and inode. A folder
+    /// keeps them wherever it is moved, so a folder the drive deleted is
+    /// known as that folder here, and a new one under its name is not.
     ///
     /// # Errors
     ///
     /// Returns [`FilesError::Storage`] on SQLite failure.
-    pub fn leftovers(&self, drive: &str) -> Result<Vec<(String, FolderId)>, FilesError> {
-        let prefix = self.leftover_key(drive, "");
+    pub fn folder_ids(&self, drive: &str) -> Result<HashMap<String, FolderId>, FilesError> {
+        let prefix = self.folder_id_key(drive, "");
         let conn = self.conn();
         let mut statement = conn
             .prepare("SELECT key, value FROM meta WHERE substr(key, 1, ?1) = ?2")
@@ -467,58 +469,76 @@ impl LocalStore {
                 Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
             })
             .map_err(db_err)?;
-        let mut found = Vec::new();
+        let mut found = HashMap::new();
         for row in rows {
-            let (key, rel) = row.map_err(db_err)?;
-            let id = key
+            let (key, value) = row.map_err(db_err)?;
+            let Some(entry) = key
                 .strip_prefix(prefix.as_str())
-                .and_then(|id| id.split_once(':'))
-                .and_then(|(dev, ino)| Some((dev.parse().ok()?, ino.parse().ok()?)));
-            if let Some(id) = id {
-                found.push((rel, id));
+                .filter(|entry| !entry.contains(':'))
+            else {
+                continue;
+            };
+            if let Some(id) = parse_folder_id(&value) {
+                found.insert(entry.to_owned(), id);
             }
         }
         Ok(found)
     }
 
-    /// Record the folder (`dev`, `ino`) at `rel` as one of
-    /// [`Self::leftovers`].
+    /// The one record of [`Self::folder_ids`] for `entry_id`.
     ///
     /// # Errors
     ///
     /// Returns [`FilesError::Storage`] on SQLite failure.
-    pub fn set_leftover(
+    pub fn folder_id(&self, drive: &str, entry_id: &str) -> Result<Option<FolderId>, FilesError> {
+        let conn = self.conn();
+        let value: Option<String> = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = ?1",
+                params![self.folder_id_key(drive, entry_id)],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(db_err)?;
+        Ok(value.as_deref().and_then(parse_folder_id))
+    }
+
+    /// Record each (`entry`, `id`) of `set` as one of [`Self::folder_ids`]
+    /// and forget each entry of `forget`, in one transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilesError::Storage`] on SQLite failure.
+    pub fn update_folder_ids(
         &self,
         drive: &str,
-        (dev, ino): (u64, u64),
-        rel: &str,
+        set: &[(String, FolderId)],
+        forget: &[String],
     ) -> Result<(), FilesError> {
+        if set.is_empty() && forget.is_empty() {
+            return Ok(());
+        }
         let conn = self.conn();
-        conn.execute(
-            "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
-            params![self.leftover_key(drive, &format!("{dev}:{ino}")), rel],
-        )
-        .map_err(db_err)?;
-        Ok(())
+        let tx = conn.unchecked_transaction().map_err(db_err)?;
+        for (entry, (dev, ino)) in set {
+            tx.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+                params![self.folder_id_key(drive, entry), format!("{dev}:{ino}")],
+            )
+            .map_err(db_err)?;
+        }
+        for entry in forget {
+            tx.execute(
+                "DELETE FROM meta WHERE key = ?1",
+                params![self.folder_id_key(drive, entry)],
+            )
+            .map_err(db_err)?;
+        }
+        tx.commit().map_err(db_err)
     }
 
-    /// Forget the folder (`dev`, `ino`) of [`Self::leftovers`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`FilesError::Storage`] on SQLite failure.
-    pub fn forget_leftover(&self, drive: &str, (dev, ino): (u64, u64)) -> Result<(), FilesError> {
-        let conn = self.conn();
-        conn.execute(
-            "DELETE FROM meta WHERE key = ?1",
-            params![self.leftover_key(drive, &format!("{dev}:{ino}"))],
-        )
-        .map_err(db_err)?;
-        Ok(())
-    }
-
-    fn leftover_key(&self, drive: &str, id: &str) -> String {
-        format!("leftover:{}:{}:{drive}:{id}", self.server, self.domain)
+    fn folder_id_key(&self, drive: &str, entry: &str) -> String {
+        format!("dirid:{}:{}:{drive}:{entry}", self.server, self.domain)
     }
 
     /// The generation `drive`'s folder is bound at (119.2): the one keeper
@@ -1202,6 +1222,12 @@ impl LocalStore {
     fn conn(&self) -> MutexGuard<'_, rusqlite::Connection> {
         self.conn.lock().unwrap_or_else(PoisonError::into_inner)
     }
+}
+
+/// A [`FolderId`] as [`LocalStore::update_folder_ids`] writes it.
+fn parse_folder_id(value: &str) -> Option<FolderId> {
+    let (dev, ino) = value.split_once(':')?;
+    Some((dev.parse().ok()?, ino.parse().ok()?))
 }
 
 fn db_err(e: rusqlite::Error) -> FilesError {
