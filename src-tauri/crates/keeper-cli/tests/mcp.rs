@@ -1631,6 +1631,32 @@ async fn ac7_keeper_not_running() {
     }
 }
 
+/// AC7 through 123.5's command line: `keeper-cli mcp` with no `--state` and
+/// nothing listening in the app's data directory is the MCP door itself (a
+/// hand-written command), never a module dialled and answered "not running".
+#[tokio::test(flavor = "multi_thread")]
+async fn ac7_keeper_not_running_without_a_state_is_still_the_door() {
+    let home = private_dir();
+    let exe = env!("CARGO_BIN_EXE_keeper-cli");
+    let mut cmd = Command::new(exe);
+    cmd.arg("mcp")
+        .env("HOME", home.path())
+        .env("XDG_DATA_HOME", home.path().join("data"))
+        .env_remove("KEEPER_GRAPH_TOKEN");
+    let door = McpDoor::start_with(cmd, Mode::Initialize).await;
+    let list = door.tools().await;
+    assert_eq!(names(&list), FIXED);
+    let result = door
+        .call(
+            "call_operation",
+            json!({"operation": "app.domains", "arguments": {}}),
+        )
+        .await;
+    assert_eq!(text(&result), format!("UNAVAILABLE: {NOT_RUNNING}"));
+    let status = door.close().await;
+    assert!(status.success(), "{status}");
+}
+
 /// AC7: against a listener, `tools/list` carries one hour; a listener
 /// restarted mid-run: the call in between is the tool error, the next is
 /// answered, `tools/list` unchanged.
