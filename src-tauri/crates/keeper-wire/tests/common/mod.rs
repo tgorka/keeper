@@ -105,6 +105,13 @@ impl Drop for DropCount {
     }
 }
 
+/// A handler that finished: its drop is not counted.
+fn disarm(guard: Option<DropCount>) {
+    if let Some(mut guard) = guard {
+        guard.1 = false;
+    }
+}
+
 /// The dispatcher over a fixture.
 pub struct FixtureDispatch(pub Arc<Fixture>);
 
@@ -139,19 +146,24 @@ impl Dispatch for FixtureDispatch {
         let fx = Arc::clone(&self.0);
         fx.counts.calls.fetch_add(1, Ordering::SeqCst);
         let operation = operation.to_owned();
+        // A held query's drop counter is armed here, with the handler, not on
+        // its first poll: the server may abort the handler's task before any
+        // worker has polled it (a connection closed at once, a busy runtime),
+        // and that handler was dropped all the same. Armed inside the async
+        // block, such a drop went uncounted (keeper-wire CI, H6c, drops=1).
+        let guard = matches!(operation.as_str(), "fx.held" | "fx.barrier")
+            .then(|| DropCount(Arc::clone(&fx), true));
         Box::pin(async move {
             match operation.as_str() {
                 "fx.echo" => Ok(input),
                 "fx.held" => {
-                    let mut guard = DropCount(Arc::clone(&fx), true);
                     fx.gate.wait().await;
-                    guard.1 = false;
+                    disarm(guard);
                     Ok(input)
                 }
                 "fx.barrier" => {
-                    let mut guard = DropCount(Arc::clone(&fx), true);
                     fx.barrier.wait().await;
-                    guard.1 = false;
+                    disarm(guard);
                     Ok(input)
                 }
                 "fx.big" => {
