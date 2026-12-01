@@ -18,6 +18,9 @@ use keeper_wire_api::client::Client;
 use keeper_wire_api::{Code, Describe};
 use serde_json::{json, Value};
 
+mod reaped;
+use reaped::Reaped;
+
 const URL: &str = "http://127.0.0.1:9/";
 const WAIT_SERVING_TIMEOUT: Duration = Duration::from_secs(10);
 const WAIT_EXIT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -40,11 +43,13 @@ fn serve_cmd(state: &Path) -> Command {
     cmd
 }
 
-fn spawn_serve(state: &Path) -> Child {
-    serve_cmd(state)
-        .stdout(Stdio::piped())
-        .spawn()
-        .expect("spawn keeper-cli serve")
+fn spawn_serve(state: &Path) -> Reaped {
+    Reaped(
+        serve_cmd(state)
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("spawn keeper-cli serve"),
+    )
 }
 
 fn read_first_line(child: &mut Child, timeout: Duration) -> String {
@@ -298,14 +303,16 @@ fn ac4_held_lock_touches_nothing() {
     fs::write(&lock_path, "").expect("create lock file");
     fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o600)).expect("chmod lock 0600");
 
-    let mut holder = Command::new("flock")
-        .arg("-x")
-        .arg(&lock_path)
-        .args(["-c", "echo locked; read _"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .expect("spawn flock holder");
+    let mut holder = Reaped(
+        Command::new("flock")
+            .arg("-x")
+            .arg(&lock_path)
+            .args(["-c", "echo locked; read _"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("spawn flock holder"),
+    );
 
     let locked_line = read_first_line(&mut holder, WAIT_EXIT_TIMEOUT);
     assert_eq!(locked_line.trim(), "locked", "flock did not acquire lock");
@@ -427,7 +434,7 @@ async fn ac6_serve_follows_the_wire_rule() {
 fn run_with(state: &Path, extra: &[&str]) -> (ExitStatus, Value) {
     let mut cmd = serve_cmd(state);
     cmd.args(extra).stdout(Stdio::piped()).stderr(Stdio::null());
-    let mut child = cmd.spawn().expect("spawn keeper-cli serve");
+    let mut child = Reaped(cmd.spawn().expect("spawn keeper-cli serve"));
     let line = read_first_line(&mut child, WAIT_SERVING_TIMEOUT);
     let status = wait_exit(&mut child, WAIT_EXIT_TIMEOUT);
     (status, serde_json::from_str(&line).expect("one JSON line"))

@@ -43,6 +43,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
 
+mod reaped;
+use reaped::Reaped;
+
 const BIN: &str = env!("CARGO_BIN_EXE_keeper-cli");
 const TOKEN: &str = "keeper-test-token-5f3a9c";
 const NOT_RUNNING: &str = "keeper is not running, or its wire is off: start keeper and switch the wire on in Settings, or run `keeper-cli serve` on a state of its own";
@@ -331,31 +334,6 @@ fn doc(stdout: &str) -> Value {
 
 fn state_arg(dir: &Path) -> String {
     dir.to_string_lossy().into_owned()
-}
-
-/// A spawned `keeper-cli` killed and reaped when dropped, so a failing
-/// assertion leaves no listener or follower behind (nor the build lock a
-/// child may have inherited).
-struct Reaped(Child);
-
-impl Drop for Reaped {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
-impl std::ops::Deref for Reaped {
-    type Target = Child;
-    fn deref(&self) -> &Child {
-        &self.0
-    }
-}
-
-impl std::ops::DerefMut for Reaped {
-    fn deref_mut(&mut self) -> &mut Child {
-        &mut self.0
-    }
 }
 
 fn spawn_serve(state: &Path) -> (Reaped, String) {

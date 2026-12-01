@@ -32,6 +32,9 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::process::{Child, Command};
 
+mod reaped;
+use reaped::Reaped;
+
 const URL: &str = "http://127.0.0.1:9/";
 const NOT_RUNNING: &str = "keeper is not running with its wire on";
 const SERVE_SENTENCE: &str =
@@ -329,16 +332,17 @@ fn private_dir() -> tempfile::TempDir {
 
 // ------------------------------------------------------------- the listeners
 
-/// `keeper-cli serve` on a fresh state; killed on drop.
+/// `keeper-cli serve` on a fresh state; killed and reaped on drop, a
+/// failed start included.
 struct Serve {
-    child: std::process::Child,
+    _child: Reaped,
     state: tempfile::TempDir,
 }
 
 impl Serve {
     fn start(writes: &str) -> Self {
         let state = private_dir();
-        let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_keeper-cli"))
+        let child = std::process::Command::new(env!("CARGO_BIN_EXE_keeper-cli"))
             .args(["--json", "serve", "--state"])
             .arg(state.path())
             .args([
@@ -357,12 +361,16 @@ impl Serve {
             .stderr(Stdio::null())
             .spawn()
             .expect("spawn serve");
+        let mut child = Reaped(child);
         let mut line = String::new();
         BufReader::new(child.stdout.take().unwrap())
             .read_line(&mut line)
             .unwrap();
         assert!(line.contains("\"serving\""), "serve did not start: {line}");
-        Self { child, state }
+        Self {
+            _child: child,
+            state,
+        }
     }
 
     fn path(&self) -> &Path {
@@ -370,16 +378,10 @@ impl Serve {
     }
 }
 
-impl Drop for Serve {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-/// The app's runtime in its test composition (SR-14), its wire on.
+/// The app's runtime in its test composition (SR-14), its wire on; killed
+/// and reaped on drop, a failed start included.
 struct AppStart {
-    child: std::process::Child,
+    _child: Reaped,
     data: tempfile::TempDir,
 }
 
@@ -413,20 +415,17 @@ impl AppStart {
             .stderr(Stdio::null())
             .spawn()
             .expect("spawn app-start");
+        let child = Reaped(child);
         let socket = data.path().join("wire/wire.sock");
         let deadline = Instant::now() + Duration::from_secs(15);
         while !socket.exists() {
             assert!(Instant::now() < deadline, "the app's socket never appeared");
             std::thread::sleep(Duration::from_millis(50));
         }
-        Self { child, data }
-    }
-}
-
-impl Drop for AppStart {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        Self {
+            _child: child,
+            data,
+        }
     }
 }
 

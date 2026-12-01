@@ -17,6 +17,9 @@ use nix::sys::inotify::{AddWatchFlags, InitFlags, Inotify, WatchDescriptor};
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{json, Value};
 
+mod reaped;
+use reaped::Reaped;
+
 const DEFAULT_EXIT_TIMEOUT: Duration = Duration::from_secs(15);
 
 fn fresh_data_dir() -> tempfile::TempDir {
@@ -91,11 +94,13 @@ fn start_with_wait(
     for_ms: u64,
     timeout: Duration,
 ) -> (ExitStatus, Vec<String>, String) {
-    let mut child = app_start_cmd(data, dbs, extra_env, wait_ms, for_ms)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn keeper-cli debug app-start");
+    let mut child = Reaped(
+        app_start_cmd(data, dbs, extra_env, wait_ms, for_ms)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn keeper-cli debug app-start"),
+    );
     let (out_handle, err_handle) = spawn_output_readers(&mut child);
     let status = wait_exit(&mut child, timeout);
     let stdout = out_handle.join().expect("join stdout reader");
@@ -242,11 +247,13 @@ fn ac11_off_or_unlisted_subscribes_nothing() {
     write_setting(dir_on.path(), "wire.enabled", "1");
     let sock = dir_on.path().join("wire").join("wire.sock");
 
-    let mut child = app_start_cmd(dir_on.path(), &["a", "b"], &[], None, 2500)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn keeper-cli debug app-start");
+    let mut child = Reaped(
+        app_start_cmd(dir_on.path(), &["a", "b"], &[], None, 2500)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn keeper-cli debug app-start"),
+    );
     let (out_handle, err_handle) = spawn_output_readers(&mut child);
 
     let poll_deadline = Instant::now() + Duration::from_secs(3);
@@ -434,17 +441,19 @@ fn ac12_unsupported_lock_opens_data_serves_nothing_one_warn() {
     write_setting(dir.path(), "wire.enabled", "1");
     let sock = dir.path().join("wire").join("wire.sock");
 
-    let mut child = app_start_cmd(
-        dir.path(),
-        &["a", "b"],
-        &[("KEEPER_TEST_LOCK_UNSUPPORTED", "1")],
-        None,
-        1500,
-    )
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped())
-    .spawn()
-    .expect("spawn keeper-cli debug app-start");
+    let mut child = Reaped(
+        app_start_cmd(
+            dir.path(),
+            &["a", "b"],
+            &[("KEEPER_TEST_LOCK_UNSUPPORTED", "1")],
+            None,
+            1500,
+        )
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn keeper-cli debug app-start"),
+    );
     let (out_handle, err_handle) = spawn_output_readers(&mut child);
 
     let deadline = Instant::now() + DEFAULT_EXIT_TIMEOUT;
