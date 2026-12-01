@@ -105,6 +105,9 @@ pub const KEPT_SENTENCE: &str = "This file moved to a name or into a folder keep
 /// A folder keeper cannot list that a missing file may have been moved
 /// into.
 pub const UNLISTABLE_SENTENCE: &str = "keeper cannot look inside this folder, and a file missing from this disk may have been moved into it. Files missing from this disk are not deleted from the drive until this folder can be read, or until you delete them in keeper.";
+/// A file deleted on another device that stays here because keeper cannot
+/// tell whether a program has it open (as a release refuses `OpenUnknown`).
+pub const OPEN_UNKNOWN_SENTENCE: &str = "This file was deleted on another device. keeper cannot tell on this system whether another program has it open, so it stays on this disk until you delete it here.";
 
 /// What is wrong with one path of a folder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ts_rs::TS)]
@@ -120,6 +123,7 @@ pub enum WriteBackProblem {
     Failed,
     KeptOnDisk,
     Unlistable,
+    OpenUnknown,
 }
 
 impl WriteBackProblem {
@@ -136,6 +140,7 @@ impl WriteBackProblem {
             Self::Failed => FAILED_SENTENCE,
             Self::KeptOnDisk => KEPT_SENTENCE,
             Self::Unlistable => UNLISTABLE_SENTENCE,
+            Self::OpenUnknown => OPEN_UNKNOWN_SENTENCE,
         }
     }
 }
@@ -939,38 +944,65 @@ fn verdict(
     Verdict::Take
 }
 
-/// Whether a walk listing `dir` (the folder at `prefix`) would take `name`
-/// as a `kind`: listed there as one, under [`verdict`]'s rule.
-fn walk_takes(
-    dir: &DirHandle,
-    prefix: &str,
-    name: &str,
-    kind: ItemKind,
-    excludes: &ExcludeSet,
-    tree: &Tree,
-) -> bool {
-    let Ok((items, _)) = dir.items() else {
-        return false;
-    };
-    if !items
-        .iter()
-        .any(|item| item.name == OsStr::new(name) && item.kind == kind)
-    {
-        return false;
+/// What a walk of one drive's folder would take, read once per
+/// `follow_remote` for its local deletes (119.3): the excludes, the live
+/// tree, and each folder's listing the first time a delete asks about it —
+/// a folder of N files deleted elsewhere is listed once, not N times.
+struct Rules {
+    excludes: ExcludeSet,
+    tree: Tree,
+    /// By the folder's path and its device and inode.
+    listings: HashMap<(String, (u64, u64)), Listing>,
+    /// How many folders were listed.
+    listed: usize,
+}
+
+/// One folder's listing: each name's kind, and how many names fold alike.
+struct Listing {
+    kinds: HashMap<std::ffi::OsString, ItemKind>,
+    spellings: HashMap<String, usize>,
+}
+
+impl Rules {
+    /// Whether a walk listing `dir` (the folder at `prefix`) would take
+    /// `name` as a `kind`: listed there as one, under [`verdict`]'s rule.
+    fn takes(&mut self, dir: &DirHandle, prefix: &str, name: &str, kind: ItemKind) -> bool {
+        let Ok(id) = dir.id() else {
+            return false;
+        };
+        let listing = match self.listings.entry((prefix.to_owned(), id)) {
+            std::collections::hash_map::Entry::Occupied(known) => known.into_mut(),
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                let Ok((items, _)) = dir.items() else {
+                    return false;
+                };
+                self.listed += 1;
+                let mut listing = Listing {
+                    kinds: HashMap::with_capacity(items.len()),
+                    spellings: HashMap::new(),
+                };
+                for item in items {
+                    if let Some(text) = item.name.to_str() {
+                        *listing.spellings.entry(name_fold(text)).or_default() += 1;
+                    }
+                    listing.kinds.insert(item.name, item.kind);
+                }
+                slot.insert(listing)
+            }
+        };
+        if listing.kinds.get(OsStr::new(name)) != Some(&kind) {
+            return false;
+        }
+        let spellings = listing
+            .spellings
+            .get(&name_fold(name))
+            .copied()
+            .unwrap_or_default();
+        matches!(
+            verdict(prefix, name, kind, spellings, &self.excludes, &self.tree),
+            Verdict::Take
+        )
     }
-    let fold = name_fold(name);
-    let spellings = items
-        .iter()
-        .filter(|item| {
-            item.name
-                .to_str()
-                .is_some_and(|other| name_fold(other) == fold)
-        })
-        .count();
-    matches!(
-        verdict(prefix, name, kind, spellings, excludes, tree),
-        Verdict::Take
-    )
 }
 
 /// Walk `folder` — the handle its binding was proven through — never by its
@@ -1204,6 +1236,11 @@ pub(crate) struct Seam {
     /// Runs after a conflict's bytes reached the copy's name, before the
     /// path is left to the server's revision (119.3).
     pub(crate) place_moved: Option<Hook>,
+    /// Runs after a file deleted elsewhere was moved into keeper's own
+    /// folder, before it is judged there (119.3).
+    pub(crate) delete_moved: Option<Hook>,
+    /// How many folders the local deletes listed.
+    pub(crate) listed: std::sync::atomic::AtomicUsize,
     /// How many drives' skipped folders the passes read.
     pub(crate) reads: std::sync::atomic::AtomicUsize,
 }
@@ -1326,6 +1363,49 @@ fn prune(folder: &Path, dir: &Path) {
     }
 }
 
+/// Remove the folders a local delete emptied, deepest first, each through
+/// the handle of the folder above it (`chain[i]` is the folder at
+/// `folders[..i]`): only an empty one the drive no longer holds live (a
+/// folder still on the drive stays, or its absence would read as the
+/// person's delete), never the bound folder itself, and only as high as a
+/// handle is still open. A folder holding anything — keeper's own folder
+/// of a drive bound inside, a file saved meanwhile — is refused by the
+/// system and stops the climb.
+fn prune_emptied(chain: &[Option<DirHandle>], folders: &[&str], tree: &Tree) {
+    for depth in (1..chain.len()).rev() {
+        let (Some(Some(parent)), Some(above)) = (chain.get(depth - 1), folders.get(..depth)) else {
+            return;
+        };
+        let Some(name) = above.last() else {
+            return;
+        };
+        if tree.at(&above.join("/")).is_some() || parent.remove_dir(OsStr::new(name)).is_err() {
+            return;
+        }
+    }
+}
+
+/// `aside` in `sync` moved to `name` in `dir`, never over anything there:
+/// a no-clobber rename, or where the volume has none a link or a copy,
+/// after which `aside` goes.
+fn place_no_clobber(
+    sync: &DirHandle,
+    aside: &OsStr,
+    dir: &DirHandle,
+    name: &OsStr,
+) -> std::io::Result<()> {
+    match sync.rename_no_clobber(aside, dir, name) {
+        Err(error) if crate::folder::no_clobber_unsupported(&error) => {
+            sync.link_or_copy(aside, dir, name)?;
+            if let Err(error) = sync.remove_file(aside) {
+                tracing::warn!(%error, "files: keeper's own copy of a file put back stayed");
+            }
+            Ok(())
+        }
+        placed => placed,
+    }
+}
+
 impl Files {
     /// One write-back pass over every drive of the domain with a folder
     /// here (see the module docs). A path's failure is named on its drive's
@@ -1337,7 +1417,7 @@ impl Files {
         if self.transfer.is_some() {
             self.flush()?;
         }
-        self.follow_remote()?;
+        let held = self.follow()?;
         let now = self.now();
         let waiting = self.waiting_places()?;
         let mut scans: Vec<Scan> = Vec::new();
@@ -1424,6 +1504,17 @@ impl Files {
                 }
             }
         }
+        // A file deleted elsewhere that stays because keeper cannot tell
+        // whether it is open is named while it does (as a release names it).
+        for (drive, rel) in held {
+            if let Some(scan) = scans.iter_mut().find(|scan| scan.drive == drive) {
+                if !scan.report.problems.iter().any(|line| line.path == rel) {
+                    scan.report
+                        .problems
+                        .push(WriteBackProblemVm::new(&rel, WriteBackProblem::OpenUnknown));
+                }
+            }
+        }
         let settling = scans.iter().any(|scan| !scan.report.settling.is_empty());
         if sent_ok && !settling {
             whole &= paused.is_empty();
@@ -1471,11 +1562,19 @@ impl Files {
     /// file is as it was seen, and no put of it waits (AD-43's `TakeRemote`,
     /// 119.3). A file changed here stays: a change beats a delete.
     pub fn follow_remote(&self) -> Result<(), FilesError> {
+        self.follow().map(|_| ())
+    }
+
+    /// [`Self::follow_remote`]; the drive and path of each file deleted
+    /// elsewhere that stays only because keeper cannot tell whether a
+    /// program has it open.
+    fn follow(&self) -> Result<Vec<(String, String)>, FilesError> {
         let _follow_guard = self
             .locks
             .follow
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut held = Vec::new();
         for row in self.local.drives()? {
             let Some(folder) = row.folder.as_deref() else {
                 continue;
@@ -1488,7 +1587,7 @@ impl Files {
             };
             let waiting = self.waiting_places()?;
             // What a walk of this folder would take, read once a delete needs it.
-            let mut rules: Option<(ExcludeSet, Tree)> = None;
+            let mut rules: Option<Rules> = None;
             for seen in self.local.seen_in(&row.drive)? {
                 let Some(entry) = self.entry(&seen.entry_id)? else {
                     continue;
@@ -1501,13 +1600,22 @@ impl Files {
                             let excludes = ExcludeSet::new(&[])
                                 .map_err(|error| FilesError::Storage(error.to_string()))?;
                             match self.tree(&row.drive) {
-                                Ok(tree) => rules = Some((excludes, tree)),
+                                Ok(tree) => {
+                                    rules = Some(Rules {
+                                        excludes,
+                                        tree,
+                                        listings: HashMap::new(),
+                                        listed: 0,
+                                    });
+                                }
                                 Err(FilesError::NotFound(_)) => continue,
                                 Err(error) => return Err(error),
                             }
                         }
-                        if let Some((excludes, tree)) = &rules {
-                            self.take_remote_delete(folder, &generation, &seen, excludes, tree)?;
+                        if let Some(rules) = rules.as_mut() {
+                            if self.take_remote_delete(folder, &generation, &seen, rules)? {
+                                held.push((seen.drive.clone(), seen.path.clone()));
+                            }
                         }
                     }
                     continue;
@@ -1578,77 +1686,205 @@ impl Files {
                     _ => {}
                 }
             }
+            #[cfg(test)]
+            if let Some(rules) = &rules {
+                self.seam
+                    .listed
+                    .fetch_add(rules.listed, std::sync::atomic::Ordering::SeqCst);
+            }
         }
-        Ok(())
+        Ok(held)
     }
 
     /// The file `seen` names goes from `folder` (still bound at
     /// `generation`) when it is still exactly as it was seen; its records
-    /// go with it, so write-back reads the absence as nothing. It is reached
+    /// go with it, so write-back reads the absence as nothing, and so do the
+    /// folders it leaves empty that the drive no longer holds. It is reached
     /// the way a walk reaches it: from the handle the binding is proven
     /// through, one folder at a time, never through a link, and never into
     /// a place the walk leaves alone (keeper's own folder, an excluded or
     /// refused name, a spelling that collides) — what a walk does not judge
-    /// is never deleted, and nothing outside the folder is.
+    /// is never deleted, and nothing outside the folder is. `true` when it
+    /// stays only because keeper cannot tell whether a program has it open.
     fn take_remote_delete(
         &self,
         folder: &Path,
         generation: &str,
         seen: &Seen,
-        excludes: &ExcludeSet,
-        tree: &Tree,
-    ) -> Result<(), FilesError> {
+        rules: &mut Rules,
+    ) -> Result<bool, FilesError> {
         if self
             .local
             .row(&seen.entry_id)?
             .is_some_and(|row| row.fetch_tmp.is_some())
         {
-            return Ok(());
+            return Ok(false);
         }
         let Ok(bound) = self.bound_folder(&seen.drive, folder)? else {
-            return Ok(());
+            return Ok(false);
         };
         if bound.generation != generation {
-            return Ok(());
+            return Ok(false);
         }
         let names: Vec<&str> = seen.path.split('/').collect();
         let Some((leaf, folders)) = names.split_last() else {
-            return Ok(());
+            return Ok(false);
         };
-        let mut dir = bound.dir;
+        let Ok(sync) = bound
+            .dir
+            .child(OsStr::new(keeper_folder::volume::MARKER_DIR))
+        else {
+            return Ok(false);
+        };
+        // Each folder down to the file, opened through the one above it;
+        // past the handle budget the shallowest are closed (they serve only
+        // to remove the folders the delete empties).
+        let mut chain: Vec<Option<DirHandle>> = vec![Some(bound.dir)];
         let mut prefix = String::new();
         for name in folders {
-            if !walk_takes(&dir, &prefix, name, ItemKind::Dir, excludes, tree) {
-                return Ok(());
-            }
-            let Ok(child) = dir.child(OsStr::new(name)) else {
-                return Ok(());
+            let child = {
+                let Some(Some(dir)) = chain.last() else {
+                    return Ok(false);
+                };
+                if !rules.takes(dir, &prefix, name, ItemKind::Dir) {
+                    return Ok(false);
+                }
+                let Ok(child) = dir.child(OsStr::new(name)) else {
+                    return Ok(false);
+                };
+                child
             };
-            dir = child;
+            if chain.iter().flatten().count() >= crate::folder::HANDLE_BUDGET {
+                if let Some(shallowest) = chain.iter_mut().find(|dir| dir.is_some()) {
+                    *shallowest = None;
+                }
+            }
+            chain.push(Some(child));
             prefix = join(&prefix, name);
         }
-        if !walk_takes(&dir, &prefix, leaf, ItemKind::File, excludes, tree) {
-            return Ok(());
+        let Some(Some(dir)) = chain.last() else {
+            return Ok(false);
+        };
+        if !rules.takes(dir, &prefix, leaf, ItemKind::File) {
+            return Ok(false);
         }
-        if !matches!(dir.file(OsStr::new(leaf)), Ok(Some((_, sample))) if identity_of(seen, &sample))
-        {
-            return Ok(());
+        let leaf = OsStr::new(leaf);
+        if !matches!(dir.file(leaf), Ok(Some((_, sample))) if identity_of(seen, &sample)) {
+            return Ok(false);
         }
         // A file some program holds open is in use: it stays until a later
-        // round finds it closed, as a release would leave it.
-        if (self.probes.open)(&dir.path().join(leaf)) != OpenFileState::Closed {
-            return Ok(());
+        // round finds it closed, as a release would leave it. Where that
+        // cannot be told, it stays and is named. Asked before the file is
+        // touched: the answer can take long, and a save may land meanwhile.
+        match (self.probes.open)(&dir.path().join(leaf)) {
+            OpenFileState::Closed => {}
+            OpenFileState::Open => return Ok(false),
+            OpenFileState::Unknown => return Ok(true),
         }
         if self.local.folder_generation(&seen.drive)?.as_deref() != Some(generation) {
-            return Ok(());
+            return Ok(false);
         }
-        if let Err(error) = dir.remove_file(OsStr::new(leaf)) {
-            tracing::warn!(%error, "files: a file deleted elsewhere stayed here");
-            return Ok(());
+        if !self.remove_as_seen(dir, leaf, &sync, seen) {
+            return Ok(false);
         }
         self.local.forget_seen(&seen.entry_id)?;
         self.local.delete_row(&seen.entry_id)?;
-        Ok(())
+        prune_emptied(&chain, folders, &rules.tree);
+        Ok(false)
+    }
+
+    /// Remove `leaf` from `dir` only while it is the file `seen` names. It
+    /// first moves, in one rename, into keeper's own folder `sync` under a
+    /// name of keeper's, and is judged there: a save that lands at the path
+    /// meanwhile is never what is removed. The file that moved is removed
+    /// when it is the one seen, else put back. Whether it was removed.
+    fn remove_as_seen(&self, dir: &DirHandle, leaf: &OsStr, sync: &DirHandle, seen: &Seen) -> bool {
+        let aside = format!("deleted.{}.tmp", ulid::Ulid::new());
+        let aside = OsStr::new(&aside);
+        let moved = match dir.rename_no_clobber(leaf, sync, aside) {
+            // The name is keeper's own and new: nothing is there to keep.
+            Err(error)
+                if crate::folder::no_clobber_unsupported(&error)
+                    && error.kind() != std::io::ErrorKind::CrossesDevices =>
+            {
+                dir.rename_over(leaf, sync, aside)
+            }
+            moved => moved,
+        };
+        match moved {
+            Ok(()) => {}
+            // keeper's own folder is on another volume than the file (one
+            // mounted inside the folder): removed in place, right after one
+            // more look.
+            Err(error) if error.kind() == std::io::ErrorKind::CrossesDevices => {
+                return matches!(dir.file(leaf), Ok(Some((_, sample))) if identity_of(seen, &sample))
+                    && dir.remove_file(leaf).is_ok();
+            }
+            Err(error) => {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    tracing::warn!(%error, "files: a file deleted elsewhere stayed here");
+                }
+                return false;
+            }
+        }
+        #[cfg(test)]
+        if let Some(hook) = &self.seam.delete_moved {
+            hook(self);
+        }
+        if matches!(sync.file(aside), Ok(Some((_, sample))) if identity_of(seen, &sample)) {
+            match sync.remove_file(aside) {
+                Ok(()) => return true,
+                Err(error) => {
+                    tracing::warn!(%error, "files: a file deleted elsewhere goes back to its place");
+                }
+            }
+        }
+        self.put_back(sync, aside, dir, leaf);
+        false
+    }
+
+    /// Put `aside` (in keeper's folder `sync`) back at `leaf` in `dir`,
+    /// never over a file there: when a save took the path meanwhile, both
+    /// stay, this one beside it under a conflict-copy name, and write-back
+    /// sends each.
+    fn put_back(&self, sync: &DirHandle, aside: &OsStr, dir: &DirHandle, leaf: &OsStr) {
+        const ATTEMPTS: usize = 8;
+        if place_no_clobber(sync, aside, dir, leaf).is_ok() {
+            return;
+        }
+        let stamp = keeper_paths::conflict_stamp(self.now());
+        let mut taken: Vec<String> = dir
+            .items()
+            .map(|(items, _)| {
+                items
+                    .iter()
+                    .filter_map(|item| item.name.to_str().map(keeper_files_api::names::fold))
+                    .collect()
+            })
+            .unwrap_or_default();
+        for _ in 0..ATTEMPTS {
+            let Some(name) = leaf.to_str().and_then(|leaf| {
+                keeper_files_api::names::conflict_copy_name(
+                    leaf,
+                    &stamp,
+                    &self.source.client,
+                    &taken,
+                )
+            }) else {
+                break;
+            };
+            match place_no_clobber(sync, aside, dir, OsStr::new(&name)) {
+                Ok(()) => return,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    taken.push(keeper_files_api::names::fold(&name));
+                }
+                Err(_) => break,
+            }
+        }
+        tracing::warn!(
+            kept = %sync.path().join(aside).display(),
+            "files: a file saved while it was deleted elsewhere could not go back; it is kept in keeper's own folder"
+        );
     }
 
     /// Record `seen` at its new place, and its ledger row's drive, while

@@ -95,12 +95,19 @@ impl World {
     }
 }
 
+/// Runs inside the open-file probe, with the path it is asked about.
+type OpenHook = Box<dyn FnMut(&Path) + Send>;
+
 #[derive(Clone)]
 struct Knobs {
     now: Arc<AtomicI64>,
     real: bool,
     /// The open-file probe answers that every file is open.
     open: Arc<AtomicBool>,
+    /// The open-file probe cannot tell (keeper-cli on macOS, phones).
+    unknown: Arc<AtomicBool>,
+    /// Runs inside the open-file probe (the probe takes long on macOS).
+    open_hook: Arc<Mutex<Option<OpenHook>>>,
 }
 
 impl Knobs {
@@ -109,13 +116,14 @@ impl Knobs {
             now: Arc::new(AtomicI64::new(T0)),
             real: false,
             open: Arc::new(AtomicBool::new(false)),
+            unknown: Arc::new(AtomicBool::new(false)),
+            open_hook: Arc::new(Mutex::new(None)),
         }
     }
     fn real() -> Self {
         Self {
-            now: Arc::new(AtomicI64::new(T0)),
             real: true,
-            open: Arc::new(AtomicBool::new(false)),
+            ..Self::injected()
         }
     }
     fn advance(&self, ms: u64) {
@@ -130,8 +138,15 @@ impl Knobs {
         }
         probes.space = Arc::new(|_| Ok(u64::MAX));
         let open = Arc::clone(&self.open);
-        probes.open = Arc::new(move |_: &Path| {
-            if open.load(Ordering::SeqCst) {
+        let unknown = Arc::clone(&self.unknown);
+        let hook = Arc::clone(&self.open_hook);
+        probes.open = Arc::new(move |path: &Path| {
+            if let Some(hook) = hook.lock().expect("hook").as_mut() {
+                hook(path);
+            }
+            if unknown.load(Ordering::SeqCst) {
+                OpenFileState::Unknown
+            } else if open.load(Ordering::SeqCst) {
                 OpenFileState::Open
             } else {
                 OpenFileState::Closed
@@ -3353,4 +3368,210 @@ fn s1193_a_file_held_open_is_not_taken_by_a_delete_elsewhere_until_it_closes() {
     let _ = b.files.on_round().expect("round");
     let _ = settle(&b, &mut wb_b);
     assert!(!b.path("notes/sub/d.md").exists(), "it goes once closed");
+}
+
+/// An editor's save: new bytes written beside `path`, then renamed over it.
+fn save_by_rename(path: &Path, bytes: &[u8]) {
+    let tmp = path.with_extension("swp");
+    fs::write(&tmp, bytes).expect("write");
+    fs::rename(&tmp, path).expect("rename over");
+}
+
+/// What keeper left in its own folder of a local delete.
+fn set_aside(dev: &Device) -> Vec<String> {
+    fs::read_dir(dev.path(".keeper-sync"))
+        .expect("keeper's folder")
+        .filter_map(Result::ok)
+        .map(|item| item.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with("deleted."))
+        .collect()
+}
+
+/// An editor's save on b lands while the delete elsewhere asks whether the
+/// file is open (a slow sweep on macOS), after the file was found as seen:
+/// it is never removed, stays at its path and reaches the drive.
+#[test]
+fn s1193_n1_a_save_during_a_delete_elsewhere_is_never_removed() {
+    let (world, _notes, _sub, id) = folder_world();
+    let (a, mut wb_a, b, mut wb_b) = two_pinned(&world);
+    fs::remove_file(a.path("notes/sub/d.md")).expect("a deletes");
+    let _ = settle(&a, &mut wb_a);
+    assert_eq!(
+        world.server.entry(&id).expect("d").lifecycle,
+        Lifecycle::Deleted
+    );
+    let mut fired = false;
+    *b.knobs.open_hook.lock().expect("hook") = Some(Box::new(move |path: &Path| {
+        if !fired && path.ends_with("notes/sub/d.md") {
+            fired = true;
+            save_by_rename(path, b"newest on b");
+        }
+    }));
+    b.replica.pull();
+    let _ = b.files.on_round().expect("round");
+    *b.knobs.open_hook.lock().expect("hook") = None;
+    assert_eq!(
+        fs::read(b.path("notes/sub/d.md")).ok().as_deref(),
+        Some(&b"newest on b"[..]),
+        "the save stays at its path"
+    );
+    assert!(
+        set_aside(&b).is_empty(),
+        "nothing is left in keeper's folder"
+    );
+    for _ in 0..3 {
+        converge(&a, &mut wb_a, &b, &mut wb_b);
+    }
+    assert_eq!(
+        world.live_with(&sha(b"newest on b")).len(),
+        1,
+        "the save reached the drive"
+    );
+    assert_eq!(
+        fs::read(a.path("notes/sub/d.md")).ok().as_deref(),
+        Some(&b"newest on b"[..]),
+        "and the other device"
+    );
+}
+
+/// a deletes the folder `notes/sub`; b never touched it. b takes the delete
+/// and the folder it emptied, so the folder is not sent back up.
+#[test]
+fn s1193_n2_a_folder_deleted_elsewhere_untouched_here_stays_deleted() {
+    let (world, notes, sub, id) = folder_world();
+    let (a, mut wb_a, b, mut wb_b) = two_pinned(&world);
+    fs::remove_dir_all(a.path("notes/sub")).expect("a deletes the folder");
+    let _ = settle(&a, &mut wb_a);
+    let _ = settle(&a, &mut wb_a);
+    assert_eq!(
+        world.server.entry(&id).expect("d").lifecycle,
+        Lifecycle::Deleted
+    );
+    assert_eq!(
+        world.server.entry(&sub).expect("sub").lifecycle,
+        Lifecycle::Deleted
+    );
+    for _ in 0..3 {
+        converge(&a, &mut wb_a, &b, &mut wb_b);
+    }
+    assert!(!b.path("notes/sub").exists(), "b took the folder's delete");
+    assert!(b.path("notes/keep.md").exists(), "and nothing beside it");
+    let revived: Vec<_> = live_named(&world, "sub")
+        .into_iter()
+        .filter(|e| e.parent_id == notes)
+        .collect();
+    assert!(
+        revived.is_empty(),
+        "the folder deleted on a came back: {revived:?}"
+    );
+}
+
+/// a deletes the only file of `notes/sub`, not the folder: b takes the file
+/// and keeps the folder, which the drive still holds.
+#[test]
+fn s1193_n2_a_folder_emptied_elsewhere_but_still_on_the_drive_stays() {
+    let (world, _notes, sub, id) = folder_world();
+    let (a, mut wb_a, b, mut wb_b) = two_pinned(&world);
+    fs::remove_file(a.path("notes/sub/d.md")).expect("a deletes the file");
+    let _ = settle(&a, &mut wb_a);
+    assert_eq!(
+        world.server.entry(&id).expect("d").lifecycle,
+        Lifecycle::Deleted
+    );
+    for _ in 0..3 {
+        converge(&a, &mut wb_a, &b, &mut wb_b);
+    }
+    assert!(
+        !b.path("notes/sub/d.md").exists(),
+        "b took the file's delete"
+    );
+    assert!(b.path("notes/sub").is_dir(), "the folder stays on b");
+    assert_eq!(
+        world.server.entry(&sub).expect("sub").lifecycle,
+        Lifecycle::Live,
+        "and on the drive"
+    );
+}
+
+/// b edits while wholly apart, then deletes the folder too; a deleted it as
+/// well. The edit the person threw away brings no folder back.
+#[test]
+fn s1193_n3_a_folder_deleted_on_both_sides_is_not_revived_by_a_dropped_edit() {
+    let (world, notes, sub, _id) = folder_world();
+    let (a, mut wb_a, b, mut wb_b) = two_pinned(&world);
+    b.replica.set_online(false);
+    world.store.set_reachable(false);
+    fs::write(b.path("notes/sub/d.md"), b"edited on b").expect("b edits");
+    let _ = settle(&b, &mut wb_b);
+    assert_eq!(
+        b.files.pending().expect("queue").len(),
+        1,
+        "held with its source"
+    );
+    world.store.set_reachable(true);
+    fs::remove_dir_all(a.path("notes/sub")).expect("a deletes the folder");
+    let _ = settle(&a, &mut wb_a);
+    let _ = settle(&a, &mut wb_a);
+    assert_eq!(
+        world.server.entry(&sub).expect("sub").lifecycle,
+        Lifecycle::Deleted
+    );
+    fs::remove_dir_all(b.path("notes/sub")).expect("b deletes the folder too");
+    b.replica.set_online(true);
+    b.replica.pull();
+    let _ = b.files.flush().expect("flush");
+    for _ in 0..2 {
+        converge(&a, &mut wb_a, &b, &mut wb_b);
+    }
+    let revived: Vec<_> = live_named(&world, "sub")
+        .into_iter()
+        .filter(|e| e.parent_id == notes)
+        .collect();
+    assert!(
+        revived.is_empty(),
+        "deleted on both devices, revived: {revived:?}"
+    );
+    assert!(
+        b.files.pending().expect("queue").is_empty(),
+        "nothing waits"
+    );
+}
+
+/// Where keeper cannot tell whether a file is open (keeper-cli on macOS,
+/// phones), a delete elsewhere leaves it on disk and names it on the card;
+/// once the probe can tell, it goes and the line with it.
+#[test]
+fn s1193_n4_a_delete_held_for_an_unknown_open_state_is_named() {
+    let (world, _notes, _sub, id) = folder_world();
+    let (a, mut wb_a, b, mut wb_b) = two_pinned(&world);
+    b.knobs.unknown.store(true, Ordering::SeqCst);
+    fs::remove_file(a.path("notes/sub/d.md")).expect("a deletes");
+    let _ = settle(&a, &mut wb_a);
+    assert_eq!(
+        world.server.entry(&id).expect("d").lifecycle,
+        Lifecycle::Deleted
+    );
+    b.replica.pull();
+    let _ = b.files.on_round().expect("round");
+    let reports = settle(&b, &mut wb_b);
+    assert!(b.path("notes/sub/d.md").exists(), "held");
+    let lines = problems(&reports, DRIVE);
+    assert!(
+        lines.contains(&("notes/sub/d.md".to_owned(), WriteBackProblem::OpenUnknown)),
+        "named on the card: {lines:?}"
+    );
+    let card = b.files.write_back(&mut wb_b).expect("pass");
+    assert!(card.drive(DRIVE).is_some_and(|d| d
+        .problems
+        .iter()
+        .any(|p| p.path == "notes/sub/d.md"
+            && p.sentence == keeper_files::writeback::OPEN_UNKNOWN_SENTENCE)));
+
+    b.knobs.unknown.store(false, Ordering::SeqCst);
+    let reports = settle(&b, &mut wb_b);
+    assert!(
+        !b.path("notes/sub/d.md").exists(),
+        "it goes once the probe can tell"
+    );
+    assert!(problems(&reports, DRIVE).is_empty(), "and the line with it");
 }

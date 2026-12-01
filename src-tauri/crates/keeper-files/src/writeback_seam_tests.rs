@@ -99,6 +99,12 @@ fn transfer(world: &World, state: &Path) -> Arc<dyn ScopedFileTransfer> {
 
 /// A device whose drive folder is `folder`.
 fn device(world: &World, folder: &Path) -> Device {
+    device_probing(world, folder, Arc::new(|_: &Path| OpenFileState::Closed))
+}
+
+/// A device whose drive folder is `folder`, asking `open` whether a file is
+/// open.
+fn device_probing(world: &World, folder: &Path, open: crate::local::OpenProbe) -> Device {
     let replica = FilesReplica::new(Arc::clone(&world.server), "ana", "ana.1", Role::Editor);
     for unit in crate::units(DOMAIN, "ana", "ana.1") {
         replica.subscribe(unit).expect("subscribe");
@@ -108,7 +114,7 @@ fn device(world: &World, folder: &Path) -> Device {
     let probes = Probes {
         clock: Arc::new(|| T0),
         space: Arc::new(|_| Ok(u64::MAX)),
-        open: Arc::new(|_: &Path| OpenFileState::Closed),
+        open,
         ..Probes::default()
     };
     let files = Files::new(
@@ -480,4 +486,155 @@ fn a_save_after_a_conflict_moved_aside_is_never_removed() {
         .filter_map(Result::ok)
         .any(|item| fs::read(item.path()).is_ok_and(|bytes| bytes == b"newest"));
     assert!(kept, "the save is still on this disk");
+}
+
+/// The owner deletes `id` on the server.
+fn delete_on_server(world: &World, id: &str) {
+    let revision = world.server.entry(id).expect("entry").revision;
+    let params = serde_json::json!({
+        "version": 1,
+        "request_id": ulid::Ulid::new().to_string(),
+        "context_id": null,
+        "payload": {"operation": {"op": "delete", "id": id, "expected_revision": revision}},
+    });
+    let caller = keeper_files_api::caller::Caller::Person {
+        actor_id: "owner".to_owned(),
+        role: Role::Owner,
+        domain_person: false,
+    };
+    world
+        .server
+        .apply(&caller, "seed", "files.delete", params)
+        .expect("delete");
+}
+
+/// `a.txt`, fetched and recorded here, is deleted on the server. `during`
+/// runs inside the open-file probe of its local delete (after the file was
+/// found as seen), `moved` once the file moved into keeper's own folder.
+/// Rounds and passes until nothing is left to send.
+fn delete_elsewhere_with(
+    during: impl Fn(&Path) + Send + Sync + 'static,
+    moved: impl Fn(&Path) + Send + Sync + 'static,
+) -> (World, TempDir) {
+    let world = World::new();
+    let folder = TempDir::new().expect("folder");
+    let fired = AtomicBool::new(false);
+    let open: crate::local::OpenProbe = Arc::new(move |path: &Path| {
+        if path.ends_with("a.txt") && !fired.swap(true, Ordering::SeqCst) {
+            during(path);
+        }
+        OpenFileState::Closed
+    });
+    let mut dev = device_probing(&world, folder.path(), open);
+    let (a, _) = two_files(&world, &dev);
+    delete_on_server(&world, &a);
+    let path = folder.path().join("a.txt");
+    dev.files.seam.delete_moved = Some(once(move |_| moved(&path)));
+    let mut wb = wb();
+    for _ in 0..6 {
+        dev._replica.pull();
+        let _ = dev.files.on_round();
+        let _ = dev.files.write_back(&mut wb).expect("pass");
+    }
+    (world, folder)
+}
+
+/// The bytes of every file in `folder` (not keeper's own).
+fn contents(folder: &Path) -> Vec<Vec<u8>> {
+    let mut all: Vec<Vec<u8>> = fs::read_dir(folder)
+        .expect("folder")
+        .filter_map(Result::ok)
+        .filter(|item| item.path().is_file())
+        .filter_map(|item| fs::read(item.path()).ok())
+        .collect();
+    all.sort();
+    all
+}
+
+fn set_aside(folder: &Path) -> usize {
+    fs::read_dir(folder.join(keeper_folder::volume::MARKER_DIR))
+        .expect("keeper's folder")
+        .filter_map(Result::ok)
+        .filter(|item| item.file_name().to_string_lossy().starts_with("deleted."))
+        .count()
+}
+
+/// A save during the delete's probe is what moved aside; another save took
+/// the path before it went back: both stay on this disk and reach the drive.
+#[test]
+fn a_save_during_a_delete_elsewhere_and_another_after_its_move_both_stay() {
+    let (world, folder) = delete_elsewhere_with(
+        |path| save_by_rename(path, b"first save"),
+        |path| fs::write(path, b"second save").expect("second save"),
+    );
+    assert_eq!(
+        fs::read(folder.path().join("a.txt")).expect("a"),
+        b"second save"
+    );
+    assert!(
+        contents(folder.path()).contains(&b"first save".to_vec()),
+        "the first save stays beside it"
+    );
+    assert_eq!(
+        set_aside(folder.path()),
+        0,
+        "nothing waits in keeper's folder"
+    );
+    assert_eq!(
+        live_with(&world, b"first save"),
+        1,
+        "the first save reached the drive"
+    );
+    assert_eq!(
+        live_with(&world, b"second save"),
+        1,
+        "the second save reached the drive"
+    );
+}
+
+/// A save landing at the path after the file deleted elsewhere moved aside
+/// stays: only the file as it was seen is removed.
+#[test]
+fn a_save_after_a_delete_elsewhere_moved_the_file_aside_stays() {
+    let (world, folder) =
+        delete_elsewhere_with(|_| {}, |path| fs::write(path, b"after").expect("save"));
+    assert_eq!(fs::read(folder.path().join("a.txt")).expect("a"), b"after");
+    assert_eq!(set_aside(folder.path()), 0, "the deleted bytes are gone");
+    assert_eq!(live_with(&world, b"after"), 1, "the save reached the drive");
+    assert_eq!(live_with(&world, b"alpha"), 0, "the delete stands");
+}
+
+/// N files of one folder deleted elsewhere list that folder once, not once
+/// per file.
+#[test]
+fn a_folder_of_files_deleted_elsewhere_is_listed_once() {
+    const FILES: usize = 20;
+    let world = World::new();
+    let folder = TempDir::new().expect("folder");
+    let dev = device(&world, folder.path());
+    let ids: Vec<String> = (0..FILES)
+        .map(|i| world.file(&format!("f{i}.txt"), format!("bytes {i}").as_bytes()))
+        .collect();
+    dev._replica.pull();
+    for i in 0..FILES {
+        dev.files
+            .materialize(&at(&format!("f{i}.txt")), &mut |_| {})
+            .expect("fetch");
+    }
+    let _ = dev.files.write_back(&mut wb()).expect("pass");
+    for id in &ids {
+        delete_on_server(&world, id);
+    }
+    dev._replica.pull();
+    let before = dev.files.seam.listed.load(Ordering::SeqCst);
+    dev.files.follow_remote().expect("follow");
+    assert!(
+        (0..FILES).all(|i| !folder.path().join(format!("f{i}.txt")).exists()),
+        "every file deleted elsewhere went"
+    );
+    assert_eq!(
+        dev.files.seam.listed.load(Ordering::SeqCst) - before,
+        1,
+        "the folder was listed once"
+    );
 }

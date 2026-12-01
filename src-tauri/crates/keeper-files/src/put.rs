@@ -107,6 +107,9 @@ enum Parent {
     Waiting,
     /// The server refused bringing it back.
     Refused(String),
+    /// The bytes it would keep are no longer at their source: nothing to
+    /// bring a folder back for.
+    Dropped(Dropped),
 }
 
 /// How a send ended.
@@ -362,6 +365,12 @@ impl Files {
                 Parent::Ready => {}
                 Parent::Waiting => return Ok(report),
                 Parent::Refused(reason) => return self.keep_refused(pending, report, reason),
+                Parent::Dropped(why) => {
+                    self.queue.settle(&pending.request_id, None)?;
+                    crate::queue::Queue::release_handoff(&self.queue.handoff(&pending.request_id))?;
+                    report.outcome = PutOutcome::Dropped(why);
+                    return Ok(report);
+                }
             }
             let handoff = self.queue.handoff(&pending.request_id);
             if matches!(pending.body, Some(PendingBody::Source(_))) {
@@ -638,6 +647,19 @@ impl Files {
             }
         }
         if !creates.is_empty() {
+            // A folder comes back only for bytes that are still there: an
+            // edit the person then threw away (with its folder) revives
+            // nothing (as the upload below would drop it, but after).
+            if let Some(PendingBody::Source(body)) = pending.body.as_ref() {
+                match crate::cache::digest_file(body) {
+                    Ok((hex, _)) if format!("sha256:{hex}") == pending.content_id => {}
+                    Ok(_) => return Ok(Parent::Dropped(Dropped::SourceChanged)),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        return Ok(Parent::Dropped(Dropped::SourceGone));
+                    }
+                    Err(error) => return Err(FilesError::storage("put", &error)),
+                }
+            }
             match self.send_change(creates)? {
                 ChangeSent::Accepted => {}
                 ChangeSent::Waiting => return Ok(Parent::Waiting),
@@ -810,14 +832,16 @@ impl Files {
         }
         let moved = match rename_no_clobber(&here, &copy_abs) {
             Ok(()) => Moved::Renamed,
-            Err(error) if no_clobber_unsupported(&error) => match link_or_copy(&here, &copy_abs) {
-                Ok(true) => Moved::Linked,
-                Ok(false) => Moved::Copied,
-                Err(error) => {
-                    tracing::warn!(%error, "files: a conflict copy was not written beside its file");
-                    return Ok(());
+            Err(error) if crate::folder::no_clobber_unsupported(&error) => {
+                match link_or_copy(&here, &copy_abs) {
+                    Ok(true) => Moved::Linked,
+                    Ok(false) => Moved::Copied,
+                    Err(error) => {
+                        tracing::warn!(%error, "files: a conflict copy was not written beside its file");
+                        return Ok(());
+                    }
                 }
-            },
+            }
             Err(error) => {
                 tracing::warn!(%error, "files: a conflict copy was not written beside its file");
                 return Ok(());
@@ -941,18 +965,6 @@ fn rename_no_clobber(from: &Path, to: &Path) -> std::io::Result<()> {
 #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
 fn rename_no_clobber(_from: &Path, _to: &Path) -> std::io::Result<()> {
     Err(std::io::ErrorKind::Unsupported.into())
-}
-
-/// Whether a no-clobber rename failed for want of one (the system or the
-/// volume has none, or the names lie on two volumes), not because the name
-/// is taken.
-fn no_clobber_unsupported(error: &std::io::Error) -> bool {
-    matches!(
-        error.kind(),
-        std::io::ErrorKind::Unsupported
-            | std::io::ErrorKind::InvalidInput
-            | std::io::ErrorKind::CrossesDevices
-    )
 }
 
 /// `from`'s bytes at `to` as well, never over a file that is there: a hard

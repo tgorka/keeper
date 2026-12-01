@@ -309,6 +309,86 @@ impl DirHandle {
         Ok(())
     }
 
+    /// Remove the empty directory `name` in this directory (never through
+    /// a link): refused when anything is in it.
+    pub(crate) fn remove_dir(&self, name: &OsStr) -> io::Result<()> {
+        rustix::fs::unlinkat(&self.fd, name, rustix::fs::AtFlags::REMOVEDIR)?;
+        Ok(())
+    }
+
+    /// Move `name` here to `to_name` in `to`, refused when anything holds
+    /// `to_name` there; [`no_clobber_unsupported`] when the system or the
+    /// volume cannot refuse it.
+    pub(crate) fn rename_no_clobber(
+        &self,
+        name: &OsStr,
+        to: &DirHandle,
+        to_name: &OsStr,
+    ) -> io::Result<()> {
+        #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+        {
+            use rustix::fs::{renameat_with, RenameFlags};
+            renameat_with(&self.fd, name, &to.fd, to_name, RenameFlags::NOREPLACE)?;
+            Ok(())
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+        {
+            let _ = (name, to, to_name);
+            Err(io::ErrorKind::Unsupported.into())
+        }
+    }
+
+    /// Move `name` here to `to_name` in `to`, over whatever holds it there:
+    /// only for a name keeper owns.
+    pub(crate) fn rename_over(
+        &self,
+        name: &OsStr,
+        to: &DirHandle,
+        to_name: &OsStr,
+    ) -> io::Result<()> {
+        rustix::fs::renameat(&self.fd, name, &to.fd, to_name)?;
+        Ok(())
+    }
+
+    /// The file `name` here as `to_name` in `to` too, never over anything
+    /// there: a hard link (`true`), or a copy where the volume cannot link
+    /// (`false`). A copy that fails leaves nothing at `to_name`.
+    pub(crate) fn link_or_copy(
+        &self,
+        name: &OsStr,
+        to: &DirHandle,
+        to_name: &OsStr,
+    ) -> io::Result<bool> {
+        use rustix::fs::{fstat, linkat, openat, AtFlags, Mode, OFlags};
+        match linkat(&self.fd, name, &to.fd, to_name, AtFlags::empty()) {
+            Ok(()) => return Ok(true),
+            Err(rustix::io::Errno::EXIST) => return Err(rustix::io::Errno::EXIST.into()),
+            Err(_) => {}
+        }
+        let source = openat(
+            &self.fd,
+            name,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        let mode = Mode::from_raw_mode(fstat(&source)?.st_mode) & Mode::from_bits_truncate(0o777);
+        let target = openat(
+            &to.fd,
+            to_name,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            mode,
+        )?;
+        let mut source = std::fs::File::from(source);
+        let mut target = std::fs::File::from(target);
+        let copied = io::copy(&mut source, &mut target).and_then(|_| target.sync_all());
+        if let Err(error) = copied {
+            drop(target);
+            let _ = rustix::fs::unlinkat(&to.fd, to_name, AtFlags::empty());
+            return Err(error);
+        }
+        Ok(false)
+    }
+
     /// The marker `name`, read through this directory's handle.
     pub(crate) fn marker(&self, name: &str) -> Marker {
         use rustix::fs::{openat, Mode, OFlags};
@@ -459,6 +539,70 @@ impl DirHandle {
         std::fs::remove_file(path)
     }
 
+    /// Remove the empty directory `name` in this directory: refused when
+    /// anything is in it, or when it is not a directory.
+    pub(crate) fn remove_dir(&self, name: &OsStr) -> io::Result<()> {
+        let path = self.path.join(name);
+        if !std::fs::symlink_metadata(&path)?.is_dir() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a folder"));
+        }
+        std::fs::remove_dir(path)
+    }
+
+    /// No rename here can refuse a name that is taken.
+    pub(crate) fn rename_no_clobber(
+        &self,
+        _name: &OsStr,
+        _to: &DirHandle,
+        _to_name: &OsStr,
+    ) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    /// Move `name` here to `to_name` in `to`, over whatever holds it there:
+    /// only for a name keeper owns.
+    pub(crate) fn rename_over(
+        &self,
+        name: &OsStr,
+        to: &DirHandle,
+        to_name: &OsStr,
+    ) -> io::Result<()> {
+        let target = to.path.join(to_name);
+        if std::fs::symlink_metadata(&target).is_ok() {
+            std::fs::remove_file(&target)?;
+        }
+        std::fs::rename(self.path.join(name), target)
+    }
+
+    /// The file `name` here as `to_name` in `to` too, never over anything
+    /// there: a hard link (`true`), or a copy (`false`). A copy that fails
+    /// leaves nothing at `to_name`.
+    pub(crate) fn link_or_copy(
+        &self,
+        name: &OsStr,
+        to: &DirHandle,
+        to_name: &OsStr,
+    ) -> io::Result<bool> {
+        let (from, target) = (self.path.join(name), to.path.join(to_name));
+        match std::fs::hard_link(&from, &target) {
+            Ok(()) => return Ok(true),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => return Err(error),
+            Err(_) => {}
+        }
+        let mut source = std::fs::File::open(&from)?;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&target)?;
+        let copied = io::copy(&mut source, &mut file).and_then(|_| file.sync_all());
+        if let Err(error) = copied {
+            drop(file);
+            let _ = std::fs::remove_file(&target);
+            return Err(error);
+        }
+        Ok(false)
+    }
+
     /// The marker `name` in this folder.
     pub(crate) fn marker(&self, name: &str) -> Marker {
         let path = self.path.join(MARKER_DIR).join(name);
@@ -501,6 +645,16 @@ impl DirHandle {
             path: self.path.clone(),
         })
     }
+}
+
+/// Whether a no-clobber rename failed for want of one (the system or the
+/// volume has none, or the names lie on two volumes), not because the name
+/// is taken.
+pub(crate) fn no_clobber_unsupported(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::Unsupported | io::ErrorKind::InvalidInput | io::ErrorKind::CrossesDevices
+    )
 }
 
 /// The most directories a [`Descent`] holds open at once.
