@@ -6,9 +6,8 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::Command;
 
 use keeper_accounts::{DomainsState, DomainsVm, Unsent};
 use keeper_accounts_api::discovery::DomainEntry;
@@ -99,23 +98,19 @@ fn accounts(dir: &Path, url: &str) -> (Option<i32>, String, String) {
     )
 }
 
-/// Hold `<dir>/keeper.lock` from another process, as a running app does.
-fn hold_lock(dir: &Path) -> Child {
+/// Hold `<dir>/keeper.lock` exclusively (`flock(2)`, as the app's lock is),
+/// as a running app does, until the returned file is dropped. The CLI runs as
+/// another process, so this lock is held against it; the descriptor is
+/// close-on-exec, so the CLI never inherits it.
+fn hold_lock(dir: &Path) -> fs::File {
     let lock = dir.join("keeper.lock");
     fs::write(&lock, "").expect("lock file");
-    let mut holder = Command::new("flock")
-        .arg("-x")
-        .arg(&lock)
-        .args(["-c", "echo locked; read _"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .expect("flock");
-    let mut line = String::new();
-    BufReader::new(holder.stdout.take().expect("stdout"))
-        .read_line(&mut line)
-        .expect("locked");
-    assert_eq!(line.trim(), "locked");
+    let holder = fs::File::options()
+        .read(true)
+        .write(true)
+        .open(&lock)
+        .expect("open lock file");
+    holder.try_lock().expect("locked");
     holder
 }
 
@@ -141,10 +136,9 @@ fn the_114_5_argv_reads_a_device_s_kept_view_and_touches_nothing() {
     assert_eq!(tree(dir.path()), before, "the read wrote into the device");
 
     // While the app holds the device's lock, the read still answers.
-    let mut holder = hold_lock(dir.path());
+    let holder = hold_lock(dir.path());
     let (code, out, err) = accounts(dir.path(), URL);
-    drop(holder.stdin.take());
-    let _ = holder.wait();
+    drop(holder);
     assert_eq!(code, Some(0), "{out} {err}");
     assert_eq!(serde_json::from_str::<Value>(&out).expect("json"), want);
 

@@ -303,24 +303,18 @@ fn ac4_held_lock_touches_nothing() {
     fs::write(&lock_path, "").expect("create lock file");
     fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o600)).expect("chmod lock 0600");
 
-    let mut holder = Reaped(
-        Command::new("flock")
-            .arg("-x")
-            .arg(&lock_path)
-            .args(["-c", "echo locked; read _"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .expect("spawn flock holder"),
-    );
-
-    let locked_line = read_first_line(&mut holder, WAIT_EXIT_TIMEOUT);
-    assert_eq!(locked_line.trim(), "locked", "flock did not acquire lock");
+    // Held exclusively (`flock(2)`, as the CLI's lock is) by this process until
+    // dropped; the descriptor is close-on-exec, so the CLI never inherits it.
+    let holder = fs::File::options()
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .expect("open lock file");
+    holder.try_lock().expect("flock did not acquire lock");
 
     let (status, line) = run_to_exit(dir.path(), WAIT_SERVING_TIMEOUT);
 
-    drop(holder.stdin.take());
-    let _ = wait_exit(&mut holder, WAIT_EXIT_TIMEOUT);
+    drop(holder);
 
     assert_eq!(
         status.code(),

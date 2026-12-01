@@ -26,7 +26,7 @@ use std::io::{BufRead as _, BufReader};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Command, Output, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -371,31 +371,21 @@ fn stop(serve: Reaped) {
     drop(serve);
 }
 
-/// Hold `<dir>/keeper.lock` from another process until the returned child's
-/// stdin closes.
-fn hold_lock(dir: &Path) -> Child {
+/// Hold `<dir>/keeper.lock` exclusively (`flock(2)`, as the app's lock is)
+/// until the returned file is dropped. The CLI runs as another process, so
+/// this lock is held against it; the descriptor is close-on-exec, so the CLI
+/// never inherits it, and this process does not listen.
+fn hold_lock(dir: &Path) -> fs::File {
     let lock = dir.join("keeper.lock");
     fs::write(&lock, "").expect("lock file");
     fs::set_permissions(&lock, fs::Permissions::from_mode(0o600)).expect("0600");
-    let mut holder = Command::new("flock")
-        .arg("-x")
-        .arg(&lock)
-        .args(["-c", "echo locked; read _"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .expect("flock");
-    let mut line = String::new();
-    BufReader::new(holder.stdout.take().expect("stdout"))
-        .read_line(&mut line)
-        .expect("locked");
-    assert_eq!(line.trim(), "locked");
+    let holder = fs::File::options()
+        .read(true)
+        .write(true)
+        .open(&lock)
+        .expect("open lock file");
+    holder.try_lock().expect("locked");
     holder
-}
-
-fn release(mut holder: Child) {
-    drop(holder.stdin.take());
-    let _ = holder.wait();
 }
 
 // ---------------------------------------------------------------- AC1, AC6
@@ -531,7 +521,7 @@ async fn ac3_a_held_lock_with_nothing_listening_is_the_wire_off() {
     let started = Instant::now();
     let (code, out, _) = run(cli(&["--json", "app", "modules", "--state", &state])).await;
     let waited = started.elapsed();
-    release(holder);
+    drop(holder);
     assert_eq!(code, Some(3), "{out}");
     assert_eq!(doc(&out)["detail"], WIRE_OFF);
     assert!(
@@ -703,7 +693,7 @@ fn ac3_no_state_and_nothing_listening_is_one_answer_opening_nothing() {
 
     let holder = hold_lock(&app);
     let held = no_state_run(home.path(), &app);
-    release(holder);
+    drop(holder);
     fs::remove_file(app.join("keeper.lock")).expect("lock file");
     let free = no_state_run(home.path(), &app);
 
