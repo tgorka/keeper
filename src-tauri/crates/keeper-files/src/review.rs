@@ -555,8 +555,9 @@ impl Files {
     }
 
     /// Every event after `after` matching `filter` whose `change_set_id` is
-    /// `change_set_id` (`files.history` has no change-set filter, so its pages
-    /// are walked to the head); `scanned_through` is the last page's.
+    /// `change_set_id`, walking `files.history`'s pages to the head and
+    /// filtering here, so it also answers against a server older than the
+    /// `change_set_id` filter (118.2); `scanned_through` is the last page's.
     pub fn change_set_history(
         &self,
         after: &str,

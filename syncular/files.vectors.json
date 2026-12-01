@@ -14993,6 +14993,491 @@
           }
         }
       ]
+    },
+    {
+      "id": "history-change-set",
+      "fixture": "t-base",
+      "steps": [
+        {
+          "caller": {
+            "kind": "person",
+            "actor_id": "p-a",
+            "role": "editor"
+          },
+          "descriptor": "files.change",
+          "params": {
+            "version": 1,
+            "request_id": "01K0000000000000000000G001",
+            "context_id": null,
+            "payload": {
+              "operations": [
+                {
+                  "op": "create",
+                  "id": "01K0000000000000000000G051",
+                  "kind": "file",
+                  "parent_id": "01K0000000000000000000A010",
+                  "name": "cs-a1.md",
+                  "content_id": "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+                  "size": 15
+                }
+              ],
+              "change_set_id": "01K0000000000000000000CA01"
+            }
+          },
+          "server": {
+            "event_id": "01K0000000000000000000G101",
+            "recorded_at_ms": 1795478400000,
+            "client_id": "c1"
+          },
+          "expect": {
+            "outcome": "accepted",
+            "event": {
+              "seq": "4"
+            },
+            "op_count": 1
+          }
+        },
+        {
+          "caller": {
+            "kind": "person",
+            "actor_id": "p-b",
+            "role": "editor"
+          },
+          "descriptor": "files.change",
+          "params": {
+            "version": 1,
+            "request_id": "01K0000000000000000000G002",
+            "context_id": null,
+            "payload": {
+              "operations": [
+                {
+                  "op": "create",
+                  "id": "01K0000000000000000000G052",
+                  "kind": "file",
+                  "parent_id": "01K0000000000000000000A010",
+                  "name": "cs-b1.md",
+                  "content_id": "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+                  "size": 15
+                }
+              ],
+              "change_set_id": "01K0000000000000000000CB01"
+            }
+          },
+          "server": {
+            "event_id": "01K0000000000000000000G102",
+            "recorded_at_ms": 1795478401000,
+            "client_id": "c1"
+          },
+          "expect": {
+            "outcome": "accepted",
+            "event": {
+              "seq": "5"
+            },
+            "op_count": 1
+          }
+        },
+        {
+          "caller": {
+            "kind": "person",
+            "actor_id": "p-a",
+            "role": "editor"
+          },
+          "descriptor": "files.put",
+          "params": {
+            "version": 1,
+            "request_id": "01K0000000000000000000G003",
+            "context_id": null,
+            "payload": {
+              "operation": {
+                "op": "replace",
+                "id": "01K0000000000000000000A014",
+                "expected_revision": "2",
+                "content_id": "sha256:5555555555555555555555555555555555555555555555555555555555555555",
+                "size": 110
+              }
+            }
+          },
+          "server": {
+            "event_id": "01K0000000000000000000G103",
+            "recorded_at_ms": 1795478402000,
+            "client_id": "c1"
+          },
+          "expect": {
+            "outcome": "accepted",
+            "event": {
+              "seq": "6"
+            },
+            "op_count": 1
+          }
+        },
+        {
+          "caller": {
+            "kind": "person",
+            "actor_id": "p-b",
+            "role": "editor"
+          },
+          "descriptor": "files.change",
+          "params": {
+            "version": 1,
+            "request_id": "01K0000000000000000000G004",
+            "context_id": null,
+            "payload": {
+              "operations": [
+                {
+                  "op": "replace",
+                  "id": "01K0000000000000000000A017",
+                  "expected_revision": "1",
+                  "content_id": "sha256:3333333333333333333333333333333333333333333333333333333333333333",
+                  "size": 25
+                },
+                {
+                  "op": "create",
+                  "id": "01K0000000000000000000G053",
+                  "kind": "file",
+                  "parent_id": "01K0000000000000000000A010",
+                  "name": "cs-a2.md",
+                  "content_id": "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+                  "size": 15
+                }
+              ],
+              "change_set_id": "01K0000000000000000000CA01"
+            }
+          },
+          "server": {
+            "event_id": "01K0000000000000000000G104",
+            "recorded_at_ms": 1795478403000,
+            "client_id": "c1"
+          },
+          "expect": {
+            "outcome": "accepted",
+            "event": {
+              "seq": "7"
+            },
+            "op_count": 2
+          }
+        },
+        {
+          "caller": {
+            "kind": "person",
+            "actor_id": "p-a",
+            "role": "editor"
+          },
+          "descriptor": "files.change",
+          "params": {
+            "version": 1,
+            "request_id": "01K0000000000000000000G005",
+            "context_id": null,
+            "payload": {
+              "operations": [
+                {
+                  "op": "create",
+                  "id": "01K0000000000000000000G054",
+                  "kind": "file",
+                  "parent_id": "01K0000000000000000000A010",
+                  "name": "cs-b2.md",
+                  "content_id": "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+                  "size": 15
+                }
+              ],
+              "change_set_id": "01K0000000000000000000CB01"
+            }
+          },
+          "server": {
+            "event_id": "01K0000000000000000000G105",
+            "recorded_at_ms": 1795478404000,
+            "client_id": "c1"
+          },
+          "expect": {
+            "outcome": "accepted",
+            "event": {
+              "seq": "8"
+            },
+            "op_count": 1
+          }
+        },
+        {
+          "caller": {
+            "kind": "person",
+            "actor_id": "p-a",
+            "role": "editor"
+          },
+          "descriptor": "files.change",
+          "params": {
+            "version": 1,
+            "request_id": "01K0000000000000000000G006",
+            "context_id": null,
+            "payload": {
+              "operations": [
+                {
+                  "op": "create",
+                  "id": "01K0000000000000000000G055",
+                  "kind": "file",
+                  "parent_id": "01K0000000000000000000A010",
+                  "name": "cs-a3.md",
+                  "content_id": "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+                  "size": 15
+                },
+                {
+                  "op": "create",
+                  "id": "01K0000000000000000000G056",
+                  "kind": "file",
+                  "parent_id": "01K0000000000000000000A010",
+                  "name": "cs-a4.md",
+                  "content_id": "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+                  "size": 15
+                }
+              ],
+              "change_set_id": "01K0000000000000000000CA01"
+            }
+          },
+          "server": {
+            "event_id": "01K0000000000000000000G106",
+            "recorded_at_ms": 1795478405000,
+            "client_id": "c1"
+          },
+          "expect": {
+            "outcome": "accepted",
+            "event": {
+              "seq": "9"
+            },
+            "op_count": 2
+          }
+        }
+      ],
+      "queries": [
+        {
+          "params": {
+            "version": 1,
+            "after": "0",
+            "limit": 100,
+            "filter": {
+              "change_set_id": "01K0000000000000000000CA01"
+            }
+          },
+          "expect": {
+            "event_ids": [
+              "01K0000000000000000000G101",
+              "01K0000000000000000000G104",
+              "01K0000000000000000000G106"
+            ],
+            "scanned_through": "9",
+            "ops": {
+              "01K0000000000000000000G101": [0],
+              "01K0000000000000000000G104": [0, 1],
+              "01K0000000000000000000G106": [0, 1]
+            }
+          }
+        },
+        {
+          "params": {
+            "version": 1,
+            "after": "0",
+            "limit": 2,
+            "filter": {
+              "change_set_id": "01K0000000000000000000CA01"
+            }
+          },
+          "expect": {
+            "event_ids": ["01K0000000000000000000G101", "01K0000000000000000000G104"],
+            "scanned_through": "7"
+          }
+        },
+        {
+          "params": {
+            "version": 1,
+            "after": "7",
+            "limit": 2,
+            "filter": {
+              "change_set_id": "01K0000000000000000000CA01"
+            }
+          },
+          "expect": {
+            "event_ids": ["01K0000000000000000000G106"],
+            "scanned_through": "9"
+          }
+        },
+        {
+          "params": {
+            "version": 1,
+            "after": "0",
+            "limit": 1,
+            "filter": {
+              "change_set_id": "01K0000000000000000000CB01"
+            }
+          },
+          "expect": {
+            "event_ids": ["01K0000000000000000000G102"],
+            "scanned_through": "5"
+          }
+        },
+        {
+          "params": {
+            "version": 1,
+            "after": "5",
+            "limit": 1,
+            "filter": {
+              "change_set_id": "01K0000000000000000000CB01"
+            }
+          },
+          "expect": {
+            "event_ids": ["01K0000000000000000000G105"],
+            "scanned_through": "8"
+          }
+        },
+        {
+          "params": {
+            "version": 1,
+            "after": "8",
+            "limit": 1,
+            "filter": {
+              "change_set_id": "01K0000000000000000000CB01"
+            }
+          },
+          "expect": {
+            "event_ids": [],
+            "scanned_through": "9"
+          }
+        },
+        {
+          "params": {
+            "version": 1,
+            "after": "0",
+            "limit": 100,
+            "filter": {
+              "change_set_id": "01K0000000000000000000CA01",
+              "actor_id": "p-a"
+            }
+          },
+          "expect": {
+            "event_ids": ["01K0000000000000000000G101", "01K0000000000000000000G106"],
+            "scanned_through": "9"
+          }
+        },
+        {
+          "params": {
+            "version": 1,
+            "after": "0",
+            "limit": 100,
+            "filter": {
+              "change_set_id": "01K0000000000000000000CA01",
+              "entity_id": "01K0000000000000000000A017"
+            }
+          },
+          "expect": {
+            "event_ids": ["01K0000000000000000000G104"],
+            "scanned_through": "9",
+            "ops": {
+              "01K0000000000000000000G104": [0]
+            }
+          }
+        },
+        {
+          "params": {
+            "version": 1,
+            "after": "0",
+            "limit": 100,
+            "filter": {
+              "change_set_id": "01K0000000000000000000CA01",
+              "origin_class": "human"
+            }
+          },
+          "expect": {
+            "event_ids": [
+              "01K0000000000000000000G101",
+              "01K0000000000000000000G104",
+              "01K0000000000000000000G106"
+            ],
+            "scanned_through": "9"
+          }
+        },
+        {
+          "params": {
+            "version": 1,
+            "after": "0",
+            "limit": 100,
+            "filter": {
+              "change_set_id": "01K0000000000000000000CC01"
+            }
+          },
+          "expect": {
+            "event_ids": [],
+            "scanned_through": "9"
+          }
+        },
+        {
+          "params": {
+            "version": 1,
+            "after": "0",
+            "limit": 100,
+            "filter": {
+              "change_set_id": null
+            }
+          },
+          "expect": {
+            "event_ids": [
+              "01K0000000000000000000G101",
+              "01K0000000000000000000G102",
+              "01K0000000000000000000G103",
+              "01K0000000000000000000G104",
+              "01K0000000000000000000G105",
+              "01K0000000000000000000G106"
+            ],
+            "scanned_through": "9"
+          }
+        },
+        {
+          "params": {
+            "version": 1,
+            "after": "0",
+            "limit": 10,
+            "filter": {
+              "change_set_id": ""
+            }
+          },
+          "expect": {
+            "code": "invalid_change"
+          }
+        },
+        {
+          "params": {
+            "version": 1,
+            "after": "0",
+            "limit": 10,
+            "filter": {
+              "change_set_id": "not-a-ulid"
+            }
+          },
+          "expect": {
+            "code": "invalid_change"
+          }
+        },
+        {
+          "params": {
+            "version": 1,
+            "after": "0",
+            "limit": 10,
+            "filter": {
+              "change_set_id": "01k0000000000000000000ca01x"
+            }
+          },
+          "expect": {
+            "code": "invalid_change"
+          }
+        },
+        {
+          "params": {
+            "version": 1,
+            "after": "0",
+            "limit": 10,
+            "filter": {
+              "change_set_id": 7
+            }
+          },
+          "expect": {
+            "code": "invalid_change"
+          }
+        }
+      ]
     }
   ],
   "versions": [

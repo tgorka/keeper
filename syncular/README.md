@@ -1507,21 +1507,27 @@ would for this caller, writing nothing and binding no request, returning
 `{"target_event_id", "status", "plan", "code", "detail"}` with `status` `ready`, `conflict` or
 `rejected`. Vectors: `inverses[]`, `reversals[]`.
 
-**History (116.3).** `files.history` is a read-only query with closed params
-`{"version": 1, "after": <decimal>, "limit": 1..=100, "filter"?: {"entity_id"?, "actor_id"?, "origin_class"?}}`
+**History (116.3; `change_set_id` 118.2).** `files.history` is a read-only query with closed params
+`{"version": 1, "after": <decimal>, "limit": 1..=100, "filter"?: {"entity_id"?, "actor_id"?, "origin_class"?, "change_set_id"?}}`
 (`version` ≠ 1 → `unsupported_version`; non-canonical decimal `after`, `limit` outside `1..=100`,
-unknown member or empty-string filter value → `invalid_change`). It returns
+unknown member, empty-string filter value or a `change_set_id` that is not a ULID →
+`invalid_change`; a `null` member is absent). It returns
 `{"events": [{"event", "ops"}…], "scanned_through": <decimal>}`: events with `seq > after` matching
-every given filter field, ascending numerically by `seq`, at most `limit`; each item's `ops` are
+every given filter field (`change_set_id`: the event's own `change_set_id`, so an import run's or a
+client's change set is read page by page even when other events interleave it), ascending
+numerically by `seq`, at most `limit`; each item's `ops` are
 ascending by ordinal (under `entity_id`, only ops of that entity); `scanned_through` is the last
 event's `seq` when the page is full (`len == limit`), else `max(after, head.seq)` (`"0"` with no
 head). Queries read through indexes (`files_event_ops(entity_id)`, `files_events(domain, actor_id, seq)`,
-`files_events(domain, origin_class, seq)` from `0010`), never a scan-then-filter (unlike
+`files_events(domain, origin_class, seq)`, `files_events(change_set_id)` from `0010`; a server may
+add its own), never a scan-then-filter (unlike
 `graph.history`'s 1,000-position scan). The `<domain>/import` page is read like any other; an event
 on a `<domain>/logs/<yyyy-mm>` page the caller is not granted is skipped (*The reserved drive's
 pages*). Authority is the server's: a caller not granted the domain's `files_page` rows is refused
-as for an unknown domain. Vectors: `history[]` (a query's optional `caller`, by default the domain's
-own person).
+as for an unknown domain. A client omits `change_set_id` when it has none: a server before 118.2
+refuses the member even as `null`. Vectors: `history[]` (a query's optional `caller`, by default
+the domain's own person; `history-change-set`: change sets interleaved across pages, a resume
+from `scanned_through` onto a multi-operation batch, combined filters and refusals).
 
 **Two devices, one file (116.3).** When a client's `files.put` replace is refused `conflict`
 (`revision`), it writes its own bytes as a new entry (`files.put` create, new ULID, the entry's
