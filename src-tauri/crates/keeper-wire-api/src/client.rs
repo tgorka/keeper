@@ -47,6 +47,11 @@ pub enum ClientError {
     },
     /// The server answered the `hello` with `close`.
     Refused(WireError),
+    /// The server shares no envelope version with this client: it serves
+    /// `served` (H9).
+    Version {
+        served: Vec<String>,
+    },
     Protocol(String),
 }
 
@@ -59,6 +64,11 @@ impl fmt::Display for ClientError {
                 write!(f, "the listener belongs to uid {uid}, not to you; refused")
             }
             Self::Refused(error) => write!(f, "{}: {}", error.code.as_str(), error.message),
+            Self::Version { served } => write!(
+                f,
+                "keeper's socket speaks {}; this client speaks {WIRE_V1}",
+                served.join(", ")
+            ),
             Self::Protocol(reason) => write!(f, "keeper.wire.v1: {reason}"),
         }
     }
@@ -202,6 +212,12 @@ impl Client {
             .ok_or_else(|| ClientError::Protocol("the server closed before its hello".into()))?;
         let hello = match parse_server(&first).map_err(ClientError::Protocol)? {
             ServerFrame::Hello(hello) => hello,
+            ServerFrame::Close(close)
+                if close.error.code == Code::InvalidArgument
+                    && close.error.field.as_deref() == Some("/wire") =>
+            {
+                return Err(ClientError::Version { served: close.wire })
+            }
             ServerFrame::Close(close) => return Err(ClientError::Refused(close.error)),
             _ => return Err(ClientError::Protocol("the first line was not hello".into())),
         };
@@ -225,6 +241,13 @@ impl Client {
     #[must_use]
     pub fn server_hello(&self) -> &ServerHello {
         &self.hello
+    }
+
+    /// Whether the connection has ended: every call on it would be
+    /// `UNAVAILABLE`, and a new connection is needed.
+    #[must_use]
+    pub fn is_closed(&self) -> bool {
+        self.shared.lock().ended
     }
 
     fn register(&self, call_id: &str, waiter: Waiter) -> Result<CancelOnDrop, WireError> {

@@ -268,6 +268,21 @@ pub struct OperationEntry {
     /// `proposal`, `change` or `refused`, for a write.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub write_as: Option<String>,
+    /// How a listing pages, for an operation that pages (any detail).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page: Option<OperationPage>,
+}
+
+/// How a listing pages: JSON pointers into its input and its output.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct OperationPage {
+    /// The input's cursor.
+    pub cursor: String,
+    /// The input's page size.
+    pub limit: String,
+    /// The output's cursor for the next page: none when it is absent,
+    /// `null` or the cursor the page was asked with.
+    pub next: String,
 }
 
 /// One frame as one line: its JSON and the `\n`.

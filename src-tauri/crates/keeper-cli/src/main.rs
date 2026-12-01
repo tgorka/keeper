@@ -36,6 +36,8 @@ mod graph;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod jobs;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+mod mcp;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod output;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod serve;
@@ -87,6 +89,9 @@ mod cli {
         Jobs(super::jobs::Args),
         /// Serve keeper's local socket on this state until Ctrl-C.
         Serve(super::serve::Args),
+        /// An MCP server over stdio onto keeper's socket: reads, and
+        /// writes as proposals only (MA/AD-8).
+        Mcp(super::mcp::Args),
         /// Test-only verbs; not part of keeper-cli's surface.
         #[command(subcommand, hide = true)]
         Debug(super::debug::Args),
@@ -103,6 +108,7 @@ fn main() -> std::process::ExitCode {
     let code = match cli.module {
         cli::Module::Graph(args) => graph::main(args, &printer),
         cli::Module::Files(args) => files::main(args, &printer),
+        cli::Module::Mcp(args) => mcp::main(args),
         cli::Module::Accounts(args) => accounts::main(args, &printer),
         cli::Module::Jobs(args) => jobs::main(args, &printer),
         cli::Module::Serve(args) => serve::main(args, &printer),

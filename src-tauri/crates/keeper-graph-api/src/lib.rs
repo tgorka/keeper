@@ -169,9 +169,19 @@ const fn command(
     )
 }
 
-const PAGE: Option<PageSpec> = Some(PageSpec {
+/// `graph.history`, `graph.unreviewed`: the next page starts after the last
+/// position the server examined.
+const SCANNED: Option<PageSpec> = Some(PageSpec {
     cursor: "/after",
     limit: "/limit",
+    next: "/page/scanned_through",
+});
+
+/// `graph.outline`, `graph.neighbours`: the page's own resume cursor.
+const WALKED: Option<PageSpec> = Some(PageSpec {
+    cursor: "/after",
+    limit: "/limit",
+    next: "/page/after",
 });
 
 /// The graph's catalogue: the epic's table, carried whole.
@@ -261,7 +271,7 @@ pub static OPERATIONS: &[OperationSpec] = &[
         &["/entity", "/id"],
     ),
     OperationSpec {
-        page: PAGE,
+        page: SCANNED,
         ..read(
             "graph.history",
             "one page of retained history",
@@ -271,7 +281,7 @@ pub static OPERATIONS: &[OperationSpec] = &[
         )
     },
     OperationSpec {
-        page: PAGE,
+        page: SCANNED,
         ..read(
             "graph.unreviewed",
             "one page of the unreviewed feed (a reviewer's)",
@@ -353,7 +363,7 @@ pub static OPERATIONS: &[OperationSpec] = &[
         &[],
     ),
     OperationSpec {
-        page: PAGE,
+        page: WALKED,
         ..read(
             "graph.outline",
             "a collection's members in order to a depth, from the domain's root when none is named (online only)",
@@ -363,7 +373,7 @@ pub static OPERATIONS: &[OperationSpec] = &[
         )
     },
     OperationSpec {
-        page: PAGE,
+        page: WALKED,
         ..read(
             "graph.neighbours",
             "a node's neighbours, or the nodes carrying a tag (online only)",
