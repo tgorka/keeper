@@ -1,6 +1,6 @@
 {
   "irVersion": 1,
-  "schemaVersion": 15,
+  "schemaVersion": 16,
   "schemaVersions": [
     {
       "version": 1,
@@ -90,6 +90,12 @@
       "version": 15,
       "migrations": [
         "0015_files_facts"
+      ]
+    },
+    {
+      "version": 16,
+      "migrations": [
+        "0016_knowledge_graph_reviewers"
       ]
     }
   ],
@@ -2722,6 +2728,101 @@
       "extensions": {}
     },
     {
+      "name": "kg_proposal_reviewers",
+      "generation": "ea09e6be4ba0acfe403ef60ab21b1467",
+      "primaryKey": "id",
+      "columns": [
+        {
+          "name": "id",
+          "type": "string",
+          "nullable": false
+        },
+        {
+          "name": "graph",
+          "type": "string",
+          "nullable": false
+        },
+        {
+          "name": "reviewer_actor",
+          "type": "string",
+          "nullable": false
+        },
+        {
+          "name": "proposal_id",
+          "type": "string",
+          "nullable": false
+        },
+        {
+          "name": "revision",
+          "type": "string",
+          "nullable": false
+        },
+        {
+          "name": "status",
+          "type": "string",
+          "nullable": false
+        },
+        {
+          "name": "proposer_actor",
+          "type": "string",
+          "nullable": false
+        },
+        {
+          "name": "expires_at_ms",
+          "type": "integer",
+          "nullable": true
+        },
+        {
+          "name": "created_at_ms",
+          "type": "integer",
+          "nullable": false
+        },
+        {
+          "name": "op_count",
+          "type": "integer",
+          "nullable": false
+        },
+        {
+          "name": "author_actor",
+          "type": "string",
+          "nullable": false
+        },
+        {
+          "name": "author_client",
+          "type": "string",
+          "nullable": false
+        }
+      ],
+      "scopes": [
+        {
+          "pattern": "kg_reviewer:{kg_reviewer}",
+          "variable": "kg_reviewer",
+          "column": "reviewer_actor"
+        }
+      ],
+      "indexes": [
+        {
+          "name": "kg_proposal_reviewers_revision",
+          "columns": [
+            "proposal_id",
+            "revision"
+          ],
+          "unique": false
+        },
+        {
+          "name": "kg_proposal_reviewers_open",
+          "columns": [
+            "reviewer_actor",
+            "status",
+            "proposal_id",
+            "revision"
+          ],
+          "unique": false
+        }
+      ],
+      "extensions": {}
+    },
+    {
       "name": "kg_receipts",
       "generation": "13a8397863faf9616fe4fb78be7dedf2",
       "primaryKey": "id",
@@ -4612,6 +4713,18 @@
       "scopes": [
         {
           "variable": "kg_proposal",
+          "value": {
+            "kind": "parameter",
+            "name": "actorId"
+          }
+        }
+      ]
+    },
+    {
+      "name": "kgReviewer",
+      "scopes": [
+        {
+          "variable": "kg_reviewer",
           "value": {
             "kind": "parameter",
             "name": "actorId"

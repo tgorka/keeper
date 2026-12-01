@@ -180,6 +180,16 @@ omitted, refuses every raw write of it (service writes included), writes it only
 `files.record_facts` (*What a file says about itself*), and grants `files_facts` = `<domain>` to a
 person at `reader` or above before a schema-15 keeper asks for that unit.
 
+### Schema 16 release prerequisite
+
+Schema 16 (`0016_knowledge_graph_reviewers`, coordinator gate `kg1-side:reviewer-proposal-list`,
+RG C-03, before story 117.4) adds `kg_proposal_reviewers` under a new variable, `kg_reviewer`
+(column `reviewer_actor`), and the read `graph.proposals`; it changes nothing else: migrations
+`0001` through `0015` are unchanged and no column of `kg_proposals` changes. The server serves
+earlier schemas beside 16 with the table omitted, refuses every raw write of it (V19), and before it
+answers `graph.proposals` back-fills one row per enumerated reviewer of every stored revision, with
+that revision's status, in one transaction (*Proposals and decisions*).
+
 ## Settings
 
 A person's settings are rows of their personal domain (D-26, D-27; story 121.1), and a domain's
@@ -402,6 +412,7 @@ request a single variable alone, so a wildcard would be a public read of every t
 | `kg_history` | the name of the database (its graph's domain) | as `kg_graph` | as `kg_graph` | `kg_events`, `kg_event_ops`, `kg_head`, `kg_reviews` (the ledger; schema 9; through schema 8 these were under `kg_graph`) |
 | `kg_client` | a client scope (*Ids*) | its own (actor, client) | its own (actor, client) | `kg_receipts` |
 | `kg_proposal` | a proposer's actor id | itself | itself | `kg_proposals` |
+| `kg_reviewer` | a reviewer's actor id | itself | never (no value) | `kg_proposal_reviewers` (schema 16) |
 | `files_drive` | `<domain>/<drive>` (`drive_key`) | every live drive of a domain where the person holds `reader` or above (never `'*'`, never from membership alone; a device holds a whole drive or none) | the drives of a domain covering the instance's file capability roots (and tools with a file class) | `files_entries` (schema 10) |
 | `files_domain` | the name of the database (its drive's domain) | when the person holds `reader` or above in the domain | when the instance or tool holds a file class in the domain | `files_head` (schema 10) |
 | `files_page` | `<domain>/<yyyy-mm>` (UTC month of `recorded_at_ms`), `<domain>/logs/<yyyy-mm>` (the reserved drive's events, story 121.2) or `<domain>/import` | as `files_domain`; the `logs` months only to the domain's own person (`domain_person`) | as `files_domain`, never the `logs` months | `files_events`, `files_event_ops` (schema 10), `files_reviews` (schema 14) |
@@ -934,6 +945,11 @@ an edge's never does, and no member is a query symbol:
   `superseded`), `reason`, `digest`, `change` (the `graph.apply` payload), `reviewers`,
   `expires_at_ms`, the proposer's actor, client, context, origin and source labels, and the
   decision's time, person and event. Private: synced to its proposer only; never replayed.
+- **`kg_proposal_reviewers`** (schema 16) — the reviewer's inbox: one row per enumerated reviewer
+  of one revision, `id` `<proposal_id>/<revision>/<reviewer_actor>`: `graph`, `reviewer_actor`,
+  `proposal_id`, `revision`, `status` (always its revision's), `proposer_actor`, `expires_at_ms`,
+  `created_at_ms`, `op_count` (the length of the revision's `change.ops`). Ids, status and counts
+  only: never the change, never the source labels. Synced to its reviewer only; never replayed.
 - **`kg_reviews`** (schema 8) — one review of an accepted event, equal to its `review`
   operation's after-image: `target_event_id`, `target_delta_digest`, `kind` (`acknowledgement` |
   `reversal`), `reviewer_actor`, `revision` `1`, `created_event_id`. Never updated or deleted.
@@ -1115,6 +1131,7 @@ person's device); a caller who may not read the graph is refused alike whatever 
 | `graph.get_edge` | `id`, `include_archived` | `[]` or `[<edge image>]` |
 | `graph.get_content` | `id`, `include_archived` | `[]` or `[<content image>]` |
 | `graph.history` | `after` (decimal, `"0"` first), `limit` (1–100), `filter` `{entity_id?, actor_id?, origin_class?}` | `[{"events": [{"event": <header>, "ops": [<op>…]}], "scanned_through": <decimal>}]` |
+| `graph.proposals` | `after` (a revision id, absent or null first), `limit` (1–100) | `[{"proposals": [<summary>…], "next": <revision id> \| null}]` (schema 16; *Proposals and decisions*) |
 
 Without `include_archived` a node is answered only while active, an edge only while it and both
 its endpoints are, a content only while its owner node is. A history header is the event's row
@@ -1190,6 +1207,35 @@ proposal_id, proposal_revision, proposal_digest, proposer_actor, proposer_client
 proposer_context}`) or terminally `rejected proposal_stale`; a rejection is `proposed` with the
 revision's new `status`. A reviewer reads a proposal through `graph.proposal`, authorised per
 call.
+
+**The reviewer's inbox and list** (schema 16, RG C-03; `keeper-graph-protocol::inbox`). Every
+revision `graph.propose` writes is written with one `kg_proposal_reviewers` row per member of its
+`reviewers` (no more), and every transition of a revision — its supersession by the next
+revision's `graph.propose`, an approval, a rejection, an expiry or staleness found by
+`graph.decide` — moves exactly that revision's rows to its new `status`, in the same transaction as
+the revision's own row; nothing else writes them, and a row's `status` always equals its
+revision's. An expired revision's rows stay `open` until a decision finds it expired.
+`graph.proposals` (`{"version": 1, "context_id", "after"?, "limit"}` and no other member) lists
+exactly the revisions of this graph that are `open`, unexpired now (`now < expires_at_ms`, or no
+expiry), enumerate the caller, and whose every source label the caller reads now — for a person's
+device holding the reviewer role here now; anyone else (a person without the role or not
+enumerated, an agent or a tool) lists none, never a refusal. Each summary is `{id, proposal_id,
+revision, digest, reviewers, expires_at_ms, proposer_actor, created_at_ms, op_count}` (the change
+is read through `graph.proposal`, the source labels never). Summaries ascend by revision id in byte
+order, which is `(proposal_id, revision)` order since a proposal id is a fixed-length ULID; a page
+holds the first `limit` after `after` (exclusive), and `next` is its last id when it holds `limit`,
+else null. Refusals, in order: params not an object `operation.invalid_request`; a `version` other
+than 1 `unsupported_version`; an unknown member, `context_id` absent, `after` not a revision id
+(`<ULID>/<decimal ≥ 1>`) or `limit` not an integer 1–100 `operation.invalid_request`; then a
+person's device with a non-null `context_id`, an agent without its admitted context, or a caller
+who may not read this graph now `forbidden`, whatever exists. The server reads one reviewer's open
+rows through `kg_proposal_reviewers_open` (`reviewer_actor`, `status`, `proposal_id`, `revision`),
+joins each to its `kg_proposals` row by `kg_proposals_revision` for the expiry and the labels, and
+keeps scanning past a hidden row until the page is full or the rows end; a transition updates by
+`kg_proposal_reviewers_revision`. `kg_reviewer` is granted to a person for their own actor id only
+and to no agent or tool: the synced rows are a convenience, the read is the authority. The
+`proposal_inbox` block of the vectors pins the rows (`inboxes[]`), the read (`lists[]`) and a
+client's decoding of its answer (`answers[]`).
 
 **Reviews and reversals** (`review`, `inverse`). `graph.acknowledge` (`{target_event_id,
 target_delta_digest}`, a person with the reviewer role) adds one event of one `review` creation

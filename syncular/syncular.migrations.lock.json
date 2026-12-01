@@ -75,6 +75,11 @@
       "name": "0015_files_facts",
       "sha256": "a2c1e378adb726ec05bace8ea4407cb7a9b2d7052d5e7c74620d2baac560f1b9",
       "schemaVersion": 15
+    },
+    {
+      "name": "0016_knowledge_graph_reviewers",
+      "sha256": "a82a75cda5df2a597aabb1ba405cacacd778cc8093e53b0e65cf4638c237f5f3",
+      "schemaVersion": 16
     }
   ],
   "head": {
@@ -2175,6 +2180,72 @@
           {
             "name": "updated_event_id",
             "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "author_actor",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "author_client",
+            "type": "string",
+            "nullable": false
+          }
+        ]
+      },
+      {
+        "name": "kg_proposal_reviewers",
+        "primaryKey": "id",
+        "columns": [
+          {
+            "name": "id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "graph",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "reviewer_actor",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "proposal_id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "revision",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "status",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "proposer_actor",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "expires_at_ms",
+            "type": "integer",
+            "nullable": true
+          },
+          {
+            "name": "created_at_ms",
+            "type": "integer",
+            "nullable": false
+          },
+          {
+            "name": "op_count",
+            "type": "integer",
             "nullable": false
           },
           {

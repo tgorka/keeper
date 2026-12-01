@@ -10,7 +10,8 @@ use super::protocol::change;
 use super::protocol::delta::Op;
 use super::protocol::scope::{
     CLIENT_VARIABLE, GRAPH_TABLES, GRAPH_VARIABLE, HISTORY_TABLES, HISTORY_VARIABLE,
-    PROPOSAL_TABLE, PROPOSAL_VARIABLE, RECEIPT_TABLE, STATE_TABLES,
+    PROPOSAL_TABLE, PROPOSAL_VARIABLE, RECEIPT_TABLE, REVIEWER_TABLE, REVIEWER_VARIABLE,
+    STATE_TABLES,
 };
 use super::protocol::SCHEMA_VERSION;
 use keeper_graph_protocol::tag::normalise;
@@ -252,14 +253,16 @@ fn shared_tag_vectors_hold_under_the_notes_policy() {
 
 /// Every graph table carries exactly one scope variable: `kg_graph` on the
 /// state, `kg_history` on the ledger (schema 9, story 115.6), `kg_client`
-/// on receipts and `kg_proposal` on proposals; no other table carries any
-/// of them, and every unit template naming one names nothing else.
+/// on receipts, `kg_proposal` on proposals and `kg_reviewer` on the
+/// reviewer's inbox (schema 16); no other table carries any of them, and
+/// every unit template naming one names nothing else.
 #[test]
 fn compiled_schema_scopes_graph_tables_by_one_variable() {
     let ir = keeper_replica::schema().expect("schema");
-    // The contract's head is 15 (116.5's `kg_file_refs` at 13, 116.6's files review tables at 14,
-    // 122.6's `files_facts` at 15); the graph tables' own DDL is still 8's.
-    assert_eq!(ir["schemaVersion"], 15);
+    // The contract's head is 16 (116.5's `kg_file_refs` at 13, 116.6's files review tables at 14,
+    // 122.6's `files_facts` at 15, the reviewer inbox `kg_proposal_reviewers` at 16); the graph
+    // tables' own DDL is still 8's.
+    assert_eq!(ir["schemaVersion"], 16);
     assert_eq!(SCHEMA_VERSION, 8);
     let tables = ir["tables"].as_array().expect("tables");
     let scopes = |name: &str| -> Vec<(String, String)> {
@@ -305,11 +308,16 @@ fn compiled_schema_scopes_graph_tables_by_one_variable() {
         scopes(PROPOSAL_TABLE),
         [(PROPOSAL_VARIABLE.to_owned(), "proposer_actor".to_owned())]
     );
+    assert_eq!(
+        scopes(REVIEWER_TABLE),
+        [(REVIEWER_VARIABLE.to_owned(), "reviewer_actor".to_owned())]
+    );
     for table in tables {
         let name = table["name"].as_str().expect("name");
         if name.starts_with("kg_") {
             assert!(
-                GRAPH_TABLES.contains(&name) || name == RECEIPT_TABLE || name == PROPOSAL_TABLE,
+                GRAPH_TABLES.contains(&name)
+                    || [RECEIPT_TABLE, PROPOSAL_TABLE, REVIEWER_TABLE].contains(&name),
                 "{name}"
             );
             continue;
@@ -329,6 +337,72 @@ fn compiled_schema_scopes_graph_tables_by_one_variable() {
             assert_eq!(variables.len(), 1, "{template}");
         }
     }
+}
+
+/// Schema 16: the compiled `kg_proposal_reviewers` holds exactly the
+/// protocol's inbox row and the author stamp (never the change or the
+/// source labels), with the index a transition updates by and the one
+/// `graph.proposals` reads one reviewer's open rows in revision-id order by.
+#[test]
+fn compiled_reviewer_inbox_is_the_protocol_row() {
+    let ir = keeper_replica::schema().expect("schema");
+    let table = ir["tables"]
+        .as_array()
+        .expect("tables")
+        .iter()
+        .find(|t| t["name"] == REVIEWER_TABLE)
+        .expect("kg_proposal_reviewers");
+    let columns: Vec<&str> = table["columns"]
+        .as_array()
+        .expect("columns")
+        .iter()
+        .map(|c| c["name"].as_str().expect("column name"))
+        .collect();
+    let row = super::protocol::inbox::ReviewerRow {
+        id: String::new(),
+        graph: String::new(),
+        reviewer_actor: String::new(),
+        proposal_id: String::new(),
+        revision: String::new(),
+        status: String::new(),
+        proposer_actor: String::new(),
+        expires_at_ms: None,
+        created_at_ms: 0,
+        op_count: 0,
+    };
+    let fields = serde_json::to_value(row).expect("row");
+    let mut expected: Vec<&str> = fields
+        .as_object()
+        .expect("object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    expected.extend(["author_actor", "author_client"]);
+    let mut sorted = columns.clone();
+    sorted.sort_unstable();
+    expected.sort_unstable();
+    assert_eq!(sorted, expected);
+    let indexes: Vec<(String, Vec<String>)> = table["indexes"]
+        .as_array()
+        .expect("indexes")
+        .iter()
+        .map(|i| {
+            (
+                i["name"].as_str().expect("index name").to_owned(),
+                serde_json::from_value(i["columns"].clone()).expect("index columns"),
+            )
+        })
+        .collect();
+    assert!(indexes.contains(&(
+        "kg_proposal_reviewers_revision".to_owned(),
+        vec!["proposal_id".to_owned(), "revision".to_owned()]
+    )));
+    assert!(indexes.contains(&(
+        "kg_proposal_reviewers_open".to_owned(),
+        ["reviewer_actor", "status", "proposal_id", "revision"]
+            .map(str::to_owned)
+            .to_vec()
+    )));
 }
 
 /// README *The knowledge graph* reserves `kg_vectors` by name only (story 116.5, G-6).

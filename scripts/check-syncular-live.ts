@@ -25,7 +25,10 @@
 //     conversation scope but no graph scope receives no graph row at all;
 //   - a proposal (`kg_proposals`, schema 8) reaches its proposer under its
 //     own `kg_proposal` value only: another actor's value, and a graph
-//     reader without it, receive none.
+//     reader without it, receive none; a reviewer's inbox row
+//     (`kg_proposal_reviewers`, schema 16) reaches that reviewer under its
+//     own `kg_reviewer` value only: another reviewer's value, the proposer's
+//     `kg_proposal` and a graph reader receive none.
 //
 // Point it at a fresh, throwaway database: a schema that already holds
 // tables is refused.
@@ -63,6 +66,7 @@ import {
   kgHistorySubscription,
   kgProposalsSubscription,
   kgReceiptsSubscription,
+  kgReviewerSubscription,
 } from "../syncular/syncular.generated.ts";
 import { sessionPageQuery } from "../syncular/syncular.queries.ts";
 
@@ -143,6 +147,7 @@ function config(sql: SQL): SyncServerConfig {
             kg_history: [GRAPH, OTHER_GRAPH],
             kg_client: [OWN_RECEIPTS, OTHER_RECEIPTS],
             kg_proposal: [ACTOR, OTHER_PROPOSER],
+            kg_reviewer: [ACTOR, OTHER_PROPOSER],
           }
         : { session: [SESSION], member: [ACTOR], page: [PAGE], trace: [PAGE], actor: [ACTOR] },
   };
@@ -326,6 +331,27 @@ function proposalRow(proposer: string, now: number) {
       proposer_client: CLIENT,
       source_labels: "[]",
       created_at_ms: now,
+      author_actor: SERVICE,
+      author_client: SERVICE,
+    },
+  };
+}
+
+/** One reviewer's inbox row for `proposer`'s revision 1 (schema 16). */
+function reviewerRow(proposer: string, reviewer: string, now: number) {
+  return {
+    table: "kg_proposal_reviewers",
+    op: "upsert" as const,
+    values: {
+      id: `proposal-${proposer}/1/${reviewer}`,
+      graph: GRAPH,
+      reviewer_actor: reviewer,
+      proposal_id: `proposal-${proposer}`,
+      revision: "1",
+      status: "open",
+      proposer_actor: proposer,
+      created_at_ms: now,
+      op_count: 0,
       author_actor: SERVICE,
       author_client: SERVICE,
     },
@@ -535,7 +561,12 @@ async function checkOne(url: string): Promise<void> {
   await seedMutations(
     first,
     { partition: PARTITION, actorId: SERVICE, clientId: SERVICE, commitId: `proposals-${RUN}` },
-    [proposalRow(ACTOR, now), proposalRow(OTHER_PROPOSER, now)],
+    [
+      proposalRow(ACTOR, now),
+      proposalRow(OTHER_PROPOSER, now),
+      reviewerRow(OTHER_PROPOSER, ACTOR, now),
+      reviewerRow(ACTOR, OTHER_PROPOSER, now),
+    ],
   );
   // Schema 9: the state under `kg_graph`, the ledger (head included) under
   // `kg_history`; one unit of each per graph.
@@ -623,6 +654,33 @@ async function checkOne(url: string): Promise<void> {
         `${JSON.stringify({ otherProposals, readerProposals })}`,
     );
   }
+  const ownInbox = await rowsFor(
+    first,
+    "kg_proposal_reviewers",
+    kgReviewerSubscription.scopes({ actorId: ACTOR }),
+    { kg_reviewer: [ACTOR], kg_graph: [GRAPH] },
+  );
+  const otherInbox = await rowsFor(
+    first,
+    "kg_proposal_reviewers",
+    kgReviewerSubscription.scopes({ actorId: OTHER_PROPOSER }),
+    { kg_reviewer: [ACTOR], kg_graph: [GRAPH] },
+  );
+  const proposerInbox = await rowsFor(
+    first,
+    "kg_proposal_reviewers",
+    kgProposalsSubscription.scopes({ actorId: ACTOR }),
+    { kg_proposal: [ACTOR], kg_graph: [GRAPH, OTHER_GRAPH], kg_history: [GRAPH] },
+  );
+  if (JSON.stringify(ownInbox) !== JSON.stringify([`proposal-${OTHER_PROPOSER}/1/${ACTOR}`])) {
+    fail(`${role}: own inbox received ${JSON.stringify(ownInbox)}`);
+  }
+  if (otherInbox.length !== 0 || proposerInbox.length !== 0) {
+    fail(
+      `${role}: an inbox row reached another reviewer, a proposer or a graph reader: ` +
+        `${JSON.stringify({ otherInbox, proposerInbox })}`,
+    );
+  }
   // `kg_events.origin_chain` (schema 6): a nullable JSON column that keeps a
   // delegation chain as written and stays null on an event without one.
   const [chainColumn] = await sql`
@@ -668,6 +726,8 @@ async function checkOne(url: string): Promise<void> {
       `receipts own ${ownReceipts.length} other client ${otherClients.length}, ` +
       `proposals own ${ownProposals.length} other actor ${otherProposals.length} ` +
       `graph reader ${readerProposals.length}, ` +
+      `inbox own ${ownInbox.length} other reviewer ${otherInbox.length} ` +
+      `proposer or reader ${proposerInbox.length}, ` +
       `origin_chain ${chainColumn.data_type} nullable, written chain kept, absent chain null`,
   );
 }
