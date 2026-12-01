@@ -39,6 +39,7 @@ pub(crate) fn check(
         check_module(module, manifest, &reserved_set, &mut seen)?;
     }
     check_sections(present, &seen.categories)?;
+    check_feature_slots(present)?;
     check_fills(present)?;
     Ok(())
 }
@@ -258,10 +259,62 @@ fn check_sections(
     Ok(())
 }
 
+/// The `app` module declares today's interface on behalf of features that are
+/// not modules (MA/AD-10), so a slot it declares may be hosted by one of them:
+/// `files/selection-actions/v1` is the Files pane's place, declared by `app`.
+/// Such a host must not be another present module's id, or one place would
+/// have two owners.
+fn check_feature_slots(present: &BTreeMap<&'static str, Manifest>) -> Result<(), StartError> {
+    let Some(app) = present.get(HOST) else {
+        return Ok(());
+    };
+    for slot in app.contributions.slots {
+        let host = slot_prefix(slot.id);
+        if host != HOST && present.contains_key(host) {
+            return Err(StartError::BadSlotId {
+                module: HOST.to_owned(),
+                id: slot.id.to_owned(),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// The first segment of a slot id: the module, or the `app` module's feature,
+/// that hosts it.
+fn slot_prefix(slot: &str) -> &str {
+    slot.split_once('/').map_or(slot, |(h, _)| h)
+}
+
+/// Whether `host` may prefix a slot `module` declares: its own id, or for `app`
+/// a feature directory's name (lowercase letters and digits, a letter first).
+fn may_host(module: &str, host: &str) -> bool {
+    host == module
+        || (module == HOST
+            && host.starts_with(|c: char| c.is_ascii_lowercase())
+            && host
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()))
+}
+
+/// The module that hosts `slot`: its prefix, unless the prefix names no present
+/// module and `app` declares the slot for one of its features.
+fn slot_host<'a>(present: &BTreeMap<&'static str, Manifest>, slot: &'a str) -> &'a str {
+    let prefix = slot_prefix(slot);
+    let app_declares = present
+        .get(HOST)
+        .is_some_and(|app| app.contributions.slots.iter().any(|decl| decl.id == slot));
+    if !present.contains_key(prefix) && app_declares {
+        HOST
+    } else {
+        prefix
+    }
+}
+
 fn check_fills(present: &BTreeMap<&'static str, Manifest>) -> Result<(), StartError> {
     for (&module, manifest) in present {
         for fill in manifest.contributions.fills {
-            let host = fill.slot.split_once('/').map_or(fill.slot, |(h, _)| h);
+            let host = slot_host(present, fill.slot);
             let host_manifest = if host == module {
                 manifest
             } else {
@@ -335,7 +388,7 @@ fn valid_slot_id(module: &str, id: &str) -> bool {
     else {
         return false;
     };
-    if host.is_empty() || host != module || place.is_empty() {
+    if !may_host(module, host) || place.is_empty() {
         return false;
     }
     let Some(digits) = version.strip_prefix('v') else {

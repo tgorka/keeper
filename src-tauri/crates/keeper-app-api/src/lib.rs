@@ -28,7 +28,8 @@ use ts_rs::TS;
 mod contributions;
 #[cfg(feature = "catalogue")]
 pub use contributions::{
-    PanelKind, PrimaryView, SettingsCategoryId, SettingsSectionId, CONTRIBUTIONS,
+    PanelKind, PrimaryView, SettingsCategoryId, SettingsSectionId, ATTACH_TO_NOTE_FILL,
+    CONTRIBUTIONS, EXPORT_FILE_FILL, FILES_SELECTION_ACTIONS_SLOT, PANEL_FILE_ACTIONS_SLOT,
 };
 
 /// The `app` module adds nothing to the interface without `catalogue`.
