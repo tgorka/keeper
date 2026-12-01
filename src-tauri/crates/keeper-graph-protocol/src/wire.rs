@@ -16,6 +16,7 @@
 //! | [`UNREVIEWED`] | `after`, `limit` | a [`HISTORY`] page of the unreviewed agent-origin events |
 //! | [`PREVIEW_REVERSAL`] | `event_id` | `[<preview>]` ([`crate::inverse::Preview`]) |
 //! | [`PROPOSAL`] | `proposal_id` | the proposal's revisions the caller reviews, ascending ([`ProposalRow`]) |
+//! | [`PROPOSALS`] | `after`, `limit` | `[{"proposals": [<summary>…], "next": <id> \| null}]` ([`ProposalsPage`], schema 16) |
 //! | [`crate::walk::OUTLINE`] | `collection`, `depth`, `after`, `limit` | one [`crate::walk::Page`] |
 //! | [`crate::walk::NEIGHBOURS`] | `node` \| `tag`, `direction`, `types`, `after`, `limit` | one [`crate::walk::Page`] |
 //!
@@ -65,6 +66,13 @@ pub const PREVIEW_REVERSAL: &str = "graph.preview_reversal";
 /// A proposal's revisions as an enumerated reviewer reads them,
 /// re-authorised per call.
 pub const PROPOSAL: &str = "graph.proposal";
+/// The open revisions awaiting the caller (schema 16, RG C-03): those that
+/// enumerate the caller as a reviewer, are unexpired now and whose source
+/// labels the caller reads, ascending by revision id, one page
+/// ([`ProposalsPage`]); [`crate::inbox::list`] is the rule.
+pub const PROPOSALS: &str = "graph.proposals";
+/// The most summaries one [`PROPOSALS`] page may ask for.
+pub const MAX_PROPOSALS_LIMIT: u32 = 100;
 
 /// The most events one history page may ask for.
 pub const MAX_HISTORY_LIMIT: u32 = 100;
@@ -147,6 +155,100 @@ pub fn proposal_params(context_id: Option<&str>, proposal_id: &str) -> Result<Va
         return Err(Refusal::InvalidChange);
     }
     Ok(json!({ "version": CONTRACT_VERSION, "context_id": context_id, "proposal_id": proposal_id }))
+}
+
+/// A proposal revision's row id, `<proposal_id>/<revision>`: a ULID, `/`,
+/// and a canonical decimal revision of at least 1.
+#[must_use]
+pub fn is_revision_id(s: &str) -> bool {
+    s.split_once('/').is_some_and(|(proposal_id, revision)| {
+        is_ulid(proposal_id) && is_decimal(revision) && revision != "0"
+    })
+}
+
+/// [`PROPOSALS`]'s params: the summaries after revision id `after` (`None`
+/// for the first page), at most `limit` of them.
+pub fn proposals_params(
+    context_id: Option<&str>,
+    after: Option<&str>,
+    limit: u32,
+) -> Result<Value, Refusal> {
+    if after.is_some_and(|a| !is_revision_id(a)) || !(1..=MAX_PROPOSALS_LIMIT).contains(&limit) {
+        return Err(Refusal::InvalidChange);
+    }
+    Ok(json!({
+        "version": CONTRACT_VERSION, "context_id": context_id, "after": after, "limit": limit,
+    }))
+}
+
+/// One open revision as [`PROPOSALS`] lists it: who proposed what to whom,
+/// without the change itself (read through [`PROPOSAL`]) or its source
+/// labels.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProposalSummary {
+    /// `<proposal_id>/<revision>`.
+    pub id: String,
+    pub proposal_id: String,
+    pub revision: String,
+    pub digest: String,
+    /// The revision's reviewers, ascending.
+    pub reviewers: Vec<String>,
+    pub expires_at_ms: Option<u64>,
+    pub proposer_actor: String,
+    pub created_at_ms: u64,
+    /// The number of operations of the revision's change.
+    pub op_count: u32,
+}
+
+/// One [`PROPOSALS`] page: summaries strictly ascending by `id` in byte
+/// order; `next` is the last summary's id when the page is full (as many
+/// as `limit`), else null.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProposalsPage {
+    pub proposals: Vec<ProposalSummary>,
+    pub next: Option<String>,
+}
+
+/// Decode [`PROPOSALS`]' answer to params `after` and `limit`: exactly one
+/// page, its summaries well formed, strictly ascending, each after `after`,
+/// at most `limit` of them and `next` by the full-page rule. Anything else
+/// refuses `unsupported_version`.
+pub fn decode_proposals_page(
+    after: Option<&str>,
+    limit: u32,
+    rows: Vec<Map<String, Value>>,
+) -> Result<ProposalsPage, Refusal> {
+    let [row]: [Map<String, Value>; 1] =
+        rows.try_into().map_err(|_| Refusal::UnsupportedVersion)?;
+    let page: ProposalsPage =
+        serde_json::from_value(Value::Object(row)).map_err(|_| Refusal::UnsupportedVersion)?;
+    let limit = usize::try_from(limit).map_err(|_| Refusal::UnsupportedVersion)?;
+    let mut previous = after;
+    for item in &page.proposals {
+        let ok = is_revision_id(&item.id)
+            && item.id == format!("{}/{}", item.proposal_id, item.revision)
+            && previous.is_none_or(|p| item.id.as_str() > p)
+            && crate::worker::is_hex_digest(&item.digest)
+            && !item.reviewers.is_empty()
+            && item.reviewers.len() <= crate::proposal::MAX_REVIEWERS
+            && item.reviewers.windows(2).all(|w| w[0] < w[1]);
+        if !ok {
+            return Err(Refusal::UnsupportedVersion);
+        }
+        previous = Some(&item.id);
+    }
+    let full = page.proposals.len() == limit;
+    let next_ok = match (&page.next, page.proposals.last()) {
+        (Some(next), Some(last)) => full && *next == last.id,
+        (None, _) => !full,
+        (Some(_), None) => false,
+    };
+    if page.proposals.len() > limit || !next_ok {
+        return Err(Refusal::UnsupportedVersion);
+    }
+    Ok(page)
 }
 
 /// One proposal revision as [`PROPOSAL`] answers it: the `kg_proposals`

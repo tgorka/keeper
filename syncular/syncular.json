@@ -24,7 +24,8 @@
     { "version": 12, "through": "0012_jobs" },
     { "version": 13, "through": "0013_knowledge_graph_file_refs" },
     { "version": 14, "through": "0014_files_review" },
-    { "version": 15, "through": "0015_files_facts" }
+    { "version": 15, "through": "0015_files_facts" },
+    { "version": 16, "through": "0016_knowledge_graph_reviewers" }
   ],
   "tables": [
     { "name": "actors", "scopes": ["dir:{dir}"] },
@@ -105,6 +106,10 @@
       "scopes": [{ "pattern": "kg_proposal:{kg_proposal}", "column": "proposer_actor" }]
     },
     {
+      "name": "kg_proposal_reviewers",
+      "scopes": [{ "pattern": "kg_reviewer:{kg_reviewer}", "column": "reviewer_actor" }]
+    },
+    {
       "name": "kg_receipts",
       "scopes": [{ "pattern": "kg_client:{kg_client}", "column": "client_scope" }]
     },
@@ -181,6 +186,7 @@
     { "name": "kgHistory", "scopes": { "kg_history": "{database}" } },
     { "name": "kgReceipts", "scopes": { "kg_client": "{clientScope}" } },
     { "name": "kgProposals", "scopes": { "kg_proposal": "{actorId}" } },
+    { "name": "kgReviewer", "scopes": { "kg_reviewer": "{actorId}" } },
     { "name": "filesDrive", "scopes": { "files_drive": "{driveKey}" } },
     { "name": "filesDomain", "scopes": { "files_domain": "{database}" } },
     { "name": "filesPage", "scopes": { "files_page": "{pageKey}" } },

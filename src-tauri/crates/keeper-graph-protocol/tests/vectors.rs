@@ -119,6 +119,8 @@ fn versions_and_vocabulary_agree() {
     assert_eq!(s["receipt_table"], scope::RECEIPT_TABLE);
     assert_eq!(s["proposal_variable"], scope::PROPOSAL_VARIABLE);
     assert_eq!(s["proposal_table"], scope::PROPOSAL_TABLE);
+    assert_eq!(s["reviewer_variable"], scope::REVIEWER_VARIABLE);
+    assert_eq!(s["reviewer_table"], scope::REVIEWER_TABLE);
 }
 
 #[test]

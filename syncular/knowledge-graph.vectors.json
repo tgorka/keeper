@@ -1,5 +1,5 @@
 {
-  "about": "Keeper's knowledge-graph contract vectors (syncular/README.md, The knowledge graph). Every implementation must reproduce each entry. Expansion: an entry with fill {text,count} replaces the one \"{FILL}\" in its json text (or in a string of its ops) with text repeated count times; an entry with repeat n uses n copies of its single op, with ordinals 0..n-1. changes[]: a graph.apply payload (json text) the change rules accept, or refuse with a code. algebra[]: an accepted pre-change state (images), a payload and the ids the server mints in order; the event's operations, delta_digest and the receipt's affected list, or the conflict detail, or a refusal. contents[]: stable content's revision rule at the type level: a content image, an update, and its one update operation with delta_digest, or the conflict detail, or a refusal. An entry with fills {NAME: {text,count}} replaces every \"{NAME}\" inside any of its strings with text repeated count times. queries[]: a KG-Cypher/1 source with its parameters (json text) and optional profile (default KG-Cypher/1); fill replaces the one \"{FILL}\" in its source, else in its parameters. Admitted entries give the engine text, the normalised parameters (when listed), the aliases and the limit; refused ones the code. prefix_chains[]: the chained prefix digest of events [graph_seq, delta_digest] from prefix_genesis. manifests[]: a generation manifest a worker reads, or the code it refuses with. worker: the engine, projection version, Linux worker allocator tunables and prefix genesis every consumer and worker share. An algebra entry state may hold contents (content images; absent is none) and a stamp {time_ms, actor_id}: the acceptance a verify_assertion is stamped with (absent: time 1, actor \"vector-actor\"). node_properties[]: a node kind and its properties (json text), admitted with its reserved members or refused with a code. locators[]: a $locator envelope (json text) as a Resource holds it, admitted or refused. assertion_currency[]: a graph now (nodes, edges, contents) and a node; whether its verification is current, read with no write. reviews[]: an acknowledgement (review id, target event and digest, reviewer) and its one-operation event; a review image valid or not; an acknowledge payload admitted or refused. proposals[]: a graph.propose payload in a graph, refused or its revision, proposal digest and proposed detail; a graph.decide payload refused or its approval_basis (proposer agent-1/runtime-1/context) and a rejection's detail. inverses[]: a graph now (images plus written: {id: graph position last written}; referrers are the rows whose properties or body hold a typed reference), a retained event and the reverser actor; the event refused by the inverse planner, or its plan, expected list and the verdict of apply_inverse with the ids minted in order (ops, delta_digest, affected; a conflict; or a refusal), and the preview's outcome/reason/detail. An entry without event judges its forged plan directly. reversals[]: a graph.reverse payload refused, or its verdict against a graph and event. outcomes[]: a receipt outcome of a descriptor and the stable code a native client reports for it (null: none). approval_bases: modes is the accounts contract's grant_modes; accepted[] are event approval_basis forms that parse and serialise back exactly, refused[] do not parse; events[] are graph.history headers with a {basis: grant} form that a client which keeps approval_basis as JSON reads unchanged, origin_class agent for a tool's event as for an agent instance's. Every events[] entry names a listed agent grant (accounts vectors' map_views) by grant_id and grant_revision, holding content for a graph.apply and reverse_own for a graph.reverse: an entry with root is an agent instance's, whose rootModes gives that root the event's mode; one without root is a tool's, whose grant has no rootModes and whose mode is apply (story 114.6). file_refs[]: multi-step graph.apply and reversal scenarios ({id, about, state, steps}) pinning the one-node rule and kg_file_refs rows after each accepted step, or the conflict/refusal leaving state unchanged. file_ref_admissions[]: server admission cases ({id, domain, entries, node, refusal?}) checking entry existence, domain match, Collection-to-dir binding and unbound root Collections.",
+  "about": "Keeper's knowledge-graph contract vectors (syncular/README.md, The knowledge graph). Every implementation must reproduce each entry. Expansion: an entry with fill {text,count} replaces the one \"{FILL}\" in its json text (or in a string of its ops) with text repeated count times; an entry with repeat n uses n copies of its single op, with ordinals 0..n-1. changes[]: a graph.apply payload (json text) the change rules accept, or refuse with a code. algebra[]: an accepted pre-change state (images), a payload and the ids the server mints in order; the event's operations, delta_digest and the receipt's affected list, or the conflict detail, or a refusal. contents[]: stable content's revision rule at the type level: a content image, an update, and its one update operation with delta_digest, or the conflict detail, or a refusal. An entry with fills {NAME: {text,count}} replaces every \"{NAME}\" inside any of its strings with text repeated count times. queries[]: a KG-Cypher/1 source with its parameters (json text) and optional profile (default KG-Cypher/1); fill replaces the one \"{FILL}\" in its source, else in its parameters. Admitted entries give the engine text, the normalised parameters (when listed), the aliases and the limit; refused ones the code. prefix_chains[]: the chained prefix digest of events [graph_seq, delta_digest] from prefix_genesis. manifests[]: a generation manifest a worker reads, or the code it refuses with. worker: the engine, projection version, Linux worker allocator tunables and prefix genesis every consumer and worker share. An algebra entry state may hold contents (content images; absent is none) and a stamp {time_ms, actor_id}: the acceptance a verify_assertion is stamped with (absent: time 1, actor \"vector-actor\"). node_properties[]: a node kind and its properties (json text), admitted with its reserved members or refused with a code. locators[]: a $locator envelope (json text) as a Resource holds it, admitted or refused. assertion_currency[]: a graph now (nodes, edges, contents) and a node; whether its verification is current, read with no write. reviews[]: an acknowledgement (review id, target event and digest, reviewer) and its one-operation event; a review image valid or not; an acknowledge payload admitted or refused. proposals[]: a graph.propose payload in a graph, refused or its revision, proposal digest and proposed detail; a graph.decide payload refused or its approval_basis (proposer agent-1/runtime-1/context) and a rejection's detail. inverses[]: a graph now (images plus written: {id: graph position last written}; referrers are the rows whose properties or body hold a typed reference), a retained event and the reverser actor; the event refused by the inverse planner, or its plan, expected list and the verdict of apply_inverse with the ids minted in order (ops, delta_digest, affected; a conflict; or a refusal), and the preview's outcome/reason/detail. An entry without event judges its forged plan directly. reversals[]: a graph.reverse payload refused, or its verdict against a graph and event. outcomes[]: a receipt outcome of a descriptor and the stable code a native client reports for it (null: none). approval_bases: modes is the accounts contract's grant_modes; accepted[] are event approval_basis forms that parse and serialise back exactly, refused[] do not parse; events[] are graph.history headers with a {basis: grant} form that a client which keeps approval_basis as JSON reads unchanged, origin_class agent for a tool's event as for an agent instance's. Every events[] entry names a listed agent grant (accounts vectors' map_views) by grant_id and grant_revision, holding content for a graph.apply and reverse_own for a graph.reverse: an entry with root is an agent instance's, whose rootModes gives that root the event's mode; one without root is a tool's, whose grant has no rootModes and whose mode is apply (story 114.6). file_refs[]: multi-step graph.apply and reversal scenarios ({id, about, state, steps}) pinning the one-node rule and kg_file_refs rows after each accepted step, or the conflict/refusal leaving state unchanged. file_ref_admissions[]: server admission cases ({id, domain, entries, node, refusal?}) checking entry existence, domain match, Collection-to-dir binding and unbound root Collections. proposal_inbox{}: schema 16's reviewer inbox rows and the graph.proposals list read (its own about).",
   "contract_version": 1,
   "schema_version": 8,
   "profile": "KG-Cypher/1",
@@ -68,7 +68,9 @@
     ],
     "receipt_table": "kg_receipts",
     "proposal_variable": "kg_proposal",
-    "proposal_table": "kg_proposals"
+    "proposal_table": "kg_proposals",
+    "reviewer_variable": "kg_reviewer",
+    "reviewer_table": "kg_proposal_reviewers"
   },
   "values": [
     {
@@ -49539,6 +49541,2392 @@
           },
           "repeat": false
         }
+      }
+    ]
+  },
+  "proposal_inbox": {
+    "about": "Schema 16 (kg_proposal_reviewers, RG C-03): the reviewer's inbox and graph.proposals. revisions: kg_proposals rows (op_count the length of change.ops) on graph `graph` at now_ms. lists[]: caller {actor_id, kind person|agent, reads_graph (may read this graph now), reviewer (holds the reviewer role now), labels (source labels read now)} and params; expect {proposals, next} exactly, or {refusal} (invalid_request is operation.invalid_request, forbidden and unsupported_version are operation.forbidden codes). inboxes[]: after the command's transaction, the kg_proposal_reviewers rows of the revisions shown (author stamp excluded), whole. answers[]: a client decoding a graph.proposals answer to (after, limit) accepts it or refuses it unsupported_version. pushes[]: one command's own push (pusher {actor_id, kind person|agent|tool}, command propose with its revision and the revision it supersedes or null, or decide with the decided revision) writing kg_proposal_reviewers rows under the kg_reviewer values `writes`; ok whether that push is allowed (exactly the reviewers of those revisions, whoever pushes; never a read scope).",
+    "graph": "notes",
+    "now_ms": 10000,
+    "revisions": [
+      {
+        "id": "01JP0000000000000000000001/1",
+        "graph": "notes",
+        "proposal_id": "01JP0000000000000000000001",
+        "revision": "1",
+        "status": "open",
+        "digest": "9398cce674bade7dcedd4d685067f47b12d2a4e40ccde24f58a0d35711ec41f0",
+        "reviewers": ["person-a", "person-b"],
+        "expires_at_ms": null,
+        "proposer_actor": "agent-p",
+        "created_at_ms": 1100,
+        "source_labels": [],
+        "op_count": 3
+      },
+      {
+        "id": "01JP0000000000000000000002/1",
+        "graph": "notes",
+        "proposal_id": "01JP0000000000000000000002",
+        "revision": "1",
+        "status": "superseded",
+        "digest": "b2ee355998a4ae824fde790f134d5e69c491c6ff60b468b8e58cb2b145c7cc47",
+        "reviewers": ["person-a"],
+        "expires_at_ms": null,
+        "proposer_actor": "agent-p",
+        "created_at_ms": 1200,
+        "source_labels": [],
+        "op_count": 1
+      },
+      {
+        "id": "01JP0000000000000000000002/2",
+        "graph": "notes",
+        "proposal_id": "01JP0000000000000000000002",
+        "revision": "2",
+        "status": "open",
+        "digest": "ed00f1a4548c8e539cc1ab6600691a1b64c37b20752d5a5b85f22485f0fc90e6",
+        "reviewers": ["person-a"],
+        "expires_at_ms": 20000,
+        "proposer_actor": "agent-p",
+        "created_at_ms": 1300,
+        "source_labels": [],
+        "op_count": 2
+      },
+      {
+        "id": "01JP0000000000000000000003/1",
+        "graph": "notes",
+        "proposal_id": "01JP0000000000000000000003",
+        "revision": "1",
+        "status": "approved",
+        "digest": "52baa7ffc2055d53314aea18179a4e11e0d7033d50fb7f2bebecd9b987a3c39c",
+        "reviewers": ["person-a"],
+        "expires_at_ms": null,
+        "proposer_actor": "agent-p",
+        "created_at_ms": 1400,
+        "source_labels": [],
+        "op_count": 1
+      },
+      {
+        "id": "01JP0000000000000000000004/1",
+        "graph": "notes",
+        "proposal_id": "01JP0000000000000000000004",
+        "revision": "1",
+        "status": "rejected",
+        "digest": "6d6e30ff898ad0067d53416ff322b5d9d41862f1ca4aae7830536ef9c81aef8b",
+        "reviewers": ["person-a"],
+        "expires_at_ms": null,
+        "proposer_actor": "agent-p",
+        "created_at_ms": 1500,
+        "source_labels": [],
+        "op_count": 1
+      },
+      {
+        "id": "01JP0000000000000000000005/1",
+        "graph": "notes",
+        "proposal_id": "01JP0000000000000000000005",
+        "revision": "1",
+        "status": "expired",
+        "digest": "1fdff8a0ede9085763f6f4ec6942decb5d838ccf288076f6e9a7fa342fa541c2",
+        "reviewers": ["person-a"],
+        "expires_at_ms": 5000,
+        "proposer_actor": "agent-p",
+        "created_at_ms": 1600,
+        "source_labels": [],
+        "op_count": 1
+      },
+      {
+        "id": "01JP0000000000000000000006/1",
+        "graph": "notes",
+        "proposal_id": "01JP0000000000000000000006",
+        "revision": "1",
+        "status": "open",
+        "digest": "7a8dbb35d67c1f920b5d2207fe7bde9c6d153d24d4d56ed5691f2943c0e30018",
+        "reviewers": ["person-a"],
+        "expires_at_ms": 10000,
+        "proposer_actor": "agent-p",
+        "created_at_ms": 1700,
+        "source_labels": [],
+        "op_count": 1
+      },
+      {
+        "id": "01JP0000000000000000000007/1",
+        "graph": "notes",
+        "proposal_id": "01JP0000000000000000000007",
+        "revision": "1",
+        "status": "open",
+        "digest": "6f192d87e4c4dcf046e9a1c8877943c9b6ae9bc5a3027b72f7658fca23853531",
+        "reviewers": ["person-a"],
+        "expires_at_ms": 10001,
+        "proposer_actor": "agent-p",
+        "created_at_ms": 1800,
+        "source_labels": [],
+        "op_count": 1
+      },
+      {
+        "id": "01JP0000000000000000000008/1",
+        "graph": "notes",
+        "proposal_id": "01JP0000000000000000000008",
+        "revision": "1",
+        "status": "open",
+        "digest": "d1bcc4dcbdda3e4d82075a8d2cdcf0cb6de6dfe50af7dbb43023eef7cd29ff7f",
+        "reviewers": ["person-b"],
+        "expires_at_ms": null,
+        "proposer_actor": "agent-p",
+        "created_at_ms": 1900,
+        "source_labels": [],
+        "op_count": 1
+      },
+      {
+        "id": "01JP0000000000000000000009/1",
+        "graph": "notes",
+        "proposal_id": "01JP0000000000000000000009",
+        "revision": "1",
+        "status": "open",
+        "digest": "71ad334b373d42f4caa90f61b2e1b5dd40beff51ff68cd3058031e0f1d4cab82",
+        "reviewers": ["person-a"],
+        "expires_at_ms": null,
+        "proposer_actor": "agent-p",
+        "created_at_ms": 2000,
+        "source_labels": ["L-secret"],
+        "op_count": 1
+      },
+      {
+        "id": "01JP0000000000000000000010/1",
+        "graph": "notes",
+        "proposal_id": "01JP0000000000000000000010",
+        "revision": "1",
+        "status": "open",
+        "digest": "c93f27cb6b1888f762be63d409e723248440dc90a634f1ec9c7bbd55b0de82e9",
+        "reviewers": ["person-a"],
+        "expires_at_ms": null,
+        "proposer_actor": "agent-p",
+        "created_at_ms": 2100,
+        "source_labels": ["L-shared"],
+        "op_count": 1
+      },
+      {
+        "id": "01JP0000000000000000000011/1",
+        "graph": "notes",
+        "proposal_id": "01JP0000000000000000000011",
+        "revision": "1",
+        "status": "open",
+        "digest": "5c563a9a26ad5d4f4460d9b3793ce474db61becd3216dbcda65c54b792b1348e",
+        "reviewers": ["person-a"],
+        "expires_at_ms": null,
+        "proposer_actor": "agent-p",
+        "created_at_ms": 2200,
+        "source_labels": ["L-secret", "L-shared"],
+        "op_count": 1
+      },
+      {
+        "id": "01JP0000000000000000000012/1",
+        "graph": "other",
+        "proposal_id": "01JP0000000000000000000012",
+        "revision": "1",
+        "status": "open",
+        "digest": "d807fb66686d6bea43bc67ae08886dd6ecc52a988f72e32c94db270e5aae8476",
+        "reviewers": ["person-a", "person-c"],
+        "expires_at_ms": null,
+        "proposer_actor": "agent-p",
+        "created_at_ms": 2300,
+        "source_labels": [],
+        "op_count": 1
+      },
+      {
+        "id": "01JP0000000000000000000013/1",
+        "graph": "notes",
+        "proposal_id": "01JP0000000000000000000013",
+        "revision": "1",
+        "status": "open",
+        "digest": "76aeed48b31ddbd2ae5a09f31e7e8a66419da17a519ca78edbb0f9b0149c31ae",
+        "reviewers": ["person-c"],
+        "expires_at_ms": null,
+        "proposer_actor": "agent-p",
+        "created_at_ms": 2400,
+        "source_labels": [],
+        "op_count": 1
+      },
+      {
+        "id": "01JP0000000000000000000014/1",
+        "graph": "notes",
+        "proposal_id": "01JP0000000000000000000014",
+        "revision": "1",
+        "status": "open",
+        "digest": "3e3d1f110d4cda243b0d460838b2f6949c6085e85cb5c0c65b05262b142165a0",
+        "reviewers": ["agent-x"],
+        "expires_at_ms": null,
+        "proposer_actor": "agent-p",
+        "created_at_ms": 2500,
+        "source_labels": [],
+        "op_count": 1
+      },
+      {
+        "id": "01JQ0000000000000000000001/1",
+        "graph": "notes",
+        "proposal_id": "01JQ0000000000000000000001",
+        "revision": "1",
+        "status": "open",
+        "digest": "1fe7ddfa62de303bf8d269e29710eec93566d5e6ff5814e4a4d8c63e0e00d22a",
+        "reviewers": ["person-a"],
+        "expires_at_ms": null,
+        "proposer_actor": "agent-p",
+        "created_at_ms": 1,
+        "source_labels": [],
+        "op_count": 16
+      }
+    ],
+    "lists": [
+      {
+        "id": "reviewer-lists-what-awaits-them",
+        "about": "Open, unexpired, enumerating the caller, every label read, this graph only; byte order of id, not creation order (01JQ… was created first and lists last). Superseded, approved, rejected, expired-status, expired-at-now (expires_at_ms == now), another reviewer's, an unread label's and another graph's revisions are absent.",
+        "caller": {
+          "actor_id": "person-a",
+          "kind": "person",
+          "reads_graph": true,
+          "reviewer": true,
+          "labels": ["L-shared"]
+        },
+        "params": {
+          "version": 1,
+          "context_id": null,
+          "limit": 100
+        },
+        "expect": {
+          "proposals": [
+            {
+              "id": "01JP0000000000000000000001/1",
+              "proposal_id": "01JP0000000000000000000001",
+              "revision": "1",
+              "digest": "9398cce674bade7dcedd4d685067f47b12d2a4e40ccde24f58a0d35711ec41f0",
+              "reviewers": ["person-a", "person-b"],
+              "expires_at_ms": null,
+              "proposer_actor": "agent-p",
+              "created_at_ms": 1100,
+              "op_count": 3
+            },
+            {
+              "id": "01JP0000000000000000000002/2",
+              "proposal_id": "01JP0000000000000000000002",
+              "revision": "2",
+              "digest": "ed00f1a4548c8e539cc1ab6600691a1b64c37b20752d5a5b85f22485f0fc90e6",
+              "reviewers": ["person-a"],
+              "expires_at_ms": 20000,
+              "proposer_actor": "agent-p",
+              "created_at_ms": 1300,
+              "op_count": 2
+            },
+            {
+              "id": "01JP0000000000000000000007/1",
+              "proposal_id": "01JP0000000000000000000007",
+              "revision": "1",
+              "digest": "6f192d87e4c4dcf046e9a1c8877943c9b6ae9bc5a3027b72f7658fca23853531",
+              "reviewers": ["person-a"],
+              "expires_at_ms": 10001,
+              "proposer_actor": "agent-p",
+              "created_at_ms": 1800,
+              "op_count": 1
+            },
+            {
+              "id": "01JP0000000000000000000010/1",
+              "proposal_id": "01JP0000000000000000000010",
+              "revision": "1",
+              "digest": "c93f27cb6b1888f762be63d409e723248440dc90a634f1ec9c7bbd55b0de82e9",
+              "reviewers": ["person-a"],
+              "expires_at_ms": null,
+              "proposer_actor": "agent-p",
+              "created_at_ms": 2100,
+              "op_count": 1
+            },
+            {
+              "id": "01JQ0000000000000000000001/1",
+              "proposal_id": "01JQ0000000000000000000001",
+              "revision": "1",
+              "digest": "1fe7ddfa62de303bf8d269e29710eec93566d5e6ff5814e4a4d8c63e0e00d22a",
+              "reviewers": ["person-a"],
+              "expires_at_ms": null,
+              "proposer_actor": "agent-p",
+              "created_at_ms": 1,
+              "op_count": 16
+            }
+          ],
+          "next": null
+        }
+      },
+      {
+        "id": "after-null-is-the-first-page",
+        "about": "after null reads as absent.",
+        "caller": {
+          "actor_id": "person-a",
+          "kind": "person",
+          "reads_graph": true,
+          "reviewer": true,
+          "labels": ["L-shared"]
+        },
+        "params": {
+          "version": 1,
+          "context_id": null,
+          "after": null,
+          "limit": 100
+        },
+        "expect": {
+          "proposals": [
+            {
+              "id": "01JP0000000000000000000001/1",
+              "proposal_id": "01JP0000000000000000000001",
+              "revision": "1",
+              "digest": "9398cce674bade7dcedd4d685067f47b12d2a4e40ccde24f58a0d35711ec41f0",
+              "reviewers": ["person-a", "person-b"],
+              "expires_at_ms": null,
+              "proposer_actor": "agent-p",
+              "created_at_ms": 1100,
+              "op_count": 3
+            },
+            {
+              "id": "01JP0000000000000000000002/2",
+              "proposal_id": "01JP0000000000000000000002",
+              "revision": "2",
+              "digest": "ed00f1a4548c8e539cc1ab6600691a1b64c37b20752d5a5b85f22485f0fc90e6",
+              "reviewers": ["person-a"],
+              "expires_at_ms": 20000,
+              "proposer_actor": "agent-p",
+              "created_at_ms": 1300,
+              "op_count": 2
+            },
+            {
+              "id": "01JP0000000000000000000007/1",
+              "proposal_id": "01JP0000000000000000000007",
+              "revision": "1",
+              "digest": "6f192d87e4c4dcf046e9a1c8877943c9b6ae9bc5a3027b72f7658fca23853531",
+              "reviewers": ["person-a"],
+              "expires_at_ms": 10001,
+              "proposer_actor": "agent-p",
+              "created_at_ms": 1800,
+              "op_count": 1
+            },
+            {
+              "id": "01JP0000000000000000000010/1",
+              "proposal_id": "01JP0000000000000000000010",
+              "revision": "1",
+              "digest": "c93f27cb6b1888f762be63d409e723248440dc90a634f1ec9c7bbd55b0de82e9",
+              "reviewers": ["person-a"],
+              "expires_at_ms": null,
+              "proposer_actor": "agent-p",
+              "created_at_ms": 2100,
+              "op_count": 1
+            },
+            {
+              "id": "01JQ0000000000000000000001/1",
+              "proposal_id": "01JQ0000000000000000000001",
+              "revision": "1",
+              "digest": "1fe7ddfa62de303bf8d269e29710eec93566d5e6ff5814e4a4d8c63e0e00d22a",
+              "reviewers": ["person-a"],
+              "expires_at_ms": null,
+              "proposer_actor": "agent-p",
+              "created_at_ms": 1,
+              "op_count": 16
+            }
+          ],
+          "next": null
+        }
+      },
+      {
+        "id": "page-one",
+        "about": "A full page names its last id as next.",
+        "caller": {
+          "actor_id": "person-a",
+          "kind": "person",
+          "reads_graph": true,
+          "reviewer": true,
+          "labels": ["L-shared"]
+        },
+        "params": {
+          "version": 1,
+          "context_id": null,
+          "limit": 2
+        },
+        "expect": {
+          "proposals": [
+            {
+              "id": "01JP0000000000000000000001/1",
+              "proposal_id": "01JP0000000000000000000001",
+              "revision": "1",
+              "digest": "9398cce674bade7dcedd4d685067f47b12d2a4e40ccde24f58a0d35711ec41f0",
+              "reviewers": ["person-a", "person-b"],
+              "expires_at_ms": null,
+              "proposer_actor": "agent-p",
+              "created_at_ms": 1100,
+              "op_count": 3
+            },
+            {
+              "id": "01JP0000000000000000000002/2",
+              "proposal_id": "01JP0000000000000000000002",
+              "revision": "2",
+              "digest": "ed00f1a4548c8e539cc1ab6600691a1b64c37b20752d5a5b85f22485f0fc90e6",
+              "reviewers": ["person-a"],
+              "expires_at_ms": 20000,
+              "proposer_actor": "agent-p",
+              "created_at_ms": 1300,
+              "op_count": 2
+            }
+          ],
+          "next": "01JP0000000000000000000002/2"
+        }
+      },
+      {
+        "id": "page-two",
+        "about": "after is exclusive.",
+        "caller": {
+          "actor_id": "person-a",
+          "kind": "person",
+          "reads_graph": true,
+          "reviewer": true,
+          "labels": ["L-shared"]
+        },
+        "params": {
+          "version": 1,
+          "context_id": null,
+          "after": "01JP0000000000000000000002/2",
+          "limit": 2
+        },
+        "expect": {
+          "proposals": [
+            {
+              "id": "01JP0000000000000000000007/1",
+              "proposal_id": "01JP0000000000000000000007",
+              "revision": "1",
+              "digest": "6f192d87e4c4dcf046e9a1c8877943c9b6ae9bc5a3027b72f7658fca23853531",
+              "reviewers": ["person-a"],
+              "expires_at_ms": 10001,
+              "proposer_actor": "agent-p",
+              "created_at_ms": 1800,
+              "op_count": 1
+            },
+            {
+              "id": "01JP0000000000000000000010/1",
+              "proposal_id": "01JP0000000000000000000010",
+              "revision": "1",
+              "digest": "c93f27cb6b1888f762be63d409e723248440dc90a634f1ec9c7bbd55b0de82e9",
+              "reviewers": ["person-a"],
+              "expires_at_ms": null,
+              "proposer_actor": "agent-p",
+              "created_at_ms": 2100,
+              "op_count": 1
+            }
+          ],
+          "next": "01JP0000000000000000000010/1"
+        }
+      },
+      {
+        "id": "page-three",
+        "about": "A short page ends with next null.",
+        "caller": {
+          "actor_id": "person-a",
+          "kind": "person",
+          "reads_graph": true,
+          "reviewer": true,
+          "labels": ["L-shared"]
+        },
+        "params": {
+          "version": 1,
+          "context_id": null,
+          "after": "01JP0000000000000000000010/1",
+          "limit": 2
+        },
+        "expect": {
+          "proposals": [
+            {
+              "id": "01JQ0000000000000000000001/1",
+              "proposal_id": "01JQ0000000000000000000001",
+              "revision": "1",
+              "digest": "1fe7ddfa62de303bf8d269e29710eec93566d5e6ff5814e4a4d8c63e0e00d22a",
+              "reviewers": ["person-a"],
+              "expires_at_ms": null,
+              "proposer_actor": "agent-p",
+              "created_at_ms": 1,
+              "op_count": 16
+            }
+          ],
+          "next": null
+        }
+      },
+      {
+        "id": "exactly-full-last-page",
+        "about": "A page that fills limit names next even when nothing follows.",
+        "caller": {
+          "actor_id": "person-a",
+          "kind": "person",
+          "reads_graph": true,
+          "reviewer": true,
+          "labels": ["L-shared"]
+        },
+        "params": {
+          "version": 1,
+          "context_id": null,
+          "after": "01JP0000000000000000000010/1",
+          "limit": 1
+        },
+        "expect": {
+          "proposals": [
+            {
+              "id": "01JQ0000000000000000000001/1",
+              "proposal_id": "01JQ0000000000000000000001",
+              "revision": "1",
+              "digest": "1fe7ddfa62de303bf8d269e29710eec93566d5e6ff5814e4a4d8c63e0e00d22a",
+              "reviewers": ["person-a"],
+              "expires_at_ms": null,
+              "proposer_actor": "agent-p",
+              "created_at_ms": 1,
+              "op_count": 16
+            }
+          ],
+          "next": "01JQ0000000000000000000001/1"
+        }
+      },
+      {
+        "id": "after-the-last",
+        "about": "Nothing after the last id: empty, next null.",
+        "caller": {
+          "actor_id": "person-a",
+          "kind": "person",
+          "reads_graph": true,
+          "reviewer": true,
+          "labels": ["L-shared"]
+        },
+        "params": {
+          "version": 1,
+          "context_id": null,
+          "after": "01JQ0000000000000000000001/1",
+          "limit": 5
+        },
+        "expect": {
+          "proposals": [],
+          "next": null
+        }
+      },
+      {
+        "id": "after-an-id-not-listed",
+        "about": "after need not name a listed row: byte order decides.",
+        "caller": {
+          "actor_id": "person-a",
+          "kind": "person",
+          "reads_graph": true,
+          "reviewer": true,
+          "labels": ["L-shared"]
+        },
+        "params": {
+          "version": 1,
+          "context_id": null,
+          "after": "01JP0000000000000000000005/1",
+          "limit": 100
+        },
+        "expect": {
+          "proposals": [
+            {
+              "id": "01JP0000000000000000000007/1",
+              "proposal_id": "01JP0000000000000000000007",
+              "revision": "1",
+              "digest": "6f192d87e4c4dcf046e9a1c8877943c9b6ae9bc5a3027b72f7658fca23853531",
+              "reviewers": ["person-a"],
+              "expires_at_ms": 10001,
+              "proposer_actor": "agent-p",
+              "created_at_ms": 1800,
+              "op_count": 1
+            },
+            {
+              "id": "01JP0000000000000000000010/1",
+              "proposal_id": "01JP0000000000000000000010",
+              "revision": "1",
+              "digest": "c93f27cb6b1888f762be63d409e723248440dc90a634f1ec9c7bbd55b0de82e9",
+              "reviewers": ["person-a"],
+              "expires_at_ms": null,
+              "proposer_actor": "agent-p",
+              "created_at_ms": 2100,
+              "op_count": 1
+            },
+            {
+              "id": "01JQ0000000000000000000001/1",
+              "proposal_id": "01JQ0000000000000000000001",
+              "revision": "1",
+              "digest": "1fe7ddfa62de303bf8d269e29710eec93566d5e6ff5814e4a4d8c63e0e00d22a",
+              "reviewers": ["person-a"],
+              "expires_at_ms": null,
+              "proposer_actor": "agent-p",
+              "created_at_ms": 1,
+              "op_count": 16
+            }
+          ],
+          "next": null
+        }
+      },
+      {
+        "id": "another-reviewer",
+        "about": "Each reviewer lists only what enumerates them.",
+        "caller": {
+          "actor_id": "person-b",
+          "kind": "person",
+          "reads_graph": true,
+          "reviewer": true,
+          "labels": []
+        },
+        "params": {
+          "version": 1,
+          "context_id": null,
+          "limit": 100
+        },
+        "expect": {
+          "proposals": [
+            {
+              "id": "01JP0000000000000000000001/1",
+              "proposal_id": "01JP0000000000000000000001",
+              "revision": "1",
+              "digest": "9398cce674bade7dcedd4d685067f47b12d2a4e40ccde24f58a0d35711ec41f0",
+              "reviewers": ["person-a", "person-b"],
+              "expires_at_ms": null,
+              "proposer_actor": "agent-p",
+              "created_at_ms": 1100,
+              "op_count": 3
+            },
+            {
+              "id": "01JP0000000000000000000008/1",
+              "proposal_id": "01JP0000000000000000000008",
+              "revision": "1",
+              "digest": "d1bcc4dcbdda3e4d82075a8d2cdcf0cb6de6dfe50af7dbb43023eef7cd29ff7f",
+              "reviewers": ["person-b"],
+              "expires_at_ms": null,
+              "proposer_actor": "agent-p",
+              "created_at_ms": 1900,
+              "op_count": 1
+            }
+          ],
+          "next": null
+        }
+      },
+      {
+        "id": "labels-read-now",
+        "about": "Reading the secret label now lists its revisions too.",
+        "caller": {
+          "actor_id": "person-a",
+          "kind": "person",
+          "reads_graph": true,
+          "reviewer": true,
+          "labels": ["L-secret", "L-shared"]
+        },
+        "params": {
+          "version": 1,
+          "context_id": null,
+          "limit": 100
+        },
+        "expect": {
+          "proposals": [
+            {
+              "id": "01JP0000000000000000000001/1",
+              "proposal_id": "01JP0000000000000000000001",
+              "revision": "1",
+              "digest": "9398cce674bade7dcedd4d685067f47b12d2a4e40ccde24f58a0d35711ec41f0",
+              "reviewers": ["person-a", "person-b"],
+              "expires_at_ms": null,
+              "proposer_actor": "agent-p",
+              "created_at_ms": 1100,
+              "op_count": 3
+            },
+            {
+              "id": "01JP0000000000000000000002/2",
+              "proposal_id": "01JP0000000000000000000002",
+              "revision": "2",
+              "digest": "ed00f1a4548c8e539cc1ab6600691a1b64c37b20752d5a5b85f22485f0fc90e6",
+              "reviewers": ["person-a"],
+              "expires_at_ms": 20000,
+              "proposer_actor": "agent-p",
+              "created_at_ms": 1300,
+              "op_count": 2
+            },
+            {
+              "id": "01JP0000000000000000000007/1",
+              "proposal_id": "01JP0000000000000000000007",
+              "revision": "1",
+              "digest": "6f192d87e4c4dcf046e9a1c8877943c9b6ae9bc5a3027b72f7658fca23853531",
+              "reviewers": ["person-a"],
+              "expires_at_ms": 10001,
+              "proposer_actor": "agent-p",
+              "created_at_ms": 1800,
+              "op_count": 1
+            },
+            {
+              "id": "01JP0000000000000000000009/1",
+              "proposal_id": "01JP0000000000000000000009",
+              "revision": "1",
+              "digest": "71ad334b373d42f4caa90f61b2e1b5dd40beff51ff68cd3058031e0f1d4cab82",
+              "reviewers": ["person-a"],
+              "expires_at_ms": null,
+              "proposer_actor": "agent-p",
+              "created_at_ms": 2000,
+              "op_count": 1
+            },
+            {
+              "id": "01JP0000000000000000000010/1",
+              "proposal_id": "01JP0000000000000000000010",
+              "revision": "1",
+              "digest": "c93f27cb6b1888f762be63d409e723248440dc90a634f1ec9c7bbd55b0de82e9",
+              "reviewers": ["person-a"],
+              "expires_at_ms": null,
+              "proposer_actor": "agent-p",
+              "created_at_ms": 2100,
+              "op_count": 1
+            },
+            {
+              "id": "01JP0000000000000000000011/1",
+              "proposal_id": "01JP0000000000000000000011",
+              "revision": "1",
+              "digest": "5c563a9a26ad5d4f4460d9b3793ce474db61becd3216dbcda65c54b792b1348e",
+              "reviewers": ["person-a"],
+              "expires_at_ms": null,
+              "proposer_actor": "agent-p",
+              "created_at_ms": 2200,
+              "op_count": 1
+            },
+            {
+              "id": "01JQ0000000000000000000001/1",
+              "proposal_id": "01JQ0000000000000000000001",
+              "revision": "1",
+              "digest": "1fe7ddfa62de303bf8d269e29710eec93566d5e6ff5814e4a4d8c63e0e00d22a",
+              "reviewers": ["person-a"],
+              "expires_at_ms": null,
+              "proposer_actor": "agent-p",
+              "created_at_ms": 1,
+              "op_count": 16
+            }
+          ],
+          "next": null
+        }
+      },
+      {
+        "id": "enumerated-without-the-role",
+        "about": "Enumerated, but holding no reviewer role now: none, no refusal.",
+        "caller": {
+          "actor_id": "person-c",
+          "kind": "person",
+          "reads_graph": true,
+          "reviewer": false,
+          "labels": ["L-shared"]
+        },
+        "params": {
+          "version": 1,
+          "context_id": null,
+          "limit": 100
+        },
+        "expect": {
+          "proposals": [],
+          "next": null
+        }
+      },
+      {
+        "id": "reviewer-not-enumerated",
+        "about": "A reviewer no revision enumerates: none.",
+        "caller": {
+          "actor_id": "person-d",
+          "kind": "person",
+          "reads_graph": true,
+          "reviewer": true,
+          "labels": ["L-shared"]
+        },
+        "params": {
+          "version": 1,
+          "context_id": null,
+          "limit": 100
+        },
+        "expect": {
+          "proposals": [],
+          "next": null
+        }
+      },
+      {
+        "id": "role-lost-since-propose",
+        "about": "The role is judged per call: a's revisions vanish while a lacks it.",
+        "caller": {
+          "actor_id": "person-a",
+          "kind": "person",
+          "reads_graph": true,
+          "reviewer": false,
+          "labels": ["L-shared"]
+        },
+        "params": {
+          "version": 1,
+          "context_id": null,
+          "limit": 100
+        },
+        "expect": {
+          "proposals": [],
+          "next": null
+        }
+      },
+      {
+        "id": "agent-lists-none",
+        "about": "An agent (or tool) reading through an admitted context lists none, even a stored row naming it.",
+        "caller": {
+          "actor_id": "agent-x",
+          "kind": "agent",
+          "reads_graph": true,
+          "reviewer": true,
+          "labels": []
+        },
+        "params": {
+          "version": 1,
+          "context_id": "01JP9999999999999999999999",
+          "limit": 100
+        },
+        "expect": {
+          "proposals": [],
+          "next": null
+        }
+      },
+      {
+        "id": "this-graph-only",
+        "about": "Another graph's revision enumerating the caller is not this graph's.",
+        "caller": {
+          "actor_id": "person-c",
+          "kind": "person",
+          "reads_graph": true,
+          "reviewer": true,
+          "labels": []
+        },
+        "params": {
+          "version": 1,
+          "context_id": null,
+          "limit": 100
+        },
+        "expect": {
+          "proposals": [
+            {
+              "id": "01JP0000000000000000000013/1",
+              "proposal_id": "01JP0000000000000000000013",
+              "revision": "1",
+              "digest": "76aeed48b31ddbd2ae5a09f31e7e8a66419da17a519ca78edbb0f9b0149c31ae",
+              "reviewers": ["person-c"],
+              "expires_at_ms": null,
+              "proposer_actor": "agent-p",
+              "created_at_ms": 2400,
+              "op_count": 1
+            }
+          ],
+          "next": null
+        }
+      },
+      {
+        "id": "limit-zero",
+        "about": "Malformed params: invalid_request before any authority is read.",
+        "caller": {
+          "actor_id": "person-a",
+          "kind": "person",
+          "reads_graph": true,
+          "reviewer": true,
+          "labels": ["L-shared"]
+        },
+        "params": {
+          "version": 1,
+          "context_id": null,
+          "limit": 0
+        },
+        "expect": {
+          "refusal": "invalid_request"
+        }
+      },
+      {
+        "id": "limit-over",
+        "about": "Malformed params: invalid_request before any authority is read.",
+        "caller": {
+          "actor_id": "person-a",
+          "kind": "person",
+          "reads_graph": true,
+          "reviewer": true,
+          "labels": ["L-shared"]
+        },
+        "params": {
+          "version": 1,
+          "context_id": null,
+          "limit": 101
+        },
+        "expect": {
+          "refusal": "invalid_request"
+        }
+      },
+      {
+        "id": "limit-text",
+        "about": "Malformed params: invalid_request before any authority is read.",
+        "caller": {
+          "actor_id": "person-a",
+          "kind": "person",
+          "reads_graph": true,
+          "reviewer": true,
+          "labels": ["L-shared"]
+        },
+        "params": {
+          "version": 1,
+          "context_id": null,
+          "limit": "2"
+        },
+        "expect": {
+          "refusal": "invalid_request"
+        }
+      },
+      {
+        "id": "limit-fraction",
+        "about": "Malformed params: invalid_request before any authority is read.",
+        "caller": {
+          "actor_id": "person-a",
+          "kind": "person",
+          "reads_graph": true,
+          "reviewer": true,
+          "labels": ["L-shared"]
+        },
+        "params": {
+          "version": 1,
+          "context_id": null,
+          "limit": 1.5
+        },
+        "expect": {
+          "refusal": "invalid_request"
+        }
+      },
+      {
+        "id": "limit-negative",
+        "about": "Malformed params: invalid_request before any authority is read.",
+        "caller": {
+          "actor_id": "person-a",
+          "kind": "person",
+          "reads_graph": true,
+          "reviewer": true,
+          "labels": ["L-shared"]
+        },
+        "params": {
+          "version": 1,
+          "context_id": null,
+          "limit": -1
+        },
+        "expect": {
+          "refusal": "invalid_request"
+        }
+      },
+      {
+        "id": "limit-absent",
+        "about": "Malformed params: invalid_request before any authority is read.",
+        "caller": {
+          "actor_id": "person-a",
+          "kind": "person",
+          "reads_graph": true,
+          "reviewer": true,
+          "labels": ["L-shared"]
+        },
+        "params": {
+          "version": 1,
+          "context_id": null
+        },
+        "expect": {
+          "refusal": "invalid_request"
+        }
+      },
+      {
+        "id": "after-empty",
+        "about": "Malformed params: invalid_request before any authority is read.",
+        "caller": {
+          "actor_id": "person-a",
+          "kind": "person",
+          "reads_graph": true,
+          "reviewer": true,
+          "labels": ["L-shared"]
+        },
+        "params": {
+          "version": 1,
+          "context_id": null,
+          "after": "",
+          "limit": 10
+        },
+        "expect": {
+          "refusal": "invalid_request"
+        }
+      },
+      {
+        "id": "after-revision-zero",
+        "about": "Malformed params: invalid_request before any authority is read.",
+        "caller": {
+          "actor_id": "person-a",
+          "kind": "person",
+          "reads_graph": true,
+          "reviewer": true,
+          "labels": ["L-shared"]
+        },
+        "params": {
+          "version": 1,
+          "context_id": null,
+          "after": "01JP0000000000000000000001/0",
+          "limit": 10
+        },
+        "expect": {
+          "refusal": "invalid_request"
+        }
+      },
+      {
+        "id": "after-leading-zero",
+        "about": "Malformed params: invalid_request before any authority is read.",
+        "caller": {
+          "actor_id": "person-a",
+          "kind": "person",
+          "reads_graph": true,
+          "reviewer": true,
+          "labels": ["L-shared"]
+        },
+        "params": {
+          "version": 1,
+          "context_id": null,
+          "after": "01JP0000000000000000000001/01",
+          "limit": 10
+        },
+        "expect": {
+          "refusal": "invalid_request"
+        }
+      },
+      {
+        "id": "after-no-revision",
+        "about": "Malformed params: invalid_request before any authority is read.",
+        "caller": {
+          "actor_id": "person-a",
+          "kind": "person",
+          "reads_graph": true,
+          "reviewer": true,
+          "labels": ["L-shared"]
+        },
+        "params": {
+          "version": 1,
+          "context_id": null,
+          "after": "01JP0000000000000000000001",
+          "limit": 10
+        },
+        "expect": {
+          "refusal": "invalid_request"
+        }
+      },
+      {
+        "id": "after-lowercase-ulid",
+        "about": "Malformed params: invalid_request before any authority is read.",
+        "caller": {
+          "actor_id": "person-a",
+          "kind": "person",
+          "reads_graph": true,
+          "reviewer": true,
+          "labels": ["L-shared"]
+        },
+        "params": {
+          "version": 1,
+          "context_id": null,
+          "after": "01jp0000000000000000000001/1",
+          "limit": 10
+        },
+        "expect": {
+          "refusal": "invalid_request"
+        }
+      },
+      {
+        "id": "after-reviewer-row-id",
+        "about": "Malformed params: invalid_request before any authority is read.",
+        "caller": {
+          "actor_id": "person-a",
+          "kind": "person",
+          "reads_graph": true,
+          "reviewer": true,
+          "labels": ["L-shared"]
+        },
+        "params": {
+          "version": 1,
+          "context_id": null,
+          "after": "01JP0000000000000000000001/1/person-a",
+          "limit": 10
+        },
+        "expect": {
+          "refusal": "invalid_request"
+        }
+      },
+      {
+        "id": "after-number",
+        "about": "Malformed params: invalid_request before any authority is read.",
+        "caller": {
+          "actor_id": "person-a",
+          "kind": "person",
+          "reads_graph": true,
+          "reviewer": true,
+          "labels": ["L-shared"]
+        },
+        "params": {
+          "version": 1,
+          "context_id": null,
+          "after": 5,
+          "limit": 10
+        },
+        "expect": {
+          "refusal": "invalid_request"
+        }
+      },
+      {
+        "id": "unknown-member",
+        "about": "Malformed params: invalid_request before any authority is read.",
+        "caller": {
+          "actor_id": "person-a",
+          "kind": "person",
+          "reads_graph": true,
+          "reviewer": true,
+          "labels": ["L-shared"]
+        },
+        "params": {
+          "version": 1,
+          "context_id": null,
+          "limit": 10,
+          "filter": {}
+        },
+        "expect": {
+          "refusal": "invalid_request"
+        }
+      },
+      {
+        "id": "context-absent",
+        "about": "context_id is required.",
+        "caller": {
+          "actor_id": "person-a",
+          "kind": "person",
+          "reads_graph": true,
+          "reviewer": true,
+          "labels": ["L-shared"]
+        },
+        "params": {
+          "version": 1,
+          "limit": 10
+        },
+        "expect": {
+          "refusal": "invalid_request"
+        }
+      },
+      {
+        "id": "params-not-an-object",
+        "about": "Params are an object.",
+        "caller": {
+          "actor_id": "person-a",
+          "kind": "person",
+          "reads_graph": true,
+          "reviewer": true,
+          "labels": ["L-shared"]
+        },
+        "params": [],
+        "expect": {
+          "refusal": "invalid_request"
+        }
+      },
+      {
+        "id": "version-two",
+        "about": "Version first.",
+        "caller": {
+          "actor_id": "person-a",
+          "kind": "person",
+          "reads_graph": true,
+          "reviewer": true,
+          "labels": ["L-shared"]
+        },
+        "params": {
+          "version": 2,
+          "context_id": null,
+          "limit": 0
+        },
+        "expect": {
+          "refusal": "unsupported_version"
+        }
+      },
+      {
+        "id": "version-absent",
+        "about": "Version first.",
+        "caller": {
+          "actor_id": "person-a",
+          "kind": "person",
+          "reads_graph": true,
+          "reviewer": true,
+          "labels": ["L-shared"]
+        },
+        "params": {
+          "context_id": null,
+          "limit": 10
+        },
+        "expect": {
+          "refusal": "unsupported_version"
+        }
+      },
+      {
+        "id": "params-before-authority",
+        "about": "A malformed request from a non-reader is invalid_request.",
+        "caller": {
+          "actor_id": "person-a",
+          "kind": "person",
+          "reads_graph": false,
+          "reviewer": true,
+          "labels": ["L-shared"]
+        },
+        "params": {
+          "version": 1,
+          "context_id": null,
+          "limit": 0
+        },
+        "expect": {
+          "refusal": "invalid_request"
+        }
+      },
+      {
+        "id": "not-a-graph-reader",
+        "about": "A reviewer who may not read this graph now: forbidden, whatever exists.",
+        "caller": {
+          "actor_id": "person-a",
+          "kind": "person",
+          "reads_graph": false,
+          "reviewer": true,
+          "labels": ["L-shared"]
+        },
+        "params": {
+          "version": 1,
+          "context_id": null,
+          "limit": 10
+        },
+        "expect": {
+          "refusal": "forbidden"
+        }
+      },
+      {
+        "id": "person-with-a-context",
+        "about": "A person's device sends context_id null.",
+        "caller": {
+          "actor_id": "person-a",
+          "kind": "person",
+          "reads_graph": true,
+          "reviewer": true,
+          "labels": ["L-shared"]
+        },
+        "params": {
+          "version": 1,
+          "context_id": "01JP9999999999999999999999",
+          "limit": 10
+        },
+        "expect": {
+          "refusal": "forbidden"
+        }
+      },
+      {
+        "id": "agent-without-a-context",
+        "about": "An agent reads only through its context.",
+        "caller": {
+          "actor_id": "agent-x",
+          "kind": "agent",
+          "reads_graph": true,
+          "reviewer": false,
+          "labels": []
+        },
+        "params": {
+          "version": 1,
+          "context_id": null,
+          "limit": 10
+        },
+        "expect": {
+          "refusal": "forbidden"
+        }
+      }
+    ],
+    "inboxes": [
+      {
+        "id": "propose-writes-one-row-per-reviewer",
+        "command": "graph.propose",
+        "revisions": [
+          {
+            "id": "01JP0000000000000000000021/1",
+            "graph": "notes",
+            "proposal_id": "01JP0000000000000000000021",
+            "revision": "1",
+            "status": "open",
+            "digest": "2442c95a890ddca98d670cf5d1ede8b02ddc16186d4a9ea42acdbf299d65996b",
+            "reviewers": ["person-a", "person-b"],
+            "expires_at_ms": 50000,
+            "proposer_actor": "agent-p",
+            "created_at_ms": 3000,
+            "source_labels": [],
+            "op_count": 4
+          }
+        ],
+        "rows": [
+          {
+            "id": "01JP0000000000000000000021/1/person-a",
+            "graph": "notes",
+            "reviewer_actor": "person-a",
+            "proposal_id": "01JP0000000000000000000021",
+            "revision": "1",
+            "status": "open",
+            "proposer_actor": "agent-p",
+            "expires_at_ms": 50000,
+            "created_at_ms": 3000,
+            "op_count": 4
+          },
+          {
+            "id": "01JP0000000000000000000021/1/person-b",
+            "graph": "notes",
+            "reviewer_actor": "person-b",
+            "proposal_id": "01JP0000000000000000000021",
+            "revision": "1",
+            "status": "open",
+            "proposer_actor": "agent-p",
+            "expires_at_ms": 50000,
+            "created_at_ms": 3000,
+            "op_count": 4
+          }
+        ]
+      },
+      {
+        "id": "supersede-moves-the-prior-rows",
+        "command": "graph.propose",
+        "about": "Revision 2 supersedes 1: 1's rows become superseded in the same transaction, 2's are written open for its own reviewers (b stays, a leaves, c joins).",
+        "revisions": [
+          {
+            "id": "01JP0000000000000000000021/1",
+            "graph": "notes",
+            "proposal_id": "01JP0000000000000000000021",
+            "revision": "1",
+            "status": "superseded",
+            "digest": "2442c95a890ddca98d670cf5d1ede8b02ddc16186d4a9ea42acdbf299d65996b",
+            "reviewers": ["person-a", "person-b"],
+            "expires_at_ms": 50000,
+            "proposer_actor": "agent-p",
+            "created_at_ms": 3000,
+            "source_labels": [],
+            "op_count": 4
+          },
+          {
+            "id": "01JP0000000000000000000021/2",
+            "graph": "notes",
+            "proposal_id": "01JP0000000000000000000021",
+            "revision": "2",
+            "status": "open",
+            "digest": "5f1a08853ac0060cebb8871332f9607e71e6a4fc10feaf7d6bea27f40a0ac9ee",
+            "reviewers": ["person-b", "person-c"],
+            "expires_at_ms": null,
+            "proposer_actor": "agent-p",
+            "created_at_ms": 3100,
+            "source_labels": [],
+            "op_count": 5
+          }
+        ],
+        "rows": [
+          {
+            "id": "01JP0000000000000000000021/1/person-a",
+            "graph": "notes",
+            "reviewer_actor": "person-a",
+            "proposal_id": "01JP0000000000000000000021",
+            "revision": "1",
+            "status": "superseded",
+            "proposer_actor": "agent-p",
+            "expires_at_ms": 50000,
+            "created_at_ms": 3000,
+            "op_count": 4
+          },
+          {
+            "id": "01JP0000000000000000000021/1/person-b",
+            "graph": "notes",
+            "reviewer_actor": "person-b",
+            "proposal_id": "01JP0000000000000000000021",
+            "revision": "1",
+            "status": "superseded",
+            "proposer_actor": "agent-p",
+            "expires_at_ms": 50000,
+            "created_at_ms": 3000,
+            "op_count": 4
+          },
+          {
+            "id": "01JP0000000000000000000021/2/person-b",
+            "graph": "notes",
+            "reviewer_actor": "person-b",
+            "proposal_id": "01JP0000000000000000000021",
+            "revision": "2",
+            "status": "open",
+            "proposer_actor": "agent-p",
+            "expires_at_ms": null,
+            "created_at_ms": 3100,
+            "op_count": 5
+          },
+          {
+            "id": "01JP0000000000000000000021/2/person-c",
+            "graph": "notes",
+            "reviewer_actor": "person-c",
+            "proposal_id": "01JP0000000000000000000021",
+            "revision": "2",
+            "status": "open",
+            "proposer_actor": "agent-p",
+            "expires_at_ms": null,
+            "created_at_ms": 3100,
+            "op_count": 5
+          }
+        ]
+      },
+      {
+        "id": "reject-moves-the-rows",
+        "command": "graph.decide",
+        "revisions": [
+          {
+            "id": "01JP0000000000000000000021/1",
+            "graph": "notes",
+            "proposal_id": "01JP0000000000000000000021",
+            "revision": "1",
+            "status": "superseded",
+            "digest": "2442c95a890ddca98d670cf5d1ede8b02ddc16186d4a9ea42acdbf299d65996b",
+            "reviewers": ["person-a", "person-b"],
+            "expires_at_ms": 50000,
+            "proposer_actor": "agent-p",
+            "created_at_ms": 3000,
+            "source_labels": [],
+            "op_count": 4
+          },
+          {
+            "id": "01JP0000000000000000000021/2",
+            "graph": "notes",
+            "proposal_id": "01JP0000000000000000000021",
+            "revision": "2",
+            "status": "rejected",
+            "digest": "5f1a08853ac0060cebb8871332f9607e71e6a4fc10feaf7d6bea27f40a0ac9ee",
+            "reviewers": ["person-b", "person-c"],
+            "expires_at_ms": null,
+            "proposer_actor": "agent-p",
+            "created_at_ms": 3100,
+            "source_labels": [],
+            "op_count": 5
+          }
+        ],
+        "rows": [
+          {
+            "id": "01JP0000000000000000000021/1/person-a",
+            "graph": "notes",
+            "reviewer_actor": "person-a",
+            "proposal_id": "01JP0000000000000000000021",
+            "revision": "1",
+            "status": "superseded",
+            "proposer_actor": "agent-p",
+            "expires_at_ms": 50000,
+            "created_at_ms": 3000,
+            "op_count": 4
+          },
+          {
+            "id": "01JP0000000000000000000021/1/person-b",
+            "graph": "notes",
+            "reviewer_actor": "person-b",
+            "proposal_id": "01JP0000000000000000000021",
+            "revision": "1",
+            "status": "superseded",
+            "proposer_actor": "agent-p",
+            "expires_at_ms": 50000,
+            "created_at_ms": 3000,
+            "op_count": 4
+          },
+          {
+            "id": "01JP0000000000000000000021/2/person-b",
+            "graph": "notes",
+            "reviewer_actor": "person-b",
+            "proposal_id": "01JP0000000000000000000021",
+            "revision": "2",
+            "status": "rejected",
+            "proposer_actor": "agent-p",
+            "expires_at_ms": null,
+            "created_at_ms": 3100,
+            "op_count": 5
+          },
+          {
+            "id": "01JP0000000000000000000021/2/person-c",
+            "graph": "notes",
+            "reviewer_actor": "person-c",
+            "proposal_id": "01JP0000000000000000000021",
+            "revision": "2",
+            "status": "rejected",
+            "proposer_actor": "agent-p",
+            "expires_at_ms": null,
+            "created_at_ms": 3100,
+            "op_count": 5
+          }
+        ]
+      },
+      {
+        "id": "approve-moves-the-rows",
+        "command": "graph.decide",
+        "revisions": [
+          {
+            "id": "01JP0000000000000000000022/1",
+            "graph": "notes",
+            "proposal_id": "01JP0000000000000000000022",
+            "revision": "1",
+            "status": "approved",
+            "digest": "3ef333c12312fb70c2337c88a77fb6fe2b4e992a64c17aa791406dc8eb8e1fcb",
+            "reviewers": ["person-a"],
+            "expires_at_ms": null,
+            "proposer_actor": "agent-p",
+            "created_at_ms": 3200,
+            "source_labels": [],
+            "op_count": 1
+          }
+        ],
+        "rows": [
+          {
+            "id": "01JP0000000000000000000022/1/person-a",
+            "graph": "notes",
+            "reviewer_actor": "person-a",
+            "proposal_id": "01JP0000000000000000000022",
+            "revision": "1",
+            "status": "approved",
+            "proposer_actor": "agent-p",
+            "expires_at_ms": null,
+            "created_at_ms": 3200,
+            "op_count": 1
+          }
+        ]
+      },
+      {
+        "id": "expiry-found-at-decide-moves-the-rows",
+        "command": "graph.decide",
+        "about": "An approval at or after expires_at_ms is rejected proposal_stale and the revision expired: every row of it too.",
+        "revisions": [
+          {
+            "id": "01JP0000000000000000000023/1",
+            "graph": "notes",
+            "proposal_id": "01JP0000000000000000000023",
+            "revision": "1",
+            "status": "expired",
+            "digest": "126ec2d8534dcbbf0c582a9f1a79ca7a6db904623afd6c697aba300ae41c2f5b",
+            "reviewers": ["person-a", "person-d"],
+            "expires_at_ms": 4000,
+            "proposer_actor": "agent-p",
+            "created_at_ms": 3300,
+            "source_labels": [],
+            "op_count": 1
+          }
+        ],
+        "rows": [
+          {
+            "id": "01JP0000000000000000000023/1/person-a",
+            "graph": "notes",
+            "reviewer_actor": "person-a",
+            "proposal_id": "01JP0000000000000000000023",
+            "revision": "1",
+            "status": "expired",
+            "proposer_actor": "agent-p",
+            "expires_at_ms": 4000,
+            "created_at_ms": 3300,
+            "op_count": 1
+          },
+          {
+            "id": "01JP0000000000000000000023/1/person-d",
+            "graph": "notes",
+            "reviewer_actor": "person-d",
+            "proposal_id": "01JP0000000000000000000023",
+            "revision": "1",
+            "status": "expired",
+            "proposer_actor": "agent-p",
+            "expires_at_ms": 4000,
+            "created_at_ms": 3300,
+            "op_count": 1
+          }
+        ]
+      }
+    ],
+    "answers": [
+      {
+        "id": "a-full-page",
+        "after": null,
+        "limit": 2,
+        "rows": [
+          {
+            "proposals": [
+              {
+                "id": "01JP0000000000000000000001/1",
+                "proposal_id": "01JP0000000000000000000001",
+                "revision": "1",
+                "digest": "9398cce674bade7dcedd4d685067f47b12d2a4e40ccde24f58a0d35711ec41f0",
+                "reviewers": ["person-a", "person-b"],
+                "expires_at_ms": null,
+                "proposer_actor": "agent-p",
+                "created_at_ms": 1100,
+                "op_count": 3
+              },
+              {
+                "id": "01JP0000000000000000000002/2",
+                "proposal_id": "01JP0000000000000000000002",
+                "revision": "2",
+                "digest": "ed00f1a4548c8e539cc1ab6600691a1b64c37b20752d5a5b85f22485f0fc90e6",
+                "reviewers": ["person-a"],
+                "expires_at_ms": 20000,
+                "proposer_actor": "agent-p",
+                "created_at_ms": 1300,
+                "op_count": 2
+              }
+            ],
+            "next": "01JP0000000000000000000002/2"
+          }
+        ],
+        "ok": true
+      },
+      {
+        "id": "a-short-page",
+        "after": "01JP0000000000000000000010/1",
+        "limit": 2,
+        "rows": [
+          {
+            "proposals": [
+              {
+                "id": "01JQ0000000000000000000001/1",
+                "proposal_id": "01JQ0000000000000000000001",
+                "revision": "1",
+                "digest": "1fe7ddfa62de303bf8d269e29710eec93566d5e6ff5814e4a4d8c63e0e00d22a",
+                "reviewers": ["person-a"],
+                "expires_at_ms": null,
+                "proposer_actor": "agent-p",
+                "created_at_ms": 1,
+                "op_count": 16
+              }
+            ],
+            "next": null
+          }
+        ],
+        "ok": true
+      },
+      {
+        "id": "an-empty-page",
+        "after": "01JQ0000000000000000000001/1",
+        "limit": 2,
+        "rows": [
+          {
+            "proposals": [],
+            "next": null
+          }
+        ],
+        "ok": true
+      },
+      {
+        "id": "no-page",
+        "after": null,
+        "limit": 2,
+        "rows": [],
+        "ok": false
+      },
+      {
+        "id": "two-pages",
+        "after": null,
+        "limit": 2,
+        "rows": [
+          {
+            "proposals": [
+              {
+                "id": "01JP0000000000000000000001/1",
+                "proposal_id": "01JP0000000000000000000001",
+                "revision": "1",
+                "digest": "9398cce674bade7dcedd4d685067f47b12d2a4e40ccde24f58a0d35711ec41f0",
+                "reviewers": ["person-a", "person-b"],
+                "expires_at_ms": null,
+                "proposer_actor": "agent-p",
+                "created_at_ms": 1100,
+                "op_count": 3
+              },
+              {
+                "id": "01JP0000000000000000000002/2",
+                "proposal_id": "01JP0000000000000000000002",
+                "revision": "2",
+                "digest": "ed00f1a4548c8e539cc1ab6600691a1b64c37b20752d5a5b85f22485f0fc90e6",
+                "reviewers": ["person-a"],
+                "expires_at_ms": 20000,
+                "proposer_actor": "agent-p",
+                "created_at_ms": 1300,
+                "op_count": 2
+              }
+            ],
+            "next": "01JP0000000000000000000002/2"
+          },
+          {
+            "proposals": [
+              {
+                "id": "01JP0000000000000000000001/1",
+                "proposal_id": "01JP0000000000000000000001",
+                "revision": "1",
+                "digest": "9398cce674bade7dcedd4d685067f47b12d2a4e40ccde24f58a0d35711ec41f0",
+                "reviewers": ["person-a", "person-b"],
+                "expires_at_ms": null,
+                "proposer_actor": "agent-p",
+                "created_at_ms": 1100,
+                "op_count": 3
+              },
+              {
+                "id": "01JP0000000000000000000002/2",
+                "proposal_id": "01JP0000000000000000000002",
+                "revision": "2",
+                "digest": "ed00f1a4548c8e539cc1ab6600691a1b64c37b20752d5a5b85f22485f0fc90e6",
+                "reviewers": ["person-a"],
+                "expires_at_ms": 20000,
+                "proposer_actor": "agent-p",
+                "created_at_ms": 1300,
+                "op_count": 2
+              }
+            ],
+            "next": "01JP0000000000000000000002/2"
+          }
+        ],
+        "ok": false
+      },
+      {
+        "id": "descending",
+        "after": null,
+        "limit": 2,
+        "rows": [
+          {
+            "proposals": [
+              {
+                "id": "01JP0000000000000000000002/2",
+                "proposal_id": "01JP0000000000000000000002",
+                "revision": "2",
+                "digest": "ed00f1a4548c8e539cc1ab6600691a1b64c37b20752d5a5b85f22485f0fc90e6",
+                "reviewers": ["person-a"],
+                "expires_at_ms": 20000,
+                "proposer_actor": "agent-p",
+                "created_at_ms": 1300,
+                "op_count": 2
+              },
+              {
+                "id": "01JP0000000000000000000001/1",
+                "proposal_id": "01JP0000000000000000000001",
+                "revision": "1",
+                "digest": "9398cce674bade7dcedd4d685067f47b12d2a4e40ccde24f58a0d35711ec41f0",
+                "reviewers": ["person-a", "person-b"],
+                "expires_at_ms": null,
+                "proposer_actor": "agent-p",
+                "created_at_ms": 1100,
+                "op_count": 3
+              }
+            ],
+            "next": "01JP0000000000000000000001/1"
+          }
+        ],
+        "ok": false
+      },
+      {
+        "id": "not-after-after",
+        "after": "01JP0000000000000000000002/2",
+        "limit": 2,
+        "rows": [
+          {
+            "proposals": [
+              {
+                "id": "01JP0000000000000000000002/2",
+                "proposal_id": "01JP0000000000000000000002",
+                "revision": "2",
+                "digest": "ed00f1a4548c8e539cc1ab6600691a1b64c37b20752d5a5b85f22485f0fc90e6",
+                "reviewers": ["person-a"],
+                "expires_at_ms": 20000,
+                "proposer_actor": "agent-p",
+                "created_at_ms": 1300,
+                "op_count": 2
+              }
+            ],
+            "next": null
+          }
+        ],
+        "ok": false
+      },
+      {
+        "id": "over-limit",
+        "after": null,
+        "limit": 1,
+        "rows": [
+          {
+            "proposals": [
+              {
+                "id": "01JP0000000000000000000001/1",
+                "proposal_id": "01JP0000000000000000000001",
+                "revision": "1",
+                "digest": "9398cce674bade7dcedd4d685067f47b12d2a4e40ccde24f58a0d35711ec41f0",
+                "reviewers": ["person-a", "person-b"],
+                "expires_at_ms": null,
+                "proposer_actor": "agent-p",
+                "created_at_ms": 1100,
+                "op_count": 3
+              },
+              {
+                "id": "01JP0000000000000000000002/2",
+                "proposal_id": "01JP0000000000000000000002",
+                "revision": "2",
+                "digest": "ed00f1a4548c8e539cc1ab6600691a1b64c37b20752d5a5b85f22485f0fc90e6",
+                "reviewers": ["person-a"],
+                "expires_at_ms": 20000,
+                "proposer_actor": "agent-p",
+                "created_at_ms": 1300,
+                "op_count": 2
+              }
+            ],
+            "next": "01JP0000000000000000000002/2"
+          }
+        ],
+        "ok": false
+      },
+      {
+        "id": "full-without-next",
+        "after": null,
+        "limit": 2,
+        "rows": [
+          {
+            "proposals": [
+              {
+                "id": "01JP0000000000000000000001/1",
+                "proposal_id": "01JP0000000000000000000001",
+                "revision": "1",
+                "digest": "9398cce674bade7dcedd4d685067f47b12d2a4e40ccde24f58a0d35711ec41f0",
+                "reviewers": ["person-a", "person-b"],
+                "expires_at_ms": null,
+                "proposer_actor": "agent-p",
+                "created_at_ms": 1100,
+                "op_count": 3
+              },
+              {
+                "id": "01JP0000000000000000000002/2",
+                "proposal_id": "01JP0000000000000000000002",
+                "revision": "2",
+                "digest": "ed00f1a4548c8e539cc1ab6600691a1b64c37b20752d5a5b85f22485f0fc90e6",
+                "reviewers": ["person-a"],
+                "expires_at_ms": 20000,
+                "proposer_actor": "agent-p",
+                "created_at_ms": 1300,
+                "op_count": 2
+              }
+            ],
+            "next": null
+          }
+        ],
+        "ok": false
+      },
+      {
+        "id": "short-with-next",
+        "after": null,
+        "limit": 3,
+        "rows": [
+          {
+            "proposals": [
+              {
+                "id": "01JP0000000000000000000001/1",
+                "proposal_id": "01JP0000000000000000000001",
+                "revision": "1",
+                "digest": "9398cce674bade7dcedd4d685067f47b12d2a4e40ccde24f58a0d35711ec41f0",
+                "reviewers": ["person-a", "person-b"],
+                "expires_at_ms": null,
+                "proposer_actor": "agent-p",
+                "created_at_ms": 1100,
+                "op_count": 3
+              },
+              {
+                "id": "01JP0000000000000000000002/2",
+                "proposal_id": "01JP0000000000000000000002",
+                "revision": "2",
+                "digest": "ed00f1a4548c8e539cc1ab6600691a1b64c37b20752d5a5b85f22485f0fc90e6",
+                "reviewers": ["person-a"],
+                "expires_at_ms": 20000,
+                "proposer_actor": "agent-p",
+                "created_at_ms": 1300,
+                "op_count": 2
+              }
+            ],
+            "next": "01JP0000000000000000000002/2"
+          }
+        ],
+        "ok": false
+      },
+      {
+        "id": "next-not-the-last",
+        "after": null,
+        "limit": 2,
+        "rows": [
+          {
+            "proposals": [
+              {
+                "id": "01JP0000000000000000000001/1",
+                "proposal_id": "01JP0000000000000000000001",
+                "revision": "1",
+                "digest": "9398cce674bade7dcedd4d685067f47b12d2a4e40ccde24f58a0d35711ec41f0",
+                "reviewers": ["person-a", "person-b"],
+                "expires_at_ms": null,
+                "proposer_actor": "agent-p",
+                "created_at_ms": 1100,
+                "op_count": 3
+              },
+              {
+                "id": "01JP0000000000000000000002/2",
+                "proposal_id": "01JP0000000000000000000002",
+                "revision": "2",
+                "digest": "ed00f1a4548c8e539cc1ab6600691a1b64c37b20752d5a5b85f22485f0fc90e6",
+                "reviewers": ["person-a"],
+                "expires_at_ms": 20000,
+                "proposer_actor": "agent-p",
+                "created_at_ms": 1300,
+                "op_count": 2
+              }
+            ],
+            "next": "01JP0000000000000000000001/1"
+          }
+        ],
+        "ok": false
+      },
+      {
+        "id": "id-not-its-revision",
+        "after": null,
+        "limit": 3,
+        "rows": [
+          {
+            "proposals": [
+              {
+                "id": "01JP0000000000000000000001/1",
+                "proposal_id": "01JP0000000000000000000001",
+                "revision": "2",
+                "digest": "9398cce674bade7dcedd4d685067f47b12d2a4e40ccde24f58a0d35711ec41f0",
+                "reviewers": ["person-a", "person-b"],
+                "expires_at_ms": null,
+                "proposer_actor": "agent-p",
+                "created_at_ms": 1100,
+                "op_count": 3
+              }
+            ],
+            "next": null
+          }
+        ],
+        "ok": false
+      },
+      {
+        "id": "reviewers-unsorted",
+        "after": null,
+        "limit": 3,
+        "rows": [
+          {
+            "proposals": [
+              {
+                "id": "01JP0000000000000000000001/1",
+                "proposal_id": "01JP0000000000000000000001",
+                "revision": "1",
+                "digest": "9398cce674bade7dcedd4d685067f47b12d2a4e40ccde24f58a0d35711ec41f0",
+                "reviewers": ["person-b", "person-a"],
+                "expires_at_ms": null,
+                "proposer_actor": "agent-p",
+                "created_at_ms": 1100,
+                "op_count": 3
+              }
+            ],
+            "next": null
+          }
+        ],
+        "ok": false
+      },
+      {
+        "id": "digest-uppercase",
+        "after": null,
+        "limit": 3,
+        "rows": [
+          {
+            "proposals": [
+              {
+                "id": "01JP0000000000000000000001/1",
+                "proposal_id": "01JP0000000000000000000001",
+                "revision": "1",
+                "digest": "9398CCE674BADE7DCEDD4D685067F47B12D2A4E40CCDE24F58A0D35711EC41F0",
+                "reviewers": ["person-a", "person-b"],
+                "expires_at_ms": null,
+                "proposer_actor": "agent-p",
+                "created_at_ms": 1100,
+                "op_count": 3
+              }
+            ],
+            "next": null
+          }
+        ],
+        "ok": false
+      },
+      {
+        "id": "change-carried",
+        "after": null,
+        "limit": 3,
+        "rows": [
+          {
+            "proposals": [
+              {
+                "id": "01JP0000000000000000000001/1",
+                "proposal_id": "01JP0000000000000000000001",
+                "revision": "1",
+                "digest": "9398cce674bade7dcedd4d685067f47b12d2a4e40ccde24f58a0d35711ec41f0",
+                "reviewers": ["person-a", "person-b"],
+                "expires_at_ms": null,
+                "proposer_actor": "agent-p",
+                "created_at_ms": 1100,
+                "op_count": 3,
+                "change": {
+                  "ops": []
+                }
+              }
+            ],
+            "next": null
+          }
+        ],
+        "ok": false
+      }
+    ],
+    "pushes": [
+      {
+        "id": "propose-writes-the-new-revisions-reviewers",
+        "about": "An agent's graph.propose writes one row per enumerated reviewer: none of the values is the pusher's own.",
+        "pusher": {
+          "actor_id": "agent-p",
+          "kind": "agent"
+        },
+        "command": "propose",
+        "revision": {
+          "id": "01JP0000000000000000000021/1",
+          "graph": "notes",
+          "proposal_id": "01JP0000000000000000000021",
+          "revision": "1",
+          "status": "open",
+          "digest": "2442c95a890ddca98d670cf5d1ede8b02ddc16186d4a9ea42acdbf299d65996b",
+          "reviewers": ["person-a", "person-b"],
+          "expires_at_ms": 50000,
+          "proposer_actor": "agent-p",
+          "created_at_ms": 3000,
+          "source_labels": [],
+          "op_count": 4
+        },
+        "superseded": null,
+        "writes": ["person-a", "person-b"],
+        "ok": true
+      },
+      {
+        "id": "propose-by-a-tool-writes-the-same",
+        "about": "The same push from a tool identity (117.4's placement proposals): the rule does not depend on who pushes.",
+        "pusher": {
+          "actor_id": "tool-t",
+          "kind": "tool"
+        },
+        "command": "propose",
+        "revision": {
+          "id": "01JP0000000000000000000021/1",
+          "graph": "notes",
+          "proposal_id": "01JP0000000000000000000021",
+          "revision": "1",
+          "status": "open",
+          "digest": "2442c95a890ddca98d670cf5d1ede8b02ddc16186d4a9ea42acdbf299d65996b",
+          "reviewers": ["person-a", "person-b"],
+          "expires_at_ms": 50000,
+          "proposer_actor": "agent-p",
+          "created_at_ms": 3000,
+          "source_labels": [],
+          "op_count": 4
+        },
+        "superseded": null,
+        "writes": ["person-a", "person-b"],
+        "ok": true
+      },
+      {
+        "id": "propose-by-a-person-writes-the-same",
+        "about": "The same push from a person who is not a reviewer of the revision.",
+        "pusher": {
+          "actor_id": "person-z",
+          "kind": "person"
+        },
+        "command": "propose",
+        "revision": {
+          "id": "01JP0000000000000000000021/1",
+          "graph": "notes",
+          "proposal_id": "01JP0000000000000000000021",
+          "revision": "1",
+          "status": "open",
+          "digest": "2442c95a890ddca98d670cf5d1ede8b02ddc16186d4a9ea42acdbf299d65996b",
+          "reviewers": ["person-a", "person-b"],
+          "expires_at_ms": 50000,
+          "proposer_actor": "agent-p",
+          "created_at_ms": 3000,
+          "source_labels": [],
+          "op_count": 4
+        },
+        "superseded": null,
+        "writes": ["person-a", "person-b"],
+        "ok": true
+      },
+      {
+        "id": "propose-writes-the-superseded-revisions-reviewers",
+        "about": "The next revision's push writes its own reviewers' rows (person-b, person-c) and moves the superseded revision's (person-a, person-b).",
+        "pusher": {
+          "actor_id": "agent-p",
+          "kind": "agent"
+        },
+        "command": "propose",
+        "revision": {
+          "id": "01JP0000000000000000000021/2",
+          "graph": "notes",
+          "proposal_id": "01JP0000000000000000000021",
+          "revision": "2",
+          "status": "open",
+          "digest": "5f1a08853ac0060cebb8871332f9607e71e6a4fc10feaf7d6bea27f40a0ac9ee",
+          "reviewers": ["person-b", "person-c"],
+          "expires_at_ms": null,
+          "proposer_actor": "agent-p",
+          "created_at_ms": 3100,
+          "source_labels": [],
+          "op_count": 5
+        },
+        "superseded": {
+          "id": "01JP0000000000000000000021/1",
+          "graph": "notes",
+          "proposal_id": "01JP0000000000000000000021",
+          "revision": "1",
+          "status": "superseded",
+          "digest": "2442c95a890ddca98d670cf5d1ede8b02ddc16186d4a9ea42acdbf299d65996b",
+          "reviewers": ["person-a", "person-b"],
+          "expires_at_ms": 50000,
+          "proposer_actor": "agent-p",
+          "created_at_ms": 3000,
+          "source_labels": [],
+          "op_count": 4
+        },
+        "writes": ["person-a", "person-b", "person-c"],
+        "ok": true
+      },
+      {
+        "id": "propose-without-a-base-may-not-write-another-revisions-reviewer",
+        "about": "Revision 2 pushed with no superseded revision: person-a enumerates only revision 1, so the value is refused.",
+        "pusher": {
+          "actor_id": "agent-p",
+          "kind": "agent"
+        },
+        "command": "propose",
+        "revision": {
+          "id": "01JP0000000000000000000021/2",
+          "graph": "notes",
+          "proposal_id": "01JP0000000000000000000021",
+          "revision": "2",
+          "status": "open",
+          "digest": "5f1a08853ac0060cebb8871332f9607e71e6a4fc10feaf7d6bea27f40a0ac9ee",
+          "reviewers": ["person-b", "person-c"],
+          "expires_at_ms": null,
+          "proposer_actor": "agent-p",
+          "created_at_ms": 3100,
+          "source_labels": [],
+          "op_count": 5
+        },
+        "superseded": null,
+        "writes": ["person-b", "person-c", "person-a"],
+        "ok": false
+      },
+      {
+        "id": "propose-may-not-write-the-pushers-own-value",
+        "about": "A pusher who is not enumerated gets no kg_reviewer value of its own, person or not.",
+        "pusher": {
+          "actor_id": "person-z",
+          "kind": "person"
+        },
+        "command": "propose",
+        "revision": {
+          "id": "01JP0000000000000000000021/1",
+          "graph": "notes",
+          "proposal_id": "01JP0000000000000000000021",
+          "revision": "1",
+          "status": "open",
+          "digest": "2442c95a890ddca98d670cf5d1ede8b02ddc16186d4a9ea42acdbf299d65996b",
+          "reviewers": ["person-a", "person-b"],
+          "expires_at_ms": 50000,
+          "proposer_actor": "agent-p",
+          "created_at_ms": 3000,
+          "source_labels": [],
+          "op_count": 4
+        },
+        "superseded": null,
+        "writes": ["person-a", "person-b", "person-z"],
+        "ok": false
+      },
+      {
+        "id": "propose-may-not-write-the-proposers-value",
+        "about": "The proposer's own actor id is not a reviewer value of the push.",
+        "pusher": {
+          "actor_id": "agent-p",
+          "kind": "agent"
+        },
+        "command": "propose",
+        "revision": {
+          "id": "01JP0000000000000000000021/1",
+          "graph": "notes",
+          "proposal_id": "01JP0000000000000000000021",
+          "revision": "1",
+          "status": "open",
+          "digest": "2442c95a890ddca98d670cf5d1ede8b02ddc16186d4a9ea42acdbf299d65996b",
+          "reviewers": ["person-a", "person-b"],
+          "expires_at_ms": 50000,
+          "proposer_actor": "agent-p",
+          "created_at_ms": 3000,
+          "source_labels": [],
+          "op_count": 4
+        },
+        "superseded": null,
+        "writes": ["agent-p"],
+        "ok": false
+      },
+      {
+        "id": "propose-may-not-write-an-unrelated-reviewer",
+        "about": "An actor enumerated on neither revision is refused.",
+        "pusher": {
+          "actor_id": "tool-t",
+          "kind": "tool"
+        },
+        "command": "propose",
+        "revision": {
+          "id": "01JP0000000000000000000021/2",
+          "graph": "notes",
+          "proposal_id": "01JP0000000000000000000021",
+          "revision": "2",
+          "status": "open",
+          "digest": "5f1a08853ac0060cebb8871332f9607e71e6a4fc10feaf7d6bea27f40a0ac9ee",
+          "reviewers": ["person-b", "person-c"],
+          "expires_at_ms": null,
+          "proposer_actor": "agent-p",
+          "created_at_ms": 3100,
+          "source_labels": [],
+          "op_count": 5
+        },
+        "superseded": {
+          "id": "01JP0000000000000000000021/1",
+          "graph": "notes",
+          "proposal_id": "01JP0000000000000000000021",
+          "revision": "1",
+          "status": "superseded",
+          "digest": "2442c95a890ddca98d670cf5d1ede8b02ddc16186d4a9ea42acdbf299d65996b",
+          "reviewers": ["person-a", "person-b"],
+          "expires_at_ms": 50000,
+          "proposer_actor": "agent-p",
+          "created_at_ms": 3000,
+          "source_labels": [],
+          "op_count": 4
+        },
+        "writes": ["person-b", "person-c", "person-d"],
+        "ok": false
+      },
+      {
+        "id": "decide-approve-writes-that-revisions-reviewers",
+        "about": "An approval moves the decided revision's rows only.",
+        "pusher": {
+          "actor_id": "person-a",
+          "kind": "person"
+        },
+        "command": "decide",
+        "revision": {
+          "id": "01JP0000000000000000000022/1",
+          "graph": "notes",
+          "proposal_id": "01JP0000000000000000000022",
+          "revision": "1",
+          "status": "approved",
+          "digest": "3ef333c12312fb70c2337c88a77fb6fe2b4e992a64c17aa791406dc8eb8e1fcb",
+          "reviewers": ["person-a"],
+          "expires_at_ms": null,
+          "proposer_actor": "agent-p",
+          "created_at_ms": 3200,
+          "source_labels": [],
+          "op_count": 1
+        },
+        "writes": ["person-a"],
+        "ok": true
+      },
+      {
+        "id": "decide-writes-every-reviewer-not-only-the-decider",
+        "about": "person-b rejects revision 2: the push moves person-c's row as well as its own.",
+        "pusher": {
+          "actor_id": "person-b",
+          "kind": "person"
+        },
+        "command": "decide",
+        "revision": {
+          "id": "01JP0000000000000000000021/2",
+          "graph": "notes",
+          "proposal_id": "01JP0000000000000000000021",
+          "revision": "2",
+          "status": "rejected",
+          "digest": "5f1a08853ac0060cebb8871332f9607e71e6a4fc10feaf7d6bea27f40a0ac9ee",
+          "reviewers": ["person-b", "person-c"],
+          "expires_at_ms": null,
+          "proposer_actor": "agent-p",
+          "created_at_ms": 3100,
+          "source_labels": [],
+          "op_count": 5
+        },
+        "writes": ["person-b", "person-c"],
+        "ok": true
+      },
+      {
+        "id": "decide-finding-expiry-writes-that-revisions-reviewers",
+        "about": "A decision that finds the revision expired moves its rows.",
+        "pusher": {
+          "actor_id": "person-a",
+          "kind": "person"
+        },
+        "command": "decide",
+        "revision": {
+          "id": "01JP0000000000000000000023/1",
+          "graph": "notes",
+          "proposal_id": "01JP0000000000000000000023",
+          "revision": "1",
+          "status": "expired",
+          "digest": "126ec2d8534dcbbf0c582a9f1a79ca7a6db904623afd6c697aba300ae41c2f5b",
+          "reviewers": ["person-a", "person-d"],
+          "expires_at_ms": 4000,
+          "proposer_actor": "agent-p",
+          "created_at_ms": 3300,
+          "source_labels": [],
+          "op_count": 1
+        },
+        "writes": ["person-a", "person-d"],
+        "ok": true
+      },
+      {
+        "id": "decide-may-not-write-the-superseded-revisions-reviewers",
+        "about": "A decide on revision 2 may not touch person-a, a reviewer of revision 1 only.",
+        "pusher": {
+          "actor_id": "person-b",
+          "kind": "person"
+        },
+        "command": "decide",
+        "revision": {
+          "id": "01JP0000000000000000000021/2",
+          "graph": "notes",
+          "proposal_id": "01JP0000000000000000000021",
+          "revision": "2",
+          "status": "rejected",
+          "digest": "5f1a08853ac0060cebb8871332f9607e71e6a4fc10feaf7d6bea27f40a0ac9ee",
+          "reviewers": ["person-b", "person-c"],
+          "expires_at_ms": null,
+          "proposer_actor": "agent-p",
+          "created_at_ms": 3100,
+          "source_labels": [],
+          "op_count": 5
+        },
+        "writes": ["person-b", "person-c", "person-a"],
+        "ok": false
+      },
+      {
+        "id": "decide-may-not-write-the-proposers-kg-reviewer-value",
+        "about": "The proposer's kg_proposal value rides the decide's push; a kg_reviewer value for the proposer does not.",
+        "pusher": {
+          "actor_id": "person-a",
+          "kind": "person"
+        },
+        "command": "decide",
+        "revision": {
+          "id": "01JP0000000000000000000023/1",
+          "graph": "notes",
+          "proposal_id": "01JP0000000000000000000023",
+          "revision": "1",
+          "status": "expired",
+          "digest": "126ec2d8534dcbbf0c582a9f1a79ca7a6db904623afd6c697aba300ae41c2f5b",
+          "reviewers": ["person-a", "person-d"],
+          "expires_at_ms": 4000,
+          "proposer_actor": "agent-p",
+          "created_at_ms": 3300,
+          "source_labels": [],
+          "op_count": 1
+        },
+        "writes": ["person-a", "person-d", "agent-p"],
+        "ok": false
       }
     ]
   }

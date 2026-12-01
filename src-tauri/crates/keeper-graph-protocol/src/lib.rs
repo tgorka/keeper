@@ -8,7 +8,8 @@
 //! ([`change`]) and what it does to a graph ([`candidate`]), stable
 //! content's revision rule ([`content`]), event-operation digests
 //! ([`delta`]), the scope and key values of the graph tables ([`scope`]),
-//! the reads' shapes ([`wire`]), the closed query profile `KG-Cypher/1`
+//! the reads' shapes ([`wire`]), the reviewer's inbox and the list of what
+//! awaits a reviewer ([`inbox`]), the closed query profile `KG-Cypher/1`
 //! ([`profile`]) and the frames a native consumer exchanges with its
 //! separate graph worker ([`worker`]), a tag's canonical text ([`tag`]),
 //! and the `okf` profile's names, order keys and number rule ([`okf`]).
@@ -25,6 +26,7 @@ pub mod change;
 pub mod content;
 pub mod delta;
 pub mod file_ref;
+pub mod inbox;
 pub mod inverse;
 pub mod locator;
 pub mod okf;
@@ -53,7 +55,9 @@ pub const CONTRACT_VERSION: u32 = 1;
 /// worker protocol that names their version, stay at 8.
 /// Schema 13 (story 116.5) adds `kg_file_refs`, a map the graph command
 /// writes and no worker frame or change operation names, so the version
-/// stays 8.
+/// stays 8. Schema 16 adds `kg_proposal_reviewers` ([`inbox`]), the
+/// reviewer's inbox the proposal commands write beside `kg_proposals`; no
+/// worker frame or change operation names it either.
 pub const SCHEMA_VERSION: u32 = 8;
 /// The query profile [`profile`] admits and whose symbols [`symbol`] maps.
 pub const PROFILE: &str = "KG-Cypher/1";

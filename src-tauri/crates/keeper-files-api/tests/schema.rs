@@ -415,17 +415,19 @@ fn review_tables_and_exact_scopes() {
         );
     }
 
+    // The review tables arrive at schema 14; later versions (15's facts, 16's graph reviewer
+    // inbox) only add, so this pins the review tables' version, not the contract's head.
     let schema_versions = manifest["schemaVersions"]
         .as_array()
         .expect("manifest.schemaVersions");
-    let last = schema_versions
-        .last()
-        .expect("manifest.schemaVersions non-empty");
-    assert_eq!(last["version"].as_u64(), Some(15), "last schema version");
+    let review = schema_versions
+        .iter()
+        .find(|entry| entry["through"].as_str() == Some("0014_files_review"))
+        .expect("schema version through 0014_files_review");
     assert_eq!(
-        last["through"].as_str(),
-        Some("0015_files_facts"),
-        "last schema through"
+        review["version"].as_u64(),
+        Some(14),
+        "review schema version"
     );
 }
 

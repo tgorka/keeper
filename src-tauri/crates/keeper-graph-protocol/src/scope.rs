@@ -6,6 +6,7 @@
 //! | `kg_events`, `kg_event_ops`, `kg_head`, `kg_reviews` (the ledger) | `kg_history` | the database's (domain's) name |
 //! | `kg_receipts` | `kg_client` | [`client_scope`] of the requesting actor and client |
 //! | `kg_proposals` | `kg_proposal` | the proposer's actor id: a replica subscribes to its own actor's only |
+//! | `kg_proposal_reviewers` | `kg_reviewer` | the reviewer's actor id (schema 16): granted to a person for itself only, never to an agent |
 //!
 //! The state and the ledger were one variable, `kg_graph`, through schema
 //! version 8; version 9 (story 115.6) puts the ledger under `kg_history`, so a
@@ -13,9 +14,12 @@
 //! `kg_head` names the event it points at, and a reference never crosses a
 //! scope boundary, so the head is the ledger's. No other variable reaches
 //! these tables. An enumerated reviewer reads a proposal through an
-//! authorised remote query, never through `kg_proposal`. Bindings, contexts,
-//! session sources, authority epochs and reference indexes are the server's
-//! own tables and have no scope at all.
+//! authorised remote query, never through `kg_proposal`; the reviewer's
+//! inbox rows (ids, status and counts, never the change) are theirs under
+//! `kg_reviewer`, and the list of what awaits them is the authorised read
+//! [`crate::wire::PROPOSALS`]. Bindings, contexts, session sources,
+//! authority epochs and reference indexes are the server's own tables and
+//! have no scope at all.
 
 /// The `kg_graph` scope variable: the graph's state.
 pub const GRAPH_VARIABLE: &str = "kg_graph";
@@ -26,6 +30,8 @@ pub const CLIENT_VARIABLE: &str = "kg_client";
 
 /// The `kg_proposal` scope variable.
 pub const PROPOSAL_VARIABLE: &str = "kg_proposal";
+/// The `kg_reviewer` scope variable (schema 16): a reviewer's actor id.
+pub const REVIEWER_VARIABLE: &str = "kg_reviewer";
 
 /// Every table whose scope value is the domain's name, in bootstrap order:
 /// [`HISTORY_TABLES`] and [`STATE_TABLES`] together.
@@ -56,6 +62,9 @@ pub const STATE_TABLES: [&str; 6] = [
 pub const RECEIPT_TABLE: &str = "kg_receipts";
 /// The table scoped by `kg_proposal`.
 pub const PROPOSAL_TABLE: &str = "kg_proposals";
+/// The table scoped by `kg_reviewer` (schema 16): one row per enumerated
+/// reviewer of one proposal revision ([`crate::inbox`]).
+pub const REVIEWER_TABLE: &str = "kg_proposal_reviewers";
 
 /// The `kg_client` value of one actor's client:
 /// `<a>:<actor_id><c>:<client_id>`, `a` and `c` the UTF-8 byte lengths of
