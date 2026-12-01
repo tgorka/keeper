@@ -1498,7 +1498,7 @@ async fn ac6_holds_no_credential() {
         .env("OTHER_API_KEY", "k-secret")
         // Names no list of credential words would match.
         .env("DATABASE_URL", "postgres://u:db-secret@h/db")
-        .env("GH_PAT", "pat-secret")
+        .env("GH_PAT", "pat-value")
         .env("KEEPER_HQ_KEY", "hq-secret");
     let door = McpDoor::start_with(cmd, Mode::Discover).await;
     let _ = door.tools().await;
@@ -1509,7 +1509,7 @@ async fn ac6_holds_no_credential() {
         "t-secret",
         "k-secret",
         "db-secret",
-        "pat-secret",
+        "pat-value",
         "hq-secret",
     ] {
         assert!(
