@@ -1101,16 +1101,26 @@ fn applied(lifecycle: &Lifecycle, answer: Result<Applied, GraphClientError>) -> 
         "ok": true,
         "request_id": applied.prepared.request().request_id,
         "descriptor": applied.prepared.key().descriptor(),
-        "outcome": match &applied.outcome {
-            Ok(o) => {
-                let mut v = outcome(o);
-                v["code"] = json!(o.code(applied.prepared.key()));
-                v
-            }
-            Err(e) => fail("pending", &e.to_string()),
-        },
+        "outcome": outcome_answer(
+            applied.outcome.as_ref().map(|o| (o, o.code(applied.prepared.key()))),
+        ),
         "fenced": fenced,
     })
+}
+
+/// A command answer's `outcome`: the outcome with its stable `code`, or,
+/// when keeper could not read the outcome, `pending` with why.
+pub(crate) fn outcome_answer(
+    answer: Result<(&GraphOutcome, Option<&str>), &GraphClientError>,
+) -> Value {
+    match answer {
+        Ok((o, code)) => {
+            let mut v = outcome(o);
+            v["code"] = json!(code);
+            v
+        }
+        Err(e) => fail("pending", &e.to_string()),
+    }
 }
 
 /// Run `call` on a blocking thread once the replica's first round is

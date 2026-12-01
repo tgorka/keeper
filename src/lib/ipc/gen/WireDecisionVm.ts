@@ -3,8 +3,14 @@
 /**
  * What a decision in the list came to.
  */
-export type WireDecisionVm = { ok: boolean, 
+export type WireDecisionVm = { 
 /**
- * keeper's sentence when keeper-hq refused the decision.
+ * `false`: keeper-hq refused the decision, or it never reached
+ * keeper-hq; nothing was applied.
+ */
+ok: boolean, 
+/**
+ * keeper's sentence: why it was refused, or, with `ok`, that keeper-hq
+ * has not answered yet and the decision may still land.
  */
 sentence: string | null, };

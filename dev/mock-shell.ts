@@ -10384,11 +10384,23 @@ let wireProposals: WireProposalsVm = {
             approvable: false,
           }),
           wireEntry("01J00000000000000000000004", {
+            // As `wire_list` renders a body edit: the content named by its
+            // owner node's title, then the owner node; fields by name.
             operations: [
               {
                 kind: "update_content",
-                names: [{ id: "01J0000000000000000000000B", title: "Long note" }],
-                values: [{ field: "body", old: null, new: JSON.stringify("x".repeat(32_768)) }],
+                names: [
+                  { id: "01J0000000000000000000000B", title: "content of Long note" },
+                  { id: "01J0000000000000000000000D", title: "Long note" },
+                ],
+                values: [
+                  {
+                    field: "body",
+                    old: null,
+                    new: JSON.stringify({ inline_text: "x".repeat(32_768) }),
+                  },
+                  { field: "expected_revision", old: null, new: JSON.stringify("3") },
+                ],
               },
             ],
             counts: [{ kind: "update_content", count: 1 }],
@@ -10453,6 +10465,13 @@ const wireHandlers: Record<string, (payload: Record<string, unknown>) => unknown
   wire_proposal_decide: (payload): WireDecisionVm => {
     if (wireDecideParam === "refused") {
       return { ok: false, sentence: "the proposal moved or expired; nothing was applied" };
+    }
+    if (wireDecideParam === "pending") {
+      return {
+        ok: true,
+        sentence:
+          "keeper-hq has not answered yet: the decision may still land, and this list shows it when it does",
+      };
     }
     const id = String(payload.proposalId);
     const status = payload.decision === "approve" ? "approved" : "rejected";

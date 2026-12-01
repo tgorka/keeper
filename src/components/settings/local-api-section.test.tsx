@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   LocalApiSection,
   WIRE_EGRESS,
+  WIRE_GATED,
   WIRE_LIMITS,
   WIRE_LOCK_HELD,
   WIRE_PROPOSALS_EMPTY,
@@ -327,6 +328,60 @@ describe("LocalApiSection", () => {
     await waitFor(() => {
       expect(mockWireProposalDecide).toHaveBeenCalledWith("p1", "1", "reject");
     });
+  });
+
+  it.each([
+    ["approve", "approved"],
+    ["reject", "rejected"],
+  ] as const)("after %s the entry shows %s with nothing left to decide", async (decision, status) => {
+    await renderEnabledAndWaitForSubscription();
+    const open = makeProposal({ proposalId: "p1", status: "open", approvable: true });
+    emit({ entries: [open] });
+
+    const article = screen.getByRole("article", { name: "Proposal p1" });
+    const label = decision === "approve" ? "Approve" : "Reject";
+    fireEvent.click(within(article).getByRole("button", { name: label }));
+    await waitFor(() => {
+      expect(mockWireProposalDecide).toHaveBeenCalledWith("p1", "1", decision);
+    });
+    emit({ entries: [{ ...open, status, approvable: false }] });
+
+    const after = screen.getByRole("article", { name: "Proposal p1" });
+    expect(within(after).getByText(status)).toBeTruthy();
+    await waitFor(() => {
+      expect(isDisabled(within(after).getByRole("button", { name: "Approve" }))).toBe(true);
+      expect(isDisabled(within(after).getByRole("button", { name: "Reject" }))).toBe(true);
+    });
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("says a decision keeper-hq has not answered yet may still land, never that it was refused", async () => {
+    const pending = "keeper-hq has not answered yet: the decision may still land";
+    mockWireProposalDecide.mockResolvedValueOnce({ ok: true, sentence: pending });
+    await renderEnabledAndWaitForSubscription();
+    emit({ entries: [makeProposal({ proposalId: "p1" })] });
+
+    const article = screen.getByRole("article", { name: "Proposal p1" });
+    fireEvent.click(within(article).getByRole("button", { name: "Approve" }));
+
+    const note = await within(article).findByRole("status");
+    expect(note.textContent).toBe(pending);
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("marks a change sent under apply and kept as a proposal, and only that one", async () => {
+    await renderEnabledAndWaitForSubscription();
+    emit({
+      entries: [
+        makeProposal({ proposalId: "p-gated", gated: true }),
+        makeProposal({ proposalId: "p-plain", gated: false }),
+      ],
+    });
+
+    const gated = screen.getByRole("article", { name: "Proposal p-gated" });
+    const plain = screen.getByRole("article", { name: "Proposal p-plain" });
+    expect(within(gated).getByText(WIRE_GATED)).toBeTruthy();
+    expect(within(plain).queryByText(WIRE_GATED)).toBeNull();
   });
 
   it("disables Approve and keeps Reject enabled for an expired proposal", async () => {

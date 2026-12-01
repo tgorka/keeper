@@ -1,14 +1,15 @@
 //! Builds the Settings view of graph proposals submitted through keeper's local
-//! wire socket (story 123.4, DR-12: what the person approves is what is rendered)
-//! and constructs the input payload for deciding a rendered proposal.
+//! wire socket (story 123.4, DR-12: what the person approves is what is rendered),
+//! constructs the input payload for deciding a rendered proposal, and reads
+//! keeper-hq's answer to that decision.
 
 use std::collections::HashMap;
 
 use keeper_graph_api::{
-    WireKindCountVm, WireNameVm, WireOperationVm, WireProposalStatus, WireProposalVm,
-    WireProposalsVm, WireValueVm,
+    WireDecisionVm, WireKindCountVm, WireNameVm, WireOperationVm, WireProposalStatus,
+    WireProposalVm, WireProposalsVm, WireValueVm,
 };
-use keeper_runtime_api::DomainRef;
+use keeper_runtime_api::{DomainRef, Reply};
 use serde_json::{json, Map, Value};
 
 use crate::client::GraphClient;
@@ -30,6 +31,63 @@ const NAME_FIELDS: &[&str] = &[
 enum EntityKind {
     Node,
     Edge,
+    Content,
+}
+
+/// keeper-hq refused the decision; nothing was applied.
+pub const DECISION_REFUSED: &str =
+    "keeper-hq refused it: the proposal moved or expired; nothing was applied";
+/// keeper-hq has not answered the decision yet; it may still land.
+pub const DECISION_PENDING: &str =
+    "keeper-hq has not answered yet: the decision may still land, and this list shows it when it does";
+/// The decision never reached keeper-hq.
+pub const DECISION_UNREACHED: &str =
+    "keeper could not reach the agents server; nothing was applied";
+
+/// keeper-hq's answer to a decision (`graph.decide` through keeper's own
+/// dispatcher), as the list shows it. `accepted` and `proposed` are done; an
+/// outcome keeper does not know yet (`pending`, `pending_visibility`, or the
+/// outcome read that failed) is sent and not refused, since it may still
+/// land; every other answer is keeper-hq's refusal, `proposal_stale`
+/// included.
+#[must_use]
+pub fn decision_vm(answer: &Reply) -> WireDecisionVm {
+    let Ok(document) = answer else {
+        return WireDecisionVm {
+            ok: false,
+            sentence: Some(DECISION_UNREACHED.to_owned()),
+        };
+    };
+    let outcome = document.get("outcome");
+    let kind = outcome
+        .and_then(|o| o.get("outcome"))
+        .and_then(Value::as_str);
+    // A refusal keeper cannot classify is still rendered `pending` with its
+    // code (`idempotency_mismatch`, `unsupported_version`, …): a code is a
+    // refusal.
+    let coded = outcome
+        .and_then(|o| o.get("code"))
+        .is_some_and(|code| !code.is_null());
+    let unanswered =
+        outcome.and_then(|o| o.get("error")).and_then(Value::as_str) == Some("pending");
+    match kind {
+        Some("accepted" | "proposed") => WireDecisionVm {
+            ok: true,
+            sentence: None,
+        },
+        Some("pending" | "pending_visibility") if !coded => WireDecisionVm {
+            ok: true,
+            sentence: Some(DECISION_PENDING.to_owned()),
+        },
+        None if unanswered => WireDecisionVm {
+            ok: true,
+            sentence: Some(DECISION_PENDING.to_owned()),
+        },
+        _ => WireDecisionVm {
+            ok: false,
+            sentence: Some(DECISION_REFUSED.to_owned()),
+        },
+    }
 }
 
 /// Derives the displayed proposal status from a stored [`ProposalRow`] and the
@@ -275,10 +333,11 @@ fn extract_names(
         let Some(id) = obj.get(field).and_then(Value::as_str) else {
             continue;
         };
-        let entity = if field == "id" && is_edge_id_op(kind) {
-            EntityKind::Edge
-        } else {
-            EntityKind::Node
+        let entity = match kind {
+            _ if field != "id" => EntityKind::Node,
+            "update_content" => EntityKind::Content,
+            _ if is_edge_id_op(kind) => EntityKind::Edge,
+            _ => EntityKind::Node,
         };
         names.push(resolve_name(id, entity, created, client, node_cache));
     }
@@ -376,11 +435,9 @@ fn resolve_name(
         Some(created_title.clone())
     } else {
         match entity {
-            EntityKind::Node => lookup_node(client, node_cache, id)
-                .and_then(|view| view.image.get("title"))
-                .and_then(Value::as_str)
-                .map(str::to_owned),
+            EntityKind::Node => node_title(client, node_cache, id),
             EntityKind::Edge => lookup_edge_title(client, id),
+            EntityKind::Content => lookup_content_title(client, created, node_cache, id),
         }
     };
 
@@ -388,6 +445,35 @@ fn resolve_name(
         id: id.to_owned(),
         title,
     }
+}
+
+fn node_title(
+    client: &GraphClient,
+    node_cache: &mut HashMap<String, Option<NodeView>>,
+    id: &str,
+) -> Option<String> {
+    lookup_node(client, node_cache, id)
+        .and_then(|view| view.image.get("title"))
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+}
+
+/// A content has no title of its own: it is named by its owner node's, read
+/// from the content's row (an id that is not a content stays unresolved, and
+/// approve stays disabled).
+fn lookup_content_title(
+    client: &GraphClient,
+    created: &HashMap<String, String>,
+    node_cache: &mut HashMap<String, Option<NodeView>>,
+    id: &str,
+) -> Option<String> {
+    let content = client.get_content(id, true).ok()??;
+    let owner = content.get("owner_node_id").and_then(Value::as_str)?;
+    let title = match created.get(owner) {
+        Some(title) => title.clone(),
+        None => node_title(client, node_cache, owner)?,
+    };
+    Some(format!("content of {title}"))
 }
 
 fn lookup_node<'a>(

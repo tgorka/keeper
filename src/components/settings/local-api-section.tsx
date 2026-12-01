@@ -60,7 +60,7 @@ export const WIRE_PROPOSALS_TITLE = "Proposals made through the socket";
 export const WIRE_PROPOSALS_EMPTY = "No proposal is waiting.";
 export const WIRE_UNRESOLVED = "unresolved";
 export const WIRE_GATED =
-  "Changes the graph's guidance or vocabulary; sent as a change, kept as a proposal.";
+  "Sent under apply and kept as a proposal: it changes the graph's guidance or vocabulary, or names something this device does not hold.";
 
 const WRITE_MODES = ["refuse", "propose", "apply"] as const;
 const VALUE_PREVIEW_LIMIT = 512;
@@ -171,6 +171,7 @@ function OperationItem({ operation }: { operation: WireOperationVm }) {
 function ProposalCard({ proposal }: { proposal: WireProposalVm }) {
   const [deciding, setDeciding] = useState<"approve" | "reject" | null>(null);
   const [decisionError, setDecisionError] = useState<string | null>(null);
+  const [decisionNote, setDecisionNote] = useState<string | null>(null);
 
   const canApprove = proposal.approvable && proposal.status === "open";
   const canReject = proposal.status === "open" || proposal.status === "expired";
@@ -183,10 +184,13 @@ function ProposalCard({ proposal }: { proposal: WireProposalVm }) {
   async function decide(decision: "approve" | "reject") {
     setDeciding(decision);
     setDecisionError(null);
+    setDecisionNote(null);
     try {
       const result = await wireProposalDecide(proposal.proposalId, proposal.revision, decision);
       if (!result.ok) {
         setDecisionError(result.sentence ?? "Decision could not be applied.");
+      } else if (result.sentence !== null) {
+        setDecisionNote(result.sentence);
       }
     } catch (err: unknown) {
       setDecisionError(errorMessage(err));
@@ -257,6 +261,11 @@ function ProposalCard({ proposal }: { proposal: WireProposalVm }) {
       {decisionError !== null ? (
         <p role="alert" className="text-sm text-destructive">
           {decisionError}
+        </p>
+      ) : null}
+      {decisionNote !== null ? (
+        <p role="status" className="text-sm text-muted-foreground">
+          {decisionNote}
         </p>
       ) : null}
     </article>

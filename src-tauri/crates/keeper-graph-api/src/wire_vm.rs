@@ -139,7 +139,10 @@ pub struct WireSettingsVm {
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct WireDecisionVm {
+    /// `false`: keeper-hq refused the decision, or it never reached
+    /// keeper-hq; nothing was applied.
     pub ok: bool,
-    /// keeper's sentence when keeper-hq refused the decision.
+    /// keeper's sentence: why it was refused, or, with `ok`, that keeper-hq
+    /// has not answered yet and the decision may still land.
     pub sentence: Option<String>,
 }

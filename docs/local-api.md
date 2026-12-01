@@ -104,7 +104,9 @@ The dispatcher enforces these rules on every request arriving over the local soc
   re-checked at every call. Any other domain returns `NOT_FOUND` with identical bytes.
 - Each device is capped at 20 open wire-made proposals, 4 MiB of open changes, and 10 writes a
   minute.
-- Wire-made proposals are recorded locally in `<data dir>/wire/proposals.jsonl`.
+- Wire-made proposals are recorded locally in `<data dir>/wire/proposals.jsonl`. Settings lists
+  them; a decision keeper-hq refused (`proposal_stale` included) says nothing was applied, and one
+  it has not answered yet says it may still land.
 - Each call writes one log line recording operation, class, door, and outcome, with no input or
   output.
 - `wire.enabled`, `wire.domains`, and `wire.writes` are `SessionState`. No file can set them, and
