@@ -112,6 +112,10 @@ pub const OPEN_UNKNOWN_SENTENCE: &str = "This file was deleted on another device
 /// A folder deleted on another device that stays here because what is left
 /// in it is only what keeper does not send.
 pub const KEPT_LOCALLY_SENTENCE: &str = "This folder was deleted on another device. It is kept on this disk only, because it holds only files keeper does not send (kept locally: holds only excluded files).";
+/// A folder this device knows as one deleted on another device, empty here
+/// (or holding only the system's own files), that write-back does not make
+/// again.
+pub const HELD_DELETED_SENTENCE: &str = "This folder was deleted on another device. It stays on this disk, holding nothing keeper sends, and is not made again on the drive. Put a file in it to send it again, or delete it here.";
 
 /// What is wrong with one path of a folder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ts_rs::TS)]
@@ -129,6 +133,7 @@ pub enum WriteBackProblem {
     Unlistable,
     OpenUnknown,
     KeptLocally,
+    HeldDeleted,
 }
 
 impl WriteBackProblem {
@@ -147,6 +152,7 @@ impl WriteBackProblem {
             Self::Unlistable => UNLISTABLE_SENTENCE,
             Self::OpenUnknown => OPEN_UNKNOWN_SENTENCE,
             Self::KeptLocally => KEPT_LOCALLY_SENTENCE,
+            Self::HeldDeleted => HELD_DELETED_SENTENCE,
         }
     }
 }
@@ -2527,7 +2533,7 @@ impl Files {
         tree: &Tree,
         disk: &Disk,
     ) -> Result<HashSet<FolderId>, FilesError> {
-        let mut records = self.local.folder_ids(drive)?;
+        let mut records = self.local.folder_ids(drive, disk.dev)?;
         let mut live: HashMap<FolderId, &str> = HashMap::new();
         let mut set = Vec::new();
         for rel in &disk.dirs {
@@ -2564,7 +2570,8 @@ impl Files {
                 deleted.insert(*id);
             }
         }
-        self.local.update_folder_ids(drive, &set, &forget)?;
+        self.local
+            .update_folder_ids(drive, disk.dev, &set, &forget)?;
         Ok(deleted)
     }
 
@@ -2725,13 +2732,19 @@ impl Files {
                     if let (false, Some(id)) = (recorded, id) {
                         let set: Vec<(String, FolderId)> =
                             place.into_iter().map(|entry| (entry, id)).collect();
-                        self.local.update_folder_ids(&drive, &set, &[])?;
+                        self.local.update_folder_ids(&drive, disk.dev, &set, &[])?;
                         held.insert(id);
                     }
-                    if left.kept {
-                        report
-                            .problems
-                            .push(WriteBackProblemVm::new(rel, WriteBackProblem::KeptLocally));
+                    // Never silent: a folder held back is named, also when
+                    // it holds nothing at all (a new folder of the person's
+                    // could be on a deleted one's reused inode).
+                    let line = if left.kept {
+                        Some(WriteBackProblem::KeptLocally)
+                    } else {
+                        recorded.then_some(WriteBackProblem::HeldDeleted)
+                    };
+                    if let Some(line) = line {
+                        report.problems.push(WriteBackProblemVm::new(rel, line));
                     }
                     bare.push(key);
                     continue;

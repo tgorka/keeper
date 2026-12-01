@@ -455,10 +455,19 @@ impl LocalStore {
     /// keeps them wherever it is moved, so a folder the drive deleted is
     /// known as that folder here, and a new one under its name is not.
     ///
+    /// A folder on the bound folder's own volume is stored as on "the bound
+    /// folder's device", never by that device's number, and read back on
+    /// `root_dev`, the device the bound folder has now: a volume attached
+    /// again under another device number keeps its folders' records.
+    ///
     /// # Errors
     ///
     /// Returns [`FilesError::Storage`] on SQLite failure.
-    pub fn folder_ids(&self, drive: &str) -> Result<HashMap<String, FolderId>, FilesError> {
+    pub fn folder_ids(
+        &self,
+        drive: &str,
+        root_dev: u64,
+    ) -> Result<HashMap<String, FolderId>, FilesError> {
         let prefix = self.folder_id_key(drive, "");
         let conn = self.conn();
         let mut statement = conn
@@ -478,33 +487,17 @@ impl LocalStore {
             else {
                 continue;
             };
-            if let Some(id) = parse_folder_id(&value) {
+            if let Some(id) = parse_folder_id(&value, root_dev) {
                 found.insert(entry.to_owned(), id);
             }
         }
         Ok(found)
     }
 
-    /// The one record of [`Self::folder_ids`] for `entry_id`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`FilesError::Storage`] on SQLite failure.
-    pub fn folder_id(&self, drive: &str, entry_id: &str) -> Result<Option<FolderId>, FilesError> {
-        let conn = self.conn();
-        let value: Option<String> = conn
-            .query_row(
-                "SELECT value FROM meta WHERE key = ?1",
-                params![self.folder_id_key(drive, entry_id)],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(db_err)?;
-        Ok(value.as_deref().and_then(parse_folder_id))
-    }
-
     /// Record each (`entry`, `id`) of `set` as one of [`Self::folder_ids`]
-    /// and forget each entry of `forget`, in one transaction.
+    /// — an `id` on `root_dev`, the bound folder's device now, as on the
+    /// bound folder's device — and forget each entry of `forget`, in one
+    /// transaction.
     ///
     /// # Errors
     ///
@@ -512,6 +505,7 @@ impl LocalStore {
     pub fn update_folder_ids(
         &self,
         drive: &str,
+        root_dev: u64,
         set: &[(String, FolderId)],
         forget: &[String],
     ) -> Result<(), FilesError> {
@@ -520,10 +514,13 @@ impl LocalStore {
         }
         let conn = self.conn();
         let tx = conn.unchecked_transaction().map_err(db_err)?;
-        for (entry, (dev, ino)) in set {
+        for (entry, id) in set {
             tx.execute(
                 "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
-                params![self.folder_id_key(drive, entry), format!("{dev}:{ino}")],
+                params![
+                    self.folder_id_key(drive, entry),
+                    folder_id_value(*id, root_dev)
+                ],
             )
             .map_err(db_err)?;
         }
@@ -1224,10 +1221,29 @@ impl LocalStore {
     }
 }
 
-/// A [`FolderId`] as [`LocalStore::update_folder_ids`] writes it.
-fn parse_folder_id(value: &str) -> Option<FolderId> {
+/// What stands for "the bound folder's device" in a stored [`FolderId`].
+const ROOT_DEV: &str = "root";
+
+/// `id` as [`LocalStore::update_folder_ids`] writes it: a folder on
+/// `root_dev` (the bound folder's device) by its inode alone, any other
+/// (a volume mounted inside the folder) by its device and inode.
+fn folder_id_value((dev, ino): FolderId, root_dev: u64) -> String {
+    if dev == root_dev {
+        format!("{ROOT_DEV}:{ino}")
+    } else {
+        format!("{dev}:{ino}")
+    }
+}
+
+/// A [`FolderId`] as [`folder_id_value`] wrote it, read on `root_dev`.
+fn parse_folder_id(value: &str, root_dev: u64) -> Option<FolderId> {
     let (dev, ino) = value.split_once(':')?;
-    Some((dev.parse().ok()?, ino.parse().ok()?))
+    let dev = if dev == ROOT_DEV {
+        root_dev
+    } else {
+        dev.parse().ok()?
+    };
+    Some((dev, ino.parse().ok()?))
 }
 
 fn db_err(e: rusqlite::Error) -> FilesError {
@@ -1527,5 +1543,35 @@ mod tests {
                 .synced_at_ms,
             Some(5_000)
         );
+    }
+
+    /// N1 (119.3): a folder on the bound folder's device is recorded
+    /// relative to it, so the volume coming back under another device
+    /// number keeps the record; a folder on a volume mounted inside keeps
+    /// its own device.
+    #[test]
+    fn folder_ids_follow_the_bound_folders_device() {
+        let dir = TempDir::new().expect("local store");
+        let store = LocalStore::open(&dir.path().join("local.sqlite"), "https://srv.example", "d")
+            .expect("local store");
+        let set = vec![("sub".to_owned(), (7, 42)), ("mnt".to_owned(), (5, 9))];
+        store
+            .update_folder_ids("docs", 7, &set, &[])
+            .expect("record");
+        let after = store.folder_ids("docs", 8).expect("read");
+        assert_eq!(
+            after.get("sub"),
+            Some(&(8, 42)),
+            "on the bound folder's device now"
+        );
+        assert_eq!(
+            after.get("mnt"),
+            Some(&(5, 9)),
+            "a sub-mount keeps its device"
+        );
+        store
+            .update_folder_ids("docs", 8, &[], &["sub".to_owned()])
+            .expect("forget");
+        assert_eq!(store.folder_ids("docs", 8).expect("read").len(), 1);
     }
 }

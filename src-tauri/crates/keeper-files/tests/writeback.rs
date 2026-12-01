@@ -4081,3 +4081,125 @@ fn s1193_r3_a_new_folder_inside_a_kept_folder_ends_its_hold() {
         "the excluded file stays"
     );
 }
+
+// ---------------------------------------------------------------------------
+// 119.3 fix round 6: a folder's record keeps its device relative to the bound
+// folder's (N1); a folder held back is always named on the card (N2).
+// ---------------------------------------------------------------------------
+
+/// `dev`'s folder records as a pass wrote them while its folder's volume
+/// had another device number: a disk attached again under another unit
+/// comes back with another `st_dev`, and the folder stays bound (its
+/// marker identity holds no device). How many records there were.
+fn records_from_another_device_number(dev: &Device) -> usize {
+    use std::os::unix::fs::MetadataExt as _;
+    let store = dev.files.local_store();
+    let root = fs::metadata(dev.folder.path()).expect("folder").dev();
+    let then = root + 1;
+    let set: Vec<(String, (u64, u64))> = store
+        .folder_ids(DRIVE, root)
+        .expect("ids")
+        .into_iter()
+        .map(|(entry, (d, ino))| (entry, (if d == root { then } else { d }, ino)))
+        .collect();
+    store
+        .update_folder_ids(DRIVE, then, &set, &[])
+        .expect("records of then");
+    set.len()
+}
+
+/// N1: the folder b keeps for an excluded file is still what a's delete
+/// left after b's volume comes back under another device number: it is not
+/// made again, and it is still named.
+#[test]
+fn s1193_n1_a_kept_folder_outlives_a_new_device_number() {
+    let (world, p, _a, _wb_a, b, mut wb_b) = kept_locally();
+    assert!(records_from_another_device_number(&b) > 0, "b has records");
+    let _ = settle(&b, &mut wb_b);
+    let reports = settle(&b, &mut wb_b);
+    assert!(
+        live_folders(&world, &p, "sub").is_empty(),
+        "a's delete of sub undone by a new device number"
+    );
+    assert!(
+        problems(&reports, DRIVE)
+            .contains(&("notes/p/sub".to_owned(), WriteBackProblem::KeptLocally)),
+        "still named: {:?}",
+        problems(&reports, DRIVE)
+    );
+}
+
+/// N1: the folder b holds empty after freeing its file stays deleted when
+/// b's volume came back under another device number while a deleted it.
+#[test]
+fn s1193_n1_a_freed_folder_outlives_a_new_device_number() {
+    let (world, notes) = freed_then_deleted_elsewhere(|b, wb_b| {
+        let _ = settle(b, wb_b);
+        b.files
+            .dehydrate(&at("notes/sub/d.md"))
+            .expect("b frees d.md");
+        let _ = settle(b, wb_b);
+        assert!(records_from_another_device_number(b) > 0, "b has records");
+    });
+    assert!(
+        live_folders(&world, &notes, "sub").is_empty(),
+        "a's delete undone by a new device number"
+    );
+}
+
+/// N2: b's person removes the kept folder and makes a new, empty one
+/// elsewhere on its reused inode (injected: the record of the deleted
+/// entry is given the new folder's identity). The new folder is held while
+/// it holds nothing sent, but never silently: the card names it. Once the
+/// person puts a file in it, it and the file reach the drive and the line
+/// goes.
+#[test]
+fn s1193_n2_a_held_folder_on_a_reused_inode_is_named_until_it_is_sent() {
+    use std::os::unix::fs::MetadataExt as _;
+    let (world, _p, _a, _wb_a, b, mut wb_b) = kept_locally();
+    let store = b.files.local_store();
+    let root = fs::metadata(b.folder.path()).expect("folder").dev();
+    let old = fs::metadata(b.path("notes/p/sub")).expect("sub");
+    let entry = store
+        .folder_ids(DRIVE, root)
+        .expect("ids")
+        .into_iter()
+        .find(|(_, id)| *id == (old.dev(), old.ino()))
+        .map(|(entry, _)| entry)
+        .expect("a record of the kept sub");
+    fs::remove_dir_all(b.path("notes/p/sub")).expect("rm");
+    fs::create_dir(b.path("notes/brandnew")).expect("mkdir");
+    let new = fs::metadata(b.path("notes/brandnew")).expect("new");
+    store
+        .update_folder_ids(DRIVE, root, &[(entry, (new.dev(), new.ino()))], &[])
+        .expect("reuse");
+    let _ = settle(&b, &mut wb_b);
+    let reports = settle(&b, &mut wb_b);
+    assert!(
+        b.path("notes/brandnew").is_dir(),
+        "the person's folder stays"
+    );
+    assert!(
+        problems(&reports, DRIVE)
+            .contains(&("notes/brandnew".to_owned(), WriteBackProblem::HeldDeleted)),
+        "a held folder is named: {:?}",
+        problems(&reports, DRIVE)
+    );
+    fs::write(b.path("notes/brandnew/x.md"), b"x").expect("x");
+    let _ = settle(&b, &mut wb_b);
+    let reports = settle(&b, &mut wb_b);
+    let sent = live_named(&world, "brandnew");
+    assert_eq!(sent.len(), 1, "the folder is sent once it holds a file");
+    assert_eq!(
+        live_folders(&world, &sent[0].id, "x.md").len(),
+        1,
+        "and its file"
+    );
+    assert!(
+        !problems(&reports, DRIVE)
+            .iter()
+            .any(|(_, problem)| *problem == WriteBackProblem::HeldDeleted),
+        "the line goes: {:?}",
+        problems(&reports, DRIVE)
+    );
+}

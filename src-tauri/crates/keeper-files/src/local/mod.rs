@@ -1200,13 +1200,18 @@ impl Files {
     /// Record the folders from `dir` — the place of the folder entry
     /// `parent_id` in `drive`'s folder — up to the drive's top, each as the
     /// entry it is, by device and inode (119.3): keeper made them, or keeps
-    /// them, as those folders.
+    /// them, as those folders. The device is kept relative to the bound
+    /// folder's (`LocalStore::update_folder_ids`), so nothing is recorded
+    /// while the bound folder cannot be opened.
     pub(crate) fn record_folders(
         &self,
         drive: &str,
         parent_id: &str,
         dir: &Path,
     ) -> Result<(), FilesError> {
+        let Some(root_dev) = self.root_dev(drive)? else {
+            return Ok(());
+        };
         let mut set = Vec::new();
         let mut id = parent_id.to_owned();
         let mut at = Some(dir);
@@ -1224,7 +1229,20 @@ impl Files {
             id = entry.parent_id;
             at = path.parent();
         }
-        self.local.update_folder_ids(drive, &set, &[])
+        self.local.update_folder_ids(drive, root_dev, &set, &[])
+    }
+
+    /// The device `drive`'s bound folder is on now, read through the folder
+    /// as a pass's walk reads it; `None` when it has no folder or the folder
+    /// does not open.
+    fn root_dev(&self, drive: &str) -> Result<Option<u64>, FilesError> {
+        Ok(self
+            .local
+            .folder_binding(drive)?
+            .folder
+            .and_then(|folder| DirHandle::open(&folder).ok())
+            .and_then(|dir| dir.id().ok())
+            .map(|(dev, _)| dev))
     }
 
     /// A release pass over every drive with a folder, asked by `trigger`:
