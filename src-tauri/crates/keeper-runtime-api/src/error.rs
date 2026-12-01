@@ -44,6 +44,10 @@ pub struct OpError {
     pub detail: String,
     /// Whether the same call may succeed later.
     pub retryable: bool,
+    /// The module's structured detail, for an in-process caller: an object
+    /// whose fields its command line prints beside the code and the
+    /// sentence (story 123.7). Like `detail`, never sent over the wire (m1).
+    pub data: Option<serde_json::Value>,
 }
 
 impl OpError {
@@ -57,6 +61,7 @@ impl OpError {
                 code,
                 ErrorCode::Unavailable | ErrorCode::DeadlineExceeded | ErrorCode::ResourceExhausted
             ),
+            data: None,
         }
     }
 
@@ -69,6 +74,13 @@ impl OpError {
     #[must_use]
     pub fn retryable(mut self, retryable: bool) -> Self {
         self.retryable = retryable;
+        self
+    }
+
+    /// The error with the module's structured detail (an object).
+    #[must_use]
+    pub fn with_data(mut self, data: serde_json::Value) -> Self {
+        self.data = Some(data);
         self
     }
 }

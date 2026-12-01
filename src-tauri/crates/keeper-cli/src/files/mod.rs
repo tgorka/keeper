@@ -940,7 +940,8 @@ pub(crate) fn fixed(args: &[OsString], printer: &Printer) -> Option<u8> {
 }
 
 /// The module's answer as 116.4's verbs printed it: `ok`, and an error as
-/// its code and sentence.
+/// its code and sentence beside its structured fields (`detail`, …), as the
+/// hand-written verbs printed them.
 pub(crate) fn shaped(reply: Result<Value, OpError>) -> Value {
     match reply {
         Ok(Value::Object(mut map)) => {
@@ -948,7 +949,15 @@ pub(crate) fn shaped(reply: Result<Value, OpError>) -> Value {
             Value::Object(map)
         }
         Ok(other) => json!({"ok": true, "answer": other}),
-        Err(error) => failure(&error.reason, &error.detail),
+        Err(error) => {
+            let mut answer = failure(&error.reason, &error.detail);
+            if let (Some(Value::Object(data)), Some(map)) = (error.data, answer.as_object_mut()) {
+                for (key, value) in data {
+                    map.entry(key).or_insert(value);
+                }
+            }
+            answer
+        }
     }
 }
 

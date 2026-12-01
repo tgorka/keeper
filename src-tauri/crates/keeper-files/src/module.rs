@@ -124,25 +124,35 @@ pub fn code_of(error: &FilesError) -> String {
     }
 }
 
+/// `error`'s structured detail, as 116.4's and 119.1's verbs printed it
+/// beside its code and sentence: a refusal's detail, a local refusal, a
+/// declined release.
+fn detail_of(error: &FilesError) -> Option<Value> {
+    match error {
+        FilesError::Refused {
+            detail: Some(detail),
+            ..
+        } => Some(detail.clone()),
+        FilesError::Local(refusal) => Some(json!(refusal)),
+        FilesError::Declined(declined) => Some(json!(declined)),
+        _ => None,
+    }
+}
+
 /// `error` as 116.4's verbs printed it: `ok: false`, its code, its sentence
 /// and, where it has one, its detail.
 #[must_use]
 pub fn failure_answer(error: &FilesError) -> Value {
     let mut answer = json!({"ok": false, "code": code_of(error), "error": error.to_string()});
-    match error {
-        FilesError::Refused {
-            detail: Some(detail),
-            ..
-        } => answer["detail"] = detail.clone(),
-        FilesError::Local(refusal) => answer["detail"] = json!(refusal),
-        FilesError::Declined(declined) => answer["detail"] = json!(declined),
-        _ => {}
+    if let Some(detail) = detail_of(error) {
+        answer["detail"] = detail;
     }
     answer
 }
 
 /// `error` as an operation's error: its reason is the code 116.4's verbs
-/// printed, its detail their sentence.
+/// printed, its detail their sentence, and its data their structured
+/// `detail`, so the command line prints the same JSON (123.7).
 #[must_use]
 pub fn op_error(error: &FilesError) -> OpError {
     let code = match error {
@@ -164,7 +174,11 @@ pub fn op_error(error: &FilesError) -> OpError {
         }
         FilesError::Row(_) | FilesError::Storage(_) | FilesError::Replica(_) => ErrorCode::Internal,
     };
-    OpError::new(code, code_of(error), error.to_string())
+    let op = OpError::new(code, code_of(error), error.to_string());
+    match detail_of(error) {
+        Some(detail) => op.with_data(json!({ "detail": detail })),
+        None => op,
+    }
 }
 
 /// A put's report as 116.4's verbs printed it.

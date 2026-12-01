@@ -1301,3 +1301,37 @@ fn the_answer_schemas_are_the_module_s_answers() {
     assert_eq!(proposed["outcome"], "proposed", "{proposed}");
     mirrors::<PutOrProposedAnswer>(&proposed);
 }
+
+/// 123.7 fix: a generated verb's failure prints what the hand-written verbs
+/// printed for the same error — its code, its sentence and its structured
+/// `detail` (a server refusal's detail, 119.1's local refusal and declined
+/// release) — byte for byte.
+#[test]
+fn a_generated_verb_s_failure_keeps_its_structured_detail() {
+    use keeper_files::FilesError;
+    use keeper_files_api::local::{Declined, LocalRefusal};
+    use keeper_files_api::refusal::Code;
+
+    let errors = [
+        FilesError::Refused {
+            code: Code::Forbidden,
+            detail: Some(json!({"grant": "viewer", "needed": "editor"})),
+        },
+        FilesError::Local(LocalRefusal::Modified {
+            path: "A/m.txt".to_owned(),
+        }),
+        FilesError::Declined(Declined::Manual),
+        FilesError::NotFound("A/none.txt".to_owned()),
+    ];
+    for error in &errors {
+        let generated = shaped(Err(keeper_files::module::op_error(error)));
+        assert_eq!(
+            generated,
+            keeper_files::module::failure_answer(error),
+            "{error}"
+        );
+    }
+    let refused = shaped(Err(keeper_files::module::op_error(&errors[0])));
+    assert_eq!(refused["detail"]["needed"], "editor", "{refused}");
+    assert_eq!(exit_code(&refused), 2, "{refused}");
+}
