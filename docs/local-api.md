@@ -82,6 +82,28 @@ A domain taken off the list keeps its graph rows until it is revoked: there is n
 cargo run --manifest-path src-tauri/Cargo.toml -p keeper-wire-api --example wire_probe -- --data-dir <dir> app.version
 ```
 
+## The command line, `keeper-cli`
+
+keeper ships `keeper-cli` inside the app: `/Applications/keeper.app/Contents/MacOS/keeper-cli` on a Mac. To put it on
+`PATH`, link it (`ln -s /Applications/keeper.app/Contents/MacOS/keeper-cli ~/.local/bin/keeper-cli`, or any directory
+on your `PATH`); a link follows the app across updates. On Linux it is the release's `keeper-cli-<target>` asset; check
+it with `sha256sum -c keeper-cli-<target>.sha256` before installing it.
+
+Its verbs are keeper's list: `keeper-cli <module> <verb>`, the flags from the operation's input (`--input <json | @file
+| ->` for anything nested), `--json`, `--deadline <seconds>`, and `--follow` for a stream. `keeper-cli describe [words…]`
+lists them.
+
+- With keeper running and the wire on, `keeper-cli` is its client over this socket, and offers what that keeper
+  lists. It carries no token: the socket is the authority. A `decide` verb answers `NOT_FOUND`: a proposal is
+  decided in Settings, or, with keeper quit, by a `keeper-cli` state of your own.
+- Otherwise, with no `--state`, it waits two seconds and answers "keeper is not running, or its wire is off". It
+  never opens keeper's own data.
+- With `--state <dir>`, a state directory of `keeper-cli`'s own, it runs in-process on it with the token from
+  `KEEPER_GRAPH_TOKEN`, issued for that state outside `keeper-cli` (never on the command line).
+
+Exit codes: `0` success (a proposal made too), `1` operational, `2` configuration or usage, `3` a prerequisite is
+missing (the wire off, the lock held, no listener and no state of its own), `4` it did not run.
+
 ## What a caller may do
 
 The dispatcher enforces these rules on every request arriving over the local socket (MA/AD-5):

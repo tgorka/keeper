@@ -46,7 +46,11 @@ keeper-files-api = { path = "../keeper-files-api" }
 # `jobs` (story 122.4): ls, show, submit, cancel through keeper-jobs.
 keeper-jobs = { path = "../keeper-jobs" }
 keeper-jobs-api = { path = "../keeper-jobs-api" }
-clap = { workspace = true }
+clap = { workspace = true, features = ["string"] }
+# The app's data directory, which a thin client dials (story 123.5).
+dirs = { workspace = true }
+# The generated grammar reads the listener's schemas (story 123.5).
+schemars = { workspace = true }
 serde_json = { workspace = true }
 serde = { workspace = true }
 tokio = { workspace = true, features = ["signal"] }
@@ -77,3 +81,5 @@ rmcp = { version = "~3.10", default-features = false, features = ["client", "tra
 jsonschema = { version = "0.33", default-features = false }
 tiktoken-rs = "0.12"
 futures-core = { workspace = true }
+# Story 123.5's test listener: a fixture stream over a real socket.
+futures-util = { workspace = true }

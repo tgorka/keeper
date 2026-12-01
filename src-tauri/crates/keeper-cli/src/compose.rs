@@ -56,6 +56,29 @@ pub fn build(
     Runtime::build(info(&domains), modules(config, domains))
 }
 
+/// The digest of the snapshot this binary embeds: what a listener of the
+/// same release says in its `hello` (SR-20).
+pub fn snapshot_digest() -> String {
+    sha256_hex(SNAPSHOT)
+}
+
+/// Every operation this binary links, in module order: the in-process
+/// verbs, and the verbs a thin client offers beside the listener's (XR-4).
+/// Read from the very list [`build`] composes; nothing is opened.
+pub fn linked() -> Vec<&'static keeper_runtime_api::OperationSpec> {
+    let config = GraphConfig {
+        state: std::path::PathBuf::new(),
+        worker: None,
+        macos_evidence: false,
+        worker_sha256: None,
+        ledger: None,
+    };
+    modules(config, Vec::new())
+        .iter()
+        .flat_map(|module| module.manifest().operations.iter())
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

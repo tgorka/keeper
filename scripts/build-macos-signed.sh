@@ -148,6 +148,7 @@ export KEEPER_POSTHOG_HOST KEEPER_POSTHOG_PROJECT_TOKEN
 echo "==> Observability: embedding $KEEPER_POSTHOG_HOST (public project token withheld from this log)"
 
 bash "$SCRIPT_DIR/build-keeper-rec.sh"
+bash "$SCRIPT_DIR/build-keeper-cli.sh"
 bunx tauri build \
   --config src-tauri/crates/keeper/tauri.conf.json \
   --config '{"bundle":{"createUpdaterArtifacts":false}}' \

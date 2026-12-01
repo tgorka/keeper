@@ -25,7 +25,12 @@ blake3 = "1.8.5"
 # target-gated dependency entry (Story 12.2) — Cargo target tables only understand
 # real target cfgs, so the base workspace dep stays featureless-of-tray here.
 tauri = { version = "2" }
-tauri-build = { version = "2", features = [] }
+# 2.7 at least: earlier tauri-build finds the target dir as OUT_DIR's third
+# parent, which under cargo 1.100's build-dir layout (`build/<pkg>/<hash>/out`)
+# is `target/<profile>/build`, so an externalBin named like a workspace package
+# (`keeper-cli`) lands on that package's build-script directory and the copy
+# fails (EPERM on macOS). 2.7 walks up to `build` and takes its parent.
+tauri-build = { version = "2.7", features = [] }
 tauri-plugin-opener = "2"
 tauri-plugin-deep-link = "2"
 tauri-plugin-dialog = "2"

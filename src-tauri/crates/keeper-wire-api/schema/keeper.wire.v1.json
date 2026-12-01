@@ -536,6 +536,13 @@
           "message": {
             "type": "string"
           },
+          "reason": {
+            "description": "keeper's name for the kind of error, when it names one (`not_started`,\n`switched_off`, …): what a client decides on, never `message`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "request_id": {
             "type": [
               "string",

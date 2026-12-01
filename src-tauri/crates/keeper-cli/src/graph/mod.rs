@@ -71,24 +71,28 @@
 //!
 //! # One list, one dispatcher (story 123.2)
 //!
-//! The verbs' bodies live in `keeper-graph`'s `module` feature; this file
-//! parses 113.5's arguments, opens one replica per `--database` (the
-//! composition root opens; the module opens nothing it is not given,
-//! SR-5), and reaches the verb through keeper-runtime's local dispatcher by
-//! its operation id (`graph.<verb>`), against the first `--database`. With
-//! `KEEPER_CLI_DISPATCHES` set, the run's dispatch count goes to stderr.
+//! The verbs' bodies live in `keeper-graph`'s `module` feature. Since story
+//! 123.5 their arguments are generated from the catalogue ([`crate::grammar`]:
+//! the `cli` hint keeps 113.5's positionals); this file opens one replica
+//! per `--database` (the composition root opens; the module opens nothing it
+//! is not given, SR-5), and reaches the verb through keeper-runtime's local
+//! dispatcher by its operation id (`graph.<verb>`), against the first
+//! `--database`. With `KEEPER_CLI_DISPATCHES` set, the run's dispatch count
+//! goes to stderr.
 
-mod human;
+pub(crate) mod human;
 
 use crate::output::Printer;
 use crate::{EXIT_CONFIG, EXIT_DEFERRED, EXIT_FAILURE, EXIT_OK, EXIT_PREREQUISITE};
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
-use clap::Subcommand;
+use crate::grammar::{Parsed, Verb};
 use keeper_graph::client::units;
 use keeper_graph::module::{missing_prerequisite, render, DomainBinding, GraphConfig};
+use keeper_graph_api::MODULE;
 use keeper_ports::server::ServerUrl;
 use keeper_ports::{Link, ReplicaSpec, Source};
 use keeper_replica::SyncularReplica;
@@ -99,174 +103,6 @@ mod embedded {
     include!(concat!(env!("OUT_DIR"), "/ledger.rs"));
 }
 
-/// `keeper-cli graph`'s global arguments, before the verb.
-#[derive(clap::Args)]
-pub struct Args {
-    /// Where the replicas and the projections persist.
-    #[arg(long)]
-    state: PathBuf,
-    /// keeper-hq's base URL (`<url>/<database>` is the mount).
-    #[arg(long)]
-    url: String,
-    /// A database to open; repeat it for more. The verb addresses the first.
-    #[arg(long, required = true)]
-    database: Vec<String>,
-    /// The person's actor id: once, or once per `--database`.
-    #[arg(long, required = true)]
-    actor: Vec<String>,
-    /// This device's client id: once, or once per `--database`.
-    #[arg(long, required = true)]
-    client: Vec<String>,
-    /// The graph worker executable (absolute path).
-    #[arg(long)]
-    worker: Option<PathBuf>,
-    /// macOS only: run the worker under the evidence-only sandbox.
-    #[arg(long)]
-    macos_evidence: bool,
-    #[command(subcommand)]
-    command: Command,
-}
-
-#[derive(Subcommand)]
-enum Command {
-    /// Send a `graph.apply` change and print its outcome (online only).
-    Apply { payload: PathBuf },
-    /// Persist a change in the intent queue, offline too; nothing is sent.
-    Enqueue { payload: PathBuf },
-    /// Put a note or tags on a file's graph node, creating it once (online only).
-    Annotate {
-        entry_id: String,
-        #[arg(long)]
-        note: Option<String>,
-        #[arg(long = "tag")]
-        tags: Vec<String>,
-    },
-    /// The queue's entries: ids, state, cause and age only.
-    Pending,
-    /// Resolve every open entry from its receipt; send it only when none exists.
-    Resume,
-    /// Withdraw an entry never sent, suspended or locked.
-    Discard { request_id: String },
-    /// Wait for the domain's graph, then build or extend the query projection.
-    Sync {
-        #[arg(long, default_value_t = 60)]
-        wait_secs: u64,
-    },
-    /// One `KG-Cypher/1` query over the projection.
-    Query {
-        source: String,
-        #[arg(long, default_value = "{}")]
-        params: String,
-        #[arg(long)]
-        allow_stale: bool,
-    },
-    /// Look up one node, edge or content over the projection.
-    Inspect {
-        entity: String,
-        id: String,
-        #[arg(long)]
-        include_archived: bool,
-        #[arg(long)]
-        allow_stale: bool,
-    },
-    /// One page of retained history.
-    History {
-        #[arg(long, default_value = "0")]
-        after: String,
-        #[arg(long, default_value_t = 100)]
-        limit: u32,
-    },
-    /// One page of the unreviewed feed (a reviewer's).
-    Unreviewed {
-        #[arg(long, default_value = "0")]
-        after: String,
-        #[arg(long, default_value_t = 100)]
-        limit: u32,
-    },
-    /// Send a `graph.propose` payload and print its outcome.
-    Propose { payload: PathBuf },
-    /// Send a `graph.decide` payload and print its outcome.
-    Decide { payload: PathBuf },
-    /// A proposal's revisions, as its enumerated reviewer reads them.
-    Proposal { proposal_id: String },
-    /// One page of a collection's members in order to a depth; with no
-    /// collection, from the domain's root (online only).
-    Outline {
-        collection: Option<String>,
-        #[arg(long, default_value_t = 2)]
-        depth: u32,
-        /// The cursor the previous page answered.
-        #[arg(long)]
-        after: Option<String>,
-        #[arg(long, default_value_t = 100)]
-        limit: u32,
-    },
-    /// One page of a node's neighbours, or of the nodes carrying `--tag`
-    /// (online only).
-    Neighbours {
-        node: Option<String>,
-        #[arg(long)]
-        tag: Option<String>,
-        /// `in`, `out` or `both`.
-        #[arg(long, default_value = "both", value_parser = ["in", "out", "both"])]
-        direction: String,
-        /// An edge type to follow (`HAS_TAG` for tags); repeat it for more.
-        #[arg(long = "type")]
-        types: Vec<String>,
-        /// The cursor the previous page answered.
-        #[arg(long)]
-        after: Option<String>,
-        #[arg(long, default_value_t = 50)]
-        limit: u32,
-    },
-    /// A human review of one event.
-    Acknowledge {
-        event_id: String,
-        delta_digest: String,
-    },
-    /// The inverse of an event and what it requires now.
-    PreviewReversal { event_id: String },
-    /// Preview, then reverse under exactly the previewed revisions.
-    Reverse {
-        event_id: String,
-        /// The per-call approval an agent's reversal needs when the
-        /// preview answers `approval_required`.
-        #[arg(long)]
-        approval_id: Option<String>,
-    },
-    /// The replica's head and checkpoint, the runtime admission, the fence
-    /// and the queue's counts.
-    Status,
-}
-
-impl Command {
-    /// The verb as it is typed.
-    fn name(&self) -> &'static str {
-        match self {
-            Self::Apply { .. } => "apply",
-            Self::Enqueue { .. } => "enqueue",
-            Self::Annotate { .. } => "annotate",
-            Self::Pending => "pending",
-            Self::Resume => "resume",
-            Self::Discard { .. } => "discard",
-            Self::Sync { .. } => "sync",
-            Self::Query { .. } => "query",
-            Self::Inspect { .. } => "inspect",
-            Self::History { .. } => "history",
-            Self::Unreviewed { .. } => "unreviewed",
-            Self::Propose { .. } => "propose",
-            Self::Decide { .. } => "decide",
-            Self::Proposal { .. } => "proposal",
-            Self::Outline { .. } => "outline",
-            Self::Neighbours { .. } => "neighbours",
-            Self::Acknowledge { .. } => "acknowledge",
-            Self::PreviewReversal { .. } => "preview-reversal",
-            Self::Reverse { .. } => "reverse",
-            Self::Status => "status",
-        }
-    }
-}
-
 fn fail(code: &str, detail: &str) -> Value {
     json!({"ok": false, "error": code, "detail": detail})
 }
@@ -275,7 +111,11 @@ fn fail(code: &str, detail: &str) -> Value {
 /// rules) beside `target`. `opened`: whether the addressed replica opened;
 /// when it did not, the payload is not read, so the replica's refusal
 /// answers first, as it always has.
-fn payload_input(path: &PathBuf, target: Value, opened: bool) -> Result<Value, Value> {
+fn payload_input(
+    path: &Path,
+    target: Option<Value>,
+    opened: bool,
+) -> Result<Map<String, Value>, Value> {
     let mut input = Map::new();
     if opened {
         let text = std::fs::read(path).map_err(|e| fail("invalid_change", &e.to_string()))?;
@@ -287,109 +127,10 @@ fn payload_input(path: &PathBuf, target: Value, opened: bool) -> Result<Value, V
             _ => return Err(fail("invalid_change", "payload")),
         }
     }
-    input.insert("target".into(), target);
-    Ok(Value::Object(input))
-}
-
-impl Command {
-    /// The operation this verb is, and its input.
-    fn request(&self, target: Value, opened: bool) -> Result<(&'static str, Value), Value> {
-        let t = target.clone();
-        Ok(match self {
-            Self::Apply { payload } => ("graph.apply", payload_input(payload, target, opened)?),
-            Self::Enqueue { payload } => ("graph.enqueue", payload_input(payload, target, opened)?),
-            Self::Annotate {
-                entry_id,
-                note,
-                tags,
-            } => (
-                "graph.annotate",
-                json!({"target": t, "entry_id": entry_id, "note": note, "tags": tags}),
-            ),
-            Self::Propose { payload } => ("graph.propose", payload_input(payload, target, opened)?),
-            Self::Decide { payload } => ("graph.decide", payload_input(payload, target, opened)?),
-            Self::Pending => ("graph.pending", json!({"target": t})),
-            Self::Resume => ("graph.resume", json!({"target": t})),
-            Self::Status => ("graph.status", json!({"target": t})),
-            Self::Discard { request_id } => (
-                "graph.discard",
-                json!({"target": t, "request_id": request_id}),
-            ),
-            Self::Sync { wait_secs } => {
-                ("graph.sync", json!({"target": t, "wait_secs": wait_secs}))
-            }
-            Self::Query {
-                source,
-                params,
-                allow_stale,
-            } => (
-                "graph.query",
-                json!({"target": t, "source": source, "params": params, "allow_stale": allow_stale}),
-            ),
-            Self::Inspect {
-                entity,
-                id,
-                include_archived,
-                allow_stale,
-            } => (
-                "graph.inspect",
-                json!({"target": t, "entity": entity, "id": id,
-                       "include_archived": include_archived, "allow_stale": allow_stale}),
-            ),
-            Self::History { after, limit } => (
-                "graph.history",
-                json!({"target": t, "after": after, "limit": limit}),
-            ),
-            Self::Unreviewed { after, limit } => (
-                "graph.unreviewed",
-                json!({"target": t, "after": after, "limit": limit}),
-            ),
-            Self::Proposal { proposal_id } => (
-                "graph.proposal",
-                json!({"target": t, "proposal_id": proposal_id}),
-            ),
-            Self::Outline {
-                collection,
-                depth,
-                after,
-                limit,
-            } => (
-                "graph.outline",
-                json!({"target": t, "collection": collection, "depth": depth,
-                       "after": after, "limit": limit}),
-            ),
-            Self::Neighbours {
-                node,
-                tag,
-                direction,
-                types,
-                after,
-                limit,
-            } => (
-                "graph.neighbours",
-                json!({"target": t, "node": node, "tag": tag, "direction": direction,
-                       "types": types, "after": after, "limit": limit}),
-            ),
-            Self::Acknowledge {
-                event_id,
-                delta_digest,
-            } => (
-                "graph.acknowledge",
-                json!({"target": t, "event_id": event_id, "delta_digest": delta_digest}),
-            ),
-            Self::PreviewReversal { event_id } => (
-                "graph.preview_reversal",
-                json!({"target": t, "event_id": event_id}),
-            ),
-            Self::Reverse {
-                event_id,
-                approval_id,
-            } => (
-                "graph.reverse",
-                json!({"target": t, "event_id": event_id, "approval_id": approval_id}),
-            ),
-        })
+    if let Some(target) = target {
+        input.insert("target".into(), target);
     }
+    Ok(input)
 }
 
 /// Each `--database` with its actor and client: one value applies to every
@@ -503,59 +244,128 @@ pub(crate) fn open_domains(
     Ok((triples, bindings))
 }
 
-/// The run: open, compose, dispatch once. The answer and the dispatch count.
-async fn run(args: Args) -> (Value, u64) {
-    if let Err(error) = crate::state::claim(&args.state) {
-        return (fail("state_not_ours", &error), 0);
+/// 113.5's in-process arguments, as a module's flags gave them.
+pub(crate) struct Local {
+    pub state: PathBuf,
+    pub url: Option<String>,
+    pub database: Vec<String>,
+    pub actor: Vec<String>,
+    pub client: Vec<String>,
+    pub worker: Option<PathBuf>,
+    pub macos_evidence: bool,
+}
+
+impl Local {
+    /// Whether a verb that addresses a domain has what it needs here: the
+    /// server, a database, an actor and a client.
+    pub(crate) fn addresses_a_domain(&self) -> bool {
+        self.url.is_some()
+            && !self.database.is_empty()
+            && !self.actor.is_empty()
+            && !self.client.is_empty()
     }
-    let (triples, bindings) = match open_domains(
-        &args.state,
-        &args.url,
-        &args.database,
-        &args.actor,
-        &args.client,
-    ) {
-        Ok(opened) => opened,
-        Err(error) => return (error, 0),
+}
+
+/// The run: open, compose, dispatch once. The answer, whether the operation
+/// answered (rather than refused), and the dispatch count. The state is
+/// claimed and locked by the caller ([`crate::modes::lock_local`]).
+async fn run(
+    local: &Local,
+    verb: &Verb,
+    parsed: Parsed,
+    deadline_ms: Option<u64>,
+) -> (Value, bool, u64) {
+    let url = local.url.clone().unwrap_or_default();
+    let (triples, bindings) = if local.database.is_empty() {
+        (Vec::new(), Vec::new())
+    } else {
+        match open_domains(
+            &local.state,
+            &url,
+            &local.database,
+            &local.actor,
+            &local.client,
+        ) {
+            Ok(opened) => opened,
+            Err(error) => return (error, false, 0),
+        }
     };
     let opened = bindings.first().is_some_and(|b| b.source.is_ok());
-    let target = json!({"server": args.url, "domain": triples[0].0});
-    let (id, input) = match args.command.request(target, opened) {
-        Ok(request) => request,
-        Err(error) => return (error, 0),
+    let target = match (&verb.domain, triples.first()) {
+        (Some(_), Some((database, _, _))) => Some(json!({"server": url, "domain": database})),
+        _ => None,
     };
+    let mut input = match &parsed.payload {
+        Some(path) => match payload_input(path, target.clone(), opened) {
+            Ok(input) => input,
+            Err(error) => return (error, false, 0),
+        },
+        None => Map::new(),
+    };
+    for (key, value) in parsed.input {
+        input.entry(key).or_insert(value);
+    }
+    if let (Some(pointer), Some(target)) = (&verb.domain, target) {
+        input.insert(pointer.trim_start_matches('/').to_owned(), target);
+    }
     let config = GraphConfig {
-        state: args.state.clone(),
-        worker: args.worker.clone(),
-        macos_evidence: args.macos_evidence,
+        state: local.state.clone(),
+        worker: local.worker.clone(),
+        macos_evidence: local.macos_evidence,
         worker_sha256: option_env!("KEEPER_GRAPH_WORKER_SHA256"),
         ledger: embedded::LEDGER,
     };
     let dispatcher = match crate::compose::build(config, bindings) {
         Ok((_, dispatcher)) => dispatcher,
-        Err(error) => return (fail("start_refused", &error.to_string()), 0),
+        Err(error) => return (fail("start_refused", &error.to_string()), false, 0),
     };
-    let answer = render(&dispatcher.call(id, input).await);
-    (answer, dispatcher.dispatches())
+    let call = dispatcher.call(&verb.id, Value::Object(input));
+    let reply = match deadline_ms {
+        Some(ms) => match tokio::time::timeout(Duration::from_millis(ms), call).await {
+            Ok(reply) => reply,
+            Err(_) => Err(OpError::new(
+                ErrorCode::DeadlineExceeded,
+                "deadline_exceeded",
+                "the deadline passed",
+            )),
+        },
+        None => call.await,
+    };
+    (render(&reply), reply.is_ok(), dispatcher.dispatches())
 }
 
-/// Run one verb, print its answer through `printer` and return its exit
-/// code.
-pub fn main(args: Args, printer: &Printer) -> u8 {
-    let verb = args.command.name();
-    let address_valid = ServerUrl::parse(&args.url).ok().flatten().is_some();
-    let (answer, dispatches) = match tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    {
-        Ok(runtime) => runtime.block_on(run(args)),
-        Err(e) => (fail("storage_unavailable", &e.to_string()), 0),
-    };
+/// Run one linked verb in-process, print its answer through `printer` and
+/// return its exit code. A `graph` verb answers as 113.5's did, byte for
+/// byte; another module's answer is its output, or its error.
+pub(crate) async fn run_verb(
+    local: &Local,
+    verb: &Verb,
+    parsed: Parsed,
+    deadline_ms: Option<u64>,
+    printer: &Printer,
+) -> u8 {
+    let address_valid = local
+        .url
+        .as_deref()
+        .is_none_or(|url| ServerUrl::parse(url).ok().flatten().is_some());
+    let (answer, answered, dispatches) = run(local, verb, parsed, deadline_ms).await;
     if std::env::var_os("KEEPER_CLI_DISPATCHES").is_some() {
         // A diagnostic, on stderr: stdout stays the answer alone.
         eprintln!("keeper-runtime dispatches: {dispatches}");
     }
-    printer.answer(&answer, |answer| human::sentence(verb, answer));
+    let graph = verb.module == MODULE;
+    printer.answer(&answer, |answer| {
+        if graph {
+            human::sentence(&verb.word, answer)
+        } else if answered {
+            answer.to_string()
+        } else {
+            human::failure(answer)
+        }
+    });
+    if answered && !graph {
+        return EXIT_OK;
+    }
     exit_code(&answer, address_valid)
 }
 

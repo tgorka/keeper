@@ -238,6 +238,10 @@ pub struct WireError {
     pub field: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_id: Option<String>,
+    /// keeper's name for the kind of error, when it names one (`not_started`,
+    /// `switched_off`, …): what a client decides on, never `message`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 /// `describe`'s output.

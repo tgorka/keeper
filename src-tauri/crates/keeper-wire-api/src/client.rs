@@ -237,6 +237,16 @@ impl Client {
         })
     }
 
+    /// End the connection once what is queued is written — the `cancel` of
+    /// a call or stream dropped just before among it — waiting at most a
+    /// second for the write.
+    pub async fn close(mut self) {
+        // An empty line is the writer's signal to shut its half down; a
+        // frame is never empty (it ends with `\n`).
+        let _ = self.shared.writer.send(Vec::new());
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(1), &mut self.writer).await;
+    }
+
     /// The server's `hello`.
     #[must_use]
     pub fn server_hello(&self) -> &ServerHello {
@@ -379,6 +389,10 @@ impl Watching {
 
 async fn write_loop(mut write: OwnedWriteHalf, mut rx: mpsc::UnboundedReceiver<Vec<u8>>) {
     while let Some(bytes) = rx.recv().await {
+        if bytes.is_empty() {
+            let _ = write.shutdown().await;
+            return;
+        }
         if write.write_all(&bytes).await.is_err() {
             return;
         }

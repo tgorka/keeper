@@ -14,6 +14,17 @@ impl Printer {
         Self { json }
     }
 
+    /// Whether answers are JSON documents (`--json`).
+    pub fn is_json(&self) -> bool {
+        self.json
+    }
+
+    /// One JSON line, whatever `--json` says: a followed stream's event.
+    pub fn line(&self, value: &Value) {
+        let mut out = std::io::stdout().lock();
+        let _ = writeln!(out, "{value}").and_then(|()| out.flush());
+    }
+
     /// Print `answer`: under `--json` the document itself, on one line (the
     /// graph's answers are the same line the headless graph consumer has
     /// always printed, byte for byte, which keeper-hq's harness parses);

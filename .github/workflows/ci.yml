@@ -78,6 +78,9 @@ jobs:
       # clippy/nextest need the real sidecar staged first (same script the
       # release workflow uses; includes its own smoke test).
       - run: bash scripts/build-keeper-rec.sh
+      # keeper-cli is the shell's second externalBin (story 123.5): staged by
+      # the one script every site calls.
+      - run: bash scripts/build-keeper-cli.sh
       - run: cargo fmt --check
         working-directory: src-tauri
       - run: cargo clippy --all-targets -- -D warnings

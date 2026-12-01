@@ -99,6 +99,10 @@ fn derived<T: schemars::JsonSchema>() -> Schema {
 
 const APPLY_FORBID: &[&str] = &["/approval_id", "/event_time_ms"];
 
+/// A payload verb's one positional: the input itself, read from a JSON file
+/// (the empty pointer; `keeper-cli graph apply <payload.json>`, 113.5).
+const PAYLOAD: &[&str] = &[""];
+
 /// An operation's input and output schemas.
 type Schemas = (fn() -> Schema, fn() -> Schema);
 
@@ -201,7 +205,7 @@ pub static OPERATIONS: &[OperationSpec] = &[
             "send a change to the graph and print its outcome (online only)",
             (change_input, sent),
             &["graph", "apply"],
-            &[],
+            PAYLOAD,
         )
     },
     OperationSpec {
@@ -214,7 +218,7 @@ pub static OPERATIONS: &[OperationSpec] = &[
             "persist a change in the intent queue, offline too; nothing is sent",
             (change_input, queued),
             &["graph", "enqueue"],
-            &[],
+            PAYLOAD,
         )
     },
     command(
@@ -314,7 +318,7 @@ pub static OPERATIONS: &[OperationSpec] = &[
             "send a proposal and print its outcome",
             (propose_input, sent),
             &["graph", "propose"],
-            &[],
+            PAYLOAD,
         )
     },
     command(
@@ -323,7 +327,7 @@ pub static OPERATIONS: &[OperationSpec] = &[
         "approve or reject one proposal revision and print the outcome",
         (decide_input, sent),
         &["graph", "decide"],
-        &[],
+        PAYLOAD,
     ),
     read(
         "graph.proposal",

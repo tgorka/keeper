@@ -148,6 +148,20 @@ jobs:
             --sign "$APPLE_SIGNING_IDENTITY" "$BIN"
           codesign -dv --verbose=2 "$BIN"
 
+      # keeper-cli, the shell's second externalBin (story 123.5, SR-11): built
+      # by the one staging script and signed here, before tauri-action bundles
+      # it as keeper.app/Contents/MacOS/keeper-cli.
+      - name: Build & codesign keeper-cli
+        env:
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          KEEPER_CLI_TARGET: aarch64-apple-darwin
+        run: |
+          set -euo pipefail
+          bun run cli:build
+          BIN="src-tauri/crates/keeper/binaries/keeper-cli-aarch64-apple-darwin"
+          codesign --force --options runtime --sign "$APPLE_SIGNING_IDENTITY" "$BIN"
+          codesign -dv --verbose=2 "$BIN"
+
       - name: Build, sign, notarize, scan, and upload draft release
         uses: tauri-apps/tauri-action@v0
         env:
@@ -320,4 +334,64 @@ jobs:
           # failing on a name collision.
           gh release upload "$REF" \
             "keeper-syncd-$TARGET" "keeper-syncd-$TARGET.sha256" \
+            --clobber
+
+  # -------------------------------------------------------------------------
+  # keeper-cli on Linux (story 123.5, SR-11). The release builds the app for
+  # macOS only, where keeper-cli ships inside the bundle; on Linux it is a
+  # companion asset with a .sha256, as keeper-syncd is.
+  # -------------------------------------------------------------------------
+  cli:
+    name: keeper-cli (x86_64-unknown-linux-gnu)
+    needs: release
+    if: ${{ needs.release.result == 'success' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-gnu
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: cli-x86_64-unknown-linux-gnu
+          workspaces: src-tauri
+
+      - name: Build
+        working-directory: src-tauri
+        run: cargo build --release -p keeper-cli --target x86_64-unknown-linux-gnu
+
+      - name: Package with a checksum
+        working-directory: src-tauri
+        run: |
+          set -euo pipefail
+          TARGET=x86_64-unknown-linux-gnu
+          BIN="target/$TARGET/release/keeper-cli"
+          test -x "$BIN" || { echo "::error::$BIN was not produced"; exit 1; }
+          OUT="keeper-cli-$TARGET"
+          cp "$BIN" "$OUT"
+          sha256sum "$OUT" > "$OUT.sha256"
+          sha256sum -c "$OUT.sha256"
+          echo "packaged $(cat "$OUT.sha256")"
+
+      - name: Check packaged keeper-cli executable for privileged credentials
+        run: bun scripts/check-client-secrets.ts "src-tauri/keeper-cli-x86_64-unknown-linux-gnu"
+
+      - name: Attach to the release
+        working-directory: src-tauri
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REF: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          test "$(gh release view "$REF" --json isDraft --jq '.isDraft')" = true || {
+            echo "::error::companion assets require the existing human-reviewed draft"
+            exit 1
+          }
+          gh release upload "$REF" \
+            "keeper-cli-x86_64-unknown-linux-gnu" "keeper-cli-x86_64-unknown-linux-gnu.sha256" \
             --clobber
