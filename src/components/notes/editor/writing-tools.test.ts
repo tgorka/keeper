@@ -61,7 +61,12 @@ function withoutComments(path: string): string {
 const CODE: ReadonlyArray<{ path: string; code: string }> = sources(SRC)
   .filter(
     (path) =>
-      !path.endsWith(".test.ts") && !path.endsWith(".test.tsx") && path !== import.meta.filename,
+      !path.endsWith(".test.ts") &&
+      !path.endsWith(".test.tsx") &&
+      path !== import.meta.filename &&
+      // `src/test/` is test support, not shipped: the feature-import guard's
+      // allow-list names modules as data, not as imports.
+      !relative(SRC, path).startsWith("test/"),
   )
   .map((path) => ({ path: relative(SRC, path), code: withoutComments(path) }));
 
