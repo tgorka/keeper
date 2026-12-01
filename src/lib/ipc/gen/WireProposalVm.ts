@@ -6,7 +6,13 @@ import type { WireProposalStatus } from "./WireProposalStatus";
 /**
  * One proposal made over the wire, as the list shows it.
  */
-export type WireProposalVm = { proposalId: string, revision: string, server: string, domain: string, 
+export type WireProposalVm = { 
+/**
+ * The module whose proposal it is: `graph`, or `files` for a file
+ * put over the socket (story 123.7); decided through its own
+ * `decide`.
+ */
+module: string, proposalId: string, revision: string, server: string, domain: string, 
 /**
  * When the wire made it, in ms since the epoch.
  */

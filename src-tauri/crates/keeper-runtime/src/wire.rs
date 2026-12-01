@@ -513,7 +513,14 @@ impl WireDispatcher {
         } else {
             (spec, input.clone())
         };
-        let change_bytes = sent.get("change").map_or(0, |c| c.to_string().len() as u64);
+        // A proposal's size: its `change` (the graph's), else the whole
+        // input it sends (a file's inline bytes, 123.7). Only a proposal's
+        // size is counted (DR-11).
+        let change_bytes = match (proposal, sent.get("change")) {
+            (false, _) => 0,
+            (true, Some(change)) => change.to_string().len() as u64,
+            (true, None) => sent.to_string().len() as u64,
+        };
         let write = spec.effect == Effect::Write;
         let made = Made {
             requested: spec.id,

@@ -11,14 +11,19 @@ use keeper_ports::{
 };
 use serde_json::{Map, Value};
 
+/// Rows a query answers.
+type Rows = Vec<Map<String, Value>>;
+
 /// Wraps `inner`: every call goes to it except `granted("actors", "dir")`,
-/// which answers [`Scripted::set_granted`], and `remote_query`, which answers
+/// which answers [`Scripted::set_granted`], a local query a
+/// [`Scripted::set_rows`] prefix begins, and `remote_query`, which answers
 /// [`Scripted::set_answer`] and records the call. Its link reads connected.
 pub struct Scripted {
     inner: Arc<dyn Replica>,
     granted: Mutex<Vec<String>>,
     remote: Mutex<Vec<(String, Value)>>,
     answers: Mutex<HashMap<String, Vec<Map<String, Value>>>>,
+    rows: Mutex<Vec<(String, Rows)>>,
 }
 
 impl Scripted {
@@ -29,7 +34,18 @@ impl Scripted {
             granted: Mutex::new(Vec::new()),
             remote: Mutex::new(Vec::new()),
             answers: Mutex::new(HashMap::new()),
+            rows: Mutex::new(Vec::new()),
         }
+    }
+
+    /// What a local query whose SQL begins with `prefix` answers, in place
+    /// of `inner` (an `actors` directory over a replica with no such table,
+    /// story 123.7).
+    pub fn set_rows(&self, prefix: &str, rows: Vec<Map<String, Value>>) {
+        self.rows
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((prefix.to_string(), rows));
     }
 
     /// The `actors` directories the last pull was granted.
@@ -61,7 +77,17 @@ impl Replica for Scripted {
     }
 
     fn query(&self, sql: &str, params: &[Value]) -> Result<Vec<Map<String, Value>>, ReplicaError> {
-        self.inner.query(sql, params)
+        let scripted = self
+            .rows
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .find(|(prefix, _)| sql.starts_with(prefix.as_str()))
+            .map(|(_, rows)| rows.clone());
+        match scripted {
+            Some(rows) => Ok(rows),
+            None => self.inner.query(sql, params),
+        }
     }
 
     fn query_covered(

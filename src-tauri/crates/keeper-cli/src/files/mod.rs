@@ -12,13 +12,18 @@
 //! reported as `flush_error` without failing the verb.
 //!
 //! Since story 123.7 the verbs on the files module's catalogue (`drives`,
-//! `ls`, `get`, `put`) are generated from it ([`crate::grammar`]) with
-//! 116.4's names and arguments: `--state --url --database --actor --client
-//! [--token-env] [--wait-ms]` before or after the verb. This file is the
-//! composition root's part in-process (SR-5): it opens the domain, settles
-//! it, hands it to the module and prints its answer as 116.4's verbs did.
-//! The verbs not on the catalogue yet ([`Command`]) are parsed under the
-//! same `files` word, with the same arguments, and answered here.
+//! `ls`, `get`, `put`, `propose`, `history`, `proposals`, `proposal`,
+//! `unreviewed`, `preview-reversal`, `decide`, `acknowledge`, `reverse`)
+//! are generated from it ([`crate::grammar`]) with 116.4's and 116.6's
+//! names and arguments: `--state --url --database --actor --client
+//! [--token-env] [--wait-ms]` before or after the verb (`--actor` before
+//! it: `history`'s author filter is `--author`, and `--actor` after the verb
+//! as 116.6 spelt it). This file is the composition root's part in-process
+//! (SR-5): it opens the domain, settles it, hands it to the module and
+//! prints its answer as the hand-written verbs did. The verbs not on the
+//! catalogue yet ([`Command`]: `move`, `delete` and 119.1's folder verbs)
+//! are parsed under the same `files` word, with the same arguments, and
+//! answered here.
 //!
 //! The replica, the cache (`cache/`), the upload plans (`plans/`) and the
 //! queue (`files-queue.json`) live under `--state`; the bearer token is read
@@ -194,106 +199,6 @@ pub(crate) enum Command {
         at: Where,
         #[command(flatten)]
         propose: ProposeFlags,
-    },
-    /// Propose putting a local file (equivalent to `put --propose`).
-    Propose {
-        /// The local file.
-        #[arg(long)]
-        file: PathBuf,
-        #[command(flatten)]
-        at: Where,
-        #[command(flatten)]
-        propose: ProposeFlags,
-    },
-    /// List open proposals addressed to this caller (or own revisions with `--mine`).
-    Proposals {
-        /// Filter to proposals in this change set.
-        #[arg(long, value_name = "ID")]
-        change_set: Option<String>,
-        /// List this actor's own proposal revisions from the replica.
-        #[arg(long)]
-        mine: bool,
-    },
-    /// Inspect one proposal's revisions, optionally opening the latest revision's files.
-    #[command(name = "proposal")]
-    ProposalCmd {
-        /// The proposal id.
-        id: String,
-        /// Fetch/open the latest revision's file contents into the cache.
-        #[arg(long)]
-        open: bool,
-    },
-    /// Approve or reject one or more proposals, or every open proposal in a change set.
-    #[command(group(
-        clap::ArgGroup::new("verdict")
-            .required(true)
-            .multiple(false)
-            .args(["approve", "reject"])
-    ))]
-    Decide {
-        /// Proposal revisions to decide, each `<proposal_id>/<revision>` as
-        /// `proposals` prints it; only that revision's digest is sent.
-        ids: Vec<String>,
-        /// Decide every open proposal in this change set.
-        #[arg(long, value_name = "ID")]
-        change_set: Option<String>,
-        /// Approve the named proposals.
-        #[arg(long)]
-        approve: bool,
-        /// Reject the named proposals.
-        #[arg(long)]
-        reject: bool,
-    },
-    /// List unreviewed agent-, tool- and job-origin events.
-    Unreviewed {
-        /// Return events with sequence above this cursor.
-        #[arg(long, default_value = "0")]
-        after: String,
-        /// Maximum number of events to return.
-        #[arg(long, default_value_t = 100)]
-        limit: u32,
-        /// Filter to events in this change set.
-        #[arg(long, value_name = "ID")]
-        change_set: Option<String>,
-    },
-    /// Acknowledge one or more events, or every unreviewed event in a change set.
-    Acknowledge {
-        /// Event ids to acknowledge.
-        ids: Vec<String>,
-        /// Acknowledge every unreviewed event in this change set.
-        #[arg(long, value_name = "ID")]
-        change_set: Option<String>,
-    },
-    /// Preview the server-planned inverse of an event without applying it.
-    PreviewReversal {
-        /// The event id to preview reversing.
-        event_id: String,
-    },
-    /// Apply the server-planned inverse of an event.
-    Reverse {
-        /// The event id to reverse.
-        event_id: String,
-    },
-    /// Read paged event history, optionally filtered by entity, actor, origin or change set.
-    History {
-        /// Return events with sequence above this cursor.
-        #[arg(long, default_value = "0")]
-        after: String,
-        /// Maximum number of events to return.
-        #[arg(long, default_value_t = 100)]
-        limit: u32,
-        /// Filter to events touching this entity id.
-        #[arg(long, value_name = "ID")]
-        entity: Option<String>,
-        /// Filter to events authored by this actor id.
-        #[arg(long, value_name = "ID")]
-        actor: Option<String>,
-        /// Filter to events with this origin class (`human`, `agent`, `tool`, `import`, `job`).
-        #[arg(long, value_name = "CLASS")]
-        origin: Option<String>,
-        /// Filter to every matching event in this change set.
-        #[arg(long, value_name = "ID")]
-        change_set: Option<String>,
     },
     /// Choose a folder on this device for a drive (119.1): its pinned and
     /// materialized files live there; nothing else is written in it.
@@ -608,45 +513,6 @@ pub(crate) fn answer(files: &Files, command: &Command) -> Result<Value, Value> {
             propose,
         ),
         Command::Delete { at, propose } => review::delete_entry(files, &at.target()?, propose),
-        Command::Propose { file, at, propose } => {
-            review::propose_put(files, file, &at.target()?, propose)
-        }
-        Command::Proposals { change_set, mine } => {
-            review::proposals(files, change_set.as_deref(), *mine)
-        }
-        Command::ProposalCmd { id, open } => review::proposal(files, id, *open),
-        Command::Decide {
-            ids,
-            change_set,
-            approve,
-            reject,
-        } => review::decide(files, ids, change_set.as_deref(), *approve, *reject),
-        Command::Unreviewed {
-            after,
-            limit,
-            change_set,
-        } => review::unreviewed(files, after, *limit, change_set.as_deref()),
-        Command::Acknowledge { ids, change_set } => {
-            review::acknowledge(files, ids, change_set.as_deref())
-        }
-        Command::PreviewReversal { event_id } => review::preview_reversal(files, event_id),
-        Command::Reverse { event_id } => review::reverse(files, event_id),
-        Command::History {
-            after,
-            limit,
-            entity,
-            actor,
-            origin,
-            change_set,
-        } => review::history(
-            files,
-            after,
-            *limit,
-            entity.as_deref(),
-            actor.as_deref(),
-            origin.as_deref(),
-            change_set.as_deref(),
-        ),
         Command::Folder { drive, folder } => {
             files
                 .set_folder(drive, folder)

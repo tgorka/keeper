@@ -309,6 +309,10 @@ struct Property {
     name: String,
     /// `None`: reached through `--input` only (or a positional value).
     flag: Option<String>,
+    /// Another spelling of the flag (`x-cli-alias`), kept from a verb once
+    /// written by hand; one of every module's flags only where the module
+    /// takes that flag before its verb alone ([`OwnArgs::before_verb`]).
+    alias: Option<String>,
     shape: Shape,
     choices: Vec<String>,
     help: Option<String>,
@@ -461,9 +465,20 @@ fn properties(verb: &Verb) -> Vec<Property> {
                 (!positional && !RESERVED.contains(&flag.as_str())).then_some(flag)
             }
         };
+        let before_verb = |name: &str| {
+            OWN_ARGS
+                .iter()
+                .any(|o| o.module == verb.module && o.before_verb.contains(&name))
+        };
+        let alias = node
+            .get("x-cli-alias")
+            .and_then(Value::as_str)
+            .filter(|a| flag.is_some() && (!RESERVED.contains(a) || before_verb(a)))
+            .map(str::to_owned);
         out.push(Property {
             name: name.clone(),
             flag,
+            alias,
             shape,
             choices: choices(root, node),
             help: node
@@ -547,6 +562,9 @@ pub fn verb_command(verb: &Verb) -> Command {
         }
         if let Some(help) = &p.help {
             arg = arg.help(help.clone());
+        }
+        if let Some(alias) = &p.alias {
+            arg = arg.alias(alias.clone());
         }
         cmd = cmd.arg(arg);
     }

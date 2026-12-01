@@ -59,6 +59,13 @@ reason = "read: a file of a held domain into the device's cache, fetched only wh
 sha256 = "93e54f8fee4cec2e65af573b357a536999030ee5eab04f8409eaa000345ae945"
 
 [[classified]]
+id = "files.history"
+change = "added"
+reviewer = "123.7 files-propose rung, Opus 5.5 implementer; the audit lane's review against the built code is owed (DR-9 a)"
+reason = "read: one page of a held domain's events as keeper-hq's files.history answers this device's person (116.6), filtered by entity, author, origin or change set; a wire caller names one listed domain at /target; proposal \"none\", wire_forbid []"
+sha256 = "f1198e5a737d8d63949f82880cb65e0ea9ed114d55a68ac8b7e7ae6d1d42401c"
+
+[[classified]]
 id = "files.ls"
 change = "added"
 reviewer = "123.7 files-read rung, Opus 5.5 implementer; the audit lane's review against the built code is owed (DR-9 a)"
@@ -66,11 +73,46 @@ reason = "read: a folder's entries of a held domain from its replica, or with no
 sha256 = "af0c1b69554e9817fd4648cbf96adc6bc504824c179e83af67d52383758bbbc0"
 
 [[classified]]
+id = "files.preview_reversal"
+change = "added"
+reviewer = "123.7 files-propose rung, Opus 5.5 implementer; the audit lane's review against the built code is owed (DR-9 a)"
+reason = "read: the server-planned inverse of one event, nothing written (116.6); keeper-hq judges what the person may see; proposal \"none\", wire_forbid []"
+sha256 = "f1198e5a737d8d63949f82880cb65e0ea9ed114d55a68ac8b7e7ae6d1d42401c"
+
+[[classified]]
+id = "files.proposal"
+change = "added"
+reviewer = "123.7 files-propose rung, Opus 5.5 implementer; the audit lane's review against the built code is owed (DR-9 a)"
+reason = "read: one proposal's revisions visible to the person; with open, the latest revision's file bodies fetched into the device's cache (a local cache, Effect::Read), named by cached path; proposal \"none\", wire_forbid []"
+sha256 = "f1198e5a737d8d63949f82880cb65e0ea9ed114d55a68ac8b7e7ae6d1d42401c"
+
+[[classified]]
+id = "files.proposals"
+change = "added"
+reviewer = "123.7 files-propose rung, Opus 5.5 implementer; the audit lane's review against the built code is owed (DR-9 a)"
+reason = "read: the open proposals addressed to the person, or with mine its own revisions from the replica (116.6); proposal \"none\", wire_forbid []"
+sha256 = "f1198e5a737d8d63949f82880cb65e0ea9ed114d55a68ac8b7e7ae6d1d42401c"
+
+[[classified]]
+id = "files.propose"
+change = "added"
+reviewer = "123.7 files-propose rung, Opus 5.5 implementer; the audit lane's review against the built code is owed (DR-9 a)"
+reason = "write, proposal \"itself\" (A-21 a): proposes a put as the device's actor in the domain at /target; for a wire caller always a proposal, recorded and decided in Settings through files.decide, never over the socket; wire_fix /reviewers = the device's person, /expires_at_ms = now + 7 days (the graph's fixed fields); wire_forbid ['/file', '/reviewers', '/reviewers_role', '/expires_at_ms']: bytes inline only, no device path read; counted against the open-proposal caps by its input's size"
+sha256 = "1a37f9eb6734fb129efd4a9a5d943bccd797a371a06501214357a10bd63e38f4"
+
+[[classified]]
 id = "files.put"
 change = "added"
-reviewer = "123.7 files-read rung and its wire-put fix, Opus 5.5 implementer; the audit lane's review against the built code is owed (DR-9 a)"
-reason = "write: puts a file and commits it (queued while offline), or with propose submits a proposal, as the device's actor in the domain at /target; the server judges the grant; no proposal form in this rung, so refused under propose (A-21 a); wire_forbid ['/file', '/propose', '/reviewers', '/reviewers_role', '/expires_at_ms']: a wire caller's bytes come inline (content, base64, at most 3 MiB less 64 KiB), keeper reads no device path for it, and whether a put is a proposal and to whom is the wire rule's"
-sha256 = "b437f3be7ac2b429fa0045bc3830de08231201e979066d16e433cc00664d6b40"
+reviewer = "123.7 files-read rung, its wire-put fix and the files-propose rung, Opus 5.5 implementer; the audit lane's review against the built code is owed (DR-9 a)"
+reason = "write: puts a file and commits it (queued while offline), as the device's actor in the domain at /target; the server judges the grant; proposal via files.propose (to_proposal drops propose; vectors catalogue/vectors/files.put.to_proposal.json), so under propose one file proposal and nothing applied; wire_forbid ['/file', '/propose', '/reviewers', '/reviewers_role', '/expires_at_ms']: a wire caller's bytes come inline (content, base64, at most 3 MiB less 64 KiB), keeper reads no device path for it, and whether a put is a proposal and to whom is the wire rule's"
+sha256 = "5c516af2a3564b7363194d61f5427bfae870d08691d04bc486e8289bd182a26d"
+
+[[classified]]
+id = "files.unreviewed"
+change = "added"
+reviewer = "123.7 files-propose rung, Opus 5.5 implementer; the audit lane's review against the built code is owed (DR-9 a)"
+reason = "read: one page of the domain's unreviewed agent-, tool- and job-origin events as keeper-hq answers the person (116.6); proposal \"none\", wire_forbid []"
+sha256 = "f1198e5a737d8d63949f82880cb65e0ea9ed114d55a68ac8b7e7ae6d1d42401c"
 
 [[classified]]
 id = "graph.annotate"

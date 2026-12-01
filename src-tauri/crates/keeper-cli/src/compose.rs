@@ -298,45 +298,81 @@ mod tests {
                 ("jobs.submit", Effect::Write),
             ]
         );
-        // 123.7-AC2 (files, first half): three reads and one write, each
-        // addressing a domain at `/target`, none with a proposal form; a
-        // wire caller may not name `files.get`'s copy, nor `files.put`'s
-        // device path or proposal.
-        let mut files: Vec<(&str, Effect, &[&str])> = catalogue
+        // 123.7-AC2 (files): eight reads, two writes and three decisions,
+        // each addressing a domain at `/target`. `files.put` is proposed
+        // through `files.propose` (`Itself`, addressed to the device's
+        // person for a week); a wire caller may not name `files.get`'s
+        // copy, nor a device path or a proposal's reviewers and expiry.
+        use keeper_runtime_api::{Fixed, ProposalForm};
+        type Row<'a> = (&'a str, Effect, ProposalForm, &'a [&'a str]);
+        let mut files: Vec<Row<'_>> = catalogue
             .iter()
             .filter(|s| s.module() == "files")
             .map(|s| {
-                assert_eq!(
-                    s.proposal,
-                    keeper_runtime_api::ProposalForm::None,
-                    "{}",
-                    s.id
-                );
-                assert!(s.wire_fix.is_empty() && s.wire_gate.is_none(), "{}", s.id);
-                (s.id, s.effect, s.wire_forbid)
+                assert!(s.wire_gate.is_none(), "{}", s.id);
+                (s.id, s.effect, s.proposal, s.wire_forbid)
             })
             .collect();
-        files.sort_unstable_by_key(|(id, _, _)| *id);
+        files.sort_unstable_by_key(|(id, ..)| *id);
+        let none: &[&str] = &[];
+        let put_forbid: &[&str] = &[
+            "/file",
+            "/propose",
+            "/reviewers",
+            "/reviewers_role",
+            "/expires_at_ms",
+        ];
+        let propose_forbid: &[&str] = &["/file", "/reviewers", "/reviewers_role", "/expires_at_ms"];
         assert_eq!(
             files,
             [
-                ("files.drives", Effect::Read, &[][..]),
-                ("files.get", Effect::Read, &["/out"][..]),
-                ("files.ls", Effect::Read, &[][..]),
+                (
+                    "files.acknowledge",
+                    Effect::Decide,
+                    ProposalForm::None,
+                    none
+                ),
+                ("files.decide", Effect::Decide, ProposalForm::None, none),
+                ("files.drives", Effect::Read, ProposalForm::None, none),
+                ("files.get", Effect::Read, ProposalForm::None, &["/out"][..]),
+                ("files.history", Effect::Read, ProposalForm::None, none),
+                ("files.ls", Effect::Read, ProposalForm::None, none),
+                (
+                    "files.preview_reversal",
+                    Effect::Read,
+                    ProposalForm::None,
+                    none
+                ),
+                ("files.proposal", Effect::Read, ProposalForm::None, none),
+                ("files.proposals", Effect::Read, ProposalForm::None, none),
+                (
+                    "files.propose",
+                    Effect::Write,
+                    ProposalForm::Itself,
+                    propose_forbid
+                ),
                 (
                     "files.put",
                     Effect::Write,
-                    &[
-                        "/file",
-                        "/propose",
-                        "/reviewers",
-                        "/reviewers_role",
-                        "/expires_at_ms"
-                    ][..]
+                    ProposalForm::Via("files.propose"),
+                    put_forbid
                 ),
+                ("files.reverse", Effect::Decide, ProposalForm::None, none),
+                ("files.unreviewed", Effect::Read, ProposalForm::None, none),
             ]
         );
-        assert_eq!(ids.len(), 34);
+        let propose = catalogue
+            .iter()
+            .find(|s| s.id == "files.propose")
+            .expect("files.propose");
+        assert_eq!(
+            propose.wire_fix,
+            [
+                ("/reviewers", Fixed::DeviceActor),
+                ("/expires_at_ms", Fixed::ExpiresIn(604_800_000)),
+            ]
+        );
+        assert_eq!(ids.len(), 43);
         for spec in &catalogue {
             assert!(!spec.summary.is_empty(), "{}: summary", spec.id);
             assert!(
@@ -364,6 +400,9 @@ mod tests {
         assert_eq!(
             decide,
             [
+                "files.acknowledge",
+                "files.decide",
+                "files.reverse",
                 "graph.acknowledge",
                 "graph.decide",
                 "graph.discard",

@@ -204,6 +204,10 @@ pub struct WireProposalRecord {
     pub bytes: u64,
     /// Whether the proposal was subject to gating.
     pub gated: bool,
+    /// The module whose proposal it is, when not the graph's (`files`,
+    /// story 123.7).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub module: Option<String>,
 }
 
 /// Returns the path to the wire proposal ledger (`data_dir/wire/proposals.jsonl`).
@@ -238,15 +242,35 @@ fn append_record(data_dir: &Path, entry: &WireProposalRecord) -> io::Result<()> 
     file.write_all(line.as_bytes())
 }
 
+/// The module a record's proposal belongs to when the record names none.
+pub const GRAPH: &str = "graph";
+/// The files module (story 123.7): its proposals live in `files_proposals`.
+pub const FILES: &str = "files";
+
 /// Looks up the status of a `(proposal_id, revision)` row in `kg_proposals`.
 ///
 /// Returns `None` if no matching row exists or the replica query fails.
 #[must_use]
 pub fn revision_status(source: &Source, proposal_id: &str, revision: &str) -> Option<String> {
+    status_in(source, "kg_proposals", proposal_id, revision)
+}
+
+/// The status of a recorded proposal's revision in its module's table:
+/// `files_proposals` for a file's, `kg_proposals` for the graph's.
+#[must_use]
+pub fn record_status(source: &Source, entry: &WireProposalRecord) -> Option<String> {
+    let table = match entry.module.as_deref() {
+        Some(FILES) => "files_proposals",
+        _ => "kg_proposals",
+    };
+    status_in(source, table, &entry.proposal_id, &entry.revision)
+}
+
+fn status_in(source: &Source, table: &str, proposal_id: &str, revision: &str) -> Option<String> {
     let rows = source
         .replica
         .query(
-            "SELECT status FROM kg_proposals WHERE proposal_id = ?1 AND revision = ?2",
+            &format!("SELECT status FROM {table} WHERE proposal_id = ?1 AND revision = ?2"),
             &[
                 Value::String(proposal_id.to_owned()),
                 Value::String(revision.to_owned()),
@@ -316,6 +340,37 @@ impl GraphWireHost {
             .find(|held| &held.domain == domain)
             .map(|held| &held.source)
     }
+
+    /// Append a proposal the wire made to the record, under the module of
+    /// the operation that made it (`None`: the graph's).
+    fn record(
+        &self,
+        made: &ProposalMade<'_>,
+        proposal_id: &str,
+        revision: &str,
+        digest: &str,
+    ) -> Result<(), OpError> {
+        let module = made
+            .operation
+            .split_once('.')
+            .map(|(module, _)| module)
+            .filter(|module| *module != GRAPH);
+        let entry = WireProposalRecord {
+            proposal_id: proposal_id.to_owned(),
+            revision: revision.to_owned(),
+            digest: digest.to_owned(),
+            server: made.domain.server.clone(),
+            domain: made.domain.domain.clone(),
+            at_ms: made.at_ms,
+            expires_at_ms: made.expires_at_ms,
+            door: door_name(made.door).to_owned(),
+            bytes: made.change_bytes,
+            gated: made.gated,
+            module: module.map(str::to_owned),
+        };
+        append_record(&self.data_dir, &entry)
+            .map_err(|err| OpError::new(ErrorCode::Internal, "record", err.to_string()))
+    }
 }
 
 impl WireHost for GraphWireHost {
@@ -356,18 +411,21 @@ impl WireHost for GraphWireHost {
     fn open_proposals(&self, now_ms: u64) -> OpenProposals {
         let mut open = OpenProposals::default();
         for entry in read_record(&self.data_dir) {
-            let domain = DomainRef {
-                server: entry.server,
-                domain: entry.domain,
-            };
-            let Some(source) = self.source(&domain) else {
+            let Some(source) = self
+                .domains
+                .iter()
+                .find(|held| {
+                    held.domain.server == entry.server && held.domain.domain == entry.domain
+                })
+                .map(|held| &held.source)
+            else {
                 continue;
             };
             if entry.expires_at_ms.is_some_and(|at| now_ms >= at) {
                 continue;
             }
             if matches!(
-                revision_status(source, &entry.proposal_id, &entry.revision).as_deref(),
+                record_status(source, &entry).as_deref(),
                 Some(status) if status != "open"
             ) {
                 continue;
@@ -379,6 +437,20 @@ impl WireHost for GraphWireHost {
     }
 
     fn proposed(&self, made: &ProposalMade<'_>) -> Result<(), OpError> {
+        // A module's flat answer (a file's proposal, 123.7): `{"outcome":
+        // "proposed", "proposal_id", "proposal_revision", …}`.
+        if made.answer.get("outcome").and_then(Value::as_str) == Some("proposed") {
+            let field = |name: &str| made.answer.get(name).and_then(Value::as_str);
+            return match (field("proposal_id"), field("proposal_revision")) {
+                (Some(proposal_id), Some(revision)) => self.record(
+                    made,
+                    proposal_id,
+                    revision,
+                    field("proposal_digest").unwrap_or_default(),
+                ),
+                _ => Ok(()),
+            };
+        }
         // The graph's answer: `{"ok", "request_id", "outcome": {"outcome",
         // "detail" | "reason", …}}`.
         let outcome = made.answer.get("outcome").unwrap_or(&Value::Null);
@@ -396,21 +468,12 @@ impl WireHost for GraphWireHost {
                 else {
                     return Ok(());
                 };
-                let digest = field("proposal_digest").unwrap_or_default();
-                let entry = WireProposalRecord {
-                    proposal_id: proposal_id.to_owned(),
-                    revision: revision.to_owned(),
-                    digest: digest.to_owned(),
-                    server: made.domain.server.clone(),
-                    domain: made.domain.domain.clone(),
-                    at_ms: made.at_ms,
-                    expires_at_ms: made.expires_at_ms,
-                    door: door_name(made.door).to_owned(),
-                    bytes: made.change_bytes,
-                    gated: made.gated,
-                };
-                append_record(&self.data_dir, &entry)
-                    .map_err(|err| OpError::new(ErrorCode::Internal, "record", err.to_string()))
+                self.record(
+                    made,
+                    proposal_id,
+                    revision,
+                    field("proposal_digest").unwrap_or_default(),
+                )
             }
             Some("rejected") => {
                 let reason = outcome.get("reason").and_then(Value::as_str).or_else(|| {

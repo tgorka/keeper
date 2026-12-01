@@ -569,17 +569,17 @@ mod tests {
         server.stop().await;
     }
 
-    /// 123.7-AC4 and AC7 (files, first half), over a real socket on
-    /// keeper-cli's list: `files.drives` answers for the listed domain; for a
-    /// held domain that is not listed, and for no domain at all, it answers
-    /// the bytes of an unknown id; a wire caller may not name where
-    /// `files.get` writes a copy, nor a device path for `files.put` to read
-    /// (its bytes come inline), nor make a put a proposal itself, in any
-    /// mode; `files.put` is `REFUSED` under `refuse`, `REFUSED`
-    /// (`no_proposal_form`) under `propose` with nothing queued or proposed,
-    /// and under `apply` it puts its inline bytes (queued: no store here); an
-    /// unlisted domain's put is an unknown id under `apply` too. The files
-    /// module has no `decide` or `secret` operation in this rung.
+    /// 123.7-AC4 and AC7 (files), over a real socket on keeper-cli's list:
+    /// `files.drives` answers for the listed domain; for a held domain that
+    /// is not listed, and for no domain at all, it answers the bytes of an
+    /// unknown id; a wire caller may not name where `files.get` writes a
+    /// copy, nor a device path for `files.put` to read (its bytes come
+    /// inline), nor make a put a proposal itself, in any mode; `files.put`
+    /// is `REFUSED` under `refuse`; under `propose` it is proposed through
+    /// `files.propose`, which needs the store (none here: `UNAVAILABLE`, and
+    /// nothing queued or recorded; `files::tests` proposes against one);
+    /// under `apply` it puts its inline bytes (queued: no store here); an
+    /// unlisted domain's put is an unknown id under `apply` too.
     #[tokio::test(flavor = "multi_thread")]
     async fn files_answer_a_listed_domain_and_follow_the_write_matrix() {
         use keeper_accounts_api::Role;
@@ -699,9 +699,12 @@ mod tests {
         assert_eq!(refused.code, Code::Refused, "{refused:?}");
         *mode.lock().unwrap() = WriteMode::Propose;
         let proposed = call("files.put", put("mine")).await.unwrap_err();
-        assert_eq!(proposed.code, Code::Refused, "{proposed:?}");
-        assert_eq!(proposed.reason.as_deref(), Some("no_proposal_form"));
-        assert!(!queued("mine"), "a refused put reached the queue");
+        assert_eq!(proposed.code, Code::Unavailable, "{proposed:?}");
+        assert!(!queued("mine"), "a proposed put reached the queue");
+        assert!(
+            keeper_graph::wire_host::read_record(state).is_empty(),
+            "a proposal that was not made is recorded"
+        );
 
         *mode.lock().unwrap() = WriteMode::Apply;
         // A device path is never the wire's to name, nor a proposal's

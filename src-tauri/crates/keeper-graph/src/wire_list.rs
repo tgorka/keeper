@@ -9,14 +9,15 @@ use keeper_graph_api::{
     WireDecisionVm, WireKindCountVm, WireNameVm, WireOperationVm, WireProposalStatus,
     WireProposalVm, WireProposalsVm, WireValueVm,
 };
-use keeper_runtime_api::{DomainRef, Reply};
+use keeper_ports::Source;
+use keeper_runtime_api::{DomainRef, ErrorCode, Reply};
 use serde_json::{json, Map, Value};
 
 use crate::client::GraphClient;
 use crate::protocol::tag::normalise;
 use crate::protocol::wire::{NodeView, ProposalRow};
 use crate::protocol::{change, proposal};
-use crate::wire_host::{read_record, GraphWireHost};
+use crate::wire_host::{read_record, GraphWireHost, WireProposalRecord, FILES, GRAPH};
 
 const NAME_FIELDS: &[&str] = &[
     "id",
@@ -159,7 +160,8 @@ pub fn render(
 }
 
 /// Loads recorded wire proposals from `host`, newest first, and renders each
-/// entry whose domain is currently held by `host`.
+/// entry whose domain is currently held by `host`: a graph proposal from
+/// `kg_proposals`, a file proposal (story 123.7) from `files_proposals`.
 #[must_use]
 pub fn wire_proposals(host: &GraphWireHost, now_ms: u64) -> WireProposalsVm {
     let mut records = read_record(host.data_dir());
@@ -172,6 +174,10 @@ pub fn wire_proposals(host: &GraphWireHost, now_ms: u64) -> WireProposalsVm {
         let Some(source) = host.source(&domain_ref) else {
             continue;
         };
+        if entry.module.as_deref() == Some(FILES) {
+            entries.push(file_vm(entry, source, now_ms));
+            continue;
+        }
 
         let client = GraphClient::new(source.clone());
         let row = client
@@ -185,6 +191,7 @@ pub fn wire_proposals(host: &GraphWireHost, now_ms: u64) -> WireProposalsVm {
             let status = status_of(&row, now_ms);
             let approvable = matches!(status, WireProposalStatus::Open) && complete;
             WireProposalVm {
+                module: GRAPH.to_owned(),
                 proposal_id: entry.proposal_id,
                 revision: entry.revision,
                 server: entry.server,
@@ -201,22 +208,7 @@ pub fn wire_proposals(host: &GraphWireHost, now_ms: u64) -> WireProposalsVm {
                 approvable,
             }
         } else {
-            WireProposalVm {
-                proposal_id: entry.proposal_id,
-                revision: entry.revision,
-                server: entry.server,
-                domain: entry.domain,
-                made_at_ms: entry.at_ms,
-                expires_at_ms: entry.expires_at_ms,
-                door: entry.door,
-                status: WireProposalStatus::Unknown,
-                gated: entry.gated,
-                event_time_ms: None,
-                operations: Vec::new(),
-                counts: Vec::new(),
-                digest: String::new(),
-                approvable: false,
-            }
+            unread(GRAPH, entry)
         };
 
         entries.push(vm);
@@ -225,7 +217,182 @@ pub fn wire_proposals(host: &GraphWireHost, now_ms: u64) -> WireProposalsVm {
     WireProposalsVm { entries }
 }
 
-/// Builds the JSON payload to approve or reject a rendered wire proposal.
+/// An entry whose revision this device cannot read now: shown, never
+/// approvable.
+fn unread(module: &str, entry: WireProposalRecord) -> WireProposalVm {
+    WireProposalVm {
+        module: module.to_owned(),
+        proposal_id: entry.proposal_id,
+        revision: entry.revision,
+        server: entry.server,
+        domain: entry.domain,
+        made_at_ms: entry.at_ms,
+        expires_at_ms: entry.expires_at_ms,
+        door: entry.door,
+        status: WireProposalStatus::Unknown,
+        gated: entry.gated,
+        event_time_ms: None,
+        operations: Vec::new(),
+        counts: Vec::new(),
+        digest: String::new(),
+        approvable: false,
+    }
+}
+
+/// A whole number a replica row holds as a number or as its text.
+fn whole(value: Option<&Value>) -> Option<u64> {
+    value.and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))
+}
+
+/// A file entry's name as the replica knows it.
+fn entry_name(source: &Source, id: &str) -> Option<String> {
+    source
+        .replica
+        .query(
+            "SELECT name FROM files_entries WHERE id = ?1",
+            &[Value::String(id.to_owned())],
+        )
+        .ok()?
+        .first()?
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+}
+
+/// One operation of a file change: the entry it names (titled by the name
+/// it gives, else by its name here) and the folder it goes in, and the
+/// values it sets, each as JSON text. Whether every name resolved.
+fn file_operation(op: &Value, source: &Source) -> (WireOperationVm, bool) {
+    let kind = op.get("op").and_then(Value::as_str).unwrap_or("unknown");
+    let mut resolved = true;
+    let mut names = Vec::new();
+    if let Some(id) = op.get("id").and_then(Value::as_str) {
+        let title = op
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .or_else(|| entry_name(source, id));
+        resolved &= title.is_some();
+        names.push(WireNameVm {
+            id: id.to_owned(),
+            title,
+        });
+    }
+    if let Some(parent) = op.get("parent_id").and_then(Value::as_str) {
+        let title = entry_name(source, parent);
+        resolved &= title.is_some();
+        names.push(WireNameVm {
+            id: parent.to_owned(),
+            title,
+        });
+    }
+    let values = ["name", "content_id", "size"]
+        .iter()
+        .filter_map(|field| {
+            let new = op.get(*field).filter(|v| !v.is_null())?;
+            Some(WireValueVm {
+                field: (*field).to_owned(),
+                old: None,
+                new: new.to_string(),
+            })
+        })
+        .collect();
+    (
+        WireOperationVm {
+            kind: kind.to_owned(),
+            names,
+            values,
+        },
+        resolved,
+    )
+}
+
+/// A file proposal's entry (story 123.7): its revision's row in the
+/// replica's `files_proposals`, every operation of its change shown.
+/// Approve is offered while it is open, every name resolves and the change
+/// reads; deciding names the revision, whose digest keeper-hq holds.
+fn file_vm(entry: WireProposalRecord, source: &Source, now_ms: u64) -> WireProposalVm {
+    let row = source
+        .replica
+        .query(
+            "SELECT status, expires_at_ms, digest, change FROM files_proposals \
+             WHERE proposal_id = ?1 AND revision = ?2",
+            &[
+                Value::String(entry.proposal_id.clone()),
+                Value::String(entry.revision.clone()),
+            ],
+        )
+        .ok()
+        .and_then(|rows| rows.into_iter().next());
+    let Some(row) = row else {
+        return unread(FILES, entry);
+    };
+    let expires_at_ms = whole(row.get("expires_at_ms"));
+    let status = match row.get("status").and_then(Value::as_str) {
+        Some("open") if expires_at_ms.is_some_and(|at| now_ms >= at) => WireProposalStatus::Expired,
+        Some("open") => WireProposalStatus::Open,
+        Some("approved") => WireProposalStatus::Approved,
+        Some("rejected") => WireProposalStatus::Rejected,
+        Some("expired") => WireProposalStatus::Expired,
+        Some("superseded") => WireProposalStatus::Superseded,
+        _ => WireProposalStatus::Unknown,
+    };
+    let change = match row.get("change") {
+        Some(Value::String(text)) => serde_json::from_str::<Value>(text).ok(),
+        Some(other) => Some(other.clone()),
+        None => None,
+    };
+    let ops = change
+        .as_ref()
+        .and_then(|c| c.get("operations"))
+        .and_then(Value::as_array);
+    let mut complete = ops.is_some_and(|ops| !ops.is_empty());
+    let mut operations = Vec::new();
+    let mut counts = Vec::new();
+    for op in ops.into_iter().flatten() {
+        let (rendered, resolved) = file_operation(op, source);
+        complete &= resolved;
+        increment_count(&mut counts, &rendered.kind);
+        operations.push(rendered);
+    }
+    let digest = row
+        .get("digest")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    WireProposalVm {
+        module: FILES.to_owned(),
+        approvable: matches!(status, WireProposalStatus::Open) && complete,
+        proposal_id: entry.proposal_id,
+        revision: entry.revision,
+        server: entry.server,
+        domain: entry.domain,
+        made_at_ms: entry.at_ms,
+        expires_at_ms,
+        door: entry.door,
+        status,
+        gated: entry.gated,
+        event_time_ms: None,
+        operations,
+        counts,
+        digest,
+    }
+}
+
+/// The operation that decides `entry`: its module's `decide`.
+#[must_use]
+pub fn decide_operation(entry: &WireProposalVm) -> &'static str {
+    if entry.module == FILES {
+        "files.decide"
+    } else {
+        "graph.decide"
+    }
+}
+
+/// Builds the JSON payload to approve or reject a rendered wire proposal:
+/// the graph's names the digest of the change as rendered (DR-12); a
+/// file's names the revision rendered (`<proposal_id>/<revision>`), whose
+/// digest `files.decide` reads from keeper-hq.
 ///
 /// # Errors
 ///
@@ -246,17 +413,46 @@ pub fn decide_input(entry: &WireProposalVm, approve: bool) -> Result<Value, &'st
         }
         "reject"
     };
-
+    let target = json!({
+        "server": entry.server,
+        "domain": entry.domain,
+    });
+    if entry.module == FILES {
+        return Ok(json!({
+            "target": target,
+            "ids": [format!("{}/{}", entry.proposal_id, entry.revision)],
+            decision: true,
+        }));
+    }
     Ok(json!({
-        "target": {
-            "server": entry.server,
-            "domain": entry.domain,
-        },
+        "target": target,
         "proposal_id": entry.proposal_id,
         "proposal_revision": entry.revision,
         "proposal_digest": entry.digest,
         "decision": decision,
     }))
+}
+
+/// keeper-hq's answer to a file decision (`files.decide` through keeper's
+/// own dispatcher), as the list shows it: `accepted` is done; a decision
+/// keeper-hq rejected (`proposal_stale`, …) or a refusal is refused; one
+/// sent with no receipt yet may still land; anything else never reached
+/// keeper-hq.
+#[must_use]
+pub fn file_decision_vm(answer: &Reply) -> WireDecisionVm {
+    let (ok, sentence) = match answer {
+        Ok(document) if document.get("outcome").and_then(Value::as_str) == Some("accepted") => {
+            (true, None)
+        }
+        Err(error) if error.reason == "unanswered" => (true, Some(DECISION_PENDING)),
+        Ok(_) => (false, Some(DECISION_REFUSED)),
+        Err(error) if error.code == ErrorCode::Refused => (false, Some(DECISION_REFUSED)),
+        Err(_) => (false, Some(DECISION_UNREACHED)),
+    };
+    WireDecisionVm {
+        ok,
+        sentence: sentence.map(str::to_owned),
+    }
 }
 
 fn collect_created(ops: &[Value]) -> HashMap<String, String> {

@@ -1240,7 +1240,10 @@ fn mirrors<T: serde::de::DeserializeOwned + serde::Serialize>(value: &Value) {
 /// to the same JSON.
 #[test]
 fn the_answer_schemas_are_the_module_s_answers() {
-    use keeper_files_api::catalogue::{DrivesAnswer, GetAnswer, LsAnswer, PutOrProposedAnswer};
+    use keeper_files_api::catalogue::{
+        DecideAnswer, DrivesAnswer, EventsAnswer, GetAnswer, LsAnswer, ProposalAnswer,
+        ProposalsAnswer, ProposedAnswer, PutOrProposedAnswer,
+    };
 
     let world = World::new();
     let ed = person(&world, "ed", "ed.1", Role::Editor);
@@ -1300,6 +1303,36 @@ fn the_answer_schemas_are_the_module_s_answers() {
     );
     assert_eq!(proposed["outcome"], "proposed", "{proposed}");
     mirrors::<PutOrProposedAnswer>(&proposed);
+
+    // 123.7 (files-propose): the review operations' answers.
+    let reviewer = person(&world, "r", "r.1", Role::Reviewer);
+    let id = proposed["proposal_id"].as_str().expect("proposal_id");
+    mirrors::<ProposalsAnswer>(&called(&reviewer.files, &["proposals"]));
+    mirrors::<ProposalAnswer>(&called(&reviewer.files, &["proposal", id, "--open"]));
+    let named = format!(
+        "{id}/{}",
+        proposed["proposal_revision"].as_str().expect("rev")
+    );
+    let decided = called(&reviewer.files, &["decide", &named, "--approve"]);
+    assert_eq!(decided["outcome"], "accepted", "{decided}");
+    mirrors::<DecideAnswer>(&decided);
+    mirrors::<EventsAnswer>(&called(&ed.files, &["history"]));
+    mirrors::<EventsAnswer>(&called(&reviewer.files, &["unreviewed"]));
+    let again = write_local(tool.dir.path(), "q2.txt", b"again\n");
+    let proposed = called(
+        &tool.files,
+        &[
+            "propose",
+            "--file",
+            again.to_str().expect("utf8"),
+            "--drive",
+            DRIVE,
+            "A/q2.txt",
+            "--reviewer",
+            "r",
+        ],
+    );
+    mirrors::<ProposedAnswer>(&proposed);
 }
 
 /// 123.7 fix: a generated verb's failure prints what the hand-written verbs
@@ -1334,4 +1367,179 @@ fn a_generated_verb_s_failure_keeps_its_structured_detail() {
     let refused = shaped(Err(keeper_files::module::op_error(&errors[0])));
     assert_eq!(refused["detail"]["needed"], "editor", "{refused}");
     assert_eq!(exit_code(&refused), 2, "{refused}");
+}
+
+/// 123.7 (files-propose): the generated `history`'s author filter is
+/// `--author` (`--actor` names the person, before the verb), and 116.6's
+/// `history --actor <id>` after the verb still filters by author.
+#[test]
+fn history_filters_by_author_under_both_spellings() {
+    for flag in ["--author", "--actor"] {
+        let Call::Op(id, input) = command(&["history", flag, "bob"]) else {
+            panic!("history is generated");
+        };
+        assert_eq!(id, "files.history");
+        assert_eq!(input["actor"], "bob", "{flag}: {input}");
+    }
+}
+
+/// 123.7-AC4 and AC7 (files, second half), over a real socket on
+/// keeper-cli's list against the files server: `files.put` is `REFUSED`
+/// under `refuse`; under `propose` the same put becomes one file proposal,
+/// addressed to the device's person for a week whatever the caller could
+/// say, recorded, and nothing applied; `files.decide`, `files.acknowledge`
+/// and `files.reverse` are absent over the wire; the proposal is a row of
+/// the Settings list's view model beside graph proposals, its operation
+/// named, and approving it through the list's function applies the file.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_put_over_the_socket_under_propose_is_one_file_proposal_the_list_approves() {
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::sync::Mutex;
+
+    use keeper_files::module::FilesBinding;
+    use keeper_files_api::wire::Reviewers;
+    use keeper_graph::wire_host::{GraphWireHost, HeldDomain};
+    use keeper_graph::wire_list::{
+        decide_input, decide_operation, file_decision_vm, wire_proposals,
+    };
+    use keeper_graph_api::WireProposalStatus;
+    use keeper_ports::Source;
+    use keeper_runtime_api::{DomainRef, Listener, WirePolicy, WriteMode};
+    use keeper_testkit::scripted::Scripted;
+    use keeper_wire::{Hooks, Limits, Server};
+    use keeper_wire_api::client::Client;
+    use keeper_wire_api::{Code, DataLock};
+
+    let world = Arc::new(World::new());
+    world.server.set_role("o", Role::Owner);
+    let owner = person(&world, "o", "o.1", Role::Owner);
+    let state = TempDir::new().expect("state");
+    fs::set_permissions(state.path(), fs::Permissions::from_mode(0o700)).expect("0700");
+    // The device's person, alone in the domain's directory: listable.
+    let scripted = Arc::new(Scripted::new(Arc::clone(&owner.replica) as Arc<dyn Replica>));
+    scripted.set_granted(&[DOMAIN]);
+    let Value::Object(me) = json!({"id": "o"}) else {
+        unreachable!()
+    };
+    scripted.set_rows("SELECT id FROM actors", vec![me]);
+    let held = HeldDomain {
+        domain: DomainRef::new(SERVER_URL, DOMAIN),
+        source: Source {
+            database: DOMAIN.to_owned(),
+            replica: scripted,
+            actor: "o".to_owned(),
+            client: "o.1".to_owned(),
+        },
+    };
+    let mode = Arc::new(Mutex::new(WriteMode::Refuse));
+    let policy = {
+        let mode = Arc::clone(&mode);
+        move || WirePolicy {
+            listener: Listener::App,
+            domains: vec![DomainRef::new(SERVER_URL, DOMAIN)],
+            writes: *mode.lock().expect("mode"),
+        }
+    };
+    let host = Arc::new(GraphWireHost::new(
+        policy,
+        vec![held],
+        |_: &DomainRef| Ok(()),
+        state.path().to_path_buf(),
+        Arc::new(keeper_runtime::system_now_ms),
+    ));
+    let module_dir = TempDir::new().expect("module state");
+    let opener = {
+        let world = Arc::clone(&world);
+        let replica = Arc::clone(&owner.replica);
+        let dir = module_dir.path().to_path_buf();
+        Arc::new(move || Ok(files_over(&world, &replica, &dir))) as keeper_files::module::Opener
+    };
+    let binding = FilesBinding {
+        server: SERVER_URL.to_owned(),
+        domain: DOMAIN.to_owned(),
+        open: opener,
+    };
+    let (runtime, local) = crate::compose::build(
+        crate::graph::serve_config(state.path()),
+        Some(SERVER_URL),
+        Vec::new(),
+        Vec::new(),
+        vec![binding],
+    )
+    .expect("keeper-cli's list starts");
+    let dispatch = Arc::new(runtime.wire_dispatcher(Arc::clone(&host) as _));
+    let lock = Arc::new(DataLock::acquire(state.path(), "files test").expect("lock"));
+    let server = Server::start(lock, dispatch, Limits::default(), Hooks::default()).expect("serve");
+    let client = Client::connect(state.path(), "test")
+        .await
+        .expect("connect");
+    let call = |id: &'static str, input: Value| {
+        let client = &client;
+        async move { client.call(id, input, Default::default()).await }
+    };
+    let target = json!({"server": SERVER_URL, "domain": DOMAIN});
+    // "proposed over the socket\n", base64.
+    let put = json!({"target": target, "content": "cHJvcG9zZWQgb3ZlciB0aGUgc29ja2V0Cg==",
+                     "drive": DRIVE, "path": "A/w.txt"});
+
+    let refused = call("files.put", put.clone()).await.expect_err("refused");
+    assert_eq!(refused.code, Code::Refused, "{refused:?}");
+    let unknown = call("nope.nothing", json!({})).await.expect_err("unknown");
+    for id in ["files.decide", "files.acknowledge", "files.reverse"] {
+        let absent = call(id, json!({"target": target})).await.expect_err(id);
+        assert_eq!(absent, unknown, "{id} is reachable over the wire");
+    }
+
+    *mode.lock().expect("mode") = WriteMode::Propose;
+    let before = keeper_runtime::system_now_ms();
+    let proposed = call("files.put", put).await.expect("proposed");
+    assert_eq!(proposed["outcome"], "proposed", "{proposed}");
+    assert!(!has_entry(&world, "w.txt"), "a proposal applied the file");
+    let id = proposed["proposal_id"].as_str().expect("proposal_id");
+    let rows: Vec<_> = world
+        .server
+        .proposals()
+        .into_iter()
+        .filter(|p| p.proposal_id == id)
+        .collect();
+    assert_eq!(rows.len(), 1, "one file proposal");
+    assert_eq!(rows[0].reviewers, Reviewers::Actors(vec!["o".to_owned()]));
+    let week = i64::try_from(keeper_files_api::catalogue::WIRE_PROPOSAL_TTL_MS).expect("ms");
+    let expires = rows[0].expires_at_ms.expect("expires");
+    assert!(
+        expires >= i64::try_from(before).expect("ms") + week,
+        "{expires}"
+    );
+    // Recorded as a file proposal, its size counted against the caps.
+    let record = keeper_graph::wire_host::read_record(state.path());
+    assert_eq!(record.len(), 1, "{record:?}");
+    assert_eq!(record[0].module.as_deref(), Some("files"));
+    assert!(record[0].bytes >= 36, "{record:?}");
+
+    owner.replica.pull();
+    let list = wire_proposals(&host, keeper_runtime::system_now_ms());
+    assert_eq!(list.entries.len(), 1, "{list:?}");
+    let entry = &list.entries[0];
+    assert_eq!(entry.module, "files");
+    assert_eq!(entry.proposal_id, id);
+    assert_eq!(entry.status, WireProposalStatus::Open, "{entry:?}");
+    assert!(entry.approvable, "{entry:?}");
+    assert_eq!(entry.operations.len(), 1, "{entry:?}");
+    assert_eq!(entry.operations[0].kind, "create");
+    let titles: Vec<Option<&str>> = entry.operations[0]
+        .names
+        .iter()
+        .map(|n| n.title.as_deref())
+        .collect();
+    assert_eq!(titles, [Some("w.txt"), Some("A")], "{entry:?}");
+
+    assert_eq!(decide_operation(entry), "files.decide");
+    let input = decide_input(entry, true).expect("approvable");
+    let decided = local.call(decide_operation(entry), input).await;
+    let vm = file_decision_vm(&decided);
+    assert!(vm.ok, "{decided:?}");
+    assert!(has_entry(&world, "w.txt"), "approved, the file is there");
+
+    drop(client);
+    server.stop().await;
 }

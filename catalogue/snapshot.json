@@ -576,6 +576,284 @@
     },
     {
       "cli": {
+        "positional": [
+          "/ids"
+        ],
+        "words": [
+          "files",
+          "acknowledge"
+        ]
+      },
+      "concise": [],
+      "effect": "decide",
+      "id": "files.acknowledge",
+      "input": {
+        "$defs": {
+          "DomainTarget": {
+            "additionalProperties": false,
+            "description": "`(server, domain)`: the one domain a caller asks about (SR-7).",
+            "properties": {
+              "domain": {
+                "description": "The domain's name.",
+                "type": "string"
+              },
+              "server": {
+                "description": "keeper-hq's base URL, as the device was paired with it.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`files.acknowledge`' input: events by id, or every unreviewed event of\na change set.",
+        "properties": {
+          "change_set": {
+            "description": "Acknowledge every unreviewed event in this change set.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ids": {
+            "description": "Event ids to acknowledge.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "target": {
+            "$ref": "#/$defs/DomainTarget"
+          }
+        },
+        "required": [
+          "target"
+        ],
+        "title": "AcknowledgeInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "command",
+      "output": {
+        "$defs": {
+          "AtAnswer": {
+            "additionalProperties": false,
+            "description": "The domain an answer is about.",
+            "properties": {
+              "domain": {
+                "type": "string"
+              },
+              "server": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`files.acknowledge`' answer.",
+        "properties": {
+          "at": {
+            "$ref": "#/$defs/AtAnswer"
+          },
+          "event_id": true,
+          "flush_error": true,
+          "flushed": {
+            "items": true,
+            "type": "array"
+          },
+          "outcome": {
+            "type": "string"
+          },
+          "request_id": true,
+          "round": true,
+          "round_error": true,
+          "seq": true,
+          "targets": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "at",
+          "flushed",
+          "outcome",
+          "request_id",
+          "event_id",
+          "seq",
+          "targets"
+        ],
+        "title": "AcknowledgeAnswer",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": {
+        "domain": "/target"
+      },
+      "summary": "acknowledge events, or every unreviewed event of a change set",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false
+    },
+    {
+      "cli": {
+        "positional": [
+          "/ids"
+        ],
+        "words": [
+          "files",
+          "decide"
+        ]
+      },
+      "concise": [],
+      "effect": "decide",
+      "id": "files.decide",
+      "input": {
+        "$defs": {
+          "DomainTarget": {
+            "additionalProperties": false,
+            "description": "`(server, domain)`: the one domain a caller asks about (SR-7).",
+            "properties": {
+              "domain": {
+                "description": "The domain's name.",
+                "type": "string"
+              },
+              "server": {
+                "description": "keeper-hq's base URL, as the device was paired with it.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`files.decide`' input: revisions by `<proposal_id>/<revision>`, or every\nopen proposal of a change set; approve or reject.",
+        "properties": {
+          "approve": {
+            "default": false,
+            "description": "Approve the named proposals.",
+            "type": "boolean"
+          },
+          "change_set": {
+            "description": "Decide every open proposal in this change set.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ids": {
+            "description": "Proposal revisions to decide, each `<proposal_id>/<revision>` as\n`proposals` prints it; only that revision's digest is sent.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "reject": {
+            "default": false,
+            "description": "Reject the named proposals.",
+            "type": "boolean"
+          },
+          "target": {
+            "$ref": "#/$defs/DomainTarget"
+          }
+        },
+        "required": [
+          "target"
+        ],
+        "title": "DecideInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "command",
+      "output": {
+        "$defs": {
+          "AtAnswer": {
+            "additionalProperties": false,
+            "description": "The domain an answer is about.",
+            "properties": {
+              "domain": {
+                "type": "string"
+              },
+              "server": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`files.decide`' answer.",
+        "properties": {
+          "at": {
+            "$ref": "#/$defs/AtAnswer"
+          },
+          "code": true,
+          "event_id": true,
+          "flush_error": true,
+          "flushed": {
+            "items": true,
+            "type": "array"
+          },
+          "items": {
+            "items": true,
+            "type": "array"
+          },
+          "outcome": true,
+          "round": true,
+          "round_error": true,
+          "seq": true
+        },
+        "required": [
+          "at",
+          "flushed",
+          "outcome",
+          "code",
+          "event_id",
+          "seq",
+          "items"
+        ],
+        "title": "DecideAnswer",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": {
+        "domain": "/target"
+      },
+      "summary": "approve or reject proposal revisions, or every open proposal of a change set",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false
+    },
+    {
+      "cli": {
         "positional": [],
         "words": [
           "files",
@@ -839,6 +1117,164 @@
     },
     {
       "cli": {
+        "positional": [],
+        "words": [
+          "files",
+          "history"
+        ]
+      },
+      "concise": [],
+      "effect": "read",
+      "id": "files.history",
+      "input": {
+        "$defs": {
+          "DomainTarget": {
+            "additionalProperties": false,
+            "description": "`(server, domain)`: the one domain a caller asks about (SR-7).",
+            "properties": {
+              "domain": {
+                "description": "The domain's name.",
+                "type": "string"
+              },
+              "server": {
+                "description": "keeper-hq's base URL, as the device was paired with it.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`files.history`' input: one page of the domain's events after a cursor.",
+        "properties": {
+          "actor": {
+            "description": "Filter to events authored by this actor id. Its flag is `--author`\n(`--actor` names the person); `--actor` after the verb, as 116.6\nspelt it, is kept.",
+            "type": [
+              "string",
+              "null"
+            ],
+            "x-cli-alias": "actor",
+            "x-cli-flag": "author"
+          },
+          "after": {
+            "default": "0",
+            "description": "Return events with sequence above this cursor.",
+            "type": "string"
+          },
+          "change_set": {
+            "description": "Filter to every matching event in this change set.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "entity": {
+            "description": "Filter to events touching this entity id.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "limit": {
+            "default": 100,
+            "description": "Maximum number of events to return.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "origin": {
+            "description": "Filter to events with this origin class (`human`, `agent`, `tool`,\n`import`, `job`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "target": {
+            "$ref": "#/$defs/DomainTarget"
+          }
+        },
+        "required": [
+          "target"
+        ],
+        "title": "HistoryInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "query",
+      "output": {
+        "$defs": {
+          "AtAnswer": {
+            "additionalProperties": false,
+            "description": "The domain an answer is about.",
+            "properties": {
+              "domain": {
+                "type": "string"
+              },
+              "server": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`files.history`' and `files.unreviewed`' answer: one page of events.",
+        "properties": {
+          "at": {
+            "$ref": "#/$defs/AtAnswer"
+          },
+          "events": {
+            "items": true,
+            "type": "array"
+          },
+          "flush_error": true,
+          "flushed": {
+            "items": true,
+            "type": "array"
+          },
+          "round": true,
+          "round_error": true,
+          "scanned_through": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "at",
+          "flushed",
+          "events",
+          "scanned_through"
+        ],
+        "title": "EventsAnswer",
+        "type": "object"
+      },
+      "page": {
+        "cursor": "/after",
+        "limit": "/limit",
+        "next": "/scanned_through"
+      },
+      "proposal": "none",
+      "scope": {
+        "domain": "/target"
+      },
+      "summary": "one page of the domain's events, filtered by entity, author, origin or change set",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false
+    },
+    {
+      "cli": {
         "positional": [
           "/path"
         ],
@@ -1031,6 +1467,576 @@
       "vectors": {},
       "wire_fix": [],
       "wire_forbid": [],
+      "wire_gate": false
+    },
+    {
+      "cli": {
+        "positional": [
+          "/event_id"
+        ],
+        "words": [
+          "files",
+          "preview-reversal"
+        ]
+      },
+      "concise": [],
+      "effect": "read",
+      "id": "files.preview_reversal",
+      "input": {
+        "$defs": {
+          "DomainTarget": {
+            "additionalProperties": false,
+            "description": "`(server, domain)`: the one domain a caller asks about (SR-7).",
+            "properties": {
+              "domain": {
+                "description": "The domain's name.",
+                "type": "string"
+              },
+              "server": {
+                "description": "keeper-hq's base URL, as the device was paired with it.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`files.preview_reversal`' and `files.reverse`' input: one event.",
+        "properties": {
+          "event_id": {
+            "description": "The event id.",
+            "type": "string"
+          },
+          "target": {
+            "$ref": "#/$defs/DomainTarget"
+          }
+        },
+        "required": [
+          "target",
+          "event_id"
+        ],
+        "title": "EventInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "query",
+      "output": {
+        "$defs": {
+          "AtAnswer": {
+            "additionalProperties": false,
+            "description": "The domain an answer is about.",
+            "properties": {
+              "domain": {
+                "type": "string"
+              },
+              "server": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`files.preview_reversal`' answer: the server-planned inverse.",
+        "properties": {
+          "at": {
+            "$ref": "#/$defs/AtAnswer"
+          },
+          "code": true,
+          "detail": true,
+          "flush_error": true,
+          "flushed": {
+            "items": true,
+            "type": "array"
+          },
+          "plan": {
+            "items": true,
+            "type": "array"
+          },
+          "round": true,
+          "round_error": true,
+          "status": true,
+          "target_event_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "at",
+          "flushed",
+          "target_event_id",
+          "status",
+          "plan"
+        ],
+        "title": "PreviewAnswer",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": {
+        "domain": "/target"
+      },
+      "summary": "the server-planned inverse of an event, without applying it",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false
+    },
+    {
+      "cli": {
+        "positional": [
+          "/id"
+        ],
+        "words": [
+          "files",
+          "proposal"
+        ]
+      },
+      "concise": [],
+      "effect": "read",
+      "id": "files.proposal",
+      "input": {
+        "$defs": {
+          "DomainTarget": {
+            "additionalProperties": false,
+            "description": "`(server, domain)`: the one domain a caller asks about (SR-7).",
+            "properties": {
+              "domain": {
+                "description": "The domain's name.",
+                "type": "string"
+              },
+              "server": {
+                "description": "keeper-hq's base URL, as the device was paired with it.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`files.proposal`' input.",
+        "properties": {
+          "id": {
+            "description": "The proposal id.",
+            "type": "string"
+          },
+          "open": {
+            "default": false,
+            "description": "Fetch the latest revision's files into the cache.",
+            "type": "boolean"
+          },
+          "target": {
+            "$ref": "#/$defs/DomainTarget"
+          }
+        },
+        "required": [
+          "target",
+          "id"
+        ],
+        "title": "ProposalInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "query",
+      "output": {
+        "$defs": {
+          "AtAnswer": {
+            "additionalProperties": false,
+            "description": "The domain an answer is about.",
+            "properties": {
+              "domain": {
+                "type": "string"
+              },
+              "server": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`files.proposal`' answer: the proposal's revisions, and the files\n`open` fetched.",
+        "properties": {
+          "at": {
+            "$ref": "#/$defs/AtAnswer"
+          },
+          "flush_error": true,
+          "flushed": {
+            "items": true,
+            "type": "array"
+          },
+          "opened": {
+            "items": true,
+            "type": "array"
+          },
+          "proposal_id": {
+            "type": "string"
+          },
+          "revisions": {
+            "items": true,
+            "type": "array"
+          },
+          "round": true,
+          "round_error": true
+        },
+        "required": [
+          "at",
+          "flushed",
+          "proposal_id",
+          "revisions",
+          "opened"
+        ],
+        "title": "ProposalAnswer",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": {
+        "domain": "/target"
+      },
+      "summary": "one proposal's revisions; with open, the latest revision's files fetched into the cache",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false
+    },
+    {
+      "cli": {
+        "positional": [],
+        "words": [
+          "files",
+          "proposals"
+        ]
+      },
+      "concise": [],
+      "effect": "read",
+      "id": "files.proposals",
+      "input": {
+        "$defs": {
+          "DomainTarget": {
+            "additionalProperties": false,
+            "description": "`(server, domain)`: the one domain a caller asks about (SR-7).",
+            "properties": {
+              "domain": {
+                "description": "The domain's name.",
+                "type": "string"
+              },
+              "server": {
+                "description": "keeper-hq's base URL, as the device was paired with it.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`files.proposals`' input.",
+        "properties": {
+          "change_set": {
+            "description": "Filter to proposals in this change set.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "mine": {
+            "default": false,
+            "description": "List this actor's own proposal revisions from the replica.",
+            "type": "boolean"
+          },
+          "target": {
+            "$ref": "#/$defs/DomainTarget"
+          }
+        },
+        "required": [
+          "target"
+        ],
+        "title": "ProposalsInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "query",
+      "output": {
+        "$defs": {
+          "AtAnswer": {
+            "additionalProperties": false,
+            "description": "The domain an answer is about.",
+            "properties": {
+              "domain": {
+                "type": "string"
+              },
+              "server": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`files.proposals`' answer.",
+        "properties": {
+          "at": {
+            "$ref": "#/$defs/AtAnswer"
+          },
+          "flush_error": true,
+          "flushed": {
+            "items": true,
+            "type": "array"
+          },
+          "proposals": {
+            "items": true,
+            "type": "array"
+          },
+          "round": true,
+          "round_error": true
+        },
+        "required": [
+          "at",
+          "flushed",
+          "proposals"
+        ],
+        "title": "ProposalsAnswer",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": {
+        "domain": "/target"
+      },
+      "summary": "the open proposals addressed to this device's person, or with mine its own revisions",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false
+    },
+    {
+      "cli": {
+        "positional": [
+          "/path"
+        ],
+        "words": [
+          "files",
+          "propose"
+        ]
+      },
+      "concise": [],
+      "effect": "write",
+      "id": "files.propose",
+      "input": {
+        "$defs": {
+          "DomainTarget": {
+            "additionalProperties": false,
+            "description": "`(server, domain)`: the one domain a caller asks about (SR-7).",
+            "properties": {
+              "domain": {
+                "description": "The domain's name.",
+                "type": "string"
+              },
+              "server": {
+                "description": "keeper-hq's base URL, as the device was paired with it.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`files.propose`' input: a put proposed, as `put --propose` proposes it\n(116.6). Its bytes as `files.put` takes them.",
+        "properties": {
+          "change_set": {
+            "description": "A change-set ULID grouping related changes or proposals.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "content": {
+            "description": "The file's bytes, base64, at most 3 MiB less 64 KiB once decoded.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "drive": {
+            "description": "The drive's name.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "entry": {
+            "description": "An entry's id, in place of a drive and path.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "expires_at_ms": {
+            "description": "The proposal's expiry, in milliseconds since the Unix epoch.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "file": {
+            "description": "The local file. A wire caller may not name one.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "path": {
+            "description": "The drive-relative path.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reviewers": {
+            "description": "Actor ids allowed to decide the proposal. For a wire caller, the\ndevice's own person.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "x-cli-flag": "reviewer"
+          },
+          "reviewers_role": {
+            "default": false,
+            "description": "Address the proposal to the domain's reviewer role.",
+            "type": "boolean"
+          },
+          "target": {
+            "$ref": "#/$defs/DomainTarget"
+          }
+        },
+        "required": [
+          "target"
+        ],
+        "title": "ProposeInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "command",
+      "output": {
+        "$defs": {
+          "AtAnswer": {
+            "additionalProperties": false,
+            "description": "The domain an answer is about.",
+            "properties": {
+              "domain": {
+                "type": "string"
+              },
+              "server": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "A change submitted as a proposal.",
+        "properties": {
+          "at": {
+            "$ref": "#/$defs/AtAnswer"
+          },
+          "flush_error": true,
+          "flushed": {
+            "items": true,
+            "type": "array"
+          },
+          "operations": true,
+          "outcome": {
+            "type": "string"
+          },
+          "proposal_digest": true,
+          "proposal_id": true,
+          "proposal_revision": true,
+          "request_id": true,
+          "round": true,
+          "round_error": true
+        },
+        "required": [
+          "at",
+          "flushed",
+          "outcome",
+          "request_id",
+          "proposal_id",
+          "proposal_revision",
+          "proposal_digest",
+          "operations"
+        ],
+        "title": "ProposedAnswer",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "itself",
+      "scope": {
+        "domain": "/target"
+      },
+      "summary": "propose putting a file in a drive (as put --propose), from a local file or inline",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [
+        {
+          "fixed": "device_actor",
+          "pointer": "/reviewers"
+        },
+        {
+          "fixed": {
+            "expires_in_ms": 604800000
+          },
+          "pointer": "/expires_at_ms"
+        }
+      ],
+      "wire_forbid": [
+        "/file",
+        "/reviewers",
+        "/reviewers_role",
+        "/expires_at_ms"
+      ],
       "wire_gate": false
     },
     {
@@ -1263,13 +2269,17 @@
         "title": "PutOrProposedAnswer"
       },
       "page": null,
-      "proposal": "none",
+      "proposal": {
+        "via": "files.propose"
+      },
       "scope": {
         "domain": "/target"
       },
       "summary": "put a file in a drive, from a local file or inline: uploaded, then committed (queued while offline), or proposed",
-      "to_proposal": false,
-      "vectors": {},
+      "to_proposal": true,
+      "vectors": {
+        "catalogue/vectors/files.put.to_proposal.json": "e9cc5557a8fd987b2f42c7f0f22edb61764efd4355223b6854b700163efc919d"
+      },
       "wire_fix": [],
       "wire_forbid": [
         "/file",
@@ -1278,6 +2288,261 @@
         "/reviewers_role",
         "/expires_at_ms"
       ],
+      "wire_gate": false
+    },
+    {
+      "cli": {
+        "positional": [
+          "/event_id"
+        ],
+        "words": [
+          "files",
+          "reverse"
+        ]
+      },
+      "concise": [],
+      "effect": "decide",
+      "id": "files.reverse",
+      "input": {
+        "$defs": {
+          "DomainTarget": {
+            "additionalProperties": false,
+            "description": "`(server, domain)`: the one domain a caller asks about (SR-7).",
+            "properties": {
+              "domain": {
+                "description": "The domain's name.",
+                "type": "string"
+              },
+              "server": {
+                "description": "keeper-hq's base URL, as the device was paired with it.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`files.preview_reversal`' and `files.reverse`' input: one event.",
+        "properties": {
+          "event_id": {
+            "description": "The event id.",
+            "type": "string"
+          },
+          "target": {
+            "$ref": "#/$defs/DomainTarget"
+          }
+        },
+        "required": [
+          "target",
+          "event_id"
+        ],
+        "title": "EventInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "command",
+      "output": {
+        "$defs": {
+          "AtAnswer": {
+            "additionalProperties": false,
+            "description": "The domain an answer is about.",
+            "properties": {
+              "domain": {
+                "type": "string"
+              },
+              "server": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`files.reverse`' answer: the committed reversal.",
+        "properties": {
+          "at": {
+            "$ref": "#/$defs/AtAnswer"
+          },
+          "event_id": true,
+          "flush_error": true,
+          "flushed": {
+            "items": true,
+            "type": "array"
+          },
+          "outcome": {
+            "type": "string"
+          },
+          "request_id": true,
+          "round": true,
+          "round_error": true,
+          "seq": true
+        },
+        "required": [
+          "at",
+          "flushed",
+          "outcome",
+          "request_id",
+          "event_id",
+          "seq"
+        ],
+        "title": "CommittedAnswer",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": {
+        "domain": "/target"
+      },
+      "summary": "apply the server-planned inverse of an event",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false
+    },
+    {
+      "cli": {
+        "positional": [],
+        "words": [
+          "files",
+          "unreviewed"
+        ]
+      },
+      "concise": [],
+      "effect": "read",
+      "id": "files.unreviewed",
+      "input": {
+        "$defs": {
+          "DomainTarget": {
+            "additionalProperties": false,
+            "description": "`(server, domain)`: the one domain a caller asks about (SR-7).",
+            "properties": {
+              "domain": {
+                "description": "The domain's name.",
+                "type": "string"
+              },
+              "server": {
+                "description": "keeper-hq's base URL, as the device was paired with it.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`files.unreviewed`' input: one page of the unreviewed agent-, tool- and\njob-origin events.",
+        "properties": {
+          "after": {
+            "default": "0",
+            "description": "Return events with sequence above this cursor.",
+            "type": "string"
+          },
+          "change_set": {
+            "description": "Filter to events in this change set.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "limit": {
+            "default": 100,
+            "description": "Maximum number of events to return.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "target": {
+            "$ref": "#/$defs/DomainTarget"
+          }
+        },
+        "required": [
+          "target"
+        ],
+        "title": "UnreviewedInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "query",
+      "output": {
+        "$defs": {
+          "AtAnswer": {
+            "additionalProperties": false,
+            "description": "The domain an answer is about.",
+            "properties": {
+              "domain": {
+                "type": "string"
+              },
+              "server": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`files.history`' and `files.unreviewed`' answer: one page of events.",
+        "properties": {
+          "at": {
+            "$ref": "#/$defs/AtAnswer"
+          },
+          "events": {
+            "items": true,
+            "type": "array"
+          },
+          "flush_error": true,
+          "flushed": {
+            "items": true,
+            "type": "array"
+          },
+          "round": true,
+          "round_error": true,
+          "scanned_through": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "at",
+          "flushed",
+          "events",
+          "scanned_through"
+        ],
+        "title": "EventsAnswer",
+        "type": "object"
+      },
+      "page": {
+        "cursor": "/after",
+        "limit": "/limit",
+        "next": "/scanned_through"
+      },
+      "proposal": "none",
+      "scope": {
+        "domain": "/target"
+      },
+      "summary": "one page of the unreviewed agent-, tool- and job-origin events",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
       "wire_gate": false
     },
     {

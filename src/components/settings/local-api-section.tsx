@@ -61,6 +61,8 @@ export const WIRE_PROPOSALS_EMPTY = "No proposal is waiting.";
 export const WIRE_UNRESOLVED = "unresolved";
 export const WIRE_GATED =
   "Sent under apply and kept as a proposal: it changes the graph's guidance or vocabulary, or names something this device does not hold.";
+/** The badge of a file put through the socket and kept as a proposal (123.7). */
+export const WIRE_FILE_KIND = "file";
 
 const WRITE_MODES = ["refuse", "propose", "apply"] as const;
 const VALUE_PREVIEW_LIMIT = 512;
@@ -199,15 +201,20 @@ function ProposalCard({ proposal }: { proposal: WireProposalVm }) {
     }
   }
 
+  const isFile = proposal.module === "files";
+
   return (
     <article
-      aria-label={`Proposal ${proposal.proposalId}`}
+      aria-label={`${isFile ? "File proposal" : "Proposal"} ${proposal.proposalId}`}
       className="space-y-2 rounded-md border border-border p-3"
     >
       <div className="flex flex-wrap items-baseline justify-between gap-2 text-sm">
         <span className="font-medium">
           {proposal.domain} — {proposal.server}
         </span>
+        {isFile ? (
+          <span className="rounded bg-muted px-1.5 py-0.5 text-xs">{WIRE_FILE_KIND}</span>
+        ) : null}
         <span className="text-xs text-muted-foreground">via {proposal.door}</span>
         <span className="text-xs text-muted-foreground">
           {new Date(proposal.madeAtMs).toLocaleString()}

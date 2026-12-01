@@ -10,19 +10,22 @@
 //! and runs the device's round, as 116.4's verbs did; the answers are the
 //! JSON those verbs printed, without `ok`.
 
+mod review;
+
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use keeper_app_api::{ATTACH_TO_NOTE_FILL, FILES_SELECTION_ACTIONS_SLOT};
 use keeper_files_api::catalogue::{
-    DomainTarget, DrivesInput, FilesWritesInput, GetInput, LsInput, PutInput, MODULE, OPERATIONS,
-    PUT_INLINE_MAX_BYTES,
+    AcknowledgeInput, DecideInput, DomainTarget, DrivesInput, EventInput, FilesWritesInput,
+    GetInput, HistoryInput, LsInput, ProposalInput, ProposalsInput, ProposeInput, PutInput,
+    UnreviewedInput, MODULE, OPERATIONS, PUT_INLINE_MAX_BYTES,
 };
 use keeper_files_api::wire::{ReviewerRole, Reviewers, RoleReviewers};
 use keeper_ports::ReplicaError;
 use keeper_runtime_api::{
-    Bindings, CallContext, Contributions, ErrorCode, Manifest, Module, OpError, Read, SlotDecl,
-    Write,
+    Bindings, CallContext, Contributions, Decide, ErrorCode, Manifest, Module, OpError, Read,
+    SlotDecl, Write,
 };
 use serde_json::{json, Value};
 use sha2::{Digest as _, Sha256};
@@ -396,8 +399,12 @@ fn stage(files: &Files, bytes: &[u8]) -> Result<PathBuf, OpError> {
 
 /// Where a put's bytes are read from: its local file (the device's own
 /// command line; a wire caller may not name one), or its inline bytes.
-fn source_of(files: &Files, input: &PutInput) -> Result<PathBuf, OpError> {
-    match (&input.file, &input.content) {
+fn source_of(
+    files: &Files,
+    file: Option<&String>,
+    content: Option<&String>,
+) -> Result<PathBuf, OpError> {
+    match (file, content) {
         (Some(file), None) => Ok(PathBuf::from(file)),
         (None, Some(content)) => stage(files, &inline_bytes(content)?),
         _ => Err(usage(
@@ -416,7 +423,7 @@ pub fn put(files: &Files, input: &PutInput) -> Result<Value, OpError> {
         input.entry.as_ref(),
         input.path.as_ref(),
     )?;
-    let file = source_of(files, input)?;
+    let file = source_of(files, input.file.as_ref(), input.content.as_ref())?;
     if input.propose {
         let reviewers = reviewers(input.reviewers_role, &input.reviewers)?;
         let change = Change::Put { file, target: at };
@@ -450,6 +457,15 @@ pub fn answer(files: &Files, id: &str, input: Value) -> Result<Value, OpError> {
         "files.ls" => ls(files, &read(input)?),
         "files.get" => get(files, &read(input)?),
         "files.put" => put(files, &read(input)?),
+        "files.propose" => review::propose(files, &read(input)?),
+        "files.history" => review::history(files, &read(input)?),
+        "files.proposals" => review::proposals(files, &read(input)?),
+        "files.proposal" => review::proposal(files, &read(input)?),
+        "files.unreviewed" => review::unreviewed(files, &read(input)?),
+        "files.preview_reversal" => review::preview_reversal(files, &read(input)?),
+        "files.decide" => review::decide(files, &read(input)?),
+        "files.acknowledge" => review::acknowledge(files, &read(input)?),
+        "files.reverse" => review::reverse(files, &read(input)?),
         _ => Err(OpError::new(
             ErrorCode::NotFound,
             "unknown_operation",
@@ -530,6 +546,20 @@ impl Module for FilesModule {
     }
 
     fn bind(&self, bindings: &mut Bindings) {
+        /// Bind `$id` as `$method` (its class's facade): open the asked
+        /// domain and run `$verb` on the decoded input through [`call`].
+        macro_rules! bind {
+            ($method:ident, $witness:ty, $id:literal, $input:ty, $verb:path) => {{
+                let held = Arc::clone(&self.bindings);
+                bindings.$method($id, move |_: CallContext<$witness>, input: $input| {
+                    let held = Arc::clone(&held);
+                    async move {
+                        let target = input.target.clone();
+                        blocking(&held, target, move |files| $verb(files, &input)).await
+                    }
+                });
+            }};
+        }
         let held = Arc::clone(&self.bindings);
         bindings.read(
             "files.drives",
@@ -538,33 +568,48 @@ impl Module for FilesModule {
                 async move { blocking(&held, input.target, drives).await }
             },
         );
-        let held = Arc::clone(&self.bindings);
-        bindings.read("files.ls", move |_: CallContext<Read>, input: LsInput| {
-            let held = Arc::clone(&held);
-            async move {
-                let target = input.target.clone();
-                blocking(&held, target, move |files| ls(files, &input)).await
-            }
-        });
-        let held = Arc::clone(&self.bindings);
-        bindings.read("files.get", move |_: CallContext<Read>, input: GetInput| {
-            let held = Arc::clone(&held);
-            async move {
-                let target = input.target.clone();
-                blocking(&held, target, move |files| get(files, &input)).await
-            }
-        });
-        let held = Arc::clone(&self.bindings);
-        bindings.write(
-            "files.put",
-            move |_: CallContext<Write>, input: PutInput| {
-                let held = Arc::clone(&held);
-                async move {
-                    let target = input.target.clone();
-                    blocking(&held, target, move |files| put(files, &input)).await
-                }
-            },
+        bind!(read, Read, "files.ls", LsInput, ls);
+        bind!(read, Read, "files.get", GetInput, get);
+        bind!(read, Read, "files.history", HistoryInput, review::history);
+        bind!(
+            read,
+            Read,
+            "files.proposals",
+            ProposalsInput,
+            review::proposals
         );
+        bind!(
+            read,
+            Read,
+            "files.proposal",
+            ProposalInput,
+            review::proposal
+        );
+        bind!(
+            read,
+            Read,
+            "files.unreviewed",
+            UnreviewedInput,
+            review::unreviewed
+        );
+        bind!(
+            read,
+            Read,
+            "files.preview_reversal",
+            EventInput,
+            review::preview_reversal
+        );
+        bind!(write, Write, "files.put", PutInput, put);
+        bind!(write, Write, "files.propose", ProposeInput, review::propose);
+        bind!(decide, Decide, "files.decide", DecideInput, review::decide);
+        bind!(
+            decide,
+            Decide,
+            "files.acknowledge",
+            AcknowledgeInput,
+            review::acknowledge
+        );
+        bind!(decide, Decide, "files.reverse", EventInput, review::reverse);
     }
 }
 
@@ -636,6 +681,31 @@ mod tests {
             let error = refused.expect_err("refused");
             assert_eq!(error.code, ErrorCode::InvalidArgument);
             assert_eq!(error.reason, "content");
+        }
+    }
+
+    /// CR-5: `files.put`'s `to_proposal` over its committed vectors is the
+    /// committed output, which, once the dispatcher's fixed fields are
+    /// set, is a `files.propose` input; the put's `propose` never travels.
+    #[test]
+    fn to_proposal_over_its_vectors() {
+        use keeper_files_api::catalogue::{put_to_proposal, PUT_TO_PROPOSAL_VECTORS};
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../..")
+            .join(PUT_TO_PROPOSAL_VECTORS);
+        let text = std::fs::read_to_string(&path).expect("the vectors file");
+        let vectors: Value = serde_json::from_str(&text).expect("json");
+        let cases = vectors["cases"].as_array().expect("cases");
+        assert!(!cases.is_empty());
+        for case in cases {
+            let output = put_to_proposal(&case["input"]).expect("to_proposal");
+            assert_eq!(output, case["expect"], "{}", case["id"]);
+            assert!(output.get("propose").is_none(), "{}", case["id"]);
+            let mut fixed = output.clone();
+            fixed["reviewers"] = json!(["ana"]);
+            fixed["expires_at_ms"] = json!(1_700_000_000_000_u64);
+            let parsed: Result<ProposeInput, _> = serde_json::from_value(fixed);
+            assert!(parsed.is_ok(), "{}: {parsed:?}", case["id"]);
         }
     }
 }
