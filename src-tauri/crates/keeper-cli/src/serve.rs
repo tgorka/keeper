@@ -573,9 +573,11 @@ mod tests {
     /// keeper-cli's list: `files.drives` answers for the listed domain; for a
     /// held domain that is not listed, and for no domain at all, it answers
     /// the bytes of an unknown id; a wire caller may not name where
-    /// `files.get` writes a copy; `files.put` is `REFUSED` under `refuse`,
-    /// `REFUSED` (`no_proposal_form`) under `propose` with nothing queued or
-    /// proposed, and under `apply` it puts (queued: no store here); an
+    /// `files.get` writes a copy, nor a device path for `files.put` to read
+    /// (its bytes come inline), nor make a put a proposal itself, in any
+    /// mode; `files.put` is `REFUSED` under `refuse`, `REFUSED`
+    /// (`no_proposal_form`) under `propose` with nothing queued or proposed,
+    /// and under `apply` it puts its inline bytes (queued: no store here); an
     /// unlisted domain's put is an unknown id under `apply` too. The files
     /// module has no `decide` or `secret` operation in this rung.
     #[tokio::test(flavor = "multi_thread")]
@@ -667,10 +669,10 @@ mod tests {
             async move { client.call(id, input, Default::default()).await }
         };
         let target = |name: &str| json!({"server": URL, "domain": name});
-        let local = state.join("p.txt");
-        std::fs::write(&local, b"put over the socket").unwrap();
+        let secret = state.join("secret.txt");
+        std::fs::write(&secret, b"a file of this device").unwrap();
         let put = |name: &str| {
-            json!({"target": target(name), "file": local.to_str().unwrap(),
+            json!({"target": target(name), "content": "cHV0IG92ZXIgdGhlIHNvY2tldA==",
                    "drive": "notes", "path": "p.txt"})
         };
         let queued = |db: &str| layout(db).queue_file.exists();
@@ -702,10 +704,37 @@ mod tests {
         assert!(!queued("mine"), "a refused put reached the queue");
 
         *mode.lock().unwrap() = WriteMode::Apply;
+        // A device path is never the wire's to name, nor a proposal's
+        // reviewers: refused before anything is read or queued.
+        for (field, value) in [
+            ("file", json!(secret.to_str().unwrap())),
+            ("propose", json!(true)),
+            ("reviewers", json!(["a1"])),
+        ] {
+            let mut input = put("mine");
+            if field == "file" {
+                // Its bytes only at that path: without the rule it is read.
+                input.as_object_mut().unwrap().remove("content");
+            }
+            input[field] = value;
+            let forbidden = call("files.put", input).await.unwrap_err();
+            assert_eq!(forbidden.code, Code::InvalidArgument, "{forbidden:?}");
+            assert_eq!(
+                forbidden.field.as_deref(),
+                Some(format!("/{field}").as_str()),
+                "{forbidden:?}"
+            );
+        }
+        assert!(!queued("mine"), "a forbidden put reached the queue");
         let sent = call("files.put", put("mine")).await.unwrap();
         assert_eq!(sent["outcome"], "queued", "{sent}");
         assert_eq!(sent["at"]["domain"], "mine");
         assert!(queued("mine"));
+        let queue = std::fs::read_to_string(layout("mine").queue_file).unwrap();
+        assert!(
+            !queue.contains("secret.txt"),
+            "the wire's put read a device path: {queue}"
+        );
         let hidden = call("files.put", put("hidden")).await.unwrap_err();
         assert_eq!(hidden, unknown);
         assert!(!queued("hidden"));

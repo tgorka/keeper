@@ -300,7 +300,8 @@ mod tests {
         );
         // 123.7-AC2 (files, first half): three reads and one write, each
         // addressing a domain at `/target`, none with a proposal form; a
-        // wire caller may not name `files.get`'s copy.
+        // wire caller may not name `files.get`'s copy, nor `files.put`'s
+        // device path or proposal.
         let mut files: Vec<(&str, Effect, &[&str])> = catalogue
             .iter()
             .filter(|s| s.module() == "files")
@@ -322,7 +323,17 @@ mod tests {
                 ("files.drives", Effect::Read, &[][..]),
                 ("files.get", Effect::Read, &["/out"][..]),
                 ("files.ls", Effect::Read, &[][..]),
-                ("files.put", Effect::Write, &[][..]),
+                (
+                    "files.put",
+                    Effect::Write,
+                    &[
+                        "/file",
+                        "/propose",
+                        "/reviewers",
+                        "/reviewers_role",
+                        "/expires_at_ms"
+                    ][..]
+                ),
             ]
         );
         assert_eq!(ids.len(), 34);

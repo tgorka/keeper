@@ -42,12 +42,19 @@ tracing = { workspace = true }
 # contract for the ids of the slot the module hosts (Files' header).
 keeper-runtime-api = { path = "../keeper-runtime-api", optional = true }
 keeper-app-api = { path = "../keeper-app-api", optional = true, features = ["catalogue"] }
+# A put's inline bytes (`content`, story 123.7): base64 in its input.
+base64 = { workspace = true, optional = true }
 
 [features]
 # The files module of keeper's runtime: the `files.*` operations bound to the
 # domains a composition root holds. Off by default; keeper-cli and the shell
 # turn it on.
-module = ["keeper-files-api/catalogue", "dep:keeper-runtime-api", "dep:keeper-app-api"]
+module = [
+    "keeper-files-api/catalogue",
+    "dep:keeper-runtime-api",
+    "dep:keeper-app-api",
+    "dep:base64",
+]
 
 # Write-back (119.2): a drive folder is checked and walked through one open
 # directory handle (`openat`/`fstatat`), so a folder replaced at its path

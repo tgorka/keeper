@@ -1070,10 +1070,17 @@
         },
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
-        "description": "`files.put`'s input: a local file put at a drive and path (or over an\nentry), uploaded then committed, or, with `propose`, proposed.",
+        "description": "`files.put`'s input: a file put at a drive and path (or over an entry),\nuploaded then committed, or, with `propose`, proposed. Its bytes are a\nlocal file (`file`, the device's own command line only) or inline\n(`content`, base64, at most [`PUT_INLINE_MAX_BYTES`]); exactly one.",
         "properties": {
           "change_set": {
             "description": "A change-set ULID grouping related changes or proposals.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "content": {
+            "description": "The file's bytes, base64 (standard alphabet, padded), at most\n3 MiB less 64 KiB once decoded.",
             "type": [
               "string",
               "null"
@@ -1102,8 +1109,11 @@
             ]
           },
           "file": {
-            "description": "The local file.",
-            "type": "string"
+            "description": "The local file. A wire caller may not name one: keeper reads no\npath of this device for it.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "path": {
             "description": "The drive-relative path.",
@@ -1135,8 +1145,7 @@
           }
         },
         "required": [
-          "target",
-          "file"
+          "target"
         ],
         "title": "PutInput",
         "type": "object"
@@ -1258,11 +1267,17 @@
       "scope": {
         "domain": "/target"
       },
-      "summary": "put a local file in a drive: uploaded, then committed (queued while offline), or proposed",
+      "summary": "put a file in a drive, from a local file or inline: uploaded, then committed (queued while offline), or proposed",
       "to_proposal": false,
       "vectors": {},
       "wire_fix": [],
-      "wire_forbid": [],
+      "wire_forbid": [
+        "/file",
+        "/propose",
+        "/reviewers",
+        "/reviewers_role",
+        "/expires_at_ms"
+      ],
       "wire_gate": false
     },
     {

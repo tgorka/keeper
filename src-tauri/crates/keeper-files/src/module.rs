@@ -10,12 +10,13 @@
 //! and runs the device's round, as 116.4's verbs did; the answers are the
 //! JSON those verbs printed, without `ok`.
 
-use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use keeper_app_api::{ATTACH_TO_NOTE_FILL, FILES_SELECTION_ACTIONS_SLOT};
 use keeper_files_api::catalogue::{
     DomainTarget, DrivesInput, FilesWritesInput, GetInput, LsInput, PutInput, MODULE, OPERATIONS,
+    PUT_INLINE_MAX_BYTES,
 };
 use keeper_files_api::wire::{ReviewerRole, Reviewers, RoleReviewers};
 use keeper_ports::ReplicaError;
@@ -24,6 +25,7 @@ use keeper_runtime_api::{
     Write,
 };
 use serde_json::{json, Value};
+use sha2::{Digest as _, Sha256};
 
 use crate::readonly::Writes;
 use crate::{Change, Files, FilesError, Proposed, PutOutcome, PutReport, Target};
@@ -342,6 +344,68 @@ pub fn get(files: &Files, input: &GetInput) -> Result<Value, OpError> {
     }))
 }
 
+/// A put's inline bytes (`content`), decoded: base64, at most
+/// [`PUT_INLINE_MAX_BYTES`]. The length is checked before decoding, so no
+/// more than the bound is ever held.
+///
+/// # Errors
+/// `INVALID_ARGUMENT` naming `content`: not base64, or over the bound.
+pub fn inline_bytes(content: &str) -> Result<Vec<u8>, OpError> {
+    use base64::Engine as _;
+    let over = || {
+        OpError::invalid_argument(
+            "content",
+            format!("at most {PUT_INLINE_MAX_BYTES} bytes travel inline"),
+        )
+    };
+    if content.len() > PUT_INLINE_MAX_BYTES.div_ceil(3) * 4 {
+        return Err(over());
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(content)
+        .map_err(|e| OpError::invalid_argument("content", format!("not base64: {e}")))?;
+    if bytes.len() > PUT_INLINE_MAX_BYTES {
+        return Err(over());
+    }
+    Ok(bytes)
+}
+
+fn storage(error: &std::io::Error) -> OpError {
+    OpError::new(ErrorCode::Internal, "storage", error.to_string())
+}
+
+/// Inline bytes kept in the domain's cache under their content id, where
+/// the cache keeps a body: a put queued while offline finds them there at
+/// its flush. Written beside it, then renamed into place.
+fn stage(files: &Files, bytes: &[u8]) -> Result<PathBuf, OpError> {
+    let content_id = format!("sha256:{}", hex::encode(Sha256::digest(bytes)));
+    let path = files.cache().path(&content_id).map_err(|e| op_error(&e))?;
+    let size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    if let Some(kept) = files
+        .cache()
+        .valid(&content_id, size)
+        .map_err(|e| op_error(&e))?
+    {
+        return Ok(kept);
+    }
+    let staging = path.with_extension("inline");
+    std::fs::write(&staging, bytes).map_err(|e| storage(&e))?;
+    std::fs::rename(&staging, &path).map_err(|e| storage(&e))?;
+    Ok(path)
+}
+
+/// Where a put's bytes are read from: its local file (the device's own
+/// command line; a wire caller may not name one), or its inline bytes.
+fn source_of(files: &Files, input: &PutInput) -> Result<PathBuf, OpError> {
+    match (&input.file, &input.content) {
+        (Some(file), None) => Ok(PathBuf::from(file)),
+        (None, Some(content)) => stage(files, &inline_bytes(content)?),
+        _ => Err(usage(
+            "name the bytes: --file <path>, or --content <base64>; one of the two",
+        )),
+    }
+}
+
 /// `files.put`: upload then commit (queued while offline), or propose.
 ///
 /// # Errors
@@ -352,13 +416,10 @@ pub fn put(files: &Files, input: &PutInput) -> Result<Value, OpError> {
         input.entry.as_ref(),
         input.path.as_ref(),
     )?;
-    let file = Path::new(&input.file);
+    let file = source_of(files, input)?;
     if input.propose {
         let reviewers = reviewers(input.reviewers_role, &input.reviewers)?;
-        let change = Change::Put {
-            file: file.to_path_buf(),
-            target: at,
-        };
+        let change = Change::Put { file, target: at };
         let proposed = files
             .propose(
                 &change,
@@ -370,7 +431,7 @@ pub fn put(files: &Files, input: &PutInput) -> Result<Value, OpError> {
         return Ok(proposed_answer(&proposed));
     }
     let report = files
-        .put(file, &at, &mut |_| {})
+        .put(&file, &at, &mut |_| {})
         .map_err(|e| op_error(&e))?;
     Ok(put_answer(&report))
 }
@@ -555,5 +616,26 @@ mod tests {
         let actors =
             reviewers(false, &["b".to_owned(), "a".to_owned(), "b".to_owned()]).expect("actors");
         assert!(matches!(actors, Reviewers::Actors(a) if a == ["a", "b"]));
+    }
+
+    /// A put's inline bytes: base64 up to the bound decode; one byte over
+    /// it, or text that is not base64, is `INVALID_ARGUMENT` naming
+    /// `content`.
+    #[test]
+    fn inline_bytes_are_bounded() {
+        use base64::Engine as _;
+        let encode = |n: usize| base64::engine::general_purpose::STANDARD.encode(vec![7_u8; n]);
+        assert_eq!(
+            inline_bytes(&encode(PUT_INLINE_MAX_BYTES)).map(|b| b.len()),
+            Ok(PUT_INLINE_MAX_BYTES)
+        );
+        for refused in [
+            inline_bytes(&encode(PUT_INLINE_MAX_BYTES + 1)),
+            inline_bytes("not base64!"),
+        ] {
+            let error = refused.expect_err("refused");
+            assert_eq!(error.code, ErrorCode::InvalidArgument);
+            assert_eq!(error.reason, "content");
+        }
     }
 }

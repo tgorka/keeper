@@ -21,6 +21,11 @@ use serde_json::Value;
 /// The module's id.
 pub const MODULE: &str = "files";
 
+/// The most bytes a put carries inline (`content`): their base64 (4 bytes
+/// per 3) leaves 85 KiB of one `keeper.wire.v1` frame (4 MiB) for the rest
+/// of the call.
+pub const PUT_INLINE_MAX_BYTES: usize = 3 * 1024 * 1024 - 64 * 1024;
+
 /// `(server, domain)`: the one domain a caller asks about (SR-7).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -86,14 +91,22 @@ pub struct GetInput {
     pub out: Option<String>,
 }
 
-/// `files.put`'s input: a local file put at a drive and path (or over an
-/// entry), uploaded then committed, or, with `propose`, proposed.
+/// `files.put`'s input: a file put at a drive and path (or over an entry),
+/// uploaded then committed, or, with `propose`, proposed. Its bytes are a
+/// local file (`file`, the device's own command line only) or inline
+/// (`content`, base64, at most [`PUT_INLINE_MAX_BYTES`]); exactly one.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PutInput {
     pub target: DomainTarget,
-    /// The local file.
-    pub file: String,
+    /// The local file. A wire caller may not name one: keeper reads no
+    /// path of this device for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+    /// The file's bytes, base64 (standard alphabet, padded), at most
+    /// 3 MiB less 64 KiB once decoded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
     /// The drive's name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub drive: Option<String>,
@@ -336,13 +349,22 @@ pub static OPERATIONS: &[OperationSpec] = &[
     op(
         "files.put",
         (Kind::Command, Effect::Write),
-        "put a local file in a drive: uploaded, then committed (queued while offline), \
-         or proposed",
+        "put a file in a drive, from a local file or inline: uploaded, then committed \
+         (queued while offline), or proposed",
         (put_input, put_answer),
         CliHint {
             words: &["files", "put"],
             positional: &["/path"],
         },
-        &[],
+        // A wire caller's bytes come inline: keeper reads no path of this
+        // device for it. Whether it is a proposal, and to whom, is the wire
+        // rule's to say, never the caller's.
+        &[
+            "/file",
+            "/propose",
+            "/reviewers",
+            "/reviewers_role",
+            "/expires_at_ms",
+        ],
     ),
 ];
