@@ -46,6 +46,7 @@ const PUBLIC_ENTRIES: Readonly<Record<string, string>> = {
   "layout/priority-actions": "the shell's overflow planner for header actions",
   "layout/phone-header": "the phone tier's header, composed by every phone surface",
   "layout/sync-status-mark": "the one mark for a file's sync state, wherever a file is listed",
+  "sync/conflict-copies": "the sync feature's published wording and constants for conflict copies",
   "chat/composer": "the one composer: agents reuse the whole of it on purpose",
   "chat/bubble": "a chat message's bubble, shared by every timeline",
   "chat/RoomAvatar": "a room's avatar, shared by every list that names a room",
@@ -218,7 +219,7 @@ describe("no feature imports another's components (124.3, MA-G12)", () => {
         !existsSync(join(COMPONENTS, `${module}.tsx`)),
     );
     expect(missing).toEqual([]);
-    expect(Object.keys(PUBLIC_ENTRIES)).toHaveLength(22);
+    expect(Object.keys(PUBLIC_ENTRIES)).toHaveLength(23);
   });
 
   it("keeps the allow-list sorted, unique, and free of the edges 124.3 removed", () => {
