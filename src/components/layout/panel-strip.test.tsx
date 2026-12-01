@@ -90,6 +90,7 @@ import {
   PanelStrip,
   panelFileGoneSentence,
 } from "@/components/layout/panel-strip";
+import { taskOutcomeText } from "@/components/layout/tasks-pane";
 import { DOCUMENT_VIEWER_TESTID } from "@/components/viewers/document-viewer";
 import {
   MEDIA_VIEWER_ELEMENT_TESTID,
@@ -1006,6 +1007,17 @@ describe("a run in a panel", () => {
     ).toBeInTheDocument();
     expect(syncTaskHistory).toHaveBeenCalledWith("archive");
     expect(await screen.findByRole("region", { name: "Run log" })).toHaveTextContent("latest line");
+  });
+
+  // 124.3: the run kind moved out of the strip and still says a run's outcome
+  // in the Tasks pane's own words, not the wire's.
+  it("words the outcome as the Tasks pane does", async () => {
+    syncTaskHistory.mockResolvedValue([{ ...run, outcome: "failed" }]);
+    await mount();
+    expect(
+      await screen.findByText(taskOutcomeText({ ...run, outcome: "failed" })),
+    ).toBeInTheDocument();
+    expect(screen.queryByText("failed")).not.toBeInTheDocument();
   });
 
   it("keeps the visible text anchored when an older chunk arrives", async () => {
