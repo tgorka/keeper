@@ -293,8 +293,18 @@ pub(crate) fn compose_runtime(data_dir: &Path) -> Result<Composed, String> {
     ];
     if let Some(hq) = hq {
         modules.push(Arc::new(
-            keeper_core_adapter::sessions::SessionsModule::new(hq, server.clone()),
+            keeper_core_adapter::sessions::SessionsModule::new(Arc::clone(&hq), server.clone()),
         ));
+        // Socket rung B: the domain's agents and grants, and the agents
+        // server's status, over the same `Hq`.
+        modules.push(Arc::new(keeper_core_adapter::agents::AgentsModule::new(
+            Arc::clone(&hq),
+            server.clone(),
+        )));
+        modules.push(Arc::new(keeper_core_adapter::agents::HqModule::new(
+            hq,
+            server.clone(),
+        )));
     }
     let (runtime, local) = Runtime::build(info, modules).map_err(|error| error.to_string())?;
     Ok(Composed {

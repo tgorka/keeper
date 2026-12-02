@@ -148,6 +148,81 @@ async fn ac8_the_thin_client_offers_and_answers_verbs_it_does_not_link() {
     server.stop().await;
 }
 
+/// Socket rung B: the `agents` and `hq` modules and the new `sessions` verbs
+/// are offered by the thin client and answer over the socket; a write is
+/// refused while the wire refuses changes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rung_b_verbs_are_offered_and_answer_over_the_socket() {
+    let world = world().await;
+    world.write(TGDRIVE, session("s", days_ago(1), None));
+    let notes = tempfile::tempdir().expect("tempdir");
+    let host = TestHost::new(&[TGDRIVE]);
+    let dir = state_dir();
+    let state = dir.path();
+    let server = listen(state, &world, vaults(notes.path()), Arc::clone(&host));
+
+    let (code, _, help) = cli(state, &["--help"]).await;
+    assert_eq!(code, Some(0), "{help}");
+    for module in ["agents", "hq"] {
+        assert!(
+            help.lines().any(|l| l.trim_start().starts_with(module)),
+            "{module} not offered: {help}"
+        );
+    }
+    let (code, _, help) = cli(state, &["sessions", "--help"]).await;
+    assert_eq!(code, Some(0), "{help}");
+    for verb in [
+        "members",
+        "drives",
+        "approvals",
+        "rename",
+        "archive",
+        "settings",
+        "new",
+    ] {
+        assert!(help.contains(verb), "sessions {verb} not offered: {help}");
+    }
+
+    let (code, agents, raw) = cli(state, &["agents", "list", "--database", TGDRIVE]).await;
+    assert_eq!(code, Some(0), "{raw}");
+    assert_eq!(agents["agents"][0]["agent"], "nixie", "{raw}");
+    let (code, status, raw) = cli(state, &["hq", "status", "--database", TGDRIVE]).await;
+    assert_eq!(code, Some(0), "{raw}");
+    assert_eq!(status["database"]["name"], TGDRIVE, "{raw}");
+    let (code, members, raw) = cli(
+        state,
+        &[
+            "sessions",
+            "members",
+            "--session",
+            "s",
+            "--database",
+            TGDRIVE,
+        ],
+    )
+    .await;
+    assert_eq!(code, Some(0), "{raw}");
+    assert_eq!(members["owner"], true, "{raw}");
+
+    let (code, refused, raw) = cli(
+        state,
+        &[
+            "sessions",
+            "rename",
+            "--session",
+            "s",
+            "--title",
+            "x",
+            "--database",
+            TGDRIVE,
+        ],
+    )
+    .await;
+    assert_ne!(code, Some(0), "{raw}");
+    assert_eq!(refused["error"], "REFUSED", "{raw}");
+    server.stop().await;
+}
+
 /// Read `n` lines of `child`'s stdout, off the runtime.
 async fn lines(child: &mut Reaped, n: usize) -> (Vec<Value>, std::process::ChildStdout) {
     let stdout = child.stdout.take().expect("stdout");

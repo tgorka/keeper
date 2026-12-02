@@ -174,6 +174,8 @@ mod tests {
         };
         let mut specs = runtime.catalogue();
         specs.extend(keeper_sessions_api::catalogue::OPERATIONS);
+        specs.extend(keeper_sessions_api::catalogue::AGENTS_OPERATIONS);
+        specs.extend(keeper_sessions_api::catalogue::HQ_OPERATIONS);
         specs.extend(keeper_notes_api::catalogue::OPERATIONS);
         specs.sort_by_key(|spec| spec.id);
         let operations: Vec<Value> = specs

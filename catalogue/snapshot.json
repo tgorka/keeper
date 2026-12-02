@@ -258,6 +258,383 @@
       "cli": {
         "positional": [],
         "words": [
+          "agents",
+          "grants"
+        ]
+      },
+      "concise": [],
+      "effect": "read",
+      "id": "agents.grants",
+      "input": {
+        "$defs": {
+          "DomainTarget": {
+            "additionalProperties": false,
+            "description": "`(server, domain)`: the one domain an operation names (SR-7).",
+            "properties": {
+              "domain": {
+                "description": "The domain's name.",
+                "type": "string"
+              },
+              "server": {
+                "description": "The agents server's base URL, as the device was paired with it.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "The input of an operation on one domain.",
+        "properties": {
+          "target": {
+            "$ref": "#/$defs/DomainTarget"
+          }
+        },
+        "required": [
+          "target"
+        ],
+        "title": "DomainInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "query",
+      "output": {
+        "$defs": {
+          "GrantAnswer": {
+            "additionalProperties": false,
+            "description": "One of the person's standing grants in the domain.",
+            "properties": {
+              "agent": {
+                "type": "string"
+              },
+              "agent_name": {
+                "type": "string"
+              },
+              "can_revoke": {
+                "description": "`agents.revoke_grant` may revoke it.",
+                "type": "boolean"
+              },
+              "created_at_ms": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "expires_at_ms": {
+                "format": "int64",
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "id": {
+                "type": "string"
+              },
+              "scope": {
+                "description": "What it covers, in plain words.",
+                "type": "string"
+              },
+              "sentence": {
+                "type": "string"
+              },
+              "session": {
+                "description": "The session it is bound to, by title; absent for a standing grant.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "state": {
+                "description": "`active`, `waiting`, `revoked`, `ended`, `expired`, `inactive` or\n`refused`.",
+                "type": "string"
+              },
+              "tool": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "agent",
+              "agent_name",
+              "tool",
+              "scope",
+              "created_at_ms",
+              "state",
+              "can_revoke",
+              "sentence"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`agents.grants`' answer: newest first.",
+        "properties": {
+          "grants": {
+            "items": {
+              "$ref": "#/$defs/GrantAnswer"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "grants"
+        ],
+        "title": "GrantsAnswer",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": {
+        "domain": "/target"
+      },
+      "summary": "the person's standing grants to the domain's agents, newest first",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [],
+        "words": [
+          "agents",
+          "list"
+        ]
+      },
+      "concise": [],
+      "effect": "read",
+      "id": "agents.list",
+      "input": {
+        "$defs": {
+          "DomainTarget": {
+            "additionalProperties": false,
+            "description": "`(server, domain)`: the one domain an operation names (SR-7).",
+            "properties": {
+              "domain": {
+                "description": "The domain's name.",
+                "type": "string"
+              },
+              "server": {
+                "description": "The agents server's base URL, as the device was paired with it.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "The input of an operation on one domain.",
+        "properties": {
+          "target": {
+            "$ref": "#/$defs/DomainTarget"
+          }
+        },
+        "required": [
+          "target"
+        ],
+        "title": "DomainInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "query",
+      "output": {
+        "$defs": {
+          "AgentAnswer": {
+            "additionalProperties": false,
+            "description": "One agent of the domain.",
+            "properties": {
+              "agent": {
+                "description": "Its actor id: what `sessions.new` names.",
+                "type": "string"
+              },
+              "default": {
+                "description": "The person's default agent.",
+                "type": "boolean"
+              },
+              "instances": {
+                "items": {
+                  "$ref": "#/$defs/InstanceAnswer"
+                },
+                "type": "array"
+              },
+              "name": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "agent",
+              "name",
+              "default",
+              "instances"
+            ],
+            "type": "object"
+          },
+          "InstanceAnswer": {
+            "additionalProperties": false,
+            "description": "One instance of an agent: a client that runs it.",
+            "properties": {
+              "client": {
+                "type": "string"
+              },
+              "label": {
+                "type": "string"
+              },
+              "presence": {
+                "description": "`online`, `offline` or `unknown`.",
+                "type": "string"
+              },
+              "rank": {
+                "description": "Its place in the person's order: 0 answers first.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "client",
+              "label",
+              "presence"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`agents.list`'s answer: the agents a session of the domain can be opened\nwith, by name.",
+        "properties": {
+          "agents": {
+            "items": {
+              "$ref": "#/$defs/AgentAnswer"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "agents"
+        ],
+        "title": "AgentsAnswer",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": {
+        "domain": "/target"
+      },
+      "summary": "the domain's agents a conversation can be opened with, their instances, and the person's default",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [
+          "/grant"
+        ],
+        "words": [
+          "agents",
+          "revoke-grant"
+        ]
+      },
+      "concise": [],
+      "effect": "write",
+      "id": "agents.revoke_grant",
+      "input": {
+        "$defs": {
+          "DomainTarget": {
+            "additionalProperties": false,
+            "description": "`(server, domain)`: the one domain an operation names (SR-7).",
+            "properties": {
+              "domain": {
+                "description": "The domain's name.",
+                "type": "string"
+              },
+              "server": {
+                "description": "The agents server's base URL, as the device was paired with it.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`agents.revoke_grant`'s input.",
+        "properties": {
+          "grant": {
+            "description": "The grant's id (`agents.grants`).",
+            "type": "string"
+          },
+          "target": {
+            "$ref": "#/$defs/DomainTarget"
+          }
+        },
+        "required": [
+          "target",
+          "grant"
+        ],
+        "title": "RevokeInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "command",
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`agents.revoke_grant`'s answer.",
+        "properties": {
+          "grant": {
+            "type": "string"
+          },
+          "revoked": {
+            "description": "Written to the device's replica; the server applies it when it syncs.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "grant",
+          "revoked"
+        ],
+        "title": "RevokeAnswer",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": {
+        "domain": "/target"
+      },
+      "summary": "revoke one of the person's grants in the domain: it only narrows what an agent may do",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [],
+        "words": [
           "app",
           "capabilities"
         ]
@@ -6756,6 +7133,137 @@
     },
     {
       "cli": {
+        "positional": [],
+        "words": [
+          "hq",
+          "status"
+        ]
+      },
+      "concise": [],
+      "effect": "read",
+      "id": "hq.status",
+      "input": {
+        "$defs": {
+          "DomainTarget": {
+            "additionalProperties": false,
+            "description": "`(server, domain)`: the one domain an operation names (SR-7).",
+            "properties": {
+              "domain": {
+                "description": "The domain's name.",
+                "type": "string"
+              },
+              "server": {
+                "description": "The agents server's base URL, as the device was paired with it.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "The input of an operation on one domain.",
+        "properties": {
+          "target": {
+            "$ref": "#/$defs/DomainTarget"
+          }
+        },
+        "required": [
+          "target"
+        ],
+        "title": "DomainInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "query",
+      "output": {
+        "$defs": {
+          "DatabaseAnswer": {
+            "additionalProperties": false,
+            "description": "One database's state on this device.",
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "sentence": {
+                "type": "string"
+              },
+              "state": {
+                "type": "string"
+              },
+              "waiting": {
+                "description": "Commits written here the server has not taken yet.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "name",
+              "state",
+              "waiting",
+              "sentence"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`hq.status`' answer: where this device stands with the agents server, and\nthe listed domain's database on it.",
+        "properties": {
+          "database": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/DatabaseAnswer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The domain's database on this device; absent while it is not held."
+          },
+          "device": {
+            "description": "This device, by the name the person's devices list it by.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "phase": {
+            "description": "`noServer`, `refused`, `notPaired`, `paired` or `removed`.",
+            "type": "string"
+          },
+          "sentence": {
+            "description": "The server row's line.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "phase",
+          "sentence"
+        ],
+        "title": "StatusAnswer",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": {
+        "domain": "/target"
+      },
+      "summary": "where this device stands with the agents server, and the listed domain's database on it",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
         "positional": [
           "/job_id"
         ],
@@ -8228,6 +8736,388 @@
     },
     {
       "cli": {
+        "positional": [],
+        "words": [
+          "sessions",
+          "approvals"
+        ]
+      },
+      "concise": [],
+      "effect": "read",
+      "id": "sessions.approvals",
+      "input": {
+        "$defs": {
+          "DomainTarget": {
+            "additionalProperties": false,
+            "description": "`(server, domain)`: the one domain an operation names (SR-7).",
+            "properties": {
+              "domain": {
+                "description": "The domain's name.",
+                "type": "string"
+              },
+              "server": {
+                "description": "The agents server's base URL, as the device was paired with it.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`sessions.approvals`' input: the domain's waiting approvals, or one\nsession's.",
+        "properties": {
+          "session": {
+            "description": "Only this session's.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "target": {
+            "$ref": "#/$defs/DomainTarget"
+          }
+        },
+        "required": [
+          "target"
+        ],
+        "title": "ApprovalsInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "query",
+      "output": {
+        "$defs": {
+          "ApprovalAnswer": {
+            "additionalProperties": false,
+            "description": "One approval an agent waits for. Deciding it stays in keeper's window.",
+            "properties": {
+              "created_at_ms": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "decided_by": {
+                "description": "Who decided, by name.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "expires_at_ms": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "id": {
+                "type": "string"
+              },
+              "sentence": {
+                "description": "keeper's line for it.",
+                "type": "string"
+              },
+              "session": {
+                "type": "string"
+              },
+              "state": {
+                "description": "`pending`, `approved`, `denied`, `consumed` or `expired`.",
+                "type": "string"
+              },
+              "summary": {
+                "type": "string"
+              },
+              "tier": {
+                "type": "string"
+              },
+              "tool": {
+                "description": "The tool the agent would call; empty until its row is here.",
+                "type": "string"
+              },
+              "yours": {
+                "description": "The person may decide it in keeper now.",
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "id",
+              "session",
+              "tool",
+              "tier",
+              "summary",
+              "state",
+              "created_at_ms",
+              "expires_at_ms",
+              "yours",
+              "sentence"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`sessions.approvals`' answer.",
+        "properties": {
+          "approvals": {
+            "items": {
+              "$ref": "#/$defs/ApprovalAnswer"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "approvals"
+        ],
+        "title": "ApprovalsAnswer",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": {
+        "domain": "/target"
+      },
+      "summary": "the approvals the domain's agents wait for, or one conversation's; deciding them stays in keeper",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [
+          "/session"
+        ],
+        "words": [
+          "sessions",
+          "archive"
+        ]
+      },
+      "concise": [],
+      "effect": "write",
+      "id": "sessions.archive",
+      "input": {
+        "$defs": {
+          "DomainTarget": {
+            "additionalProperties": false,
+            "description": "`(server, domain)`: the one domain an operation names (SR-7).",
+            "properties": {
+              "domain": {
+                "description": "The domain's name.",
+                "type": "string"
+              },
+              "server": {
+                "description": "The agents server's base URL, as the device was paired with it.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`sessions.archive`'s input.",
+        "properties": {
+          "archived": {
+            "description": "`true` archives it, `false` takes it back out.",
+            "type": "boolean"
+          },
+          "session": {
+            "type": "string"
+          },
+          "target": {
+            "$ref": "#/$defs/DomainTarget"
+          }
+        },
+        "required": [
+          "target",
+          "session",
+          "archived"
+        ],
+        "title": "ArchiveInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "command",
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "What `sessions.rename` and `sessions.archive` answer: the session as it\nnow stands on this device.",
+        "properties": {
+          "archived": {
+            "type": "boolean"
+          },
+          "session": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "session",
+          "title",
+          "archived"
+        ],
+        "title": "ChangedAnswer",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": {
+        "domain": "/target"
+      },
+      "summary": "archive a held agent conversation, or take it back out, as the person",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [
+          "/session"
+        ],
+        "words": [
+          "sessions",
+          "drives"
+        ]
+      },
+      "concise": [],
+      "effect": "read",
+      "id": "sessions.drives",
+      "input": {
+        "$defs": {
+          "DomainTarget": {
+            "additionalProperties": false,
+            "description": "`(server, domain)`: the one domain an operation names (SR-7).",
+            "properties": {
+              "domain": {
+                "description": "The domain's name.",
+                "type": "string"
+              },
+              "server": {
+                "description": "The agents server's base URL, as the device was paired with it.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "The input of an operation on one held session.",
+        "properties": {
+          "session": {
+            "description": "The session's id.",
+            "type": "string"
+          },
+          "target": {
+            "$ref": "#/$defs/DomainTarget"
+          }
+        },
+        "required": [
+          "target",
+          "session"
+        ],
+        "title": "SessionInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "query",
+      "output": {
+        "$defs": {
+          "DriveAnswer": {
+            "additionalProperties": false,
+            "description": "One drive of a session: whether its agent reads it.",
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "reason": {
+                "description": "Why it cannot be ticked here, as the person reads it.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "ticked": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "name",
+              "ticked"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`sessions.drives`' answer: what the session's agent may read.",
+        "properties": {
+          "changeable": {
+            "description": "The person may change the selection in keeper's Agents window\n(never through the socket).",
+            "type": "boolean"
+          },
+          "drives": {
+            "description": "The ticked drives first, then the others, each by name. Where the\nperson has no control (not a person member, archived, an agent that\nhas not said what it reads) only the ticked ones.",
+            "items": {
+              "$ref": "#/$defs/DriveAnswer"
+            },
+            "type": "array"
+          },
+          "pending": {
+            "description": "A selection written on this device waits for the server.",
+            "type": "boolean"
+          },
+          "refused": {
+            "description": "The server refused the newest selection written here.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "session": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "session",
+          "drives",
+          "changeable",
+          "pending"
+        ],
+        "title": "DrivesAnswer",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": {
+        "domain": "/target"
+      },
+      "summary": "the drives a held agent conversation's agent reads, and why the others cannot be ticked; ticking stays in keeper",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
         "positional": [
           "/session"
         ],
@@ -8505,6 +9395,409 @@
         ],
         "words": [
           "sessions",
+          "members"
+        ]
+      },
+      "concise": [],
+      "effect": "read",
+      "id": "sessions.members",
+      "input": {
+        "$defs": {
+          "DomainTarget": {
+            "additionalProperties": false,
+            "description": "`(server, domain)`: the one domain an operation names (SR-7).",
+            "properties": {
+              "domain": {
+                "description": "The domain's name.",
+                "type": "string"
+              },
+              "server": {
+                "description": "The agents server's base URL, as the device was paired with it.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "The input of an operation on one held session.",
+        "properties": {
+          "session": {
+            "description": "The session's id.",
+            "type": "string"
+          },
+          "target": {
+            "$ref": "#/$defs/DomainTarget"
+          }
+        },
+        "required": [
+          "target",
+          "session"
+        ],
+        "title": "SessionInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "query",
+      "output": {
+        "$defs": {
+          "MemberAnswer": {
+            "additionalProperties": false,
+            "description": "One member of a session, as its People sheet lists it.",
+            "properties": {
+              "actor": {
+                "description": "The member's actor id.",
+                "type": "string"
+              },
+              "joining": {
+                "description": "Added, and the membership not on this device yet.",
+                "type": "boolean"
+              },
+              "me": {
+                "description": "This device's person.",
+                "type": "boolean"
+              },
+              "name": {
+                "type": "string"
+              },
+              "reads_trace": {
+                "description": "Reads the session's thinking and tool results.",
+                "type": "boolean"
+              },
+              "role": {
+                "description": "`owner`, `person` or `agent`.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "actor",
+              "name",
+              "role",
+              "reads_trace",
+              "me",
+              "joining"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`sessions.members`' answer: the session's People sheet.",
+        "properties": {
+          "members": {
+            "description": "The owner first, then the people by name, then the agents.",
+            "items": {
+              "$ref": "#/$defs/MemberAnswer"
+            },
+            "type": "array"
+          },
+          "notice": {
+            "description": "The server refused an addition or a leave written on this device.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "owner": {
+            "description": "The person owns the session.",
+            "type": "boolean"
+          },
+          "session": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "session",
+          "owner",
+          "members"
+        ],
+        "title": "MembersAnswer",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": {
+        "domain": "/target"
+      },
+      "summary": "a held agent conversation's People sheet: its owner, people and agents, and who reads its thinking",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [
+          "/session",
+          "/before"
+        ],
+        "words": [
+          "sessions",
+          "mention-preview"
+        ]
+      },
+      "concise": [],
+      "effect": "read",
+      "id": "sessions.mention_preview",
+      "input": {
+        "$defs": {
+          "DomainTarget": {
+            "additionalProperties": false,
+            "description": "`(server, domain)`: the one domain an operation names (SR-7).",
+            "properties": {
+              "domain": {
+                "description": "The domain's name.",
+                "type": "string"
+              },
+              "server": {
+                "description": "The agents server's base URL, as the device was paired with it.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`sessions.mention_preview`'s input: the draft around the caret.",
+        "properties": {
+          "after": {
+            "default": "",
+            "description": "The draft after the caret (at most 64 KiB).",
+            "type": "string"
+          },
+          "before": {
+            "description": "The draft before the caret (at most 64 KiB).",
+            "type": "string"
+          },
+          "session": {
+            "type": "string"
+          },
+          "target": {
+            "$ref": "#/$defs/DomainTarget"
+          }
+        },
+        "required": [
+          "target",
+          "session",
+          "before"
+        ],
+        "title": "MentionInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "query",
+      "output": {
+        "$defs": {
+          "MentionRow": {
+            "additionalProperties": false,
+            "description": "One row an `@` offers.",
+            "properties": {
+              "detail": {
+                "type": "string"
+              },
+              "insert": {
+                "description": "What replaces the token.",
+                "type": "string"
+              },
+              "key": {
+                "type": "string"
+              },
+              "kind": {
+                "type": "string"
+              },
+              "label": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "key",
+              "label",
+              "detail",
+              "insert"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`sessions.mention_preview`'s answer: what an `@` at the start of the\ndraft offers, as the composer would.",
+        "properties": {
+          "note": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "rows": {
+            "items": {
+              "$ref": "#/$defs/MentionRow"
+            },
+            "type": "array"
+          },
+          "token": {
+            "description": "The token the rows replace; absent when the caret is at none.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "rows"
+        ],
+        "title": "MentionAnswer",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": {
+        "domain": "/target"
+      },
+      "summary": "what an @ at the start of a held conversation's draft offers, as keeper's composer would",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [
+          "/agent",
+          "/body"
+        ],
+        "words": [
+          "sessions",
+          "new"
+        ]
+      },
+      "concise": [],
+      "effect": "write",
+      "id": "sessions.new",
+      "input": {
+        "$defs": {
+          "DomainTarget": {
+            "additionalProperties": false,
+            "description": "`(server, domain)`: the one domain an operation names (SR-7).",
+            "properties": {
+              "domain": {
+                "description": "The domain's name.",
+                "type": "string"
+              },
+              "server": {
+                "description": "The agents server's base URL, as the device was paired with it.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`sessions.new`'s input.",
+        "properties": {
+          "agent": {
+            "description": "The agent's actor id: one of the domain's agents (`agents.list`).",
+            "type": "string"
+          },
+          "body": {
+            "description": "The first message, as the person's own (at most 64 KiB).",
+            "type": "string"
+          },
+          "effort": {
+            "description": "An effort the agent offers; absent for its default.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "model": {
+            "description": "A model the agent offers; absent for its default.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "target": {
+            "$ref": "#/$defs/DomainTarget"
+          },
+          "title": {
+            "description": "A title; absent leaves the one the session is given.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "target",
+          "agent",
+          "body"
+        ],
+        "title": "NewInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "command",
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`sessions.new`'s answer.",
+        "properties": {
+          "sent": {
+            "description": "Written to the device's replica; it reaches the agent when it syncs.",
+            "type": "boolean"
+          },
+          "session": {
+            "description": "The new session's id.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "session",
+          "sent"
+        ],
+        "title": "NewAnswer",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": {
+        "domain": "/target"
+      },
+      "summary": "open a conversation with one of the domain's agents and write its first message, as the person; the agent starts work on it",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [
+          "/session"
+        ],
+        "words": [
+          "sessions",
           "read"
         ]
       },
@@ -8693,6 +9986,103 @@
       "cli": {
         "positional": [
           "/session",
+          "/title"
+        ],
+        "words": [
+          "sessions",
+          "rename"
+        ]
+      },
+      "concise": [],
+      "effect": "write",
+      "id": "sessions.rename",
+      "input": {
+        "$defs": {
+          "DomainTarget": {
+            "additionalProperties": false,
+            "description": "`(server, domain)`: the one domain an operation names (SR-7).",
+            "properties": {
+              "domain": {
+                "description": "The domain's name.",
+                "type": "string"
+              },
+              "server": {
+                "description": "The agents server's base URL, as the device was paired with it.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`sessions.rename`'s input.",
+        "properties": {
+          "session": {
+            "type": "string"
+          },
+          "target": {
+            "$ref": "#/$defs/DomainTarget"
+          },
+          "title": {
+            "description": "The new title (at most 200 characters).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "target",
+          "session",
+          "title"
+        ],
+        "title": "RenameInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "command",
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "What `sessions.rename` and `sessions.archive` answer: the session as it\nnow stands on this device.",
+        "properties": {
+          "archived": {
+            "type": "boolean"
+          },
+          "session": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "session",
+          "title",
+          "archived"
+        ],
+        "title": "ChangedAnswer",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": {
+        "domain": "/target"
+      },
+      "summary": "rename a held agent conversation, as the person",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [
+          "/session",
           "/body"
         ],
         "words": [
@@ -8783,6 +10173,198 @@
       "wire_forbid": [],
       "wire_gate": false,
       "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [
+          "/session"
+        ],
+        "words": [
+          "sessions",
+          "settings"
+        ]
+      },
+      "concise": [],
+      "effect": "write",
+      "id": "sessions.settings",
+      "input": {
+        "$defs": {
+          "DomainTarget": {
+            "additionalProperties": false,
+            "description": "`(server, domain)`: the one domain an operation names (SR-7).",
+            "properties": {
+              "domain": {
+                "description": "The domain's name.",
+                "type": "string"
+              },
+              "server": {
+                "description": "The agents server's base URL, as the device was paired with it.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          },
+          "SettingsChange": {
+            "description": "One change of a session's settings.",
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "description": "One of the models the agent offers.",
+                "properties": {
+                  "kind": {
+                    "const": "model",
+                    "type": "string"
+                  },
+                  "model": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "model"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "One of the efforts the agent offers: `low`, `medium`, `high` or\n`xhigh`.",
+                "properties": {
+                  "effort": {
+                    "type": "string"
+                  },
+                  "kind": {
+                    "const": "effort",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "effort"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "Back to the agent's defaults.",
+                "properties": {
+                  "kind": {
+                    "const": "reset",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "Switch an offered tool off, or back on. A wire caller only switches\none off: switching one on widens what the agent may do, so it stays\nin keeper's window.",
+                "properties": {
+                  "kind": {
+                    "const": "tool",
+                    "type": "string"
+                  },
+                  "name": {
+                    "type": "string"
+                  },
+                  "on": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "name",
+                  "on"
+                ],
+                "type": "object"
+              }
+            ]
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`sessions.settings`' input.",
+        "properties": {
+          "change": {
+            "$ref": "#/$defs/SettingsChange"
+          },
+          "session": {
+            "type": "string"
+          },
+          "target": {
+            "$ref": "#/$defs/DomainTarget"
+          }
+        },
+        "required": [
+          "target",
+          "session",
+          "change"
+        ],
+        "title": "SettingsInput",
+        "type": "object"
+      },
+      "input_enums": {
+        "/change/kind": [
+          "model",
+          "effort",
+          "reset",
+          "tool"
+        ]
+      },
+      "kind": "command",
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`sessions.settings`' answer.",
+        "properties": {
+          "effort": {
+            "description": "… and its effort.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "model": {
+            "description": "The session's model after a model, effort or reset change; absent\nfor the agent's default and for a tool switch.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "note": {
+            "description": "While a turn runs: the change applies from the next answer.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "session": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "session"
+        ],
+        "title": "SettingsAnswer",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": {
+        "domain": "/target"
+      },
+      "summary": "change a held agent conversation's model or effort, reset both, or switch one of its tools off, as the person",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": true
     }
   ]
 }
