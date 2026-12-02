@@ -21,6 +21,7 @@
 //! | membership `remove` | `create` | `{id: null, node_id, tag_id}`, the id minted at acceptance |
 //! | tag `create` | none: the tag row is retained, inert | — |
 //! | content `create` whose owner the event created | none: retained with its archived owner | — |
+//! | content `create` of a first describe approval (owner `update` sets `okf:generator` = `okf.describe` and `okf:summary` to it, absent from before-image) | none: retained | — |
 //! | a reversal's own `review` | none | — |
 //!
 //! Restored images keep every id; every revision moves forward: an entity's
@@ -35,12 +36,20 @@
 //! node after-image carrying `$assertion` is `unverified` with null
 //! `verified_at`/`verified_by`, whatever the before-image held.
 //!
+//! **Generated summaries**: when a restored node image carries `okf:summary`
+//! naming a content at revision `R` and the same event also updates that
+//! content from before-image revision `R` (so the plan restores it to
+//! revision `N`), the restored node image's `okf:summary` advances to `N`;
+//! otherwise it stays at `R`.
+//!
 //! **Not reversible** (`invalid_change`): an acknowledgement event
 //! ([`crate::review::ACKNOWLEDGE`], or any acknowledgement review
-//! operation), a content `create` whose owner the event did not create, an
-//! event naming one entity twice, a reversal event without exactly one
-//! reversal review of its `reverses_event_id`, and an event that leaves
-//! nothing to invert.
+//! operation), a content `create` whose owner the event did not create
+//! (except a first describe approval whose owner `update` sets
+//! `okf:generator` to `okf.describe` and `okf:summary` to the created
+//! content while its before-image did not), an event naming one entity
+//! twice, a reversal event without exactly one reversal review of its
+//! `reverses_event_id`, and an event that leaves nothing to invert.
 //!
 //! [`REVERSE`]'s payload is exactly `{"target_event_id", "target_delta_digest",
 //! "expected": [<expected>…]}` plus optional `approval_id` and
@@ -51,7 +60,7 @@
 //! at execution; an entity missing from, extra to or different in
 //! `expected` is a conflict ([`compare_expected`]).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -60,6 +69,7 @@ use crate::assertion;
 use crate::candidate::{apply_inverse, Retained, Stamp, Verdict};
 use crate::change::{MAX_APPROVAL_ID_BYTES, MAX_EVENT_TIME_MS};
 use crate::delta::MAX_OPERATIONS;
+use crate::generated;
 use crate::review::{self, Target, REVERSAL};
 use crate::vocabulary::{EntityType, Operation};
 use crate::wire::Event;
@@ -227,6 +237,24 @@ pub fn plan(event: &Event) -> Result<Plan, Refusal> {
         .filter(|op| op.entity_type == EntityType::Node && op.operation == Operation::Create)
         .map(|op| op.entity_id.as_str())
         .collect();
+    let described: BTreeSet<(String, String)> = event
+        .ops
+        .iter()
+        .filter(|op| op.entity_type == EntityType::Node && op.operation == Operation::Update)
+        .filter_map(|op| {
+            let after = op.after_value.as_ref()?.as_object()?;
+            let before = op.before_value.as_ref()?.as_object()?;
+            if !generated::is_describe(after) {
+                return None;
+            }
+            let (content_id, _) = generated::summary_ref(after)?;
+            if generated::summary_ref(before).is_some_and(|(id, _)| id == content_id) {
+                return None;
+            }
+            Some((op.entity_id.clone(), content_id))
+        })
+        .collect();
+    let mut restored_contents: BTreeMap<&str, (String, String)> = BTreeMap::new();
     let mut seen = BTreeSet::new();
     let mut reviews = 0usize;
     let mut ops = Vec::with_capacity(event.ops.len());
@@ -254,17 +282,23 @@ pub fn plan(event: &Event) -> Result<Plan, Refusal> {
             }
             (EntityType::Content, Operation::Create) => {
                 let image = object(after)?;
-                if !created.contains(text(image, "owner_node_id").as_str()) {
+                let owner = text(image, "owner_node_id");
+                let first_describe = described.contains(&(owner.clone(), op.entity_id.clone()));
+                if !created.contains(owner.as_str()) && !first_describe {
                     return Err(Refusal::InvalidChange);
                 }
                 retained.push(Value::Object(image.clone()));
             }
             (EntityType::Content, Operation::Update) => {
-                ops.push(restore(
-                    EntityType::Content,
-                    object(before)?,
-                    object(after)?,
-                )?);
+                let before_map = object(before)?;
+                let planned_op = restore(EntityType::Content, before_map, object(after)?)?;
+                if let Some(after_rev) = planned_op.after_revision.clone() {
+                    restored_contents.insert(
+                        op.entity_id.as_str(),
+                        (text(before_map, "revision"), after_rev),
+                    );
+                }
+                ops.push(planned_op);
             }
             (EntityType::NodeTag, Operation::Create) => {
                 let image = object(after)?;
@@ -304,6 +338,41 @@ pub fn plan(event: &Event) -> Result<Plan, Refusal> {
     }
     if reviews != usize::from(reversal) || ops.is_empty() {
         return Err(Refusal::InvalidChange);
+    }
+    for op in &mut ops {
+        if op.entity_type != EntityType::Node {
+            continue;
+        }
+        let Some(entity_id) = op.entity_id.as_deref() else {
+            continue;
+        };
+        if created.contains(entity_id) {
+            continue;
+        }
+        let Some(image) = op.after_value.as_mut().and_then(Value::as_object_mut) else {
+            continue;
+        };
+        let Some((content_id, Some(recorded_rev))) = generated::summary_ref(image) else {
+            continue;
+        };
+        let Some((before_rev, planned_rev)) = restored_contents.get(content_id.as_str()) else {
+            continue;
+        };
+        if *before_rev != recorded_rev {
+            continue;
+        }
+        if let Some(props) = image.get_mut("properties").and_then(Value::as_object_mut) {
+            props.insert(
+                generated::SUMMARY.into(),
+                json!({
+                    "$ref": {
+                        "entity_type": "content",
+                        "id": content_id,
+                        "revision": planned_rev,
+                    }
+                }),
+            );
+        }
     }
     Ok(Plan {
         target_event_id: header.id.clone(),
@@ -664,4 +733,402 @@ pub fn decode_preview(event_id: &str, rows: Vec<Map<String, Value>>) -> Result<P
         return Err(Refusal::UnsupportedVersion);
     }
     Ok(preview)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::delta::{self, Op};
+    use crate::vocabulary::OriginClass;
+    use crate::wire::EventHeader;
+
+    const NODE_ID: &str = "01JQ0000000000000000000001";
+    const CONTENT_ID: &str = "01JQ0000000000000000000002";
+    const OTHER_CONTENT_ID: &str = "01JQ0000000000000000000003";
+    const EVENT_ID: &str = "01JQ0000000000000000000010";
+    const REQUEST_ID: &str = "01JQ0000000000000000000011";
+
+    fn content_ref(id: &str, rev: Option<&str>) -> Value {
+        json!({ "$ref": { "entity_type": "content", "id": id, "revision": rev } })
+    }
+
+    fn node_img(rev: &str, props: Value, desc: Option<&str>, desc_src: Option<&str>) -> Value {
+        json!({
+            "id": NODE_ID,
+            "kind": "Concept",
+            "title": "N",
+            "description": desc,
+            "description_source_id": desc_src,
+            "properties": props,
+            "lifecycle": "active",
+            "lifecycle_revision": "1",
+            "merged_into_id": null,
+            "revision": rev,
+        })
+    }
+
+    fn content_img(id: &str, rev: &str, text: &str) -> Value {
+        json!({
+            "id": id,
+            "owner_node_id": NODE_ID,
+            "revision": rev,
+            "body": { "inline_text": text },
+        })
+    }
+
+    fn build_event(ops: Vec<Op>) -> Event {
+        let digest = delta::digest(&ops).expect("digest");
+        Event {
+            event: EventHeader {
+                id: EVENT_ID.into(),
+                graph_seq: "1".into(),
+                request_id: REQUEST_ID.into(),
+                request_digest: "ab".repeat(32),
+                delta_digest: digest,
+                descriptor: "graph.apply".into(),
+                actor_id: "person-approver".into(),
+                client_id: "device-approver".into(),
+                context_id: None,
+                origin_class: OriginClass::Human,
+                origin_actor: None,
+                origin_chain: None,
+                approval_basis: Some(json!({ "basis": "direct" })),
+                reverses_event_id: None,
+                recorded_at_ms: 1001,
+                event_time_ms: None,
+                op_count: u32::try_from(ops.len()).expect("op_count"),
+            },
+            ops,
+        }
+    }
+
+    #[test]
+    fn rule1_later_describe_advances_summary_ref_revision() {
+        let before_node = node_img(
+            "2",
+            json!({
+                generated::GENERATOR_NAME: generated::GENERATOR,
+                generated::SUMMARY: content_ref(CONTENT_ID, Some("1")),
+            }),
+            Some("v1"),
+            Some(CONTENT_ID),
+        );
+        let after_node = node_img(
+            "3",
+            json!({
+                generated::GENERATOR_NAME: generated::GENERATOR,
+                generated::SUMMARY: content_ref(CONTENT_ID, Some("2")),
+            }),
+            Some("v2"),
+            Some(CONTENT_ID),
+        );
+        let event = build_event(vec![
+            Op {
+                ordinal: 0,
+                entity_type: EntityType::Content,
+                entity_id: CONTENT_ID.into(),
+                operation: Operation::Update,
+                before_revision: Some("1".into()),
+                after_revision: Some("2".into()),
+                before_value: Some(content_img(CONTENT_ID, "1", "v1")),
+                after_value: Some(content_img(CONTENT_ID, "2", "v2")),
+            },
+            Op {
+                ordinal: 1,
+                entity_type: EntityType::Node,
+                entity_id: NODE_ID.into(),
+                operation: Operation::Update,
+                before_revision: Some("2".into()),
+                after_revision: Some("3".into()),
+                before_value: Some(before_node),
+                after_value: Some(after_node),
+            },
+        ]);
+        let p = plan(&event).expect("plan");
+        let node_op = p
+            .ops
+            .iter()
+            .find(|o| o.entity_type == EntityType::Node)
+            .expect("node op");
+        let after = node_op
+            .after_value
+            .as_ref()
+            .and_then(Value::as_object)
+            .expect("after");
+        assert_eq!(
+            generated::summary_ref(after),
+            Some((CONTENT_ID.into(), Some("3".into())))
+        );
+    }
+
+    #[test]
+    fn rule1_before_revision_mismatch_leaves_summary_ref_unchanged() {
+        let before_node = node_img(
+            "2",
+            json!({
+                generated::GENERATOR_NAME: generated::GENERATOR,
+                generated::SUMMARY: content_ref(CONTENT_ID, Some("1")),
+            }),
+            Some("v1"),
+            Some(CONTENT_ID),
+        );
+        let after_node = node_img(
+            "3",
+            json!({
+                generated::GENERATOR_NAME: generated::GENERATOR,
+                generated::SUMMARY: content_ref(CONTENT_ID, Some("3")),
+            }),
+            Some("v3"),
+            Some(CONTENT_ID),
+        );
+        let event = build_event(vec![
+            Op {
+                ordinal: 0,
+                entity_type: EntityType::Content,
+                entity_id: CONTENT_ID.into(),
+                operation: Operation::Update,
+                before_revision: Some("2".into()),
+                after_revision: Some("3".into()),
+                before_value: Some(content_img(CONTENT_ID, "2", "person edit")),
+                after_value: Some(content_img(CONTENT_ID, "3", "v3")),
+            },
+            Op {
+                ordinal: 1,
+                entity_type: EntityType::Node,
+                entity_id: NODE_ID.into(),
+                operation: Operation::Update,
+                before_revision: Some("2".into()),
+                after_revision: Some("3".into()),
+                before_value: Some(before_node),
+                after_value: Some(after_node),
+            },
+        ]);
+        let p = plan(&event).expect("plan");
+        let node_op = p
+            .ops
+            .iter()
+            .find(|o| o.entity_type == EntityType::Node)
+            .expect("node op");
+        let after = node_op
+            .after_value
+            .as_ref()
+            .and_then(Value::as_object)
+            .expect("after");
+        assert_eq!(
+            generated::summary_ref(after),
+            Some((CONTENT_ID.into(), Some("1".into())))
+        );
+    }
+
+    #[test]
+    fn rule1_summary_naming_other_content_leaves_ref_unchanged() {
+        let before_node = node_img(
+            "2",
+            json!({
+                generated::GENERATOR_NAME: generated::GENERATOR,
+                generated::SUMMARY: content_ref(OTHER_CONTENT_ID, Some("1")),
+            }),
+            None,
+            None,
+        );
+        let after_node = node_img(
+            "3",
+            json!({
+                generated::GENERATOR_NAME: generated::GENERATOR,
+                generated::SUMMARY: content_ref(CONTENT_ID, Some("2")),
+            }),
+            None,
+            None,
+        );
+        let event = build_event(vec![
+            Op {
+                ordinal: 0,
+                entity_type: EntityType::Content,
+                entity_id: CONTENT_ID.into(),
+                operation: Operation::Update,
+                before_revision: Some("1".into()),
+                after_revision: Some("2".into()),
+                before_value: Some(content_img(CONTENT_ID, "1", "v1")),
+                after_value: Some(content_img(CONTENT_ID, "2", "v2")),
+            },
+            Op {
+                ordinal: 1,
+                entity_type: EntityType::Node,
+                entity_id: NODE_ID.into(),
+                operation: Operation::Update,
+                before_revision: Some("2".into()),
+                after_revision: Some("3".into()),
+                before_value: Some(before_node),
+                after_value: Some(after_node),
+            },
+        ]);
+        let p = plan(&event).expect("plan");
+        let node_op = p
+            .ops
+            .iter()
+            .find(|o| o.entity_type == EntityType::Node)
+            .expect("node op");
+        let after = node_op
+            .after_value
+            .as_ref()
+            .and_then(Value::as_object)
+            .expect("after");
+        assert_eq!(
+            generated::summary_ref(after),
+            Some((OTHER_CONTENT_ID.into(), Some("1".into())))
+        );
+    }
+
+    #[test]
+    fn rule2_first_describe_retains_created_content() {
+        let created_content = content_img(CONTENT_ID, "1", "v1");
+        let before_node = node_img("1", json!({}), None, None);
+        let after_node = node_img(
+            "2",
+            json!({
+                generated::GENERATOR_NAME: generated::GENERATOR,
+                generated::SUMMARY: content_ref(CONTENT_ID, Some("1")),
+            }),
+            Some("v1"),
+            Some(CONTENT_ID),
+        );
+        let event = build_event(vec![
+            Op {
+                ordinal: 0,
+                entity_type: EntityType::Content,
+                entity_id: CONTENT_ID.into(),
+                operation: Operation::Create,
+                before_revision: None,
+                after_revision: Some("1".into()),
+                before_value: None,
+                after_value: Some(created_content.clone()),
+            },
+            Op {
+                ordinal: 1,
+                entity_type: EntityType::Node,
+                entity_id: NODE_ID.into(),
+                operation: Operation::Update,
+                before_revision: Some("1".into()),
+                after_revision: Some("2".into()),
+                before_value: Some(before_node),
+                after_value: Some(after_node),
+            },
+        ]);
+        let p = plan(&event).expect("plan");
+        assert_eq!(p.ops.len(), 1);
+        assert_eq!(p.ops[0].entity_type, EntityType::Node);
+        assert_eq!(p.retained, vec![created_content]);
+    }
+
+    #[test]
+    fn rule2_rejects_wrong_generator() {
+        let event = build_event(vec![
+            Op {
+                ordinal: 0,
+                entity_type: EntityType::Content,
+                entity_id: CONTENT_ID.into(),
+                operation: Operation::Create,
+                before_revision: None,
+                after_revision: Some("1".into()),
+                before_value: None,
+                after_value: Some(content_img(CONTENT_ID, "1", "v1")),
+            },
+            Op {
+                ordinal: 1,
+                entity_type: EntityType::Node,
+                entity_id: NODE_ID.into(),
+                operation: Operation::Update,
+                before_revision: Some("1".into()),
+                after_revision: Some("2".into()),
+                before_value: Some(node_img("1", json!({}), None, None)),
+                after_value: Some(node_img(
+                    "2",
+                    json!({
+                        generated::GENERATOR_NAME: "other.gen",
+                        generated::SUMMARY: content_ref(CONTENT_ID, Some("1")),
+                    }),
+                    None,
+                    None,
+                )),
+            },
+        ]);
+        assert_eq!(plan(&event), Err(Refusal::InvalidChange));
+    }
+
+    #[test]
+    fn rule2_rejects_summary_naming_another_content() {
+        let event = build_event(vec![
+            Op {
+                ordinal: 0,
+                entity_type: EntityType::Content,
+                entity_id: CONTENT_ID.into(),
+                operation: Operation::Create,
+                before_revision: None,
+                after_revision: Some("1".into()),
+                before_value: None,
+                after_value: Some(content_img(CONTENT_ID, "1", "v1")),
+            },
+            Op {
+                ordinal: 1,
+                entity_type: EntityType::Node,
+                entity_id: NODE_ID.into(),
+                operation: Operation::Update,
+                before_revision: Some("1".into()),
+                after_revision: Some("2".into()),
+                before_value: Some(node_img("1", json!({}), None, None)),
+                after_value: Some(node_img(
+                    "2",
+                    json!({
+                        generated::GENERATOR_NAME: generated::GENERATOR,
+                        generated::SUMMARY: content_ref(OTHER_CONTENT_ID, Some("1")),
+                    }),
+                    None,
+                    None,
+                )),
+            },
+        ]);
+        assert_eq!(plan(&event), Err(Refusal::InvalidChange));
+    }
+
+    #[test]
+    fn rule2_rejects_before_image_already_naming_content() {
+        let event = build_event(vec![
+            Op {
+                ordinal: 0,
+                entity_type: EntityType::Content,
+                entity_id: CONTENT_ID.into(),
+                operation: Operation::Create,
+                before_revision: None,
+                after_revision: Some("1".into()),
+                before_value: None,
+                after_value: Some(content_img(CONTENT_ID, "1", "v1")),
+            },
+            Op {
+                ordinal: 1,
+                entity_type: EntityType::Node,
+                entity_id: NODE_ID.into(),
+                operation: Operation::Update,
+                before_revision: Some("1".into()),
+                after_revision: Some("2".into()),
+                before_value: Some(node_img(
+                    "1",
+                    json!({
+                        generated::SUMMARY: content_ref(CONTENT_ID, Some("1")),
+                    }),
+                    None,
+                    None,
+                )),
+                after_value: Some(node_img(
+                    "2",
+                    json!({
+                        generated::GENERATOR_NAME: generated::GENERATOR,
+                        generated::SUMMARY: content_ref(CONTENT_ID, Some("1")),
+                    }),
+                    None,
+                    None,
+                )),
+            },
+        ]);
+        assert_eq!(plan(&event), Err(Refusal::InvalidChange));
+    }
 }

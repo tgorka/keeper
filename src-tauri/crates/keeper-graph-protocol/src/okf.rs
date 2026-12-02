@@ -27,7 +27,7 @@ use crate::vocabulary::{
 /// The profile file, as keeper's contract pins it.
 pub const PROFILE_JSON: &str = include_str!("../../../../syncular/okf-profile.json");
 /// The profile's version, recorded on a domain's root as `okf:profile_version`.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 /// The profile's own namespace.
 pub const NAMESPACE: &str = "okf";
 /// The most bytes a profile name holds, inside KG1's 256.
@@ -159,8 +159,7 @@ pub struct ProfileName {
     pub from: Option<Vec<String>>,
     #[serde(default)]
     pub to: Option<Vec<String>>,
-    /// `model_text` for the names reserved for text a model writes, which
-    /// nothing fills in this program.
+    /// `model_text` for the names reserved for text a model writes.
     #[serde(default)]
     pub reserved_for: Option<String>,
     pub meaning: String,
@@ -171,6 +170,7 @@ pub struct ProfileName {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ModelText {
     pub summary: String,
+    pub title: String,
     pub provenance: Vec<String>,
     /// Always null: a node's note is a content no reserved property names.
     pub note_property: Option<String>,

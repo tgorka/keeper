@@ -200,6 +200,14 @@ Before it serves 17 it stops accepting the `applied` control row and V8's device
 `drive_write` approval (both removed here), and it accepts an agent's `drive_write` only through
 *An agent's write* below: from then on no device carries out an agent's write.
 
+### Schema 18 release prerequisite
+
+Schema 18 (`0018_knowledge_graph_generated`, story 117.3) appends one nullable column
+`generated_by` to `kg_contents`; migrations `0001` through `0017` are unchanged. The server serves
+earlier schemas beside 18 with the column omitted. A keeper build before this contract refuses a
+walk page whose row carries `generated` (the walk row stays strict), so no describe proposal is
+approved on a domain until every installed client carries this contract.
+
 ## Settings
 
 A person's settings are rows of their personal domain (D-26, D-27; story 121.1), and a domain's
@@ -954,7 +962,12 @@ an edge's never does, and no member is a query symbol:
 - **`kg_node_tags`** — `node_id`, `tag_id`, `created_event_id`; the one graph row ever deleted,
   by a `remove` operation.
 - **`kg_contents`** (schema 7) — `owner_node_id` (fixed for good), `revision`, `body`,
-  `created_event_id`, `updated_event_id`. A content has no lifecycle: its owner node's governs it.
+  `generated_by` (schema 18), `created_event_id`, `updated_event_id`. A content has no lifecycle:
+  its owner node's governs it. `generated_by` is `okf.describe` on the content an approved
+  `okf-describe` proposal's event creates or updates as its node's summary, set by the server alone
+  and at no other time; null on every other content (a person's note, an agent instance's, an
+  import's, another proposer's); nothing clears it — no later `update_content`, no reversal. It is
+  not part of the content's image `{id, owner_node_id, revision, body}`, so no digest moves.
 - **`kg_file_refs`** (schema 13) — `entry_id` (key), `node_id`, `node_kind`; the graph's state;
   see **Files**.
 - **`kg_proposals`** (schema 8) — one immutable proposal revision, `id`
@@ -1120,7 +1133,9 @@ good, and its expected revision; it replaces the body whole (`{"inline_text"}` o
 32 KiB, or `{"reference": {resource_node_id, observed_revision}}` naming a `Resource`), moves
 the content's own revision by exactly one, and moves nothing else — not the owner node's
 revision. `contents` in the vectors pins the update rule; its operation is a `content`
-`create` or `update` with the image `{id, owner_node_id, revision, body}`.
+`create` or `update` with the image `{id, owner_node_id, revision, body}`. A `create_content` or
+`update_content` naming `generated_by` (or any member it does not define) is refused
+`invalid_change`, directly and in a proposal.
 
 An agent's event carries `context_id`, `origin_actor` (the person whose session the chain
 starts from; null for a tool's run session, which has none), `origin_chain` `[{"session_id",
@@ -1280,7 +1295,11 @@ never gets it —, `conflict` or `rejected`; any other outcome is unreadable and
 approval_id?, event_time_ms?}`, never operations) re-derives the inverse, requires the current
 graph to be exactly the target's after-images and `expected` exactly the plan's, and adds one
 event: the inverse operations and one `review` creation of kind `reversal`, with
-`reverses_event_id` set. An update restores the before-image, a create is archived, a merge is
+`reverses_event_id` set. An update restores the before-image (with one exception: a reversal that
+restores the content `okf:summary` references writes the restored reference at that content's new
+revision only when the event's before-image of that content has the revision the restored
+reference records; otherwise the reference keeps its recorded revision, so a person's words
+restored by reversing another event never read as generated), a create is archived, a merge is
 restored (redirect cleared, endpoints put back) and its reversal re-merges; every revision moves
 forward, no id is reused, and verification is never restored (always `unverified`). A reversal
 is judged by forward's own per-operation refusals and whole-candidate validation (references,
@@ -1292,7 +1311,11 @@ is refused `invalid_change`), endpoint moves (only along a redirect the same rev
 or sets, never on a `guidance_scope` edge or into a self-loop), and the X29 normalisation. A
 later dependent of a node the reversal archives (an active edge, an owned content, a
 domain-visible reference written after the target) is a `conflict` whose precondition is
-`dependency`; a `graph.reverse` conflict is reported as `reversal_conflict`. `inverses[]`,
+`dependency`; a `graph.reverse` conflict is reported as `reversal_conflict`. A content created on
+a node the event did not create is not reversible, except when the same event's update of that
+node set `okf:summary` to it under `okf:generator` `okf.describe`; that content is retained with
+its `generated_by`, and the node's restored image names it nowhere. `inverses[]` (rows `describe-*`
+pin both generated-text reversal rules),
 `inverse_caps[]` (the 128-operation cap as generators: `creates` node creates, reversed, fit
 with their review at 127 and refuse `change_limit` at 128), `reversals[]`, `reviews[]`,
 `previews[]` (preview rows decoded or refused), `proposals[]` and `outcomes[]` pin these.
@@ -1322,11 +1345,47 @@ row or moves an entry's revision. `keeper-graph-protocol::file_ref` implements t
 entry exists in the domain and is a `dir` is the server's (`file_ref::admit`); another domain's id
 answers as one that exists nowhere (`invalid_change`).
 
-**Generated text, reserved.** Top-level node property `okf:summary` and provenance names
-`okf:model`, `okf:prompt`, `okf:generator` and `okf:source_content_id` are reserved and unused; the
-later program decides their carrier, value and place. A hand-written note is a content
-(`kg_contents`) the node owns, referenced by no reserved property and not by
-`description_source_id`, and kept out of `description`.
+**Generated text** (story 117.3, profile version 2). A node's `description`, its summary (a content
+the node owns that `okf:summary` references) and its `title` may be model-generated. Generated text
+is proposed by a tool of kind `okf-describe`, never applied directly, and lands only in a
+reviewer's approval of such a proposal (or a reversal).
+
+| property | value |
+| --- | --- |
+| `okf:summary` | typed ref (`{"$ref": {"entity_type": "content", "id": <ULID>, "revision": <decimal>}}`) to the generated content at the revision the describe event gives it |
+| `okf:model` | model id |
+| `okf:prompt` | prompt version text |
+| `okf:generator` | `okf.describe` |
+| `okf:source_content_id` | `{entry_id, revision}` of the document read |
+| `okf:plan` | `<job_id>/<ordinal>`, the job's effect identity (the meaning *Jobs* already gives it) |
+| `okf:generated_title` | the proposed title's text |
+
+*How a reader tells:*
+
+- A node has a summary reference while `okf:generator` is `okf.describe` and `okf:summary`
+  references a content it owns.
+- A summary is generated while the node has a summary reference and that content's current revision
+  is the one `okf:summary` records (any later write of the content moves its revision, and the text
+  is then its writer's).
+- A description is generated while the node has a summary reference and `description_source_id` is
+  that same content (`description_source_id` alone never decides).
+- A title is generated while `okf:generator` is `okf.describe` and `title` equals
+  `okf:generated_title`.
+- Any of them is stale when the entry's revision is not the one in `okf:source_content_id`
+  (`{entry_id, revision}`).
+- A content is a person's note only while its `generated_by` is null.
+
+A content's `generated_by` marker says where a content came from, not whose its present text is; a
+content holding it is never listed, shown or exported as a person's note. A consumer that builds
+state from the events derives it: a content is marked from the first event in which its owner's
+after-image holds `okf:generator` `okf.describe` and an `okf:summary` naming it
+(`keeper-graph-protocol::generated`, vectors `generated_marks[]`). A walking read's row carries
+`generated: {fields, stale}` when any of the three is generated (`fields` strictly ascending of
+`description`, `summary`, `title`; `stale` when the entry's revision is not the one in
+`okf:source_content_id`); a node with none has no `generated` member; `walks.rows[]` and
+`walks.invalid_rows[]` pin it. A hand-written note is a content (`kg_contents`) whose
+`generated_by` is null and which no reserved property and no `description_source_id` names, kept
+out of `description`.
 
 **Vectors, reserved.** Table name `kg_vectors`, key `(subject_type, subject_id, model, chunk)` and
 per-graph scope variable `kg_vectors` are reserved. Its rows will be derived and disposable, never

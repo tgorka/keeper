@@ -1,6 +1,6 @@
 {
   "profile": "okf",
-  "version": 1,
+  "version": 2,
   "names": {
     "accepted": [
       "okf:x",
@@ -95,6 +95,7 @@
     ],
     "modelText": {
       "summary": "okf:summary",
+      "title": "okf:generated_title",
       "provenance": [
         "okf:plan",
         "okf:model",

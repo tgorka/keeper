@@ -85,6 +85,11 @@
       "name": "0017_files_agent_writes",
       "sha256": "cc152d5dfee2ba47829a015ac4ab5de83f40615135da40f5d1ceddf861d7a9e6",
       "schemaVersion": 17
+    },
+    {
+      "name": "0018_knowledge_graph_generated",
+      "sha256": "a07c0c0ca0baf49b8a4796b3eb234b5cc080f43958fcb8296b7d25e49737d28a",
+      "schemaVersion": 18
     }
   ],
   "head": {
@@ -1784,6 +1789,11 @@
             "name": "author_client",
             "type": "string",
             "nullable": false
+          },
+          {
+            "name": "generated_by",
+            "type": "string",
+            "nullable": true
           }
         ]
       },

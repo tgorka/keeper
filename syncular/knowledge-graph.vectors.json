@@ -1680,6 +1680,16 @@
     {
       "id": "verify-two-disjoint",
       "json": "{\"ops\":[{\"contents\":[{\"id\":\"01JM0000000000000000000003\",\"revision\":\"1\"}],\"expected_revision\":\"7\",\"id\":\"01JM0000000000000000000001\",\"op\":\"verify_assertion\",\"sources\":[{\"edge_id\":\"01JM0000000000000000000021\",\"edge_revision\":\"2\",\"ref_id\":\"01JM0000000000000000000020\",\"ref_revision\":\"4\"}]},{\"contents\":[{\"id\":\"01JN0000000000000000000003\",\"revision\":\"1\"}],\"expected_revision\":\"7\",\"id\":\"01JN0000000000000000000001\",\"op\":\"verify_assertion\",\"sources\":[{\"edge_id\":\"01JN0000000000000000000021\",\"edge_revision\":\"2\",\"ref_id\":\"01JN0000000000000000000020\",\"ref_revision\":\"4\"}]}]}"
+    },
+    {
+      "id": "describe-create-content-generated-by",
+      "json": "{\"ops\":[{\"op\":\"create_content\",\"id\":\"01JM0000000000000000000003\",\"owner_node_id\":\"01JM0000000000000000000001\",\"body\":{\"inline_text\":\"x\"},\"generated_by\":\"okf.describe\"}]}",
+      "refusal": "invalid_change"
+    },
+    {
+      "id": "describe-update-content-generated-by",
+      "json": "{\"ops\":[{\"op\":\"update_content\",\"id\":\"01JM0000000000000000000003\",\"owner_node_id\":\"01JM0000000000000000000001\",\"expected_revision\":\"1\",\"body\":{\"inline_text\":\"y\"},\"generated_by\":\"okf.describe\"}]}",
+      "refusal": "invalid_change"
     }
   ],
   "algebra": [
@@ -43306,6 +43316,1676 @@
           "01JN0000000000000000000006": 1
         }
       }
+    },
+    {
+      "actor": "person-reverser",
+      "affected": [
+        {
+          "entity_type": "node",
+          "id": "01JQ0000000000000000000101",
+          "lifecycle_revision": "1",
+          "revision": "4"
+        },
+        { "entity_type": "content", "id": "01JQ0000000000000000000102", "revision": "3" },
+        { "entity_type": "review", "id": "01JQ0000000000000000900201", "revision": "1" }
+      ],
+      "delta_digest": "cbc2d8fdbafa02287b4a4cd5c8345f92b11ae9b06503f0756a42d1595e576d24",
+      "event": {
+        "event": {
+          "actor_id": "person-approver",
+          "approval_basis": { "basis": "direct" },
+          "client_id": "device-approver",
+          "context_id": null,
+          "delta_digest": "aa135cb2dca69c0d0b12f166940f23580c8ddaf6676abbecad74d4bef4800b9b",
+          "descriptor": "graph.apply",
+          "event_time_ms": null,
+          "graph_seq": "2",
+          "id": "01JQ0000000000000000000201",
+          "op_count": 2,
+          "origin_actor": null,
+          "origin_chain": null,
+          "origin_class": "human",
+          "recorded_at_ms": 2001,
+          "request_digest": "abababababababababababababababababababababababababababababababab",
+          "request_id": "01JQ0000000000000000000202",
+          "reverses_event_id": null
+        },
+        "ops": [
+          {
+            "after_revision": "2",
+            "after_value": {
+              "body": { "inline_text": "v2" },
+              "id": "01JQ0000000000000000000102",
+              "owner_node_id": "01JQ0000000000000000000101",
+              "revision": "2"
+            },
+            "before_revision": "1",
+            "before_value": {
+              "body": { "inline_text": "v1" },
+              "id": "01JQ0000000000000000000102",
+              "owner_node_id": "01JQ0000000000000000000101",
+              "revision": "1"
+            },
+            "entity_id": "01JQ0000000000000000000102",
+            "entity_type": "content",
+            "operation": "update",
+            "ordinal": 0
+          },
+          {
+            "after_revision": "3",
+            "after_value": {
+              "description": "v2",
+              "description_source_id": "01JQ0000000000000000000102",
+              "id": "01JQ0000000000000000000101",
+              "kind": "Concept",
+              "lifecycle": "active",
+              "lifecycle_revision": "1",
+              "merged_into_id": null,
+              "properties": {
+                "okf:generator": "okf.describe",
+                "okf:summary": {
+                  "$ref": {
+                    "entity_type": "content",
+                    "id": "01JQ0000000000000000000102",
+                    "revision": "2"
+                  }
+                }
+              },
+              "revision": "3",
+              "title": "N"
+            },
+            "before_revision": "2",
+            "before_value": {
+              "description": "v1",
+              "description_source_id": "01JQ0000000000000000000102",
+              "id": "01JQ0000000000000000000101",
+              "kind": "Concept",
+              "lifecycle": "active",
+              "lifecycle_revision": "1",
+              "merged_into_id": null,
+              "properties": {
+                "okf:generator": "okf.describe",
+                "okf:summary": {
+                  "$ref": {
+                    "entity_type": "content",
+                    "id": "01JQ0000000000000000000102",
+                    "revision": "1"
+                  }
+                }
+              },
+              "revision": "2",
+              "title": "N"
+            },
+            "entity_id": "01JQ0000000000000000000101",
+            "entity_type": "node",
+            "operation": "update",
+            "ordinal": 1
+          }
+        ]
+      },
+      "expected": [
+        { "entity_type": "content", "id": "01JQ0000000000000000000102", "revision": "2" },
+        {
+          "entity_type": "node",
+          "id": "01JQ0000000000000000000101",
+          "lifecycle_revision": "1",
+          "revision": "3"
+        }
+      ],
+      "id": "describe-later-approval-reversed",
+      "mint": ["01JQ0000000000000000900201"],
+      "ops": [
+        {
+          "after_revision": "4",
+          "after_value": {
+            "description": "v1",
+            "description_source_id": "01JQ0000000000000000000102",
+            "id": "01JQ0000000000000000000101",
+            "kind": "Concept",
+            "lifecycle": "active",
+            "lifecycle_revision": "1",
+            "merged_into_id": null,
+            "properties": {
+              "okf:generator": "okf.describe",
+              "okf:summary": {
+                "$ref": {
+                  "entity_type": "content",
+                  "id": "01JQ0000000000000000000102",
+                  "revision": "3"
+                }
+              }
+            },
+            "revision": "4",
+            "title": "N"
+          },
+          "before_revision": "3",
+          "before_value": {
+            "description": "v2",
+            "description_source_id": "01JQ0000000000000000000102",
+            "id": "01JQ0000000000000000000101",
+            "kind": "Concept",
+            "lifecycle": "active",
+            "lifecycle_revision": "1",
+            "merged_into_id": null,
+            "properties": {
+              "okf:generator": "okf.describe",
+              "okf:summary": {
+                "$ref": {
+                  "entity_type": "content",
+                  "id": "01JQ0000000000000000000102",
+                  "revision": "2"
+                }
+              }
+            },
+            "revision": "3",
+            "title": "N"
+          },
+          "entity_id": "01JQ0000000000000000000101",
+          "entity_type": "node",
+          "operation": "update",
+          "ordinal": 0
+        },
+        {
+          "after_revision": "3",
+          "after_value": {
+            "body": { "inline_text": "v1" },
+            "id": "01JQ0000000000000000000102",
+            "owner_node_id": "01JQ0000000000000000000101",
+            "revision": "3"
+          },
+          "before_revision": "2",
+          "before_value": {
+            "body": { "inline_text": "v2" },
+            "id": "01JQ0000000000000000000102",
+            "owner_node_id": "01JQ0000000000000000000101",
+            "revision": "2"
+          },
+          "entity_id": "01JQ0000000000000000000102",
+          "entity_type": "content",
+          "operation": "update",
+          "ordinal": 1
+        },
+        {
+          "after_revision": "1",
+          "after_value": {
+            "id": "01JQ0000000000000000900201",
+            "kind": "reversal",
+            "reviewer_actor": "person-reverser",
+            "revision": "1",
+            "target_delta_digest": "aa135cb2dca69c0d0b12f166940f23580c8ddaf6676abbecad74d4bef4800b9b",
+            "target_event_id": "01JQ0000000000000000000201"
+          },
+          "before_revision": null,
+          "before_value": null,
+          "entity_id": "01JQ0000000000000000900201",
+          "entity_type": "review",
+          "operation": "create",
+          "ordinal": 2
+        }
+      ],
+      "plan": {
+        "ops": [
+          {
+            "after_revision": "4",
+            "after_value": {
+              "description": "v1",
+              "description_source_id": "01JQ0000000000000000000102",
+              "id": "01JQ0000000000000000000101",
+              "kind": "Concept",
+              "lifecycle": "active",
+              "lifecycle_revision": "1",
+              "merged_into_id": null,
+              "properties": {
+                "okf:generator": "okf.describe",
+                "okf:summary": {
+                  "$ref": {
+                    "entity_type": "content",
+                    "id": "01JQ0000000000000000000102",
+                    "revision": "3"
+                  }
+                }
+              },
+              "revision": "4",
+              "title": "N"
+            },
+            "before_revision": "3",
+            "before_value": {
+              "description": "v2",
+              "description_source_id": "01JQ0000000000000000000102",
+              "id": "01JQ0000000000000000000101",
+              "kind": "Concept",
+              "lifecycle": "active",
+              "lifecycle_revision": "1",
+              "merged_into_id": null,
+              "properties": {
+                "okf:generator": "okf.describe",
+                "okf:summary": {
+                  "$ref": {
+                    "entity_type": "content",
+                    "id": "01JQ0000000000000000000102",
+                    "revision": "2"
+                  }
+                }
+              },
+              "revision": "3",
+              "title": "N"
+            },
+            "entity_id": "01JQ0000000000000000000101",
+            "entity_type": "node",
+            "operation": "update"
+          },
+          {
+            "after_revision": "3",
+            "after_value": {
+              "body": { "inline_text": "v1" },
+              "id": "01JQ0000000000000000000102",
+              "owner_node_id": "01JQ0000000000000000000101",
+              "revision": "3"
+            },
+            "before_revision": "2",
+            "before_value": {
+              "body": { "inline_text": "v2" },
+              "id": "01JQ0000000000000000000102",
+              "owner_node_id": "01JQ0000000000000000000101",
+              "revision": "2"
+            },
+            "entity_id": "01JQ0000000000000000000102",
+            "entity_type": "content",
+            "operation": "update"
+          }
+        ],
+        "retained": [],
+        "target_delta_digest": "aa135cb2dca69c0d0b12f166940f23580c8ddaf6676abbecad74d4bef4800b9b",
+        "target_event_id": "01JQ0000000000000000000201",
+        "target_graph_seq": "2"
+      },
+      "preview": { "detail": null, "outcome": "ready", "reason": null },
+      "state": {
+        "contents": [
+          {
+            "body": { "inline_text": "v2" },
+            "id": "01JQ0000000000000000000102",
+            "owner_node_id": "01JQ0000000000000000000101",
+            "revision": "2"
+          }
+        ],
+        "edges": [],
+        "node_tags": [],
+        "nodes": [
+          {
+            "description": "v2",
+            "description_source_id": "01JQ0000000000000000000102",
+            "id": "01JQ0000000000000000000101",
+            "kind": "Concept",
+            "lifecycle": "active",
+            "lifecycle_revision": "1",
+            "merged_into_id": null,
+            "properties": {
+              "okf:generator": "okf.describe",
+              "okf:summary": {
+                "$ref": {
+                  "entity_type": "content",
+                  "id": "01JQ0000000000000000000102",
+                  "revision": "2"
+                }
+              }
+            },
+            "revision": "3",
+            "title": "N"
+          }
+        ],
+        "tags": [],
+        "written": { "01JQ0000000000000000000101": 2, "01JQ0000000000000000000102": 2 }
+      }
+    },
+    {
+      "actor": "person-reverser",
+      "affected": [
+        {
+          "entity_type": "node",
+          "id": "01JQ0000000000000000000101",
+          "lifecycle_revision": "1",
+          "revision": "4"
+        },
+        { "entity_type": "content", "id": "01JQ0000000000000000000102", "revision": "4" },
+        { "entity_type": "review", "id": "01JQ0000000000000000900202", "revision": "1" }
+      ],
+      "delta_digest": "92a3ef3a87b2076380829d615c742df9bde6ef88de8e6b46508a4635b7bd9f12",
+      "event": {
+        "event": {
+          "actor_id": "person-approver",
+          "approval_basis": { "basis": "direct" },
+          "client_id": "device-approver",
+          "context_id": null,
+          "delta_digest": "76b6808af9a4994a3d2428eea14f8587f9cfabab017b2da42f0d8316a13666ef",
+          "descriptor": "graph.apply",
+          "event_time_ms": null,
+          "graph_seq": "3",
+          "id": "01JQ0000000000000000000203",
+          "op_count": 2,
+          "origin_actor": null,
+          "origin_chain": null,
+          "origin_class": "human",
+          "recorded_at_ms": 3001,
+          "request_digest": "abababababababababababababababababababababababababababababababab",
+          "request_id": "01JQ0000000000000000000204",
+          "reverses_event_id": null
+        },
+        "ops": [
+          {
+            "after_revision": "3",
+            "after_value": {
+              "body": { "inline_text": "v3" },
+              "id": "01JQ0000000000000000000102",
+              "owner_node_id": "01JQ0000000000000000000101",
+              "revision": "3"
+            },
+            "before_revision": "2",
+            "before_value": {
+              "body": { "inline_text": "person edit" },
+              "id": "01JQ0000000000000000000102",
+              "owner_node_id": "01JQ0000000000000000000101",
+              "revision": "2"
+            },
+            "entity_id": "01JQ0000000000000000000102",
+            "entity_type": "content",
+            "operation": "update",
+            "ordinal": 0
+          },
+          {
+            "after_revision": "3",
+            "after_value": {
+              "description": "v3",
+              "description_source_id": "01JQ0000000000000000000102",
+              "id": "01JQ0000000000000000000101",
+              "kind": "Concept",
+              "lifecycle": "active",
+              "lifecycle_revision": "1",
+              "merged_into_id": null,
+              "properties": {
+                "okf:generator": "okf.describe",
+                "okf:summary": {
+                  "$ref": {
+                    "entity_type": "content",
+                    "id": "01JQ0000000000000000000102",
+                    "revision": "3"
+                  }
+                }
+              },
+              "revision": "3",
+              "title": "N"
+            },
+            "before_revision": "2",
+            "before_value": {
+              "description": "v1",
+              "description_source_id": "01JQ0000000000000000000102",
+              "id": "01JQ0000000000000000000101",
+              "kind": "Concept",
+              "lifecycle": "active",
+              "lifecycle_revision": "1",
+              "merged_into_id": null,
+              "properties": {
+                "okf:generator": "okf.describe",
+                "okf:summary": {
+                  "$ref": {
+                    "entity_type": "content",
+                    "id": "01JQ0000000000000000000102",
+                    "revision": "1"
+                  }
+                }
+              },
+              "revision": "2",
+              "title": "N"
+            },
+            "entity_id": "01JQ0000000000000000000101",
+            "entity_type": "node",
+            "operation": "update",
+            "ordinal": 1
+          }
+        ]
+      },
+      "expected": [
+        { "entity_type": "content", "id": "01JQ0000000000000000000102", "revision": "3" },
+        {
+          "entity_type": "node",
+          "id": "01JQ0000000000000000000101",
+          "lifecycle_revision": "1",
+          "revision": "3"
+        }
+      ],
+      "id": "describe-later-after-person-edit",
+      "mint": ["01JQ0000000000000000900202"],
+      "ops": [
+        {
+          "after_revision": "4",
+          "after_value": {
+            "description": "v1",
+            "description_source_id": "01JQ0000000000000000000102",
+            "id": "01JQ0000000000000000000101",
+            "kind": "Concept",
+            "lifecycle": "active",
+            "lifecycle_revision": "1",
+            "merged_into_id": null,
+            "properties": {
+              "okf:generator": "okf.describe",
+              "okf:summary": {
+                "$ref": {
+                  "entity_type": "content",
+                  "id": "01JQ0000000000000000000102",
+                  "revision": "1"
+                }
+              }
+            },
+            "revision": "4",
+            "title": "N"
+          },
+          "before_revision": "3",
+          "before_value": {
+            "description": "v3",
+            "description_source_id": "01JQ0000000000000000000102",
+            "id": "01JQ0000000000000000000101",
+            "kind": "Concept",
+            "lifecycle": "active",
+            "lifecycle_revision": "1",
+            "merged_into_id": null,
+            "properties": {
+              "okf:generator": "okf.describe",
+              "okf:summary": {
+                "$ref": {
+                  "entity_type": "content",
+                  "id": "01JQ0000000000000000000102",
+                  "revision": "3"
+                }
+              }
+            },
+            "revision": "3",
+            "title": "N"
+          },
+          "entity_id": "01JQ0000000000000000000101",
+          "entity_type": "node",
+          "operation": "update",
+          "ordinal": 0
+        },
+        {
+          "after_revision": "4",
+          "after_value": {
+            "body": { "inline_text": "person edit" },
+            "id": "01JQ0000000000000000000102",
+            "owner_node_id": "01JQ0000000000000000000101",
+            "revision": "4"
+          },
+          "before_revision": "3",
+          "before_value": {
+            "body": { "inline_text": "v3" },
+            "id": "01JQ0000000000000000000102",
+            "owner_node_id": "01JQ0000000000000000000101",
+            "revision": "3"
+          },
+          "entity_id": "01JQ0000000000000000000102",
+          "entity_type": "content",
+          "operation": "update",
+          "ordinal": 1
+        },
+        {
+          "after_revision": "1",
+          "after_value": {
+            "id": "01JQ0000000000000000900202",
+            "kind": "reversal",
+            "reviewer_actor": "person-reverser",
+            "revision": "1",
+            "target_delta_digest": "76b6808af9a4994a3d2428eea14f8587f9cfabab017b2da42f0d8316a13666ef",
+            "target_event_id": "01JQ0000000000000000000203"
+          },
+          "before_revision": null,
+          "before_value": null,
+          "entity_id": "01JQ0000000000000000900202",
+          "entity_type": "review",
+          "operation": "create",
+          "ordinal": 2
+        }
+      ],
+      "plan": {
+        "ops": [
+          {
+            "after_revision": "4",
+            "after_value": {
+              "description": "v1",
+              "description_source_id": "01JQ0000000000000000000102",
+              "id": "01JQ0000000000000000000101",
+              "kind": "Concept",
+              "lifecycle": "active",
+              "lifecycle_revision": "1",
+              "merged_into_id": null,
+              "properties": {
+                "okf:generator": "okf.describe",
+                "okf:summary": {
+                  "$ref": {
+                    "entity_type": "content",
+                    "id": "01JQ0000000000000000000102",
+                    "revision": "1"
+                  }
+                }
+              },
+              "revision": "4",
+              "title": "N"
+            },
+            "before_revision": "3",
+            "before_value": {
+              "description": "v3",
+              "description_source_id": "01JQ0000000000000000000102",
+              "id": "01JQ0000000000000000000101",
+              "kind": "Concept",
+              "lifecycle": "active",
+              "lifecycle_revision": "1",
+              "merged_into_id": null,
+              "properties": {
+                "okf:generator": "okf.describe",
+                "okf:summary": {
+                  "$ref": {
+                    "entity_type": "content",
+                    "id": "01JQ0000000000000000000102",
+                    "revision": "3"
+                  }
+                }
+              },
+              "revision": "3",
+              "title": "N"
+            },
+            "entity_id": "01JQ0000000000000000000101",
+            "entity_type": "node",
+            "operation": "update"
+          },
+          {
+            "after_revision": "4",
+            "after_value": {
+              "body": { "inline_text": "person edit" },
+              "id": "01JQ0000000000000000000102",
+              "owner_node_id": "01JQ0000000000000000000101",
+              "revision": "4"
+            },
+            "before_revision": "3",
+            "before_value": {
+              "body": { "inline_text": "v3" },
+              "id": "01JQ0000000000000000000102",
+              "owner_node_id": "01JQ0000000000000000000101",
+              "revision": "3"
+            },
+            "entity_id": "01JQ0000000000000000000102",
+            "entity_type": "content",
+            "operation": "update"
+          }
+        ],
+        "retained": [],
+        "target_delta_digest": "76b6808af9a4994a3d2428eea14f8587f9cfabab017b2da42f0d8316a13666ef",
+        "target_event_id": "01JQ0000000000000000000203",
+        "target_graph_seq": "3"
+      },
+      "preview": { "detail": null, "outcome": "ready", "reason": null },
+      "state": {
+        "contents": [
+          {
+            "body": { "inline_text": "v3" },
+            "id": "01JQ0000000000000000000102",
+            "owner_node_id": "01JQ0000000000000000000101",
+            "revision": "3"
+          }
+        ],
+        "edges": [],
+        "node_tags": [],
+        "nodes": [
+          {
+            "description": "v3",
+            "description_source_id": "01JQ0000000000000000000102",
+            "id": "01JQ0000000000000000000101",
+            "kind": "Concept",
+            "lifecycle": "active",
+            "lifecycle_revision": "1",
+            "merged_into_id": null,
+            "properties": {
+              "okf:generator": "okf.describe",
+              "okf:summary": {
+                "$ref": {
+                  "entity_type": "content",
+                  "id": "01JQ0000000000000000000102",
+                  "revision": "3"
+                }
+              }
+            },
+            "revision": "3",
+            "title": "N"
+          }
+        ],
+        "tags": [],
+        "written": { "01JQ0000000000000000000101": 3, "01JQ0000000000000000000102": 3 }
+      }
+    },
+    {
+      "actor": "person-reverser",
+      "affected": [
+        { "entity_type": "content", "id": "01JQ0000000000000000000102", "revision": "4" },
+        {
+          "entity_type": "node",
+          "id": "01JQ0000000000000000000101",
+          "lifecycle_revision": "1",
+          "revision": "5"
+        },
+        { "entity_type": "review", "id": "01JQ0000000000000000900203", "revision": "1" }
+      ],
+      "delta_digest": "a185560c09fdb81565c30ba991bf9de9baf28873a0a6b3a9b7f9138d738f426d",
+      "event": {
+        "event": {
+          "actor_id": "person-approver",
+          "approval_basis": { "basis": "direct" },
+          "client_id": "device-approver",
+          "context_id": null,
+          "delta_digest": "cbc2d8fdbafa02287b4a4cd5c8345f92b11ae9b06503f0756a42d1595e576d24",
+          "descriptor": "graph.reverse",
+          "event_time_ms": null,
+          "graph_seq": "3",
+          "id": "01JQ0000000000000000000205",
+          "op_count": 3,
+          "origin_actor": null,
+          "origin_chain": null,
+          "origin_class": "human",
+          "recorded_at_ms": 3002,
+          "request_digest": "abababababababababababababababababababababababababababababababab",
+          "request_id": "01JQ0000000000000000000206",
+          "reverses_event_id": "01JQ0000000000000000000201"
+        },
+        "ops": [
+          {
+            "after_revision": "4",
+            "after_value": {
+              "description": "v1",
+              "description_source_id": "01JQ0000000000000000000102",
+              "id": "01JQ0000000000000000000101",
+              "kind": "Concept",
+              "lifecycle": "active",
+              "lifecycle_revision": "1",
+              "merged_into_id": null,
+              "properties": {
+                "okf:generator": "okf.describe",
+                "okf:summary": {
+                  "$ref": {
+                    "entity_type": "content",
+                    "id": "01JQ0000000000000000000102",
+                    "revision": "3"
+                  }
+                }
+              },
+              "revision": "4",
+              "title": "N"
+            },
+            "before_revision": "3",
+            "before_value": {
+              "description": "v2",
+              "description_source_id": "01JQ0000000000000000000102",
+              "id": "01JQ0000000000000000000101",
+              "kind": "Concept",
+              "lifecycle": "active",
+              "lifecycle_revision": "1",
+              "merged_into_id": null,
+              "properties": {
+                "okf:generator": "okf.describe",
+                "okf:summary": {
+                  "$ref": {
+                    "entity_type": "content",
+                    "id": "01JQ0000000000000000000102",
+                    "revision": "2"
+                  }
+                }
+              },
+              "revision": "3",
+              "title": "N"
+            },
+            "entity_id": "01JQ0000000000000000000101",
+            "entity_type": "node",
+            "operation": "update",
+            "ordinal": 0
+          },
+          {
+            "after_revision": "3",
+            "after_value": {
+              "body": { "inline_text": "v1" },
+              "id": "01JQ0000000000000000000102",
+              "owner_node_id": "01JQ0000000000000000000101",
+              "revision": "3"
+            },
+            "before_revision": "2",
+            "before_value": {
+              "body": { "inline_text": "v2" },
+              "id": "01JQ0000000000000000000102",
+              "owner_node_id": "01JQ0000000000000000000101",
+              "revision": "2"
+            },
+            "entity_id": "01JQ0000000000000000000102",
+            "entity_type": "content",
+            "operation": "update",
+            "ordinal": 1
+          },
+          {
+            "after_revision": "1",
+            "after_value": {
+              "id": "01JQ0000000000000000900201",
+              "kind": "reversal",
+              "reviewer_actor": "person-reverser",
+              "revision": "1",
+              "target_delta_digest": "aa135cb2dca69c0d0b12f166940f23580c8ddaf6676abbecad74d4bef4800b9b",
+              "target_event_id": "01JQ0000000000000000000201"
+            },
+            "before_revision": null,
+            "before_value": null,
+            "entity_id": "01JQ0000000000000000900201",
+            "entity_type": "review",
+            "operation": "create",
+            "ordinal": 2
+          }
+        ]
+      },
+      "expected": [
+        { "entity_type": "content", "id": "01JQ0000000000000000000102", "revision": "3" },
+        {
+          "entity_type": "node",
+          "id": "01JQ0000000000000000000101",
+          "lifecycle_revision": "1",
+          "revision": "4"
+        }
+      ],
+      "id": "describe-later-reversal-reversed",
+      "mint": ["01JQ0000000000000000900203"],
+      "ops": [
+        {
+          "after_revision": "4",
+          "after_value": {
+            "body": { "inline_text": "v2" },
+            "id": "01JQ0000000000000000000102",
+            "owner_node_id": "01JQ0000000000000000000101",
+            "revision": "4"
+          },
+          "before_revision": "3",
+          "before_value": {
+            "body": { "inline_text": "v1" },
+            "id": "01JQ0000000000000000000102",
+            "owner_node_id": "01JQ0000000000000000000101",
+            "revision": "3"
+          },
+          "entity_id": "01JQ0000000000000000000102",
+          "entity_type": "content",
+          "operation": "update",
+          "ordinal": 0
+        },
+        {
+          "after_revision": "5",
+          "after_value": {
+            "description": "v2",
+            "description_source_id": "01JQ0000000000000000000102",
+            "id": "01JQ0000000000000000000101",
+            "kind": "Concept",
+            "lifecycle": "active",
+            "lifecycle_revision": "1",
+            "merged_into_id": null,
+            "properties": {
+              "okf:generator": "okf.describe",
+              "okf:summary": {
+                "$ref": {
+                  "entity_type": "content",
+                  "id": "01JQ0000000000000000000102",
+                  "revision": "4"
+                }
+              }
+            },
+            "revision": "5",
+            "title": "N"
+          },
+          "before_revision": "4",
+          "before_value": {
+            "description": "v1",
+            "description_source_id": "01JQ0000000000000000000102",
+            "id": "01JQ0000000000000000000101",
+            "kind": "Concept",
+            "lifecycle": "active",
+            "lifecycle_revision": "1",
+            "merged_into_id": null,
+            "properties": {
+              "okf:generator": "okf.describe",
+              "okf:summary": {
+                "$ref": {
+                  "entity_type": "content",
+                  "id": "01JQ0000000000000000000102",
+                  "revision": "3"
+                }
+              }
+            },
+            "revision": "4",
+            "title": "N"
+          },
+          "entity_id": "01JQ0000000000000000000101",
+          "entity_type": "node",
+          "operation": "update",
+          "ordinal": 1
+        },
+        {
+          "after_revision": "1",
+          "after_value": {
+            "id": "01JQ0000000000000000900203",
+            "kind": "reversal",
+            "reviewer_actor": "person-reverser",
+            "revision": "1",
+            "target_delta_digest": "cbc2d8fdbafa02287b4a4cd5c8345f92b11ae9b06503f0756a42d1595e576d24",
+            "target_event_id": "01JQ0000000000000000000205"
+          },
+          "before_revision": null,
+          "before_value": null,
+          "entity_id": "01JQ0000000000000000900203",
+          "entity_type": "review",
+          "operation": "create",
+          "ordinal": 2
+        }
+      ],
+      "plan": {
+        "ops": [
+          {
+            "after_revision": "4",
+            "after_value": {
+              "body": { "inline_text": "v2" },
+              "id": "01JQ0000000000000000000102",
+              "owner_node_id": "01JQ0000000000000000000101",
+              "revision": "4"
+            },
+            "before_revision": "3",
+            "before_value": {
+              "body": { "inline_text": "v1" },
+              "id": "01JQ0000000000000000000102",
+              "owner_node_id": "01JQ0000000000000000000101",
+              "revision": "3"
+            },
+            "entity_id": "01JQ0000000000000000000102",
+            "entity_type": "content",
+            "operation": "update"
+          },
+          {
+            "after_revision": "5",
+            "after_value": {
+              "description": "v2",
+              "description_source_id": "01JQ0000000000000000000102",
+              "id": "01JQ0000000000000000000101",
+              "kind": "Concept",
+              "lifecycle": "active",
+              "lifecycle_revision": "1",
+              "merged_into_id": null,
+              "properties": {
+                "okf:generator": "okf.describe",
+                "okf:summary": {
+                  "$ref": {
+                    "entity_type": "content",
+                    "id": "01JQ0000000000000000000102",
+                    "revision": "4"
+                  }
+                }
+              },
+              "revision": "5",
+              "title": "N"
+            },
+            "before_revision": "4",
+            "before_value": {
+              "description": "v1",
+              "description_source_id": "01JQ0000000000000000000102",
+              "id": "01JQ0000000000000000000101",
+              "kind": "Concept",
+              "lifecycle": "active",
+              "lifecycle_revision": "1",
+              "merged_into_id": null,
+              "properties": {
+                "okf:generator": "okf.describe",
+                "okf:summary": {
+                  "$ref": {
+                    "entity_type": "content",
+                    "id": "01JQ0000000000000000000102",
+                    "revision": "3"
+                  }
+                }
+              },
+              "revision": "4",
+              "title": "N"
+            },
+            "entity_id": "01JQ0000000000000000000101",
+            "entity_type": "node",
+            "operation": "update"
+          }
+        ],
+        "retained": [],
+        "target_delta_digest": "cbc2d8fdbafa02287b4a4cd5c8345f92b11ae9b06503f0756a42d1595e576d24",
+        "target_event_id": "01JQ0000000000000000000205",
+        "target_graph_seq": "3"
+      },
+      "preview": { "detail": null, "outcome": "ready", "reason": null },
+      "state": {
+        "contents": [
+          {
+            "body": { "inline_text": "v1" },
+            "id": "01JQ0000000000000000000102",
+            "owner_node_id": "01JQ0000000000000000000101",
+            "revision": "3"
+          }
+        ],
+        "edges": [],
+        "node_tags": [],
+        "nodes": [
+          {
+            "description": "v1",
+            "description_source_id": "01JQ0000000000000000000102",
+            "id": "01JQ0000000000000000000101",
+            "kind": "Concept",
+            "lifecycle": "active",
+            "lifecycle_revision": "1",
+            "merged_into_id": null,
+            "properties": {
+              "okf:generator": "okf.describe",
+              "okf:summary": {
+                "$ref": {
+                  "entity_type": "content",
+                  "id": "01JQ0000000000000000000102",
+                  "revision": "3"
+                }
+              }
+            },
+            "revision": "4",
+            "title": "N"
+          }
+        ],
+        "tags": [],
+        "written": { "01JQ0000000000000000000101": 3, "01JQ0000000000000000000102": 3 }
+      }
+    },
+    {
+      "actor": "person-reverser",
+      "affected": [
+        {
+          "entity_type": "node",
+          "id": "01JQ0000000000000000000101",
+          "lifecycle_revision": "1",
+          "revision": "3"
+        },
+        { "entity_type": "review", "id": "01JQ0000000000000000900204", "revision": "1" }
+      ],
+      "delta_digest": "732b2af14c440afcceca9d3fe93432735fab3baa35ec13c48c116af054812527",
+      "event": {
+        "event": {
+          "actor_id": "person-approver",
+          "approval_basis": { "basis": "direct" },
+          "client_id": "device-approver",
+          "context_id": null,
+          "delta_digest": "50c09373eb8cb9fa0dcaa47fd89269e10206809db2ad58148342d18b37dd0f67",
+          "descriptor": "graph.apply",
+          "event_time_ms": null,
+          "graph_seq": "1",
+          "id": "01JQ0000000000000000000207",
+          "op_count": 2,
+          "origin_actor": null,
+          "origin_chain": null,
+          "origin_class": "human",
+          "recorded_at_ms": 1001,
+          "request_digest": "abababababababababababababababababababababababababababababababab",
+          "request_id": "01JQ0000000000000000000208",
+          "reverses_event_id": null
+        },
+        "ops": [
+          {
+            "after_revision": "1",
+            "after_value": {
+              "body": { "inline_text": "v1" },
+              "id": "01JQ0000000000000000000102",
+              "owner_node_id": "01JQ0000000000000000000101",
+              "revision": "1"
+            },
+            "before_revision": null,
+            "before_value": null,
+            "entity_id": "01JQ0000000000000000000102",
+            "entity_type": "content",
+            "operation": "create",
+            "ordinal": 0
+          },
+          {
+            "after_revision": "2",
+            "after_value": {
+              "description": "v1",
+              "description_source_id": "01JQ0000000000000000000102",
+              "id": "01JQ0000000000000000000101",
+              "kind": "Concept",
+              "lifecycle": "active",
+              "lifecycle_revision": "1",
+              "merged_into_id": null,
+              "properties": {
+                "okf:generator": "okf.describe",
+                "okf:summary": {
+                  "$ref": {
+                    "entity_type": "content",
+                    "id": "01JQ0000000000000000000102",
+                    "revision": "1"
+                  }
+                }
+              },
+              "revision": "2",
+              "title": "N"
+            },
+            "before_revision": "1",
+            "before_value": {
+              "description": null,
+              "description_source_id": null,
+              "id": "01JQ0000000000000000000101",
+              "kind": "Concept",
+              "lifecycle": "active",
+              "lifecycle_revision": "1",
+              "merged_into_id": null,
+              "properties": {},
+              "revision": "1",
+              "title": "N"
+            },
+            "entity_id": "01JQ0000000000000000000101",
+            "entity_type": "node",
+            "operation": "update",
+            "ordinal": 1
+          }
+        ]
+      },
+      "expected": [
+        {
+          "entity_type": "node",
+          "id": "01JQ0000000000000000000101",
+          "lifecycle_revision": "1",
+          "revision": "2"
+        }
+      ],
+      "id": "describe-first-approval-reversed",
+      "mint": ["01JQ0000000000000000900204"],
+      "ops": [
+        {
+          "after_revision": "3",
+          "after_value": {
+            "description": null,
+            "description_source_id": null,
+            "id": "01JQ0000000000000000000101",
+            "kind": "Concept",
+            "lifecycle": "active",
+            "lifecycle_revision": "1",
+            "merged_into_id": null,
+            "properties": {},
+            "revision": "3",
+            "title": "N"
+          },
+          "before_revision": "2",
+          "before_value": {
+            "description": "v1",
+            "description_source_id": "01JQ0000000000000000000102",
+            "id": "01JQ0000000000000000000101",
+            "kind": "Concept",
+            "lifecycle": "active",
+            "lifecycle_revision": "1",
+            "merged_into_id": null,
+            "properties": {
+              "okf:generator": "okf.describe",
+              "okf:summary": {
+                "$ref": {
+                  "entity_type": "content",
+                  "id": "01JQ0000000000000000000102",
+                  "revision": "1"
+                }
+              }
+            },
+            "revision": "2",
+            "title": "N"
+          },
+          "entity_id": "01JQ0000000000000000000101",
+          "entity_type": "node",
+          "operation": "update",
+          "ordinal": 0
+        },
+        {
+          "after_revision": "1",
+          "after_value": {
+            "id": "01JQ0000000000000000900204",
+            "kind": "reversal",
+            "reviewer_actor": "person-reverser",
+            "revision": "1",
+            "target_delta_digest": "50c09373eb8cb9fa0dcaa47fd89269e10206809db2ad58148342d18b37dd0f67",
+            "target_event_id": "01JQ0000000000000000000207"
+          },
+          "before_revision": null,
+          "before_value": null,
+          "entity_id": "01JQ0000000000000000900204",
+          "entity_type": "review",
+          "operation": "create",
+          "ordinal": 1
+        }
+      ],
+      "plan": {
+        "ops": [
+          {
+            "after_revision": "3",
+            "after_value": {
+              "description": null,
+              "description_source_id": null,
+              "id": "01JQ0000000000000000000101",
+              "kind": "Concept",
+              "lifecycle": "active",
+              "lifecycle_revision": "1",
+              "merged_into_id": null,
+              "properties": {},
+              "revision": "3",
+              "title": "N"
+            },
+            "before_revision": "2",
+            "before_value": {
+              "description": "v1",
+              "description_source_id": "01JQ0000000000000000000102",
+              "id": "01JQ0000000000000000000101",
+              "kind": "Concept",
+              "lifecycle": "active",
+              "lifecycle_revision": "1",
+              "merged_into_id": null,
+              "properties": {
+                "okf:generator": "okf.describe",
+                "okf:summary": {
+                  "$ref": {
+                    "entity_type": "content",
+                    "id": "01JQ0000000000000000000102",
+                    "revision": "1"
+                  }
+                }
+              },
+              "revision": "2",
+              "title": "N"
+            },
+            "entity_id": "01JQ0000000000000000000101",
+            "entity_type": "node",
+            "operation": "update"
+          }
+        ],
+        "retained": [
+          {
+            "body": { "inline_text": "v1" },
+            "id": "01JQ0000000000000000000102",
+            "owner_node_id": "01JQ0000000000000000000101",
+            "revision": "1"
+          }
+        ],
+        "target_delta_digest": "50c09373eb8cb9fa0dcaa47fd89269e10206809db2ad58148342d18b37dd0f67",
+        "target_event_id": "01JQ0000000000000000000207",
+        "target_graph_seq": "1"
+      },
+      "preview": { "detail": null, "outcome": "ready", "reason": null },
+      "state": {
+        "contents": [
+          {
+            "body": { "inline_text": "v1" },
+            "id": "01JQ0000000000000000000102",
+            "owner_node_id": "01JQ0000000000000000000101",
+            "revision": "1"
+          }
+        ],
+        "edges": [],
+        "node_tags": [],
+        "nodes": [
+          {
+            "description": "v1",
+            "description_source_id": "01JQ0000000000000000000102",
+            "id": "01JQ0000000000000000000101",
+            "kind": "Concept",
+            "lifecycle": "active",
+            "lifecycle_revision": "1",
+            "merged_into_id": null,
+            "properties": {
+              "okf:generator": "okf.describe",
+              "okf:summary": {
+                "$ref": {
+                  "entity_type": "content",
+                  "id": "01JQ0000000000000000000102",
+                  "revision": "1"
+                }
+              }
+            },
+            "revision": "2",
+            "title": "N"
+          }
+        ],
+        "tags": [],
+        "written": { "01JQ0000000000000000000101": 1, "01JQ0000000000000000000102": 1 }
+      }
+    },
+    {
+      "actor": "person-reverser",
+      "affected": [
+        {
+          "entity_type": "node",
+          "id": "01JQ0000000000000000000101",
+          "lifecycle_revision": "1",
+          "revision": "4"
+        },
+        { "entity_type": "review", "id": "01JQ0000000000000000900205", "revision": "1" }
+      ],
+      "delta_digest": "99df0b0ef637e45cbc37c1d311302d3b0420f2899934c79260e9313998f0f1f7",
+      "event": {
+        "event": {
+          "actor_id": "person-approver",
+          "approval_basis": { "basis": "direct" },
+          "client_id": "device-approver",
+          "context_id": null,
+          "delta_digest": "732b2af14c440afcceca9d3fe93432735fab3baa35ec13c48c116af054812527",
+          "descriptor": "graph.reverse",
+          "event_time_ms": null,
+          "graph_seq": "2",
+          "id": "01JQ0000000000000000000209",
+          "op_count": 2,
+          "origin_actor": null,
+          "origin_chain": null,
+          "origin_class": "human",
+          "recorded_at_ms": 2002,
+          "request_digest": "abababababababababababababababababababababababababababababababab",
+          "request_id": "01JQ0000000000000000000210",
+          "reverses_event_id": "01JQ0000000000000000000207"
+        },
+        "ops": [
+          {
+            "after_revision": "3",
+            "after_value": {
+              "description": null,
+              "description_source_id": null,
+              "id": "01JQ0000000000000000000101",
+              "kind": "Concept",
+              "lifecycle": "active",
+              "lifecycle_revision": "1",
+              "merged_into_id": null,
+              "properties": {},
+              "revision": "3",
+              "title": "N"
+            },
+            "before_revision": "2",
+            "before_value": {
+              "description": "v1",
+              "description_source_id": "01JQ0000000000000000000102",
+              "id": "01JQ0000000000000000000101",
+              "kind": "Concept",
+              "lifecycle": "active",
+              "lifecycle_revision": "1",
+              "merged_into_id": null,
+              "properties": {
+                "okf:generator": "okf.describe",
+                "okf:summary": {
+                  "$ref": {
+                    "entity_type": "content",
+                    "id": "01JQ0000000000000000000102",
+                    "revision": "1"
+                  }
+                }
+              },
+              "revision": "2",
+              "title": "N"
+            },
+            "entity_id": "01JQ0000000000000000000101",
+            "entity_type": "node",
+            "operation": "update",
+            "ordinal": 0
+          },
+          {
+            "after_revision": "1",
+            "after_value": {
+              "id": "01JQ0000000000000000900204",
+              "kind": "reversal",
+              "reviewer_actor": "person-reverser",
+              "revision": "1",
+              "target_delta_digest": "50c09373eb8cb9fa0dcaa47fd89269e10206809db2ad58148342d18b37dd0f67",
+              "target_event_id": "01JQ0000000000000000000207"
+            },
+            "before_revision": null,
+            "before_value": null,
+            "entity_id": "01JQ0000000000000000900204",
+            "entity_type": "review",
+            "operation": "create",
+            "ordinal": 1
+          }
+        ]
+      },
+      "expected": [
+        {
+          "entity_type": "node",
+          "id": "01JQ0000000000000000000101",
+          "lifecycle_revision": "1",
+          "revision": "3"
+        }
+      ],
+      "id": "describe-first-reversal-reversed",
+      "mint": ["01JQ0000000000000000900205"],
+      "ops": [
+        {
+          "after_revision": "4",
+          "after_value": {
+            "description": "v1",
+            "description_source_id": "01JQ0000000000000000000102",
+            "id": "01JQ0000000000000000000101",
+            "kind": "Concept",
+            "lifecycle": "active",
+            "lifecycle_revision": "1",
+            "merged_into_id": null,
+            "properties": {
+              "okf:generator": "okf.describe",
+              "okf:summary": {
+                "$ref": {
+                  "entity_type": "content",
+                  "id": "01JQ0000000000000000000102",
+                  "revision": "1"
+                }
+              }
+            },
+            "revision": "4",
+            "title": "N"
+          },
+          "before_revision": "3",
+          "before_value": {
+            "description": null,
+            "description_source_id": null,
+            "id": "01JQ0000000000000000000101",
+            "kind": "Concept",
+            "lifecycle": "active",
+            "lifecycle_revision": "1",
+            "merged_into_id": null,
+            "properties": {},
+            "revision": "3",
+            "title": "N"
+          },
+          "entity_id": "01JQ0000000000000000000101",
+          "entity_type": "node",
+          "operation": "update",
+          "ordinal": 0
+        },
+        {
+          "after_revision": "1",
+          "after_value": {
+            "id": "01JQ0000000000000000900205",
+            "kind": "reversal",
+            "reviewer_actor": "person-reverser",
+            "revision": "1",
+            "target_delta_digest": "732b2af14c440afcceca9d3fe93432735fab3baa35ec13c48c116af054812527",
+            "target_event_id": "01JQ0000000000000000000209"
+          },
+          "before_revision": null,
+          "before_value": null,
+          "entity_id": "01JQ0000000000000000900205",
+          "entity_type": "review",
+          "operation": "create",
+          "ordinal": 1
+        }
+      ],
+      "plan": {
+        "ops": [
+          {
+            "after_revision": "4",
+            "after_value": {
+              "description": "v1",
+              "description_source_id": "01JQ0000000000000000000102",
+              "id": "01JQ0000000000000000000101",
+              "kind": "Concept",
+              "lifecycle": "active",
+              "lifecycle_revision": "1",
+              "merged_into_id": null,
+              "properties": {
+                "okf:generator": "okf.describe",
+                "okf:summary": {
+                  "$ref": {
+                    "entity_type": "content",
+                    "id": "01JQ0000000000000000000102",
+                    "revision": "1"
+                  }
+                }
+              },
+              "revision": "4",
+              "title": "N"
+            },
+            "before_revision": "3",
+            "before_value": {
+              "description": null,
+              "description_source_id": null,
+              "id": "01JQ0000000000000000000101",
+              "kind": "Concept",
+              "lifecycle": "active",
+              "lifecycle_revision": "1",
+              "merged_into_id": null,
+              "properties": {},
+              "revision": "3",
+              "title": "N"
+            },
+            "entity_id": "01JQ0000000000000000000101",
+            "entity_type": "node",
+            "operation": "update"
+          }
+        ],
+        "retained": [],
+        "target_delta_digest": "732b2af14c440afcceca9d3fe93432735fab3baa35ec13c48c116af054812527",
+        "target_event_id": "01JQ0000000000000000000209",
+        "target_graph_seq": "2"
+      },
+      "preview": { "detail": null, "outcome": "ready", "reason": null },
+      "state": {
+        "contents": [
+          {
+            "body": { "inline_text": "v1" },
+            "id": "01JQ0000000000000000000102",
+            "owner_node_id": "01JQ0000000000000000000101",
+            "revision": "1"
+          }
+        ],
+        "edges": [],
+        "node_tags": [],
+        "nodes": [
+          {
+            "description": null,
+            "description_source_id": null,
+            "id": "01JQ0000000000000000000101",
+            "kind": "Concept",
+            "lifecycle": "active",
+            "lifecycle_revision": "1",
+            "merged_into_id": null,
+            "properties": {},
+            "revision": "3",
+            "title": "N"
+          }
+        ],
+        "tags": [],
+        "written": { "01JQ0000000000000000000101": 2, "01JQ0000000000000000000102": 1 }
+      }
+    },
+    {
+      "actor": "person-reverser",
+      "event": {
+        "event": {
+          "actor_id": "person-approver",
+          "approval_basis": { "basis": "direct" },
+          "client_id": "device-approver",
+          "context_id": null,
+          "delta_digest": "0ec744f99e404c7f464238d524e5fb48a31141cc47dc9c238bbf87d4d4ab9ff3",
+          "descriptor": "graph.apply",
+          "event_time_ms": null,
+          "graph_seq": "1",
+          "id": "01JQ0000000000000000000211",
+          "op_count": 1,
+          "origin_actor": null,
+          "origin_chain": null,
+          "origin_class": "human",
+          "recorded_at_ms": 1002,
+          "request_digest": "abababababababababababababababababababababababababababababababab",
+          "request_id": "01JQ0000000000000000000212",
+          "reverses_event_id": null
+        },
+        "ops": [
+          {
+            "after_revision": "1",
+            "after_value": {
+              "body": { "inline_text": "v1" },
+              "id": "01JQ0000000000000000000102",
+              "owner_node_id": "01JQ0000000000000000000101",
+              "revision": "1"
+            },
+            "before_revision": null,
+            "before_value": null,
+            "entity_id": "01JQ0000000000000000000102",
+            "entity_type": "content",
+            "operation": "create",
+            "ordinal": 0
+          }
+        ]
+      },
+      "id": "describe-note-on-existing-node",
+      "preview": { "detail": null, "outcome": "rejected", "reason": "invalid_change" },
+      "refusal": "invalid_change",
+      "state": {
+        "contents": [
+          {
+            "body": { "inline_text": "v1" },
+            "id": "01JQ0000000000000000000102",
+            "owner_node_id": "01JQ0000000000000000000101",
+            "revision": "1"
+          }
+        ],
+        "edges": [],
+        "node_tags": [],
+        "nodes": [
+          {
+            "description": null,
+            "description_source_id": null,
+            "id": "01JQ0000000000000000000101",
+            "kind": "Concept",
+            "lifecycle": "active",
+            "lifecycle_revision": "1",
+            "merged_into_id": null,
+            "properties": {},
+            "revision": "1",
+            "title": "N"
+          }
+        ],
+        "tags": [],
+        "written": { "01JQ0000000000000000000101": 1, "01JQ0000000000000000000102": 1 }
+      }
+    },
+    {
+      "actor": "person-reverser",
+      "event": {
+        "event": {
+          "actor_id": "person-approver",
+          "approval_basis": { "basis": "direct" },
+          "client_id": "device-approver",
+          "context_id": null,
+          "delta_digest": "e514adfedd68466185854463fdde72ed1bf25c50285e4207ef4242438cb3a59d",
+          "descriptor": "graph.apply",
+          "event_time_ms": null,
+          "graph_seq": "1",
+          "id": "01JQ0000000000000000000213",
+          "op_count": 2,
+          "origin_actor": null,
+          "origin_chain": null,
+          "origin_class": "human",
+          "recorded_at_ms": 1003,
+          "request_digest": "abababababababababababababababababababababababababababababababab",
+          "request_id": "01JQ0000000000000000000214",
+          "reverses_event_id": null
+        },
+        "ops": [
+          {
+            "after_revision": "1",
+            "after_value": {
+              "body": { "inline_text": "v1" },
+              "id": "01JQ0000000000000000000102",
+              "owner_node_id": "01JQ0000000000000000000101",
+              "revision": "1"
+            },
+            "before_revision": null,
+            "before_value": null,
+            "entity_id": "01JQ0000000000000000000102",
+            "entity_type": "content",
+            "operation": "create",
+            "ordinal": 0
+          },
+          {
+            "after_revision": "2",
+            "after_value": {
+              "description": "v1",
+              "description_source_id": "01JQ0000000000000000000102",
+              "id": "01JQ0000000000000000000101",
+              "kind": "Concept",
+              "lifecycle": "active",
+              "lifecycle_revision": "1",
+              "merged_into_id": null,
+              "properties": {
+                "okf:generator": "other.generator",
+                "okf:summary": {
+                  "$ref": {
+                    "entity_type": "content",
+                    "id": "01JQ0000000000000000000102",
+                    "revision": "1"
+                  }
+                }
+              },
+              "revision": "2",
+              "title": "N"
+            },
+            "before_revision": "1",
+            "before_value": {
+              "description": null,
+              "description_source_id": null,
+              "id": "01JQ0000000000000000000101",
+              "kind": "Concept",
+              "lifecycle": "active",
+              "lifecycle_revision": "1",
+              "merged_into_id": null,
+              "properties": {},
+              "revision": "1",
+              "title": "N"
+            },
+            "entity_id": "01JQ0000000000000000000101",
+            "entity_type": "node",
+            "operation": "update",
+            "ordinal": 1
+          }
+        ]
+      },
+      "id": "describe-create-without-generator",
+      "preview": { "detail": null, "outcome": "rejected", "reason": "invalid_change" },
+      "refusal": "invalid_change",
+      "state": {
+        "contents": [
+          {
+            "body": { "inline_text": "v1" },
+            "id": "01JQ0000000000000000000102",
+            "owner_node_id": "01JQ0000000000000000000101",
+            "revision": "1"
+          }
+        ],
+        "edges": [],
+        "node_tags": [],
+        "nodes": [
+          {
+            "description": "v1",
+            "description_source_id": "01JQ0000000000000000000102",
+            "id": "01JQ0000000000000000000101",
+            "kind": "Concept",
+            "lifecycle": "active",
+            "lifecycle_revision": "1",
+            "merged_into_id": null,
+            "properties": {
+              "okf:generator": "other.generator",
+              "okf:summary": {
+                "$ref": {
+                  "entity_type": "content",
+                  "id": "01JQ0000000000000000000102",
+                  "revision": "1"
+                }
+              }
+            },
+            "revision": "2",
+            "title": "N"
+          }
+        ],
+        "tags": [],
+        "written": { "01JQ0000000000000000000101": 1, "01JQ0000000000000000000102": 1 }
+      }
     }
   ],
   "reversals": [
@@ -44980,6 +46660,209 @@
         "written": {
           "01JN0000000000000000000001": 2
         }
+      }
+    },
+    {
+      "actor": "person-reverser",
+      "affected": [
+        {
+          "entity_type": "node",
+          "id": "01JQ0000000000000000000101",
+          "lifecycle_revision": "1",
+          "revision": "3"
+        },
+        { "entity_type": "review", "id": "01JQ0000000000000000900206", "revision": "1" }
+      ],
+      "delta_digest": "28cd25cbca536d09e046abdae54672eb2a4ac3f9ce2de7c03029a7f42d2e7867",
+      "event": {
+        "event": {
+          "actor_id": "person-approver",
+          "approval_basis": { "basis": "direct" },
+          "client_id": "device-approver",
+          "context_id": null,
+          "delta_digest": "50c09373eb8cb9fa0dcaa47fd89269e10206809db2ad58148342d18b37dd0f67",
+          "descriptor": "graph.apply",
+          "event_time_ms": null,
+          "graph_seq": "1",
+          "id": "01JQ0000000000000000000207",
+          "op_count": 2,
+          "origin_actor": null,
+          "origin_chain": null,
+          "origin_class": "human",
+          "recorded_at_ms": 1001,
+          "request_digest": "abababababababababababababababababababababababababababababababab",
+          "request_id": "01JQ0000000000000000000208",
+          "reverses_event_id": null
+        },
+        "ops": [
+          {
+            "after_revision": "1",
+            "after_value": {
+              "body": { "inline_text": "v1" },
+              "id": "01JQ0000000000000000000102",
+              "owner_node_id": "01JQ0000000000000000000101",
+              "revision": "1"
+            },
+            "before_revision": null,
+            "before_value": null,
+            "entity_id": "01JQ0000000000000000000102",
+            "entity_type": "content",
+            "operation": "create",
+            "ordinal": 0
+          },
+          {
+            "after_revision": "2",
+            "after_value": {
+              "description": "v1",
+              "description_source_id": "01JQ0000000000000000000102",
+              "id": "01JQ0000000000000000000101",
+              "kind": "Concept",
+              "lifecycle": "active",
+              "lifecycle_revision": "1",
+              "merged_into_id": null,
+              "properties": {
+                "okf:generator": "okf.describe",
+                "okf:summary": {
+                  "$ref": {
+                    "entity_type": "content",
+                    "id": "01JQ0000000000000000000102",
+                    "revision": "1"
+                  }
+                }
+              },
+              "revision": "2",
+              "title": "N"
+            },
+            "before_revision": "1",
+            "before_value": {
+              "description": null,
+              "description_source_id": null,
+              "id": "01JQ0000000000000000000101",
+              "kind": "Concept",
+              "lifecycle": "active",
+              "lifecycle_revision": "1",
+              "merged_into_id": null,
+              "properties": {},
+              "revision": "1",
+              "title": "N"
+            },
+            "entity_id": "01JQ0000000000000000000101",
+            "entity_type": "node",
+            "operation": "update",
+            "ordinal": 1
+          }
+        ]
+      },
+      "id": "describe-first-approval-reverse-payload",
+      "mint": ["01JQ0000000000000000900206"],
+      "ops": [
+        {
+          "after_revision": "3",
+          "after_value": {
+            "description": null,
+            "description_source_id": null,
+            "id": "01JQ0000000000000000000101",
+            "kind": "Concept",
+            "lifecycle": "active",
+            "lifecycle_revision": "1",
+            "merged_into_id": null,
+            "properties": {},
+            "revision": "3",
+            "title": "N"
+          },
+          "before_revision": "2",
+          "before_value": {
+            "description": "v1",
+            "description_source_id": "01JQ0000000000000000000102",
+            "id": "01JQ0000000000000000000101",
+            "kind": "Concept",
+            "lifecycle": "active",
+            "lifecycle_revision": "1",
+            "merged_into_id": null,
+            "properties": {
+              "okf:generator": "okf.describe",
+              "okf:summary": {
+                "$ref": {
+                  "entity_type": "content",
+                  "id": "01JQ0000000000000000000102",
+                  "revision": "1"
+                }
+              }
+            },
+            "revision": "2",
+            "title": "N"
+          },
+          "entity_id": "01JQ0000000000000000000101",
+          "entity_type": "node",
+          "operation": "update",
+          "ordinal": 0
+        },
+        {
+          "after_revision": "1",
+          "after_value": {
+            "id": "01JQ0000000000000000900206",
+            "kind": "reversal",
+            "reviewer_actor": "person-reverser",
+            "revision": "1",
+            "target_delta_digest": "50c09373eb8cb9fa0dcaa47fd89269e10206809db2ad58148342d18b37dd0f67",
+            "target_event_id": "01JQ0000000000000000000207"
+          },
+          "before_revision": null,
+          "before_value": null,
+          "entity_id": "01JQ0000000000000000900206",
+          "entity_type": "review",
+          "operation": "create",
+          "ordinal": 1
+        }
+      ],
+      "payload": {
+        "expected": [
+          {
+            "entity_type": "node",
+            "id": "01JQ0000000000000000000101",
+            "lifecycle_revision": "1",
+            "revision": "2"
+          }
+        ],
+        "target_delta_digest": "50c09373eb8cb9fa0dcaa47fd89269e10206809db2ad58148342d18b37dd0f67",
+        "target_event_id": "01JQ0000000000000000000207"
+      },
+      "state": {
+        "contents": [
+          {
+            "body": { "inline_text": "v1" },
+            "id": "01JQ0000000000000000000102",
+            "owner_node_id": "01JQ0000000000000000000101",
+            "revision": "1"
+          }
+        ],
+        "edges": [],
+        "node_tags": [],
+        "nodes": [
+          {
+            "description": "v1",
+            "description_source_id": "01JQ0000000000000000000102",
+            "id": "01JQ0000000000000000000101",
+            "kind": "Concept",
+            "lifecycle": "active",
+            "lifecycle_revision": "1",
+            "merged_into_id": null,
+            "properties": {
+              "okf:generator": "okf.describe",
+              "okf:summary": {
+                "$ref": {
+                  "entity_type": "content",
+                  "id": "01JQ0000000000000000000102",
+                  "revision": "1"
+                }
+              }
+            },
+            "revision": "2",
+            "title": "N"
+          }
+        ],
+        "tags": [],
+        "written": { "01JQ0000000000000000000101": 1, "01JQ0000000000000000000102": 1 }
       }
     }
   ],
@@ -48436,6 +50319,117 @@
           },
           "repeat": false
         }
+      },
+      {
+        "name": "generated-resource-description-summary",
+        "row": {
+          "depth": 1,
+          "edge": {
+            "id": "01J9999988888777776666E101",
+            "type": "contains",
+            "direction": "out",
+            "order_key": "a"
+          },
+          "node": {
+            "id": "01J9999988888777776666N101",
+            "kind": "Resource",
+            "title": "Architecture notes",
+            "description": "Overview of the walk query contract.",
+            "cut": false,
+            "tags": ["architecture"],
+            "more": false,
+            "okf:importance": null,
+            "entry": "01J9999988888777776666F101",
+            "lifecycle": "live",
+            "drive": "notes",
+            "path": "40-notes/a.md",
+            "withheld": null,
+            "generated": { "fields": ["description", "summary"], "stale": false }
+          },
+          "repeat": false
+        }
+      },
+      {
+        "name": "generated-resource-all-stale",
+        "row": {
+          "depth": 1,
+          "edge": {
+            "id": "01J9999988888777776666E102",
+            "type": "contains",
+            "direction": "out",
+            "order_key": "b"
+          },
+          "node": {
+            "id": "01J9999988888777776666N102",
+            "kind": "Resource",
+            "title": "Generated architecture title",
+            "description": "Generated overview of the walk query contract.",
+            "cut": false,
+            "tags": ["architecture"],
+            "more": false,
+            "okf:importance": null,
+            "entry": "01J9999988888777776666F102",
+            "lifecycle": "live",
+            "drive": "notes",
+            "path": "40-notes/b.md",
+            "withheld": null,
+            "generated": { "fields": ["description", "summary", "title"], "stale": true }
+          },
+          "repeat": false
+        }
+      },
+      {
+        "name": "generated-concept-summary-only",
+        "row": {
+          "depth": 1,
+          "edge": {
+            "id": "01J9999988888777776666E103",
+            "type": "contains",
+            "direction": "out",
+            "order_key": "c"
+          },
+          "node": {
+            "id": "01J9999988888777776666N103",
+            "kind": "Concept",
+            "title": "Shared concept",
+            "description": null,
+            "cut": false,
+            "tags": [],
+            "more": false,
+            "okf:importance": null,
+            "okf:type": "okf:Topic",
+            "generated": { "fields": ["summary"], "stale": false }
+          },
+          "repeat": false
+        }
+      },
+      {
+        "name": "generated-neighbours-row",
+        "row": {
+          "edge": {
+            "id": "01J9999988888777776666E104",
+            "type": "HAS_TAG",
+            "direction": "in",
+            "order_key": null
+          },
+          "node": {
+            "id": "01J9999988888777776666N104",
+            "kind": "Resource",
+            "title": "Tagged note",
+            "description": "Note tagged with topic.",
+            "cut": false,
+            "tags": ["topic"],
+            "more": false,
+            "okf:importance": null,
+            "entry": "01J9999988888777776666F104",
+            "lifecycle": "live",
+            "drive": "notes",
+            "path": "40-notes/c.md",
+            "withheld": null,
+            "generated": { "fields": ["description", "summary"], "stale": false }
+          },
+          "repeat": false
+        }
       }
     ],
     "invalid_rows": [
@@ -49538,6 +51532,245 @@
             "more": false,
             "okf:importance": null,
             "entry": "01J9999988888777776666F058"
+          },
+          "repeat": false
+        }
+      },
+      {
+        "name": "generated-empty-fields",
+        "row": {
+          "depth": 1,
+          "edge": {
+            "id": "01J9999988888777776666E201",
+            "type": "contains",
+            "direction": "out",
+            "order_key": "a"
+          },
+          "node": {
+            "id": "01J9999988888777776666N201",
+            "kind": "Resource",
+            "title": "Architecture notes",
+            "description": "Overview of the walk query contract.",
+            "cut": false,
+            "tags": [],
+            "more": false,
+            "okf:importance": null,
+            "generated": { "fields": [], "stale": false }
+          },
+          "repeat": false
+        }
+      },
+      {
+        "name": "generated-unsorted-fields",
+        "row": {
+          "depth": 1,
+          "edge": {
+            "id": "01J9999988888777776666E202",
+            "type": "contains",
+            "direction": "out",
+            "order_key": "b"
+          },
+          "node": {
+            "id": "01J9999988888777776666N202",
+            "kind": "Resource",
+            "title": "Architecture notes",
+            "description": "Overview of the walk query contract.",
+            "cut": false,
+            "tags": [],
+            "more": false,
+            "okf:importance": null,
+            "generated": { "fields": ["summary", "description"], "stale": false }
+          },
+          "repeat": false
+        }
+      },
+      {
+        "name": "generated-duplicate-field",
+        "row": {
+          "depth": 1,
+          "edge": {
+            "id": "01J9999988888777776666E203",
+            "type": "contains",
+            "direction": "out",
+            "order_key": "c"
+          },
+          "node": {
+            "id": "01J9999988888777776666N203",
+            "kind": "Resource",
+            "title": "Architecture notes",
+            "description": "Overview of the walk query contract.",
+            "cut": false,
+            "tags": [],
+            "more": false,
+            "okf:importance": null,
+            "generated": { "fields": ["summary", "summary"], "stale": false }
+          },
+          "repeat": false
+        }
+      },
+      {
+        "name": "generated-description-without-description",
+        "row": {
+          "depth": 1,
+          "edge": {
+            "id": "01J9999988888777776666E204",
+            "type": "contains",
+            "direction": "out",
+            "order_key": "d"
+          },
+          "node": {
+            "id": "01J9999988888777776666N204",
+            "kind": "Resource",
+            "title": "Architecture notes",
+            "description": null,
+            "cut": false,
+            "tags": [],
+            "more": false,
+            "okf:importance": null,
+            "generated": { "fields": ["description"], "stale": false }
+          },
+          "repeat": false
+        }
+      },
+      {
+        "name": "generated-title-without-title",
+        "row": {
+          "depth": 1,
+          "edge": {
+            "id": "01J9999988888777776666E205",
+            "type": "contains",
+            "direction": "out",
+            "order_key": "e"
+          },
+          "node": {
+            "id": "01J9999988888777776666N205",
+            "kind": "Resource",
+            "title": null,
+            "description": "Overview of the walk query contract.",
+            "cut": false,
+            "tags": [],
+            "more": false,
+            "okf:importance": null,
+            "generated": { "fields": ["title"], "stale": false }
+          },
+          "repeat": false
+        }
+      },
+      {
+        "name": "generated-on-tag",
+        "row": {
+          "edge": {
+            "id": "01J9999988888777776666E206",
+            "type": "HAS_TAG",
+            "direction": "out",
+            "order_key": null
+          },
+          "node": {
+            "id": "01J9999988888777776666N206",
+            "kind": "Tag",
+            "title": "topic",
+            "description": null,
+            "cut": false,
+            "tags": [],
+            "more": false,
+            "okf:importance": null,
+            "generated": { "fields": ["summary"], "stale": false }
+          },
+          "repeat": false
+        }
+      },
+      {
+        "name": "generated-unknown-member",
+        "row": {
+          "depth": 1,
+          "edge": {
+            "id": "01J9999988888777776666E207",
+            "type": "contains",
+            "direction": "out",
+            "order_key": "g"
+          },
+          "node": {
+            "id": "01J9999988888777776666N207",
+            "kind": "Resource",
+            "title": "Architecture notes",
+            "description": "Overview of the walk query contract.",
+            "cut": false,
+            "tags": [],
+            "more": false,
+            "okf:importance": null,
+            "generated": { "fields": ["summary"], "stale": false, "extra": true }
+          },
+          "repeat": false
+        }
+      },
+      {
+        "name": "generated-stale-not-bool",
+        "row": {
+          "depth": 1,
+          "edge": {
+            "id": "01J9999988888777776666E208",
+            "type": "contains",
+            "direction": "out",
+            "order_key": "h"
+          },
+          "node": {
+            "id": "01J9999988888777776666N208",
+            "kind": "Resource",
+            "title": "Architecture notes",
+            "description": "Overview of the walk query contract.",
+            "cut": false,
+            "tags": [],
+            "more": false,
+            "okf:importance": null,
+            "generated": { "fields": ["summary"], "stale": "false" }
+          },
+          "repeat": false
+        }
+      },
+      {
+        "name": "generated-unknown-field-name",
+        "row": {
+          "depth": 1,
+          "edge": {
+            "id": "01J9999988888777776666E209",
+            "type": "contains",
+            "direction": "out",
+            "order_key": "i"
+          },
+          "node": {
+            "id": "01J9999988888777776666N209",
+            "kind": "Resource",
+            "title": "Architecture notes",
+            "description": "Overview of the walk query contract.",
+            "cut": false,
+            "tags": [],
+            "more": false,
+            "okf:importance": null,
+            "generated": { "fields": ["note"], "stale": false }
+          },
+          "repeat": false
+        }
+      },
+      {
+        "name": "generated-null",
+        "row": {
+          "depth": 1,
+          "edge": {
+            "id": "01J9999988888777776666E210",
+            "type": "contains",
+            "direction": "out",
+            "order_key": "j"
+          },
+          "node": {
+            "id": "01J9999988888777776666N210",
+            "kind": "Resource",
+            "title": "Architecture notes",
+            "description": "Overview of the walk query contract.",
+            "cut": false,
+            "tags": [],
+            "more": false,
+            "okf:importance": null,
+            "generated": null
           },
           "repeat": false
         }
@@ -51929,5 +54162,763 @@
         "ok": false
       }
     ]
-  }
+  },
+  "generated_marks": [
+    {
+      "id": "generated-first-approval",
+      "frames": [
+        {
+          "graph_seq": 1,
+          "event_id": "01JN0000000000000000000101",
+          "op_count": 1,
+          "delta_digest": "0000000000000000000000000000000000000000000000000000000000000001",
+          "ops": [
+            {
+              "ordinal": 0,
+              "entity_type": "node",
+              "entity_id": "01JN0000000000000000000001",
+              "operation": "create",
+              "after_revision": "1",
+              "after_value": {
+                "id": "01JN0000000000000000000001",
+                "kind": "Resource",
+                "title": "Report",
+                "description": null,
+                "description_source_id": null,
+                "properties": {},
+                "lifecycle": "active",
+                "merged_into_id": null,
+                "revision": "1",
+                "lifecycle_revision": "1"
+              }
+            }
+          ]
+        },
+        {
+          "graph_seq": 2,
+          "event_id": "01JN0000000000000000000102",
+          "op_count": 2,
+          "delta_digest": "0000000000000000000000000000000000000000000000000000000000000002",
+          "ops": [
+            {
+              "ordinal": 0,
+              "entity_type": "content",
+              "entity_id": "01JN0000000000000000000011",
+              "operation": "create",
+              "after_revision": "1",
+              "after_value": {
+                "id": "01JN0000000000000000000011",
+                "owner_node_id": "01JN0000000000000000000001",
+                "revision": "1",
+                "body": { "inline_text": "Generated summary." }
+              }
+            },
+            {
+              "ordinal": 1,
+              "entity_type": "node",
+              "entity_id": "01JN0000000000000000000001",
+              "operation": "update",
+              "after_revision": "2",
+              "after_value": {
+                "id": "01JN0000000000000000000001",
+                "kind": "Resource",
+                "title": "Report",
+                "description": "Generated description.",
+                "description_source_id": "01JN0000000000000000000011",
+                "properties": {
+                  "okf:generator": "okf.describe",
+                  "okf:summary": {
+                    "$ref": {
+                      "entity_type": "content",
+                      "id": "01JN0000000000000000000011",
+                      "revision": "1"
+                    }
+                  }
+                },
+                "lifecycle": "active",
+                "merged_into_id": null,
+                "revision": "2",
+                "lifecycle_revision": "1"
+              }
+            }
+          ]
+        }
+      ],
+      "marked": ["01JN0000000000000000000011"]
+    },
+    {
+      "id": "generated-later-approval",
+      "frames": [
+        {
+          "graph_seq": 1,
+          "event_id": "01JN0000000000000000000101",
+          "op_count": 1,
+          "delta_digest": "0000000000000000000000000000000000000000000000000000000000000001",
+          "ops": [
+            {
+              "ordinal": 0,
+              "entity_type": "node",
+              "entity_id": "01JN0000000000000000000001",
+              "operation": "create",
+              "after_revision": "1",
+              "after_value": {
+                "id": "01JN0000000000000000000001",
+                "kind": "Resource",
+                "title": "Report",
+                "description": null,
+                "description_source_id": null,
+                "properties": {},
+                "lifecycle": "active",
+                "merged_into_id": null,
+                "revision": "1",
+                "lifecycle_revision": "1"
+              }
+            }
+          ]
+        },
+        {
+          "graph_seq": 2,
+          "event_id": "01JN0000000000000000000102",
+          "op_count": 2,
+          "delta_digest": "0000000000000000000000000000000000000000000000000000000000000002",
+          "ops": [
+            {
+              "ordinal": 0,
+              "entity_type": "content",
+              "entity_id": "01JN0000000000000000000011",
+              "operation": "create",
+              "after_revision": "1",
+              "after_value": {
+                "id": "01JN0000000000000000000011",
+                "owner_node_id": "01JN0000000000000000000001",
+                "revision": "1",
+                "body": { "inline_text": "First summary." }
+              }
+            },
+            {
+              "ordinal": 1,
+              "entity_type": "node",
+              "entity_id": "01JN0000000000000000000001",
+              "operation": "update",
+              "after_revision": "2",
+              "after_value": {
+                "id": "01JN0000000000000000000001",
+                "kind": "Resource",
+                "title": "Report",
+                "description": "First description.",
+                "description_source_id": "01JN0000000000000000000011",
+                "properties": {
+                  "okf:generator": "okf.describe",
+                  "okf:summary": {
+                    "$ref": {
+                      "entity_type": "content",
+                      "id": "01JN0000000000000000000011",
+                      "revision": "1"
+                    }
+                  }
+                },
+                "lifecycle": "active",
+                "merged_into_id": null,
+                "revision": "2",
+                "lifecycle_revision": "1"
+              }
+            }
+          ]
+        },
+        {
+          "graph_seq": 3,
+          "event_id": "01JN0000000000000000000103",
+          "op_count": 2,
+          "delta_digest": "0000000000000000000000000000000000000000000000000000000000000003",
+          "ops": [
+            {
+              "ordinal": 0,
+              "entity_type": "content",
+              "entity_id": "01JN0000000000000000000011",
+              "operation": "update",
+              "after_revision": "2",
+              "after_value": {
+                "id": "01JN0000000000000000000011",
+                "owner_node_id": "01JN0000000000000000000001",
+                "revision": "2",
+                "body": { "inline_text": "Second summary." }
+              }
+            },
+            {
+              "ordinal": 1,
+              "entity_type": "node",
+              "entity_id": "01JN0000000000000000000001",
+              "operation": "update",
+              "after_revision": "3",
+              "after_value": {
+                "id": "01JN0000000000000000000001",
+                "kind": "Resource",
+                "title": "Report",
+                "description": "Second description.",
+                "description_source_id": "01JN0000000000000000000011",
+                "properties": {
+                  "okf:generator": "okf.describe",
+                  "okf:summary": {
+                    "$ref": {
+                      "entity_type": "content",
+                      "id": "01JN0000000000000000000011",
+                      "revision": "2"
+                    }
+                  }
+                },
+                "lifecycle": "active",
+                "merged_into_id": null,
+                "revision": "3",
+                "lifecycle_revision": "1"
+              }
+            }
+          ]
+        }
+      ],
+      "marked": ["01JN0000000000000000000011"]
+    },
+    {
+      "id": "generated-first-approval-reversed",
+      "frames": [
+        {
+          "graph_seq": 1,
+          "event_id": "01JN0000000000000000000101",
+          "op_count": 1,
+          "delta_digest": "0000000000000000000000000000000000000000000000000000000000000001",
+          "ops": [
+            {
+              "ordinal": 0,
+              "entity_type": "node",
+              "entity_id": "01JN0000000000000000000001",
+              "operation": "create",
+              "after_revision": "1",
+              "after_value": {
+                "id": "01JN0000000000000000000001",
+                "kind": "Resource",
+                "title": "Report",
+                "description": null,
+                "description_source_id": null,
+                "properties": {},
+                "lifecycle": "active",
+                "merged_into_id": null,
+                "revision": "1",
+                "lifecycle_revision": "1"
+              }
+            }
+          ]
+        },
+        {
+          "graph_seq": 2,
+          "event_id": "01JN0000000000000000000102",
+          "op_count": 2,
+          "delta_digest": "0000000000000000000000000000000000000000000000000000000000000002",
+          "ops": [
+            {
+              "ordinal": 0,
+              "entity_type": "content",
+              "entity_id": "01JN0000000000000000000011",
+              "operation": "create",
+              "after_revision": "1",
+              "after_value": {
+                "id": "01JN0000000000000000000011",
+                "owner_node_id": "01JN0000000000000000000001",
+                "revision": "1",
+                "body": { "inline_text": "Generated summary." }
+              }
+            },
+            {
+              "ordinal": 1,
+              "entity_type": "node",
+              "entity_id": "01JN0000000000000000000001",
+              "operation": "update",
+              "after_revision": "2",
+              "after_value": {
+                "id": "01JN0000000000000000000001",
+                "kind": "Resource",
+                "title": "Report",
+                "description": "Generated description.",
+                "description_source_id": "01JN0000000000000000000011",
+                "properties": {
+                  "okf:generator": "okf.describe",
+                  "okf:summary": {
+                    "$ref": {
+                      "entity_type": "content",
+                      "id": "01JN0000000000000000000011",
+                      "revision": "1"
+                    }
+                  }
+                },
+                "lifecycle": "active",
+                "merged_into_id": null,
+                "revision": "2",
+                "lifecycle_revision": "1"
+              }
+            }
+          ]
+        },
+        {
+          "graph_seq": 3,
+          "event_id": "01JN0000000000000000000103",
+          "op_count": 1,
+          "delta_digest": "0000000000000000000000000000000000000000000000000000000000000003",
+          "ops": [
+            {
+              "ordinal": 0,
+              "entity_type": "node",
+              "entity_id": "01JN0000000000000000000001",
+              "operation": "update",
+              "after_revision": "3",
+              "after_value": {
+                "id": "01JN0000000000000000000001",
+                "kind": "Resource",
+                "title": "Report",
+                "description": null,
+                "description_source_id": null,
+                "properties": {},
+                "lifecycle": "active",
+                "merged_into_id": null,
+                "revision": "3",
+                "lifecycle_revision": "1"
+              }
+            }
+          ]
+        }
+      ],
+      "marked": ["01JN0000000000000000000011"]
+    },
+    {
+      "id": "generated-person-edit",
+      "frames": [
+        {
+          "graph_seq": 1,
+          "event_id": "01JN0000000000000000000101",
+          "op_count": 1,
+          "delta_digest": "0000000000000000000000000000000000000000000000000000000000000001",
+          "ops": [
+            {
+              "ordinal": 0,
+              "entity_type": "node",
+              "entity_id": "01JN0000000000000000000001",
+              "operation": "create",
+              "after_revision": "1",
+              "after_value": {
+                "id": "01JN0000000000000000000001",
+                "kind": "Resource",
+                "title": "Report",
+                "description": null,
+                "description_source_id": null,
+                "properties": {},
+                "lifecycle": "active",
+                "merged_into_id": null,
+                "revision": "1",
+                "lifecycle_revision": "1"
+              }
+            }
+          ]
+        },
+        {
+          "graph_seq": 2,
+          "event_id": "01JN0000000000000000000102",
+          "op_count": 2,
+          "delta_digest": "0000000000000000000000000000000000000000000000000000000000000002",
+          "ops": [
+            {
+              "ordinal": 0,
+              "entity_type": "content",
+              "entity_id": "01JN0000000000000000000011",
+              "operation": "create",
+              "after_revision": "1",
+              "after_value": {
+                "id": "01JN0000000000000000000011",
+                "owner_node_id": "01JN0000000000000000000001",
+                "revision": "1",
+                "body": { "inline_text": "Generated summary." }
+              }
+            },
+            {
+              "ordinal": 1,
+              "entity_type": "node",
+              "entity_id": "01JN0000000000000000000001",
+              "operation": "update",
+              "after_revision": "2",
+              "after_value": {
+                "id": "01JN0000000000000000000001",
+                "kind": "Resource",
+                "title": "Report",
+                "description": "Generated description.",
+                "description_source_id": "01JN0000000000000000000011",
+                "properties": {
+                  "okf:generator": "okf.describe",
+                  "okf:summary": {
+                    "$ref": {
+                      "entity_type": "content",
+                      "id": "01JN0000000000000000000011",
+                      "revision": "1"
+                    }
+                  }
+                },
+                "lifecycle": "active",
+                "merged_into_id": null,
+                "revision": "2",
+                "lifecycle_revision": "1"
+              }
+            }
+          ]
+        },
+        {
+          "graph_seq": 3,
+          "event_id": "01JN0000000000000000000103",
+          "op_count": 1,
+          "delta_digest": "0000000000000000000000000000000000000000000000000000000000000003",
+          "ops": [
+            {
+              "ordinal": 0,
+              "entity_type": "content",
+              "entity_id": "01JN0000000000000000000011",
+              "operation": "update",
+              "after_revision": "2",
+              "after_value": {
+                "id": "01JN0000000000000000000011",
+                "owner_node_id": "01JN0000000000000000000001",
+                "revision": "2",
+                "body": { "inline_text": "Edited by a person." }
+              }
+            }
+          ]
+        }
+      ],
+      "marked": ["01JN0000000000000000000011"]
+    },
+    {
+      "id": "generated-person-note",
+      "frames": [
+        {
+          "graph_seq": 1,
+          "event_id": "01JN0000000000000000000101",
+          "op_count": 1,
+          "delta_digest": "0000000000000000000000000000000000000000000000000000000000000001",
+          "ops": [
+            {
+              "ordinal": 0,
+              "entity_type": "node",
+              "entity_id": "01JN0000000000000000000001",
+              "operation": "create",
+              "after_revision": "1",
+              "after_value": {
+                "id": "01JN0000000000000000000001",
+                "kind": "Resource",
+                "title": "Report",
+                "description": null,
+                "description_source_id": null,
+                "properties": {},
+                "lifecycle": "active",
+                "merged_into_id": null,
+                "revision": "1",
+                "lifecycle_revision": "1"
+              }
+            }
+          ]
+        },
+        {
+          "graph_seq": 2,
+          "event_id": "01JN0000000000000000000102",
+          "op_count": 1,
+          "delta_digest": "0000000000000000000000000000000000000000000000000000000000000002",
+          "ops": [
+            {
+              "ordinal": 0,
+              "entity_type": "content",
+              "entity_id": "01JN0000000000000000000011",
+              "operation": "create",
+              "after_revision": "1",
+              "after_value": {
+                "id": "01JN0000000000000000000011",
+                "owner_node_id": "01JN0000000000000000000001",
+                "revision": "1",
+                "body": { "inline_text": "A person's note." }
+              }
+            }
+          ]
+        }
+      ],
+      "marked": []
+    },
+    {
+      "id": "generated-agent-content",
+      "frames": [
+        {
+          "graph_seq": 1,
+          "event_id": "01JN0000000000000000000101",
+          "op_count": 1,
+          "delta_digest": "0000000000000000000000000000000000000000000000000000000000000001",
+          "ops": [
+            {
+              "ordinal": 0,
+              "entity_type": "node",
+              "entity_id": "01JN0000000000000000000001",
+              "operation": "create",
+              "after_revision": "1",
+              "after_value": {
+                "id": "01JN0000000000000000000001",
+                "kind": "Resource",
+                "title": "Report",
+                "description": null,
+                "description_source_id": null,
+                "properties": {},
+                "lifecycle": "active",
+                "merged_into_id": null,
+                "revision": "1",
+                "lifecycle_revision": "1"
+              }
+            }
+          ]
+        },
+        {
+          "graph_seq": 2,
+          "event_id": "01JN0000000000000000000102",
+          "op_count": 2,
+          "delta_digest": "0000000000000000000000000000000000000000000000000000000000000002",
+          "ops": [
+            {
+              "ordinal": 0,
+              "entity_type": "content",
+              "entity_id": "01JN0000000000000000000011",
+              "operation": "create",
+              "after_revision": "1",
+              "after_value": {
+                "id": "01JN0000000000000000000011",
+                "owner_node_id": "01JN0000000000000000000001",
+                "revision": "1",
+                "body": { "inline_text": "Agent note without generator." }
+              }
+            },
+            {
+              "ordinal": 1,
+              "entity_type": "node",
+              "entity_id": "01JN0000000000000000000001",
+              "operation": "update",
+              "after_revision": "2",
+              "after_value": {
+                "id": "01JN0000000000000000000001",
+                "kind": "Resource",
+                "title": "Report",
+                "description": null,
+                "description_source_id": null,
+                "properties": {
+                  "okf:summary": {
+                    "$ref": {
+                      "entity_type": "content",
+                      "id": "01JN0000000000000000000011",
+                      "revision": "1"
+                    }
+                  }
+                },
+                "lifecycle": "active",
+                "merged_into_id": null,
+                "revision": "2",
+                "lifecycle_revision": "1"
+              }
+            }
+          ]
+        },
+        {
+          "graph_seq": 3,
+          "event_id": "01JN0000000000000000000103",
+          "op_count": 2,
+          "delta_digest": "0000000000000000000000000000000000000000000000000000000000000003",
+          "ops": [
+            {
+              "ordinal": 0,
+              "entity_type": "content",
+              "entity_id": "01JN0000000000000000000012",
+              "operation": "create",
+              "after_revision": "1",
+              "after_value": {
+                "id": "01JN0000000000000000000012",
+                "owner_node_id": "01JN0000000000000000000001",
+                "revision": "1",
+                "body": { "inline_text": "Agent note with other generator." }
+              }
+            },
+            {
+              "ordinal": 1,
+              "entity_type": "node",
+              "entity_id": "01JN0000000000000000000001",
+              "operation": "update",
+              "after_revision": "3",
+              "after_value": {
+                "id": "01JN0000000000000000000001",
+                "kind": "Resource",
+                "title": "Report",
+                "description": null,
+                "description_source_id": null,
+                "properties": {
+                  "okf:generator": "other.agent",
+                  "okf:summary": {
+                    "$ref": {
+                      "entity_type": "content",
+                      "id": "01JN0000000000000000000012",
+                      "revision": "1"
+                    }
+                  }
+                },
+                "lifecycle": "active",
+                "merged_into_id": null,
+                "revision": "3",
+                "lifecycle_revision": "1"
+              }
+            }
+          ]
+        }
+      ],
+      "marked": []
+    },
+    {
+      "id": "generated-import-content",
+      "frames": [
+        {
+          "graph_seq": 1,
+          "event_id": "01JN0000000000000000000101",
+          "op_count": 2,
+          "delta_digest": "0000000000000000000000000000000000000000000000000000000000000001",
+          "ops": [
+            {
+              "ordinal": 0,
+              "entity_type": "node",
+              "entity_id": "01JN0000000000000000000001",
+              "operation": "create",
+              "after_revision": "1",
+              "after_value": {
+                "id": "01JN0000000000000000000001",
+                "kind": "Resource",
+                "title": "Imported",
+                "description": null,
+                "description_source_id": null,
+                "properties": {},
+                "lifecycle": "active",
+                "merged_into_id": null,
+                "revision": "1",
+                "lifecycle_revision": "1"
+              }
+            },
+            {
+              "ordinal": 1,
+              "entity_type": "content",
+              "entity_id": "01JN0000000000000000000011",
+              "operation": "create",
+              "after_revision": "1",
+              "after_value": {
+                "id": "01JN0000000000000000000011",
+                "owner_node_id": "01JN0000000000000000000001",
+                "revision": "1",
+                "body": { "inline_text": "Imported body." }
+              }
+            }
+          ]
+        }
+      ],
+      "marked": []
+    },
+    {
+      "id": "generated-summary-names-foreign-content",
+      "frames": [
+        {
+          "graph_seq": 1,
+          "event_id": "01JN0000000000000000000101",
+          "op_count": 3,
+          "delta_digest": "0000000000000000000000000000000000000000000000000000000000000001",
+          "ops": [
+            {
+              "ordinal": 0,
+              "entity_type": "node",
+              "entity_id": "01JN0000000000000000000001",
+              "operation": "create",
+              "after_revision": "1",
+              "after_value": {
+                "id": "01JN0000000000000000000001",
+                "kind": "Resource",
+                "title": "First",
+                "description": null,
+                "description_source_id": null,
+                "properties": {},
+                "lifecycle": "active",
+                "merged_into_id": null,
+                "revision": "1",
+                "lifecycle_revision": "1"
+              }
+            },
+            {
+              "ordinal": 1,
+              "entity_type": "node",
+              "entity_id": "01JN0000000000000000000002",
+              "operation": "create",
+              "after_revision": "1",
+              "after_value": {
+                "id": "01JN0000000000000000000002",
+                "kind": "Resource",
+                "title": "Second",
+                "description": null,
+                "description_source_id": null,
+                "properties": {},
+                "lifecycle": "active",
+                "merged_into_id": null,
+                "revision": "1",
+                "lifecycle_revision": "1"
+              }
+            },
+            {
+              "ordinal": 2,
+              "entity_type": "content",
+              "entity_id": "01JN0000000000000000000012",
+              "operation": "create",
+              "after_revision": "1",
+              "after_value": {
+                "id": "01JN0000000000000000000012",
+                "owner_node_id": "01JN0000000000000000000002",
+                "revision": "1",
+                "body": { "inline_text": "Owned by second node." }
+              }
+            }
+          ]
+        },
+        {
+          "graph_seq": 2,
+          "event_id": "01JN0000000000000000000102",
+          "op_count": 1,
+          "delta_digest": "0000000000000000000000000000000000000000000000000000000000000002",
+          "ops": [
+            {
+              "ordinal": 0,
+              "entity_type": "node",
+              "entity_id": "01JN0000000000000000000001",
+              "operation": "update",
+              "after_revision": "2",
+              "after_value": {
+                "id": "01JN0000000000000000000001",
+                "kind": "Resource",
+                "title": "First",
+                "description": null,
+                "description_source_id": null,
+                "properties": {
+                  "okf:generator": "okf.describe",
+                  "okf:summary": {
+                    "$ref": {
+                      "entity_type": "content",
+                      "id": "01JN0000000000000000000012",
+                      "revision": "1"
+                    }
+                  }
+                },
+                "lifecycle": "active",
+                "merged_into_id": null,
+                "revision": "2",
+                "lifecycle_revision": "1"
+              }
+            }
+          ]
+        }
+      ],
+      "marked": []
+    }
+  ]
 }

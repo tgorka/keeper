@@ -38,10 +38,13 @@ pub const DIRECTORY: &str = "okf:directory";
 pub const PROFILE_VERSION: &str = "okf:profile_version";
 /// The conflict precondition of the one-node rule.
 pub const PRECONDITION: &str = "file_ref";
-/// Reserved for generated text and unused: no node carries it (J-1, M-7).
+/// Property naming a node's generated summary content; written only by a
+/// describe approval or a reversal (the import writes none).
 pub const SUMMARY: &str = "okf:summary";
-/// Reserved for the provenance of generated text and unused (L-6).
-pub const PROVENANCE: [&str; 4] = [
+/// Provenance properties of generated text; written only by a describe
+/// approval or a reversal (the import writes none).
+pub const PROVENANCE: [&str; 5] = [
+    "okf:plan",
     "okf:model",
     "okf:prompt",
     "okf:generator",
