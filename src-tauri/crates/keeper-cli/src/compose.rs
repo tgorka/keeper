@@ -298,11 +298,12 @@ mod tests {
                 ("jobs.submit", Effect::Write),
             ]
         );
-        // 123.7-AC2 (files): eight reads, two writes and three decisions,
-        // each addressing a domain at `/target`. `files.put` is proposed
-        // through `files.propose` (`Itself`, addressed to the device's
-        // person for a week); a wire caller may not name `files.get`'s
-        // copy, nor a device path or a proposal's reviewers and expiry.
+        // 123.7-AC2 (files): eight reads, four writes and three decisions,
+        // each addressing a domain at `/target`. `files.put`, `files.move`
+        // and `files.delete` are proposed through `files.propose` (`Itself`,
+        // addressed to the device's person for a week); a wire caller may
+        // not name `files.get`'s copy, nor a device path or a proposal's
+        // reviewers and expiry.
         use keeper_runtime_api::{Fixed, ProposalForm};
         type Row<'a> = (&'a str, Effect, ProposalForm, &'a [&'a str]);
         let mut files: Vec<Row<'_>> = catalogue
@@ -330,6 +331,13 @@ mod tests {
             "/expires_at_ms",
             "/change_set",
         ];
+        let change_forbid: &[&str] = &[
+            "/propose",
+            "/reviewers",
+            "/reviewers_role",
+            "/expires_at_ms",
+            "/change_set",
+        ];
         assert_eq!(
             files,
             [
@@ -340,10 +348,22 @@ mod tests {
                     none
                 ),
                 ("files.decide", Effect::Decide, ProposalForm::None, none),
+                (
+                    "files.delete",
+                    Effect::Write,
+                    ProposalForm::Via("files.propose"),
+                    change_forbid
+                ),
                 ("files.drives", Effect::Read, ProposalForm::None, none),
                 ("files.get", Effect::Read, ProposalForm::None, &["/out"][..]),
                 ("files.history", Effect::Read, ProposalForm::None, none),
                 ("files.ls", Effect::Read, ProposalForm::None, none),
+                (
+                    "files.move",
+                    Effect::Write,
+                    ProposalForm::Via("files.propose"),
+                    change_forbid
+                ),
                 (
                     "files.preview_reversal",
                     Effect::Read,
@@ -379,7 +399,7 @@ mod tests {
                 ("/expires_at_ms", Fixed::ExpiresIn(604_800_000)),
             ]
         );
-        assert_eq!(ids.len(), 43);
+        assert_eq!(ids.len(), 45);
         for spec in &catalogue {
             assert!(!spec.summary.is_empty(), "{}: summary", spec.id);
             assert!(

@@ -45,6 +45,13 @@ reason = "keeper's own version and catalogue digest; no person's data"
 sha256 = "f1198e5a737d8d63949f82880cb65e0ea9ed114d55a68ac8b7e7ae6d1d42401c"
 
 [[classified]]
+id = "files.delete"
+change = "added"
+reviewer = "w3-filesmv rung (owner 2026-12-01 \"3. yes\"), Opus 5.5 implementer; the audit lane's review against the built code is owed (DR-9 a)"
+reason = "write: deletes an entry through the contract's files.delete, the one-operation form of the files.change write-back sends, so every device's folder follows it as a delete made elsewhere (119.2/119.3: a file changed there stays), as the device's actor in the domain at /target; the server judges the grant; proposal via files.propose (to_proposal sets delete, drops propose; vectors catalogue/vectors/files.delete.to_proposal.json), so under propose one file proposal whose Settings row shows the path and content id and nothing applied; wire_forbid ['/propose', '/reviewers', '/reviewers_role', '/expires_at_ms', '/change_set']: a wire caller names a drive-relative path only, read through keeper-paths, whether it is a proposal and to whom is the wire rule's, and it joins no change set"
+sha256 = "7233bb4f778634af039cb825e2945c85f90066b1f6016a51b256d0764f6e8ca0"
+
+[[classified]]
 id = "files.drives"
 change = "added"
 reviewer = "123.7 files-read rung, Opus 5.5 implementer; the audit lane's review against the built code is owed (DR-9 a)"
@@ -73,6 +80,13 @@ reason = "read: a folder's entries of a held domain from its replica, or with no
 sha256 = "af0c1b69554e9817fd4648cbf96adc6bc504824c179e83af67d52383758bbbc0"
 
 [[classified]]
+id = "files.move"
+change = "added"
+reviewer = "w3-filesmv rung (owner 2026-12-01 \"3. yes\"), Opus 5.5 implementer; the audit lane's review against the built code is owed (DR-9 a)"
+reason = "write: moves or renames an entry on the server through the contract's files.move (no bytes sent; the entry keeps its id and content), as the device's actor in the domain at /target; the server judges the grant; proposal via files.propose (to_proposal carries to_drive and to, drops propose; vectors catalogue/vectors/files.move.to_proposal.json), so under propose one file proposal whose Settings row shows the path before and after and nothing applied; wire_forbid ['/propose', '/reviewers', '/reviewers_role', '/expires_at_ms', '/change_set']: a wire caller names drive-relative paths only (from and to), read through keeper-paths, whether it is a proposal and to whom is the wire rule's, and it joins no change set"
+sha256 = "c0e9dd00d453dacd258fbc9471924363e16e6f3f5ce4638e90121b8b27c3e6ef"
+
+[[classified]]
 id = "files.preview_reversal"
 change = "added"
 reviewer = "123.7 files-propose rung, Opus 5.5 implementer; the audit lane's review against the built code is owed (DR-9 a)"
@@ -97,7 +111,7 @@ sha256 = "f1198e5a737d8d63949f82880cb65e0ea9ed114d55a68ac8b7e7ae6d1d42401c"
 id = "files.propose"
 change = "added"
 reviewer = "123.7 files-propose rung and its fix round 1, Opus 5.5 implementer; the audit lane's review against the built code is owed (DR-9 a)"
-reason = "write, proposal \"itself\" (A-21 a): proposes a put as the device's actor in the domain at /target; for a wire caller always a proposal, recorded and decided in Settings through files.decide, never over the socket; wire_fix /reviewers = the device's person, /expires_at_ms = now + 7 days (the graph's fixed fields); wire_forbid ['/file', '/reviewers', '/reviewers_role', '/expires_at_ms', '/change_set']: bytes inline only, no device path read, no change set the person decides in bulk joined from the wire; a wire caller's content at most 768 KiB, so one proposal takes at most about a quarter of the open-proposal bytes it is counted against by its input's size"
+reason = "write, proposal \"itself\" (A-21 a): proposes a put, a move (to_drive, to) or a delete (delete) as the device's actor in the domain at /target; for a wire caller always a proposal, recorded and decided in Settings through files.decide, never over the socket; wire_fix /reviewers = the device's person, /expires_at_ms = now + 7 days (the graph's fixed fields); wire_forbid ['/file', '/reviewers', '/reviewers_role', '/expires_at_ms', '/change_set']: bytes inline only, no device path read, paths drive-relative through keeper-paths, no change set the person decides in bulk joined from the wire; a wire caller's content at most 768 KiB, so one proposal takes at most about a quarter of the open-proposal bytes it is counted against by its input's size"
 sha256 = "b52274f2d17e6d55458d95d8b7195033826cb53de825189e98f4eb0fdd09e55c"
 
 [[classified]]

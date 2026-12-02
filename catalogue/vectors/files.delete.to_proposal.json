@@ -1,0 +1,51 @@
+{
+  "about": "CR-5: committed vectors of keeper-files-api's delete_to_proposal for files.delete (story 123.7, files.move and files.delete); the snapshot carries this file's digest, so a changed case fails scripts/check-catalogue.py until its classification line is written.",
+  "cases": [
+    {
+      "id": "delete-by-path",
+      "input": {
+        "target": { "server": "https://hq.example", "domain": "work" },
+        "drive": "notes",
+        "path": "A/hello.txt"
+      },
+      "expect": {
+        "target": { "server": "https://hq.example", "domain": "work" },
+        "drive": "notes",
+        "path": "A/hello.txt",
+        "delete": true,
+        "reviewers_role": false
+      }
+    },
+    {
+      "id": "delete-an-entry-in-a-change-set",
+      "input": {
+        "target": { "server": "https://hq.example", "domain": "work" },
+        "entry": "01JF0000000000000000000007",
+        "change_set": "01JF0000000000000000000008"
+      },
+      "expect": {
+        "target": { "server": "https://hq.example", "domain": "work" },
+        "entry": "01JF0000000000000000000007",
+        "delete": true,
+        "reviewers_role": false,
+        "change_set": "01JF0000000000000000000008"
+      }
+    },
+    {
+      "id": "propose-flag-is-dropped",
+      "input": {
+        "target": { "server": "https://hq.example", "domain": "work" },
+        "drive": "notes",
+        "path": "a.txt",
+        "propose": true
+      },
+      "expect": {
+        "target": { "server": "https://hq.example", "domain": "work" },
+        "drive": "notes",
+        "path": "a.txt",
+        "delete": true,
+        "reviewers_role": false
+      }
+    }
+  ]
+}
