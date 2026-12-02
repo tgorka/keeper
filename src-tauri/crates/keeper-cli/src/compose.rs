@@ -162,7 +162,9 @@ mod tests {
             .block_on(future)
     }
 
-    /// The snapshot, as the catalogue of this build writes it (CR-5, CR-6).
+    /// The snapshot, as the catalogue of this build writes it (CR-5, CR-6),
+    /// with the app's adapter modules keeper-cli does not link (SR-3; story
+    /// 123.8): their contract crates' catalogues, read as dev-dependencies.
     fn snapshot(runtime: &Runtime) -> String {
         let root = repo_root();
         let digest = |path: &str| {
@@ -170,8 +172,11 @@ mod tests {
                 .unwrap_or_else(|e| panic!("vectors file {path}: {e}"));
             sha256_hex(&bytes)
         };
-        let operations: Vec<Value> = runtime
-            .catalogue()
+        let mut specs = runtime.catalogue();
+        specs.extend(keeper_sessions_api::catalogue::OPERATIONS);
+        specs.extend(keeper_notes_api::catalogue::OPERATIONS);
+        specs.sort_by_key(|spec| spec.id);
+        let operations: Vec<Value> = specs
             .into_iter()
             .map(|spec| keeper_runtime_api::snapshot_entry(spec, &digest))
             .collect();

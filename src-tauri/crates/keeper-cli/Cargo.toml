@@ -85,3 +85,12 @@ tiktoken-rs = "0.12"
 futures-core = { workspace = true }
 # Story 123.5's test listener: a fixture stream over a real socket.
 futures-util = { workspace = true }
+# Story 123.8: the catalogue snapshot holds the app's adapter modules, read
+# from their contract crates; the thin-client tests compose the adapter over a
+# real `Hq` behind a real socket. keeper-cli itself never links it (SR-3).
+keeper-sessions-api = { path = "../keeper-sessions-api", features = ["catalogue"] }
+keeper-notes-api = { path = "../keeper-notes-api", features = ["catalogue"] }
+keeper-core-adapter = { path = "../keeper-core-adapter" }
+keeper-core = { path = "../keeper-core" }
+keeper-ports = { path = "../keeper-ports" }
+keeper-replica = { path = "../keeper-replica" }

@@ -267,3 +267,45 @@ change = "added"
 reviewer = "123.7 jobs rung, Opus 5.5 implementer; the audit lane's review against the built code is owed (DR-9 a)"
 reason = "write: checks 122.1's contract, queues and sends a jobs.submit in the domain at /target, as the device's actor and client; the server judges the role; no proposal form, so refused under propose (A-21 a); wire_forbid []"
 sha256 = "8894b135f4f2283b8f7990750893b2062105cd4aed5121ba1c4693dcdd1c96b4"
+
+[[classified]]
+id = "notes.read"
+change = "added"
+reviewer = "123.8 adapter rung, Opus 5.5 implementer; the audit lane's review against the built code is owed (DR-9 a)"
+reason = "read: a note's body and revision from a vault reached at /vault only when ticked (wire.vaults) and held, as notes_body_read reads it, paged by 16 KiB; nothing written; proposal \"none\", wire_forbid []"
+sha256 = "93ad41fb5014ecc9432d660cf61073eedfa68fd263fbab3224dbc9c4ca2646fe"
+
+[[classified]]
+id = "notes.search"
+change = "added"
+reviewer = "123.8 adapter rung, Opus 5.5 implementer; the audit lane's review against the built code is owed (DR-9 a)"
+reason = "read: the notes view's own scan of a vault reached at /vault only when ticked and held, at most 200 hits; a folder's _drive.toml never decides reach; nothing written; proposal \"none\", wire_forbid []"
+sha256 = "93ad41fb5014ecc9432d660cf61073eedfa68fd263fbab3224dbc9c4ca2646fe"
+
+[[classified]]
+id = "sessions.follow"
+change = "added"
+reviewer = "123.8 adapter rung, Opus 5.5 implementer; the audit lane's review against the built code is owed (DR-9 a)"
+reason = "read stream: each later message of a session of the listed domain at /target, through timeline::view (never Hq::session_view: no read point moves); step 10 ends it NOT_FOUND when the domain leaves the reach; MCP never offers it; proposal \"none\""
+sha256 = "93ad41fb5014ecc9432d660cf61073eedfa68fd263fbab3224dbc9c4ca2646fe"
+
+[[classified]]
+id = "sessions.list"
+change = "added"
+reviewer = "123.8 adapter rung, Opus 5.5 implementer; the audit lane's review against the built code is owed (DR-9 a)"
+reason = "read: the listed domain's agent sessions at /target as the Agents window lists them, each naming the other ticked drives (MA/OQ-9: every session served); nothing written; proposal \"none\", wire_forbid []"
+sha256 = "93ad41fb5014ecc9432d660cf61073eedfa68fd263fbab3224dbc9c4ca2646fe"
+
+[[classified]]
+id = "sessions.read"
+change = "added"
+reviewer = "123.8 adapter rung, Opus 5.5 implementer; the audit lane's review against the built code is owed (DR-9 a)"
+reason = "read: a held session's messages oldest first through timeline::view with no refusals, never Hq::session_view (CR-1: no read point, no outbox commit); an unknown session answers the unknown domain's bytes; proposal \"none\", wire_forbid []"
+sha256 = "93ad41fb5014ecc9432d660cf61073eedfa68fd263fbab3224dbc9c4ca2646fe"
+
+[[classified]]
+id = "sessions.send"
+change = "added"
+reviewer = "123.8 adapter rung, Opus 5.5 implementer; the audit lane's review against the built code is owed (DR-9 a)"
+reason = "write: the person's own message into a held session of the listed domain at /target through Hq::send, not marked as a tool's (MA/OQ-8); no proposal form, so refused under refuse and propose (A-21 a), sent under apply; the MCP door caps at propose, so never sent there; wire_forbid []"
+sha256 = "abfd49bcaf6a928e093dfc3f5c66b74b70d0c11dd2f9c089892392f3514f786e"

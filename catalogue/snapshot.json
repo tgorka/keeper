@@ -8007,6 +8007,782 @@
       "wire_forbid": [],
       "wire_gate": false,
       "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [
+          "/vault",
+          "/note"
+        ],
+        "words": [
+          "notes",
+          "read"
+        ]
+      },
+      "concise": [],
+      "effect": "read",
+      "id": "notes.read",
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`notes.read`'s input.",
+        "properties": {
+          "cursor": {
+            "description": "The `next` of the page before; none for the body's start.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "note": {
+            "description": "The note's id.",
+            "type": "string"
+          },
+          "vault": {
+            "description": "The vault's id.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "vault",
+          "note"
+        ],
+        "title": "ReadInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "query",
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`notes.read`'s answer: one page of a note's body (its frontmatter left\nout) and the revision of the whole file.",
+        "properties": {
+          "bytes": {
+            "description": "The body's length, in bytes.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "next": {
+            "description": "The cursor of the next page; absent on the last.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "note": {
+            "type": "string"
+          },
+          "rev": {
+            "description": "The file's revision; a page read under another one is of another body.",
+            "type": "string"
+          },
+          "text": {
+            "description": "This page's text: at most 16 KiB, cut at a character boundary.",
+            "type": "string"
+          },
+          "vault": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "vault",
+          "note",
+          "rev",
+          "text",
+          "bytes"
+        ],
+        "title": "ReadAnswer",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": {
+        "vault": "/vault"
+      },
+      "summary": "a note's body and revision, from a vault ticked for the socket, paged by bytes",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [
+          "/vault",
+          "/text"
+        ],
+        "words": [
+          "notes",
+          "search"
+        ]
+      },
+      "concise": [],
+      "effect": "read",
+      "id": "notes.search",
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`notes.search`'s input.",
+        "properties": {
+          "limit": {
+            "description": "At most this many hits (at most 200, the default).",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "text": {
+            "description": "The text to find, case- and diacritic-insensitively.",
+            "type": "string"
+          },
+          "vault": {
+            "description": "The vault's id, as Settings ticks it.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "vault",
+          "text"
+        ],
+        "title": "SearchInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "query",
+      "output": {
+        "$defs": {
+          "NoteHit": {
+            "additionalProperties": false,
+            "description": "One place a note holds the text.",
+            "properties": {
+              "line": {
+                "description": "The 1-based line of the hit.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "note": {
+                "description": "The note's id: what `notes.read` takes.",
+                "type": "string"
+              },
+              "path": {
+                "description": "Its path in the vault.",
+                "type": "string"
+              },
+              "snippet": {
+                "description": "The line around the hit.",
+                "type": "string"
+              },
+              "title": {
+                "type": "string"
+              },
+              "vault": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "vault",
+              "note",
+              "path",
+              "title",
+              "line",
+              "snippet"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`notes.search`'s answer, in the vault's index order.",
+        "properties": {
+          "hits": {
+            "items": {
+              "$ref": "#/$defs/NoteHit"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "hits"
+        ],
+        "title": "SearchAnswer",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": {
+        "vault": "/vault"
+      },
+      "summary": "the notes of a vault ticked for the socket that hold a text, with the line and a snippet of each hit (at most 200)",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [
+          "/session"
+        ],
+        "words": [
+          "sessions",
+          "follow"
+        ]
+      },
+      "concise": [],
+      "effect": "read",
+      "id": "sessions.follow",
+      "input": {
+        "$defs": {
+          "DomainTarget": {
+            "additionalProperties": false,
+            "description": "`(server, domain)`: the one domain an operation names (SR-7).",
+            "properties": {
+              "domain": {
+                "description": "The domain's name.",
+                "type": "string"
+              },
+              "server": {
+                "description": "The agents server's base URL, as the device was paired with it.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`sessions.follow`'s input.",
+        "properties": {
+          "session": {
+            "description": "The session's id.",
+            "type": "string"
+          },
+          "target": {
+            "$ref": "#/$defs/DomainTarget"
+          }
+        },
+        "required": [
+          "target",
+          "session"
+        ],
+        "title": "FollowInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "stream",
+      "output": {
+        "$defs": {
+          "MessageAnswer": {
+            "additionalProperties": false,
+            "description": "One message of a session.",
+            "properties": {
+              "at_ms": {
+                "description": "When it was written, in ms since the epoch.",
+                "format": "int64",
+                "type": "integer"
+              },
+              "author": {
+                "description": "The author's actor id.",
+                "type": "string"
+              },
+              "author_name": {
+                "description": "The author's name from the domain's directory.",
+                "type": "string"
+              },
+              "body": {
+                "type": "string"
+              },
+              "id": {
+                "type": "string"
+              },
+              "role": {
+                "description": "`person` or `agent`.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "role",
+              "author",
+              "author_name",
+              "at_ms",
+              "body"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "One event of `sessions.follow`: a message the session gained after the\nstream opened, in order.",
+        "properties": {
+          "message": {
+            "$ref": "#/$defs/MessageAnswer"
+          },
+          "other_drives": {
+            "description": "The drives ticked for the session's agent other than the domain's own,\nnow (MA/OQ-9).",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "session": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "session",
+          "message",
+          "other_drives"
+        ],
+        "title": "FollowEvent",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": {
+        "domain": "/target"
+      },
+      "summary": "each message an agent conversation gains from now on, in order",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [],
+        "words": [
+          "sessions",
+          "list"
+        ]
+      },
+      "concise": [],
+      "effect": "read",
+      "id": "sessions.list",
+      "input": {
+        "$defs": {
+          "DomainTarget": {
+            "additionalProperties": false,
+            "description": "`(server, domain)`: the one domain an operation names (SR-7).",
+            "properties": {
+              "domain": {
+                "description": "The domain's name.",
+                "type": "string"
+              },
+              "server": {
+                "description": "The agents server's base URL, as the device was paired with it.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`sessions.list`'s input.",
+        "properties": {
+          "target": {
+            "$ref": "#/$defs/DomainTarget"
+          }
+        },
+        "required": [
+          "target"
+        ],
+        "title": "ListInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "query",
+      "output": {
+        "$defs": {
+          "SessionAnswer": {
+            "additionalProperties": false,
+            "description": "One session, as the Agents window lists it.",
+            "properties": {
+              "agent": {
+                "description": "The agent's actor id.",
+                "type": "string"
+              },
+              "agent_name": {
+                "description": "The agent's name from the domain's directory.",
+                "type": "string"
+              },
+              "archived": {
+                "description": "An archived session is read-only.",
+                "type": "boolean"
+              },
+              "attention": {
+                "description": "`needsYou`, `unknown`, `failed`, `working` or `doneUnread`; absent for\na session in none of them.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "id": {
+                "description": "The session's id.",
+                "type": "string"
+              },
+              "last_activity_ms": {
+                "description": "Its last activity, in ms since the epoch.",
+                "format": "int64",
+                "type": "integer"
+              },
+              "other_drives": {
+                "description": "The drives ticked for this session's agent other than the domain's\nown: what it wrote may quote them (MA/OQ-9).",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "title": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "title",
+              "agent",
+              "agent_name",
+              "archived",
+              "last_activity_ms",
+              "other_drives"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`sessions.list`'s answer: the domain's sessions, most recent first.",
+        "properties": {
+          "sessions": {
+            "items": {
+              "$ref": "#/$defs/SessionAnswer"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "sessions"
+        ],
+        "title": "ListAnswer",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": {
+        "domain": "/target"
+      },
+      "summary": "a listed domain's agent conversations, most recent first: title, agent, archived, last activity, attention, and the other drives its agent reads",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [
+          "/session"
+        ],
+        "words": [
+          "sessions",
+          "read"
+        ]
+      },
+      "concise": [],
+      "effect": "read",
+      "id": "sessions.read",
+      "input": {
+        "$defs": {
+          "DomainTarget": {
+            "additionalProperties": false,
+            "description": "`(server, domain)`: the one domain an operation names (SR-7).",
+            "properties": {
+              "domain": {
+                "description": "The domain's name.",
+                "type": "string"
+              },
+              "server": {
+                "description": "The agents server's base URL, as the device was paired with it.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`sessions.read`'s input.",
+        "properties": {
+          "cursor": {
+            "description": "The `next` of the page before; none for the oldest held messages.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "limit": {
+            "description": "At most this many messages (default 50, at most 200).",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "session": {
+            "description": "The session's id.",
+            "type": "string"
+          },
+          "target": {
+            "$ref": "#/$defs/DomainTarget"
+          }
+        },
+        "required": [
+          "target",
+          "session"
+        ],
+        "title": "ReadInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "query",
+      "output": {
+        "$defs": {
+          "MessageAnswer": {
+            "additionalProperties": false,
+            "description": "One message of a session.",
+            "properties": {
+              "at_ms": {
+                "description": "When it was written, in ms since the epoch.",
+                "format": "int64",
+                "type": "integer"
+              },
+              "author": {
+                "description": "The author's actor id.",
+                "type": "string"
+              },
+              "author_name": {
+                "description": "The author's name from the domain's directory.",
+                "type": "string"
+              },
+              "body": {
+                "type": "string"
+              },
+              "id": {
+                "type": "string"
+              },
+              "role": {
+                "description": "`person` or `agent`.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "role",
+              "author",
+              "author_name",
+              "at_ms",
+              "body"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`sessions.read`'s answer: a page of the held messages, oldest first.",
+        "properties": {
+          "archived": {
+            "type": "boolean"
+          },
+          "earlier": {
+            "description": "Earlier months exist that this device does not hold (m3).",
+            "type": "boolean"
+          },
+          "held_from": {
+            "description": "The oldest month (`YYYY-MM`) whose messages this device holds; absent\nwhen it holds none (m3).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "messages": {
+            "items": {
+              "$ref": "#/$defs/MessageAnswer"
+            },
+            "type": "array"
+          },
+          "next": {
+            "description": "The cursor of the next page; absent on the last.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "other_drives": {
+            "description": "The drives ticked for the session's agent other than the domain's own\n(MA/OQ-9).",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "read_only": {
+            "description": "Nothing can be written to it (an archived session).",
+            "type": "boolean"
+          },
+          "session": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "session",
+          "title",
+          "archived",
+          "read_only",
+          "earlier",
+          "other_drives",
+          "messages"
+        ],
+        "title": "ReadAnswer",
+        "type": "object"
+      },
+      "page": {
+        "cursor": "/cursor",
+        "limit": "/limit",
+        "next": "/next"
+      },
+      "proposal": "none",
+      "scope": {
+        "domain": "/target"
+      },
+      "summary": "an agent conversation's messages, oldest first, as this device holds them; reading it marks nothing read",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [
+          "/session",
+          "/body"
+        ],
+        "words": [
+          "sessions",
+          "send"
+        ]
+      },
+      "concise": [],
+      "effect": "write",
+      "id": "sessions.send",
+      "input": {
+        "$defs": {
+          "DomainTarget": {
+            "additionalProperties": false,
+            "description": "`(server, domain)`: the one domain an operation names (SR-7).",
+            "properties": {
+              "domain": {
+                "description": "The domain's name.",
+                "type": "string"
+              },
+              "server": {
+                "description": "The agents server's base URL, as the device was paired with it.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`sessions.send`'s input.",
+        "properties": {
+          "body": {
+            "description": "The message, as the person's own (at most 64 KiB).",
+            "type": "string"
+          },
+          "session": {
+            "description": "The session's id.",
+            "type": "string"
+          },
+          "target": {
+            "$ref": "#/$defs/DomainTarget"
+          }
+        },
+        "required": [
+          "target",
+          "session",
+          "body"
+        ],
+        "title": "SendInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "command",
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`sessions.send`'s answer.",
+        "properties": {
+          "sent": {
+            "description": "Written to the device's replica; it reaches the agent when it syncs.",
+            "type": "boolean"
+          },
+          "session": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "session",
+          "sent"
+        ],
+        "title": "SendAnswer",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": {
+        "domain": "/target"
+      },
+      "summary": "write a message into an agent conversation as the person; it is not marked as a tool's",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
     }
   ]
 }

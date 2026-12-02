@@ -34,6 +34,7 @@ use tokio::process::{Child, Command};
 
 mod reaped;
 use reaped::Reaped;
+mod adapter;
 
 const URL: &str = "http://127.0.0.1:9/";
 const NOT_RUNNING: &str = "keeper is not running with its wire on";
@@ -994,6 +995,36 @@ async fn search_finds_the_jobs_module() {
         assert!(found.contains(&expected), "{expected:?} not in {found:?}");
     }
     door.close().await;
+}
+
+/// 123.8-AC4: through the app's test composition (the adapter over a real
+/// `Hq`), `search_operations` finds the sessions module's reads and its
+/// write, and never the stream `sessions.follow`.
+#[tokio::test(flavor = "multi_thread")]
+async fn search_finds_the_sessions_module_but_not_its_stream() {
+    let world = adapter::support::world().await;
+    let state = private_dir();
+    let host = adapter::support::TestHost::new(&[adapter::support::TGDRIVE]);
+    let vaults = Arc::new(adapter::support::DirVaults { vaults: Vec::new() });
+    let server = adapter::listen(state.path(), &world, vaults, host);
+    let door = McpDoor::start(state.path(), Mode::Discover).await;
+    let page = structured(
+        &door
+            .call("search_operations", json!({"query": "sessions"}))
+            .await,
+    );
+    let found: Vec<&str> = page["operations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|op| op["id"].as_str().unwrap())
+        .collect();
+    for expected in ["sessions.list", "sessions.read", "sessions.send"] {
+        assert!(found.contains(&expected), "{expected} not in {found:?}");
+    }
+    assert!(!found.contains(&"sessions.follow"), "{found:?}");
+    door.close().await;
+    server.stop().await;
 }
 
 /// 123.7-AC5 (files): `search_operations` finds the files module's
