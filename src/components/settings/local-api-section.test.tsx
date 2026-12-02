@@ -2,11 +2,13 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   LocalApiSection,
+  WIRE_CHANGED_SINCE_PROPOSED,
   WIRE_EGRESS,
   WIRE_FILE_KIND,
   WIRE_GATED,
   WIRE_LIMITS,
   WIRE_LOCK_HELD,
+  WIRE_NO_PROPOSED_REVISION,
   WIRE_PROPOSALS_EMPTY,
   WIRE_PROPOSALS_TITLE,
   WIRE_REACH_EMPTY,
@@ -86,6 +88,7 @@ function makeOperation(overrides: Partial<WireOperationVm> = {}): WireOperationV
     kind: "create_node",
     names: [{ id: "01ARZ3NDEKTSV4RRFFQ69G5FAV", title: "Note" }],
     values: [],
+    changedSinceProposed: false,
     ...overrides,
   };
 }
@@ -406,6 +409,84 @@ describe("LocalApiSection", () => {
       expect(mockWireProposalDecide).toHaveBeenCalledWith("pf", "1", "approve");
     });
     expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("shows a proposed delete as it was proposed, and says when the file changed since (123.7)", async () => {
+    await renderEnabledAndWaitForSubscription();
+    const deleting = (changed: boolean) =>
+      makeOperation({
+        kind: "delete",
+        names: [{ id: "01ARZ3NDEKTSV4RRFFQ69G5FB3", title: "d.txt" }],
+        values: [
+          { field: "path", old: null, new: JSON.stringify("notes/A/d.txt") },
+          { field: "revision", old: null, new: JSON.stringify("2") },
+          ...(changed
+            ? []
+            : [{ field: "content_id", old: null, new: JSON.stringify("sha256:before") }]),
+        ],
+        changedSinceProposed: changed,
+      });
+    emit({
+      entries: [
+        makeProposal({
+          module: "files",
+          proposalId: "p-same",
+          operations: [deleting(false)],
+          counts: [{ kind: "delete", count: 1 }],
+        }),
+        makeProposal({
+          module: "files",
+          proposalId: "p-changed",
+          approvable: false,
+          operations: [deleting(true)],
+          counts: [{ kind: "delete", count: 1 }],
+        }),
+      ],
+    });
+
+    const same = screen.getByRole("article", { name: "File proposal p-same" });
+    expect(within(same).getByText('"sha256:before"')).toBeTruthy();
+    expect(within(same).queryByText(WIRE_CHANGED_SINCE_PROPOSED)).toBeNull();
+    expect(
+      (within(same).getByRole("button", { name: "Approve" }) as HTMLButtonElement).disabled,
+    ).toBe(false);
+
+    const changed = screen.getByRole("article", { name: "File proposal p-changed" });
+    expect(within(changed).getByText(WIRE_CHANGED_SINCE_PROPOSED)).toBeTruthy();
+    expect(within(changed).getByText('"2"')).toBeTruthy();
+    expect(within(changed).queryByText('"sha256:before"')).toBeNull();
+    expect(
+      (within(changed).getByRole("button", { name: "Approve" }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+  });
+
+  it("says a proposed delete recorded no revision, not that the file changed (123.7)", async () => {
+    await renderEnabledAndWaitForSubscription();
+    emit({
+      entries: [
+        makeProposal({
+          module: "files",
+          proposalId: "p-unrecorded",
+          approvable: false,
+          operations: [
+            makeOperation({
+              kind: "delete",
+              names: [{ id: "01ARZ3NDEKTSV4RRFFQ69G5FB3", title: "d.txt" }],
+              values: [{ field: "path", old: null, new: JSON.stringify("notes/A/d.txt") }],
+              changedSinceProposed: true,
+            }),
+          ],
+          counts: [{ kind: "delete", count: 1 }],
+        }),
+      ],
+    });
+
+    const card = screen.getByRole("article", { name: "File proposal p-unrecorded" });
+    expect(within(card).getByText(WIRE_NO_PROPOSED_REVISION)).toBeTruthy();
+    expect(within(card).queryByText(WIRE_CHANGED_SINCE_PROPOSED)).toBeNull();
+    expect(
+      (within(card).getByRole("button", { name: "Approve" }) as HTMLButtonElement).disabled,
+    ).toBe(true);
   });
 
   it("marks a change sent under apply and kept as a proposal, and only that one", async () => {

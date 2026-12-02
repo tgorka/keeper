@@ -146,6 +146,7 @@ const fn op(
         wire_forbid: &[],
         wire_fix: &[],
         to_proposal: None,
+        wire_refuse: None,
         wire_gate: None,
         vectors: &[],
     }

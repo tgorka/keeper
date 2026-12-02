@@ -7,249 +7,263 @@ id = "accounts.domains"
 change = "added"
 reviewer = "123.7 accounts rung, Opus 5.5 implementer; the audit lane's review against the built code is owed (DR-9 a)"
 reason = "read: the kept view of the person's domains (114.5), no server contacted; a wire caller names one listed domain at /target and gets that domain alone, no left domain; proposal \"none\", wire_forbid []"
-sha256 = "f1198e5a737d8d63949f82880cb65e0ea9ed114d55a68ac8b7e7ae6d1d42401c"
+sha256 = "93ad41fb5014ecc9432d660cf61073eedfa68fd263fbab3224dbc9c4ca2646fe"
 
 [[classified]]
 id = "app.capabilities"
 change = "added"
 reviewer = "123.2 rung review, Opus 5.5, keeper#651 @3586973c"
 reason = "which operations are available here and why not"
-sha256 = "f1198e5a737d8d63949f82880cb65e0ea9ed114d55a68ac8b7e7ae6d1d42401c"
+sha256 = "93ad41fb5014ecc9432d660cf61073eedfa68fd263fbab3224dbc9c4ca2646fe"
 
 [[classified]]
 id = "app.domains"
 change = "added"
 reviewer = "123.2 rung review, Opus 5.5, keeper#651 @3586973c"
 reason = "the caller's visible domains; nothing for a wire caller before 123.4"
-sha256 = "f1198e5a737d8d63949f82880cb65e0ea9ed114d55a68ac8b7e7ae6d1d42401c"
+sha256 = "93ad41fb5014ecc9432d660cf61073eedfa68fd263fbab3224dbc9c4ca2646fe"
 
 [[classified]]
 id = "app.health"
 change = "added"
 reviewer = "123.2 rung review, Opus 5.5, keeper#651 @3586973c"
 reason = "serving state; a wire caller gets no sentence"
-sha256 = "f1198e5a737d8d63949f82880cb65e0ea9ed114d55a68ac8b7e7ae6d1d42401c"
+sha256 = "93ad41fb5014ecc9432d660cf61073eedfa68fd263fbab3224dbc9c4ca2646fe"
 
 [[classified]]
 id = "app.modules"
 change = "added"
 reviewer = "123.2 rung review, Opus 5.5, keeper#651 @3586973c"
 reason = "which modules this build hosts; no person's data"
-sha256 = "f1198e5a737d8d63949f82880cb65e0ea9ed114d55a68ac8b7e7ae6d1d42401c"
+sha256 = "93ad41fb5014ecc9432d660cf61073eedfa68fd263fbab3224dbc9c4ca2646fe"
 
 [[classified]]
 id = "app.version"
 change = "added"
 reviewer = "123.2 rung review, Opus 5.5, keeper#651 @3586973c"
 reason = "keeper's own version and catalogue digest; no person's data"
-sha256 = "f1198e5a737d8d63949f82880cb65e0ea9ed114d55a68ac8b7e7ae6d1d42401c"
+sha256 = "93ad41fb5014ecc9432d660cf61073eedfa68fd263fbab3224dbc9c4ca2646fe"
+
+[[classified]]
+id = "files.delete"
+change = "added"
+reviewer = "w3-filesmv rung (owner 2026-12-01 \"3. yes\") and its fix rounds 1-2, Opus 5.5 implementer; the audit lane's review against the built code is owed (DR-9 a)"
+reason = "write: deletes an entry through the contract's files.delete, the one-operation form of the files.change write-back sends, so every device's folder follows it as a delete made elsewhere (119.2/119.3: a file changed there stays), as the device's actor in the domain at /target; the server judges the grant; proposal via files.propose (to_proposal sets delete, drops propose; vectors catalogue/vectors/files.delete.to_proposal.json), so under propose one file proposal whose Settings row shows the path and content id and nothing applied; wire_forbid ['/propose', '/reviewers', '/reviewers_role', '/expires_at_ms', '/change_set']: a wire caller names a drive-relative path only, read through keeper-paths, whether it is a proposal and to whom is the wire rule's, and it joins no change set; wire_refuse: a wire caller never deletes a drive's root, in any mode (an absent, null or empty path refused before the mode is read; any path or entry id resolving to the root refused in the module)"
+sha256 = "f63fef09ab256e2c8d3347f2572ecd8f4afc2121b60e97e0c78c5448ea0e5b52"
 
 [[classified]]
 id = "files.drives"
 change = "added"
 reviewer = "123.7 files-read rung, Opus 5.5 implementer; the audit lane's review against the built code is owed (DR-9 a)"
 reason = "read: a held domain's drives and their root entry ids from its replica (116.4), after committing what its queue owes; a wire caller names one listed domain at /target; proposal \"none\", wire_forbid []"
-sha256 = "f1198e5a737d8d63949f82880cb65e0ea9ed114d55a68ac8b7e7ae6d1d42401c"
+sha256 = "93ad41fb5014ecc9432d660cf61073eedfa68fd263fbab3224dbc9c4ca2646fe"
 
 [[classified]]
 id = "files.get"
 change = "added"
 reviewer = "123.7 files-read rung, Opus 5.5 implementer; the audit lane's review against the built code is owed (DR-9 a)"
 reason = "read: a file of a held domain into the device's cache, fetched only when not cached (a local cache, Effect::Read); answers the cached file's path, never its bytes; wire_forbid ['/out']: where a copy is written on the device is the person's to say; proposal \"none\""
-sha256 = "93e54f8fee4cec2e65af573b357a536999030ee5eab04f8409eaa000345ae945"
+sha256 = "811425a7098ed151ef490c42009fc7642b966a1ef5c4c86cd55160bc0d46243f"
 
 [[classified]]
 id = "files.history"
 change = "added"
 reviewer = "123.7 files-propose rung, Opus 5.5 implementer; the audit lane's review against the built code is owed (DR-9 a)"
 reason = "read: one page of a held domain's events as keeper-hq's files.history answers this device's person (116.6), filtered by entity, author, origin or change set; a wire caller names one listed domain at /target; proposal \"none\", wire_forbid []"
-sha256 = "f1198e5a737d8d63949f82880cb65e0ea9ed114d55a68ac8b7e7ae6d1d42401c"
+sha256 = "93ad41fb5014ecc9432d660cf61073eedfa68fd263fbab3224dbc9c4ca2646fe"
 
 [[classified]]
 id = "files.ls"
 change = "added"
 reviewer = "123.7 files-read rung, Opus 5.5 implementer; the audit lane's review against the built code is owed (DR-9 a)"
 reason = "read: a folder's entries of a held domain from its replica, or with no drive or entry its read-only roots (118.4); files_writes only narrows what is shown; proposal \"none\", wire_forbid []"
-sha256 = "af0c1b69554e9817fd4648cbf96adc6bc504824c179e83af67d52383758bbbc0"
+sha256 = "2bb132ee7ed5bf564de1dfde0e356cd95c1a2ce3c7320cd90043ea5c74dc2641"
+
+[[classified]]
+id = "files.move"
+change = "added"
+reviewer = "w3-filesmv rung (owner 2026-12-01 \"3. yes\") and its fix rounds 1-2, Opus 5.5 implementer; the audit lane's review against the built code is owed (DR-9 a)"
+reason = "write: moves or renames an entry on the server through the contract's files.move (no bytes sent; the entry keeps its id and content), as the device's actor in the domain at /target; the server judges the grant; proposal via files.propose (to_proposal carries to_drive and to, drops propose; vectors catalogue/vectors/files.move.to_proposal.json), so under propose one file proposal whose Settings row shows the path before and after and nothing applied; wire_forbid ['/propose', '/reviewers', '/reviewers_role', '/expires_at_ms', '/change_set']: a wire caller names drive-relative paths only (from and to), read through keeper-paths, whether it is a proposal and to whom is the wire rule's, and it joins no change set; wire_refuse: a wire caller never moves a drive's root, in any mode (an absent, null or empty from path refused before the mode is read; any path or entry id resolving to the root refused in the module)"
+sha256 = "14989cea2d37923e9a944742f8c34c220d8eec407d58e2d8e44b4d1e1c68272d"
 
 [[classified]]
 id = "files.preview_reversal"
 change = "added"
 reviewer = "123.7 files-propose rung, Opus 5.5 implementer; the audit lane's review against the built code is owed (DR-9 a)"
 reason = "read: the server-planned inverse of one event, nothing written (116.6); keeper-hq judges what the person may see; proposal \"none\", wire_forbid []"
-sha256 = "f1198e5a737d8d63949f82880cb65e0ea9ed114d55a68ac8b7e7ae6d1d42401c"
+sha256 = "93ad41fb5014ecc9432d660cf61073eedfa68fd263fbab3224dbc9c4ca2646fe"
 
 [[classified]]
 id = "files.proposal"
 change = "added"
 reviewer = "123.7 files-propose rung, Opus 5.5 implementer; the audit lane's review against the built code is owed (DR-9 a)"
 reason = "read: one proposal's revisions visible to the person; with open, the latest revision's file bodies fetched into the device's cache (a local cache, Effect::Read), named by cached path; proposal \"none\", wire_forbid []"
-sha256 = "f1198e5a737d8d63949f82880cb65e0ea9ed114d55a68ac8b7e7ae6d1d42401c"
+sha256 = "93ad41fb5014ecc9432d660cf61073eedfa68fd263fbab3224dbc9c4ca2646fe"
 
 [[classified]]
 id = "files.proposals"
 change = "added"
 reviewer = "123.7 files-propose rung, Opus 5.5 implementer; the audit lane's review against the built code is owed (DR-9 a)"
 reason = "read: the open proposals addressed to the person, or with mine its own revisions from the replica (116.6); proposal \"none\", wire_forbid []"
-sha256 = "f1198e5a737d8d63949f82880cb65e0ea9ed114d55a68ac8b7e7ae6d1d42401c"
+sha256 = "93ad41fb5014ecc9432d660cf61073eedfa68fd263fbab3224dbc9c4ca2646fe"
 
 [[classified]]
 id = "files.propose"
 change = "added"
-reviewer = "123.7 files-propose rung and its fix round 1, Opus 5.5 implementer; the audit lane's review against the built code is owed (DR-9 a)"
-reason = "write, proposal \"itself\" (A-21 a): proposes a put as the device's actor in the domain at /target; for a wire caller always a proposal, recorded and decided in Settings through files.decide, never over the socket; wire_fix /reviewers = the device's person, /expires_at_ms = now + 7 days (the graph's fixed fields); wire_forbid ['/file', '/reviewers', '/reviewers_role', '/expires_at_ms', '/change_set']: bytes inline only, no device path read, no change set the person decides in bulk joined from the wire; a wire caller's content at most 768 KiB, so one proposal takes at most about a quarter of the open-proposal bytes it is counted against by its input's size"
-sha256 = "b52274f2d17e6d55458d95d8b7195033826cb53de825189e98f4eb0fdd09e55c"
+reviewer = "123.7 files-propose rung, its fix round 1 and w3-filesmv fix rounds 1-2, Opus 5.5 implementer; the audit lane's review against the built code is owed (DR-9 a)"
+reason = "write, proposal \"itself\" (A-21 a): proposes a put, a move (to_drive, to) or a delete (delete) as the device's actor in the domain at /target; for a wire caller always a proposal, recorded and decided in Settings through files.decide, never over the socket; wire_fix /reviewers = the device's person, /expires_at_ms = now + 7 days (the graph's fixed fields); wire_forbid ['/file', '/reviewers', '/reviewers_role', '/expires_at_ms', '/change_set']: bytes inline only, no device path read, paths drive-relative through keeper-paths, no change set the person decides in bulk joined from the wire; a wire caller's content at most 768 KiB, so one proposal takes at most about a quarter of the open-proposal bytes it is counted against by its input's size; wire_refuse: a wire caller never proposes moving or deleting a drive's root (an absent, null or empty path of a move or delete refused before the proposal is recorded; any path or entry id resolving to the root refused in the module)"
+sha256 = "b1026d788bb7b5e6bfbddfd3118ed379f41edc9de36270d57aaf492b27a0f8fb"
 
 [[classified]]
 id = "files.put"
 change = "added"
 reviewer = "123.7 files-read rung, its wire-put fix, the files-propose rung and its fix round 1, Opus 5.5 implementer; the audit lane's review against the built code is owed (DR-9 a)"
 reason = "write: puts a file and commits it (queued while offline), as the device's actor in the domain at /target; the server judges the grant; proposal via files.propose (to_proposal drops propose; vectors catalogue/vectors/files.put.to_proposal.json), so under propose one file proposal and nothing applied; wire_forbid ['/file', '/propose', '/reviewers', '/reviewers_role', '/expires_at_ms', '/change_set']: a wire caller's bytes come inline (content, base64, at most 3 MiB less 64 KiB; 768 KiB when proposed), keeper reads no device path for it, whether a put is a proposal and to whom is the wire rule's, and it joins no change set"
-sha256 = "a6a7334392c0daee62885e5011e7528af543824eedc6b92ee9d4615fab69cc60"
+sha256 = "b2890a5239e305687fc80b7683c0b961a56f3baf206cf0dcb594d274bfd02bee"
 
 [[classified]]
 id = "files.unreviewed"
 change = "added"
 reviewer = "123.7 files-propose rung, Opus 5.5 implementer; the audit lane's review against the built code is owed (DR-9 a)"
 reason = "read: one page of the domain's unreviewed agent-, tool- and job-origin events as keeper-hq answers the person (116.6); proposal \"none\", wire_forbid []"
-sha256 = "f1198e5a737d8d63949f82880cb65e0ea9ed114d55a68ac8b7e7ae6d1d42401c"
+sha256 = "93ad41fb5014ecc9432d660cf61073eedfa68fd263fbab3224dbc9c4ca2646fe"
 
 [[classified]]
 id = "graph.annotate"
 change = "added"
 reviewer = "116.5 client rung, Opus 5.5 integrator; confirmed by the rung's review"
 reason = "a person's note or tags on a file's one graph node (116.5): one graph.apply change, server-authorised; write, not wire-reachable before 123.4 (app reads only), proposal \"none\""
-sha256 = "70bbf01ca32d194d9aeb476b14457723b25243b7bd95491c63355d09c614c537"
+sha256 = "abfd49bcaf6a928e093dfc3f5c66b74b70d0c11dd2f9c089892392f3514f786e"
 
 [[classified]]
 id = "graph.apply"
 change = "added"
 reviewer = "123.2 rung review, Opus 5.5, keeper#651 @3586973c"
 reason = "graph write as the epic's table gives it (123.2); proposal {\"via\": \"graph.propose\"}, wire_forbid ['/approval_id', '/event_time_ms']"
-sha256 = "aef2cffcbd5731c3d9edf794e45a11f14cacf99ad72230e64d98f350f174d916"
+sha256 = "7b585e8c8590df0dfed0a27178252692ce2c59ed34af72c7bedd73ddab548c49"
 
 [[classified]]
 id = "graph.enqueue"
 change = "added"
 reviewer = "123.2 rung review, Opus 5.5, keeper#651 @3586973c"
 reason = "graph write as the epic's table gives it (123.2); proposal \"none\", wire_forbid ['/approval_id', '/event_time_ms']"
-sha256 = "8fe22f7d1da18c4e262ff55cfe02bdb292808f37691c0fadbe7619cd79130aae"
+sha256 = "156bed22c4d454beb920309d67e6aedec64a918ddd6369bdead26f3962a0b26f"
 
 [[classified]]
 id = "graph.history"
 change = "added"
 reviewer = "123.2 rung review, Opus 5.5, keeper#651 @3586973c"
 reason = "graph read as the epic's table gives it (123.2); proposal \"none\", wire_forbid []"
-sha256 = "f1198e5a737d8d63949f82880cb65e0ea9ed114d55a68ac8b7e7ae6d1d42401c"
+sha256 = "93ad41fb5014ecc9432d660cf61073eedfa68fd263fbab3224dbc9c4ca2646fe"
 
 [[classified]]
 id = "graph.inspect"
 change = "added"
 reviewer = "123.2 rung review, Opus 5.5, keeper#651 @3586973c"
 reason = "graph read as the epic's table gives it (123.2); proposal \"none\", wire_forbid []"
-sha256 = "dd1ee0313dc433c0c04ec8063c4196b5d5c7bc25df8ba8f7e71408ebf4935062"
+sha256 = "bb3a3ad45d488a7c02bbf7e1260297e1637e3cf52b518dd8ea1648fe56e6a4e9"
 
 [[classified]]
 id = "graph.neighbours"
 change = "added"
 reviewer = "117.5 CLI rung, Opus 5.5 integrator; confirmed by the rung's review"
 reason = "graph.neighbours page from the server (117.5), server-authorised under KG1's read rules; read, online only, proposal \"none\", wire_forbid []"
-sha256 = "5789a4e1631dae0039ab4fa09534a2f064944ce22a157b87193ed190db4ffb26"
+sha256 = "ce27124b74da19bc96ea3de27ca091fe6b87f1bc2dee0046c8ac830d47232a14"
 
 [[classified]]
 id = "graph.outline"
 change = "added"
 reviewer = "117.5 CLI rung, Opus 5.5 integrator; confirmed by the rung's review"
 reason = "graph.outline page from the server (117.5), server-authorised under KG1's read rules; read, online only, proposal \"none\", wire_forbid []"
-sha256 = "f1198e5a737d8d63949f82880cb65e0ea9ed114d55a68ac8b7e7ae6d1d42401c"
+sha256 = "93ad41fb5014ecc9432d660cf61073eedfa68fd263fbab3224dbc9c4ca2646fe"
 
 [[classified]]
 id = "graph.pending"
 change = "added"
 reviewer = "123.2 rung review, Opus 5.5, keeper#651 @3586973c"
 reason = "graph read as the epic's table gives it (123.2); proposal \"none\", wire_forbid []"
-sha256 = "f1198e5a737d8d63949f82880cb65e0ea9ed114d55a68ac8b7e7ae6d1d42401c"
+sha256 = "93ad41fb5014ecc9432d660cf61073eedfa68fd263fbab3224dbc9c4ca2646fe"
 
 [[classified]]
 id = "graph.preview_reversal"
 change = "added"
 reviewer = "123.2 rung review, Opus 5.5, keeper#651 @3586973c"
 reason = "graph read as the epic's table gives it (123.2); proposal \"none\", wire_forbid []"
-sha256 = "f1198e5a737d8d63949f82880cb65e0ea9ed114d55a68ac8b7e7ae6d1d42401c"
+sha256 = "93ad41fb5014ecc9432d660cf61073eedfa68fd263fbab3224dbc9c4ca2646fe"
 
 [[classified]]
 id = "graph.proposal"
 change = "added"
 reviewer = "123.2 rung review, Opus 5.5, keeper#651 @3586973c"
 reason = "graph read as the epic's table gives it (123.2); proposal \"none\", wire_forbid []"
-sha256 = "f1198e5a737d8d63949f82880cb65e0ea9ed114d55a68ac8b7e7ae6d1d42401c"
+sha256 = "93ad41fb5014ecc9432d660cf61073eedfa68fd263fbab3224dbc9c4ca2646fe"
 
 [[classified]]
 id = "graph.propose"
 change = "added"
 reviewer = "123.2 rung review, Opus 5.5, keeper#651 @3586973c"
 reason = "graph write as the epic's table gives it (123.2); proposal \"itself\", wire_forbid ['/reviewers', '/base_revision', '/expires_at_ms', '/proposal_id', '/change/approval_id', '/change/event_time_ms']"
-sha256 = "f33d80080f54a08c542e3f428abf258142a53da559a96ee58478a863e5de73d5"
+sha256 = "e1b2e39087194ad2cebc075f9556084d49ba71f1962fa1e27407eea79924ab5c"
 
 [[classified]]
 id = "graph.query"
 change = "added"
 reviewer = "123.2 rung review, Opus 5.5, keeper#651 @3586973c"
 reason = "graph read as the epic's table gives it (123.2); proposal \"none\", wire_forbid []"
-sha256 = "f1198e5a737d8d63949f82880cb65e0ea9ed114d55a68ac8b7e7ae6d1d42401c"
+sha256 = "93ad41fb5014ecc9432d660cf61073eedfa68fd263fbab3224dbc9c4ca2646fe"
 
 [[classified]]
 id = "graph.resume"
 change = "added"
 reviewer = "123.2 rung review, Opus 5.5, keeper#651 @3586973c"
 reason = "graph write as the epic's table gives it (123.2); proposal \"none\", wire_forbid []"
-sha256 = "70bbf01ca32d194d9aeb476b14457723b25243b7bd95491c63355d09c614c537"
+sha256 = "abfd49bcaf6a928e093dfc3f5c66b74b70d0c11dd2f9c089892392f3514f786e"
 
 [[classified]]
 id = "graph.status"
 change = "added"
 reviewer = "123.2 rung review, Opus 5.5, keeper#651 @3586973c"
 reason = "graph read as the epic's table gives it (123.2); proposal \"none\", wire_forbid []"
-sha256 = "f1198e5a737d8d63949f82880cb65e0ea9ed114d55a68ac8b7e7ae6d1d42401c"
+sha256 = "93ad41fb5014ecc9432d660cf61073eedfa68fd263fbab3224dbc9c4ca2646fe"
 
 [[classified]]
 id = "graph.sync"
 change = "added"
 reviewer = "123.2 rung review, Opus 5.5, keeper#651 @3586973c"
 reason = "graph write as the epic's table gives it (123.2); proposal \"none\", wire_forbid []"
-sha256 = "70bbf01ca32d194d9aeb476b14457723b25243b7bd95491c63355d09c614c537"
+sha256 = "abfd49bcaf6a928e093dfc3f5c66b74b70d0c11dd2f9c089892392f3514f786e"
 
 [[classified]]
 id = "graph.unreviewed"
 change = "added"
 reviewer = "123.2 rung review, Opus 5.5, keeper#651 @3586973c"
 reason = "graph read as the epic's table gives it (123.2); proposal \"none\", wire_forbid []"
-sha256 = "f1198e5a737d8d63949f82880cb65e0ea9ed114d55a68ac8b7e7ae6d1d42401c"
+sha256 = "93ad41fb5014ecc9432d660cf61073eedfa68fd263fbab3224dbc9c4ca2646fe"
 
 [[classified]]
 id = "jobs.cancel"
 change = "added"
 reviewer = "123.7 jobs rung, Opus 5.5 implementer; the audit lane's review against the built code is owed (DR-9 a)"
 reason = "write: queues and sends 122.4's jobs.cancel of a job the person submitted, in a domain the device holds at /target (or every one held, in-process); no proposal form, so refused under propose (A-21 a); wire_forbid []"
-sha256 = "70bbf01ca32d194d9aeb476b14457723b25243b7bd95491c63355d09c614c537"
+sha256 = "abfd49bcaf6a928e093dfc3f5c66b74b70d0c11dd2f9c089892392f3514f786e"
 
 [[classified]]
 id = "jobs.ls"
 change = "added"
 reviewer = "123.7 jobs rung, Opus 5.5 implementer; the audit lane's review against the built code is owed (DR-9 a)"
 reason = "read: a held domain's jobs from its replica alone (122.4's view model), after sending what its queue owes; a wire caller names one listed domain at /target; proposal \"none\", wire_forbid []"
-sha256 = "f1198e5a737d8d63949f82880cb65e0ea9ed114d55a68ac8b7e7ae6d1d42401c"
+sha256 = "93ad41fb5014ecc9432d660cf61073eedfa68fd263fbab3224dbc9c4ca2646fe"
 
 [[classified]]
 id = "jobs.show"
 change = "added"
 reviewer = "123.7 jobs rung, Opus 5.5 implementer; the audit lane's review against the built code is owed (DR-9 a)"
 reason = "read: one job of a held domain with its input, plan, note, result and effects, from the replica; proposal \"none\", wire_forbid []"
-sha256 = "f1198e5a737d8d63949f82880cb65e0ea9ed114d55a68ac8b7e7ae6d1d42401c"
+sha256 = "93ad41fb5014ecc9432d660cf61073eedfa68fd263fbab3224dbc9c4ca2646fe"
 
 [[classified]]
 id = "jobs.submit"
 change = "added"
 reviewer = "123.7 jobs rung, Opus 5.5 implementer; the audit lane's review against the built code is owed (DR-9 a)"
 reason = "write: checks 122.1's contract, queues and sends a jobs.submit in the domain at /target, as the device's actor and client; the server judges the role; no proposal form, so refused under propose (A-21 a); wire_forbid []"
-sha256 = "1e0adfd2327b6f854b2368179e39c5d0046d34f580ac515ccc10ca5cc1dd1668"
+sha256 = "8894b135f4f2283b8f7990750893b2062105cd4aed5121ba1c4693dcdd1c96b4"

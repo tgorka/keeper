@@ -8,9 +8,9 @@
 //! 3. (123.3's allow-list is replaced by this rule;)
 //! 4. a `write` follows the write mode, the MCP door capped at `propose`
 //!    (at `refuse` on a listener with no `propose` mode);
-//! 5. the entry's `wire_forbid` pointers are `INVALID_ARGUMENT` — checked
-//!    before the write mode, so a forbidden field is refused the same way in
-//!    every mode (123.4-AC4);
+//! 5. the entry's `wire_forbid` pointers are `INVALID_ARGUMENT`, and so is
+//!    an input its `wire_refuse` refuses — both checked before the write
+//!    mode, so they are refused the same way in every mode (123.4-AC4);
 //! 6. the domain at the entry's pointer must be in the visible set (listed ∩
 //!    held ∩ eligible now): anything else is `NOT_FOUND`, identical bytes;
 //! 7. the entry's `wire_gate`; `to_proposal` and `wire_fix` where the call
@@ -451,6 +451,10 @@ impl WireDispatcher {
                 *pointer,
                 "set by keeper, never by a caller",
             ));
+        }
+        // What a wire caller may not ask for, in every mode.
+        if let Some(refuse) = spec.wire_refuse {
+            refuse(&input)?;
         }
         // 4. The write mode.
         let mut plan = Plan::Run;

@@ -10346,6 +10346,7 @@ const wireOp = (kind: string, title: string | null, id: string): WireOperationVm
   kind,
   names: [{ id, title }],
   values: [],
+  changedSinceProposed: false,
 });
 const wireEntry = (id: string, over: Partial<WireProposalVm>): WireProposalVm => ({
   module: "graph",
@@ -10403,6 +10404,7 @@ let wireProposals: WireProposalsVm = {
                   },
                   { field: "expected_revision", old: null, new: JSON.stringify("3") },
                 ],
+                changedSinceProposed: false,
               },
             ],
             counts: [{ kind: "update_content", count: 1 }],
@@ -10435,10 +10437,42 @@ let wireProposals: WireProposalsVm = {
                   { field: "name", old: null, new: JSON.stringify("w.txt") },
                   { field: "size", old: null, new: "25" },
                 ],
+                changedSinceProposed: false,
               },
             ],
             counts: [{ kind: "create", count: 1 }],
           }),
+          // A file delete proposed through the socket (123.7), as
+          // `wire_list` renders it: the revision the proposal recorded and,
+          // while the file is still at it, that revision's content; the
+          // second file changed after it was proposed.
+          ...[false, true].map((changed, i) =>
+            wireEntry(`01J0000000000000000000000${8 + i}`, {
+              module: "files",
+              operations: [
+                {
+                  kind: "delete",
+                  names: [{ id: `01J0000000000000000000001${i}`, title: `d${i}.txt` }],
+                  values: [
+                    { field: "path", old: null, new: JSON.stringify(`tgdrive/A/d${i}.txt`) },
+                    { field: "revision", old: null, new: JSON.stringify("2") },
+                    ...(changed
+                      ? []
+                      : [
+                          {
+                            field: "content_id",
+                            old: null,
+                            new: JSON.stringify(`sha256:${"ab".repeat(32)}`),
+                          },
+                        ]),
+                  ],
+                  changedSinceProposed: changed,
+                },
+              ],
+              counts: [{ kind: "delete", count: 1 }],
+              approvable: !changed,
+            }),
+          ),
         ]
       : [],
 };

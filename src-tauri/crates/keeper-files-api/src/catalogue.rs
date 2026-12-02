@@ -6,7 +6,10 @@
 //! `files.propose` (write, itself the proposal, addressed by the wire rule
 //! to the device's person for a week), `files.decide`, `.acknowledge`,
 //! `.reverse` (decide, never reachable from the wire); `files.put` becomes
-//! a proposal through `files.propose`.
+//! a proposal through `files.propose`. `files.move` and `files.delete`
+//! (owner, 2026-12-01: 116.6's last hand-written change verbs) are writes
+//! like `files.put`: the contract's one-operation commands, or, proposed,
+//! one `files.propose` of that operation.
 //!
 //! Behind the `catalogue` feature, off by default: keeper-hq pins this crate
 //! and builds none of it (`scripts/check-catalogue-coverage.py`).
@@ -258,8 +261,10 @@ pub enum PutOrProposedAnswer {
     Proposed(ProposedAnswer),
 }
 
-/// `files.propose`' input: a put proposed, as `put --propose` proposes it
-/// (116.6). Its bytes as `files.put` takes them.
+/// `files.propose`' input: a change proposed, as `put --propose`, `move
+/// --propose` and `delete --propose` propose it (116.6): a put (its bytes as
+/// `files.put` takes them), a move (`to_drive` and `to`) or a delete
+/// (`delete`); exactly one.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ProposeInput {
@@ -280,8 +285,93 @@ pub struct ProposeInput {
     /// The drive-relative path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
+    /// A move's destination drive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_drive: Option<String>,
+    /// A move's destination drive-relative path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<String>,
+    /// Propose deleting the entry.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub delete: bool,
     /// Actor ids allowed to decide the proposal. For a wire caller, the
     /// device's own person.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(extend("x-cli-flag" = "reviewer"))]
+    pub reviewers: Vec<String>,
+    /// Address the proposal to the domain's reviewer role.
+    #[serde(default)]
+    pub reviewers_role: bool,
+    /// The proposal's expiry, in milliseconds since the Unix epoch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_ms: Option<i64>,
+    /// A change-set ULID grouping related changes or proposals.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change_set: Option<String>,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde's skip_serializing_if
+const fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// `files.move`' input: an entry, by drive and path or by entry id, moved
+/// or renamed to a drive-relative path (the contract's `files.move`, a
+/// server-side move: no bytes are sent), or, with `propose`, proposed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MoveInput {
+    pub target: DomainTarget,
+    /// The drive's name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drive: Option<String>,
+    /// An entry's id, in place of a drive and path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry: Option<String>,
+    /// The drive-relative path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// Destination drive name.
+    pub to_drive: String,
+    /// Destination drive-relative path.
+    pub to: String,
+    /// Submit the change as a proposal instead of applying it directly.
+    #[serde(default)]
+    pub propose: bool,
+    /// Actor ids allowed to decide the proposal.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(extend("x-cli-flag" = "reviewer"))]
+    pub reviewers: Vec<String>,
+    /// Address the proposal to the domain's reviewer role.
+    #[serde(default)]
+    pub reviewers_role: bool,
+    /// The proposal's expiry, in milliseconds since the Unix epoch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_ms: Option<i64>,
+    /// A change-set ULID grouping related changes or proposals.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change_set: Option<String>,
+}
+
+/// `files.delete`' input: an entry, by drive and path or by entry id,
+/// deleted (the contract's `files.delete`), or, with `propose`, proposed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DeleteInput {
+    pub target: DomainTarget,
+    /// The drive's name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drive: Option<String>,
+    /// An entry's id, in place of a drive and path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry: Option<String>,
+    /// The drive-relative path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// Submit the change as a proposal instead of applying it directly.
+    #[serde(default)]
+    pub propose: bool,
+    /// Actor ids allowed to decide the proposal.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schemars(extend("x-cli-flag" = "reviewer"))]
     pub reviewers: Vec<String>,
@@ -472,28 +562,146 @@ answer!(
     }
 );
 
+/// `files.move`' and `files.delete`' answer: the committed change, or the
+/// proposal it became.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum CommittedOrProposedAnswer {
+    Committed(CommittedAnswer),
+    Proposed(ProposedAnswer),
+}
+
+fn decoded<T: serde::de::DeserializeOwned>(input: &Value) -> Result<T, OpError> {
+    serde_json::from_value(input.clone()).map_err(|e| OpError::invalid_argument("", e.to_string()))
+}
+
+fn encoded(proposal: &ProposeInput) -> Result<Value, OpError> {
+    serde_json::to_value(proposal)
+        .map_err(|e| OpError::new(ErrorCode::Internal, "json", e.to_string()))
+}
+
 /// `files.put`'s proposal form (A-21 a): the same put, proposed through
 /// `files.propose`; the dispatcher then sets its reviewers and expiry.
 ///
 /// # Errors
 /// `INVALID_ARGUMENT`: `input` is not a put's.
 pub fn put_to_proposal(input: &Value) -> Result<Value, OpError> {
-    let put: PutInput = serde_json::from_value(input.clone())
-        .map_err(|e| OpError::invalid_argument("", e.to_string()))?;
-    let proposal = ProposeInput {
+    let put: PutInput = decoded(input)?;
+    encoded(&ProposeInput {
         target: put.target,
         file: put.file,
         content: put.content,
         drive: put.drive,
         entry: put.entry,
         path: put.path,
+        to_drive: None,
+        to: None,
+        delete: false,
         reviewers: put.reviewers,
         reviewers_role: put.reviewers_role,
         expires_at_ms: put.expires_at_ms,
         change_set: put.change_set,
-    };
-    serde_json::to_value(proposal)
-        .map_err(|e| OpError::new(ErrorCode::Internal, "json", e.to_string()))
+    })
+}
+
+/// `files.move`' proposal form: the same move, proposed through
+/// `files.propose`; the dispatcher then sets its reviewers and expiry.
+///
+/// # Errors
+/// `INVALID_ARGUMENT`: `input` is not a move's.
+pub fn move_to_proposal(input: &Value) -> Result<Value, OpError> {
+    let moved: MoveInput = decoded(input)?;
+    encoded(&ProposeInput {
+        target: moved.target,
+        file: None,
+        content: None,
+        drive: moved.drive,
+        entry: moved.entry,
+        path: moved.path,
+        to_drive: Some(moved.to_drive),
+        to: Some(moved.to),
+        delete: false,
+        reviewers: moved.reviewers,
+        reviewers_role: moved.reviewers_role,
+        expires_at_ms: moved.expires_at_ms,
+        change_set: moved.change_set,
+    })
+}
+
+/// `files.delete`' proposal form: the same delete, proposed through
+/// `files.propose`; the dispatcher then sets its reviewers and expiry.
+///
+/// # Errors
+/// `INVALID_ARGUMENT`: `input` is not a delete's.
+pub fn delete_to_proposal(input: &Value) -> Result<Value, OpError> {
+    let deleted: DeleteInput = decoded(input)?;
+    encoded(&ProposeInput {
+        target: deleted.target,
+        file: None,
+        content: None,
+        drive: deleted.drive,
+        entry: deleted.entry,
+        path: deleted.path,
+        to_drive: None,
+        to: None,
+        delete: true,
+        reviewers: deleted.reviewers,
+        reviewers_role: deleted.reviewers_role,
+        expires_at_ms: deleted.expires_at_ms,
+        change_set: deleted.change_set,
+    })
+}
+
+/// The refusal of a wire caller's move or delete of a drive's root: the
+/// answer a path refused gets (`path_refused`).
+#[must_use]
+pub fn drive_root_refused() -> OpError {
+    OpError::invalid_argument(
+        "path_refused",
+        "a drive's root is never moved or deleted through the socket",
+    )
+}
+
+/// Whether `input` names a drive's root by path: a `drive` with no `path`,
+/// or an empty one (every other path keeper-paths admits names an entry
+/// below the root).
+fn names_drive_root(input: &Value) -> bool {
+    input.get("drive").is_some_and(|drive| !drive.is_null())
+        && match input.get("path") {
+            None | Some(Value::Null) => true,
+            Some(Value::String(path)) => path.is_empty(),
+            Some(_) => false,
+        }
+}
+
+/// `files.move`', `files.delete`'s `wire_refuse`: a socket tool never moves
+/// or deletes a drive, so a root named by path is refused in every write
+/// mode (one named by its entry id is refused by the module, which reads
+/// the replica).
+///
+/// # Errors
+/// `INVALID_ARGUMENT` (`path_refused`): `input` names a drive's root.
+pub fn refuse_drive_root(input: &Value) -> Result<(), OpError> {
+    if names_drive_root(input) {
+        return Err(drive_root_refused());
+    }
+    Ok(())
+}
+
+/// `files.propose`' `wire_refuse`: a proposed move or delete, as
+/// [`refuse_drive_root`]; a put is not refused here.
+///
+/// # Errors
+/// `INVALID_ARGUMENT` (`path_refused`): `input` proposes moving or deleting
+/// a drive's root.
+pub fn refuse_proposed_drive_root(input: &Value) -> Result<(), OpError> {
+    let set = |key: &str| input.get(key).is_some_and(|value| !value.is_null());
+    let changes_place =
+        input.get("delete") == Some(&Value::Bool(true)) || set("to") || set("to_drive");
+    if changes_place {
+        return refuse_drive_root(input);
+    }
+    Ok(())
 }
 
 fn drives_input() -> Schema {
@@ -541,6 +749,23 @@ pub const WIRE_PROPOSAL_TTL_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 /// The committed vectors `put_to_proposal` is run over (CR-5).
 pub const PUT_TO_PROPOSAL_VECTORS: &str = "catalogue/vectors/files.put.to_proposal.json";
 
+/// The committed vectors `move_to_proposal` is run over (CR-5).
+pub const MOVE_TO_PROPOSAL_VECTORS: &str = "catalogue/vectors/files.move.to_proposal.json";
+
+/// The committed vectors `delete_to_proposal` is run over (CR-5).
+pub const DELETE_TO_PROPOSAL_VECTORS: &str = "catalogue/vectors/files.delete.to_proposal.json";
+
+/// What a wire caller may not set on a change it asks for: whether it is a
+/// proposal and to whom is the wire rule's, never the caller's; nor may it
+/// join a change set the person decides in bulk.
+const WIRE_CHANGE_FORBID: &[&str] = &[
+    "/propose",
+    "/reviewers",
+    "/reviewers_role",
+    "/expires_at_ms",
+    "/change_set",
+];
+
 /// `files.history`, `files.unreviewed`: the page's `scanned_through`.
 const EVENTS: Option<PageSpec> = Some(PageSpec {
     cursor: "/after",
@@ -571,6 +796,7 @@ const fn op(
         cli,
         wire_forbid,
         wire_fix: &[],
+        wire_refuse: None,
         to_proposal: None,
         wire_gate: None,
         vectors: &[],
@@ -649,6 +875,7 @@ pub static OPERATIONS: &[OperationSpec] = &[
             ("/reviewers", Fixed::DeviceActor),
             ("/expires_at_ms", Fixed::ExpiresIn(WIRE_PROPOSAL_TTL_MS)),
         ],
+        wire_refuse: Some(refuse_proposed_drive_root),
         ..op(
             "files.propose",
             (Kind::Command, Effect::Write),
@@ -668,6 +895,42 @@ pub static OPERATIONS: &[OperationSpec] = &[
                 "/expires_at_ms",
                 "/change_set",
             ],
+        )
+    },
+    OperationSpec {
+        proposal: ProposalForm::Via("files.propose"),
+        to_proposal: Some(move_to_proposal),
+        wire_refuse: Some(refuse_drive_root),
+        vectors: &[MOVE_TO_PROPOSAL_VECTORS],
+        ..op(
+            "files.move",
+            (Kind::Command, Effect::Write),
+            "move or rename an entry to a drive-relative path, on the server (no bytes sent), \
+             or propose the move",
+            (schema::<MoveInput>, schema::<CommittedOrProposedAnswer>),
+            CliHint {
+                words: &["files", "move"],
+                positional: &["/path"],
+            },
+            WIRE_CHANGE_FORBID,
+        )
+    },
+    OperationSpec {
+        proposal: ProposalForm::Via("files.propose"),
+        to_proposal: Some(delete_to_proposal),
+        wire_refuse: Some(refuse_drive_root),
+        vectors: &[DELETE_TO_PROPOSAL_VECTORS],
+        ..op(
+            "files.delete",
+            (Kind::Command, Effect::Write),
+            "delete an entry, as a delete made elsewhere reaches every device, or propose the \
+             deletion",
+            (schema::<DeleteInput>, schema::<CommittedOrProposedAnswer>),
+            CliHint {
+                words: &["files", "delete"],
+                positional: &["/path"],
+            },
+            WIRE_CHANGE_FORBID,
         )
     },
     OperationSpec {

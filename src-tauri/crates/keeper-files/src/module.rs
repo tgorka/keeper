@@ -17,9 +17,10 @@ use std::sync::Arc;
 
 use keeper_app_api::{ATTACH_TO_NOTE_FILL, FILES_SELECTION_ACTIONS_SLOT};
 use keeper_files_api::catalogue::{
-    AcknowledgeInput, DecideInput, DomainTarget, DrivesInput, EventInput, FilesWritesInput,
-    GetInput, HistoryInput, LsInput, ProposalInput, ProposalsInput, ProposeInput, PutInput,
-    UnreviewedInput, MODULE, OPERATIONS, PUT_INLINE_MAX_BYTES, WIRE_PROPOSAL_INLINE_MAX_BYTES,
+    drive_root_refused, AcknowledgeInput, DecideInput, DeleteInput, DomainTarget, DrivesInput,
+    EventInput, FilesWritesInput, GetInput, HistoryInput, LsInput, MoveInput, ProposalInput,
+    ProposalsInput, ProposeInput, PutInput, UnreviewedInput, MODULE, OPERATIONS,
+    PUT_INLINE_MAX_BYTES, WIRE_PROPOSAL_INLINE_MAX_BYTES,
 };
 use keeper_files_api::wire::{ReviewerRole, Reviewers, RoleReviewers};
 use keeper_ports::ReplicaError;
@@ -281,6 +282,23 @@ fn target(
     }
 }
 
+/// A wire caller's move or delete names an entry below a drive's root,
+/// never the root (the row that is its own parent): a socket tool never
+/// moves or deletes a drive.
+fn not_a_root(
+    files: &Files,
+    drive: Option<&String>,
+    entry: Option<&String>,
+    path: Option<&String>,
+) -> Result<(), OpError> {
+    let at = target(drive, entry, path)?;
+    let named = files.resolve(&at).map_err(|e| op_error(&e))?;
+    if named.parent_id == named.id {
+        return Err(drive_root_refused());
+    }
+    Ok(())
+}
+
 /// `files.drives`.
 ///
 /// # Errors
@@ -478,6 +496,8 @@ pub fn answer(files: &Files, id: &str, input: Value) -> Result<Value, OpError> {
         "files.get" => get(files, &read(input)?),
         "files.put" => put(files, &read(input)?),
         "files.propose" => review::propose(files, &read(input)?),
+        "files.move" => review::move_entry(files, &read(input)?),
+        "files.delete" => review::delete_entry(files, &read(input)?),
         "files.history" => review::history(files, &read(input)?),
         "files.proposals" => review::proposals(files, &read(input)?),
         "files.proposal" => review::proposal(files, &read(input)?),
@@ -620,22 +640,73 @@ impl Module for FilesModule {
             review::preview_reversal
         );
         bind!(write, Write, "files.put", PutInput, put);
-        // A wire caller's proposal (`files.propose`, or `files.put` proposed
-        // through it) is bounded before the domain is opened.
+        // A wire caller never moves or deletes a drive's root: named by
+        // path it is refused before the write mode (`wire_refuse`); named
+        // by its entry id, here, where the replica is read.
+        let held = Arc::clone(&self.bindings);
+        bindings.write(
+            "files.move",
+            move |ctx: CallContext<Write>, input: MoveInput| {
+                let held = Arc::clone(&held);
+                let wire = !ctx.caller().is_local();
+                async move {
+                    let target = input.target.clone();
+                    blocking(&held, target, move |files| {
+                        if wire {
+                            let (drive, entry) = (input.drive.as_ref(), input.entry.as_ref());
+                            not_a_root(files, drive, entry, input.path.as_ref())?;
+                        }
+                        review::move_entry(files, &input)
+                    })
+                    .await
+                }
+            },
+        );
+        let held = Arc::clone(&self.bindings);
+        bindings.write(
+            "files.delete",
+            move |ctx: CallContext<Write>, input: DeleteInput| {
+                let held = Arc::clone(&held);
+                let wire = !ctx.caller().is_local();
+                async move {
+                    let target = input.target.clone();
+                    blocking(&held, target, move |files| {
+                        if wire {
+                            let (drive, entry) = (input.drive.as_ref(), input.entry.as_ref());
+                            not_a_root(files, drive, entry, input.path.as_ref())?;
+                        }
+                        review::delete_entry(files, &input)
+                    })
+                    .await
+                }
+            },
+        );
+        // A wire caller's proposal (`files.propose`, or `files.put`,
+        // `files.move` or `files.delete` proposed through it) is bounded
+        // before the domain is opened, and never moves or deletes a root.
         let held = Arc::clone(&self.bindings);
         bindings.write(
             "files.propose",
             move |ctx: CallContext<Write>, input: ProposeInput| {
                 let held = Arc::clone(&held);
-                let bound = if ctx.caller().is_local() {
-                    Ok(())
-                } else {
+                let wire = !ctx.caller().is_local();
+                let bound = if wire {
                     wire_proposal_bound(input.content.as_deref())
+                } else {
+                    Ok(())
                 };
+                let places = input.delete || input.to.is_some() || input.to_drive.is_some();
                 async move {
                     bound?;
                     let target = input.target.clone();
-                    blocking(&held, target, move |files| review::propose(files, &input)).await
+                    blocking(&held, target, move |files| {
+                        if wire && places {
+                            let (drive, entry) = (input.drive.as_ref(), input.entry.as_ref());
+                            not_a_root(files, drive, entry, input.path.as_ref())?;
+                        }
+                        review::propose(files, &input)
+                    })
+                    .await
                 }
             },
         );
@@ -727,23 +798,34 @@ mod tests {
     /// set, is a `files.propose` input; the put's `propose` never travels.
     #[test]
     fn to_proposal_over_its_vectors() {
-        use keeper_files_api::catalogue::{put_to_proposal, PUT_TO_PROPOSAL_VECTORS};
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../..")
-            .join(PUT_TO_PROPOSAL_VECTORS);
-        let text = std::fs::read_to_string(&path).expect("the vectors file");
-        let vectors: Value = serde_json::from_str(&text).expect("json");
-        let cases = vectors["cases"].as_array().expect("cases");
-        assert!(!cases.is_empty());
-        for case in cases {
-            let output = put_to_proposal(&case["input"]).expect("to_proposal");
-            assert_eq!(output, case["expect"], "{}", case["id"]);
-            assert!(output.get("propose").is_none(), "{}", case["id"]);
-            let mut fixed = output.clone();
-            fixed["reviewers"] = json!(["ana"]);
-            fixed["expires_at_ms"] = json!(1_700_000_000_000_u64);
-            let parsed: Result<ProposeInput, _> = serde_json::from_value(fixed);
-            assert!(parsed.is_ok(), "{}: {parsed:?}", case["id"]);
+        use keeper_files_api::catalogue::{
+            delete_to_proposal, move_to_proposal, put_to_proposal, DELETE_TO_PROPOSAL_VECTORS,
+            MOVE_TO_PROPOSAL_VECTORS, PUT_TO_PROPOSAL_VECTORS,
+        };
+        type Form = fn(&Value) -> Result<Value, OpError>;
+        let forms: [(&str, Form); 3] = [
+            (PUT_TO_PROPOSAL_VECTORS, put_to_proposal),
+            (MOVE_TO_PROPOSAL_VECTORS, move_to_proposal),
+            (DELETE_TO_PROPOSAL_VECTORS, delete_to_proposal),
+        ];
+        for (file, to_proposal) in forms {
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../..")
+                .join(file);
+            let text = std::fs::read_to_string(&path).expect("the vectors file");
+            let vectors: Value = serde_json::from_str(&text).expect("json");
+            let cases = vectors["cases"].as_array().expect("cases");
+            assert!(!cases.is_empty());
+            for case in cases {
+                let output = to_proposal(&case["input"]).expect("to_proposal");
+                assert_eq!(output, case["expect"], "{file}: {}", case["id"]);
+                assert!(output.get("propose").is_none(), "{}", case["id"]);
+                let mut fixed = output.clone();
+                fixed["reviewers"] = json!(["ana"]);
+                fixed["expires_at_ms"] = json!(1_700_000_000_000_u64);
+                let parsed: Result<ProposeInput, _> = serde_json::from_value(fixed);
+                assert!(parsed.is_ok(), "{}: {parsed:?}", case["id"]);
+            }
         }
     }
 }

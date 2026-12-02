@@ -43,7 +43,7 @@ pub use module::{
 pub use schema::{enums, has_pointer, snapshot_entry};
 pub use spec::{
     CliHint, EdgeFacts, Effect, Facts, Fixed, Gate, GateFn, Kind, OperationSpec, PageSpec,
-    ProposalForm, Scope, ToProposalFn,
+    ProposalForm, Scope, ToProposalFn, WireRefuseFn,
 };
 
 /// The JSON Schema type every operation's input and output is described

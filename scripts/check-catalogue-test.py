@@ -25,6 +25,20 @@ def sha256_bytes(data):
     return hashlib.sha256(data).hexdigest()
 
 
+ADDED_PART_KEYS = (
+    "effect",
+    "proposal",
+    "wire_forbid",
+    "wire_fix",
+    "wire_gate",
+    "to_proposal",
+    "wire_refuse",
+    "vectors",
+    "input_enums",
+)
+WIRE_RULE_KEYS = ("wire_forbid", "wire_fix", "wire_gate", "to_proposal", "wire_refuse")
+
+
 def make_op(op_id, *, effect="read", vector_rel=None, vector_digest=None):
     vectors = {vector_rel: vector_digest} if vector_rel else {}
     return {
@@ -58,6 +72,7 @@ def make_op(op_id, *, effect="read", vector_rel=None, vector_digest=None):
         "wire_fix": [],
         "to_proposal": False,
         "wire_gate": bool(vector_rel),
+        "wire_refuse": False,
         "vectors": vectors,
     }
 
@@ -155,10 +170,7 @@ def main():
         write_state(ops)
         run_check(root, base_path, False, "app.beta", "added read op unclassified RED")
 
-        added_part = {
-            k: added[k]
-            for k in ("effect", "proposal", "wire_forbid", "wire_fix", "wire_gate", "to_proposal", "vectors", "input_enums")
-        }
+        added_part = {k: added[k] for k in ADDED_PART_KEYS}
         cls = (
             '[[classified]]\n'
             'id = "app.beta"\n'
@@ -176,6 +188,42 @@ def main():
         write_state(ops)
         run_check(root, base_path, False, "graph.apply", "wire_forbid unclassified RED")
 
+        # 8b. wire_refuse is a wire rule: removing or adding one without a
+        # wire_rules line fails; with the line passes; a base written before
+        # the key existed reads as no refusal.
+        refuse_ops = copy.deepcopy(base_ops)
+        refuse_ops[1]["wire_refuse"] = True
+        refuse_base = Path(temporary) / "refuse-base.json"
+        refuse_base.write_text(json.dumps({"operations": refuse_ops}), encoding="utf-8")
+        write_state(copy.deepcopy(base_ops))
+        run_check(
+            root, refuse_base, False, "graph.apply: missing classification for change='wire_rules'",
+            "wire_refuse removed unclassified RED",
+        )
+        rules = {k: base_ops[1][k] for k in WIRE_RULE_KEYS}
+        cls = (
+            '[[classified]]\n'
+            'id = "graph.apply"\n'
+            'change = "wire_rules"\n'
+            'reviewer = "alice"\n'
+            'reason = "root guard retired"\n'
+            f'sha256 = "{part_sha256(rules)}"\n'
+        )
+        write_state(copy.deepcopy(base_ops), classification=cls)
+        run_check(root, refuse_base, True, "passed (2 operations)", "wire_refuse removed classified GREEN")
+        write_state(copy.deepcopy(refuse_ops))
+        run_check(
+            root, base_path, False, "graph.apply: missing classification for change='wire_rules'",
+            "wire_refuse added unclassified RED",
+        )
+        legacy_ops = copy.deepcopy(base_ops)
+        for op in legacy_ops:
+            del op["wire_refuse"]
+        legacy_base = Path(temporary) / "legacy-base.json"
+        legacy_base.write_text(json.dumps({"operations": legacy_ops}), encoding="utf-8")
+        write_state(copy.deepcopy(base_ops))
+        run_check(root, legacy_base, True, "passed (2 operations)", "base without wire_refuse GREEN")
+
         # 9. Changing a wire_gate vectors file (and its digest) without a line fails.
         new_vec_bytes = b'{"cases": [1, 2]}\n'
         (root / vec_rel).write_bytes(new_vec_bytes)
@@ -192,10 +240,7 @@ def main():
         # With no base, every read/write op needs an 'added' classification entry.
         all_cls = []
         for op in base_ops:
-            part = {
-                k: op[k]
-                for k in ("effect", "proposal", "wire_forbid", "wire_fix", "wire_gate", "to_proposal", "vectors", "input_enums")
-            }
+            part = {k: op[k] for k in ADDED_PART_KEYS}
             all_cls.append(
                 '[[classified]]\n'
                 f'id = "{op["id"]}"\n'

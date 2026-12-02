@@ -17,7 +17,7 @@ BREAKING = ROOT / "catalogue/breaking.toml"
 CLASSIFICATION = ROOT / "catalogue/classification.toml"
 
 EFFECT_RANK = {"read": 0, "write": 1, "decide": 2, "secret": 3}
-WIRE_RULE_KEYS = ("wire_forbid", "wire_fix", "wire_gate", "to_proposal")
+WIRE_RULE_KEYS = ("wire_forbid", "wire_fix", "wire_gate", "to_proposal", "wire_refuse")
 ADDED_PART_KEYS = (
     "effect",
     "proposal",
@@ -25,9 +25,12 @@ ADDED_PART_KEYS = (
     "wire_fix",
     "wire_gate",
     "to_proposal",
+    "wire_refuse",
     "vectors",
     "input_enums",
 )
+# A base snapshot written before wire_refuse existed refused nothing.
+WIRE_RULE_DEFAULTS = {"wire_refuse": False}
 
 
 def canonical(value):
@@ -337,7 +340,9 @@ def main():
             base_op = class_base[op_id]
             if cur_op.get("effect") != base_op.get("effect"):
                 require_classification(op_id, "class", cur_op.get("effect"))
-            if any(cur_op.get(k) != base_op.get(k) for k in WIRE_RULE_KEYS):
+            if any(
+                cur_op.get(k) != base_op.get(k, WIRE_RULE_DEFAULTS.get(k)) for k in WIRE_RULE_KEYS
+            ):
                 require_classification(op_id, "wire_rules", {k: cur_op.get(k) for k in WIRE_RULE_KEYS})
             if cur_op.get("proposal") != base_op.get("proposal"):
                 require_classification(op_id, "proposal", cur_op.get("proposal"))

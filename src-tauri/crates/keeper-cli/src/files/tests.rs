@@ -348,6 +348,65 @@ fn tool_proposes_reviewer_opens_and_approves_and_missing_reviewer_is_usage_error
     assert_eq!(exit_code(&err), 2);
 }
 
+/// 116.6's `files move` and `files delete`, now generated from the
+/// catalogue: with `--propose` each is one proposal and nothing moves or
+/// goes; without it each is applied on the server, the move keeping the
+/// entry's id.
+#[test]
+fn move_and_delete_verbs_propose_with_propose_and_apply_without() {
+    let world = World::new();
+    let ed = person(&world, "ed", "ed.1", Role::Editor);
+    let _reviewer = person(&world, "r", "r.1", Role::Reviewer);
+    for name in ["m.txt", "d.txt", "m2.txt", "d2.txt"] {
+        let f = write_local(ed.dir.path(), name, name.as_bytes());
+        let path = format!("A/{name}");
+        let put = run_ok(
+            &ed.files,
+            &[
+                "put",
+                "--file",
+                f.to_str().expect("utf8"),
+                "--drive",
+                DRIVE,
+                &path,
+            ],
+        );
+        assert_eq!(put["outcome"], "accepted", "{put}");
+    }
+    let mv = |from: &'static str, to: &'static str| {
+        vec![
+            "move",
+            "--drive",
+            DRIVE,
+            from,
+            "--to-drive",
+            DRIVE,
+            "--to",
+            to,
+        ]
+    };
+    let rm = |at: &'static str| vec!["delete", "--drive", DRIVE, at];
+    for mut verb in [mv("A/m.txt", "A/n.txt"), rm("A/d.txt")] {
+        verb.extend(["--propose", "--reviewer", "r"]);
+        let answer = run_ok(&ed.files, &verb);
+        assert_eq!(answer["outcome"], "proposed", "{verb:?}: {answer}");
+    }
+    assert_eq!(world.server.proposals().len(), 2);
+    assert!(live(&world, "m.txt").is_some() && live(&world, "n.txt").is_none());
+    assert!(
+        live(&world, "d.txt").is_some(),
+        "a proposal deleted the file"
+    );
+
+    let moved_id = live(&world, "m2.txt").expect("m2.txt").id;
+    for verb in [mv("A/m2.txt", "A/n2.txt"), rm("A/d2.txt")] {
+        let answer = run_ok(&ed.files, &verb);
+        assert_eq!(answer["outcome"], "accepted", "{verb:?}: {answer}");
+    }
+    assert_eq!(live(&world, "n2.txt").expect("moved").id, moved_id);
+    assert!(live(&world, "m2.txt").is_none() && live(&world, "d2.txt").is_none());
+}
+
 /// Sends revision 2 of `proposal_id` on `base` (revision 1) from `device`,
 /// the way a proposer revises a proposal the reviewer already opened.
 fn revise(device: &Device, base: &Value) {
@@ -1383,6 +1442,130 @@ fn history_filters_by_author_under_both_spellings() {
     }
 }
 
+/// keeper-cli's list served over a real socket against the files server:
+/// the domain held by its owner `o` (the device's person, alone in the
+/// domain's directory), its write mode switchable.
+struct Socket {
+    world: Arc<World>,
+    owner: Device,
+    state: TempDir,
+    _module_dir: TempDir,
+    host: Arc<keeper_graph::wire_host::GraphWireHost>,
+    local: keeper_runtime::LocalDispatcher,
+    mode: Arc<std::sync::Mutex<keeper_runtime_api::WriteMode>>,
+    server: keeper_wire::Server,
+    client: keeper_wire_api::client::Client,
+}
+
+impl Socket {
+    async fn start() -> Self {
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::sync::Mutex;
+
+        use keeper_files::module::FilesBinding;
+        use keeper_graph::wire_host::{GraphWireHost, HeldDomain};
+        use keeper_ports::Source;
+        use keeper_runtime_api::{DomainRef, Listener, WirePolicy, WriteMode};
+        use keeper_testkit::scripted::Scripted;
+        use keeper_wire::{Hooks, Limits, Server};
+        use keeper_wire_api::client::Client;
+        use keeper_wire_api::DataLock;
+
+        let world = Arc::new(World::new());
+        world.server.set_role("o", Role::Owner);
+        let owner = person(&world, "o", "o.1", Role::Owner);
+        let state = TempDir::new().expect("state");
+        fs::set_permissions(state.path(), fs::Permissions::from_mode(0o700)).expect("0700");
+        let scripted = Arc::new(Scripted::new(Arc::clone(&owner.replica) as Arc<dyn Replica>));
+        scripted.set_granted(&[DOMAIN]);
+        let Value::Object(me) = json!({"id": "o"}) else {
+            unreachable!()
+        };
+        scripted.set_rows("SELECT id FROM actors", vec![me]);
+        let held = HeldDomain {
+            domain: DomainRef::new(SERVER_URL, DOMAIN),
+            source: Source {
+                database: DOMAIN.to_owned(),
+                replica: scripted,
+                actor: "o".to_owned(),
+                client: "o.1".to_owned(),
+            },
+        };
+        let mode = Arc::new(Mutex::new(WriteMode::Refuse));
+        let policy = {
+            let mode = Arc::clone(&mode);
+            move || WirePolicy {
+                listener: Listener::App,
+                domains: vec![DomainRef::new(SERVER_URL, DOMAIN)],
+                writes: *mode.lock().expect("mode"),
+            }
+        };
+        let host = Arc::new(GraphWireHost::new(
+            policy,
+            vec![held],
+            |_: &DomainRef| Ok(()),
+            state.path().to_path_buf(),
+            Arc::new(keeper_runtime::system_now_ms),
+        ));
+        let module_dir = TempDir::new().expect("module state");
+        let opener = {
+            let world = Arc::clone(&world);
+            let replica = Arc::clone(&owner.replica);
+            let dir = module_dir.path().to_path_buf();
+            Arc::new(move || Ok(files_over(&world, &replica, &dir))) as keeper_files::module::Opener
+        };
+        let binding = FilesBinding {
+            server: SERVER_URL.to_owned(),
+            domain: DOMAIN.to_owned(),
+            open: opener,
+        };
+        let (runtime, local) = crate::compose::build(
+            crate::graph::serve_config(state.path()),
+            Some(SERVER_URL),
+            Vec::new(),
+            Vec::new(),
+            vec![binding],
+        )
+        .expect("keeper-cli's list starts");
+        let dispatch = Arc::new(runtime.wire_dispatcher(Arc::clone(&host) as _));
+        let lock = Arc::new(DataLock::acquire(state.path(), "files test").expect("lock"));
+        let server =
+            Server::start(lock, dispatch, Limits::default(), Hooks::default()).expect("serve");
+        let client = Client::connect(state.path(), "test")
+            .await
+            .expect("connect");
+        Self {
+            world,
+            owner,
+            state,
+            _module_dir: module_dir,
+            host,
+            local,
+            mode,
+            server,
+            client,
+        }
+    }
+
+    async fn call(&self, id: &str, input: Value) -> Result<Value, keeper_wire_api::WireError> {
+        self.client.call(id, input, Default::default()).await
+    }
+
+    fn set_mode(&self, mode: keeper_runtime_api::WriteMode) {
+        *self.mode.lock().expect("mode") = mode;
+    }
+
+    /// The proposals recorded for the Settings list.
+    fn recorded(&self) -> Vec<keeper_graph::wire_host::WireProposalRecord> {
+        keeper_graph::wire_host::read_record(self.state.path())
+    }
+
+    async fn stop(self) {
+        drop(self.client);
+        self.server.stop().await;
+    }
+}
+
 /// 123.7-AC4 and AC7 (files, second half), over a real socket on
 /// keeper-cli's list against the files server: `files.put` is `REFUSED`
 /// under `refuse`; under `propose` the same put becomes one file proposal,
@@ -1393,108 +1576,43 @@ fn history_filters_by_author_under_both_spellings() {
 /// named, and approving it through the list's function applies the file.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_put_over_the_socket_under_propose_is_one_file_proposal_the_list_approves() {
-    use std::os::unix::fs::PermissionsExt as _;
-    use std::sync::Mutex;
-
-    use keeper_files::module::FilesBinding;
     use keeper_files_api::wire::Reviewers;
-    use keeper_graph::wire_host::{GraphWireHost, HeldDomain};
     use keeper_graph::wire_list::{
         decide_input, decide_operation, file_decision_vm, wire_proposals,
     };
     use keeper_graph_api::WireProposalStatus;
-    use keeper_ports::Source;
-    use keeper_runtime_api::{DomainRef, Listener, WirePolicy, WriteMode};
-    use keeper_testkit::scripted::Scripted;
-    use keeper_wire::{Hooks, Limits, Server};
-    use keeper_wire_api::client::Client;
-    use keeper_wire_api::{Code, DataLock};
+    use keeper_runtime_api::WriteMode;
+    use keeper_wire_api::Code;
 
-    let world = Arc::new(World::new());
-    world.server.set_role("o", Role::Owner);
-    let owner = person(&world, "o", "o.1", Role::Owner);
-    let state = TempDir::new().expect("state");
-    fs::set_permissions(state.path(), fs::Permissions::from_mode(0o700)).expect("0700");
-    // The device's person, alone in the domain's directory: listable.
-    let scripted = Arc::new(Scripted::new(Arc::clone(&owner.replica) as Arc<dyn Replica>));
-    scripted.set_granted(&[DOMAIN]);
-    let Value::Object(me) = json!({"id": "o"}) else {
-        unreachable!()
-    };
-    scripted.set_rows("SELECT id FROM actors", vec![me]);
-    let held = HeldDomain {
-        domain: DomainRef::new(SERVER_URL, DOMAIN),
-        source: Source {
-            database: DOMAIN.to_owned(),
-            replica: scripted,
-            actor: "o".to_owned(),
-            client: "o.1".to_owned(),
-        },
-    };
-    let mode = Arc::new(Mutex::new(WriteMode::Refuse));
-    let policy = {
-        let mode = Arc::clone(&mode);
-        move || WirePolicy {
-            listener: Listener::App,
-            domains: vec![DomainRef::new(SERVER_URL, DOMAIN)],
-            writes: *mode.lock().expect("mode"),
-        }
-    };
-    let host = Arc::new(GraphWireHost::new(
-        policy,
-        vec![held],
-        |_: &DomainRef| Ok(()),
-        state.path().to_path_buf(),
-        Arc::new(keeper_runtime::system_now_ms),
-    ));
-    let module_dir = TempDir::new().expect("module state");
-    let opener = {
-        let world = Arc::clone(&world);
-        let replica = Arc::clone(&owner.replica);
-        let dir = module_dir.path().to_path_buf();
-        Arc::new(move || Ok(files_over(&world, &replica, &dir))) as keeper_files::module::Opener
-    };
-    let binding = FilesBinding {
-        server: SERVER_URL.to_owned(),
-        domain: DOMAIN.to_owned(),
-        open: opener,
-    };
-    let (runtime, local) = crate::compose::build(
-        crate::graph::serve_config(state.path()),
-        Some(SERVER_URL),
-        Vec::new(),
-        Vec::new(),
-        vec![binding],
-    )
-    .expect("keeper-cli's list starts");
-    let dispatch = Arc::new(runtime.wire_dispatcher(Arc::clone(&host) as _));
-    let lock = Arc::new(DataLock::acquire(state.path(), "files test").expect("lock"));
-    let server = Server::start(lock, dispatch, Limits::default(), Hooks::default()).expect("serve");
-    let client = Client::connect(state.path(), "test")
-        .await
-        .expect("connect");
-    let call = |id: &'static str, input: Value| {
-        let client = &client;
-        async move { client.call(id, input, Default::default()).await }
-    };
+    let socket = Socket::start().await;
+    let world = &socket.world;
     let target = json!({"server": SERVER_URL, "domain": DOMAIN});
     // "proposed over the socket\n", base64.
     let put = json!({"target": target, "content": "cHJvcG9zZWQgb3ZlciB0aGUgc29ja2V0Cg==",
                      "drive": DRIVE, "path": "A/w.txt"});
 
-    let refused = call("files.put", put.clone()).await.expect_err("refused");
+    let refused = socket
+        .call("files.put", put.clone())
+        .await
+        .expect_err("refused");
     assert_eq!(refused.code, Code::Refused, "{refused:?}");
-    let unknown = call("nope.nothing", json!({})).await.expect_err("unknown");
+    let unknown = socket
+        .call("nope.nothing", json!({}))
+        .await
+        .expect_err("unknown");
     for id in ["files.decide", "files.acknowledge", "files.reverse"] {
-        let absent = call(id, json!({"target": target})).await.expect_err(id);
+        let absent = socket
+            .call(id, json!({"target": target}))
+            .await
+            .expect_err(id);
         assert_eq!(absent, unknown, "{id} is reachable over the wire");
     }
 
-    *mode.lock().expect("mode") = WriteMode::Propose;
+    socket.set_mode(WriteMode::Propose);
     let before = keeper_runtime::system_now_ms();
-    let proposed = call("files.put", put).await.expect("proposed");
+    let proposed = socket.call("files.put", put).await.expect("proposed");
     assert_eq!(proposed["outcome"], "proposed", "{proposed}");
-    assert!(!has_entry(&world, "w.txt"), "a proposal applied the file");
+    assert!(!has_entry(world, "w.txt"), "a proposal applied the file");
     let id = proposed["proposal_id"].as_str().expect("proposal_id");
     let rows: Vec<_> = world
         .server
@@ -1511,13 +1629,13 @@ async fn a_put_over_the_socket_under_propose_is_one_file_proposal_the_list_appro
         "{expires}"
     );
     // Recorded as a file proposal, its size counted against the caps.
-    let record = keeper_graph::wire_host::read_record(state.path());
+    let record = socket.recorded();
     assert_eq!(record.len(), 1, "{record:?}");
     assert_eq!(record[0].module.as_deref(), Some("files"));
     assert!(record[0].bytes >= 36, "{record:?}");
 
-    owner.replica.pull();
-    let list = wire_proposals(&host, keeper_runtime::system_now_ms());
+    socket.owner.replica.pull();
+    let list = wire_proposals(&socket.host, keeper_runtime::system_now_ms());
     assert_eq!(list.entries.len(), 1, "{list:?}");
     let entry = &list.entries[0];
     assert_eq!(entry.module, "files");
@@ -1535,11 +1653,437 @@ async fn a_put_over_the_socket_under_propose_is_one_file_proposal_the_list_appro
 
     assert_eq!(decide_operation(entry), "files.decide");
     let input = decide_input(entry, true).expect("approvable");
-    let decided = local.call(decide_operation(entry), input).await;
+    let decided = socket.local.call(decide_operation(entry), input).await;
     let vm = file_decision_vm(&decided);
     assert!(vm.ok, "{decided:?}");
-    assert!(has_entry(&world, "w.txt"), "approved, the file is there");
+    assert!(has_entry(world, "w.txt"), "approved, the file is there");
 
-    drop(client);
-    server.stop().await;
+    socket.stop().await;
+}
+
+/// The live entry named `name`, if any.
+fn live(world: &World, name: &str) -> Option<keeper_files_api::rows::Entry> {
+    world
+        .server
+        .entries()
+        .into_iter()
+        .find(|e| e.name == name && e.lifecycle == keeper_files_api::rows::Lifecycle::Live)
+}
+
+/// Owner 2026-12-01 ("3. yes"): `files.move` and `files.delete` over a real
+/// socket on keeper-cli's list, in each write mode. Under `refuse` both are
+/// `REFUSED` and nothing changes. Under `propose` each becomes one file
+/// proposal (addressed to the device's person for a week, recorded,
+/// nothing applied) whose Settings row shows the whole change — a move's
+/// place before and after, a delete's place and the content it removes —
+/// and approving it there applies it. Under `apply` each is applied on the
+/// server (the move is the contract's `files.move`: the entry keeps its id
+/// and content). In every mode a wire caller may not say whether, nor to
+/// whom, it proposes, nor name a device path.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_move_and_a_delete_over_the_socket_follow_each_write_mode() {
+    use keeper_files_api::wire::Reviewers;
+    use keeper_graph::wire_list::{decide_input, decide_operation, wire_proposals};
+    use keeper_graph_api::{WireProposalStatus, WireValueVm};
+    use keeper_runtime_api::WriteMode;
+    use keeper_wire_api::Code;
+
+    let socket = Socket::start().await;
+    let world = &socket.world;
+    let root = world
+        .server
+        .entries()
+        .into_iter()
+        .find(|e| e.name == DRIVE)
+        .expect("the drive's root")
+        .id;
+    world.server.mkdir("o", &root, "B");
+    let moved_cid = world.store.seed(b"moved\n");
+    let moved_id = world
+        .server
+        .create_file("o", &world.folder_a, "m.txt", &moved_cid, 6);
+    let gone_cid = world.store.seed(b"gone\n");
+    world
+        .server
+        .create_file("o", &world.folder_a, "d.txt", &gone_cid, 5);
+    socket.owner.replica.pull();
+    let target = json!({"server": SERVER_URL, "domain": DOMAIN});
+    let mv = json!({"target": target, "drive": DRIVE, "path": "A/m.txt",
+                    "to_drive": DRIVE, "to": "B/n.txt"});
+    let rm = json!({"target": target, "drive": DRIVE, "path": "A/d.txt"});
+
+    // refuse: nothing changes.
+    for (id, input) in [("files.move", &mv), ("files.delete", &rm)] {
+        let refused = socket.call(id, input.clone()).await.expect_err("refused");
+        assert_eq!(refused.code, Code::Refused, "{id}: {refused:?}");
+    }
+    // In every mode: the wire rule's fields, and no device path.
+    for mode in [WriteMode::Propose, WriteMode::Apply] {
+        socket.set_mode(mode);
+        for (id, input) in [("files.move", &mv), ("files.delete", &rm)] {
+            for (field, value) in [
+                ("propose", json!(false)),
+                ("reviewers", json!(["o"])),
+                ("reviewers_role", json!(true)),
+                ("expires_at_ms", json!(1)),
+                ("change_set", json!("01JF0000000000000000000008")),
+            ] {
+                let mut asked = input.clone();
+                asked[field] = value;
+                let refused = socket.call(id, asked).await.expect_err(field);
+                assert_eq!(refused.code, Code::InvalidArgument, "{id} {field}");
+                assert_eq!(
+                    refused.field.as_deref(),
+                    Some(format!("/{field}").as_str()),
+                    "{id}: {refused:?}"
+                );
+            }
+            let mut device = input.clone();
+            device["file"] = json!("/etc/passwd");
+            let refused = socket.call(id, device).await.expect_err("file");
+            assert_eq!(refused.code, Code::InvalidArgument, "{id}: {refused:?}");
+        }
+    }
+    assert!(socket.recorded().is_empty(), "nothing was proposed");
+    assert!(live(world, "m.txt").is_some() && live(world, "d.txt").is_some());
+
+    // propose: one file proposal each, nothing applied.
+    socket.set_mode(WriteMode::Propose);
+    let before = keeper_runtime::system_now_ms();
+    let week = i64::try_from(keeper_files_api::catalogue::WIRE_PROPOSAL_TTL_MS).expect("ms");
+    let mut ids = Vec::new();
+    for (id, input) in [("files.move", &mv), ("files.delete", &rm)] {
+        let proposed = socket.call(id, input.clone()).await.expect("proposed");
+        assert_eq!(proposed["outcome"], "proposed", "{id}: {proposed}");
+        let pid = proposed["proposal_id"].as_str().expect("id").to_owned();
+        let row = world
+            .server
+            .proposals()
+            .into_iter()
+            .find(|p| p.proposal_id == pid)
+            .expect("the proposal");
+        assert_eq!(row.reviewers, Reviewers::Actors(vec!["o".to_owned()]));
+        let expires = row.expires_at_ms.expect("expires");
+        assert!(expires >= i64::try_from(before).expect("ms") + week, "{id}");
+        ids.push(pid);
+    }
+    assert!(live(world, "m.txt").is_some(), "a proposal moved the file");
+    assert!(live(world, "n.txt").is_none(), "a proposal moved the file");
+    assert!(
+        live(world, "d.txt").is_some(),
+        "a proposal deleted the file"
+    );
+    let record = socket.recorded();
+    assert_eq!(record.len(), 2, "{record:?}");
+    assert!(record.iter().all(|r| r.module.as_deref() == Some("files")));
+
+    // The Settings list shows each whole change.
+    socket.owner.replica.pull();
+    let list = wire_proposals(&socket.host, keeper_runtime::system_now_ms());
+    assert_eq!(list.entries.len(), 2, "{list:?}");
+    let row = |pid: &str| {
+        list.entries
+            .iter()
+            .find(|e| e.proposal_id == pid)
+            .expect("listed")
+    };
+    let text = |s: &str| Value::from(s).to_string();
+    let moving = row(&ids[0]);
+    assert_eq!(moving.module, "files");
+    assert_eq!(moving.status, WireProposalStatus::Open);
+    assert!(moving.approvable, "{moving:?}");
+    assert_eq!(moving.operations[0].kind, "move");
+    assert_eq!(
+        moving.operations[0].names[0].title.as_deref(),
+        Some("m.txt")
+    );
+    assert!(
+        moving.operations[0].values.contains(&WireValueVm {
+            field: "path".to_owned(),
+            old: Some(text("notes/A/m.txt")),
+            new: text("notes/B/n.txt"),
+        }),
+        "{moving:?}"
+    );
+    let deleting = row(&ids[1]);
+    assert!(deleting.approvable, "{deleting:?}");
+    assert_eq!(deleting.operations[0].kind, "delete");
+    let values = &deleting.operations[0].values;
+    assert!(
+        values.contains(&WireValueVm {
+            field: "path".to_owned(),
+            old: None,
+            new: text("notes/A/d.txt"),
+        }) && values.contains(&WireValueVm {
+            field: "content_id".to_owned(),
+            old: None,
+            new: text(&gone_cid),
+        }),
+        "{deleting:?}"
+    );
+    // Approved there, each applies.
+    for entry in [moving, deleting] {
+        let input = decide_input(entry, true).expect("approvable");
+        let decided = socket.local.call(decide_operation(entry), input).await;
+        assert!(decided.is_ok(), "{decided:?}");
+    }
+    let moved = live(world, "n.txt").expect("moved on approval");
+    assert_eq!(moved.id, moved_id);
+    assert!(live(world, "m.txt").is_none() && live(world, "d.txt").is_none());
+
+    // apply: applied on the server; the move keeps the entry and its bytes.
+    socket.set_mode(WriteMode::Apply);
+    socket.owner.replica.pull();
+    let back = json!({"target": target, "drive": DRIVE, "path": "B/n.txt",
+                      "to_drive": DRIVE, "to": "A/back.txt"});
+    let applied = socket.call("files.move", back).await.expect("applied");
+    assert_eq!(applied["outcome"], "accepted", "{applied}");
+    let back = live(world, "back.txt").expect("moved back");
+    assert_eq!(back.id, moved_id);
+    assert_eq!(back.content_id.as_deref(), Some(moved_cid.as_str()));
+    assert_eq!(back.parent_id, world.folder_a);
+    socket.owner.replica.pull();
+    let rm = json!({"target": target, "drive": DRIVE, "path": "A/back.txt"});
+    let applied = socket.call("files.delete", rm).await.expect("applied");
+    assert_eq!(applied["outcome"], "accepted", "{applied}");
+    assert!(live(world, "back.txt").is_none(), "deleted");
+    assert_eq!(socket.recorded().len(), 2, "apply proposes nothing");
+
+    socket.stop().await;
+}
+
+/// A wire caller's paths are drive-relative and read through keeper-paths
+/// (123.7 SECURITY): a move from or to, or a delete of, a path that climbs
+/// out of its drive or names the device's root is refused before anything
+/// is sent, in `apply` as in `propose`. One socket per path: three writes
+/// stay under the wire's burst limit (DR-11), which refused paths count
+/// against as every write reaching a handler does.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wire_move_or_delete_outside_its_drive_is_refused() {
+    use keeper_runtime_api::WriteMode;
+    use keeper_wire_api::Code;
+
+    for mode in [WriteMode::Propose, WriteMode::Apply] {
+        for bad in ["../A/s.txt", "/etc/passwd", "A/../../s.txt", "A/./s.txt"] {
+            let socket = Socket::start().await;
+            let world = &socket.world;
+            let cid = world.store.seed(b"stays\n");
+            world
+                .server
+                .create_file("o", &world.folder_a, "s.txt", &cid, 6);
+            socket.owner.replica.pull();
+            socket.set_mode(mode);
+            let target = json!({"server": SERVER_URL, "domain": DOMAIN});
+            let commands = world.server.commands();
+            let cases = [
+                (
+                    "files.delete",
+                    json!({"target": target, "drive": DRIVE, "path": bad}),
+                ),
+                (
+                    "files.move",
+                    json!({"target": target, "drive": DRIVE, "path": bad,
+                           "to_drive": DRIVE, "to": "A/t.txt"}),
+                ),
+                (
+                    "files.move",
+                    json!({"target": target, "drive": DRIVE, "path": "A/s.txt",
+                           "to_drive": DRIVE, "to": bad}),
+                ),
+            ];
+            for (id, input) in cases {
+                let refused = socket.call(id, input.clone()).await.expect_err(bad);
+                assert_eq!(refused.code, Code::InvalidArgument, "{id} {input}");
+                assert_eq!(
+                    refused.field.as_deref(),
+                    Some("/path_refused"),
+                    "{id} {input}: {refused:?}"
+                );
+            }
+            assert_eq!(world.server.commands(), commands, "{bad}: nothing sent");
+            assert!(socket.recorded().is_empty(), "{bad}: nothing proposed");
+            assert!(live(world, "s.txt").is_some(), "{bad}");
+            socket.stop().await;
+        }
+    }
+}
+
+/// A socket tool never moves or deletes a drive (123.7 review, note 1): a
+/// wire `files.delete`, `files.move` or proposed move or delete naming a
+/// drive's root by path (no path, or an empty one) is `INVALID_ARGUMENT`
+/// `path_refused` in every write mode, before the mode is read; named by
+/// its entry id it is refused the same way once the replica is read (under
+/// `refuse`, as every write is). Nothing is sent, nothing proposed, and the
+/// root stays.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wire_move_or_delete_of_a_drive_root_is_refused_in_every_mode() {
+    use keeper_runtime_api::WriteMode;
+    use keeper_wire_api::Code;
+
+    for mode in [WriteMode::Refuse, WriteMode::Propose, WriteMode::Apply] {
+        let socket = Socket::start().await;
+        let world = &socket.world;
+        let root = world
+            .server
+            .entries()
+            .into_iter()
+            .find(|e| e.name == DRIVE)
+            .expect("the drive's root")
+            .id;
+        socket.owner.replica.pull();
+        socket.set_mode(mode);
+        let target = json!({"server": SERVER_URL, "domain": DOMAIN});
+        let commands = world.server.commands();
+        let by_path = [
+            ("files.delete", json!({"target": target, "drive": DRIVE})),
+            (
+                "files.delete",
+                json!({"target": target, "drive": DRIVE, "path": ""}),
+            ),
+            (
+                "files.move",
+                json!({"target": target, "drive": DRIVE, "to_drive": DRIVE, "to": "A/r"}),
+            ),
+            (
+                "files.move",
+                json!({"target": target, "drive": DRIVE, "path": "",
+                       "to_drive": DRIVE, "to": "A/r"}),
+            ),
+            (
+                "files.propose",
+                json!({"target": target, "drive": DRIVE, "delete": true}),
+            ),
+            (
+                "files.propose",
+                json!({"target": target, "drive": DRIVE, "path": "",
+                       "to_drive": DRIVE, "to": "A/r"}),
+            ),
+        ];
+        for (id, input) in by_path {
+            let refused = socket.call(id, input.clone()).await.expect_err("root");
+            assert_eq!(refused.code, Code::InvalidArgument, "{mode:?} {id} {input}");
+            assert_eq!(
+                refused.field.as_deref(),
+                Some("/path_refused"),
+                "{mode:?} {id} {input}: {refused:?}"
+            );
+        }
+        let by_entry = [
+            ("files.delete", json!({"target": target, "entry": root})),
+            (
+                "files.move",
+                json!({"target": target, "entry": root, "to_drive": DRIVE, "to": "A/r"}),
+            ),
+            (
+                "files.propose",
+                json!({"target": target, "entry": root, "delete": true}),
+            ),
+        ];
+        for (id, input) in by_entry {
+            let refused = socket.call(id, input.clone()).await.expect_err("root");
+            if mode == WriteMode::Refuse {
+                assert_eq!(refused.code, Code::Refused, "{id} {input}");
+            } else {
+                assert_eq!(refused.code, Code::InvalidArgument, "{mode:?} {id} {input}");
+                assert_eq!(
+                    refused.field.as_deref(),
+                    Some("/path_refused"),
+                    "{mode:?} {id} {input}: {refused:?}"
+                );
+            }
+        }
+        assert_eq!(world.server.commands(), commands, "{mode:?}: nothing sent");
+        assert!(socket.recorded().is_empty(), "{mode:?}: nothing proposed");
+        assert!(
+            world
+                .server
+                .entries()
+                .iter()
+                .any(|e| e.id == root && e.lifecycle == keeper_files_api::rows::Lifecycle::Live),
+            "{mode:?}: the drive stays"
+        );
+        socket.stop().await;
+    }
+}
+
+/// The Settings row of a proposed delete shows what the proposal recorded
+/// (123.7 review, note 2): the revision it deletes, and that revision's
+/// content while the file is still at it. Once the file changed after the
+/// proposal, the row says so, shows no content the proposal never saw, and
+/// offers no approve (keeper-hq's revision check would refuse it).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_delete_row_shows_the_proposed_revision_and_says_when_the_file_changed() {
+    use keeper_graph::wire_list::wire_proposals;
+    use keeper_runtime_api::WriteMode;
+
+    let socket = Socket::start().await;
+    let world = &socket.world;
+    let before_cid = world.store.seed(b"before\n");
+    let id = world
+        .server
+        .create_file("o", &world.folder_a, "d.txt", &before_cid, 7);
+    socket.owner.replica.pull();
+    socket.set_mode(WriteMode::Propose);
+    let target = json!({"server": SERVER_URL, "domain": DOMAIN});
+    let proposed = socket
+        .call(
+            "files.delete",
+            json!({"target": target, "drive": DRIVE, "path": "A/d.txt"}),
+        )
+        .await
+        .expect("proposed");
+    let pid = proposed["proposal_id"].as_str().expect("id").to_owned();
+    let revision = world.server.entry(&id).expect("d.txt").revision;
+    let row = || {
+        socket.owner.replica.pull();
+        wire_proposals(&socket.host, keeper_runtime::system_now_ms())
+            .entries
+            .into_iter()
+            .find(|e| e.proposal_id == pid)
+            .expect("listed")
+    };
+    let field = |entry: &keeper_graph_api::WireProposalVm, name: &str| {
+        entry.operations[0]
+            .values
+            .iter()
+            .find(|v| v.field == name)
+            .map(|v| v.new.clone())
+    };
+    let text = |s: &str| Value::from(s).to_string();
+
+    let open = row();
+    assert!(!open.operations[0].changed_since_proposed, "{open:?}");
+    assert!(open.approvable, "{open:?}");
+    assert_eq!(field(&open, "revision"), Some(text(&revision)));
+    assert_eq!(field(&open, "content_id"), Some(text(&before_cid)));
+
+    // The file changes after the proposal.
+    let after_cid = world.store.seed(b"after, changed\n");
+    world.server.add_object(&after_cid);
+    let owner = Caller::Person {
+        actor_id: "o".to_owned(),
+        role: Role::Owner,
+        domain_person: false,
+    };
+    world
+        .server
+        .apply(
+            &owner,
+            "o.1",
+            "files.put",
+            json!({"version": 1, "request_id": "01JF0000000000000000000009",
+                   "context_id": null, "payload": {"operation": {
+                       "op": "replace", "id": id, "expected_revision": revision,
+                       "content_id": after_cid, "size": 15}}}),
+        )
+        .expect("replaced");
+    assert_ne!(world.server.entry(&id).expect("d.txt").revision, revision);
+
+    let changed = row();
+    assert!(changed.operations[0].changed_since_proposed, "{changed:?}");
+    assert!(!changed.approvable, "{changed:?}");
+    assert_eq!(field(&changed, "revision"), Some(text(&revision)));
+    assert_eq!(field(&changed, "content_id"), None, "{changed:?}");
+
+    socket.stop().await;
 }

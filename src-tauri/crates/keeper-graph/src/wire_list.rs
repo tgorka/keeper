@@ -259,26 +259,77 @@ fn entry_name(source: &Source, id: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// One entry's row as the replica knows it.
+fn entry_row(source: &Source, id: &str) -> Option<serde_json::Map<String, Value>> {
+    source
+        .replica
+        .query(
+            "SELECT name, parent_id, content_id, revision FROM files_entries WHERE id = ?1",
+            &[Value::String(id.to_owned())],
+        )
+        .ok()?
+        .into_iter()
+        .next()
+}
+
+/// The deepest folder chain a path is walked through.
+const PATH_DEPTH_MAX: usize = 256;
+
+/// An entry's place as the replica knows it: its drive's name, then each
+/// folder's and its own, joined by `/` (a drive's root is the row that is
+/// its own parent).
+fn entry_path(source: &Source, id: &str) -> Option<String> {
+    let mut names = Vec::new();
+    let mut current = id.to_owned();
+    for _ in 0..PATH_DEPTH_MAX {
+        let row = entry_row(source, &current)?;
+        names.push(row.get("name")?.as_str()?.to_owned());
+        let parent = row.get("parent_id")?.as_str()?;
+        if parent == current {
+            names.reverse();
+            return Some(names.join("/"));
+        }
+        parent.clone_into(&mut current);
+    }
+    None
+}
+
+/// A value of the change, as JSON text.
+fn text_value(field: &str, old: Option<&str>, new: &str) -> WireValueVm {
+    WireValueVm {
+        field: field.to_owned(),
+        old: old.map(|old| Value::from(old).to_string()),
+        new: Value::from(new).to_string(),
+    }
+}
+
 /// One operation of a file change: the entry it names (titled by the name
-/// it gives, else by its name here) and the folder it goes in, and the
-/// values it sets, each as JSON text. Whether every name resolved.
+/// it gives, else by its name here; a moved entry by its name here) and the
+/// folder it goes in, and the values it sets, each as JSON text. A move
+/// shows its whole place before and after (`path`), a delete the place, the
+/// revision the proposal recorded and, while the file is still at it, that
+/// revision's content (`path`, `revision`, `content_id`). Whether every
+/// name resolved and the file is still at the revision proposed.
 fn file_operation(op: &Value, source: &Source) -> (WireOperationVm, bool) {
     let kind = op.get("op").and_then(Value::as_str).unwrap_or("unknown");
     let mut resolved = true;
     let mut names = Vec::new();
-    if let Some(id) = op.get("id").and_then(Value::as_str) {
-        let title = op
-            .get("name")
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-            .or_else(|| entry_name(source, id));
+    let id = op.get("id").and_then(Value::as_str);
+    if let Some(id) = id {
+        let given = op.get("name").and_then(Value::as_str).map(str::to_owned);
+        let title = if kind == "move" {
+            entry_name(source, id)
+        } else {
+            given.or_else(|| entry_name(source, id))
+        };
         resolved &= title.is_some();
         names.push(WireNameVm {
             id: id.to_owned(),
             title,
         });
     }
-    if let Some(parent) = op.get("parent_id").and_then(Value::as_str) {
+    let parent = op.get("parent_id").and_then(Value::as_str);
+    if let Some(parent) = parent {
         let title = entry_name(source, parent);
         resolved &= title.is_some();
         names.push(WireNameVm {
@@ -286,7 +337,7 @@ fn file_operation(op: &Value, source: &Source) -> (WireOperationVm, bool) {
             title,
         });
     }
-    let values = ["name", "content_id", "size"]
+    let mut values: Vec<WireValueVm> = ["name", "content_id", "size"]
         .iter()
         .filter_map(|field| {
             let new = op.get(*field).filter(|v| !v.is_null())?;
@@ -297,11 +348,61 @@ fn file_operation(op: &Value, source: &Source) -> (WireOperationVm, bool) {
             })
         })
         .collect();
+    let mut changed = false;
+    match (kind, id) {
+        ("move", Some(id)) => {
+            let from = entry_path(source, id);
+            let to = parent
+                .and_then(|parent| entry_path(source, parent))
+                .zip(op.get("name").and_then(Value::as_str))
+                .map(|(folder, name)| format!("{folder}/{name}"));
+            resolved &= from.is_some() && to.is_some();
+            if let (Some(from), Some(to)) = (from, to) {
+                values.push(text_value("path", Some(&from), &to));
+            }
+        }
+        ("delete", Some(id)) => {
+            let path = entry_path(source, id);
+            resolved &= path.is_some();
+            if let Some(path) = path {
+                values.push(text_value("path", None, &path));
+            }
+            // What the proposal recorded is the revision it deletes. The
+            // content shown is that revision's, read here only while the
+            // entry is still at it; otherwise the file changed since it was
+            // proposed, and keeper-hq's revision check would refuse it.
+            let proposed = op.get("expected_revision").and_then(Value::as_str);
+            let row = entry_row(source, id);
+            let now = row
+                .as_ref()
+                .and_then(|row| row.get("revision"))
+                .and_then(|v| {
+                    v.as_str()
+                        .map(str::to_owned)
+                        .or_else(|| whole(Some(v)).map(|n| n.to_string()))
+                });
+            if let Some(proposed) = proposed {
+                values.push(text_value("revision", None, proposed));
+            }
+            changed = proposed.is_none() || now.as_deref() != proposed;
+            resolved &= !changed;
+            let content = row.filter(|_| !changed).and_then(|row| {
+                row.get("content_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            });
+            if let Some(content) = content {
+                values.push(text_value("content_id", None, &content));
+            }
+        }
+        _ => {}
+    }
     (
         WireOperationVm {
             kind: kind.to_owned(),
             names,
             values,
+            changed_since_proposed: changed,
         },
         resolved,
     )
@@ -492,6 +593,7 @@ fn render_operation(
                 kind: "unknown".to_owned(),
                 names: Vec::new(),
                 values: Vec::new(),
+                changed_since_proposed: false,
             },
             true,
         );
@@ -507,6 +609,7 @@ fn render_operation(
             kind: kind.to_owned(),
             names,
             values,
+            changed_since_proposed: false,
         },
         all_resolved,
     )

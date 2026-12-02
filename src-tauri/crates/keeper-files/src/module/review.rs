@@ -6,8 +6,8 @@
 //! its structured fields in the error's data.
 
 use keeper_files_api::catalogue::{
-    AcknowledgeInput, DecideInput, EventInput, HistoryInput, ProposalInput, ProposalsInput,
-    ProposeInput, UnreviewedInput,
+    AcknowledgeInput, DecideInput, DeleteInput, EventInput, HistoryInput, MoveInput, ProposalInput,
+    ProposalsInput, ProposeInput, UnreviewedInput,
 };
 use keeper_files_api::history::{HistoryFilter, HistoryParams};
 use keeper_files_api::review::PAGE_MAX;
@@ -17,7 +17,7 @@ use keeper_runtime_api::{ErrorCode, OpError};
 use serde_json::{json, Value};
 
 use super::{op_error, proposed_answer, reviewers, source_of, target, usage};
-use crate::{Change, Committed, Files};
+use crate::{Change, Committed, Files, Target};
 
 fn not_found(detail: &str) -> OpError {
     OpError::new(ErrorCode::NotFound, "not_found", detail)
@@ -51,7 +51,9 @@ fn parse_origin(value: &str) -> Result<OriginClass, OpError> {
     }
 }
 
-/// `files.propose`: a put proposed, as `put --propose` proposes it.
+/// `files.propose`: a change proposed, as `put --propose`, `move --propose`
+/// and `delete --propose` propose it: a put (`file` or `content`), a move
+/// (`to_drive` and `to`) or a delete (`delete`), exactly one.
 ///
 /// # Errors
 /// A usage error, or the proposal fails.
@@ -61,17 +63,126 @@ pub fn propose(files: &Files, input: &ProposeInput) -> Result<Value, OpError> {
         input.entry.as_ref(),
         input.path.as_ref(),
     )?;
-    let file = source_of(files, input.file.as_ref(), input.content.as_ref())?;
+    let bytes = input.file.is_some() || input.content.is_some();
+    let moved = input.to_drive.is_some() || input.to.is_some();
+    let change =
+        match (bytes, moved, input.delete) {
+            // A put, or nothing named: the put's own usage error says what.
+            (_, false, false) => Change::Put {
+                file: source_of(files, input.file.as_ref(), input.content.as_ref())?,
+                target: at,
+            },
+            (false, true, false) => {
+                let (Some(drive), Some(path)) = (&input.to_drive, &input.to) else {
+                    return Err(usage("a move names its destination: --to-drive and --to"));
+                };
+                Change::Move {
+                    target: at,
+                    to: Target::Path {
+                        drive: drive.clone(),
+                        path: path.clone(),
+                    },
+                }
+            }
+            (false, false, true) => Change::Delete { target: at },
+            _ => return Err(usage(
+                "a proposal is one change: a put (--file or --content), a move (--to-drive and \
+                 --to) or --delete",
+            )),
+        };
     let reviewers = reviewers(input.reviewers_role, &input.reviewers)?;
     let proposed = files
         .propose(
-            &Change::Put { file, target: at },
+            &change,
             &reviewers,
             input.expires_at_ms,
             input.change_set.as_deref(),
         )
         .map_err(|e| op_error(&e))?;
     Ok(proposed_answer(&proposed))
+}
+
+/// What a direct or proposed move or delete carries beside its change.
+struct Asked<'a> {
+    propose: bool,
+    reviewers_role: bool,
+    reviewers: &'a [String],
+    expires_at_ms: Option<i64>,
+    change_set: Option<&'a str>,
+}
+
+/// `change` applied through the contract's own command (`files.move`,
+/// `files.delete`), or proposed.
+fn change_or_propose(files: &Files, change: &Change, asked: &Asked<'_>) -> Result<Value, OpError> {
+    if asked.propose {
+        let reviewers = reviewers(asked.reviewers_role, asked.reviewers)?;
+        let proposed = files
+            .propose(change, &reviewers, asked.expires_at_ms, asked.change_set)
+            .map_err(|e| op_error(&e))?;
+        return Ok(proposed_answer(&proposed));
+    }
+    let committed = files
+        .change_now(change, asked.change_set)
+        .map_err(|e| op_error(&e))?;
+    Ok(committed_answer(&committed))
+}
+
+/// `files.move`: a server-side move or rename (the contract's `files.move`:
+/// no bytes are sent), or its proposal. The destination is a drive-relative
+/// path, read through `keeper-paths` as every path of a drive is.
+///
+/// # Errors
+/// A usage error, a path refused, or the move fails.
+pub fn move_entry(files: &Files, input: &MoveInput) -> Result<Value, OpError> {
+    let at = target(
+        input.drive.as_ref(),
+        input.entry.as_ref(),
+        input.path.as_ref(),
+    )?;
+    let change = Change::Move {
+        target: at,
+        to: Target::Path {
+            drive: input.to_drive.clone(),
+            path: input.to.clone(),
+        },
+    };
+    change_or_propose(
+        files,
+        &change,
+        &Asked {
+            propose: input.propose,
+            reviewers_role: input.reviewers_role,
+            reviewers: &input.reviewers,
+            expires_at_ms: input.expires_at_ms,
+            change_set: input.change_set.as_deref(),
+        },
+    )
+}
+
+/// `files.delete`: the contract's `files.delete` (the one-operation form of
+/// the `files.change` write-back sends for a file gone from a drive's
+/// folder), or its proposal. Every device's folder follows it as a delete
+/// made elsewhere (119.2, 119.3): a file changed there stays.
+///
+/// # Errors
+/// A usage error, a path refused, or the delete fails.
+pub fn delete_entry(files: &Files, input: &DeleteInput) -> Result<Value, OpError> {
+    let at = target(
+        input.drive.as_ref(),
+        input.entry.as_ref(),
+        input.path.as_ref(),
+    )?;
+    change_or_propose(
+        files,
+        &Change::Delete { target: at },
+        &Asked {
+            propose: input.propose,
+            reviewers_role: input.reviewers_role,
+            reviewers: &input.reviewers,
+            expires_at_ms: input.expires_at_ms,
+            change_set: input.change_set.as_deref(),
+        },
+    )
 }
 
 /// `files.proposals`.

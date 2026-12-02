@@ -1005,7 +1005,7 @@ async fn search_finds_the_files_module() {
     let door = McpDoor::start(serve.path(), Mode::Discover).await;
     let page = structured(
         &door
-            .call("search_operations", json!({"query": "files"}))
+            .call("search_operations", json!({"query": "files", "limit": 20}))
             .await,
     );
     let found: Vec<(&str, &str)> = page["operations"]
@@ -1019,6 +1019,8 @@ async fn search_finds_the_files_module() {
         ("files.ls", "read"),
         ("files.get", "read"),
         ("files.put", "write"),
+        ("files.move", "write"),
+        ("files.delete", "write"),
     ] {
         assert!(found.contains(&expected), "{expected:?} not in {found:?}");
     }

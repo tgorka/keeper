@@ -12,18 +12,17 @@
 //! reported as `flush_error` without failing the verb.
 //!
 //! Since story 123.7 the verbs on the files module's catalogue (`drives`,
-//! `ls`, `get`, `put`, `propose`, `history`, `proposals`, `proposal`,
-//! `unreviewed`, `preview-reversal`, `decide`, `acknowledge`, `reverse`)
-//! are generated from it ([`crate::grammar`]) with 116.4's and 116.6's
-//! names and arguments: `--state --url --database --actor --client
+//! `ls`, `get`, `put`, `move`, `delete`, `propose`, `history`, `proposals`,
+//! `proposal`, `unreviewed`, `preview-reversal`, `decide`, `acknowledge`,
+//! `reverse`) are generated from it ([`crate::grammar`]) with 116.4's and
+//! 116.6's names and arguments: `--state --url --database --actor --client
 //! [--token-env] [--wait-ms]` before or after the verb (`--actor` before
 //! it: `history`'s author filter is `--author`, and `--actor` after the verb
 //! as 116.6 spelt it). This file is the composition root's part in-process
 //! (SR-5): it opens the domain, settles it, hands it to the module and
 //! prints its answer as the hand-written verbs did. The verbs not on the
-//! catalogue yet ([`Command`]: `move`, `delete` and 119.1's folder verbs)
-//! are parsed under the same `files` word, with the same arguments, and
-//! answered here.
+//! catalogue yet ([`Command`]: 119.1's folder verbs) are parsed under the
+//! same `files` word, with the same arguments, and answered here.
 //!
 //! The replica, the cache (`cache/`), the upload plans (`plans/`) and the
 //! queue (`files-queue.json`) live under `--state`; the bearer token is read
@@ -33,7 +32,6 @@
 //! storage, offline, unanswered) · `2` the invocation is wrong or the server
 //! refused the change for good · `4` the put waits in the queue.
 
-mod review;
 #[cfg(test)]
 mod tests;
 
@@ -156,50 +154,10 @@ pub(crate) struct Where {
     pub(crate) path: Option<String>,
 }
 
-/// Flags shared by verbs that can submit a proposal.
-#[derive(clap::Args, Default, Clone, Debug)]
-pub(crate) struct ProposeFlags {
-    /// Submit the change as a proposal instead of applying it directly.
-    #[arg(long)]
-    pub(crate) propose: bool,
-    /// Actor id allowed to decide the proposal (repeatable).
-    #[arg(long, value_name = "ACTOR", conflicts_with = "reviewers_role")]
-    pub(crate) reviewer: Vec<String>,
-    /// Address the proposal to the domain's reviewer role.
-    #[arg(long, conflicts_with = "reviewer")]
-    pub(crate) reviewers_role: bool,
-    /// Proposal expiry timestamp in milliseconds since Unix epoch.
-    #[arg(long, value_name = "MS")]
-    pub(crate) expires_at_ms: Option<i64>,
-    /// Optional change-set ULID grouping related changes or proposals.
-    #[arg(long, value_name = "ULID")]
-    pub(crate) change_set: Option<String>,
-}
-
 // The `files` verbs not on the module's catalogue yet, written by hand. (A
 // plain comment: a doc comment would become the `files` command's about.)
 #[derive(clap::Subcommand)]
 pub(crate) enum Command {
-    /// Move or rename an entry directly, or propose the move.
-    Move {
-        #[command(flatten)]
-        at: Where,
-        /// Destination drive name.
-        #[arg(long)]
-        to_drive: String,
-        /// Destination drive-relative path.
-        #[arg(long)]
-        to: String,
-        #[command(flatten)]
-        propose: ProposeFlags,
-    },
-    /// Delete an entry directly, or propose the deletion.
-    Delete {
-        #[command(flatten)]
-        at: Where,
-        #[command(flatten)]
-        propose: ProposeFlags,
-    },
     /// Choose a folder on this device for a drive (119.1): its pinned and
     /// materialized files live there; nothing else is written in it.
     Folder {
@@ -498,21 +456,6 @@ fn settle(source: &Source, files: &Files, limit: Duration) {
 /// Run one verb against an already-opened [`Files`] handle.
 pub(crate) fn answer(files: &Files, command: &Command) -> Result<Value, Value> {
     match command {
-        Command::Move {
-            at,
-            to_drive,
-            to,
-            propose,
-        } => review::move_entry(
-            files,
-            &at.target()?,
-            &Target::Path {
-                drive: to_drive.clone(),
-                path: to.clone(),
-            },
-            propose,
-        ),
-        Command::Delete { at, propose } => review::delete_entry(files, &at.target()?, propose),
         Command::Folder { drive, folder } => {
             files
                 .set_folder(drive, folder)
