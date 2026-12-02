@@ -131,8 +131,32 @@ The dispatcher enforces these rules on every request arriving over the local soc
   it has not answered yet says it may still land.
 - Each call writes one log line recording operation, class, door, and outcome, with no input or
   output.
-- `wire.enabled`, `wire.domains`, and `wire.writes` are `SessionState`. No file can set them, and
-  they never leave the device.
+- `wire.enabled`, `wire.domains`, `wire.writes` and `wire.vaults` are `SessionState`. No file can
+  set them, and they never leave the device.
+
+## Agent sessions and notes, by name (story 123.8)
+
+keeper's app serves two more modules on the socket, through one adapter beside a frozen
+`keeper-core`. `keeper-cli` offers their verbs as a thin client; it does not link them.
+
+- `sessions.list`, `sessions.read` and `sessions.follow` (a stream: `--follow`) read a listed
+  domain's agent conversations as this device holds them, oldest first. A read marks nothing read
+  and writes nothing: the Agents window still shows an unread answer as unread. `sessions.read`
+  says the oldest month the device holds and whether earlier ones exist.
+- Every session of a listed domain is served (MA/OQ-9). An agent may read drives other than the
+  domain's own, so what it wrote may quote them: each answer names, in `other_drives`, the drives
+  ticked for the session's agent other than the domain's own. What a listed domain gives you is
+  its agent conversations as their agents wrote them, not only that domain's data.
+- `sessions.send` writes a message into a conversation as you, through the same path the Agents
+  window uses. It follows `wire.writes`: refused under `refuse`; under `propose` refused with
+  `no_proposal_form`, because a chat message is not a proposal Settings decides; sent under
+  `apply`. The agent sees it as your own message: it is not marked as a tool's, and the agent's
+  checks on outside content do not apply to it.
+- `notes.search` and `notes.read` reach only a notes vault you ticked in Settings (`wire.vaults`)
+  that this device holds. A folder's own files, its `_drive.toml` included, never decide it; any
+  other vault answers `NOT_FOUND` with the bytes of an unknown domain. A search is the notes view's
+  own scan and stops at 200 hits; `notes.read` pages a body by 16 KiB. Anyone who can push to a
+  ticked vault's sync remote can change what a program reads from it.
 
 ## Add keeper to an MCP client
 
