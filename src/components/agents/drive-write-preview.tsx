@@ -148,6 +148,11 @@ export function DriveWritePreview({ write }: { write: AgentDriveWriteVm }) {
           Replaces revision <code className="font-mono">{write.base.slice(0, 12)}</code>
         </p>
       )}
+      {write.executable !== undefined && (
+        <p data-slot="drive-write-mode" className="font-medium text-xs">
+          {write.executable ? "The file becomes executable." : "The file stops being executable."}
+        </p>
+      )}
       {write.older && !write.blocked && (
         <p data-slot="drive-write-older" className="text-muted-foreground text-xs">
           An older version of keeper-hq made this request: it is shown as asked, never allowed.

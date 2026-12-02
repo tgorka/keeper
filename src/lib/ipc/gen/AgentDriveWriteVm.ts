@@ -49,6 +49,11 @@ elsewhere: boolean, preview: AgentWritePreviewVm,
  */
 file?: AgentWriteFileVm, 
 /**
+ * The change sets the file's mode: `true` it becomes executable (Allow
+ * withheld as [`EXECUTABLE`]), `false` it stops being executable.
+ */
+executable?: boolean, 
+/**
  * The session read outside content: the card says so, beside the
  * session's own marker.
  */

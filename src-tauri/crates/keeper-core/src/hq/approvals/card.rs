@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 
 use keeper_files::{Files, FilesError, Target};
 use keeper_files_api::agent_write::{Authority, KIND_RELEASE};
+use keeper_files_api::names::FileMode;
 use keeper_files_api::rows::Kind;
 use keeper_files_api::wire::WireOp;
 use serde::{Deserialize, Serialize};
@@ -837,6 +838,21 @@ pub const MOVED_ON: &str = "The file changed since the agent read it.";
 /// Said, and Allow withheld, when the agent's new content is not text.
 pub const NOT_TEXT: &str = "The agent's new content is not text, so it cannot be shown.";
 
+/// Said, and Allow withheld, when the change would make a file executable:
+/// an agent never sets the executable bit through a drive write.
+pub const EXECUTABLE: &str = "This change makes the file executable, which an agent may not do.";
+
+/// Whether any of `operations` sets a mode other than `normal` on a file.
+pub(crate) fn sets_executable(operations: &[WireOp]) -> bool {
+    operations.iter().any(|op| {
+        matches!(
+            op,
+            WireOp::Create { mode: Some(mode), .. } | WireOp::Replace { mode: Some(mode), .. }
+                if *mode != FileMode::Normal
+        )
+    })
+}
+
 /// A release the approval gives (UX-DR-E120-4): the domains whose content
 /// leaves and whom it reaches in the drive's domain, as the server answers
 /// for this approval.
@@ -908,6 +924,11 @@ pub struct AgentDriveWriteVm {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub file: Option<AgentWriteFileVm>,
+    /// The change sets the file's mode: `true` it becomes executable (Allow
+    /// withheld as [`EXECUTABLE`]), `false` it stops being executable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub executable: Option<bool>,
     /// The session read outside content: the card says so, beside the
     /// session's own marker.
     pub untrusted: bool,
@@ -1012,6 +1033,8 @@ pub struct DriveFile {
     pub media_type: Option<String>,
     /// A file's body, when it is at most [`drive_write::MAX_FILE_BYTES`].
     pub bytes: Option<Vec<u8>>,
+    /// A file's mode is executable.
+    pub executable: bool,
 }
 
 /// What a card reads beyond the session's replica: the drive's entries,
@@ -1087,6 +1110,7 @@ pub fn drive_entry(files: &Files, id: &str) -> Result<Option<DriveFile>, String>
         size,
         media_type: entry.media_type,
         bytes,
+        executable: entry.mode == FileMode::Executable,
     }))
 }
 
@@ -1121,6 +1145,8 @@ struct Plan {
     base: Option<String>,
     /// The body a create or replace sets: its content id and size.
     content: Option<(String, u64)>,
+    /// The mode a create or replace sets.
+    mode: Option<FileMode>,
     /// The folders the change makes: id, parent, name.
     dirs: Vec<(String, String, String)>,
 }
@@ -1196,12 +1222,17 @@ fn plan(operations: &[WireOp]) -> Option<Plan> {
             ),
             _ => return None,
         };
+        let mode = match op {
+            WireOp::Create { mode, .. } | WireOp::Replace { mode, .. } => *mode,
+            _ => None,
+        };
         let this = Plan {
             shown,
             entry: entry.clone(),
             place,
             base,
             content,
+            mode,
             dirs: Vec::new(),
         };
         if file.replace(this).is_some() {
@@ -1466,7 +1497,14 @@ fn seen(
     let audience = authority
         .as_ref()
         .and_then(|authority| authority.release.as_ref())
-        .map(|release| reads.names(domain, &release.audience))
+        .map(|release| {
+            reads
+                .names(domain, &release.audience)
+                .iter()
+                .map(String::as_str)
+                .map(escaped)
+                .collect()
+        })
         .unwrap_or_default();
     Ok(Seen {
         entries,
@@ -1492,6 +1530,7 @@ fn older_card(source: &Source, call: &Call, request: &Request) -> AgentDriveWrit
         elsewhere: request.drive != source.database,
         preview: AgentWritePreviewVm::default(),
         file: None,
+        executable: None,
         untrusted: call.untrusted,
         release: None,
         blocked: Some(OLDER.to_owned()),
@@ -1525,24 +1564,29 @@ fn card(
         elsewhere: files.drive != source.database,
         preview: AgentWritePreviewVm::default(),
         file: None,
+        executable: None,
         untrusted: call.untrusted,
         release: None,
         blocked: None,
         outcome: outcome_line(&call.outcome, call.is_release()),
         rtl: None,
     };
+    if sets_executable(&files.operations) {
+        vm.executable = Some(true);
+        vm.blocked = Some(EXECUTABLE.to_owned());
+    }
     let Some(plan) = plan else {
-        vm.blocked = Some(UNSHOWN.to_owned());
+        vm.blocked.get_or_insert_with(|| UNSHOWN.to_owned());
         return vm;
     };
     let seen = match seen {
         None => {
-            vm.blocked = Some(READING.to_owned());
+            vm.blocked.get_or_insert_with(|| READING.to_owned());
             return vm;
         }
         Some(Err(error)) => {
             tracing::debug!(%error, "a drive write's file could not be read");
-            vm.blocked = Some(UNREAD.to_owned());
+            vm.blocked.get_or_insert_with(|| UNREAD.to_owned());
             return vm;
         }
         Some(Ok(seen)) => seen,
@@ -1568,10 +1612,12 @@ fn card(
                     ),
                 });
                 if !release.releasers.contains(&source.actor) {
-                    vm.blocked = Some(NOT_YOURS.to_owned());
+                    vm.blocked.get_or_insert_with(|| NOT_YOURS.to_owned());
                 }
             }
-            None => vm.blocked = Some(UNANSWERED.to_owned()),
+            None => {
+                vm.blocked.get_or_insert_with(|| UNANSWERED.to_owned());
+            }
         }
     }
     // Where the change lands, as the drive's domain holds it now.
@@ -1609,6 +1655,9 @@ fn card(
     {
         vm.blocked.get_or_insert_with(|| MOVED_ON.to_owned());
         return vm;
+    }
+    if plan.mode == Some(FileMode::Normal) && file.is_some_and(|file| file.executable) {
+        vm.executable = Some(false);
     }
     let before_bytes = file.and_then(|file| file.bytes.as_deref());
     let before = before_bytes.and_then(|bytes| std::str::from_utf8(bytes).ok());

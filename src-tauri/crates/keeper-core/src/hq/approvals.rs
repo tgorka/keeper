@@ -760,10 +760,14 @@ pub(crate) fn decidable(
     }
     // A drive write is allowed only in the contract's shape (120.2): one an
     // older keeper-hq parked in the model's own arguments may be denied,
-    // never allowed, whatever asked for it.
+    // never allowed, whatever asked for it; nor one that makes a file
+    // executable.
     if approve && text(&row, "tool_name") == crate::agents::drive_write::TOOL {
         use crate::agents::drive_write::Parked;
         match Parked::parse(&crate::hq::sessions::json(&row, "args")) {
+            Ok(Parked::Files(files)) if card::sets_executable(&files.operations) => {
+                return Err(Refusal(card::EXECUTABLE.to_owned()))
+            }
             Ok(Parked::Files(_)) => {}
             Ok(Parked::Older(_)) => return Err(Refusal(card::OLDER.to_owned())),
             Err(_) => {

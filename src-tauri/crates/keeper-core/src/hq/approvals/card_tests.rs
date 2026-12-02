@@ -168,6 +168,7 @@ fn folder(id: &str, path: &str) -> DriveFile {
         size: 0,
         media_type: None,
         bytes: None,
+        executable: false,
     }
 }
 
@@ -180,6 +181,7 @@ fn text_file(id: &str, path: &str, text: &str) -> DriveFile {
         size: text.len() as u64,
         media_type: Some("text/markdown".to_owned()),
         bytes: Some(text.as_bytes().to_vec()),
+        executable: false,
     }
 }
 
@@ -451,6 +453,127 @@ fn a_call_in_the_contracts_shape_may_be_allowed() {
         .expect("allowed");
 }
 
+/// `notes/plan.md` of `alpha` replaced by `size` bytes, its mode set to
+/// `mode`.
+fn replace_with_mode(size: usize, mode: &str) -> Value {
+    files(
+        "alpha",
+        "files.put",
+        json!({"operation": {"op": "replace", "id": PLAN, "expected_revision": REV,
+                              "content_id": NEW_BODY, "size": size, "mode": mode}}),
+    )
+}
+
+/// A change that makes a file executable — a replace or a create — is shown
+/// with the line saying so, and Allow is withheld on the card and refused by
+/// keeper's own check, while it may still be denied.
+#[test]
+fn a_change_that_makes_a_file_executable_is_shown_and_never_allowed() {
+    let new = "one\nTWO\n";
+    let made = files(
+        "alpha",
+        "files.change",
+        json!({"operations": [
+            {"op": "create", "id": NEW, "kind": "file", "parent_id": NOTES, "name": "x.sh",
+             "content_id": NEW_BODY, "size": new.len(), "mode": "executable"},
+        ]}),
+    );
+    for args in [replace_with_mode(new.len(), "executable"), made] {
+        let dir = tempfile::tempdir().expect("dir");
+        let source = open(dir.path());
+        seed(&source, args, "trusted", json!({}));
+        let cards = Cards::default();
+
+        let (shown, _) = drawn(&cards, &source);
+        assert_eq!(
+            blocked(&shown).as_deref(),
+            Some(EXECUTABLE),
+            "before a look"
+        );
+        assert!(!offers_allow(&shown));
+
+        cards.look(&Reads::new("one\ntwo\n", new), &source, "ap1");
+        let (shown, _) = drawn(&cards, &source);
+        let card = shown.write.clone().expect("a card");
+        assert_eq!(card.executable, Some(true));
+        assert_eq!(card.blocked.as_deref(), Some(EXECUTABLE));
+        assert!(!card.preview.hunks.is_empty(), "the change is still shown");
+        assert!(!offers_allow(&shown));
+        assert!(shown.actions.contains(&AgentApprovalActionVm::Deny));
+
+        let decisions = Decisions::load(dir.path().join("decisions.json"));
+        let refused =
+            crate::hq::approvals::decidable(&source, &decisions, "s1", "ap1", "d1", true, 2)
+                .expect_err("never allowed");
+        assert_eq!(refused.0, EXECUTABLE);
+        crate::hq::approvals::decidable(&source, &decisions, "s1", "ap1", "d1", false, 2)
+            .expect("it may be denied");
+    }
+}
+
+/// A replace that sets `normal` on an executable file says it stops being
+/// executable and may be allowed; one that names no mode, or sets `normal`
+/// on a file that is not executable, says nothing of the mode.
+#[test]
+fn a_change_that_stops_a_file_being_executable_says_so() {
+    let new = "one\nTWO\n";
+    for (args, was_executable, said) in [
+        (replace_with_mode(new.len(), "normal"), true, Some(false)),
+        (replace("alpha", new.len()), true, None),
+        (replace_with_mode(new.len(), "normal"), false, None),
+    ] {
+        let dir = tempfile::tempdir().expect("dir");
+        let source = open(dir.path());
+        seed(&source, args, "trusted", json!({}));
+        let cards = Cards::default();
+        let mut reads = Reads::new("one\ntwo\n", new);
+        if let Ok(entries) = reads.entries.as_mut() {
+            if let Some(plan) = entries.get_mut(PLAN) {
+                plan.executable = was_executable;
+            }
+        }
+        cards.look(&reads, &source, "ap1");
+        let (shown, _) = drawn(&cards, &source);
+        let card = shown.write.clone().expect("a card");
+        assert_eq!(card.executable, said, "was executable: {was_executable}");
+        assert_eq!(card.blocked, None);
+        assert!(offers_allow(&shown));
+        let decisions = Decisions::load(dir.path().join("decisions.json"));
+        crate::hq::approvals::decidable(&source, &decisions, "s1", "ap1", "d1", true, 2)
+            .expect("allowed");
+    }
+}
+
+/// Arguments in neither the contract's shape nor the older one are never
+/// allowed — not offered on the card and refused by keeper's own check —
+/// while the request may still be denied.
+#[test]
+fn a_call_whose_change_does_not_read_is_never_allowed() {
+    for args in [
+        files("alpha", "files.restore", json!({"operation": {}})),
+        files("alpha", "files.put", json!({"nothing": true})),
+        json!({"drive": "alpha"}),
+    ] {
+        let dir = tempfile::tempdir().expect("dir");
+        let source = open(dir.path());
+        seed(&source, args.clone(), "trusted", json!({}));
+        let cards = Cards::default();
+        let (shown, _) = drawn(&cards, &source);
+        assert!(!offers_allow(&shown), "{args}");
+
+        let decisions = Decisions::load(dir.path().join("decisions.json"));
+        let refused =
+            crate::hq::approvals::decidable(&source, &decisions, "s1", "ap1", "d1", true, 2)
+                .expect_err("never allowed");
+        assert_eq!(
+            refused.0, "This request's change does not read, so it cannot be approved.",
+            "{args}"
+        );
+        crate::hq::approvals::decidable(&source, &decisions, "s1", "ap1", "d1", false, 2)
+            .expect("it may be denied");
+    }
+}
+
 fn release_reads(releasers: &[&str]) -> Reads {
     let mut reads = Reads::new("", "hello\n");
     reads.authority = Ok(Authority {
@@ -567,6 +690,7 @@ fn a_file_that_is_not_text_is_shown_by_size_and_type() {
                 size: 4,
                 media_type: Some("image/png".to_owned()),
                 bytes: Some(vec![0x89, 0xff, 0xfe, 0x00]),
+                executable: false,
             },
         );
     }

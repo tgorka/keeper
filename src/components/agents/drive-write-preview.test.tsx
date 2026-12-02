@@ -218,6 +218,22 @@ it("a request an older keeper-hq made is shown, offers Deny only and never says 
   expect(reader).not.toHaveTextContent("Once allowed");
 });
 
+it("a change of the file's mode says so; one that makes it executable offers Deny only", () => {
+  const said = "This change makes the file executable, which an agent may not do.";
+  const made = card({ op: "replace", executable: true, blocked: said }, { actions: ["deny"] });
+  expect(made).toHaveTextContent("The file becomes executable.");
+  expect(made).toHaveTextContent(`Allow is not offered: ${said}`);
+  expect(screen.queryByRole("button", { name: "Allow once" })).toBeNull();
+  document.body.innerHTML = "";
+
+  const stops = card({ op: "replace", executable: false });
+  expect(stops).toHaveTextContent("The file stops being executable.");
+  expect(screen.getByRole("button", { name: "Allow once" })).toBeEnabled();
+  document.body.innerHTML = "";
+
+  expect(card({ op: "replace" })).not.toHaveTextContent("executable");
+});
+
 it("lines are text, never markup", () => {
   const change = card({
     preview: {
