@@ -2087,3 +2087,54 @@ async fn a_delete_row_shows_the_proposed_revision_and_says_when_the_file_changed
 
     socket.stop().await;
 }
+
+/// 120.2-AC28: `files releases --json` gives a member who opens every source
+/// the release's origin, and one who does not only who released it, "from a
+/// domain you cannot open", naming no source.
+#[test]
+fn releases_name_their_origin_only_to_who_opens_every_source() {
+    use keeper_files_api::agent_write::{ReleaseItem, ReleaseOrigin, ReleasesPage};
+    let item = |origin: Option<ReleaseOrigin>| ReleaseItem {
+        seq: "7".to_owned(),
+        id: "01JREL".to_owned(),
+        drive: "tango".to_owned(),
+        entry_id: "e1".to_owned(),
+        revision: "r1".to_owned(),
+        event_id: "ev1".to_owned(),
+        released_by_actor: "pat".to_owned(),
+        released_at_ms: 1,
+        origin,
+    };
+    let name = |actor: &str| format!("Name of {actor}");
+    let member = releases_answer(
+        &ReleasesPage {
+            releases: vec![item(Some(ReleaseOrigin {
+                sources: vec!["sierra".to_owned()],
+                session_id: "s1".to_owned(),
+                approval: "sierra/01JAPP".to_owned(),
+            }))],
+            scanned_through: "7".to_owned(),
+        },
+        &name,
+    );
+    assert_eq!(
+        member["releases"][0]["origin"]["sources"],
+        json!(["sierra"])
+    );
+    assert!(member["releases"][0].get("sentence").is_none());
+    assert_eq!(member["scanned_through"], json!("7"));
+
+    let outsider = releases_answer(
+        &ReleasesPage {
+            releases: vec![item(None)],
+            scanned_through: "7".to_owned(),
+        },
+        &name,
+    );
+    assert_eq!(
+        outsider["releases"][0]["sentence"],
+        json!("released by Name of pat from a domain you cannot open")
+    );
+    assert_eq!(outsider["releases"][0]["origin"], Value::Null);
+    assert!(!outsider.to_string().contains("sierra"));
+}

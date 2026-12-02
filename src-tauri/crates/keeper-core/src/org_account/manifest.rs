@@ -487,6 +487,18 @@ pub fn offers(
     }
 }
 
+/// `offers` less every drive whose repository a domain this device opens
+/// replaced and whose record is `open` (120.2-AC11; `replaced` is
+/// [`crate::hq::databases::Authorization::replaced`], already normalised):
+/// the person uses that domain's drive now. Back to `shadow`, the domain is
+/// not in `replaced` and the drive is offered again.
+pub fn without_cut_over(mut offers: AccountOffersVm, replaced: &[String]) -> AccountOffersVm {
+    offers.drives.retain(|drive| {
+        !replaced.contains(&super::settings_sync::normalize_remote(&drive.remote_url))
+    });
+    offers
+}
+
 fn parse_toml<T: for<'de> Deserialize<'de>>(bytes: &[u8]) -> Result<T, String> {
     let text = std::str::from_utf8(bytes).map_err(|_| "it is not UTF-8 text".to_owned())?;
     crate::toml_order::from_str(text)
@@ -656,6 +668,40 @@ fn offer_values<T: Serialize>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 120.2-AC11: a git drive is offered while its domain's record is
+    /// `shadow`, not once it is `open`, and again back on `shadow`; another
+    /// repository's drive is untouched.
+    #[test]
+    fn a_drive_whose_domain_took_over_is_not_offered() {
+        use crate::hq::databases::Authorization;
+        use keeper_accounts_api::discovery::DomainEntry;
+        use keeper_accounts_api::FilesWrites;
+        let entry = |writes: FilesWrites| -> DomainEntry {
+            serde_json::from_value(serde_json::json!({
+                "name": "tgdrive", "mount": "/tgdrive", "kind": "group",
+                "display_name": "tgdrive",
+                "replaced_repository": "https://github.com/acme/tgdrive.git",
+                "files_writes": writes,
+            }))
+            .expect("an entry")
+        };
+        let remote = [
+            drive("https://github.com/acme/tgdrive", "tgdrive", &[]),
+            drive("https://github.com/acme/other", "other", &[]),
+        ];
+        let offered = |writes: FilesWrites| -> Vec<String> {
+            let replaced = Authorization::replaced_by(&[entry(writes)]);
+            without_cut_over(offers(&remote, &[], &[], &[], &[], &[]), &replaced)
+                .drives
+                .into_iter()
+                .map(|d| d.name)
+                .collect()
+        };
+        assert_eq!(offered(FilesWrites::Shadow), ["tgdrive", "other"]);
+        assert_eq!(offered(FilesWrites::Open), ["other"]);
+        assert_eq!(offered(FilesWrites::Shadow), ["tgdrive", "other"]);
+    }
 
     fn drive(url: &str, name: &str, devices: &[&str]) -> DriveRecord {
         DriveRecord {

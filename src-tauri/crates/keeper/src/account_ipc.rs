@@ -1702,14 +1702,21 @@ async fn converge(
                 .and_then(Result::ok)
         };
         let (drives, providers, matrix) = records;
+        // A drive whose domain took over (120.2-AC11) is not offered.
+        let replaced = crate::hq_ipc::service()
+            .map(|hq| hq.replaced_repositories())
+            .unwrap_or_default();
         let offers = mine.as_ref().map(|mine| {
-            manifest::offers(
-                &drives,
-                &providers,
-                &matrix,
-                mine.drives.as_deref().unwrap_or_default(),
-                &mine.providers,
-                &mine.matrix,
+            manifest::without_cut_over(
+                manifest::offers(
+                    &drives,
+                    &providers,
+                    &matrix,
+                    mine.drives.as_deref().unwrap_or_default(),
+                    &mine.providers,
+                    &mine.matrix,
+                ),
+                &replaced,
             )
         });
         update(|inner| {

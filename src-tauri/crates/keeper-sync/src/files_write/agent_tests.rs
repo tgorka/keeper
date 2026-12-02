@@ -734,48 +734,6 @@ fn an_indexed_file_whose_blob_is_gone_is_undecidable() {
     );
 }
 
-/// R603-6: the device that carries a write out decides it again over its own
-/// checkout right before it commits — LFS routing included, since a
-/// `.gitattributes` may route the path by then — and refuses bytes that are
-/// themselves an LFS pointer.
-#[test]
-fn the_apply_check_decides_again_and_refuses_a_pointer_as_bytes() {
-    let dir = drive();
-    let root = dir.path();
-    let scope = WriteScope::new("tgdrive", None);
-    let excludes = ExcludeSet::new(&[]).expect("excludes");
-    let apply = |path: &str, target: AgentTarget, bytes: Option<&[u8]>| {
-        agent_apply_check(root, &scope, &excludes, path, target, bytes)
-    };
-    assert_eq!(
-        apply("notes/a.md", AgentTarget::Existing, Some(b"new text\n")),
-        Ok("notes/a.md".to_owned())
-    );
-    assert_eq!(
-        apply("notes/new.md", AgentTarget::New, Some(POINTER.as_bytes())),
-        Err(WriteRefusal::LfsRouted {
-            subpath: "notes/new.md".to_owned()
-        })
-    );
-    assert_eq!(
-        apply("notes/new.md", AgentTarget::New, Some(b"")),
-        Ok("notes/new.md".to_owned())
-    );
-    write(root, "notes/.gitattributes", "*.md filter=lfs\n");
-    for (path, target) in [
-        ("notes/a.md", AgentTarget::Existing),
-        ("notes/new.md", AgentTarget::New),
-    ] {
-        assert_eq!(
-            apply(path, target, Some(b"new text\n")),
-            Err(WriteRefusal::LfsRouted {
-                subpath: path.to_owned()
-            }),
-            "{path}"
-        );
-    }
-}
-
 #[test]
 fn a_new_path_is_refused_where_anything_already_is() {
     let dir = drive();

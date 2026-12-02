@@ -21,6 +21,7 @@ const EDIT: AgentDriveWriteVm = {
   drive: "tgdrive",
   path: "10-notes/inbox.md",
   untrusted: false,
+  elsewhere: false,
   preview: {
     hunks: [
       {
@@ -136,8 +137,8 @@ it("Allow and Deny are buttons in the tab order, and Allow approves the write", 
   );
 });
 
-it("a write this device cannot carry out offers Deny only and says why; the outcome is shown", () => {
-  const reason = '"10-notes/inbox.md" changed on hesperia since the agent read it.';
+it("a write whose change cannot be shown offers Deny only and says why; the outcome is shown", () => {
+  const reason = "The file could not be read here, so the change cannot be shown.";
   const blocked = card({ blocked: reason }, { actions: ["deny"] });
   expect(blocked).toHaveTextContent(`Allow is not offered: ${reason}`);
   expect(screen.queryByRole("button", { name: "Allow once" })).toBeNull();
@@ -145,10 +146,46 @@ it("a write this device cannot carry out offers Deny only and says why; the outc
   document.body.innerHTML = "";
 
   const done = card(
-    { outcome: "Written as 1a2b3c4 on hesperia." },
+    { outcome: "The agent wrote it to tgdrive." },
     { state: "consumed", canDecide: false, actions: [], sentence: "Approved by Ana." },
   );
-  expect(within(done).getByRole("status")).toHaveTextContent("Written as 1a2b3c4 on hesperia.");
+  expect(within(done).getByRole("status")).toHaveTextContent("The agent wrote it to tgdrive.");
+  expect(done).not.toHaveTextContent("Once allowed");
+});
+
+it("a release names what leaves and whom it reaches; a change elsewhere names its domain", () => {
+  const change = card({
+    drive: "tango",
+    elsewhere: true,
+    untrusted: true,
+    base: "0123456789abcdef0123456789abcdef01234567",
+    release: {
+      sources: ["sierra"],
+      audience: ["Rita", "Will"],
+      sentence: "You release one file: its content leaves sierra and reaches Rita, Will.",
+    },
+  });
+  expect(change).toHaveTextContent("in tango (the tango domain)");
+  expect(change).toHaveTextContent("Replaces revision 0123456789ab");
+  expect(change).toHaveTextContent("Asked in a chat that read outside content.");
+  const release = within(change).getByRole("region", { name: "Release" });
+  expect(release).toHaveTextContent("You release one file");
+  expect(release).toHaveTextContent("Leavessierra");
+  expect(release).toHaveTextContent("ReachesRita, Will");
+  expect(change).toHaveTextContent("Once allowed, the agent writes it to tango.");
+});
+
+it("a file that is not text is shown by its type and size, with a way to open it", () => {
+  const change = card({
+    op: "delete",
+    preview: { hunks: [] },
+    file: { size: 2048, mediaType: "image/png", url: "keeper-hq-file://file/tgdrive/e9" },
+  });
+  expect(change).toHaveTextContent("image/png, 2048 bytes");
+  expect(within(change).getByRole("link", { name: "open it" })).toHaveAttribute(
+    "href",
+    "keeper-hq-file://file/tgdrive/e9",
+  );
 });
 
 it("lines are text, never markup", () => {

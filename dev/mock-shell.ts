@@ -6622,15 +6622,16 @@ const sessionApprovals: AgentApprovalVm[] = ["empty", "loading", "error"].includ
     ];
 
 /**
- * ?writes=all (109.27): one parked `drive_write` per op in alpha's device.1, as
- * `approvals::write::Writes::draw` draws them — the diff of an edit and a replace, the new text of
- * a create and an append, from → to for a move, the deleted text, a replace that only changes line
- * endings, one holding hidden characters (shown escaped, Allow withheld), an append to a
- * 6,000-line file (the appended text after three lines), a right-to-left line drawn in stored order,
- * a whitespace-only change drawn visibly, one too large for a card, one line past the character cap,
- * a delete of a file over 1 MB, a move to a right-to-left path, markers beside literal marker
- * characters — and one this device cannot
- * carry out (`blocked`), which offers Deny only. Allow writes and says so on the card.
+ * ?writes=all (120.2): one parked `drive_write` per op in alpha's device.1, as
+ * `approvals::card::Cards::draw` draws them from the file the drive's domain holds — the diff of an
+ * edit and a replace, the new text of a create and an append, from → to for a move, the deleted
+ * text, a replace that only changes line endings, one holding hidden characters (shown escaped,
+ * Allow withheld), an append to a 6,000-line file (the appended text after three lines), a
+ * right-to-left line drawn in stored order, a whitespace-only change drawn visibly, one too large
+ * for a card, one line past the character cap, a delete of a file over 1 MB, a move to a
+ * right-to-left path, markers beside literal marker characters, a release into another domain —
+ * and one whose file could not be read (`blocked`), which offers Deny only. Allow decides; the
+ * agent writes it.
  */
 const writesScenario = new URLSearchParams(location.search).get("writes");
 function mockWrite(
@@ -6680,6 +6681,7 @@ if (writesScenario === "heavy" && sessionApprovals.length > 0) {
       {
         drive: "tgdrive",
         untrusted: false,
+        elsewhere: false,
         op: "create",
         path: "10-notes/heavy.md",
         preview: {
@@ -6692,7 +6694,7 @@ if (writesScenario === "heavy" && sessionApprovals.length > 0) {
   );
 }
 if (writesScenario === "all" && sessionApprovals.length > 0) {
-  const base = { drive: "tgdrive", untrusted: false };
+  const base = { drive: "tgdrive", untrusted: false, elsewhere: false };
   sessionApprovals.push(
     mockWrite(
       "write-edit",
@@ -6722,7 +6724,29 @@ if (writesScenario === "all" && sessionApprovals.length > 0) {
             },
           ],
         },
-        audience: "Also read by: Marta.",
+        base: MOCK_BLOB,
+      },
+      10,
+    ),
+    mockWrite(
+      "write-release",
+      "Create `notes/out.md` in tango (24 bytes)",
+      { op: "create", path: "notes/out.md", content: "…" },
+      {
+        drive: "tango",
+        untrusted: true,
+        elsewhere: true,
+        op: "create",
+        path: "notes/out.md",
+        preview: {
+          hunks: [],
+          whole: { lines: ["# Out", "", "Summary of the plan."], more: 0 },
+        },
+        release: {
+          sources: ["alpha"],
+          audience: ["Rita", "Will"],
+          sentence: "You release one file: its content leaves alpha and reaches Rita, Will.",
+        },
       },
       10,
     ),
@@ -8239,6 +8263,17 @@ function sessionViewerVm(vm: AgentSessionViewVm): AgentSessionViewVm {
         }
       : {}),
     settings: picker,
+    // `session_label` (120.2): ?writes=all labels the session by a file read.
+    ...(writesScenario === "all"
+      ? {
+          label: {
+            sources: ["beta"],
+            drives: ["beta"],
+            sentence:
+              "This conversation read content of beta: the web, run and MCP stay off for it.",
+          },
+        }
+      : {}),
     // `timeline::AgentUntrustedVm::of`: the way out only where `/clean` runs.
     ...(vm.untrusted
       ? {

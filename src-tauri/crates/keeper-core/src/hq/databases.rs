@@ -218,13 +218,23 @@ pub fn save_domains(
     std::fs::rename(staged, path)
 }
 
-/// What the server last said about this device: whether it was removed, and
-/// which databases its token opens. Nothing secret.
+/// What the server last said about this device: whether it was removed,
+/// which databases its token opens, and the repositories the cut-over ones
+/// replaced. Nothing secret.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Authorization {
     pub removed: bool,
     pub open: Vec<String>,
+    /// The `replaced_repository` of every domain this device opens whose
+    /// `files_writes` is `open`, as [`normalize_remote`] reads a remote
+    /// (120.2): their git drives are not offered any more. A domain told to
+    /// its own people only, so nothing here names a domain this device does
+    /// not open.
+    ///
+    /// [`normalize_remote`]: crate::org_account::settings_sync::normalize_remote
+    #[serde(default)]
+    pub replaced: Vec<String>,
 }
 
 fn authorization_file(data_dir: &Path, server: &ServerUrl) -> PathBuf {
@@ -232,6 +242,20 @@ fn authorization_file(data_dir: &Path, server: &ServerUrl) -> PathBuf {
 }
 
 impl Authorization {
+    /// The repositories the cut-over domains among `entries` replaced:
+    /// `files_writes` `open` and a `replaced_repository`, normalised.
+    pub fn replaced_by(entries: &[keeper_accounts_api::discovery::DomainEntry]) -> Vec<String> {
+        let mut replaced: Vec<String> = entries
+            .iter()
+            .filter(|entry| entry.files_writes == Some(keeper_accounts_api::FilesWrites::Open))
+            .filter_map(|entry| entry.replaced_repository.as_deref())
+            .map(crate::org_account::settings_sync::normalize_remote)
+            .collect();
+        replaced.sort();
+        replaced.dedup();
+        replaced
+    }
+
     /// What was kept for `server`; nothing kept (or unreadable) is no
     /// authorisation at all — every held replica stays local until the
     /// server answers.
@@ -386,6 +410,7 @@ mod tests {
         let said = Authorization {
             removed: true,
             open: vec!["alpha".to_owned()],
+            replaced: vec!["github.com/org/drive".to_owned()],
         };
         said.save(dir.path(), &a).expect("saves");
         assert_eq!(Authorization::load(dir.path(), &a), said);

@@ -208,6 +208,17 @@ pub(crate) enum Command {
         #[arg(long)]
         ttl_ms: Option<u64>,
     },
+    /// One page of the domain's releases (120.2): files a person released
+    /// into it from other domains, by sequence. Where you cannot open every
+    /// source, a release says only who released it.
+    Releases {
+        /// The sequence to page after (`0`: from the first).
+        #[arg(long, default_value = "0")]
+        after: String,
+        /// The most releases on the page, 1 to 100.
+        #[arg(long, default_value_t = 100)]
+        limit: u32,
+    },
 }
 
 /// A release mode as typed.
@@ -536,7 +547,36 @@ pub(crate) fn answer(files: &Files, command: &Command) -> Result<Value, Value> {
                 json!({ "drive": drive, "card": files.drive_card(drive).map_err(|e| files_failure(&e))? }),
             )
         }
+        Command::Releases { after, limit } => {
+            let page = files
+                .releases(after, *limit)
+                .map_err(|e| files_failure(&e))?;
+            Ok(releases_answer(&page, &|actor| files.actor_name(actor)))
+        }
     }
+}
+
+/// A page of `files.releases` as the verb prints it: each release with the
+/// sentence a caller outside its sources reads in place of its origin.
+fn releases_answer(
+    page: &keeper_files_api::agent_write::ReleasesPage,
+    name: &dyn Fn(&str) -> String,
+) -> Value {
+    let releases: Vec<Value> = page
+        .releases
+        .iter()
+        .map(|release| {
+            let mut shown = json!(release);
+            if release.origin.is_none() {
+                shown["sentence"] = json!(format!(
+                    "released by {} from a domain you cannot open",
+                    name(&release.released_by_actor)
+                ));
+            }
+            shown
+        })
+        .collect();
+    json!({ "releases": releases, "scanned_through": page.scanned_through })
 }
 
 /// A verb not on the catalogue yet, on its own opened domain, as 116.4's
@@ -570,7 +610,10 @@ fn run(args: &Args, command: &Command) -> Value {
         // Pinned files arrive, and what is due is released under each
         // drive's mode; never on the verbs that set what governs it.
         let round = match command {
-            Command::Folder { .. } | Command::ReleaseMode { .. } | Command::Release => None,
+            Command::Folder { .. }
+            | Command::ReleaseMode { .. }
+            | Command::Release
+            | Command::Releases { .. } => None,
             _ => Some(files.on_round().map_err(|e| files_failure(&e))),
         };
         let mut answer = answer(&files, command)?;

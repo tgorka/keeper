@@ -1,10 +1,12 @@
 /**
- * A `drive_write` request's change, drawn on its approval card (109.27, contract § 8): what it
- * does to which file of which drive, the line diff Rust computed from this device's checkout (an
- * edit or a replace), the new text (a create, an append past what fits a diff), the deleted text,
- * or from → to (a move); whether the chat read outside content, who else reads the drive, why
- * *Allow* is not offered here, and what became of it. Rust's view model only: every line is text,
- * never markup, and nothing here decides.
+ * A `drive_write` request's change, drawn on its approval card (120.2, UX-DR-E120-2/4): what it
+ * does to which file of which drive — in another domain, it lands there — and the revision it
+ * replaces; the line diff Rust computed against the file as the drive's domain holds it (an edit
+ * or a replace), the new text (a create, an append past what fits a diff), the deleted text, from
+ * → to (a move), or a file that is not text by its size and type with a way to open it; whether
+ * the chat read outside content, the release it gives (what leaves, whom it reaches), why *Allow*
+ * is not offered here, and what became of it — the agent writes it once allowed. Rust's view
+ * model only: every line is text, never markup, and nothing here decides.
  */
 import { ShieldAlert } from "lucide-react";
 import type {
@@ -136,8 +138,24 @@ export function DriveWritePreview({ write }: { write: AgentDriveWriteVm }) {
       <p className="break-words [overflow-wrap:anywhere]">
         <span className="font-medium">{WRITE_OP_LABEL[write.op]}</span>{" "}
         <code className={cn("font-mono text-xs", write.rtl && STORED_ORDER)}>{write.path}</code>{" "}
-        <span className="text-muted-foreground">in {write.drive}</span>
+        <span className="text-muted-foreground">
+          in {write.drive}
+          {write.elsewhere && ` (the ${write.drive} domain)`}
+        </span>
       </p>
+      {write.base && (
+        <p data-slot="drive-write-base" className="text-muted-foreground text-xs">
+          Replaces revision <code className="font-mono">{write.base.slice(0, 12)}</code>
+        </p>
+      )}
+      {write.file && (
+        <p data-slot="drive-write-file" className="text-xs">
+          {write.file.mediaType ?? "A file"}, {write.file.size} bytes —{" "}
+          <a href={write.file.url} target="_blank" rel="noreferrer" className="underline">
+            open it
+          </a>
+        </p>
+      )}
       {write.op === "move" && write.to !== undefined && (
         <dl
           aria-label="Moves"
@@ -188,7 +206,26 @@ export function DriveWritePreview({ write }: { write: AgentDriveWriteVm }) {
           Asked in a chat that read outside content.
         </p>
       )}
-      {write.audience && <p className="text-muted-foreground text-xs">{write.audience}</p>}
+      {write.release && (
+        <section
+          data-slot="drive-write-release"
+          aria-label="Release"
+          className="my-2 rounded-sm border border-held p-2 text-xs"
+        >
+          <p className="font-medium">{write.release.sentence}</p>
+          <dl className="mt-1 grid grid-cols-[auto_minmax(0,1fr)] gap-x-2">
+            <dt className="text-muted-foreground">Leaves</dt>
+            <dd>{write.release.sources.join(", ")}</dd>
+            <dt className="text-muted-foreground">Reaches</dt>
+            <dd>{write.release.audience.join(", ") || "nobody else"}</dd>
+          </dl>
+        </section>
+      )}
+      {!write.blocked && !write.outcome && (
+        <p className="text-muted-foreground text-xs">
+          Once allowed, the agent writes it to {write.drive}.
+        </p>
+      )}
       {write.blocked && (
         <p data-slot="drive-write-blocked" className="text-destructive text-xs">
           Allow is not offered: {write.blocked}

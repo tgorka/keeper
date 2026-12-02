@@ -851,6 +851,7 @@ impl Hq {
         Authorization {
             removed: false,
             open: enrolled.discovery.databases.clone(),
+            replaced: Authorization::replaced_by(&enrolled.discovery.entries),
         }
         .save(&data_dir, server)?;
         tracing::info!(
