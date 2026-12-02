@@ -1907,3 +1907,183 @@ async fn a_wire_move_or_delete_outside_its_drive_is_refused() {
         }
     }
 }
+
+/// A socket tool never moves or deletes a drive (123.7 review, note 1): a
+/// wire `files.delete`, `files.move` or proposed move or delete naming a
+/// drive's root by path (no path, or an empty one) is `INVALID_ARGUMENT`
+/// `path_refused` in every write mode, before the mode is read; named by
+/// its entry id it is refused the same way once the replica is read (under
+/// `refuse`, as every write is). Nothing is sent, nothing proposed, and the
+/// root stays.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wire_move_or_delete_of_a_drive_root_is_refused_in_every_mode() {
+    use keeper_runtime_api::WriteMode;
+    use keeper_wire_api::Code;
+
+    for mode in [WriteMode::Refuse, WriteMode::Propose, WriteMode::Apply] {
+        let socket = Socket::start().await;
+        let world = &socket.world;
+        let root = world
+            .server
+            .entries()
+            .into_iter()
+            .find(|e| e.name == DRIVE)
+            .expect("the drive's root")
+            .id;
+        socket.owner.replica.pull();
+        socket.set_mode(mode);
+        let target = json!({"server": SERVER_URL, "domain": DOMAIN});
+        let commands = world.server.commands();
+        let by_path = [
+            ("files.delete", json!({"target": target, "drive": DRIVE})),
+            (
+                "files.delete",
+                json!({"target": target, "drive": DRIVE, "path": ""}),
+            ),
+            (
+                "files.move",
+                json!({"target": target, "drive": DRIVE, "to_drive": DRIVE, "to": "A/r"}),
+            ),
+            (
+                "files.move",
+                json!({"target": target, "drive": DRIVE, "path": "",
+                       "to_drive": DRIVE, "to": "A/r"}),
+            ),
+            (
+                "files.propose",
+                json!({"target": target, "drive": DRIVE, "delete": true}),
+            ),
+            (
+                "files.propose",
+                json!({"target": target, "drive": DRIVE, "path": "",
+                       "to_drive": DRIVE, "to": "A/r"}),
+            ),
+        ];
+        for (id, input) in by_path {
+            let refused = socket.call(id, input.clone()).await.expect_err("root");
+            assert_eq!(refused.code, Code::InvalidArgument, "{mode:?} {id} {input}");
+            assert_eq!(
+                refused.field.as_deref(),
+                Some("/path_refused"),
+                "{mode:?} {id} {input}: {refused:?}"
+            );
+        }
+        let by_entry = [
+            ("files.delete", json!({"target": target, "entry": root})),
+            (
+                "files.move",
+                json!({"target": target, "entry": root, "to_drive": DRIVE, "to": "A/r"}),
+            ),
+            (
+                "files.propose",
+                json!({"target": target, "entry": root, "delete": true}),
+            ),
+        ];
+        for (id, input) in by_entry {
+            let refused = socket.call(id, input.clone()).await.expect_err("root");
+            if mode == WriteMode::Refuse {
+                assert_eq!(refused.code, Code::Refused, "{id} {input}");
+            } else {
+                assert_eq!(refused.code, Code::InvalidArgument, "{mode:?} {id} {input}");
+                assert_eq!(
+                    refused.field.as_deref(),
+                    Some("/path_refused"),
+                    "{mode:?} {id} {input}: {refused:?}"
+                );
+            }
+        }
+        assert_eq!(world.server.commands(), commands, "{mode:?}: nothing sent");
+        assert!(socket.recorded().is_empty(), "{mode:?}: nothing proposed");
+        assert!(
+            world
+                .server
+                .entries()
+                .iter()
+                .any(|e| e.id == root && e.lifecycle == keeper_files_api::rows::Lifecycle::Live),
+            "{mode:?}: the drive stays"
+        );
+        socket.stop().await;
+    }
+}
+
+/// The Settings row of a proposed delete shows what the proposal recorded
+/// (123.7 review, note 2): the revision it deletes, and that revision's
+/// content while the file is still at it. Once the file changed after the
+/// proposal, the row says so, shows no content the proposal never saw, and
+/// offers no approve (keeper-hq's revision check would refuse it).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_delete_row_shows_the_proposed_revision_and_says_when_the_file_changed() {
+    use keeper_graph::wire_list::wire_proposals;
+    use keeper_runtime_api::WriteMode;
+
+    let socket = Socket::start().await;
+    let world = &socket.world;
+    let before_cid = world.store.seed(b"before\n");
+    let id = world
+        .server
+        .create_file("o", &world.folder_a, "d.txt", &before_cid, 7);
+    socket.owner.replica.pull();
+    socket.set_mode(WriteMode::Propose);
+    let target = json!({"server": SERVER_URL, "domain": DOMAIN});
+    let proposed = socket
+        .call(
+            "files.delete",
+            json!({"target": target, "drive": DRIVE, "path": "A/d.txt"}),
+        )
+        .await
+        .expect("proposed");
+    let pid = proposed["proposal_id"].as_str().expect("id").to_owned();
+    let revision = world.server.entry(&id).expect("d.txt").revision;
+    let row = || {
+        socket.owner.replica.pull();
+        wire_proposals(&socket.host, keeper_runtime::system_now_ms())
+            .entries
+            .into_iter()
+            .find(|e| e.proposal_id == pid)
+            .expect("listed")
+    };
+    let field = |entry: &keeper_graph_api::WireProposalVm, name: &str| {
+        entry.operations[0]
+            .values
+            .iter()
+            .find(|v| v.field == name)
+            .map(|v| v.new.clone())
+    };
+    let text = |s: &str| Value::from(s).to_string();
+
+    let open = row();
+    assert!(!open.operations[0].changed_since_proposed, "{open:?}");
+    assert!(open.approvable, "{open:?}");
+    assert_eq!(field(&open, "revision"), Some(text(&revision)));
+    assert_eq!(field(&open, "content_id"), Some(text(&before_cid)));
+
+    // The file changes after the proposal.
+    let after_cid = world.store.seed(b"after, changed\n");
+    world.server.add_object(&after_cid);
+    let owner = Caller::Person {
+        actor_id: "o".to_owned(),
+        role: Role::Owner,
+        domain_person: false,
+    };
+    world
+        .server
+        .apply(
+            &owner,
+            "o.1",
+            "files.put",
+            json!({"version": 1, "request_id": "01JF0000000000000000000009",
+                   "context_id": null, "payload": {"operation": {
+                       "op": "replace", "id": id, "expected_revision": revision,
+                       "content_id": after_cid, "size": 15}}}),
+        )
+        .expect("replaced");
+    assert_ne!(world.server.entry(&id).expect("d.txt").revision, revision);
+
+    let changed = row();
+    assert!(changed.operations[0].changed_since_proposed, "{changed:?}");
+    assert!(!changed.approvable, "{changed:?}");
+    assert_eq!(field(&changed, "revision"), Some(text(&revision)));
+    assert_eq!(field(&changed, "content_id"), None, "{changed:?}");
+
+    socket.stop().await;
+}

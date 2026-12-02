@@ -42,6 +42,7 @@ const fn read_op(id: &'static str) -> OperationSpec {
         wire_forbid: &[],
         wire_fix: &[],
         to_proposal: None,
+        wire_refuse: None,
         wire_gate: None,
         vectors: &[],
     }
@@ -70,6 +71,7 @@ static BAD_VIA_OPS: &[OperationSpec] = &[
         wire_forbid: &[],
         wire_fix: &[],
         to_proposal: None,
+        wire_refuse: None,
         wire_gate: None,
         vectors: &[],
     },
@@ -91,6 +93,7 @@ static BAD_VIA_OPS: &[OperationSpec] = &[
         wire_forbid: &[],
         wire_fix: &[],
         to_proposal: None,
+        wire_refuse: None,
         wire_gate: None,
         vectors: &[],
     },
@@ -113,6 +116,7 @@ static BAD_WIRE_OPS: &[OperationSpec] = &[OperationSpec {
     wire_forbid: &["/nonexistent/field"],
     wire_fix: &[],
     to_proposal: None,
+    wire_refuse: None,
     wire_gate: None,
     vectors: &[],
 }];

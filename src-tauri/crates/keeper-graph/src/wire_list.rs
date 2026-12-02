@@ -264,7 +264,7 @@ fn entry_row(source: &Source, id: &str) -> Option<serde_json::Map<String, Value>
     source
         .replica
         .query(
-            "SELECT name, parent_id, content_id FROM files_entries WHERE id = ?1",
+            "SELECT name, parent_id, content_id, revision FROM files_entries WHERE id = ?1",
             &[Value::String(id.to_owned())],
         )
         .ok()?
@@ -306,9 +306,10 @@ fn text_value(field: &str, old: Option<&str>, new: &str) -> WireValueVm {
 /// One operation of a file change: the entry it names (titled by the name
 /// it gives, else by its name here; a moved entry by its name here) and the
 /// folder it goes in, and the values it sets, each as JSON text. A move
-/// shows its whole place before and after (`path`), a delete the place and
-/// the content it removes (`path`, `content_id`). Whether every name
-/// resolved.
+/// shows its whole place before and after (`path`), a delete the place, the
+/// revision the proposal recorded and, while the file is still at it, that
+/// revision's content (`path`, `revision`, `content_id`). Whether every
+/// name resolved and the file is still at the revision proposed.
 fn file_operation(op: &Value, source: &Source) -> (WireOperationVm, bool) {
     let kind = op.get("op").and_then(Value::as_str).unwrap_or("unknown");
     let mut resolved = true;
@@ -347,6 +348,7 @@ fn file_operation(op: &Value, source: &Source) -> (WireOperationVm, bool) {
             })
         })
         .collect();
+    let mut changed = false;
     match (kind, id) {
         ("move", Some(id)) => {
             let from = entry_path(source, id);
@@ -365,7 +367,26 @@ fn file_operation(op: &Value, source: &Source) -> (WireOperationVm, bool) {
             if let Some(path) = path {
                 values.push(text_value("path", None, &path));
             }
-            let content = entry_row(source, id).and_then(|row| {
+            // What the proposal recorded is the revision it deletes. The
+            // content shown is that revision's, read here only while the
+            // entry is still at it; otherwise the file changed since it was
+            // proposed, and keeper-hq's revision check would refuse it.
+            let proposed = op.get("expected_revision").and_then(Value::as_str);
+            let row = entry_row(source, id);
+            let now = row
+                .as_ref()
+                .and_then(|row| row.get("revision"))
+                .and_then(|v| {
+                    v.as_str()
+                        .map(str::to_owned)
+                        .or_else(|| whole(Some(v)).map(|n| n.to_string()))
+                });
+            if let Some(proposed) = proposed {
+                values.push(text_value("revision", None, proposed));
+            }
+            changed = proposed.is_none() || now.as_deref() != proposed;
+            resolved &= !changed;
+            let content = row.filter(|_| !changed).and_then(|row| {
                 row.get("content_id")
                     .and_then(Value::as_str)
                     .map(str::to_owned)
@@ -381,6 +402,7 @@ fn file_operation(op: &Value, source: &Source) -> (WireOperationVm, bool) {
             kind: kind.to_owned(),
             names,
             values,
+            changed_since_proposed: changed,
         },
         resolved,
     )
@@ -571,6 +593,7 @@ fn render_operation(
                 kind: "unknown".to_owned(),
                 names: Vec::new(),
                 values: Vec::new(),
+                changed_since_proposed: false,
             },
             true,
         );
@@ -586,6 +609,7 @@ fn render_operation(
             kind: kind.to_owned(),
             names,
             values,
+            changed_since_proposed: false,
         },
         all_resolved,
     )

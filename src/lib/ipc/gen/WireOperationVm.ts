@@ -9,4 +9,10 @@ export type WireOperationVm = {
 /**
  * The operation's kind (`create_node`, `archive_node`, …).
  */
-kind: string, names: Array<WireNameVm>, values: Array<WireValueVm>, };
+kind: string, names: Array<WireNameVm>, values: Array<WireValueVm>, 
+/**
+ * The file the operation names changed after it was proposed: its
+ * revision here is not the one the proposal recorded, so keeper-hq's
+ * revision check would refuse it, and approve is disabled.
+ */
+changedSinceProposed: boolean, };

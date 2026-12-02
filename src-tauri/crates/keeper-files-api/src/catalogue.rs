@@ -652,6 +652,58 @@ pub fn delete_to_proposal(input: &Value) -> Result<Value, OpError> {
     })
 }
 
+/// The refusal of a wire caller's move or delete of a drive's root: the
+/// answer a path refused gets (`path_refused`).
+#[must_use]
+pub fn drive_root_refused() -> OpError {
+    OpError::invalid_argument(
+        "path_refused",
+        "a drive's root is never moved or deleted through the socket",
+    )
+}
+
+/// Whether `input` names a drive's root by path: a `drive` with no `path`,
+/// or an empty one (every other path keeper-paths admits names an entry
+/// below the root).
+fn names_drive_root(input: &Value) -> bool {
+    input.get("drive").is_some_and(|drive| !drive.is_null())
+        && match input.get("path") {
+            None | Some(Value::Null) => true,
+            Some(Value::String(path)) => path.is_empty(),
+            Some(_) => false,
+        }
+}
+
+/// `files.move`', `files.delete`'s `wire_refuse`: a socket tool never moves
+/// or deletes a drive, so a root named by path is refused in every write
+/// mode (one named by its entry id is refused by the module, which reads
+/// the replica).
+///
+/// # Errors
+/// `INVALID_ARGUMENT` (`path_refused`): `input` names a drive's root.
+pub fn refuse_drive_root(input: &Value) -> Result<(), OpError> {
+    if names_drive_root(input) {
+        return Err(drive_root_refused());
+    }
+    Ok(())
+}
+
+/// `files.propose`' `wire_refuse`: a proposed move or delete, as
+/// [`refuse_drive_root`]; a put is not refused here.
+///
+/// # Errors
+/// `INVALID_ARGUMENT` (`path_refused`): `input` proposes moving or deleting
+/// a drive's root.
+pub fn refuse_proposed_drive_root(input: &Value) -> Result<(), OpError> {
+    let set = |key: &str| input.get(key).is_some_and(|value| !value.is_null());
+    let changes_place =
+        input.get("delete") == Some(&Value::Bool(true)) || set("to") || set("to_drive");
+    if changes_place {
+        return refuse_drive_root(input);
+    }
+    Ok(())
+}
+
 fn drives_input() -> Schema {
     schemars::schema_for!(DrivesInput)
 }
@@ -744,6 +796,7 @@ const fn op(
         cli,
         wire_forbid,
         wire_fix: &[],
+        wire_refuse: None,
         to_proposal: None,
         wire_gate: None,
         vectors: &[],
@@ -822,6 +875,7 @@ pub static OPERATIONS: &[OperationSpec] = &[
             ("/reviewers", Fixed::DeviceActor),
             ("/expires_at_ms", Fixed::ExpiresIn(WIRE_PROPOSAL_TTL_MS)),
         ],
+        wire_refuse: Some(refuse_proposed_drive_root),
         ..op(
             "files.propose",
             (Kind::Command, Effect::Write),
@@ -846,6 +900,7 @@ pub static OPERATIONS: &[OperationSpec] = &[
     OperationSpec {
         proposal: ProposalForm::Via("files.propose"),
         to_proposal: Some(move_to_proposal),
+        wire_refuse: Some(refuse_drive_root),
         vectors: &[MOVE_TO_PROPOSAL_VECTORS],
         ..op(
             "files.move",
@@ -863,6 +918,7 @@ pub static OPERATIONS: &[OperationSpec] = &[
     OperationSpec {
         proposal: ProposalForm::Via("files.propose"),
         to_proposal: Some(delete_to_proposal),
+        wire_refuse: Some(refuse_drive_root),
         vectors: &[DELETE_TO_PROPOSAL_VECTORS],
         ..op(
             "files.delete",

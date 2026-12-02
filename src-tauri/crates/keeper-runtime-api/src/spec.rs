@@ -93,6 +93,10 @@ pub trait Facts {
 pub type ToProposalFn = fn(&Value) -> Result<Value, OpError>;
 /// `wire_gate`: a pure gate over the input and the replica's facts.
 pub type GateFn = fn(&Value, &dyn Facts) -> Gate;
+/// `wire_refuse`: a pure check of a wire caller's input, run with
+/// `wire_forbid` before the write mode; an input it refuses is refused in
+/// every mode.
+pub type WireRefuseFn = fn(&Value) -> Result<(), OpError>;
 
 /// How a listing pages: JSON pointers into the input and the output.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -138,6 +142,9 @@ pub struct OperationSpec {
     pub wire_forbid: &'static [&'static str],
     /// Input pointers the dispatcher sets for a wire caller.
     pub wire_fix: &'static [(&'static str, Fixed)],
+    /// What a wire caller may not ask for, whatever the write mode: checked
+    /// beside `wire_forbid`, before the mode is read.
+    pub wire_refuse: Option<WireRefuseFn>,
     pub to_proposal: Option<ToProposalFn>,
     pub wire_gate: Option<GateFn>,
     /// Repository-root paths of the vectors files `to_proposal` and

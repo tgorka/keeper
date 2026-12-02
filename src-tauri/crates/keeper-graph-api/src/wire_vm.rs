@@ -53,6 +53,10 @@ pub struct WireOperationVm {
     pub kind: String,
     pub names: Vec<WireNameVm>,
     pub values: Vec<WireValueVm>,
+    /// The file the operation names changed after it was proposed: its
+    /// revision here is not the one the proposal recorded, so keeper-hq's
+    /// revision check would refuse it, and approve is disabled.
+    pub changed_since_proposed: bool,
 }
 
 /// How many operations of one kind the change holds.

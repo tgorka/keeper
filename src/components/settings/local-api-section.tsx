@@ -63,6 +63,9 @@ export const WIRE_GATED =
   "Sent under apply and kept as a proposal: it changes the graph's guidance or vocabulary, or names something this device does not hold.";
 /** The badge of a file put through the socket and kept as a proposal (123.7). */
 export const WIRE_FILE_KIND = "file";
+/** A proposed file change whose file changed after it was proposed (123.7). */
+export const WIRE_CHANGED_SINCE_PROPOSED =
+  "This file changed after it was proposed; what is shown is what was proposed, and approving it would be refused.";
 
 const WRITE_MODES = ["refuse", "propose", "apply"] as const;
 const VALUE_PREVIEW_LIMIT = 512;
@@ -165,6 +168,9 @@ function OperationItem({ operation }: { operation: WireOperationVm }) {
             <OperationValue key={key} value={value} />
           ))}
         </ul>
+      ) : null}
+      {operation.changedSinceProposed ? (
+        <p className="text-xs text-amber-700 dark:text-amber-400">{WIRE_CHANGED_SINCE_PROPOSED}</p>
       ) : null}
     </li>
   );
