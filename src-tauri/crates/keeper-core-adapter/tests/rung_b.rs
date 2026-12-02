@@ -242,6 +242,60 @@ async fn drives_without_control_are_the_ticked_ones_own_domain_included() {
     assert_eq!(of(&drives, "drives", "name"), vec![TGDRIVE, NEURADRIVE]);
 }
 
+/// Nixie's profile in `tgdrive`, offering `drives` alone.
+fn offering(drives: &[&str]) -> RowOp {
+    upsert(
+        "agent_profiles",
+        json!({"id": "nixie.box", "actor_id": NIXIE, "name": "Nixie", "description": "d",
+               "avatar_blob": null, "definition_hash": "h", "image_digest": "i",
+               "started_at_ms": 1, "dir": TGDRIVE,
+               "tools": "[]", "models": "[]", "default_model": null,
+               "efforts": "[]", "default_effort": null,
+               "drives": serde_json::to_string(drives).expect("json"),
+               "author_actor": NIXIE, "author_client": "nixie.box"}),
+    )
+}
+
+/// Two domains held, `tgdrive` listed: `neuradrive` is named only when
+/// `tgdrive`'s own agent offers it, and its directory never says who cannot
+/// read it (H1).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn drives_name_no_unlisted_domain_and_judge_by_no_other_directory() {
+    let (world, _host, d) = setup().await;
+    let at = days_ago(1);
+    let mut ops = session("s", at, None);
+    ops.push(ticked("s", &[TGDRIVE], at));
+    ops.push(offering(&[TGDRIVE]));
+    world.write(TGDRIVE, ops);
+    let drives = call(&d, "sessions.drives", on("s")).await.expect("drives");
+    assert_eq!(drives["changeable"], true);
+    assert_eq!(of(&drives, "drives", "name"), vec![TGDRIVE]);
+    assert!(
+        !drives.to_string().contains(NEURADRIVE),
+        "an unticked, unoffered, unlisted domain is not named: {drives}"
+    );
+
+    // Offered here, and Ben reads tgdrive and not neuradrive: neuradrive is
+    // named, and nothing is judged from neuradrive's directory.
+    world.write(
+        TGDRIVE,
+        vec![
+            actor("ben", "person", "Ben", TGDRIVE),
+            offering(&[TGDRIVE, NEURADRIVE]),
+        ],
+    );
+    let drives = call(&d, "sessions.drives", on("s")).await.expect("drives");
+    let neuradrive = drives["drives"]
+        .as_array()
+        .expect("drives")
+        .iter()
+        .find(|d| d["name"] == NEURADRIVE)
+        .unwrap_or_else(|| panic!("tgdrive's agent offers it: {drives}"));
+    assert_eq!(neuradrive["ticked"], false);
+    assert_eq!(neuradrive.get("reason"), None, "{drives}");
+    assert!(!drives.to_string().contains("Ben"), "{drives}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn approvals_are_the_listed_domain_s_and_a_session_narrows_them() {
     let (world, _host, d) = setup().await;
@@ -322,6 +376,50 @@ async fn status_names_the_listed_domain_s_database_alone() {
         .await
         .expect_err("other server");
     assert_eq!(error.code, ErrorCode::NotFound);
+}
+
+/// With no address set, the server row's line counts the listed domain's
+/// waiting changes alone, not another held domain's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn status_counts_the_listed_domain_s_waiting_changes_alone() {
+    let (world, _host, d) = setup().await;
+    for n in 0..3 {
+        let id = format!("p{n}");
+        world.write(NEURADRIVE, vec![actor(&id, "person", "P", NEURADRIVE)]);
+    }
+    world.outbox_at(TGDRIVE, 1).await;
+    world.outbox_at(NEURADRIVE, 4).await;
+    world.hq.set_server("").await.expect("clears");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let status = world.hq.status().borrow().clone();
+        let waiting = |name: &str| {
+            status
+                .databases
+                .iter()
+                .find(|db| db.name == name)
+                .map(|db| db.waiting)
+        };
+        if waiting(TGDRIVE) == Some(1) && waiting(NEURADRIVE) == Some(4) {
+            assert_eq!(status.waiting_here, 5, "{status:?}");
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "both held: {status:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let status = call(&d, "hq.status", json!({"target": target(TGDRIVE)}))
+        .await
+        .expect("status");
+    assert_eq!(status["phase"], "noServer");
+    let sentence = status["sentence"].as_str().expect("a sentence");
+    assert!(
+        sentence.ends_with(" 1 change waits on this device."),
+        "{sentence}"
+    );
+    assert_eq!(status["database"]["waiting"], 1);
 }
 
 // ------------------------------------------------------------------ writes
@@ -597,6 +695,61 @@ async fn new_opens_a_session_with_an_agent_of_the_domain_alone() {
         ),
         Value::Null
     );
+}
+
+/// A title the replica refuses after the session was opened: the call
+/// answers the session, says why the title was not written, and opens no
+/// second one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn new_with_a_refused_title_answers_the_one_session_it_opened() {
+    let (world, host, d) = setup().await;
+    seeded(&world).await;
+    host.set_writes(WriteMode::Apply);
+    world.refuse_next_superseding();
+    let made = call(
+        &d,
+        "sessions.new",
+        json!({"target": target(TGDRIVE), "agent": NIXIE, "body": "start",
+               "title": "Plan"}),
+    )
+    .await
+    .expect("the session is opened and answered");
+    assert_eq!(made["sent"], true);
+    assert!(
+        made["title_refused"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()),
+        "{made}"
+    );
+    let id = made["session"].as_str().expect("an id");
+    assert_eq!(
+        row(
+            &world,
+            TGDRIVE,
+            &format!("SELECT title FROM sessions WHERE id = '{id}'")
+        ),
+        // The first message's title, not the one asked for.
+        json!({"title": "start"})
+    );
+    assert_eq!(
+        row(
+            &world,
+            TGDRIVE,
+            "SELECT COUNT(*) AS n FROM sessions WHERE id <> 's'"
+        ),
+        json!({"n": 1})
+    );
+
+    // A title that is written is not mentioned.
+    let made = call(
+        &d,
+        "sessions.new",
+        json!({"target": target(TGDRIVE), "agent": NIXIE, "body": "again",
+               "title": "Plan"}),
+    )
+    .await
+    .expect("new");
+    assert_eq!(made.get("title_refused"), None, "{made}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

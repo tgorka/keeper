@@ -358,11 +358,15 @@ impl Sessions {
     }
 
     /// The session's drives as its drive chips judge them; where the person
-    /// has no control, the ticked ones alone.
+    /// has no control, the ticked ones alone. Judged from the listed
+    /// domain's replica alone, so `drives::view` names only the drives that
+    /// are ticked, the domain itself, or offered by one of the domain's
+    /// agents, and no other held domain's directory says who cannot read
+    /// one.
     fn drives(&self, input: &SessionInput) -> Result<DrivesAnswer, OpError> {
         let (source, row) = held!(self, &input.target, &input.session)?;
-        let sources = self.hq.sources();
-        if let Some(vm) = drives::view(&source, &input.session, &row, &sources) {
+        if let Some(vm) = drives::view(&source, &input.session, &row, std::slice::from_ref(&source))
+        {
             return Ok(DrivesAnswer {
                 session: input.session.clone(),
                 drives: vm
@@ -572,14 +576,19 @@ impl Sessions {
                 None,
             )
             .map_err(refused("new_refused"))?;
-        if let Some(title) = title {
+        // The session exists and its first message is written: a refused
+        // title is said beside its id, never as a refusal of the call, which
+        // a caller would retry into a second session.
+        let title_refused = title.and_then(|title| {
             self.hq
                 .rename_session(&key, title)
-                .map_err(refused("rename_refused"))?;
-        }
+                .err()
+                .map(|e| e.to_string())
+        });
         Ok(NewAnswer {
             session: key.session_id,
             sent: true,
+            title_refused,
         })
     }
 

@@ -463,6 +463,11 @@ pub struct NewAnswer {
     pub session: String,
     /// Written to the device's replica; it reaches the agent when it syncs.
     pub sent: bool,
+    /// Why the asked-for title was not written, when it was not. The session
+    /// exists either way: a retry of `sessions.new` would open a second
+    /// one, so the title is set again with `sessions.rename`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title_refused: Option<String>,
 }
 
 /// The input of an operation on one domain.

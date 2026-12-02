@@ -171,14 +171,22 @@ all answer `NOT_FOUND`.
   one session's), `sessions.mention_preview` (what an `@` in a draft offers), `agents.list` (the
   domain's agents, their instances, your default), `agents.grants` (your standing grants in the
   domain) and `hq.status` (where this device stands with the agents server, and that domain's
-  database only). Like the rung above, a read marks nothing read and writes nothing.
+  database only; its line counts only that domain's changes waiting on this device). Like the rung
+  above, a read marks nothing read and writes nothing.
+- `sessions.drives` is judged from the listed domain alone, so it says less than keeper's window:
+  it names only the drives that are ticked, the domain itself, and the drives the domain's own
+  agents offer, never another domain this device holds; and it never says which of the domain's
+  people cannot read a drive ("Ben reads tgdrive but cannot read neuradrive"), since that comes
+  from another domain's directory. keeper's window still shows both.
 - Writes: `sessions.rename`, `sessions.archive`, `sessions.settings` (model, effort, reset, or a
   tool switched off), `sessions.new` (a session with one of the domain's agents, with its first
   message: the agent starts work and spends model tokens on it) and `agents.revoke_grant` (only
   narrows what an agent may do). Each follows `wire.writes` as `sessions.send` does: refused under
   `refuse`, refused with `no_proposal_form` under `propose`, done as you under `apply`. A write
   reaches only a session this device holds in the listed domain; `sessions.new` names only an agent
-  of that domain.
+  of that domain. When `sessions.new`'s title cannot be written after the session was opened, the
+  answer still carries the session, with `title_refused` saying why: set the title with
+  `sessions.rename`, since calling `sessions.new` again opens a second session.
 - What stays in keeper's window: deciding an approval, switching a tool back on (`sessions.settings`
   refuses it with `widens_tools` in every mode), ticking a drive, attaching a file, and leaving or
   closing a session.

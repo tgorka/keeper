@@ -9769,6 +9769,13 @@
           "session": {
             "description": "The new session's id.",
             "type": "string"
+          },
+          "title_refused": {
+            "description": "Why the asked-for title was not written, when it was not. The session\nexists either way: a retry of `sessions.new` would open a second\none, so the title is set again with `sessions.rename`.",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [

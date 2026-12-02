@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use keeper_core::hq::sessions;
+use keeper_core::hq::vm::{not_connected_sentence, phase_sentence, HqPhase, HqSignInState};
 use keeper_core::hq::Hq;
 use keeper_runtime_api::{Bindings, Contributions, ErrorCode, Manifest, Module, OpError};
 use keeper_sessions_api::catalogue::{AGENTS_OPERATIONS, HQ_OPERATIONS};
@@ -119,26 +120,48 @@ impl Domain {
     }
 
     /// The status Settings shows, of the listed domain alone: another
-    /// database this device holds is not named.
+    /// database this device holds is not named, and the server row's line
+    /// counts only the listed domain's changes that wait on this device.
     fn status(&self, input: &DomainInput) -> Result<StatusAnswer, OpError> {
         if input.target.server != self.server {
             return Err(not_found());
         }
         let status = self.hq.status().borrow().clone();
+        let database = status
+            .databases
+            .into_iter()
+            .find(|d| d.name == input.target.domain);
+        // A database's changes wait on this device only while no address is
+        // set; with one set, its replica's outbox goes to the server.
+        let waiting = match (&status.server, &database) {
+            (None, Some(d)) => d.waiting,
+            _ => 0,
+        };
+        // The stored address is normalised (`ServerUrl`): its authority is
+        // the host and port the app's line names.
+        let host = status
+            .server
+            .as_deref()
+            .and_then(|s| s.split_once("://"))
+            .and_then(|(_, rest)| rest.split('/').next());
+        let sentence = match (status.phase, status.sign_in.state, host) {
+            (
+                HqPhase::NotPaired,
+                HqSignInState::SignedOut | HqSignInState::Enrolling,
+                Some(host),
+            ) => not_connected_sentence(host, waiting),
+            (phase, _, host) => phase_sentence(phase, host, waiting),
+        };
         Ok(StatusAnswer {
             phase: word(&status.phase),
-            sentence: status.sentence,
+            sentence,
             device: status.device.map(|d| d.name),
-            database: status
-                .databases
-                .into_iter()
-                .find(|d| d.name == input.target.domain)
-                .map(|d| DatabaseAnswer {
-                    state: word(&d.state),
-                    name: d.name,
-                    waiting: d.waiting,
-                    sentence: d.sentence,
-                }),
+            database: database.map(|d| DatabaseAnswer {
+                state: word(&d.state),
+                name: d.name,
+                waiting: d.waiting,
+                sentence: d.sentence,
+            }),
         })
     }
 }
