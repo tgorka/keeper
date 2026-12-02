@@ -11,11 +11,31 @@ export type AgentDriveWriteVm = { op: AgentDriveWriteOpVm,
 /**
  * The drive, which is also its domain's name.
  */
-drive: string, path: string, 
+drive: string, 
+/**
+ * The file, escaped, as the drive's domain names it; empty until that
+ * domain was read.
+ */
+path: string, 
 /**
  * A move's new path.
  */
 to?: string, 
+/**
+ * Every path the change touches, escaped, in its order: the folders it
+ * makes, the file, a move's new path. Absent until read.
+ */
+touched?: Array<string>, 
+/**
+ * The content ids the command's payload sets: the agent's new bodies,
+ * which the change shown is drawn from.
+ */
+contentIds?: Array<string>, 
+/**
+ * Parked by an older keeper-hq in the model's own arguments: shown,
+ * never allowed ([`OLDER`]).
+ */
+older?: boolean, 
 /**
  * The revision of the file the agent read, which the change replaces.
  */

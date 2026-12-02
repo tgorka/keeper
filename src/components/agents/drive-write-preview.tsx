@@ -148,6 +148,38 @@ export function DriveWritePreview({ write }: { write: AgentDriveWriteVm }) {
           Replaces revision <code className="font-mono">{write.base.slice(0, 12)}</code>
         </p>
       )}
+      {write.older && !write.blocked && (
+        <p data-slot="drive-write-older" className="text-muted-foreground text-xs">
+          An older version of keeper-hq made this request: it is shown as asked, never allowed.
+        </p>
+      )}
+      {write.touched && write.touched.length > 1 && (
+        <section aria-label="Touches" className="text-xs">
+          <p className="text-muted-foreground">Touches</p>
+          <ul className="font-mono">
+            {write.touched.map((path) => (
+              <li
+                key={path}
+                className={cn("break-words [overflow-wrap:anywhere]", write.rtl && STORED_ORDER)}
+              >
+                {path}
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
+      {write.contentIds && write.contentIds.length > 0 && (
+        <section aria-label="New content" className="text-xs">
+          <p className="text-muted-foreground">New content</p>
+          <ul className="font-mono">
+            {write.contentIds.map((id) => (
+              <li key={id} className="break-all">
+                {id}
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
       {write.file && (
         <p data-slot="drive-write-file" className="text-xs">
           {write.file.mediaType ?? "A file"}, {write.file.size} bytes —{" "}
@@ -221,7 +253,7 @@ export function DriveWritePreview({ write }: { write: AgentDriveWriteVm }) {
           </dl>
         </section>
       )}
-      {!write.blocked && !write.outcome && (
+      {!write.blocked && !write.outcome && !write.older && (
         <p className="text-muted-foreground text-xs">
           Once allowed, the agent writes it to {write.drive}.
         </p>

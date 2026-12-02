@@ -21,12 +21,14 @@ use std::time::{Duration, Instant};
 
 use keeper_files::{Files, FilesError, Target};
 use keeper_files_api::agent_write::{Authority, KIND_RELEASE};
+use keeper_files_api::rows::Kind;
+use keeper_files_api::wire::WireOp;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use ts_rs::TS;
 
 use super::{AgentApprovalActionVm, AgentApprovalVm};
-use crate::agents::drive_write::{self, Change, LineKind, Op, Preview, Request};
+use crate::agents::drive_write::{self, FilesCall, LineKind, Op, Parked, Preview, Request};
 use crate::hq::sessions::{json as json_column, opt_text, read, text};
 use keeper_ports::Source;
 
@@ -89,9 +91,6 @@ pub const WHITESPACE_ONLY: &str = "Only whitespace changes on this line.";
 /// Lines of unchanged text a preview keeps around each change (§ 8 as
 /// amended: ±5).
 pub const AROUND: usize = 5;
-
-/// Lines before an append's text that its preview shows.
-pub const BEFORE_APPEND: usize = 3;
 
 /// An approval of a session in `origin` as another domain names it: the
 /// qualified id `<origin>/<approval>` (*An agent's write*).
@@ -442,40 +441,52 @@ fn line(kind: LineKind, text: &str) -> drive_write::PreviewLine {
     }
 }
 
+/// What a command's one file change does to the file, as its card draws
+/// it: the operation the server would take, never the model's op.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Shown {
+    Create,
+    Replace,
+    Move,
+    Delete,
+}
+
+impl From<Shown> for AgentDriveWriteOpVm {
+    fn from(shown: Shown) -> Self {
+        match shown {
+            Shown::Create => Self::Create,
+            Shown::Replace => Self::Replace,
+            Shown::Move => Self::Move,
+            Shown::Delete => Self::Delete,
+        }
+    }
+}
+
 /// What the person is shown of a change (contract § 8 as amended,
-/// R606-04, R606-05): always the agent's change itself, never the file's
-/// first lines, its lines raw ([`card_lines`] draws them). `Err` when it
-/// cannot be shown in full: with how many lines it would take past
-/// [`CARD_LINES`], or `None` when K1's diff cannot compare what changed.
+/// R606-04, R606-05): always the change itself, never the file's first
+/// lines, its lines raw ([`card_lines`] draws them). `Err` when it cannot be
+/// shown in full: with how many lines it would take past [`CARD_LINES`], or
+/// `None` when K1's diff cannot compare what changed.
 ///
-/// - `create`: every line of the new text;
-/// - `append`: the appended text, every line, after the [`BEFORE_APPEND`]
-///   lines before it (a last line without a line break is shown changed);
-/// - `edit`, `replace`: the lines the two sides share at the start and the
-///   end are set aside, K1's line diff runs over what is left between, and
-///   its changes are shown with [`AROUND`] lines of context, two changes at
+/// - a create: every line of the new text;
+/// - a replace: the lines the two sides share at the start and the end are
+///   set aside, K1's line diff runs over what is left between, and its
+///   changes are shown with [`AROUND`] lines of context, two changes at
 ///   most twice that far apart in one hunk. When what is left is too long
 ///   for K1's diff, the change cannot be shown in full;
-/// - `delete`: the deleted text's beginning, as K1 shows it; a `move`
-///   changes no text.
+/// - a delete: the deleted text's beginning, as K1 shows it; a move changes
+///   no text.
 fn change_preview(
-    change: &Change,
+    change: Shown,
     before: Option<&str>,
     after: Option<&str>,
 ) -> Result<Preview, Option<usize>> {
     let capped = |n: usize| if n > CARD_LINES { Err(Some(n)) } else { Ok(()) };
-    let hunk = |old_start, new_start, lines| Preview {
-        hunks: vec![drive_write::Hunk {
-            old_start,
-            new_start,
-            lines,
-        }],
-        ..Preview::default()
-    };
     match change {
-        Change::Move { .. } => Ok(Preview::default()),
-        Change::Delete => Ok(drive_write::preview(before, None)),
-        Change::Create { content } => {
+        Shown::Move => Ok(Preview::default()),
+        Shown::Delete => Ok(drive_write::preview(before, None)),
+        Shown::Create => {
+            let content = after.unwrap_or("");
             capped(content.split_inclusive('\n').count())?;
             let lines: Vec<_> = lines_of(content)
                 .into_iter()
@@ -484,33 +495,17 @@ fn change_preview(
             Ok(if lines.is_empty() {
                 Preview::default()
             } else {
-                hunk(0, 1, lines)
+                Preview {
+                    hunks: vec![drive_write::Hunk {
+                        old_start: 0,
+                        new_start: 1,
+                        lines,
+                    }],
+                    ..Preview::default()
+                }
             })
         }
-        Change::Append { text } => {
-            let old = lines_of(before.unwrap_or(""));
-            let whole = before.is_none_or(|b| b.is_empty() || b.ends_with('\n'));
-            // The lines kept as they are; a last line without a break is
-            // changed by what is appended to it.
-            let kept = if whole { old.len() } else { old.len() - 1 };
-            let from = kept.saturating_sub(BEFORE_APPEND);
-            let tail = old[kept..].concat();
-            let joined = format!("{tail}{text}");
-            capped((kept - from) + (old.len() - kept) + joined.split_inclusive('\n').count())?;
-            let mut lines: Vec<_> = old[from..kept]
-                .iter()
-                .map(|l| line(LineKind::Context, l))
-                .collect();
-            lines.extend(old[kept..].iter().map(|l| line(LineKind::Remove, l)));
-            lines.extend(
-                lines_of(&joined)
-                    .into_iter()
-                    .map(|l| line(LineKind::Add, l)),
-            );
-            let old_start = if from < old.len() { from + 1 } else { from };
-            Ok(hunk(old_start, from + 1, lines))
-        }
-        Change::Edit { .. } | Change::Replace { .. } => {
+        Shown::Replace => {
             let (old, new) = (
                 lines_of(before.unwrap_or("")),
                 lines_of(after.unwrap_or("")),
@@ -807,22 +802,40 @@ fn over_one_mb(path: &str) -> String {
 }
 
 /// A write's exact action as its card shows it: the call's arguments as
-/// JSON, each text argument (`content`, `old_text`, `new_text`, `text`) by
-/// its size — the card's diff above shows that text itself, line by line,
-/// escaped and within the card's caps; inside the JSON it would be one
-/// line as long as the text (R606-09). The digest binds the whole call.
+/// pretty JSON, escaped. A call parked in the contract's shape names its
+/// bodies by content id; an older call's text arguments (`content`,
+/// `old_text`, `new_text`, `text`) are said by their size, since inside the
+/// JSON each would be one line as long as the text (R606-09). The digest
+/// binds the whole call.
 fn shown_action(args: &Value) -> String {
     let mut shown = args.clone();
     if let Some(object) = shown.as_object_mut() {
         for key in ["content", "old_text", "new_text", "text"] {
             if let Some(Value::String(text)) = object.get(key) {
-                let said = format!("({} bytes: the change above)", text.len());
+                let said = format!("({} bytes of text)", text.len());
                 object.insert(key.to_owned(), Value::String(said));
             }
         }
     }
     escaped(&serde_json::to_string_pretty(&shown).unwrap_or_default())
 }
+
+/// Said, and Allow withheld, on a call a keeper-hq older than 120.2 parked
+/// in the model's own arguments: shown, and it may be denied, but no drive's
+/// domain takes it, so it is never allowed.
+pub const OLDER: &str =
+    "An older version of keeper-hq made this request: it can be denied, not allowed.";
+
+/// Said, and Allow withheld, when the command is not one file's change
+/// (with the folders it makes) that the card can show.
+pub const UNSHOWN: &str = "This change is not one the card can show.";
+
+/// Said, and Allow withheld, when the file or a folder the change names is
+/// not as the agent read it: changed since, gone, or never there.
+pub const MOVED_ON: &str = "The file changed since the agent read it.";
+
+/// Said, and Allow withheld, when the agent's new content is not text.
+pub const NOT_TEXT: &str = "The agent's new content is not text, so it cannot be shown.";
 
 /// A release the approval gives (UX-DR-E120-4): the domains whose content
 /// leaves and whom it reaches in the drive's domain, as the server answers
@@ -862,11 +875,28 @@ pub struct AgentDriveWriteVm {
     pub op: AgentDriveWriteOpVm,
     /// The drive, which is also its domain's name.
     pub drive: String,
+    /// The file, escaped, as the drive's domain names it; empty until that
+    /// domain was read.
     pub path: String,
     /// A move's new path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub to: Option<String>,
+    /// Every path the change touches, escaped, in its order: the folders it
+    /// makes, the file, a move's new path. Absent until read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub touched: Option<Vec<String>>,
+    /// The content ids the command's payload sets: the agent's new bodies,
+    /// which the change shown is drawn from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub content_ids: Option<Vec<String>>,
+    /// Parked by an older keeper-hq in the model's own arguments: shown,
+    /// never allowed ([`OLDER`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub older: Option<bool>,
     /// The revision of the file the agent read, which the change replaces.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
@@ -969,27 +999,43 @@ fn reason_of(refusal: &drive_write::Refusal) -> String {
 
 // ─── What a card reads beyond the replica ────────────────────────────────────
 
-/// A file of a drive as its domain holds it, its body fetched into this
-/// device's cache under the files download grant.
+/// An entry of a drive as its domain holds it; a file's body fetched into
+/// this device's cache under the files download grant.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DriveFile {
     pub entry_id: String,
+    /// Drive-relative, as the drive's domain derives it (`""`: the root).
+    pub path: String,
+    pub dir: bool,
     pub revision: String,
     pub size: u64,
     pub media_type: Option<String>,
-    /// The body, when it is at most [`drive_write::MAX_FILE_BYTES`].
+    /// A file's body, when it is at most [`drive_write::MAX_FILE_BYTES`].
     pub bytes: Option<Vec<u8>>,
 }
 
-/// What a card reads off the replica: the drive's file and the server's
-/// answer for the approval. Read on a thread of its own, never while a view
-/// is drawn.
+/// What a card reads beyond the session's replica: the drive's entries,
+/// the agent's new body and the server's answer for the approval. Read on a
+/// thread of its own, never while a view is drawn.
 pub trait CardReads {
-    /// The file at `path` of `drive` in `domain`; `None` when there is none.
+    /// The live entry `id` of `domain`; `None` when it has none.
     ///
     /// # Errors
-    /// The file could not be read: its sentence.
-    fn file(&self, domain: &str, drive: &str, path: &str) -> Result<Option<DriveFile>, String>;
+    /// The entry could not be read: its sentence.
+    fn entry(&self, domain: &str, id: &str) -> Result<Option<DriveFile>, String>;
+    /// The body `content_id` (`size` bytes) the call of the qualified
+    /// `approval` names, fetched from `domain` under that approval's
+    /// download grant.
+    ///
+    /// # Errors
+    /// The body could not be read: its sentence.
+    fn body(
+        &self,
+        domain: &str,
+        approval: &str,
+        content_id: &str,
+        size: u64,
+    ) -> Result<Vec<u8>, String>;
     /// `files.authority` in `domain` for the qualified approval.
     ///
     /// # Errors
@@ -1007,36 +1053,226 @@ pub trait DriveFiles: Send + Sync {
     fn open(&self, domain: &str) -> Result<Files, String>;
 }
 
-/// [`CardReads::file`] over opened files: the entry, then its body.
+/// [`CardReads::entry`] over opened files: the entry, its path and, for a
+/// file, its body.
 ///
 /// # Errors
-/// The file could not be read: its sentence.
-pub fn drive_file(files: &Files, drive: &str, path: &str) -> Result<Option<DriveFile>, String> {
-    let target = Target::Path {
-        drive: drive.to_owned(),
-        path: path.to_owned(),
-    };
-    let entry = match files.resolve(&target) {
+/// The entry could not be read: its sentence.
+pub fn drive_entry(files: &Files, id: &str) -> Result<Option<DriveFile>, String> {
+    let entry = match files.resolve(&Target::Entry(id.to_owned())) {
         Ok(entry) => entry,
         Err(FilesError::NotFound(_)) => return Ok(None),
         Err(error) => return Err(error.to_string()),
     };
+    let (_, path) = files.path_of(&entry).map_err(|error| error.to_string())?;
+    let dir = entry.kind == Kind::Dir;
     let size = entry.size.unwrap_or_default();
-    let fetched = files
-        .get(&Target::Entry(entry.id.clone()), &mut |_| {})
-        .map_err(|error| error.to_string())?;
-    let bytes = if usize::try_from(size).is_ok_and(|size| size <= drive_write::MAX_FILE_BYTES) {
-        Some(std::fs::read(&fetched.file).map_err(|error| error.to_string())?)
-    } else {
+    let bytes = if dir {
         None
+    } else {
+        let fetched = files
+            .get(&Target::Entry(entry.id.clone()), &mut |_| {})
+            .map_err(|error| error.to_string())?;
+        if usize::try_from(size).is_ok_and(|size| size <= drive_write::MAX_FILE_BYTES) {
+            Some(std::fs::read(&fetched.file).map_err(|error| error.to_string())?)
+        } else {
+            None
+        }
     };
     Ok(Some(DriveFile {
         entry_id: entry.id,
+        path,
+        dir,
         revision: entry.revision,
         size,
         media_type: entry.media_type,
         bytes,
     }))
+}
+
+/// [`CardReads::body`] over opened files.
+///
+/// # Errors
+/// The body could not be fetched or read: its sentence.
+pub fn approved_body(
+    files: &Files,
+    approval: &str,
+    content_id: &str,
+    size: u64,
+) -> Result<Vec<u8>, String> {
+    let file = files
+        .get_approved(approval, content_id, size)
+        .map_err(|error| error.to_string())?;
+    std::fs::read(file).map_err(|error| error.to_string())
+}
+
+// ─── The command's one file change ───────────────────────────────────────────
+
+/// One file's change, read off a command's operations: what its card
+/// shows ([`plan`]).
+#[derive(Debug, Clone)]
+struct Plan {
+    shown: Shown,
+    /// The file's entry: an existing one, or the one a create makes.
+    entry: String,
+    /// Where a create puts the file, or a move moves it: parent and name.
+    place: Option<(String, String)>,
+    /// The revision the change replaces (`expected_revision`).
+    base: Option<String>,
+    /// The body a create or replace sets: its content id and size.
+    content: Option<(String, u64)>,
+    /// The folders the change makes: id, parent, name.
+    dirs: Vec<(String, String, String)>,
+}
+
+/// The one file change of `operations`, with the folders it makes; `None`
+/// for anything else (two files, a restore, a folder moved or deleted).
+fn plan(operations: &[WireOp]) -> Option<Plan> {
+    let mut dirs = Vec::new();
+    let mut file = None;
+    for op in operations {
+        let (shown, entry, place, base, content) = match op {
+            WireOp::Create {
+                id,
+                kind: Kind::Dir,
+                parent_id: Some(parent),
+                name,
+                ..
+            } => {
+                dirs.push((id.clone(), parent.clone(), name.clone()));
+                continue;
+            }
+            WireOp::Create {
+                id,
+                kind: Kind::File,
+                parent_id: Some(parent),
+                name,
+                content_id: Some(content_id),
+                size: Some(size),
+                ..
+            } => (
+                Shown::Create,
+                id,
+                Some((parent.clone(), name.clone())),
+                None,
+                Some((content_id.clone(), *size)),
+            ),
+            WireOp::Replace {
+                id,
+                expected_revision,
+                content_id,
+                size,
+                ..
+            } => (
+                Shown::Replace,
+                id,
+                None,
+                Some(expected_revision.clone()),
+                Some((content_id.clone(), *size)),
+            ),
+            WireOp::Move {
+                id,
+                expected_revision,
+                parent_id,
+                name,
+                ..
+            } => (
+                Shown::Move,
+                id,
+                Some((parent_id.clone(), name.clone())),
+                Some(expected_revision.clone()),
+                None,
+            ),
+            WireOp::Delete {
+                id,
+                expected_revision,
+                ..
+            } => (
+                Shown::Delete,
+                id,
+                None,
+                Some(expected_revision.clone()),
+                None,
+            ),
+            _ => return None,
+        };
+        let this = Plan {
+            shown,
+            entry: entry.clone(),
+            place,
+            base,
+            content,
+            dirs: Vec::new(),
+        };
+        if file.replace(this).is_some() {
+            return None;
+        }
+    }
+    let mut plan = file?;
+    plan.dirs = dirs;
+    Some(plan)
+}
+
+/// The content id an operation sets.
+fn content_of(op: &WireOp) -> Option<String> {
+    match op {
+        WireOp::Create { content_id, .. } => content_id.clone(),
+        WireOp::Replace { content_id, .. } => Some(content_id.clone()),
+        _ => None,
+    }
+}
+
+impl Plan {
+    fn made(&self, id: &str) -> bool {
+        self.dirs.iter().any(|(made, _, _)| made == id)
+    }
+
+    /// The existing entries the card reads: the file, unless the change
+    /// makes it, and every parent the change names that it does not make.
+    fn reads(&self) -> Vec<String> {
+        let mut ids = Vec::new();
+        if self.shown != Shown::Create {
+            ids.push(self.entry.clone());
+        }
+        let parents = self.dirs.iter().map(|(_, parent, _)| parent);
+        for parent in parents.chain(self.place.iter().map(|(parent, _)| parent)) {
+            if !self.made(parent) && !ids.contains(parent) {
+                ids.push(parent.clone());
+            }
+        }
+        ids
+    }
+
+    /// The path of `name` under `parent`, through the folders the change
+    /// makes down from a folder the drive holds; `None` where a parent is
+    /// neither. For the card's eyes only: never a path anything is written
+    /// to.
+    fn under(
+        &self,
+        parent: &str,
+        name: &str,
+        entries: &HashMap<String, DriveFile>,
+    ) -> Option<String> {
+        let mut names = vec![name];
+        let mut at = parent;
+        for _ in 0..=self.dirs.len() {
+            if let Some((_, up, made)) = self.dirs.iter().find(|(made, _, _)| made == at) {
+                names.push(made);
+                at = up;
+                continue;
+            }
+            let folder = entries.get(at).filter(|entry| entry.dir)?;
+            let mut path = folder.path.clone();
+            for name in names.iter().rev() {
+                if !path.is_empty() {
+                    path.push('/');
+                }
+                path.push_str(name);
+            }
+            return Some(path);
+        }
+        None
+    }
 }
 
 // ─── The looks ───────────────────────────────────────────────────────────────
@@ -1047,7 +1283,12 @@ pub type Key = (String, String);
 /// What a look read.
 #[derive(Debug, Clone)]
 struct Seen {
-    file: Option<DriveFile>,
+    /// The existing entries the change names ([`Plan::reads`]), by id;
+    /// one the drive does not hold is absent.
+    entries: HashMap<String, DriveFile>,
+    /// The body the change sets, when it is at most
+    /// [`drive_write::MAX_FILE_BYTES`].
+    body: Option<Vec<u8>>,
     authority: Option<Authority>,
     audience: Vec<String>,
 }
@@ -1103,8 +1344,8 @@ impl Cards {
 
     fn draw_one(&self, source: &Source, approval: &mut AgentApprovalVm) -> Option<Key> {
         let call = Call::read(source, &approval.id)?;
-        let request = match Request::parse(&call.args) {
-            Ok(request) => request,
+        let parked = match Parked::parse(&call.args) {
+            Ok(parked) => parked,
             Err(refusal) => {
                 // Nothing a person could allow: the runtime never parks it.
                 approval
@@ -1116,16 +1357,22 @@ impl Cards {
                 return None;
             }
         };
-        let key = (source.database.clone(), call.approval.clone());
-        let look = lock(&self.looks)
-            .get(&key)
-            .filter(|look| look.digest == call.digest)
-            .cloned();
-        let stale = look
-            .as_ref()
-            .is_none_or(|look| look.at.elapsed() >= LOOK_FOR)
-            .then(|| key.clone());
-        let mut vm = card(source, &call, &request, look.as_ref().map(|l| &l.seen));
+        let (mut vm, stale) = match &parked {
+            Parked::Older(request) => (older_card(source, &call, request), None),
+            Parked::Files(files) => {
+                let key = (source.database.clone(), call.approval.clone());
+                let look = lock(&self.looks)
+                    .get(&key)
+                    .filter(|look| look.digest == call.digest)
+                    .cloned();
+                let stale = look
+                    .as_ref()
+                    .is_none_or(|look| look.at.elapsed() >= LOOK_FOR)
+                    .then(|| key.clone());
+                let vm = card(source, &call, files, look.as_ref().map(|l| &l.seen));
+                (vm, stale)
+            }
+        };
         if approval.can_decide {
             if let Some(reason) = vm.blocked.take() {
                 approval
@@ -1141,17 +1388,16 @@ impl Cards {
         // (R606-12).
         approval.summary = escaped(&call.summary);
         approval.action = approval.action.is_some().then(|| shown_action(&call.args));
-        let words = [
-            Some(request.path.as_str()),
-            request.to(),
+        let rtl = [
+            Some(vm.path.as_str()),
+            vm.to.as_deref(),
             Some(approval.summary.as_str()),
             approval.action.as_deref(),
-        ];
-        if words
-            .iter()
-            .flatten()
-            .any(|text| text.chars().any(strong_rtl))
-        {
+        ]
+        .iter()
+        .flatten()
+        .any(|text| text.chars().any(strong_rtl));
+        if rtl {
             vm.rtl = Some(true);
             vm.preview.rtl_note = Some(RTL_NOTE.to_owned());
         }
@@ -1164,16 +1410,18 @@ impl Cards {
         stale
     }
 
-    /// Look at `approval`'s request: its file and the server's answer, kept
-    /// for the next draw. One look per request at a time; blocking.
+    /// Look at `approval`'s request: the entries it names, the body it sets
+    /// and the server's answer, kept for the next draw. One look per request
+    /// at a time; blocking. A call an older runtime parked is not looked at:
+    /// it is never allowed.
     pub fn look(&self, reads: &dyn CardReads, source: &Source, approval: &str) {
         let key = (source.database.clone(), approval.to_owned());
         if !lock(&self.busy).insert(key.clone()) {
             return;
         }
         if let Some(call) = Call::read(source, approval) {
-            if let Ok(request) = Request::parse(&call.args) {
-                let seen = seen(reads, source, &call, &request);
+            if let Ok(Parked::Files(files)) = Parked::parse(&call.args) {
+                let seen = seen(reads, source, &call, &files);
                 lock(&self.looks).insert(
                     key.clone(),
                     Look {
@@ -1193,15 +1441,26 @@ fn seen(
     reads: &dyn CardReads,
     source: &Source,
     call: &Call,
-    request: &Request,
+    files: &FilesCall,
 ) -> Result<Seen, String> {
-    let domain = request.drive.as_str();
-    let file = match request.change {
-        Change::Create { .. } => None,
-        _ => reads.file(domain, &request.drive, &request.path)?,
-    };
+    let domain = files.drive.as_str();
+    let approval = qualified(&source.database, &call.approval);
+    let mut entries = HashMap::new();
+    let mut body = None;
+    if let Some(plan) = plan(&files.operations) {
+        for id in plan.reads() {
+            if let Some(entry) = reads.entry(domain, &id)? {
+                entries.insert(id, entry);
+            }
+        }
+        if let Some((content_id, size)) = &plan.content {
+            if usize::try_from(*size).is_ok_and(|size| size <= drive_write::MAX_FILE_BYTES) {
+                body = Some(reads.body(domain, &approval, content_id, *size)?);
+            }
+        }
+    }
     let authority = reads
-        .authority(domain, &qualified(&source.database, &call.approval))
+        .authority(domain, &approval)
         .map_err(|error| tracing::debug!(%error, "files.authority was not answered"))
         .ok();
     let audience = authority
@@ -1210,27 +1469,60 @@ fn seen(
         .map(|release| reads.names(domain, &release.audience))
         .unwrap_or_default();
     Ok(Seen {
-        file,
+        entries,
+        body,
         authority,
         audience,
     })
 }
 
-/// The card of `call` from what was seen of it (`None`: nothing yet). Its
-/// `blocked` is why Allow is withheld, unescaped.
-fn card(
-    source: &Source,
-    call: &Call,
-    request: &Request,
-    seen: Option<&Result<Seen, String>>,
-) -> AgentDriveWriteVm {
-    let mut vm = AgentDriveWriteVm {
+/// The card of a call an older keeper-hq parked in the model's own
+/// arguments: what it asked, read-only, Allow withheld as [`OLDER`]. No
+/// drive's domain takes such a call, so nothing is read for it.
+fn older_card(source: &Source, call: &Call, request: &Request) -> AgentDriveWriteVm {
+    AgentDriveWriteVm {
         op: request.op().into(),
         drive: request.drive.clone(),
         path: escaped(&request.path),
         to: request.to().map(escaped),
+        touched: None,
+        content_ids: None,
+        older: Some(true),
         base: request.expected.clone(),
         elsewhere: request.drive != source.database,
+        preview: AgentWritePreviewVm::default(),
+        file: None,
+        untrusted: call.untrusted,
+        release: None,
+        blocked: Some(OLDER.to_owned()),
+        outcome: outcome_line(&call.outcome, call.is_release()),
+        rtl: None,
+    }
+}
+
+/// The card of `call`, the command `files`, from what was seen of it
+/// (`None`: nothing yet). Its `blocked` is why Allow is withheld,
+/// unescaped.
+fn card(
+    source: &Source,
+    call: &Call,
+    files: &FilesCall,
+    seen: Option<&Result<Seen, String>>,
+) -> AgentDriveWriteVm {
+    let plan = plan(&files.operations);
+    let mut vm = AgentDriveWriteVm {
+        op: plan
+            .as_ref()
+            .map_or(AgentDriveWriteOpVm::Replace, |plan| plan.shown.into()),
+        drive: files.drive.clone(),
+        path: String::new(),
+        to: None,
+        touched: None,
+        content_ids: Some(files.operations.iter().filter_map(content_of).collect())
+            .filter(|ids: &Vec<String>| !ids.is_empty()),
+        older: None,
+        base: plan.as_ref().and_then(|plan| plan.base.clone()),
+        elsewhere: files.drive != source.database,
         preview: AgentWritePreviewVm::default(),
         file: None,
         untrusted: call.untrusted,
@@ -1238,6 +1530,10 @@ fn card(
         blocked: None,
         outcome: outcome_line(&call.outcome, call.is_release()),
         rtl: None,
+    };
+    let Some(plan) = plan else {
+        vm.blocked = Some(UNSHOWN.to_owned());
+        return vm;
     };
     let seen = match seen {
         None => {
@@ -1278,51 +1574,97 @@ fn card(
             None => vm.blocked = Some(UNANSWERED.to_owned()),
         }
     }
-    if let Some(file) = &seen.file {
-        let text = file
-            .bytes
-            .as_deref()
-            .and_then(|bytes| std::str::from_utf8(bytes).ok());
-        if text.is_none() {
-            vm.file = Some(AgentWriteFileVm {
-                size: file.size,
-                media_type: file.media_type.clone(),
-                url: format!(
-                    "{}://file/{}/{}",
-                    keeper_files::readonly::FILE_SCHEME,
-                    request.drive,
-                    file.entry_id
-                ),
-            });
-        }
-    }
-    let before_bytes = seen.file.as_ref().and_then(|file| file.bytes.as_deref());
-    if seen.file.as_ref().is_some_and(|file| file.bytes.is_none())
-        && !matches!(request.change, Change::Move { .. } | Change::Delete)
+    // Where the change lands, as the drive's domain holds it now.
+    let file = seen
+        .entries
+        .get(&plan.entry)
+        .filter(|file| !file.dir && plan.shown != Shown::Create);
+    let path = match (plan.shown, &plan.place) {
+        (Shown::Create, Some((parent, name))) => plan.under(parent, name, &seen.entries),
+        _ => file.map(|file| file.path.clone()),
+    };
+    let to = match (plan.shown, &plan.place) {
+        (Shown::Move, Some((parent, name))) => plan.under(parent, name, &seen.entries).map(Some),
+        _ => Some(None),
+    };
+    let (Some(path), Some(to)) = (path, to) else {
+        vm.blocked.get_or_insert_with(|| MOVED_ON.to_owned());
+        return vm;
+    };
+    vm.path = escaped(&path);
+    vm.to = to.as_deref().map(escaped);
+    vm.touched = Some(
+        plan.dirs
+            .iter()
+            .filter_map(|(_, parent, name)| plan.under(parent, name, &seen.entries))
+            .chain([path.clone()])
+            .chain(to.clone())
+            .map(|touched| escaped(&touched))
+            .collect(),
+    );
+    if plan
+        .base
+        .as_ref()
+        .is_some_and(|base| file.is_none_or(|file| &file.revision != base))
     {
-        vm.blocked.get_or_insert_with(|| over_one_mb(&request.path));
+        vm.blocked.get_or_insert_with(|| MOVED_ON.to_owned());
         return vm;
     }
-    let post = match request.post_image(before_bytes) {
-        Ok(post) => post,
-        Err(refusal) => {
+    let before_bytes = file.and_then(|file| file.bytes.as_deref());
+    let before = before_bytes.and_then(|bytes| std::str::from_utf8(bytes).ok());
+    if let Some(file) = file.filter(|_| before.is_none()) {
+        vm.file = Some(AgentWriteFileVm {
+            size: file.size,
+            media_type: file.media_type.clone(),
+            url: format!(
+                "{}://file/{}/{}",
+                keeper_files::readonly::FILE_SCHEME,
+                files.drive,
+                file.entry_id
+            ),
+        });
+    }
+    if plan.shown == Shown::Replace {
+        if before_bytes.is_none() {
+            vm.blocked.get_or_insert_with(|| over_one_mb(&path));
+            return vm;
+        }
+        if before.is_none() {
+            let refusal = drive_write::Refusal::Binary { path: path.clone() };
             vm.blocked.get_or_insert_with(|| reason_of(&refusal));
             return vm;
         }
+    }
+    let after = match &plan.content {
+        None => None,
+        Some((_, size))
+            if usize::try_from(*size).is_ok_and(|size| size <= drive_write::MAX_FILE_BYTES) =>
+        {
+            match seen.body.as_deref().map(std::str::from_utf8) {
+                Some(Ok(text)) => Some(text),
+                _ => {
+                    vm.blocked.get_or_insert_with(|| NOT_TEXT.to_owned());
+                    return vm;
+                }
+            }
+        }
+        Some(_) => {
+            vm.blocked.get_or_insert_with(|| over_one_mb(&path));
+            return vm;
+        }
     };
-    let before = before_bytes.and_then(|bytes| std::str::from_utf8(bytes).ok());
     let words = [
-        escaped(&request.path),
-        request.to().map(escaped).unwrap_or_default(),
+        vm.path.clone(),
+        vm.to.clone().unwrap_or_default(),
         escaped(&call.summary),
         shown_action(&call.args),
     ];
     let words: Vec<&str> = words.iter().map(String::as_str).collect();
-    let preview = change_preview(&request.change, before, post.as_deref())
+    let preview = change_preview(plan.shown, before, after)
         .map_err(|lines| lines.map_or(TooLarge::Compare, TooLarge::Lines))
         .and_then(|shown| {
             let mut preview = render_preview(shown)?;
-            if let (Some(before), Some(after)) = (before, post.as_deref()) {
+            if let (Some(before), Some(after)) = (before, after) {
                 preview.line_endings = line_endings_change(before, after);
             }
             match over_chars(&preview, &words) {
@@ -1330,14 +1672,9 @@ fn card(
                 None => Ok(preview),
             }
         });
-    let texts: Vec<&str> = match &request.change {
-        Change::Create { content } | Change::Replace { content } => vec![content],
-        Change::Edit { new_text, .. } => vec![new_text],
-        Change::Append { text } => vec![text],
-        Change::Move { to } => vec![to],
-        Change::Delete => Vec::new(),
-    };
-    let hidden = holds_hidden(&request.path) || texts.iter().any(|text| holds_hidden(text));
+    let hidden = holds_hidden(&path)
+        || to.as_deref().is_some_and(holds_hidden)
+        || after.is_some_and(holds_hidden);
     match preview {
         Ok(preview) => vm.preview = preview,
         Err(too_large) => {

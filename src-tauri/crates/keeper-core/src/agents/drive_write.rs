@@ -1,12 +1,12 @@
 //! `drive_write` (109.27, R-HQ-87): an agent's request to change one file of
-//! a drive a person ticked, which waits for that person and is carried out by
-//! their own keeper as one commit.
+//! a drive a person ticked, which waits for that person; since 120.2 the
+//! agent itself sends the change to the drive's own domain once allowed.
 //!
 //! Pure, and shared by both sides of the write: keeper-hq's runtime parses the
-//! call, checks it and parks it; the deciding person's keeper parses the same
-//! `args` again from the `tool_calls` row, recomputes the digest, shows the
-//! preview and builds the commit. One parser, one set of caps, one summary and
-//! one digest, so the two never disagree about what was asked.
+//! model's call ([`Request`]), checks it, resolves it to one `files.*` command
+//! and parks that command as the call's `args` ([`FilesCall`]); the deciding
+//! person's keeper reads those `args` again from the `tool_calls` row and
+//! draws its card from them ([`Parked`]).
 //!
 //! **Where a path may land is not decided here.** keeper-core never joins a
 //! root and a path (AD-65): `keeper_sync::files_write::agent_write_check`
@@ -689,6 +689,95 @@ pub fn digest(
         &row_checkpoint(turn, call).sha256,
         &preconditions,
     )
+}
+
+/// The `files.*` descriptors a parked `drive_write` call may record: a
+/// change and its write shorthands (120.2).
+pub const FILES_DESCRIPTORS: [&str; 4] =
+    ["files.change", "files.put", "files.move", "files.delete"];
+
+/// A parked `drive_write` call's arguments as the contract records them
+/// (120.2, *An agent's write*): `{"drive": <T>, "files": {"descriptor",
+/// "payload"}}` — the target domain and the exact `files.*` command its
+/// approval lets the agent send there. The model's own call ([`Request`],
+/// [`spec`]) is unchanged: keeper-hq's runtime resolves it to this command
+/// and records it as the call's `args` before it parks, so the approval's
+/// digest binds the command and its card shows the payload's content ids.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FilesCall {
+    /// The target domain T, whose drive the command changes.
+    pub drive: String,
+    /// One of [`FILES_DESCRIPTORS`].
+    pub descriptor: String,
+    pub payload: Value,
+    /// The payload's operations, read as the server reads them.
+    pub operations: Vec<keeper_files_api::wire::WireOp>,
+}
+
+impl FilesCall {
+    /// Read recorded `args`, or say why they are not the contract's shape.
+    pub fn parse(args: &Value) -> Result<FilesCall, Refusal> {
+        let object = args
+            .as_object()
+            .filter(|object| object.len() == 2)
+            .ok_or_else(|| Refusal::args("they are not {drive, files}"))?;
+        let drive = object
+            .get("drive")
+            .and_then(Value::as_str)
+            .filter(|drive| keeper_files_api::agent_write::is_domain_name(drive))
+            .ok_or_else(|| Refusal::args("drive is not a domain's name"))?;
+        let files = object
+            .get("files")
+            .and_then(Value::as_object)
+            .filter(|files| files.len() == 2)
+            .ok_or_else(|| Refusal::args("files is not {descriptor, payload}"))?;
+        let descriptor = files
+            .get("descriptor")
+            .and_then(Value::as_str)
+            .filter(|descriptor| FILES_DESCRIPTORS.contains(descriptor))
+            .ok_or_else(|| Refusal::args("files.descriptor is not a change"))?;
+        let payload = files
+            .get("payload")
+            .ok_or_else(|| Refusal::args("files has no payload"))?;
+        let operations = keeper_files_api::rules::change_operations(descriptor, payload)
+            .map_err(|_| Refusal::args("files.payload is not one change"))?;
+        Ok(FilesCall {
+            drive: drive.to_owned(),
+            descriptor: descriptor.to_owned(),
+            payload: payload.clone(),
+            operations,
+        })
+    }
+
+    /// The `args` the runtime records for this command.
+    pub fn args(&self) -> Value {
+        json!({
+            "drive": self.drive,
+            "files": {"descriptor": self.descriptor, "payload": self.payload},
+        })
+    }
+}
+
+/// A parked `drive_write` call's arguments, as a deciding device reads
+/// them.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Parked {
+    /// The contract's shape ([`FilesCall`]).
+    Files(FilesCall),
+    /// The model's own arguments, as a runtime older than 120.2 parked
+    /// them: shown, never allowed.
+    Older(Request),
+}
+
+impl Parked {
+    /// Read a parked call's `args`: the contract's shape, else the older
+    /// one, else why neither reads (the contract's refusal).
+    pub fn parse(args: &Value) -> Result<Parked, Refusal> {
+        match FilesCall::parse(args) {
+            Ok(call) => Ok(Parked::Files(call)),
+            Err(refusal) => Request::parse(args).map(Parked::Older).map_err(|_| refusal),
+        }
+    }
 }
 
 /// One line of a preview.

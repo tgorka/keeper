@@ -758,6 +758,21 @@ pub(crate) fn decidable(
                 .to_owned(),
         ));
     }
+    // A drive write is allowed only in the contract's shape (120.2): one an
+    // older keeper-hq parked in the model's own arguments may be denied,
+    // never allowed, whatever asked for it.
+    if approve && text(&row, "tool_name") == crate::agents::drive_write::TOOL {
+        use crate::agents::drive_write::Parked;
+        match Parked::parse(&crate::hq::sessions::json(&row, "args")) {
+            Ok(Parked::Files(_)) => {}
+            Ok(Parked::Older(_)) => return Err(Refusal(card::OLDER.to_owned())),
+            Err(_) => {
+                return Err(Refusal(
+                    "This request's change does not read, so it cannot be approved.".to_owned(),
+                ))
+            }
+        }
+    }
     Ok(row)
 }
 

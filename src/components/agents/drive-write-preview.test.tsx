@@ -188,6 +188,36 @@ it("a file that is not text is shown by its type and size, with a way to open it
   );
 });
 
+it("a change names every path it touches and the content ids it sets", () => {
+  const id = `sha256:${"1".repeat(64)}`;
+  const change = card({
+    op: "create",
+    path: "notes/new/x.md",
+    touched: ["notes/new", "notes/new/x.md"],
+    contentIds: [id],
+  });
+  const touched = within(change).getByRole("region", { name: "Touches" });
+  expect(
+    within(touched)
+      .getAllByRole("listitem")
+      .map((item) => item.textContent),
+  ).toEqual(["notes/new", "notes/new/x.md"]);
+  expect(within(change).getByRole("region", { name: "New content" })).toHaveTextContent(id);
+});
+
+it("a request an older keeper-hq made is shown, offers Deny only and never says it will be written", () => {
+  const said = "An older version of keeper-hq made this request: it can be denied, not allowed.";
+  const decider = card({ older: true, blocked: said }, { actions: ["deny"] });
+  expect(decider).toHaveTextContent(`Allow is not offered: ${said}`);
+  expect(screen.queryByRole("button", { name: "Allow once" })).toBeNull();
+  expect(screen.getByRole("button", { name: "Deny" })).toBeEnabled();
+  document.body.innerHTML = "";
+
+  const reader = card({ older: true }, { canDecide: false, actions: [] });
+  expect(reader).toHaveTextContent("An older version of keeper-hq made this request");
+  expect(reader).not.toHaveTextContent("Once allowed");
+});
+
 it("lines are text, never markup", () => {
   const change = card({
     preview: {

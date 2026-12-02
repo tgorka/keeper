@@ -888,7 +888,7 @@ impl Hq {
                 if let Some(hq) = me.upgrade() {
                     for (database, approval) in &keys {
                         if let Ok(source) = hq.source(database) {
-                            hq.cards.look(&CardReader { hq: &hq }, &source, approval);
+                            hq.cards.look(&CardReader::new(&hq), &source, approval);
                         }
                     }
                     looking.store(false, Ordering::SeqCst);
@@ -962,24 +962,57 @@ impl Hq {
 }
 
 /// What a card reads beyond its session's replica, through this device's
-/// hold on the drive's domain.
+/// hold on the drive's domain: one domain opened once per look.
 struct CardReader<'a> {
     hq: &'a Hq,
+    opened: std::cell::RefCell<Option<(String, keeper_files::Files)>>,
+}
+
+impl<'a> CardReader<'a> {
+    fn new(hq: &'a Hq) -> Self {
+        CardReader {
+            hq,
+            opened: std::cell::RefCell::new(None),
+        }
+    }
+
+    /// `f` over `domain`'s files, opened with the transfer on first use.
+    fn with_files<T>(
+        &self,
+        domain: &str,
+        f: impl FnOnce(&keeper_files::Files) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let mut opened = self.opened.borrow_mut();
+        if opened.as_ref().is_none_or(|(at, _)| at != domain) {
+            let opener = self
+                .hq
+                .cards
+                .files()
+                .ok_or_else(|| "this build reads no drive files".to_owned())?;
+            *opened = Some((domain.to_owned(), opener.open(domain)?));
+        }
+        match opened.as_ref() {
+            Some((_, files)) => f(files),
+            None => Err(format!("{domain} could not be opened")),
+        }
+    }
 }
 
 impl card::CardReads for CardReader<'_> {
-    fn file(
+    fn entry(&self, domain: &str, id: &str) -> Result<Option<card::DriveFile>, String> {
+        self.with_files(domain, |files| card::drive_entry(files, id))
+    }
+
+    fn body(
         &self,
         domain: &str,
-        drive: &str,
-        path: &str,
-    ) -> Result<Option<card::DriveFile>, String> {
-        let opener = self
-            .hq
-            .cards
-            .files()
-            .ok_or_else(|| "this build reads no drive files".to_owned())?;
-        card::drive_file(&opener.open(domain)?, drive, path)
+        approval: &str,
+        content_id: &str,
+        size: u64,
+    ) -> Result<Vec<u8>, String> {
+        self.with_files(domain, |files| {
+            card::approved_body(files, approval, content_id, size)
+        })
     }
 
     fn authority(

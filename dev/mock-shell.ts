@@ -6747,6 +6747,8 @@ if (writesScenario === "all" && sessionApprovals.length > 0) {
           audience: ["Rita", "Will"],
           sentence: "You release one file: its content leaves alpha and reaches Rita, Will.",
         },
+        touched: ["notes", "notes/out.md"],
+        contentIds: [`sha256:${"5e".repeat(32)}`],
       },
       10,
     ),
@@ -7141,6 +7143,25 @@ if (writesScenario === "all" && sessionApprovals.length > 0) {
       },
       16,
     ),
+    {
+      ...mockWrite(
+        "write-older",
+        "Edit `10-notes/old.md` in tgdrive: 3 bytes become 4 bytes",
+        { op: "edit", path: "10-notes/old.md", expected: MOCK_BLOB, old_text: "…", new_text: "…" },
+        {
+          ...base,
+          op: "edit",
+          path: "10-notes/old.md",
+          base: MOCK_BLOB,
+          preview: { hunks: [] },
+          older: true,
+          blocked:
+            "An older version of keeper-hq made this request: it can be denied, not allowed.",
+        },
+        17,
+      ),
+      actions: ["deny"],
+    },
   );
 }
 

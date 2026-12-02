@@ -32,6 +32,7 @@ pub use commit::inverse;
 pub use decide::decide;
 pub use helpers::{canonical, check_event, is_inside, list, narrower_or_equal, path_of};
 pub use history::history;
+pub use parse::change_operations;
 pub use propose::{proposal_digest, propose};
 pub use reads::{proposal, proposals, unreviewed};
 pub use reversal::preview_reversal;
