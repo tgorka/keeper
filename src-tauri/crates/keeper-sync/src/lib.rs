@@ -54,7 +54,6 @@ pub mod git;
 pub mod http;
 pub mod ledger;
 pub mod lfs;
-pub mod logfile;
 #[cfg(test)]
 mod names;
 pub mod openfiles;

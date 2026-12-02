@@ -59,12 +59,12 @@ pub fn app_log_path() -> PathBuf {
 /// The one handle on [`app_log_path`], opened on first use and kept
 /// (Epic 70, F-db-8). Before this every event opened and closed the file —
 /// 4.35 M `open(2)` pairs over a month on hesperia — and nothing ever
-/// rotated it. [`keeper_sync::logfile::RotatingFile`] rotates at
-/// [`keeper_sync::logfile::LOG_ROTATE_BYTES`] keeping two generations; the
+/// rotated it. [`keeper_logfile::RotatingFile`] rotates at
+/// [`keeper_logfile::LOG_ROTATE_BYTES`] keeping two generations; the
 /// arithmetic is tested in that crate, where a compiler runs.
-static FILE: std::sync::LazyLock<std::sync::Mutex<keeper_sync::logfile::RotatingFile>> =
+static FILE: std::sync::LazyLock<std::sync::Mutex<keeper_logfile::RotatingFile>> =
     std::sync::LazyLock::new(|| {
-        std::sync::Mutex::new(keeper_sync::logfile::RotatingFile::open(app_log_path()))
+        std::sync::Mutex::new(keeper_logfile::RotatingFile::open(app_log_path()))
     });
 
 /// A `tracing` writer that always mirrors to stderr and appends to
@@ -136,7 +136,7 @@ pub fn attach_telemetry(telemetry: &std::sync::Arc<keeper_core::telemetry::Telem
 /// panic anywhere in the process becomes an `ERROR` line in `keeper.log`
 /// with its location and thread — and, through the export layer, a PostHog
 /// `$exception` under diagnostics consent like every other ERROR (R461). The
-/// line is `keeper_sync::logfile::install_panic_hook`'s, tested there; this
+/// line is `keeper_logfile::install_panic_hook`'s, tested there; this
 /// only installs it, once. Idempotent-tolerant: a second install attempt
 /// (tests) is ignored rather than panicking.
 pub fn init(data_dir: &Path) {
@@ -144,22 +144,20 @@ pub fn init(data_dir: &Path) {
 
     let seeded = keeper_core::registry::get_debug_mode(data_dir).unwrap_or(false);
     ENABLED.store(seeded, Ordering::Relaxed);
-    let filter = tracing_subscriber::EnvFilter::try_new(keeper_sync::logfile::filter(
+    let filter = tracing_subscriber::EnvFilter::try_new(keeper_logfile::filter(
         std::env::var(tracing_subscriber::EnvFilter::DEFAULT_ENV)
             .ok()
             .as_deref(),
         "info",
     ))
-    .unwrap_or_else(|_| {
-        tracing_subscriber::EnvFilter::new(keeper_sync::logfile::default_filter("info"))
-    });
+    .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(keeper_logfile::default_filter("info")));
     // `filter` is `keeper.log`'s alone; the export layer keeps its own
     // WARN-and-above policy whatever `RUST_LOG` says (R495 08).
     let _ = keeper_core::telemetry::log_subscriber(filter, GatedMakeWriter, PROBLEM_EXPORT.clone())
         .try_init();
     static PANIC_HOOK: std::sync::Once = std::sync::Once::new();
     PANIC_HOOK.call_once(|| {
-        keeper_sync::logfile::install_panic_hook();
+        keeper_logfile::install_panic_hook();
     });
     if seeded {
         tracing::info!(path = %app_log_path().display(), "debug mode: on-disk logging enabled");
@@ -169,7 +167,7 @@ pub fn init(data_dir: &Path) {
 /// The tail of the app log, oldest line first, capped at `lines`.
 ///
 /// Reads the whole file and keeps the last `lines`: the live file is bounded
-/// at [`keeper_sync::logfile::LOG_ROTATE_BYTES`] since Epic 70 (it reached
+/// at [`keeper_logfile::LOG_ROTATE_BYTES`] since Epic 70 (it reached
 /// 895 MB on hesperia before that), and ordinarily far smaller — warnings and
 /// errors always, everything else only while debug mode is on — so a
 /// backwards seek would buy little while costing the ability to be sure a

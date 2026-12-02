@@ -498,8 +498,8 @@ fn forwarding(telemetry: &Arc<Telemetry>, emit: impl FnOnce()) {
     forwarding_under(telemetry, &keeper_sync_default_filter(), emit);
 }
 
-/// `keeper_sync::logfile::default_filter("info")`, spelled out: keeper-core
-/// cannot depend on keeper-sync.
+/// `keeper_logfile::default_filter("info")`, spelled out: keeper-core
+/// does not depend on keeper-logfile.
 fn keeper_sync_default_filter() -> String {
     "info,gix_attributes=error,gix_worktree_state=error,gix_dir=warn,rmcp=off".to_owned()
 }

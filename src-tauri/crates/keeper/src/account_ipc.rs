@@ -2216,7 +2216,7 @@ fn log_bundle(device: &str) -> Result<Vec<u8>, String> {
             path.display()
         )),
     };
-    let older = read(&keeper_sync::logfile::RotatingFile::generation(&path, 1))?;
+    let older = read(&keeper_logfile::RotatingFile::generation(&path, 1))?;
     let current = read(&path)?;
     let home = std::env::var("HOME").ok();
     Ok(log_upload::bundle(

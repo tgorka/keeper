@@ -102,9 +102,9 @@ async fn main() -> ExitCode {
 /// reads. ANSI is off on both — this process normally has no terminal, and
 /// escape codes in a journal or a log file are noise, not colour.
 ///
-/// The file is a [`keeper_sync::logfile::RotatingFile`] (Epic 70): one open
+/// The file is a [`keeper_logfile::RotatingFile`] (Epic 70): one open
 /// handle, one `write_all` per event, and past
-/// [`keeper_sync::logfile::LOG_ROTATE_BYTES`] the file is moved to `.1` with
+/// [`keeper_logfile::LOG_ROTATE_BYTES`] the file is moved to `.1` with
 /// two generations kept — where a bare `File` grew without bound and, on
 /// hesperia, reached 2.2 GB of two gitoxide targets' per-path chatter. Behind
 /// a `Mutex` because `MakeWriter` hands out a writer per event and the
@@ -117,9 +117,7 @@ fn init_logging(log_path: &Path, verbose: u8, configured_level: Option<&str>) {
     let (filter, rust_log_problem) = build_filter(verbose, configured_level);
 
     let stderr_layer = fmt::layer().with_ansi(false).with_writer(std::io::stderr);
-    let file = std::sync::Mutex::new(keeper_sync::logfile::RotatingFile::open(
-        log_path.to_path_buf(),
-    ));
+    let file = std::sync::Mutex::new(keeper_logfile::RotatingFile::open(log_path.to_path_buf()));
     let installed = tracing_subscriber::registry()
         .with(filter)
         .with(stderr_layer)
@@ -154,10 +152,10 @@ fn build_filter(verbose: u8, configured_level: Option<&str>) -> (EnvFilter, Opti
             // `EnvFilter::new` parses leniently, so a malformed directive would
             // degrade silently. Every string reaching it is either a literal
             // from `default_level` or a level `config::parse` already checked
-            // against its allow-list, joined to `logfile::LOG_TARGET_DIRECTIVES`
-            // — which `keeper_sync::logfile`'s own test parses strictly.
+            // against its allow-list, joined to `keeper_logfile::LOG_TARGET_DIRECTIVES`
+            // — which `keeper_logfile`'s own test parses strictly.
             (
-                EnvFilter::new(keeper_sync::logfile::default_filter(default_level(
+                EnvFilter::new(keeper_logfile::default_filter(default_level(
                     verbose,
                     configured_level,
                 ))),

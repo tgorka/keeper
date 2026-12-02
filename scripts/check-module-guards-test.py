@@ -67,7 +67,8 @@ with tempfile.TemporaryDirectory(prefix="keeper-module-guards-") as temporary:
              "keeper-provider": "provider", "keeper-testkit": "composition-root",
              "keeper-paths": "path-leaf", "keeper-folder": "folder-leaf",
              "keeper-scratch-api": "contract", "keeper-app": "composition-root",
-             "keeper-rt": "runtime", "keeper-tp": "transport", "keeper-ad": "adapter"}
+             "keeper-rt": "runtime", "keeper-tp": "transport", "keeper-ad": "adapter",
+             "keeper-logfile": "leaf"}
     (root / "Cargo.toml").write_text(
         '[workspace]\nresolver = "2"\nmembers = ' + json.dumps(list(names)) +
         '\nexclude = ["bridge", "tokio", "serde", "serde_json", "rusqlite", "tonic", "prost", "hyper", "tower"]\n')
@@ -101,6 +102,11 @@ with tempfile.TemporaryDirectory(prefix="keeper-module-guards-") as temporary:
         ("path leaf port", "keeper-paths", "keeper-port", "dependencies", False),
         ("folder leaf port", "keeper-folder", "keeper-port", "dependencies", False),
         ("folder leaf sync", "keeper-folder", "keeper-sync", "dependencies", False),
+        # G12 (121.4): keeper-logfile is a leaf with no first-party dependency.
+        ("leaf sync", "keeper-logfile", "keeper-sync", "dependencies", False),
+        ("leaf path leaf", "keeper-logfile", "keeper-paths", "dependencies", False),
+        ("leaf port", "keeper-logfile", "keeper-port", "dependencies", False),
+        ("leaf build contract", "keeper-logfile", "keeper-scratch-api", "build-dependencies", False),
         ("port provider", "keeper-port", "keeper-provider", "dependencies", False),
         ("legacy build provider", "keeper-core", "keeper-provider", "build-dependencies", False),
         ("optional provider", "keeper-port", "keeper-provider", "dependencies", True),
@@ -138,6 +144,9 @@ with tempfile.TemporaryDirectory(prefix="keeper-module-guards-") as temporary:
         ("keeper-core", "keeper-provider", "dev-dependencies"),
         ("keeper-rt", "keeper-scratch-api", "dependencies"),
         ("keeper-tp", ["keeper-scratch-api", "tokio", "serde_json"], "dependencies"),
+        ("keeper-logfile", "serde", "dependencies"),
+        ("keeper-logfile", "keeper-testkit", "dev-dependencies"),
+        ("keeper-sync", "keeper-logfile", "dependencies"),
     ]:
         crate(name, dependency, kind)
         run(f"allowed {name} {kind} {dependency} GREEN", "check-module-edges.py", env=env)

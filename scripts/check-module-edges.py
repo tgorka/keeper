@@ -6,7 +6,8 @@ resolved transitive trees; implementation and leaf rules constrain direct
 first-party edges, and neither may reach a legacy or another implementation
 crate through any path (DF/AD-2: keeper-files links no keeper-sync or
 keeper-core). All targets and features count. Composition roots alone may
-reach providers; a provider may reach itself but not another provider.
+reach providers; a provider may reach itself but not another provider. A
+`leaf` (keeper-logfile, G12) has no first-party dependency at all.
 
 KEEPER_MODULE_MANIFEST / KEEPER_MODULE_ROLES select isolated acceptance fixtures.
 Cargo diagnostics pass through and a failed command can never print 'passed'.
@@ -21,7 +22,7 @@ ROOT = Path(__file__).resolve().parents[1]
 MANIFEST = Path(os.environ.get("KEEPER_MODULE_MANIFEST", ROOT / "src-tauri/Cargo.toml"))
 ROLES = Path(os.environ.get("KEEPER_MODULE_ROLES", ROOT / "scripts/module-roles.json"))
 KINDS = {"contract", "composition-root", "legacy", "port", "provider",
-         "implementation", "path-leaf", "folder-leaf", "runtime", "transport", "adapter"}
+         "implementation", "path-leaf", "folder-leaf", "leaf", "runtime", "transport", "adapter"}
 
 
 def cargo(*args):
@@ -68,7 +69,7 @@ for name in sorted(members):
             errors.append(f"{name} ({role}) reaches {other} {dependency}")
         if other == "adapter" and role != "composition-root":
             errors.append(f"{name} ({role}) reaches adapter {dependency}")
-        if role in {"implementation", "path-leaf", "folder-leaf"} and other in {"legacy", "implementation"}:
+        if role in {"implementation", "path-leaf", "folder-leaf", "leaf"} and other in {"legacy", "implementation"}:
             errors.append(f"{name} ({role}) reaches {other} {dependency}")
         if role == "contract" and (
             other in {"port", "provider", "implementation", "composition-root", "legacy"}
@@ -81,7 +82,7 @@ for name in sorted(members):
             r"rusqlite|libsqlite3-sys|(?:tonic|prost|hyper|tower)(?:-.*)?", dependency
         ):
             errors.append(f"{name} (transport) reaches forbidden {dependency}")
-    if role in {"implementation", "path-leaf", "folder-leaf", "runtime", "transport", "adapter"}:
+    if role in {"implementation", "path-leaf", "folder-leaf", "leaf", "runtime", "transport", "adapter"}:
         for dependency in sorted(tree(name, direct=True) - {name}):
             if dependency not in roles:
                 continue  # Third-party dependencies are not governed by these direct-edge rules.

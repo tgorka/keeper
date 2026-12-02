@@ -4797,6 +4797,7 @@ dependencies = [
  "keeper-graph",
  "keeper-graph-api",
  "keeper-jobs",
+ "keeper-logfile",
  "keeper-notes-api",
  "keeper-paths",
  "keeper-ports",
@@ -4880,6 +4881,7 @@ dependencies = [
  "fs4",
  "keeper-core",
  "keeper-folder",
+ "keeper-logfile",
  "keeper-paths",
  "keeper-sync",
  "matrix-sdk",
@@ -5215,6 +5217,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "keeper-logfile"
+version = "0.12.0"
+dependencies = [
+ "tempfile",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "keeper-notes-api"
 version = "0.12.0"
 dependencies = [
@@ -5404,6 +5415,7 @@ version = "0.12.0"
 dependencies = [
  "clap",
  "hex",
+ "keeper-logfile",
  "keeper-sync",
  "reqwest",
  "serde",

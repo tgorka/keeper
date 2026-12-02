@@ -1402,6 +1402,153 @@
       },
       "device_record": null,
       "refusal": "settings.wrong_class"
+    },
+    {
+      "name": "ana writes person-level drives.retired",
+      "writer": {
+        "kind": "person",
+        "actor": "@ana:example.org",
+        "client": "cli_ana_mac"
+      },
+      "domain": {
+        "kind": "personal",
+        "owner_actor": "@ana:example.org"
+      },
+      "op": "upsert",
+      "row": {
+        "id": "*/drives.retired",
+        "owner_actor": "@ana:example.org",
+        "device": "*",
+        "key": "drives.retired",
+        "value": "{\"decision\":\"D-43\",\"drives\":[],\"devices\":[]}",
+        "value_blob": false
+      },
+      "device_record": null,
+      "refusal": null
+    },
+    {
+      "name": "this_device drives.retired.ack under D1 accepted",
+      "writer": {
+        "kind": "person",
+        "actor": "@ana:example.org",
+        "client": "cli_ana_mac"
+      },
+      "domain": {
+        "kind": "personal",
+        "owner_actor": "@ana:example.org"
+      },
+      "op": "upsert",
+      "row": {
+        "id": "01JD3Q8Z5X0000000000000001/drives.retired.ack",
+        "owner_actor": "@ana:example.org",
+        "device": "01JD3Q8Z5X0000000000000001",
+        "key": "drives.retired.ack",
+        "value": "{\"decision\":\"D-43\"}",
+        "value_blob": false
+      },
+      "device_record": {
+        "owner_actor": "@ana:example.org",
+        "client_id": "cli_ana_mac"
+      },
+      "refusal": null
+    },
+    {
+      "name": "client bound to D1 cannot write D2 drives.retired.ack",
+      "writer": {
+        "kind": "person",
+        "actor": "@ana:example.org",
+        "client": "cli_ana_mac"
+      },
+      "domain": {
+        "kind": "personal",
+        "owner_actor": "@ana:example.org"
+      },
+      "op": "upsert",
+      "row": {
+        "id": "01JD3Q8Z5X0000000000000002/drives.retired.ack",
+        "owner_actor": "@ana:example.org",
+        "device": "01JD3Q8Z5X0000000000000002",
+        "key": "drives.retired.ack",
+        "value": "{\"decision\":\"D-43\"}",
+        "value_blob": false
+      },
+      "device_record": {
+        "owner_actor": "@ana:example.org",
+        "client_id": "cli_ana_phone"
+      },
+      "refusal": "settings.not_this_device"
+    },
+    {
+      "name": "every_device drives.retired under D1 refused",
+      "writer": {
+        "kind": "person",
+        "actor": "@ana:example.org",
+        "client": "cli_ana_mac"
+      },
+      "domain": {
+        "kind": "personal",
+        "owner_actor": "@ana:example.org"
+      },
+      "op": "upsert",
+      "row": {
+        "id": "01JD3Q8Z5X0000000000000001/drives.retired",
+        "owner_actor": "@ana:example.org",
+        "device": "01JD3Q8Z5X0000000000000001",
+        "key": "drives.retired",
+        "value": "{\"decision\":\"D-43\",\"drives\":[],\"devices\":[]}",
+        "value_blob": false
+      },
+      "device_record": {
+        "owner_actor": "@ana:example.org",
+        "client_id": "cli_ana_mac"
+      },
+      "refusal": "settings.wrong_class"
+    },
+    {
+      "name": "this_device drives.retired.ack under person refused",
+      "writer": {
+        "kind": "person",
+        "actor": "@ana:example.org",
+        "client": "cli_ana_mac"
+      },
+      "domain": {
+        "kind": "personal",
+        "owner_actor": "@ana:example.org"
+      },
+      "op": "upsert",
+      "row": {
+        "id": "*/drives.retired.ack",
+        "owner_actor": "@ana:example.org",
+        "device": "*",
+        "key": "drives.retired.ack",
+        "value": "{\"decision\":\"D-43\"}",
+        "value_blob": false
+      },
+      "device_record": null,
+      "refusal": "settings.wrong_class"
+    },
+    {
+      "name": "delete of person drives.retired with null value accepted",
+      "writer": {
+        "kind": "person",
+        "actor": "@ana:example.org",
+        "client": "cli_ana_mac"
+      },
+      "domain": {
+        "kind": "personal",
+        "owner_actor": "@ana:example.org"
+      },
+      "op": "delete",
+      "row": {
+        "id": "*/drives.retired",
+        "owner_actor": "@ana:example.org",
+        "device": "*",
+        "key": "drives.retired",
+        "value": null,
+        "value_blob": false
+      },
+      "device_record": null,
+      "refusal": null
     }
   ],
   "deviceWrites": [
@@ -3823,6 +3970,460 @@
         "member": true
       },
       "answer": "absent"
+    }
+  ],
+  "retirements": [
+    {
+      "name": "on_release first device H records offers and own drives and deletes offers",
+      "fn": "on_release",
+      "input": {
+        "existing": null,
+        "decision": "D-43",
+        "device": "01JD3Q8Z5X0000000000000001",
+        "device_records": ["01JD3Q8Z5X0000000000000001", "01JD3Q8Z5X0000000000000002"],
+        "offers": [
+          {
+            "reference": "drive:https://git.example.org/ana/r-notes#main^r-notes",
+            "name": "r-notes",
+            "remote_host": "git.example.org",
+            "devices": ["01JD3Q8Z5X0000000000000001"]
+          },
+          {
+            "reference": "drive:https://forge.example.net/ana/s-notes#main^s-notes",
+            "name": "s-notes",
+            "remote_host": "forge.example.net",
+            "devices": ["01JD3Q8Z5X0000000000000002"]
+          }
+        ],
+        "own": [
+          {
+            "name": "r-notes",
+            "remote_host": "git.example.org"
+          }
+        ]
+      },
+      "expect": {
+        "record": {
+          "decision": "D-43",
+          "drives": [
+            {
+              "name": "r-notes",
+              "remote_host": "git.example.org",
+              "devices": ["01JD3Q8Z5X0000000000000001"]
+            },
+            {
+              "name": "s-notes",
+              "remote_host": "forge.example.net",
+              "devices": ["01JD3Q8Z5X0000000000000002"]
+            }
+          ],
+          "devices": ["01JD3Q8Z5X0000000000000001", "01JD3Q8Z5X0000000000000002"]
+        },
+        "delete_offers": [
+          "*/offer:drive:drive:https://git.example.org/ana/r-notes#main^r-notes",
+          "*/offer:drive:drive:https://forge.example.net/ana/s-notes#main^s-notes"
+        ]
+      }
+    },
+    {
+      "name": "on_release later device M with offers gone and no new facts returns null record",
+      "fn": "on_release",
+      "input": {
+        "existing": {
+          "decision": "D-43",
+          "drives": [
+            {
+              "name": "r-notes",
+              "remote_host": "git.example.org",
+              "devices": ["01JD3Q8Z5X0000000000000001"]
+            },
+            {
+              "name": "s-notes",
+              "remote_host": "forge.example.net",
+              "devices": ["01JD3Q8Z5X0000000000000002"]
+            }
+          ],
+          "devices": ["01JD3Q8Z5X0000000000000001", "01JD3Q8Z5X0000000000000002"]
+        },
+        "decision": "D-43",
+        "device": "01JD3Q8Z5X0000000000000002",
+        "device_records": ["01JD3Q8Z5X0000000000000001", "01JD3Q8Z5X0000000000000002"],
+        "offers": [],
+        "own": [
+          {
+            "name": "s-notes",
+            "remote_host": "forge.example.net"
+          }
+        ]
+      },
+      "expect": {
+        "record": null,
+        "delete_offers": []
+      }
+    },
+    {
+      "name": "on_release later device N adds unknown drive and device while preserving decision",
+      "fn": "on_release",
+      "input": {
+        "existing": {
+          "decision": "D-43",
+          "drives": [
+            {
+              "name": "r-notes",
+              "remote_host": "git.example.org",
+              "devices": ["01JD3Q8Z5X0000000000000001"]
+            },
+            {
+              "name": "s-notes",
+              "remote_host": "forge.example.net",
+              "devices": ["01JD3Q8Z5X0000000000000002"]
+            }
+          ],
+          "devices": ["01JD3Q8Z5X0000000000000001", "01JD3Q8Z5X0000000000000002"]
+        },
+        "decision": "D-99",
+        "device": "01JD3Q8Z5X0000000000000003",
+        "device_records": ["01JD3Q8Z5X0000000000000001", "01JD3Q8Z5X0000000000000002"],
+        "offers": [],
+        "own": [
+          {
+            "name": "t-notes",
+            "remote_host": "git.example.org"
+          }
+        ]
+      },
+      "expect": {
+        "record": {
+          "decision": "D-43",
+          "drives": [
+            {
+              "name": "r-notes",
+              "remote_host": "git.example.org",
+              "devices": ["01JD3Q8Z5X0000000000000001"]
+            },
+            {
+              "name": "s-notes",
+              "remote_host": "forge.example.net",
+              "devices": ["01JD3Q8Z5X0000000000000002"]
+            },
+            {
+              "name": "t-notes",
+              "remote_host": "git.example.org",
+              "devices": ["01JD3Q8Z5X0000000000000003"]
+            }
+          ],
+          "devices": [
+            "01JD3Q8Z5X0000000000000001",
+            "01JD3Q8Z5X0000000000000002",
+            "01JD3Q8Z5X0000000000000003"
+          ]
+        },
+        "delete_offers": []
+      }
+    },
+    {
+      "name": "on_release existing record with stale offer merges offer and lists delete id",
+      "fn": "on_release",
+      "input": {
+        "existing": {
+          "decision": "D-43",
+          "drives": [
+            {
+              "name": "r-notes",
+              "remote_host": "git.example.org",
+              "devices": ["01JD3Q8Z5X0000000000000001"]
+            },
+            {
+              "name": "s-notes",
+              "remote_host": "forge.example.net",
+              "devices": ["01JD3Q8Z5X0000000000000002"]
+            }
+          ],
+          "devices": ["01JD3Q8Z5X0000000000000001", "01JD3Q8Z5X0000000000000002"]
+        },
+        "decision": "D-43",
+        "device": "01JD3Q8Z5X0000000000000002",
+        "device_records": ["01JD3Q8Z5X0000000000000001", "01JD3Q8Z5X0000000000000002"],
+        "offers": [
+          {
+            "reference": "drive:https://git.example.org/ana/r-notes#main^r-notes",
+            "name": "r-notes",
+            "remote_host": "git.example.org",
+            "devices": ["01JD3Q8Z5X0000000000000002"]
+          }
+        ],
+        "own": [
+          {
+            "name": "s-notes",
+            "remote_host": "forge.example.net"
+          }
+        ]
+      },
+      "expect": {
+        "record": {
+          "decision": "D-43",
+          "drives": [
+            {
+              "name": "r-notes",
+              "remote_host": "git.example.org",
+              "devices": ["01JD3Q8Z5X0000000000000001", "01JD3Q8Z5X0000000000000002"]
+            },
+            {
+              "name": "s-notes",
+              "remote_host": "forge.example.net",
+              "devices": ["01JD3Q8Z5X0000000000000002"]
+            }
+          ],
+          "devices": ["01JD3Q8Z5X0000000000000001", "01JD3Q8Z5X0000000000000002"]
+        },
+        "delete_offers": ["*/offer:drive:drive:https://git.example.org/ana/r-notes#main^r-notes"]
+      }
+    },
+    {
+      "name": "notice for H on record marks R here and S elsewhere",
+      "fn": "notice",
+      "input": {
+        "record": {
+          "decision": "D-43",
+          "drives": [
+            {
+              "name": "r-notes",
+              "remote_host": "git.example.org",
+              "devices": ["01JD3Q8Z5X0000000000000001"]
+            },
+            {
+              "name": "s-notes",
+              "remote_host": "forge.example.net",
+              "devices": ["01JD3Q8Z5X0000000000000002"]
+            }
+          ],
+          "devices": ["01JD3Q8Z5X0000000000000001", "01JD3Q8Z5X0000000000000002"]
+        },
+        "device": "01JD3Q8Z5X0000000000000001",
+        "own": [
+          {
+            "name": "r-notes",
+            "remote_host": "git.example.org"
+          }
+        ]
+      },
+      "expect": {
+        "entries": [
+          {
+            "name": "r-notes",
+            "remote_host": "git.example.org",
+            "here": true
+          },
+          {
+            "name": "s-notes",
+            "remote_host": "forge.example.net",
+            "here": false
+          }
+        ]
+      }
+    },
+    {
+      "name": "notice for M with own S names R from record as elsewhere and S as here",
+      "fn": "notice",
+      "input": {
+        "record": {
+          "decision": "D-43",
+          "drives": [
+            {
+              "name": "r-notes",
+              "remote_host": "git.example.org",
+              "devices": ["01JD3Q8Z5X0000000000000001"]
+            },
+            {
+              "name": "s-notes",
+              "remote_host": "forge.example.net",
+              "devices": ["01JD3Q8Z5X0000000000000002"]
+            }
+          ],
+          "devices": ["01JD3Q8Z5X0000000000000001", "01JD3Q8Z5X0000000000000002"]
+        },
+        "device": "01JD3Q8Z5X0000000000000002",
+        "own": [
+          {
+            "name": "s-notes",
+            "remote_host": "forge.example.net"
+          }
+        ]
+      },
+      "expect": {
+        "entries": [
+          {
+            "name": "r-notes",
+            "remote_host": "git.example.org",
+            "here": false
+          },
+          {
+            "name": "s-notes",
+            "remote_host": "forge.example.net",
+            "here": true
+          }
+        ]
+      }
+    },
+    {
+      "name": "notice merges own drive absent from record as here",
+      "fn": "notice",
+      "input": {
+        "record": {
+          "decision": "D-43",
+          "drives": [
+            {
+              "name": "r-notes",
+              "remote_host": "git.example.org",
+              "devices": ["01JD3Q8Z5X0000000000000001"]
+            },
+            {
+              "name": "s-notes",
+              "remote_host": "forge.example.net",
+              "devices": ["01JD3Q8Z5X0000000000000002"]
+            }
+          ],
+          "devices": ["01JD3Q8Z5X0000000000000001", "01JD3Q8Z5X0000000000000002"]
+        },
+        "device": "01JD3Q8Z5X0000000000000003",
+        "own": [
+          {
+            "name": "t-notes",
+            "remote_host": "git.example.org"
+          }
+        ]
+      },
+      "expect": {
+        "entries": [
+          {
+            "name": "r-notes",
+            "remote_host": "git.example.org",
+            "here": false
+          },
+          {
+            "name": "s-notes",
+            "remote_host": "forge.example.net",
+            "here": false
+          },
+          {
+            "name": "t-notes",
+            "remote_host": "git.example.org",
+            "here": true
+          }
+        ]
+      }
+    },
+    {
+      "name": "on_acknowledge H with no prior acks keeps record",
+      "fn": "on_acknowledge",
+      "input": {
+        "record": {
+          "decision": "D-43",
+          "drives": [
+            {
+              "name": "r-notes",
+              "remote_host": "git.example.org",
+              "devices": ["01JD3Q8Z5X0000000000000001"]
+            },
+            {
+              "name": "s-notes",
+              "remote_host": "forge.example.net",
+              "devices": ["01JD3Q8Z5X0000000000000002"]
+            }
+          ],
+          "devices": ["01JD3Q8Z5X0000000000000001", "01JD3Q8Z5X0000000000000002"]
+        },
+        "device": "01JD3Q8Z5X0000000000000001",
+        "acknowledged": []
+      },
+      "expect": {
+        "ack_id": "01JD3Q8Z5X0000000000000001/drives.retired.ack",
+        "delete_record": false
+      }
+    },
+    {
+      "name": "on_acknowledge M after H acknowledged deletes record",
+      "fn": "on_acknowledge",
+      "input": {
+        "record": {
+          "decision": "D-43",
+          "drives": [
+            {
+              "name": "r-notes",
+              "remote_host": "git.example.org",
+              "devices": ["01JD3Q8Z5X0000000000000001"]
+            },
+            {
+              "name": "s-notes",
+              "remote_host": "forge.example.net",
+              "devices": ["01JD3Q8Z5X0000000000000002"]
+            }
+          ],
+          "devices": ["01JD3Q8Z5X0000000000000001", "01JD3Q8Z5X0000000000000002"]
+        },
+        "device": "01JD3Q8Z5X0000000000000002",
+        "acknowledged": ["01JD3Q8Z5X0000000000000001"]
+      },
+      "expect": {
+        "ack_id": "01JD3Q8Z5X0000000000000002/drives.retired.ack",
+        "delete_record": true
+      }
+    },
+    {
+      "name": "on_acknowledge N not in record devices with no acks keeps record",
+      "fn": "on_acknowledge",
+      "input": {
+        "record": {
+          "decision": "D-43",
+          "drives": [
+            {
+              "name": "r-notes",
+              "remote_host": "git.example.org",
+              "devices": ["01JD3Q8Z5X0000000000000001"]
+            },
+            {
+              "name": "s-notes",
+              "remote_host": "forge.example.net",
+              "devices": ["01JD3Q8Z5X0000000000000002"]
+            }
+          ],
+          "devices": ["01JD3Q8Z5X0000000000000001", "01JD3Q8Z5X0000000000000002"]
+        },
+        "device": "01JD3Q8Z5X0000000000000003",
+        "acknowledged": []
+      },
+      "expect": {
+        "ack_id": "01JD3Q8Z5X0000000000000003/drives.retired.ack",
+        "delete_record": false
+      }
+    },
+    {
+      "name": "on_acknowledge H again when H and M already acknowledged deletes record",
+      "fn": "on_acknowledge",
+      "input": {
+        "record": {
+          "decision": "D-43",
+          "drives": [
+            {
+              "name": "r-notes",
+              "remote_host": "git.example.org",
+              "devices": ["01JD3Q8Z5X0000000000000001"]
+            },
+            {
+              "name": "s-notes",
+              "remote_host": "forge.example.net",
+              "devices": ["01JD3Q8Z5X0000000000000002"]
+            }
+          ],
+          "devices": ["01JD3Q8Z5X0000000000000001", "01JD3Q8Z5X0000000000000002"]
+        },
+        "device": "01JD3Q8Z5X0000000000000001",
+        "acknowledged": ["01JD3Q8Z5X0000000000000001", "01JD3Q8Z5X0000000000000002"]
+      },
+      "expect": {
+        "ack_id": "01JD3Q8Z5X0000000000000001/drives.retired.ack",
+        "delete_record": true
+      }
     }
   ]
 }

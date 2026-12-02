@@ -23,6 +23,7 @@ url = { workspace = true }
 
 [dependencies]
 keeper-paths = { path = "../keeper-paths" }
+keeper-logfile = { path = "../keeper-logfile" }
 keeper-core = { path = "../keeper-core" }
 # The domains view model `hq_domains_subscribe` streams (story 114.5).
 keeper-accounts = { path = "../keeper-accounts", features = ["module"] }
