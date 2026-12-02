@@ -102,6 +102,12 @@ pub enum DownloadReference<'a> {
         proposal_id: &'a str,
         proposal_revision: &'a str,
     },
+    /// A body a pending `drive_write` approval's call names (120.2), by
+    /// the approval's qualified id `<origin>/<approval>`: granted only to
+    /// a person the approval asks, while it is pending.
+    Approval {
+        approval_id: &'a str,
+    },
 }
 
 /// What the client asks the server to grant for an upload.

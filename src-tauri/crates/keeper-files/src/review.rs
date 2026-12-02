@@ -554,6 +554,50 @@ impl Files {
             .map_err(|error| FilesError::Row(format!("files.history: {error}")))
     }
 
+    /// One page of `files.releases` (120.2): the domain's releases after
+    /// `after`, by sequence, as the server answers this caller — `origin`
+    /// only where the caller opens every source.
+    ///
+    /// # Errors
+    /// The params are out of the contract's bounds (refused before anything
+    /// is sent), or the page cannot be read.
+    pub fn releases(
+        &self,
+        after: &str,
+        limit: u32,
+    ) -> Result<keeper_files_api::agent_write::ReleasesPage, FilesError> {
+        let params = json!({"version": 1, "after": after, "limit": limit});
+        keeper_files_api::agent_write::parse_releases(&params).map_err(|refusal| {
+            FilesError::Refused {
+                code: refusal.code,
+                detail: refusal.detail,
+            }
+        })?;
+        let value = self.read("files.releases", params)?;
+        serde_json::from_value(value)
+            .map_err(|error| FilesError::Row(format!("files.releases: {error}")))
+    }
+
+    /// `actor`'s display name in this domain's directory, or the id.
+    #[must_use]
+    pub fn actor_name(&self, actor: &str) -> String {
+        self.source
+            .replica
+            .query(
+                "SELECT display_name FROM actors WHERE id = ?1",
+                &[serde_json::Value::from(actor)],
+            )
+            .ok()
+            .and_then(|rows| rows.into_iter().next())
+            .and_then(|row| {
+                row.get("display_name")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned)
+            })
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| actor.to_owned())
+    }
+
     /// Every event after `after` matching `filter` whose `change_set_id` is
     /// `change_set_id`, walking `files.history`'s pages to the head and
     /// filtering here, so it also answers against a server older than the

@@ -422,6 +422,11 @@ pub struct AgentSessionViewVm {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub settings: Option<crate::hq::settings::AgentSessionPickerVm>,
+    /// The session's label, once read from the server: what it read of
+    /// other domains (120.2, [`crate::hq::session_label`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub label: Option<crate::hq::session_label::AgentSessionLabelVm>,
 }
 
 impl AgentSessionViewVm {
@@ -631,13 +636,8 @@ pub fn view(
         )
     };
     // A person's heard row is a mark for the claim holder, not a message
-    // (R-HQ-68), and an `applied` row is keeper's word on a drive write,
-    // drawn on its approval's card (V18): neither is drawn as a message.
-    rows.retain(|row| {
-        let metadata = json(row, "metadata");
-        text(row, "role") != "person"
-            || !(is_heard(&metadata) || approvals::write::is_applied(&metadata))
-    });
+    // (R-HQ-68).
+    rows.retain(|row| text(row, "role") != "person" || !is_heard(&json(row, "metadata")));
     let taken = taken(source, session_id, &rows);
     let reads_trace = reads_trace(source, session_id);
     let extras = live::extras(source, session_id, reads_trace, opened.prefs.view_mode);
@@ -740,6 +740,7 @@ pub fn view(
             footer: bar.footer,
             settings: bar.picker,
             agent_actor: session.agent_actor,
+            label: None,
         },
         newest_ms,
     ))

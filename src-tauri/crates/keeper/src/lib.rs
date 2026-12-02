@@ -41,8 +41,6 @@ mod forge_ipc;
 #[cfg(desktop)]
 mod hotkey;
 // The agents server (Epic 106): every target, so the phone pairs too.
-// An approved drive write is carried out on every target (109.27).
-mod hq_apply;
 mod hq_blob_protocol;
 // A read-only root's files (118.4): every target, as its drives are.
 mod files_ipc;

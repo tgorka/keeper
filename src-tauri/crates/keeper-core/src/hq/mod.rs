@@ -53,7 +53,6 @@ pub mod commands;
 pub mod context;
 pub mod databases;
 pub mod default_agent;
-pub mod drive_writes;
 pub mod drives;
 pub mod grants;
 pub mod identity;
@@ -65,6 +64,7 @@ pub mod pairing;
 pub mod push;
 pub mod routes;
 pub mod send;
+pub mod session_label;
 pub mod sessions;
 pub mod settings;
 pub mod signin;
@@ -409,13 +409,12 @@ pub struct Hq {
     window_task: Mutex<Option<JoinHandle<()>>>,
     /// Decisions whose outcome the server still owes ([`approvals::Decisions`]).
     decisions: std::sync::OnceLock<approvals::Decisions>,
-    /// This device's drive writes (109.27, [`approvals::write::Writes`]).
-    writes: approvals::write::Writes,
-    /// A carrying-on of drive writes is running ([`Hq::carry_on_writes`]).
-    carrying: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    /// A carrying-on was asked for since the running pass began: it passes
-    /// once more before it stops (R606-02).
-    carry_again: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// The drive-write approval cards' looks (120.2, [`approvals::card::Cards`]).
+    cards: approvals::card::Cards,
+    /// A look at the cards is running ([`Hq::look_at_cards`]).
+    looking: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// The sessions' labels last read (120.2, [`session_label::Labels`]).
+    labels: session_label::Labels,
     /// What this viewer chose to see ([`live::AgentViewPrefsVm`]), once read.
     prefs: Mutex<Option<live::AgentViewPrefsVm>>,
     /// Ticks when only a presence document moved: the open sessions read
@@ -545,9 +544,9 @@ impl Hq {
             staging: attachments::Staging::default(),
             window_task: Mutex::default(),
             decisions: std::sync::OnceLock::new(),
-            writes: approvals::write::Writes::default(),
-            carrying: std::sync::Arc::default(),
-            carry_again: std::sync::Arc::default(),
+            cards: approvals::card::Cards::default(),
+            looking: std::sync::Arc::default(),
+            labels: session_label::Labels::default(),
             prefs: Mutex::default(),
             push_turn: tokio::sync::Mutex::new(()),
             domains: watch::channel(DomainsVm::default()).0,
@@ -559,6 +558,13 @@ impl Hq {
     /// The person's domains, now and at every change (114.5).
     pub fn domains(&self) -> watch::Receiver<DomainsVm> {
         self.domains.subscribe()
+    }
+
+    /// The repositories the cut-over domains this device opens replaced, as
+    /// the server last said them ([`Authorization::replaced`], 120.2): the
+    /// git drives keeper offers no more.
+    pub fn replaced_repositories(&self) -> Vec<String> {
+        lock(&self.inner).authorization.replaced.clone()
     }
 
     fn rediscovery(&self) -> Duration {
@@ -1218,6 +1224,7 @@ impl Hq {
                     inner.offline = false;
                     Some(Authorization {
                         removed: false,
+                        replaced: Authorization::replaced_by(&found.entries),
                         open: found.databases,
                     })
                 }
@@ -1226,6 +1233,7 @@ impl Hq {
                     Some(Authorization {
                         removed: true,
                         open: inner.authorization.open.clone(),
+                        replaced: Vec::new(),
                     })
                 }
                 Err(error) => {
@@ -1780,6 +1788,7 @@ impl Hq {
         Authorization {
             removed: false,
             open: redeemed.discovery.databases.clone(),
+            replaced: Authorization::replaced_by(&redeemed.discovery.entries),
         }
         .save(&data_dir, &server)?;
         crate::registry::set_agents_server_url(&data_dir, Some(&server))?;

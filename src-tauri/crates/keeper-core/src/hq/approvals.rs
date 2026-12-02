@@ -33,7 +33,7 @@ use crate::hq::sessions::{authored, int, names, object, opt_text, read, reads_tr
 use keeper_ports::Source;
 use keeper_ports::{Delivery, LinkState, Rejection, RowOp};
 
-pub mod write;
+pub mod card;
 
 /// How long a decision waits for the server before it is reported as
 /// waiting on this device.
@@ -47,10 +47,13 @@ pub enum AgentApprovalStateVm {
     Pending,
     Approved,
     Denied,
-    /// Approved, and the agent has run it.
+    /// Approved, and the agent has run it (for a drive write: the server
+    /// accepted the change in the drive's domain).
     Consumed,
     /// Nobody decided before it expired.
     Expired,
+    /// Approved, and the drive's domain refused the change (120.2).
+    Refused,
 }
 
 /// One action of an approval card's menu, in the menu's order.
@@ -136,12 +139,12 @@ pub struct AgentApprovalVm {
     #[serde(skip)]
     #[ts(skip)]
     pub waiting_for: Option<WaitingFor>,
-    /// A `drive_write` request's write (109.27): what it changes, the
-    /// preview from this device's checkout, and what became of it
-    /// ([`write::Writes::draw`]).
+    /// A `drive_write` request's card (120.2): what it changes, read from
+    /// the drive's domain, who else it reaches, and what became of it
+    /// ([`card::Cards::draw`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
-    pub write: Option<write::AgentDriveWriteVm>,
+    pub write: Option<card::AgentDriveWriteVm>,
 }
 
 /// Who a pending request waits for, as its turn's fold line names them.
@@ -223,6 +226,7 @@ fn state_of(row: &Map<String, Value>, now_ms: i64) -> AgentApprovalStateVm {
         "denied" => AgentApprovalStateVm::Denied,
         "consumed" => AgentApprovalStateVm::Consumed,
         "expired" => AgentApprovalStateVm::Expired,
+        "refused" => AgentApprovalStateVm::Refused,
         _ if int(row, "expires_at_ms").is_some_and(|at| at <= now_ms) => {
             AgentApprovalStateVm::Expired
         }
@@ -372,6 +376,9 @@ fn vm(
         AgentApprovalStateVm::Denied => format!("{}.", by("Denied")),
         AgentApprovalStateVm::Consumed => format!("{}; the agent has run it.", by("Approved")),
         AgentApprovalStateVm::Expired => "Expired before anyone decided.".to_owned(),
+        AgentApprovalStateVm::Refused => {
+            format!("{}; the change was refused.", by("Approved"))
+        }
     };
     let tool_name = text(row, "tool_name").to_owned();
     let grant = match session {
@@ -684,11 +691,6 @@ pub fn decide(
         approve,
         now_ms,
     )?;
-    // Approving a drive write is carrying it out ([`write::Writes::allow`]);
-    // a bare approval here would leave it approved and never written.
-    if approve && text(&row, "tool_name") == crate::agents::drive_write::TOOL {
-        return Err(Refusal(write::ON_ITS_CARD.to_owned()));
-    }
     let op = decision_op(source, approval_id, approve, int(&row, "version"));
     settle(
         source,
@@ -755,6 +757,25 @@ pub(crate) fn decidable(
             "keeper does not hold this request's action yet, so it cannot be approved here."
                 .to_owned(),
         ));
+    }
+    // A drive write is allowed only in the contract's shape (120.2): one an
+    // older keeper-hq parked in the model's own arguments may be denied,
+    // never allowed, whatever asked for it; nor one that makes a file
+    // executable.
+    if approve && text(&row, "tool_name") == crate::agents::drive_write::TOOL {
+        use crate::agents::drive_write::Parked;
+        match Parked::parse(&crate::hq::sessions::json(&row, "args")) {
+            Ok(Parked::Files(files)) if card::sets_executable(&files.operations) => {
+                return Err(Refusal(card::EXECUTABLE.to_owned()))
+            }
+            Ok(Parked::Files(_)) => {}
+            Ok(Parked::Older(_)) => return Err(Refusal(card::OLDER.to_owned())),
+            Err(_) => {
+                return Err(Refusal(
+                    "This request's change does not read, so it cannot be approved.".to_owned(),
+                ))
+            }
+        }
     }
     Ok(row)
 }
@@ -945,8 +966,8 @@ pub fn decide_pushed(
                 .and_then(|n| n.parse::<u8>().ok())
                 .is_some_and(|n| n < 4)
         });
-        // A drive write is allowed only where its preview is seen and this
-        // device carries it out: on its card.
+        // A drive write is allowed only where its change is seen: on its
+        // card.
         let writes = row
             .first()
             .is_some_and(|row| text(row, "tool_name") == crate::agents::drive_write::TOOL);

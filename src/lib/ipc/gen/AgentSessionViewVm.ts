@@ -8,6 +8,7 @@ import type { AgentMessageVm } from "./AgentMessageVm";
 import type { AgentSessionAnsweringVm } from "./AgentSessionAnsweringVm";
 import type { AgentSessionDrivesVm } from "./AgentSessionDrivesVm";
 import type { AgentSessionFooterVm } from "./AgentSessionFooterVm";
+import type { AgentSessionLabelVm } from "./AgentSessionLabelVm";
 import type { AgentSessionPickerVm } from "./AgentSessionPickerVm";
 import type { AgentSessionToolVm } from "./AgentSessionToolVm";
 import type { AgentTimelineItemVm } from "./AgentTimelineItemVm";
@@ -130,4 +131,9 @@ drives?: AgentSessionDrivesVm,
  * archived session, while its settings are still arriving, and for a
  * reader who may not change them.
  */
-settings?: AgentSessionPickerVm, };
+settings?: AgentSessionPickerVm, 
+/**
+ * The session's label, once read from the server: what it read of
+ * other domains (120.2, [`crate::hq::session_label`]).
+ */
+label?: AgentSessionLabelVm, };

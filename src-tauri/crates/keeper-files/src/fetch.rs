@@ -89,3 +89,40 @@ impl Files {
         })
     }
 }
+
+impl Files {
+    /// The body `content_id` (`size` bytes) a pending `drive_write`
+    /// approval's call names (120.2), in the cache: the cached body when its
+    /// digest matches, else fetched under that approval's download grant,
+    /// `approval` its qualified id `<origin>/<approval>`. It is no entry of
+    /// the drive yet.
+    pub fn get_approved(
+        &self,
+        approval: &str,
+        content_id: &str,
+        size: u64,
+    ) -> Result<PathBuf, FilesError> {
+        self.guard_left()?;
+        if let Some(file) = self.cache.valid(content_id, size)? {
+            return Ok(file);
+        }
+        if content_id == EMPTY_CONTENT_ID {
+            return self.cache.store_empty();
+        }
+        let transfer = self
+            .transfer
+            .as_ref()
+            .ok_or_else(|| FilesError::Offline(format!("{content_id} is not cached")))?;
+        let file = self.cache.path(content_id)?;
+        transfer.download_file(
+            content_id,
+            DownloadReference::Approval {
+                approval_id: approval,
+            },
+            size,
+            &file,
+            &mut |_| {},
+        )?;
+        Ok(file)
+    }
+}

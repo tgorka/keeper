@@ -66,6 +66,19 @@ pub(crate) fn open(hq: &Hq, domain: &str, transfer: bool) -> Result<Files, Strin
     Ok(files)
 }
 
+/// How a drive-write approval's card opens the drive's domain (120.2): as
+/// [`open`] does, with the transfer, so the file's body comes under the
+/// download grant into the device cache.
+pub(crate) struct CardFiles;
+
+impl keeper_core::hq::approvals::card::DriveFiles for CardFiles {
+    fn open(&self, domain: &str) -> Result<Files, String> {
+        let hq = crate::hq_ipc::service()
+            .ok_or_else(|| "the agents server is not started yet".to_owned())?;
+        open(&hq, domain, true)
+    }
+}
+
 /// `domain` as `keeper-hq-file://` reads it: the replica as it is and the
 /// cache, with no transfer and no subscription. A media element sends one
 /// request per seek; the entry it names was read, and its body cached, by

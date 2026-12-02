@@ -56,8 +56,8 @@ grant?: AgentGrantOfferVm,
  */
 declinedBySend: boolean, 
 /**
- * A `drive_write` request's write (109.27): what it changes, the
- * preview from this device's checkout, and what became of it
- * ([`write::Writes::draw`]).
+ * A `drive_write` request's card (120.2): what it changes, read from
+ * the drive's domain, who else it reaches, and what became of it
+ * ([`card::Cards::draw`]).
  */
 write?: AgentDriveWriteVm, };

@@ -3,4 +3,4 @@
 /**
  * An approval's state as the person reads it.
  */
-export type AgentApprovalStateVm = "pending" | "approved" | "denied" | "consumed" | "expired";
+export type AgentApprovalStateVm = "pending" | "approved" | "denied" | "consumed" | "expired" | "refused";

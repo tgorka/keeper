@@ -11,12 +11,13 @@ use std::time::Duration;
 use tokio::sync::watch;
 
 use crate::hq::approvals::{
-    self, AgentApprovalVm, AgentDecisionOutcomeVm, Decisions, ShownApprovalVm,
+    self, card, AgentApprovalVm, AgentDecisionOutcomeVm, Decisions, ShownApprovalVm,
 };
 use crate::hq::attachments::{self, OpenedBlob};
 use crate::hq::drives;
 use crate::hq::live::{self, AgentViewPrefsPatch, AgentViewPrefsVm};
 use crate::hq::send;
+use crate::hq::session_label;
 use crate::hq::sessions::{
     self, AgentChoiceVm, AgentDefaultSessionVm, AgentSessionRef, AgentSessionRowVm,
 };
@@ -211,9 +212,6 @@ impl Hq {
                 let Some(hq) = me.upgrade() else { return };
                 let done = tokio::task::spawn_blocking(move || {
                     hq.reconcile_windows();
-                    // A drive write decided here whose answer the server
-                    // has now given — or that a stop left — goes on (109.27).
-                    hq.carry_on_writes();
                     let (sources, now) = (hq.sources(), sessions::now_ms());
                     // A request or a grant expiring changes what is shown
                     // with no row changing.
@@ -332,8 +330,9 @@ impl Hq {
         if let Some(session) = timeline::session_row(&source, &key.session_id) {
             view.drives = drives::view(&source, &key.session_id, &session, &self.sources());
         }
-        self.writes
-            .draw(&self.sources(), &source, &mut view.approvals_mut());
+        let stale = self.cards.draw(&source, &mut view.approvals_mut());
+        self.look_at_cards(stale);
+        view.label = self.session_label(&source, &key.session_id);
         // Ticked drives this person has not been shown the warning for on
         // this device, read beside the chips from the same selection.
         if let Some(drives) = view.drives.as_mut() {
@@ -854,62 +853,87 @@ impl Hq {
     pub fn approvals_waiting(&self) -> Vec<AgentApprovalVm> {
         let sources = self.sources();
         let mut waiting = approvals::waiting(&sources, &self.refusals(), sessions::now_ms());
+        let mut stale = Vec::new();
         for source in &sources {
             let mut here: Vec<&mut AgentApprovalVm> = waiting
                 .iter_mut()
                 .filter(|approval| approval.database == source.database)
                 .collect();
-            self.writes.draw(&sources, source, &mut here);
+            stale.extend(self.cards.draw(source, &mut here));
         }
+        self.look_at_cards(stale);
         waiting
     }
 
-    /// Set this device's drive writer (109.27): the shell's, over its synced
-    /// folders. Until it is, a drive write is never offered *Allow* here.
-    pub fn set_drive_writes(&self, port: Arc<dyn crate::hq::drive_writes::DriveWrites>) {
-        self.writes.set_port(port);
+    /// Set how a drive-write card opens the drive's domain to read its file
+    /// (120.2): the shell's, which builds the download grant's transfer.
+    /// Until it is, a card says it cannot read the file and withholds Allow.
+    pub fn set_card_files(&self, files: Arc<dyn card::DriveFiles>) {
+        self.cards.set_files(files);
         self.touch();
     }
 
-    /// Carry on, on a thread of its own, the drive writes this device
-    /// decided and has not said the outcome of
-    /// ([`approvals::write::Writes::carry_on`]); one run at a time. A wake
-    /// that arrives while a pass runs is never lost (R606-02): it leaves
-    /// `carry_again` set, and the worker passes once more before it goes
-    /// idle. The flag is cleared only at the top of a pass, and the worker
-    /// looks at it only after it has let go of `carrying`, so a wake landing
-    /// between the two either sees `carrying` free and starts its own run,
-    /// or is seen by this one. A pass is driven by wakes only, so a drive
-    /// that stays unavailable is not retried in a loop.
-    pub(crate) fn carry_on_writes(&self) {
-        self.carry_again.store(true, Ordering::SeqCst);
-        if self.carrying.swap(true, Ordering::SeqCst) {
+    /// Look at the cards of `keys`, on a thread of its own, then draw again.
+    /// One run at a time: keys asked for while one runs are asked for again
+    /// by the draw its end wakes.
+    fn look_at_cards(&self, keys: Vec<card::Key>) {
+        if keys.is_empty() || self.looking.swap(true, Ordering::SeqCst) {
             return;
         }
         let me = self.me.clone();
-        let (carrying, again) = (Arc::clone(&self.carrying), Arc::clone(&self.carry_again));
+        let looking = Arc::clone(&self.looking);
         let spawned = std::thread::Builder::new()
-            .name("hq-drive-writes".to_owned())
-            .spawn(move || loop {
-                again.store(false, Ordering::SeqCst);
+            .name("hq-approval-cards".to_owned())
+            .spawn(move || {
                 if let Some(hq) = me.upgrade() {
-                    if hq.writes.carry_on(&hq.sources()) {
-                        // Local migration ambiguity emits no V18 row, so
-                        // wake the views explicitly, only on its first pass.
-                        hq.touch();
+                    for (database, approval) in &keys {
+                        if let Ok(source) = hq.source(database) {
+                            hq.cards.look(&CardReader::new(&hq), &source, approval);
+                        }
                     }
-                }
-                carrying.store(false, Ordering::SeqCst);
-                // A wake during the pass: pass again, unless that wake has
-                // started a run of its own since `carrying` was let go.
-                if !again.load(Ordering::SeqCst) || carrying.swap(true, Ordering::SeqCst) {
-                    return;
+                    looking.store(false, Ordering::SeqCst);
+                    hq.touch();
+                } else {
+                    looking.store(false, Ordering::SeqCst);
                 }
             });
         if let Err(error) = spawned {
-            tracing::warn!(%error, "the drive writes could not be carried on");
-            self.carrying.store(false, Ordering::SeqCst);
+            tracing::warn!(%error, "the approval cards could not be looked at");
+            self.looking.store(false, Ordering::SeqCst);
         }
+    }
+
+    /// `session`'s label as last read; read again, on a thread of its own,
+    /// when none was or it is older than [`session_label::LABEL_FOR`].
+    fn session_label(
+        &self,
+        source: &Source,
+        session: &str,
+    ) -> Option<session_label::AgentSessionLabelVm> {
+        let key = (source.database.clone(), session.to_owned());
+        let (label, stale) = self.labels.shown(&key);
+        if stale && self.labels.take(&key) {
+            let me = self.me.clone();
+            let source = source.clone();
+            let held = key.clone();
+            let spawned = std::thread::Builder::new()
+                .name("hq-session-label".to_owned())
+                .spawn(move || {
+                    let Some(hq) = me.upgrade() else { return };
+                    let read = session_label::read(&source, &key.1);
+                    let changed = read.as_ref().ok().map(session_label::label_of)
+                        != Some(hq.labels.shown(&key).0);
+                    hq.labels.keep(&key, read);
+                    if changed {
+                        hq.touch();
+                    }
+                });
+            if let Err(error) = spawned {
+                tracing::warn!(%error, "a session's label could not be read");
+                self.labels.keep(&held, Err(error.to_string()));
+            }
+        }
+        label
     }
 
     /// Decide an approval. Blocking: it waits briefly for the server.
@@ -922,37 +946,101 @@ impl Hq {
     ) -> Result<AgentDecisionOutcomeVm, HqError> {
         let source = self.source(&key.database)?;
         let decisions = self.decisions()?;
-        let now = sessions::now_ms();
-        let writes = approvals::write::Writes::is_write(&source, approval_id);
-        let outcome = match (writes, approve) {
-            (true, true) => self.writes.allow(
-                &source,
-                decisions,
-                &key.session_id,
-                approval_id,
-                binding_digest,
-                now,
-            ),
-            (true, false) => self.writes.deny(
-                &source,
-                decisions,
-                &key.session_id,
-                approval_id,
-                binding_digest,
-                now,
-            ),
-            (false, _) => approvals::decide(
-                &source,
-                decisions,
-                &key.session_id,
-                approval_id,
-                binding_digest,
-                approve,
-                now,
-            ),
-        }
+        let outcome = approvals::decide(
+            &source,
+            decisions,
+            &key.session_id,
+            approval_id,
+            binding_digest,
+            approve,
+            sessions::now_ms(),
+        )
         .map_err(sentence);
         self.touch();
         outcome
+    }
+}
+
+/// What a card reads beyond its session's replica, through this device's
+/// hold on the drive's domain: one domain opened once per look.
+struct CardReader<'a> {
+    hq: &'a Hq,
+    opened: std::cell::RefCell<Option<(String, keeper_files::Files)>>,
+}
+
+impl<'a> CardReader<'a> {
+    fn new(hq: &'a Hq) -> Self {
+        CardReader {
+            hq,
+            opened: std::cell::RefCell::new(None),
+        }
+    }
+
+    /// `f` over `domain`'s files, opened with the transfer on first use.
+    fn with_files<T>(
+        &self,
+        domain: &str,
+        f: impl FnOnce(&keeper_files::Files) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let mut opened = self.opened.borrow_mut();
+        if opened.as_ref().is_none_or(|(at, _)| at != domain) {
+            let opener = self
+                .hq
+                .cards
+                .files()
+                .ok_or_else(|| "this build reads no drive files".to_owned())?;
+            *opened = Some((domain.to_owned(), opener.open(domain)?));
+        }
+        match opened.as_ref() {
+            Some((_, files)) => f(files),
+            None => Err(format!("{domain} could not be opened")),
+        }
+    }
+}
+
+impl card::CardReads for CardReader<'_> {
+    fn entry(&self, domain: &str, id: &str) -> Result<Option<card::DriveFile>, String> {
+        self.with_files(domain, |files| card::drive_entry(files, id))
+    }
+
+    fn body(
+        &self,
+        domain: &str,
+        approval: &str,
+        content_id: &str,
+        size: u64,
+    ) -> Result<Vec<u8>, String> {
+        self.with_files(domain, |files| {
+            card::approved_body(files, approval, content_id, size)
+        })
+    }
+
+    fn authority(
+        &self,
+        domain: &str,
+        approval: &str,
+    ) -> Result<keeper_files_api::agent_write::Authority, String> {
+        let source = self.hq.source(domain).map_err(|error| error.to_string())?;
+        let params = serde_json::json!({"version": 1, "context_id": null, "approval": approval});
+        let row = source
+            .replica
+            .remote_query("files.authority", params)
+            .map_err(|error| error.to_string())?
+            .into_iter()
+            .next()
+            .ok_or_else(|| "files.authority answered nothing".to_owned())?;
+        serde_json::from_value(serde_json::Value::Object(row)).map_err(|error| error.to_string())
+    }
+
+    fn names(&self, domain: &str, actors: &[String]) -> Vec<String> {
+        let directory = self
+            .hq
+            .source(domain)
+            .map(|source| sessions::directory(&source))
+            .unwrap_or_default();
+        actors
+            .iter()
+            .map(|id| directory.get(id).cloned().unwrap_or_else(|| id.clone()))
+            .collect()
     }
 }

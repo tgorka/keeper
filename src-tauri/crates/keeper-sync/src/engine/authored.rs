@@ -259,6 +259,12 @@ impl Engine {
     ///
     /// What a kill leaves is settled by the next commit of the folder
     /// ([`Self::settle_commit_paths`]): never put back, only finished.
+    ///
+    /// Since 120.2 no device carries out an agent's write, so nothing in
+    /// this release calls it; it stays only because its record is what
+    /// [`Self::settle_commit_paths`] rolls forward when a request an older
+    /// build left half-done is found. Remove it, with that record, once one
+    /// release built after 120.2 has shipped and settled every such request.
     pub async fn commit_paths(
         self: &Arc<Self>,
         profile_id: &str,

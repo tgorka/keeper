@@ -520,6 +520,11 @@ export function SessionView({
               />
             )}
           </p>
+          {vm?.label && (
+            <p data-slot="session-label" role="note" className="text-held text-xs">
+              {vm.label.sentence}
+            </p>
+          )}
           {vm?.drives && (
             <SessionDrives
               target={target}

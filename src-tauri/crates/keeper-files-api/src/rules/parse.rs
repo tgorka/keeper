@@ -226,6 +226,26 @@ fn parse_body(descriptor: &str, payload: Value) -> Result<Body, Refusal> {
     }
 }
 
+/// The operations of one change sent as `descriptor` — `files.change` or
+/// one of its shorthands (`files.put`, `files.move`, `files.delete`,
+/// `files.restore`) — read and shaped as step 6 reads them; anything else is
+/// `invalid_change`. A `drive_write` call's recorded command (120.2) is read
+/// through this, so its card shows what the server would take.
+///
+/// # Errors
+/// The payload is not such a change.
+pub fn change_operations(descriptor: &str, payload: &Value) -> Result<Vec<WireOp>, Refusal> {
+    match descriptor {
+        "files.change" | "files.put" | "files.move" | "files.delete" | "files.restore" => {
+            match parse_body(descriptor, payload.clone())? {
+                Body::Change { ops, .. } => Ok(ops),
+                _ => Err(invalid()),
+            }
+        }
+        _ => Err(invalid()),
+    }
+}
+
 fn shorthand_matches(descriptor: &str, op: &WireOp) -> bool {
     matches!(
         (descriptor, op),
