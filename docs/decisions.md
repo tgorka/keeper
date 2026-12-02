@@ -2119,6 +2119,14 @@ take a client's word for which device wrote a row.
   reaches neuradrive's readers. One writer per session (D-31's rule, now the claim). An agent never
   rewrites its own soul or tools. keeper opens no listening socket. Voice stays on the device (D-5,
   D-36).
+
+  > **Amended by story 120.2 (2026-12-02).** "What it learned in tgdrive never reaches neuradrive's
+  > readers" is no longer kept by structure alone: an agent now writes a drive itself, in the
+  > drive's own domain, and Context refuses a write whose readers may not read everything its
+  > session read. It still holds, except through one recorded release of one file by a person who
+  > holds `owner` of every source that leaves and `editor` in the target (DF/OQ-30, D-34's "one
+  > flow, recorded"; `syncular/README.md` § *Releases*). Nothing read from a graph is ever
+  > released. The entry is kept as written.
 - **What it supersedes:** D-31's "the session's log is the truth" for conversations (AD-365, AD-366),
   and its agent homes in the drives for the agents keeper-hq runs — Nixie, the Masons, the Flotilla,
   Dixi and the stewards Dr Tola Grey and Dr Lucyna Novak, whose drive session logs import into the
