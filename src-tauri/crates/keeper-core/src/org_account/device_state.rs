@@ -685,8 +685,10 @@ mod with_drive_roles_tests {
     fn s1194_ac12_the_device_file_carries_a_files_drive_with_its_roles_and_no_folder_or_pins() {
         use keeper_files_api::roles::DriveRoles;
         let mut roles = DriveRoles::default();
-        roles.set("notes", "10-notes");
-        roles.set("recordings", "70-comms/voices");
+        roles.set("notes", "10-notes").expect("notes");
+        roles
+            .set("recordings", "70-comms/voices")
+            .expect("recordings");
         let entry = DeviceDrive {
             drive: "files:https://hq.example/tgdrive/main".to_owned(),
             roles,

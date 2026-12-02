@@ -9056,23 +9056,26 @@ fn destination_profile_table(
 }
 
 /// A `keeper-files` drive as a recordings destination: its `recordings`
-/// role's folder, under the drive's folder on this device (119.4).
+/// role's folder, under the drive's folder on this device (119.4), joined
+/// through `keeper_paths` only (a folder climbing out is no destination).
 #[cfg(desktop)]
 fn files_destination_row(held: &crate::files_drives::HeldDrive) -> Option<DestinationProfileRow> {
     let subfolder = held
         .roles
         .get(keeper_files_api::roles::RECORDINGS)?
-        .trim()
-        .trim_matches('/')
         .to_owned();
+    let root = match keeper_paths::lexical_join(&held.folder, &subfolder) {
+        Ok(root) => root,
+        Err(refusal) => {
+            tracing::warn!(drive = %held.drive, ?refusal, "recordings: a drive's recordings folder is refused");
+            return None;
+        }
+    };
     Some(DestinationProfileRow {
         id: held.id(),
         name: held.drive.clone(),
         local_path: held.folder.clone(),
-        recordings: Some(RecordingsPlace {
-            root: held.folder.join(&subfolder),
-            subfolder,
-        }),
+        recordings: Some(RecordingsPlace { root, subfolder }),
         enabled: true,
         volume: None,
     })

@@ -110,8 +110,10 @@ pub async fn files_roles(
 
 /// Give `drive` exactly `roles` on this device (stored beside its folder and
 /// pins, carried by the device file), start its pins from the defaults when
-/// it has none, and rescan the notes vaults and sessions zones, so the
-/// vault, the recordings destination and the ledger may be set to it.
+/// it has none or pin a role this change adds, and rescan the notes vaults
+/// and sessions zones, so the vault, the recordings destination and the
+/// ledger may be set to it. A role folder outside the drive or overlapping
+/// another role's is refused and nothing is stored.
 #[tauri::command]
 pub async fn files_set_roles(
     app: tauri::AppHandle,
@@ -122,12 +124,10 @@ pub async fn files_set_roles(
     with_files(domain, move |files| {
         let mut set = DriveRoles::default();
         for (role, folder) in &roles {
-            set.set(role, folder);
+            set.set(role, folder)
+                .map_err(|refused| keeper_files::FilesError::PathRefused(refused.to_string()))?;
         }
-        files.set_roles(&drive, &set)?;
-        files
-            .start_default_pins(&drive, crate::files_drives::this_device_use())
-            .map(|_| ())
+        files.set_roles_pinned(&drive, &set, crate::files_drives::this_device_use())
     })
     .await?;
     roles_changed(&app);

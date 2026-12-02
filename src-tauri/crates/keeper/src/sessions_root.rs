@@ -44,7 +44,7 @@ const COALESCE_WINDOW: Duration = Duration::from_millis(400);
 
 /// One registered sessions root.
 #[derive(Debug, Clone)]
-struct Root {
+pub(crate) struct Root {
     id: String,
     name: String,
     subfolder: String,
@@ -282,24 +282,26 @@ fn register_one(profile: &SyncProfile) -> Option<Root> {
 }
 
 /// A `Root` for a `keeper-files` drive with a `sessions` role whose zone is
-/// on disk now (119.4); adopt-only, as [`register_one`].
-fn register_drive(held: &crate::files_drives::HeldDrive) -> Option<Root> {
+/// on disk now (119.4); adopt-only, as [`register_one`]. The role's folder
+/// is joined onto the drive's through `keeper_paths::resolve` only: a zone
+/// that climbs out, or lands outside through a link, is never registered.
+pub(crate) fn register_drive(held: &crate::files_drives::HeldDrive) -> Option<Root> {
     let subfolder = held
         .roles
         .get(keeper_files_api::roles::SESSIONS)?
-        .trim()
-        .trim_matches('/')
         .to_owned();
-    let root = held.folder.join(&subfolder);
-    let canonical = match root.canonicalize() {
-        Ok(canonical) => canonical,
-        Err(error) => {
+    let canonical = match keeper_paths::resolve(&held.folder, &subfolder) {
+        Ok(Some(canonical)) => canonical,
+        Ok(None) => {
             tracing::info!(
                 drive = %held.drive,
-                path = %root.display(),
-                %error,
+                subfolder = %subfolder,
                 "sessions: a drive's zone is not here right now; leaving it unregistered"
             );
+            return None;
+        }
+        Err(refusal) => {
+            tracing::warn!(drive = %held.drive, ?refusal, "sessions: a drive's zone folder is refused");
             return None;
         }
     };

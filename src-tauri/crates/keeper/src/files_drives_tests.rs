@@ -146,10 +146,10 @@ fn transfer(world: &World, state: &Path) -> Arc<dyn ScopedFileTransfer> {
 
 fn roles() -> DriveRoles {
     let mut roles = DriveRoles::default();
-    roles.set(NOTES, "10-notes");
-    roles.set(SESSIONS, "60-sessions");
-    roles.set(VOICES, "70-comms/voices");
-    roles.set(RECORDINGS, "recordings");
+    roles.set(NOTES, "10-notes").expect("notes");
+    roles.set(SESSIONS, "60-sessions").expect("sessions");
+    roles.set(VOICES, "70-comms/voices").expect("voices");
+    roles.set(RECORDINGS, "recordings").expect("recordings");
     roles
 }
 
@@ -498,6 +498,53 @@ fn s1194_ac6_an_unpinned_drive_vault_says_why_it_is_empty() {
     assert!(crate::notes_files::seedable_in(
         &dev.files, &dev.held, &vault
     ));
+}
+
+#[test]
+fn s1194_m1_a_role_folder_outside_the_drive_is_never_made_or_registered() {
+    let world = World::new();
+    let dev = device(&world, "ana.1", false);
+    let outside = TempDir::new().expect("outside");
+    // The shell's join is checked on its own: these roles never came
+    // through `Files::set_roles`, which refuses them first.
+    let with = |role: &str, folder: &str| {
+        let mut roles = std::collections::BTreeMap::new();
+        roles.insert(role.to_owned(), folder.to_owned());
+        HeldDrive {
+            roles: DriveRoles(roles),
+            ..dev.held.clone()
+        }
+    };
+    let escaped = format!(
+        "{}-escaped",
+        dev.held.folder.file_name().expect("name").to_string_lossy()
+    );
+    let climbing = format!("../{escaped}");
+    assert!(crate::notes_files::register_drive(&with(NOTES, &climbing)).is_none());
+    let parent = dev.held.folder.parent().expect("parent");
+    assert!(
+        !parent.join(&escaped).exists(),
+        "no vault folder made outside"
+    );
+    assert!(crate::notes_files::register_drive(&with(
+        NOTES,
+        outside.path().to_str().expect("utf-8")
+    ))
+    .is_none());
+    fs::create_dir_all(parent.join(&escaped)).expect("a zone outside");
+    assert!(crate::sessions_root::register_drive(&with(SESSIONS, &climbing)).is_none());
+    fs::remove_dir_all(parent.join(&escaped)).expect("cleaned");
+    // A link inside the drive to a folder outside it lands outside.
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(outside.path(), dev.held.folder.join("link")).expect("link");
+        assert!(crate::notes_files::register_drive(&with(NOTES, "link")).is_none());
+        assert!(crate::sessions_root::register_drive(&with(SESSIONS, "link")).is_none());
+    }
+    // The drive's own folders still register.
+    fs::create_dir_all(dev.held.folder.join("60-sessions")).expect("zone");
+    assert!(crate::sessions_root::register_drive(&with(SESSIONS, "60-sessions")).is_some());
+    assert!(crate::notes_files::register_drive(&with(NOTES, "10-notes")).is_some());
 }
 
 #[test]

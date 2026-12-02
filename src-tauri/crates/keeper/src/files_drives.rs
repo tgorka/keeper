@@ -387,11 +387,15 @@ pub(crate) fn restore_device_drives_with(
             continue;
         };
         let done = files.holds(&reference).and_then(|held| {
-            if held {
-                files.restore_device_drive(&entry, device).map(|_| true)
-            } else {
-                Ok(false)
+            if !held {
+                return Ok(false);
             }
+            let restored = files.restore_device_drive(&entry, device)?;
+            for refused in &restored.refused {
+                // The drive's other roles came back; this one is left out.
+                tracing::warn!(drive = %entry.drive, %refused, "files: a device-file role is refused");
+            }
+            Ok(true)
         });
         match done {
             Ok(true) => restored += 1,

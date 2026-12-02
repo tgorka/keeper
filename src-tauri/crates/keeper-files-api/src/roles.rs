@@ -58,11 +58,119 @@ impl DriveRoles {
         self.0.is_empty()
     }
 
-    /// Set `role` to the drive-relative `folder`, its slashes trimmed.
-    pub fn set(&mut self, role: &str, folder: &str) {
-        self.0
-            .insert(role.to_owned(), folder.trim_matches('/').to_owned());
+    /// Set `role` to the drive-relative `folder`, its surrounding whitespace
+    /// and trailing slashes trimmed, when [`check_role_folder`] admits it
+    /// and it overlaps no other role's folder. A refused role leaves the
+    /// roles as they were.
+    ///
+    /// # Errors
+    /// [`RoleRefused`] naming the role, its folder and why.
+    pub fn set(&mut self, role: &str, folder: &str) -> Result<(), RoleRefused> {
+        let refused = |reason: String| RoleRefused {
+            role: role.to_owned(),
+            folder: folder.to_owned(),
+            reason,
+        };
+        let folder = check_role_folder(folder).map_err(refused)?;
+        if let Some((other, theirs)) = self
+            .0
+            .iter()
+            .find(|(other, theirs)| other.as_str() != role && folders_overlap(&folder, theirs))
+        {
+            return Err(refused(format!(
+                "it overlaps the {other} role's folder {theirs:?}: one folder holds one role"
+            )));
+        }
+        self.0.insert(role.to_owned(), folder);
+        Ok(())
     }
+
+    /// These roles as [`DriveRoles::set`] admits them, in name order: the
+    /// roles kept and each one refused. A role overlapping one kept before
+    /// it is the one refused.
+    #[must_use]
+    pub fn admitted(&self) -> (Self, Vec<RoleRefused>) {
+        let mut kept = Self::default();
+        let mut refused = Vec::new();
+        for (role, folder) in &self.0 {
+            if let Err(refusal) = kept.set(role, folder) {
+                refused.push(refusal);
+            }
+        }
+        (kept, refused)
+    }
+
+    /// Whether every role is admitted as written ([`DriveRoles::admitted`]).
+    ///
+    /// # Errors
+    /// The first [`RoleRefused`], or a role whose stored spelling is not
+    /// the one [`DriveRoles::set`] would store.
+    pub fn check(&self) -> Result<(), RoleRefused> {
+        let (kept, refused) = self.admitted();
+        if let Some(first) = refused.into_iter().next() {
+            return Err(first);
+        }
+        match self
+            .0
+            .iter()
+            .find(|(role, folder)| kept.get(role) != Some(folder.as_str()))
+        {
+            Some((role, folder)) => Err(RoleRefused {
+                role: role.clone(),
+                folder: folder.clone(),
+                reason: "it is not written in its plain form (no surrounding spaces or \
+                         trailing slash)"
+                    .to_owned(),
+            }),
+            None => Ok(()),
+        }
+    }
+}
+
+/// A role whose folder keeper refuses ([`DriveRoles::set`]).
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("the {role} role's folder {folder:?} is refused: {reason}")]
+pub struct RoleRefused {
+    /// The role.
+    pub role: String,
+    /// The folder as it was given.
+    pub folder: String,
+    /// Why.
+    pub reason: String,
+}
+
+/// A role's folder in its stored form, or why it is refused: a plain
+/// drive-relative path — never absolute, never a `..`, `.` or empty
+/// segment, never a backslash (a separator on Windows, so one device file
+/// means the same everywhere) — the rule a git profile's notes, recordings
+/// and sessions subfolders follow, over [`keeper_paths::plain_segments`].
+/// `""` is the drive's root.
+///
+/// # Errors
+/// The reason, in words.
+pub fn check_role_folder(folder: &str) -> Result<String, String> {
+    let trimmed = folder.trim();
+    if trimmed.starts_with('/') || std::path::Path::new(trimmed).is_absolute() {
+        return Err("it must be relative to the drive's folder".to_owned());
+    }
+    if trimmed.contains('\\') {
+        return Err("it must separate folders with `/`, never `\\`".to_owned());
+    }
+    let plain = trimmed.trim_end_matches('/');
+    keeper_paths::plain_segments(plain).map_err(|_| {
+        "it must name a folder inside the drive: no `..`, `.` or empty segment".to_owned()
+    })?;
+    Ok(plain.to_owned())
+}
+
+/// Whether one drive-relative folder is the other or holds it, segment by
+/// segment and ASCII case folded (as a git profile's overlap rule: `rec` is
+/// no ancestor of `recordings`, and `Notes` is `notes` on APFS). The root
+/// `""` holds every folder.
+fn folders_overlap(a: &str, b: &str) -> bool {
+    let a = a.split('/').filter(|s| !s.is_empty());
+    let b = b.split('/').filter(|s| !s.is_empty());
+    a.zip(b).all(|(x, y)| x.eq_ignore_ascii_case(y))
 }
 
 /// A setting's reference to one drive of one domain of one server.
@@ -185,7 +293,9 @@ pub struct DeviceUse {
 /// `manifest.json` and `transcript.*`; the voices bank on a device that
 /// transcribes. A person may remove any of them. A rule holding a `/` is
 /// anchored at the drive's root as written: the dialect does not strip a
-/// leading `/`, so none is written.
+/// leading `/`, so none is written. The folder is a literal name, never a
+/// pattern: its glob metacharacters (`Notes [old]`, `Notes {2024}`) are
+/// escaped ([`globset::escape`], the pin rules' own matcher).
 #[must_use]
 pub fn default_pin_rules(roles: &DriveRoles, device: DeviceUse) -> Vec<String> {
     let mut rules = vec![".keeper/keeper.toml".to_owned(), "_drive.toml".to_owned()];
@@ -193,14 +303,14 @@ pub fn default_pin_rules(roles: &DriveRoles, device: DeviceUse) -> Vec<String> {
         if path.is_empty() {
             format!("**/{rest}")
         } else {
-            format!("{path}/**/{rest}")
+            format!("{}/**/{rest}", globset::escape(path))
         }
     };
     let folder = |path: &str| {
         if path.is_empty() {
             "**".to_owned()
         } else {
-            format!("{path}/**")
+            format!("{}/**", globset::escape(path))
         }
     };
     if let Some(notes) = roles.get(NOTES) {
@@ -273,10 +383,10 @@ mod tests {
     #[test]
     fn default_pins_follow_the_roles_and_what_the_device_does() {
         let mut roles = DriveRoles::default();
-        roles.set(NOTES, "10-notes/");
-        roles.set(SESSIONS, "60-sessions");
-        roles.set(VOICES, "70-comms/voices");
-        roles.set(RECORDINGS, "recordings");
+        roles.set(NOTES, "10-notes/").expect("notes");
+        roles.set(SESSIONS, "60-sessions").expect("sessions");
+        roles.set(VOICES, "70-comms/voices").expect("voices");
+        roles.set(RECORDINGS, "recordings").expect("recordings");
         let elsewhere = default_pin_rules(&roles, DeviceUse::default());
         assert_eq!(
             elsewhere,
@@ -302,9 +412,87 @@ mod tests {
     }
 
     #[test]
+    fn a_role_folder_outside_the_drive_or_overlapping_another_is_refused() {
+        let mut roles = DriveRoles::default();
+        roles.set(NOTES, "10-notes").expect("notes");
+        for bad in [
+            "../../outside-notes",
+            "a/../../b",
+            "/etc",
+            "/",
+            "./x",
+            "a//b",
+            "a\\..\\b",
+        ] {
+            let refused = roles.set(SESSIONS, bad).expect_err(bad);
+            assert_eq!(
+                (refused.role.as_str(), refused.folder.as_str()),
+                (SESSIONS, bad)
+            );
+        }
+        // The same folder, one holding the other, either way, any case.
+        for overlapping in ["10-notes", "10-NOTES/inbox", "", "10-notes/sessions"] {
+            roles.set(SESSIONS, overlapping).expect_err(overlapping);
+        }
+        roles
+            .set(RECORDINGS, "10-notes-old")
+            .expect("a sibling sharing a prefix");
+        assert_eq!(
+            roles.get(SESSIONS),
+            None,
+            "a refusal leaves the roles as they were"
+        );
+        // A role moved within its own folder is no overlap with itself.
+        roles.set(NOTES, "10-notes/vault").expect("moved");
+        // `/` alone is absolute, never a spelling of the drive's root.
+        DriveRoles::default().set(NOTES, "/").expect_err("lone slash");
+        DriveRoles::default().set(NOTES, "").expect("the root");
+
+        // A restored set keeps what is admitted and names what is not.
+        let mut carried = BTreeMap::new();
+        carried.insert(NOTES.to_owned(), "10-notes".to_owned());
+        carried.insert(RECORDINGS.to_owned(), "../elsewhere".to_owned());
+        carried.insert(SESSIONS.to_owned(), "10-notes/s".to_owned());
+        carried.insert(VOICES.to_owned(), "/abs".to_owned());
+        let carried = DriveRoles(carried);
+        let (kept, refused) = carried.admitted();
+        assert_eq!(kept.0.len(), 1);
+        assert_eq!(kept.get(NOTES), Some("10-notes"));
+        let names: Vec<_> = refused.iter().map(|r| r.role.as_str()).collect();
+        assert_eq!(names, [RECORDINGS, SESSIONS, VOICES]);
+        assert!(carried.check().is_err());
+        assert!(kept.check().is_ok());
+        let mut unplain = BTreeMap::new();
+        unplain.insert(NOTES.to_owned(), "10-notes/".to_owned());
+        assert!(DriveRoles(unplain).check().is_err());
+    }
+
+    #[test]
+    fn a_role_folder_is_escaped_in_its_pin_rules() {
+        let mut roles = DriveRoles::default();
+        roles.set(NOTES, "Notes [old]").expect("notes");
+        roles.set(RECORDINGS, "rec {2024}").expect("recordings");
+        let rules = default_pin_rules(&roles, DeviceUse::default());
+        let matches = |path: &str| {
+            rules.iter().any(|rule| {
+                globset::GlobBuilder::new(rule)
+                    .literal_separator(true)
+                    .build()
+                    .expect("glob")
+                    .compile_matcher()
+                    .is_match(path)
+            })
+        };
+        assert!(matches("Notes [old]/a.md"));
+        assert!(!matches("Notes o/a.md"), "a bracket is not a class");
+        assert!(matches("rec {2024}/s1/manifest.json"));
+        assert!(!matches("rec 2024/s1/manifest.json"));
+    }
+
+    #[test]
     fn a_device_drive_never_carries_a_folder_or_pins() {
         let mut roles = DriveRoles::default();
-        roles.set(NOTES, "10-notes");
+        roles.set(NOTES, "10-notes").expect("notes");
         let entry = DeviceDrive {
             drive: FilesRef::new("https://hq", "tg", "main").to_string(),
             roles,

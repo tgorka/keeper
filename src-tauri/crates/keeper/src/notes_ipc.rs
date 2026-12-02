@@ -7468,15 +7468,19 @@ pub async fn notes_export(
     let (plan, done) = tokio::task::spawn_blocking(move || {
         // An attachment a keeper-files vault holds but this device does
         // not is still the note's: it is fetched first (D-2; 119.4), so the
-        // export carries it rather than reporting it missing.
+        // export carries it rather than reporting it missing. Only a name
+        // inside the vault is asked of the drive or fetched: `../x` is
+        // refused here, before any fetch, as `export_note` refuses it.
+        let in_vault = |candidate: &str| keeper_paths::lexical_join(&vault.root, candidate).ok();
         let plan = keeper_core::notes::export::plan(&body, ATTACHMENTS_DIR, &|candidate: &str| {
             crate::note_protocol::contained_read(&vault, candidate).is_some()
-                || crate::files_drives::in_drive_at(&vault.root.join(candidate)) == Some(true)
+                || in_vault(candidate)
+                    .is_some_and(|path| crate::files_drives::in_drive_at(&path) == Some(true))
         });
         let absent: Vec<PathBuf> = plan
             .attachments
             .iter()
-            .map(|candidate| vault.root.join(candidate))
+            .filter_map(|candidate| in_vault(candidate))
             .filter(|path| !path.is_file())
             .collect();
         crate::files_drives::fetch_paths(&absent).map_err(|error| {

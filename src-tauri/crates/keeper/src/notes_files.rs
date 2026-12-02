@@ -39,22 +39,40 @@ pub(crate) fn is_files_vault(vault: &Vault) -> bool {
 
 /// The vault a drive with a `notes` role keeps, its folder made when the
 /// drive's folder is here (a folder exists on disk only once a file under it
-/// arrived, D-42). Built-in excludes only, as write-back's.
+/// arrived, D-42). Built-in excludes only, as write-back's. The role's
+/// folder is joined onto the drive's through `keeper_paths` only: a folder
+/// that climbs out, or lands outside through a link, is never made or read.
 pub(crate) fn register_drive(held: &HeldDrive) -> Option<Vault> {
-    let subfolder = held.roles.get(NOTES)?.trim().trim_matches('/').to_owned();
+    let subfolder = held.roles.get(NOTES)?.to_owned();
     if subfolder.is_empty() {
         return None;
     }
-    let root = held.folder.join(&subfolder);
+    let refused = |refusal: keeper_paths::BrowseRefusal| {
+        tracing::warn!(drive = %held.drive, ?refusal, "notes: a drive's vault folder is refused");
+    };
     if held.folder.is_dir() {
-        if let Err(error) = std::fs::create_dir_all(&root) {
-            tracing::info!(drive = %held.drive, %error, "notes: a drive's vault folder could not be made");
+        let made = keeper_paths::landing(&held.folder, &subfolder)
+            .and_then(|_| keeper_paths::lexical_join(&held.folder, &subfolder));
+        match made {
+            Ok(path) => {
+                if let Err(error) = std::fs::create_dir_all(&path) {
+                    tracing::info!(drive = %held.drive, %error, "notes: a drive's vault folder could not be made");
+                }
+            }
+            Err(refusal) => {
+                refused(refusal);
+                return None;
+            }
         }
     }
-    let root = match root.canonicalize() {
-        Ok(root) => root,
-        Err(error) => {
-            tracing::info!(drive = %held.drive, %error, "notes: a drive's vault is not here; left unregistered");
+    let root = match keeper_paths::resolve(&held.folder, &subfolder) {
+        Ok(Some(root)) => root,
+        Ok(None) => {
+            tracing::info!(drive = %held.drive, "notes: a drive's vault is not here; left unregistered");
+            return None;
+        }
+        Err(refusal) => {
+            refused(refusal);
             return None;
         }
     };

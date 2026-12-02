@@ -17,7 +17,8 @@ use keeper_files::writeback::WriteBack;
 use keeper_files::{Files, Layout, Target};
 use keeper_files_api::caller::{Caller, GrantRef};
 use keeper_files_api::roles::{
-    DeviceUse, DriveRoles, FilesRef, NOTES, RECORDINGS, SESSIONS, VAULT_NOT_PINNED_SENTENCE, VOICES,
+    DeviceDrive, DeviceUse, DriveRoles, FilesRef, NOTES, RECORDINGS, SESSIONS,
+    VAULT_NOT_PINNED_SENTENCE, VOICES,
 };
 use keeper_files_api::rows::{Lifecycle, Operation, OriginClass};
 use keeper_folder::platform::OpenFileState;
@@ -195,10 +196,10 @@ fn person(world: &World, client: &str) -> Device {
 
 fn roles() -> DriveRoles {
     let mut roles = DriveRoles::default();
-    roles.set(NOTES, "10-notes");
-    roles.set(SESSIONS, "60-sessions");
-    roles.set(VOICES, "70-comms/voices");
-    roles.set(RECORDINGS, "recordings");
+    roles.set(NOTES, "10-notes").expect("notes");
+    roles.set(SESSIONS, "60-sessions").expect("sessions");
+    roles.set(VOICES, "70-comms/voices").expect("voices");
+    roles.set(RECORDINGS, "recordings").expect("recordings");
     roles
 }
 
@@ -716,11 +717,12 @@ fn s1194_ac12_roles_and_references_survive_a_reinstall_without_folder_or_pins() 
         "ana.3",
         false,
     );
-    let needs_folder = fresh
+    let restored = fresh
         .files
         .restore_device_drive(&device_file[0], DeviceUse::default())
         .expect("restore");
-    assert!(needs_folder, "keeper asks for the folder");
+    assert!(restored.needs_folder, "keeper asks for the folder");
+    assert!(restored.refused.is_empty());
     assert_eq!(fresh.files.roles(DRIVE).expect("roles"), roles());
     fresh
         .files
@@ -729,13 +731,155 @@ fn s1194_ac12_roles_and_references_survive_a_reinstall_without_folder_or_pins() 
     fresh.follow();
     assert!(fresh.path("10-notes/a.md").is_file(), "default pins apply");
     // Restored again it neither asks nor replaces the pins.
-    assert!(!fresh
-        .files
-        .restore_device_drive(&device_file[0], DeviceUse::default())
-        .expect("again"));
+    assert!(
+        !fresh
+            .files
+            .restore_device_drive(&device_file[0], DeviceUse::default())
+            .expect("again")
+            .needs_folder
+    );
     // A person's own pins are never replaced by the defaults.
     assert!(!mac
         .files
         .start_default_pins(DRIVE, DeviceUse::default())
         .expect("kept"));
+}
+
+/// Roles as a device file or a caller may carry them, never through
+/// [`DriveRoles::set`].
+fn raw_roles(pairs: &[(&str, &str)]) -> DriveRoles {
+    DriveRoles(
+        pairs
+            .iter()
+            .map(|(role, folder)| ((*role).to_owned(), (*folder).to_owned()))
+            .collect(),
+    )
+}
+
+#[test]
+fn s1194_m1_set_and_restore_refuse_a_role_outside_the_drive_or_overlapping_another() {
+    let world = World::new();
+    world.file("10-notes/a.md", b"a\n");
+    let mac = person(&world, "ana.1");
+    for bad in [
+        raw_roles(&[(NOTES, "../../outside-notes")]),
+        raw_roles(&[(SESSIONS, "../elsewhere")]),
+        raw_roles(&[(NOTES, "/Users/ana/notes")]),
+        raw_roles(&[(NOTES, "10-notes"), (SESSIONS, "10-notes/sessions")]),
+        raw_roles(&[(NOTES, "10-notes"), (RECORDINGS, "10-NOTES")]),
+    ] {
+        let refused = mac.files.set_roles(DRIVE, &bad).expect_err("refused");
+        assert!(
+            matches!(refused, keeper_files::FilesError::PathRefused(_)),
+            "{refused:?}"
+        );
+        assert!(
+            mac.files.roles(DRIVE).expect("roles").is_empty(),
+            "nothing stored"
+        );
+    }
+
+    // A device file carrying bad roles beside a good one: the good one
+    // comes back, each bad one is named, the drive is not dropped.
+    let carried = DeviceDrive {
+        drive: mac.files.reference(DRIVE).to_string(),
+        roles: raw_roles(&[
+            (NOTES, "10-notes"),
+            (RECORDINGS, "/abs/recordings"),
+            (SESSIONS, "../../elsewhere"),
+            (VOICES, "10-notes/voices"),
+        ]),
+    };
+    let fresh = device_with(
+        &world,
+        Caller::Person {
+            actor_id: "ana".to_owned(),
+            role: Role::Editor,
+            domain_person: false,
+        },
+        "ana.3",
+        false,
+    );
+    let restored = fresh
+        .files
+        .restore_device_drive(&carried, DeviceUse::default())
+        .expect("restore");
+    assert!(restored.needs_folder, "the drive came back");
+    let refused: Vec<_> = restored.refused.iter().map(|r| r.role.as_str()).collect();
+    assert_eq!(refused, [RECORDINGS, SESSIONS, VOICES]);
+    assert_eq!(
+        fresh.files.roles(DRIVE).expect("roles"),
+        raw_roles(&[(NOTES, "10-notes")])
+    );
+    fresh
+        .files
+        .set_folder(DRIVE, fresh.folder.path())
+        .expect("folder");
+    fresh.follow();
+    assert!(
+        fresh.path("10-notes/a.md").is_file(),
+        "its default pins apply"
+    );
+}
+
+#[test]
+fn s1194_m2_a_role_folder_with_glob_metacharacters_is_pinned_by_default() {
+    for name in ["Notes [old]", "Notes {2024}", "Notes *", "Notes?"] {
+        let world = World::new();
+        let note = format!("{name}/a.md");
+        world.file(&note, b"a\n");
+        // A sibling the unescaped pattern would match instead.
+        world.file("Notes o/b.md", b"b\n");
+        let dev = person(&world, "ana.1");
+        dev.files
+            .set_roles(DRIVE, &raw_roles(&[(NOTES, name)]))
+            .expect("roles");
+        assert!(dev
+            .files
+            .start_default_pins(DRIVE, DeviceUse::default())
+            .expect("pins"));
+        dev.follow();
+        assert!(dev.path(&note).is_file(), "{name:?}: the vault is pinned");
+        assert!(
+            !dev.path("Notes o/b.md").exists(),
+            "{name:?}: only the vault"
+        );
+    }
+}
+
+#[test]
+fn s1194_a_role_added_later_gets_its_default_pin_and_a_removed_one_stays_removed() {
+    let world = World::new();
+    world.file("10-notes/a.md", b"a\n");
+    world.file("60-sessions/s1/card.md", b"c\n");
+    let dev = person(&world, "ana.1");
+    let notes = raw_roles(&[(NOTES, "10-notes")]);
+    dev.files
+        .set_roles_pinned(DRIVE, &notes, DeviceUse::default())
+        .expect("notes");
+    // The person removes the vault's rule.
+    let without_vault: Vec<String> = dev
+        .files
+        .local_store()
+        .pin_rules(DRIVE)
+        .expect("rules")
+        .into_iter()
+        .filter(|rule| rule != "10-notes/**")
+        .collect();
+    dev.files
+        .set_pin_rules(DRIVE, &without_vault)
+        .expect("own rules");
+    let both = raw_roles(&[(NOTES, "10-notes"), (SESSIONS, "60-sessions")]);
+    dev.files
+        .set_roles_pinned(DRIVE, &both, DeviceUse::default())
+        .expect("sessions");
+    dev.follow();
+    assert!(
+        dev.path("60-sessions/s1/card.md").is_file(),
+        "the new zone is pinned"
+    );
+    assert!(
+        !dev.path("10-notes/a.md").exists(),
+        "the removed rule stays removed"
+    );
 }

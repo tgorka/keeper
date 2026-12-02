@@ -29,7 +29,8 @@ use std::sync::{LazyLock, Mutex, PoisonError};
 use keeper_files_api::history::{HistoryFilter, HistoryParams, LIMIT_MAX};
 use keeper_files_api::local::{FileState, PinSource};
 use keeper_files_api::roles::{
-    default_pin_rules, DeviceDrive, DeviceUse, DriveRoles, FilesRef, VAULT_NOT_PINNED_SENTENCE,
+    default_pin_rules, DeviceDrive, DeviceUse, DriveRoles, FilesRef, RoleRefused,
+    VAULT_NOT_PINNED_SENTENCE,
 };
 use keeper_files_api::rows::{Kind, Lifecycle, Operation, OriginClass};
 use keeper_ports::transfer::DownloadReference;
@@ -93,10 +94,56 @@ impl Files {
         Ok(self.drives()?.iter().any(|d| d.name == reference.drive))
     }
 
-    /// Store `drive`'s roles in its entry on this device.
+    /// Store `drive`'s roles in its entry on this device, each admitted by
+    /// [`DriveRoles::check`]: a folder outside the drive or overlapping
+    /// another role's is refused ([`FilesError::PathRefused`]) and nothing
+    /// is stored.
     pub fn set_roles(&self, drive: &str, roles: &DriveRoles) -> Result<(), FilesError> {
         self.guard_left()?;
+        roles
+            .check()
+            .map_err(|refused| FilesError::PathRefused(refused.to_string()))?;
         self.local.set_roles(drive, roles)
+    }
+
+    /// [`Files::set_roles`], then the pins: the defaults when the drive has
+    /// none ([`Files::start_default_pins`]), else the default rules of each
+    /// role added or moved by this change, beside the person's own (a rule a
+    /// person removed for a role that did not change stays removed).
+    pub fn set_roles_pinned(
+        &self,
+        drive: &str,
+        roles: &DriveRoles,
+        device: DeviceUse,
+    ) -> Result<(), FilesError> {
+        let before = self.local.roles(drive)?;
+        self.set_roles(drive, roles)?;
+        if self.start_default_pins(drive, device)? {
+            return Ok(());
+        }
+        let changed = DriveRoles(
+            roles
+                .0
+                .iter()
+                .filter(|(role, folder)| before.get(role) != Some(folder.as_str()))
+                .map(|(role, folder)| (role.clone(), folder.clone()))
+                .collect(),
+        );
+        if changed.is_empty() {
+            return Ok(());
+        }
+        let base = default_pin_rules(&DriveRoles::default(), device);
+        let mut rules = self.local.pin_rules(drive)?;
+        let before_len = rules.len();
+        for rule in default_pin_rules(&changed, device) {
+            if !base.contains(&rule) && !rules.contains(&rule) {
+                rules.push(rule);
+            }
+        }
+        if rules.len() != before_len {
+            self.set_pin_rules(drive, &rules)?;
+        }
+        Ok(())
     }
 
     /// `drive`'s roles on this device.
@@ -136,27 +183,34 @@ impl Files {
 
     /// A drive the device file carries, restored on a fresh replica (a
     /// reinstall): its roles come back and its pins start from the
-    /// defaults. `Ok(true)` when the drive still needs its folder chosen.
-    /// A drive of another domain or one this device does not hold is left
-    /// alone (`Ok(false)`).
+    /// defaults. A role the file carries that [`DriveRoles::admitted`]
+    /// refuses (a folder outside the drive, one overlapping another role's)
+    /// is left out and named in [`Restored::refused`]; the drive's other
+    /// roles come back. A drive of another domain or one this device does
+    /// not hold is left alone ([`Restored::default`]).
     pub fn restore_device_drive(
         &self,
         entry: &DeviceDrive,
         device: DeviceUse,
-    ) -> Result<bool, FilesError> {
+    ) -> Result<Restored, FilesError> {
         let Some(reference) = FilesRef::parse(&entry.drive) else {
-            return Ok(false);
+            return Ok(Restored::default());
         };
         if !self.holds(&reference)? {
-            return Ok(false);
+            return Ok(Restored::default());
         }
-        self.set_roles(&reference.drive, &entry.roles)?;
+        let (roles, refused) = entry.roles.admitted();
+        self.set_roles(&reference.drive, &roles)?;
         self.start_default_pins(&reference.drive, device)?;
-        Ok(self
+        let needs_folder = self
             .local
             .drive(&reference.drive)?
             .and_then(|row| row.folder)
-            .is_none())
+            .is_none();
+        Ok(Restored {
+            needs_folder,
+            refused,
+        })
     }
 
     /// Whether `path` of `drive` is a live file or folder of the manifest,
@@ -433,6 +487,15 @@ impl Files {
         }
         Ok((files > 0).then_some(VAULT_NOT_PINNED_SENTENCE))
     }
+}
+
+/// What [`Files::restore_device_drive`] did with one device-file drive.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Restored {
+    /// The drive came back and still needs its folder chosen.
+    pub needs_folder: bool,
+    /// The roles the file carried that were refused and left out.
+    pub refused: Vec<RoleRefused>,
 }
 
 /// A recording segment's durability as the Recording pane reads it.
