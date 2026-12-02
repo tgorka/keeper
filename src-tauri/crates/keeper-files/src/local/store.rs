@@ -676,6 +676,52 @@ impl LocalStore {
         tx.commit().map_err(db_err)
     }
 
+    /// Move `drive`'s recorded folder from `from` to `to` and nothing else,
+    /// only while its binding is still `from` at `generation` carried by the
+    /// marker file `marker` names: its baseline, its materialized rows and
+    /// its volume stay. Whether it moved.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilesError::Storage`] if a path is not valid UTF-8 or on
+    /// SQLite failure.
+    pub fn relocate_folder(
+        &self,
+        drive: &str,
+        from: &Path,
+        to: &Path,
+        generation: &str,
+        marker: &str,
+    ) -> Result<bool, FilesError> {
+        let utf8 = |path: &Path| {
+            path.to_str()
+                .map(str::to_owned)
+                .ok_or_else(|| FilesError::Storage("local: folder path is not valid UTF-8".into()))
+        };
+        let (from, to) = (utf8(from)?, utf8(to)?);
+        let conn = self.conn();
+        let moved = conn
+            .execute(
+                "UPDATE drives SET folder = ?4 \
+                 WHERE server = ?1 AND domain = ?2 AND drive = ?3 AND folder = ?5 \
+                 AND EXISTS (SELECT 1 FROM meta WHERE key = ?6 AND value = ?7) \
+                 AND EXISTS (SELECT 1 FROM meta WHERE key = ?8 AND value = ?9)",
+                params![
+                    &self.server,
+                    &self.domain,
+                    drive,
+                    to,
+                    from,
+                    self.generation_key(drive),
+                    generation,
+                    self.marker_key(drive),
+                    marker
+                ],
+            )
+            .map_err(db_err)?;
+        Ok(moved > 0)
+    }
+
     /// Bind a folder whose binding is not complete — chosen before folders
     /// carried a generation and a marker identity, or left half bound by a
     /// cut — at `generation`. In one transaction `generation` replaces any

@@ -361,19 +361,7 @@ impl Files {
     pub fn set_folder(&self, drive: &str, folder: &Path) -> Result<(), FilesError> {
         self.guard_left()?;
         let drive = self.drive_named(drive)?;
-        if !folder.is_absolute() {
-            return Err(FilesError::PathRefused(format!(
-                "{} is not an absolute path",
-                folder.display()
-            )));
-        }
-        let state = self.layout.local_db.parent().unwrap_or(Path::new("/"));
-        if folder.starts_with(state) {
-            return Err(FilesError::PathRefused(format!(
-                "{} is inside keeper's own state",
-                folder.display()
-            )));
-        }
+        self.refuse_folder_path(folder)?;
         let previous = self.local.drive(&drive)?.and_then(|row| row.folder);
         if previous.as_deref() == Some(folder) && self.bound_folder(&drive, folder)?.is_ok() {
             return Ok(());
@@ -401,6 +389,71 @@ impl Files {
         // conflict copy (119.3).
         if let Some(previous) = previous.filter(|previous| previous.as_path() != folder) {
             self.resolve_left_behind(&drive, &previous, &generation)?;
+        }
+        Ok(())
+    }
+
+    /// Record that `drive`'s bound folder now lives at `folder` (absolute),
+    /// the same directory reached by a new path — a phone's app container
+    /// moved (98.1's App Group move) or renamed by an update or a reinstall.
+    /// Only the recorded path changes, and only when the marker read at
+    /// `folder` is the very marker file recorded with the binding, at its
+    /// generation: the baseline, the generation and the write-back state
+    /// stay, so nothing comes back as a conflict copy and no local delete
+    /// goes unjudged. Whether it moved; `false` (bound there already, never
+    /// bound, or any other folder there) leaves choosing it to
+    /// [`Self::set_folder`].
+    pub fn relocate_folder(&self, drive: &str, folder: &Path) -> Result<bool, FilesError> {
+        self.guard_left()?;
+        let drive = self.drive_named(drive)?;
+        self.refuse_folder_path(folder)?;
+        let binding = self.local.folder_binding(&drive)?;
+        let (Some(from), Some(generation), Some(identity)) =
+            (binding.folder, binding.generation, binding.marker)
+        else {
+            return Ok(false);
+        };
+        if from == folder {
+            return Ok(false);
+        }
+        let Ok(dir) = DirHandle::open(folder) else {
+            return Ok(false);
+        };
+        if let Some(id) = self.local.volume(&drive)? {
+            if !matches!(
+                volume::scan(folder, Some(&id)),
+                Ok(VolumeStatus::Present { .. })
+            ) {
+                return Ok(false);
+            }
+        }
+        match dir.marker(&self.marker_name(&drive)) {
+            Marker::Here {
+                generation: found,
+                identity: file,
+            } if found == generation && file == identity => {
+                self.local
+                    .relocate_folder(&drive, &from, folder, &generation, &identity)
+            }
+            Marker::Here { .. } | Marker::Missing | Marker::Unreadable => Ok(false),
+        }
+    }
+
+    /// Refuse a folder path no drive may be bound at: a relative one, or one
+    /// inside keeper's own state.
+    fn refuse_folder_path(&self, folder: &Path) -> Result<(), FilesError> {
+        if !folder.is_absolute() {
+            return Err(FilesError::PathRefused(format!(
+                "{} is not an absolute path",
+                folder.display()
+            )));
+        }
+        let state = self.layout.local_db.parent().unwrap_or(Path::new("/"));
+        if folder.starts_with(state) {
+            return Err(FilesError::PathRefused(format!(
+                "{} is inside keeper's own state",
+                folder.display()
+            )));
         }
         Ok(())
     }

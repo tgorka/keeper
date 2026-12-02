@@ -308,3 +308,84 @@ fn s1195_ac4_the_folder_is_created_through_the_platforms_backup_exclusion_inside
         "drive must not be bound when backup exclusion fails"
     );
 }
+
+#[test]
+fn s1195_m1_a_moved_container_keeps_the_drives_binding() {
+    let world = World::new();
+    world.file("10-notes/welcome.md", b"# Welcome\n");
+    let (_replica, files, _state) = fresh_files(&world, "phone.1");
+    files.set_roles(DRIVE, &phone_roles()).expect("roles");
+    let drive_id = files.reference(DRIVE).drive_id();
+
+    // The app's container, as iOS names it, before an update renames it.
+    let apps = TempDir::new().expect("apps");
+    let before = apps.path().join("container-A");
+    std::fs::create_dir(&before).expect("container A");
+    let platform = RecordingPlatform::new(before.clone());
+    let folder = assign_phone_folder(&platform, &before, &files, DRIVE, &drive_id)
+        .expect("assign in container A");
+    let mut wb = WriteBack::new().without_watcher().with_settle_ms(0);
+    assert!(phone_round(&files, &mut wb).is_empty());
+    let note = folder.join("10-notes/welcome.md");
+    assert!(note.is_file());
+    let generation = files.local_store().folder_generation(DRIVE).expect("gen");
+    let baseline = files.local_store().seen_in(DRIVE).expect("seen").len();
+    assert!(baseline > 0, "the round recorded a baseline");
+
+    // An edit made here and not sent yet, then the container moves.
+    let edited = b"# Welcome\n\nedited on the phone before the move\n";
+    std::fs::write(&note, edited).expect("edit");
+    let after = apps.path().join("container-B");
+    std::fs::rename(&before, &after).expect("move the container");
+
+    let platform = RecordingPlatform::new(after.clone());
+    let moved = assign_phone_folder(&platform, &after, &files, DRIVE, &drive_id)
+        .expect("assign in container B");
+    assert_eq!(moved, phone_files_folder(&after, &drive_id));
+    assert_eq!(
+        files
+            .local_store()
+            .drive(DRIVE)
+            .expect("drive row")
+            .and_then(|row| row.folder),
+        Some(moved.clone())
+    );
+    assert_eq!(
+        files.local_store().folder_generation(DRIVE).expect("gen"),
+        generation,
+        "the moved folder keeps its generation"
+    );
+    assert_eq!(
+        files.local_store().seen_in(DRIVE).expect("seen").len(),
+        baseline,
+        "the moved folder keeps its baseline"
+    );
+
+    assert_eq!(
+        std::fs::read(moved.join("10-notes/welcome.md")).expect("note"),
+        edited
+    );
+}
+
+#[test]
+fn s1195_m1_a_folder_whose_marker_went_is_bound_again() {
+    let world = World::new();
+    let (_replica, files, _state) = fresh_files(&world, "phone.1");
+    files.set_roles(DRIVE, &phone_roles()).expect("roles");
+    let drive_id = files.reference(DRIVE).drive_id();
+    let data_dir = TempDir::new().expect("data_dir");
+    let platform = RecordingPlatform::new(data_dir.path().to_path_buf());
+    let folder =
+        assign_phone_folder(&platform, data_dir.path(), &files, DRIVE, &drive_id).expect("assign");
+    let generation = files.local_store().folder_generation(DRIVE).expect("gen");
+
+    std::fs::remove_dir_all(folder.join(".keeper-sync")).expect("the marker goes");
+    let again = assign_phone_folder(&platform, data_dir.path(), &files, DRIVE, &drive_id)
+        .expect("assign again");
+    assert_eq!(again, folder);
+    let rebound = files.local_store().folder_generation(DRIVE).expect("gen");
+    assert!(
+        rebound.is_some() && rebound != generation,
+        "bound at a new generation"
+    );
+}

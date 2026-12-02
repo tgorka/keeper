@@ -604,3 +604,123 @@ fn s1195_ac10_an_offline_phone_lists_the_three_notes_with_their_node_marks_and_t
     assert_eq!(gamma.node, None);
     assert!(gamma.tags.is_empty());
 }
+
+/// The phone's app container is renamed under keeper (98.1's App Group move,
+/// an update, a reinstall): the drive's folder is the same directory at a new
+/// path.
+fn move_container(phone: &Device, apps: &TempDir) -> PathBuf {
+    let moved = apps.path().join("container-B").join("files").join("vault");
+    fs::create_dir_all(moved.parent().expect("parent")).expect("new container");
+    fs::rename(phone.folder.path(), &moved).expect("move the container");
+    moved
+}
+
+#[test]
+fn s1195_m1_a_moved_container_keeps_the_binding_its_unsent_edit_and_its_unsent_delete() {
+    let world = World::new();
+    let notes = world.server.mkdir("owner", &world.root, "notes");
+    let a = world.file(&notes, "a.md", b"base");
+    let b = world.file(&notes, "b.md", b"to be deleted");
+    let mut phone = phone(&world, "ana.phone");
+    let _ = foreground(&mut phone);
+    assert!(phone.path("notes/b.md").is_file());
+    let generation = phone
+        .files
+        .local_store()
+        .folder_generation(DRIVE)
+        .expect("gen");
+
+    // An edit and a delete made here and not sent yet; then the container moves.
+    let edited = b"edited before the move";
+    fs::write(phone.path("notes/a.md"), edited).expect("edit");
+    fs::remove_file(phone.path("notes/b.md")).expect("delete");
+    let apps = TempDir::new().expect("apps");
+    let moved = move_container(&phone, &apps);
+
+    assert!(phone
+        .files
+        .relocate_folder(DRIVE, &moved)
+        .expect("relocate"));
+    phone.files.set_folder(DRIVE, &moved).expect("still bound");
+    assert_eq!(
+        phone
+            .files
+            .local_store()
+            .folder_generation(DRIVE)
+            .expect("gen"),
+        generation,
+        "the moved folder keeps its generation"
+    );
+    let _ = foreground(&mut phone);
+
+    assert_eq!(
+        world.live_copies(),
+        Vec::<String>::new(),
+        "no conflict copy"
+    );
+    assert!(
+        !folder_entries(&moved.join("notes"))
+            .iter()
+            .any(|name| name.contains(".sync-conflict-")),
+        "no conflict copy in the folder"
+    );
+    assert_eq!(
+        world.server.entry(&a).expect("a").content_id,
+        Some(sha(edited)),
+        "the edit went up as a.md's next revision"
+    );
+    assert_ne!(
+        world.server.entry(&b).expect("b").lifecycle,
+        Lifecycle::Live,
+        "the delete went up"
+    );
+    assert!(!moved.join("notes/b.md").exists(), "b.md did not come back");
+}
+
+#[test]
+fn s1195_m1_a_copy_of_the_folder_is_not_its_binding_moved() {
+    let world = World::new();
+    let notes = world.server.mkdir("owner", &world.root, "notes");
+    let _ = world.file(&notes, "a.md", b"base");
+    let mut phone = phone(&world, "ana.phone");
+    let _ = foreground(&mut phone);
+    let generation = phone
+        .files
+        .local_store()
+        .folder_generation(DRIVE)
+        .expect("gen");
+
+    // The same marker bytes, carried by a new file: a copy or a restore.
+    let apps = TempDir::new().expect("apps");
+    let copy = apps.path().join("copy");
+    let markers = phone.path(".keeper-sync");
+    fs::create_dir_all(copy.join(".keeper-sync")).expect("copy dir");
+    for marker in fs::read_dir(&markers).expect("markers") {
+        let marker = marker.expect("marker");
+        fs::copy(
+            marker.path(),
+            copy.join(".keeper-sync").join(marker.file_name()),
+        )
+        .expect("copy marker");
+    }
+
+    assert!(!phone.files.relocate_folder(DRIVE, &copy).expect("relocate"));
+    assert_eq!(
+        phone
+            .files
+            .local_store()
+            .drive(DRIVE)
+            .expect("drive")
+            .and_then(|row| row.folder),
+        Some(phone.folder.path().to_path_buf()),
+        "the binding stays where it was"
+    );
+    assert_eq!(
+        phone
+            .files
+            .local_store()
+            .folder_generation(DRIVE)
+            .expect("gen"),
+        generation
+    );
+}

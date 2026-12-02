@@ -47,7 +47,7 @@ pub(crate) fn phone_files_folder(data_dir: &Path, drive_id: &str) -> PathBuf {
 /// Assign a phone's container folder to `drive` with no URL, credential, or
 /// folder picker: create the directory under `data_dir`, exclude it from OS
 /// device backups (returning an error rather than binding if exclusion fails),
-/// bind it in `files` when not already bound to that exact path, and start
+/// follow the bound folder to a moved container or bind it, and start
 /// `DeviceUse::default()` pin rules.
 #[cfg_attr(desktop, allow(dead_code))]
 pub(crate) fn assign_phone_folder(
@@ -67,17 +67,16 @@ pub(crate) fn assign_phone_folder(
     platform
         .exclude_from_backup(&folder)
         .map_err(|error| format!("exclude {} from backup: {error}", folder.display()))?;
-    let already_bound = files
-        .local_store()
-        .drive(drive)
-        .map_err(|error| error.to_string())?
-        .and_then(|row| row.folder)
-        .is_some_and(|existing| existing == folder);
-    if !already_bound {
-        files
-            .set_folder(drive, &folder)
-            .map_err(|error| error.to_string())?;
-    }
+    // The app's container moves (98.1's App Group move) and is renamed by an
+    // update or a reinstall: the same bound folder at a new path keeps its
+    // binding. Anything else — a first start, a marker that went — is chosen
+    // here (`set_folder` keeps a folder that is still bound as it is).
+    files
+        .relocate_folder(drive, &folder)
+        .map_err(|error| error.to_string())?;
+    files
+        .set_folder(drive, &folder)
+        .map_err(|error| error.to_string())?;
     files
         .start_default_pins(drive, DeviceUse::default())
         .map_err(|error| error.to_string())?;
