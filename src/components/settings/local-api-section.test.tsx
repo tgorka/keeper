@@ -8,6 +8,7 @@ import {
   WIRE_GATED,
   WIRE_LIMITS,
   WIRE_LOCK_HELD,
+  WIRE_NO_PROPOSED_REVISION,
   WIRE_PROPOSALS_EMPTY,
   WIRE_PROPOSALS_TITLE,
   WIRE_REACH_EMPTY,
@@ -456,6 +457,35 @@ describe("LocalApiSection", () => {
     expect(within(changed).queryByText('"sha256:before"')).toBeNull();
     expect(
       (within(changed).getByRole("button", { name: "Approve" }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+  });
+
+  it("says a proposed delete recorded no revision, not that the file changed (123.7)", async () => {
+    await renderEnabledAndWaitForSubscription();
+    emit({
+      entries: [
+        makeProposal({
+          module: "files",
+          proposalId: "p-unrecorded",
+          approvable: false,
+          operations: [
+            makeOperation({
+              kind: "delete",
+              names: [{ id: "01ARZ3NDEKTSV4RRFFQ69G5FB3", title: "d.txt" }],
+              values: [{ field: "path", old: null, new: JSON.stringify("notes/A/d.txt") }],
+              changedSinceProposed: true,
+            }),
+          ],
+          counts: [{ kind: "delete", count: 1 }],
+        }),
+      ],
+    });
+
+    const card = screen.getByRole("article", { name: "File proposal p-unrecorded" });
+    expect(within(card).getByText(WIRE_NO_PROPOSED_REVISION)).toBeTruthy();
+    expect(within(card).queryByText(WIRE_CHANGED_SINCE_PROPOSED)).toBeNull();
+    expect(
+      (within(card).getByRole("button", { name: "Approve" }) as HTMLButtonElement).disabled,
     ).toBe(true);
   });
 

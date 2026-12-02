@@ -157,6 +157,7 @@ pub fn snapshot_entry(spec: &OperationSpec, digest: &dyn Fn(&str) -> String) -> 
             .collect::<Vec<_>>(),
         "to_proposal": spec.to_proposal.is_some(),
         "wire_gate": spec.wire_gate.is_some(),
+        "wire_refuse": spec.wire_refuse.is_some(),
         "vectors": vectors,
     })
 }
