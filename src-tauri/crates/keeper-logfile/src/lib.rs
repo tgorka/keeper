@@ -11,12 +11,11 @@
 //! written whether or not the owner had opted into debug logging, with one
 //! `open(2)`/`close(2)` pair per line.
 //!
-//! Here rather than in either host because both hosts write a log and neither
-//! can compile on the other's machine: the shell crate is macOS-only, the
-//! daemon is Linux, and a rotation written twice is a rotation tested once.
-//! This crate is `tauri`-free and `keeper-core`-free (AD-40), so both can
-//! link it, and a `tempdir` test on the Linux box proves the byte boundary
-//! for the Mac.
+//! This code lives in its own open leaf crate `keeper-logfile` (moved out of
+//! `keeper-sync`'s `logfile` module by story 121.4) with no first-party
+//! dependency (only `std` and `tracing`), so every host (the shell,
+//! `keeper-syncd`, and `keeper-hq`'s `keeper-agentd`) can link it. A `tempdir`
+//! test on the Linux box proves the byte boundary for the Mac.
 
 use std::fs::{File, OpenOptions};
 use std::io::Write;
@@ -595,7 +594,7 @@ mod tests {
         let status = std::process::Command::new(std::env::current_exe().expect("this test binary"))
             .args([
                 "--exact",
-                "logfile::tests::a_panic_on_another_thread_is_an_error_line_with_where_and_which_thread",
+                "tests::a_panic_on_another_thread_is_an_error_line_with_where_and_which_thread",
                 "--test-threads=1",
                 "--nocapture",
             ])
@@ -615,7 +614,7 @@ mod tests {
         assert!(line.contains("ERROR"), "{line}");
         assert!(line.contains("keeper::panic"), "{line}");
         assert!(line.contains("thread=sync-worker"), "{line}");
-        assert!(line.contains("logfile.rs:"), "{line}");
+        assert!(line.contains("lib.rs:"), "{line}");
         assert!(
             line.contains("reason=the index is 3 past its end"),
             "{line}"

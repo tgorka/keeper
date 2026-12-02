@@ -548,6 +548,33 @@ pub const KEYS: &[KeySpec] = &[
         summary: "Whether keeper publishes the tail of this device's keeper.log to your directory of the organisation account's config repository once a day, as `<login>/logs/<device>.log`. Send log now in Settings › About sends it at once either way.",
         example: "false",
     },
+    // ---- drives ----------------------------------------------------------
+    KeySpec {
+        key: "drives.retired",
+        family: false,
+        scope: Scope::SessionState,
+        travel: TravelClass::EveryDevice,
+        settable: Settable::Never(
+            "it is the record keeper writes when git sync ends (story 121.4); a file setting it would hide or invent a retired drive",
+        ),
+        shape: Shape::Json,
+        default: "",
+        summary: "The person's retirement record of git sync (121.4): every git drive keeper no longer syncs or offers, with its remote host and devices; deleted once every device acknowledged it.",
+        example: "",
+    },
+    KeySpec {
+        key: "drives.retired.ack",
+        family: false,
+        scope: Scope::SessionState,
+        travel: TravelClass::ThisDevice,
+        settable: Settable::Never(
+            "each device writes its own acknowledgement when its person dismisses the notice",
+        ),
+        shape: Shape::Json,
+        default: "",
+        summary: "This device dismissed the git-sync retirement notice (121.4); the notice never returns.",
+        example: "",
+    },
     // ---- hotkeys ---------------------------------------------------------
     KeySpec {
         key: "hotkey.global",

@@ -15,6 +15,7 @@ pub mod keys;
 pub mod models;
 pub mod record;
 pub mod refusal;
+pub mod retirement;
 pub mod scope;
 pub mod travel;
 pub mod write;

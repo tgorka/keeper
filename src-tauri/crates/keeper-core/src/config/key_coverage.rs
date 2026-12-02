@@ -65,6 +65,20 @@ mod coverage {
         ("keeper/src/account_move.rs", "write_bridge_base"),
     ];
 
+    /// Classified keys that live only in `settings_values` records, never the
+    /// local `settings` table, so they have no `get_setting`/`set_setting` call
+    /// site to scan.
+    const RECORD_ONLY: &[(&str, &str)] = &[
+        (
+            "drives.retired",
+            "121.4: a settings record only, read and written through the records path, never the local settings table",
+        ),
+        (
+            "drives.retired.ack",
+            "121.4: a settings record only, read and written through the records path, never the local settings table",
+        ),
+    ];
+
     /// A resolved settings key at one call site.
     #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
     enum Site {
@@ -369,6 +383,9 @@ mod coverage {
         let sites = scan();
         let mut orphans = Vec::new();
         for spec in KEYS {
+            if RECORD_ONLY.iter().any(|(key, _)| *key == spec.key) {
+                continue;
+            }
             let used = sites.iter().any(|(_, _, site)| match site {
                 Site::Key(key) => !spec.family && key == spec.key,
                 Site::Family(prefix) => spec.family && prefix == spec.key,
@@ -404,6 +421,31 @@ mod coverage {
                  this test, so every one of them is listed in `DYNAMIC_SITES` with the \
                  reason it has to be dynamic. Left = found in the sources, right = declared."
         );
+    }
+
+    #[test]
+    fn record_only_keys_are_classified() {
+        let sites = scan();
+        for &(key, reason) in RECORD_ONLY {
+            assert!(
+                !reason.is_empty(),
+                "RECORD_ONLY key `{key}` must state why it has no local settings call site"
+            );
+            assert!(
+                spec(key).is_some(),
+                "RECORD_ONLY key `{key}` is not classified in `keeper_settings_api::keys::KEYS`"
+            );
+            let used = sites.iter().any(|(_, _, site)| match site {
+                Site::Key(found) => found == key,
+                Site::Family(prefix) => key.starts_with(prefix),
+                Site::Dynamic(_) => false,
+            });
+            assert!(
+                !used,
+                "RECORD_ONLY key `{key}` is read or written through the local settings table; \
+                 remove it from `RECORD_ONLY`"
+            );
+        }
     }
 }
 

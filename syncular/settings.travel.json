@@ -67,6 +67,18 @@
       "settable": "any_layer"
     },
     {
+      "class": "every_device",
+      "family": false,
+      "key": "drives.retired",
+      "settable": "never"
+    },
+    {
+      "class": "this_device",
+      "family": false,
+      "key": "drives.retired.ack",
+      "settable": "never"
+    },
+    {
       "class": "this_device",
       "family": false,
       "key": "hotkey.global",

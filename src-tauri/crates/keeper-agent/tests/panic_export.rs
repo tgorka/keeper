@@ -1,10 +1,10 @@
 //! R461, R511 (P2-04): a panic's message reaches the export boundary only as
-//! the real hook (`keeper_sync::logfile::install_panic_hook`) bounds it, and
+//! the real hook (`keeper_logfile::install_panic_hook`) bounds it, and
 //! that bound never leaves a fragment of a token it cut — a fragment shorter
 //! than any class the redactor recognises would leave this device as it is.
 //!
 //! Here because keeper-agent is the one crate built on Linux that links both
-//! the producer (keeper-sync, core-free by AD-40) and the boundary
+//! the producer (keeper-logfile, a leaf) and the boundary
 //! (keeper-core's `LogExport` and `Telemetry`). One test in its own binary:
 //! a panic hook is process-global.
 
@@ -32,7 +32,7 @@ fn a_panic_cut_through_a_secret_leaves_no_fragment_of_it() {
         std::io::sink,
         export,
     ));
-    keeper_sync::logfile::install_panic_hook();
+    keeper_logfile::install_panic_hook();
 
     // Each secret starts ten characters before the hook's 500-character
     // bound, so a plain cut would keep its first ten: too short for the
@@ -94,7 +94,7 @@ async fn live_a_panic_cut_through_a_secret_reaches_posthog_without_it() {
         std::io::sink,
         export,
     ));
-    keeper_sync::logfile::install_panic_hook();
+    keeper_logfile::install_panic_hook();
     let mut message = format!("panic smoke {marker} ");
     while message.chars().count() + 2 <= 490 {
         message.push_str("x ");

@@ -33,6 +33,7 @@ chrono = { workspace = true }
 rustix = { workspace = true }
 
 [dev-dependencies]
+keeper-logfile = { path = "../keeper-logfile" }
 tempfile = { workspace = true }
 tokio = { workspace = true }
 # What a decision path writes to the process log, captured: a rejected

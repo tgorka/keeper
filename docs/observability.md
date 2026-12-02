@@ -37,7 +37,7 @@ trace to read back) is a defect, and the guards below fail on the common shapes.
   off applies at once, without a restart.
 - **Bounds.** The file rotates at 64 MiB and keeps two older generations
   (`keeper.log.1`, `keeper.log.2`), at most 192 MiB in all
-  (`keeper_sync::logfile`). The gitoxide targets that once wrote millions of
+  (`keeper_logfile`, crate `keeper-logfile`). The gitoxide targets that once wrote millions of
   identical lines are held to `ERROR`; `rmcp` is off at every level, because it
   would log an MCP server's messages whole. `RUST_LOG`, when set, replaces the
   default filter (and still cannot turn `rmcp` on).
@@ -114,7 +114,7 @@ device's log* has the repository side.
 ### Rust panics
 
 `debug_log::init` installs a panic hook once
-(`keeper_sync::logfile::install_panic_hook`, chained before the previous hook,
+(`keeper_logfile::install_panic_hook`, chained before the previous hook,
 so the default stderr report still happens). Every panic on any thread becomes
 one `ERROR` line under `keeper::panic` with its `location`
 (`file:line:column`), `thread` name and `reason` (the panic message, at most
@@ -126,7 +126,7 @@ the `keeper::panic` target. The hook does nothing that could itself panic
 beyond formatting the line — no lock it waits on, no random number, no queue;
 the export layer behind it only `try_lock`s. Its proof runs in a re-executed
 copy of the test binary, because a panic hook is process-global
-(`logfile::tests::a_panic_on_another_thread_…`).
+(`keeper_logfile`'s `tests::a_panic_on_another_thread_…`).
 
 The hook is installed by `setup()`. A process launched in the background that
 never runs `setup()` (an iOS push wake, DW-1263) has no hook and no log file;

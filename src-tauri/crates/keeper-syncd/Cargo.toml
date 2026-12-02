@@ -12,14 +12,16 @@ name = "keeper-syncd"
 path = "src/main.rs"
 
 # AD-52 / AD-40 — the rule that gives this crate its reason to exist:
-# `keeper-sync` is the ONLY first-party dependency. Never `keeper` (which is
-# tauri, a webview and a tray) and never `keeper-core` (which is matrix-sdk).
+# `keeper-sync` and the leaf `keeper-logfile` (story 121.4) are its only
+# first-party dependencies. Never `keeper` (which is tauri, a webview and a
+# tray) and never `keeper-core` (which is matrix-sdk).
 # A headless server runs the same sync engine as the app, byte for byte, with
 # none of the app linked in; the moment either edge is added, this crate stops
 # being installable on a box with no display and the "same engine, no app"
 # promise becomes a second, divergent implementation.
 [dependencies]
 keeper-sync = { path = "../keeper-sync" }
+keeper-logfile = { path = "../keeper-logfile" }
 # Self-update (checking GitHub releases, downloading and verifying an asset).
 # `blocking` is deliberate: `update` is a one-shot command and dragging an async
 # runtime into a single request would be more machinery than it deserves. rustls
