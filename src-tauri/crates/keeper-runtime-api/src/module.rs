@@ -66,7 +66,6 @@ impl futures_core::Stream for Once {
 }
 
 /// A stream that answers `error` once and ends.
-#[must_use]
 pub fn stream_error(error: OpError) -> BoxStream<'static, Reply> {
     Box::pin(Once(Some(Err(error))))
 }
