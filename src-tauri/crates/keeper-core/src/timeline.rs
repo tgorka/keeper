@@ -492,6 +492,7 @@ fn index_item(index: &mut ReplyIndex, item: &TimelineItem) {
 fn map_diff_indexing(
     diff: VectorDiff<Arc<TimelineItem>>,
     index: &mut ReplyIndex,
+    missed: &missed::Missed,
     own_user_id: &UserId,
     account_id: &str,
     room_id: &str,
@@ -521,7 +522,12 @@ fn map_diff_indexing(
         | VectorDiff::Remove { .. }
         | VectorDiff::Truncate { .. } => {}
     }
-    diff.map(|item| item_to_vm(&item, index, own_user_id, account_id, room_id))
+    diff.map(|item| {
+        missed.correct(
+            &item,
+            item_to_vm(&item, index, own_user_id, account_id, room_id),
+        )
+    })
 }
 
 /// A boxed, `Send` timeline diff stream (the concrete `impl Stream` from
@@ -552,6 +558,9 @@ pub struct OpenTimeline {
     account_id: String,
     /// The person's asks for older history the producer takes.
     asks: HistoryAsks,
+    /// The room's send queue, watched from before the snapshot was taken so
+    /// no refusal the timeline misses is missed here too.
+    watch: missed::Watch,
 }
 
 impl OpenTimeline {
@@ -623,6 +632,7 @@ pub async fn open_timeline(
         .build()
         .await
         .map_err(|e| TimelineError::Build(e.to_string()))?;
+    let watch = missed::Watch::open(room.send_queue()).await;
     let (initial, stream) = timeline.subscribe().await;
     Ok(OpenTimeline {
         timeline: Arc::new(timeline),
@@ -631,6 +641,7 @@ pub async fn open_timeline(
         own_user_id,
         account_id: account_id.to_owned(),
         asks: HistoryAsks::default(),
+        watch,
     })
 }
 
@@ -651,6 +662,10 @@ pub async fn open_timeline(
 /// The `Timeline` is kept alive for the whole loop — its drop handle cancels the
 /// SDK's background timeline tasks (AD-19). The producer breaks when the channel
 /// closes (`sink` returns `false`) or the stream ends.
+///
+/// The room's send queue is watched beside the timeline ([`missed`]): a
+/// request the server refused that the timeline still draws as sending is
+/// drawn as failed, so Retry and Cancel are offered.
 pub async fn forward_timeline(open: OpenTimeline, room_id: OwnedRoomId, sink: TimelineSink) {
     let OpenTimeline {
         timeline,
@@ -659,6 +674,7 @@ pub async fn forward_timeline(open: OpenTimeline, room_id: OwnedRoomId, sink: Ti
         own_user_id,
         account_id,
         asks,
+        mut watch,
     } = open;
 
     // The room id string is stable for the whole producer; capture it once for the
@@ -676,9 +692,17 @@ pub async fn forward_timeline(open: OpenTimeline, room_id: OwnedRoomId, sink: Ti
     let reset = vec![TimelineOp::Reset {
         items: initial
             .iter()
-            .map(|i| item_to_vm(i, &index, &own_user_id, &account_id, &room_id_str))
+            .map(|i| {
+                watch.missed.correct(
+                    i,
+                    item_to_vm(i, &index, &own_user_id, &account_id, &room_id_str),
+                )
+            })
             .collect(),
     }];
+    // The items as the SDK holds them, kept beside the drawing so an item the
+    // send queue changes the drawing of can be drawn anew at its index.
+    let mut mirror = initial;
     // The back-pagination status rides on the stream, its snapshot on the
     // first batch (102.6): a focused timeline has none and reads as idle.
     // What the SDK says is the window's current state, not a lasting fact:
@@ -729,9 +753,11 @@ pub async fn forward_timeline(open: OpenTimeline, room_id: OwnedRoomId, sink: Ti
                 let ops: Vec<TimelineOp> = diffs
                     .into_iter()
                     .map(|d| {
+                        d.clone().apply(&mut mirror);
                         timeline_diff_to_op(map_diff_indexing(
                             d,
                             &mut index,
+                            &watch.missed,
                             &own_user_id,
                             &account_id,
                             &room_id_str,
@@ -779,6 +805,29 @@ pub async fn forward_timeline(open: OpenTimeline, room_id: OwnedRoomId, sink: Ti
                     None => statuses = None,
                 }
                 TimelineBatch::default()
+            }
+            change = watch.next() => {
+                let draw = |item: &Arc<TimelineItem>| {
+                    watch.missed.correct(
+                        item,
+                        item_to_vm(item, &index, &own_user_id, &account_id, &room_id_str),
+                    )
+                };
+                let ops = match change {
+                    missed::Change::One(touched) => mirror
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, item)| missed::Missed::touches(&touched, item))
+                        .map(|(at, item)| TimelineOp::Set {
+                            index: at as u32,
+                            item: draw(item),
+                        })
+                        .collect(),
+                    missed::Change::All => vec![TimelineOp::Reset {
+                        items: mirror.iter().map(draw).collect(),
+                    }],
+                };
+                TimelineBatch { ops, pagination: None }
             }
         };
         shown.apply(&batch.ops);
@@ -1071,6 +1120,8 @@ impl Shown {
         self.0.iter().filter(|draws| **draws).count()
     }
 }
+
+mod missed;
 
 #[cfg(test)]
 mod open_tests;
