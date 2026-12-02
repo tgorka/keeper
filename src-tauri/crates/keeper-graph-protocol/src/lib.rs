@@ -26,6 +26,7 @@ pub mod change;
 pub mod content;
 pub mod delta;
 pub mod file_ref;
+pub mod generated;
 pub mod inbox;
 pub mod inverse;
 pub mod locator;
@@ -57,7 +58,10 @@ pub const CONTRACT_VERSION: u32 = 1;
 /// writes and no worker frame or change operation names, so the version
 /// stays 8. Schema 16 adds `kg_proposal_reviewers` ([`inbox`]), the
 /// reviewer's inbox the proposal commands write beside `kg_proposals`; no
-/// worker frame or change operation names it either.
+/// worker frame or change operation names it either. Schema 18 adds
+/// `kg_contents.generated_by`, which no worker frame or change operation
+/// carries (a consumer derives it with [`generated::Marks`]), so the version
+/// stays 8.
 pub const SCHEMA_VERSION: u32 = 8;
 /// The query profile [`profile`] admits and whose symbols [`symbol`] maps.
 pub const PROFILE: &str = "KG-Cypher/1";

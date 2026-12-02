@@ -1,6 +1,6 @@
 {
   "irVersion": 1,
-  "schemaVersion": 17,
+  "schemaVersion": 18,
   "schemaVersions": [
     {
       "version": 1,
@@ -102,6 +102,12 @@
       "version": 17,
       "migrations": [
         "0017_files_agent_writes"
+      ]
+    },
+    {
+      "version": 18,
+      "migrations": [
+        "0018_knowledge_graph_generated"
       ]
     }
   ],
@@ -2377,7 +2383,7 @@
     },
     {
       "name": "kg_contents",
-      "generation": "14244a30885f3c2908d88804ea142620",
+      "generation": "fa54ffdf76585ddd3bedca5cba51c106",
       "primaryKey": "id",
       "columns": [
         {
@@ -2424,6 +2430,11 @@
           "name": "author_client",
           "type": "string",
           "nullable": false
+        },
+        {
+          "name": "generated_by",
+          "type": "string",
+          "nullable": true
         }
       ],
       "scopes": [

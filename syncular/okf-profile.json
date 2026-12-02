@@ -1,6 +1,6 @@
 {
   "profile": "okf",
-  "version": 1,
+  "version": 2,
   "namespace": "okf",
   "reservedNamespaces": ["okf", "keeper"],
   "grammar": {
@@ -168,42 +168,49 @@
       "of": "property",
       "on": "node",
       "reservedFor": "model_text",
-      "meaning": "Reserved: a text of the node's own, longer than a description, as a typed reference to a content the node owns. Nothing writes it in this program."
+      "meaning": "A text of the node's own, longer than a description: a typed reference to the generated content the node owns at the revision the describe event gives it."
+    },
+    {
+      "name": "okf:generated_title",
+      "of": "property",
+      "on": "node",
+      "reservedFor": "model_text",
+      "meaning": "The proposed title's text, set only with a generated title; the title is generated while okf:generator is okf.describe and the title equals it."
     },
     {
       "name": "okf:plan",
       "of": "property",
       "on": "node",
       "reservedFor": "model_text",
-      "meaning": "Reserved provenance: the plan a generated text was written under. Nothing writes it in this program."
+      "meaning": "Provenance: the plan a generated text was written under, as <job_id>/<ordinal>."
     },
     {
       "name": "okf:model",
       "of": "property",
       "on": "node",
       "reservedFor": "model_text",
-      "meaning": "Reserved provenance: the model that wrote a generated text. Nothing writes it in this program."
+      "meaning": "Provenance: the model id that wrote a generated text."
     },
     {
       "name": "okf:prompt",
       "of": "property",
       "on": "node",
       "reservedFor": "model_text",
-      "meaning": "Reserved provenance: the prompt a generated text was written from. Nothing writes it in this program."
+      "meaning": "Provenance: the prompt version text a generated text was written from."
     },
     {
       "name": "okf:generator",
       "of": "property",
       "on": "node",
       "reservedFor": "model_text",
-      "meaning": "Reserved provenance: the job or tool that wrote a generated text. Nothing writes it in this program."
+      "meaning": "Provenance: the generator that wrote a generated text (okf.describe)."
     },
     {
       "name": "okf:source_content_id",
       "of": "property",
       "on": "node",
       "reservedFor": "model_text",
-      "meaning": "Reserved provenance: the source a generated text was written from; for a file, its (entry_id, revision). Nothing writes it in this program."
+      "meaning": "Provenance: the source a generated text was written from, as {entry_id, revision} of the document read."
     },
     {
       "name": "okf:predicate",
@@ -232,11 +239,12 @@
   ],
   "modelText": {
     "summary": "okf:summary",
+    "title": "okf:generated_title",
     "provenance": ["okf:plan", "okf:model", "okf:prompt", "okf:generator", "okf:source_content_id"],
     "noteProperty": null,
-    "note": "A node's note is a content the node owns that neither a reserved property nor its description_source_id references; the profile reserves no property for it.",
+    "note": "A node's note is a content the node owns whose generated_by is null and that neither a reserved property nor its description_source_id references; the profile reserves no property for it.",
     "rules": [
-      "A generated text is marked generated and is unverified until a person verifies it.",
+      "Generated text is proposed, never applied, lands only by a reviewer's approval of an okf-describe proposal, and stays marked generated.",
       "It is tied to the exact node revision or manifest content id it was made from, and is stale when that moves.",
       "One domain's text goes only to that domain's configured provider, a local one for a local_only drive.",
       "Nothing is taken from outside content (the drive's untrusted globs) or from a labelled file.",

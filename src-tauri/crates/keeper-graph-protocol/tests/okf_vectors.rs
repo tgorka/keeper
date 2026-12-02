@@ -148,10 +148,11 @@ fn the_names_for_model_text_are_reserved_and_admitted() {
     let v = vectors();
     let reserved = &v["names"]["modelText"];
     assert_eq!(p.model_text.summary, text(&reserved["summary"]));
+    assert_eq!(p.model_text.title, text(&reserved["title"]));
     assert_eq!(p.model_text.provenance, texts(&reserved["provenance"]));
     assert_eq!(p.model_text.note_property, None, "no property for a note");
     assert!(!p.model_text.rules.is_empty());
-    let mut names = vec![p.model_text.summary.as_str()];
+    let mut names = vec![p.model_text.summary.as_str(), p.model_text.title.as_str()];
     names.extend(p.model_text.provenance.iter().map(String::as_str));
     for name in names {
         assert!(admits_name(name), "{name}");
@@ -171,7 +172,7 @@ fn the_names_for_model_text_are_reserved_and_admitted() {
         .filter(|n| n.reserved_for.is_some())
         .map(|n| n.name.as_str())
         .collect();
-    assert_eq!(others.len(), 1 + p.model_text.provenance.len());
+    assert_eq!(others.len(), 2 + p.model_text.provenance.len());
     assert!(p.names.iter().all(|n| !n.name.contains("note")));
 }
 

@@ -388,7 +388,10 @@ fn assert_no_summary_property(value: &Value, path: &str) {
 #[test]
 fn no_generated_text_on_nodes() {
     let corpus: Value = serde_json::from_str(CORPUS).expect("vector JSON");
-    assert_no_summary_property(&corpus, "$");
+    // The import writes nothing generated (117.2-AC25, 117.3-AC19): no file-ref vector carries
+    // `okf:summary`. The describe vectors elsewhere in the corpus (117.3) do.
+    assert_no_summary_property(&corpus["file_refs"], "$.file_refs");
+    assert_no_summary_property(&corpus["file_ref_admissions"], "$.file_ref_admissions");
 
     for entry in entries("file_refs") {
         let name = id(&entry);
