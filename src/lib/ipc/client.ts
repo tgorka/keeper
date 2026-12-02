@@ -4935,6 +4935,11 @@ export async function filesSetReleaseMode(
   await invoke<null>("files_set_release_mode", { domain, drive, mode });
 }
 
+/** Run one foreground keeper-files round on a phone; returns any refusal sentences (119.5). */
+export async function filesPhoneRound(): Promise<string[]> {
+  return await invoke<string[]>("files_phone_round");
+}
+
 /**
  * Hand one file inside a synced folder to the system's default handler
  * (FR-153, AD-65, Story 43.8).

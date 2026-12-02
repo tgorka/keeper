@@ -33,6 +33,7 @@
 
 pub mod store;
 
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
@@ -360,19 +361,7 @@ impl Files {
     pub fn set_folder(&self, drive: &str, folder: &Path) -> Result<(), FilesError> {
         self.guard_left()?;
         let drive = self.drive_named(drive)?;
-        if !folder.is_absolute() {
-            return Err(FilesError::PathRefused(format!(
-                "{} is not an absolute path",
-                folder.display()
-            )));
-        }
-        let state = self.layout.local_db.parent().unwrap_or(Path::new("/"));
-        if folder.starts_with(state) {
-            return Err(FilesError::PathRefused(format!(
-                "{} is inside keeper's own state",
-                folder.display()
-            )));
-        }
+        self.refuse_folder_path(folder)?;
         let previous = self.local.drive(&drive)?.and_then(|row| row.folder);
         if previous.as_deref() == Some(folder) && self.bound_folder(&drive, folder)?.is_ok() {
             return Ok(());
@@ -400,6 +389,71 @@ impl Files {
         // conflict copy (119.3).
         if let Some(previous) = previous.filter(|previous| previous.as_path() != folder) {
             self.resolve_left_behind(&drive, &previous, &generation)?;
+        }
+        Ok(())
+    }
+
+    /// Record that `drive`'s bound folder now lives at `folder` (absolute),
+    /// the same directory reached by a new path — a phone's app container
+    /// moved (98.1's App Group move) or renamed by an update or a reinstall.
+    /// Only the recorded path changes, and only when the marker read at
+    /// `folder` is the very marker file recorded with the binding, at its
+    /// generation: the baseline, the generation and the write-back state
+    /// stay, so nothing comes back as a conflict copy and no local delete
+    /// goes unjudged. Whether it moved; `false` (bound there already, never
+    /// bound, or any other folder there) leaves choosing it to
+    /// [`Self::set_folder`].
+    pub fn relocate_folder(&self, drive: &str, folder: &Path) -> Result<bool, FilesError> {
+        self.guard_left()?;
+        let drive = self.drive_named(drive)?;
+        self.refuse_folder_path(folder)?;
+        let binding = self.local.folder_binding(&drive)?;
+        let (Some(from), Some(generation), Some(identity)) =
+            (binding.folder, binding.generation, binding.marker)
+        else {
+            return Ok(false);
+        };
+        if from == folder {
+            return Ok(false);
+        }
+        let Ok(dir) = DirHandle::open(folder) else {
+            return Ok(false);
+        };
+        if let Some(id) = self.local.volume(&drive)? {
+            if !matches!(
+                volume::scan(folder, Some(&id)),
+                Ok(VolumeStatus::Present { .. })
+            ) {
+                return Ok(false);
+            }
+        }
+        match dir.marker(&self.marker_name(&drive)) {
+            Marker::Here {
+                generation: found,
+                identity: file,
+            } if found == generation && file == identity => {
+                self.local
+                    .relocate_folder(&drive, &from, folder, &generation, &identity)
+            }
+            Marker::Here { .. } | Marker::Missing | Marker::Unreadable => Ok(false),
+        }
+    }
+
+    /// Refuse a folder path no drive may be bound at: a relative one, or one
+    /// inside keeper's own state.
+    fn refuse_folder_path(&self, folder: &Path) -> Result<(), FilesError> {
+        if !folder.is_absolute() {
+            return Err(FilesError::PathRefused(format!(
+                "{} is not an absolute path",
+                folder.display()
+            )));
+        }
+        let state = self.layout.local_db.parent().unwrap_or(Path::new("/"));
+        if folder.starts_with(state) {
+            return Err(FilesError::PathRefused(format!(
+                "{} is inside keeper's own state",
+                folder.display()
+            )));
         }
         Ok(())
     }
@@ -813,6 +867,9 @@ impl Files {
                 needed,
                 available,
             }));
+        }
+        if !self.pinned_by(&drive, entry, &path)?.is_pinned() {
+            self.admit_fetch(&path, needed)?;
         }
         let transfer = self
             .transfer
@@ -1486,6 +1543,98 @@ impl Files {
             write_back: None,
         })
     }
+
+    /// Total bytes of fetched, not-pinned files this device currently holds for
+    /// this domain: non-pinned rows in the `materialized` ledger plus the
+    /// content-addressed cache directory.
+    pub fn held_unpinned_bytes(&self) -> Result<u64, FilesError> {
+        self.guard_left()?;
+        let mut total = 0_u64;
+        for drive in self.local.drives()? {
+            if drive.drive == DOMAIN_WIDE {
+                continue;
+            }
+            total = total.saturating_add(self.drive_unpinned_bytes(&drive.drive)?);
+        }
+        Ok(total.saturating_add(dir_bytes(&self.layout.cache_dir)?))
+    }
+
+    fn drive_unpinned_bytes(&self, drive: &str) -> Result<u64, FilesError> {
+        let rows = self.local.rows(drive)?;
+        if rows.is_empty() {
+            return Ok(0);
+        }
+        let pins = self.local.pins(drive)?;
+        let rules = self.local.pin_rules(drive)?;
+        let rule_set = if rules.is_empty() {
+            None
+        } else {
+            Some(
+                PatternSet::named("pin rules", &rules)
+                    .map_err(|error| FilesError::Row(error.to_string()))?,
+            )
+        };
+        if pins.is_empty() && rule_set.is_none() {
+            return Ok(rows
+                .iter()
+                .filter(|row| row.fetch_tmp.is_none())
+                .fold(0_u64, |acc, row| {
+                    acc.saturating_add(row.size_bytes.unwrap_or_default())
+                }));
+        }
+        let seen_paths: HashMap<String, String> = self
+            .local
+            .seen_in(drive)?
+            .into_iter()
+            .map(|seen| (seen.entry_id, seen.path))
+            .collect();
+        let mut total = 0_u64;
+        for row in &rows {
+            if row.fetch_tmp.is_some() || pins.contains(&row.entry_id) {
+                continue;
+            }
+            let entry = self.entry(&row.entry_id)?;
+            if let Some(entry) = &entry {
+                if !pins.is_empty() && self.ancestor_pinned(entry, &pins)? {
+                    continue;
+                }
+            }
+            if let Some(set) = &rule_set {
+                let matched = if let Some(path) = seen_paths.get(&row.entry_id) {
+                    set.matches(Path::new(path))
+                } else if let Some(entry) = &entry {
+                    let (_, path) = self.path_of(entry)?;
+                    set.matches(Path::new(&path))
+                } else {
+                    false
+                };
+                if matched {
+                    continue;
+                }
+            }
+            total = total.saturating_add(row.size_bytes.unwrap_or_default());
+        }
+        Ok(total)
+    }
+
+    /// Admit a fetch of `needed` bytes for a not-pinned file against this
+    /// device's fetch budget, refusing with [`LocalRefusal::OverBudget`] if it
+    /// would exceed it. Never deletes anything.
+    pub(crate) fn admit_fetch(&self, path: &str, needed: u64) -> Result<(), FilesError> {
+        let Some(budget) = self.fetch_budget else {
+            return Ok(());
+        };
+        let held = self.held_unpinned_bytes()?;
+        if held.saturating_add(needed) > budget {
+            return Err(local(LocalRefusal::OverBudget {
+                path: path.to_owned(),
+                needed,
+                held,
+                budget,
+            }));
+        }
+        Ok(())
+    }
 }
 
 impl Files {
@@ -1567,4 +1716,27 @@ fn ledger_row(row: &Row, pinned: bool) -> MaterializedRow {
         local_origin: row.local_origin,
         release_at_ms: row.release_at_ms,
     }
+}
+
+fn dir_bytes(dir: &Path) -> Result<u64, FilesError> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(io("cache size")(error)),
+    };
+    let mut total = 0_u64;
+    for entry in entries {
+        let entry = entry.map_err(io("cache size"))?;
+        let file_type = entry.file_type().map_err(io("cache size"))?;
+        if file_type.is_dir() {
+            total = total.saturating_add(dir_bytes(&entry.path())?);
+        } else if file_type.is_file() {
+            match entry.metadata() {
+                Ok(meta) => total = total.saturating_add(meta.len()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(io("cache size")(error)),
+            }
+        }
+    }
+    Ok(total)
 }

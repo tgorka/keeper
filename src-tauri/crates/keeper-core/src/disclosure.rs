@@ -31,19 +31,18 @@ pub enum Device {
 /// The iPhone's eight lines (rewritten by Epic 66, Story 66.6, after the phone
 /// gained the folder; the first and seventh by Epic 67, Story 67.4, once a
 /// spoken turn finished with the screen locked; the first by 98.1 for push; the
-/// fifth by 98.2 for the sessions board).
+/// fifth by 98.2 for the sessions board; the second through fourth by 119.5
+/// for `keeper-files` drives).
 ///
-/// The third line's fact is `phone_divergence_sentence` in
-/// `keeper-sync/src/engine.rs` (AD-199), worded for a list rather than a status
-/// row. The first line's two exceptions are `NO_BACKGROUND_SYNC_SENTENCE`'s
+/// The first line's two exceptions are `NO_BACKGROUND_SYNC_SENTENCE`'s
 /// (push, AD-412; the voice banner, AD-207), in the list's voice. The eighth
 /// line IS [`VoicePlatform::IOS`]'s `limits` (AD-193): the sentence read here
 /// before switching listening on is the sentence shown beside the switch.
 pub const IPHONE_LINES: [&str; 8] = [
     "keeper syncs and notifies about messages only while it's open. Two things still reach you while it is closed: with a build signed by your own paid Apple team and a push gateway you run, your agents' approval requests and your own agent's answers arrive as notifications through it, read on this phone (nothing else shows, and only ids pass through your gateway and Apple, never words); and a voice session you left listening answers with the screen locked and posts what it heard as a banner from this phone.",
-    "A folder you add here mirrors a remote your Mac already syncs and lives inside keeper's own container: every large file stays a pointer until you open it, and it syncs only when keeper opens, comes back in front or you pull to refresh — nothing watches the folder on a battery.",
-    "Nothing is merged on a phone: a history this copy cannot fast-forward is named — how many commits this phone has that the remote does not — and you push them or reset this copy; the Mac merges.",
-    "Notes are a synced folder, so they are here too: list, search, read and edit them, and a save is a commit that keeper pushes from this phone with its own engine — there is no git on a phone.",
+    "Each drive lives in a folder inside keeper's own storage on this phone (not in iCloud backups): it holds the notes vault and sessions board plus what you open, and fetches other files when you open them, up to a 2 GB budget for files that are not pinned, past which keeper refuses the next download and deletes nothing.",
+    "Drives sync only while keeper is in front (when you open it, return to it or pull to refresh), never in the background; nothing is merged on a phone — when this phone and another device both change a file, the other version is kept as a conflict copy beside it.",
+    "Notes live in that drive folder too: list, search, read and edit them here, and saves sync while keeper is in front.",
     "The sessions board is here too: read a session's cards and move one with Move to…, and an agent's approvals are decided in Agents; creating and archiving sessions stays on your Mac, with tasks, the self-hosted bridge runner, screen recording and the global summon hotkey.",
     "Updates arrive by reinstalling keeper from your Mac — Check for updates in About says when a new version is out — and its signature renews every 7 days.",
     "Listening for the wake phrase starts in keeper, and then keeps working with another app in front and with the screen locked; the answer is spoken there too, and saying \"stop\" (or the stop word you chose) ends it. Speech is recognised on this phone and never sent to a server.",
@@ -58,7 +57,8 @@ pub const IPHONE_LINES: [&str; 8] = [
 pub fn android(noun: &str) -> Vec<String> {
     vec![
         format!("No agent runs on this {noun}: your agents run on the agents server you run, and keeper here talks to them."),
-        format!("A folder you add here mirrors a remote your Mac already syncs and lives inside keeper's own storage: it syncs only when keeper opens, comes back in front or you pull to refresh, and nothing is merged on this {noun} — the Mac merges."),
+        format!("Each drive lives in a folder inside keeper's private files directory on this {noun} (no backups): it holds the notes vault and sessions board plus what you open, and fetches other files when you open them, up to a 2 GB budget for files that are not pinned, past which keeper refuses the next download and deletes nothing."),
+        format!("Drives sync only while keeper is in front (when you open it, return to it or pull to refresh), never in the background; nothing is merged on this {noun} — when this {noun} and another device both change a file, the other version is kept as a conflict copy beside it."),
         "The sessions board is here: read a session's cards and move one with Move to…, and an agent's approvals are decided in Agents; creating and archiving sessions stays on your Mac.".to_owned(),
         format!("No screen recording and no transcription on this {noun}."),
         android_push_line(noun),

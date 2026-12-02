@@ -110,6 +110,18 @@ pub enum LocalRefusal {
         #[ts(type = "number")]
         available: u64,
     },
+    /// The device's budget for fetched files that are not pinned (the
+    /// phone, 119.5 decision 3) cannot take this file: the fetch is refused
+    /// and nothing is released (policy (R1)).
+    OverBudget {
+        path: String,
+        #[ts(type = "number")]
+        needed: u64,
+        #[ts(type = "number")]
+        held: u64,
+        #[ts(type = "number")]
+        budget: u64,
+    },
     /// No folder on this device is chosen for the drive.
     NoFolder { drive: String },
     /// The person left the domain (114.5): nothing of it is served or
@@ -166,6 +178,17 @@ impl LocalRefusal {
             } => format!(
                 "\"{path}\" needs {needed} bytes and its folder's disk has {available} bytes \
                  free, so keeper did not start the download."
+            ),
+            Self::OverBudget {
+                path,
+                needed,
+                held,
+                budget,
+            } => format!(
+                "\"{path}\" needs {needed} bytes, and the files on this device that are not \
+                 pinned already take {held} of the {budget} bytes keeper may keep for them, so \
+                 keeper did not start the download. Nothing was deleted to make room; pin what \
+                 you need to keep here, or unpin what you no longer need."
             ),
             Self::NoFolder { drive } => {
                 format!("No folder on this device is chosen for the drive \"{drive}\".")

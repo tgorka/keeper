@@ -236,6 +236,12 @@ fn layout_locks(local_db: &Path) -> Arc<LayoutLocks> {
         .clone()
 }
 
+/// The phone's budget for fetched files that are not pinned (119.5
+/// decision 3): 2 GiB, set by the shell's phone build with
+/// [`Files::with_fetch_budget`]. A 200 MB video fits; past it the next fetch
+/// is refused and nothing is released (policy (R1), D-42).
+pub const PHONE_FETCH_BUDGET_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
 /// One domain of one server, as this device holds it.
 pub struct Files {
     at: DomainRef,
@@ -248,6 +254,9 @@ pub struct Files {
     local: LocalStore,
     probes: Probes,
     locks: Arc<LayoutLocks>,
+    /// The most bytes of fetched files that are not pinned this device keeps
+    /// (the phone, 119.5 decision 3); `None` (desktop): no budget.
+    fetch_budget: Option<u64>,
     /// The extractors' data file a listing reads facts through (122.6);
     /// `None` if the shipped file does not read, and then no facts show.
     facts: Option<Arc<keeper_files_api::facts::Catalogue>>,
@@ -281,6 +290,7 @@ impl Files {
             transfer,
             receipt_wait: Duration::from_secs(10),
             probes: Probes::default(),
+            fetch_budget: None,
             locks: layout_locks(&layout.local_db),
             facts: facts::shipped(),
             #[cfg(test)]
@@ -294,6 +304,23 @@ impl Files {
     pub fn with_probes(mut self, probes: Probes) -> Self {
         self.probes = probes;
         self
+    }
+
+    /// Refuse a fetch of a file that is not pinned once the fetched files
+    /// that are not pinned would pass `bytes`
+    /// ([`keeper_files_api::local::LocalRefusal::OverBudget`]).
+    /// Nothing is released to make room (policy (R1)); a pin's fetch is not
+    /// counted against it.
+    #[must_use]
+    pub fn with_fetch_budget(mut self, bytes: u64) -> Self {
+        self.fetch_budget = Some(bytes);
+        self
+    }
+
+    /// The budget [`Files::with_fetch_budget`] set, if any.
+    #[must_use]
+    pub fn fetch_budget(&self) -> Option<u64> {
+        self.fetch_budget
     }
 
     /// Read facts through `catalogue` instead of the shipped data file: a

@@ -65,6 +65,12 @@ impl Files {
                 grants: 0,
             });
         }
+        if !self
+            .pinned_by(&listed.entry.drive, &entry, &listed.path)?
+            .is_pinned()
+        {
+            self.admit_fetch(&listed.path, size)?;
+        }
         let transfer = self
             .transfer
             .as_ref()
