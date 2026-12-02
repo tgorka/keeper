@@ -1,6 +1,6 @@
 {
   "irVersion": 1,
-  "schemaVersion": 16,
+  "schemaVersion": 17,
   "schemaVersions": [
     {
       "version": 1,
@@ -96,6 +96,12 @@
       "version": 16,
       "migrations": [
         "0016_knowledge_graph_reviewers"
+      ]
+    },
+    {
+      "version": 17,
+      "migrations": [
+        "0017_files_agent_writes"
       ]
     }
   ],
@@ -1291,7 +1297,7 @@
     },
     {
       "name": "approvals",
-      "generation": "07f32063e76af7ca135c7ba97880c918",
+      "generation": "1e0e1eabdc1c5f8263e7e6f653a7c800",
       "primaryKey": "id",
       "columns": [
         {
@@ -1377,6 +1383,21 @@
         {
           "name": "grant_id",
           "type": "string",
+          "nullable": true
+        },
+        {
+          "name": "kind",
+          "type": "string",
+          "nullable": true
+        },
+        {
+          "name": "release_sources",
+          "type": "json",
+          "nullable": true
+        },
+        {
+          "name": "outcome",
+          "type": "json",
           "nullable": true
         }
       ],

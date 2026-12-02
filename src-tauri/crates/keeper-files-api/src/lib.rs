@@ -8,6 +8,8 @@
 //! - [`reversal`]: `files.preview_reversal`'s answer (story 116.3).
 //! - [`history`]: `files.history`'s params and pages (story 116.3).
 //! - [`review`]: proposals, decisions, reviews and their reads (story 116.6).
+//! - [`agent_write`]: an agent's own drive write (story 120.2): the
+//!   qualified approval, its outcome, the three reads and the label's drive part.
 //! - [`caller`]: who sends a command, and an agent's or a tool's file part.
 //! - [`refusal`]: the closed set of refusal codes.
 //! - [`view`]: what a client shows, each naming its data by `(server, domain)`.
@@ -24,6 +26,7 @@
 //!
 //! The server enforces; this crate stores and sends nothing.
 
+pub mod agent_write;
 pub mod caller;
 /// The module's catalogue (story 123.7), behind the `catalogue` feature.
 #[cfg(feature = "catalogue")]

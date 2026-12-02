@@ -145,6 +145,13 @@ pub(crate) fn authorize(
             if matches!(mode, GrantMode::Propose) {
                 return Err(Refusal::new(Code::ProposeRequired));
             }
+            // A person approved this exact call (story 120.2): the server derived
+            // its binding from the session's domain before judging the change.
+            if let Some(approval_id) = &request.approval_id {
+                return Ok(ApprovalBasis::Approval {
+                    approval_id: approval_id.clone(),
+                });
+            }
             Ok(ApprovalBasis::Grant {
                 grant_id: grant.grant_id.clone(),
                 grant_revision: grant.grant_revision.clone(),

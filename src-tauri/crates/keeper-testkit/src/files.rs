@@ -420,6 +420,7 @@ impl FilesServer {
             review_id: Some(self.next_id()),
             event_ids: (0..127).map(|_| self.next_id()).collect(),
             review_ids: (0..127).map(|_| self.next_id()).collect(),
+            release: None,
         }
     }
 

@@ -191,6 +191,15 @@ serves schema 16 at all back-fills one row per enumerated reviewer of every stor
 that revision's status, in one transaction (*Proposals and decisions*): a device that bootstraps
 `kgReviewer` never sees a partial inbox.
 
+### Schema 17 release prerequisite
+
+Schema 17 (`0017_files_agent_writes`, story 120.2) appends three nullable columns to `approvals` —
+`kind`, `release_sources` and `outcome` — and adds the approval state `refused`; migrations `0001`
+through `0016` are unchanged. The server serves earlier schemas beside 17 with the columns omitted.
+Before it serves 17 it stops accepting the `applied` control row and V8's device consumption of a
+`drive_write` approval (both removed here), and it accepts an agent's `drive_write` only through
+*An agent's write* below: from then on no device carries out an agent's write.
+
 ## Settings
 
 A person's settings are rows of their personal domain (D-26, D-27; story 121.1), and a domain's
@@ -418,7 +427,7 @@ request a single variable alone, so a wildcard would be a public read of every t
 | `files_domain` | the name of the database (its drive's domain) | when the person holds `reader` or above in the domain | when the instance or tool holds a file class in the domain | `files_head` (schema 10) |
 | `files_page` | `<domain>/<yyyy-mm>` (UTC month of `recorded_at_ms`), `<domain>/logs/<yyyy-mm>` (the reserved drive's events, story 121.2) or `<domain>/import` | as `files_domain`; the `logs` months only to the domain's own person (`domain_person`) | as `files_domain`, never the `logs` months | `files_events`, `files_event_ops` (schema 10), `files_reviews` (schema 14) |
 | `files_client` | a client scope (*Ids*) | its own (actor, client) | its own (actor, client) | `files_receipts` (schema 10) |
-| `files_sources` | the name of the database (its drive's domain) | never, whatever the role | agent instances and tools with a file class in the domain | `files_entry_sources` (schema 10; reserved, holds no row until 120.2) |
+| `files_sources` | the name of the database (its drive's domain) | never, whatever the role | agent instances and tools with a file class in the domain | `files_entry_sources` (schema 10; written by the server from 120.2) |
 | `files_proposal` | a proposer's actor id | itself | itself | `files_proposals` (schema 14) |
 | `files_reviewer` | a reviewer's actor id | itself | never (no value) | `files_proposal_reviewers` (schema 14) |
 | `jobs_page` | `<domain>/open` or `<domain>/<yyyy-mm>` (*Jobs*) | as the domain's job-read policy grants (membership of the domain) | when the instance serves the domain | `jobs`, `job_claims` (schema 12) |
@@ -533,9 +542,11 @@ last wrote it. Times are UTC milliseconds since the epoch.
   The pick holds from the next turn until it is changed; a model the agent no longer offers falls
   back to its default, and the answer's `metadata` says so.
 - **`session_drives`** (schema 4) — one row per session: `drives`, a JSON array of the drive names
-  a person ticked for the session's agent to read, and `updated_at_ms`. No row, or an empty array,
+  a person ticked for the session's agent to use, and `updated_at_ms`. No row, or an empty array,
   is no drive: none is ticked until a person ticks it. It can only name drives the agent offers
-  (`agent_profiles.drives`), and it grants reading, never writing. When who reads the database,
+  (`agent_profiles.drives`). A tick lets the agent read the drive and ask to change it; every
+  change is still judged by the agent's file mode and, in `ask`, approved call by call (*An
+  agent's write*). When who reads the database,
   or a ticked drive, changes, the server's own client unticks every drive that no longer passes
   V17's audience rule — the name and its tick id leave the row, the other ticks keep theirs —
   before a new reader's first pull.
@@ -561,15 +572,8 @@ last wrote it. Times are UTC milliseconds since the epoch.
   usage, `ttft_ms`, `duration_ms`, finish reason). An agent's question to the person is an agent
   message whose `metadata` holds `"kind": "ask"` and, when it offers answers, `"options"` (an
   array of strings); the person answers with an ordinary person message, and the ask is open until
-  one is written after it. Two more shapes of `metadata`:
-  - **The `applied` control row** — keeper's word on a `drive_write` approval it carried out: a
-    person message whose id is `applied.` followed by the approval's id, with no `turn_id`, and
-    whose `metadata` is exactly `{"kind": "applied", "approval", "call", "outcome", "device"}`
-    plus `"commit"` (the 40-hex commit) when `outcome` is `applied`, or `"reason"` (at most 1,000
-    characters) when it is `not_applied`; `outcome` is `applied`, `unchanged` or `not_applied`,
-    `call` the approval's `tool_call_id` and `device` the writing client's name (V18). It is a
-    control row: nothing answers it, and a client draws it on its approval's card, not as a
-    message.
+  one is written after it. One more shape of `metadata` (schema 17 removed the `applied` control
+  row, a device's word on a `drive_write` it carried out, and V18 with it):
   - **`focus`** — `{"focus": {"drive", "path", "heading", "line"}}` on an ordinary person message
     sent from the Notes Assistant: what the person was looking at when they sent it — the drive
     and the drive-relative `path` of the open note (at most 1,024 bytes), the caret's 1-based
@@ -579,12 +583,17 @@ last wrote it. Times are UTC milliseconds since the epoch.
   that replaces a turn's chunks after compaction), `text`.
 - **`tool_calls`** — `session_id`, `page_key`, `turn_id`, `name`, `args` (JSON), `status`,
   `result`, `result_blob`, `started_at_ms`, `ended_at_ms`. A `drive_write` call's `args` are the
-  request a person's device carries out, and its approval binds them (V8, V18).
+  change the agent asks to make in a drive's own domain, and its approval binds them (V8, *An
+  agent's write*).
 - **`approvals`** — `session_id`, `page_key`, `tool_call_id`, `tier`, `binding_digest`, `summary`,
   `approvers` (a JSON array of actor ids), `state` (`pending` | `approved` | `denied` | `consumed`
-  | `expired`), `decided_by_actor`, `decided_by_client`, `consumed_by_client`, `expires_at_ms`,
-  `grant_id` (schema 4: the standing grant that decided an approval born `approved`; absent on
-  every approval a person decides).
+  | `expired` | `refused`), `decided_by_actor`, `decided_by_client`, `consumed_by_client`,
+  `expires_at_ms`, `grant_id` (schema 4: the standing grant that decided an approval born
+  `approved`; absent on every approval a person decides), and from schema 17 `kind` (absent, or
+  `release`), `release_sources` (the domains a release lets leave, a JSON array ascending and
+  distinct, present exactly when `kind` is `release`) and `outcome` (what the server recorded of a
+  `drive_write` approval's use, absent until known): `kind` and `release_sources` are written once,
+  at insert, as `binding_digest` is. `refused` and `outcome` belong to `drive_write` approvals only.
 - **`instance_prefs`** — one person's choice of instance for one agent: `person_actor`,
   `agent_actor`, `default_client`, `fallback` (a JSON array of client ids, in order),
   `updated_at_ms`.
@@ -697,12 +706,17 @@ rule broken refuses the whole commit.
    and only by a person or owner member of the session whose `reads_trace` holds in the commit's
    candidate state — a removed or withdrawn reader is refused `hq.v8.not_reader`;
    `approved` becomes `consumed` only by the claim holder, with `consumed_by_client` the commit's —
-   except an approval of a `drive_write` call, which is consumed only by the device that decided
-   it (`decided_by_client`), never by the claim holder, because that device carries the write
-   out; a decision on a tier-4 approval comes only from a client whose host is not the claim
-   holder's host. A consumption carries the version it read, so a second consumer conflicts. An
-   approval of a `drive_write` call is `T3`, and its drive is ticked for the session when it is
-   made and when it is consumed.
+   except an approval of a `drive_write` call, whose outcome only the server's own client writes
+   (*An agent's write*): `consumed` with `outcome` `accepted`, or `refused` with `outcome`
+   `refused`, each copied from the target domain's use record and refused when it differs from
+   it; a holder that marks such an approval `consumed`, `refused` or `expired` once the target has
+   a use record for it is refused. A decision on a tier-4 approval comes only from a client whose
+   host is not the claim holder's host. A consumption carries the version it read, so a second
+   consumer conflicts. An approval of a `drive_write` call is `T3`, its drive is ticked for the
+   session when it is made, and its `approvers` are the people `files.authority` names for its
+   target; the server checks the decider's role in the target again when the target accepts the
+   change. A row of `kind` `release` is refused at insert unless its `release_sources` are exactly
+   the server's own answer for the call and someone may release it (*Releases*).
    A new approval is `pending`, with no decision and no `grant_id`, unless it is born `approved`
    by a standing grant: then its `grant_id` names a `standing_grants` row of this database which,
    in the commit's candidate state, is not revoked and not expired by the server's clock; whose
@@ -761,11 +775,9 @@ rule broken refuses the whole commit.
     rule. In the same write it removes that drive's id from `tick_ids.drives`, keeps every
     remaining drive's id, and sets `updated_at_ms` and `tick_ids.at` to one new value, so the
     remaining ticks keep their identity; it changes nothing else.
-18. **V18 — a write carried out.** A person message whose `metadata.kind` is `applied` reports what
-    became of a `drive_write` approval: its id is `applied.` followed by the approval's id, it is
-    written once and never changed, by the device that decided the approval, and it says
-    `applied` or `unchanged` only once that device consumed the approval (`applied` naming the
-    commit), or `not_applied` with a reason once the approval was decided.
+18. V18 is retired (schema 17): the `applied` control row it governed is gone, because no device
+    carries out an agent's write any more. A server refuses a person message whose
+    `metadata.kind` is `applied`.
 19. **V19 — the knowledge graph.** The `kg_*` tables are written only inside the server's own
     graph commands (*The knowledge graph*): a commit from any client, the service client
     included, that writes one of them is refused, and so is a graph command's commit that breaks
@@ -1361,7 +1373,7 @@ its own `id`.
   `dir`), `mtime_ms` (null for `dir`), `mode` (`normal` | `executable`), `revision`, `lifecycle`
   (`live` | `deleted`), `created_event_id`, `updated_event_id`, `updated_seq`, `author_actor`,
   `author_client`.
-- `files_entry_sources` (`files_sources` on `domain`; reserved, holds no row until 120.2): `id`,
+- `files_entry_sources` (`files_sources` on `domain`; written only by the server, from 120.2): `id`,
   `domain`, `revision`, `sources` (JSON), `author_actor`, `author_client`.
 - `files_events` (`files_page` on `page_key` = `<domain>/<yyyy-mm>`, `<domain>/logs/<yyyy-mm>` or `<domain>/import`): `id`,
   `domain`, `seq`, `page_key`, `descriptor`, `request_id`, `request_digest`, `actor_id`,
@@ -1473,10 +1485,12 @@ row in one commit; a refused command mutates no manifest row and writes only a r
 
 1. `version` ≠ 1 → `unsupported_version`.
 2. `request_id` bound to another digest → `idempotency_mismatch`; same digest → earlier outcome.
-3. Reserved envelope fields: non-null `approval_id` → `reserved_field`; non-null `job` from anyone
-   other than a job caller → `reserved_field`, null `job` from a job caller → `forbidden`; non-null
-   `context_id` from person, tool, job, import or admin → `reserved_field`, null `context_id` from
-   agent → `forbidden`.
+3. Reserved envelope fields: non-null `approval_id` from anyone but an agent instance →
+   `reserved_field`, and from an agent one that is not a qualified approval id (*An agent's
+   write*) → `invalid_change`; non-null `job` from anyone other than a job caller →
+   `reserved_field`, null `job` from a job caller → `forbidden`; non-null `context_id` from
+   person, tool, job, import or admin → `reserved_field`, null `context_id` from agent →
+   `forbidden`.
 4. Command dispatch: `files.import` from anyone but the import identity, or import sending anything
    else → `forbidden`; the admin path (`kind: "admin"`, the operator, story 121.2) sending anything
    but `files.change` → `forbidden`; unknown descriptor → `invalid_change`.
@@ -1514,9 +1528,9 @@ row in one commit; a refused command mutates no manifest row and writes only a r
 - `invalid_name`: name is not a single `keeper-paths` segment, contains NUL, or exceeds 255 UTF-8
   bytes.
 - `reserved_name`: drive name folds to `.keeper-logs`, sent by anyone but the admin path.
-- `reserved_field`: a reserved field (`approval_id`, `job` from a non-job caller, `context_id` from
-  non-agent, any `sources` member, or non-null `approval_id`/`origin_chain`/`context_id` on a
-  `release` event).
+- `reserved_field`: a reserved field (`approval_id` from anyone but an agent instance, `job` from a
+  non-job caller, `context_id` from non-agent, any `sources` member, or non-null
+  `approval_id`/`origin_chain`/`context_id` on a `release` event).
 - `forbidden`: caller lacks role/identity authority (reader write, a reader reversing, an editor or
   agent/tool/job reversing another's event, non-owner drive create, a person other than the domain's
   own touching `.keeper-logs`, non-import `files.import`,
@@ -1667,7 +1681,8 @@ the event's `actor_id`; a rooted caller's reversal lands by its `write` class's 
 a class in `propose` mode stays `propose_required`. `apply` mode is accepted at once with
 `{"basis": "grant", "grant_id", "grant_revision", "mode": "apply"}`; an agent's `apply` write and
 proposal name a `context_id` and are refused by the server with `kg.sink_audience` in a
-graph-labelled session until 120.2 and `approval_required` in an untrusted session, while with the
+graph-labelled session until 120.2's server rung replaces R1's drive rule with Context (*An agent's
+write*), and with `approval_required` in an untrusted session, while with the
 graph switched off an agent has no context so its propose, `apply` and reversal are `forbidden`.
 Envelope `job` is accepted only from a job caller whose attempt the server's registration point (one
 check a jobs module registers, called inside the command's transaction; none registered → refused)
@@ -1680,16 +1695,122 @@ scope. The keep-set holds an open unexpired revision's content ids, an expired o
 from `expires_at_ms`, and a rejected or superseded one's until the grace from that transition. The
 files ledger is not the graph's: nothing here counts toward a graph domain's limit of accepted
 changes. Server-side reasons (`kg.sink_audience`, `approval_required`, barrier, `shadow`,
-`mode_unavailable`, `hq.job.stale_attempt`) stay outside the closed code set. Vectors:
-`proposals[]`, `reviews[]`, `outcomes[]`.
+`mode_unavailable`, `hq.job.stale_attempt`, and 120.2's `approval_binding`, `release_refused` and
+`outcome_unresolved`) stay outside the closed code set. Vectors: `proposals[]`, `reviews[]`,
+`outcomes[]`.
+
+**An agent's write (story 120.2, schema 17).** An agent instance changes a drive itself, in the
+drive's own domain T, by the mode its grant gives the touched roots; no device carries the change
+out. The session lives in a domain S, which may be T. Every way names the agent's KG1 context in
+`context_id`, and the server checks **Access** (everyone who reads S may open T, and the agent's
+ceiling names T) and **Context** (every reader of T reads S, the agent's memory for S and every
+domain of the session's label) at the write, as at every read of another domain.
+
+- **`ask`.** The `drive_write` call parks at `T3` in S; its `binding_digest` covers the change set,
+  T and the drive, and its `approvers` are the people `files.authority` names. Once a person
+  approved it, the claim holder sends one `files.*` command to T carrying the **qualified approval
+  id** `<S>/<approval ULID>` (S a domain name, so the id splits at its only `/`) in
+  `approval_id`. Nothing else in the request is believed: the server reads from S's rows the
+  approval, its tool call (`hq.v8.call_session`), the call's name and arguments, the session's
+  agent, S's current claim (holder, incarnation, epoch — equal to the context's), the approval's
+  state (`approved`, unexpired at its first use, not born of a standing grant) and the session's
+  label; the command's payload equals the call's change set and its target the call's T and drive.
+  Anything else is refused `approval_binding` and nothing is recorded. T then rechecks, under its
+  partition lock and the authority lock, that the decider is a member of T holding `editor` or
+  above. The event's basis is `{"basis": "approval", "approval_id"}`, its `approval_id` the
+  qualified id. A call under a class in `propose` mode carrying an approval is `propose_required`.
+- **`propose`.** `drive_write {propose: true}` (or a class in `propose`) becomes `files.propose`
+  with the session's `context_id` and no approval; no call parks.
+- **`apply`.** Accepted at once with `{"basis": "grant", …, "mode": "apply"}` only while the
+  session's trust is `trusted` on the acceptance's transaction; otherwise the call asks as in `ask`.
+- **A delegated child's** file mode is the stricter of its own and every delegator's, and its
+  drives the parent session's ticks within its ceiling.
+
+**The use record and three outcomes.** In T, on the acceptance's own transaction, the server keeps
+one server-only use record per approval — `files_consumptions`, primary key `(origin, approval)`,
+`origin` S — with its outcome: `accepted` and the event id, or `refused` and the reason decided
+under the lock (a base revision that moved, the decider's role gone, Access or Context failing, the
+approval expired at its first use, a release that no longer holds). An existing record answers
+every later command naming the approval — another holder, another request id — with its outcome and
+writes nothing; a different descriptor or payload is `approval_binding`. A transport failure is
+never recorded, and an `approval_binding` refusal records nothing, so nobody but the session's
+current holder spends or spoils an approval. After T's commit, outside every lock, the server's
+own client copies the outcome into S: the approval becomes `consumed` with `outcome`
+`{"outcome": "accepted", "domain": <T>, "event_id", "release_id": <ULID> | null}` or `refused` with
+`{"outcome": "refused", "domain": <T>, "reason"}`. Until then it shows `approved` with no outcome.
+An unknown outcome (a lost reply, `outcome_unresolved`) is settled only by `files.consumption`,
+never by authorising again: a record answers its outcome — an approval that expired after its effect
+was accepted still resolves to the effect, and its holder may not mark it `expired` — and no record
+means no effect, so the holder may send the command again. A refused write's uploaded body, which
+nothing names, is swept as every unreferenced upload is.
+
+**Releases (D-34, one file).** Where Context refuses an `ask`- or `apply`-mode write (never under
+`propose`), the call may park as a release: `kind` `release` and `release_sources` the domains whose
+content would leave, both as `files.authority` answers them, written once. It names exactly one
+entry. Whoever decides it must hold `owner` in every source and `editor` or above in T and be a
+person member of the session reading its trace; no domain that would leave may be in the graph part
+of the label. T checks it all again under the lock against the map and label as they stand, and
+refuses `release_refused` (recorded `refused`) if anything differs; a release used as an ordinary
+approval, or the reverse, is `approval_binding`; a command naming a `job` never releases. Accepted,
+the event's basis is `{"basis": "release", "release_id", "released_by_actor", "released_by_client"}`
+with null `approval_id`, `origin_chain` and `context_id`; the server keeps `files_releases` (`id`,
+`domain`, `drive`, `entry_id`, `revision`, `event_id`, `released_by_actor`, `released_by_client`,
+`released_at_ms`, a sequence) and, by reference, `files_release_origins` (the source domains, the
+session, the qualified approval, the origin chain, the context), both server-only. Reversing the
+write removes the file, never the record.
+
+**A file carries its sources.** When the server accepts a write from an agent's context it records
+the graph part of the session's label at that moment — an ascending array of domain names — as the
+entry's `files_entry_sources.sources` (one row per entry, `id` the entry's id, `revision` the
+entry's) and the event's server-only `files_event_sources`, in the same transaction; a write that
+gives an entry a non-empty set deletes every `files_facts` row of its content id there too. A
+released drive domain is never recorded. A move keeps the set; a replacement from a context carries
+the session's set, an edit or append the union of the file's and the session's; a person's
+replacement keeps the file's set and a person's create records none. Only the server writes these
+rows; `files_sources` is granted to agent instances and tools with a file class, never to a person.
+A file with sources reaches a model only after KG1's admit step (`graph.admit_read`) has put them in
+the session's label, whatever cache the bytes come from; a reader with no label (a tool, a job,
+`hq-okf`, `hq-migrate`) is granted no byte of it and reports it left out.
+
+**The label's drive part.** `graph.session_sources {version: 1, session}` answers
+`{session, sources, drives}`: `sources` the graph part (KG1's whole rule: nothing to the web, `run`
+or MCP for the session's life), `drives` the ascending domain names whose drive files the session
+has read. The drive part carries no sink rule of its own; it is an input to Context and to a
+release's sources.
+
+**Reads.** Three read-only queries, `version` ≠ 1 → `unsupported_version`, any other malformed
+params → `invalid_change`, and a caller they are not answered to refused `forbidden` as for an
+unknown domain:
+
+- `files.consumption` — `{"version": 1, "origin": <domain>, "approval": <ULID>}`, answered to an
+  instance of the session's agent holding a file class in T: `{"outcome": "accepted", "event_id",
+  "release_id"}`, `{"outcome": "refused", "reason"}` or `{"outcome": "none"}`.
+- `files.authority` (M-4's read) — from an agent `{"version": 1, "context_id": <ULID>, "drive":
+  <name>, "touched": [<entry id>…]}` (1 to 128 distinct ids, each an entry or a create's parent),
+  from a person's device for a pending approval `{"version": 1, "context_id": null, "approval":
+  <qualified id>}`. It answers `{"approvers": [<actor>…], "mode": "ask" | "propose" | "apply" |
+  null, "graph_mode": null, "release": null | {"sources": [<domain>…], "audience": [<actor>…],
+  "releasers": [<actor>…]}}`: who may approve the change in T (person members of the session who
+  read its trace and hold `editor` or above in T), the caller's effective file mode over the touched
+  roots (`null` outside them; always `null` to a person), the graph mode (`null` until the
+  runtime's half is built), and, where Context refuses, the release answer — `releasers` empty when
+  nobody may release. A person's device reads it only for an approval it may decide.
+- `files.releases` — `{"version": 1, "after": <decimal>, "limit": 1..=100}`, answered to a person
+  holding `reader` or above in T: `{"releases": [{"seq", "id", "drive", "entry_id", "revision",
+  "event_id", "released_by_actor", "released_at_ms", "origin": null | {"sources", "session_id",
+  "approval"}}…], "scanned_through"}`, ascending by `seq`; `origin` is given only to a caller who
+  opens every source, and `null` reads "released by <person> from a domain you cannot open".
+
+Vectors: `agent_writes[]` (qualified approval ids, the three reads' params and answers, outcome
+values, release rows) and the `cases: agent-approval-*` and `cases: release-*` command cases.
 
 **`files.freshness` and server-only tables.** `files.freshness` is a read-only query with params
 `{"version": 1, "domain": <domain>}` returning
 `{"last_commit_time_ms": <int> | null, "last_run": {"started_at_ms": <int>, "ended_at_ms": <int> | null, "result": "running" | "ok" | "failed"} | null}`,
 answered from 118.4's server-only record. The server keeps `files_request_bindings`,
 `files_event_sources`, `files_upload_grants`, `files_objects` and `files_unreviewed` server-only
-(never synced); 120.2 adds server-only `files_releases` and `files_release_origins`, read only
-through `files.releases` per caller.
+(never synced); 120.2 adds server-only `files_consumptions`, `files_releases` and
+`files_release_origins`, read only through `files.consumption` and `files.releases` per caller.
 
 **Decisions 1–18.** Each design choice fixed by story 116.1 is pinned in `files.vectors.json`:
 
@@ -1762,12 +1883,15 @@ through `files.releases` per caller.
     `<domain>/import`, required `event_time_ms` and `change_set_id` (shared across a run), under the
     same 128-op bound. Sent only by the import identity; its operation 0 may create its drive.
     Vectors: `cases: import-mixed-ops`, `cases: import-from-person-forbidden`, `cases: drive-import-op1-forbidden`.
-12. **Reserved fields, sources and Syncular 0.97.0 confirmation.** Envelope `approval_id` and `job`
-    are reserved and refused `reserved_field` when set; `context_id` is refused `reserved_field`
-    from person, tool or import and required from an agent instance (null → `forbidden`).
-    `files_entry_sources` and server-only `files_event_sources` are reserved and empty, and any
-    `sources` member is refused `reserved_field`. A release (120.2) covers drive sources only and
-    keeps its record server-side (`files_releases`, `files_release_origins` via `files.releases`).
+12. **Reserved fields, sources and Syncular 0.97.0 confirmation.** Envelope `job` is reserved and
+    refused `reserved_field` from anyone but a job caller; `approval_id` is refused
+    `reserved_field` from anyone but an agent instance, which names a qualified approval with it
+    (120.2); `context_id` is refused `reserved_field` from person, tool or import and required
+    from an agent instance (null → `forbidden`). `files_entry_sources` and server-only
+    `files_event_sources` are written by the server alone (120.2, *A file carries its sources*),
+    and any `sources` member of a request is refused `reserved_field`. A release (120.2) covers
+    drive sources only and keeps its record server-side (`files_releases`, `files_release_origins`
+    via `files.releases`).
     Re-read at `@syncular/server` 0.97.0 (115.6's release): rows reach a client only through
     `requested ∩ allowed` per unit and the host's `resolveScopes` (`dist/scopes.d.ts:2,23`;
     `dist/admin.d.ts:223-260` `scope-denied`), scope columns change only via `rescope`

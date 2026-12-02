@@ -164,6 +164,7 @@ fn approve_item(
         descriptor: "files.decide".to_owned(),
         request_id: request.request_id.clone(),
         context_id: None,
+        approval_id: None,
         job: job.clone(),
         digest: request.digest.clone(),
         body: Body::Change {
