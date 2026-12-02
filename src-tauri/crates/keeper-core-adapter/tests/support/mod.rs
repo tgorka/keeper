@@ -1,0 +1,456 @@
+//! A real `Hq` built from outside keeper-core (story 123.8): paired with an
+//! agents server nobody answers at, so every replica's link is down and any
+//! commit written stays in its outbox; two databases held, each seeded
+//! through its own replica once the service has opened it.
+//!
+//! Shared by the adapter's tests and keeper-cli's thin-client tests
+//! (`#[path]`), so both read the same world.
+
+#![allow(dead_code, clippy::unwrap_used, clippy::expect_used)]
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use keeper_core::error::CoreError;
+use keeper_core::hq::routes::HttpRoutes;
+use keeper_core::hq::sessions;
+use keeper_core::hq::Hq;
+use keeper_core::platform::Platform;
+use keeper_ports::server::ServerUrl;
+use keeper_ports::{Replica as _, ReplicaSpec, RowOp, Source};
+use keeper_replica::{SyncularOpener, SyncularReplica};
+use serde_json::{json, Map, Value};
+
+/// The agents server's address: a port nothing listens on.
+pub const SERVER: &str = "http://127.0.0.1:9";
+pub const ANA: &str = "ana";
+pub const NIXIE: &str = "nixie";
+/// The checked domain and the other one.
+pub const TGDRIVE: &str = "tgdrive";
+pub const NEURADRIVE: &str = "neuradrive";
+
+struct Device {
+    data_dir: PathBuf,
+    keychain: Mutex<HashMap<String, String>>,
+}
+
+impl Platform for Device {
+    fn data_dir(&self) -> Result<PathBuf, CoreError> {
+        Ok(self.data_dir.clone())
+    }
+    fn keychain_set(&self, key: &str, value: &str) -> Result<(), CoreError> {
+        self.keychain
+            .lock()
+            .expect("keychain")
+            .insert(key.to_owned(), value.to_owned());
+        Ok(())
+    }
+    fn keychain_get(&self, key: &str) -> Result<Option<String>, CoreError> {
+        Ok(self.keychain.lock().expect("keychain").get(key).cloned())
+    }
+    fn keychain_delete(&self, key: &str) -> Result<(), CoreError> {
+        self.keychain.lock().expect("keychain").remove(key);
+        Ok(())
+    }
+    fn open_url(&self, _: &str) -> Result<(), CoreError> {
+        Ok(())
+    }
+    fn notify(&self, _: &str, _: &str, _: &keeper_core::vm::NotifyTarget) -> Result<(), CoreError> {
+        Ok(())
+    }
+    fn sidecar_path(&self, _: &str) -> Result<PathBuf, CoreError> {
+        Err(CoreError::Unsupported("no sidecars".to_owned()))
+    }
+    fn exclude_from_backup(&self, _: &Path) -> Result<(), CoreError> {
+        Ok(())
+    }
+    fn set_badge_count(&self, _: Option<u32>) -> Result<(), CoreError> {
+        Ok(())
+    }
+}
+
+pub struct World {
+    pub dir: tempfile::TempDir,
+    pub hq: Arc<Hq>,
+}
+
+impl World {
+    pub fn source(&self, database: &str) -> Source {
+        self.hq
+            .sources()
+            .into_iter()
+            .find(|s| s.database == database)
+            .expect("held")
+    }
+
+    pub fn write(&self, database: &str, ops: Vec<RowOp>) {
+        self.source(database).replica.mutate(ops).expect("written");
+    }
+
+    /// The person's read point in `session`, and the replica's outbox.
+    pub fn marks(&self, database: &str, session: &str) -> (Value, usize) {
+        let source = self.source(database);
+        let rows = source
+            .replica
+            .query(
+                "SELECT read_until FROM session_members WHERE session_id = ?1 AND actor_id = ?2",
+                &[Value::from(session), Value::from(ANA)],
+            )
+            .expect("read");
+        let read_until = rows
+            .first()
+            .and_then(|r| r.get("read_until").cloned())
+            .unwrap_or(Value::Null);
+        (read_until, source.replica.state().outbox)
+    }
+}
+
+/// The service, paired as ana on [`SERVER`], holding `tgdrive` and
+/// `neuradrive`, each with its directory (ana, nixie) and nothing else.
+pub async fn world() -> World {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let data_dir = dir.path().to_owned();
+    let server = ServerUrl::parse(SERVER).expect("url").expect("some");
+    keeper_core::registry::set_agents_server_url(&data_dir, Some(&server)).expect("server");
+    for database in [TGDRIVE, NEURADRIVE] {
+        let path = keeper_core::hq::databases::replica(&data_dir, &server, database, ANA);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("dir");
+        let replica = SyncularReplica::open(ReplicaSpec {
+            database: database.to_owned(),
+            path,
+            client_id: Some("dev1".to_owned()),
+            link: None,
+            units: Vec::new(),
+            watch_presence: None,
+        })
+        .expect("opens");
+        replica.close();
+        replica.join();
+    }
+    let mut keychain = HashMap::new();
+    keychain.insert(
+        format!("agents-server/{}", server.as_str()),
+        json!({"token": "keeper-test", "actorId": ANA, "clientId": "dev1", "name": "x"})
+            .to_string(),
+    );
+    let device = Arc::new(Device {
+        data_dir,
+        keychain: Mutex::new(keychain),
+    });
+    let hq = Hq::new(
+        device as Arc<dyn Platform>,
+        Arc::new(SyncularOpener),
+        Arc::new(HttpRoutes::new()),
+        Arc::new(keeper_core::hq::signin::NoAccount),
+        "keeper on test".to_owned(),
+        || keeper_core::hq::DeviceHosts::same("test"),
+    );
+    hq.start().await.expect("starts");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while hq.sources().len() < 2 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the replicas did not open: sources {:?}, held {:?}, status {:?}",
+            hq.sources()
+                .iter()
+                .map(|s| s.database.clone())
+                .collect::<Vec<_>>(),
+            keeper_core::hq::databases::held(dir.path(), &server, ANA),
+            hq.status().borrow().clone()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let world = World { dir, hq };
+    for database in [TGDRIVE, NEURADRIVE] {
+        world.write(
+            database,
+            vec![
+                actor(ANA, "person", "Ana", database),
+                actor(NIXIE, "agent", "Nixie", database),
+            ],
+        );
+    }
+    world
+}
+
+pub fn object(value: Value) -> Map<String, Value> {
+    value.as_object().cloned().expect("an object")
+}
+
+pub fn upsert(table: &str, values: Value) -> RowOp {
+    RowOp::Upsert {
+        table: table.to_owned(),
+        values: object(values),
+        base_version: None,
+    }
+}
+
+pub fn actor(id: &str, kind: &str, name: &str, dir: &str) -> RowOp {
+    upsert(
+        "actors",
+        json!({"id": id, "kind": kind, "display_name": name, "family": null, "dir": dir,
+               "created_at_ms": 1, "author_actor": "server", "author_client": "server"}),
+    )
+}
+
+/// A session of nixie with ana as its owner, active at `at`.
+pub fn session(id: &str, at: i64, read_until: Option<i64>) -> Vec<RowOp> {
+    session_since(id, at, at, read_until)
+}
+
+/// A session created at `created`, last active at `active`.
+pub fn session_since(id: &str, created: i64, active: i64, read_until: Option<i64>) -> Vec<RowOp> {
+    let at = created;
+    vec![
+        upsert(
+            "sessions",
+            json!({"id": id, "title": format!("about {id}"), "status": "open",
+                   "agent_actor": NIXIE, "created_by_actor": ANA, "created_by_client": "dev1",
+                   "preferred_client": null, "parent_session": null, "invite": "[]",
+                   "archived": false, "heard_until": null, "created_at_ms": at,
+                   "last_activity_ms": active, "author_actor": ANA, "author_client": "dev1"}),
+        ),
+        upsert(
+            "session_members",
+            json!({"id": format!("{id}/{ANA}"), "session_id": id, "actor_id": ANA,
+                   "role": "owner", "reads_trace": true, "added_by_actor": ANA,
+                   "added_at_ms": at, "read_until": read_until,
+                   "author_actor": ANA, "author_client": "dev1"}),
+        ),
+    ]
+}
+
+/// Message `id` of `session`, by the agent (`agent`) or ana, at `at`.
+pub fn message(id: &str, session: &str, agent: bool, at: i64) -> RowOp {
+    let (role, author, client) = if agent {
+        ("agent", NIXIE, "nixie.box")
+    } else {
+        ("person", ANA, "dev1")
+    };
+    upsert(
+        "messages",
+        json!({"id": id, "session_id": session,
+               "page_key": sessions::page_key(session, &sessions::month(at)),
+               "turn_id": null, "role": role, "body": format!("body of {id}"),
+               "body_blob": null, "metadata": null,
+               "created_at_ms": at, "author_actor": author, "author_client": client}),
+    )
+}
+
+/// The drives ticked for `session`'s agent.
+pub fn ticked(session: &str, drives: &[&str], at: i64) -> RowOp {
+    upsert(
+        "session_drives",
+        json!({"session_id": session, "drives": serde_json::to_string(drives).expect("json"),
+               "updated_at_ms": at, "author_actor": ANA, "author_client": "dev1"}),
+    )
+}
+
+/// Now, in ms, minus `days`.
+pub fn days_ago(days: i64) -> i64 {
+    sessions::now_ms() - days * 86_400_000
+}
+
+// ------------------------------------------------------------ composition
+
+use keeper_core_adapter::notes::{scan, NoteBody, NotesModule, NotesVaults, VaultError};
+use keeper_core_adapter::sessions::SessionsModule;
+use keeper_notes_api::NoteHit;
+use keeper_runtime::{app_module, system_now_ms, AppInfo, Runtime, WireDispatcher};
+use keeper_runtime_api::{
+    DomainRef, EdgeFacts, Facts, Listener, Module, OpError, OpenProposals, ProposalMade, WireHost,
+    WirePolicy, WriteMode,
+};
+
+struct NoFacts;
+
+impl Facts for NoFacts {
+    fn node_kind(&self, _: &str) -> Option<String> {
+        None
+    }
+    fn edge(&self, _: &str) -> Option<EdgeFacts> {
+        None
+    }
+}
+
+/// The test composition's host: both databases held and eligible; what is
+/// listed, the write mode and the ticked vaults are the test's to change.
+pub struct TestHost {
+    pub listed: Mutex<Vec<String>>,
+    pub writes: Mutex<WriteMode>,
+    pub vaults: Mutex<Vec<String>>,
+}
+
+impl TestHost {
+    pub fn new(listed: &[&str]) -> Arc<Self> {
+        Arc::new(Self {
+            listed: Mutex::new(listed.iter().map(|d| (*d).to_owned()).collect()),
+            writes: Mutex::new(WriteMode::Refuse),
+            vaults: Mutex::new(Vec::new()),
+        })
+    }
+    pub fn list(&self, listed: &[&str]) {
+        *self.listed.lock().expect("listed") = listed.iter().map(|d| (*d).to_owned()).collect();
+    }
+    pub fn set_writes(&self, mode: WriteMode) {
+        *self.writes.lock().expect("writes") = mode;
+    }
+    pub fn tick(&self, vaults: &[&str]) {
+        *self.vaults.lock().expect("vaults") = vaults.iter().map(|v| (*v).to_owned()).collect();
+    }
+}
+
+impl WireHost for TestHost {
+    fn policy(&self) -> WirePolicy {
+        WirePolicy {
+            listener: Listener::App,
+            domains: self
+                .listed
+                .lock()
+                .expect("listed")
+                .iter()
+                .map(|d| DomainRef::new(SERVER, d.clone()))
+                .collect(),
+            writes: *self.writes.lock().expect("writes"),
+        }
+    }
+    fn held(&self) -> Vec<DomainRef> {
+        [TGDRIVE, NEURADRIVE]
+            .into_iter()
+            .map(|d| DomainRef::new(SERVER, d))
+            .collect()
+    }
+    fn eligible(&self, _: &DomainRef) -> Result<(), String> {
+        Ok(())
+    }
+    fn facts(&self, _: &DomainRef) -> Box<dyn Facts + Send + '_> {
+        Box::new(NoFacts)
+    }
+    fn actor(&self, _: &DomainRef) -> Option<String> {
+        Some(ANA.to_owned())
+    }
+    fn now_ms(&self) -> u64 {
+        system_now_ms()
+    }
+    fn open_proposals(&self, _: u64) -> OpenProposals {
+        OpenProposals::default()
+    }
+    fn proposed(&self, _: &ProposalMade<'_>) -> Result<(), OpError> {
+        Ok(())
+    }
+    fn vaults(&self) -> Vec<String> {
+        self.vaults.lock().expect("vaults").clone()
+    }
+}
+
+/// A vault as the shell holds one, stood in by a directory of `.md` files:
+/// its index is the files in name order (id = path without `.md`), each
+/// note's revision the length and a hash of its bytes.
+pub struct DirVaults {
+    pub vaults: Vec<(String, PathBuf)>,
+}
+
+impl DirVaults {
+    fn root(&self, vault: &str) -> Result<&Path, VaultError> {
+        self.vaults
+            .iter()
+            .find(|(id, _)| id == vault)
+            .map(|(_, root)| root.as_path())
+            .ok_or(VaultError::NotFound)
+    }
+
+    /// The vault's index: (id, path, title), in order.
+    pub fn index(root: &Path) -> Vec<(String, String, String)> {
+        let mut names: Vec<String> = std::fs::read_dir(root)
+            .expect("vault dir")
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|n| n.ends_with(".md"))
+            .collect();
+        names.sort();
+        names
+            .into_iter()
+            .map(|path| {
+                let id = path.trim_end_matches(".md").to_owned();
+                (id.clone(), path, id)
+            })
+            .collect()
+    }
+}
+
+impl NotesVaults for DirVaults {
+    fn vaults(&self) -> Vec<String> {
+        self.vaults.iter().map(|(id, _)| id.clone()).collect()
+    }
+    fn search(&self, vault: &str, text: &str, limit: usize) -> Result<Vec<NoteHit>, VaultError> {
+        let root = self.root(vault)?;
+        let index = Self::index(root);
+        let mut hits = Vec::new();
+        scan(
+            index
+                .iter()
+                .map(|(id, path, title)| (id.as_str(), path.as_str(), title.as_str())),
+            |path| std::fs::read_to_string(root.join(path)).ok(),
+            text,
+            limit,
+            |hit| {
+                hits.push(NoteHit {
+                    vault: vault.to_owned(),
+                    note: hit.id,
+                    path: hit.path,
+                    title: hit.title,
+                    line: hit.line,
+                    snippet: hit.snippet,
+                });
+                true
+            },
+        );
+        Ok(hits)
+    }
+    fn read(&self, vault: &str, note: &str) -> Result<NoteBody, VaultError> {
+        let root = self.root(vault)?;
+        let text = std::fs::read_to_string(root.join(format!("{note}.md")))
+            .map_err(|_| VaultError::NotFound)?;
+        Ok(NoteBody {
+            rev: format!(
+                "{}-{}",
+                text.len(),
+                text.bytes().map(u64::from).sum::<u64>()
+            ),
+            text,
+        })
+    }
+}
+
+/// keeper's runtime with the adapter's two modules over `world`'s `Hq` and
+/// `vaults`, behind the wire dispatcher on `host`.
+pub fn compose(
+    world: &World,
+    vaults: Arc<dyn NotesVaults>,
+    host: Arc<TestHost>,
+) -> (Runtime, WireDispatcher) {
+    let info = AppInfo {
+        version: "0.0.0-test".into(),
+        build: "test".into(),
+        snapshot_digest: "test".into(),
+        domains: Vec::new(),
+        reserved_actions: Vec::new(),
+    };
+    let modules: Vec<Arc<dyn Module>> = vec![
+        app_module(),
+        Arc::new(SessionsModule::new(
+            Arc::clone(&world.hq),
+            SERVER.to_owned(),
+        )),
+        Arc::new(NotesModule::new(vaults)),
+    ];
+    let (runtime, _) = Runtime::build(info, modules).expect("the composition starts");
+    let dispatcher = runtime.wire_dispatcher(host);
+    (runtime, dispatcher)
+}
+
+pub fn target(domain: &str) -> Value {
+    json!({"server": SERVER, "domain": domain})
+}
