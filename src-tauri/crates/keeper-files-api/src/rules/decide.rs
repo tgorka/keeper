@@ -175,9 +175,12 @@ fn approve_item(
         },
     };
 
+    // The proposer is re-judged as its proposal was: a `propose`-mode caller's
+    // `propose_required` and an `ask`-mode agent's `approval_required` (story 120.2)
+    // are what a proposal is for, so both pass.
     let auth_ok = match authorize(m, &proposer, &req, &ops, None) {
         Ok(_) => true,
-        Err(refusal) => refusal.code == Code::ProposeRequired,
+        Err(refusal) => matches!(refusal.code, Code::ProposeRequired | Code::ApprovalRequired),
     };
     let staged = if auth_ok {
         stage(m, &proposer, &ops, false, event_time_ms, false).ok()

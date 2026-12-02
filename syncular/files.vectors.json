@@ -14688,6 +14688,97 @@
           }
         }
       ]
+    },
+    {
+      "id": "preview-agent-ask-approval-required",
+      "fixture": "m-roots",
+      "steps": [
+        {
+          "caller": {
+            "kind": "agent",
+            "actor_id": "agent-1",
+            "grant": {
+              "grant_id": "g1",
+              "grant_revision": "1"
+            },
+            "files": [
+              {
+                "roots": ["01K0000000000000000000C014"],
+                "classes": ["write", "reverse_own"],
+                "mode": "apply"
+              }
+            ],
+            "verified_uploads": [
+              "sha256:c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1",
+              "sha256:c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2"
+            ]
+          },
+          "descriptor": "files.put",
+          "params": {
+            "version": 1,
+            "request_id": "01K0000000000000000000H201",
+            "context_id": "01K0000000000000000000C050",
+            "payload": {
+              "operation": {
+                "op": "replace",
+                "id": "01K0000000000000000000C017",
+                "expected_revision": "1",
+                "content_id": "sha256:c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2",
+                "size": 5
+              }
+            }
+          },
+          "server": {
+            "event_id": "01K0000000000000000000H202",
+            "recorded_at_ms": 1795478400000,
+            "client_id": "c1"
+          },
+          "expect": {
+            "outcome": "accepted"
+          }
+        },
+        {
+          "caller": {
+            "kind": "agent",
+            "actor_id": "agent-1",
+            "grant": {
+              "grant_id": "g1",
+              "grant_revision": "2"
+            },
+            "files": [
+              {
+                "roots": ["01K0000000000000000000C014"],
+                "classes": ["write", "reverse_own"],
+                "mode": "ask"
+              }
+            ],
+            "verified_uploads": []
+          },
+          "descriptor": "files.preview_reversal",
+          "params": {
+            "version": 1,
+            "event_id": "01K0000000000000000000H202"
+          },
+          "expect": {
+            "preview": {
+              "target_event_id": "01K0000000000000000000H202",
+              "status": "rejected",
+              "plan": [
+                {
+                  "op": "replace",
+                  "id": "01K0000000000000000000C017",
+                  "expected_revision": "2",
+                  "content_id": "sha256:c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1",
+                  "size": 10,
+                  "mtime_ms": null
+                }
+              ],
+              "code": "approval_required",
+              "detail": null
+            }
+          }
+        }
+      ]
     }
   ],
   "history": [
@@ -20746,6 +20837,133 @@
           },
           "expect": {
             "read_ids": []
+          }
+        }
+      ]
+    },
+    {
+      "id": "propose-agent-ask-mode-then-approved",
+      "fixture": "m-roots",
+      "roles": {
+        "p-rev": "reviewer"
+      },
+      "steps": [
+        {
+          "caller": {
+            "kind": "agent",
+            "actor_id": "agent-1",
+            "grant": {
+              "grant_id": "g1",
+              "grant_revision": "1"
+            },
+            "files": [
+              {
+                "roots": ["01K0000000000000000000C014"],
+                "classes": ["write"],
+                "mode": "ask"
+              }
+            ],
+            "verified_uploads": [
+              "sha256:c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1",
+              "sha256:c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2"
+            ]
+          },
+          "descriptor": "files.propose",
+          "params": {
+            "version": 1,
+            "request_id": "01K0000000000000000000H101",
+            "context_id": "01K0000000000000000000C050",
+            "payload": {
+              "proposal_id": "01K0000000000000000000H100",
+              "base_revision": null,
+              "change": {
+                "operations": [
+                  {
+                    "op": "replace",
+                    "id": "01K0000000000000000000C017",
+                    "expected_revision": "1",
+                    "content_id": "sha256:c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2",
+                    "size": 5
+                  }
+                ]
+              },
+              "reviewers": ["p-rev"],
+              "expires_at_ms": null
+            }
+          },
+          "server": {
+            "event_id": "01K0000000000000000000H102",
+            "recorded_at_ms": 1795478400000,
+            "client_id": "c1"
+          },
+          "expect": {
+            "outcome": "proposed",
+            "detail": {
+              "proposal_id": "01K0000000000000000000H100",
+              "proposal_revision": "1"
+            },
+            "proposal_rows": {
+              "01K0000000000000000000H100/1": {
+                "status": "open",
+                "proposer_actor": "agent-1"
+              }
+            },
+            "head": {
+              "seq": "2"
+            }
+          }
+        },
+        {
+          "caller": {
+            "kind": "person",
+            "actor_id": "p-rev",
+            "role": "reviewer"
+          },
+          "descriptor": "files.decide",
+          "params": {
+            "version": 1,
+            "request_id": "01K0000000000000000000H103",
+            "context_id": null,
+            "payload": {
+              "decisions": [
+                {
+                  "proposal_id": "01K0000000000000000000H100",
+                  "proposal_revision": "1",
+                  "proposal_digest": "$digest:01K0000000000000000000H100/1",
+                  "decision": "approve"
+                }
+              ]
+            }
+          },
+          "server": {
+            "event_id": "01K0000000000000000000H104",
+            "recorded_at_ms": 1795478401000,
+            "client_id": "c1"
+          },
+          "expect": {
+            "receipt": {
+              "outcome": "accepted",
+              "event_id": "01K0000000000000000000H104",
+              "seq": "3"
+            },
+            "events": {
+              "01K0000000000000000000H104": {
+                "descriptor": "files.decide",
+                "origin_class": "human",
+                "approval_basis": {
+                  "basis": "proposal",
+                  "proposer_actor": "agent-1"
+                }
+              }
+            },
+            "proposal_rows": {
+              "01K0000000000000000000H100/1": {
+                "status": "approved"
+              }
+            },
+            "head": {
+              "seq": "3"
+            }
           }
         }
       ]

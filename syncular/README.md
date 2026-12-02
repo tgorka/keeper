@@ -1649,7 +1649,8 @@ proposer, `forbidden` otherwise); a non-null `base_revision` creates `base + 1` 
 revision and its inbox rows `superseded` (absent base or another `proposer_actor` → `forbidden`;
 base not latest, not `open`, or expired at `now >= expires_at_ms` → `proposal_stale`). `import` is
 `forbidden`; a person `reader` or non-owner drive create is `forbidden`; rooted callers must pass
-`write` roots (`outside_roots`), and `propose_required` is accepted here (any mode may propose).
+`write` roots (`outside_roots`), and `propose_required` and an agent's `approval_required` are
+accepted here and at approval (any mode may propose).
 Per-entry preconditions are judged as the write would be (roots and the naming rule included), at
 propose time (refused → nothing stored) and again at approval for the proposer; staleness (non-`open`,
 digest mismatch, expiry, or failed re-judgement) is terminal `rejected` `proposal_stale`, never a
@@ -1735,6 +1736,9 @@ domain of the session's label) at the write, as at every read of another domain.
   `propose_required`. An agent's change or reversal whose strictest covering mode is `ask` and
   whose `approval_id` is null is refused `approval_required` (a closed code): the grant alone never
   lands an `ask`-mode change, and no agent change or reversal is accepted in `ask` without a person.
+  The refusal binds only changes and reversals sent as writes: an agent in `ask` may always propose
+  instead, and a reviewer's approval of that proposal lands it. `files.preview_reversal` of such a
+  reversal answers `rejected` with code `approval_required`.
 - **`propose`.** `drive_write {propose: true}` (or a class in `propose`) becomes `files.propose`
   with the session's `context_id` and no approval; no call parks.
 - **`apply`.** Accepted at once with `{"basis": "grant", …, "mode": "apply"}` only while the
