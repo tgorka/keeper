@@ -13,7 +13,7 @@
 
 use keeper_core::agents::drive::{self, DriveDecl};
 
-use keeper_sync::SyncProfile;
+use crate::drive::DriveFolder;
 
 use crate::zone::read_text;
 
@@ -26,9 +26,9 @@ pub struct DriveRef {
     pub path: String,
 }
 
-/// The `_drive.toml` of the synced folder `profile`, read from its agents
-/// zone; the sentence when it has none or it does not read.
-pub fn declared(profile: &SyncProfile) -> Result<DriveDecl, String> {
+/// The `_drive.toml` of the drive `profile`, read from its agents zone;
+/// the sentence when it has none or it does not read.
+pub fn declared(profile: &DriveFolder) -> Result<DriveDecl, String> {
     let zone = profile
         .agents_root()
         .ok_or_else(|| keeper_core::agents::zone::NO_DRIVE.to_owned())?;
@@ -40,7 +40,7 @@ pub fn declared(profile: &SyncProfile) -> Result<DriveDecl, String> {
 /// The note at `note_path` in the vault kept in `profile`'s `subfolder`, as
 /// its drive names it; `None` when the folder declares no drive, or the path
 /// does not name a file inside it.
-pub fn drive_of(profile: &SyncProfile, subfolder: &str, note_path: &str) -> Option<DriveRef> {
+pub fn drive_of(profile: &DriveFolder, subfolder: &str, note_path: &str) -> Option<DriveRef> {
     let decl = declared(profile).ok()?;
     let mut segments = keeper_paths::plain_segments(subfolder.trim_matches('/')).ok()?;
     segments.extend(keeper_paths::plain_segments(note_path).ok()?);
@@ -49,7 +49,7 @@ pub fn drive_of(profile: &SyncProfile, subfolder: &str, note_path: &str) -> Opti
     }
     let parts: Option<Vec<&str>> = segments.iter().map(|segment| segment.to_str()).collect();
     let path = parts?.join("/");
-    match keeper_paths::resolve(&profile.local_path, &path) {
+    match keeper_paths::resolve(profile.root(), &path) {
         Ok(Some(found)) if found.is_file() => Some(DriveRef {
             drive: decl.id,
             path,
@@ -77,7 +77,7 @@ pub enum Located {
 /// segment rules refuse, or one that resolves outside its folder, is
 /// refused with `keeper_paths::BrowseRefusal`'s own sentence (AD-65).
 pub fn locate(
-    folders: &[(SyncProfile, Option<String>)],
+    folders: &[(DriveFolder, Option<String>)],
     drive: &str,
     path: &str,
 ) -> Result<Located, String> {
@@ -86,7 +86,7 @@ pub fn locate(
         .find(|(profile, _)| declared(profile).is_ok_and(|decl| decl.id == drive))
         .ok_or_else(|| format!("This device does not keep the drive {drive}."))?;
     let segments = keeper_paths::plain_segments(path).map_err(|refusal| refusal.to_string())?;
-    match keeper_paths::resolve(&profile.local_path, path) {
+    match keeper_paths::resolve(profile.root(), path) {
         Ok(Some(found)) if found.is_file() => {}
         Ok(_) => return Err(format!("{path} is not a file on {drive}.")),
         Err(refusal) => return Err(refusal.to_string()),
@@ -116,7 +116,7 @@ pub fn locate(
 mod tests {
     use super::*;
 
-    fn folder(declares: bool) -> (tempfile::TempDir, SyncProfile) {
+    fn folder(declares: bool) -> (tempfile::TempDir, DriveFolder) {
         let root = tempfile::tempdir().expect("tempdir");
         let write = |rel: &str, text: &str| {
             let path = root.path().join(rel);
@@ -131,9 +131,9 @@ mod tests {
         }
         write("notes/plans/q3.md", "# Q3\n");
         write("media/talk.txt", "a talk\n");
-        let mut profile = SyncProfile::new("p1", "tgdrive", root.path(), "unused");
+        let mut profile = keeper_sync::SyncProfile::new("p1", "tgdrive", root.path(), "unused");
         profile.agents = Some(Default::default());
-        (root, profile)
+        (root, DriveFolder::of_profile(&profile))
     }
 
     #[test]

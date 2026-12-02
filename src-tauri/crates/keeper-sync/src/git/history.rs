@@ -489,19 +489,27 @@ pub fn unified_diff(
     from_rev: &str,
     to_rev: Option<&str>,
 ) -> Result<String> {
-    use gix::diff::blob::{
-        unified_diff::{ConsumeBinaryHunk, ContextSize},
-        Algorithm, InternedInput, UnifiedDiff,
-    };
-
     let before = blob_at(repo_path, from_rev, rel)?.unwrap_or_default();
     let after = match to_rev {
         Some(rev) => blob_at(repo_path, rev, rel)?.unwrap_or_default(),
         None => std::fs::read(repo_path.join(rel)).unwrap_or_default(),
     };
-    let before = String::from_utf8_lossy(&before);
-    let after = String::from_utf8_lossy(&after);
-    let input = InternedInput::new(before.as_ref(), after.as_ref());
+    text_diff(
+        &String::from_utf8_lossy(&before),
+        &String::from_utf8_lossy(&after),
+    )
+}
+
+/// The unified diff (3 lines of context) between two texts, the form
+/// [`unified_diff`] answers: what a history that is not a git repository
+/// (a `keeper-files` drive's manifest revisions, 119.4) diffs with.
+pub fn text_diff(before: &str, after: &str) -> Result<String> {
+    use gix::diff::blob::{
+        unified_diff::{ConsumeBinaryHunk, ContextSize},
+        Algorithm, InternedInput, UnifiedDiff,
+    };
+
+    let input = InternedInput::new(before, after);
     let diff = gix::diff::blob::diff_with_slider_heuristics(Algorithm::Histogram, &input);
     UnifiedDiff::new(
         &diff,

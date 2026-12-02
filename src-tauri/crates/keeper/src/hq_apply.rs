@@ -53,7 +53,8 @@ impl ShellDriveWrites {
         let engine = (self.engine)()?;
         let profiles = engine.list_profiles().ok()?;
         let profile = profiles.into_iter().find(|profile| {
-            keeper_agent::surface::declared(profile).is_ok_and(|decl| decl.id == drive)
+            keeper_agent::surface::declared(&keeper_agent::drive::DriveFolder::of_profile(profile))
+                .is_ok_and(|decl| decl.id == drive)
         })?;
         Some((engine, profile))
     }

@@ -917,6 +917,24 @@ describe("NotesPane empty states", () => {
     ).not.toBeInTheDocument();
   });
 
+  it("says why a drive vault is empty when its notes are not on this device (119.4)", async () => {
+    const reason = "This vault's notes are in the drive but not on this device.";
+    vaultList = [{ ...VAULT_A, emptyReason: reason }, VAULT_B];
+    contents["vault-a"] = [];
+    renderPane();
+
+    await screen.findByText("This vault is empty. Write the first note.");
+    expect(screen.getByText(reason)).toBeInTheDocument();
+  });
+
+  it("adds no reason under an empty vault that has none", async () => {
+    contents["vault-a"] = [];
+    renderPane();
+
+    await screen.findByText("This vault is empty. Write the first note.");
+    expect(screen.queryByText(/not on this device/)).not.toBeInTheDocument();
+  });
+
   it("offers Settings → Sync, not an empty list, when no folder is a vault", async () => {
     vaultList = [];
     renderPane();

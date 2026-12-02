@@ -40,6 +40,7 @@ pub mod names;
 pub mod refusal;
 pub mod reversal;
 pub mod review;
+pub mod roles;
 pub mod rows;
 pub mod rules;
 pub mod view;

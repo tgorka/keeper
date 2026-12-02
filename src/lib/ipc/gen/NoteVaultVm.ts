@@ -63,4 +63,10 @@ captureTag: string | null,
 /**
  * The commit/push cadence in force for this vault.
  */
-cadence: NoteCadenceVm, };
+cadence: NoteCadenceVm, 
+/**
+ * Why the vault shows no notes when keeper knows (119.4, UX-DR-E119-1):
+ * a `keeper-files` vault whose notes are in the drive but none is on
+ * this device and nothing pins it. Absent otherwise.
+ */
+emptyReason?: string, };

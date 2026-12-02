@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use super::manifest::{self, Extra};
 use super::settings_sync::{remote_has_secret, DriveRef, ProviderRef};
+use keeper_files_api::roles::DeviceDrive;
 
 /// `<login>/device.<device>.toml`.
 pub fn path(login: &str, device: &str) -> String {
@@ -54,6 +55,13 @@ pub struct DeviceStateFile {
     pub providers: Vec<ProviderState>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub matrix: Vec<MatrixState>,
+    /// This device's `keeper-files` drives with roles (119.4-AC12): the
+    /// `files:` reference and the roles, never the folder path or the pins,
+    /// which stay on the device (DF/AD-13). Not a `[[drive]]`: that array's
+    /// tables must carry a git remote, and an older build reading one
+    /// without would refuse the whole file; this one it keeps as unknown.
+    #[serde(rename = "files_drive", default, skip_serializing_if = "Vec::is_empty")]
+    pub files_drives: Vec<DeviceDrive>,
     #[serde(flatten)]
     pub extra: Extra,
 }
@@ -194,11 +202,14 @@ impl DeviceStateFile {
             account.muted_networks.dedup();
         }
         matrix.sort_by(|a, b| a.user_id.trim().cmp(b.user_id.trim()));
+        let mut files_drives = self.files_drives.clone();
+        files_drives.sort_by(|a, b| a.drive.cmp(&b.drive));
         DeviceStateFile {
             machine: self.machine.clone(),
             drives,
             providers,
             matrix,
+            files_drives,
             extra: self.extra.clone(),
         }
     }
@@ -211,6 +222,9 @@ pub struct RestorePlan {
     pub drives: Vec<toml::Table>,
     pub providers: Vec<ProviderState>,
     pub matrix: Vec<MatrixState>,
+    /// Every `keeper-files` drive of the file: the shell gives each back its
+    /// roles once this device holds it, and asks for its folder.
+    pub files_drives: Vec<DeviceDrive>,
 }
 
 /// The entries of `file` absent here: drives by remote, branch and name,
@@ -245,6 +259,7 @@ pub fn restore_plan(
             })
             .cloned()
             .collect(),
+        files_drives: file.files_drives.clone(),
     }
 }
 
@@ -262,11 +277,17 @@ pub struct RestorePending {
     /// Matrix accounts not signed in here yet.
     #[serde(default)]
     pub matrix: Vec<MatrixState>,
+    /// `keeper-files` drives this device does not hold yet (119.4-AC12).
+    #[serde(default)]
+    pub files_drives: Vec<DeviceDrive>,
 }
 
 impl RestorePending {
     pub fn is_empty(&self) -> bool {
-        self.drives.is_empty() && self.providers.is_empty() && self.matrix.is_empty()
+        self.drives.is_empty()
+            && self.providers.is_empty()
+            && self.matrix.is_empty()
+            && self.files_drives.is_empty()
     }
 
     /// Add every entry of `file` not waiting already, by identity (drives by
@@ -294,6 +315,11 @@ impl RestorePending {
                 .any(|m| m.user_id.trim() == account.user_id.trim())
             {
                 self.matrix.push(account.clone());
+            }
+        }
+        for entry in &file.files_drives {
+            if !self.files_drives.iter().any(|e| e.drive == entry.drive) {
+                self.files_drives.push(entry.clone());
             }
         }
     }
@@ -653,5 +679,52 @@ mod with_drive_roles_tests {
         pending.take(&file);
         assert_eq!(pending.drives, vec![newer, docs]);
         assert_eq!(pending.matrix.len(), 1);
+    }
+
+    #[test]
+    fn s1194_ac12_the_device_file_carries_a_files_drive_with_its_roles_and_no_folder_or_pins() {
+        use keeper_files_api::roles::DriveRoles;
+        let mut roles = DriveRoles::default();
+        roles.set("notes", "10-notes").expect("notes");
+        roles
+            .set("recordings", "70-comms/voices")
+            .expect("recordings");
+        let entry = DeviceDrive {
+            drive: "files:https://hq.example/tgdrive/main".to_owned(),
+            roles,
+        };
+        let file = DeviceStateFile {
+            files_drives: vec![entry.clone()],
+            ..DeviceStateFile::default()
+        };
+        let text = file.render().expect("render");
+        assert!(text.contains("[[files_drive]]"), "{text}");
+        assert!(
+            text.contains("files:https://hq.example/tgdrive/main"),
+            "{text}"
+        );
+        assert!(text.contains("10-notes"), "{text}");
+        for absent in ["folder", "local_path", "pin"] {
+            assert!(!text.contains(absent), "{absent} in {text}");
+        }
+        let back = DeviceStateFile::parse(text.as_bytes()).expect("parse");
+        assert_eq!(back.files_drives, vec![entry.clone()]);
+        // A later build's extra field never makes this build refuse the file.
+        let later = format!("{text}\n[[files_drive]]\ndrive = \"files:https://hq.example/tgdrive/b\"\nnew_field = 1\n");
+        assert_eq!(
+            DeviceStateFile::parse(later.as_bytes())
+                .expect("later")
+                .files_drives
+                .len(),
+            2
+        );
+        // A reinstall's plan carries it; waiting, it is kept once.
+        let plan = restore_plan(&back, &[], &[], &[]);
+        assert_eq!(plan.files_drives, vec![entry.clone()]);
+        let mut pending = RestorePending::default();
+        pending.take(&back);
+        pending.take(&back);
+        assert_eq!(pending.files_drives, vec![entry]);
+        assert!(!pending.is_empty());
     }
 }

@@ -109,7 +109,18 @@ impl MediaLookup for ShellLookup {
             .ok_or_else(|| NO_DRIVE_SENTENCE.to_owned())?;
         match keeper_paths::resolve(root, path) {
             Ok(Some(joined)) => Ok(joined),
-            Ok(None) => Err(format!("{path} is not in this drive.")),
+            // Nothing on disk: a keeper-files drive's manifest may still
+            // hold it (not pinned here); "in this drive" is asked of the
+            // manifest, never the disk, and a play fetches it (119.4).
+            Ok(None) => {
+                let joined = keeper_paths::lexical_join(root, path)
+                    .map_err(|refusal| format!("{refusal}."))?;
+                if crate::files_drives::in_drive_at(&joined) == Some(true) {
+                    Ok(joined)
+                } else {
+                    Err(format!("{path} is not in this drive."))
+                }
+            }
             Err(refusal) => Err(format!("{refusal}.")),
         }
     }

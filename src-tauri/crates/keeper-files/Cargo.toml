@@ -66,3 +66,4 @@ rustix = { workspace = true }
 keeper-testkit = { path = "../keeper-testkit" }
 keeper-replica = { path = "../keeper-replica" }
 tempfile = { workspace = true }
+toml = { workspace = true }

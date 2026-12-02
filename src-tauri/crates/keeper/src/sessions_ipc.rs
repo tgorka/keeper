@@ -180,10 +180,28 @@ pub async fn sessions_tree(
     // Once for the whole tree, exactly as a listing asks once for a whole
     // directory. An engine that cannot answer does not fail the tree: the
     // files still come back, marked unknown with the engine's own words.
-    let (pending, unavailable) = match crate::sync_ipc::sessions_pending(&state, &root_id).await {
-        Ok(files) => (browse::PendingView::from_pending(files), None),
-        Err(error) => (browse::PendingView::Unavailable, Some(error)),
+    // A keeper-files drive's root (119.4) asks the drive, never the engine:
+    // each entry's durability from its outbox and manifest, worded as the
+    // Files pane words it.
+    let is_files = crate::sync_ipc::is_files_root(&root_id);
+    let (pending, mut unavailable) = if is_files {
+        (browse::PendingView::from_pending(Vec::new()), None)
+    } else {
+        match crate::sync_ipc::sessions_pending(&state, &root_id).await {
+            Ok(files) => (browse::PendingView::from_pending(files), None),
+            Err(error) => (browse::PendingView::Unavailable, Some(error)),
+        }
     };
+    // Opened after the await: nothing of the drive is held across it.
+    let files_root = is_files.then(|| {
+        let held = crate::files_drives::by_id(&root_id)?;
+        let hq = crate::hq_ipc::service()?;
+        let files = crate::files_readonly_ipc::open_cached(&hq, &held.domain).ok()?;
+        Some((held, files))
+    });
+    if matches!(files_root, Some(None)) {
+        unavailable = Some("the drive could not be read".to_owned());
+    }
 
     // Per tree, not per row: `HashSet::new()` allocates nothing, but building
     // this inside the map would claim it is per-entry state, beside a `pending`
@@ -226,16 +244,22 @@ pub async fn sessions_tree(
                     .err()
                     .map(|refusal| refusal.to_string())
             };
-            let status = browse::status_of(
-                &profile.local_path,
-                &subpath,
-                entry.is_dir,
-                &excludes,
-                &pending,
-                // Hoisted above this map, where the sentence explaining what
-                // an empty view means for this surface lives with it.
-                &materialized,
-            );
+            let status = match &files_root {
+                Some(Some((held, files))) => {
+                    crate::files_drives::entry_status(files, held, &subpath, entry.is_dir)
+                }
+                Some(None) => browse::EntrySyncStatus::Unknown,
+                None => browse::status_of(
+                    &profile.local_path,
+                    &subpath,
+                    entry.is_dir,
+                    &excludes,
+                    &pending,
+                    // Hoisted above this map, where the sentence explaining what
+                    // an empty view means for this surface lives with it.
+                    &materialized,
+                ),
+            };
             SessionEntryVm {
                 name: entry.name,
                 rel_path: entry.rel_path,
@@ -1261,9 +1285,10 @@ fn reviewing_person(
         .into_iter()
         .map(|row| row.user_id)
         .collect();
-    let owner = keeper_agent::surface::declared(profile)
-        .ok()
-        .map(|decl| decl.owner.to_string());
+    let owner =
+        keeper_agent::surface::declared(&keeper_agent::drive::DriveFolder::of_profile(profile))
+            .ok()
+            .map(|decl| decl.owner.to_string());
     let person = keeper_core::sessions::tasks::allowing_person(owner.as_deref(), &signed_in)
         .map_err(|refusal| refusal.to_string())?;
     keeper_core::agents::knowledge::reviewer(&person)
@@ -1305,7 +1330,7 @@ pub async fn sessions_promote_panel(
             &zone,
             &row.path,
             &keeper_agent::promote::OutOf {
-                profile: &profile,
+                profile: crate::sync_ipc::sessions_drive(&profile),
                 vault: &crate::agent_ports::drive::NotesVaultWriter,
                 // No device pins a drive since 108.2 (This Mac as a
                 // host is gone): a promotion out of an agent's session is
@@ -1447,7 +1472,7 @@ pub async fn sessions_promote_to(
             expected.as_deref(),
             reviewer.as_ref(),
             &keeper_agent::promote::OutOf {
-                profile: &profile,
+                profile: crate::sync_ipc::sessions_drive(&profile),
                 vault: &crate::agent_ports::drive::NotesVaultWriter,
                 // No device pins a drive since 108.2 (This Mac as a
                 // host is gone): a promotion out of an agent's session is
@@ -1509,7 +1534,7 @@ pub async fn sessions_knowledge_read(
             &path,
             copy,
             &keeper_agent::promote::OutOf {
-                profile: &profile,
+                profile: crate::sync_ipc::sessions_drive(&profile),
                 vault: &crate::agent_ports::drive::NotesVaultWriter,
                 // No device pins a drive since 108.2 (This Mac as a
                 // host is gone): a promotion out of an agent's session is
@@ -1592,7 +1617,7 @@ pub async fn sessions_knowledge_review(
             reviewed,
             &expected,
             &keeper_agent::promote::OutOf {
-                profile: &profile,
+                profile: crate::sync_ipc::sessions_drive(&profile),
                 vault: &crate::agent_ports::drive::NotesVaultWriter,
                 // No device pins a drive since 108.2 (This Mac as a
                 // host is gone): a promotion out of an agent's session is
@@ -4222,7 +4247,12 @@ pub async fn sessions_task_allow_schedule(
                     .into_iter()
                     .find(|profile| profile.id == profile_id)
             })
-            .and_then(|profile| keeper_agent::surface::declared(&profile).ok())
+            .and_then(|profile| {
+                keeper_agent::surface::declared(&keeper_agent::drive::DriveFolder::of_profile(
+                    &profile,
+                ))
+                .ok()
+            })
             .map(|decl| decl.owner.to_string());
         keeper_core::sessions::tasks::allowing_person(owner.as_deref(), &signed_in)
             .map_err(|refusal| refusal.to_string())

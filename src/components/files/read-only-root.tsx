@@ -10,6 +10,7 @@
 import { open as openFolder } from "@tauri-apps/plugin-dialog";
 import { ChevronLeft, FolderOpen, Library, Lock, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
+import { DriveRoles } from "@/components/files/drive-roles";
 import {
   DriveCard,
   EntryTags,
@@ -309,6 +310,9 @@ export function ReadOnlyRootBrowser({
             {CHOOSE_FOLDER_LABEL}
           </Button>
         </div>
+      )}
+      {listing !== null && path === "" && listing.write.writable && listing.card.error === null && (
+        <DriveRoles domain={root.domain} drive={root.drive} />
       )}
       {listing?.collection != null && (
         <p className="flex items-center gap-1 px-3 text-sm text-muted-foreground">

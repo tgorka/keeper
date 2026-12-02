@@ -111,7 +111,7 @@ fn out_target(table: Option<&promote::PromoteTable>, source: &str) -> Option<Str
 /// takes, no table to record it). Nothing is offered out where the drive
 /// has no vault or the session's audience refuses it (`vm.out_refused`).
 pub fn complete(vm: &mut SessionPromoteVm, readme: &str, zone: &Path, session: &str, out: &OutOf) {
-    let root = out.profile.local_path.as_path();
+    let root = out.profile.root();
     let table = promote::parse(readme);
     let vault = vm.vault.clone().filter(|_| vm.out_refused.is_none());
     let no_table = (!vm.has_table).then(|| promote::RowRefusal::NoTable.to_string());
@@ -203,7 +203,7 @@ pub fn read_note(
         let readme = super::read_readme(zone, session)?;
         let target = out_target(promote::parse(&readme).as_ref(), &path)
             .ok_or_else(|| VerbError::Refused(super::NOT_PROMOTED.to_owned()))?;
-        let root = out.profile.local_path.as_path();
+        let root = out.profile.root();
         super::lands_as_named(root, &target)?;
         let found = super::locate(root, &target).map_err(VerbError::Refused)?;
         (found, target, knowledge::MAX_REVIEWED_BYTES)
@@ -342,7 +342,7 @@ pub fn archive(
             }
             let readme = super::read_readme(held.zone(), session)?;
             let mut facts = PanelFacts {
-                files: super::row_files(held.zone(), session, decision.root, &readme, false),
+                files: super::row_files(held.zone(), session, decision.root, &readme, None),
                 ..PanelFacts::default()
             };
             super::workspace_facts(&mut facts, workspace.entries.clone());

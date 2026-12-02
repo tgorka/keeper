@@ -447,9 +447,15 @@ export function NotesPane() {
 
   // Which terms are narrowing, for the two states a filter can cause. The empty
   // vault and the empty lens are facts about the vault, not about the bar, so
-  // naming terms under them would answer a question nobody asked.
+  // naming terms under them would answer a question nobody asked — except the
+  // vault's own reason when keeper knows it: a drive vault whose notes are in
+  // the drive but not on this device and not pinned (119.4).
   const emptyDetail =
-    emptyKind === "no-matches" || emptyKind === "no-search-matches" ? filterReason : null;
+    emptyKind === "no-matches" || emptyKind === "no-search-matches"
+      ? filterReason
+      : emptyKind === "empty-vault"
+        ? (activeVault?.emptyReason ?? null)
+        : null;
 
   const onEmptyAction = () => {
     switch (emptyKind) {

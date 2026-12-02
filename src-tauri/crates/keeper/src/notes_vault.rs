@@ -275,18 +275,31 @@ pub fn refresh(app: &AppHandle) {
     // one that is easiest to miss — a profile set with no flagged vault in it,
     // which leaves the loops below nothing to iterate and produces exactly the
     // same blank log as never being called at all.
-    let Some(engine) = crate::sync::engine_if_open() else {
-        tracing::info!("notes: no sync engine yet, so no vaults; the next refresh re-enters here");
-        return;
-    };
-    let profiles = match engine.list_profiles() {
-        Ok(profiles) => profiles,
-        Err(error) => {
-            tracing::warn!(%error, "notes: could not read the profile set; registry unchanged");
+    // A keeper-files drive with a `notes` role is a vault too (119.4), keyed
+    // by its `files-<hex>` id, engine or not.
+    let drive_vaults: Vec<Vault> = crate::files_drives::held()
+        .iter()
+        .filter_map(crate::notes_files::register_drive)
+        .collect();
+    crate::notes_files::start_files_tap();
+    let profiles = match crate::sync::engine_if_open() {
+        None if drive_vaults.is_empty() => {
+            tracing::info!(
+                "notes: no sync engine yet, so no vaults; the next refresh re-enters here"
+            );
             return;
         }
+        None => Vec::new(),
+        Some(engine) => match engine.list_profiles() {
+            Ok(profiles) => profiles,
+            Err(error) => {
+                tracing::warn!(%error, "notes: could not read the profile set; registry unchanged");
+                return;
+            }
+        },
     };
-    let wanted: Vec<Vault> = profiles.iter().filter_map(register_one).collect();
+    let mut wanted: Vec<Vault> = profiles.iter().filter_map(register_one).collect();
+    wanted.extend(drive_vaults);
     tracing::info!(
         profiles = profiles.len(),
         vaults = wanted.len(),
@@ -374,9 +387,16 @@ pub fn refresh(app: &AppHandle) {
             .get(vault.id.as_str())
             .map(|(branch, removable)| ((*branch).to_owned(), *removable));
         tauri::async_runtime::spawn_blocking(move || {
-            let seedable = drive.is_some_and(|(branch, removable)| {
-                keeper_sync::git::repo::has_history(&vault.local_path, &branch, removable)
-            });
+            // A keeper-files vault seeds once the manifest holds its subtree
+            // and it is pinned here (119.4): a vault whose spaces are not on
+            // this device would read as unseeded.
+            let seedable = if crate::notes_files::is_files_vault(&vault) {
+                crate::notes_files::seedable(&vault)
+            } else {
+                drive.is_some_and(|(branch, removable)| {
+                    keeper_sync::git::repo::has_history(&vault.local_path, &branch, removable)
+                })
+            };
             if seedable {
                 crate::notes_ipc::seed_default_spaces(&vault);
                 // The templates go in beside the spaces, on the same terms:
@@ -615,6 +635,9 @@ pub fn rebuild(id: &str) -> Result<(), NotesError> {
 
 /// Project a vault into its view model.
 pub fn vault_vm(vault: &Vault, unread: u32) -> NoteVaultVm {
+    let note_count = snapshot(&vault.id).map_or(0, |snapshot| {
+        u32::try_from(snapshot.len()).unwrap_or(u32::MAX)
+    });
     NoteVaultVm {
         id: vault.id.clone(),
         profile_id: vault.id.clone(),
@@ -623,13 +646,15 @@ pub fn vault_vm(vault: &Vault, unread: u32) -> NoteVaultVm {
         spaces_subfolder: vault.spaces_dir().to_owned(),
         root: vault.root.to_string_lossy().into_owned(),
         indexed: is_indexed(&vault.id),
-        note_count: snapshot(&vault.id).map_or(0, |snapshot| {
-            u32::try_from(snapshot.len()).unwrap_or(u32::MAX)
-        }),
+        note_count,
         unread_count: unread,
         capture_template: vault.config.capture_template.clone(),
         capture_tag: vault.config.capture_tag.clone(),
         cadence: cadence_vm(&vault.config.cadence),
+        // Asked only of an empty keeper-files vault (119.4-AC6).
+        empty_reason: (note_count == 0 && crate::notes_files::is_files_vault(vault))
+            .then(|| crate::notes_files::empty_reason(vault))
+            .flatten(),
     }
 }
 
@@ -703,7 +728,7 @@ fn start_tap() {
 ///
 /// A profile with no vault, and a change outside the vault subfolder, are
 /// dropped here — the cheapest possible filter, before any `lstat`.
-fn fan_out(profile_id: &str, path: &Path) {
+pub(crate) fn fan_out(profile_id: &str, path: &Path) {
     let guard = registry();
     let Some(slot) = guard.get(profile_id) else {
         return;
@@ -714,7 +739,9 @@ fn fan_out(profile_id: &str, path: &Path) {
     if is_internal(&rel) || slot.vault.excludes.is_excluded(Path::new(&rel)) {
         return;
     }
-    slot.cadence.mark_dirty();
+    if !crate::notes_files::is_files_vault(&slot.vault) {
+        slot.cadence.mark_dirty();
+    }
     let _ = slot.work.send(Work::Touched(vec![rel]));
 }
 
@@ -2974,6 +3001,13 @@ fn refresh_heads(app: &AppHandle, vault: &Vault) {
 /// over a 10 000-note vault is 10 000 process spawns, and unread state only ever
 /// concerns notes that changed recently.
 fn read_heads(app: &AppHandle, vault: &Vault) -> (String, HashMap<String, HeadRevision>) {
+    // A keeper-files vault has no commit log to project heads from; its
+    // history is per note, from the manifest (119.4), and the list reads
+    // no head (one server read per note per publish is the shape AD-63's
+    // window exists to avoid).
+    if crate::notes_files::is_files_vault(vault) {
+        return (String::new(), HashMap::new());
+    }
     let mut heads = HashMap::new();
     let this_device = crate::sync::engine_if_open().map(|engine| engine.device().label);
     let prefix = format!("{}/", vault.config.subfolder);
@@ -3124,6 +3158,9 @@ fn origin_of(provenance: Option<&Provenance>, this_device: Option<&str>) -> Stri
 /// identity that survives a rename (FR-97) is not consulted for the older
 /// names. Said in the module that reads it rather than hidden.
 pub fn revisions(app: &AppHandle, vault: &Vault, rel: &str, limit: u32) -> Vec<NoteRevisionVm> {
+    if crate::notes_files::is_files_vault(vault) {
+        return crate::notes_files::revisions(vault, rel, limit);
+    }
     let this_device = crate::sync::engine_if_open().map(|engine| engine.device().label);
     if is_phone() {
         let limit = usize::try_from(limit.clamp(1, 1_000)).unwrap_or(1_000);
@@ -3177,6 +3214,9 @@ pub fn diff(
     from_rev: &str,
     to_rev: Option<&str>,
 ) -> NoteDiffVm {
+    if crate::notes_files::is_files_vault(vault) {
+        return crate::notes_files::diff(vault, rel, from_rev, to_rev);
+    }
     if is_phone() {
         // The same hunk text `git diff --unified=3` prints, from gitoxide,
         // through the same parser — one reading of a hunk on both tiers.
@@ -3214,7 +3254,7 @@ pub fn diff(
 }
 
 /// Parse the hunks of a unified diff. Pure over the text `git diff` printed.
-fn parse_hunks(diff: &str) -> Vec<NoteHunkVm> {
+pub(crate) fn parse_hunks(diff: &str) -> Vec<NoteHunkVm> {
     let mut hunks: Vec<NoteHunkVm> = Vec::new();
     for line in diff.lines() {
         if let Some(header) = line.strip_prefix("@@ ") {
@@ -3304,6 +3344,9 @@ fn git_out(app: &AppHandle, repo: &Path, args: &[String]) -> Option<String> {
 /// the same string [`revisions`] lists, so "undo" and "the history panel" are
 /// looking at one object rather than two that have to agree.
 pub fn head_rev_of(app: &AppHandle, vault: &Vault, rel: &str) -> Option<String> {
+    if crate::notes_files::is_files_vault(vault) {
+        return crate::notes_files::head_rev(vault, rel);
+    }
     if is_phone() {
         return history::file_log(&vault.local_path, &repo_rel(vault, rel), 1)
             .inspect_err(|error| tracing::warn!(%error, "notes: the phone could not read a head"))
@@ -3334,6 +3377,9 @@ pub fn head_rev_of(app: &AppHandle, vault: &Vault, rel: &str) -> Option<String> 
 /// no engine API. Binary-safe by omission: a note is UTF-8 by construction and a
 /// file that is not is not a note keeper will restore.
 pub fn revision_text(app: &AppHandle, vault: &Vault, rel: &str, rev: &str) -> Option<String> {
+    if crate::notes_files::is_files_vault(vault) {
+        return crate::notes_files::revision_text(vault, rel, rev);
+    }
     if is_phone() {
         return history::blob_at(&vault.local_path, rev, &repo_rel(vault, rel))
             .inspect_err(
@@ -3365,6 +3411,11 @@ pub fn revision_text(app: &AppHandle, vault: &Vault, rel: &str, rev: &str) -> Op
 /// is recoverable", never as "everything is" — which is why this is an `Option`
 /// and not an empty set.
 pub fn uncommitted_paths(app: &AppHandle, vault: &Vault) -> Option<HashSet<String>> {
+    // Nothing on a keeper-files vault is provably recoverable from a
+    // commit; write-back holds what is not delivered yet (119.4).
+    if crate::notes_files::is_files_vault(vault) {
+        return None;
+    }
     let prefix = format!("{}/", vault.config.subfolder);
     if is_phone() {
         return history::dirty_paths(&vault.local_path, &prefix)
@@ -3560,6 +3611,11 @@ fn decide(state: &CadenceState, cadence: &NotesCadence, now_ms: i64, forced: boo
 /// evaluate the cadence, the write arms one pass `commit_idle_ms` later
 /// ([`arm_phone_cadence`]).
 pub fn mark_dirty(vault_id: &str) {
+    // A keeper-files vault has no cadence: write-back's own settle window
+    // uploads what notes wrote (119.4, docs/notes.md § Cadence).
+    if crate::notes_files::is_files_id(vault_id) {
+        return;
+    }
     let idle_ms = registry().get(vault_id).map(|slot| {
         slot.cadence.mark_dirty();
         slot.vault.config.cadence.commit_idle_ms
@@ -3810,7 +3866,8 @@ pub fn flush_for_quit() {
     let paused = paused_profile_ids();
     let vault_ids: Vec<String> = vault_ids
         .into_iter()
-        .filter(|id| !paused.contains(id))
+        // A keeper-files vault is no sync profile: write-back owns it (119.4).
+        .filter(|id| !paused.contains(id) && !crate::notes_files::is_files_id(id))
         .collect();
     if vault_ids.is_empty() {
         return;

@@ -44,7 +44,7 @@ const COALESCE_WINDOW: Duration = Duration::from_millis(400);
 
 /// One registered sessions root.
 #[derive(Debug, Clone)]
-struct Root {
+pub(crate) struct Root {
     id: String,
     name: String,
     subfolder: String,
@@ -97,18 +97,29 @@ pub fn start(app: &AppHandle) {
 /// filter over the profile list (AD-107): flagging adds a root, unflagging
 /// removes one and deletes nothing.
 pub fn refresh(app: &AppHandle) {
-    let Some(engine) = crate::sync::engine_if_open() else {
-        tracing::info!("sessions: no sync engine yet, so no roots; the next refresh re-enters");
-        return;
-    };
-    let profiles = match engine.list_profiles() {
-        Ok(profiles) => profiles,
-        Err(error) => {
-            tracing::warn!(%error, "sessions: could not read the profile set; registry unchanged");
+    // A keeper-files drive with a `sessions` role is a root too (119.4),
+    // keyed by its `files-<hex>` id, engine or not.
+    let drives: Vec<Root> = crate::files_drives::held()
+        .iter()
+        .filter_map(register_drive)
+        .collect();
+    start_files_tap(app);
+    let profiles = match crate::sync::engine_if_open() {
+        None if drives.is_empty() => {
+            tracing::info!("sessions: no sync engine yet, so no roots; the next refresh re-enters");
             return;
         }
+        None => Vec::new(),
+        Some(engine) => match engine.list_profiles() {
+            Ok(profiles) => profiles,
+            Err(error) => {
+                tracing::warn!(%error, "sessions: could not read the profile set; registry unchanged");
+                return;
+            }
+        },
     };
-    let wanted: Vec<Root> = profiles.iter().filter_map(register_one).collect();
+    let mut wanted: Vec<Root> = profiles.iter().filter_map(register_one).collect();
+    wanted.extend(drives);
     tracing::info!(
         profiles = profiles.len(),
         roots = wanted.len(),
@@ -268,6 +279,80 @@ fn register_one(profile: &SyncProfile) -> Option<Root> {
             .unwrap_or_default(),
         root: canonical,
     })
+}
+
+/// A `Root` for a `keeper-files` drive with a `sessions` role whose zone is
+/// on disk now (119.4); adopt-only, as [`register_one`]. The role's folder
+/// is joined onto the drive's through `keeper_paths::resolve` only: a zone
+/// that climbs out, or lands outside through a link, is never registered.
+pub(crate) fn register_drive(held: &crate::files_drives::HeldDrive) -> Option<Root> {
+    let subfolder = held
+        .roles
+        .get(keeper_files_api::roles::SESSIONS)?
+        .to_owned();
+    let canonical = match keeper_paths::resolve(&held.folder, &subfolder) {
+        Ok(Some(canonical)) => canonical,
+        Ok(None) => {
+            tracing::info!(
+                drive = %held.drive,
+                subfolder = %subfolder,
+                "sessions: a drive's zone is not here right now; leaving it unregistered"
+            );
+            return None;
+        }
+        Err(refusal) => {
+            tracing::warn!(drive = %held.drive, ?refusal, "sessions: a drive's zone folder is refused");
+            return None;
+        }
+    };
+    Some(Root {
+        id: held.id(),
+        name: held.drive.clone(),
+        subfolder,
+        root: canonical,
+    })
+}
+
+/// Whether the keeper-files tap reader runs.
+static FILES_TAP_RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The root a path keeper-files changed belongs to: its drive's id.
+fn tapped_root(tapped: &keeper_files::readers::Tapped) -> String {
+    keeper_files_api::roles::FilesRef::new(&tapped.server, &tapped.domain, &tapped.drive).drive_id()
+}
+
+/// Rescan a drive's root when keeper-files changes a path in its folder (a
+/// fetch, a move or a delete that followed another device; 119.4). A drive
+/// not registered yet re-reads the registry once.
+fn start_files_tap(app: &AppHandle) {
+    if FILES_TAP_RUNNING.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    let tap = keeper_files::readers::subscribe_tap();
+    let app = app.clone();
+    let spawned = std::thread::Builder::new()
+        .name("sessions-files-tap".to_owned())
+        .spawn(move || {
+            let mut asked: HashSet<String> = HashSet::new();
+            while let Ok(tapped) = tap.recv() {
+                let id = tapped_root(&tapped);
+                let known = match registry().get(&id) {
+                    Some(slot) => {
+                        let _ = slot.work.send(());
+                        true
+                    }
+                    None => false,
+                };
+                if !known && asked.insert(id) {
+                    refresh(&app);
+                }
+            }
+            FILES_TAP_RUNNING.store(false, std::sync::atomic::Ordering::SeqCst);
+        });
+    if let Err(error) = spawned {
+        FILES_TAP_RUNNING.store(false, std::sync::atomic::Ordering::SeqCst);
+        tracing::warn!(%error, "sessions: the drives' tap did not start");
+    }
 }
 
 /// Spawn the scan task for one root: an immediate cold scan, then one rescan

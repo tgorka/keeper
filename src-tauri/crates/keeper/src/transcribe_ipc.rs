@@ -1129,6 +1129,10 @@ fn only_absent(root: &Path, mut plan: BankPlan) -> BankPlan {
 
 /// The job itself: plan, load, hear every part, match, assemble, write.
 fn transcribe(job: &Job) -> Result<PathBuf, Stop> {
+    // A job on a keeper-files drive's file that is not here fetches it
+    // first (D-2's explicit verb; 119.4): the recording's segments, or the
+    // file itself.
+    crate::files_drives::fetch_target(&job.target).map_err(Stop::Failed)?;
     if !job.target.exists() {
         return Err(Stop::Gone);
     }
@@ -1734,11 +1738,18 @@ pub(crate) fn synced_folders(platform: &Arc<dyn Platform>) -> Vec<(String, PathB
             tracing::warn!(%error, "transcription: the synced folders could not be listed");
             Vec::new()
         });
-    profiles
+    let mut folders: Vec<(String, PathBuf)> = profiles
         .into_iter()
         .filter(|profile| profile.enabled)
         .map(|profile| (profile.id, profile.local_path))
-        .collect()
+        .collect();
+    // A keeper-files drive's folder is a synced folder too (119.4).
+    folders.extend(
+        crate::files_drives::held()
+            .into_iter()
+            .map(|held| (held.id(), held.folder)),
+    );
+    folders
 }
 
 /// The transcript's heading: a session's folder name, or the file's name.

@@ -1,0 +1,579 @@
+//! What keeper's path readers ask of a drive folder (story 119.4): the
+//! notes vault, the sessions board, recording, transcription, the media
+//! block, `keeper-file://`, the chat's file query and export each read a
+//! drive through a real path; this is the part of them that needs the
+//! manifest, the pins or a fetch.
+//!
+//! - roles and references: a drive's [`DriveRoles`] in its entry, the
+//!   device file's [`DeviceDrive`]s, the default pins (FR-E119-9), a
+//!   reinstall's restore;
+//! - [`Files::path_durability`]: a recording segment's `local`, `committed`
+//!   (its change is in the outbox), `pushed` (delivered with its content);
+//! - [`Files::fetch_for_job`]: the explicit fetch a transcription, a play,
+//!   an open or an export asks for (D-2) — a read never hydrates;
+//! - [`Files::in_drive`]: "in this drive" asked of the manifest, never the
+//!   disk;
+//! - [`Files::find_names`]: the chat's file query over manifest rows, with
+//!   no fetch and no disk walk;
+//! - [`Files::revisions`], [`Files::revision_bytes`]: a note's history from
+//!   116.3's manifest history, its bytes by content id;
+//! - [`Files::vault_reason`]: why a vault shows no notes;
+//! - [`subscribe_tap`]: the paths keeper-files itself changed in a folder
+//!   (a fetch, a move or a delete that followed another device).
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::{LazyLock, Mutex, PoisonError};
+
+use keeper_files_api::history::{HistoryFilter, HistoryParams, LIMIT_MAX};
+use keeper_files_api::local::{FileState, PinSource};
+use keeper_files_api::roles::{
+    default_pin_rules, DeviceDrive, DeviceUse, DriveRoles, FilesRef, RoleRefused,
+    VAULT_NOT_PINNED_SENTENCE,
+};
+use keeper_files_api::rows::{Kind, Lifecycle, Operation, OriginClass};
+use keeper_ports::transfer::DownloadReference;
+
+use crate::queue::PendingOp;
+use crate::{Files, FilesError, Target};
+
+/// A path keeper-files changed in a drive's folder on this device.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Tapped {
+    /// The server's origin as [`Files::at`] names it.
+    pub server: String,
+    /// The domain.
+    pub domain: String,
+    /// The drive.
+    pub drive: String,
+    /// The drive-relative path; look at it again (it arrived, moved or left).
+    pub path: String,
+}
+
+static TAP: LazyLock<Mutex<Vec<Sender<Tapped>>>> = LazyLock::new(|| Mutex::new(Vec::new()));
+
+/// Every path keeper-files changes in a drive folder from now on, in this
+/// process, whichever [`Files`] changed it. A reader that is dropped is
+/// forgotten at the next change.
+pub fn subscribe_tap() -> Receiver<Tapped> {
+    let (tx, rx) = channel();
+    TAP.lock().unwrap_or_else(PoisonError::into_inner).push(tx);
+    rx
+}
+
+impl Files {
+    /// Publish `path` of `drive` to the tap's readers.
+    pub(crate) fn tap(&self, drive: &str, path: &str) {
+        let tapped = Tapped {
+            server: self.at().server.clone(),
+            domain: self.at().domain.clone(),
+            drive: drive.to_owned(),
+            path: path.to_owned(),
+        };
+        TAP.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|tx| tx.send(tapped.clone()).is_ok());
+    }
+
+    /// The reference a setting carries for `drive` of this domain.
+    #[must_use]
+    pub fn reference(&self, drive: &str) -> FilesRef {
+        FilesRef::new(&self.at().server, &self.at().domain, drive)
+    }
+
+    /// Whether this device holds the drive `reference` names: same server
+    /// and domain, and the domain's head lists the drive. A setting naming a
+    /// drive this device does not hold stays unapplied until it does.
+    pub fn holds(&self, reference: &FilesRef) -> Result<bool, FilesError> {
+        if reference.server != keeper_files_api::roles::normalize_origin(&self.at().server)
+            || reference.domain != self.at().domain
+        {
+            return Ok(false);
+        }
+        Ok(self.drives()?.iter().any(|d| d.name == reference.drive))
+    }
+
+    /// Store `drive`'s roles in its entry on this device, each admitted by
+    /// [`DriveRoles::check`]: a folder outside the drive or overlapping
+    /// another role's is refused ([`FilesError::PathRefused`]) and nothing
+    /// is stored.
+    pub fn set_roles(&self, drive: &str, roles: &DriveRoles) -> Result<(), FilesError> {
+        self.guard_left()?;
+        roles
+            .check()
+            .map_err(|refused| FilesError::PathRefused(refused.to_string()))?;
+        self.local.set_roles(drive, roles)
+    }
+
+    /// [`Files::set_roles`], then the pins: the defaults when the drive has
+    /// none ([`Files::start_default_pins`]), else the default rules of each
+    /// role added or moved by this change, beside the person's own (a rule a
+    /// person removed for a role that did not change stays removed).
+    pub fn set_roles_pinned(
+        &self,
+        drive: &str,
+        roles: &DriveRoles,
+        device: DeviceUse,
+    ) -> Result<(), FilesError> {
+        let before = self.local.roles(drive)?;
+        self.set_roles(drive, roles)?;
+        if self.start_default_pins(drive, device)? {
+            return Ok(());
+        }
+        let changed = DriveRoles(
+            roles
+                .0
+                .iter()
+                .filter(|(role, folder)| before.get(role) != Some(folder.as_str()))
+                .map(|(role, folder)| (role.clone(), folder.clone()))
+                .collect(),
+        );
+        if changed.is_empty() {
+            return Ok(());
+        }
+        let base = default_pin_rules(&DriveRoles::default(), device);
+        let mut rules = self.local.pin_rules(drive)?;
+        let before_len = rules.len();
+        for rule in default_pin_rules(&changed, device) {
+            if !base.contains(&rule) && !rules.contains(&rule) {
+                rules.push(rule);
+            }
+        }
+        if rules.len() != before_len {
+            self.set_pin_rules(drive, &rules)?;
+        }
+        Ok(())
+    }
+
+    /// `drive`'s roles on this device.
+    pub fn roles(&self, drive: &str) -> Result<DriveRoles, FilesError> {
+        self.local.roles(drive)
+    }
+
+    /// Start `drive`'s pins from the defaults (FR-E119-9) when the drive
+    /// has no pin and no pin rule yet; whether it did. A person's own pins
+    /// are never replaced.
+    pub fn start_default_pins(&self, drive: &str, device: DeviceUse) -> Result<bool, FilesError> {
+        self.guard_left()?;
+        if !self.local.pins(drive)?.is_empty() || !self.local.pin_rules(drive)?.is_empty() {
+            return Ok(false);
+        }
+        let rules = default_pin_rules(&self.local.roles(drive)?, device);
+        self.set_pin_rules(drive, &rules)?;
+        Ok(true)
+    }
+
+    /// What the device's own file carries for this domain: each drive with
+    /// roles, by reference, never its folder path or pins.
+    pub fn device_drives(&self) -> Result<Vec<DeviceDrive>, FilesError> {
+        let mut out = Vec::new();
+        for row in self.local.drives()? {
+            let roles = self.local.roles(&row.drive)?;
+            if roles.is_empty() {
+                continue;
+            }
+            out.push(DeviceDrive {
+                drive: self.reference(&row.drive).to_string(),
+                roles,
+            });
+        }
+        Ok(out)
+    }
+
+    /// A drive the device file carries, restored on a fresh replica (a
+    /// reinstall): its roles come back and its pins start from the
+    /// defaults. A role the file carries that [`DriveRoles::admitted`]
+    /// refuses (a folder outside the drive, one overlapping another role's)
+    /// is left out and named in [`Restored::refused`]; the drive's other
+    /// roles come back. A drive of another domain or one this device does
+    /// not hold is left alone ([`Restored::default`]).
+    pub fn restore_device_drive(
+        &self,
+        entry: &DeviceDrive,
+        device: DeviceUse,
+    ) -> Result<Restored, FilesError> {
+        let Some(reference) = FilesRef::parse(&entry.drive) else {
+            return Ok(Restored::default());
+        };
+        if !self.holds(&reference)? {
+            return Ok(Restored::default());
+        }
+        let (roles, refused) = entry.roles.admitted();
+        self.set_roles(&reference.drive, &roles)?;
+        self.start_default_pins(&reference.drive, device)?;
+        let needs_folder = self
+            .local
+            .drive(&reference.drive)?
+            .and_then(|row| row.folder)
+            .is_none();
+        Ok(Restored {
+            needs_folder,
+            refused,
+        })
+    }
+
+    /// Whether `path` of `drive` is a live file or folder of the manifest,
+    /// asked of the replica and never of the disk: a file not pinned here
+    /// is still in the drive.
+    pub fn in_drive(&self, drive: &str, path: &str) -> Result<bool, FilesError> {
+        match self.resolve_path(drive, path) {
+            Ok(entry) => Ok(entry.lifecycle == Lifecycle::Live),
+            Err(FilesError::NotFound(_) | FilesError::NotAFolder(_)) => Ok(false),
+            Err(other) => Err(other),
+        }
+    }
+
+    /// The files a job (a transcription, a play, an open, an export) reads,
+    /// in the drive's folder: each fetched first if it is not here (D-2's
+    /// explicit verb). Answers each file's path on disk, in order.
+    pub fn fetch_for_job(&self, drive: &str, paths: &[String]) -> Result<Vec<PathBuf>, FilesError> {
+        let mut files = Vec::with_capacity(paths.len());
+        for path in paths {
+            let target = Target::Path {
+                drive: drive.to_owned(),
+                path: path.clone(),
+            };
+            let done = self.materialize(&target, &mut |_| {})?;
+            self.note_use(&target)?;
+            files.push(done.file);
+        }
+        Ok(files)
+    }
+
+    /// A recording segment's durability (`None`: no file at `path`):
+    /// `Pushed` when the manifest's live entry at the path holds the bytes on
+    /// disk (delivered with its content), `Committed` when a change naming
+    /// those bytes at the path waits in the outbox, else `Local`.
+    pub fn path_durability(
+        &self,
+        drive: &str,
+        path: &str,
+    ) -> Result<Option<PathDurability>, FilesError> {
+        let file = self.local_path(drive, path)?;
+        let Some(content) = crate::local::content_at(&file)? else {
+            return Ok(None);
+        };
+        if let Ok(entry) = self.resolve_path(drive, path) {
+            if entry.lifecycle == Lifecycle::Live && entry.content_id.as_deref() == Some(&content) {
+                return Ok(Some(PathDurability::Pushed));
+            }
+        }
+        let fold = crate::writeback::fold_path(path);
+        for pending in self.pending()? {
+            if pending.drive != drive || pending.content_id != content {
+                continue;
+            }
+            let at = match &pending.op {
+                PendingOp::Create {
+                    parent_id, name, ..
+                } => self.entry(parent_id)?.and_then(|parent| {
+                    let (_, base) = self.path_of(&parent).ok()?;
+                    keeper_paths::lexical_join(Path::new(&base), name)
+                        .ok()
+                        .and_then(|joined| joined.to_str().map(str::to_owned))
+                }),
+                PendingOp::Replace { entry_id, .. } => self
+                    .entry(entry_id)?
+                    .and_then(|entry| self.path_of(&entry).ok().map(|(_, p)| p)),
+            };
+            if at.is_some_and(|at| crate::writeback::fold_path(&at) == fold) {
+                return Ok(Some(PathDurability::Committed));
+            }
+        }
+        Ok(Some(PathDurability::Local))
+    }
+
+    /// File names under `under` of `drive` the chat's file query offers,
+    /// read from the manifest's rows and never the disk (no fetch): a walk
+    /// in name order that looks at most `max_walk` entries, enters a folder
+    /// only when `descend(name)`, and keeps at most `max_keep` paths of
+    /// files whose name `matches`.
+    pub fn find_names(
+        &self,
+        drive: &str,
+        under: &str,
+        max_walk: usize,
+        max_keep: usize,
+        descend: &dyn Fn(&str) -> bool,
+        matches: &dyn Fn(&str) -> bool,
+    ) -> Result<FoundNames, FilesError> {
+        let start = self.resolve_path(drive, under)?;
+        let base = if start.is_root() {
+            String::new()
+        } else {
+            under.trim_matches('/').to_owned()
+        };
+        let mut found = FoundNames::default();
+        let mut stack = vec![(start.id, base)];
+        while let Some((id, at)) = stack.pop() {
+            let mut folders = Vec::new();
+            for child in self.children(&id)? {
+                if found.walked >= max_walk {
+                    found.walk_capped = true;
+                    return Ok(found);
+                }
+                found.walked += 1;
+                let path = if at.is_empty() {
+                    child.name.clone()
+                } else {
+                    format!("{at}/{}", child.name)
+                };
+                match child.kind {
+                    Kind::Dir => {
+                        if descend(&child.name) && !crate::folder::is_marker_dir(&child.name) {
+                            folders.push((child.id, path));
+                        }
+                    }
+                    Kind::File => {
+                        if matches(&child.name) {
+                            found.of_paths += 1;
+                            if found.paths.len() < max_keep {
+                                found.paths.push(path);
+                            }
+                        }
+                    }
+                }
+            }
+            // Name order: the first folder is walked first.
+            stack.extend(folders.into_iter().rev());
+        }
+        Ok(found)
+    }
+
+    /// A file's revisions, newest first, at most `limit`: each manifest
+    /// event that gave the entry at `path` its bytes or its place, with who
+    /// made it and its origin (116.3's history, following moves).
+    pub fn revisions(
+        &self,
+        drive: &str,
+        path: &str,
+        limit: usize,
+    ) -> Result<Vec<Revision>, FilesError> {
+        let entry = self.resolve_path(drive, path)?;
+        let filter = HistoryFilter {
+            entity_id: Some(entry.id.clone()),
+            ..HistoryFilter::default()
+        };
+        let mut out = Vec::new();
+        let mut after = "0".to_owned();
+        loop {
+            let page = self.history(&HistoryParams {
+                version: 1,
+                after: after.clone(),
+                limit: LIMIT_MAX,
+                filter: filter.clone(),
+            })?;
+            let count = page.events.len();
+            for item in page.events {
+                for op in item.ops.iter().filter(|op| op.entity_id == entry.id) {
+                    if !matches!(
+                        op.operation,
+                        Operation::Create | Operation::Replace | Operation::Move
+                    ) {
+                        continue;
+                    }
+                    let size = op
+                        .after_value
+                        .as_ref()
+                        .and_then(|value| value.get("size"))
+                        .and_then(serde_json::Value::as_u64);
+                    out.push(Revision {
+                        entry_id: entry.id.clone(),
+                        event_id: item.event.id.clone(),
+                        seq: item.event.seq.clone(),
+                        actor_id: item.event.actor_id.clone(),
+                        origin: item.event.origin_class,
+                        operation: op.operation,
+                        revision: op.after_revision.clone(),
+                        content_id: op.after_content_id.clone(),
+                        size,
+                        at_ms: item
+                            .event
+                            .event_time_ms
+                            .unwrap_or(item.event.recorded_at_ms),
+                    });
+                }
+            }
+            if count < LIMIT_MAX as usize || page.scanned_through == after {
+                break;
+            }
+            after = page.scanned_through;
+        }
+        out.reverse();
+        out.truncate(limit);
+        Ok(out)
+    }
+
+    /// The bytes `revision` gave its file, from the cache or fetched into it
+    /// by content id (the entry's download grant names the revision's
+    /// content id).
+    pub fn revision_bytes(&self, revision: &Revision) -> Result<Vec<u8>, FilesError> {
+        let (Some(content_id), Some(size)) = (revision.content_id.as_deref(), revision.size) else {
+            return Err(FilesError::NotFound(format!(
+                "revision {} holds no bytes",
+                revision.event_id
+            )));
+        };
+        let file = if let Some(file) = self.cache.valid(content_id, size)? {
+            file
+        } else {
+            let transfer = self.transfer.as_ref().ok_or_else(|| {
+                FilesError::Offline(format!("revision {} is not here", revision.event_id))
+            })?;
+            let file = self.cache.path(content_id)?;
+            transfer.download_file(
+                content_id,
+                DownloadReference::Entry {
+                    entry_id: &revision.entry_id,
+                },
+                size,
+                &file,
+                &mut |_| {},
+            )?;
+            self.cache.valid(content_id, size)?.ok_or_else(|| {
+                FilesError::Row(format!(
+                    "revision {} did not arrive whole",
+                    revision.event_id
+                ))
+            })?
+        };
+        std::fs::read(&file).map_err(|error| FilesError::storage("revision", &error))
+    }
+
+    /// Why the vault at `folder` of `drive` shows no notes, if that is the
+    /// case for a reason keeper knows: its files are in the manifest, none
+    /// is on this device, and nothing pins it (UX-DR-E119-1). `None` when a
+    /// note is here, the vault is pinned, or the manifest holds no file.
+    pub fn vault_reason(
+        &self,
+        drive: &str,
+        folder: &str,
+    ) -> Result<Option<&'static str>, FilesError> {
+        let root = match self.resolve_path(drive, folder) {
+            Ok(root) if root.kind == Kind::Dir => root,
+            Ok(_) | Err(FilesError::NotFound(_) | FilesError::NotAFolder(_)) => return Ok(None),
+            Err(other) => return Err(other),
+        };
+        let listed = self.listed(&root)?;
+        if self.pinned_by(drive, &root, &listed.path)? != PinSource::None {
+            return Ok(None);
+        }
+        let mut seen = HashSet::new();
+        let mut stack = vec![(root.id, listed.path)];
+        let mut files = 0usize;
+        while let Some((id, at)) = stack.pop() {
+            if !seen.insert(id.clone()) {
+                continue;
+            }
+            for child in self.children(&id)? {
+                let path = if at.is_empty() {
+                    child.name.clone()
+                } else {
+                    format!("{at}/{}", child.name)
+                };
+                match child.kind {
+                    Kind::Dir => stack.push((child.id, path)),
+                    Kind::File => {
+                        files += 1;
+                        let pinned = self.pinned_by(drive, &child, &path)?;
+                        let state = self.local_state_of(drive, &child, pinned)?;
+                        if pinned != PinSource::None || state.state != FileState::Virtual {
+                            return Ok(None);
+                        }
+                    }
+                }
+            }
+        }
+        Ok((files > 0).then_some(VAULT_NOT_PINNED_SENTENCE))
+    }
+}
+
+/// What [`Files::restore_device_drive`] did with one device-file drive.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Restored {
+    /// The drive came back and still needs its folder chosen.
+    pub needs_folder: bool,
+    /// The roles the file carried that were refused and left out.
+    pub refused: Vec<RoleRefused>,
+}
+
+/// A recording segment's durability as the Recording pane reads it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PathDurability {
+    /// On this device only.
+    Local,
+    /// Its manifest change is in the outbox.
+    Committed,
+    /// Delivered with its content.
+    Pushed,
+}
+
+/// What [`Files::find_names`] found.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FoundNames {
+    /// The paths kept, in walk order.
+    pub paths: Vec<String>,
+    /// How many files matched (more than `paths` when capped).
+    pub of_paths: usize,
+    /// How many entries the walk looked at.
+    pub walked: usize,
+    /// Whether the walk stopped at its bound.
+    pub walk_capped: bool,
+}
+
+/// One revision of a file ([`Files::revisions`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Revision {
+    /// The entry.
+    pub entry_id: String,
+    /// The event that made it.
+    pub event_id: String,
+    /// The event's sequence.
+    pub seq: String,
+    /// Who made it.
+    pub actor_id: String,
+    /// Whether a person, an agent, a tool, an import or a job made it.
+    pub origin: OriginClass,
+    /// Create, replace or move.
+    pub operation: Operation,
+    /// The entry's revision after it.
+    pub revision: Option<String>,
+    /// The bytes it gave the file.
+    pub content_id: Option<String>,
+    /// Their size.
+    pub size: Option<u64>,
+    /// When (the event's own time, else when the server recorded it).
+    pub at_ms: i64,
+}
+
+impl Revision {
+    /// The origin word a note's revision shows: `agent` for an agent's
+    /// change, `local` for this device's person, `remote` for another's.
+    #[must_use]
+    pub fn origin_word(&self, this_actor: &str) -> &'static str {
+        match self.origin {
+            OriginClass::Agent => "agent",
+            OriginClass::Human if self.actor_id == this_actor => "local",
+            OriginClass::Human => "remote",
+            OriginClass::Tool | OriginClass::Job => "agent",
+            OriginClass::Import => "remote",
+        }
+    }
+}
+
+/// The drive-relative path `file` has under `folder`, if it is inside it
+/// (lexically, as `keeper-paths` joins): how a reader that holds an
+/// absolute path asks the drive about it.
+#[must_use]
+pub fn drive_path(folder: &Path, file: &Path) -> Option<String> {
+    let rest = file.strip_prefix(folder).ok()?;
+    let text = rest.to_str()?;
+    if text
+        .split('/')
+        .any(|segment| segment == ".." || segment == ".")
+    {
+        return None;
+    }
+    Some(text.trim_matches('/').to_owned())
+}

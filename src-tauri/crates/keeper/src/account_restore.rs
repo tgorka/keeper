@@ -270,6 +270,11 @@ pub(crate) fn rendered(
             file.matrix.push(account.clone());
         }
     }
+    for entry in &pending.files_drives {
+        if !file.files_drives.iter().any(|e| e.drive == entry.drive) {
+            file.files_drives.push(entry.clone());
+        }
+    }
     if let Some(tip) = tip {
         file.extra = tip.extra.clone();
         let known = known_drive_keys();
@@ -367,8 +372,8 @@ pub(crate) fn run(
             .map_err(|error| CoreError::Internal(error.to_string()))
     };
     let mut outcome = Outcome::default();
-    let (plan_drives, plan_providers, plan_matrix) = plan
-        .map(|plan| (plan.drives, plan.providers, plan.matrix))
+    let (plan_drives, plan_providers, plan_matrix, plan_files) = plan
+        .map(|plan| (plan.drives, plan.providers, plan.matrix, plan.files_drives))
         .unwrap_or_default();
 
     // Drives: the waiting ones first, then the plan's. One whose identity or
@@ -406,6 +411,14 @@ pub(crate) fn run(
         }
     }
     pending.drives = waiting;
+    // `keeper-files` drives (119.4-AC12): roles and default pins come back
+    // where this device holds the drive; the Files pane asks for the folder.
+    // One whose domain or drive is not here yet waits.
+    let queued = std::mem::take(&mut pending.files_drives);
+    let (waiting, restored) =
+        crate::files_drives::restore_device_drives(queued.into_iter().chain(plan_files).collect());
+    pending.files_drives = waiting;
+    outcome.drives += restored;
     let profiles = here(&engine)?;
     crate::account_ipc::note_drives(&profiles);
     if outcome.drives > 0 {

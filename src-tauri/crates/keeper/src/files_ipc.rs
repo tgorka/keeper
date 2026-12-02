@@ -7,7 +7,7 @@
 //! [`crate::files_readonly_ipc::open`] does. Write-back (story 119.2): one
 //! [`WriteBack`] per held domain on its own thread, and its folder cards.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -18,6 +18,7 @@ use keeper_files::local::{DriveRelease, Materialized, Pinned};
 use keeper_files::writeback::{Cards, WriteBack, WriteBackVm};
 use keeper_files::{Files, Listed, Target};
 use keeper_files_api::local::{ReleaseMode, Trigger};
+use keeper_files_api::roles::DriveRoles;
 use keeper_ports::LinkState;
 
 /// How often the success edge is looked for.
@@ -79,14 +80,63 @@ where
     .map_err(refusal)
 }
 
-/// Choose `folder` (absolute) as `drive`'s folder on this device.
+/// Choose `folder` (absolute) as `drive`'s folder on this device. The notes
+/// and sessions registries read a drive with a folder, so they rescan.
 #[tauri::command]
 pub async fn files_set_folder(
+    app: tauri::AppHandle,
     domain: String,
     drive: String,
     folder: PathBuf,
 ) -> Result<(), IpcError> {
-    with_files(domain, move |files| files.set_folder(&drive, &folder)).await
+    with_files(domain, move |files| files.set_folder(&drive, &folder)).await?;
+    roles_changed(&app);
+    Ok(())
+}
+
+/// `drive`'s roles on this device: role (`notes`, `recordings`, `voices`,
+/// `sessions`) → its folder in the drive, `""` for the drive's root
+/// (119.4-AC12).
+#[tauri::command]
+pub async fn files_roles(
+    domain: String,
+    drive: String,
+) -> Result<BTreeMap<String, String>, IpcError> {
+    with_files(domain, move |files| {
+        files.roles(&drive).map(|roles| roles.0)
+    })
+    .await
+}
+
+/// Give `drive` exactly `roles` on this device (stored beside its folder and
+/// pins, carried by the device file), start its pins from the defaults when
+/// it has none or pin a role this change adds, and rescan the notes vaults
+/// and sessions zones, so the vault, the recordings destination and the
+/// ledger may be set to it. A role folder outside the drive or overlapping
+/// another role's is refused and nothing is stored.
+#[tauri::command]
+pub async fn files_set_roles(
+    app: tauri::AppHandle,
+    domain: String,
+    drive: String,
+    roles: BTreeMap<String, String>,
+) -> Result<(), IpcError> {
+    with_files(domain, move |files| {
+        let mut set = DriveRoles::default();
+        for (role, folder) in &roles {
+            set.set(role, folder)
+                .map_err(|refused| keeper_files::FilesError::PathRefused(refused.to_string()))?;
+        }
+        files.set_roles_pinned(&drive, &set, crate::files_drives::this_device_use())
+    })
+    .await?;
+    roles_changed(&app);
+    Ok(())
+}
+
+fn roles_changed(app: &tauri::AppHandle) {
+    crate::notes_vault::refresh(app);
+    crate::sessions_root::refresh(app);
 }
 
 /// Pin a file or folder: kept here and fetched as it arrives.

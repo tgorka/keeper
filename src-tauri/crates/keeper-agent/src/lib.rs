@@ -7,6 +7,8 @@
 //!   harvested notes into the drive's vault, and renders the promote panel.
 //! - [`surface`] names a note the person looks at by its drive.
 //! - [`zone`] reads a file inside a drive's zone.
+//! - [`drive`] is the drive those live in, a git profile's or a
+//!   `keeper-files` drive's, with its history (119.4).
 //!
 //! The agents' runtime — the turn loop, the drive tool host, approvals, MCP,
 //! the sandboxed `run`, memory and attachments — lives in keeper-hq's
@@ -15,6 +17,7 @@
 //! here names `tauri`, and `bun run check:agent-tauri-free` keeps it that way.
 //! A phone builds all of it.
 
+pub mod drive;
 pub mod promote;
 pub mod sessions;
 pub mod surface;

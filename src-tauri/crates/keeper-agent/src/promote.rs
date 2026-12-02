@@ -39,8 +39,8 @@ use keeper_core::sessions::promote::{self, KnowledgeFile, PanelFacts, SessionPro
 use keeper_folder::files_write::collides;
 use keeper_folder::stability::{read_verified, verify_while_reading, FileSample};
 use keeper_paths::{WriteRefusal, WriteRoute, WriteScope};
-use keeper_sync::git::history;
-use keeper_sync::SyncProfile;
+
+use crate::drive::{DriveFolder, DriveHistory};
 
 use crate::sessions::exec::{self, ExecError};
 use crate::sessions::lock::ZoneLock;
@@ -109,7 +109,7 @@ const ROW_ATTEMPTS: usize = 3;
 /// Where a promotion out lands: the drive, its vault and who reads it.
 pub struct OutOf<'a> {
     /// The drive the session is in; a promotion never leaves it.
-    pub profile: &'a SyncProfile,
+    pub profile: DriveFolder,
     pub vault: &'a dyn VaultWriter,
     /// This device's pin of the drive's audience (R28 S-15) — `None` when
     /// it holds none — or why its pins could not be read: what the drive's
@@ -337,7 +337,7 @@ pub fn panel(
     let readme = read_readme(zone, session)?;
     let dir = keeper_paths::lexical_join(zone, session)
         .map_err(|_| VerbError::NoSuchSession(session.to_owned()))?;
-    let root = out.profile.local_path.as_path();
+    let root = out.profile.root();
     let mut facts = PanelFacts::default();
     let entries = exec::inventory(&dir, WORKSPACE_DIR, &mut facts.problems);
     workspace_facts(&mut facts, entries);
@@ -347,7 +347,7 @@ pub fn panel(
         .filter(|rel| rel.ends_with(".md"))
         .map(|rel| knowledge_file(zone, session, rel))
         .collect();
-    facts.files = row_files(zone, session, root, &readme, true);
+    facts.files = row_files(zone, session, root, &readme, Some(&*out.profile.history));
     if let Some(table) = promote::parse(&readme) {
         for note in &facts.knowledge {
             let Some((_, target, Some(_))) = promote::entry_of(&table, &note.path) else {
@@ -394,14 +394,14 @@ fn workspace_facts(facts: &mut PanelFacts, entries: std::collections::BTreeMap<S
 /// Every file the README `readme`'s rows name that is there, by the cell's
 /// spelling, with its fact or why it could not be read
 /// ([`PanelFacts::files`]) — when what it says last changed only where
-/// `dated`, the rest the same either way, so an archive binds a choice to
-/// a target exactly as the panel showed it.
+/// `dated` gives the drive's history, the rest the same either way, so an
+/// archive binds a choice to a target exactly as the panel showed it.
 fn row_files(
     zone: &Path,
     session: &str,
     root: &Path,
     readme: &str,
-    dated: bool,
+    dated: Option<&dyn DriveHistory>,
 ) -> std::collections::BTreeMap<String, Result<promote::FileFact, String>> {
     let mut files = std::collections::BTreeMap::new();
     let zone_in_drive = zone_in_drive(zone, root);
@@ -431,13 +431,9 @@ fn row_files(
             };
             let fact = match found {
                 Ok(None) => continue,
-                Ok(Some(path)) => file_fact(
-                    &cell,
-                    &path,
-                    root,
-                    in_drive.as_deref().filter(|_| dated),
-                    !in_session,
-                ),
+                Ok(Some(path)) => {
+                    file_fact(&cell, &path, dated.zip(in_drive.as_deref()), !in_session)
+                }
                 Err(why) => Err(why),
             };
             files.insert(cell, fact);
@@ -473,17 +469,17 @@ fn locate(root: &Path, rel: &str) -> Result<Option<PathBuf>, String> {
 }
 
 /// The panel's fact of the file `cell` at `path`: what it says, streamed,
-/// and when that last changed — for a synced file (`in_drive`, its path in
-/// the drive at `root`, outside `workspace/`) by its commits ([`History`]),
-/// else by its mtime. A file a person's review is written into
-/// (`reviewed_here`: a vault copy) is dated by its commits only: a tick
+/// and when that last changed — for a synced file (`dated`: the drive's
+/// history and the file's path in the drive, outside `workspace/`) by its
+/// history ([`History`]: git's commits or the manifest's revisions), else
+/// by its mtime. A file a person's review is written into
+/// (`reviewed_here`: a vault copy) is dated by its history only: a tick
 /// moves its mtime without changing what it says, so where its history
 /// does not tell, when it changed is not known.
 fn file_fact(
     cell: &str,
     path: &Path,
-    root: &Path,
-    in_drive: Option<&str>,
+    dated: Option<(&dyn DriveHistory, &str)>,
     reviewed_here: bool,
 ) -> Result<promote::FileFact, String> {
     let unread = |error: &dyn std::fmt::Display| format!("{cell} could not be read: {error}");
@@ -496,13 +492,14 @@ fn file_fact(
         .map_or(0, |sample| sample.mtime_ms());
     let file = std::fs::File::open(path).map_err(|error| unread(&error))?;
     let digest = promote::digest_of(cell, file).map_err(|error| unread(&error))?;
-    let synced = in_drive.filter(|_| !cell.starts_with(&format!("{WORKSPACE_DIR}/")));
-    let changed_ms = match synced.map(|in_drive| history_of(root, in_drive, cell, &digest)) {
-        Some(History::Changed(ms)) => Some(ms),
-        Some(History::Unknown) => None,
-        Some(History::Uncommitted) | None if reviewed_here => None,
-        Some(History::Uncommitted) | None => Some(mtime_ms),
-    };
+    let synced = dated.filter(|_| !cell.starts_with(&format!("{WORKSPACE_DIR}/")));
+    let changed_ms =
+        match synced.map(|(drive, in_drive)| history_of(drive, in_drive, cell, &digest)) {
+            Some(History::Changed(ms)) => Some(ms),
+            Some(History::Unknown) => None,
+            Some(History::Uncommitted) | None if reviewed_here => None,
+            Some(History::Uncommitted) | None => Some(mtime_ms),
+        };
     Ok(promote::FileFact { changed_ms, digest })
 }
 
@@ -537,16 +534,16 @@ enum History {
     Unknown,
 }
 
-/// [`History`] of the synced file `in_drive` of the repository at `root`,
-/// which says `digest` now, from at most [`HISTORY_DEPTH`] of its commits.
-fn history_of(root: &Path, in_drive: &str, cell: &str, digest: &str) -> History {
-    let Ok(revisions) = history::file_log(root, in_drive, HISTORY_DEPTH) else {
+/// [`History`] of the drive file `in_drive`, which says `digest` now, from
+/// at most [`HISTORY_DEPTH`] of its revisions.
+fn history_of(drive: &dyn DriveHistory, in_drive: &str, cell: &str, digest: &str) -> History {
+    let Ok(revisions) = drive.log(in_drive, HISTORY_DEPTH) else {
         return History::Uncommitted;
     };
     let mut changed = None;
     let mut bounded = false;
     for revision in &revisions {
-        let blob = match history::blob_at(root, &revision.id, in_drive) {
+        let blob = match drive.bytes(in_drive, revision) {
             Ok(Some(blob)) => blob,
             // Not there at that commit: the change is the one after it.
             Ok(None) => {
@@ -557,7 +554,7 @@ fn history_of(root: &Path, in_drive: &str, cell: &str, digest: &str) -> History 
         };
         match promote::digest_of(cell, blob.as_slice()) {
             Ok(held) if held == digest => {
-                changed = Some(revision.committed_secs.saturating_mul(1000));
+                changed = Some(revision.at_ms);
             }
             Ok(_) => {
                 bounded = true;
@@ -857,10 +854,10 @@ pub struct Reviewer<'a> {
 
 /// The scope a promotion out writes through: the drive's live vault, its
 /// sessions zone and its agents' homes fenced as every drive write is.
-fn scope<'p>(profile: &'p SyncProfile, subfolder: Option<&str>) -> WriteScope<'p> {
-    WriteScope::new(&profile.name, subfolder)
-        .with_sessions(profile.sessions.as_ref().map(|s| s.subfolder.as_str()))
-        .with_agents(profile.agents.as_ref().map(|a| a.subfolder.as_str()))
+fn scope<'p>(drive: &'p DriveFolder, subfolder: Option<&str>) -> WriteScope<'p> {
+    WriteScope::new(&drive.name, subfolder)
+        .with_sessions(drive.sessions.as_deref())
+        .with_agents(drive.agents.as_deref())
 }
 
 /// Refuse `target` (drive-relative) unless it lands on the disk where its
@@ -1068,7 +1065,7 @@ fn finish_pending(held: &ZoneLock, out: &OutOf) -> Result<(), VerbError> {
         .target
         .rsplit_once('/')
         .unwrap_or(("", pending.target.as_str()));
-    let scope = scope(out.profile, Some(&subfolder));
+    let scope = scope(&out.profile, Some(&subfolder));
     if let Err(refusal) = scope.fenced(&pending.target) {
         return refuse(refusal.to_string());
     }
@@ -1126,7 +1123,7 @@ fn publish(
     subfolder: &str,
     pending: &Pending,
 ) -> Result<(), VerbError> {
-    let root = out.profile.local_path.as_path();
+    let root = out.profile.root();
     let refuse = |why: String| {
         clear_pending(held.zone())?;
         Err(VerbError::Refused(format!(
@@ -1288,14 +1285,14 @@ pub fn promote_out(
             profile_name: out.profile.name.clone(),
         }));
     };
-    let scope = scope(out.profile, Some(&subfolder));
+    let scope = scope(&out.profile, Some(&subfolder));
     let (dir, name) = target.rsplit_once('/').unwrap_or(("", target));
     let created = scope.create(dir, name).map_err(refused)?;
     // `create` asks only the vault: a vault holding the agents or sessions
     // zone must not let a promotion write a skill, a home's memory or a
     // session's scratch, which change only through their own writers.
     scope.fenced(target).map_err(refused)?;
-    let root = out.profile.local_path.as_path();
+    let root = out.profile.root();
     lands_as_named(root, target)?;
     let directory = keeper_paths::lexical_join(root, dir)
         .map_err(|error| VerbError::Refused(error.to_string()))?;
@@ -1409,8 +1406,8 @@ pub fn review(
         })
         .ok_or_else(|| VerbError::Refused(NOT_PROMOTED.to_owned()))?;
     let subfolder = out.vault.subfolder(&out.profile.id);
-    let scope = scope(out.profile, subfolder.as_deref());
-    let root = out.profile.local_path.as_path();
+    let scope = scope(&out.profile, subfolder.as_deref());
+    let root = out.profile.root();
     let WriteRoute::Vault {
         path: vault_path, ..
     } = scope

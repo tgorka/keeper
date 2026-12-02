@@ -86,6 +86,34 @@ pub fn handle<R: Runtime>(
         return;
     }
 
+    // A keeper-files drive (119.4): resolved through `keeper-paths` in the
+    // drive's folder, fetched first when it is not here (the person opened
+    // it, D-2's explicit verb), then served with ranges. No sync engine.
+    if profile_id.starts_with(keeper_files_api::roles::DRIVE_ID_PREFIX) {
+        tauri::async_runtime::spawn(async move {
+            let response = tokio::task::spawn_blocking(move || {
+                let Some(held) = crate::files_drives::by_id(&profile_id) else {
+                    tracing::info!(profile = %profile_id, "keeper-file: no such drive here");
+                    return note_protocol::not_found();
+                };
+                match crate::files_drives::open(&held.domain) {
+                    Ok(files) => serve_drive_file(&files, &held, &rel, range),
+                    Err(error) => {
+                        tracing::info!(profile = %profile_id, %error, "keeper-file: drive not opened");
+                        note_protocol::not_found()
+                    }
+                }
+            })
+            .await
+            .unwrap_or_else(|error| {
+                tracing::debug!(%error, "keeper-file: read task failed");
+                note_protocol::not_found()
+            });
+            responder.respond(response);
+        });
+        return;
+    }
+
     // `State` borrows the app handle and cannot cross into the task, so the one
     // value only the app state can give is taken here.
     let platform = {
@@ -231,6 +259,42 @@ fn serve(
         return note_protocol::not_found();
     };
     note_protocol::read_response(&path, mimetype, range)
+}
+
+/// One request for a `keeper-files` drive's file: the path joined in the
+/// drive's folder through `keeper-paths`, fetched first when it is not here
+/// (once: every later range request reads the fetched file), then served
+/// with ranges. Every refusal is the one 404.
+pub(crate) fn serve_drive_file(
+    files: &keeper_files::Files,
+    held: &crate::files_drives::HeldDrive,
+    rel: &str,
+    range: Option<String>,
+) -> Response<Vec<u8>> {
+    let Some(mimetype) = note_protocol::mime_for(rel) else {
+        return note_protocol::not_found();
+    };
+    let joined = match keeper_paths::lexical_join(&held.folder, rel) {
+        Ok(joined) => joined,
+        Err(refusal) => {
+            tracing::info!(drive = %held.drive, %refusal, "keeper-file: refused");
+            return note_protocol::not_found();
+        }
+    };
+    if !joined.is_file() {
+        if let Err(error) = files.fetch_for_job(&held.drive, &[rel.to_owned()]) {
+            tracing::info!(drive = %held.drive, %error, "keeper-file: not fetched, nothing served");
+            return note_protocol::not_found();
+        }
+    }
+    match keeper_paths::resolve(&held.folder, rel) {
+        Ok(Some(path)) if path.is_file() => note_protocol::read_response(&path, mimetype, range),
+        Ok(_) => note_protocol::not_found(),
+        Err(refusal) => {
+            tracing::info!(drive = %held.drive, %refusal, "keeper-file: refused");
+            note_protocol::not_found()
+        }
+    }
 }
 
 #[cfg(test)]

@@ -1871,6 +1871,7 @@ impl Files {
                             if self.take_remote_delete(folder, &generation, &seen, rules)? {
                                 held.push((seen.drive.clone(), seen.path.clone()));
                             }
+                            self.tap(&seen.drive, &seen.path);
                         }
                     }
                     continue;
@@ -1929,6 +1930,8 @@ impl Files {
                             continue;
                         }
                         self.moved_seen(&moved, &dest_generation)?;
+                        self.tap(&seen.drive, &seen.path);
+                        self.tap(&moved.drive, &moved.path);
                         if let Some(parent) = old.parent() {
                             prune(folder, parent);
                         }
