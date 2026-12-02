@@ -445,7 +445,9 @@ mod tests {
         // A role moved within its own folder is no overlap with itself.
         roles.set(NOTES, "10-notes/vault").expect("moved");
         // `/` alone is absolute, never a spelling of the drive's root.
-        DriveRoles::default().set(NOTES, "/").expect_err("lone slash");
+        DriveRoles::default()
+            .set(NOTES, "/")
+            .expect_err("lone slash");
         DriveRoles::default().set(NOTES, "").expect("the root");
 
         // A restored set keeps what is admitted and names what is not.
