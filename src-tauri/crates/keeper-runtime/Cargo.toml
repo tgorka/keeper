@@ -15,6 +15,8 @@ workspace = true
 [dependencies]
 keeper-app-api = { path = "../keeper-app-api" }
 keeper-runtime-api = { path = "../keeper-runtime-api", features = ["runtime"] }
+# A wire stream under the dispatcher's step 10 (story 123.8).
+futures-core = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }

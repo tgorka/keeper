@@ -22,6 +22,11 @@ pub type Reply = Result<Value, OpError>;
 /// A handler of class `W`, over the already-checked JSON input.
 pub type HandlerFn<W> =
     Arc<dyn Fn(CallContext<W>, Value) -> BoxFuture<'static, Reply> + Send + Sync>;
+/// A `read` stream's handler (story 123.8, SR-10): its events, in order.
+/// The stream ends when the handler's stream does, or when the caller drops
+/// it; an `Err` item ends it with that answer.
+pub type StreamFn =
+    Arc<dyn Fn(CallContext<Read>, Value) -> BoxStream<'static, Reply> + Send + Sync>;
 
 /// One handler, tagged with the class whose witness it is given.
 #[derive(Clone)]
@@ -30,18 +35,40 @@ pub enum Handler {
     Write(HandlerFn<Write>),
     Decide(HandlerFn<Decide>),
     Secret(HandlerFn<Secret>),
+    /// A `Kind::Stream` operation: always of class `read`.
+    Stream(StreamFn),
 }
 
 impl Handler {
     #[must_use]
     pub fn effect(&self) -> Effect {
         match self {
-            Self::Read(_) => Effect::Read,
+            Self::Read(_) | Self::Stream(_) => Effect::Read,
             Self::Write(_) => Effect::Write,
             Self::Decide(_) => Effect::Decide,
             Self::Secret(_) => Effect::Secret,
         }
     }
+}
+
+/// A stream of one item: a stream handler's refused input.
+struct Once(Option<Reply>);
+
+impl futures_core::Stream for Once {
+    type Item = Reply;
+
+    fn poll_next(
+        mut self: Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Reply>> {
+        std::task::Poll::Ready(self.0.take())
+    }
+}
+
+/// A stream that answers `error` once and ends.
+#[must_use]
+pub fn stream_error(error: OpError) -> BoxStream<'static, Reply> {
+    Box::pin(Once(Some(Err(error))))
 }
 
 /// A module another one needs.
@@ -189,6 +216,20 @@ impl Bindings {
         Fut: Future<Output = Result<O, OpError>> + Send + 'static,
     {
         self.bind(id, Handler::Secret(typed(f)));
+    }
+
+    /// Bind a `read` stream's handler; its input is decoded as `I` first,
+    /// and an input that does not decode is the stream's one answer.
+    pub fn stream<I, F>(&mut self, id: &'static str, f: F)
+    where
+        I: DeserializeOwned + Send + 'static,
+        F: Fn(CallContext<Read>, I) -> BoxStream<'static, Reply> + Send + Sync + 'static,
+    {
+        let handler: StreamFn = Arc::new(move |context, input| match decode::<I>(input) {
+            Err(error) => stream_error(error),
+            Ok(input) => f(context, input),
+        });
+        self.bind(id, Handler::Stream(handler));
     }
 
     #[must_use]

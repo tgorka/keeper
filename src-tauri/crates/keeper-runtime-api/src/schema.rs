@@ -139,6 +139,7 @@ pub fn snapshot_entry(spec: &OperationSpec, digest: &dyn Fn(&str) -> String) -> 
         "scope": match spec.scope {
             Scope::App => json!("app"),
             Scope::Domain(pointer) => json!({ "domain": pointer }),
+            Scope::Vault(pointer) => json!({ "vault": pointer }),
         },
         "proposal": match spec.proposal {
             ProposalForm::Itself => json!("itself"),

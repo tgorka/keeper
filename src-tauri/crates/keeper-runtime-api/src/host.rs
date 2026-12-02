@@ -133,4 +133,10 @@ pub trait WireHost: Send + Sync {
     /// Record a proposal the wire made, or turn its answer into the wire's
     /// refusal (A-21 c).
     fn proposed(&self, made: &ProposalMade<'_>) -> Result<(), OpError>;
+    /// The notes vaults a wire caller reaches now (`Scope::Vault`, story
+    /// 123.8, DR-13): the ones the person ticked (`wire.vaults`) that this
+    /// device holds, by id. A host that holds no vault reaches none.
+    fn vaults(&self) -> Vec<String> {
+        Vec::new()
+    }
 }

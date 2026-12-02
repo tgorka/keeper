@@ -6,7 +6,7 @@ use std::future::Future;
 use std::pin::Pin;
 
 use keeper_runtime::WireDispatcher;
-use keeper_runtime_api::{Door, ErrorCode, Kind, OpError, Reply};
+use keeper_runtime_api::{Door, Kind, Reply};
 use keeper_wire_api::{Detail, OperationEntry, OperationPage};
 use serde_json::Value;
 
@@ -66,10 +66,8 @@ impl Dispatch for WireDispatcher {
         Box::pin(async move { dispatcher.call(door, &call_id, &operation, input).await })
     }
 
-    fn watch(&self, _door: Door, operation: &str, _input: Value) -> Stream {
-        // The runtime has no stream handler yet: no stream is reachable.
-        let error = OpError::new(ErrorCode::NotFound, "unknown_operation", operation);
-        Box::pin(Once(Some(Err(error))))
+    fn watch(&self, door: Door, operation: &str, input: Value) -> Stream {
+        WireDispatcher::watch(self, door, operation, input)
     }
 
     fn describe(&self, door: Door, detail: Detail) -> Vec<OperationEntry> {
@@ -93,19 +91,5 @@ impl Dispatch for WireDispatcher {
                 }),
             })
             .collect()
-    }
-}
-
-/// A stream of one item.
-struct Once(Option<Reply>);
-
-impl futures_core::Stream for Once {
-    type Item = Reply;
-
-    fn poll_next(
-        mut self: Pin<&mut Self>,
-        _cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Option<Reply>> {
-        std::task::Poll::Ready(self.0.take())
     }
 }

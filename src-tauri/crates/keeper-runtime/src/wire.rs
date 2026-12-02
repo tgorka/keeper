@@ -12,7 +12,9 @@
 //!    an input its `wire_refuse` refuses — both checked before the write
 //!    mode, so they are refused the same way in every mode (123.4-AC4);
 //! 6. the domain at the entry's pointer must be in the visible set (listed ∩
-//!    held ∩ eligible now): anything else is `NOT_FOUND`, identical bytes;
+//!    held ∩ eligible now), and a vault (`Scope::Vault`, 123.8) must be one
+//!    the host reaches (ticked ∩ held): anything else is `NOT_FOUND`,
+//!    identical bytes;
 //! 7. the entry's `wire_gate`; `to_proposal` and `wire_fix` where the call
 //!    is a proposal;
 //! 8. the open-proposal caps and the burst limit, on the host's clock: the
@@ -21,7 +23,9 @@
 //!    the same check; a proposal's slot becomes the host's record under that
 //!    lock, or is released when the call is refused or fails;
 //! 9. the idempotency table of commands, then the handler;
-//! 10. (streams: no stream handler exists in the runtime yet);
+//! 10. a stream ([`WireDispatcher::watch`]) is reached again at each of its
+//!     events and every [`STREAM_RECHECK_MS`]: once its domain or vault left
+//!     the reach it ends `NOT_FOUND` (123.8);
 //! 11. one log line: operation, class, door, outcome code.
 //!
 //! No handler enforces authority: every rule a wire caller cannot escape is
@@ -33,9 +37,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use keeper_app_api::{DomainVm, DomainsVm};
 use keeper_runtime_api::{
-    runtime_only, Caller, DomainRef, Door, EdgeFacts, Effect, ErrorCode, Facts, Fixed, Gate,
-    Handler, Kind, Listener, OpError, OpenProposals, OperationSpec, ProposalForm, ProposalMade,
-    Reply, Scope, WireHost, WirePolicy, WriteMode,
+    runtime_only, stream_error, BoxStream, Caller, DomainRef, Door, EdgeFacts, Effect, ErrorCode,
+    Facts, Fixed, Gate, Handler, Kind, Listener, OpError, OpenProposals, OperationSpec,
+    ProposalForm, ProposalMade, Reply, Scope, WireHost, WirePolicy, WriteMode,
 };
 use serde_json::Value;
 use tokio::sync::watch;
@@ -54,6 +58,8 @@ pub const BURST_WINDOW_MS: u64 = 60_000;
 pub const IDEMPOTENCY_ENTRIES: usize = 1_000;
 /// … for at most this long (MA/AD-3 *Idempotency*).
 pub const IDEMPOTENCY_MS: u64 = 10 * 60_000;
+/// How often an open stream is reached again with no event (step 10).
+pub const STREAM_RECHECK_MS: u64 = 250;
 
 /// The reasons a wire caller is refused; keeper-wire-api's fixed sentences
 /// are keyed by them.
@@ -105,6 +111,16 @@ pub fn parse_policy(listener: Listener, domains: Option<&str>, writes: Option<&s
         domains,
         writes,
     }
+}
+
+/// Parse `wire.vaults` (story 123.8): the ticked vault ids, a JSON list of
+/// strings. A value that does not parse ticks none, never a guess.
+#[must_use]
+pub fn parse_vaults(raw: Option<&str>) -> Vec<String> {
+    raw.map(str::trim)
+        .filter(|raw| !raw.is_empty())
+        .and_then(|raw| serde_json::from_str::<Vec<String>>(raw).ok())
+        .unwrap_or_default()
 }
 
 /// A host with nothing held, nothing listed and every write refused, on a
@@ -359,7 +375,8 @@ impl WireDispatcher {
         (matches!(spec.effect, Effect::Read | Effect::Write)
             && matches!(
                 (&entry.handler, spec.effect),
-                (Handler::Read(_), Effect::Read) | (Handler::Write(_), Effect::Write)
+                (Handler::Read(_) | Handler::Stream(_), Effect::Read)
+                    | (Handler::Write(_), Effect::Write)
             ))
         .then_some(spec)
     }
@@ -476,16 +493,7 @@ impl WireDispatcher {
             return Err(OpError::invalid_argument("", "the input is not an object"));
         }
         // 6. The reach.
-        let domain = match spec.scope {
-            Scope::App => None,
-            Scope::Domain(pointer) => {
-                let domain = domain_at(&input, pointer)?;
-                if !self.visible(&policy, &domain) {
-                    return Err(not_found(reason::UNKNOWN_DOMAIN));
-                }
-                Some(domain)
-            }
-        };
+        let domain = self.reach(&policy, spec, &input)?;
         // 7. The gate.
         let mut gated = false;
         if let Some(gate) = spec.wire_gate {
@@ -722,7 +730,7 @@ impl WireDispatcher {
             Handler::Write(handler) => {
                 handler(runtime_only::context(caller, runtime_only::write()), input).await
             }
-            Handler::Decide(_) | Handler::Secret(_) => {
+            Handler::Decide(_) | Handler::Secret(_) | Handler::Stream(_) => {
                 return Err(not_found(reason::UNKNOWN_OPERATION));
             }
         };
@@ -769,6 +777,146 @@ impl WireDispatcher {
             })
             .collect();
         serde_json::to_value(DomainsVm { domains }).unwrap_or(Value::Null)
+    }
+
+    /// Step 6: the domain an operation names, after its reach is checked
+    /// (`None` for an app or a vault operation).
+    fn reach(
+        &self,
+        policy: &WirePolicy,
+        spec: &OperationSpec,
+        input: &Value,
+    ) -> Result<Option<DomainRef>, OpError> {
+        match spec.scope {
+            Scope::App => Ok(None),
+            Scope::Domain(pointer) => {
+                let domain = domain_at(input, pointer)?;
+                if !self.visible(policy, &domain) {
+                    return Err(not_found(reason::UNKNOWN_DOMAIN));
+                }
+                Ok(Some(domain))
+            }
+            Scope::Vault(pointer) => {
+                let vault = input
+                    .pointer(pointer)
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| OpError::invalid_argument(pointer, "a vault id is required"))?;
+                if !self.host.vaults().iter().any(|v| v == vault) {
+                    return Err(not_found(reason::UNKNOWN_DOMAIN));
+                }
+                Ok(None)
+            }
+        }
+    }
+
+    /// Follow stream `id` for a wire caller through `door` (steps 1, 2, 5,
+    /// 6, then 10 for as long as it runs). Every refusal is the stream's one
+    /// answer.
+    pub fn watch(&self, door: Door, id: &str, input: Value) -> BoxStream<'static, Reply> {
+        let policy = self.host.policy();
+        let spec = match self.reachable(id) {
+            Some(spec) if spec.kind == Kind::Stream => spec,
+            _ => return stream_error(not_found(reason::UNKNOWN_OPERATION)),
+        };
+        if let Some(pointer) = spec.wire_forbid.iter().find(|p| input.pointer(p).is_some()) {
+            return stream_error(OpError::invalid_argument(
+                *pointer,
+                "set by keeper, never by a caller",
+            ));
+        }
+        if !input.is_object() {
+            return stream_error(OpError::invalid_argument("", "the input is not an object"));
+        }
+        if let Err(error) = self.reach(&policy, spec, &input) {
+            return stream_error(error);
+        }
+        let Some(Handler::Stream(handler)) = self
+            .runtime
+            .inner
+            .operations
+            .get(spec.id)
+            .map(|entry| &entry.handler)
+        else {
+            return stream_error(not_found(reason::UNKNOWN_OPERATION));
+        };
+        self.runtime
+            .inner
+            .handler_calls
+            .fetch_add(1, Ordering::Relaxed);
+        tracing::info!(
+            target: "keeper::wire",
+            operation = id,
+            class = "read",
+            door = ?door,
+            outcome = "OK",
+            "wire stream"
+        );
+        let inner = handler(
+            runtime_only::context(Caller::Wire { door }, runtime_only::read()),
+            input.clone(),
+        );
+        let mut check = tokio::time::interval(std::time::Duration::from_millis(STREAM_RECHECK_MS));
+        check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        Box::pin(Reached {
+            dispatcher: self.clone(),
+            spec,
+            input,
+            inner,
+            check,
+            ended: false,
+        })
+    }
+
+    /// Step 10: whether a stream's domain or vault is still reached.
+    fn still_reached(&self, spec: &OperationSpec, input: &Value) -> bool {
+        self.reach(&self.host.policy(), spec, input).is_ok()
+    }
+}
+
+/// A wire stream under step 10.
+struct Reached {
+    dispatcher: WireDispatcher,
+    spec: &'static OperationSpec,
+    input: Value,
+    inner: BoxStream<'static, Reply>,
+    check: tokio::time::Interval,
+    ended: bool,
+}
+
+impl futures_core::Stream for Reached {
+    type Item = Reply;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Reply>> {
+        use std::task::Poll;
+        let this = &mut *self;
+        if this.ended {
+            return Poll::Ready(None);
+        }
+        let left = Poll::Ready(Some(Err(not_found(reason::UNKNOWN_DOMAIN))));
+        while this.check.poll_tick(cx).is_ready() {
+            if !this.dispatcher.still_reached(this.spec, &this.input) {
+                this.ended = true;
+                return left;
+            }
+        }
+        match this.inner.as_mut().poll_next(cx) {
+            Poll::Ready(Some(item)) => {
+                if !this.dispatcher.still_reached(this.spec, &this.input) {
+                    this.ended = true;
+                    return left;
+                }
+                this.ended = item.is_err();
+                Poll::Ready(Some(item))
+            }
+            Poll::Ready(None) => {
+                this.ended = true;
+                Poll::Ready(None)
+            }
+            Poll::Pending => Poll::Pending,
+        }
     }
 }
 

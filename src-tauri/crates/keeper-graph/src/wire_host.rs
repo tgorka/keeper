@@ -303,6 +303,7 @@ pub struct GraphWireHost {
     listable: ListingRule,
     data_dir: PathBuf,
     clock: Arc<dyn Fn() -> u64 + Send + Sync>,
+    vaults: Box<dyn Fn() -> Vec<String> + Send + Sync>,
 }
 
 impl GraphWireHost {
@@ -323,7 +324,17 @@ impl GraphWireHost {
             listable: Box::new(listable),
             data_dir,
             clock,
+            vaults: Box::new(Vec::new),
         }
+    }
+
+    /// The same host, reaching the notes vaults `vaults` answers at each call
+    /// (`Scope::Vault`, story 123.8): the ones the person ticked that this
+    /// device holds.
+    #[must_use]
+    pub fn with_vaults(mut self, vaults: impl Fn() -> Vec<String> + Send + Sync + 'static) -> Self {
+        self.vaults = Box::new(vaults);
+        self
     }
 
     /// Where the device-local record of wire-made proposals lives.
@@ -406,6 +417,10 @@ impl WireHost for GraphWireHost {
 
     fn now_ms(&self) -> u64 {
         (self.clock)()
+    }
+
+    fn vaults(&self) -> Vec<String> {
+        (self.vaults)()
     }
 
     fn open_proposals(&self, now_ms: u64) -> OpenProposals {
