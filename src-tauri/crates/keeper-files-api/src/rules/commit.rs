@@ -256,6 +256,7 @@ pub(crate) fn commit(
         }
     };
 
+    let released = matches!(basis, ApprovalBasis::Release { .. });
     let event = Event {
         id: server.event_id.clone(),
         domain: m.domain.clone(),
@@ -268,9 +269,21 @@ pub(crate) fn commit(
         client_id: server.client_id.clone(),
         origin_class: caller.origin_class(),
         origin_actor: meta.origin_actor.clone(),
-        origin_chain: meta.origin_chain.clone(),
-        context_id: request.context_id.clone(),
-        approval_id: None,
+        origin_chain: if released {
+            None
+        } else {
+            meta.origin_chain.clone()
+        },
+        // A release's event names no approval, chain or context (V-2).
+        context_id: if released {
+            None
+        } else {
+            request.context_id.clone()
+        },
+        approval_id: match &basis {
+            ApprovalBasis::Approval { approval_id } => Some(approval_id.clone()),
+            _ => None,
+        },
         approval_basis: basis,
         proposal_id: meta.proposal_id.clone(),
         change_set_id,

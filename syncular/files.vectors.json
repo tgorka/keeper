@@ -8944,14 +8944,143 @@
             "client_id": "c1"
           },
           "expect": {
+            "outcome": "rejected",
+            "code": "approval_required"
+          }
+        }
+      ]
+    },
+    {
+      "id": "roots-agent-ask-mode-reversal",
+      "fixture": "m-roots",
+      "steps": [
+        {
+          "caller": {
+            "kind": "agent",
+            "actor_id": "agent-1",
+            "grant": {
+              "grant_id": "g1",
+              "grant_revision": "1"
+            },
+            "files": [
+              {
+                "roots": ["01K0000000000000000000C014"],
+                "classes": ["write", "reverse_own"],
+                "mode": "apply"
+              }
+            ],
+            "verified_uploads": [
+              "sha256:c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1",
+              "sha256:c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2"
+            ]
+          },
+          "descriptor": "files.put",
+          "params": {
+            "version": 1,
+            "request_id": "01K0000000000000000000C121",
+            "context_id": "01K0000000000000000000C050",
+            "payload": {
+              "operation": {
+                "op": "replace",
+                "id": "01K0000000000000000000C017",
+                "expected_revision": "1",
+                "content_id": "sha256:c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2",
+                "size": 5
+              }
+            }
+          },
+          "server": {
+            "event_id": "01K0000000000000000000C221",
+            "recorded_at_ms": 1795478400000,
+            "client_id": "c1"
+          },
+          "expect": {
+            "outcome": "accepted"
+          }
+        },
+        {
+          "caller": {
+            "kind": "agent",
+            "actor_id": "agent-1",
+            "grant": {
+              "grant_id": "g1",
+              "grant_revision": "1"
+            },
+            "files": [
+              {
+                "roots": ["01K0000000000000000000C014"],
+                "classes": ["write", "reverse_own"],
+                "mode": "ask"
+              }
+            ],
+            "verified_uploads": [
+              "sha256:c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1",
+              "sha256:c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2"
+            ]
+          },
+          "descriptor": "files.reverse",
+          "params": {
+            "version": 1,
+            "request_id": "01K0000000000000000000C122",
+            "context_id": "01K0000000000000000000C050",
+            "payload": {
+              "event_id": "01K0000000000000000000C221"
+            }
+          },
+          "server": {
+            "event_id": "01K0000000000000000000C222",
+            "recorded_at_ms": 1795478400000,
+            "client_id": "c1",
+            "review_id": "01K0000000000000000000C253"
+          },
+          "expect": {
+            "outcome": "rejected",
+            "code": "approval_required"
+          }
+        },
+        {
+          "caller": {
+            "kind": "agent",
+            "actor_id": "agent-1",
+            "grant": {
+              "grant_id": "g1",
+              "grant_revision": "1"
+            },
+            "files": [
+              {
+                "roots": ["01K0000000000000000000C014"],
+                "classes": ["write", "reverse_own"],
+                "mode": "ask"
+              }
+            ],
+            "verified_uploads": [
+              "sha256:c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1",
+              "sha256:c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2"
+            ]
+          },
+          "descriptor": "files.reverse",
+          "params": {
+            "version": 1,
+            "request_id": "01K0000000000000000000C123",
+            "context_id": "01K0000000000000000000C050",
+            "payload": {
+              "event_id": "01K0000000000000000000C221"
+            },
+            "approval_id": "scratcha/01K0000000000000000000C398"
+          },
+          "server": {
+            "event_id": "01K0000000000000000000C223",
+            "recorded_at_ms": 1795478400000,
+            "client_id": "c1",
+            "review_id": "01K0000000000000000000C254"
+          },
+          "expect": {
             "outcome": "accepted",
             "event": {
               "origin_class": "agent",
               "approval_basis": {
-                "basis": "grant",
-                "grant_id": "g1",
-                "grant_revision": "1",
-                "mode": "ask"
+                "basis": "approval",
+                "approval_id": "scratcha/01K0000000000000000000C398"
               }
             }
           }
@@ -11040,6 +11169,502 @@
           },
           "server": {
             "event_id": "01K0000000000000000000W016",
+            "recorded_at_ms": 1795478400000,
+            "client_id": "c1"
+          },
+          "expect": {
+            "outcome": "rejected",
+            "code": "invalid_change"
+          }
+        }
+      ]
+    },
+    {
+      "id": "agent-approval-ask-accepted",
+      "fixture": "m-roots",
+      "steps": [
+        {
+          "caller": {
+            "kind": "agent",
+            "actor_id": "agent-1",
+            "grant": {
+              "grant_id": "g1",
+              "grant_revision": "1"
+            },
+            "files": [
+              {
+                "roots": ["01K0000000000000000000C012"],
+                "classes": ["write"],
+                "mode": "propose"
+              },
+              {
+                "roots": ["01K0000000000000000000C014"],
+                "classes": ["write"],
+                "mode": "ask"
+              }
+            ],
+            "verified_uploads": [
+              "sha256:c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1",
+              "sha256:c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2"
+            ]
+          },
+          "descriptor": "files.put",
+          "params": {
+            "version": 1,
+            "request_id": "01K0000000000000000000C311",
+            "context_id": "01K0000000000000000000C050",
+            "payload": {
+              "operation": {
+                "op": "replace",
+                "id": "01K0000000000000000000C017",
+                "expected_revision": "1",
+                "content_id": "sha256:c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2",
+                "size": 5
+              }
+            },
+            "approval_id": "scratcha/01K0000000000000000000C399"
+          },
+          "server": {
+            "event_id": "01K0000000000000000000C312",
+            "recorded_at_ms": 1795478400000,
+            "client_id": "c1"
+          },
+          "expect": {
+            "outcome": "accepted",
+            "event": {
+              "origin_class": "agent",
+              "approval_id": "scratcha/01K0000000000000000000C399",
+              "context_id": "01K0000000000000000000C050",
+              "approval_basis": {
+                "basis": "approval",
+                "approval_id": "scratcha/01K0000000000000000000C399"
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "agent-approval-apply-accepted",
+      "fixture": "m-roots",
+      "steps": [
+        {
+          "caller": {
+            "kind": "agent",
+            "actor_id": "agent-1",
+            "grant": {
+              "grant_id": "g1",
+              "grant_revision": "1"
+            },
+            "files": [
+              {
+                "roots": ["01K0000000000000000000C012"],
+                "classes": ["write"],
+                "mode": "propose"
+              },
+              {
+                "roots": ["01K0000000000000000000C014"],
+                "classes": ["write"],
+                "mode": "apply"
+              }
+            ],
+            "verified_uploads": [
+              "sha256:c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1",
+              "sha256:c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2"
+            ]
+          },
+          "descriptor": "files.put",
+          "params": {
+            "version": 1,
+            "request_id": "01K0000000000000000000C321",
+            "context_id": "01K0000000000000000000C050",
+            "payload": {
+              "operation": {
+                "op": "replace",
+                "id": "01K0000000000000000000C017",
+                "expected_revision": "1",
+                "content_id": "sha256:c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2",
+                "size": 5
+              }
+            },
+            "approval_id": "scratcha/01K0000000000000000000C399"
+          },
+          "server": {
+            "event_id": "01K0000000000000000000C322",
+            "recorded_at_ms": 1795478400000,
+            "client_id": "c1"
+          },
+          "expect": {
+            "outcome": "accepted",
+            "event": {
+              "approval_id": "scratcha/01K0000000000000000000C399",
+              "approval_basis": {
+                "basis": "approval",
+                "approval_id": "scratcha/01K0000000000000000000C399"
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "agent-approval-propose-required",
+      "fixture": "m-roots",
+      "steps": [
+        {
+          "caller": {
+            "kind": "agent",
+            "actor_id": "agent-1",
+            "grant": {
+              "grant_id": "g1",
+              "grant_revision": "1"
+            },
+            "files": [
+              {
+                "roots": ["01K0000000000000000000C012"],
+                "classes": ["write"],
+                "mode": "propose"
+              },
+              {
+                "roots": ["01K0000000000000000000C014"],
+                "classes": ["write"],
+                "mode": "propose"
+              }
+            ],
+            "verified_uploads": [
+              "sha256:c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1",
+              "sha256:c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2"
+            ]
+          },
+          "descriptor": "files.put",
+          "params": {
+            "version": 1,
+            "request_id": "01K0000000000000000000C331",
+            "context_id": "01K0000000000000000000C050",
+            "payload": {
+              "operation": {
+                "op": "replace",
+                "id": "01K0000000000000000000C017",
+                "expected_revision": "1",
+                "content_id": "sha256:c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2",
+                "size": 5
+              }
+            },
+            "approval_id": "scratcha/01K0000000000000000000C399"
+          },
+          "server": {
+            "event_id": "01K0000000000000000000C332",
+            "recorded_at_ms": 1795478400000,
+            "client_id": "c1"
+          },
+          "expect": {
+            "outcome": "rejected",
+            "code": "propose_required"
+          }
+        }
+      ]
+    },
+    {
+      "id": "agent-approval-unqualified",
+      "fixture": "m-roots",
+      "steps": [
+        {
+          "caller": {
+            "kind": "agent",
+            "actor_id": "agent-1",
+            "grant": {
+              "grant_id": "g1",
+              "grant_revision": "1"
+            },
+            "files": [
+              {
+                "roots": ["01K0000000000000000000C012"],
+                "classes": ["write"],
+                "mode": "propose"
+              },
+              {
+                "roots": ["01K0000000000000000000C014"],
+                "classes": ["write"],
+                "mode": "ask"
+              }
+            ],
+            "verified_uploads": [
+              "sha256:c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1",
+              "sha256:c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2"
+            ]
+          },
+          "descriptor": "files.put",
+          "params": {
+            "version": 1,
+            "request_id": "01K0000000000000000000C341",
+            "context_id": "01K0000000000000000000C050",
+            "payload": {
+              "operation": {
+                "op": "replace",
+                "id": "01K0000000000000000000C017",
+                "expected_revision": "1",
+                "content_id": "sha256:c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2",
+                "size": 5
+              }
+            },
+            "approval_id": "01K0000000000000000000C399"
+          },
+          "server": {
+            "event_id": "01K0000000000000000000C342",
+            "recorded_at_ms": 1795478400000,
+            "client_id": "c1"
+          },
+          "expect": {
+            "outcome": "rejected",
+            "code": "invalid_change"
+          }
+        }
+      ]
+    },
+    {
+      "id": "agent-approval-bad-origin",
+      "fixture": "m-roots",
+      "steps": [
+        {
+          "caller": {
+            "kind": "agent",
+            "actor_id": "agent-1",
+            "grant": {
+              "grant_id": "g1",
+              "grant_revision": "1"
+            },
+            "files": [
+              {
+                "roots": ["01K0000000000000000000C012"],
+                "classes": ["write"],
+                "mode": "propose"
+              },
+              {
+                "roots": ["01K0000000000000000000C014"],
+                "classes": ["write"],
+                "mode": "ask"
+              }
+            ],
+            "verified_uploads": [
+              "sha256:c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1",
+              "sha256:c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2"
+            ]
+          },
+          "descriptor": "files.put",
+          "params": {
+            "version": 1,
+            "request_id": "01K0000000000000000000C351",
+            "context_id": "01K0000000000000000000C050",
+            "payload": {
+              "operation": {
+                "op": "replace",
+                "id": "01K0000000000000000000C017",
+                "expected_revision": "1",
+                "content_id": "sha256:c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2",
+                "size": 5
+              }
+            },
+            "approval_id": "Scratch-A/01K0000000000000000000C399"
+          },
+          "server": {
+            "event_id": "01K0000000000000000000C352",
+            "recorded_at_ms": 1795478400000,
+            "client_id": "c1"
+          },
+          "expect": {
+            "outcome": "rejected",
+            "code": "invalid_change"
+          }
+        }
+      ]
+    },
+    {
+      "id": "agent-approval-tool-reserved",
+      "fixture": "m-roots",
+      "steps": [
+        {
+          "caller": {
+            "kind": "tool",
+            "actor_id": "tool-1",
+            "grant": {
+              "grant_id": "g1",
+              "grant_revision": "1"
+            },
+            "files": [
+              {
+                "roots": ["01K0000000000000000000C012"],
+                "classes": ["write"],
+                "mode": "propose"
+              },
+              {
+                "roots": ["01K0000000000000000000C014"],
+                "classes": ["write"],
+                "mode": "ask"
+              }
+            ],
+            "verified_uploads": [
+              "sha256:c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1",
+              "sha256:c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2"
+            ]
+          },
+          "descriptor": "files.put",
+          "params": {
+            "version": 1,
+            "request_id": "01K0000000000000000000C361",
+            "context_id": null,
+            "payload": {
+              "operation": {
+                "op": "replace",
+                "id": "01K0000000000000000000C017",
+                "expected_revision": "1",
+                "content_id": "sha256:c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2",
+                "size": 5
+              }
+            },
+            "approval_id": "scratcha/01K0000000000000000000C399"
+          },
+          "server": {
+            "event_id": "01K0000000000000000000C362",
+            "recorded_at_ms": 1795478400000,
+            "client_id": "c1"
+          },
+          "expect": {
+            "outcome": "rejected",
+            "code": "reserved_field"
+          }
+        }
+      ]
+    },
+    {
+      "id": "release-accepted",
+      "fixture": "m-roots",
+      "steps": [
+        {
+          "caller": {
+            "kind": "agent",
+            "actor_id": "agent-1",
+            "grant": {
+              "grant_id": "g1",
+              "grant_revision": "1"
+            },
+            "files": [
+              {
+                "roots": ["01K0000000000000000000C012"],
+                "classes": ["write"],
+                "mode": "propose"
+              },
+              {
+                "roots": ["01K0000000000000000000C014"],
+                "classes": ["write"],
+                "mode": "ask"
+              }
+            ],
+            "verified_uploads": [
+              "sha256:c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1",
+              "sha256:c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2"
+            ]
+          },
+          "descriptor": "files.put",
+          "params": {
+            "version": 1,
+            "request_id": "01K0000000000000000000C371",
+            "context_id": "01K0000000000000000000C050",
+            "payload": {
+              "operation": {
+                "op": "replace",
+                "id": "01K0000000000000000000C017",
+                "expected_revision": "1",
+                "content_id": "sha256:c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2",
+                "size": 5
+              }
+            },
+            "approval_id": "scratcha/01K0000000000000000000C399"
+          },
+          "server": {
+            "event_id": "01K0000000000000000000C372",
+            "recorded_at_ms": 1795478400000,
+            "client_id": "c1",
+            "release": {
+              "release_id": "01K0000000000000000000C398",
+              "released_by_actor": "p-owner",
+              "released_by_client": "kalypso"
+            }
+          },
+          "expect": {
+            "outcome": "accepted",
+            "event": {
+              "origin_class": "agent",
+              "approval_id": null,
+              "context_id": null,
+              "origin_chain": null,
+              "approval_basis": {
+                "basis": "release",
+                "release_id": "01K0000000000000000000C398",
+                "released_by_actor": "p-owner",
+                "released_by_client": "kalypso"
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "agent-approval-on-propose",
+      "fixture": "m-roots",
+      "steps": [
+        {
+          "caller": {
+            "kind": "agent",
+            "actor_id": "agent-1",
+            "grant": {
+              "grant_id": "g1",
+              "grant_revision": "1"
+            },
+            "files": [
+              {
+                "roots": ["01K0000000000000000000C012"],
+                "classes": ["write"],
+                "mode": "propose"
+              },
+              {
+                "roots": ["01K0000000000000000000C014"],
+                "classes": ["write"],
+                "mode": "ask"
+              }
+            ],
+            "verified_uploads": [
+              "sha256:c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1",
+              "sha256:c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2"
+            ]
+          },
+          "descriptor": "files.propose",
+          "params": {
+            "version": 1,
+            "request_id": "01K0000000000000000000C381",
+            "context_id": "01K0000000000000000000C050",
+            "payload": {
+              "proposal_id": "01K0000000000000000000C382",
+              "base_revision": null,
+              "change": {
+                "operations": [
+                  {
+                    "op": "replace",
+                    "id": "01K0000000000000000000C017",
+                    "expected_revision": "1",
+                    "content_id": "sha256:c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2",
+                    "size": 5
+                  }
+                ]
+              },
+              "reviewers": {
+                "role": "reviewer"
+              },
+              "expires_at_ms": null
+            },
+            "approval_id": "scratcha/01K0000000000000000000C399"
+          },
+          "server": {
+            "event_id": "01K0000000000000000000C312",
             "recorded_at_ms": 1795478400000,
             "client_id": "c1"
           },
@@ -14058,6 +14683,97 @@
                 }
               ],
               "code": "forbidden",
+              "detail": null
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "preview-agent-ask-approval-required",
+      "fixture": "m-roots",
+      "steps": [
+        {
+          "caller": {
+            "kind": "agent",
+            "actor_id": "agent-1",
+            "grant": {
+              "grant_id": "g1",
+              "grant_revision": "1"
+            },
+            "files": [
+              {
+                "roots": ["01K0000000000000000000C014"],
+                "classes": ["write", "reverse_own"],
+                "mode": "apply"
+              }
+            ],
+            "verified_uploads": [
+              "sha256:c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1",
+              "sha256:c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2"
+            ]
+          },
+          "descriptor": "files.put",
+          "params": {
+            "version": 1,
+            "request_id": "01K0000000000000000000H201",
+            "context_id": "01K0000000000000000000C050",
+            "payload": {
+              "operation": {
+                "op": "replace",
+                "id": "01K0000000000000000000C017",
+                "expected_revision": "1",
+                "content_id": "sha256:c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2",
+                "size": 5
+              }
+            }
+          },
+          "server": {
+            "event_id": "01K0000000000000000000H202",
+            "recorded_at_ms": 1795478400000,
+            "client_id": "c1"
+          },
+          "expect": {
+            "outcome": "accepted"
+          }
+        },
+        {
+          "caller": {
+            "kind": "agent",
+            "actor_id": "agent-1",
+            "grant": {
+              "grant_id": "g1",
+              "grant_revision": "2"
+            },
+            "files": [
+              {
+                "roots": ["01K0000000000000000000C014"],
+                "classes": ["write", "reverse_own"],
+                "mode": "ask"
+              }
+            ],
+            "verified_uploads": []
+          },
+          "descriptor": "files.preview_reversal",
+          "params": {
+            "version": 1,
+            "event_id": "01K0000000000000000000H202"
+          },
+          "expect": {
+            "preview": {
+              "target_event_id": "01K0000000000000000000H202",
+              "status": "rejected",
+              "plan": [
+                {
+                  "op": "replace",
+                  "id": "01K0000000000000000000C017",
+                  "expected_revision": "2",
+                  "content_id": "sha256:c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1",
+                  "size": 10,
+                  "mtime_ms": null
+                }
+              ],
+              "code": "approval_required",
               "detail": null
             }
           }
@@ -20124,6 +20840,133 @@
           }
         }
       ]
+    },
+    {
+      "id": "propose-agent-ask-mode-then-approved",
+      "fixture": "m-roots",
+      "roles": {
+        "p-rev": "reviewer"
+      },
+      "steps": [
+        {
+          "caller": {
+            "kind": "agent",
+            "actor_id": "agent-1",
+            "grant": {
+              "grant_id": "g1",
+              "grant_revision": "1"
+            },
+            "files": [
+              {
+                "roots": ["01K0000000000000000000C014"],
+                "classes": ["write"],
+                "mode": "ask"
+              }
+            ],
+            "verified_uploads": [
+              "sha256:c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1",
+              "sha256:c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2"
+            ]
+          },
+          "descriptor": "files.propose",
+          "params": {
+            "version": 1,
+            "request_id": "01K0000000000000000000H101",
+            "context_id": "01K0000000000000000000C050",
+            "payload": {
+              "proposal_id": "01K0000000000000000000H100",
+              "base_revision": null,
+              "change": {
+                "operations": [
+                  {
+                    "op": "replace",
+                    "id": "01K0000000000000000000C017",
+                    "expected_revision": "1",
+                    "content_id": "sha256:c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2",
+                    "size": 5
+                  }
+                ]
+              },
+              "reviewers": ["p-rev"],
+              "expires_at_ms": null
+            }
+          },
+          "server": {
+            "event_id": "01K0000000000000000000H102",
+            "recorded_at_ms": 1795478400000,
+            "client_id": "c1"
+          },
+          "expect": {
+            "outcome": "proposed",
+            "detail": {
+              "proposal_id": "01K0000000000000000000H100",
+              "proposal_revision": "1"
+            },
+            "proposal_rows": {
+              "01K0000000000000000000H100/1": {
+                "status": "open",
+                "proposer_actor": "agent-1"
+              }
+            },
+            "head": {
+              "seq": "2"
+            }
+          }
+        },
+        {
+          "caller": {
+            "kind": "person",
+            "actor_id": "p-rev",
+            "role": "reviewer"
+          },
+          "descriptor": "files.decide",
+          "params": {
+            "version": 1,
+            "request_id": "01K0000000000000000000H103",
+            "context_id": null,
+            "payload": {
+              "decisions": [
+                {
+                  "proposal_id": "01K0000000000000000000H100",
+                  "proposal_revision": "1",
+                  "proposal_digest": "$digest:01K0000000000000000000H100/1",
+                  "decision": "approve"
+                }
+              ]
+            }
+          },
+          "server": {
+            "event_id": "01K0000000000000000000H104",
+            "recorded_at_ms": 1795478401000,
+            "client_id": "c1"
+          },
+          "expect": {
+            "receipt": {
+              "outcome": "accepted",
+              "event_id": "01K0000000000000000000H104",
+              "seq": "3"
+            },
+            "events": {
+              "01K0000000000000000000H104": {
+                "descriptor": "files.decide",
+                "origin_class": "human",
+                "approval_basis": {
+                  "basis": "proposal",
+                  "proposer_actor": "agent-1"
+                }
+              }
+            },
+            "proposal_rows": {
+              "01K0000000000000000000H100/1": {
+                "status": "approved"
+              }
+            },
+            "head": {
+              "seq": "3"
+            }
+          }
+        }
+      ]
     }
   ],
   "reviews": [
@@ -23328,5 +24171,583 @@
         }
       ]
     }
-  ]
+  ],
+  "agent_writes": {
+    "qualified_approvals": [
+      {
+        "id": "qa-valid",
+        "text": "scratcha/01K0000000000000000000C399",
+        "valid": true,
+        "origin": "scratcha",
+        "approval": "01K0000000000000000000C399"
+      },
+      {
+        "id": "qa-bare-ulid",
+        "text": "01K0000000000000000000C399",
+        "valid": false
+      },
+      {
+        "id": "qa-upper-domain",
+        "text": "Scratcha/01K0000000000000000000C399",
+        "valid": false
+      },
+      {
+        "id": "qa-short-domain",
+        "text": "ab/01K0000000000000000000C399",
+        "valid": false
+      },
+      {
+        "id": "qa-digit-first",
+        "text": "1abc/01K0000000000000000000C399",
+        "valid": false
+      },
+      {
+        "id": "qa-two-slashes",
+        "text": "scratcha/x/01K0000000000000000000C399",
+        "valid": false
+      },
+      {
+        "id": "qa-bad-ulid",
+        "text": "scratcha/01K0000000000000000000C39",
+        "valid": false
+      }
+    ],
+    "consumption_params": [
+      {
+        "id": "cons-ok",
+        "params": {
+          "version": 1,
+          "origin": "scratcha",
+          "approval": "01K0000000000000000000C399"
+        },
+        "valid": true
+      },
+      {
+        "id": "cons-version",
+        "params": {
+          "version": 2,
+          "origin": "scratcha",
+          "approval": "01K0000000000000000000C399"
+        },
+        "code": "unsupported_version"
+      },
+      {
+        "id": "cons-qualified-approval",
+        "params": {
+          "version": 1,
+          "origin": "scratcha",
+          "approval": "scratcha/01K0000000000000000000C399"
+        },
+        "code": "invalid_change"
+      },
+      {
+        "id": "cons-unknown-member",
+        "params": {
+          "version": 1,
+          "origin": "scratcha",
+          "approval": "01K0000000000000000000C399",
+          "client": "c1"
+        },
+        "code": "invalid_change"
+      }
+    ],
+    "consumption_answers": [
+      {
+        "id": "cons-accepted",
+        "answer": {
+          "outcome": "accepted",
+          "event_id": "01K0000000000000000000C397",
+          "release_id": null
+        },
+        "valid": true
+      },
+      {
+        "id": "cons-refused",
+        "answer": {
+          "outcome": "refused",
+          "reason": "conflict"
+        },
+        "valid": true
+      },
+      {
+        "id": "cons-none",
+        "answer": {
+          "outcome": "none"
+        },
+        "valid": true
+      },
+      {
+        "id": "cons-applied-word",
+        "answer": {
+          "outcome": "applied",
+          "event_id": "01K0000000000000000000C397"
+        },
+        "valid": false
+      }
+    ],
+    "authority_params": [
+      {
+        "id": "auth-context",
+        "params": {
+          "version": 1,
+          "context_id": "01K0000000000000000000C050",
+          "drive": "notes",
+          "touched": ["01K0000000000000000000C017"]
+        },
+        "valid": true
+      },
+      {
+        "id": "auth-approval",
+        "params": {
+          "version": 1,
+          "context_id": null,
+          "approval": "scratcha/01K0000000000000000000C399"
+        },
+        "valid": true
+      },
+      {
+        "id": "auth-approval-unqualified",
+        "params": {
+          "version": 1,
+          "context_id": null,
+          "approval": "01K0000000000000000000C399"
+        },
+        "code": "invalid_change"
+      },
+      {
+        "id": "auth-context-with-approval",
+        "params": {
+          "version": 1,
+          "context_id": "01K0000000000000000000C050",
+          "drive": "notes",
+          "touched": ["01K0000000000000000000C017"],
+          "approval": "scratcha/01K0000000000000000000C399"
+        },
+        "code": "invalid_change"
+      },
+      {
+        "id": "auth-touched-empty",
+        "params": {
+          "version": 1,
+          "context_id": "01K0000000000000000000C050",
+          "drive": "notes",
+          "touched": []
+        },
+        "code": "invalid_change"
+      },
+      {
+        "id": "auth-touched-duplicate",
+        "params": {
+          "version": 1,
+          "context_id": "01K0000000000000000000C050",
+          "drive": "notes",
+          "touched": ["01K0000000000000000000C017", "01K0000000000000000000C017"]
+        },
+        "code": "invalid_change"
+      },
+      {
+        "id": "auth-no-context",
+        "params": {
+          "version": 1,
+          "drive": "notes",
+          "touched": ["01K0000000000000000000C017"]
+        },
+        "code": "invalid_change"
+      },
+      {
+        "id": "auth-version",
+        "params": {
+          "version": 0,
+          "context_id": null,
+          "approval": "scratcha/01K0000000000000000000C399"
+        },
+        "code": "unsupported_version"
+      }
+    ],
+    "authority_answers": [
+      {
+        "id": "auth-answer-ordinary",
+        "answer": {
+          "approvers": ["p"],
+          "mode": "ask",
+          "graph_mode": null,
+          "release": null
+        },
+        "valid": true
+      },
+      {
+        "id": "auth-answer-release",
+        "answer": {
+          "approvers": ["p"],
+          "mode": "ask",
+          "graph_mode": null,
+          "release": {
+            "sources": ["scratchs"],
+            "audience": ["r", "w"],
+            "releasers": ["p"]
+          }
+        },
+        "valid": true
+      },
+      {
+        "id": "auth-answer-person",
+        "answer": {
+          "approvers": ["p"],
+          "mode": null,
+          "graph_mode": null,
+          "release": null
+        },
+        "valid": true
+      },
+      {
+        "id": "auth-answer-auto-mode",
+        "answer": {
+          "approvers": [],
+          "mode": "auto",
+          "graph_mode": null,
+          "release": null
+        },
+        "valid": false
+      }
+    ],
+    "releases_params": [
+      {
+        "id": "rel-ok",
+        "params": {
+          "version": 1,
+          "after": "0",
+          "limit": 100
+        },
+        "valid": true
+      },
+      {
+        "id": "rel-limit-zero",
+        "params": {
+          "version": 1,
+          "after": "0",
+          "limit": 0
+        },
+        "code": "invalid_change"
+      },
+      {
+        "id": "rel-limit-over",
+        "params": {
+          "version": 1,
+          "after": "0",
+          "limit": 101
+        },
+        "code": "invalid_change"
+      },
+      {
+        "id": "rel-after-leading-zero",
+        "params": {
+          "version": 1,
+          "after": "01",
+          "limit": 5
+        },
+        "code": "invalid_change"
+      },
+      {
+        "id": "rel-version",
+        "params": {
+          "version": 2,
+          "after": "0",
+          "limit": 5
+        },
+        "code": "unsupported_version"
+      }
+    ],
+    "releases_pages": [
+      {
+        "id": "rel-page-member-of-sources",
+        "page": {
+          "releases": [
+            {
+              "seq": "1",
+              "id": "01K0000000000000000000C398",
+              "drive": "notes",
+              "entry_id": "01K0000000000000000000C017",
+              "revision": "2",
+              "event_id": "01K0000000000000000000C397",
+              "released_by_actor": "p",
+              "released_at_ms": 1795478400000,
+              "origin": {
+                "sources": ["scratchs"],
+                "session_id": "c1.1",
+                "approval": "scratcha/01K0000000000000000000C399"
+              }
+            }
+          ],
+          "scanned_through": "1"
+        },
+        "valid": true
+      },
+      {
+        "id": "rel-page-outside-sources",
+        "page": {
+          "releases": [
+            {
+              "seq": "1",
+              "id": "01K0000000000000000000C398",
+              "drive": "notes",
+              "entry_id": "01K0000000000000000000C017",
+              "revision": "2",
+              "event_id": "01K0000000000000000000C397",
+              "released_by_actor": "p",
+              "released_at_ms": 1795478400000,
+              "origin": null
+            }
+          ],
+          "scanned_through": "1"
+        },
+        "valid": true
+      }
+    ],
+    "approval_outcomes": [
+      {
+        "id": "outcome-accepted",
+        "outcome": {
+          "outcome": "accepted",
+          "domain": "scratchb",
+          "event_id": "01K0000000000000000000C397",
+          "release_id": null
+        },
+        "state": "consumed",
+        "valid": true
+      },
+      {
+        "id": "outcome-refused",
+        "outcome": {
+          "outcome": "refused",
+          "domain": "scratchb",
+          "reason": "conflict"
+        },
+        "state": "refused",
+        "valid": true
+      },
+      {
+        "id": "outcome-applied-word",
+        "outcome": {
+          "outcome": "applied",
+          "domain": "scratchb",
+          "commit": "0000000000000000000000000000000000000000"
+        },
+        "valid": false
+      }
+    ],
+    "release_columns": [
+      {
+        "id": "rc-ordinary",
+        "kind": null,
+        "release_sources": null,
+        "valid": true
+      },
+      {
+        "id": "rc-release",
+        "kind": "release",
+        "release_sources": ["scratcha", "scratchs"],
+        "valid": true
+      },
+      {
+        "id": "rc-release-no-sources",
+        "kind": "release",
+        "release_sources": null,
+        "valid": false
+      },
+      {
+        "id": "rc-release-empty",
+        "kind": "release",
+        "release_sources": [],
+        "valid": false
+      },
+      {
+        "id": "rc-release-unsorted",
+        "kind": "release",
+        "release_sources": ["scratchs", "scratcha"],
+        "valid": false
+      },
+      {
+        "id": "rc-sources-without-kind",
+        "kind": null,
+        "release_sources": ["scratcha"],
+        "valid": false
+      },
+      {
+        "id": "rc-unknown-kind",
+        "kind": "grant",
+        "release_sources": ["scratcha"],
+        "valid": false
+      }
+    ],
+    "session_sources": [
+      {
+        "id": "ss-drive-part",
+        "answer": {
+          "session": "c1.1",
+          "sources": [],
+          "drives": ["scratchb"]
+        },
+        "valid": true
+      },
+      {
+        "id": "ss-no-drives-member",
+        "answer": {
+          "session": "c1.1",
+          "sources": ["scratchb"]
+        },
+        "valid": false
+      }
+    ],
+    "approval_transitions": [
+      {
+        "id": "at-race-expired-then-accepted",
+        "about": "a holder marked the approval expired while the target committed its use; the target's acceptance wins",
+        "writer": "server",
+        "from": "expired",
+        "to": "consumed",
+        "record": {
+          "outcome": "accepted",
+          "event_id": "01K0000000000000000000C397",
+          "release_id": null
+        },
+        "allowed": true
+      },
+      {
+        "id": "at-race-expired-then-refused",
+        "writer": "server",
+        "from": "expired",
+        "to": "refused",
+        "record": { "outcome": "refused", "reason": "conflict" },
+        "allowed": true
+      },
+      {
+        "id": "at-server-approved-consumed",
+        "writer": "server",
+        "from": "approved",
+        "to": "consumed",
+        "record": {
+          "outcome": "accepted",
+          "event_id": "01K0000000000000000000C397",
+          "release_id": null
+        },
+        "allowed": true
+      },
+      {
+        "id": "at-server-approved-refused",
+        "writer": "server",
+        "from": "approved",
+        "to": "refused",
+        "record": { "outcome": "refused", "reason": "conflict" },
+        "allowed": true
+      },
+      {
+        "id": "at-server-state-differs-from-record",
+        "writer": "server",
+        "from": "expired",
+        "to": "refused",
+        "record": {
+          "outcome": "accepted",
+          "event_id": "01K0000000000000000000C397",
+          "release_id": null
+        },
+        "allowed": false
+      },
+      {
+        "id": "at-server-without-record",
+        "writer": "server",
+        "from": "expired",
+        "to": "consumed",
+        "record": { "outcome": "none" },
+        "allowed": false
+      },
+      {
+        "id": "at-server-never-expires",
+        "writer": "server",
+        "from": "approved",
+        "to": "expired",
+        "record": { "outcome": "none" },
+        "allowed": false
+      },
+      {
+        "id": "at-server-from-pending",
+        "writer": "server",
+        "from": "pending",
+        "to": "consumed",
+        "record": {
+          "outcome": "accepted",
+          "event_id": "01K0000000000000000000C397",
+          "release_id": null
+        },
+        "allowed": false
+      },
+      {
+        "id": "at-server-terminal",
+        "writer": "server",
+        "from": "refused",
+        "to": "consumed",
+        "record": {
+          "outcome": "accepted",
+          "event_id": "01K0000000000000000000C397",
+          "release_id": null
+        },
+        "allowed": false
+      },
+      {
+        "id": "at-holder-expires-without-record",
+        "writer": "holder",
+        "from": "approved",
+        "to": "expired",
+        "record": { "outcome": "none" },
+        "allowed": true
+      },
+      {
+        "id": "at-holder-expires-pending",
+        "writer": "holder",
+        "from": "pending",
+        "to": "expired",
+        "record": { "outcome": "none" },
+        "allowed": true
+      },
+      {
+        "id": "at-holder-expires-after-record",
+        "writer": "holder",
+        "from": "approved",
+        "to": "expired",
+        "record": {
+          "outcome": "accepted",
+          "event_id": "01K0000000000000000000C397",
+          "release_id": null
+        },
+        "allowed": false
+      },
+      {
+        "id": "at-holder-consumes",
+        "writer": "holder",
+        "from": "approved",
+        "to": "consumed",
+        "record": {
+          "outcome": "accepted",
+          "event_id": "01K0000000000000000000C397",
+          "release_id": null
+        },
+        "allowed": false
+      },
+      {
+        "id": "at-holder-refuses",
+        "writer": "holder",
+        "from": "approved",
+        "to": "refused",
+        "record": { "outcome": "refused", "reason": "conflict" },
+        "allowed": false
+      },
+      {
+        "id": "at-holder-revives-expired",
+        "writer": "holder",
+        "from": "expired",
+        "to": "consumed",
+        "record": { "outcome": "none" },
+        "allowed": false
+      }
+    ]
+  }
 }

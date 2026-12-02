@@ -80,6 +80,11 @@
       "name": "0016_knowledge_graph_reviewers",
       "sha256": "a82a75cda5df2a597aabb1ba405cacacd778cc8093e53b0e65cf4638c237f5f3",
       "schemaVersion": 16
+    },
+    {
+      "name": "0017_files_agent_writes",
+      "sha256": "cc152d5dfee2ba47829a015ac4ab5de83f40615135da40f5d1ceddf861d7a9e6",
+      "schemaVersion": 17
     }
   ],
   "head": {
@@ -359,6 +364,21 @@
           {
             "name": "grant_id",
             "type": "string",
+            "nullable": true
+          },
+          {
+            "name": "kind",
+            "type": "string",
+            "nullable": true
+          },
+          {
+            "name": "release_sources",
+            "type": "json",
+            "nullable": true
+          },
+          {
+            "name": "outcome",
+            "type": "json",
             "nullable": true
           }
         ]

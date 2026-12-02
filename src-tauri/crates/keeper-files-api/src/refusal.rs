@@ -17,6 +17,9 @@ pub enum Code {
     Forbidden,
     OutsideRoots,
     ProposeRequired,
+    /// An agent's change or reversal whose strictest covering mode is `ask`
+    /// names no approval (story 120.2).
+    ApprovalRequired,
     UnknownMode,
     Conflict,
     ParentInvalid,
@@ -31,7 +34,7 @@ pub enum Code {
 
 impl Code {
     /// Every code, in the README's order.
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 18] = [
         Self::UnsupportedVersion,
         Self::IdempotencyMismatch,
         Self::InvalidChange,
@@ -41,6 +44,7 @@ impl Code {
         Self::Forbidden,
         Self::OutsideRoots,
         Self::ProposeRequired,
+        Self::ApprovalRequired,
         Self::UnknownMode,
         Self::Conflict,
         Self::ParentInvalid,

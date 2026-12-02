@@ -41,7 +41,7 @@ use keeper_accounts_api::Role;
 
 use crate::caller::Caller;
 use crate::refusal::{Code, Refusal};
-use crate::rows::{Entry, Event, Head, Op, Proposal, ProposalReviewer, Review};
+use crate::rows::{ApprovalBasis, Entry, Event, Head, Op, Proposal, ProposalReviewer, Review};
 use crate::wire::{DecidePayload, JobRef, ProposePayload, Target, WireOp};
 
 /// One domain's manifest as the server holds it.
@@ -98,6 +98,18 @@ pub struct Server {
     /// target takes `review_id`).
     #[serde(default)]
     pub review_ids: Vec<String>,
+    /// The release T's check admitted for an approved agent command (story
+    /// 120.2): the event lands on it, with no approval, chain or context.
+    #[serde(default)]
+    pub release: Option<ServerRelease>,
+}
+
+/// A release the server admitted at acceptance.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct ServerRelease {
+    pub release_id: String,
+    pub released_by_actor: String,
+    pub released_by_client: String,
 }
 
 /// An accepted request: its event and its operations.
@@ -113,6 +125,9 @@ pub(crate) struct Request {
     pub descriptor: String,
     pub request_id: String,
     pub context_id: Option<String>,
+    /// The envelope's qualified `approval_id`: set only by an agent instance
+    /// (story 120.2).
+    pub approval_id: Option<String>,
     /// The envelope's `job`: set only by a job caller.
     pub job: Option<JobRef>,
     /// The digest value (`{version, descriptor, context_id, approval_id,
@@ -252,7 +267,18 @@ fn run(
             return Err(Refusal::new(Code::InvalidChange));
         }
     };
-    let basis = authorize::authorize(m, caller, &request, &ops, reverses)?;
+    let basis = match (
+        authorize::authorize(m, caller, &request, &ops, reverses)?,
+        &server.release,
+    ) {
+        // T's own check let a release stand in for Context's refusal (story 120.2).
+        (ApprovalBasis::Approval { .. }, Some(release)) => ApprovalBasis::Release {
+            release_id: release.release_id.clone(),
+            released_by_actor: release.released_by_actor.clone(),
+            released_by_client: release.released_by_client.clone(),
+        },
+        (basis, _) => basis,
+    };
     let staged = stage::stage(m, caller, &ops, import, event_time_ms, reverses.is_some())?;
     let meta = EventMeta {
         job: request.job.clone(),

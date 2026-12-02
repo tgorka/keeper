@@ -43,6 +43,16 @@ pub(crate) fn digest_value(descriptor: &str, params: &Value) -> Value {
     })
 }
 
+/// The commands an approval may authorise: the changes and the reversal.
+const APPROVABLE: [&str; 6] = [
+    "files.change",
+    "files.put",
+    "files.move",
+    "files.delete",
+    "files.restore",
+    "files.reverse",
+];
+
 /// Steps 3–6.
 pub(crate) fn parse(caller: &Caller, descriptor: &str, params: &Value) -> Result<Request, Refusal> {
     // Step 3: envelope shape, reserved fields, context_id rules, ULIDs.
@@ -50,8 +60,18 @@ pub(crate) fn parse(caller: &Caller, descriptor: &str, params: &Value) -> Result
     // `job` is a job caller's alone (the server's registration point judged
     // its attempt current before deriving one); a job caller always names it.
     let is_job = matches!(caller, Caller::Job { .. });
-    if env.approval_id.is_some() || (env.job.is_some() && !is_job) {
+    let is_agent = matches!(caller, Caller::Agent { .. });
+    if (env.approval_id.is_some() && !is_agent) || (env.job.is_some() && !is_job) {
         return Err(Refusal::new(Code::ReservedField));
+    }
+    // An agent names a qualified approval (story 120.2), and only on a
+    // command that changes the drive or reverses an event.
+    if let Some(approval) = env.approval_id.as_deref() {
+        if crate::agent_write::QualifiedApproval::parse(approval).is_none()
+            || !APPROVABLE.contains(&descriptor)
+        {
+            return Err(invalid());
+        }
     }
     if is_job && env.job.is_none() {
         return Err(Refusal::new(Code::Forbidden));
@@ -118,6 +138,7 @@ pub(crate) fn parse(caller: &Caller, descriptor: &str, params: &Value) -> Result
         descriptor: descriptor.to_owned(),
         request_id: env.request_id,
         context_id: env.context_id,
+        approval_id: env.approval_id,
         job: env.job,
         digest: digest_value(descriptor, params),
         body,

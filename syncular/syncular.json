@@ -25,7 +25,8 @@
     { "version": 13, "through": "0013_knowledge_graph_file_refs" },
     { "version": 14, "through": "0014_files_review" },
     { "version": 15, "through": "0015_files_facts" },
-    { "version": 16, "through": "0016_knowledge_graph_reviewers" }
+    { "version": 16, "through": "0016_knowledge_graph_reviewers" },
+    { "version": 17, "through": "0017_files_agent_writes" }
   ],
   "tables": [
     { "name": "actors", "scopes": ["dir:{dir}"] },

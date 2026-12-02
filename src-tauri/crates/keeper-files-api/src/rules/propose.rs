@@ -32,13 +32,14 @@ pub fn propose(
         return Err(Refusal::new(Code::InvalidChange));
     };
 
-    // 2. Who: import is forbidden; authorize person/rooted caller (`propose_required` is allowed).
+    // 2. Who: import is forbidden; authorize person/rooted caller. `propose_required`
+    // and an agent's `approval_required` (story 120.2) are allowed: any mode may propose.
     if matches!(caller, Caller::Import { .. }) {
         return Err(Refusal::new(Code::Forbidden));
     }
     match authorize(m, caller, &request, &payload.change.operations, None) {
         Ok(_) => {}
-        Err(refusal) if refusal.code == Code::ProposeRequired => {}
+        Err(refusal) if matches!(refusal.code, Code::ProposeRequired | Code::ApprovalRequired) => {}
         Err(refusal) => return Err(refusal),
     }
 
