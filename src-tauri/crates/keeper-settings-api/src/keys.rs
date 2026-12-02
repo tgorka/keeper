@@ -1326,6 +1326,19 @@ pub const KEYS: &[KeySpec] = &[
         summary: "How a change sent through keeper's local socket is treated on this device: `refuse` (none lands), `propose` (it becomes a proposal you approve in Settings) or `apply` (it lands as your own). A verification and a change to the graph's guidance or vocabulary never land from the socket.",
         example: "",
     },
+    KeySpec {
+        key: "wire.vaults",
+        family: false,
+        scope: Scope::SessionState,
+        travel: TravelClass::Never,
+        settable: Settable::Never(
+            "which notes keeper's local socket reads is chosen on this device, by you; no file can widen it",
+        ),
+        shape: Shape::Json,
+        default: "[]",
+        summary: "The notes vaults keeper's local socket may search and read on this device, by vault id (`[\"…\"]`). Empty: it reads none. A vault is reached only by this tick, never by what its folder says; anyone who can push to a vault's sync remote can change what it holds.",
+        example: "",
+    },
 ];
 
 /// Shared reason for the three OS-global accelerators.

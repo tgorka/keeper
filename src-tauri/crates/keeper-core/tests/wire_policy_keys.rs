@@ -19,7 +19,7 @@ struct Case {
     default: &'static str,
 }
 
-const CASES: [Case; 2] = [
+const CASES: [Case; 3] = [
     Case {
         key: "wire.domains",
         toml_value: r#"'[{"server":"https://hq.example","domain":"tgdrive"}]'"#,
@@ -33,6 +33,14 @@ const CASES: [Case; 2] = [
         local_value: "apply",
         why: "how a change through keeper's local socket lands is chosen on this device, by you; no file can loosen it",
         default: "refuse",
+    },
+    // Story 123.8-AC7 (DR-1): the ticked vaults never travel.
+    Case {
+        key: "wire.vaults",
+        toml_value: r#"'["notes-main"]'"#,
+        local_value: r#"["notes-main"]"#,
+        why: "which notes keeper's local socket reads is chosen on this device, by you; no file can widen it",
+        default: "[]",
     },
 ];
 

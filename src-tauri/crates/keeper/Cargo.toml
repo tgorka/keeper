@@ -45,6 +45,12 @@ keeper-ports = { path = "../keeper-ports" }
 keeper-runtime = { path = "../keeper-runtime" }
 keeper-runtime-api = { path = "../keeper-runtime-api" }
 keeper-app-api = { path = "../keeper-app-api", features = ["catalogue"] }
+# What keeper already holds, by name (story 123.8): the adapter over the
+# frozen keeper-core. Its modules are composed only on macOS, beside the
+# socket (`src/wire.rs`, `src/module_ports.rs`); every target links it for
+# the one notes scan the notes view and `notes.search` share.
+keeper-core-adapter = { path = "../keeper-core-adapter" }
+keeper-notes-api = { path = "../keeper-notes-api" }
 # The organisation's model set, hydrated from the general domain (story 121.3).
 keeper-settings = { path = "../keeper-settings" }
 # Story 121.2's move: the personal domain's kind and the offer record kinds.

@@ -213,7 +213,7 @@ impl Verb {
                 .map(|p| (*p).to_owned())
                 .collect(),
             domain: match spec.scope {
-                Scope::App => None,
+                Scope::App | Scope::Vault(_) => None,
                 Scope::Domain(pointer) => Some(pointer.to_owned()),
             },
             unlisted: false,

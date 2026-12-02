@@ -228,13 +228,19 @@ pub(crate) fn compose_runtime(data_dir: &Path) -> Result<Composed, String> {
     // The domain's kind, from the view keeper-core keeps for the paired
     // server (123.7, A-9, A-22 d): Settings shows its sentence as the reason.
     let kept_dir = data_dir.to_path_buf();
-    let host = Arc::new(GraphWireHost::new(
-        move || policy(&policy_dir),
-        held,
-        move |d: &DomainRef| keeper_accounts::listable_now(&kept_dir, &d.server, &d.domain),
-        data_dir.to_path_buf(),
-        Arc::new(system_now_ms),
-    ));
+    // Story 123.8: the notes vaults a wire caller reaches are the ticked ones
+    // this device holds, read at every call (`Scope::Vault`, DR-13).
+    let vaults_dir = data_dir.to_path_buf();
+    let host = Arc::new(
+        GraphWireHost::new(
+            move || policy(&policy_dir),
+            held,
+            move |d: &DomainRef| keeper_accounts::listable_now(&kept_dir, &d.server, &d.domain),
+            data_dir.to_path_buf(),
+            Arc::new(system_now_ms),
+        )
+        .with_vaults(move || crate::module_ports::reached_vaults(&vaults_dir)),
+    );
     let domains: Vec<DomainBinding> = sources
         .into_iter()
         .map(|source| DomainBinding {
@@ -272,13 +278,24 @@ pub(crate) fn compose_runtime(data_dir: &Path) -> Result<Composed, String> {
         data_dir: data_dir.to_path_buf(),
         server: Some(server.clone()),
     };
-    let modules: Vec<Arc<dyn Module>> = vec![
+    let mut modules: Vec<Arc<dyn Module>> = vec![
         keeper_runtime::app_module(),
         Arc::new(GraphModule::new(config, domains)),
         Arc::new(keeper_accounts::module::AccountsModule::new(accounts)),
         Arc::new(keeper_jobs::module::JobsModule::new(jobs)),
         Arc::new(keeper_files::module::FilesModule::new(files)),
+        // Story 123.8: what keeper already holds, by name — the notes of the
+        // ticked vaults, and the listed domains' agent sessions over the
+        // `Hq` the Agents window reads.
+        Arc::new(keeper_core_adapter::notes::NotesModule::new(Arc::new(
+            crate::module_ports::ShellVaults,
+        ))),
     ];
+    if let Some(hq) = hq {
+        modules.push(Arc::new(
+            keeper_core_adapter::sessions::SessionsModule::new(hq, server.clone()),
+        ));
+    }
     let (runtime, local) = Runtime::build(info, modules).map_err(|error| error.to_string())?;
     Ok(Composed {
         runtime,

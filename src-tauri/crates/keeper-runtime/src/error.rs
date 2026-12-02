@@ -40,6 +40,11 @@ pub enum StartError {
         declared: Effect,
         bound: Effect,
     },
+    /// A stream operation without a stream handler, or the reverse (123.8).
+    StreamMismatch {
+        module: String,
+        id: String,
+    },
     BadProposalForm {
         module: String,
         id: String,
@@ -125,6 +130,7 @@ impl StartError {
             Self::UnknownBinding { .. } => "unknown_binding",
             Self::DuplicateBinding { .. } => "duplicate_binding",
             Self::ClassMismatch { .. } => "class_mismatch",
+            Self::StreamMismatch { .. } => "stream_mismatch",
             Self::BadProposalForm { .. } => "bad_proposal_form",
             Self::BadWireRule { .. } => "bad_wire_rule",
             Self::MissingRequired { .. } => "missing_required",
@@ -175,6 +181,10 @@ impl fmt::Display for StartError {
                 "module '{module}' operation '{id}' declares effect '{}' but bound handler is '{}'",
                 declared.as_str(),
                 bound.as_str()
+            ),
+            Self::StreamMismatch { module, id } => write!(
+                f,
+                "module '{module}' operation '{id}': a stream takes a stream handler, and only it does"
             ),
             Self::BadProposalForm { module, id, reason } => {
                 write!(f, "module '{module}' operation '{id}' has invalid proposal form: {reason}")

@@ -4791,11 +4791,13 @@ dependencies = [
  "keeper-agent",
  "keeper-app-api",
  "keeper-core",
+ "keeper-core-adapter",
  "keeper-files",
  "keeper-files-api",
  "keeper-graph",
  "keeper-graph-api",
  "keeper-jobs",
+ "keeper-notes-api",
  "keeper-paths",
  "keeper-ports",
  "keeper-replica",
@@ -4916,16 +4918,20 @@ dependencies = [
  "keeper-accounts",
  "keeper-accounts-api",
  "keeper-app-api",
+ "keeper-core",
+ "keeper-core-adapter",
  "keeper-files",
  "keeper-files-api",
  "keeper-graph",
  "keeper-graph-api",
  "keeper-jobs",
  "keeper-jobs-api",
+ "keeper-notes-api",
  "keeper-ports",
  "keeper-replica",
  "keeper-runtime",
  "keeper-runtime-api",
+ "keeper-sessions-api",
  "keeper-testkit",
  "keeper-wire",
  "keeper-wire-api",
@@ -5006,6 +5012,26 @@ dependencies = [
  "unicode-normalization",
  "url",
  "zip 9.7.0",
+]
+
+[[package]]
+name = "keeper-core-adapter"
+version = "0.12.0"
+dependencies = [
+ "futures-core",
+ "futures-util",
+ "keeper-core",
+ "keeper-notes-api",
+ "keeper-ports",
+ "keeper-replica",
+ "keeper-runtime",
+ "keeper-runtime-api",
+ "keeper-sessions-api",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -5189,6 +5215,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "keeper-notes-api"
+version = "0.12.0"
+dependencies = [
+ "keeper-runtime-api",
+ "schemars 1.2.1",
+ "serde",
+]
+
+[[package]]
 name = "keeper-nse"
 version = "0.12.0"
 dependencies = [
@@ -5268,6 +5303,7 @@ dependencies = [
 name = "keeper-runtime"
 version = "0.12.0"
 dependencies = [
+ "futures-core",
  "keeper-app-api",
  "keeper-runtime-api",
  "schemars 1.2.1",
@@ -5289,6 +5325,15 @@ dependencies = [
  "serde_json",
  "serde_path_to_error",
  "ts-rs",
+]
+
+[[package]]
+name = "keeper-sessions-api"
+version = "0.12.0"
+dependencies = [
+ "keeper-runtime-api",
+ "schemars 1.2.1",
+ "serde",
 ]
 
 [[package]]

@@ -443,6 +443,12 @@
       "family": false,
       "key": "wire.writes",
       "settable": "never"
+    },
+    {
+      "class": "never",
+      "family": false,
+      "key": "wire.vaults",
+      "settable": "never"
     }
   ]
 }

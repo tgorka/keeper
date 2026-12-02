@@ -162,6 +162,14 @@ pub(crate) fn validate(
                     bound: handler.effect(),
                 });
             }
+            // A stream operation is bound to a stream handler, and only it
+            // (story 123.8, SR-10).
+            if (spec.kind == Kind::Stream) != matches!(handler, Handler::Stream(_)) {
+                return Err(StartError::StreamMismatch {
+                    module: mod_id.to_string(),
+                    id: id.to_string(),
+                });
+            }
             bound_for_module.insert(id, handler);
         }
 

@@ -19,6 +19,8 @@ pub struct WireSettingsChange {
     pub enabled: Option<bool>,
     pub writes: Option<String>,
     pub domains: Option<Vec<WirePair>>,
+    /// The ticked notes vaults, by id (`wire.vaults`, story 123.8).
+    pub vaults: Option<Vec<String>>,
 }
 
 /// A `(server, domain)` pair as the section sends it.
@@ -57,7 +59,9 @@ mod linked {
     use keeper_graph::wire_list::{
         decide_input, decide_operation, decision_vm, file_decision_vm, wire_proposals,
     };
-    use keeper_graph_api::{WireDecisionVm, WireProposalsVm, WireReachVm, WireSettingsVm};
+    use keeper_graph_api::{
+        WireDecisionVm, WireProposalsVm, WireReachVm, WireSettingsVm, WireVaultVm,
+    };
     use keeper_runtime::system_now_ms;
     use keeper_runtime_api::{WireHost as _, WriteMode};
     use tauri::async_runtime::JoinHandle;
@@ -105,7 +109,37 @@ mod linked {
             writes: policy.writes.as_str().to_owned(),
             domains,
             lock_holder: crate::wire::lock_holder(),
+            vaults: vaults(&data_dir),
         })
+    }
+
+    /// Every vault this device holds, with its folder's sync remote and
+    /// whether it is ticked (story 123.8, DR-13).
+    fn vaults(data_dir: &std::path::Path) -> Vec<WireVaultVm> {
+        let ticked = keeper_runtime::parse_vaults(
+            keeper_core::registry::get_setting(data_dir, "wire.vaults")
+                .ok()
+                .flatten()
+                .as_deref(),
+        );
+        let remotes: HashMap<String, String> = crate::sync::engine_if_open()
+            .and_then(|engine| engine.list_profiles().ok())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|profile| (profile.id, profile.remote_url))
+            .collect();
+        crate::notes_vault::vaults()
+            .into_iter()
+            .map(|vault| WireVaultVm {
+                ticked: ticked.contains(&vault.id),
+                remote: remotes
+                    .get(&vault.id)
+                    .filter(|url| !url.trim().is_empty())
+                    .cloned(),
+                id: vault.id,
+                name: vault.name,
+            })
+            .collect()
     }
 
     pub fn set(change: WireSettingsChange) -> Result<WireSettingsVm, IpcError> {
@@ -140,6 +174,19 @@ mod linked {
             }
             let json = serde_json::to_string(&domains).map_err(|e| internal(e.to_string()))?;
             keeper_core::registry::set_setting(&data_dir, "wire.domains", &json)
+                .map_err(|e| internal(e.to_string()))?;
+        }
+        if let Some(vaults) = change.vaults {
+            // Only a vault this device holds may be ticked (DR-13).
+            let held: Vec<String> = crate::notes_vault::vaults()
+                .into_iter()
+                .map(|v| v.id)
+                .collect();
+            if let Some(unknown) = vaults.iter().find(|id| !held.contains(id)) {
+                return Err(internal(format!("{unknown} is not a vault on this device")));
+            }
+            let json = serde_json::to_string(&vaults).map_err(|e| internal(e.to_string()))?;
+            keeper_core::registry::set_setting(&data_dir, "wire.vaults", &json)
                 .map_err(|e| internal(e.to_string()))?;
         }
         if let Some(enabled) = change.enabled {

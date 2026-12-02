@@ -37,6 +37,11 @@ pub enum Scope {
     /// One domain: the JSON pointer, in the input, of the object holding the
     /// `server` and `domain` pair (e.g. `/target`).
     Domain(&'static str),
+    /// One notes vault: the JSON pointer, in the input, of the vault's id
+    /// (story 123.8, DR-13). The dispatcher reaches only a vault the person
+    /// ticked (`wire.vaults`) that this device holds; a folder's own files
+    /// never decide it.
+    Vault(&'static str),
 }
 
 /// How a `write` the wire may not make directly becomes a proposal.

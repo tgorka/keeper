@@ -21,8 +21,9 @@ use serde_json::Value;
 pub use app::app_module;
 pub use error::StartError;
 pub use wire::{
-    parse_policy, reason, system_now_ms, ClosedHost, WireDispatcher, BURST_LIMIT, BURST_WINDOW_MS,
-    IDEMPOTENCY_ENTRIES, IDEMPOTENCY_MS, MAX_OPEN_PROPOSALS, MAX_OPEN_PROPOSAL_BYTES,
+    parse_policy, parse_vaults, reason, system_now_ms, ClosedHost, WireDispatcher, BURST_LIMIT,
+    BURST_WINDOW_MS, IDEMPOTENCY_ENTRIES, IDEMPOTENCY_MS, MAX_OPEN_PROPOSALS,
+    MAX_OPEN_PROPOSAL_BYTES, STREAM_RECHECK_MS,
 };
 
 /// Static information about the running binary, answered by `app.version`
@@ -201,6 +202,30 @@ impl LocalDispatcher {
                 let witness = runtime_only::secret(&local);
                 handler(runtime_only::context(caller, witness), input).await
             }
+            // A stream is followed, never called: `watch`.
+            Handler::Stream(_) => Err(OpError::invalid_argument(
+                "",
+                "this operation is a stream: follow it",
+            )),
+        }
+    }
+
+    /// Follow stream `id` as a local caller.
+    pub fn watch(&self, id: &str, input: Value) -> keeper_runtime_api::BoxStream<'static, Reply> {
+        self.runtime
+            .inner
+            .dispatches
+            .fetch_add(1, Ordering::Relaxed);
+        match self.runtime.inner.operations.get(id).map(|e| &e.handler) {
+            Some(Handler::Stream(handler)) => handler(
+                runtime_only::context(Caller::Local(runtime_only::local()), runtime_only::read()),
+                input,
+            ),
+            _ => keeper_runtime_api::stream_error(OpError::new(
+                ErrorCode::NotFound,
+                "unknown_operation",
+                id,
+            )),
         }
     }
 

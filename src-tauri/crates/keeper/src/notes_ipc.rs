@@ -56,7 +56,7 @@ use keeper_core::notes::vm::{
 };
 use keeper_core::notes::vm::{NoteReleaseReq, NoteSpaceRefReq};
 use keeper_core::notes::{
-    attach, counts, csv, merge, naming, order, query, search, seed, sort, tags, templates, widget,
+    attach, counts, csv, merge, naming, order, query, seed, sort, tags, templates, widget,
     NotesError,
 };
 use keeper_core::registry;
@@ -4988,67 +4988,76 @@ pub async fn notes_search(
         (req.limit as usize).min(MAX_SEARCH_HITS)
     };
     let task = tauri::async_runtime::spawn(async move {
-        run_search(&vault, &snapshot, &req.text, limit, &channel).await;
+        let _ = tauri::async_runtime::spawn_blocking(move || {
+            run_search(&vault, &snapshot, &req.text, limit, &channel);
+        })
+        .await;
     });
     Ok(register(None, task))
 }
 
-/// Walk the index's entries, reading each note once, streaming batches as they
-/// fill.
+/// The one content scan of a vault (story 123.8): the index's entries in
+/// order, each note read once, `keeper_core::notes::search::find`, at most
+/// `limit` hits. The notes view's search and the socket's `notes.search`
+/// ([`crate::module_ports`]) both run it, through the adapter's
+/// [`keeper_core_adapter::notes::scan`]. `sink` answers `false` to stop.
+pub(crate) fn scan_vault(
+    vault: &Vault,
+    snapshot: &IndexSnapshot,
+    needle: &str,
+    limit: usize,
+    sink: impl FnMut(keeper_core_adapter::notes::ScanHit) -> bool,
+) {
+    keeper_core_adapter::notes::scan(
+        snapshot
+            .entries()
+            .iter()
+            .map(|entry| (entry.id.as_str(), entry.path.as_str(), entry.title.as_str())),
+        |path| notes_vault::read_note(vault, path).ok(),
+        needle,
+        limit,
+        sink,
+    );
+}
+
+/// Walk the index's entries through [`scan_vault`], streaming batches of 20
+/// as they fill. Runs off the async workers, so a 10 000-note scan never
+/// starves the runtime it shares with the editor.
 ///
 /// The scan is bounded two ways — a hit ceiling and the index's own entry set —
 /// so it can never be stale (there is nothing to invalidate) and never unbounded.
-async fn run_search(
+fn run_search(
     vault: &Vault,
     snapshot: &IndexSnapshot,
     needle: &str,
     limit: usize,
     channel: &Channel<NoteSearchBatch>,
 ) {
-    if needle.trim().is_empty() {
-        let _ = channel.send(NoteSearchBatch {
-            done: true,
-            hits: Vec::new(),
-        });
-        return;
-    }
     let mut hits: Vec<NoteSearchHitVm> = Vec::new();
-    let mut total = 0usize;
-    for entry in snapshot.entries() {
-        if total >= limit {
-            break;
-        }
-        let Ok(text) = notes_vault::read_note(vault, &entry.path) else {
-            continue;
-        };
-        for hit in search::find(&text, needle, limit - total) {
-            hits.push(NoteSearchHitVm {
-                id: entry.id.clone(),
-                path: entry.path.clone(),
-                title: entry.title.clone(),
-                line: hit.line,
-                snippet: hit.snippet,
-            });
-            total += 1;
-        }
-        // Flush a partial batch so results appear as they are found rather than
-        // at the end, which is the whole point of streaming them.
+    let mut open = true;
+    scan_vault(vault, snapshot, needle, limit, |hit| {
+        hits.push(NoteSearchHitVm {
+            id: hit.id,
+            path: hit.path,
+            title: hit.title,
+            line: hit.line,
+            snippet: hit.snippet,
+        });
+        // Flush a partial batch so results appear as they are found rather
+        // than at the end, which is the whole point of streaming them.
         if hits.len() >= 20 {
-            if channel
+            open = channel
                 .send(NoteSearchBatch {
                     done: false,
                     hits: std::mem::take(&mut hits),
                 })
-                .is_err()
-            {
-                return;
-            }
-            // Yield between batches: a 10 000-note scan must not starve the
-            // runtime it shares with the editor.
-            tokio::task::yield_now().await;
+                .is_ok();
         }
+        open
+    });
+    if open {
+        let _ = channel.send(NoteSearchBatch { done: true, hits });
     }
-    let _ = channel.send(NoteSearchBatch { done: true, hits });
 }
 
 // ---------------------------------------------------------------------------

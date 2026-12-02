@@ -52,6 +52,11 @@ static ALPHA_OPS: &[OperationSpec] = &[read_op("alpha.ping")];
 static DUP_OPS: &[OperationSpec] = &[read_op("dup.ping"), read_op("dup.ping")];
 static UNBOUND_OPS: &[OperationSpec] = &[read_op("unbound.ping")];
 static EXTRA_OPS: &[OperationSpec] = &[read_op("extra.ping")];
+// Story 123.8: a stream bound to a plain read handler.
+static STREAM_OPS: &[OperationSpec] = &[OperationSpec {
+    kind: Kind::Stream,
+    ..read_op("streamed.ticks")
+}];
 static BAD_VIA_OPS: &[OperationSpec] = &[
     OperationSpec {
         id: "badvia.apply",
@@ -328,6 +333,15 @@ fn scenario_modules(name: &str) -> Vec<Arc<dyn Module>> {
                 bind_mode: BindMode::WriteAll,
             }),
         ],
+        "stream_mismatch" => vec![
+            app_module(),
+            Arc::new(Fixture {
+                id: "streamed",
+                requires: &[],
+                operations: STREAM_OPS,
+                bind_mode: BindMode::Normal,
+            }),
+        ],
         "bad_op_id" => vec![
             app_module(),
             Arc::new(Fixture {
@@ -479,6 +493,10 @@ fn start_check_refusals_exit_3_naming_module_and_problem() {
         (
             "class_mismatch",
             &["'mismatch.ping' declares effect 'read' but bound handler is 'write'"][..],
+        ),
+        (
+            "stream_mismatch",
+            &["'streamed.ticks'", "a stream takes a stream handler"][..],
         ),
         (
             "bad_op_id",
