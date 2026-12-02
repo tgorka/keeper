@@ -205,7 +205,7 @@ fn io(what: &str) -> impl Fn(std::io::Error) -> FilesError + '_ {
 
 /// The content id of the file at `path` (`sha256:<hex>`), read in steps;
 /// `None` when nothing is there.
-fn content_at(path: &Path) -> Result<Option<String>, FilesError> {
+pub(crate) fn content_at(path: &Path) -> Result<Option<String>, FilesError> {
     let file = match File::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -870,6 +870,7 @@ impl Files {
             return Err(chosen_again(&drive));
         }
         std::fs::rename(&tmp, &dest).map_err(io("publish"))?;
+        self.tap(&drive, &path);
         let done = arrived(entry, &drive, &content_id, size, self.now(), row.as_ref());
         self.ledger(&done, &generation)?;
         if !self.record_seen(&entry.id, &drive, &path, &content_id, &dest, &generation)? {

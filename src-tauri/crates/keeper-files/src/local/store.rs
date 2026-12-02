@@ -85,6 +85,14 @@ CREATE TABLE IF NOT EXISTS seen (
     inode TEXT NOT NULL,
     PRIMARY KEY (server, domain, entry_id)
 );
+CREATE TABLE IF NOT EXISTS drive_roles (
+    server TEXT NOT NULL,
+    domain TEXT NOT NULL,
+    drive TEXT NOT NULL,
+    role TEXT NOT NULL,
+    folder TEXT NOT NULL,
+    PRIMARY KEY (server, domain, drive, role)
+);
 ";
 
 /// One `seen` row (119.2): the file in a drive's folder whose bytes this
@@ -1150,6 +1158,58 @@ impl LocalStore {
             .query_map(params![&self.server, &self.domain, drive], |r| r.get(0))
             .map_err(db_err)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(db_err)
+    }
+
+    /// Replace `drive`'s roles (119.4): each role's name and the
+    /// drive-relative folder it names, stored and never interpreted.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilesError::Storage`] on SQLite failure.
+    pub fn set_roles(
+        &self,
+        drive: &str,
+        roles: &keeper_files_api::roles::DriveRoles,
+    ) -> Result<(), FilesError> {
+        let mut conn = self.conn();
+        let tx = conn.transaction().map_err(db_err)?;
+        tx.execute(
+            "DELETE FROM drive_roles WHERE server = ?1 AND domain = ?2 AND drive = ?3",
+            params![&self.server, &self.domain, drive],
+        )
+        .map_err(db_err)?;
+        for (role, folder) in &roles.0 {
+            tx.execute(
+                "INSERT INTO drive_roles (server, domain, drive, role, folder) \
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![&self.server, &self.domain, drive, role, folder],
+            )
+            .map_err(db_err)?;
+        }
+        tx.commit().map_err(db_err)
+    }
+
+    /// `drive`'s roles (119.4); empty if it carries none.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilesError::Storage`] on SQLite query failure.
+    pub fn roles(&self, drive: &str) -> Result<keeper_files_api::roles::DriveRoles, FilesError> {
+        let conn = self.conn();
+        let mut stmt = conn
+            .prepare(
+                "SELECT role, folder FROM drive_roles \
+                 WHERE server = ?1 AND domain = ?2 AND drive = ?3",
+            )
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map(params![&self.server, &self.domain, drive], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
+            .map_err(db_err)?;
+        Ok(keeper_files_api::roles::DriveRoles(
+            rows.collect::<Result<_, _>>().map_err(db_err)?,
+        ))
     }
 
     /// Insert or replace a `pending` row.

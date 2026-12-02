@@ -54,6 +54,7 @@ pub mod log;
 pub mod module;
 mod put;
 pub mod queue;
+pub mod readers;
 pub mod readonly;
 pub mod review;
 pub mod tree;
