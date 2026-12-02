@@ -33,6 +33,7 @@
 
 pub mod store;
 
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
@@ -814,6 +815,9 @@ impl Files {
                 available,
             }));
         }
+        if !self.pinned_by(&drive, entry, &path)?.is_pinned() {
+            self.admit_fetch(&path, needed)?;
+        }
         let transfer = self
             .transfer
             .as_ref()
@@ -1486,6 +1490,98 @@ impl Files {
             write_back: None,
         })
     }
+
+    /// Total bytes of fetched, not-pinned files this device currently holds for
+    /// this domain: non-pinned rows in the `materialized` ledger plus the
+    /// content-addressed cache directory.
+    pub fn held_unpinned_bytes(&self) -> Result<u64, FilesError> {
+        self.guard_left()?;
+        let mut total = 0_u64;
+        for drive in self.local.drives()? {
+            if drive.drive == DOMAIN_WIDE {
+                continue;
+            }
+            total = total.saturating_add(self.drive_unpinned_bytes(&drive.drive)?);
+        }
+        Ok(total.saturating_add(dir_bytes(&self.layout.cache_dir)?))
+    }
+
+    fn drive_unpinned_bytes(&self, drive: &str) -> Result<u64, FilesError> {
+        let rows = self.local.rows(drive)?;
+        if rows.is_empty() {
+            return Ok(0);
+        }
+        let pins = self.local.pins(drive)?;
+        let rules = self.local.pin_rules(drive)?;
+        let rule_set = if rules.is_empty() {
+            None
+        } else {
+            Some(
+                PatternSet::named("pin rules", &rules)
+                    .map_err(|error| FilesError::Row(error.to_string()))?,
+            )
+        };
+        if pins.is_empty() && rule_set.is_none() {
+            return Ok(rows
+                .iter()
+                .filter(|row| row.fetch_tmp.is_none())
+                .fold(0_u64, |acc, row| {
+                    acc.saturating_add(row.size_bytes.unwrap_or_default())
+                }));
+        }
+        let seen_paths: HashMap<String, String> = self
+            .local
+            .seen_in(drive)?
+            .into_iter()
+            .map(|seen| (seen.entry_id, seen.path))
+            .collect();
+        let mut total = 0_u64;
+        for row in &rows {
+            if row.fetch_tmp.is_some() || pins.contains(&row.entry_id) {
+                continue;
+            }
+            let entry = self.entry(&row.entry_id)?;
+            if let Some(entry) = &entry {
+                if !pins.is_empty() && self.ancestor_pinned(entry, &pins)? {
+                    continue;
+                }
+            }
+            if let Some(set) = &rule_set {
+                let matched = if let Some(path) = seen_paths.get(&row.entry_id) {
+                    set.matches(Path::new(path))
+                } else if let Some(entry) = &entry {
+                    let (_, path) = self.path_of(entry)?;
+                    set.matches(Path::new(&path))
+                } else {
+                    false
+                };
+                if matched {
+                    continue;
+                }
+            }
+            total = total.saturating_add(row.size_bytes.unwrap_or_default());
+        }
+        Ok(total)
+    }
+
+    /// Admit a fetch of `needed` bytes for a not-pinned file against this
+    /// device's fetch budget, refusing with [`LocalRefusal::OverBudget`] if it
+    /// would exceed it. Never deletes anything.
+    pub(crate) fn admit_fetch(&self, path: &str, needed: u64) -> Result<(), FilesError> {
+        let Some(budget) = self.fetch_budget else {
+            return Ok(());
+        };
+        let held = self.held_unpinned_bytes()?;
+        if held.saturating_add(needed) > budget {
+            return Err(local(LocalRefusal::OverBudget {
+                path: path.to_owned(),
+                needed,
+                held,
+                budget,
+            }));
+        }
+        Ok(())
+    }
 }
 
 impl Files {
@@ -1567,4 +1663,27 @@ fn ledger_row(row: &Row, pinned: bool) -> MaterializedRow {
         local_origin: row.local_origin,
         release_at_ms: row.release_at_ms,
     }
+}
+
+fn dir_bytes(dir: &Path) -> Result<u64, FilesError> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(io("cache size")(error)),
+    };
+    let mut total = 0_u64;
+    for entry in entries {
+        let entry = entry.map_err(io("cache size"))?;
+        let file_type = entry.file_type().map_err(io("cache size"))?;
+        if file_type.is_dir() {
+            total = total.saturating_add(dir_bytes(&entry.path())?);
+        } else if file_type.is_file() {
+            match entry.metadata() {
+                Ok(meta) => total = total.saturating_add(meta.len()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(io("cache size")(error)),
+            }
+        }
+    }
+    Ok(total)
 }

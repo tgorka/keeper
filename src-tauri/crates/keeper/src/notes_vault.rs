@@ -3614,6 +3614,8 @@ pub fn mark_dirty(vault_id: &str) {
     // A keeper-files vault has no cadence: write-back's own settle window
     // uploads what notes wrote (119.4, docs/notes.md § Cadence).
     if crate::notes_files::is_files_id(vault_id) {
+        #[cfg(not(desktop))]
+        crate::files_phone::arm_after_save();
         return;
     }
     let idle_ms = registry().get(vault_id).map(|slot| {

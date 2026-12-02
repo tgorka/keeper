@@ -49,6 +49,9 @@ mod files_ipc;
 mod files_readonly_ipc;
 // keeper's path readers over a keeper-files drive's folder (119.4).
 mod files_drives;
+// keeper-files on iPhone and Android (119.5): app-container folders and
+// asked-for foreground rounds.
+mod files_phone;
 // A notes vault on a keeper-files drive (119.4).
 mod notes_files;
 // The jobs of the domains this device holds (122.4): every target.
@@ -502,9 +505,11 @@ pub fn run() {
             account_ipc::watch_layers(app);
             // The files success edge: pins and release under each drive's
             // mode, inside keeper-files (119.1).
+            #[cfg(desktop)]
             files_ipc::spawn_round_driver();
             // Write-back: a pinned folder is real files; what a person saves,
             // moves or deletes there reaches the drive (119.2).
+            #[cfg(desktop)]
             files_ipc::spawn_write_back_driver();
             // The Android voice port's plugin calls and its event channel
             // (98.4), before `voice_ipc::boot` hands the port its language.
@@ -954,7 +959,10 @@ pub fn run() {
                 sync::start_supervisor(std::sync::Arc::clone(&state.platform));
             }
             #[cfg(not(desktop))]
-            sync::phone_sync_all(app.handle(), "open");
+            {
+                sync::phone_sync_all(app.handle(), "open");
+                files_phone::phone_files_all(app.handle(), "launch");
+            }
 
             // AD-101's phase two: the one fact about the layer stack that
             // could not be checked until the engine existed.
@@ -1106,6 +1114,7 @@ pub fn run() {
                 files_ipc::files_dehydrate,
                 files_ipc::files_release_now,
                 files_ipc::files_set_release_mode,
+                files_phone::files_phone_round,
                 // The jobs of the domains this device holds (122.4).
                 jobs_ipc::jobs_subscribe,
                 jobs_ipc::jobs_unsubscribe,
@@ -2039,7 +2048,10 @@ pub fn run() {
             // NFR-57): no supervisor ticks here, so this and
             // pull-to-refresh are the only times a remote change arrives.
             #[cfg(not(desktop))]
-            sync::phone_sync_all(app_handle, "foreground");
+            {
+                sync::phone_sync_all(app_handle, "foreground");
+                files_phone::phone_files_all(app_handle, "foreground");
+            }
         }
         // `RunEvent::Reopen` is an Apple-platform variant (there is no dock on
         // Linux/Windows), so this arm is gated on macOS specifically rather than on

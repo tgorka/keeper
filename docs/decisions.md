@@ -2348,3 +2348,29 @@ change the socket's own settings.
 - **Revisit triggers.** Measurement of W11, a second transport such as Windows named pipes, or a
   request to serve another host.
 - **Status / owner.** Decided for story 123.4, 2026-11-30; the owner.
+
+## D-<n> — The phone holds keeper-files drives (119.5)
+
+Number provisional until the coordinator allocates it at landing.
+
+On iOS and Android, keeper holds `keeper-files` drives using the desktop model inside the app's
+own container rather than a separate phone sync protocol.
+
+- **Container model (Option A).** Rust assigns each drive a folder under the app data directory
+  (`<app data dir>/files/<drive id>`, excluded from backups). Nothing is pinned except 119.4's
+  default pins for the surfaces the phone has (notes vault and sessions zone; `DeviceUse::default()`,
+  no recordings or voices); every other file is fetched on open. There is no merge, divergence
+  sentence, reset, or push protocol: a concurrent edit becomes 119.3's conflict copy.
+- **Default pins.** Applied via `keeper_files_api::roles::default_pin_rules(&roles, DeviceUse::default())`
+  through `Files::start_default_pins(drive, DeviceUse::default())`.
+- **Budget and release policy.** `keeper_files::PHONE_FETCH_BUDGET_BYTES` caps fetched,
+  not-pinned bytes (drive folder ledger plus cache) at 2 GiB with no TTL. Phones keep D-42's
+  (R1) release policy: past the budget, the next not-pinned fetch is refused with
+  `LocalRefusal::OverBudget` and nothing is released; manual release and the sweep refuse
+  `OpenUnknown`, and any file needed by the `pending` queue is never released.
+- **Foreground-only upload.** Sync and uploads run only while keeper is in front (foreground
+  round, pull-to-refresh, or after a note save); background `URLSession` transfers remain
+  deferred (DW-E119-7).
+- **Subscription.** The phone subscribes to every drive its domain grants it, receiving whole
+  drive rows (the drive is the only scope key below the domain).
+- **Status / owner.** Decided for story 119.5, 2026-12-02; the owner.

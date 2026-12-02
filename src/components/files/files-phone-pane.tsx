@@ -97,6 +97,7 @@ import { useLongPress } from "@/hooks/use-long-press";
 import { logFailure, sayFailure } from "@/lib/failure";
 import type { FilesEntryVm, FilesListingVm, ReadOnlyRootVm, SyncProfileVm } from "@/lib/ipc/client";
 import {
+  filesPhoneRound,
   revealPath,
   shareOut,
   syncBrowse,
@@ -252,7 +253,8 @@ export function FilesPhonePane() {
   const [place, setPlace] = useState<Place>({ kind: "profiles" });
   // A fenced drive's read-only root (story 118.4): a level of its own beside
   // the folders, opened from the list of folders and closed back to it.
-  const readOnlyRoots = useReadOnlyRoots();
+  const [rootsReload, setRootsReload] = useState(0);
+  const readOnlyRoots = useReadOnlyRoots(rootsReload);
   const [readOnly, setReadOnly] = useState<ReadOnlyRootVm | null>(null);
   const [listing, setListing] = useState<FilesListingVm | null>(null);
   const [reading, setReading] = useState(false);
@@ -460,23 +462,43 @@ export function FilesPhonePane() {
   };
 
   const refresh = useCallback(async () => {
-    if (place.kind === "profiles" || refreshing) {
+    if ((place.kind === "profiles" && readOnly === null) || refreshing) {
       return;
     }
     setRefreshing(true);
     setNotice(null);
+    let failure: string | null = null;
     try {
-      await syncFolderNow(place.profileId);
-    } catch (raw: unknown) {
-      logFailure("phoneFiles.syncNow")(raw);
-      setNotice(syncErrorMessage(raw));
+      if (readOnly === null && place.kind !== "profiles") {
+        try {
+          await syncFolderNow(place.profileId);
+        } catch (raw: unknown) {
+          logFailure("phoneFiles.syncNow")(raw);
+          failure = syncErrorMessage(raw);
+        }
+      }
+      try {
+        const sentences = await filesPhoneRound();
+        if (sentences.length > 0 && failure === null) {
+          failure = sentences.join(" ");
+        }
+      } catch (raw: unknown) {
+        logFailure("phoneFiles.phoneRound")(raw);
+        if (failure === null) {
+          failure = syncErrorMessage(raw);
+        }
+      }
+      if (failure !== null) {
+        setNotice(failure);
+      }
+      setRootsReload((n) => n + 1);
     } finally {
       setRefreshing(false);
     }
-    if (place.kind === "folder") {
+    if (readOnly === null && place.kind === "folder") {
       await load(place.profileId, place.subpath);
     }
-  }, [place, refreshing, load]);
+  }, [place, readOnly, refreshing, load]);
 
   // The pull zone (the shell's idiom, Story 13.6): armed only with the
   // listing scrolled to its top, tracked while captured, and a release past
@@ -515,8 +537,32 @@ export function FilesPhonePane() {
   let body: ReactNode;
   if (readOnly !== null) {
     body = (
-      <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto">
-        <ReadOnlyRootBrowser root={readOnly} titled={false} />
+      <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
+        <div
+          aria-hidden="true"
+          data-testid={FILES_PHONE_PULL_TESTID}
+          className="absolute top-0 right-0 left-5 z-10 h-6 touch-none"
+          onPointerDown={onPullDown}
+          onPointerMove={onPullMove}
+          onPointerUp={onPullEnd}
+          onPointerCancel={onPullEnd}
+          onLostPointerCapture={onPullEnd}
+        />
+        {(refreshing || (pullDy !== null && pullDy >= FILES_PHONE_PULL_THRESHOLD_PX)) && (
+          <div
+            role="status"
+            className="flex shrink-0 items-center justify-center gap-2 py-1 text-muted-foreground text-xs"
+          >
+            <RefreshCw
+              aria-hidden="true"
+              className={cn("size-4", refreshing && "motion-safe:animate-spin")}
+            />
+            <span>{FILES_PHONE_REFRESHING_SENTENCE}</span>
+          </div>
+        )}
+        <div ref={scrollRef} className="flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto">
+          <ReadOnlyRootBrowser root={readOnly} titled={false} phone reloadSignal={rootsReload} />
+        </div>
       </div>
     );
   } else if (place.kind === "profiles") {
@@ -758,7 +804,7 @@ export function FilesPhonePane() {
             {FILES_REVEAL_LABEL}
           </Button>
         )}
-        {place.kind === "folder" && (
+        {(place.kind === "folder" || readOnly !== null) && (
           <IconHint label={FILES_REFRESH_LABEL}>
             <Button
               type="button"

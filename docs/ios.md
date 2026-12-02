@@ -1038,12 +1038,13 @@ On a free Personal Team, keeper on iPhone is deliberately narrower than the desk
 build. These are the same eight points keeper shows in-app under **Settings → About →
 "On this iPhone"** (rewritten by Epic 66, Story 66.6, AD-204, when the phone gained the
 folder; the first and seventh by Epic 67, Story 67.4, AD-210, when a spoken turn learned
-to finish with the screen locked):
+to finish with the screen locked; the second through fourth by Story 119.5 for
+`keeper-files` drives):
 
 - keeper syncs and notifies about messages only while it's open. Two things still reach you while it is closed: with a build signed by your own paid Apple team and a push gateway you run, your agents' approval requests and your own agent's answers arrive as notifications through it, read on this phone (nothing else shows, and only ids pass through your gateway and Apple, never words); and a voice session you left listening answers with the screen locked and posts what it heard as a banner from this phone.
-- A folder you add here mirrors a remote your Mac already syncs and lives inside keeper's own container: every large file stays a pointer until you open it, and it syncs only when keeper opens, comes back in front or you pull to refresh — nothing watches the folder on a battery.
-- Nothing is merged on a phone: a history this copy cannot fast-forward is named — how many commits this phone has that the remote does not — and you push them or reset this copy; the Mac merges.
-- Notes are a synced folder, so they are here too: list, search, read and edit them, and a save is a commit that keeper pushes from this phone with its own engine — there is no git on a phone.
+- Each drive lives in a folder inside keeper's own storage on this phone (not in iCloud backups): it holds the notes vault and sessions board plus what you open, and fetches other files when you open them, up to a 2 GB budget for files that are not pinned, past which keeper refuses the next download and deletes nothing.
+- Drives sync only while keeper is in front (when you open it, return to it or pull to refresh), never in the background; nothing is merged on a phone — when this phone and another device both change a file, the other version is kept as a conflict copy beside it.
+- Notes live in that drive folder too: list, search, read and edit them here, and saves sync while keeper is in front.
 - The sessions board is here too: read a session's cards and move one with Move to…, and an agent's approvals are decided in Agents; creating and archiving sessions stays on your Mac, with tasks, the self-hosted bridge runner, screen recording and the global summon hotkey.
 - Updates arrive by reinstalling keeper from your Mac — Check for updates in About says when a new version is out — and its signature renews every 7 days.
 - Listening for the wake phrase starts in keeper, and then keeps working with another app in front and with the screen locked; the answer is spoken there too, and saying "stop" (or the stop word you chose) ends it. Speech is recognised on this phone and never sent to a server.
@@ -1069,25 +1070,22 @@ push and needs none of that: it is a local notification the app posts from its o
 [A turn that finishes without the screen](#a-turn-that-finishes-without-the-screen) below is what
 it is made of.
 
-The second and third items are [The folder on the phone](#the-folder-on-the-phone)
-above, Epic 66 (AD-198, AD-199; D-15). "Mirrors a remote your Mac already syncs" is the
-hub rule: the phone and the Mac never talk to each other, the remote is the only
-meeting point. "Inside keeper's own container" is `<app data dir>/sync/<profile id>`,
-excluded from backup (`sync_ipc.rs:1313-1355`). "Every large file stays a pointer until
-you open it" is the `**` virtual pattern a new phone profile gets
-(`sync_ipc.rs:1284-1288`) and the batch client an open goes through. "Only when keeper
-opens, comes back in front or you pull to refresh" is `phone_sync_all` on `setup` and
-`RunEvent::Resumed` plus `sync_folder_now` (`lib.rs:686-690`, `:1565-1572`), and
-"nothing watches the folder" is the absence of a supervisor and a watcher on the phone
-(`sync.rs:600-616`). The third item is `phone_divergence_sentence` (`engine.rs:719-725`)
-in the list's voice: the status row shows the engine's own sentence with the count.
+The second and third items describe `keeper-files` drives on the phone (Story 119.5).
+"Inside keeper's own storage on this phone (not in iCloud backups)" is
+`<app data dir>/files/<drive id>`, excluded from iCloud backups (`files_phone.rs`).
+Default pins (`DeviceUse::default()`) keep the notes vault and sessions board on the
+phone; every other entry is fetched on open up to `keeper_files::PHONE_FETCH_BUDGET_BYTES`
+(2 GiB) of fetched, not-pinned bytes, past which keeper refuses the next download with
+`LocalRefusal::OverBudget` and deletes nothing (R1, D-42). "Only while keeper is in
+front" is `phone_files_all` on launch and `RunEvent::Resumed` plus `files_phone_round` on
+pull-to-refresh — there is no background transfer. When the phone and another device both
+change a file, 119.3's conflict copy is kept beside it instead of merging. Non-drive
+repositories still use `keeper-sync` (`<app data dir>/sync/<profile id>`, gitoxide
+in-process via `GitEngine::HOST = Gix` and `push_http`, D-16) until Story 121.4.
 
-The fourth item is Epic 66's Notes on the phone (AD-200; `CapabilitiesVm.notes` is `sync`
-on every target). **[pending 66.4:** one paragraph naming the surfaces and the save →
-commit → push path, citing `src/components/notes/**`, `src/components/capture/**` and
-`notes_available` in `crates/keeper/src/ipc.rs`.**]** "There is no git on a phone" is
-literal: `GitEngine::HOST` is `Gix` on iOS (`cli.rs:118-122`) and the push is
-`push_http` (D-16).
+The fourth item is Notes on the phone (`CapabilitiesVm.notes`, `src/components/notes/**`,
+`src/components/capture/**`, `notes_available` in `crates/keeper/src/ipc.rs`): notes live
+in the drive folder and saves sync in the foreground round while keeper is in front.
 
 The fifth item is AD-201 and AD-203 in one line, rewritten by Epic 98 (story 98.2,
 AD-413) when the board reached the phone; each clause is a fact with a gate behind it.

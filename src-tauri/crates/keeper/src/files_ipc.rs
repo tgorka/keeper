@@ -22,11 +22,14 @@ use keeper_files_api::roles::DriveRoles;
 use keeper_ports::LinkState;
 
 /// How often the success edge is looked for.
+#[cfg_attr(not(desktop), allow(dead_code))]
 const ROUND_POLL: Duration = Duration::from_secs(30);
 
 /// How often write-back asks whether a pass is due (an event, a settling
 /// path's window), and the longest it goes without a full look.
+#[cfg_attr(not(desktop), allow(dead_code))]
 const WRITE_BACK_TICK: Duration = Duration::from_secs(1);
+#[cfg_attr(not(desktop), allow(dead_code))]
 const WRITE_BACK_SWEEP: Duration = Duration::from_secs(60);
 
 /// Each held domain's write-back cards, by domain.
@@ -200,6 +203,7 @@ pub async fn files_set_release_mode(
 /// nothing waiting in its outbox has completed a round, and `keeper-files`
 /// runs what follows it ([`Files::on_round`]): pins, the release pass under
 /// each drive's mode, and a scheduled drive's slot.
+#[cfg_attr(not(desktop), allow(dead_code))]
 pub fn spawn_round_driver() {
     tauri::async_runtime::spawn(async move {
         loop {
@@ -243,6 +247,7 @@ pub fn spawn_round_driver() {
 /// app's life on its own thread (a pass blocks on uploads). A pass runs
 /// when the watcher names a change, when a settling path's window is over,
 /// and at least every [`WRITE_BACK_SWEEP`].
+#[cfg_attr(not(desktop), allow(dead_code))]
 pub fn spawn_write_back_driver() {
     let spawned = std::thread::Builder::new()
         .name("files-write-back".to_owned())
@@ -272,6 +277,7 @@ pub fn spawn_write_back_driver() {
     }
 }
 
+#[cfg_attr(not(desktop), allow(dead_code))]
 fn write_back_domain(
     hq: &Arc<Hq>,
     domain: &str,

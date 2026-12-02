@@ -1,0 +1,261 @@
+//! `keeper-files` on iPhone and Android (story 119.5): app-container drive
+//! folders, default pins, and asked-for foreground rounds (launch, resume,
+//! pull-to-refresh, and after keeper's own note save).
+//!
+//! Decisions live in ungated functions taking `&dyn Platform`, paths, `&Files`,
+//! and `&mut WriteBack` so macOS tests exercise them directly; the Tauri
+//! lifecycle entry points are gated `#[cfg(not(desktop))]`.
+
+#[cfg(not(desktop))]
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+#[cfg(not(desktop))]
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError};
+
+use keeper_core::platform::Platform;
+use keeper_core::vm::IpcError;
+#[cfg(not(desktop))]
+use keeper_core::vm::IpcErrorCode;
+use keeper_files::writeback::WriteBack;
+use keeper_files::Files;
+use keeper_files_api::roles::DeviceUse;
+
+/// Subfolder of the app data directory where a phone's keeper-files drive
+/// folders live (distinct from `sync` and `hq`).
+#[cfg_attr(desktop, allow(dead_code))]
+pub(crate) const FILES_PHONE_DIR: &str = "files";
+
+/// App handle remembered on mobile launch/command so keeper's own note save
+/// can arm a foreground round without threading `AppHandle` through
+/// `notes_vault::mark_dirty`.
+#[cfg(not(desktop))]
+static APP: OnceLock<tauri::AppHandle> = OnceLock::new();
+
+/// One watcher-less [`WriteBack`] per held domain, kept across phone rounds
+/// so settling paths carry from one pass to the next.
+#[cfg(not(desktop))]
+static PHONE_WRITE_BACKS: LazyLock<Mutex<HashMap<String, Arc<Mutex<WriteBack>>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// The folder path a phone assigns to `drive_id` (`files-<hex>`) under
+/// `data_dir`.
+#[cfg_attr(desktop, allow(dead_code))]
+pub(crate) fn phone_files_folder(data_dir: &Path, drive_id: &str) -> PathBuf {
+    data_dir.join(FILES_PHONE_DIR).join(drive_id)
+}
+
+/// Assign a phone's container folder to `drive` with no URL, credential, or
+/// folder picker: create the directory under `data_dir`, exclude it from OS
+/// device backups (returning an error rather than binding if exclusion fails),
+/// bind it in `files` when not already bound to that exact path, and start
+/// `DeviceUse::default()` pin rules.
+#[cfg_attr(desktop, allow(dead_code))]
+pub(crate) fn assign_phone_folder(
+    platform: &dyn Platform,
+    data_dir: &Path,
+    files: &Files,
+    drive: &str,
+    drive_id: &str,
+) -> Result<PathBuf, String> {
+    let folder = phone_files_folder(data_dir, drive_id);
+    std::fs::create_dir_all(&folder).map_err(|error| {
+        format!(
+            "create the phone's drive folder {}: {error}",
+            folder.display()
+        )
+    })?;
+    platform
+        .exclude_from_backup(&folder)
+        .map_err(|error| format!("exclude {} from backup: {error}", folder.display()))?;
+    let already_bound = files
+        .local_store()
+        .drive(drive)
+        .map_err(|error| error.to_string())?
+        .and_then(|row| row.folder)
+        .is_some_and(|existing| existing == folder);
+    if !already_bound {
+        files
+            .set_folder(drive, &folder)
+            .map_err(|error| error.to_string())?;
+    }
+    files
+        .start_default_pins(drive, DeviceUse::default())
+        .map_err(|error| error.to_string())?;
+    Ok(folder)
+}
+
+/// One phone round on an opened domain: run [`Files::on_round`] (pins and
+/// release sweeps) followed by [`Files::write_back`], returning every refusal
+/// or failure as a human-readable sentence.
+#[cfg_attr(desktop, allow(dead_code))]
+pub(crate) fn phone_round(files: &Files, wb: &mut WriteBack) -> Vec<String> {
+    let mut sentences = Vec::new();
+    match files.on_round() {
+        Ok(report) => {
+            for pinned in &report.pins {
+                for refusal in &pinned.refused {
+                    sentences.push(refusal.sentence());
+                }
+                for (path, error) in &pinned.failed {
+                    sentences.push(format!("{path}: {error}"));
+                }
+            }
+            for release in report.edge.iter().chain(report.scheduled.iter()) {
+                if let Some(sentence) = &release.sentence {
+                    sentences.push(sentence.clone());
+                }
+                for refusal in &release.refused {
+                    sentences.push(refusal.sentence());
+                }
+            }
+        }
+        Err(error) => sentences.push(error.to_string()),
+    }
+    match files.write_back(wb) {
+        Ok(report) => {
+            for drive in &report.drives {
+                for problem in &drive.problems {
+                    sentences.push(problem.sentence.clone());
+                }
+            }
+        }
+        Err(error) => sentences.push(error.to_string()),
+    }
+    sentences
+}
+
+#[cfg(not(desktop))]
+fn domain_write_back(domain: &str, active: &[String]) -> Arc<Mutex<WriteBack>> {
+    let mut map = PHONE_WRITE_BACKS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    map.retain(|name, _| active.contains(name));
+    Arc::clone(
+        map.entry(domain.to_owned())
+            .or_insert_with(|| Arc::new(Mutex::new(WriteBack::new().without_watcher()))),
+    )
+}
+
+#[cfg(not(desktop))]
+fn run_phone_rounds(app: &tauri::AppHandle, when: &'static str) -> Vec<String> {
+    use tauri::Manager as _;
+
+    let Some(hq) = crate::hq_ipc::service() else {
+        return Vec::new();
+    };
+    let platform = Arc::clone(&app.state::<crate::ipc::AppState>().platform);
+    let data_dir = match platform.data_dir() {
+        Ok(dir) => dir,
+        Err(error) => {
+            let sentence = format!("no data directory: {error}");
+            tracing::warn!(%error, when, "files: phone round skipped");
+            return vec![sentence];
+        }
+    };
+    let names: Vec<String> = hq
+        .domains()
+        .borrow()
+        .domains
+        .iter()
+        .map(|entry| entry.name.clone())
+        .collect();
+    let mut sentences = Vec::new();
+    for domain in &names {
+        if let Some(link) = hq.domain_link(domain) {
+            link.source.replica.sync_now();
+        }
+        let files = match crate::files_readonly_ipc::open(&hq, domain, true) {
+            Ok(files) => files,
+            Err(error) => {
+                tracing::debug!(%domain, %error, when, "files: phone round could not open domain");
+                continue;
+            }
+        };
+        let drives = match files.drives() {
+            Ok(drives) => drives,
+            Err(error) => {
+                tracing::debug!(%domain, %error, when, "files: phone round could not list drives");
+                continue;
+            }
+        };
+        for drive in &drives {
+            let drive_id = files.reference(&drive.name).drive_id();
+            if let Err(error) =
+                assign_phone_folder(platform.as_ref(), &data_dir, &files, &drive.name, &drive_id)
+            {
+                tracing::warn!(%domain, drive = %drive.name, %error, when, "files: phone folder assign failed");
+                sentences.push(error);
+            }
+        }
+        let wb = domain_write_back(domain, &names);
+        let mut wb = wb.lock().unwrap_or_else(PoisonError::into_inner);
+        let domain_sentences = phone_round(&files, &mut wb);
+        for sentence in &domain_sentences {
+            tracing::info!(%domain, when, %sentence, "files: phone round");
+        }
+        sentences.extend(domain_sentences);
+    }
+    crate::notes_vault::refresh(app);
+    crate::sessions_root::refresh(app);
+    sentences
+}
+
+/// Run a keeper-files round across every held domain on a blocking thread
+/// (launch, foreground resume, or after a note save).
+#[cfg(not(desktop))]
+pub(crate) fn phone_files_all(app: &tauri::AppHandle, when: &'static str) {
+    let _ = APP.set(app.clone());
+    let app = app.clone();
+    let _ = tauri::async_runtime::spawn_blocking(move || {
+        let _ = run_phone_rounds(&app, when);
+    });
+}
+
+/// Arm a foreground phone round after keeper saves a note into a keeper-files
+/// vault, plus a follow-up pass once write-back's settle window has elapsed so
+/// the edit uploads while keeper is in front.
+#[cfg(not(desktop))]
+pub(crate) fn arm_after_save() {
+    let Some(app) = APP.get().cloned() else {
+        return;
+    };
+    phone_files_all(&app, "note_save");
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(
+            keeper_files::writeback::SETTLE_MS + 250,
+        ))
+        .await;
+        phone_files_all(&app, "note_save_settled");
+    });
+}
+
+/// Pull-to-refresh / manual keeper-files round on a phone (119.5).
+///
+/// On phones runs the same foreground round on a blocking thread and returns
+/// any refusal or problem sentences; on desktop returns an empty list because
+/// desktop runs its own background drivers.
+#[tauri::command]
+pub async fn files_phone_round(
+    #[allow(unused_variables)] app: tauri::AppHandle,
+) -> Result<Vec<String>, IpcError> {
+    #[cfg(not(desktop))]
+    {
+        let _ = APP.set(app.clone());
+        tauri::async_runtime::spawn_blocking(move || run_phone_rounds(&app, "command"))
+            .await
+            .map_err(|error| IpcError {
+                code: IpcErrorCode::Internal,
+                message: error.to_string(),
+                account_id: None,
+                retriable: true,
+            })
+    }
+    #[cfg(desktop)]
+    {
+        Ok(Vec::new())
+    }
+}
+
+#[cfg(test)]
+#[path = "files_phone_tests.rs"]
+mod tests;

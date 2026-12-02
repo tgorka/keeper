@@ -372,7 +372,8 @@ These are the lines keeper shows in-app under **Settings → About → "On this
 tablet"** (on an Android phone the same lines say "phone"):
 
 - No agent runs on this tablet: your agents run on the agents server you run, and keeper here talks to them.
-- A folder you add here mirrors a remote your Mac already syncs and lives inside keeper's own storage: it syncs only when keeper opens, comes back in front or you pull to refresh, and nothing is merged on this tablet — the Mac merges.
+- Each drive lives in a folder inside keeper's private files directory on this tablet (no backups): it holds the notes vault and sessions board plus what you open, and fetches other files when you open them, up to a 2 GB budget for files that are not pinned, past which keeper refuses the next download and deletes nothing.
+- Drives sync only while keeper is in front (when you open it, return to it or pull to refresh), never in the background; nothing is merged on this tablet — when this tablet and another device both change a file, the other version is kept as a conflict copy beside it.
 - The sessions board is here: read a session's cards and move one with Move to…, and an agent's approvals are decided in Agents; creating and archiving sessions stays on your Mac.
 - No screen recording and no transcription on this tablet.
 - keeper syncs and notifies about messages only while it is open. With a UnifiedPush distributor whose server is also a Matrix push gateway, your agents' approval requests and your own agent's answers reach this tablet while keeper runs in the background, read on this tablet (nothing else shows, and only ids pass through that server, never words); once Android has stopped keeper, a push only says that something arrived.
@@ -382,13 +383,15 @@ tablet"** (on an Android phone the same lines say "phone"):
 > This list is composed in Rust (`keeper_core::disclosure::android`) and shown by
 > the About screen exactly as Rust sends it; `keeper-core/tests/platform_disclosure_mirrors_docs.rs`
 > reads this list from disk and fails when the two differ. Edit both together or
-> neither. The sixth line is `keeper_core::voice::android::disclosure_line`; § Voice
+> neither. The seventh line is `keeper_core::voice::android::disclosure_line`; § Voice
 > says the same at length.
 
 And, for whoever builds it:
 
-- Sync on Android runs gitoxide in-process, like the iPhone
-  (`GitEngine::HOST`): there is no `git` binary to spawn.
+- Drives use `keeper-files` under `<app data dir>/files/<drive id>` (no backups, 2 GiB
+  unpinned fetch budget, foreground rounds; Story 119.5). Non-drive repositories still
+  run `keeper-sync` with gitoxide in-process, like the iPhone (`GitEngine::HOST`), until
+  Story 121.4: there is no `git` binary to spawn.
 - Media responses are capped at 8 MiB per range request, as on the iPhone,
   so one large video cannot allocate a second full copy in memory.
 - keeper's own URLs (`keeper-media`, `keeper-file`, `keeper-note`,

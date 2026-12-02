@@ -116,6 +116,8 @@ fn build(hq: &Hq, domain: &str, transfer: bool) -> Result<(DomainLink, Files), S
         utc_offset_minutes: chrono::Local::now().offset().local_minus_utc() / 60,
         ..keeper_files::local::Probes::default()
     });
+    #[cfg(not(desktop))]
+    let files = files.with_fetch_budget(keeper_files::PHONE_FETCH_BUDGET_BYTES);
     Ok((link, files))
 }
 
@@ -134,20 +136,31 @@ fn now_ms() -> i64 {
 pub async fn files_readonly_roots() -> Result<Vec<ReadOnlyRootVm>, IpcError> {
     let hq = hq()?;
     tauri::async_runtime::spawn_blocking(move || {
-        let fenced: Vec<String> = hq
+        #[cfg(desktop)]
+        let domains: Vec<(String, Option<Writes>)> = hq
             .domains()
             .borrow()
             .domains
             .iter()
             .filter(|entry| entry.files_writes.map(Writes::from) == Some(Writes::Shadow))
-            .map(|entry| entry.name.clone())
+            .map(|entry| (entry.name.clone(), Some(Writes::Shadow)))
+            .collect();
+        #[cfg(not(desktop))]
+        let domains: Vec<(String, Option<Writes>)> = hq
+            .domains()
+            .borrow()
+            .domains
+            .iter()
+            .map(|entry| (entry.name.clone(), entry.files_writes.map(Writes::from)))
             .collect();
         let mut roots = Vec::new();
-        for domain in fenced {
+        for (domain, domain_writes) in domains {
             let answered = open(&hq, &domain, false).and_then(|files| {
-                files
-                    .read_only_root_vms(Some(Writes::Shadow), now_ms())
-                    .map_err(|error| error.to_string())
+                #[cfg(desktop)]
+                let vms = files.read_only_root_vms(domain_writes, now_ms());
+                #[cfg(not(desktop))]
+                let vms = files.drive_root_vms(domain_writes, now_ms());
+                vms.map_err(|error| error.to_string())
             });
             match answered {
                 Ok(found) => roots.extend(found),

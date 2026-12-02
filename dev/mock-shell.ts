@@ -12148,6 +12148,7 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
     return [];
   },
   files_set_release_mode: (): null => null,
+  files_phone_round: (): string[] => [],
   sync_browse: (payload): FilesListingVm => {
     const subpath = String(payload.subpath ?? "");
     return {

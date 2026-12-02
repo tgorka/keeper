@@ -162,6 +162,14 @@ pub fn freshness_vm(freshness: &Freshness, now_ms: i64) -> FreshnessVm {
     }
 }
 
+fn offline_freshness_vm() -> FreshnessVm {
+    FreshnessVm {
+        as_of_ms: None,
+        state: FreshnessState::Current,
+        sentence: None,
+    }
+}
+
 /// The read-only root of one shadowed drive: the drive, the verdict every entry
 /// carries, and freshness.
 #[allow(clippy::module_name_repetitions)]
@@ -462,6 +470,59 @@ impl Files {
             .into_iter()
             .map(|drive| {
                 let label = root_label(&drive.name);
+                ReadOnlyRootVm {
+                    domain: domain.clone(),
+                    drive: drive.name,
+                    label,
+                    root_id: drive.root_id,
+                    write: write.clone(),
+                    freshness: freshness.clone(),
+                }
+            })
+            .collect())
+    }
+
+    /// Builds root view models for every drive in this domain, including
+    /// write-open domains and offline devices.
+    ///
+    /// Unlike [`Files::read_only_root_vms`], this does not skip
+    /// [`Writes::Open`] domains, and when the device is offline (so
+    /// `files.freshness` cannot be queried), it falls back to a neutral
+    /// [`FreshnessVm`] rather than failing so the local replica's drives
+    /// remain listable.
+    ///
+    /// # Errors
+    ///
+    /// Returns any [`FilesError`] raised while reading drives from the replica,
+    /// or a non-offline error from [`Files::freshness`].
+    pub fn drive_root_vms(
+        &self,
+        writes: Option<Writes>,
+        now_ms: i64,
+    ) -> Result<Vec<ReadOnlyRootVm>, FilesError> {
+        let drives = self.drives()?;
+        if drives.is_empty() {
+            return Ok(Vec::new());
+        }
+        let write = write_verdict(writes);
+        let freshness = if writes == Some(Writes::Open) {
+            offline_freshness_vm()
+        } else {
+            match self.freshness() {
+                Ok(freshness) => freshness_vm(&freshness, now_ms),
+                Err(FilesError::Offline(_)) => offline_freshness_vm(),
+                Err(error) => return Err(error),
+            }
+        };
+        let domain = &self.at().domain;
+        Ok(drives
+            .into_iter()
+            .map(|drive| {
+                let label = if writes == Some(Writes::Open) {
+                    drive.name.clone()
+                } else {
+                    root_label(&drive.name)
+                };
                 ReadOnlyRootVm {
                     domain: domain.clone(),
                     drive: drive.name,
@@ -775,6 +836,70 @@ mod tests {
             }),
         };
         assert_eq!(freshness_vm(&without_commit, NOW_MS).as_of_ms, None);
+    }
+
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn s1195_ac10_an_offline_phone_still_lists_its_drive_roots() {
+        use std::sync::Arc;
+
+        use keeper_accounts_api::Role;
+        use keeper_ports::Replica;
+        use keeper_testkit::files::{FilesReplica, FilesServer};
+        use tempfile::TempDir;
+
+        use crate::{Files, FilesError, Layout};
+
+        let domain = "alpha";
+        let server = FilesServer::new(domain);
+        let root_id = server.create_drive("owner", "notes");
+        let replica = FilesReplica::new(Arc::clone(&server), "ana", "ana.phone", Role::Editor);
+        for unit in crate::units(domain, "ana", "ana.phone") {
+            replica.subscribe(unit).expect("subscribe");
+        }
+        replica.pull();
+
+        let state = TempDir::new().expect("state dir");
+        let files = Files::new(
+            "http://stand-in",
+            replica.source(domain),
+            None,
+            &Layout::under(state.path()),
+        )
+        .expect("files");
+        files.subscribe_drives().expect("subscribe drives");
+        replica.pull();
+
+        replica.set_online(false);
+
+        let open_roots = files
+            .drive_root_vms(Some(Writes::Open), NOW_MS)
+            .expect("offline open domain lists drives");
+        assert_eq!(open_roots.len(), 1);
+        assert_eq!(open_roots[0].domain, domain);
+        assert_eq!(open_roots[0].drive, "notes");
+        assert_eq!(open_roots[0].label, "notes");
+        assert_eq!(open_roots[0].root_id, root_id);
+        assert!(open_roots[0].write.writable);
+        assert_eq!(open_roots[0].write.reason, None);
+        assert_eq!(open_roots[0].freshness.sentence, None);
+
+        let shadow_roots = files
+            .drive_root_vms(Some(Writes::Shadow), NOW_MS)
+            .expect("offline shadow domain lists drives");
+        assert_eq!(shadow_roots.len(), 1);
+        assert_eq!(shadow_roots[0].label, super::root_label("notes"));
+        assert!(!shadow_roots[0].write.writable);
+        assert_eq!(shadow_roots[0].write.reason, Some(SHADOW_REASON.to_owned()));
+
+        assert!(files
+            .read_only_root_vms(Some(Writes::Open), NOW_MS)
+            .expect("desktop open returns empty")
+            .is_empty());
+        assert!(matches!(
+            files.read_only_root_vms(Some(Writes::Shadow), NOW_MS),
+            Err(FilesError::Offline(_))
+        ));
     }
 }
 

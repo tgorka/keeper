@@ -4140,6 +4140,11 @@ async fn move_and_publish(
     status: keeper_core::sessions::shape::TaskStatus,
     index: u32,
 ) -> Result<keeper_core::sessions::vm::SessionTaskMoveVm, IpcError> {
+    if crate::sync_ipc::is_files_root(root_id) {
+        move_card(root_id, session_id, rel, status, index).await?;
+        crate::files_phone::arm_after_save();
+        return Ok(keeper_core::sessions::vm::SessionTaskMoveVm { unpushed: None });
+    }
     let engine = crate::sync::engine_if_open().ok_or_else(|| IpcError {
         code: IpcErrorCode::SyncUnavailable,
         message: "The card was not moved: sync is not running on this phone, so its folder \

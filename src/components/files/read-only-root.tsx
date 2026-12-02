@@ -85,9 +85,10 @@ export function readOnlyViewerFile(
   };
 }
 
-export function useReadOnlyRoots(): ReadOnlyRootVm[] | null {
+export function useReadOnlyRoots(reload = 0): ReadOnlyRootVm[] | null {
   const [roots, setRoots] = useState<ReadOnlyRootVm[] | null>(null);
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `reload` asks for the roots again after a phone round.
   useEffect(() => {
     let cancelled = false;
     filesReadonlyRoots().then(
@@ -103,7 +104,7 @@ export function useReadOnlyRoots(): ReadOnlyRootVm[] | null {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [reload]);
 
   return roots;
 }
@@ -183,10 +184,16 @@ type PendingFocus = { to: "up" } | { to: "close" } | { to: "row"; path: string }
 export function ReadOnlyRootBrowser({
   root,
   titled = true,
+  phone = false,
+  reloadSignal = 0,
 }: {
   root: ReadOnlyRootVm;
   /** False where the surrounding header already names the root (the phone's level title). */
   titled?: boolean;
+  /** True on a phone, where Rust owns the drive's folder and no folder picker exists. */
+  phone?: boolean;
+  /** Incremented by the host pane after a foreground sync round to re-list the current folder. */
+  reloadSignal?: number;
 }) {
   const [path, setPath] = useState("");
   const [listing, setListing] = useState<ReadOnlyListingVm | null>(null);
@@ -238,7 +245,7 @@ export function ReadOnlyRootBrowser({
     return () => {
       listTokenRef.current += 1;
     };
-  }, [root.domain, root.drive, path, reload]);
+  }, [root.domain, root.drive, path, reload, reloadSignal]);
 
   async function act(what: string, call: () => Promise<unknown>): Promise<void> {
     setBusy(true);
@@ -296,21 +303,24 @@ export function ReadOnlyRootBrowser({
           onReleaseNow={() => void act("files.releaseNow", () => filesReleaseNow(root.domain))}
         />
       )}
-      {listing !== null && listing.card.folder === null && listing.card.error === null && (
-        <div className="px-3">
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            className="min-h-11"
-            disabled={busy}
-            onClick={() => void chooseFolder()}
-          >
-            <FolderOpen className="size-4" aria-hidden="true" />
-            {CHOOSE_FOLDER_LABEL}
-          </Button>
-        </div>
-      )}
+      {!phone &&
+        listing !== null &&
+        listing.card.folder === null &&
+        listing.card.error === null && (
+          <div className="px-3">
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="min-h-11"
+              disabled={busy}
+              onClick={() => void chooseFolder()}
+            >
+              <FolderOpen className="size-4" aria-hidden="true" />
+              {CHOOSE_FOLDER_LABEL}
+            </Button>
+          </div>
+        )}
       {listing !== null && path === "" && listing.write.writable && listing.card.error === null && (
         <DriveRoles domain={root.domain} drive={root.drive} />
       )}
