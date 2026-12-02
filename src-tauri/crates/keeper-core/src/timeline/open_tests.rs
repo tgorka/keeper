@@ -144,8 +144,8 @@ struct Server {
     held: HashSet<String>,
     /// Whether a redaction is refused (403, unrecoverable) or accepted.
     refuse_redactions: bool,
-    /// Whether a redaction's answer waits until released.
-    redactions_held: bool,
+    /// Whether a message's send is refused (403, unrecoverable) or accepted.
+    refuse_sends: bool,
 }
 
 type Shared = Arc<(Mutex<Server>, Condvar)>;
@@ -161,19 +161,20 @@ fn answer(shared: &Shared, seen: &Seen) -> Reply {
         };
         return Reply::json(200, &next.to_string());
     }
+    // A redaction or a send is answered at once, as a server does that
+    // refuses it before it reads it: on a busy device the refusal can reach
+    // the SDK's queue before the queue said what it queued (`missed`).
     if path.contains("/redact/") {
-        let (lock, wake) = &**shared;
-        let mut server = lock.lock().expect("server");
-        while server.redactions_held {
-            server = wake.wait(server).expect("server");
-        }
-        return if server.refuse_redactions {
+        return if shared.0.lock().expect("server").refuse_redactions {
             Reply::json(403, r#"{"errcode":"M_FORBIDDEN","error":"not yours"}"#)
         } else {
             Reply::json(200, r#"{"event_id":"$redaction:h"}"#)
         };
     }
     if let Some((_, txn)) = path.split_once("/send/m.room.message/") {
+        if shared.0.lock().expect("server").refuse_sends {
+            return Reply::json(403, r#"{"errcode":"M_FORBIDDEN","error":"muted"}"#);
+        }
         return Reply::json(
             200,
             &json!({ "event_id": format!("$sent-{txn}:h") }).to_string(),
@@ -279,7 +280,7 @@ impl Device {
                 pages,
                 held: HashSet::new(),
                 refuse_redactions: false,
-                redactions_held: false,
+                refuse_sends: false,
             }),
             Condvar::new(),
         ));
@@ -361,12 +362,6 @@ impl Device {
         self.shared.1.notify_all();
     }
 
-    /// Hold every redaction's answer, or let them through.
-    fn hold_redactions(&self, held: bool) {
-        self.shared.0.lock().expect("server").redactions_held = held;
-        self.shared.1.notify_all();
-    }
-
     /// How often the fill asked for the page at `from`.
     fn asked(&self, from: &str) -> usize {
         self.fake
@@ -407,9 +402,8 @@ impl Device {
 
 impl Drop for Device {
     fn drop(&mut self) {
-        // A held search or redaction never outlives its test.
+        // A held search never outlives its test.
         self.release_search();
-        self.hold_redactions(false);
     }
 }
 
@@ -716,32 +710,42 @@ fn requests_to(device: &Device, segment: &str) -> usize {
         .count()
 }
 
-/// Answer the held deletion of `key` once its stub says it is sending.
-///
-/// matrix-sdk 0.19.1's `RoomSendQueue::redact` wakes the room's sending task
-/// before it broadcasts the deletion's local echo (upstream main still does).
-/// A server that answers inside that gap gets its `SendError` broadcast first;
-/// the timeline cannot place it ("Timeline item not found, can't update send
-/// state") and the stub then stays `Sending` for good. The fake server can
-/// answer inside that gap on a busy runner (keeper CI on macOS; 24 of 100 runs
-/// pinned to one contended CPU). Holding the answer until the local echo is
-/// drawn keeps this test on what it claims, keeper's refused-deletion
-/// handling; the SDK race itself is a product defect, not fixed here.
-async fn answer_once_sending(device: &Device, drawn: &Drawn, key: &str) {
-    use crate::vm::SendState;
-    drawn
-        .until("the deletion sending", |drawn| {
-            redacted(drawn, key) == Some(Some(SendState::Sending))
-        })
-        .await;
-    device.hold_redactions(false);
+/// The send state of the message drawn with `body`, if one is drawn.
+fn message_state(drawn: &Drawn, body: &str) -> Option<Option<crate::vm::SendState>> {
+    drawn.items().into_iter().find_map(|item| match item {
+        TimelineItemVm::Message {
+            body: b,
+            send_state,
+            ..
+        } if b == body => Some(send_state),
+        _ => None,
+    })
 }
 
+/// The render key of the message drawn with `body`.
+fn message_key(drawn: &Drawn, body: &str) -> String {
+    drawn
+        .items()
+        .into_iter()
+        .find_map(|item| match item {
+            TimelineItemVm::Message { key, body: b, .. } if b == body => Some(key),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no message {body:?} drawn"))
+}
+
+/// How many times each race test goes round: each round is one more
+/// chance for the server's refusal to land in the SDK's gap.
+const ROUNDS: usize = 4;
+
 /// matrix-sdk-ui 0.19 queues a deletion (#6428), and a refused request
-/// holds the room's later sends behind it (#6843). The stub shows a refused
-/// deletion as failed, never as deleted; Cancel restores the message and the
-/// held send goes out; Retry queues the deletion again, and once the server
-/// takes it the stub is deleted.
+/// holds the room's later sends behind it (#6843). The server refuses each
+/// deletion at once, so on a busy device the refusal can reach the SDK's
+/// queue before the queue said what it queued and the timeline draws the
+/// stub as sending for good (`missed`). The stub shows a refused deletion
+/// as failed all the same, never as deleted or sending; Cancel restores
+/// the message and the held send goes out; Retry queues the deletion
+/// again, and once the server takes it the stub is deleted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_refused_deletion_says_so_and_cancel_or_retry_resolve_it() {
     use crate::send::{self, MessageKind, SendTrigger};
@@ -766,50 +770,42 @@ async fn a_refused_deletion_says_so_and_cancel_or_retry_resolve_it() {
     drawn
         .until("my message", |drawn| drawn_text(drawn, "mine"))
         .await;
-    let key = drawn
-        .items()
-        .into_iter()
-        .find_map(|item| match item {
-            TimelineItemVm::Message { key, body, .. } if body == "mine" => Some(key),
-            _ => None,
-        })
-        .expect("my message's key");
+    let key = message_key(&drawn, "mine");
 
-    device.hold_redactions(true);
+    for round in 1..=ROUNDS {
+        send::redact(&timeline, &key, None).await.expect("queued");
+        drawn
+            .until("the refused deletion", |drawn| {
+                redacted(drawn, &key) == Some(Some(SendState::Failed))
+            })
+            .await;
+        let after = format!("after {round}");
+        send::submit(
+            &timeline,
+            &after,
+            MessageKind::Text,
+            SendTrigger::ComposerSend,
+        )
+        .await
+        .expect("queued");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            requests_to(&device, "/send/m.room.message/"),
+            round - 1,
+            "a later send waits behind the refused deletion"
+        );
+
+        send::cancel(&timeline, &key).await.expect("cancelled");
+        drawn
+            .until("my message back, and the held send gone out", |drawn| {
+                redacted(drawn, &key).is_none()
+                    && drawn_text(drawn, "mine")
+                    && requests_to(&device, "/send/m.room.message/") == round
+            })
+            .await;
+    }
+
     send::redact(&timeline, &key, None).await.expect("queued");
-    answer_once_sending(&device, &drawn, &key).await;
-    drawn
-        .until("the refused deletion", |drawn| {
-            redacted(drawn, &key) == Some(Some(SendState::Failed))
-        })
-        .await;
-    send::submit(
-        &timeline,
-        "after",
-        MessageKind::Text,
-        SendTrigger::ComposerSend,
-    )
-    .await
-    .expect("queued");
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    assert_eq!(
-        requests_to(&device, "/send/m.room.message/"),
-        0,
-        "a later send waits behind the refused deletion"
-    );
-
-    send::cancel(&timeline, &key).await.expect("cancelled");
-    drawn
-        .until("my message back, and the held send gone out", |drawn| {
-            redacted(drawn, &key).is_none()
-                && drawn_text(drawn, "mine")
-                && requests_to(&device, "/send/m.room.message/") == 1
-        })
-        .await;
-
-    device.hold_redactions(true);
-    send::redact(&timeline, &key, None).await.expect("queued");
-    answer_once_sending(&device, &drawn, &key).await;
     drawn
         .until("refused again", |drawn| {
             redacted(drawn, &key) == Some(Some(SendState::Failed))
@@ -817,13 +813,89 @@ async fn a_refused_deletion_says_so_and_cancel_or_retry_resolve_it() {
         .await;
     let refused = requests_to(&device, "/redact/");
     device.shared.0.lock().expect("server").refuse_redactions = false;
-    device.hold_redactions(true);
     send::retry(&timeline, &key).await.expect("retried");
-    answer_once_sending(&device, &drawn, &key).await;
     drawn
         .until("deleted once the server took it", |drawn| {
             matches!(redacted(drawn, &key), Some(None | Some(SendState::Sent)))
                 && requests_to(&device, "/redact/") > refused
         })
         .await;
+}
+
+/// A message the server refuses at once is drawn as failed, not as sending
+/// for good (`missed`: the SDK's `send_raw` and `unwedge` wake the sending
+/// task before they say what they queued), and it holds the room's later
+/// sends. Cancel removes it and the held send goes out; Retry sends it once
+/// the server takes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_message_says_so_and_cancel_or_retry_resolve_it() {
+    use crate::send::{self, MessageKind, SendTrigger};
+    use crate::vm::SendState;
+
+    let device = Device::new(HashMap::new()).await;
+    device.release_search();
+    device
+        .sync_cached(sync(
+            1,
+            ROOM,
+            room_state(NIXI),
+            vec![said("theirs", 1)],
+            false,
+        ))
+        .await;
+    let (drawn, _asks, timeline) = device.open_asking().await;
+    drawn
+        .until("their message", |drawn| drawn_text(drawn, "theirs"))
+        .await;
+    let submit = |body: String| {
+        let timeline = Arc::clone(&timeline);
+        async move {
+            send::submit(
+                &timeline,
+                &body,
+                MessageKind::Text,
+                SendTrigger::ComposerSend,
+            )
+            .await
+            .expect("queued");
+        }
+    };
+    let sent =
+        |state: Option<Option<SendState>>| matches!(state, Some(None | Some(SendState::Sent)));
+
+    for round in 1..=ROUNDS {
+        let (refused, held) = (format!("refused {round}"), format!("held {round}"));
+        device.shared.0.lock().expect("server").refuse_sends = true;
+        submit(refused.clone()).await;
+        drawn
+            .until("the refused message", |drawn| {
+                message_state(drawn, &refused) == Some(Some(SendState::Failed))
+            })
+            .await;
+        let asked = requests_to(&device, "/send/m.room.message/");
+        submit(held.clone()).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            requests_to(&device, "/send/m.room.message/"),
+            asked,
+            "a later send waits behind the refused message"
+        );
+        device.shared.0.lock().expect("server").refuse_sends = false;
+        let key = message_key(&drawn, &refused);
+        if round % 2 == 1 {
+            send::cancel(&timeline, &key).await.expect("cancelled");
+            drawn
+                .until("the refused message gone, the held one sent", |drawn| {
+                    !drawn_text(drawn, &refused) && sent(message_state(drawn, &held))
+                })
+                .await;
+        } else {
+            send::retry(&timeline, &key).await.expect("retried");
+            drawn
+                .until("the refused message sent, then the held one", |drawn| {
+                    sent(message_state(drawn, &refused)) && sent(message_state(drawn, &held))
+                })
+                .await;
+        }
+    }
 }

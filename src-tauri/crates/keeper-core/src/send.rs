@@ -431,10 +431,15 @@ pub async fn retry(timeline: &Timeline, item_key: &str) -> Result<(), SendError>
         .and_then(|item| item.as_event())
         .ok_or(SendError::EchoNotFound)?;
     if let Some(handle) = event.local_echo_send_handle() {
-        return handle
+        handle
             .unwedge()
             .await
-            .map_err(|e| SendError::Dispatch(e.to_string()));
+            .map_err(|e| SendError::Dispatch(e.to_string()))?;
+        // The SDK stops a room's queue at any failed request and `unwedge`
+        // does not start it again: the person asked for the send, so the room
+        // sends again.
+        timeline.room().send_queue().set_enabled(true);
+        return Ok(());
     }
     let (handle, reason) = queued_redaction(timeline, event)
         .await
@@ -541,6 +546,9 @@ pub async fn cancel(timeline: &Timeline, item_key: &str) -> Result<(), SendError
             .abort()
             .await
             .map_err(|e| SendError::Upload(e.to_string()))?;
+        // A refused request stops the room's queue; the person took it away,
+        // so the room's later sends go on.
+        timeline.room().send_queue().set_enabled(true);
         return Ok(());
     }
     let (handle, _reason) = queued_redaction(timeline, event)
