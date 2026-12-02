@@ -709,9 +709,13 @@ rule broken refuses the whole commit.
    except an approval of a `drive_write` call, whose outcome only the server's own client writes
    (*An agent's write*): `consumed` with `outcome` `accepted`, or `refused` with `outcome`
    `refused`, each copied from the target domain's use record and refused when it differs from
-   it; a holder that marks such an approval `consumed`, `refused` or `expired` once the target has
-   a use record for it is refused. A decision on a tier-4 approval comes only from a client whose
-   host is not the claim holder's host. A consumption carries the version it read, so a second
+   it. The target's acceptance wins over the session's clock: the server's own client moves such
+   an approval to `consumed` or `refused` from `approved` and also from `expired` (a holder marked
+   it expired while the target committed its use), and from no other state. A holder marks such an
+   approval `expired` only from `pending` or `approved` and only while the target has no use record
+   for it, and never marks it `consumed` or `refused`; anything else is refused. A decision on a
+   tier-4 approval comes only from a client whose host is not the claim holder's host. A
+   consumption carries the version it read, so a second
    consumer conflicts. An approval of a `drive_write` call is `T3`, its drive is ticked for the
    session when it is made, and its `approvers` are the people `files.authority` names for its
    target; the server checks the decider's role in the target again when the target accepts the
@@ -1504,7 +1508,8 @@ row in one commit; a refused command mutates no manifest row and writes only a r
    creates, or a reversal → `forbidden`; a person other than the domain's own (`domain_person`)
    touching any location in `.keeper-logs`, whatever the role → `forbidden`; rooted caller touching any location outside its covering `write`
    (and, for a reversal, `reverse_own`) roots → `outside_roots`; strictest mode `propose` →
-   `propose_required`.
+   `propose_required`; an agent's strictest mode `ask` with null `approval_id` →
+   `approval_required` (story 120.2).
 8. Per-operation preconditions in order: create of an existing id → `conflict` (`absent`); missing
    entry or wrong revision → `conflict` (`revision`); wrong lifecycle → `conflict` (`lifecycle`);
    replace of a `dir` or move of a drive root → `invalid_change`; absent, deleted or non-`dir`
@@ -1539,6 +1544,9 @@ row in one commit; a refused command mutates no manifest row and writes only a r
 - `outside_roots`: rooted caller touches an entry or parent outside its covering `write` (and, for a
   reversal, `reverse_own`) roots.
 - `propose_required`: strictest covering mode for a rooted caller's write or reversal is `propose`.
+- `approval_required`: an agent's write or reversal whose strictest covering mode is `ask` names no
+  `approval_id` (story 120.2); the server answers the same code for an agent's `apply` write in an
+  untrusted session.
 - `unknown_mode`: caller's grant carries a mode outside `ask`, `propose`, `apply`.
 - `conflict`: precondition failure (`absent`, `revision`, `lifecycle`, `dependency` or sibling/drive
   `name`).
@@ -1682,7 +1690,7 @@ a class in `propose` mode stays `propose_required`. `apply` mode is accepted at 
 `{"basis": "grant", "grant_id", "grant_revision", "mode": "apply"}`; an agent's `apply` write and
 proposal name a `context_id` and are refused by the server with `kg.sink_audience` in a
 graph-labelled session until 120.2's server rung replaces R1's drive rule with Context (*An agent's
-write*), and with `approval_required` in an untrusted session, while with the
+write*), and with `approval_required` (the closed code) in an untrusted session, while with the
 graph switched off an agent has no context so its propose, `apply` and reversal are `forbidden`.
 Envelope `job` is accepted only from a job caller whose attempt the server's registration point (one
 check a jobs module registers, called inside the command's transaction; none registered → refused)
@@ -1694,9 +1702,9 @@ revision's reviewers and, for a decide, each proposer's `files_proposal` value, 
 scope. The keep-set holds an open unexpired revision's content ids, an expired one's until the grace
 from `expires_at_ms`, and a rejected or superseded one's until the grace from that transition. The
 files ledger is not the graph's: nothing here counts toward a graph domain's limit of accepted
-changes. Server-side reasons (`kg.sink_audience`, `approval_required`, barrier, `shadow`,
-`mode_unavailable`, `hq.job.stale_attempt`, and 120.2's `approval_binding`, `release_refused` and
-`outcome_unresolved`) stay outside the closed code set. Vectors: `proposals[]`, `reviews[]`,
+changes. Server-side reasons (`kg.sink_audience`, barrier, `shadow`, `mode_unavailable`,
+`hq.job.stale_attempt`, and 120.2's `approval_binding`, `release_refused` and `outcome_unresolved`)
+stay outside the closed code set. Vectors: `proposals[]`, `reviews[]`,
 `outcomes[]`.
 
 **An agent's write (story 120.2, schema 17).** An agent instance changes a drive itself, in the
@@ -1713,12 +1721,20 @@ domain of the session's label) at the write, as at every read of another domain.
   `approval_id`. Nothing else in the request is believed: the server reads from S's rows the
   approval, its tool call (`hq.v8.call_session`), the call's name and arguments, the session's
   agent, S's current claim (holder, incarnation, epoch — equal to the context's), the approval's
-  state (`approved`, unexpired at its first use, not born of a standing grant) and the session's
-  label; the command's payload equals the call's change set and its target the call's T and drive.
-  Anything else is refused `approval_binding` and nothing is recorded. T then rechecks, under its
-  partition lock and the authority lock, that the decider is a member of T holding `editor` or
-  above. The event's basis is `{"basis": "approval", "approval_id"}`, its `approval_id` the
-  qualified id. A call under a class in `propose` mode carrying an approval is `propose_required`.
+  state (`approved`, not expired by the server's clock, not born of a standing grant) and the
+  session's label. The `drive_write` call's arguments are
+  `{"drive": <T>, "files": {"descriptor": <files.* descriptor>, "payload": <its payload>}}`:
+  `args.drive` is the target domain T, and `args.files` the exact command, whose payload's
+  `content_id`s are what a person's approval card shows. The command's descriptor and payload equal
+  `args.files` and its domain `args.drive`. Anything else — an approval that expired before its
+  first use among it — is refused
+  `approval_binding` and nothing is recorded, so its holder may then mark it `expired`. T then
+  rechecks, under its partition lock and the authority lock, that the decider is a member of T
+  holding `editor` or above. The event's basis is `{"basis": "approval", "approval_id"}`, its
+  `approval_id` the qualified id. A call under a class in `propose` mode carrying an approval is
+  `propose_required`. An agent's change or reversal whose strictest covering mode is `ask` and
+  whose `approval_id` is null is refused `approval_required` (a closed code): the grant alone never
+  lands an `ask`-mode change, and no agent change or reversal is accepted in `ask` without a person.
 - **`propose`.** `drive_write {propose: true}` (or a class in `propose`) becomes `files.propose`
   with the session's `context_id` and no approval; no call parks.
 - **`apply`.** Accepted at once with `{"basis": "grant", …, "mode": "apply"}` only while the
@@ -1729,20 +1745,24 @@ domain of the session's label) at the write, as at every read of another domain.
 **The use record and three outcomes.** In T, on the acceptance's own transaction, the server keeps
 one server-only use record per approval — `files_consumptions`, primary key `(origin, approval)`,
 `origin` S — with its outcome: `accepted` and the event id, or `refused` and the reason decided
-under the lock (a base revision that moved, the decider's role gone, Access or Context failing, the
-approval expired at its first use, a release that no longer holds). An existing record answers
-every later command naming the approval — another holder, another request id — with its outcome and
-writes nothing; a different descriptor or payload is `approval_binding`. A transport failure is
-never recorded, and an `approval_binding` refusal records nothing, so nobody but the session's
-current holder spends or spoils an approval. After T's commit, outside every lock, the server's
-own client copies the outcome into S: the approval becomes `consumed` with `outcome`
+under the lock (a base revision that moved, the decider's role gone, Access or Context failing, a
+release that no longer holds). The record is read before the binding tuple is checked: a command
+naming an approval that has a record — another holder, another request id — gets the record's
+outcome and writes nothing, so an idempotent retry of an accepted write returns its event id; only
+a descriptor or payload that differs from the approval's call is `approval_binding`. A transport
+failure is never recorded, and an `approval_binding` refusal records nothing, so nobody but the
+session's current holder spends or spoils an approval. After T's commit, outside every lock, the
+server's own client copies the outcome into S: the approval becomes `consumed` with `outcome`
 `{"outcome": "accepted", "domain": <T>, "event_id", "release_id": <ULID> | null}` or `refused` with
 `{"outcome": "refused", "domain": <T>, "reason"}`. Until then it shows `approved` with no outcome.
+The target's acceptance wins over the session's clock (V8): if a holder marked the approval
+`expired` in S while T committed its use, the server's own client still moves it from `expired` to
+the record's `consumed` or `refused`; once T has a record, a holder may no longer mark it `expired`.
 An unknown outcome (a lost reply, `outcome_unresolved`) is settled only by `files.consumption`,
 never by authorising again: a record answers its outcome — an approval that expired after its effect
-was accepted still resolves to the effect, and its holder may not mark it `expired` — and no record
-means no effect, so the holder may send the command again. A refused write's uploaded body, which
-nothing names, is swept as every unreferenced upload is.
+was accepted still resolves to the effect — and no record means no effect, so the holder may send
+the command again. A refused write's uploaded body, which nothing names, is swept as every
+unreferenced upload is. Vectors: `agent_writes.approval_transitions[]`.
 
 **Releases (D-34, one file).** Where Context refuses an `ask`- or `apply`-mode write (never under
 `propose`), the call may park as a release: `kind` `release` and `release_sources` the domains whose

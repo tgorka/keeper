@@ -6,7 +6,8 @@
 use std::sync::LazyLock;
 
 use keeper_files_api::agent_write::{
-    self, ApprovalOutcome, Authority, Consumption, QualifiedApproval, ReleasesPage, SessionSources,
+    self, ApprovalOutcome, ApprovalWriter, Authority, Consumption, QualifiedApproval, ReleasesPage,
+    SessionSources,
 };
 use keeper_files_api::refusal::{Code, Refusal};
 use serde::de::DeserializeOwned;
@@ -147,4 +148,25 @@ fn release_columns() {
 #[test]
 fn session_sources() {
     shape_section::<SessionSources>("session_sources", "answer");
+}
+
+#[test]
+fn approval_transitions() {
+    let vectors = section("approval_transitions");
+    assert!(!vectors.is_empty(), "approval_transitions is empty");
+    for v in vectors {
+        let writer: ApprovalWriter = serde_json::from_value(v["writer"].clone()).expect("writer");
+        let record: Consumption = serde_json::from_value(v["record"].clone()).expect("record");
+        assert_eq!(
+            agent_write::drive_write_transition(
+                writer,
+                v["from"].as_str().expect("from"),
+                v["to"].as_str().expect("to"),
+                &record,
+            ),
+            v["allowed"].as_bool().expect("allowed"),
+            "{}",
+            id(v)
+        );
+    }
 }

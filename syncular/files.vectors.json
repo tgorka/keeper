@@ -8944,14 +8944,143 @@
             "client_id": "c1"
           },
           "expect": {
+            "outcome": "rejected",
+            "code": "approval_required"
+          }
+        }
+      ]
+    },
+    {
+      "id": "roots-agent-ask-mode-reversal",
+      "fixture": "m-roots",
+      "steps": [
+        {
+          "caller": {
+            "kind": "agent",
+            "actor_id": "agent-1",
+            "grant": {
+              "grant_id": "g1",
+              "grant_revision": "1"
+            },
+            "files": [
+              {
+                "roots": ["01K0000000000000000000C014"],
+                "classes": ["write", "reverse_own"],
+                "mode": "apply"
+              }
+            ],
+            "verified_uploads": [
+              "sha256:c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1",
+              "sha256:c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2"
+            ]
+          },
+          "descriptor": "files.put",
+          "params": {
+            "version": 1,
+            "request_id": "01K0000000000000000000C121",
+            "context_id": "01K0000000000000000000C050",
+            "payload": {
+              "operation": {
+                "op": "replace",
+                "id": "01K0000000000000000000C017",
+                "expected_revision": "1",
+                "content_id": "sha256:c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2",
+                "size": 5
+              }
+            }
+          },
+          "server": {
+            "event_id": "01K0000000000000000000C221",
+            "recorded_at_ms": 1795478400000,
+            "client_id": "c1"
+          },
+          "expect": {
+            "outcome": "accepted"
+          }
+        },
+        {
+          "caller": {
+            "kind": "agent",
+            "actor_id": "agent-1",
+            "grant": {
+              "grant_id": "g1",
+              "grant_revision": "1"
+            },
+            "files": [
+              {
+                "roots": ["01K0000000000000000000C014"],
+                "classes": ["write", "reverse_own"],
+                "mode": "ask"
+              }
+            ],
+            "verified_uploads": [
+              "sha256:c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1",
+              "sha256:c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2"
+            ]
+          },
+          "descriptor": "files.reverse",
+          "params": {
+            "version": 1,
+            "request_id": "01K0000000000000000000C122",
+            "context_id": "01K0000000000000000000C050",
+            "payload": {
+              "event_id": "01K0000000000000000000C221"
+            }
+          },
+          "server": {
+            "event_id": "01K0000000000000000000C222",
+            "recorded_at_ms": 1795478400000,
+            "client_id": "c1",
+            "review_id": "01K0000000000000000000C253"
+          },
+          "expect": {
+            "outcome": "rejected",
+            "code": "approval_required"
+          }
+        },
+        {
+          "caller": {
+            "kind": "agent",
+            "actor_id": "agent-1",
+            "grant": {
+              "grant_id": "g1",
+              "grant_revision": "1"
+            },
+            "files": [
+              {
+                "roots": ["01K0000000000000000000C014"],
+                "classes": ["write", "reverse_own"],
+                "mode": "ask"
+              }
+            ],
+            "verified_uploads": [
+              "sha256:c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1",
+              "sha256:c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2"
+            ]
+          },
+          "descriptor": "files.reverse",
+          "params": {
+            "version": 1,
+            "request_id": "01K0000000000000000000C123",
+            "context_id": "01K0000000000000000000C050",
+            "payload": {
+              "event_id": "01K0000000000000000000C221"
+            },
+            "approval_id": "scratcha/01K0000000000000000000C398"
+          },
+          "server": {
+            "event_id": "01K0000000000000000000C223",
+            "recorded_at_ms": 1795478400000,
+            "client_id": "c1",
+            "review_id": "01K0000000000000000000C254"
+          },
+          "expect": {
             "outcome": "accepted",
             "event": {
               "origin_class": "agent",
               "approval_basis": {
-                "basis": "grant",
-                "grant_id": "g1",
-                "grant_revision": "1",
-                "mode": "ask"
+                "basis": "approval",
+                "approval_id": "scratcha/01K0000000000000000000C398"
               }
             }
           }
@@ -24249,6 +24378,157 @@
           "sources": ["scratchb"]
         },
         "valid": false
+      }
+    ],
+    "approval_transitions": [
+      {
+        "id": "at-race-expired-then-accepted",
+        "about": "a holder marked the approval expired while the target committed its use; the target's acceptance wins",
+        "writer": "server",
+        "from": "expired",
+        "to": "consumed",
+        "record": {
+          "outcome": "accepted",
+          "event_id": "01K0000000000000000000C397",
+          "release_id": null
+        },
+        "allowed": true
+      },
+      {
+        "id": "at-race-expired-then-refused",
+        "writer": "server",
+        "from": "expired",
+        "to": "refused",
+        "record": { "outcome": "refused", "reason": "conflict" },
+        "allowed": true
+      },
+      {
+        "id": "at-server-approved-consumed",
+        "writer": "server",
+        "from": "approved",
+        "to": "consumed",
+        "record": {
+          "outcome": "accepted",
+          "event_id": "01K0000000000000000000C397",
+          "release_id": null
+        },
+        "allowed": true
+      },
+      {
+        "id": "at-server-approved-refused",
+        "writer": "server",
+        "from": "approved",
+        "to": "refused",
+        "record": { "outcome": "refused", "reason": "conflict" },
+        "allowed": true
+      },
+      {
+        "id": "at-server-state-differs-from-record",
+        "writer": "server",
+        "from": "expired",
+        "to": "refused",
+        "record": {
+          "outcome": "accepted",
+          "event_id": "01K0000000000000000000C397",
+          "release_id": null
+        },
+        "allowed": false
+      },
+      {
+        "id": "at-server-without-record",
+        "writer": "server",
+        "from": "expired",
+        "to": "consumed",
+        "record": { "outcome": "none" },
+        "allowed": false
+      },
+      {
+        "id": "at-server-never-expires",
+        "writer": "server",
+        "from": "approved",
+        "to": "expired",
+        "record": { "outcome": "none" },
+        "allowed": false
+      },
+      {
+        "id": "at-server-from-pending",
+        "writer": "server",
+        "from": "pending",
+        "to": "consumed",
+        "record": {
+          "outcome": "accepted",
+          "event_id": "01K0000000000000000000C397",
+          "release_id": null
+        },
+        "allowed": false
+      },
+      {
+        "id": "at-server-terminal",
+        "writer": "server",
+        "from": "refused",
+        "to": "consumed",
+        "record": {
+          "outcome": "accepted",
+          "event_id": "01K0000000000000000000C397",
+          "release_id": null
+        },
+        "allowed": false
+      },
+      {
+        "id": "at-holder-expires-without-record",
+        "writer": "holder",
+        "from": "approved",
+        "to": "expired",
+        "record": { "outcome": "none" },
+        "allowed": true
+      },
+      {
+        "id": "at-holder-expires-pending",
+        "writer": "holder",
+        "from": "pending",
+        "to": "expired",
+        "record": { "outcome": "none" },
+        "allowed": true
+      },
+      {
+        "id": "at-holder-expires-after-record",
+        "writer": "holder",
+        "from": "approved",
+        "to": "expired",
+        "record": {
+          "outcome": "accepted",
+          "event_id": "01K0000000000000000000C397",
+          "release_id": null
+        },
+        "allowed": false
+      },
+      {
+        "id": "at-holder-consumes",
+        "writer": "holder",
+        "from": "approved",
+        "to": "consumed",
+        "record": {
+          "outcome": "accepted",
+          "event_id": "01K0000000000000000000C397",
+          "release_id": null
+        },
+        "allowed": false
+      },
+      {
+        "id": "at-holder-refuses",
+        "writer": "holder",
+        "from": "approved",
+        "to": "refused",
+        "record": { "outcome": "refused", "reason": "conflict" },
+        "allowed": false
+      },
+      {
+        "id": "at-holder-revives-expired",
+        "writer": "holder",
+        "from": "expired",
+        "to": "consumed",
+        "record": { "outcome": "none" },
+        "allowed": false
       }
     ]
   }

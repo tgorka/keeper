@@ -339,3 +339,43 @@ pub fn release_columns_valid(kind: Option<&str>, release_sources: Option<&[Strin
         _ => false,
     }
 }
+
+/// Who writes a `drive_write` approval's state in the session's domain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalWriter {
+    /// The session's claim holder.
+    Holder,
+    /// The server's own client, copying the target's use record.
+    Server,
+}
+
+/// V8 for an approval of a `drive_write` call: whether `writer` may move it
+/// from state `from` to state `to`, given the target's use record as
+/// `files.consumption` answers it. The target's acceptance wins over the
+/// session's clock: the server's own client moves it to the record's state
+/// from `approved` or `expired`; a holder only marks it `expired`, from
+/// `pending` or `approved`, while the target has no record.
+#[must_use]
+pub fn drive_write_transition(
+    writer: ApprovalWriter,
+    from: &str,
+    to: &str,
+    record: &Consumption,
+) -> bool {
+    match writer {
+        ApprovalWriter::Server => {
+            let wanted = match record {
+                Consumption::Accepted { .. } => "consumed",
+                Consumption::Refused { .. } => STATE_REFUSED,
+                Consumption::None => return false,
+            };
+            to == wanted && matches!(from, "approved" | "expired")
+        }
+        ApprovalWriter::Holder => {
+            to == "expired"
+                && matches!(from, "pending" | "approved")
+                && matches!(record, Consumption::None)
+        }
+    }
+}

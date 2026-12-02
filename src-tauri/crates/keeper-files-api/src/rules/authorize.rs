@@ -152,6 +152,11 @@ pub(crate) fn authorize(
                     approval_id: approval_id.clone(),
                 });
             }
+            // An agent's change or reversal in `ask` mode lands only on a person's
+            // approval of this exact call (story 120.2): never on the grant alone.
+            if matches!(caller, Caller::Agent { .. }) && matches!(mode, GrantMode::Ask) {
+                return Err(Refusal::new(Code::ApprovalRequired));
+            }
             Ok(ApprovalBasis::Grant {
                 grant_id: grant.grant_id.clone(),
                 grant_revision: grant.grant_revision.clone(),
