@@ -19,9 +19,14 @@ use keeper_core::hq::sessions;
 use keeper_core::hq::Hq;
 use keeper_core::platform::Platform;
 use keeper_ports::server::ServerUrl;
-use keeper_ports::{Replica as _, ReplicaSpec, RowOp, Source};
+use keeper_ports::{
+    BlobBody, CommandResult, Covered, Delivery, Opener, Peer, RefusedCommit, Replica, ReplicaError,
+    ReplicaSpec, ReplicaState, RowOp, RowWrites, Source, Unit, UploadRefusal, WindowBase,
+    WindowState,
+};
 use keeper_replica::{SyncularOpener, SyncularReplica};
 use serde_json::{json, Map, Value};
+use tokio::sync::watch;
 
 /// The agents server's address: a port nothing listens on.
 pub const SERVER: &str = "http://127.0.0.1:9";
@@ -30,6 +35,180 @@ pub const NIXIE: &str = "nixie";
 /// The checked domain and the other one.
 pub const TGDRIVE: &str = "tgdrive";
 pub const NEURADRIVE: &str = "neuradrive";
+
+/// What runs once, inside the next read of a session's ticked drives: the
+/// last query a read of a session makes, after its messages were read.
+pub type Hook = Box<dyn FnOnce(&Hooked) + Send>;
+
+/// A replica that runs an armed [`Hook`] once its `session_drives` query
+/// has answered, and is the opened replica in everything else. In a quiet
+/// world its watchers (the `Hq`'s among them) learn of a state only when
+/// [`Hooked::publish`] sends it, so no change ticks the `Hq` on its own.
+pub struct Hooked {
+    inner: Arc<dyn Replica>,
+    hook: Arc<Mutex<Option<Hook>>>,
+    quiet: Option<watch::Sender<ReplicaState>>,
+}
+
+impl Hooked {
+    /// Send the replica's state to its watchers now (a quiet world's only
+    /// way); nothing in a world that is not quiet.
+    pub fn publish(&self) {
+        if let Some(states) = &self.quiet {
+            states.send_replace(self.inner.state());
+        }
+    }
+}
+
+/// [`SyncularOpener`], each replica wrapped in [`Hooked`] on one shared slot,
+/// quiet or not.
+struct HookedOpener {
+    hook: Arc<Mutex<Option<Hook>>>,
+    quiet: bool,
+}
+
+impl Opener for HookedOpener {
+    fn open(&self, spec: ReplicaSpec) -> Result<Arc<dyn Replica>, ReplicaError> {
+        let inner = SyncularOpener.open(spec)?;
+        let quiet = self.quiet.then(|| watch::channel(inner.state()).0);
+        Ok(Arc::new(Hooked {
+            inner,
+            hook: Arc::clone(&self.hook),
+            quiet,
+        }))
+    }
+    fn remove(&self, replica: &Path) -> std::io::Result<()> {
+        SyncularOpener.remove(replica)
+    }
+}
+
+impl Replica for Hooked {
+    fn mutate(&self, ops: Vec<RowOp>) -> Result<String, ReplicaError> {
+        self.inner.mutate(ops)
+    }
+    fn query(&self, sql: &str, params: &[Value]) -> Result<Vec<Map<String, Value>>, ReplicaError> {
+        let rows = self.inner.query(sql, params)?;
+        if sql.contains("FROM session_drives") {
+            let hook = self.hook.lock().unwrap().take();
+            if let Some(hook) = hook {
+                hook(self);
+            }
+        }
+        Ok(rows)
+    }
+    fn query_covered(
+        &self,
+        sql: &str,
+        params: &[Value],
+        base: &WindowBase,
+        units: &[String],
+    ) -> Result<Covered, ReplicaError> {
+        self.inner.query_covered(sql, params, base, units)
+    }
+    fn subscribe(&self, unit: Unit) -> Result<(), ReplicaError> {
+        self.inner.subscribe(unit)
+    }
+    fn set_window(&self, base: &WindowBase, units: &[String]) -> Result<(), ReplicaError> {
+        self.inner.set_window(base, units)
+    }
+    fn window_state(&self, base: &WindowBase) -> Result<WindowState, ReplicaError> {
+        self.inner.window_state(base)
+    }
+    fn set_presence(&self, scope_key: &str, doc: Option<Value>) -> Result<(), ReplicaError> {
+        self.inner.set_presence(scope_key, doc)
+    }
+    fn presence(&self, scope_key: &str) -> Result<Vec<Peer>, ReplicaError> {
+        self.inner.presence(scope_key)
+    }
+    fn commit_with_blobs(
+        &self,
+        blobs: Vec<BlobBody>,
+        ops: Vec<RowOp>,
+    ) -> Result<String, ReplicaError> {
+        self.inner.commit_with_blobs(blobs, ops)
+    }
+    fn commit_with_blobs_superseding(
+        &self,
+        blobs: Vec<BlobBody>,
+        ops: Vec<RowOp>,
+        earlier: Vec<String>,
+    ) -> Result<String, ReplicaError> {
+        self.inner
+            .commit_with_blobs_superseding(blobs, ops, earlier)
+    }
+    fn fetch_blob(&self, blob: &str) -> Result<Vec<u8>, ReplicaError> {
+        self.inner.fetch_blob(blob)
+    }
+    fn cached_blob(&self, blob: &str) -> Result<Vec<u8>, ReplicaError> {
+        self.inner.cached_blob(blob)
+    }
+    fn delivery(&self, commit_id: &str) -> Result<Delivery, ReplicaError> {
+        self.inner.delivery(commit_id)
+    }
+    fn row_writes(
+        &self,
+        table: &str,
+        row_id: &str,
+        field: Option<&str>,
+    ) -> Result<RowWrites, ReplicaError> {
+        self.inner.row_writes(table, row_id, field)
+    }
+    fn refused_commits(&self, table: &str) -> Result<Vec<RefusedCommit>, ReplicaError> {
+        self.inner.refused_commits(table)
+    }
+    fn granted(&self, table: &str, variable: &str) -> Result<Vec<String>, ReplicaError> {
+        self.inner.granted(table, variable)
+    }
+    fn revoked_units(&self, base: &WindowBase) -> Result<Vec<String>, ReplicaError> {
+        self.inner.revoked_units(base)
+    }
+    fn upload_refusals(&self) -> Vec<UploadRefusal> {
+        self.inner.upload_refusals()
+    }
+    fn blob_cache_bytes(&self) -> Result<u64, ReplicaError> {
+        self.inner.blob_cache_bytes()
+    }
+    fn mutate_superseding(
+        &self,
+        ops: Vec<RowOp>,
+        earlier: Vec<String>,
+    ) -> Result<String, ReplicaError> {
+        self.inner.mutate_superseding(ops, earlier)
+    }
+    fn remote_query(
+        &self,
+        operation_id: &str,
+        params: Value,
+    ) -> Result<Vec<Map<String, Value>>, ReplicaError> {
+        self.inner.remote_query(operation_id, params)
+    }
+    fn remote_command(
+        &self,
+        operation_id: &str,
+        request_id: &str,
+        params: Value,
+    ) -> Result<CommandResult, ReplicaError> {
+        self.inner.remote_command(operation_id, request_id, params)
+    }
+    fn sync_now(&self) {
+        self.inner.sync_now();
+    }
+    fn state(&self) -> ReplicaState {
+        self.inner.state()
+    }
+    fn watch(&self) -> watch::Receiver<ReplicaState> {
+        match &self.quiet {
+            Some(states) => states.subscribe(),
+            None => self.inner.watch(),
+        }
+    }
+    fn close(&self) {
+        self.inner.close();
+    }
+    fn join(&self) -> bool {
+        self.inner.join()
+    }
+}
 
 struct Device {
     data_dir: PathBuf,
@@ -74,9 +253,16 @@ impl Platform for Device {
 pub struct World {
     pub dir: tempfile::TempDir,
     pub hq: Arc<Hq>,
+    hook: Arc<Mutex<Option<Hook>>>,
 }
 
 impl World {
+    /// Run `hook` once, inside the next read of any session's ticked drives
+    /// on any replica.
+    pub fn arm(&self, hook: Hook) {
+        *self.hook.lock().unwrap() = Some(hook);
+    }
+
     pub fn source(&self, database: &str) -> Source {
         self.hq
             .sources()
@@ -110,6 +296,16 @@ impl World {
 /// The service, paired as ana on [`SERVER`], holding `tgdrive` and
 /// `neuradrive`, each with its directory (ana, nixie) and nothing else.
 pub async fn world() -> World {
+    world_with(false).await
+}
+
+/// [`world`], quiet: no replica's change ticks the `Hq` until a hook
+/// publishes it ([`Hooked::publish`]).
+pub async fn quiet_world() -> World {
+    world_with(true).await
+}
+
+async fn world_with(quiet: bool) -> World {
     let dir = tempfile::tempdir().expect("tempdir");
     let data_dir = dir.path().to_owned();
     let server = ServerUrl::parse(SERVER).expect("url").expect("some");
@@ -139,9 +335,13 @@ pub async fn world() -> World {
         data_dir,
         keychain: Mutex::new(keychain),
     });
+    let hook = Arc::new(Mutex::new(None));
     let hq = Hq::new(
         device as Arc<dyn Platform>,
-        Arc::new(SyncularOpener),
+        Arc::new(HookedOpener {
+            hook: Arc::clone(&hook),
+            quiet,
+        }),
         Arc::new(HttpRoutes::new()),
         Arc::new(keeper_core::hq::signin::NoAccount),
         "keeper on test".to_owned(),
@@ -162,7 +362,7 @@ pub async fn world() -> World {
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    let world = World { dir, hq };
+    let world = World { dir, hq, hook };
     for database in [TGDRIVE, NEURADRIVE] {
         world.write(
             database,

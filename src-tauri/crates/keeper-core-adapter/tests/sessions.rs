@@ -23,12 +23,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::StreamExt as _;
+use keeper_ports::Replica as _;
 use keeper_runtime::WireDispatcher;
 use keeper_runtime_api::{Door, ErrorCode, OpError, WriteMode};
 use serde_json::{json, Value};
 use support::{
-    compose, days_ago, message, session, target, ticked, world, DirVaults, TestHost, World, ANA,
-    NEURADRIVE, TGDRIVE,
+    compose, days_ago, message, quiet_world, session, target, ticked, world, DirVaults, TestHost,
+    World, ANA, NEURADRIVE, TGDRIVE,
 };
 
 fn no_vaults() -> Arc<DirVaults> {
@@ -277,14 +278,32 @@ async fn send_is_refused_then_needs_a_proposal_then_is_the_person_s() {
         bodies(&world),
         vec![json!({"body": "hello there", "author_actor": ANA})]
     );
-    let unknown = call(
-        &d,
-        "sessions.send",
-        json!({"target": target(TGDRIVE), "session": "nope", "body": "x"}),
-    )
-    .await
-    .expect_err("unknown");
-    assert_eq!(unknown.code, ErrorCode::NotFound);
+
+    // A session this domain does not hold, unknown or another domain's:
+    // NOT_FOUND, and nothing is written to either replica.
+    world.write(NEURADRIVE, session("theirs", days_ago(1), None));
+    let outboxes =
+        |world: &World| [TGDRIVE, NEURADRIVE].map(|database| world.marks(database, "s").1);
+    let before = outboxes(&world);
+    for id in ["nope", "theirs"] {
+        let unknown = call(
+            &d,
+            "sessions.send",
+            json!({"target": target(TGDRIVE), "session": id, "body": "x"}),
+        )
+        .await
+        .expect_err("not held here");
+        assert_eq!(unknown.code, ErrorCode::NotFound, "{id}");
+    }
+    assert_eq!(outboxes(&world), before, "no commit written");
+    for database in [TGDRIVE, NEURADRIVE] {
+        let stray = world
+            .source(database)
+            .replica
+            .query("SELECT id FROM messages WHERE body = 'x'", &[])
+            .expect("read");
+        assert!(stray.is_empty(), "{database}: nothing sent");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -323,4 +342,54 @@ async fn follow_sends_later_messages_in_order_and_ends_when_unlisted() {
         .expect("one answer");
     assert_eq!(end.expect_err("not found").code, ErrorCode::NotFound);
     assert!(stream.next().await.is_none());
+}
+
+/// A message landing between follow's first read and its wait for a change
+/// is delivered at once, not at the next change. In a quiet world the hook
+/// writes it inside that first read, after the read took its messages,
+/// publishes it, and returns only once the `Hq` ticked for it: that tick is
+/// the only one, so a follow that takes it as seen never delivers the message.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn follow_delivers_a_message_written_during_its_first_read() {
+    let world = quiet_world().await;
+    let (_, d) = compose(&world, no_vaults(), TestHost::new(&[TGDRIVE]));
+    let at = days_ago(0) - 100_000;
+    let mut ops = session("s", at, None);
+    ops.push(message("before", "s", true, at));
+    world.write(TGDRIVE, ops);
+
+    let hq = Arc::clone(&world.hq);
+    let (written, was_written) = tokio::sync::oneshot::channel();
+    world.arm(Box::new(move |replica| {
+        let mut ticks = hq.changes();
+        replica
+            .mutate(vec![message("gap", "s", true, at + 1000)])
+            .expect("written");
+        replica.publish();
+        tokio::runtime::Handle::current()
+            .block_on(tokio::time::timeout(
+                Duration::from_secs(5),
+                ticks.changed(),
+            ))
+            .expect("the hq published the write")
+            .expect("the hq is open");
+        let _ = written.send(());
+    }));
+    let mut stream = d.watch(
+        Door::Cli,
+        "sessions.follow",
+        json!({"target": target(TGDRIVE), "session": "s"}),
+    );
+    let first = tokio::spawn(async move { stream.next().await });
+    tokio::time::timeout(Duration::from_secs(5), was_written)
+        .await
+        .expect("the first read ran the hook")
+        .expect("the hook ran");
+    let event = tokio::time::timeout(Duration::from_secs(2), first)
+        .await
+        .expect("delivered without a later change")
+        .expect("the reader ran")
+        .expect("open")
+        .expect("ok");
+    assert_eq!(event["message"]["id"], "gap");
 }

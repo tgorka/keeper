@@ -155,8 +155,10 @@ keeper's app serves two more modules on the socket, through one adapter beside a
 - `notes.search` and `notes.read` reach only a notes vault you ticked in Settings (`wire.vaults`)
   that this device holds. A folder's own files, its `_drive.toml` included, never decide it; any
   other vault answers `NOT_FOUND` with the bytes of an unknown domain. A search is the notes view's
-  own scan and stops at 200 hits; `notes.read` pages a body by 16 KiB. Anyone who can push to a
-  ticked vault's sync remote can change what a program reads from it.
+  own scan and stops at 200 hits; `notes.read` pages a body by 16 KiB. Both serve every note in
+  the vault's index, including the private notes the notes view hides while `notes.include_private`
+  is off. Anyone who can push to a ticked vault's sync remote can change what a program reads from
+  it.
 
 ## Add keeper to an MCP client
 

@@ -238,6 +238,10 @@ impl Sessions {
         let me = Arc::clone(self);
         tokio::spawn(async move {
             let mut changes = me.hq.changes();
+            // Seen before the first read: a message landing between that
+            // read and the loop leaves the change unseen, so it is delivered
+            // at once rather than at the next change.
+            changes.borrow_and_update();
             let read = {
                 let me = Arc::clone(&me);
                 move |target: DomainTarget, id: String| {
@@ -257,7 +261,6 @@ impl Sessions {
                         return;
                     }
                 };
-            changes.borrow_and_update();
             loop {
                 tokio::select! {
                     () = tx.closed() => return,
