@@ -11,7 +11,11 @@
 //! - [`notes::NotesModule`]: the notes of the vaults the person ticks, over
 //!   the [`notes::NotesVaults`] port the shell implements (AD-56), with the
 //!   one search scan the notes view shares ([`notes::scan`]).
+//! - [`agents::AgentsModule`] and [`agents::HqModule`] (socket rung B): a
+//!   listed domain's agents and the person's grants, and where this device
+//!   stands with the agents server.
 
+pub mod agents;
 pub mod notes;
 pub mod sessions;
 mod stream;

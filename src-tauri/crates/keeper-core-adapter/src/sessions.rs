@@ -4,26 +4,38 @@
 //! Every read goes through `keeper_core::hq::timeline::view` with
 //! `Opened::default()` and no refusals, never `Hq::session_view`, which marks
 //! the session read on a thread of its own (CR-1, CR-12). `sessions.send` is
-//! the one write: the person's own message, through `Hq::send` (MA/OQ-8).
+//! the person's own message, through `Hq::send` (MA/OQ-8).
 //! Every session of a listed domain is served; each answer names the drives
 //! ticked for the session's agent other than the domain's own (MA/OQ-9).
+//!
+//! Socket rung B adds the People sheet, the drives, the waiting approvals and
+//! the `@` preview — each read through keeper-core's pure view of the
+//! replica, never through an `Hq` method that settles or records anything —
+//! and four writes the person's Agents window makes: rename, archive,
+//! settings and a new session. A write reaches only a session this device
+//! holds in the listed domain; a new session only an agent of that domain.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use keeper_core::hq::approvals::Refusals;
+use keeper_core::bots::chat::Effort;
+use keeper_core::hq::approvals::{self, Refusals};
 use keeper_core::hq::sessions::{self, AgentSessionRef};
-use keeper_core::hq::timeline::{self, AgentMessageVm, AgentSessionViewVm, Opened};
-use keeper_core::hq::Hq;
+use keeper_core::hq::settings::{AgentSettingsChange, AgentSettingsPick};
+use keeper_core::hq::timeline::{self, AgentMessageVm, AgentSessionViewVm, Opened, SessionRow};
+use keeper_core::hq::{drives, members, mention, Hq};
 use keeper_runtime_api::{
     Bindings, BoxStream, CallContext, Contributions, ErrorCode, Manifest, Module, OpError, Read,
     Reply, Write,
 };
 use keeper_sessions_api::catalogue::OPERATIONS;
 use keeper_sessions_api::{
-    DomainTarget, FollowEvent, FollowInput, ListAnswer, ListInput, MessageAnswer, ReadAnswer,
-    ReadInput, SendAnswer, SendInput, SessionAnswer, DEFAULT_PAGE, MAX_PAGE, MAX_SEND_BYTES,
-    MODULE,
+    ApprovalAnswer, ApprovalsAnswer, ApprovalsInput, ArchiveInput, ChangedAnswer, DomainTarget,
+    DriveAnswer, DrivesAnswer, FollowEvent, FollowInput, ListAnswer, ListInput, MemberAnswer,
+    MembersAnswer, MentionAnswer, MentionInput, MentionRow, MessageAnswer, NewAnswer, NewInput,
+    ReadAnswer, ReadInput, RenameInput, SendAnswer, SendInput, SessionAnswer, SessionInput,
+    SettingsAnswer, SettingsChange, SettingsInput, DEFAULT_PAGE, MAX_PAGE, MAX_SEND_BYTES,
+    MAX_TITLE_CHARS, MODULE,
 };
 use serde_json::{Map, Value};
 use tokio::sync::mpsc;
@@ -33,6 +45,89 @@ use crate::{not_found, unavailable};
 
 /// The query `keeper_core::hq::drives` reads a session's ticks with.
 const TICKED: &str = "SELECT drives FROM session_drives WHERE session_id = ?1";
+
+/// The source of `$target`'s domain, if `$target` names `$server` and this
+/// device holds the domain; `NOT_FOUND` otherwise. A macro: the adapter
+/// reaches no port crate, so it never names `Source`.
+macro_rules! source_of {
+    ($hq:expr, $server:expr, $target:expr) => {
+        if $target.server == $server {
+            $hq.sources()
+                .into_iter()
+                .find(|source| source.database == $target.domain)
+                .ok_or_else(not_found)
+        } else {
+            Err(not_found())
+        }
+    };
+}
+
+/// Session `$id` as this device holds it in `$target`'s domain: its source
+/// and row, or `NOT_FOUND` — the one gate every rung B operation on a
+/// session passes first.
+macro_rules! held {
+    ($me:expr, $target:expr, $id:expr) => {
+        source_of!($me.hq, $me.server, $target).and_then(|source| {
+            let row: SessionRow = timeline::session_row(&source, $id).ok_or_else(not_found)?;
+            Ok((source, row))
+        })
+    };
+}
+
+/// Whether this device holds `target`'s domain of `server`: `NOT_FOUND`
+/// otherwise.
+pub(crate) fn domain_held(hq: &Hq, server: &str, target: &DomainTarget) -> Result<(), OpError> {
+    source_of!(hq, server, target).map(drop)
+}
+
+/// A view model's enum as the word its serde form spells.
+pub(crate) fn word<T: serde::Serialize>(value: &T) -> String {
+    serde_json::to_value(value)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_default()
+}
+
+/// keeper-core refused a write the person could make: its sentence stays in
+/// the log; the wire says `REFUSED` with `reason`.
+pub(crate) fn refused(reason: &'static str) -> impl FnOnce(keeper_core::hq::HqError) -> OpError {
+    move |error| OpError::new(ErrorCode::Refused, reason, error.to_string())
+}
+
+/// An effort word, as `agent.toml` and the wire spell it.
+fn effort(pointer: &str, word: &str) -> Result<Effort, OpError> {
+    serde_json::from_value(Value::from(word))
+        .map_err(|_| OpError::invalid_argument(pointer, "low, medium, high or xhigh"))
+}
+
+/// A title a person could give: text, at most [`MAX_TITLE_CHARS`].
+fn title<'a>(pointer: &str, raw: &'a str) -> Result<&'a str, OpError> {
+    let title = raw.trim();
+    if title.is_empty() {
+        return Err(OpError::invalid_argument(pointer, "a title has text"));
+    }
+    if title.chars().count() > MAX_TITLE_CHARS {
+        return Err(OpError::invalid_argument(
+            pointer,
+            format!("a title holds at most {MAX_TITLE_CHARS} characters"),
+        ));
+    }
+    Ok(title)
+}
+
+/// A message a person could write: text, at most [`MAX_SEND_BYTES`].
+fn body(raw: &str) -> Result<(), OpError> {
+    if raw.trim().is_empty() {
+        return Err(OpError::invalid_argument("/body", "a message has text"));
+    }
+    if raw.len() > MAX_SEND_BYTES {
+        return Err(OpError::invalid_argument(
+            "/body",
+            format!("a message holds at most {MAX_SEND_BYTES} bytes"),
+        ));
+    }
+    Ok(())
+}
 
 /// The module's state: `hq`, paired with the agents server `server` (its
 /// base URL, as `target.server` names it).
@@ -230,6 +325,273 @@ impl Sessions {
         })
     }
 
+    fn key(target: &DomainTarget, id: &str) -> AgentSessionRef {
+        AgentSessionRef {
+            database: target.domain.clone(),
+            session_id: id.to_owned(),
+        }
+    }
+
+    /// The People sheet, from the replica (as `Hq::session_members` reads
+    /// it). Its in-memory notice bookkeeping only forgets what the replica
+    /// already shows settled; no row, commit or file is written.
+    fn members(&self, input: &SessionInput) -> Result<MembersAnswer, OpError> {
+        let (source, _) = held!(self, &input.target, &input.session)?;
+        let sheet = members::view(&source, &input.session).map_err(|_| not_found())?;
+        Ok(MembersAnswer {
+            session: input.session.clone(),
+            owner: sheet.owner,
+            members: sheet
+                .members
+                .iter()
+                .map(|m| MemberAnswer {
+                    actor: m.actor_id.clone(),
+                    name: m.name.clone(),
+                    role: word(&m.role),
+                    reads_trace: m.reads_trace,
+                    me: m.me,
+                    joining: m.joining,
+                })
+                .collect(),
+            notice: sheet.notice,
+        })
+    }
+
+    /// The session's drives as its drive chips judge them; where the person
+    /// has no control, the ticked ones alone. Judged from the listed
+    /// domain's replica alone, so `drives::view` names only the drives that
+    /// are ticked, the domain itself, or offered by one of the domain's
+    /// agents, and no other held domain's directory says who cannot read
+    /// one.
+    fn drives(&self, input: &SessionInput) -> Result<DrivesAnswer, OpError> {
+        let (source, row) = held!(self, &input.target, &input.session)?;
+        if let Some(vm) = drives::view(&source, &input.session, &row, std::slice::from_ref(&source))
+        {
+            return Ok(DrivesAnswer {
+                session: input.session.clone(),
+                drives: vm
+                    .drives
+                    .into_iter()
+                    .map(|d| DriveAnswer {
+                        name: d.name,
+                        ticked: d.ticked,
+                        reason: d.reason,
+                    })
+                    .collect(),
+                changeable: true,
+                pending: vm.pending,
+                refused: vm.refused,
+            });
+        }
+        let rows = source
+            .replica
+            .query(TICKED, &[Value::from(input.session.as_str())])
+            .map_err(|e| unavailable("replica_unreadable", e))?;
+        Ok(DrivesAnswer {
+            session: input.session.clone(),
+            // No drive name is empty: leaving out "" keeps every one.
+            drives: other_drives(&rows, "")
+                .into_iter()
+                .map(|name| DriveAnswer {
+                    name,
+                    ticked: true,
+                    reason: None,
+                })
+                .collect(),
+            changeable: false,
+            pending: false,
+            refused: None,
+        })
+    }
+
+    /// The approvals the domain's agents wait for, read without the
+    /// decisions ledger `Hq::approvals_waiting` settles (and saves) on the
+    /// way: a refusal of a decision made in keeper is keeper's to show.
+    fn approvals(&self, input: &ApprovalsInput) -> Result<ApprovalsAnswer, OpError> {
+        let source = match &input.session {
+            Some(id) => held!(self, &input.target, id)?.0,
+            None => source_of!(self.hq, self.server, &input.target)?,
+        };
+        let waiting = approvals::waiting(
+            std::slice::from_ref(&source),
+            &Refusals::new(),
+            sessions::now_ms(),
+        );
+        Ok(ApprovalsAnswer {
+            approvals: waiting
+                .into_iter()
+                .filter(|a| a.database == input.target.domain)
+                .filter(|a| input.session.as_ref().is_none_or(|id| &a.session_id == id))
+                .map(|a| ApprovalAnswer {
+                    state: word(&a.state),
+                    id: a.id,
+                    session: a.session_id,
+                    tool: a.tool_name,
+                    tier: a.tier,
+                    summary: a.summary,
+                    created_at_ms: a.created_at_ms,
+                    expires_at_ms: a.expires_at_ms,
+                    decided_by: a.decided_by,
+                    yours: a.can_decide,
+                    sentence: a.sentence,
+                })
+                .collect(),
+        })
+    }
+
+    fn mention_preview(&self, input: &MentionInput) -> Result<MentionAnswer, OpError> {
+        for (pointer, text) in [("/before", &input.before), ("/after", &input.after)] {
+            if text.len() > MAX_SEND_BYTES {
+                return Err(OpError::invalid_argument(
+                    pointer,
+                    format!("a draft holds at most {MAX_SEND_BYTES} bytes"),
+                ));
+            }
+        }
+        let (source, _) = held!(self, &input.target, &input.session)?;
+        let vm = mention::preview(&source, &input.session, &input.before, &input.after);
+        Ok(MentionAnswer {
+            token: vm.token,
+            rows: vm
+                .rows
+                .into_iter()
+                .map(|row| MentionRow {
+                    kind: word(&row.kind),
+                    key: row.key,
+                    label: row.label,
+                    detail: row.detail,
+                    insert: row.insert,
+                })
+                .collect(),
+            note: vm.note,
+        })
+    }
+
+    /// The session as it now stands, after a rename or an archive.
+    fn changed(&self, target: &DomainTarget, id: &str) -> Result<ChangedAnswer, OpError> {
+        let (_, row) = held!(self, target, id)?;
+        Ok(ChangedAnswer {
+            session: id.to_owned(),
+            title: row.title,
+            archived: row.archived,
+        })
+    }
+
+    fn rename(&self, input: &RenameInput) -> Result<ChangedAnswer, OpError> {
+        let title = title("/title", &input.title)?;
+        held!(self, &input.target, &input.session)?;
+        self.hq
+            .rename_session(&Self::key(&input.target, &input.session), title)
+            .map_err(refused("rename_refused"))?;
+        self.changed(&input.target, &input.session)
+    }
+
+    fn archive(&self, input: &ArchiveInput) -> Result<ChangedAnswer, OpError> {
+        held!(self, &input.target, &input.session)?;
+        self.hq
+            .set_archived(&Self::key(&input.target, &input.session), input.archived)
+            .map_err(refused("archive_refused"))?;
+        self.changed(&input.target, &input.session)
+    }
+
+    /// A model, effort or reset through the pickers' own path; a tool switch
+    /// through the session's tool switches. Switching a tool on is refused
+    /// to a wire caller by the catalogue's `wire_refuse`, before this runs.
+    fn settings(&self, input: &SettingsInput) -> Result<SettingsAnswer, OpError> {
+        held!(self, &input.target, &input.session)?;
+        let key = Self::key(&input.target, &input.session);
+        let change = match &input.change {
+            SettingsChange::Model { model } => AgentSettingsChange::Model {
+                model: model.clone(),
+            },
+            SettingsChange::Effort { effort: raw } => AgentSettingsChange::Effort {
+                effort: effort("/change/effort", raw)?,
+            },
+            SettingsChange::Reset => AgentSettingsChange::Reset,
+            SettingsChange::Tool { name, on } => {
+                self.hq
+                    .set_session_tool(&key, name, *on)
+                    .map_err(refused("settings_refused"))?;
+                return Ok(SettingsAnswer {
+                    session: input.session.clone(),
+                    model: None,
+                    effort: None,
+                    note: None,
+                });
+            }
+        };
+        let changed = self
+            .hq
+            .change_session_settings(&key, change)
+            .map_err(refused("settings_refused"))?;
+        Ok(SettingsAnswer {
+            session: input.session.clone(),
+            model: changed.pick.model,
+            effort: changed.pick.effort.map(|e| e.as_str().to_owned()),
+            note: changed.note,
+        })
+    }
+
+    /// A new session with one of the domain's agents: the composer's own
+    /// path, with the model and effort asked for (what the agent still
+    /// offers of them is written) and no note in front of the person.
+    fn new_session(&self, input: &NewInput) -> Result<NewAnswer, OpError> {
+        body(&input.body)?;
+        let title = input
+            .title
+            .as_deref()
+            .map(|raw| title("/title", raw))
+            .transpose()?;
+        let pick = match (&input.model, &input.effort) {
+            (None, None) => None,
+            (model, raw) => Some(AgentSettingsPick {
+                model: model.clone(),
+                effort: raw
+                    .as_deref()
+                    .map(|raw| effort("/effort", raw))
+                    .transpose()?,
+            }),
+        };
+        let target = &input.target;
+        domain_held(&self.hq, &self.server, target)?;
+        let offered = sessions::choices(&self.hq.sources(), &HashMap::new())
+            .into_iter()
+            .any(|choice| {
+                choice.agent_actor == input.agent
+                    && choice.databases.iter().any(|d| d == &target.domain)
+            });
+        if !offered {
+            return Err(OpError::invalid_argument(
+                "/agent",
+                "not one of this domain's agents",
+            ));
+        }
+        let key = self
+            .hq
+            .new_session(
+                &target.domain,
+                &input.agent,
+                &input.body,
+                pick.as_ref(),
+                None,
+            )
+            .map_err(refused("new_refused"))?;
+        // The session exists and its first message is written: a refused
+        // title is said beside its id, never as a refusal of the call, which
+        // a caller would retry into a second session.
+        let title_refused = title.and_then(|title| {
+            self.hq
+                .rename_session(&key, title)
+                .err()
+                .map(|e| e.to_string())
+        });
+        Ok(NewAnswer {
+            session: key.session_id,
+            sent: true,
+            title_refused,
+        })
+    }
+
     /// Follow session `input.session`: every message it gains after now, in
     /// order. A task reads the session again on each change of the `Hq` and
     /// ends when the caller drops the stream.
@@ -298,16 +660,53 @@ impl Sessions {
 }
 
 /// Run `f` off the async workers: the replica's reads block.
-async fn blocking<T, F>(module: &Arc<Sessions>, f: F) -> Result<Value, OpError>
+pub(crate) async fn blocking<S, T, F>(module: &Arc<S>, f: F) -> Result<Value, OpError>
 where
+    S: Send + Sync + 'static,
     T: serde::Serialize + Send + 'static,
-    F: FnOnce(&Sessions) -> Result<T, OpError> + Send + 'static,
+    F: FnOnce(&S) -> Result<T, OpError> + Send + 'static,
 {
     let module = Arc::clone(module);
     let answer = tokio::task::spawn_blocking(move || f(&module))
         .await
         .map_err(|e| unavailable("internal", e))??;
     serde_json::to_value(answer).map_err(|e| unavailable("internal", e))
+}
+
+/// Bind read `id` to `f` over `module`, run off the async workers.
+pub(crate) fn bind_read<S, I, T>(
+    bindings: &mut Bindings,
+    id: &'static str,
+    module: &Arc<S>,
+    f: fn(&S, &I) -> Result<T, OpError>,
+) where
+    S: Send + Sync + 'static,
+    I: serde::de::DeserializeOwned + Send + 'static,
+    T: serde::Serialize + Send + 'static,
+{
+    let module = Arc::clone(module);
+    bindings.read(id, move |_: CallContext<Read>, input: I| {
+        let module = Arc::clone(&module);
+        async move { blocking(&module, move |m| f(m, &input)).await }
+    });
+}
+
+/// Bind write `id` to `f` over `module`, run off the async workers.
+pub(crate) fn bind_write<S, I, T>(
+    bindings: &mut Bindings,
+    id: &'static str,
+    module: &Arc<S>,
+    f: fn(&S, &I) -> Result<T, OpError>,
+) where
+    S: Send + Sync + 'static,
+    I: serde::de::DeserializeOwned + Send + 'static,
+    T: serde::Serialize + Send + 'static,
+{
+    let module = Arc::clone(module);
+    bindings.write(id, move |_: CallContext<Write>, input: I| {
+        let module = Arc::clone(&module);
+        async move { blocking(&module, move |m| f(m, &input)).await }
+    });
 }
 
 /// The sessions module over `hq`, paired with the agents server `server`
@@ -361,6 +760,20 @@ impl Module for SessionsModule {
                 async move { blocking(&module, move |m| m.send(&input)).await }
             },
         );
+        let m = &self.0;
+        bind_read(bindings, "sessions.members", m, Sessions::members);
+        bind_read(bindings, "sessions.drives", m, Sessions::drives);
+        bind_read(bindings, "sessions.approvals", m, Sessions::approvals);
+        bind_read(
+            bindings,
+            "sessions.mention_preview",
+            m,
+            Sessions::mention_preview,
+        );
+        bind_write(bindings, "sessions.rename", m, Sessions::rename);
+        bind_write(bindings, "sessions.archive", m, Sessions::archive);
+        bind_write(bindings, "sessions.settings", m, Sessions::settings);
+        bind_write(bindings, "sessions.new", m, Sessions::new_session);
     }
 }
 

@@ -309,3 +309,87 @@ change = "added"
 reviewer = "123.8 adapter rung, Opus 5.5 implementer; the audit lane's review against the built code is owed (DR-9 a)"
 reason = "write: the person's own message into a held session of the listed domain at /target through Hq::send, not marked as a tool's (MA/OQ-8); no proposal form, so refused under refuse and propose (A-21 a), sent under apply; the MCP door caps at propose, so never sent there; wire_forbid []"
 sha256 = "abfd49bcaf6a928e093dfc3f5c66b74b70d0c11dd2f9c089892392f3514f786e"
+
+[[classified]]
+id = "sessions.members"
+change = "added"
+reviewer = "socket rung B, Opus 5.5 implementer; the audit lane's review against the built code is owed (DR-9 a)"
+reason = "read: a held session's People sheet at /target through members::view (as Hq::session_members); its in-memory notice bookkeeping only forgets what the replica shows settled; no row, commit or file written; another domain's or an unknown session is NOT_FOUND; proposal \"none\", wire_forbid []"
+sha256 = "93ad41fb5014ecc9432d660cf61073eedfa68fd263fbab3224dbc9c4ca2646fe"
+
+[[classified]]
+id = "sessions.drives"
+change = "added"
+reviewer = "socket rung B, Opus 5.5 implementer; the audit lane's review against the built code is owed (DR-9 a)"
+reason = "read: a held session's drives as drives::view judges them (pure replica reads), or the ticked ones where the person has no control; ticking stays in keeper (tick_drive not served); proposal \"none\", wire_forbid []"
+sha256 = "93ad41fb5014ecc9432d660cf61073eedfa68fd263fbab3224dbc9c4ca2646fe"
+
+[[classified]]
+id = "sessions.approvals"
+change = "added"
+reviewer = "socket rung B, Opus 5.5 implementer; the audit lane's review against the built code is owed (DR-9 a)"
+reason = "read: the listed domain's waiting approvals through approvals::waiting with no refusals, never Hq::approvals_waiting (which settles and saves the decisions ledger); deciding stays a decide operation in keeper, never on the wire (A-18); proposal \"none\", wire_forbid []"
+sha256 = "93ad41fb5014ecc9432d660cf61073eedfa68fd263fbab3224dbc9c4ca2646fe"
+
+[[classified]]
+id = "sessions.mention_preview"
+change = "added"
+reviewer = "socket rung B, Opus 5.5 implementer; the audit lane's review against the built code is owed (DR-9 a)"
+reason = "read: mention::preview over a held session of the listed domain: that domain's other agents by name; drafts capped at 64 KiB; nothing written; proposal \"none\", wire_forbid []"
+sha256 = "93ad41fb5014ecc9432d660cf61073eedfa68fd263fbab3224dbc9c4ca2646fe"
+
+[[classified]]
+id = "sessions.rename"
+change = "added"
+reviewer = "socket rung B, Opus 5.5 implementer; the audit lane's review against the built code is owed (DR-9 a)"
+reason = "write: Hq::rename_session on a held session of the listed domain at /target, as the person (MA/OQ-1); no proposal form, so refused under refuse and propose, done under apply; title 1..200 characters; wire_forbid []"
+sha256 = "abfd49bcaf6a928e093dfc3f5c66b74b70d0c11dd2f9c089892392f3514f786e"
+
+[[classified]]
+id = "sessions.archive"
+change = "added"
+reviewer = "socket rung B, Opus 5.5 implementer; the audit lane's review against the built code is owed (DR-9 a)"
+reason = "write: Hq::set_archived on a held session of the listed domain, as the person; reversible; no proposal form, so refused under refuse and propose, done under apply; wire_forbid []"
+sha256 = "abfd49bcaf6a928e093dfc3f5c66b74b70d0c11dd2f9c089892392f3514f786e"
+
+[[classified]]
+id = "sessions.settings"
+change = "added"
+reviewer = "socket rung B, Opus 5.5 implementer; the audit lane's review against the built code is owed (DR-9 a)"
+reason = "write: Hq::change_session_settings (model, effort, reset) or Hq::set_session_tool off on a held session of the listed domain, as the person; wire_refuse refuses switching a tool on in every mode (widens_tools: it widens what the agent may do, as tick_drive would); no proposal form, so refused under refuse and propose, done under apply"
+sha256 = "134c62b12486f2d799dba448b15b379487cad67ab6f63ac98564812f3e4c4b40"
+
+[[classified]]
+id = "sessions.new"
+change = "added"
+reviewer = "socket rung B, Opus 5.5 implementer; the audit lane's review against the built code is owed (DR-9 a)"
+reason = "write: Hq::new_session with an agent the listed domain's directory names (sessions::choices), its first message as the person's; starts agent work and costs model tokens; no proposal form, so refused under refuse and propose, done under apply; wire_forbid []"
+sha256 = "abfd49bcaf6a928e093dfc3f5c66b74b70d0c11dd2f9c089892392f3514f786e"
+
+[[classified]]
+id = "agents.list"
+change = "added"
+reviewer = "socket rung B, Opus 5.5 implementer; the audit lane's review against the built code is owed (DR-9 a)"
+reason = "read: the listed domain's agents (sessions::choices), their instances there (Hq::agent_instances) and the person's default (Hq::default_agent); nothing written; proposal \"none\", wire_forbid []"
+sha256 = "93ad41fb5014ecc9432d660cf61073eedfa68fd263fbab3224dbc9c4ca2646fe"
+
+[[classified]]
+id = "agents.grants"
+change = "added"
+reviewer = "socket rung B, Opus 5.5 implementer; the audit lane's review against the built code is owed (DR-9 a)"
+reason = "read: Hq::grants filtered to the listed domain; nothing written; proposal \"none\", wire_forbid []"
+sha256 = "93ad41fb5014ecc9432d660cf61073eedfa68fd263fbab3224dbc9c4ca2646fe"
+
+[[classified]]
+id = "agents.revoke_grant"
+change = "added"
+reviewer = "socket rung B, Opus 5.5 implementer; the audit lane's review against the built code is owed (DR-9 a)"
+reason = "write: Hq::revoke_grant of one of the person's grants in the listed domain that keeper offers to revoke; only narrows what an agent may do; another domain's grant is NOT_FOUND; no proposal form, so refused under refuse and propose, done under apply; wire_forbid []"
+sha256 = "abfd49bcaf6a928e093dfc3f5c66b74b70d0c11dd2f9c089892392f3514f786e"
+
+[[classified]]
+id = "hq.status"
+change = "added"
+reviewer = "socket rung B, Opus 5.5 implementer; the audit lane's review against the built code is owed (DR-9 a)"
+reason = "read: Hq::status's phase, sentence and device name, and the listed domain's database alone (domain scope, not app: an app-scoped answer would name unlisted domains); no pairing offer or sign-in state; nothing written; proposal \"none\", wire_forbid []"
+sha256 = "93ad41fb5014ecc9432d660cf61073eedfa68fd263fbab3224dbc9c4ca2646fe"

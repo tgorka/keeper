@@ -10,6 +10,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -48,6 +49,7 @@ pub struct Hooked {
     inner: Arc<dyn Replica>,
     hook: Arc<Mutex<Option<Hook>>>,
     quiet: Option<watch::Sender<ReplicaState>>,
+    refuse_superseding: Arc<AtomicBool>,
 }
 
 impl Hooked {
@@ -65,6 +67,7 @@ impl Hooked {
 struct HookedOpener {
     hook: Arc<Mutex<Option<Hook>>>,
     quiet: bool,
+    refuse_superseding: Arc<AtomicBool>,
 }
 
 impl Opener for HookedOpener {
@@ -75,6 +78,7 @@ impl Opener for HookedOpener {
             inner,
             hook: Arc::clone(&self.hook),
             quiet,
+            refuse_superseding: Arc::clone(&self.refuse_superseding),
         }))
     }
     fn remove(&self, replica: &Path) -> std::io::Result<()> {
@@ -173,6 +177,9 @@ impl Replica for Hooked {
         ops: Vec<RowOp>,
         earlier: Vec<String>,
     ) -> Result<String, ReplicaError> {
+        if self.refuse_superseding.swap(false, Ordering::SeqCst) {
+            return Err(ReplicaError::Client("refused by the test".to_owned()));
+        }
         self.inner.mutate_superseding(ops, earlier)
     }
     fn remote_query(
@@ -254,6 +261,7 @@ pub struct World {
     pub dir: tempfile::TempDir,
     pub hq: Arc<Hq>,
     hook: Arc<Mutex<Option<Hook>>>,
+    refuse_superseding: Arc<AtomicBool>,
 }
 
 impl World {
@@ -261,6 +269,11 @@ impl World {
     /// on any replica.
     pub fn arm(&self, hook: Hook) {
         *self.hook.lock().unwrap() = Some(hook);
+    }
+
+    /// Refuse the next superseding write (a rename's) on any replica, once.
+    pub fn refuse_next_superseding(&self) {
+        self.refuse_superseding.store(true, Ordering::SeqCst);
     }
 
     pub fn source(&self, database: &str) -> Source {
@@ -290,6 +303,48 @@ impl World {
             .and_then(|r| r.get("read_until").cloned())
             .unwrap_or(Value::Null);
         (read_until, source.replica.state().outbox)
+    }
+
+    /// Wait until `database`'s published replica state counts `commits` in
+    /// its outbox: the count lags a write, so a baseline read at once can
+    /// miss the write just made and blame a later read for it.
+    pub async fn outbox_at(&self, database: &str, commits: usize) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while self.source(database).replica.state().outbox != commits {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "{database}: outbox {} != {commits}",
+                self.source(database).replica.state().outbox
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// Session `session`'s window in `database`, subscribed and complete,
+    /// as a server round leaves it: its rows (`session_settings` among them)
+    /// read as arrived. Offline fixture only, as keeper-core's settings tests
+    /// do: the persisted completion, no fake query answers.
+    pub fn complete_window(&self, database: &str, session: &str) {
+        let source = self.source(database);
+        let base = keeper_ports::WindowBase::along("session");
+        let mut units = source.replica.window_state(&base).expect("window").units;
+        if !units.iter().any(|u| u == session) {
+            units.push(session.to_owned());
+            source
+                .replica
+                .set_window(&base, &units)
+                .expect("set window");
+        }
+        let server = ServerUrl::parse(SERVER).expect("url").expect("some");
+        let path = keeper_core::hq::databases::replica(self.dir.path(), &server, database, ANA);
+        rusqlite::Connection::open(path)
+            .expect("db")
+            .execute(
+                "UPDATE _syncular_units SET status = 'active', cursor = 0, bootstrap_state = NULL \
+                 WHERE json_extract(scopes, '$.session') = ?1",
+                [session],
+            )
+            .expect("complete the session's window");
     }
 }
 
@@ -336,11 +391,13 @@ async fn world_with(quiet: bool) -> World {
         keychain: Mutex::new(keychain),
     });
     let hook = Arc::new(Mutex::new(None));
+    let refuse_superseding = Arc::new(AtomicBool::new(false));
     let hq = Hq::new(
         device as Arc<dyn Platform>,
         Arc::new(HookedOpener {
             hook: Arc::clone(&hook),
             quiet,
+            refuse_superseding: Arc::clone(&refuse_superseding),
         }),
         Arc::new(HttpRoutes::new()),
         Arc::new(keeper_core::hq::signin::NoAccount),
@@ -362,7 +419,12 @@ async fn world_with(quiet: bool) -> World {
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    let world = World { dir, hq, hook };
+    let world = World {
+        dir,
+        hq,
+        hook,
+        refuse_superseding,
+    };
     for database in [TGDRIVE, NEURADRIVE] {
         world.write(
             database,
@@ -641,6 +703,14 @@ pub fn compose(
     let modules: Vec<Arc<dyn Module>> = vec![
         app_module(),
         Arc::new(SessionsModule::new(
+            Arc::clone(&world.hq),
+            SERVER.to_owned(),
+        )),
+        Arc::new(keeper_core_adapter::agents::AgentsModule::new(
+            Arc::clone(&world.hq),
+            SERVER.to_owned(),
+        )),
+        Arc::new(keeper_core_adapter::agents::HqModule::new(
             Arc::clone(&world.hq),
             SERVER.to_owned(),
         )),
