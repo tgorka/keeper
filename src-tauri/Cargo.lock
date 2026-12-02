@@ -4804,6 +4804,7 @@ dependencies = [
  "keeper-settings",
  "keeper-settings-api",
  "keeper-sync",
+ "keeper-testkit",
  "keeper-wire",
  "keeper-wire-api",
  "keyring",

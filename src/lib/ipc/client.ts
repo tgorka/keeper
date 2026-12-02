@@ -4884,6 +4884,20 @@ export async function filesSetFolder(domain: string, drive: string, folder: stri
   await invoke<null>("files_set_folder", { domain, drive, folder });
 }
 
+/** A drive's roles on this device: role (`notes`, `recordings`, `voices`, `sessions`) → its folder in the drive, `""` for the root (119.4). */
+export async function filesRoles(domain: string, drive: string): Promise<Record<string, string>> {
+  return await invoke<Record<string, string>>("files_roles", { domain, drive });
+}
+
+/** Give a drive exactly these roles on this device; its pins start from the defaults when it has none (119.4). */
+export async function filesSetRoles(
+  domain: string,
+  drive: string,
+  roles: Record<string, string>,
+): Promise<void> {
+  await invoke<null>("files_set_roles", { domain, drive, roles });
+}
+
 /** Pin a file or folder of a drive: kept on this device and fetched as it arrives (119.1). */
 export async function filesPin(domain: string, drive: string, path: string): Promise<void> {
   await invoke<unknown>("files_pin", { domain, drive, path });

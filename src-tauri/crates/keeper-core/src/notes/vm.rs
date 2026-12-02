@@ -76,6 +76,12 @@ pub struct NoteVaultVm {
     pub capture_tag: Option<String>,
     /// The commit/push cadence in force for this vault.
     pub cadence: NoteCadenceVm,
+    /// Why the vault shows no notes when keeper knows (119.4, UX-DR-E119-1):
+    /// a `keeper-files` vault whose notes are in the drive but none is on
+    /// this device and nothing pins it. Absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub empty_reason: Option<String>,
 }
 
 /// The commit/push cadence of one vault (FR-120).

@@ -3817,61 +3817,78 @@ pub async fn chat_inline_preview(
     let query =
         inline::token(&before, &after).and_then(|token| inline::file_query(token, &context));
     let mut unread = false;
-    let mut walked: Vec<(keeper_sync::SyncProfile, Vec<String>, bool)> = Vec::new();
+    // `(id, name, found, capped)` per drive walked.
+    let mut walked: Vec<(String, String, Vec<String>, bool)> = Vec::new();
     if let Some(query) = query {
         let profiles = crate::sync_ipc::engine_of(&state).and_then(|engine| {
             engine
                 .list_profiles()
                 .map_err(|error| crate::sync_ipc::sync_ipc_error(&error))
         });
-        match profiles {
-            Ok(profiles) => {
-                let walk = tokio::task::spawn_blocking(move || {
-                    let limits = keeper_sync::bots_fs::Limits {
-                        max_read_bytes: 0,
-                        max_entries: 0,
-                        max_matches: 0,
-                        max_paths: inline::INLINE_WALK_KEEP,
-                        max_walk_entries: inline::INLINE_WALK_ENTRIES,
-                        max_write_bytes: 0,
-                        max_match_line_bytes: 0,
-                    };
-                    profiles
-                        .into_iter()
-                        // An unplugged removable drive has nothing to offer.
-                        .filter(|profile| profile.local_path.is_dir())
-                        .map(|profile| {
-                            let found = keeper_sync::bots_fs::find_names(
-                                &profile.local_path,
-                                "",
-                                &limits,
-                                &inline::walk_enters,
-                                &|name| inline::walk_finds(&query, name),
-                            );
-                            match found {
-                                Ok(found) => (profile, found.paths, found.walk_capped),
-                                Err(error) => {
-                                    tracing::warn!(profile = %profile.id, ?error, "chat: a drive could not be walked for a file reference");
-                                    (profile, Vec::new(), true)
-                                }
-                            }
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .await;
-                match walk {
-                    Ok(found) => walked = found,
-                    Err(error) => {
-                        tracing::warn!(%error, "chat: the drives' walk for a file reference failed");
-                        unread = true;
-                    }
-                }
-            }
+        let profiles = match profiles {
+            Ok(profiles) => profiles,
             Err(error) => {
                 tracing::warn!(
                     ?error,
                     "chat: this device's drives could not be listed for a file reference"
                 );
+                unread = true;
+                Vec::new()
+            }
+        };
+        let walk = tokio::task::spawn_blocking(move || {
+            let limits = keeper_sync::bots_fs::Limits {
+                max_read_bytes: 0,
+                max_entries: 0,
+                max_matches: 0,
+                max_paths: inline::INLINE_WALK_KEEP,
+                max_walk_entries: inline::INLINE_WALK_ENTRIES,
+                max_write_bytes: 0,
+                max_match_line_bytes: 0,
+            };
+            let mut found: Vec<(String, String, Vec<String>, bool)> = profiles
+                .into_iter()
+                // An unplugged removable drive has nothing to offer.
+                .filter(|profile| profile.local_path.is_dir())
+                .map(|profile| {
+                    let found = keeper_sync::bots_fs::find_names(
+                        &profile.local_path,
+                        "",
+                        &limits,
+                        &inline::walk_enters,
+                        &|name| inline::walk_finds(&query, name),
+                    );
+                    match found {
+                        Ok(found) => (profile.id, profile.name, found.paths, found.walk_capped),
+                        Err(error) => {
+                            tracing::warn!(profile = %profile.id, ?error, "chat: a drive could not be walked for a file reference");
+                            (profile.id, profile.name, Vec::new(), true)
+                        }
+                    }
+                })
+                .collect();
+            // A keeper-files drive offers its files by name from the
+            // manifest's rows, pinned here or not, with no fetch and no disk
+            // walk, within the same bounds (119.4).
+            for held in crate::files_drives::held() {
+                let names = crate::files_drives::inline_names(&held, &|name| {
+                    inline::walk_finds(&query, name)
+                });
+                found.push(match names {
+                    Ok((paths, capped)) => (held.id(), held.drive, paths, capped),
+                    Err(error) => {
+                        tracing::warn!(drive = %held.drive, %error, "chat: a drive could not be walked for a file reference");
+                        (held.id(), held.drive, Vec::new(), true)
+                    }
+                });
+            }
+            found
+        })
+        .await;
+        match walk {
+            Ok(found) => walked = found,
+            Err(error) => {
+                tracing::warn!(%error, "chat: the drives' walk for a file reference failed");
                 unread = true;
             }
         }
@@ -3883,18 +3900,18 @@ pub async fn chat_inline_preview(
         )>,
     > = walked
         .iter()
-        .map(|(profile, _, _)| {
-            let vault = crate::notes_vault::vault(&profile.id)?;
-            let index = crate::notes_vault::snapshot(&profile.id)?;
+        .map(|(id, _, _, _)| {
+            let vault = crate::notes_vault::vault(id)?;
+            let index = crate::notes_vault::snapshot(id)?;
             Some((vault.config.subfolder.clone(), index))
         })
         .collect();
     let drives: Vec<inline::InlineDrive<'_>> = walked
         .iter()
         .zip(&notes)
-        .map(|((profile, found, capped), notes)| inline::InlineDrive {
-            id: &profile.id,
-            name: &profile.name,
+        .map(|((id, name, found, capped), notes)| inline::InlineDrive {
+            id,
+            name,
             found,
             capped: *capped,
             notes: notes
@@ -6728,7 +6745,13 @@ fn begin_recording_sync(
     let profile_id = destination.profile_id.clone()?;
     // No engine means no usable `git` (AD-41), which is a degrade this epic is
     // built to survive: the session records to disk and commits nothing.
-    let port = port?;
+    // A keeper-files drive's recordings root (119.4): write-back uploads the
+    // segments and the manifest answers their durability; no engine.
+    let port = if profile_id.starts_with(keeper_files_api::roles::DRIVE_ID_PREFIX) {
+        Arc::new(FilesRecordingSync) as Arc<dyn RecordingSyncPort>
+    } else {
+        port?
+    };
     let push = port.push_policy(&profile_id);
     match port.ensure_lfs_rule(&profile_id, media_extension) {
         Ok(true) => tracing::info!(
@@ -6756,6 +6779,68 @@ fn begin_recording_sync(
         push,
         port,
     })
+}
+
+/// A recording session into a `keeper-files` drive (119.4): segments are
+/// written in place and write-back uploads each once it settles (119.2), so
+/// nothing is asserted, ruled or pushed here; durability is read from the
+/// drive: `committed` is "its manifest change is in the outbox", `pushed` is
+/// "delivered with its content".
+struct FilesRecordingSync;
+
+impl RecordingSyncPort for FilesRecordingSync {
+    fn push_policy(&self, _profile_id: &str) -> SessionPushPolicy {
+        SessionPushPolicy::default()
+    }
+
+    fn ensure_lfs_rule(&self, _profile_id: &str, _extension: &str) -> Result<bool, String> {
+        Ok(false)
+    }
+
+    fn note_finished(&self, _profile_id: &str, _path: &Path) -> bool {
+        false
+    }
+
+    fn request_push(&self, _profile_id: &str, _trigger: RecordingPushTrigger) {}
+
+    fn path_durability(&self, profile_id: &str, path: &Path) -> Result<SegmentDurability, String> {
+        let held = crate::files_drives::by_id(profile_id)
+            .ok_or_else(|| format!("this device holds no drive {profile_id}"))?;
+        let hq = crate::hq_ipc::service()
+            .ok_or_else(|| "the agents server is not started yet".to_owned())?;
+        let files = crate::files_readonly_ipc::open_cached(&hq, &held.domain)?;
+        crate::files_drives::durability_of(&files, &held, path)
+            .map(segment_durability_of)
+            .map_err(|error| error.to_string())
+    }
+}
+
+/// A drive file's durability in the recorder's four words: `Local` is none
+/// of them, `Committed` its change waiting in the outbox, `Pushed` delivered
+/// with its content. A drive has no verify step.
+fn segment_durability_of(
+    found: Option<keeper_files::readers::PathDurability>,
+) -> SegmentDurability {
+    use keeper_files::readers::PathDurability;
+    SegmentDurability {
+        committed: matches!(
+            found,
+            Some(PathDurability::Committed | PathDurability::Pushed)
+        ),
+        pushed: matches!(found, Some(PathDurability::Pushed)),
+        verified: false,
+        problem: None,
+    }
+}
+
+/// `(committed, pushed)` of a drive file's durability, for the shell's
+/// keeper-files tests (119.4-AC4).
+#[cfg(test)]
+pub(crate) fn segment_durability_for_test(
+    found: Option<keeper_files::readers::PathDurability>,
+) -> (bool, bool) {
+    let durability = segment_durability_of(found);
+    (durability.committed, durability.pushed)
 }
 
 /// This session's seed segment name and the media extension whose LFS rule
@@ -8943,15 +9028,54 @@ fn destination_profile_table(
     platform: &Arc<dyn Platform>,
     need: ProfileTableNeed,
 ) -> DestinationProfileTable {
+    // A keeper-files drive with a `recordings` role is a destination too
+    // (119.4), engine or not.
+    let drives: Vec<DestinationProfileRow> = crate::files_drives::held()
+        .iter()
+        .filter_map(files_destination_row)
+        .collect();
     let engine = match need {
         ProfileTableNeed::Chosen => {
-            crate::sync::engine(Arc::clone(platform)).map_err(|error| error.to_string())?
+            crate::sync::engine(Arc::clone(platform)).map_err(|error| error.to_string())
         }
         ProfileTableNeed::Default => crate::sync::engine_if_open()
-            .ok_or_else(|| "no sync engine is open on this machine".to_owned())?,
+            .ok_or_else(|| "no sync engine is open on this machine".to_owned()),
     };
-    let profiles = engine.list_profiles().map_err(|error| error.to_string())?;
-    Ok(profiles.iter().map(destination_profile_row).collect())
+    let profiles =
+        engine.and_then(|engine| engine.list_profiles().map_err(|error| error.to_string()));
+    match profiles {
+        Ok(profiles) => {
+            let mut rows: Vec<DestinationProfileRow> =
+                profiles.iter().map(destination_profile_row).collect();
+            rows.extend(drives);
+            Ok(rows)
+        }
+        Err(error) if drives.is_empty() => Err(error),
+        Err(_) => Ok(drives),
+    }
+}
+
+/// A `keeper-files` drive as a recordings destination: its `recordings`
+/// role's folder, under the drive's folder on this device (119.4).
+#[cfg(desktop)]
+fn files_destination_row(held: &crate::files_drives::HeldDrive) -> Option<DestinationProfileRow> {
+    let subfolder = held
+        .roles
+        .get(keeper_files_api::roles::RECORDINGS)?
+        .trim()
+        .trim_matches('/')
+        .to_owned();
+    Some(DestinationProfileRow {
+        id: held.id(),
+        name: held.drive.clone(),
+        local_path: held.folder.clone(),
+        recordings: Some(RecordingsPlace {
+            root: held.folder.join(&subfolder),
+            subfolder,
+        }),
+        enabled: true,
+        volume: None,
+    })
 }
 
 /// iOS has no folder sync at all (`keeper-sync` is not even linked there), so

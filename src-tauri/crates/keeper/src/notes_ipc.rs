@@ -1701,6 +1701,7 @@ pub async fn notes_vault_flag(
             capture_template: None,
             capture_tag: None,
             cadence: notes_vault::cadence_vm(&NotesCadence::default()),
+            empty_reason: None,
         });
     };
     let unread = notes_vault::unread_count(state.platform.as_ref(), &vault.id);
@@ -7465,9 +7466,25 @@ pub async fn notes_export(
 
     let named = rel.clone();
     let (plan, done) = tokio::task::spawn_blocking(move || {
+        // An attachment a keeper-files vault holds but this device does
+        // not is still the note's: it is fetched first (D-2; 119.4), so the
+        // export carries it rather than reporting it missing.
         let plan = keeper_core::notes::export::plan(&body, ATTACHMENTS_DIR, &|candidate: &str| {
             crate::note_protocol::contained_read(&vault, candidate).is_some()
+                || crate::files_drives::in_drive_at(&vault.root.join(candidate)) == Some(true)
         });
+        let absent: Vec<PathBuf> = plan
+            .attachments
+            .iter()
+            .map(|candidate| vault.root.join(candidate))
+            .filter(|path| !path.is_file())
+            .collect();
+        crate::files_drives::fetch_paths(&absent).map_err(|error| {
+            keeper_sync::export::ExportRefusal::CopyFailed {
+                relative_path: rel.clone(),
+                reason: error,
+            }
+        })?;
         keeper_sync::export::export_note(&vault.root, &rel, &plan.attachments, &target)
             .map(|done| (plan, done))
     })

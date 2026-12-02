@@ -47,6 +47,10 @@ mod hq_blob_protocol;
 // A read-only root's files (118.4): every target, as its drives are.
 mod files_ipc;
 mod files_readonly_ipc;
+// keeper's path readers over a keeper-files drive's folder (119.4).
+mod files_drives;
+// A notes vault on a keeper-files drive (119.4).
+mod notes_files;
 // The jobs of the domains this device holds (122.4): every target.
 mod hq_file_protocol;
 mod hq_ipc;
@@ -1090,6 +1094,8 @@ pub fn run() {
                 files_readonly_ipc::files_readonly_list,
                 files_readonly_ipc::files_readonly_get,
                 files_ipc::files_set_folder,
+                files_ipc::files_roles,
+                files_ipc::files_set_roles,
                 files_ipc::files_pin,
                 files_ipc::files_unpin,
                 files_ipc::files_materialize,

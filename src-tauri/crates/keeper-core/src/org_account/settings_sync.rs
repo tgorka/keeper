@@ -24,6 +24,7 @@ use std::path::Path;
 use crate::error::CoreError;
 use crate::providers::{self, store};
 use crate::registry::{self, EmbeddingModel};
+use keeper_files_api::roles::{FilesRef, DRIVE_ID_PREFIX};
 use keeper_settings_api::keys::{self, Shape};
 use keeper_settings_api::travel::TravelClass;
 
@@ -612,6 +613,12 @@ pub struct Catalog {
     /// here and the drive's remote is at its origin; otherwise it stays
     /// unapplied, and the drive keeps the credential that works.
     pub forge_origins: Vec<(String, String)>,
+    /// The `keeper-files` drives this device holds (119.4-AC12), `None` when
+    /// they could not be read. A setting naming one travels as its
+    /// `files:<server>/<domain>/<drive>` reference and is stored here as its
+    /// [`FilesRef::drive_id`]; while the list is unknown, or the drive is not
+    /// held, the reference stays in the file, unapplied.
+    pub files_drives: Option<Vec<FilesRef>>,
 }
 
 impl Catalog {
@@ -640,7 +647,29 @@ impl Catalog {
             account_id: None,
             trusted_origins: Vec::new(),
             forge_origins: Vec::new(),
+            files_drives: None,
         })
+    }
+
+    /// The `files:` reference of the held `keeper-files` drive whose id is
+    /// `drive_id` (`files-<hex>`).
+    pub fn files_reference(&self, drive_id: &str) -> Option<String> {
+        self.files_drives
+            .as_ref()?
+            .iter()
+            .find(|held| held.drive_id() == drive_id)
+            .map(ToString::to_string)
+    }
+
+    /// The id of the held `keeper-files` drive `reference` names, in any
+    /// spelling of its origin; `None` when it is not held here (or the held
+    /// drives could not be read).
+    pub fn resolve_files(&self, reference: &FilesRef) -> Option<String> {
+        self.files_drives
+            .as_ref()?
+            .iter()
+            .find(|held| *held == reference)
+            .map(FilesRef::drive_id)
     }
 
     fn drive(&self, profile_id: &str) -> Option<&LocalDrive> {
@@ -787,6 +816,9 @@ pub fn to_portable(key: &str, stored: &str, catalog: &Catalog) -> Option<String>
         return Some(stored.to_owned());
     }
     if DRIVE_KEYS.contains(&key) {
+        if id.starts_with(DRIVE_ID_PREFIX) {
+            return catalog.files_reference(id);
+        }
         return catalog.drive_reference(id);
     }
     match key {
@@ -850,6 +882,9 @@ pub fn from_portable(key: &str, portable: &str, catalog: &Catalog) -> Option<Str
         return Some(portable.to_owned());
     }
     if DRIVE_KEYS.contains(&key) {
+        if let Some(reference) = FilesRef::parse(portable) {
+            return catalog.resolve_files(&reference);
+        }
         if !catalog.drives_known {
             return None;
         }
@@ -1706,6 +1741,7 @@ mod tests {
             account_id: None,
             trusted_origins: Vec::new(),
             forge_origins: Vec::new(),
+            files_drives: None,
         }
     }
 
@@ -2312,6 +2348,71 @@ mod tests {
         assert_eq!(
             parsed.values,
             values(&[("agents.view_mode", "thinking")]).values
+        );
+    }
+
+    #[test]
+    fn s1194_ac12_a_files_drive_setting_travels_as_its_reference_and_applies_only_where_held() {
+        let held = FilesRef::new("HTTPS://HQ.Example:443", "tgdrive", "main");
+        let id = held.drive_id();
+        let reference = "files:https://hq.example/tgdrive/main";
+        let here = Catalog {
+            drives_known: true,
+            files_drives: Some(vec![held.clone()]),
+            ..Catalog::default()
+        };
+        // A second Mac: the domain is linked but this drive is not held.
+        let not_held = Catalog {
+            drives_known: true,
+            // Another drive of the domain, and a drive of that name in
+            // another domain and on another server: none of them is it.
+            files_drives: Some(vec![
+                FilesRef::new("https://hq.example", "tgdrive", "other"),
+                FilesRef::new("https://hq.example", "neuradrive", "main"),
+                FilesRef::new("https://other.example", "tgdrive", "main"),
+            ]),
+            ..Catalog::default()
+        };
+        // A device whose held drives could not be read.
+        let unknown = Catalog {
+            drives_known: true,
+            ..Catalog::default()
+        };
+        for key in DRIVE_KEYS {
+            assert_eq!(
+                to_portable(key, &id, &here).as_deref(),
+                Some(reference),
+                "{key}"
+            );
+            assert_eq!(
+                from_portable(key, "files:https://HQ.example:443/tgdrive/main", &here),
+                Some(id.clone()),
+                "{key}"
+            );
+            assert_eq!(from_portable(key, reference, &not_held), None, "{key}");
+            assert_eq!(from_portable(key, reference, &unknown), None, "{key}");
+            // Not held here: never sent as a value (the base's travels).
+            assert_eq!(to_portable(key, &id, &not_held), None, "{key}");
+            // Once it holds the drive, the same reference applies.
+            let later = Catalog {
+                files_drives: Some(vec![held.clone()]),
+                ..not_held.clone()
+            };
+            assert_eq!(
+                from_portable(key, reference, &later),
+                Some(id.clone()),
+                "{key}"
+            );
+        }
+        // A git drive's reference still resolves through its own arm.
+        let git = Catalog {
+            drives: vec![local("01GIT", "https://x/notes.git", "main", "/n")],
+            ..here.clone()
+        };
+        let git_ref = git.drive_reference("01GIT").expect("git reference");
+        assert_eq!(
+            from_portable("notes.active_vault", &git_ref, &git).as_deref(),
+            Some("01GIT")
         );
     }
 }

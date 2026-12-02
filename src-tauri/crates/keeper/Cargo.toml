@@ -124,6 +124,10 @@ tokio = { workspace = true, features = ["test-util"] }
 # is not a real directory would test the wrong half (Story 45.7).
 tempfile = { workspace = true }
 
+# The keeper-files readers' tests (119.4) run over a stand-in server and
+# object store with real drive folders on disk.
+keeper-testkit = { path = "../keeper-testkit" }
+
 # Desktop-only surfaces (Story 12.2, compile seam): these crates are
 # `#![cfg(not(target_os = "ios"))]`-style desktop plugins, so iOS must never link
 # them. Cargo target tables only understand real target cfgs (never tauri-build's

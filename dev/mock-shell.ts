@@ -9908,11 +9908,16 @@ const domainsParam = new URLSearchParams(window.location.search).get("domains") 
 
 const readOnlyParam = new URLSearchParams(window.location.search).get("readonly") ?? "current";
 const MOCK_READ_ONLY_LABEL = "tgdrive · read-only copy";
-const MOCK_READ_ONLY_WRITE = {
-  writable: false,
-  reason:
-    "This drive is a read-only copy of its git repository. Change it in the git-synced folder; the copy follows on its next update.",
-};
+// `?readonly=writable`: a drive this device writes back (119.2), whose
+// roles can be set (119.4).
+const MOCK_READ_ONLY_WRITE =
+  readOnlyParam === "writable"
+    ? { writable: true, reason: null }
+    : {
+        writable: false,
+        reason:
+          "This drive is a read-only copy of its git repository. Change it in the git-synced folder; the copy follows on its next update.",
+      };
 type MockReadOnlyEntry = Omit<ReadOnlyListingVm["entries"][number], "local" | "node" | "tags">;
 const MOCK_READ_ONLY_TREE: Record<string, MockReadOnlyEntry[]> = {
   "": [
@@ -9968,6 +9973,10 @@ const MOCK_FILES_LOCAL = {
   pinned: new Set<string>(),
   here: new Set<string>(),
 };
+
+/** The mock drive's roles on this device (119.4): role → folder in the drive. */
+const MOCK_FILES_ROLES: Record<string, string> = {};
+
 function mockLocal(entry: MockReadOnlyEntry): ReadOnlyListingVm["entries"][number]["local"] {
   const pinnedAbove = [...MOCK_FILES_LOCAL.pinned].some((p) => entry.path.startsWith(`${p}/`));
   const pinned = MOCK_FILES_LOCAL.pinned.has(entry.path)
@@ -12059,6 +12068,13 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
   files_readonly_get: (): null => null,
   files_set_folder: (payload): null => {
     MOCK_FILES_LOCAL.folder = String(payload.folder ?? "");
+    return null;
+  },
+  files_roles: (): Record<string, string> => ({ ...MOCK_FILES_ROLES }),
+  files_set_roles: (payload): null => {
+    const roles = (payload.roles ?? {}) as Record<string, string>;
+    for (const key of Object.keys(MOCK_FILES_ROLES)) delete MOCK_FILES_ROLES[key];
+    Object.assign(MOCK_FILES_ROLES, roles);
     return null;
   },
   files_pin: (payload): null => {

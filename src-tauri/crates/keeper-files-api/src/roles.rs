@@ -228,8 +228,9 @@ pub fn default_pin_rules(roles: &DriveRoles, device: DeviceUse) -> Vec<String> {
 
 /// The roles a device file carries for one drive: the reference and the
 /// roles, never the folder path or the pins (those stay on the device).
+/// Unknown fields are ignored, so a later build's entry never makes this
+/// build refuse the whole device file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct DeviceDrive {
     /// `files:<server>/<domain>/<drive>`.
     pub drive: String,
@@ -313,9 +314,15 @@ mod tests {
             text,
             "drive = \"files:https://hq/tg/main\"\n\n[roles]\nnotes = \"10-notes\"\n"
         );
-        let refused = toml::from_str::<DeviceDrive>(
+        // A folder written by anything else is never taken: the entry has no
+        // place for it. Ignored rather than refused, so one foreign key
+        // never makes the whole device file unreadable.
+        let read = toml::from_str::<DeviceDrive>(
             "drive = \"files:https://hq/tg/main\"\nfolder = \"/Users/x\"\n",
-        );
-        assert!(refused.is_err(), "a folder is not a device drive's key");
+        )
+        .expect("read");
+        assert_eq!(read.drive, "files:https://hq/tg/main");
+        assert!(read.roles.is_empty());
+        assert!(!toml::to_string(&read).expect("toml").contains("folder"));
     }
 }

@@ -2807,8 +2807,16 @@ pub async fn sync_tasks_ledger_set(
     subfolder: Option<String>,
 ) -> Result<TasksLedgerVm, IpcError> {
     let engine = engine_of(&state)?;
+    // A held `keeper-files` drive (119.4-AC12) is stored by its id and
+    // travels as its `files:` reference; the run-file ledger keeps resolving
+    // through the engine's profiles until tasks end (D-3, 121.4).
+    let files_drive = profile_id.as_deref().is_some_and(|id| {
+        id.starts_with(keeper_files_api::roles::DRIVE_ID_PREFIX)
+            && crate::files_drives::by_id(id).is_some()
+    });
     let chosen = profile_id
         .as_ref()
+        .filter(|_| !files_drive)
         .map(|id| {
             engine
                 .list_profiles()
@@ -4816,6 +4824,32 @@ pub async fn sync_export_entry(
     subpath: String,
     destination: String,
 ) -> Result<ExportReceiptVm, IpcError> {
+    // A keeper-files drive (119.4): an absent file is fetched first (D-2's
+    // explicit verb), then exported as any file is; a taken name is refused
+    // whole by `export_entry`.
+    if id.starts_with(keeper_files_api::roles::DRIVE_ID_PREFIX) {
+        let named = subpath.clone();
+        let target = std::path::PathBuf::from(&destination);
+        let done = tokio::task::spawn_blocking(move || {
+            let held = crate::files_drives::by_id(&id)
+                .ok_or_else(|| format!("This device holds no drive {id}."))?;
+            let files = crate::files_drives::open(&held.domain)?;
+            files
+                .fetch_for_job(&held.drive, std::slice::from_ref(&subpath))
+                .map_err(|error| error.to_string())?;
+            export::export_entry(&held.folder, &subpath, &target)
+                .map_err(|refusal| export_refused(&refusal).message)
+        })
+        .await
+        .map_err(|err| open_failure(format!("could not export {named}: {err}")))?
+        .map_err(open_failure)?;
+        tracing::info!(rel = %named, "files: exported a drive file out of keeper");
+        return Ok(ExportReceiptVm::file(
+            &destination,
+            done.path.display().to_string(),
+            export::file_name_of(&named),
+        ));
+    }
     let engine = engine_of(&state)?;
     let profiles = engine.list_profiles().map_err(|e| sync_ipc_error(&e))?;
     // The root is cloned out immediately: nothing about the profile is needed
@@ -4970,11 +5004,57 @@ fn routable_profile(state: &tauri::State<'_, AppState>, id: &str) -> Result<Sync
 // visible to the crate and to nobody else.
 
 /// The profile behind one sessions root.
+///
+/// A `keeper-files` drive's root (`files-<hex>`, 119.4) answers with the
+/// drive's folder and sessions zone in a profile's shape: the sessions
+/// runtime reads only its id, name, folder and zones. It is never a sync
+/// profile: no engine call takes it (`sessions_drive`, the tree's marks and
+/// the card move branch on [`is_files_root`]).
 pub(crate) fn sessions_profile(
     state: &tauri::State<'_, AppState>,
     root_id: &str,
 ) -> Result<SyncProfile, IpcError> {
+    if is_files_root(root_id) {
+        let held = crate::files_drives::by_id(root_id)
+            .ok_or_else(|| open_failure(format!("This device holds no drive {root_id}.")))?;
+        return Ok(files_sessions_profile(&held));
+    }
     routable_profile(state, root_id)
+}
+
+/// Whether a root id names a `keeper-files` drive rather than a profile.
+pub(crate) fn is_files_root(root_id: &str) -> bool {
+    root_id.starts_with(keeper_files_api::roles::DRIVE_ID_PREFIX)
+}
+
+/// A `keeper-files` drive as the sessions surface's profile shape.
+pub(crate) fn files_sessions_profile(held: &crate::files_drives::HeldDrive) -> SyncProfile {
+    let mut profile = SyncProfile::new(held.id(), held.drive.clone(), held.folder.clone(), "");
+    profile.sessions = held
+        .roles
+        .get(keeper_files_api::roles::SESSIONS)
+        .map(|subfolder| keeper_sync::profile::SessionsConfig {
+            subfolder: subfolder.trim().trim_matches('/').to_owned(),
+        });
+    profile.notes = None;
+    profile.agents = None;
+    profile.recordings = None;
+    profile
+}
+
+/// The drive a sessions root's promotion reads: a sync profile's, dated by
+/// its commits, or a `keeper-files` drive's, dated by the manifest's
+/// revisions (116.3; 119.4-AC7).
+pub(crate) fn sessions_drive(profile: &SyncProfile) -> keeper_agent::drive::DriveFolder {
+    if is_files_root(&profile.id) {
+        if let Some(held) = crate::files_drives::by_id(&profile.id) {
+            return crate::files_drives::drive_folder(
+                &held,
+                crate::files_drives::opener(&held.domain),
+            );
+        }
+    }
+    keeper_agent::drive::DriveFolder::of_profile(profile)
 }
 
 /// The live vault and the write scope over it — including the AD-113 fence,

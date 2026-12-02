@@ -179,15 +179,22 @@ pub(crate) fn gather(
         });
     }
 
-    let device = (profiles.is_some() && tasks.is_some()).then(|| DeviceStateFile {
-        drives: drive_tables,
-        providers: provider_states,
-        matrix: matrix_states,
-        // This device's fingerprint is set by the caller, who knows the
-        // sign-in it is keyed to.
-        machine: None,
-        extra: BTreeMap::new(),
-    });
+    // `keeper-files` drives with roles (119.4-AC12); a held domain that does
+    // not read leaves the file unwritten, like an unread drive list.
+    let files_drives = crate::files_drives::device_drives();
+    let device = (profiles.is_some() && tasks.is_some())
+        .then_some(files_drives)
+        .flatten()
+        .map(|files_drives| DeviceStateFile {
+            drives: drive_tables,
+            providers: provider_states,
+            matrix: matrix_states,
+            files_drives,
+            // This device's fingerprint is set by the caller, who knows the
+            // sign-in it is keyed to.
+            machine: None,
+            extra: BTreeMap::new(),
+        });
     Ok(Mine {
         catalog,
         drives,
@@ -219,6 +226,7 @@ pub(crate) fn catalog(
 ) -> Result<Catalog, CoreError> {
     let mut catalog = Catalog::with_providers(data_dir, drives)?;
     catalog.account_id = Some(account_id.to_owned());
+    catalog.files_drives = crate::files_drives::held_references();
     let descriptor = crate::account_ipc::descriptor().filter(|d| d.id == account_id);
     if let Some(d) = &descriptor {
         catalog.trusted_origins = d.trusted_origins();
