@@ -869,6 +869,7 @@ export type { WireProposalVm } from "./gen/WireProposalVm";
 export type { WireReachVm } from "./gen/WireReachVm";
 export type { WireSettingsVm } from "./gen/WireSettingsVm";
 export type { WireValueVm } from "./gen/WireValueVm";
+export type { WireVaultVm } from "./gen/WireVaultVm";
 export type { WordBlockStyle } from "./gen/WordBlockStyle";
 export type { WordBlockVm } from "./gen/WordBlockVm";
 export type { WordRunVm } from "./gen/WordRunVm";
@@ -4553,6 +4554,8 @@ export async function wireSettingsSet(change: {
   enabled?: boolean;
   writes?: string;
   domains?: Array<{ server: string; domain: string }>;
+  /** The ticked notes vaults, by id (`wire.vaults`, story 123.8). */
+  vaults?: string[];
 }): Promise<WireSettingsVm> {
   return await invoke<WireSettingsVm>("wire_settings_set", { change });
 }

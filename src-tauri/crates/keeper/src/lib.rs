@@ -188,6 +188,10 @@ mod web_auth_apple;
 // keeper's local socket and the data directory's lock (story 123.3).
 #[cfg(target_os = "macos")]
 mod wire;
+// The ports keeper-core's adapter reads through (story 123.8): beside the
+// socket that serves it.
+#[cfg(target_os = "macos")]
+mod module_ports;
 // Settings › Local socket (story 123.4): on every desktop, `unsupported` off macOS.
 #[cfg(desktop)]
 mod wire_ipc;

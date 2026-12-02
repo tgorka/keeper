@@ -126,6 +126,23 @@ pub struct WireReachVm {
     pub reason: Option<String>,
 }
 
+/// One notes vault this device holds, as the socket's vault ticks offer it
+/// (`wire.vaults`, story 123.8, DR-13).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct WireVaultVm {
+    /// The vault's id, as `notes.search` and `notes.read` name it.
+    pub id: String,
+    /// Its name, as the notes view shows it.
+    pub name: String,
+    /// The sync remote of its folder; `None` for a folder that syncs with
+    /// none. Anyone who can push to it can change what the vault holds.
+    pub remote: Option<String>,
+    /// Ticked for the socket now.
+    pub ticked: bool,
+}
+
 /// The wire's section of Settings (UX-DR-E123-1).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -140,6 +157,8 @@ pub struct WireSettingsVm {
     /// The process holding the data directory's lock when it is not this
     /// one: the socket cannot be switched on here.
     pub lock_holder: Option<String>,
+    /// Every notes vault this device holds, ticked or not (story 123.8).
+    pub vaults: Vec<WireVaultVm>,
 }
 
 /// What a decision in the list came to.

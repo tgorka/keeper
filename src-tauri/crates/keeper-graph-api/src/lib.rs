@@ -27,7 +27,7 @@ pub use inputs::{
 };
 pub use wire_vm::{
     WireDecisionVm, WireKindCountVm, WireNameVm, WireOperationVm, WireProposalStatus,
-    WireProposalVm, WireProposalsVm, WireReachVm, WireSettingsVm, WireValueVm,
+    WireProposalVm, WireProposalsVm, WireReachVm, WireSettingsVm, WireValueVm, WireVaultVm,
 };
 
 use keeper_runtime_api::{

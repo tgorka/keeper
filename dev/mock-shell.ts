@@ -10341,6 +10341,11 @@ const wireSettings: WireSettingsVm = {
           },
         ],
   lockHolder: wireParam === "lock" ? "keeper-cli serve, pid 4242" : null,
+  // Story 123.8: the vault ticks, one synced with a remote and one not.
+  vaults: [
+    { id: "notes-main", name: "Notes", remote: "git@github.com:ana/notes.git", ticked: false },
+    { id: "notes-local", name: "Scratch", remote: null, ticked: false },
+  ],
 };
 const wireOp = (kind: string, title: string | null, id: string): WireOperationVm => ({
   kind,
@@ -10493,8 +10498,16 @@ const wireHandlers: Record<string, (payload: Record<string, unknown>) => unknown
       enabled?: boolean;
       writes?: string;
       domains?: Array<{ server: string; domain: string }>;
+      vaults?: string[];
     };
     if (change.enabled !== undefined) wireSettings.enabled = change.enabled;
+    if (change.vaults !== undefined) {
+      const ticked = change.vaults;
+      wireSettings.vaults = wireSettings.vaults.map((v) => ({
+        ...v,
+        ticked: ticked.includes(v.id),
+      }));
+    }
     if (change.writes !== undefined) wireSettings.writes = change.writes;
     if (change.domains !== undefined) {
       const listed = change.domains;

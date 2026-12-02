@@ -14,6 +14,10 @@ import {
   WIRE_REACH_EMPTY,
   WIRE_SWITCH,
   WIRE_UNRESOLVED,
+  WIRE_VAULT_NO_REMOTE,
+  WIRE_VAULT_REMOTE,
+  WIRE_VAULTS_EMPTY,
+  WIRE_VAULTS_TITLE,
   WIRE_WRITE_SENTENCES,
 } from "@/components/settings/local-api-section";
 import type {
@@ -79,6 +83,7 @@ function makeSettings(overrides: Partial<WireSettingsVm> = {}): WireSettingsVm {
     writes: "propose",
     domains: [],
     lockHolder: null,
+    vaults: [],
     ...overrides,
   };
 }
@@ -210,6 +215,48 @@ describe("LocalApiSection", () => {
         { server: "srv-b", domain: "work" },
       ]),
     );
+  });
+
+  it("ticks a vault beside the ticked ones and says who can change a synced vault (123.8)", async () => {
+    const vaults = [
+      { id: "v-main", name: "Notes", remote: "git@example.org:ana/notes.git", ticked: true },
+      { id: "v-scratch", name: "Scratch", remote: null, ticked: false },
+    ];
+    mockWireSettingsGet.mockResolvedValue(makeSettings({ vaults }));
+    mockWireSettingsSet.mockResolvedValue(
+      makeSettings({ vaults: vaults.map((v) => ({ ...v, ticked: true })) }),
+    );
+    render(<LocalApiSection open />);
+
+    expect(await screen.findByText(WIRE_VAULTS_TITLE)).toBeTruthy();
+    const main = screen.getByRole("checkbox", { name: "Let programs read the notes of Notes" });
+    const scratch = screen.getByRole("checkbox", {
+      name: "Let programs read the notes of Scratch",
+    });
+    expect(isChecked(main)).toBe(true);
+    expect(isChecked(scratch)).toBe(false);
+    expect(screen.getByText(WIRE_VAULT_REMOTE("git@example.org:ana/notes.git"))).toBeTruthy();
+    expect(screen.getByText(WIRE_VAULT_NO_REMOTE)).toBeTruthy();
+
+    fireEvent.click(scratch);
+    await waitFor(() => {
+      expect(mockWireSettingsSet).toHaveBeenCalledTimes(1);
+    });
+    expect(mockWireSettingsSet.mock.calls[0]?.[0]).toEqual({ vaults: ["v-main", "v-scratch"] });
+
+    fireEvent.click(
+      await screen.findByRole("checkbox", { name: "Let programs read the notes of Notes" }),
+    );
+    await waitFor(() => {
+      expect(mockWireSettingsSet).toHaveBeenCalledTimes(2);
+    });
+    expect(mockWireSettingsSet.mock.calls[1]?.[0]).toEqual({ vaults: ["v-scratch"] });
+  });
+
+  it("says no vault is held when there is none (123.8)", async () => {
+    mockWireSettingsGet.mockResolvedValue(makeSettings({ vaults: [] }));
+    render(<LocalApiSection open />);
+    expect(await screen.findByText(WIRE_VAULTS_EMPTY)).toBeTruthy();
   });
 
   it("reflects each write mode, shows all three sentences, and updates to apply", async () => {
