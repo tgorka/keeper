@@ -1261,9 +1261,10 @@ fn reviewing_person(
         .into_iter()
         .map(|row| row.user_id)
         .collect();
-    let owner = keeper_agent::surface::declared(profile)
-        .ok()
-        .map(|decl| decl.owner.to_string());
+    let owner =
+        keeper_agent::surface::declared(&keeper_agent::drive::DriveFolder::of_profile(profile))
+            .ok()
+            .map(|decl| decl.owner.to_string());
     let person = keeper_core::sessions::tasks::allowing_person(owner.as_deref(), &signed_in)
         .map_err(|refusal| refusal.to_string())?;
     keeper_core::agents::knowledge::reviewer(&person)
@@ -1305,7 +1306,7 @@ pub async fn sessions_promote_panel(
             &zone,
             &row.path,
             &keeper_agent::promote::OutOf {
-                profile: &profile,
+                profile: keeper_agent::drive::DriveFolder::of_profile(&profile),
                 vault: &crate::agent_ports::drive::NotesVaultWriter,
                 // No device pins a drive since 108.2 (This Mac as a
                 // host is gone): a promotion out of an agent's session is
@@ -1447,7 +1448,7 @@ pub async fn sessions_promote_to(
             expected.as_deref(),
             reviewer.as_ref(),
             &keeper_agent::promote::OutOf {
-                profile: &profile,
+                profile: keeper_agent::drive::DriveFolder::of_profile(&profile),
                 vault: &crate::agent_ports::drive::NotesVaultWriter,
                 // No device pins a drive since 108.2 (This Mac as a
                 // host is gone): a promotion out of an agent's session is
@@ -1509,7 +1510,7 @@ pub async fn sessions_knowledge_read(
             &path,
             copy,
             &keeper_agent::promote::OutOf {
-                profile: &profile,
+                profile: keeper_agent::drive::DriveFolder::of_profile(&profile),
                 vault: &crate::agent_ports::drive::NotesVaultWriter,
                 // No device pins a drive since 108.2 (This Mac as a
                 // host is gone): a promotion out of an agent's session is
@@ -1592,7 +1593,7 @@ pub async fn sessions_knowledge_review(
             reviewed,
             &expected,
             &keeper_agent::promote::OutOf {
-                profile: &profile,
+                profile: keeper_agent::drive::DriveFolder::of_profile(&profile),
                 vault: &crate::agent_ports::drive::NotesVaultWriter,
                 // No device pins a drive since 108.2 (This Mac as a
                 // host is gone): a promotion out of an agent's session is
@@ -4222,7 +4223,12 @@ pub async fn sessions_task_allow_schedule(
                     .into_iter()
                     .find(|profile| profile.id == profile_id)
             })
-            .and_then(|profile| keeper_agent::surface::declared(&profile).ok())
+            .and_then(|profile| {
+                keeper_agent::surface::declared(&keeper_agent::drive::DriveFolder::of_profile(
+                    &profile,
+                ))
+                .ok()
+            })
             .map(|decl| decl.owner.to_string());
         keeper_core::sessions::tasks::allowing_person(owner.as_deref(), &signed_in)
             .map_err(|refusal| refusal.to_string())

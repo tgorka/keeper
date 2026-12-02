@@ -268,9 +268,9 @@ fn append_log(zone: &Path, text: &str) {
         .expect("append");
 }
 
-fn out<'a>(profile: &'a SyncProfile, vault: &'a Vault, pin: Option<&'a DrivePin>) -> OutOf<'a> {
+fn out<'a>(profile: &SyncProfile, vault: &'a Vault, pin: Option<&'a DrivePin>) -> OutOf<'a> {
     OutOf {
-        profile,
+        profile: crate::drive::DriveFolder::of_profile(profile),
         vault,
         pin: Ok(pin),
     }
@@ -3967,4 +3967,121 @@ mod command_vectors {
         }
         outcomes
     }
+}
+
+/// A drive's manifest history as a `keeper-files` drive gives it (119.4,
+/// 116.3): each path's revisions newest first, each with its bytes and the
+/// time the manifest recorded it. No repository is anywhere near.
+#[derive(Default)]
+struct Manifest {
+    revisions: Mutex<Vec<(String, i64, Vec<u8>)>>,
+}
+
+impl Manifest {
+    fn record(&self, in_drive: &str, at_ms: i64, bytes: &[u8]) {
+        self.revisions
+            .lock()
+            .expect("manifest")
+            .insert(0, (in_drive.to_owned(), at_ms, bytes.to_vec()));
+    }
+}
+
+impl crate::drive::DriveHistory for Manifest {
+    fn log(
+        &self,
+        in_drive: &str,
+        depth: usize,
+    ) -> Result<Vec<crate::drive::DriveRevision>, String> {
+        let revisions = self.revisions.lock().expect("manifest");
+        let mine: Vec<_> = revisions
+            .iter()
+            .enumerate()
+            .filter(|(_, (path, _, _))| path == in_drive)
+            .take(depth)
+            .map(|(index, (_, at_ms, _))| crate::drive::DriveRevision {
+                id: index.to_string(),
+                at_ms: *at_ms,
+            })
+            .collect();
+        if mine.is_empty() {
+            return Err("no history".to_owned());
+        }
+        Ok(mine)
+    }
+
+    fn bytes(
+        &self,
+        _: &str,
+        revision: &crate::drive::DriveRevision,
+    ) -> Result<Option<Vec<u8>>, String> {
+        let index: usize = revision.id.parse().map_err(|_| "id".to_owned())?;
+        Ok(self
+            .revisions
+            .lock()
+            .expect("manifest")
+            .get(index)
+            .map(|(_, _, bytes)| bytes.clone()))
+    }
+}
+
+/// 119.4-AC7: on a drive folder with no repository, "stale" is decided by
+/// the manifest's revision time, not by mtime: the candidate edited after
+/// the promotion reads stale although the vault copy's mtime is the newer,
+/// and with the manifest saying the copy changed last it is not stale.
+#[test]
+fn s1194_ac7_staleness_on_a_files_drive_is_by_the_manifests_revision_time() {
+    let (drive, zone) = drive();
+    let root = drive.path();
+    put(&zone, NOTE_REL, NOTE.as_bytes(), AN_HOUR);
+    let git_profile = profile(root);
+    declare(&git_profile, &[TG]);
+    let pinned = pin(&[TG]);
+    let vault = Vault::at(root);
+    let manifest = std::sync::Arc::new(Manifest::default());
+    let files_drive = crate::drive::DriveFolder {
+        id: "files-0123456789abcdef0123456789abcdef".to_owned(),
+        history: manifest.clone(),
+        ..crate::drive::DriveFolder::of_profile(&git_profile)
+    };
+    let out = OutOf {
+        profile: files_drive,
+        vault: &vault,
+        pin: Ok(Some(&pinned)),
+    };
+    promote_out(
+        &zone,
+        SESSION,
+        &request(TARGET, Some(&sha256_hex(NOTE))),
+        Some(&tgorka()),
+        &out,
+    )
+    .expect("promoted");
+    assert!(!root.join(".git").exists());
+    let t0 = 1_790_000_000_000;
+    let candidate_rel = format!("60-sessions/{SESSION}/{NOTE_REL}");
+    let copy = std::fs::read(root.join(TARGET)).expect("copy");
+    manifest.record(&candidate_rel, t0, NOTE.as_bytes());
+    manifest.record(TARGET, t0, &copy);
+    // Edited after the promotion, the manifest records it a minute later;
+    // the copy's mtime is now, the candidate's an hour ago.
+    let candidate = zone.join(SESSION).join(NOTE_REL);
+    let edited = NOTE.replace("Three", "Four");
+    std::fs::write(&candidate, &edited).expect("edited");
+    manifest.record(&candidate_rel, t0 + 60_000, edited.as_bytes());
+    set_mtime(&candidate, AN_HOUR);
+    set_mtime(&root.join(TARGET), Duration::ZERO);
+    let vm = panel(&zone, SESSION, &out, None).expect("panel");
+    assert_eq!(vm.knowledge[0].state, Some(PromoteState::Stale));
+
+    // The copy changed after it, by the manifest: not stale, though the
+    // candidate's mtime is now the newer.
+    let copied = String::from_utf8(copy)
+        .expect("text")
+        .replace("Three", "Six");
+    std::fs::write(root.join(TARGET), &copied).expect("copy edited");
+    manifest.record(TARGET, t0 + 120_000, copied.as_bytes());
+    set_mtime(&root.join(TARGET), AN_HOUR);
+    set_mtime(&candidate, Duration::ZERO);
+    let vm = panel(&zone, SESSION, &out, None).expect("panel");
+    assert_ne!(vm.knowledge[0].state, Some(PromoteState::Stale));
 }

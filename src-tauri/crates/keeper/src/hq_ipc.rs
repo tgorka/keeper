@@ -418,7 +418,11 @@ fn note_drive(
             }
         };
     let profile = profiles.iter().find(|profile| profile.id == vault.id)?;
-    keeper_agent::surface::drive_of(profile, &vault.config.subfolder, &path)
+    keeper_agent::surface::drive_of(
+        &keeper_agent::drive::DriveFolder::of_profile(profile),
+        &vault.config.subfolder,
+        &path,
+    )
 }
 
 /// What a message sent from the Notes Assistant carries as

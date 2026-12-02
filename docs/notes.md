@@ -427,6 +427,12 @@ Notes vaults sync themselves. Per vault:
 Hiding the window and quitting both force a flush. A commit needs no network; a push that
 cannot complete becomes a journal row and is retried, so nothing here can block a close.
 
+**A vault on a `keeper-files` drive (story 119.4) has no cadence of its own.** There is no commit
+and no push: a saved note is a file the drive's write-back sends once it settles (its upload idle
+window), and a note keeper writes itself is declared finished and sent without that wait. The
+three knobs above apply to git folders only and are not carried to a `keeper-files` vault; a
+per-vault idle window would be a second, competing settle clock over the same files.
+
 ## When something is wrong
 
 **"No notes vault yet."** No folder is flagged. Settings → Sync → your folder → *This folder is
