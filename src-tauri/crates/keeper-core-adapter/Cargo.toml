@@ -30,3 +30,6 @@ keeper-replica = { path = "../keeper-replica" }
 keeper-runtime = { path = "../keeper-runtime" }
 futures-util = { workspace = true }
 tempfile = { workspace = true }
+# Socket rung B: a session window's persisted completion, as a server round
+# writes it (the settings tests' offline fixture).
+rusqlite = { workspace = true }

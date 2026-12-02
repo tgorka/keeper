@@ -291,6 +291,48 @@ impl World {
             .unwrap_or(Value::Null);
         (read_until, source.replica.state().outbox)
     }
+
+    /// Wait until `database`'s published replica state counts `commits` in
+    /// its outbox: the count lags a write, so a baseline read at once can
+    /// miss the write just made and blame a later read for it.
+    pub async fn outbox_at(&self, database: &str, commits: usize) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while self.source(database).replica.state().outbox != commits {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "{database}: outbox {} != {commits}",
+                self.source(database).replica.state().outbox
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// Session `session`'s window in `database`, subscribed and complete,
+    /// as a server round leaves it: its rows (`session_settings` among them)
+    /// read as arrived. Offline fixture only, as keeper-core's settings tests
+    /// do: the persisted completion, no fake query answers.
+    pub fn complete_window(&self, database: &str, session: &str) {
+        let source = self.source(database);
+        let base = keeper_ports::WindowBase::along("session");
+        let mut units = source.replica.window_state(&base).expect("window").units;
+        if !units.iter().any(|u| u == session) {
+            units.push(session.to_owned());
+            source
+                .replica
+                .set_window(&base, &units)
+                .expect("set window");
+        }
+        let server = ServerUrl::parse(SERVER).expect("url").expect("some");
+        let path = keeper_core::hq::databases::replica(self.dir.path(), &server, database, ANA);
+        rusqlite::Connection::open(path)
+            .expect("db")
+            .execute(
+                "UPDATE _syncular_units SET status = 'active', cursor = 0, bootstrap_state = NULL \
+                 WHERE json_extract(scopes, '$.session') = ?1",
+                [session],
+            )
+            .expect("complete the session's window");
+    }
 }
 
 /// The service, paired as ana on [`SERVER`], holding `tgdrive` and
@@ -641,6 +683,14 @@ pub fn compose(
     let modules: Vec<Arc<dyn Module>> = vec![
         app_module(),
         Arc::new(SessionsModule::new(
+            Arc::clone(&world.hq),
+            SERVER.to_owned(),
+        )),
+        Arc::new(keeper_core_adapter::agents::AgentsModule::new(
+            Arc::clone(&world.hq),
+            SERVER.to_owned(),
+        )),
+        Arc::new(keeper_core_adapter::agents::HqModule::new(
             Arc::clone(&world.hq),
             SERVER.to_owned(),
         )),

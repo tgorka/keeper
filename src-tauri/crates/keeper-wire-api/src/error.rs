@@ -27,6 +27,9 @@ fn specific(code: Code, kind: &str) -> Option<&'static str> {
         (Code::Refused, "not_reviewer") => {
             "the change is not valid here, or you are not a reviewer of this domain"
         }
+        (Code::Refused, "widens_tools") => {
+            "a tool is switched back on in keeper's window, never through the socket"
+        }
         (Code::ResourceExhausted, "open_proposals") => {
             "too many open proposals: until you decide a proposal or one expires"
         }

@@ -18,7 +18,10 @@ serde = { workspace = true }
 # these.
 keeper-runtime-api = { path = "../keeper-runtime-api", optional = true }
 schemars = { workspace = true, optional = true }
+# `sessions.settings`' wire rule reads the input (socket rung B).
+serde_json = { workspace = true, optional = true }
 
 [features]
-# The sessions module's operations and their schemas (story 123.8).
-catalogue = ["dep:keeper-runtime-api", "dep:schemars"]
+# The sessions, agents and hq modules' operations and their schemas (story
+# 123.8, socket rung B).
+catalogue = ["dep:keeper-runtime-api", "dep:schemars", "dep:serde_json"]

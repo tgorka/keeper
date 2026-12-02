@@ -172,6 +172,8 @@ async fn ac10_no_read_moves_the_read_point_or_writes_a_commit() {
     // An answer newer than the person's read point: unread.
     ops.push(message("a", "s", true, at + 10_000));
     world.write(TGDRIVE, ops);
+    // The directory's commit and this one.
+    world.outbox_at(TGDRIVE, 2).await;
     let before = world.marks(TGDRIVE, "s");
     assert_eq!(before.0, json!(at));
 
