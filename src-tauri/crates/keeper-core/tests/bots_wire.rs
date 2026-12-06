@@ -357,20 +357,39 @@ async fn a_server_that_sends_headers_then_nothing_fails_on_silence() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_slow_but_alive_stream_outlives_the_silence_budget() {
     // The proof that the budget bounds SILENCE and not DURATION: every gap is
-    // under the budget, the total is several times it. A whole-request
-    // deadline in place of the read timeout kills this stream; nothing else in
-    // this file notices the difference.
-    let server = TestServer::start(Arc::new(|_nth, mut stream| {
+    // far under the budget, the total is twice it. A whole-request deadline in
+    // place of the read timeout kills this stream; nothing else in this file
+    // notices the difference.
+    //
+    // The budget is the only wall clock in the claim, so what a loaded runner
+    // can break is the margin between a gap and the budget: a stall of the
+    // process longer than that margin reads as silence (reqwest checks its
+    // read deadline before the socket). This file used to send five words
+    // 120 ms apart under a 300 ms budget, and a macOS runner stalled the
+    // stream past its 180 ms margin ("one two " and a timeout). So the gaps
+    // are 20 ms against a 1 s budget, a 980 ms margin, and the length of the
+    // stream is no longer a hope about timing: the server keeps talking until
+    // twice the budget has passed by its own clock.
+    const BUDGET_MS: u64 = 1_000;
+    let sent = Arc::new(Mutex::new(String::new()));
+    let sent_by_server = Arc::clone(&sent);
+    let server = TestServer::start(Arc::new(move |_nth, mut stream| {
+        let sent = Arc::clone(&sent_by_server);
         Box::pin(async move {
             write(&mut stream, SSE_HEAD).await;
-            for word in ["one ", "two ", "three ", "four ", "five"] {
-                tokio::time::sleep(Duration::from_millis(120)).await;
+            let started = std::time::Instant::now();
+            let mut n = 0u32;
+            while started.elapsed() < Duration::from_millis(2 * BUDGET_MS) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                n += 1;
+                let word = format!("w{n} ");
                 let frame = format!(
                     "data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"{word}\"}}}}]}}\n\n"
                 );
                 write(&mut stream, frame.as_bytes()).await;
+                sent.lock().expect("lock").push_str(&word);
             }
-            tokio::time::sleep(Duration::from_millis(120)).await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
             write(
                 &mut stream,
                 b"data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
@@ -381,13 +400,17 @@ async fn a_slow_but_alive_stream_outlives_the_silence_budget() {
     .await;
 
     let started = std::time::Instant::now();
-    // 300 ms of silence allowed; the whole exchange takes ~720 ms.
-    let (outcome, _, _) = run(&server, &options(300)).await;
+    let (outcome, _, failures) = run(&server, &options(BUDGET_MS)).await;
     let outcome = outcome.expect("a stream that keeps delivering must never time out");
 
-    assert_eq!(outcome.content, "one two three four five");
     assert!(
-        started.elapsed() > Duration::from_millis(400),
+        failures.lock().expect("lock").is_empty(),
+        "a stream that keeps delivering must never fail"
+    );
+    assert_eq!(outcome.finish_reason, FinishReason::Stop);
+    assert_eq!(outcome.content, *sent.lock().expect("lock"));
+    assert!(
+        started.elapsed() > Duration::from_millis(2 * BUDGET_MS),
         "the fixture did not actually outrun the budget; the test proves nothing"
     );
 }
