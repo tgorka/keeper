@@ -24,6 +24,7 @@
 //! worker is admitted; `graph.query` answers `UNAVAILABLE`
 //! (`projection_unavailable`).
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -34,7 +35,7 @@ use keeper_ports::{LinkState, ReplicaError, Source};
 use keeper_runtime_api::{
     Bindings, Decide, ErrorCode, Manifest, Module, OpError, Read, Reply, Write,
 };
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
 #[cfg(feature = "human-reads")]
 use crate::admission::{Admission, Process};
@@ -43,10 +44,11 @@ use crate::client::{subscribed_tables, Applied, GraphClient, GraphClientError, P
 use crate::lifecycle::{Lifecycle, LifecycleError};
 use crate::outcome::{GraphOutcome, PendingCause};
 use crate::protocol::change::Change;
+use crate::protocol::generated::{GENERATOR, GENERATOR_NAME, SOURCE_NAME};
 use crate::protocol::inverse::{PreviewOutcome, Reverse};
 use crate::protocol::review::Target;
 use crate::protocol::tag::normalise;
-use crate::protocol::wire::HistoryFilter;
+use crate::protocol::wire::{HistoryFilter, ProposalRow};
 use crate::protocol::worker::InspectEntity;
 use crate::protocol::{change, proposal, walk};
 #[cfg(feature = "human-reads")]
@@ -225,6 +227,7 @@ impl Module for GraphModule {
         bind!(b, f, write, "graph.propose", propose);
         bind!(b, f, decide, "graph.decide", decide);
         bind!(b, f, read, "graph.proposal", proposal);
+        bind!(b, f, read, "graph.proposals", proposals);
         bind!(b, f, read, "graph.outline", outline);
         bind!(b, f, read, "graph.neighbours", neighbours);
         bind!(b, f, decide, "graph.acknowledge", acknowledge);
@@ -496,6 +499,7 @@ impl GraphFacade {
             let client = GraphClient::new(source.clone());
             return inspect_typed(
                 client,
+                Some(source),
                 entity,
                 input.id,
                 input.include_archived,
@@ -601,10 +605,40 @@ impl GraphFacade {
             Err(error) => return reply(error),
         };
         let id = input.proposal_id;
+        let lookup = source.clone();
         reply(
             blocking(&source, &lifecycle, move |client, _| {
                 match client.proposal(&id) {
-                    Ok(rows) => json!({"ok": true, "revisions": rows}),
+                    Ok(rows) => {
+                        let mut sources = Map::new();
+                        for entry_id in describe_sources(&rows) {
+                            if let Some(path) = crate::marks::entry_path(&lookup, &entry_id) {
+                                sources.insert(entry_id, Value::String(path));
+                            }
+                        }
+                        json!({"ok": true, "revisions": rows, "sources": sources})
+                    }
+                    Err(e) => fail("refused", &e.to_string()),
+                }
+            })
+            .await,
+        )
+    }
+
+    pub async fn proposals(&self, _: &Read, input: api::Proposals) -> Reply {
+        let Opened {
+            source, lifecycle, ..
+        } = match self.open(&input.target) {
+            Ok(opened) => opened,
+            Err(error) => return reply(error),
+        };
+        let after = input.after;
+        let limit = input.limit;
+        reply(
+            blocking(&source, &lifecycle, move |client, _| {
+                match client.proposals(after.as_deref(), limit) {
+                    Ok(page) => json!({"ok": true, "page": page}),
+                    Err(GraphClientError::Refused(r)) => fail(r.code(), "params"),
                     Err(e) => fail("refused", &e.to_string()),
                 }
             })
@@ -909,6 +943,39 @@ async fn inspect_projection(
             .await
         {
             Ok(r) => {
+                let generated = match &r.rows {
+                    None | Some(Inspected::Edge(_)) => Value::Null,
+                    Some(Inspected::Node(v)) => {
+                        serde_json::to_value(crate::marks::node_reading(source, &v.image))
+                            .unwrap_or(Value::Null)
+                    }
+                    Some(Inspected::Content(c)) => {
+                        if crate::marks::is_note(c) {
+                            Value::Null
+                        } else {
+                            let owner = match c.get("owner_node_id").and_then(Value::as_str) {
+                                Some(owner_id) => match reader
+                                    .inspect(
+                                        InspectEntity::Node,
+                                        owner_id,
+                                        true,
+                                        freshness,
+                                        &cancel,
+                                    )
+                                    .await
+                                {
+                                    Ok(QueryResult {
+                                        rows: Some(Inspected::Node(v)),
+                                        ..
+                                    }) => Some(v.image),
+                                    _ => None,
+                                },
+                                None => None,
+                            };
+                            content_mark(c, owner.as_ref())
+                        }
+                    }
+                };
                 let rows = match &r.rows {
                     None => Value::Null,
                     Some(Inspected::Node(v)) => {
@@ -916,7 +983,11 @@ async fn inspect_projection(
                     }
                     Some(Inspected::Edge(e) | Inspected::Content(e)) => json!(e),
                 };
-                result(&r, rows)
+                let mut doc = result(&r, rows);
+                if let Some(obj) = doc.as_object_mut() {
+                    obj.insert("generated".to_owned(), generated);
+                }
+                doc
             }
             Err(e) => query_error(&e),
         },
@@ -940,6 +1011,7 @@ async fn inspect_projection(
 /// read is not offered here.
 pub async fn inspect_typed(
     client: GraphClient,
+    source: Option<Source>,
     entity: InspectEntity,
     id: String,
     include_archived: bool,
@@ -960,25 +1032,48 @@ pub async fn inspect_typed(
         ));
     }
     let answer = tokio::task::spawn_blocking(move || match entity {
-        InspectEntity::Node => client
-            .get_node(&id, include_archived)
-            .map(|node| node.map(|v| json!({"image": v.image, "tags": v.tags}))),
+        InspectEntity::Node => client.get_node(&id, include_archived).map(|node| {
+            node.map(|v| {
+                let reading = match source.as_ref() {
+                    Some(src) => crate::marks::node_reading(src, &v.image),
+                    None => crate::marks::read_node(&v.image, None, None),
+                };
+                let generated = serde_json::to_value(reading).unwrap_or(Value::Null);
+                (json!({"image": v.image, "tags": v.tags}), generated)
+            })
+        }),
         InspectEntity::Edge => client
             .get_edge(&id, include_archived)
-            .map(|edge| edge.map(Value::Object)),
-        InspectEntity::Content => client
-            .get_content(&id, include_archived)
-            .map(|content| content.map(Value::Object)),
+            .map(|edge| edge.map(|e| (Value::Object(e), Value::Null))),
+        InspectEntity::Content => client.get_content(&id, include_archived).map(|content| {
+            content.map(|c| {
+                let generated = if crate::marks::is_note(&c) {
+                    Value::Null
+                } else {
+                    let owner = c
+                        .get("owner_node_id")
+                        .and_then(Value::as_str)
+                        .and_then(|owner_id| client.get_node(owner_id, true).ok().flatten())
+                        .map(|v| v.image);
+                    content_mark(&c, owner.as_ref())
+                };
+                (Value::Object(c), generated)
+            })
+        }),
     })
     .await
     .map_err(|e| OpError::new(ErrorCode::Internal, "storage_unavailable", e.to_string()))?;
     match answer {
-        Ok(rows) => Ok(json!({
-            "ok": true,
-            "rows": rows.unwrap_or(Value::Null),
-            "domain": domain,
-            "source": "typed_reads",
-        })),
+        Ok(found) => {
+            let (rows, generated) = found.unwrap_or((Value::Null, Value::Null));
+            Ok(json!({
+                "ok": true,
+                "rows": rows,
+                "generated": generated,
+                "domain": domain,
+                "source": "typed_reads",
+            }))
+        }
         Err(GraphClientError::Offline) => Err(OpError::new(
             ErrorCode::Unavailable,
             "offline",
@@ -1011,6 +1106,52 @@ pub async fn inspect_typed(
             error.to_string(),
         )),
     }
+}
+
+/// Entry ids named by `okf:source_content_id` on describe `update_node` ops
+/// across a proposal's revisions, deduplicated and sorted.
+fn describe_sources(rows: &[ProposalRow]) -> Vec<String> {
+    let mut ids = BTreeSet::new();
+    for row in rows {
+        let Some(ops) = row.change.get("ops").and_then(Value::as_array) else {
+            continue;
+        };
+        for op in ops {
+            if op.get("op").and_then(Value::as_str) != Some("update_node") {
+                continue;
+            }
+            let Some(props) = op
+                .get("set")
+                .and_then(|s| s.get("properties"))
+                .and_then(Value::as_object)
+            else {
+                continue;
+            };
+            if props.get(GENERATOR_NAME).and_then(Value::as_str) != Some(GENERATOR) {
+                continue;
+            }
+            if let Some(entry_id) = props
+                .get(SOURCE_NAME)
+                .and_then(|s| s.get("entry_id"))
+                .and_then(Value::as_str)
+            {
+                ids.insert(entry_id.to_owned());
+            }
+        }
+    }
+    ids.into_iter().collect()
+}
+
+/// The `generated` member of `graph.inspect` for a content image.
+fn content_mark(content: &Map<String, Value>, owner: Option<&Map<String, Value>>) -> Value {
+    if crate::marks::is_note(content) {
+        return Value::Null;
+    }
+    let in_use = match (owner, content.get("id").and_then(Value::as_str)) {
+        (Some(node), Some(id)) => crate::marks::names_content(node, id),
+        _ => false,
+    };
+    json!({"in_use": in_use})
 }
 
 /// A walking read's answer: the server's page, or why there is none. With
@@ -1714,6 +1855,7 @@ mod tests {
     ) -> Reply {
         inspect_typed(
             reads_client(link),
+            None,
             entity,
             id.into(),
             archived,
@@ -1739,21 +1881,29 @@ mod tests {
             .expect("tags");
         assert_eq!(
             answer,
-            json!({"ok": true, "rows": {"image": image, "tags": tags}, "domain": "work",
-                   "source": "typed_reads"})
+            json!({
+                "ok": true,
+                "rows": {"image": image, "tags": tags},
+                "generated": serde_json::to_value(crate::marks::Reading::default()).expect("reading"),
+                "domain": "work",
+                "source": "typed_reads"
+            })
         );
         let edge = typed(InspectEntity::Edge, EDGE, false, false, up)
             .await
             .expect("edge");
         assert_eq!(edge["rows"]["type"], json!("test:rel"));
+        assert_eq!(edge["generated"], Value::Null);
         let content = typed(InspectEntity::Content, CONTENT, false, false, up)
             .await
             .expect("content");
         assert_eq!(content["rows"]["body"], json!({"inline_text": "hello"}));
+        assert_eq!(content["generated"], Value::Null);
         let hidden = typed(InspectEntity::Node, ARCHIVED, false, false, up)
             .await
             .expect("hidden");
         assert_eq!(hidden["rows"], Value::Null);
+        assert_eq!(hidden["generated"], Value::Null);
         let shown = typed(InspectEntity::Node, ARCHIVED, true, false, up)
             .await
             .expect("shown");
@@ -1806,6 +1956,7 @@ mod tests {
             let client = reads_client_failing(LinkState::Connecting, Some(fail));
             let error = inspect_typed(
                 client,
+                None,
                 InspectEntity::Node,
                 NODE.into(),
                 false,
@@ -1923,5 +2074,140 @@ mod tests {
             .expect_err("unknown domain");
         assert_eq!(other.code, ErrorCode::NotFound);
         std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    fn proposal_row(change: Value) -> ProposalRow {
+        ProposalRow {
+            id: "01JP0000000000000000000001/1".into(),
+            proposal_id: "01JP0000000000000000000001".into(),
+            revision: "1".into(),
+            status: "pending".into(),
+            reason: None,
+            digest: "0000000000000000000000000000000000000000000000000000000000000001".into(),
+            change,
+            reviewers: vec!["ana".into()],
+            expires_at_ms: None,
+            proposer_actor: "okf.describe".into(),
+            created_at_ms: 1,
+            decided_at_ms: None,
+            decided_by: None,
+            decided_event_id: None,
+        }
+    }
+
+    #[test]
+    fn describe_sources_picks_only_describe_update_node_entry_ids() {
+        let rows = vec![
+            proposal_row(json!({
+                "ops": [
+                    {
+                        "op": "create_content",
+                        "set": {
+                            "properties": {
+                                "okf:generator": "okf.describe",
+                                "okf:source_content_id": {"entry_id": "01JE_CONTENT", "revision": "1"}
+                            }
+                        }
+                    },
+                    {
+                        "op": "update_node",
+                        "set": {
+                            "properties": {
+                                "okf:generator": "other.gen",
+                                "okf:source_content_id": {"entry_id": "01JE_OTHER", "revision": "1"}
+                            }
+                        }
+                    },
+                    {
+                        "op": "update_node",
+                        "set": {
+                            "properties": {
+                                "okf:generator": "okf.describe",
+                                "okf:source_content_id": {"entry_id": "01JE_B", "revision": "2"}
+                            }
+                        }
+                    }
+                ]
+            })),
+            proposal_row(json!({
+                "ops": [
+                    {
+                        "op": "update_node",
+                        "set": {
+                            "properties": {
+                                "okf:generator": "okf.describe",
+                                "okf:source_content_id": {"entry_id": "01JE_A", "revision": "1"}
+                            }
+                        }
+                    },
+                    {
+                        "op": "update_node",
+                        "set": {
+                            "properties": {
+                                "okf:generator": "okf.describe",
+                                "okf:source_content_id": {"entry_id": "01JE_B", "revision": "3"}
+                            }
+                        }
+                    }
+                ]
+            })),
+        ];
+        assert_eq!(
+            describe_sources(&rows),
+            vec!["01JE_A".to_owned(), "01JE_B".to_owned()]
+        );
+    }
+
+    #[test]
+    fn content_mark_classifies_notes_and_in_use_references() {
+        let note_absent = json!({
+            "id": CONTENT, "owner_node_id": NODE, "revision": "1",
+            "body": {"inline_text": "note"}
+        })
+        .as_object()
+        .expect("object")
+        .clone();
+        let note_null = json!({
+            "id": CONTENT, "owner_node_id": NODE, "revision": "1",
+            "generated_by": null, "body": {"inline_text": "note"}
+        })
+        .as_object()
+        .expect("object")
+        .clone();
+        let generated = json!({
+            "id": CONTENT, "owner_node_id": NODE, "revision": "1",
+            "generated_by": "okf.describe", "body": {"inline_text": "summary"}
+        })
+        .as_object()
+        .expect("object")
+        .clone();
+        let owner_plain = node(NODE, "active").as_object().expect("object").clone();
+        let mut owner_desc = owner_plain.clone();
+        owner_desc.insert("description_source_id".into(), json!(CONTENT));
+        let mut owner_ref = owner_plain.clone();
+        owner_ref.insert(
+            "properties".into(),
+            json!({
+                "okf:summary": {
+                    "$ref": {"entity_type": "content", "id": CONTENT, "revision": "1"}
+                }
+            }),
+        );
+
+        assert_eq!(content_mark(&note_absent, Some(&owner_desc)), Value::Null);
+        assert_eq!(content_mark(&note_null, Some(&owner_desc)), Value::Null);
+        assert_eq!(
+            content_mark(&generated, Some(&owner_desc)),
+            json!({"in_use": true})
+        );
+        assert_eq!(
+            content_mark(&generated, Some(&owner_ref)),
+            json!({"in_use": true})
+        );
+        assert_eq!(
+            content_mark(&generated, Some(&owner_plain)),
+            json!({"in_use": false})
+        );
+        assert_eq!(content_mark(&generated, None), json!({"in_use": false}));
     }
 }

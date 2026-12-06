@@ -1075,6 +1075,7 @@ pub fn run() {
             $builder.invoke_handler(tauri::generate_handler![
                 $($extra,)*
                 ipc::app_ping,
+                ipc::build_commit,
                 ipc::capabilities,
                 // On every target (story 124.1): the registry view model of
                 // the app's own composition.

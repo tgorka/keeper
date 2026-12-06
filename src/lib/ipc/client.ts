@@ -3632,6 +3632,11 @@ export async function debugLogPath(): Promise<string> {
   return invoke<string>("debug_log_path");
 }
 
+/** The git revision this Keeper binary was built from, for the About view. */
+export async function buildCommit(): Promise<string> {
+  return invoke<string>("build_commit");
+}
+
 /** Which stage of an app-driven title-bar drag is being reported (Story 34.3). */
 export type TitlebarDragStage = "issued" | "accepted" | "refused";
 

@@ -1072,6 +1072,7 @@ mod tests {
                 "pending",
                 "preview-reversal",
                 "proposal",
+                "proposals",
                 "propose",
                 "query",
                 "resume",

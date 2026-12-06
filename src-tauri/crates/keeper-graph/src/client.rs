@@ -38,7 +38,7 @@ use super::protocol::scope::{
 use super::protocol::walk;
 use super::protocol::wire::{
     self, decode_content, decode_edge, decode_history, decode_node, decode_proposals,
-    HistoryFilter, HistoryPage, NodeView, ProposalRow,
+    decode_proposals_page, HistoryFilter, HistoryPage, NodeView, ProposalRow, ProposalsPage,
 };
 use super::protocol::Refusal;
 use super::write::{Caller, GraphWrite, Writer};
@@ -541,6 +541,19 @@ impl GraphClient {
         let params = wire::proposal_params(None, proposal_id).map_err(GraphClientError::Refused)?;
         let rows = self.read(wire::PROPOSAL, params)?;
         decode_proposals(proposal_id, rows).map_err(GraphClientError::Unreadable)
+    }
+
+    /// One page of the open revisions waiting for this person
+    /// (`graph.proposals`, schema 16), after revision id `after`.
+    pub fn proposals(
+        &self,
+        after: Option<&str>,
+        limit: u32,
+    ) -> Result<ProposalsPage, GraphClientError> {
+        let params =
+            wire::proposals_params(None, after, limit).map_err(GraphClientError::Refused)?;
+        let rows = self.read(wire::PROPOSALS, params)?;
+        decode_proposals_page(after, limit, rows).map_err(GraphClientError::Unreadable)
     }
 
     /// One page of retained history after graph position `after`; resume

@@ -4,4 +4,10 @@
  * One value an operation sets: its field, the value now (when known) and
  * the value the change sets, each as the JSON text the caller wrote.
  */
-export type WireValueVm = { field: string, old: string | null, new: string, };
+export type WireValueVm = { field: string, old: string | null, new: string, 
+/**
+ * The value is text a model wrote (an `okf.describe` proposal), so the
+ * app labels it `generated` instead of showing it as a person's text or a
+ * bare id.
+ */
+generated: boolean, };

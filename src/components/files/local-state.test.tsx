@@ -116,13 +116,38 @@ describe("EntryTags", () => {
       kind: "document",
       title: "A",
       lifecycle: "archived",
+      titleGenerated: false,
     };
 
     render(<EntryTags node={node} tags={["finance", "q4"]} />);
 
     expect(screen.getByText("Linked to A (archived)")).toBeTruthy();
+    expect(screen.queryByText(/\(generated title\)/)).toBeNull();
     expect(screen.getByText("finance")).toBeTruthy();
     expect(screen.getByText("q4")).toBeTruthy();
+  });
+
+  it("marks a generated node title on active and archived nodes", () => {
+    const activeNode: NodeMark = {
+      id: "node-2",
+      kind: "document",
+      title: "Draft",
+      lifecycle: "active",
+      titleGenerated: true,
+    };
+    const archivedNode: NodeMark = {
+      id: "node-3",
+      kind: "document",
+      title: "Old",
+      lifecycle: "archived",
+      titleGenerated: true,
+    };
+
+    const { rerender } = render(<EntryTags node={activeNode} tags={[]} />);
+    expect(screen.getByText("Linked to Draft (generated title)")).toBeTruthy();
+
+    rerender(<EntryTags node={archivedNode} tags={[]} />);
+    expect(screen.getByText("Linked to Old (archived) (generated title)")).toBeTruthy();
   });
 
   it("renders nothing when there is no node and no tags", () => {

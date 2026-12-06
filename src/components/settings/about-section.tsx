@@ -15,6 +15,7 @@ import {
   accountSendLog,
   autoUpdateGet,
   autoUpdateSet,
+  buildCommit,
   debugLogPath,
   debugModeGet,
   debugModeSet,
@@ -200,6 +201,7 @@ export function AboutSection({ open }: { open: boolean }) {
   // with). `undefined` = still loading; `null` = read failed (render "unknown"
   // rather than guessing).
   const [appVersion, setAppVersion] = useState<string | null | undefined>(undefined);
+  const [commit, setCommit] = useState<string | null | undefined>(undefined);
   // The update flow's state, shared with the background loop
   // (`use-auto-update`): an update it installed while Settings was closed is
   // still here to be reported, and a check it started is not raced by a click.
@@ -278,6 +280,18 @@ export function AboutSection({ open }: { open: boolean }) {
         // No Tauri runtime / read failure: render an honest "unknown", never a guess.
         if (!cancelled) {
           setAppVersion(null);
+        }
+      });
+    void buildCommit()
+      .then((sha) => {
+        if (!cancelled) {
+          setCommit(sha);
+        }
+      })
+      .catch((raw: unknown) => {
+        logFailure("about.buildCommit")(raw);
+        if (!cancelled) {
+          setCommit(null);
         }
       });
     void debugModeGet()
@@ -536,6 +550,13 @@ export function AboutSection({ open }: { open: boolean }) {
         <span className="text-muted-foreground">Installed version</span>
         <span className="font-mono text-xs">
           {appVersion === undefined ? "…" : (appVersion ?? "unknown")}
+        </span>
+      </div>
+
+      <div className="flex items-center justify-between gap-2">
+        <span className="text-muted-foreground">Built from</span>
+        <span className="font-mono text-xs">
+          {commit === undefined ? "…" : (commit ?? "unknown")}
         </span>
       </div>
 

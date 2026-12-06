@@ -441,6 +441,24 @@ fn content_ok(image: &Map<String, Value>, id: &str) -> bool {
             .is_some_and(|b| crate::content::check_body(b).is_ok())
 }
 
+/// Whether `image` is content `id` as a read answers it (schema 18): the
+/// contract's image, optionally with `generated_by` null or
+/// [`crate::generated::GENERATOR`]. An event's after-image never carries
+/// the member ([`content_ok`]).
+fn content_read_ok(image: &Map<String, Value>, id: &str) -> bool {
+    match image.get(crate::generated::GENERATED_BY) {
+        None => content_ok(image, id),
+        Some(marker)
+            if marker.is_null() || marker.as_str() == Some(crate::generated::GENERATOR) =>
+        {
+            let mut rest = image.clone();
+            rest.remove(crate::generated::GENERATED_BY);
+            content_ok(&rest, id)
+        }
+        Some(_) => false,
+    }
+}
+
 /// Whether `image` is the after-image of entity `id` of `entity_type` as
 /// the contract writes one: a node `{id, kind, title, description,
 /// description_source_id, properties, lifecycle, merged_into_id, revision,
@@ -521,7 +539,7 @@ pub fn decode_content(
 ) -> Result<Option<Map<String, Value>>, Refusal> {
     match single(rows)? {
         None => Ok(None),
-        Some(row) if content_ok(&row, id) => Ok(Some(row)),
+        Some(row) if content_read_ok(&row, id) => Ok(Some(row)),
         Some(_) => Err(Refusal::UnsupportedVersion),
     }
 }

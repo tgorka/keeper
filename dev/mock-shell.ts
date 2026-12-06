@@ -1437,6 +1437,7 @@ export const MOCK_SHELL_REGISTRY = SHELL_REGISTRY_SNAPSHOT as ShellRegistryVm;
 
 const ANSWERS: Record<string, unknown> = {
   app_ping: "ok",
+  build_commit: "0000000mock",
   shell_registry: MOCK_SHELL_REGISTRY,
   // The full `CapabilitiesVm`, `satisfies`-checked for this file's own stated
   // reason: it was `{ notes, recording, sync, chat }` — one key that does not
@@ -10092,7 +10093,13 @@ function mockReadOnlyEntries(path: string): ReadOnlyListingVm["entries"] {
     local: mockLocal(entry),
     node:
       entry.id === "ro-plan"
-        ? { id: "n-plan", kind: "Resource", title: "Plan", lifecycle: "active" }
+        ? {
+            id: "n-plan",
+            kind: "Resource",
+            title: "Plan",
+            lifecycle: "active",
+            titleGenerated: true,
+          }
         : null,
     tags: entry.id === "ro-plan" ? ["planning", "2026"] : [],
   }));
@@ -10500,8 +10507,14 @@ let wireProposals: WireProposalsVm = {
                     field: "body",
                     old: null,
                     new: JSON.stringify({ inline_text: "x".repeat(32_768) }),
+                    generated: false,
                   },
-                  { field: "expected_revision", old: null, new: JSON.stringify("3") },
+                  {
+                    field: "expected_revision",
+                    old: null,
+                    new: JSON.stringify("3"),
+                    generated: false,
+                  },
                 ],
                 changedSinceProposed: false,
               },
@@ -10533,8 +10546,8 @@ let wireProposals: WireProposalsVm = {
                   { id: "01J0000000000000000000000F", title: "A" },
                 ],
                 values: [
-                  { field: "name", old: null, new: JSON.stringify("w.txt") },
-                  { field: "size", old: null, new: "25" },
+                  { field: "name", old: null, new: JSON.stringify("w.txt"), generated: false },
+                  { field: "size", old: null, new: "25", generated: false },
                 ],
                 changedSinceProposed: false,
               },
@@ -10553,8 +10566,13 @@ let wireProposals: WireProposalsVm = {
                   kind: "delete",
                   names: [{ id: `01J0000000000000000000001${i}`, title: `d${i}.txt` }],
                   values: [
-                    { field: "path", old: null, new: JSON.stringify(`tgdrive/A/d${i}.txt`) },
-                    { field: "revision", old: null, new: JSON.stringify("2") },
+                    {
+                      field: "path",
+                      old: null,
+                      new: JSON.stringify(`tgdrive/A/d${i}.txt`),
+                      generated: false,
+                    },
+                    { field: "revision", old: null, new: JSON.stringify("2"), generated: false },
                     ...(changed
                       ? []
                       : [
@@ -10562,6 +10580,7 @@ let wireProposals: WireProposalsVm = {
                             field: "content_id",
                             old: null,
                             new: JSON.stringify(`sha256:${"ab".repeat(32)}`),
+                            generated: false,
                           },
                         ]),
                   ],
@@ -10572,6 +10591,30 @@ let wireProposals: WireProposalsVm = {
               approvable: !changed,
             }),
           ),
+          wireEntry("01J00000000000000000000010", {
+            operations: [
+              {
+                kind: "update_node",
+                names: [{ id: "01J0000000000000000000001A", title: "Plan" }],
+                values: [
+                  {
+                    field: "description",
+                    old: null,
+                    new: JSON.stringify("Quarterly roadmap and delivery milestones."),
+                    generated: true,
+                  },
+                  {
+                    field: "description_source",
+                    old: null,
+                    new: JSON.stringify("01J0000000000000000000001B"),
+                    generated: true,
+                  },
+                ],
+                changedSinceProposed: false,
+              },
+            ],
+            counts: [{ kind: "update_node", count: 1 }],
+          }),
         ]
       : [],
 };

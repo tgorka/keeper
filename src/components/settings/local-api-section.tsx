@@ -122,19 +122,23 @@ function QuotedData({ text }: { text: string }) {
 
 function OperationValue({ value }: { value: WireValueVm }) {
   const [expanded, setExpanded] = useState(false);
-  const truncated = value.new.length > VALUE_PREVIEW_LIMIT && !expanded;
+  const isGeneratedSummary = value.generated && value.field === "description_source";
+  const truncated = !isGeneratedSummary && value.new.length > VALUE_PREVIEW_LIMIT && !expanded;
   const shownNew = truncated ? value.new.slice(0, VALUE_PREVIEW_LIMIT) : value.new;
 
   return (
     <li className="flex flex-wrap items-baseline gap-x-1.5 gap-y-1">
       <span className="text-muted-foreground">{value.field}:</span>
+      {value.generated && !isGeneratedSummary ? (
+        <span className="rounded bg-muted px-1 text-[10px] text-muted-foreground">generated</span>
+      ) : null}
       {value.old !== null ? (
         <>
           <QuotedData text={value.old} />
           <span>→</span>
         </>
       ) : null}
-      <QuotedData text={shownNew} />
+      {isGeneratedSummary ? <span>generated summary</span> : <QuotedData text={shownNew} />}
       {truncated ? (
         <Button
           type="button"

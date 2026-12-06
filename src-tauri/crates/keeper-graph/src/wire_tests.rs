@@ -1189,3 +1189,93 @@ fn a_stale_approval_is_refused_and_leaves_the_history_unchanged() {
     assert!(decide_input(&after, true).is_err());
     assert!(decide_input(&after, false).is_err());
 }
+
+#[test]
+fn a_describe_change_marks_its_generated_values() {
+    const C1: &str = "01JF0000000000000000000005";
+    let dir = tempdir().unwrap();
+    let (src, scripted) = open(dir.path(), "tgdrive", "ana");
+    scripted.set_granted(&["tgdrive"]);
+    actors(&src, &[("ana", "person")]);
+    let domain = domain_ref("tgdrive");
+    let wire_host = host(
+        dir.path(),
+        vec![(domain.clone(), src)],
+        Arc::new(AtomicU64::new(10)),
+    );
+    let answer = proposed_answer(P1, "1", &"a".repeat(64));
+    wire_host
+        .proposed(&made(&domain, Door::Cli, 1, false, &answer))
+        .unwrap();
+
+    let ch = json!({
+        "ops": [
+            {
+                "op": "create_content",
+                "id": C1,
+                "owner_node_id": N1,
+                "body": {"inline_text": "Model summary"}
+            },
+            {
+                "op": "update_node",
+                "id": N1,
+                "expected_revision": "1",
+                "set": {
+                    "description": "Model description",
+                    "description_source": C1,
+                    "title": "Model title",
+                    "properties": {
+                        "okf:generator": "okf.describe",
+                        "okf:summary": {
+                            "$ref": {
+                                "entity_type": "content",
+                                "id": C1,
+                                "revision": "1"
+                            }
+                        }
+                    }
+                }
+            },
+            {
+                "op": "update_node",
+                "id": N2,
+                "expected_revision": "1",
+                "set": {
+                    "description": "Person description"
+                }
+            }
+        ]
+    });
+    scripted.set_answer(
+        &format!("graph.proposal:{P1}"),
+        vec![remote_proposal_row(P1, "open", 5000, &ch)],
+    );
+
+    let vm = wire_proposals(&wire_host, 10);
+    assert_eq!(vm.entries.len(), 1);
+    let ops = &vm.entries[0].operations;
+    assert_eq!(ops.len(), 3);
+    let flag = |idx: usize, field: &str| {
+        ops[idx]
+            .values
+            .iter()
+            .find(|v| v.field == field)
+            .map(|v| v.generated)
+    };
+
+    assert_eq!(flag(0, "body"), Some(true));
+    assert_eq!(flag(1, "description"), Some(true));
+    assert_eq!(flag(1, "description_source"), Some(true));
+    assert_eq!(flag(1, "title"), Some(true));
+    assert_eq!(flag(1, "properties"), Some(false));
+    assert_eq!(flag(2, "description"), Some(false));
+
+    let serialized = serde_json::to_value(&ops[1].values).unwrap();
+    let items = serialized.as_array().unwrap();
+    assert!(items
+        .iter()
+        .any(|v| v["field"] == "description" && v["generated"] == json!(true)));
+    assert!(items
+        .iter()
+        .any(|v| v["field"] == "properties" && v["generated"] == json!(false)));
+}

@@ -6,6 +6,8 @@ vi.mock("@/lib/ipc/client", () => ({
   // room's menu on mount; a read that never answers renders neither.
   agentsDefaultGet: vi.fn(() => new Promise(() => {})),
   agentsDefaultSet: vi.fn(),
+  // Settings › About's "Built from" row (117.3): the build's commit.
+  buildCommit: vi.fn(() => Promise.resolve("0000000test")),
   // The agents server's status (Epic 106): never answered here, so the section draws nothing.
   hqStatusSubscribe: vi.fn(() => new Promise(() => {})),
   hqStatusUnsubscribe: vi.fn(() => Promise.resolve()),

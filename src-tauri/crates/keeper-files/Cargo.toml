@@ -19,6 +19,7 @@ keeper-ports = { path = "../keeper-ports" }
 keeper-paths = { path = "../keeper-paths" }
 # The discovery record's `files_writes`, mapped onto `readonly::Writes` (118.4).
 keeper-accounts-api = { path = "../keeper-accounts-api" }
+keeper-graph-protocol = { path = "../keeper-graph-protocol" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }

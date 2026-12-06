@@ -5048,6 +5048,7 @@ dependencies = [
  "keeper-app-api",
  "keeper-files-api",
  "keeper-folder",
+ "keeper-graph-protocol",
  "keeper-paths",
  "keeper-ports",
  "keeper-replica",

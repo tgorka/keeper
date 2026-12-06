@@ -129,7 +129,8 @@ CREATE TABLE files_proposal_reviewers (
 /// columns it reads of `kg_nodes`, `kg_tags`, `kg_node_tags` and
 /// `kg_file_refs`.
 const CREATE_GRAPH_TABLES: &str = "
-CREATE TABLE kg_nodes (id TEXT PRIMARY KEY, graph TEXT, kind TEXT, title TEXT, lifecycle TEXT);
+CREATE TABLE kg_nodes (id TEXT PRIMARY KEY, graph TEXT, kind TEXT, title TEXT, lifecycle TEXT,
+  description TEXT, description_source_id TEXT, properties TEXT);
 CREATE TABLE kg_tags (id TEXT PRIMARY KEY, graph TEXT, text TEXT);
 CREATE TABLE kg_node_tags (id TEXT PRIMARY KEY, graph TEXT, node_id TEXT, tag_id TEXT);
 CREATE TABLE kg_file_refs (entry_id TEXT PRIMARY KEY, graph TEXT, node_id TEXT, node_kind TEXT)";
