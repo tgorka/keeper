@@ -1,3 +1,4 @@
+use std::path::Path;
 use std::process::Command;
 
 fn assert_version_flag(flag: &str) {
@@ -26,6 +27,24 @@ fn assert_version_flag(flag: &str) {
     let close = stdout.len() - 2;
     let sha = &stdout[open + 1..close];
     assert!(!sha.is_empty(), "{flag} stdout has empty sha: {stdout:?}");
+    // In a checkout with its own `.git` the build names that checkout's
+    // head, whatever a stamp or an export says (`build_identity.rs`). The
+    // `-dirty` suffix is the tree's state at build time, not compared.
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    if root.join(".git").exists() {
+        let head = Command::new("git")
+            .arg("-C")
+            .arg(&root)
+            .args(["rev-parse", "--short=12", "HEAD"])
+            .output()
+            .expect("git runs");
+        let head = String::from_utf8(head.stdout).expect("utf-8 head");
+        assert_eq!(
+            sha.strip_suffix("-dirty").unwrap_or(sha),
+            head.trim(),
+            "{flag} names another commit than this checkout's head: {stdout:?}",
+        );
+    }
 }
 
 #[test]

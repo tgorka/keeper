@@ -458,6 +458,30 @@ impl GraphClient {
         )
     }
 
+    /// Entry `entry_id` of this domain as the server's files read rule
+    /// shows it to this person (`files.resolve`, story 117.3): its current
+    /// revision and place, whether or not this device holds any file unit.
+    /// `None` when it shows none: the entry is `missing` to this person, or
+    /// the server refused the read (a role without files).
+    pub fn document(
+        &self,
+        entry_id: &str,
+    ) -> Result<Option<super::marks::Document>, GraphClientError> {
+        let locator = super::protocol::file_ref::text(self.domain(), entry_id);
+        match self.resolve_file(&locator) {
+            Ok(rows) => Ok(rows
+                .first()
+                .and_then(|row| super::marks::Document::of(entry_id, row))),
+            Err(GraphClientError::Replica(
+                ReplicaError::Rejected { .. }
+                | ReplicaError::Remote {
+                    retryable: false, ..
+                },
+            )) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
     /// The node `id` (archived ones only with `include_archived`).
     pub fn get_node(
         &self,
