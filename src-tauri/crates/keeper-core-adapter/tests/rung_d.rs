@@ -67,22 +67,74 @@ async fn status_names_the_ticked_folders_alone() {
     assert_eq!(vaults, vec!["other", "main"]);
 }
 
+/// The reviewer's probe inputs (H2) and more: remote addresses of every
+/// spelling, query tokens, bare and nested credentials.
+const ENGINE_TEXTS: [&str; 6] = [
+    "fetch https://ana:s3cret@git.example/main.git failed",
+    "cause: https://git.example/repo?access_token=synthetic-secret",
+    "fetch failed: caused by: Authorization: Bearer synthetic-secret",
+    "fetch git@git.example:private/repo failed",
+    "push to git.example:private/repo.git: caused by: token synthetic-secret",
+    "http 401: caused by: ghp_synthetic0123 rejected",
+];
+
+/// What no reply may carry.
+const FORBIDDEN: [&str; 6] = [
+    "s3cret",
+    "ana",
+    "synthetic",
+    "git.example",
+    "private/repo",
+    "ghp_",
+];
+
+fn assert_clean(text: &str) {
+    for forbidden in FORBIDDEN {
+        assert!(!text.contains(forbidden), "{forbidden:?} in {text}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn status_carries_no_credential() {
-    let (_world, _dir, _sync, _host, dispatcher) = setup().await;
+    let (_world, _dir, sync, host, dispatcher) = setup().await;
+    {
+        let mut folders = sync.folders.lock().unwrap();
+        folders.clear();
+        for (i, text) in ENGINE_TEXTS.iter().enumerate() {
+            let mut status = folder(&format!("v{i}"), Some(text));
+            status.error = Some(format!("{text}: caused by: {}", ENGINE_TEXTS[0]));
+            folders.push(status);
+        }
+    }
+    let ticked: Vec<String> = (0..ENGINE_TEXTS.len()).map(|i| format!("v{i}")).collect();
+    host.tick(&ticked.iter().map(String::as_str).collect::<Vec<_>>());
 
     let raw = call(&dispatcher, "sync.status", json!({})).await.unwrap();
-    let serialized = raw.to_string();
-    assert!(!serialized.contains("s3cret"), "{serialized}");
-    assert!(!serialized.contains("ana:"), "{serialized}");
-
+    assert_clean(&raw.to_string());
     let answer: SyncStatusAnswer = serde_json::from_value(raw).unwrap();
-    assert_eq!(answer.folders.len(), 1);
+    assert_eq!(answer.folders.len(), ENGINE_TEXTS.len());
     let warning = answer.folders[0].warning.as_deref().expect("warning");
-    assert!(
-        warning.contains("https://git.example/main.git"),
-        "{warning}"
-    );
+    assert_eq!(warning, "fetch <remote> failed");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_now_carries_no_credential() {
+    let (_world, _dir, sync, host, dispatcher) = setup().await;
+    host.set_writes(WriteMode::Apply);
+    for text in ENGINE_TEXTS {
+        *sync.fail_now.lock().unwrap() = Some(format!("{text}: caused by: {}", ENGINE_TEXTS[2]));
+        let err = call(&dispatcher, "sync.now", json!({"vault": "main"}))
+            .await
+            .expect_err("the pass fails");
+        assert_eq!(err.code, ErrorCode::Unavailable, "{err:?}");
+        assert_clean(&format!(
+            "{} {} {}",
+            err.reason,
+            err.detail,
+            json!(err.detail)
+        ));
+        assert!(err.detail.contains("<remote>") || err.detail.contains("<redacted>"));
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

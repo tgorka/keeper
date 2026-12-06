@@ -3955,7 +3955,9 @@ fn create_note(
         pairs.push(("keeper".to_owned(), FieldValue::Map(reserved)));
     }
     let front = Frontmatter::serialise_new(&pairs);
-    notes_vault::write_note(vault, &rel, &format!("{front}\n{body}")).map_err(notes_error)?;
+    // Never over another note, however close a concurrent create came: the
+    // existence check above is advice, this install is the refusal.
+    notes_vault::write_new_note(vault, &rel, &format!("{front}\n{body}")).map_err(notes_error)?;
     // Only now that the note exists: the caret hint is for whoever opens it, and a
     // hint for a note that was never written would sit there forever. `+ 1` is the
     // blank line between the block and the body, which is the body's first byte.
@@ -4035,7 +4037,13 @@ fn template_source(
     } else {
         format!("{}/{named}", templates::TEMPLATES_DIR)
     };
-    match notes_vault::read_note(vault, &rel) {
+    // Read only where the template lands inside the vault: a link on the way
+    // out of it is no template (AD-65).
+    let read = notes_vault::contained(vault, &rel).and_then(|_| {
+        keeper_core_adapter::vault_fs::read_inside(&vault.root, &rel)
+            .map_err(|error| notes_vault::vault_fs_error(&rel, error))
+    });
+    match read {
         Ok(source) => TemplateChoice::Found { rel, source },
         Err(error) => {
             // `info!`, not `debug!`: nothing sets `RUST_LOG` in the packaged app,

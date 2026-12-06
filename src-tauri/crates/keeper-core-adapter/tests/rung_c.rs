@@ -661,7 +661,12 @@ async fn create_trash_rename_are_the_person_s_under_apply() {
     assert_eq!(trashed.vault, "main");
     assert_eq!(trashed.path, renamed.path);
     assert!(!f.main.join(&renamed.path).exists());
-    assert!(f.main.join(".keeper/trash").join(&renamed.path).is_file());
+    let graves: Vec<_> = std::fs::read_dir(f.main.join(".keeper/trash"))
+        .unwrap()
+        .flatten()
+        .filter(|grave| grave.path().join(&renamed.path).is_file())
+        .collect();
+    assert_eq!(graves.len(), 1, "one grave holds the trashed note");
 
     let after_trash: NotesPage = serde_json::from_value(
         call(&f.dispatcher, "notes.list", json!({"vault": "main"}))
@@ -747,4 +752,151 @@ async fn no_write_leaves_the_vault() {
 
     assert_eq!(tree(&f.main), before_main, "vault unchanged");
     assert_eq!(tree(f.parent.path()), before_parent, "parent dir unchanged");
+}
+
+// ------------------------------------------------- fix round 1: H1 and H3
+
+/// A folder `outside` beside the vaults holding one file, and its snapshot.
+fn outside(f: &Fixture) -> (PathBuf, std::collections::BTreeMap<String, Vec<u8>>) {
+    let outside = f.parent.path().join("outside");
+    write_file(&outside, "secret.md", "title: Outside\n\nOUTSIDE BYTES\n");
+    let before = tree(&outside);
+    (outside, before)
+}
+
+fn assert_note_refused(err: &OpError, what: &str) {
+    assert_eq!(err.code, ErrorCode::Refused, "{what}: {err:?}");
+    assert_eq!(err.reason, "note_refused", "{what}: {err:?}");
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_write_follows_a_link_out_of_the_vault() {
+    use std::os::unix::fs::symlink;
+    let f = setup().await;
+    let (outside, before) = outside(&f);
+    write_file(&f.main, "seed.md", "title: Seed\n\nbody\n");
+    // A folder link in the middle of a path, a file link used as a template,
+    // and a dangling link as a destination folder.
+    symlink(&outside, f.main.join("linked")).unwrap();
+    symlink(outside.join("secret.md"), f.main.join("tpl.md")).unwrap();
+    symlink(outside.join("gone"), f.main.join("dangling")).unwrap();
+    f.host.set_writes(WriteMode::Apply);
+
+    for dest in ["linked", "linked/deeper", "dangling"] {
+        let err = call(
+            &f.dispatcher,
+            "notes.create",
+            json!({"vault": "main", "title": "Escape", "dest": dest}),
+        )
+        .await
+        .expect_err(dest);
+        assert_note_refused(&err, dest);
+    }
+
+    for template in ["tpl.md", "linked/secret.md"] {
+        let created: CreateAnswer = serde_json::from_value(
+            call(
+                &f.dispatcher,
+                "notes.create",
+                json!({"vault": "main", "title": "From template", "template": template}),
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        let text = std::fs::read_to_string(f.main.join(&created.note.path)).unwrap();
+        assert!(!text.contains("OUTSIDE BYTES"), "{template} read: {text}");
+    }
+
+    // The index lists the note behind the folder link (a stale or swapped
+    // parent); renaming or trashing it must not move the outside file.
+    let rename = call(
+        &f.dispatcher,
+        "notes.rename",
+        json!({"vault": "main", "note": "linked/secret", "title": "Pulled in"}),
+    )
+    .await
+    .expect_err("rename through a link");
+    assert_note_refused(&rename, "rename");
+    let trash = call(
+        &f.dispatcher,
+        "notes.trash",
+        json!({"vault": "main", "note": "linked/secret"}),
+    )
+    .await
+    .expect_err("trash through a link");
+    assert_note_refused(&trash, "trash");
+
+    // keeper's own trash folder linked out of the vault.
+    symlink(&outside, f.main.join(".keeper")).unwrap();
+    let trash = call(
+        &f.dispatcher,
+        "notes.trash",
+        json!({"vault": "main", "note": "seed"}),
+    )
+    .await
+    .expect_err("trash into a linked .keeper");
+    assert_note_refused(&trash, "linked trash");
+    assert!(f.main.join("seed.md").is_file());
+
+    assert_eq!(
+        tree(&outside),
+        before,
+        "nothing outside written, moved or added"
+    );
+    assert!(!outside.join("gone").exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_create_racing_another_for_its_name_replaces_nothing() {
+    let f = setup().await;
+    f.host.set_writes(WriteMode::Apply);
+    // The competing writer lands on the very name this create chose, after
+    // the choice and before the install.
+    *support::BEFORE_INSTALL.lock().unwrap() = Some(Box::new(|root, rel| {
+        std::fs::write(root.join(rel), "THE OTHER WRITER").unwrap();
+    }));
+
+    let err = call(
+        &f.dispatcher,
+        "notes.create",
+        json!({"vault": "main", "title": "Same Title", "body": "mine"}),
+    )
+    .await
+    .expect_err("the name was taken meanwhile");
+    assert_note_refused(&err, "create race");
+    let notes = tree(&f.main);
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert_eq!(
+        notes.values().next().unwrap(),
+        b"THE OTHER WRITER",
+        "the other writer's note kept"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rename_racing_another_for_its_name_replaces_nothing() {
+    let f = setup().await;
+    write_file(&f.main, "first.md", "title: First\n\nfirst body\n");
+    f.host.set_writes(WriteMode::Apply);
+    *support::BEFORE_INSTALL.lock().unwrap() = Some(Box::new(|root, rel| {
+        std::fs::write(root.join(rel), "THE OTHER WRITER").unwrap();
+    }));
+
+    let err = call(
+        &f.dispatcher,
+        "notes.rename",
+        json!({"vault": "main", "note": "first", "title": "Taken"}),
+    )
+    .await
+    .expect_err("the name was taken meanwhile");
+    assert_note_refused(&err, "rename race");
+    let notes = tree(&f.main);
+    assert_eq!(notes.len(), 2, "{notes:?}");
+    assert_eq!(notes["first.md"], b"title: First\n\nfirst body\n");
+    assert!(
+        notes.values().any(|bytes| bytes == b"THE OTHER WRITER"),
+        "the other writer's note kept"
+    );
 }

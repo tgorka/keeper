@@ -25,6 +25,13 @@ serde_json = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 
+# The note writes' no-replace install (`vault_fs::rename_no_replace`):
+# `renameat2(RENAME_NOREPLACE)` / `renameatx_np(RENAME_EXCL)` through rustix's
+# safe `renameat_with`, as keeper-agent's sessions executor does; this crate
+# denies `unsafe_code`. Already in the workspace.
+[target.'cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))'.dependencies]
+rustix = { workspace = true }
+
 [dev-dependencies]
 keeper-ports = { path = "../keeper-ports" }
 keeper-replica = { path = "../keeper-replica" }

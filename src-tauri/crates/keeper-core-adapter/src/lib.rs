@@ -24,6 +24,7 @@ mod notes_write;
 pub mod sessions;
 mod stream;
 pub mod sync;
+pub mod vault_fs;
 
 use keeper_runtime_api::{ErrorCode, OpError};
 

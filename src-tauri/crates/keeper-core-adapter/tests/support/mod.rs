@@ -10,7 +10,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -525,6 +525,7 @@ use keeper_core::notes::order::NoteOrder;
 use keeper_core_adapter::notes::{scan, NoteBody, NotesModule, NotesVaults, Reach, VaultError};
 use keeper_core_adapter::sessions::SessionsModule;
 use keeper_core_adapter::sync::{SyncFolders, SyncModule, SyncPass};
+use keeper_core_adapter::vault_fs;
 use keeper_notes_api::{
     CreateAnswer, CreateInput, FolderStatus, NoteHit, NoteRef, Revision, SyncNowAnswer,
 };
@@ -617,10 +618,18 @@ impl WireHost for TestHost {
 
 /// A vault as the shell holds one, stood in by a directory of `.md` files:
 /// its index is the files in name order (id = path without `.md`), each
-/// note's revision the length and a hash of its bytes.
+/// note's revision the length and a hash of its bytes. Its writes go through
+/// [`vault_fs`], as the shell's do.
 pub struct DirVaults {
     pub vaults: Vec<(String, PathBuf)>,
 }
+
+/// What runs in a create or rename after the free name is chosen and before
+/// it is installed (`root`, the chosen vault-relative path): a competing
+/// writer, for the race tests. Per test process (nextest runs one test per
+/// process).
+pub type InstallHook = Box<dyn Fn(&Path, &str) + Send + Sync>;
+pub static BEFORE_INSTALL: Mutex<Option<InstallHook>> = Mutex::new(None);
 
 impl DirVaults {
     fn root(&self, vault: &str) -> Result<&Path, VaultError> {
@@ -862,6 +871,8 @@ impl NotesVaults for DirVaults {
             .unwrap_or("Untitled")
             .to_owned();
         let dir = input.dest.as_deref().unwrap_or("").trim_matches('/');
+        // As the shell's create: the folder is contained before it is listed.
+        vault_fs::landed(root, dir)?;
         let siblings = self.siblings(vault, dir)?;
         let filename = note_filename(&title, TODAY, &siblings);
         let path = if dir.is_empty() {
@@ -869,15 +880,10 @@ impl NotesVaults for DirVaults {
         } else {
             format!("{dir}/{filename}")
         };
-        let folder = if dir.is_empty() {
-            root.to_path_buf()
-        } else {
-            root.join(dir)
-        };
-        std::fs::create_dir_all(&folder).map_err(|e| VaultError::Unavailable(e.to_string()))?;
         let mut content = format!("title: {title}\ntags: {}\n\n", input.tags.join(", "));
         if let Some(tpl) = input.template.as_deref() {
-            if let Ok(tpl_text) = std::fs::read_to_string(root.join(tpl)) {
+            // As the shell's template read: only where it lands inside.
+            if let Ok(tpl_text) = vault_fs::read_inside(root, tpl) {
                 content.push_str(&tpl_text);
                 if !tpl_text.is_empty()
                     && !tpl_text.ends_with('\n')
@@ -890,8 +896,10 @@ impl NotesVaults for DirVaults {
         if let Some(body) = input.body.as_deref() {
             content.push_str(body);
         }
-        std::fs::write(root.join(&path), content)
-            .map_err(|e| VaultError::Unavailable(e.to_string()))?;
+        if let Some(hook) = BEFORE_INSTALL.lock().expect("hook").as_ref() {
+            hook(root, &path);
+        }
+        vault_fs::create_new(root, &path, content.as_bytes())?;
         let note = path.strip_suffix(".md").unwrap_or(&path).to_owned();
         Ok(CreateAnswer {
             note: NoteRef {
@@ -905,40 +913,31 @@ impl NotesVaults for DirVaults {
     }
 
     fn trash(&self, vault: &str, path: &str) -> Result<(), VaultError> {
+        static GRAVE: AtomicU64 = AtomicU64::new(0);
         let root = self.root(vault)?;
-        let src = root.join(path);
-        if !src.exists() {
-            return Err(VaultError::NotFound);
-        }
-        let dst = root.join(".keeper").join("trash").join(path);
-        if let Some(parent) = dst.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| VaultError::Unavailable(e.to_string()))?;
-        }
-        std::fs::rename(&src, &dst).map_err(|e| VaultError::Unavailable(e.to_string()))
+        let grave = GRAVE.fetch_add(1, Ordering::Relaxed).to_string();
+        vault_fs::trash(root, path, &grave).map(|_| ())
     }
 
     fn rename(&self, vault: &str, from: &str, to: &str) -> Result<(), VaultError> {
         let root = self.root(vault)?;
-        let src = root.join(from);
-        if !src.exists() {
-            return Err(VaultError::NotFound);
+        if from == to {
+            return Ok(());
         }
-        let dst = root.join(to);
-        if dst.exists() {
-            return Err(VaultError::Refused(format!("{to} already exists")));
+        if let Some(hook) = BEFORE_INSTALL.lock().expect("hook").as_ref() {
+            hook(root, to);
         }
-        if let Some(parent) = dst.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| VaultError::Unavailable(e.to_string()))?;
-        }
-        std::fs::rename(&src, &dst).map_err(|e| VaultError::Unavailable(e.to_string()))
+        vault_fs::move_no_replace(root, from, to).map(|_| ())
     }
 }
 
 /// In-memory stand-in for the shell's sync folders, recording each `sync.now`
-/// pass by vault id.
+/// pass by vault id; `fail_now`, when set, is the engine's error text a pass
+/// fails with.
 pub struct DirSync {
     pub folders: Mutex<Vec<FolderStatus>>,
     pub passes: Mutex<Vec<String>>,
+    pub fail_now: Mutex<Option<String>>,
 }
 
 impl DirSync {
@@ -947,6 +946,7 @@ impl DirSync {
         Arc::new(Self {
             folders: Mutex::new(folders),
             passes: Mutex::new(Vec::new()),
+            fail_now: Mutex::new(None),
         })
     }
 }
@@ -988,15 +988,18 @@ impl SyncFolders for DirSync {
             .any(|f| f.vault == vault);
         let result = if held {
             self.passes.lock().expect("passes").push(vault.to_owned());
-            Ok(SyncNowAnswer {
-                vault: vault.to_owned(),
-                committed: true,
-                pushed: true,
-                pulled: false,
-                files_changed: 1,
-                conflicts: 0,
-                line: format!("pushed to https://ana:s3cret@git.example/{vault}.git"),
-            })
+            match self.fail_now.lock().expect("fail_now").clone() {
+                Some(text) => Err(VaultError::Unavailable(text)),
+                None => Ok(SyncNowAnswer {
+                    vault: vault.to_owned(),
+                    committed: true,
+                    pushed: true,
+                    pulled: false,
+                    files_changed: 1,
+                    conflicts: 0,
+                    line: format!("pushed to https://ana:s3cret@git.example/{vault}.git"),
+                }),
+            }
         } else {
             Err(VaultError::NotFound)
         };
