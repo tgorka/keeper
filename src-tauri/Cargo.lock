@@ -5024,6 +5024,7 @@ dependencies = [
  "futures-util",
  "keeper-core",
  "keeper-notes-api",
+ "keeper-paths",
  "keeper-ports",
  "keeper-replica",
  "keeper-runtime",

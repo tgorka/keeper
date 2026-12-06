@@ -191,6 +191,32 @@ all answer `NOT_FOUND`.
   refuses it with `widens_tools` in every mode), ticking a drive, attaching a file, and leaving or
   closing a session.
 
+## Notes and sync (socket rungs C and D)
+
+The rest of `notes`, plus a `sync` module, through the same adapter. Every vault-scoped call
+reaches only a notes vault ticked for the socket in Settings (`wire.vaults`) that this device
+holds; an unticked or unknown vault answers `NOT_FOUND`.
+
+- Reads: `notes.vaults` (the vaults ticked for the socket in Settings that this device holds, with
+  name and note count), `notes.list` (the view's plain list: pinned first, then latest; archived,
+  conflict copies and private notes left out unless `include_private`; pages of at most 500,
+  default 60, `offset`/`next`), `notes.query` (the view's query language, e.g.
+  `tag:project is:pinned`; private notes only with `include_private`), `notes.history` (a note's
+  revisions from commit trailers, newest first, at most 200) and `notes.tags` (tag paths with
+  counts). None writes, marks a note read, or rebuilds an index.
+- Writes: `notes.create` (title, body ≤ 256 KiB, folder `dest`, `template`, tags), `notes.trash`
+  (to the vault's own trash, recoverable in keeper) and `notes.rename` (retitles the file in the
+  same folder). Under the socket's write mode (`wire.writes`): refused under `refuse`; under
+  `propose` refused with `no_proposal_form` (none has a proposal form yet); done as the person
+  under `apply`. Only on a ticked vault this device holds; every path stays inside the vault (no
+  `..`, no absolute path, never keeper's, Obsidian's or git's folders).
+- Not served: `notes.write` (editing a note's body needs a proposal form first).
+- Sync: `sync.status` covers the sync folders behind the ticked vaults only, never a remote
+  address; any credential inside a message is removed. `sync.now` runs one sync pass of a ticked
+  vault's folder under the same write rules as above.
+- CLI: `keeper-cli notes list --vault <id>`, `keeper-cli sync status`, and the other operations by
+  splitting the id at the dot.
+
 ## Add keeper to an MCP client
 
 `keeper-cli mcp` is an MCP server over stdio (revision 2026-07-28; it also answers 2025-11-25

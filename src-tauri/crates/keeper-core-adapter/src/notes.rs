@@ -2,19 +2,33 @@
 //! person ticked (`wire.vaults`), over the [`NotesVaults`] port the shell
 //! implements (AD-56: vault IO is the shell's). The dispatcher reaches a
 //! vault at step 6 (`Scope::Vault`); this module never decides reach.
+//!
+//! Socket rung C adds the ticked vaults, the list, a query, a note's history
+//! and the tags (reads, [`crate::notes_read`]) and create, trash and rename
+//! (writes, [`crate::notes_write`]). `notes.vaults` is the one app-wide
+//! read: it answers the [`Reach`] the dispatcher itself reaches, and no
+//! other vault.
 
 use std::sync::Arc;
 
+use keeper_core::notes::index::IndexSnapshot;
 use keeper_core::notes::search;
 use keeper_notes_api::catalogue::OPERATIONS;
 use keeper_notes_api::{
-    NoteHit, ReadAnswer, ReadInput, SearchAnswer, SearchInput, MAX_SEARCH_HITS, MODULE,
-    READ_PAGE_BYTES,
+    CreateAnswer, CreateInput, NoteHit, NothingInput, ReadAnswer, ReadInput, Revision,
+    SearchAnswer, SearchInput, MAX_SEARCH_HITS, MODULE, READ_PAGE_BYTES,
 };
-use keeper_runtime_api::{Bindings, CallContext, Contributions, Manifest, Module, OpError, Read};
+use keeper_runtime_api::{
+    Bindings, CallContext, Contributions, ErrorCode, Manifest, Module, OpError, Read, Write,
+};
 use serde_json::Value;
 
-use crate::{not_found, unavailable};
+use crate::{not_found, notes_read, notes_write, unavailable};
+
+/// The vaults a wire caller reaches now, by id, in the tick's order: the
+/// ticked ones (`wire.vaults`) this device holds — the very list the
+/// dispatcher's `Scope::Vault` check reads (`WireHost::vaults`).
+pub type Reach = Arc<dyn Fn() -> Vec<String> + Send + Sync>;
 
 /// Why a vault could not answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -23,6 +37,9 @@ pub enum VaultError {
     NotFound,
     /// The vault is held and could not be read now.
     Unavailable(String),
+    /// The vault would not take the change (a name already taken, a file
+    /// that moved meanwhile): said in a sentence.
+    Refused(String),
 }
 
 /// A note's body (its frontmatter left out) and the whole file's revision,
@@ -41,6 +58,37 @@ pub trait NotesVaults: Send + Sync {
     fn search(&self, vault: &str, text: &str, limit: usize) -> Result<Vec<NoteHit>, VaultError>;
     /// Note `note`'s body and revision.
     fn read(&self, vault: &str, note: &str) -> Result<NoteBody, VaultError>;
+
+    // Socket rung C.
+
+    /// The vault's name, as the notes view shows it; `None` when this device
+    /// does not hold it.
+    fn name(&self, vault: &str) -> Option<String>;
+    /// The vault's index as the view last published it: what the list, a
+    /// query and the tags read (no file is read for them).
+    fn index(&self, vault: &str) -> Result<Arc<IndexSnapshot>, VaultError>;
+    /// The whole text of the note at vault-relative `path` (frontmatter
+    /// included), for a query's text terms; `None` when it cannot be read.
+    fn source(&self, vault: &str, path: &str) -> Option<String>;
+    /// At most `limit` revisions of the note at `path`, newest first, from
+    /// its commits' trailers (the view's history). Reads only.
+    fn history(&self, vault: &str, path: &str, limit: u32) -> Result<Vec<Revision>, VaultError>;
+    /// The names in the vault's folder `dir` (vault-relative, `""` for the
+    /// root): what a new file name must not repeat.
+    fn siblings(&self, vault: &str, dir: &str) -> Result<Vec<String>, VaultError>;
+    /// Today's local date, `YYYY-MM-DD`, as the note filename rule wants it.
+    fn today(&self) -> String;
+    /// Now, local wall clock in Unix milliseconds, as a query's dates read it.
+    fn now_ms(&self) -> i64;
+    /// Create a note as the view's "New note" does, as the person. The
+    /// adapter checked `dest` and `template` are plain paths inside the vault.
+    fn create(&self, vault: &str, note: &CreateInput) -> Result<CreateAnswer, VaultError>;
+    /// Move the note at `path` into the vault's own trash (recoverable), as
+    /// the person. The adapter checked `path` is a plain path in the vault.
+    fn trash(&self, vault: &str, path: &str) -> Result<(), VaultError>;
+    /// Rename the note file at `from` to `to` in the same vault, as the
+    /// person; `Refused` when `to` exists. The adapter checked both paths.
+    fn rename(&self, vault: &str, from: &str, to: &str) -> Result<(), VaultError>;
 }
 
 /// One hit of [`scan`].
@@ -93,10 +141,11 @@ where
     }
 }
 
-fn vault_error(error: VaultError) -> OpError {
+pub(crate) fn vault_error(error: VaultError) -> OpError {
     match error {
         VaultError::NotFound => not_found(),
         VaultError::Unavailable(detail) => unavailable("vault_unreadable", detail),
+        VaultError::Refused(detail) => OpError::new(ErrorCode::Refused, "note_refused", detail),
     }
 }
 
@@ -119,17 +168,21 @@ fn page(text: &str, cursor: Option<&str>) -> Result<(String, Option<String>), Op
     Ok((text[start..end].to_owned(), next))
 }
 
-/// The notes module over the shell's vaults.
-pub struct NotesModule(Arc<dyn NotesVaults>);
+/// The notes module over the shell's vaults, answering `notes.vaults` from
+/// `reach`.
+pub struct NotesModule {
+    vaults: Arc<dyn NotesVaults>,
+    reach: Reach,
+}
 
 impl NotesModule {
     #[must_use]
-    pub fn new(vaults: Arc<dyn NotesVaults>) -> Self {
-        Self(vaults)
+    pub fn new(vaults: Arc<dyn NotesVaults>, reach: Reach) -> Self {
+        Self { vaults, reach }
     }
 }
 
-async fn blocking<T, F>(vaults: &Arc<dyn NotesVaults>, f: F) -> Result<Value, OpError>
+pub(crate) async fn blocking<T, F>(vaults: &Arc<dyn NotesVaults>, f: F) -> Result<Value, OpError>
 where
     T: serde::Serialize + Send + 'static,
     F: FnOnce(&dyn NotesVaults) -> Result<T, OpError> + Send + 'static,
@@ -182,7 +235,7 @@ impl Module for NotesModule {
     }
 
     fn bind(&self, bindings: &mut Bindings) {
-        let vaults = Arc::clone(&self.0);
+        let vaults = Arc::clone(&self.vaults);
         bindings.read(
             "notes.search",
             move |_: CallContext<Read>, input: SearchInput| {
@@ -190,7 +243,7 @@ impl Module for NotesModule {
                 async move { blocking(&vaults, move |v| search_vault(v, &input)).await }
             },
         );
-        let vaults = Arc::clone(&self.0);
+        let vaults = Arc::clone(&self.vaults);
         bindings.read(
             "notes.read",
             move |_: CallContext<Read>, input: ReadInput| {
@@ -198,7 +251,59 @@ impl Module for NotesModule {
                 async move { blocking(&vaults, move |v| read_note(v, &input)).await }
             },
         );
+        let vaults = Arc::clone(&self.vaults);
+        let reach = Arc::clone(&self.reach);
+        bindings.read(
+            "notes.vaults",
+            move |_: CallContext<Read>, _: NothingInput| {
+                let vaults = Arc::clone(&vaults);
+                let reach = Arc::clone(&reach);
+                async move { blocking(&vaults, move |v| Ok(notes_read::vaults(v, &reach()))).await }
+            },
+        );
+        bind_read(bindings, "notes.list", &self.vaults, notes_read::list);
+        bind_read(bindings, "notes.query", &self.vaults, notes_read::query);
+        bind_read(bindings, "notes.history", &self.vaults, notes_read::history);
+        bind_read(bindings, "notes.tags", &self.vaults, notes_read::tags);
+        bind_write(bindings, "notes.create", &self.vaults, notes_write::create);
+        bind_write(bindings, "notes.trash", &self.vaults, notes_write::trash);
+        bind_write(bindings, "notes.rename", &self.vaults, notes_write::rename);
     }
+}
+
+/// Bind read `id` to `f` over `vaults`, run off the async workers.
+fn bind_read<I, T>(
+    bindings: &mut Bindings,
+    id: &'static str,
+    vaults: &Arc<dyn NotesVaults>,
+    f: fn(&dyn NotesVaults, &I) -> Result<T, OpError>,
+) where
+    I: serde::de::DeserializeOwned + Send + 'static,
+    T: serde::Serialize + Send + 'static,
+{
+    let vaults = Arc::clone(vaults);
+    bindings.read(id, move |_: CallContext<Read>, input: I| {
+        let vaults = Arc::clone(&vaults);
+        async move { blocking(&vaults, move |v| f(v, &input)).await }
+    });
+}
+
+/// Bind write `id` to `f` over `vaults`, run off the async workers. The
+/// dispatcher has applied the write mode (MA/OQ-1) before this runs.
+fn bind_write<I, T>(
+    bindings: &mut Bindings,
+    id: &'static str,
+    vaults: &Arc<dyn NotesVaults>,
+    f: fn(&dyn NotesVaults, &I) -> Result<T, OpError>,
+) where
+    I: serde::de::DeserializeOwned + Send + 'static,
+    T: serde::Serialize + Send + 'static,
+{
+    let vaults = Arc::clone(vaults);
+    bindings.write(id, move |_: CallContext<Write>, input: I| {
+        let vaults = Arc::clone(&vaults);
+        async move { blocking(&vaults, move |v| f(v, &input)).await }
+    });
 }
 
 #[cfg(test)]

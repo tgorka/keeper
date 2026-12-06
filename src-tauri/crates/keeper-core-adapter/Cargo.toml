@@ -18,6 +18,7 @@ keeper-core = { path = "../keeper-core" }
 keeper-runtime-api = { path = "../keeper-runtime-api" }
 keeper-sessions-api = { path = "../keeper-sessions-api", features = ["catalogue"] }
 keeper-notes-api = { path = "../keeper-notes-api", features = ["catalogue"] }
+keeper-paths = { path = "../keeper-paths" }
 futures-core = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
