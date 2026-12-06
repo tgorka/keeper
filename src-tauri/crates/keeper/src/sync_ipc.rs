@@ -1642,7 +1642,7 @@ const NOTHING_TO_SYNC: &str = "Nothing to sync — this folder already matches t
 /// `Keeper-Source: watch` on a manual sync. What is left is what actually
 /// happened: commits made, bytes moved, revisions kept aside. A failed pass
 /// never reaches here — the command returns `Err` and the caller renders that.
-fn outcome_line(outcome: &SyncOutcome) -> String {
+pub(crate) fn outcome_line(outcome: &SyncOutcome) -> String {
     let mut clauses: Vec<String> = Vec::new();
     if outcome.files_changed > 0 {
         // Only a profile that pushes ever commits, and a push that fails fails

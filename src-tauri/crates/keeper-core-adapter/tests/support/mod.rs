@@ -517,9 +517,17 @@ pub fn days_ago(days: i64) -> i64 {
 
 // ------------------------------------------------------------ composition
 
-use keeper_core_adapter::notes::{scan, NoteBody, NotesModule, NotesVaults, VaultError};
+use std::collections::BTreeMap;
+
+use keeper_core::notes::index::{IndexBuilder, IndexEntry, IndexSnapshot};
+use keeper_core::notes::naming::note_filename;
+use keeper_core::notes::order::NoteOrder;
+use keeper_core_adapter::notes::{scan, NoteBody, NotesModule, NotesVaults, Reach, VaultError};
 use keeper_core_adapter::sessions::SessionsModule;
-use keeper_notes_api::NoteHit;
+use keeper_core_adapter::sync::{SyncFolders, SyncModule, SyncPass};
+use keeper_notes_api::{
+    CreateAnswer, CreateInput, FolderStatus, NoteHit, NoteRef, Revision, SyncNowAnswer,
+};
 use keeper_runtime::{app_module, system_now_ms, AppInfo, Runtime, WireDispatcher};
 use keeper_runtime_api::{
     DomainRef, EdgeFacts, Facts, Listener, Module, OpError, OpenProposals, ProposalMade, WireHost,
@@ -623,29 +631,73 @@ impl DirVaults {
             .ok_or(VaultError::NotFound)
     }
 
-    /// The vault's index: (id, path, title), in order.
+    /// The vault's index: (id, path, title), sorted by vault-relative path,
+    /// walking recursively and skipping `.keeper`, `.obsidian`, and `.git`.
     pub fn index(root: &Path) -> Vec<(String, String, String)> {
-        let mut names: Vec<String> = std::fs::read_dir(root)
-            .expect("vault dir")
-            .flatten()
-            .filter_map(|e| e.file_name().into_string().ok())
-            .filter(|n| n.ends_with(".md"))
-            .collect();
-        names.sort();
-        names
+        fn walk(base: &Path, dir: &Path, out: &mut Vec<String>) {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    if let Some(name) = entry.file_name().to_str() {
+                        if matches!(name, ".keeper" | ".obsidian" | ".git") {
+                            continue;
+                        }
+                    }
+                    walk(base, &path, out);
+                } else if path.is_file() {
+                    if let Ok(rel) = path.strip_prefix(base) {
+                        let rel_str = rel
+                            .components()
+                            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                            .collect::<Vec<_>>()
+                            .join("/");
+                        if rel_str.ends_with(".md") {
+                            out.push(rel_str);
+                        }
+                    }
+                }
+            }
+        }
+        let mut paths = Vec::new();
+        walk(root, root, &mut paths);
+        paths.sort();
+        paths
             .into_iter()
             .map(|path| {
-                let id = path.trim_end_matches(".md").to_owned();
-                (id.clone(), path, id)
+                let id = path.strip_suffix(".md").unwrap_or(&path).to_owned();
+                let stem = Path::new(&path)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(&id)
+                    .to_owned();
+                let title = std::fs::read_to_string(root.join(&path))
+                    .ok()
+                    .and_then(|text| parse_title(&text))
+                    .unwrap_or(stem);
+                (id, path, title)
             })
             .collect()
     }
 }
 
+fn parse_title(text: &str) -> Option<String> {
+    text.lines().find_map(|line| {
+        let value = line.trim().strip_prefix("title:")?.trim();
+        (!value.is_empty()).then(|| value.to_owned())
+    })
+}
+
+/// Fixed local date returned by [`DirVaults::today`].
+pub const TODAY: &str = "2026-12-06";
+
 impl NotesVaults for DirVaults {
     fn vaults(&self) -> Vec<String> {
         self.vaults.iter().map(|(id, _)| id.clone()).collect()
     }
+
     fn search(&self, vault: &str, text: &str, limit: usize) -> Result<Vec<NoteHit>, VaultError> {
         let root = self.root(vault)?;
         let index = Self::index(root);
@@ -671,6 +723,7 @@ impl NotesVaults for DirVaults {
         );
         Ok(hits)
     }
+
     fn read(&self, vault: &str, note: &str) -> Result<NoteBody, VaultError> {
         let root = self.root(vault)?;
         let text = std::fs::read_to_string(root.join(format!("{note}.md")))
@@ -684,13 +737,309 @@ impl NotesVaults for DirVaults {
             text,
         })
     }
+
+    fn name(&self, vault: &str) -> Option<String> {
+        self.root(vault).ok().map(|_| format!("Vault {vault}"))
+    }
+
+    fn index(&self, vault: &str) -> Result<Arc<IndexSnapshot>, VaultError> {
+        let root = self.root(vault)?;
+        let entries = Self::index(root)
+            .into_iter()
+            .map(|(id, path, title)| {
+                let text = std::fs::read_to_string(root.join(&path)).unwrap_or_default();
+                let mut updated_ms = 0i64;
+                let mut tags = Vec::new();
+                let mut flags = Vec::new();
+                let mut snippet = String::new();
+                for line in text.lines() {
+                    let trimmed = line.trim();
+                    if let Some(rest) = trimmed.strip_prefix("updated:") {
+                        if let Ok(ms) = rest.trim().parse::<i64>() {
+                            updated_ms = ms;
+                        }
+                    } else if let Some(rest) = trimmed.strip_prefix("tags:") {
+                        tags.extend(
+                            rest.split(',')
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_owned),
+                        );
+                    } else if let Some(rest) = trimmed.strip_prefix("flags:") {
+                        flags.extend(
+                            rest.split(',')
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_owned),
+                        );
+                    } else if trimmed.starts_with("title:") {
+                        // Stand-in metadata line; omitted from snippet.
+                    } else if snippet.is_empty() && !trimmed.is_empty() {
+                        snippet = trimmed.to_owned();
+                    }
+                }
+                IndexEntry {
+                    id,
+                    path,
+                    title,
+                    size: u64::try_from(text.len()).unwrap_or(0),
+                    mtime_ns: 0,
+                    ino: 0,
+                    created_ms: 0,
+                    updated_ms,
+                    tags,
+                    fields: BTreeMap::new(),
+                    links: Vec::new(),
+                    link_predicates: BTreeMap::new(),
+                    flags,
+                    snippet,
+                    order: NoteOrder::default(),
+                }
+            })
+            .collect();
+        Ok(IndexBuilder::from_entries(entries).snapshot())
+    }
+
+    fn source(&self, vault: &str, path: &str) -> Option<String> {
+        let root = self.root(vault).ok()?;
+        std::fs::read_to_string(root.join(path)).ok()
+    }
+
+    fn history(&self, vault: &str, path: &str, limit: u32) -> Result<Vec<Revision>, VaultError> {
+        let root = self.root(vault)?;
+        let file = root.join(".keeper").join("history.json");
+        let raw = match std::fs::read_to_string(&file) {
+            Ok(raw) => raw,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(err) => return Err(VaultError::Unavailable(err.to_string())),
+        };
+        let mut map: HashMap<String, Vec<Revision>> =
+            serde_json::from_str(&raw).map_err(|e| VaultError::Unavailable(e.to_string()))?;
+        let mut revisions = map.remove(path).unwrap_or_default();
+        revisions.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
+        Ok(revisions)
+    }
+
+    fn siblings(&self, vault: &str, dir: &str) -> Result<Vec<String>, VaultError> {
+        let root = self.root(vault)?;
+        let folder = if dir.is_empty() {
+            root.to_path_buf()
+        } else {
+            root.join(dir)
+        };
+        let Ok(entries) = std::fs::read_dir(&folder) else {
+            return Ok(Vec::new());
+        };
+        let mut names: Vec<String> = entries
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .collect();
+        names.sort();
+        Ok(names)
+    }
+
+    fn today(&self) -> String {
+        TODAY.to_owned()
+    }
+
+    fn now_ms(&self) -> i64 {
+        sessions::now_ms()
+    }
+
+    fn create(&self, vault: &str, input: &CreateInput) -> Result<CreateAnswer, VaultError> {
+        let root = self.root(vault)?;
+        let title = input
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                input
+                    .body
+                    .as_deref()
+                    .and_then(|b| b.lines().map(str::trim).find(|l| !l.is_empty()))
+            })
+            .unwrap_or("Untitled")
+            .to_owned();
+        let dir = input.dest.as_deref().unwrap_or("").trim_matches('/');
+        let siblings = self.siblings(vault, dir)?;
+        let filename = note_filename(&title, TODAY, &siblings);
+        let path = if dir.is_empty() {
+            filename
+        } else {
+            format!("{dir}/{filename}")
+        };
+        let folder = if dir.is_empty() {
+            root.to_path_buf()
+        } else {
+            root.join(dir)
+        };
+        std::fs::create_dir_all(&folder).map_err(|e| VaultError::Unavailable(e.to_string()))?;
+        let mut content = format!("title: {title}\ntags: {}\n\n", input.tags.join(", "));
+        if let Some(tpl) = input.template.as_deref() {
+            if let Ok(tpl_text) = std::fs::read_to_string(root.join(tpl)) {
+                content.push_str(&tpl_text);
+                if !tpl_text.is_empty()
+                    && !tpl_text.ends_with('\n')
+                    && input.body.as_deref().is_some_and(|b| !b.is_empty())
+                {
+                    content.push('\n');
+                }
+            }
+        }
+        if let Some(body) = input.body.as_deref() {
+            content.push_str(body);
+        }
+        std::fs::write(root.join(&path), content)
+            .map_err(|e| VaultError::Unavailable(e.to_string()))?;
+        let note = path.strip_suffix(".md").unwrap_or(&path).to_owned();
+        Ok(CreateAnswer {
+            note: NoteRef {
+                vault: vault.to_owned(),
+                note,
+                path,
+                title,
+            },
+            notices: Vec::new(),
+        })
+    }
+
+    fn trash(&self, vault: &str, path: &str) -> Result<(), VaultError> {
+        let root = self.root(vault)?;
+        let src = root.join(path);
+        if !src.exists() {
+            return Err(VaultError::NotFound);
+        }
+        let dst = root.join(".keeper").join("trash").join(path);
+        if let Some(parent) = dst.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| VaultError::Unavailable(e.to_string()))?;
+        }
+        std::fs::rename(&src, &dst).map_err(|e| VaultError::Unavailable(e.to_string()))
+    }
+
+    fn rename(&self, vault: &str, from: &str, to: &str) -> Result<(), VaultError> {
+        let root = self.root(vault)?;
+        let src = root.join(from);
+        if !src.exists() {
+            return Err(VaultError::NotFound);
+        }
+        let dst = root.join(to);
+        if dst.exists() {
+            return Err(VaultError::Refused(format!("{to} already exists")));
+        }
+        if let Some(parent) = dst.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| VaultError::Unavailable(e.to_string()))?;
+        }
+        std::fs::rename(&src, &dst).map_err(|e| VaultError::Unavailable(e.to_string()))
+    }
 }
 
-/// keeper's runtime with the adapter's two modules over `world`'s `Hq` and
-/// `vaults`, behind the wire dispatcher on `host`.
-pub fn compose(
+/// In-memory stand-in for the shell's sync folders, recording each `sync.now`
+/// pass by vault id.
+pub struct DirSync {
+    pub folders: Mutex<Vec<FolderStatus>>,
+    pub passes: Mutex<Vec<String>>,
+}
+
+impl DirSync {
+    /// Build a [`DirSync`] holding `folders` with no recorded passes.
+    pub fn new(folders: Vec<FolderStatus>) -> Arc<Self> {
+        Arc::new(Self {
+            folders: Mutex::new(folders),
+            passes: Mutex::new(Vec::new()),
+        })
+    }
+}
+
+/// Build a default watching [`FolderStatus`] for `vault` with an optional
+/// `warning`.
+pub fn folder(vault: &str, warning: Option<&str>) -> FolderStatus {
+    FolderStatus {
+        vault: vault.to_owned(),
+        name: format!("Vault {vault}"),
+        state: "watching".to_owned(),
+        phase: "idle".to_owned(),
+        remote: Some("inSync".to_owned()),
+        pending: 0,
+        settling: 0,
+        last_sync_ms: Some(1),
+        warning: warning.map(str::to_owned),
+        error: None,
+    }
+}
+
+impl SyncFolders for DirSync {
+    fn status(&self, vault: &str) -> Result<FolderStatus, VaultError> {
+        self.folders
+            .lock()
+            .expect("folders")
+            .iter()
+            .find(|f| f.vault == vault)
+            .cloned()
+            .ok_or(VaultError::NotFound)
+    }
+
+    fn sync_now(&self, vault: &str) -> SyncPass {
+        let held = self
+            .folders
+            .lock()
+            .expect("folders")
+            .iter()
+            .any(|f| f.vault == vault);
+        let result = if held {
+            self.passes.lock().expect("passes").push(vault.to_owned());
+            Ok(SyncNowAnswer {
+                vault: vault.to_owned(),
+                committed: true,
+                pushed: true,
+                pulled: false,
+                files_changed: 1,
+                conflicts: 0,
+                line: format!("pushed to https://ana:s3cret@git.example/{vault}.git"),
+            })
+        } else {
+            Err(VaultError::NotFound)
+        };
+        Box::pin(async move { result })
+    }
+}
+
+/// Snapshot every file under `root` recursively (relative path with `/` to
+/// bytes), for checking that a call wrote nothing.
+pub fn tree(root: &Path) -> BTreeMap<String, Vec<u8>> {
+    fn walk(base: &Path, dir: &Path, out: &mut BTreeMap<String, Vec<u8>>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                walk(base, &path, out);
+            } else if path.is_file() {
+                if let Ok(rel) = path.strip_prefix(base) {
+                    let key = rel
+                        .components()
+                        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                        .collect::<Vec<_>>()
+                        .join("/");
+                    if let Ok(bytes) = std::fs::read(&path) {
+                        out.insert(key, bytes);
+                    }
+                }
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    walk(root, root, &mut out);
+    out
+}
+
+/// keeper's runtime with the adapter's modules over `world`'s `Hq`, `vaults`,
+/// and `sync`, behind the wire dispatcher on `host`.
+pub fn compose_with_sync(
     world: &World,
     vaults: Arc<dyn NotesVaults>,
+    sync: Arc<DirSync>,
     host: Arc<TestHost>,
 ) -> (Runtime, WireDispatcher) {
     let info = AppInfo {
@@ -700,6 +1049,9 @@ pub fn compose(
         domains: Vec::new(),
         reserved_actions: Vec::new(),
     };
+    // The vaults `notes.vaults` and `sync.status` answer: the ones the dispatcher reaches.
+    let reacher = Arc::clone(&host);
+    let reach: Reach = Arc::new(move || reacher.vaults());
     let modules: Vec<Arc<dyn Module>> = vec![
         app_module(),
         Arc::new(SessionsModule::new(
@@ -714,11 +1066,22 @@ pub fn compose(
             Arc::clone(&world.hq),
             SERVER.to_owned(),
         )),
-        Arc::new(NotesModule::new(vaults)),
+        Arc::new(NotesModule::new(vaults, Arc::clone(&reach))),
+        Arc::new(SyncModule::new(sync, reach)),
     ];
     let (runtime, _) = Runtime::build(info, modules).expect("the composition starts");
     let dispatcher = runtime.wire_dispatcher(host);
     (runtime, dispatcher)
+}
+
+/// keeper's runtime with the adapter's modules over `world`'s `Hq` and
+/// `vaults` (no sync folders), behind the wire dispatcher on `host`.
+pub fn compose(
+    world: &World,
+    vaults: Arc<dyn NotesVaults>,
+    host: Arc<TestHost>,
+) -> (Runtime, WireDispatcher) {
+    compose_with_sync(world, vaults, DirSync::new(Vec::new()), host)
 }
 
 pub fn target(domain: &str) -> Value {

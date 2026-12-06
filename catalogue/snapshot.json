@@ -8519,6 +8519,571 @@
     {
       "cli": {
         "positional": [
+          "/vault"
+        ],
+        "words": [
+          "notes",
+          "create"
+        ]
+      },
+      "concise": [],
+      "effect": "write",
+      "id": "notes.create",
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`notes.create`'s input: a new note, as the view's \"New note\" makes one.",
+        "properties": {
+          "body": {
+            "description": "The body (at most 256 KiB).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "dest": {
+            "description": "The folder, vault-relative (`projects/keeper`); the vault's root when\nabsent.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "tags": {
+            "description": "Tags to carry (at most 64).",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "template": {
+            "description": "A template's vault-relative path to expand.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "title": {
+            "description": "The title (1 to 200 characters); from the body's first line when absent.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "vault": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "vault"
+        ],
+        "title": "CreateInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "command",
+      "output": {
+        "$defs": {
+          "NoteRef": {
+            "additionalProperties": false,
+            "description": "A note a write made or moved.",
+            "properties": {
+              "note": {
+                "type": "string"
+              },
+              "path": {
+                "type": "string"
+              },
+              "title": {
+                "type": "string"
+              },
+              "vault": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "vault",
+              "note",
+              "path",
+              "title"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`notes.create`'s answer: the note, and what keeper could not do as asked.",
+        "properties": {
+          "note": {
+            "$ref": "#/$defs/NoteRef"
+          },
+          "notices": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "note"
+        ],
+        "title": "CreateAnswer",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": {
+        "vault": "/vault"
+      },
+      "summary": "create a note in a ticked vault, as the person",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [
+          "/vault",
+          "/note"
+        ],
+        "words": [
+          "notes",
+          "history"
+        ]
+      },
+      "concise": [],
+      "effect": "read",
+      "id": "notes.history",
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`notes.history`'s input.",
+        "properties": {
+          "limit": {
+            "description": "At most this many revisions, newest first (50 by default, at most 200).",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "note": {
+            "description": "The note's id.",
+            "type": "string"
+          },
+          "vault": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "vault",
+          "note"
+        ],
+        "title": "HistoryInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "query",
+      "output": {
+        "$defs": {
+          "Revision": {
+            "additionalProperties": false,
+            "description": "One revision of a note, from its commit's trailers.",
+            "properties": {
+              "device": {
+                "description": "Which machine wrote it.",
+                "type": "string"
+              },
+              "origin": {
+                "description": "How the change entered keeper.",
+                "type": "string"
+              },
+              "rev": {
+                "description": "The commit.",
+                "type": "string"
+              },
+              "source": {
+                "description": "`bot` for an agent's write, else the person's path.",
+                "type": "string"
+              },
+              "subject": {
+                "type": "string"
+              },
+              "when_ms": {
+                "description": "Commit time, in Unix milliseconds.",
+                "format": "int64",
+                "type": "integer"
+              }
+            },
+            "required": [
+              "rev",
+              "when_ms",
+              "device",
+              "origin",
+              "source",
+              "subject"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`notes.history`'s answer, newest first.",
+        "properties": {
+          "note": {
+            "type": "string"
+          },
+          "revisions": {
+            "items": {
+              "$ref": "#/$defs/Revision"
+            },
+            "type": "array"
+          },
+          "vault": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "vault",
+          "note",
+          "revisions"
+        ],
+        "title": "HistoryAnswer",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": {
+        "vault": "/vault"
+      },
+      "summary": "a note's revisions in a ticked vault, newest first, from its commits' trailers",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [
+          "/vault"
+        ],
+        "words": [
+          "notes",
+          "list"
+        ]
+      },
+      "concise": [],
+      "effect": "read",
+      "id": "notes.list",
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`notes.list`'s input: the view's plain list of a vault, a page at a time.",
+        "properties": {
+          "include_private": {
+            "description": "Also the notes flagged private, which the view leaves out unless asked.",
+            "type": "boolean"
+          },
+          "limit": {
+            "description": "At most this many rows (60 by default, at most 500).",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "offset": {
+            "description": "Where this page starts; the `next` of the page before.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "vault": {
+            "description": "The vault's id.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "vault"
+        ],
+        "title": "ListInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "query",
+      "output": {
+        "$defs": {
+          "NoteRow": {
+            "additionalProperties": false,
+            "description": "One note of a list.",
+            "properties": {
+              "archived": {
+                "type": "boolean"
+              },
+              "note": {
+                "description": "The note's id: what `notes.read` takes.",
+                "type": "string"
+              },
+              "path": {
+                "type": "string"
+              },
+              "pinned": {
+                "type": "boolean"
+              },
+              "snippet": {
+                "description": "A short excerpt, markup removed.",
+                "type": "string"
+              },
+              "tags": {
+                "description": "Its tag paths.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "title": {
+                "type": "string"
+              },
+              "updated_ms": {
+                "description": "Last change, in Unix milliseconds.",
+                "format": "int64",
+                "type": "integer"
+              }
+            },
+            "required": [
+              "note",
+              "path",
+              "title",
+              "snippet",
+              "tags",
+              "updated_ms",
+              "pinned",
+              "archived"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`notes.list`'s and `notes.query`'s answer: one page, in the view's order.",
+        "properties": {
+          "next": {
+            "description": "The `offset` of the next page; absent on the last.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "rows": {
+            "items": {
+              "$ref": "#/$defs/NoteRow"
+            },
+            "type": "array"
+          },
+          "total": {
+            "description": "How many notes the whole selection holds.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "vault": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "vault",
+          "rows",
+          "total"
+        ],
+        "title": "NotesPage",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": {
+        "vault": "/vault"
+      },
+      "summary": "a ticked vault's notes as the view lists them (pinned first, then the latest), a page of at most 500 at a time",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [
+          "/vault",
+          "/query"
+        ],
+        "words": [
+          "notes",
+          "query"
+        ]
+      },
+      "concise": [],
+      "effect": "read",
+      "id": "notes.query",
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`notes.query`'s input: the notes of a vault a query of the view's language\nselects (what a space or the filter bar writes), a page at a time.",
+        "properties": {
+          "include_private": {
+            "description": "Also the notes flagged private, which are left out otherwise (even\nunder `is:private`), as in the view.",
+            "type": "boolean"
+          },
+          "limit": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "offset": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "query": {
+            "description": "The query, e.g. `tag:project is:pinned date:updated>=-7d`.",
+            "type": "string"
+          },
+          "vault": {
+            "description": "The vault's id.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "vault",
+          "query"
+        ],
+        "title": "QueryInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "query",
+      "output": {
+        "$defs": {
+          "NoteRow": {
+            "additionalProperties": false,
+            "description": "One note of a list.",
+            "properties": {
+              "archived": {
+                "type": "boolean"
+              },
+              "note": {
+                "description": "The note's id: what `notes.read` takes.",
+                "type": "string"
+              },
+              "path": {
+                "type": "string"
+              },
+              "pinned": {
+                "type": "boolean"
+              },
+              "snippet": {
+                "description": "A short excerpt, markup removed.",
+                "type": "string"
+              },
+              "tags": {
+                "description": "Its tag paths.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "title": {
+                "type": "string"
+              },
+              "updated_ms": {
+                "description": "Last change, in Unix milliseconds.",
+                "format": "int64",
+                "type": "integer"
+              }
+            },
+            "required": [
+              "note",
+              "path",
+              "title",
+              "snippet",
+              "tags",
+              "updated_ms",
+              "pinned",
+              "archived"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`notes.list`'s and `notes.query`'s answer: one page, in the view's order.",
+        "properties": {
+          "next": {
+            "description": "The `offset` of the next page; absent on the last.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "rows": {
+            "items": {
+              "$ref": "#/$defs/NoteRow"
+            },
+            "type": "array"
+          },
+          "total": {
+            "description": "How many notes the whole selection holds.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "vault": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "vault",
+          "rows",
+          "total"
+        ],
+        "title": "NotesPage",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": {
+        "vault": "/vault"
+      },
+      "summary": "the notes of a ticked vault a query of the view's language selects, a page of at most 500 at a time",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [
           "/vault",
           "/note"
         ],
@@ -8609,6 +9174,88 @@
         "vault": "/vault"
       },
       "summary": "a note's body and revision, from a vault ticked for the socket, paged by bytes",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [
+          "/vault",
+          "/note",
+          "/title"
+        ],
+        "words": [
+          "notes",
+          "rename"
+        ]
+      },
+      "concise": [],
+      "effect": "write",
+      "id": "notes.rename",
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`notes.rename`'s input: a new title, and the file named after it in the\nsame folder.",
+        "properties": {
+          "note": {
+            "description": "The note's id.",
+            "type": "string"
+          },
+          "title": {
+            "description": "1 to 200 characters.",
+            "type": "string"
+          },
+          "vault": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "vault",
+          "note",
+          "title"
+        ],
+        "title": "RenameInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "command",
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "A note a write made or moved.",
+        "properties": {
+          "note": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "vault": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "vault",
+          "note",
+          "path",
+          "title"
+        ],
+        "title": "NoteRef",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": {
+        "vault": "/vault"
+      },
+      "summary": "retitle a note of a ticked vault and name its file after the title, in the same folder, as the person",
       "to_proposal": false,
       "vectors": {},
       "wire_fix": [],
@@ -8727,6 +9374,243 @@
         "vault": "/vault"
       },
       "summary": "the notes of a vault ticked for the socket that hold a text, with the line and a snippet of each hit (at most 200)",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [
+          "/vault"
+        ],
+        "words": [
+          "notes",
+          "tags"
+        ]
+      },
+      "concise": [],
+      "effect": "read",
+      "id": "notes.tags",
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`notes.tags`' input.",
+        "properties": {
+          "vault": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "vault"
+        ],
+        "title": "TagsInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "query",
+      "output": {
+        "$defs": {
+          "TagCount": {
+            "additionalProperties": false,
+            "description": "One tag and how many things carry it or a tag under it.",
+            "properties": {
+              "count": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "path": {
+                "description": "The full slash-separated path (`project/keeper`); a parent is its own\nentry.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "path",
+              "count"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`notes.tags`' answer, by path.",
+        "properties": {
+          "tags": {
+            "items": {
+              "$ref": "#/$defs/TagCount"
+            },
+            "type": "array"
+          },
+          "vault": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "vault",
+          "tags"
+        ],
+        "title": "TagsAnswer",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": {
+        "vault": "/vault"
+      },
+      "summary": "a ticked vault's tags, each with how many things carry it or a tag under it",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [
+          "/vault",
+          "/note"
+        ],
+        "words": [
+          "notes",
+          "trash"
+        ]
+      },
+      "concise": [],
+      "effect": "write",
+      "id": "notes.trash",
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`notes.trash`'s input.",
+        "properties": {
+          "note": {
+            "description": "The note's id.",
+            "type": "string"
+          },
+          "vault": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "vault",
+          "note"
+        ],
+        "title": "TrashInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "command",
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`notes.trash`'s answer: the note moved to the vault's own trash, where the\nview can take it back.",
+        "properties": {
+          "note": {
+            "type": "string"
+          },
+          "path": {
+            "description": "Where it was.",
+            "type": "string"
+          },
+          "vault": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "vault",
+          "note",
+          "path"
+        ],
+        "title": "TrashAnswer",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": {
+        "vault": "/vault"
+      },
+      "summary": "move a note of a ticked vault to the vault's trash, as the person",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [],
+        "words": [
+          "notes",
+          "vaults"
+        ]
+      },
+      "concise": [],
+      "effect": "read",
+      "id": "notes.vaults",
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "An input with nothing in it (`notes.vaults`, `sync.status`).",
+        "title": "NothingInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "query",
+      "output": {
+        "$defs": {
+          "VaultInfo": {
+            "additionalProperties": false,
+            "description": "One vault a wire caller reaches: ticked for the socket and held here.",
+            "properties": {
+              "id": {
+                "description": "The vault's id, as Settings ticks it (its sync folder's id).",
+                "type": "string"
+              },
+              "name": {
+                "description": "Its name, as the notes view shows it.",
+                "type": "string"
+              },
+              "notes": {
+                "description": "How many notes its index holds now.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "id",
+              "name",
+              "notes"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`notes.vaults`' answer: the ticked vaults this device holds, in the tick's\norder.",
+        "properties": {
+          "vaults": {
+            "items": {
+              "$ref": "#/$defs/VaultInfo"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "vaults"
+        ],
+        "title": "VaultsAnswer",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": "app",
+      "summary": "the vaults ticked for the socket that this device holds, with each one's name and note count",
       "to_proposal": false,
       "vectors": {},
       "wire_fix": [],
@@ -10372,6 +11256,217 @@
       "wire_forbid": [],
       "wire_gate": false,
       "wire_refuse": true
+    },
+    {
+      "cli": {
+        "positional": [
+          "/vault"
+        ],
+        "words": [
+          "sync",
+          "now"
+        ]
+      },
+      "concise": [],
+      "effect": "write",
+      "id": "sync.now",
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`sync.now`'s input.",
+        "properties": {
+          "vault": {
+            "description": "The ticked vault whose folder syncs now.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "vault"
+        ],
+        "title": "SyncNowInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "command",
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`sync.now`'s answer: what the one pass did, as the Sync view's \"Sync now\"\nsays it.",
+        "properties": {
+          "committed": {
+            "type": "boolean"
+          },
+          "conflicts": {
+            "description": "Paths that met a conflict and kept both sides.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "files_changed": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "line": {
+            "description": "The pass in one sentence, any address's credentials removed.",
+            "type": "string"
+          },
+          "pulled": {
+            "type": "boolean"
+          },
+          "pushed": {
+            "type": "boolean"
+          },
+          "vault": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "vault",
+          "committed",
+          "pushed",
+          "pulled",
+          "files_changed",
+          "conflicts",
+          "line"
+        ],
+        "title": "SyncNowAnswer",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": {
+        "vault": "/vault"
+      },
+      "summary": "sync the folder behind a ticked vault now, as the person",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [],
+        "words": [
+          "sync",
+          "status"
+        ]
+      },
+      "concise": [],
+      "effect": "read",
+      "id": "sync.status",
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "An input with nothing in it (`notes.vaults`, `sync.status`).",
+        "title": "NothingInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "query",
+      "output": {
+        "$defs": {
+          "FolderStatus": {
+            "additionalProperties": false,
+            "description": "One sync folder behind a ticked vault, as the Sync view shows it. No\nremote address or credential is ever part of it.",
+            "properties": {
+              "error": {
+                "description": "Why it stopped, any address's credentials removed.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "last_sync_ms": {
+                "description": "The last good sync, in Unix milliseconds.",
+                "format": "int64",
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "name": {
+                "type": "string"
+              },
+              "pending": {
+                "description": "Changes queued to sync.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "phase": {
+                "description": "What a sync in flight is doing (`scanning`, `fetching`, … `idle`).",
+                "type": "string"
+              },
+              "remote": {
+                "description": "`ahead`, `behind`, `diverged`, `inSync`; absent when unknown.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "settling": {
+                "description": "Files seen and still settling before they queue.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "state": {
+                "description": "`idle`, `watching`, `syncing`, `offline`, `mediaAbsent`, `paused` or\n`needsAttention`.",
+                "type": "string"
+              },
+              "vault": {
+                "description": "The vault's id (its sync folder's).",
+                "type": "string"
+              },
+              "warning": {
+                "description": "The standing warning, any address's credentials removed.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "vault",
+              "name",
+              "state",
+              "phase",
+              "pending",
+              "settling"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`sync.status`' answer: the folders of the ticked vaults this device holds,\nin the tick's order, and no other.",
+        "properties": {
+          "folders": {
+            "items": {
+              "$ref": "#/$defs/FolderStatus"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "folders"
+        ],
+        "title": "SyncStatusAnswer",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": "app",
+      "summary": "the sync state of the folders behind the vaults ticked for the socket, without any remote address",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
     }
   ]
 }

@@ -393,3 +393,73 @@ change = "added"
 reviewer = "socket rung B, Opus 5.5 implementer; the audit lane's review against the built code is owed (DR-9 a)"
 reason = "read: Hq::status's phase, sentence and device name, and the listed domain's database alone (domain scope, not app: an app-scoped answer would name unlisted domains); no pairing offer or sign-in state; nothing written; proposal \"none\", wire_forbid []"
 sha256 = "93ad41fb5014ecc9432d660cf61073eedfa68fd263fbab3224dbc9c4ca2646fe"
+
+[[classified]]
+id = "notes.vaults"
+change = "added"
+reviewer = "socket rungs C and D, Opus 5.5 integrator (code by Gemini 4 Neon slices); the audit lane's review against the built code is owed (DR-9 a)"
+reason = "read: the vaults ticked for the socket (wire.vaults) that this device holds, with name and note count; app scope, but the answer is the reach itself, so no unticked vault is named; nothing written; proposal \"none\", wire_forbid []"
+sha256 = "93ad41fb5014ecc9432d660cf61073eedfa68fd263fbab3224dbc9c4ca2646fe"
+
+[[classified]]
+id = "notes.list"
+change = "added"
+reviewer = "socket rungs C and D, Opus 5.5 integrator (code by Gemini 4 Neon slices); the audit lane's review against the built code is owed (DR-9 a)"
+reason = "read: the view's default lens of a ticked held vault's published index (archived, conflict and private left out unless include_private), pinned then latest, pages of at most 500 (AD-58); nothing written, no index rebuilt; proposal \"none\", wire_forbid []"
+sha256 = "93ad41fb5014ecc9432d660cf61073eedfa68fd263fbab3224dbc9c4ca2646fe"
+
+[[classified]]
+id = "notes.query"
+change = "added"
+reviewer = "socket rungs C and D, Opus 5.5 integrator (code by Gemini 4 Neon slices); the audit lane's review against the built code is owed (DR-9 a)"
+reason = "read: the notes view's query language over a ticked held vault's index, bodies read lazily for text terms; private notes only with include_private; pages of at most 500; nothing written; proposal \"none\", wire_forbid []"
+sha256 = "93ad41fb5014ecc9432d660cf61073eedfa68fd263fbab3224dbc9c4ca2646fe"
+
+[[classified]]
+id = "notes.history"
+change = "added"
+reviewer = "socket rungs C and D, Opus 5.5 integrator (code by Gemini 4 Neon slices); the audit lane's review against the built code is owed (DR-9 a)"
+reason = "read: a note's revisions from its commit trailers (device, origin, source, subject), newest first, at most 200; nothing written; proposal \"none\", wire_forbid []"
+sha256 = "93ad41fb5014ecc9432d660cf61073eedfa68fd263fbab3224dbc9c4ca2646fe"
+
+[[classified]]
+id = "notes.tags"
+change = "added"
+reviewer = "socket rungs C and D, Opus 5.5 integrator (code by Gemini 4 Neon slices); the audit lane's review against the built code is owed (DR-9 a)"
+reason = "read: a ticked held vault's tag vocabulary with counts, parents included; nothing written; proposal \"none\", wire_forbid []"
+sha256 = "93ad41fb5014ecc9432d660cf61073eedfa68fd263fbab3224dbc9c4ca2646fe"
+
+[[classified]]
+id = "notes.create"
+change = "added"
+reviewer = "socket rungs C and D, Opus 5.5 integrator (code by Gemini 4 Neon slices); the audit lane's review against the built code is owed (DR-9 a)"
+reason = "write: creates a note in a ticked held vault as the person, through the view's own create (filename rule, template, tags); dest and template must be plain paths inside the vault and never .keeper, .obsidian or .git (keeper-paths); no proposal form, so refused under refuse and propose (MA/OQ-1), done under apply; wire_forbid []"
+sha256 = "abfd49bcaf6a928e093dfc3f5c66b74b70d0c11dd2f9c089892392f3514f786e"
+
+[[classified]]
+id = "notes.trash"
+change = "added"
+reviewer = "socket rungs C and D, Opus 5.5 integrator (code by Gemini 4 Neon slices); the audit lane's review against the built code is owed (DR-9 a)"
+reason = "write: moves one note of a ticked held vault, named by its index id, to the vault's own trash (recoverable in keeper), as the person; no path from the caller; no proposal form, so refused under refuse and propose, done under apply; wire_forbid []"
+sha256 = "abfd49bcaf6a928e093dfc3f5c66b74b70d0c11dd2f9c089892392f3514f786e"
+
+[[classified]]
+id = "notes.rename"
+change = "added"
+reviewer = "socket rungs C and D, Opus 5.5 integrator (code by Gemini 4 Neon slices); the audit lane's review against the built code is owed (DR-9 a)"
+reason = "write: retitles one note's file in its own folder with the view's filename rule (a free name, never an overwrite), as the person; the target is checked as a plain path inside the vault; no proposal form, so refused under refuse and propose, done under apply; wire_forbid []"
+sha256 = "abfd49bcaf6a928e093dfc3f5c66b74b70d0c11dd2f9c089892392f3514f786e"
+
+[[classified]]
+id = "sync.status"
+change = "added"
+reviewer = "socket rungs C and D, Opus 5.5 integrator (code by Gemini 4 Neon slices); the audit lane's review against the built code is owed (DR-9 a)"
+reason = "read: the sync folders behind the ticked held vaults alone (state, phase, remote relation, queue, last sync); never the remote URL, and credentials inside a warning or error are removed; nothing written, no pass started; proposal \"none\", wire_forbid []"
+sha256 = "93ad41fb5014ecc9432d660cf61073eedfa68fd263fbab3224dbc9c4ca2646fe"
+
+[[classified]]
+id = "sync.now"
+change = "added"
+reviewer = "socket rungs C and D, Opus 5.5 integrator (code by Gemini 4 Neon slices); the audit lane's review against the built code is owed (DR-9 a)"
+reason = "write: one recorded sync pass (commit, pull, push) of a ticked held vault's folder, as the person's manual sync; its line has credentials removed; no proposal form, so refused under refuse and propose, done under apply; wire_forbid []"
+sha256 = "abfd49bcaf6a928e093dfc3f5c66b74b70d0c11dd2f9c089892392f3514f786e"

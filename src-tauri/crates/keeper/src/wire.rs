@@ -278,6 +278,9 @@ pub(crate) fn compose_runtime(data_dir: &Path) -> Result<Composed, String> {
         data_dir: data_dir.to_path_buf(),
         server: Some(server.clone()),
     };
+    let reach_dir = data_dir.to_path_buf();
+    let reach: keeper_core_adapter::notes::Reach =
+        Arc::new(move || crate::module_ports::reached_vaults(&reach_dir));
     let mut modules: Vec<Arc<dyn Module>> = vec![
         keeper_runtime::app_module(),
         Arc::new(GraphModule::new(config, domains)),
@@ -287,9 +290,15 @@ pub(crate) fn compose_runtime(data_dir: &Path) -> Result<Composed, String> {
         // Story 123.8: what keeper already holds, by name — the notes of the
         // ticked vaults, and the listed domains' agent sessions over the
         // `Hq` the Agents window reads.
-        Arc::new(keeper_core_adapter::notes::NotesModule::new(Arc::new(
-            crate::module_ports::ShellVaults,
-        ))),
+        Arc::new(keeper_core_adapter::notes::NotesModule::new(
+            Arc::new(crate::module_ports::ShellVaults),
+            Arc::clone(&reach),
+        )),
+        // Socket rungs C and D: the sync folders behind the ticked vaults.
+        Arc::new(keeper_core_adapter::sync::SyncModule::new(
+            Arc::new(crate::module_ports::ShellVaults),
+            reach,
+        )),
     ];
     if let Some(hq) = hq {
         modules.push(Arc::new(
