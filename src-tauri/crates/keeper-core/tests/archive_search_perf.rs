@@ -210,7 +210,14 @@ fn search_p95_under_200ms_at_120k_events() {
     // Sustained load slows both the queries and the yardstick, which the
     // scale below absorbs. The verdict is on the slowest shape, which is the
     // p95 of the shapes (18 of them: the 95th percentile is the last).
-    const ROUNDS: usize = 10;
+    //
+    // ROUNDS sets the odds that every run of one shape is ambushed. The
+    // yardstick is short (~30 ms) and finds a quiet gap more easily than the
+    // slowest shape (~120 ms), so a bursty neighbour can leave the scale at
+    // 1x while every run of that shape is hit. With 10 rounds, a 150 ms stall
+    // every 300-500 ms plus a concurrent cargo build failed 1 run in 100;
+    // 20 rounds square that chance, for a few seconds of test time.
+    const ROUNDS: usize = 20;
     let mut best = vec![Duration::MAX; queries.len() * 2];
     let mut scan = Duration::MAX;
     for _ in 0..ROUNDS {
