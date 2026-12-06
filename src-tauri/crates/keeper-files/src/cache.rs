@@ -92,4 +92,82 @@ impl Cache {
         File::create(&path).map_err(|error| FilesError::storage("cache", &error))?;
         Ok(path)
     }
+
+    /// Mark `path`'s body as used now: the least recently used body is the
+    /// first a full cache lets go.
+    pub(crate) fn touch(path: &Path) {
+        if let Ok(file) = File::options().append(true).open(path) {
+            let _ = file.set_modified(std::time::SystemTime::now());
+        }
+    }
+
+    /// Make room for `needed` more bytes of `content_id` under `ceiling`
+    /// (119.6): the bodies used least recently go first, never one a process
+    /// holds open (`in_use`) and never `content_id`'s own partial download.
+    /// The bytes the cache holds afterwards, `Err` when they and `needed`
+    /// still pass the ceiling (nothing more could go).
+    pub(crate) fn make_room(
+        &self,
+        content_id: &str,
+        needed: u64,
+        ceiling: u64,
+        in_use: &dyn Fn(&Path) -> bool,
+    ) -> Result<Result<u64, u64>, FilesError> {
+        let own_part = hex_of(content_id).map(|hex| format!("{hex}.part"));
+        let mut held = 0_u64;
+        let mut bodies = Vec::new();
+        let listing =
+            std::fs::read_dir(&self.dir).map_err(|error| FilesError::storage("cache", &error))?;
+        for item in listing {
+            let item = item.map_err(|error| FilesError::storage("cache", &error))?;
+            let Ok(meta) = item.metadata() else { continue };
+            if !meta.is_file() {
+                continue;
+            }
+            let name = item.file_name();
+            if own_part.as_deref() == Some(name.to_string_lossy().as_ref()) {
+                // Never let go, and inside `needed`: the download continues
+                // from it to the whole body.
+                continue;
+            }
+            held = held.saturating_add(meta.len());
+            let used = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+            bodies.push((used, item.path(), meta.len()));
+        }
+        bodies.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        if held.saturating_add(needed) <= ceiling {
+            return Ok(Ok(held));
+        }
+        // What could go, least recently used first, until the body fits; when
+        // even all of it would not make room, nothing goes.
+        let mut freed = 0_u64;
+        let mut going = Vec::new();
+        for (_, path, len) in bodies {
+            if held.saturating_sub(freed).saturating_add(needed) <= ceiling {
+                break;
+            }
+            if in_use(&path) {
+                continue;
+            }
+            freed = freed.saturating_add(len);
+            going.push((path, len));
+        }
+        if held.saturating_sub(freed).saturating_add(needed) > ceiling {
+            return Ok(Err(held));
+        }
+        for (path, len) in going {
+            match std::fs::remove_file(&path) {
+                Ok(()) => held = held.saturating_sub(len),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    held = held.saturating_sub(len);
+                }
+                Err(error) => return Err(FilesError::storage("cache", &error)),
+            }
+        }
+        Ok(if held.saturating_add(needed) <= ceiling {
+            Ok(held)
+        } else {
+            Err(held)
+        })
+    }
 }

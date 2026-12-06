@@ -346,7 +346,7 @@ impl Files {
                 } else if folder_pin.is_pinned() && folder_pin != PinSource::Rule {
                     PinSource::Folder
                 } else {
-                    self.rule_pin_of(&drive, &path)?
+                    self.rule_pin_of(&drive, &path, entry.size)?
                 };
                 let mut listed = self.listed_at(entry, drive.clone(), path);
                 listed.local = self.local_state_of(&drive, entry, pinned)?;

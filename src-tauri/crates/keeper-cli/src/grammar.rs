@@ -47,6 +47,9 @@ pub const MACOS_EVIDENCE: &str = "macos-evidence";
 /// 122.4's and 116.4's in-process arguments of `jobs` and `files` ([`OWN_ARGS`]).
 pub const TOKEN_ENV: &str = "token-env";
 pub const WAIT_MS: &str = "wait-ms";
+/// 119.6's `files` arguments: the token's `0600` file, and the cache's ceiling.
+pub const TOKEN_FILE: &str = "token-file";
+pub const CACHE_BYTES: &str = "cache-bytes";
 /// 116.4's test-only transfer sizes of `files` (hidden, [`OWN_ARGS`]).
 pub const THRESHOLD: &str = "threshold";
 pub const PART_BYTES: &str = "part-bytes";
@@ -69,6 +72,8 @@ const RESERVED: &[&str] = &[
     MACOS_EVIDENCE,
     TOKEN_ENV,
     WAIT_MS,
+    TOKEN_FILE,
+    CACHE_BYTES,
     THRESHOLD,
     PART_BYTES,
     DOMAIN,
@@ -89,6 +94,8 @@ pub const IN_PROCESS_ONLY: &[&str] = &[
     MACOS_EVIDENCE,
     TOKEN_ENV,
     WAIT_MS,
+    TOKEN_FILE,
+    CACHE_BYTES,
     THRESHOLD,
     PART_BYTES,
 ];
@@ -143,6 +150,16 @@ pub const OWN_ARGS: &[OwnArgs] = &[
                 WAIT_MS,
                 "In-process: how long to wait for the server's first answers, in \
                  milliseconds (default 5000)",
+            ),
+            (
+                TOKEN_FILE,
+                "In-process: a file holding the bearer token, readable by its owner \
+                 alone (0600), read in place of --token-env",
+            ),
+            (
+                CACHE_BYTES,
+                "In-process: the most bytes the cache keeps; past it the files used \
+                 least recently go",
             ),
         ],
         // Override the single-PUT threshold and the part size, in bytes (tests).

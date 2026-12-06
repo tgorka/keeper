@@ -3735,3 +3735,35 @@ this document describes about it are unchanged.
   `keeper-hq-file://file/<domain>/<entryId>`, which serves only a cached body with a valid digest, with `Range`.
   No rename, move, delete, new-file or edit control exists on it. `keeper-cli files ls` with no drive named answers
   the same roots (`read_only_roots`).
+
+## 23. A server keeps a folder too (story 119.6)
+
+`keeper-cli files keep` holds one drive's pins as real files under a folder on a server, read-only, with the
+engine the app uses (`keeper-files`' `Files::keep`); it links neither `keeper-core` nor `tauri`.
+
+```sh
+keeper-cli files --state <dir> --url <hq> --database <domain> --actor <id> --client <id> \
+  --token-file <0600 file> keep --drive <drive> --folder <abs path> \
+  --below 262144 --pin '*.md' --pin '*.txt' [--once] [--interval-ms 60000]
+```
+
+- **What it holds.** Every file smaller than `--below` bytes and every file a `--pin` rule (gitignore dialect)
+  matches; nothing else has a file in the folder (decision 1: a virtual file has no file at its path). Never the
+  reserved device-log drive (`.keeper-logs`, refused as `--drive`), and never an entry whose `files_entry_sources`
+  names a source (ruling 56): each one the rules select is listed in `left_out` and in one `anomaly:` line per pass.
+  A labelled entry the server refuses a grant for (`files.labelled`) is reported the same way.
+- **It never uploads.** No put is queued and nothing is committed. A held file whose bytes are not the ones keeper
+  put there is a local edit: kept, listed in `local_edits` and one `anomaly:` line per pass; when its path changes
+  upstream it is moved beside it under the conflict name (`conflict_copies`) and the upstream version arrives.
+- **The token** comes only from `--token-file`; a file its group or others may read is refused at start (exit 2).
+  Neither argv nor any output carries it.
+- **Restarts and moves.** A killed pass resumes a cut fetch from its bytes on disk and never fetches a completed file
+  again. Stopped, the folder renamed on the same filesystem, and started with `--folder` at the new root, it adopts
+  the folder (119.5's relocation) and fetches nothing; a held file is re-hashed only when its size differs from its
+  `materialized` row or its change time is later than the row's `at_ms`.
+- **One pass per change.** Each pass prints one answer (one JSON line under `--json`); the next runs when the
+  replica's rows change or `--interval-ms` passes. `--once` runs one pass: exit 0, or 1 when a fetch failed.
+- **A dev container's fetch.** `keeper-cli files get --drive <drive> <path>` prints the cached file's path alone;
+  `--token-file` reads the container's own identity from its secret file, and `--cache-bytes` states the cache's
+  ceiling: before a fetch the least recently used bodies go, and a body that cannot fit is refused with the space
+  sentence. A labelled entry answers `left_out` (exit 2).

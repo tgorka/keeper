@@ -102,6 +102,10 @@ struct State {
     pending_hold: Option<Arc<(Mutex<HoldState>, Condvar)>>,
     unreachable: bool,
     target_check: Option<TargetCheck>,
+    /// Store `GET`s started, by content id (119.6).
+    gets_by_object: BTreeMap<String, u64>,
+    /// Content ids whose download grant is refused as labelled (ruling 56).
+    labelled: std::collections::BTreeSet<String>,
 }
 
 struct Plan {
@@ -175,6 +179,8 @@ impl StandIn {
                 pending_hold: None,
                 unreachable: false,
                 target_check: None,
+                gets_by_object: BTreeMap::new(),
+                labelled: std::collections::BTreeSet::new(),
             }),
         });
 
@@ -302,6 +308,29 @@ impl StandIn {
     /// How many store `GET`s of an object have started (each request counts once, before its body).
     pub fn store_gets(&self) -> u64 {
         self.shared.store_gets.load(Ordering::SeqCst)
+    }
+
+    /// How many store `GET`s of `content_id` have started.
+    pub fn gets_of(&self, content_id: &str) -> u64 {
+        self.shared
+            .state
+            .lock()
+            .expect("state lock")
+            .gets_by_object
+            .get(content_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Refuse `content_id`'s download grant as keeper-hq refuses a labelled
+    /// entry's to a reader with no label (`403 files.labelled`, ruling 56).
+    pub fn label(&self, content_id: &str) {
+        self.shared
+            .state
+            .lock()
+            .expect("state lock")
+            .labelled
+            .insert(content_id.to_owned());
     }
 
     /// Part numbers answered `200`, in order (repeats included).
@@ -1086,6 +1115,14 @@ fn handle_download_grant(stream: &mut TcpStream, shared: &Shared, body: &[u8]) {
         return;
     };
     let mut state = shared.state.lock().expect("state lock");
+    if state.labelled.contains(content_id) {
+        write_json(
+            stream,
+            403,
+            &json!({"code": "files.labelled", "message": "a labelled entry"}),
+        );
+        return;
+    }
     if !state.objects.contains_key(content_id) {
         write_json(
             stream,
@@ -1376,6 +1413,9 @@ fn handle_store_get(
         let cut_limit = state.cut_next.take();
         let silence = state.silence_next.take();
         let pace = state.pace;
+        if matches!(space, StoreKeySpace::Objects) {
+            *state.gets_by_object.entry(content_id.clone()).or_insert(0) += 1;
+        }
         (object, cut_limit, silence, pace)
     };
     shared.store_gets.fetch_add(1, Ordering::SeqCst);

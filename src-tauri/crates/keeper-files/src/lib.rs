@@ -47,6 +47,7 @@ pub mod facts;
 mod fetch;
 mod folder;
 pub mod graph;
+mod keep;
 pub mod local;
 pub mod log;
 /// The module of keeper's runtime (story 123.7), behind the `module` feature.
@@ -74,6 +75,7 @@ use keeper_ports::{ReplicaError, Source, Unit, WindowBase};
 use serde_json::Value;
 
 pub use fetch::Fetched;
+pub use keep::{KeepReport, KeepRule};
 pub use put::{Dropped, PutOutcome, PutReport};
 pub use review::{Change, Committed, Opened, Proposed};
 pub use tree::{Listed, Listing};
@@ -92,6 +94,9 @@ pub const CLIENT_VARIABLE: &str = "files_client";
 pub const PROPOSAL_VARIABLE: &str = "files_proposal";
 /// The scope variable of a reviewer's proposal inbox.
 pub const REVIEWER_VARIABLE: &str = "files_reviewer";
+/// The scope variable of a domain's entry sources (`files_entry_sources`):
+/// granted to agent instances and tools, never to a person.
+pub const SOURCES_VARIABLE: &str = "files_sources";
 
 /// A caller's client scope: `<a>:<actor_id><c>:<client_id>`, `a` and `c`
 /// the UTF-8 byte lengths of each id (`syncular/README.md`, the client
@@ -178,6 +183,11 @@ pub enum FilesError {
     /// A release pass the drive's mode declined (119.1).
     #[error("{}", .0.sentence())]
     Declined(keeper_files_api::local::Declined),
+    /// The entry at this path is labelled (its `sources` is not empty,
+    /// ruling 56): a reader with no label is granted no byte of it, so it is
+    /// left out.
+    #[error("{0} is a labelled entry: left out")]
+    Labelled(String),
 }
 
 impl FilesError {
@@ -257,6 +267,10 @@ pub struct Files {
     /// The most bytes of fetched files that are not pinned this device keeps
     /// (the phone, 119.5 decision 3); `None` (desktop): no budget.
     fetch_budget: Option<u64>,
+    /// The most bytes the content-addressed cache keeps (119.6: a dev
+    /// container's stated ceiling); past it the least recently used bodies
+    /// go. `None`: no ceiling.
+    cache_ceiling: Option<u64>,
     /// The extractors' data file a listing reads facts through (122.6);
     /// `None` if the shipped file does not read, and then no facts show.
     facts: Option<Arc<keeper_files_api::facts::Catalogue>>,
@@ -291,6 +305,7 @@ impl Files {
             receipt_wait: Duration::from_secs(10),
             probes: Probes::default(),
             fetch_budget: None,
+            cache_ceiling: None,
             locks: layout_locks(&layout.local_db),
             facts: facts::shipped(),
             #[cfg(test)]
@@ -321,6 +336,15 @@ impl Files {
     #[must_use]
     pub fn fetch_budget(&self) -> Option<u64> {
         self.fetch_budget
+    }
+
+    /// Keep the cache under `bytes` (119.6): before a `get` fetches, the
+    /// bodies used least recently go until the new one fits; a body that
+    /// cannot fit is refused with the space sentence, and nothing is fetched.
+    #[must_use]
+    pub fn with_cache_ceiling(mut self, bytes: u64) -> Self {
+        self.cache_ceiling = Some(bytes);
+        self
     }
 
     /// Read facts through `catalogue` instead of the shipped data file: a

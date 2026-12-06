@@ -45,6 +45,7 @@ impl Files {
             return Err(FilesError::Row(format!("file {} has no content", entry.id)));
         };
         if let Some(file) = self.cache.valid(content_id, size)? {
+            crate::cache::Cache::touch(&file);
             self.local.note_use(&entry.id, self.now())?;
             return Ok(Fetched {
                 entry: listed,
@@ -75,16 +76,33 @@ impl Files {
             .transfer
             .as_ref()
             .ok_or_else(|| FilesError::Offline(format!("{content_id} is not cached")))?;
+        if let Some(ceiling) = self.cache_ceiling {
+            let open = &self.probes.open;
+            let in_use = |path: &std::path::Path| {
+                !matches!(open(path), keeper_folder::platform::OpenFileState::Closed)
+            };
+            if let Err(held) = self.cache.make_room(content_id, size, ceiling, &in_use)? {
+                return Err(FilesError::Local(
+                    keeper_files_api::local::LocalRefusal::NoSpace {
+                        path: listed.path,
+                        needed: size,
+                        available: ceiling.saturating_sub(held),
+                    },
+                ));
+            }
+        }
         let file = self.cache.path(content_id)?;
-        let downloaded = transfer.download_file(
-            content_id,
-            DownloadReference::Entry {
-                entry_id: &entry.id,
-            },
-            size,
-            &file,
-            progress,
-        )?;
+        let downloaded = transfer
+            .download_file(
+                content_id,
+                DownloadReference::Entry {
+                    entry_id: &entry.id,
+                },
+                size,
+                &file,
+                progress,
+            )
+            .map_err(|error| crate::local::labelled_or(error, &listed.path))?;
         self.local.note_use(&entry.id, self.now())?;
         Ok(Fetched {
             entry: listed,

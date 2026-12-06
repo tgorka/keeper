@@ -163,6 +163,6 @@ fn text(row: &serde_json::Map<String, Value>, key: &str) -> String {
         .to_owned()
 }
 
-fn absent_table(error: &keeper_ports::ReplicaError) -> bool {
+pub(crate) fn absent_table(error: &keeper_ports::ReplicaError) -> bool {
     error.to_string().contains("no such table")
 }

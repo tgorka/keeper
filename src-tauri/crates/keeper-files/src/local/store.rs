@@ -284,6 +284,7 @@ impl LocalStore {
             format!("folder_gen:{}:{}:", self.server, self.domain),
             format!("folder_marker:{}:{}:", self.server, self.domain),
             format!("blind:{}:{}:", self.server, self.domain),
+            format!("pin_floor:{}:{}:", self.server, self.domain),
         ] {
             tx.execute(
                 "DELETE FROM meta WHERE substr(key, 1, length(?1)) = ?1",
@@ -417,6 +418,56 @@ impl LocalStore {
 
     fn volume_key(&self, drive: &str) -> String {
         format!("volume:{}:{}:{drive}", self.server, self.domain)
+    }
+
+    /// `drive`'s size floor (119.6): a file smaller than it is pinned, as a
+    /// pin rule pins its path; `None` when the drive has none.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilesError::Storage`] on SQLite failure or a stored value
+    /// that is not a whole number.
+    pub fn pin_floor(&self, drive: &str) -> Result<Option<u64>, FilesError> {
+        let conn = self.conn();
+        let value: Option<String> = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = ?1",
+                params![self.pin_floor_key(drive)],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(db_err)?;
+        value
+            .map(|text| {
+                text.parse::<u64>()
+                    .map_err(|_| FilesError::Storage(format!("local: pin floor `{text}`")))
+            })
+            .transpose()
+    }
+
+    /// Set (`Some`) or remove (`None`) `drive`'s size floor.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilesError::Storage`] on SQLite failure.
+    pub fn set_pin_floor(&self, drive: &str, below: Option<u64>) -> Result<(), FilesError> {
+        let conn = self.conn();
+        match below {
+            Some(bytes) => conn.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+                params![self.pin_floor_key(drive), bytes.to_string()],
+            ),
+            None => conn.execute(
+                "DELETE FROM meta WHERE key = ?1",
+                params![self.pin_floor_key(drive)],
+            ),
+        }
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    fn pin_floor_key(&self, drive: &str) -> String {
+        format!("pin_floor:{}:{}:{drive}", self.server, self.domain)
     }
 
     /// The change time (ns) a folder write-back cannot list (`dev`, `ino`)
