@@ -6,7 +6,7 @@
 //! beside it as `<hex>.part` until the transfer verifies and renames it.
 
 use std::fs::{File, TryLockError};
-use std::io::{BufReader, Read, Write};
+use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
@@ -51,14 +51,17 @@ fn hex_of(content_id: &str) -> Option<&str> {
 impl Cache {
     /// The cache under `dir`, created if absent. What a capped fetch whose
     /// process ended left set aside is removed here, not only at the next
-    /// capped miss (see [`Cache::make_room`]).
+    /// capped miss (see [`Cache::make_room`]); while a capped fetch runs
+    /// (it holds the cache-wide lock) nothing is removed and nothing waits.
     pub fn open(dir: &Path) -> Result<Self, FilesError> {
         let dir = keeper_paths::lexical_join(dir, "sha256")
             .map_err(|refusal| FilesError::Storage(format!("{refusal:?}")))?;
         std::fs::create_dir_all(&dir).map_err(|error| FilesError::storage("cache", &error))?;
         let cache = Self { dir };
         if cache.dir.join(ASIDE).is_dir() {
-            let recovered = cache.locked().and_then(|_lock| cache.recover().map(drop));
+            let recovered = cache
+                .try_locked()
+                .and_then(|lock| lock.map_or(Ok(()), |_lock| cache.recover()));
             if let Err(error) = recovered {
                 tracing::warn!(%error, "files: a dead fetch's set-aside bodies were not removed");
             }
@@ -112,26 +115,22 @@ impl Cache {
 
     /// Make room for `needed` more bytes of `content_id` under `ceiling`
     /// (119.6): the bodies used least recently go first, never one `in_use`
-    /// answers for (held open, unknown, or pinned), never `content_id`'s own
-    /// partial download and never another live fetch's. The whole set that
-    /// would go is weighed first and asked about again before anything is
-    /// moved: when what is still free to go no longer makes room, nothing
-    /// goes. `Err` with the bytes held when they and `needed` still pass the
-    /// ceiling.
+    /// answers for (held open, unknown, or pinned) and never `content_id`'s
+    /// own partial download. The whole set that would go is weighed first
+    /// and asked about again before anything is moved: when what is still
+    /// free to go no longer makes room, nothing goes. `Err` with the bytes
+    /// held when they and `needed` still pass the ceiling.
     ///
-    /// The weighing, the setting aside and [`Cache::settle`] each run under
-    /// the cache-wide lock (`.evicting/.lock`, a file lock every process and
-    /// thread opening this cache takes), and every fetch it admits is
-    /// registered in a directory of its own, `.evicting/<fetch>/`, whose
-    /// `.held` file that fetch keeps locked until it settles. A fetch's
-    /// reservation (`needed` less its partial download) counts as held for
-    /// every other fetch, so fetches running together stay under the
-    /// ceiling between them. What goes is only set aside, into the fetch's
-    /// own directory, until [`Cache::settle`] says whether the fetch
-    /// succeeded; no other fetch touches it. The staging allowance is
-    /// explicit: while fetches run, the disk holds at most the ceiling plus
-    /// the bodies they set aside (one fetch on a cache within its ceiling:
-    /// the ceiling plus its one transfer).
+    /// Capped fetches on one cache run one at a time: the admitted fetch
+    /// holds the cache-wide lock (`.evicting/.lock`, a file lock every
+    /// process and thread opening this cache takes) from this weighing
+    /// through its download until [`Cache::settle`] ends it, so what is
+    /// weighed is only what is on disk. What goes is only set aside, into
+    /// the fetch's own directory (`.evicting/<fetch>/`), until
+    /// [`Cache::settle`] says whether the fetch succeeded; a directory left
+    /// there by a fetch whose process died is removed by the next holder of
+    /// the lock. While a fetch runs, the disk holds at most the ceiling plus
+    /// its one transfer.
     pub(crate) fn make_room(
         &self,
         content_id: &str,
@@ -142,9 +141,9 @@ impl Cache {
         let hex = hex_of(content_id)
             .ok_or_else(|| FilesError::Row(format!("not a content id: {content_id}")))?
             .to_owned();
-        let _lock = self.locked()?;
-        let live = self.recover()?;
-        let (held, mut bodies) = self.tally(Some(&hex), &live)?;
+        let lock = self.locked()?;
+        self.recover()?;
+        let (held, mut bodies) = self.tally(Some(&hex))?;
         bodies.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
         let mut going = Vec::new();
         if held.saturating_add(needed) > ceiling {
@@ -173,7 +172,7 @@ impl Cache {
                 return Ok(Err(held));
             }
         }
-        let mut aside = self.register(hex, needed, ceiling)?;
+        let mut aside = self.register(lock, hex, ceiling)?;
         for (path, _) in going {
             let Some(name) = path.file_name() else {
                 continue;
@@ -183,7 +182,7 @@ impl Cache {
                 Ok(()) => aside.moved.push((path, to)),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => {
-                    let _ = self.finish(aside, false);
+                    let _ = self.settle(aside, false);
                     return Err(FilesError::storage("cache", &error));
                 }
             }
@@ -191,22 +190,16 @@ impl Cache {
         Ok(Ok(aside))
     }
 
-    /// End the fetch [`Cache::make_room`] admitted: `fetched`, the bodies
-    /// it set aside go for good. Else its partial download goes first (no
-    /// other live fetch continuing it), then each body comes back under its
-    /// key, the most recently used first, while the cache stays within its
-    /// ceiling; one that no longer fits goes. A body set aside that is not
-    /// there to come back is an error, never a silent restore.
+    /// End the fetch [`Cache::make_room`] admitted, then let the next
+    /// capped fetch in: `fetched`, the bodies it set aside go for good.
+    /// Else its partial download goes first, then each body comes back
+    /// under its key, the most recently used first, while the cache stays
+    /// within its ceiling; one that no longer fits goes. A body set aside
+    /// that is not there to come back is an error, never a silent restore.
     pub(crate) fn settle(&self, aside: Aside, fetched: bool) -> Result<(), FilesError> {
-        let _lock = self.locked()?;
-        self.finish(aside, fetched)
-    }
-
-    /// [`Cache::settle`] under the cache-wide lock its caller holds.
-    fn finish(&self, aside: Aside, fetched: bool) -> Result<(), FilesError> {
         let Aside {
+            lock,
             dir,
-            held,
             hex,
             ceiling,
             moved,
@@ -223,21 +216,14 @@ impl Cache {
                 }
             }
         } else {
-            let live: Vec<Live> = self
-                .recover()?
-                .into_iter()
-                .filter(|fetch| fetch.dir != dir)
-                .collect();
-            if !live.iter().any(|fetch| fetch.hex == hex) {
-                match std::fs::remove_file(self.dir.join(format!("{hex}.part"))) {
-                    Ok(()) => {}
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(error) => {
-                        failed.get_or_insert(FilesError::storage("cache", &error));
-                    }
+            match std::fs::remove_file(self.dir.join(format!("{hex}.part"))) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    failed.get_or_insert(FilesError::storage("cache", &error));
                 }
             }
-            let (mut counted, _) = self.tally(None, &live)?;
+            let (mut counted, _) = self.tally(None)?;
             for (key, set_aside) in moved.into_iter().rev() {
                 let len = match std::fs::metadata(&set_aside) {
                     Ok(meta) => meta.len(),
@@ -259,125 +245,89 @@ impl Cache {
                 }
             }
         }
-        drop(held);
         if let Err(error) = std::fs::remove_dir_all(&dir) {
             failed.get_or_insert(FilesError::storage("cache", &error));
         }
+        drop(lock);
         failed.map_or(Ok(()), Err)
     }
 
-    /// Where set-aside bodies and the fetches' registrations live.
+    /// Where set-aside bodies and the fetches' directories live.
     fn aside_root(&self) -> PathBuf {
         self.dir.join(ASIDE)
     }
 
-    /// The cache-wide lock, held until the returned file is dropped.
-    fn locked(&self) -> Result<File, FilesError> {
+    /// The cache-wide lock's file, opened afresh (a file lock belongs to
+    /// one open file, so every caller opens its own).
+    fn lock_file(&self) -> Result<File, FilesError> {
         let root = self.aside_root();
         std::fs::create_dir_all(&root).map_err(|error| FilesError::storage("cache", &error))?;
-        let file = File::options()
+        File::options()
             .create(true)
             .truncate(false)
             .write(true)
             .open(root.join(LOCK))
-            .map_err(|error| FilesError::storage("cache", &error))?;
+            .map_err(|error| FilesError::storage("cache", &error))
+    }
+
+    /// The cache-wide lock, held until the returned file is dropped.
+    fn locked(&self) -> Result<File, FilesError> {
+        let file = self.lock_file()?;
         file.lock()
             .map_err(|error| FilesError::storage("cache", &error))?;
         Ok(file)
     }
 
-    /// Register a fetch of `hex` (`needed` bytes) in a directory of its
-    /// own, its `.held` file locked for as long as the fetch lives. Under
-    /// the cache-wide lock.
-    fn register(&self, hex: String, needed: u64, ceiling: u64) -> Result<Aside, FilesError> {
-        let storage = |error: std::io::Error| FilesError::storage("cache", &error);
-        let dir = self.aside_root().join(ulid::Ulid::new().to_string());
-        std::fs::create_dir(&dir).map_err(storage)?;
-        let registered = File::create_new(dir.join(HELD)).and_then(|mut held| {
-            held.lock()?;
-            held.write_all(format!("{hex} {needed}").as_bytes())?;
-            held.sync_all()?;
-            Ok(held)
-        });
-        match registered {
-            Ok(held) => Ok(Aside {
-                dir,
-                held,
-                hex,
-                ceiling,
-                moved: Vec::new(),
-            }),
-            Err(error) => {
-                let _ = std::fs::remove_dir_all(&dir);
-                Err(storage(error))
-            }
+    /// The cache-wide lock when no capped fetch holds it now.
+    fn try_locked(&self) -> Result<Option<File>, FilesError> {
+        let file = self.lock_file()?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(file)),
+            Err(TryLockError::WouldBlock) => Ok(None),
+            Err(TryLockError::Error(error)) => Err(FilesError::storage("cache", &error)),
         }
     }
 
-    /// The fetches still running (their `.held` is locked), after removing
-    /// every registration whose fetch ended without settling (its process
-    /// died): what such a fetch set aside was chosen to go, so it goes.
-    /// Under the cache-wide lock.
-    fn recover(&self) -> Result<Vec<Live>, FilesError> {
+    /// A directory of its own for the fetch of `hex` admitted under `lock`.
+    fn register(&self, lock: File, hex: String, ceiling: u64) -> Result<Aside, FilesError> {
+        let dir = self.aside_root().join(ulid::Ulid::new().to_string());
+        std::fs::create_dir(&dir).map_err(|error| FilesError::storage("cache", &error))?;
+        Ok(Aside {
+            lock,
+            dir,
+            hex,
+            ceiling,
+            moved: Vec::new(),
+        })
+    }
+
+    /// Remove every fetch directory: under the cache-wide lock no fetch
+    /// runs, so one left there is a fetch that ended without settling (its
+    /// process died), and what it set aside was chosen to go.
+    fn recover(&self) -> Result<(), FilesError> {
         let storage = |error: std::io::Error| FilesError::storage("cache", &error);
-        let mut live = Vec::new();
         let listing = match std::fs::read_dir(self.aside_root()) {
             Ok(listing) => listing,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(live),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(error) => return Err(storage(error)),
         };
         for item in listing {
             let item = item.map_err(storage)?;
-            if !item.file_type().map_err(storage)?.is_dir() {
-                continue;
+            if item.file_type().map_err(storage)?.is_dir() {
+                std::fs::remove_dir_all(item.path()).map_err(storage)?;
             }
-            let dir = item.path();
-            let running = match File::open(dir.join(HELD)) {
-                Ok(held) => match held.try_lock() {
-                    Ok(()) => false,
-                    Err(TryLockError::WouldBlock) => true,
-                    Err(TryLockError::Error(error)) => return Err(storage(error)),
-                },
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-                Err(error) => return Err(storage(error)),
-            };
-            if !running {
-                std::fs::remove_dir_all(&dir).map_err(storage)?;
-                continue;
-            }
-            let record = std::fs::read_to_string(dir.join(HELD)).map_err(storage)?;
-            let parsed = record
-                .split_once(' ')
-                .and_then(|(hex, needed)| Some((hex.to_owned(), needed.parse().ok()?)));
-            let Some((hex, needed)) = parsed else {
-                return Err(FilesError::Storage(format!(
-                    "a running fetch's record is unreadable: {}",
-                    dir.display()
-                )));
-            };
-            live.push(Live { dir, hex, needed });
         }
-        Ok(live)
+        Ok(())
     }
 
     /// The bytes the cache holds for the ceiling — every file under its
-    /// keys (partial downloads included) and what each live fetch still
-    /// has to receive — and the bodies that may go to make room (none of a
-    /// live fetch's partial download). `own`: the hex whose partial
-    /// download is the caller's own, inside its `needed`.
-    fn tally(&self, own: Option<&str>, live: &[Live]) -> Result<(u64, Vec<Body>), FilesError> {
+    /// keys, partial downloads included — and the bodies that may go to
+    /// make room. `own`: the hex whose partial download is the caller's
+    /// own, inside its `needed` and never let go.
+    fn tally(&self, own: Option<&str>) -> Result<(u64, Vec<Body>), FilesError> {
         let storage = |error: std::io::Error| FilesError::storage("cache", &error);
         let own_part = own.map(|hex| format!("{hex}.part"));
-        let live_parts: Vec<String> = live
-            .iter()
-            .map(|fetch| format!("{}.part", fetch.hex))
-            .collect();
         let mut held = 0_u64;
-        for fetch in live {
-            let part = std::fs::metadata(self.dir.join(format!("{}.part", fetch.hex)))
-                .map_or(0, |meta| meta.len());
-            held = held.saturating_add(fetch.needed.saturating_sub(part));
-        }
         let mut bodies = Vec::new();
         for item in std::fs::read_dir(&self.dir).map_err(storage)? {
             let item = item.map_err(storage)?;
@@ -385,17 +335,10 @@ impl Cache {
             if !meta.is_file() {
                 continue;
             }
-            let name = item.file_name();
-            let name = name.to_string_lossy();
-            if own_part.as_deref() == Some(name.as_ref()) {
-                // Never let go, and inside `needed`: the download continues
-                // from it to the whole body.
+            if own_part.as_deref() == Some(item.file_name().to_string_lossy().as_ref()) {
                 continue;
             }
             held = held.saturating_add(meta.len());
-            if live_parts.iter().any(|part| part == name.as_ref()) {
-                continue;
-            }
             let used = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
             bodies.push((used, item.path(), meta.len()));
         }
@@ -406,34 +349,23 @@ impl Cache {
 /// A body that may go: when it was last used, where, how long.
 type Body = (std::time::SystemTime, PathBuf, u64);
 
-/// Where [`Cache::make_room`] registers fetches and sets bodies aside,
-/// inside the cache's directory (one file system, so a move is a rename):
-/// no key names it.
+/// Where [`Cache::make_room`] keeps the cache-wide lock and each fetch's
+/// set-aside bodies, inside the cache's directory (one file system, so a
+/// move is a rename): no key names it.
 const ASIDE: &str = ".evicting";
 
 /// The cache-wide lock's file, in [`ASIDE`].
 const LOCK: &str = ".lock";
 
-/// A fetch's registration in its own directory: `<hex> <needed>`, locked
-/// while the fetch lives.
-const HELD: &str = ".held";
-
-/// A fetch another thread or process is running.
-#[derive(Debug)]
-struct Live {
-    dir: PathBuf,
-    hex: String,
-    needed: u64,
-}
-
-/// One fetch [`Cache::make_room`] admitted: its registration (locked
-/// while this lives) and the bodies it set aside, each with the key it came
-/// from; [`Cache::settle`] ends it.
+/// One fetch [`Cache::make_room`] admitted: the cache-wide lock (held
+/// while this lives, so no other capped fetch runs), its directory and the
+/// bodies it set aside, each with the key it came from; [`Cache::settle`]
+/// ends it.
 #[derive(Debug)]
 #[must_use]
 pub(crate) struct Aside {
+    lock: File,
     dir: PathBuf,
-    held: File,
     hex: String,
     ceiling: u64,
     moved: Vec<(PathBuf, PathBuf)>,
@@ -482,54 +414,140 @@ mod tests {
             .expect("room")
     }
 
-    /// 119.6 re-review 3 H1: a second fetch on the same cache (another
-    /// handle, as another process opens it) neither removes nor counts as
-    /// its own what a running fetch set aside, and that fetch's refusal
-    /// puts its body back.
-    #[test]
-    fn s1196_h1_a_second_fetch_leaves_a_running_fetchs_rollback_alone() {
-        let dir = tempfile::tempdir().expect("dir");
-        let a = Cache::open(dir.path()).expect("cache a");
-        let old = vec![1_u8; 100];
-        let old_id = cached(&a, &old);
-        let aside_a = admitted(&a, &id_of(b"new body of a"), 150, 200);
-        assert!(!a.path(&old_id).expect("key").exists(), "nothing set aside");
+    /// Mark `path` as last used at `secs` past the epoch.
+    fn used_at(path: &Path, secs: u64) {
+        File::options()
+            .append(true)
+            .open(path)
+            .expect("open")
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs))
+            .expect("mtime");
+    }
 
-        let b = Cache::open(dir.path()).expect("cache b");
-        // A's reservation (150) counts: 60 more do not fit, and nothing of
-        // A's goes to make room for them.
-        assert_eq!(
-            b.make_room(&id_of(b"b"), 60, 200, &nothing_in_use)
-                .expect("make room")
-                .err(),
-            Some(150)
-        );
-        let aside_b = admitted(&b, &id_of(b"b"), 50, 200);
-        b.settle(aside_b, false).expect("b settles");
+    /// `make_room` then `settle` (refused when `refuse`) on another handle
+    /// of `dir`'s cache, as another process runs them, on its own thread;
+    /// its answer (the bytes held, when no room) comes back on the returned
+    /// channel only once it has run.
+    fn other_fetch(
+        dir: &Path,
+        id: String,
+        needed: u64,
+        in_use: PathBuf,
+        refuse: bool,
+    ) -> std::sync::mpsc::Receiver<Result<(), u64>> {
+        let other = Cache::open(dir).expect("another handle opens while a fetch runs");
+        let (done, answer) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let admitted = other
+                .make_room(&id, needed, 200, &|path: &Path| path == in_use)
+                .expect("make room");
+            let answered = match admitted {
+                Ok(aside) => {
+                    other.settle(aside, !refuse).expect("settle");
+                    Ok(())
+                }
+                Err(held) => Err(held),
+            };
+            let _ = done.send(answered);
+        });
+        answer
+    }
 
-        a.settle(aside_a, false).expect("a puts its body back");
+    /// It has not run yet: it waits for the running fetch.
+    fn waits(answer: &std::sync::mpsc::Receiver<Result<(), u64>>) {
         assert_eq!(
-            std::fs::read(a.path(&old_id).expect("key")).expect("old"),
-            old
+            answer.recv_timeout(std::time::Duration::from_millis(400)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout),
+            "a second capped fetch ran while the first was downloading"
         );
     }
 
+    fn answered(answer: &std::sync::mpsc::Receiver<Result<(), u64>>) -> Result<(), u64> {
+        answer
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .expect("the second fetch ran once the first settled")
+    }
+
+    /// 119.6 re-review 4 I1: a second capped fetch waits until the first
+    /// has downloaded and settled, so a download that starts over (HTTP 200
+    /// to a resume truncates its partial) between two of its looks cannot
+    /// admit both. The cache never holds more than the ceiling plus the one
+    /// running transfer, and ends within the ceiling.
+    #[test]
+    fn s1196_i1_a_second_capped_fetch_waits_for_the_first() {
+        let dir = tempfile::tempdir().expect("dir");
+        let a = Cache::open(dir.path()).expect("cache a");
+        let a_body = vec![1_u8; 150];
+        let a_id = id_of(&a_body);
+        let a_key = a.path(&a_id).expect("key");
+        let aside_a = admitted(&a, &a_id, 150, 200);
+        let a_part = a.dir.join(format!("{}.part", aside_a.hex));
+        std::fs::write(&a_part, [1_u8; 125]).expect("partial");
+
+        let b = other_fetch(dir.path(), id_of(b"b"), 60, a_key.clone(), false);
+        waits(&b);
+        // A's resume is answered with the whole body: its partial starts
+        // over, then the body lands under its key.
+        std::fs::write(&a_part, []).expect("restart");
+        waits(&b);
+        assert!(on_disk(&a.dir) <= 200 + 150);
+        std::fs::write(&a_part, &a_body).expect("whole body");
+        std::fs::rename(&a_part, &a_key).expect("publish");
+        assert!(on_disk(&a.dir) <= 200);
+        a.settle(aside_a, true).expect("a fetched");
+
+        // A's body is open: 150 + 60 do not fit and nothing goes.
+        assert_eq!(answered(&b), Err(150));
+        assert_eq!(std::fs::read(&a_key).expect("a"), a_body);
+        assert!(on_disk(&a.dir) <= 200, "{}", on_disk(&a.dir));
+    }
+
+    /// 119.6 re-review 4 I2: a fetch whose body has landed but which has
+    /// not settled yet is counted once — by its body, after it settles —
+    /// so a refused fetch after it puts back the old body that still fits.
+    #[test]
+    fn s1196_i2_a_refusal_restores_what_fits() {
+        let dir = tempfile::tempdir().expect("dir");
+        let a = Cache::open(dir.path()).expect("cache a");
+        let old = vec![2_u8; 40];
+        let old_id = cached(&a, &old);
+        let old_key = a.path(&old_id).expect("key");
+        used_at(&old_key, 1_000);
+        let a_body = vec![3_u8; 150];
+        let a_id = id_of(&a_body);
+        let aside_a = admitted(&a, &a_id, 150, 200);
+        assert!(aside_a.moved.is_empty(), "190 fit: nothing set aside");
+        std::fs::write(a.path(&a_id).expect("key"), &a_body).expect("published");
+
+        // B (50 more) waits while A is published but not settled, then
+        // sets the old body aside and is refused.
+        let b = other_fetch(dir.path(), id_of(b"b"), 50, PathBuf::new(), true);
+        waits(&b);
+        a.settle(aside_a, true).expect("a fetched");
+        assert_eq!(answered(&b), Ok(()));
+
+        assert_eq!(std::fs::read(&old_key).expect("old body restored"), old);
+        assert_eq!(on_disk(&a.dir), 190);
+    }
+
     /// 119.6 re-review 3 H1: what a fetch whose process died set aside is
-    /// removed when the cache is opened; a running fetch's is not.
+    /// removed when the cache is opened; opening while a fetch runs removes
+    /// nothing of it and does not wait for it.
     #[test]
     fn s1196_h1_opening_the_cache_recovers_only_dead_fetches() {
         let dir = tempfile::tempdir().expect("dir");
         let cache = Cache::open(dir.path()).expect("cache");
         let kept = cached(&cache, &[2_u8; 100]);
-        let running = admitted(&cache, &id_of(b"running"), 150, 200);
         let dead = cache.aside_root().join("01DEADFETCH");
-        std::fs::create_dir(&dead).expect("dead");
-        std::fs::write(dead.join(HELD), "00 10").expect("held");
+        std::fs::create_dir_all(&dead).expect("dead");
         std::fs::write(dead.join("leftover"), [3_u8; 40]).expect("leftover");
-
         let _again = Cache::open(dir.path()).expect("reopen");
         assert!(!dead.exists(), "a dead fetch's leftovers stayed");
-        assert!(running.dir.exists(), "a running fetch was collected");
+
+        let running = admitted(&cache, &id_of(b"running"), 150, 200);
+        let moved = running.moved.first().expect("set aside").1.clone();
+        let _during = Cache::open(dir.path()).expect("reopen while running");
+        assert!(moved.exists(), "a running fetch was collected");
         cache.settle(running, false).expect("settle");
         assert!(cache.path(&kept).expect("key").exists());
     }
@@ -549,7 +567,7 @@ mod tests {
 
     /// 119.6 re-review 3 H2: a refused fetch's partial download goes
     /// before the bodies come back, so the cache ends within its ceiling;
-    /// the running fetch's disk is the ceiling plus what it set aside.
+    /// the running fetch's disk is the ceiling plus its one transfer.
     #[test]
     fn s1196_h2_a_refused_fetch_leaves_the_cache_within_its_ceiling() {
         let dir = tempfile::tempdir().expect("dir");
@@ -572,19 +590,15 @@ mod tests {
     }
 
     /// 119.6 re-review 3 H2: a body that no longer fits when a refused
-    /// fetch ends (another fetch filled the room meanwhile) goes rather
-    /// than pushing the cache past its ceiling.
+    /// fetch ends (a fetch with no ceiling filled the room meanwhile) goes
+    /// rather than pushing the cache past its ceiling.
     #[test]
     fn s1196_h2_a_rollback_that_no_longer_fits_goes() {
         let dir = tempfile::tempdir().expect("dir");
         let cache = Cache::open(dir.path()).expect("cache");
         let old_id = cached(&cache, &[7_u8; 180]);
         let aside_a = admitted(&cache, &id_of(b"a"), 150, 200);
-        let other = Cache::open(dir.path()).expect("other");
-        let b_body = [8_u8; 50];
-        let aside_b = admitted(&other, &id_of(&b_body), 50, 200);
-        cached(&other, &b_body);
-        other.settle(aside_b, true).expect("b fetched");
+        cached(&cache, &[8_u8; 50]);
 
         cache.settle(aside_a, false).expect("settle");
         assert!(!cache.path(&old_id).expect("key").exists());

@@ -3787,14 +3787,13 @@ keeper-cli files --state <dir> --url <hq> --database <domain> --actor <id> --cli
   program may hold or one whose entry is pinned, asked again for the whole set before any goes, and when what is
   left would not make room nothing goes — and the body is downloaded under that same grant; a download that fails
   (a renewal refused included) drops its partial download and puts the bodies set aside back as far as the
-  ceiling allows (one that no longer fits goes; one missing is an error, never a silent restore). Fetches on one
-  cache, from any thread or process, weigh, set aside and settle under one file lock (`sha256/.evicting/.lock`);
-  each sets aside into its own `.evicting/<fetch>/`, whose `.held` it keeps locked while it runs, and its
-  reservation counts against the ceiling for every other fetch. What a dead process left there is removed when
-  the cache opens. While fetches run, the disk holds at most the ceiling plus what they set aside (one fetch on
-  a cache within its ceiling: the ceiling plus its one transfer). A body that cannot fit is refused with the
-  space sentence. A labelled entry answers `left_out` (exit 2), cached or empty bodies included. Every cached
-  body keeper
+  ceiling allows (one that no longer fits goes; one missing is an error, never a silent restore). Capped fetches
+  on one cache, from any thread or process, run one at a time: each holds one file lock
+  (`sha256/.evicting/.lock`) from weighing through its download until it settles, so the weighing counts only
+  what is on disk. Each sets aside into its own `.evicting/<fetch>/`; what a dead process left there is removed
+  by the next holder of the lock (and when the cache opens while no fetch runs). While a fetch runs, the disk
+  holds at most the ceiling plus its one transfer. A body that cannot fit is refused with the space sentence. A
+  labelled entry answers `left_out` (exit 2), cached or empty bodies included. Every cached body keeper
   hands out — `get`, a revision's bytes, a proposal's body, an approval's body, and a body the app's viewer reads
   through `keeper-hq-file://` — is first asked of the server for that reference's grant (no byte read): any refusal
   refuses it, and only a server that cannot be reached leaves the cache to answer; a reader with no transfer to

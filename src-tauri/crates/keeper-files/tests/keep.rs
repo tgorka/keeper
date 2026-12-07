@@ -449,13 +449,14 @@ fn on_disk(dir: &Path) -> u64 {
         .sum()
 }
 
-/// 119.6 re-review 3 H1/H2: two capped fetches overlap on real threads
-/// over one cache. Fetch A sets the first body aside and stops after a
-/// partial download; fetch B runs to the end meanwhile; then A's URL
-/// expires and its renewal is refused. B never touched A's rollback: the
-/// first body comes back, A's partial download goes, and the cache ends
-/// within its ceiling, on disk; it reopens warm, and a later replacement
-/// also ends within the ceiling with nothing left set aside.
+/// 119.6 re-review 3 H1/H2 and re-review 4 I1: two capped fetches on real
+/// threads over one cache run one at a time. Fetch A sets the first body
+/// aside and stops after a partial download; fetch B, started meanwhile,
+/// waits; A's URL expires and its renewal is refused. A's rollback is
+/// whole: the first body comes back and A's partial download goes. Only
+/// then does B run, and the cache ends within its ceiling, on disk; it
+/// reopens warm, and a later replacement also ends within the ceiling with
+/// nothing left set aside.
 #[test]
 fn s1196_h1_h2_overlapping_capped_fetches_keep_the_rollback_and_the_ceiling() {
     const CEILING: u64 = 200_000;
@@ -466,6 +467,7 @@ fn s1196_h1_h2_overlapping_capped_fetches_keep_the_rollback_and_the_ceiling() {
     let big_id = world.file("big.bin", &big_body);
     world.file("small.bin", &pattern(40_000, 53));
     let dev = device(&world, "tool", "tool.1", Role::Reviewer);
+    let big_entry = id_of(&world, "big.bin");
     let a = capped(&world, &dev, CEILING, OpenFileState::Closed);
     let b = capped(&world, &dev, CEILING, OpenFileState::Closed);
     let first = a.get(&at("first.bin"), &mut |_| {}).expect("first");
@@ -478,6 +480,7 @@ fn s1196_h1_h2_overlapping_capped_fetches_keep_the_rollback_and_the_ceiling() {
     world.store.cut_next(125_000);
     let (started, wait_started) = std::sync::mpsc::channel();
     let (go, wait_go) = std::sync::mpsc::channel::<()>();
+    let (small_done, wait_small) = std::sync::mpsc::channel();
     let refused = std::thread::scope(|scope| {
         let fetch_a = scope.spawn(move || {
             let mut once = Some((started, wait_go));
@@ -493,12 +496,19 @@ fn s1196_h1_h2_overlapping_capped_fetches_keep_the_rollback_and_the_ceiling() {
         wait_started
             .recv_timeout(Duration::from_secs(60))
             .expect("fetch A received bytes");
-        let small = b
-            .get(&at("small.bin"), &mut |_| {})
-            .expect("fetch B runs while A is in flight");
-        assert!(small.fetched);
+        let b = &b;
+        scope.spawn(move || {
+            let _ = small_done.send(b.get(&at("small.bin"), &mut |_| {}));
+        });
+        assert!(
+            matches!(
+                wait_small.recv_timeout(Duration::from_millis(500)),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            ),
+            "fetch B ran while A was downloading"
+        );
         world.store.expire_urls();
-        world.store.refuse_grant("*", 403, "files.forbidden");
+        world.store.refuse_grant(&big_entry, 403, "files.forbidden");
         go.send(()).expect("go");
         fetch_a.join().expect("fetch A")
     });
@@ -506,8 +516,13 @@ fn s1196_h1_h2_overlapping_capped_fetches_keep_the_rollback_and_the_ceiling() {
         Err(FilesError::Replica(_)) => {}
         other => panic!("expected the refused renewal, got {other:?}"),
     }
+    let small = wait_small
+        .recv_timeout(Duration::from_secs(60))
+        .expect("fetch B ran after A")
+        .expect("fetch B");
+    assert!(small.fetched);
     assert_eq!(
-        fs::read(&first.file).expect("another fetch destroyed A's rollback"),
+        fs::read(&first.file).expect("A's rollback was destroyed"),
         first_body
     );
     assert!(!big_part.exists(), "the refused partial download stayed");
