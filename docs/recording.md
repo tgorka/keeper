@@ -300,6 +300,10 @@ Plainly, what triggers a rebuild and what each change does to the index:
   not: a paused folder's recordings stay listed as they were, waiting for it.
 - On a machine without `git` there is no repository to ask, so every session
   in a synced folder reads `local` — which is exactly what is true there.
+- On tgdrive and neuradrive (D-<n>, story 120.4) there is no repository: a segment's durability is
+  what the drive's manifest says — `pushed` when the drive's live entry at its path holds its
+  bytes, `committed` while a change naming those bytes waits to be sent, else `local`
+  (`keeper-files`' `path_durability`), with or without `git` on the machine.
 - A rebuild waits for a recording in progress. A change made while a session
   records — or the daily pass, or **Reconcile now** (the pane says it is
   waiting) — is remembered and the rebuild runs the moment the session ends; a

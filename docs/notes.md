@@ -20,6 +20,11 @@ Everything else in the feature follows from that: notes sync because the folder 
 have history because the folder is a git repository, and keeper knows who changed a note
 because the sync engine already stamps every commit with its origin.
 
+> **On tgdrive and neuradrive (D-<n>, story 120.4)** the vault is a pinned folder of a `keeper-files`
+> drive, not a git repository: there is no commit and no push (*A vault on a `keeper-files` drive*
+> below), and a note's history and who changed it are the manifest's events (`files.history`). The
+> sentence above describes vaults in folders still synced through git, until story 121.4.
+
 ## On disk
 
 ```text
