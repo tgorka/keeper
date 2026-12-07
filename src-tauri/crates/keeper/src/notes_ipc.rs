@@ -3857,46 +3857,31 @@ fn create_note(
         .unwrap_or_default()
         .trim_matches('/')
         .to_owned();
-    let filename = naming::note_filename(&title, &today(), &notes_vault::siblings(vault, &dest));
+    // A create must never overwrite, and the uniqueness of `filename` rests on
+    // the folder's listing. A folder keeper cannot list (unreadable, or behind
+    // a link out of the vault, dangling or looping) is refused here rather than
+    // read as empty: keeper would not know what else is in there, and a blank
+    // note is the cheapest thing in the app to ask for again. The listing is
+    // read from the folder opened from the vault's root descriptor (`vault_fs`,
+    // a link followed only inside the vault), never by its path; the
+    // no-replace install below is the refusal for a race.
+    let taken = notes_vault::taken_names(vault, &dest).map_err(|_| IpcError {
+        // `NotesInvalid`, the code every other notes refusal uses — there is no
+        // `InvalidInput` in `IpcErrorCode` (DW-170).
+        code: IpcErrorCode::NotesInvalid,
+        message: format!(
+            "keeper won't create this note: keeper couldn't read the folder {dest} to pick a \
+             free name. Nothing has been changed."
+        ),
+        account_id: None,
+        retriable: false,
+    })?;
+    let filename = naming::note_filename(&title, &today(), &taken);
     let rel = if dest.is_empty() {
         filename
     } else {
         format!("{dest}/{filename}")
     };
-
-    // A create must never overwrite. The uniqueness of `filename` rests on
-    // `siblings`, which reports a directory it CANNOT READ as an empty one
-    // (`read_dir(...).unwrap_or_default()`) — so a folder keeper cannot list
-    // yields a name keeper believes is free, and `write_note`'s `atomic_write`
-    // would then replace a note that is already there, in a vault whose next
-    // commit carries the replacement to every machine.
-    //
-    // Unreachable before Story 44.6: every caller passed `dest: None`, so the
-    // only directory ever listed was the vault root, and a root keeper cannot
-    // read is a vault that is already gone. The space seed is the first thing
-    // in this app to choose a subdirectory, which is what makes the backstop
-    // worth its four lines now and not before.
-    //
-    // Refusing rather than picking another name: keeper cannot list the folder
-    // it is writing into, so it does not know what else is in there either, and
-    // a blank note is the cheapest thing in the app to ask for again.
-    if notes_vault::contained(vault, &rel)
-        .map_err(notes_error)?
-        .exists()
-    {
-        // `NotesInvalid`, the code every other notes refusal uses — there is no
-        // `InvalidInput` in `IpcErrorCode`, which the compiler on this host
-        // would have said and could not (DW-170).
-        return Err(IpcError {
-            code: IpcErrorCode::NotesInvalid,
-            message: format!(
-                "keeper won't create this note: {rel} is already there and keeper couldn't read \
-                 its folder to pick a free name. Nothing has been changed."
-            ),
-            account_id: None,
-            retriable: false,
-        });
-    }
 
     let mut pairs = vec![
         ("id".to_owned(), FieldValue::Str(id.clone())),
@@ -3955,7 +3940,9 @@ fn create_note(
         pairs.push(("keeper".to_owned(), FieldValue::Map(reserved)));
     }
     let front = Frontmatter::serialise_new(&pairs);
-    notes_vault::write_note(vault, &rel, &format!("{front}\n{body}")).map_err(notes_error)?;
+    // Never over another note, however close a concurrent create came: the
+    // existence check above is advice, this install is the refusal.
+    notes_vault::write_new_note(vault, &rel, &format!("{front}\n{body}")).map_err(notes_error)?;
     // Only now that the note exists: the caret hint is for whoever opens it, and a
     // hint for a note that was never written would sit there forever. `+ 1` is the
     // blank line between the block and the body, which is the body's first byte.
@@ -4035,7 +4022,13 @@ fn template_source(
     } else {
         format!("{}/{named}", templates::TEMPLATES_DIR)
     };
-    match notes_vault::read_note(vault, &rel) {
+    // Read only where the template lands inside the vault: a link on the way
+    // out of it is no template (AD-65).
+    let read = notes_vault::contained(vault, &rel).and_then(|_| {
+        keeper_core_adapter::vault_fs::read_inside(&vault.root, &rel)
+            .map_err(|error| notes_vault::vault_fs_error(&rel, error))
+    });
+    match read {
         Ok(source) => TemplateChoice::Found { rel, source },
         Err(error) => {
             // `info!`, not `debug!`: nothing sets `RUST_LOG` in the packaged app,

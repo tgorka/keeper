@@ -2455,6 +2455,34 @@ pub fn write_note(vault: &Vault, rel: &str, text: &str) -> Result<(), NotesError
     Ok(())
 }
 
+/// [`write_note`] for a note that must be new: refused, nothing replaced,
+/// when anything is at `rel` already, however close the race; and written
+/// only where `rel` lands inside the vault once every link on the way is
+/// followed (keeper-core-adapter's `vault_fs`, over keeper-paths' landing).
+pub fn write_new_note(vault: &Vault, rel: &str, text: &str) -> Result<(), NotesError> {
+    contained(vault, rel)?;
+    {
+        let _held = file_write(&vault.id, rel);
+        keeper_core_adapter::vault_fs::create_new(&vault.root, rel, text.as_bytes())
+            .map_err(|error| vault_fs_error(rel, error))?;
+    }
+    touch(&vault.id, vec![rel.to_owned()]);
+    mark_dirty(&vault.id);
+    Ok(())
+}
+
+/// A `vault_fs` refusal as the notes view's error.
+pub(crate) fn vault_fs_error(
+    rel: &str,
+    error: keeper_core_adapter::notes::VaultError,
+) -> NotesError {
+    use keeper_core_adapter::notes::VaultError;
+    match error {
+        VaultError::NotFound => NotesError::NotFound(rel.to_owned()),
+        VaultError::Unavailable(detail) | VaultError::Refused(detail) => NotesError::Name(detail),
+    }
+}
+
 /// [`write_note`], only over `expected`: `Ok(false)`, nothing written, when
 /// the note on the disk is no longer exactly that text. The check and the
 /// write are one step to every other write keeper makes through
@@ -2628,23 +2656,17 @@ fn write_atomic(path: &Path, bytes: &[u8], durability: Durability) -> std::io::R
 /// Never an `unlink`. The bytes stay recoverable locally *and* from history, and
 /// the removal is what the next cadence tick stages — so the commit that deletes
 /// the note is preceded by one that still holds it.
+///
+/// The note is moved as the entry it is, through its parent as it lands
+/// inside the vault, into the vault's own `.keeper/trash` (no link on the
+/// way), replacing nothing (keeper-core-adapter's `vault_fs`).
 pub fn trash_note(vault: &Vault, rel: &str) -> Result<PathBuf, NotesError> {
-    let path = contained(vault, rel)?;
-    let grave = vault
-        .keeper_dir()
-        .join("trash")
-        .join(crate::sync_ipc::new_ulid())
-        .join(rel);
-    if let Some(parent) = grave.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|error| NotesError::Name(format!("trash {rel}: {error}")))?;
-    }
-    let moved = std::fs::rename(&path, &grave).or_else(|_| {
-        // `.keeper/` is inside the vault, so a cross-device rename is unusual —
-        // but copy-then-remove keeps the promise either way.
-        std::fs::copy(&path, &grave).and_then(|_| std::fs::remove_file(&path))
-    });
-    moved.map_err(|error| NotesError::Name(format!("trash {rel}: {error}")))?;
+    contained(vault, rel)?;
+    let grave =
+        keeper_core_adapter::vault_fs::trash(&vault.root, rel, &crate::sync_ipc::new_ulid())
+            .map_err(|error| {
+                NotesError::Name(format!("trash {rel}: {}", vault_fs_error(rel, error)))
+            })?;
     touch(&vault.id, vec![rel.to_owned()]);
     mark_dirty(&vault.id);
     Ok(grave)
@@ -2658,22 +2680,26 @@ pub fn trash_note(vault: &Vault, rel: &str) -> Result<PathBuf, NotesError> {
 ///
 /// Refuses to overwrite an existing note. The caller resolves a free name first
 /// (`naming::note_filename` over the sibling set), so a collision here means two
-/// renames raced, and silently clobbering the loser would lose a note.
+/// renames raced, and silently clobbering the loser would lose a note: the move
+/// is the kernel's no-replace rename, so the refusal is atomic. Both ends are
+/// where they land inside the vault (keeper-core-adapter's `vault_fs`).
 pub fn rename_note(vault: &Vault, from_rel: &str, to_rel: &str) -> Result<(), NotesError> {
     let from = contained(vault, from_rel)?;
     let to = contained(vault, to_rel)?;
     if from == to {
         return Ok(());
     }
-    if to.exists() {
-        return Err(NotesError::Name(format!("{to_rel} already exists")));
-    }
-    if let Some(parent) = to.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|error| NotesError::Name(format!("{to_rel}: {error}")))?;
-    }
-    std::fs::rename(&from, &to)
-        .map_err(|error| NotesError::Name(format!("{from_rel} -> {to_rel}: {error}")))?;
+    keeper_core_adapter::vault_fs::move_no_replace(&vault.root, from_rel, to_rel).map_err(
+        |error| match error {
+            error if keeper_core_adapter::vault_fs::is_already_there(&error) => {
+                NotesError::Name(format!("{to_rel} already exists"))
+            }
+            other => NotesError::Name(format!(
+                "{from_rel} -> {to_rel}: {}",
+                vault_fs_error(from_rel, other)
+            )),
+        },
+    )?;
     touch(&vault.id, vec![from_rel.to_owned(), to_rel.to_owned()]);
     mark_dirty(&vault.id);
     Ok(())
@@ -2806,21 +2832,20 @@ pub fn asset_url(vault_id: &str, rel: &str) -> String {
 }
 
 /// The sibling file names of a vault-relative directory, for the collision
-/// counter `naming::note_filename` applies.
+/// counter `naming::note_filename` applies; none when the folder cannot be
+/// listed (see [`taken_names`] where that must refuse).
 pub fn siblings(vault: &Vault, rel_dir: &str) -> Vec<String> {
-    let dir = if rel_dir.is_empty() {
-        vault.root.clone()
-    } else {
-        vault.root.join(rel_dir)
-    };
-    std::fs::read_dir(dir)
-        .map(|entries| {
-            entries
-                .filter_map(Result::ok)
-                .map(|entry| entry.file_name().to_string_lossy().into_owned())
-                .collect()
-        })
-        .unwrap_or_default()
+    taken_names(vault, rel_dir).unwrap_or_default()
+}
+
+/// The names in the vault-relative folder `rel_dir`, read from the folder as
+/// it is opened from the vault's root descriptor, a link followed only inside
+/// the vault (keeper-core-adapter's `vault_fs`): a folder that is not there
+/// yet has none; one behind a link keeper does not follow, or one keeper
+/// cannot read, is an error.
+pub fn taken_names(vault: &Vault, rel_dir: &str) -> Result<Vec<String>, NotesError> {
+    keeper_core_adapter::vault_fs::siblings(&vault.root, rel_dir)
+        .map_err(|error| vault_fs_error(rel_dir, error))
 }
 
 /// Today's journal path for a vault, from its configured template.

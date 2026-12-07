@@ -223,6 +223,77 @@ async fn rung_b_verbs_are_offered_and_answer_over_the_socket() {
     server.stop().await;
 }
 
+/// Socket rungs C and D: the new `notes` verbs and the `sync` module are
+/// offered by the thin client and answer over the socket; writes are refused
+/// while the wire refuses changes, and unticked vaults answer `NOT_FOUND`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rung_c_and_d_verbs_are_offered_and_answer_over_the_socket() {
+    let world = world().await;
+    let notes = tempfile::tempdir().expect("tempdir");
+    let host = TestHost::new(&[TGDRIVE]);
+    host.tick(&["main"]);
+    let dir = state_dir();
+    let state = dir.path();
+    let server = listen(state, &world, vaults(notes.path()), Arc::clone(&host));
+
+    let (code, _, help) = cli(state, &["--help"]).await;
+    assert_eq!(code, Some(0), "{help}");
+    assert!(
+        help.lines().any(|l| l.trim_start().starts_with("sync")),
+        "sync not offered: {help}"
+    );
+
+    let (code, vaults_ans, raw) = cli(state, &["notes", "vaults"]).await;
+    assert_eq!(code, Some(0), "{raw}");
+    assert_eq!(vaults_ans["vaults"][0]["id"], "main", "{raw}");
+    assert_eq!(
+        vaults_ans["vaults"].as_array().expect("vaults").len(),
+        1,
+        "{raw}"
+    );
+
+    let (code, list, raw) = cli(state, &["notes", "list", "--vault", "main"]).await;
+    assert_eq!(code, Some(0), "{raw}");
+    assert_eq!(list["total"], 2, "{raw}");
+    assert!(
+        list["rows"]
+            .as_array()
+            .expect("rows")
+            .iter()
+            .any(|row| row["note"] == "alpha"),
+        "alpha missing from list: {raw}"
+    );
+
+    let (code, tags, raw) = cli(state, &["notes", "tags", "--vault", "main"]).await;
+    assert_eq!(code, Some(0), "{raw}");
+    assert!(tags["tags"].is_array(), "{raw}");
+
+    let (code, status, raw) = cli(state, &["sync", "status"]).await;
+    assert_eq!(code, Some(0), "{raw}");
+    assert!(
+        status["folders"].as_array().expect("folders").is_empty(),
+        "{raw}"
+    );
+
+    let (code, refused, raw) = cli(
+        state,
+        &["notes", "trash", "--vault", "main", "--note", "alpha"],
+    )
+    .await;
+    assert_ne!(code, Some(0), "{raw}");
+    assert_eq!(refused["error"], "REFUSED", "{raw}");
+    assert!(notes.path().join("main").join("alpha.md").exists());
+
+    let (code, refused, raw) = cli(state, &["sync", "now", "--vault", "main"]).await;
+    assert_ne!(code, Some(0), "{raw}");
+    assert_eq!(refused["error"], "REFUSED", "{raw}");
+
+    let (code, unticked, raw) = cli(state, &["notes", "list", "--vault", "other"]).await;
+    assert_ne!(code, Some(0), "{raw}");
+    assert_eq!(unticked["error"], "NOT_FOUND", "{raw}");
+    server.stop().await;
+}
+
 /// Read `n` lines of `child`'s stdout, off the runtime.
 async fn lines(child: &mut Reaped, n: usize) -> (Vec<Value>, std::process::ChildStdout) {
     let stdout = child.stdout.take().expect("stdout");

@@ -616,6 +616,7 @@ pub fn run() {
             // (story 123.3); off unless the person switched it on.
             #[cfg(target_os = "macos")]
             if let Ok(data_dir) = app.state::<ipc::AppState>().platform.data_dir() {
+                module_ports::set_app(app.handle().clone());
                 wire::start(data_dir);
             }
 
