@@ -345,8 +345,8 @@ as preventing a repository owner from overriding publication policy.
 ## Perf and reliability sign-off (SM-3)
 
 Most performance and reliability gates are enforced automatically in CI (see
-[`docs/performance.md`](performance.md) for the full gate table). Three of them cannot run
-unattended — they need the built app, the webview, or a live bridge session — so measure and
+[`docs/performance.md`](performance.md) for the full gate table). Four of them cannot run unattended —
+they need the built app, the webview, a live bridge session or a quiet reference machine — so measure and
 record them **at release time on reference Apple Silicon hardware** with a realistically seeded
 install (a 100k+-event archive; 1 and 5 configured accounts).
 
@@ -364,6 +364,11 @@ install (a 100k+-event archive; 1 and 5 configured accounts).
   state **and** surfaces one notification within 60 s. The CI logic tests cover the immediate
   disconnect-notice path; this live end-to-end check is what confirms the ≤ 60 s bar on real
   bridge grammars.
+- [ ] **Offline search p95 < 200 ms at 100k+ events (NFR-2).** On the reference M1 (hesperia), with
+  nothing else heavy running, run the reference gate (`cargo nextest run -p keeper-core --test
+  archive_search_perf --run-ignored ignored-only --no-capture` from `src-tauri/`) on the release's
+  revision and record its `nfr2-search gate=reference … pass=true` line. CI runs only the coarse 2x
+  guard — see [`docs/performance.md`](performance.md) → "NFR-2: reference run and CI guard".
 
 ## iOS release checklist
 
