@@ -101,7 +101,8 @@ impl Files {
             // grant is held first (no byte read), room is made under it, and
             // the body is downloaded under that same grant. What made room
             // is only set aside until the download ends: a renewal refused
-            // or a transfer failed puts it all back.
+            // or a transfer failed drops its partial download and puts the
+            // bodies back within the ceiling (`Cache::settle`).
             let granted = transfer
                 .grant_download(content_id, reference)
                 .map_err(|error| labelled_or(error, &listed.path))?;

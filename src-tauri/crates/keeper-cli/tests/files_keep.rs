@@ -713,10 +713,18 @@ fn s1196_r2_files_labelled_after_they_arrived_leave_the_folder_and_an_edit_is_ke
         .map(|path| std::fs::read(path).expect("read"))
         .collect();
     assert!(kept.contains(&edit), "the local edit was not kept");
-    if cfg!(target_os = "linux") {
+    // keeper's own unedited bytes are removed only when the `/proc` walk
+    // answers `Closed`; under process churn it may answer `Unknown`, and then
+    // they are kept aside, never lost (the removal itself is proved with an
+    // injected probe in keeper-files' writeback seam tests). Either way they
+    // are not a local edit.
+    let plain_kept = answer["kept_aside"]
+        .as_array()
+        .is_some_and(|kept| kept.contains(&json!("Docs/plain.md")));
+    if !plain_kept {
         assert_eq!(answer["removed"], json!(["Docs/plain.md"]), "{answer}");
-        assert_eq!(kept.len(), 1, "keeper's own bytes were kept");
     }
+    assert_eq!(kept.len(), 1 + usize::from(plain_kept), "{answer}");
 }
 
 /// 119.6 review R5: the token file is opened once, never through a link: a

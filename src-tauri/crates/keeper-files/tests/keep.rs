@@ -433,6 +433,109 @@ fn s1196_g3_a_grant_refused_after_the_held_one_lets_nothing_go() {
     assert!(!first.file.exists(), "the first body was not let go");
 }
 
+/// Every regular file's bytes below `dir`, set-aside bodies included.
+fn on_disk(dir: &Path) -> u64 {
+    fs::read_dir(dir)
+        .expect("dir")
+        .flatten()
+        .map(|item| {
+            let meta = item.metadata().expect("meta");
+            if meta.is_dir() {
+                on_disk(&item.path())
+            } else {
+                meta.len()
+            }
+        })
+        .sum()
+}
+
+/// 119.6 re-review 3 H1/H2: two capped fetches overlap on real threads
+/// over one cache. Fetch A sets the first body aside and stops after a
+/// partial download; fetch B runs to the end meanwhile; then A's URL
+/// expires and its renewal is refused. B never touched A's rollback: the
+/// first body comes back, A's partial download goes, and the cache ends
+/// within its ceiling, on disk; it reopens warm, and a later replacement
+/// also ends within the ceiling with nothing left set aside.
+#[test]
+fn s1196_h1_h2_overlapping_capped_fetches_keep_the_rollback_and_the_ceiling() {
+    const CEILING: u64 = 200_000;
+    let world = World::new();
+    let first_body = pattern(100_000, 51);
+    world.file("first.bin", &first_body);
+    let big_body = pattern(150_000, 52);
+    let big_id = world.file("big.bin", &big_body);
+    world.file("small.bin", &pattern(40_000, 53));
+    let dev = device(&world, "tool", "tool.1", Role::Reviewer);
+    let a = capped(&world, &dev, CEILING, OpenFileState::Closed);
+    let b = capped(&world, &dev, CEILING, OpenFileState::Closed);
+    let first = a.get(&at("first.bin"), &mut |_| {}).expect("first");
+    let cache_dir = first.file.parent().expect("cache dir").to_path_buf();
+    let big_part = cache_dir.join(format!(
+        "{}.part",
+        big_id.strip_prefix("sha256:").expect("hex")
+    ));
+
+    world.store.cut_next(125_000);
+    let (started, wait_started) = std::sync::mpsc::channel();
+    let (go, wait_go) = std::sync::mpsc::channel::<()>();
+    let refused = std::thread::scope(|scope| {
+        let fetch_a = scope.spawn(move || {
+            let mut once = Some((started, wait_go));
+            a.get(&at("big.bin"), &mut |progress| {
+                if progress.done > 0 {
+                    if let Some((started, wait_go)) = once.take() {
+                        let _ = started.send(());
+                        let _ = wait_go.recv_timeout(Duration::from_secs(60));
+                    }
+                }
+            })
+        });
+        wait_started
+            .recv_timeout(Duration::from_secs(60))
+            .expect("fetch A received bytes");
+        let small = b
+            .get(&at("small.bin"), &mut |_| {})
+            .expect("fetch B runs while A is in flight");
+        assert!(small.fetched);
+        world.store.expire_urls();
+        world.store.refuse_grant("*", 403, "files.forbidden");
+        go.send(()).expect("go");
+        fetch_a.join().expect("fetch A")
+    });
+    match refused {
+        Err(FilesError::Replica(_)) => {}
+        other => panic!("expected the refused renewal, got {other:?}"),
+    }
+    assert_eq!(
+        fs::read(&first.file).expect("another fetch destroyed A's rollback"),
+        first_body
+    );
+    assert!(!big_part.exists(), "the refused partial download stayed");
+    assert!(
+        on_disk(&cache_dir) <= CEILING,
+        "{} bytes on disk",
+        on_disk(&cache_dir)
+    );
+
+    world.store.allow_grants();
+    let c = capped(&world, &dev, CEILING, OpenFileState::Closed);
+    let warm = c.get(&at("first.bin"), &mut |_| {}).expect("warm");
+    assert!(!warm.fetched);
+    let big = c.get(&at("big.bin"), &mut |_| {}).expect("big");
+    assert_eq!(fs::read(&big.file).expect("big"), big_body);
+    assert!(
+        on_disk(&cache_dir) <= CEILING,
+        "{} bytes on disk",
+        on_disk(&cache_dir)
+    );
+    let staged: Vec<_> = fs::read_dir(cache_dir.join(".evicting"))
+        .expect("staging")
+        .flatten()
+        .filter(|item| item.path().is_dir())
+        .collect();
+    assert!(staged.is_empty(), "{staged:?}");
+}
+
 /// 119.6 review R3: `get` asks the server before it hands out a cached or
 /// empty body: an entry labelled after its body was cached, and an empty
 /// labelled entry, are refused as labelled, not served.
