@@ -23,6 +23,7 @@
 //! re-projected from the final images (projection version 3).
 
 use crate::engine::Result;
+use keeper_graph_protocol::generated::{Marks, GENERATED_BY, GENERATOR};
 use keeper_graph_protocol::symbol::{encode, SymbolKind};
 use keeper_graph_protocol::value::{MAX_NUMBER, RESERVED_MEMBERS};
 use keeper_graph_protocol::vocabulary::{
@@ -62,11 +63,12 @@ pub fn build<R: BufRead>(connection: Connection, reader: &mut R) -> Result<Manif
     let manifest: Manifest = serde_json::from_slice(&first)?;
     manifest.validate()?;
     connection.execute_batch("PRAGMA max_page_count=524288")?;
-    for sql in &crate::schema::KEEPER[..3] {
+    for sql in &crate::schema::KEEPER[..4] {
         connection.execute_batch(sql)?;
     }
     let mut total = first.len() as u64 + 1;
     let mut digest = GENESIS.to_owned();
+    let mut marks = Marks::new();
     for sequence in 1..=manifest.accepted_head {
         let bytes = frame(reader, MAX_EVENT_BYTES)?;
         total += bytes.len() as u64 + 1;
@@ -75,6 +77,7 @@ pub fn build<R: BufRead>(connection: Connection, reader: &mut R) -> Result<Manif
         }
         let event: EventFrame = serde_json::from_slice(&bytes)?;
         check(&event, sequence)?;
+        marks.observe(&event);
         digest = chain(&digest, sequence, &event.delta_digest);
         connection.execute_batch("SAVEPOINT accepted_event")?;
         for op in event
@@ -106,6 +109,7 @@ pub fn build<R: BufRead>(connection: Connection, reader: &mut R) -> Result<Manif
     if entities > i64::try_from(MAX_ENTITIES)? {
         return Err("projection entity limit".into());
     }
+    persist_marks(&connection, &marks)?;
     project(&connection)?;
     connection.execute(
         "INSERT INTO _kg_manifest(body) VALUES (?1)",
@@ -351,6 +355,14 @@ fn replay(connection: &Connection, op: &keeper_graph_protocol::worker::FrameOp) 
     Ok(())
 }
 
+fn persist_marks(connection: &Connection, marks: &Marks) -> Result<()> {
+    let mut stmt = connection.prepare("INSERT INTO _kg_marks(id) VALUES (?1)")?;
+    for id in marks.marked() {
+        stmt.execute([id])?;
+    }
+    Ok(())
+}
+
 fn text<'a>(object: &'a Map<String, Value>, key: &str) -> Result<&'a str> {
     object
         .get(key)
@@ -368,7 +380,7 @@ fn active(object: &Map<String, Value>) -> Result<bool> {
 }
 
 fn project(connection: &Connection) -> Result<()> {
-    connection.execute_batch(crate::schema::KEEPER[3])?;
+    connection.execute_batch(crate::schema::KEEPER[4])?;
     let mut stmt = connection.prepare(
         "SELECT id,entity_type,body FROM _kg_entities WHERE body IS NOT NULL \
          AND entity_type IN ('node','tag') ORDER BY id",
@@ -646,6 +658,20 @@ pub fn inspect(
             "tags".into(),
             Value::Array(tags.into_iter().map(Value::String).collect()),
         );
+    } else if request.entity == InspectEntity::Content {
+        let marked: bool = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM _kg_marks WHERE id=?1)",
+            [&request.id],
+            |row| row.get(0),
+        )?;
+        image.insert(
+            GENERATED_BY.into(),
+            if marked {
+                Value::String(GENERATOR.into())
+            } else {
+                Value::Null
+            },
+        );
     }
     Ok(vec![Value::Object(image)])
 }
@@ -723,5 +749,154 @@ mod tests {
         let mut f = frame("t");
         f.ops[0].entity_type = EntityType::Content;
         assert!(check(&f, 1).is_err());
+    }
+
+    #[test]
+    fn a_describe_event_marks_its_summary_content() {
+        use keeper_graph_protocol::worker::{InspectEntity, InspectRequest};
+
+        let node_id = "01JK0000000000000000000002";
+        let summary_id = "01JK0000000000000000000003";
+        let note_id = "01JK0000000000000000000004";
+        let event_1 = EventFrame {
+            graph_seq: 1,
+            event_id: "01JK0000000000000000000001".into(),
+            op_count: 3,
+            delta_digest: "11".repeat(32),
+            ops: vec![
+                FrameOp {
+                    ordinal: 0,
+                    entity_type: EntityType::Node,
+                    entity_id: node_id.into(),
+                    operation: Operation::Create,
+                    after_revision: Some("1".into()),
+                    after_value: Some(json!({
+                        "id": node_id, "kind": "Concept", "title": "Doc",
+                        "description": null, "description_source_id": null, "properties": {},
+                        "lifecycle": "active", "merged_into_id": null, "revision": "1",
+                        "lifecycle_revision": "1"
+                    })),
+                },
+                FrameOp {
+                    ordinal: 1,
+                    entity_type: EntityType::Content,
+                    entity_id: summary_id.into(),
+                    operation: Operation::Create,
+                    after_revision: Some("1".into()),
+                    after_value: Some(json!({
+                        "id": summary_id, "owner_node_id": node_id, "revision": "1",
+                        "body": {"inline_text": "model summary"}
+                    })),
+                },
+                FrameOp {
+                    ordinal: 2,
+                    entity_type: EntityType::Content,
+                    entity_id: note_id.into(),
+                    operation: Operation::Create,
+                    after_revision: Some("1".into()),
+                    after_value: Some(json!({
+                        "id": note_id, "owner_node_id": node_id, "revision": "1",
+                        "body": {"inline_text": "person note"}
+                    })),
+                },
+            ],
+        };
+        let event_2 = EventFrame {
+            graph_seq: 2,
+            event_id: "01JK0000000000000000000005".into(),
+            op_count: 1,
+            delta_digest: "22".repeat(32),
+            ops: vec![FrameOp {
+                ordinal: 0,
+                entity_type: EntityType::Node,
+                entity_id: node_id.into(),
+                operation: Operation::Update,
+                after_revision: Some("2".into()),
+                after_value: Some(json!({
+                    "id": node_id, "kind": "Concept", "title": "Doc",
+                    "description": "short", "description_source_id": summary_id,
+                    "properties": {
+                        "okf:generator": GENERATOR,
+                        "okf:summary": {
+                            "$ref": {
+                                "entity_type": "content",
+                                "id": summary_id,
+                                "revision": "1"
+                            }
+                        }
+                    },
+                    "lifecycle": "active", "merged_into_id": null, "revision": "2",
+                    "lifecycle_revision": "1"
+                })),
+            }],
+        };
+        let event_3 = EventFrame {
+            graph_seq: 3,
+            event_id: "01JK0000000000000000000006".into(),
+            op_count: 1,
+            delta_digest: "33".repeat(32),
+            ops: vec![FrameOp {
+                ordinal: 0,
+                entity_type: EntityType::Content,
+                entity_id: summary_id.into(),
+                operation: Operation::Update,
+                after_revision: Some("2".into()),
+                after_value: Some(json!({
+                    "id": summary_id, "owner_node_id": node_id, "revision": "2",
+                    "body": {"inline_text": "edited by person"}
+                })),
+            }],
+        };
+
+        let connection = Connection::open_in_memory().expect("memory");
+        for sql in &crate::schema::KEEPER[..4] {
+            connection.execute_batch(sql).expect("keeper table");
+        }
+        let mut marks = Marks::new();
+        for (seq, event) in [event_1, event_2, event_3].iter().enumerate() {
+            check(event, seq as u64 + 1).expect("valid event");
+            marks.observe(event);
+            for op in &event.ops {
+                replay(&connection, op).expect("replay");
+            }
+        }
+        persist_marks(&connection, &marks).expect("persist marks");
+
+        let marked_rows = inspect(
+            &connection,
+            &InspectRequest {
+                entity: InspectEntity::Content,
+                id: summary_id.into(),
+                include_archived: false,
+            },
+        )
+        .expect("inspect marked content");
+        assert_eq!(marked_rows.len(), 1);
+        assert_eq!(marked_rows[0][GENERATED_BY], json!(GENERATOR));
+        assert_eq!(marked_rows[0]["revision"], json!("2"));
+
+        let unmarked_rows = inspect(
+            &connection,
+            &InspectRequest {
+                entity: InspectEntity::Content,
+                id: note_id.into(),
+                include_archived: false,
+            },
+        )
+        .expect("inspect unmarked content");
+        assert_eq!(unmarked_rows.len(), 1);
+        assert_eq!(unmarked_rows[0][GENERATED_BY], Value::Null);
+
+        let node_rows = inspect(
+            &connection,
+            &InspectRequest {
+                entity: InspectEntity::Node,
+                id: node_id.into(),
+                include_archived: false,
+            },
+        )
+        .expect("inspect node");
+        assert_eq!(node_rows.len(), 1);
+        assert!(node_rows[0].get(GENERATED_BY).is_none());
     }
 }

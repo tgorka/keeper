@@ -375,3 +375,22 @@ fn the_database_flag_repeats() {
     assert!(!dup_state.join("work.sqlite").exists());
     std::fs::remove_dir_all(&dir).expect("cleanup");
 }
+
+#[test]
+fn graph_proposals_is_a_verb() {
+    let dir = scratch("proposals-verb");
+    let state = dir.join("state");
+    let unknown = run(&state, false, true, &["no-such-verb"]);
+    let unknown_json: Value = serde_json::from_str(&unknown.stdout).expect("unknown json");
+    assert_eq!(unknown_json["error"], "usage", "{unknown_json}");
+    assert_eq!(unknown.dispatches, None);
+
+    let proposals = run(&state, false, true, &["proposals"]);
+    let proposals_json: Value = serde_json::from_str(&proposals.stdout).expect("proposals json");
+    assert_ne!(
+        proposals_json["error"], unknown_json["error"],
+        "{proposals_json}",
+    );
+    assert_eq!(proposals.dispatches, Some(1), "{proposals_json}");
+    std::fs::remove_dir_all(&dir).expect("cleanup");
+}

@@ -199,6 +199,13 @@ reason = "graph read as the epic's table gives it (123.2); proposal \"none\", wi
 sha256 = "93ad41fb5014ecc9432d660cf61073eedfa68fd263fbab3224dbc9c4ca2646fe"
 
 [[classified]]
+id = "graph.proposals"
+change = "added"
+reviewer = "117.3 client rung (T2), integrator Opus 5.5; review pending"
+reason = "graph read: the reviewer's list of open proposal revisions (117.3-AC2, AC16); proposal \"none\", wire_forbid []"
+sha256 = "93ad41fb5014ecc9432d660cf61073eedfa68fd263fbab3224dbc9c4ca2646fe"
+
+[[classified]]
 id = "graph.propose"
 change = "added"
 reviewer = "123.2 rung review, Opus 5.5, keeper#651 @3586973c"

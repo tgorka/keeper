@@ -19,4 +19,8 @@ title: string,
 /**
  * The node's lifecycle (`active`, `archived`, `merged`, ...), so an archived or merged node reads as such.
  */
-lifecycle: string, };
+lifecycle: string, 
+/**
+ * Whether the title is one a model wrote (an approved `okf.describe` proposal), by the contract's one rule.
+ */
+titleGenerated: boolean, };

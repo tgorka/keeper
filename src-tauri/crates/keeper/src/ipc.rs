@@ -1690,6 +1690,13 @@ pub fn app_ping(state: State<'_, AppState>) -> Result<PingVm, IpcError> {
     })
 }
 
+/// The git revision this Keeper binary was built from.
+#[tauri::command]
+#[must_use]
+pub fn build_commit() -> String {
+    env!("KEEPER_BUILD_SHA").to_owned()
+}
+
 /// The per-platform capability handshake (Story 12.2): the flat, data-driven
 /// [`CapabilitiesVm`] the frontend mirrors at startup so it never consults user
 /// agents or build flags. `false` means the surface is absent on this build.
@@ -13662,6 +13669,11 @@ mod tests {
     #[test]
     fn now_ms_is_positive() {
         assert!(now_ms() > 0);
+    }
+
+    #[test]
+    fn build_commit_names_the_build() {
+        assert!(!build_commit().is_empty());
     }
 
     /// Epic 66, Story 66.4 (AD-200, AD-201): the phone's git report — `Ok`

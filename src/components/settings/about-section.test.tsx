@@ -27,6 +27,7 @@ vi.mock("@/lib/ipc/client", () => ({
       restartCheckIntervalMs: 60_000,
     }),
   ),
+  buildCommit: vi.fn(() => Promise.resolve("0000000")),
   debugModeGet: vi.fn(() => Promise.resolve(false)),
   debugModeSet: vi.fn(() => Promise.resolve()),
   // Where this device's log is (Story 65.3): the default is the Mac's answer,
@@ -76,6 +77,7 @@ import {
   accountSendLog,
   autoUpdateGet,
   autoUpdateSet,
+  buildCommit,
   debugLogPath,
   type EgressEndpointVm,
   egressList,
@@ -100,6 +102,7 @@ const mockVoiceAvailability = vi.mocked(voiceAvailability);
 const mockDebugLogPath = vi.mocked(debugLogPath);
 const mockAutoUpdateGet = vi.mocked(autoUpdateGet);
 const mockAutoUpdateSet = vi.mocked(autoUpdateSet);
+const mockBuildCommit = vi.mocked(buildCommit);
 const mockLogUploadGet = vi.mocked(logUploadGet);
 const mockLogUploadSet = vi.mocked(logUploadSet);
 const mockAccountSendLog = vi.mocked(accountSendLog);
@@ -199,6 +202,8 @@ beforeEach(() => {
   mockOpenUrl.mockResolvedValue(undefined);
   mockGetVersion.mockReset();
   mockGetVersion.mockResolvedValue("0.0.0-test");
+  mockBuildCommit.mockReset();
+  mockBuildCommit.mockResolvedValue("0000000");
   mockVoiceAvailability.mockReset();
   mockVoiceAvailability.mockResolvedValue({
     kind: "unsupported",
@@ -316,6 +321,27 @@ describe("AboutSection installed version", () => {
 
   it("renders an honest 'unknown' when the version read fails", async () => {
     mockGetVersion.mockRejectedValue(new Error("no runtime"));
+    render(<AboutSection open />);
+
+    await waitFor(() => {
+      expect(screen.getByText("unknown")).toBeInTheDocument();
+    });
+  });
+});
+
+describe("AboutSection build commit", () => {
+  it("renders the build commit once open", async () => {
+    mockBuildCommit.mockResolvedValue("deadbeef1234");
+    render(<AboutSection open />);
+
+    expect(screen.getByText("Built from")).toBeInTheDocument();
+    await waitFor(() => {
+      expect(screen.getByText("deadbeef1234")).toBeInTheDocument();
+    });
+  });
+
+  it("renders an honest 'unknown' when the build commit read fails", async () => {
+    mockBuildCommit.mockRejectedValue(new Error("no runtime"));
     render(<AboutSection open />);
 
     await waitFor(() => {

@@ -110,13 +110,13 @@ export function LocalStateMark({ local, folder = false }: { local: LocalState; f
 }
 
 function nodeLinkText(node: NodeMark): string {
-  if (node.lifecycle === "archived") {
-    return `Linked to ${node.title} (archived)`;
-  }
-  if (node.lifecycle === "merged") {
-    return `Linked to ${node.title} (merged)`;
-  }
-  return `Linked to ${node.title}`;
+  const base =
+    node.lifecycle === "archived"
+      ? `Linked to ${node.title} (archived)`
+      : node.lifecycle === "merged"
+        ? `Linked to ${node.title} (merged)`
+        : `Linked to ${node.title}`;
+  return node.titleGenerated ? `${base} (generated title)` : base;
 }
 
 export function EntryTags({ node, tags }: { node: NodeMark | null; tags: string[] }) {
@@ -130,6 +130,11 @@ export function EntryTags({ node, tags }: { node: NodeMark | null; tags: string[
         <span className="inline-flex items-center gap-1 text-muted-foreground">
           <Tag className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
           <span className="sr-only">{nodeLinkText(node)}</span>
+          {node.titleGenerated ? (
+            <span aria-hidden="true" className="rounded bg-muted px-1 text-[10px]">
+              generated
+            </span>
+          ) : null}
         </span>
       ) : null}
       {tags.map((tag) => (

@@ -435,7 +435,7 @@ describe("LocalApiSection", () => {
                 { id: "01ARZ3NDEKTSV4RRFFQ69G5FB1", title: "w.txt" },
                 { id: "01ARZ3NDEKTSV4RRFFQ69G5FB2", title: "A" },
               ],
-              values: [{ field: "size", old: null, new: "25" }],
+              values: [{ field: "size", old: null, new: "25", generated: false }],
             }),
           ],
           counts: [{ kind: "create", count: 1 }],
@@ -465,11 +465,18 @@ describe("LocalApiSection", () => {
         kind: "delete",
         names: [{ id: "01ARZ3NDEKTSV4RRFFQ69G5FB3", title: "d.txt" }],
         values: [
-          { field: "path", old: null, new: JSON.stringify("notes/A/d.txt") },
-          { field: "revision", old: null, new: JSON.stringify("2") },
+          { field: "path", old: null, new: JSON.stringify("notes/A/d.txt"), generated: false },
+          { field: "revision", old: null, new: JSON.stringify("2"), generated: false },
           ...(changed
             ? []
-            : [{ field: "content_id", old: null, new: JSON.stringify("sha256:before") }]),
+            : [
+                {
+                  field: "content_id",
+                  old: null,
+                  new: JSON.stringify("sha256:before"),
+                  generated: false,
+                },
+              ]),
         ],
         changedSinceProposed: changed,
       });
@@ -519,7 +526,14 @@ describe("LocalApiSection", () => {
             makeOperation({
               kind: "delete",
               names: [{ id: "01ARZ3NDEKTSV4RRFFQ69G5FB3", title: "d.txt" }],
-              values: [{ field: "path", old: null, new: JSON.stringify("notes/A/d.txt") }],
+              values: [
+                {
+                  field: "path",
+                  old: null,
+                  new: JSON.stringify("notes/A/d.txt"),
+                  generated: false,
+                },
+              ],
               changedSinceProposed: true,
             }),
           ],
@@ -653,7 +667,7 @@ describe("LocalApiSection", () => {
             makeOperation({
               kind: "update_node",
               names: [{ id: "node-1", title: "Long note" }],
-              values: [{ field: "body", old: null, new: longValue }],
+              values: [{ field: "body", old: null, new: longValue, generated: false }],
             }),
           ],
           counts: [{ kind: "update_node", count: 1 }],
@@ -729,5 +743,61 @@ describe("LocalApiSection", () => {
     await waitFor(() => {
       expect(container.innerHTML).toBe("");
     });
+  });
+
+  it("marks generated values and hides description_source id", async () => {
+    await renderEnabledAndWaitForSubscription();
+
+    const summaryId = "01J0000000000000000SUMMARY";
+    emit({
+      entries: [
+        makeProposal({
+          proposalId: "p-gen",
+          operations: [
+            makeOperation({
+              kind: "update_node",
+              names: [{ id: "node-gen", title: "Draft" }],
+              values: [
+                {
+                  field: "description",
+                  old: null,
+                  new: JSON.stringify("Generated overview."),
+                  generated: true,
+                },
+                {
+                  field: "description_source",
+                  old: null,
+                  new: JSON.stringify(summaryId),
+                  generated: true,
+                },
+                {
+                  field: "title",
+                  old: null,
+                  new: JSON.stringify("Draft"),
+                  generated: false,
+                },
+              ],
+            }),
+          ],
+          counts: [{ kind: "update_node", count: 1 }],
+        }),
+      ],
+    });
+
+    const article = screen.getByRole("article", { name: "Proposal p-gen" });
+    const op = within(article).getByTestId("wire-op");
+    const valueItems = within(within(op).getByRole("list")).getAllByRole("listitem");
+    expect(valueItems).toHaveLength(3);
+    const [descItem, sourceItem, titleItem] = valueItems;
+    if (!descItem || !sourceItem || !titleItem) {
+      throw new Error("expected 3 value items");
+    }
+
+    expect(within(descItem).getByText("generated")).toBeTruthy();
+    expect(within(sourceItem).queryByText("generated")).toBeNull();
+    expect(within(sourceItem).getByText("generated summary")).toBeTruthy();
+    expect(sourceItem.textContent).not.toContain(summaryId);
+
+    expect(within(titleItem).queryByText("generated")).toBeNull();
   });
 });

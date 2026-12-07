@@ -11,7 +11,7 @@
 //! | [`OUTCOME`] | `request_id` | `[]` or one `kg_receipts` row of the caller's own client scope |
 //! | [`GET_NODE`] | `id`, `include_archived` | `[]` or `[{<node image>, "tags": [<text>…]}]` |
 //! | [`GET_EDGE`] | `id`, `include_archived` | `[]` or `[<edge image>]` |
-//! | [`GET_CONTENT`] | `id`, `include_archived` | `[]` or `[<content image>]` |
+//! | [`GET_CONTENT`] | `id`, `include_archived` | `[]` or `[<content image>]`, from schema 18 with `generated_by` (`null` or `"okf.describe"`) |
 //! | [`HISTORY`] | `after`, `limit`, `filter` | `[{"events": [{"event": <header>, "ops": [<op>…]}], "scanned_through": <decimal>}]` |
 //! | [`UNREVIEWED`] | `after`, `limit` | a [`HISTORY`] page of the unreviewed agent-origin events |
 //! | [`PREVIEW_REVERSAL`] | `event_id` | `[<preview>]` ([`crate::inverse::Preview`]) |
@@ -441,6 +441,24 @@ fn content_ok(image: &Map<String, Value>, id: &str) -> bool {
             .is_some_and(|b| crate::content::check_body(b).is_ok())
 }
 
+/// Whether `image` is content `id` as a read answers it (schema 18): the
+/// contract's image, optionally with `generated_by` null or
+/// [`crate::generated::GENERATOR`]. An event's after-image never carries
+/// the member ([`content_ok`]).
+fn content_read_ok(image: &Map<String, Value>, id: &str) -> bool {
+    match image.get(crate::generated::GENERATED_BY) {
+        None => content_ok(image, id),
+        Some(marker)
+            if marker.is_null() || marker.as_str() == Some(crate::generated::GENERATOR) =>
+        {
+            let mut rest = image.clone();
+            rest.remove(crate::generated::GENERATED_BY);
+            content_ok(&rest, id)
+        }
+        Some(_) => false,
+    }
+}
+
 /// Whether `image` is the after-image of entity `id` of `entity_type` as
 /// the contract writes one: a node `{id, kind, title, description,
 /// description_source_id, properties, lifecycle, merged_into_id, revision,
@@ -521,7 +539,7 @@ pub fn decode_content(
 ) -> Result<Option<Map<String, Value>>, Refusal> {
     match single(rows)? {
         None => Ok(None),
-        Some(row) if content_ok(&row, id) => Ok(Some(row)),
+        Some(row) if content_read_ok(&row, id) => Ok(Some(row)),
         Some(_) => Err(Refusal::UnsupportedVersion),
     }
 }

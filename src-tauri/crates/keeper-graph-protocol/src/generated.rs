@@ -14,10 +14,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::value::{typed_ref, RefType};
 use crate::vocabulary::{EntityType, Operation};
+use crate::walk::{Generated as WalkGenerated, GeneratedField};
 use crate::worker::EventFrame;
 
 pub use crate::file_ref::SUMMARY;
@@ -128,6 +130,181 @@ impl Marks {
     pub fn marked(&self) -> Vec<String> {
         self.marked.iter().cloned().collect()
     }
+}
+
+/// `okf:model`, the model id a generated text was written by.
+pub const MODEL_NAME: &str = "okf:model";
+/// `okf:source_content_id`, `{entry_id, revision}` of the document read.
+pub const SOURCE_NAME: &str = "okf:source_content_id";
+/// A content's `generated_by` member (schema 18).
+pub const GENERATED_BY: &str = "generated_by";
+
+/// The document a generated text was written from (`okf:source_content_id`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SourceDoc {
+    pub entry_id: String,
+    /// The entry's revision the text was made from, as decimal text.
+    pub revision: String,
+}
+
+/// What a reader tells of one node's texts by the contract's one rule
+/// (*How a reader tells*). Every surface that shows a node asks
+/// [`read_node`]; none decides for itself.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Reading {
+    /// The generated texts, strictly ascending (`description`, `summary`,
+    /// `title`); empty when none is.
+    pub fields: Vec<GeneratedField>,
+    /// `Some(true)` when the document's revision is known and is not the
+    /// one `okf:source_content_id` records; `None` when the document's
+    /// revision is not known here or the node records no source.
+    pub stale: Option<bool>,
+    /// `okf:model` while any text is generated.
+    pub model: Option<String>,
+    /// `okf:source_content_id` while any text is generated.
+    pub source: Option<SourceDoc>,
+    /// The content the node's summary reference names (owned by the node,
+    /// under `okf:generator` [`GENERATOR`]), generated or not.
+    pub summary_id: Option<String>,
+}
+
+impl Reading {
+    /// Whether any of the three texts is generated.
+    #[must_use]
+    pub fn any(&self) -> bool {
+        !self.fields.is_empty()
+    }
+
+    /// Whether `field` is generated.
+    #[must_use]
+    pub fn has(&self, field: GeneratedField) -> bool {
+        self.fields.contains(&field)
+    }
+
+    /// The walk row's `generated` member this reading gives (`None` when
+    /// no text is generated; an unknown staleness reads as not stale).
+    #[must_use]
+    pub fn walk_member(&self) -> Option<WalkGenerated> {
+        self.any().then(|| WalkGenerated {
+            fields: self.fields.clone(),
+            stale: self.stale == Some(true),
+        })
+    }
+}
+
+/// A decimal revision as text, whether a row holds it as a number or text.
+#[must_use]
+pub fn revision_text(value: &Value) -> Option<String> {
+    match value {
+        Value::String(s) if crate::is_decimal(s) => Some(s.clone()),
+        Value::Number(n) => n.as_u64().map(|n| n.to_string()),
+        _ => None,
+    }
+}
+
+/// `okf:source_content_id` of the node image, when well formed.
+#[must_use]
+pub fn source_doc(node: &Map<String, Value>) -> Option<SourceDoc> {
+    let value = properties(node)?.get(SOURCE_NAME)?.as_object()?;
+    Some(SourceDoc {
+        entry_id: value.get("entry_id")?.as_str()?.to_owned(),
+        revision: revision_text(value.get("revision")?)?,
+    })
+}
+
+/// The one rule of *How a reader tells*, over a node image.
+///
+/// - `summary`: the image of the content the node's `okf:summary` names
+///   (looked up by the caller from [`summary_ref`]), or `None` when it is
+///   not at hand; it counts only when its `owner_node_id` is the node.
+/// - `document_revision`: the current revision of the entry
+///   `okf:source_content_id` names, or `None` when not known here.
+#[must_use]
+pub fn read_node(
+    node: &Map<String, Value>,
+    summary: Option<&Map<String, Value>>,
+    document_revision: Option<&str>,
+) -> Reading {
+    let describe = is_describe(node);
+    let node_id = node.get("id").and_then(Value::as_str);
+    let reference = summary_ref(node).filter(|_| describe);
+    // The node has a summary reference: generator and a content it owns.
+    let owned = reference.as_ref().and_then(|(id, recorded)| {
+        let content = summary?;
+        let ok = content.get("id").and_then(Value::as_str) == Some(id.as_str())
+            && node_id.is_some()
+            && content.get("owner_node_id").and_then(Value::as_str) == node_id;
+        ok.then(|| {
+            let current = content.get("revision").and_then(revision_text);
+            (id.clone(), recorded.is_some() && current == *recorded)
+        })
+    });
+    let mut fields = Vec::new();
+    if let Some((id, _)) = &owned {
+        if node.get("description").is_some_and(Value::is_string)
+            && node.get("description_source_id").and_then(Value::as_str) == Some(id.as_str())
+        {
+            fields.push(GeneratedField::Description);
+        }
+    }
+    if owned.as_ref().is_some_and(|(_, current)| *current) {
+        fields.push(GeneratedField::Summary);
+    }
+    let generated_title = properties(node)
+        .and_then(|p| p.get(GENERATED_TITLE))
+        .and_then(Value::as_str);
+    if describe
+        && generated_title.is_some()
+        && node.get("title").and_then(Value::as_str) == generated_title
+    {
+        fields.push(GeneratedField::Title);
+    }
+    let summary_id = owned.map(|(id, _)| id);
+    if fields.is_empty() {
+        return Reading {
+            summary_id,
+            ..Reading::default()
+        };
+    }
+    let source = source_doc(node);
+    let stale = match (&source, document_revision) {
+        (Some(source), Some(now)) => Some(source.revision != now),
+        _ => None,
+    };
+    Reading {
+        fields,
+        stale,
+        model: properties(node)
+            .and_then(|p| p.get(MODEL_NAME))
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        source,
+        summary_id,
+    }
+}
+
+/// Whether a content image is a person's note: its `generated_by` is null
+/// or absent. A marked content is never listed as a note.
+#[must_use]
+pub fn is_note(content: &Map<String, Value>) -> bool {
+    content.get(GENERATED_BY).is_none_or(Value::is_null)
+}
+
+/// Whether the node image names content `content_id` from a property's
+/// typed reference or from `description_source_id`. A marked content no
+/// reference names is generated text out of use.
+#[must_use]
+pub fn names_content(node: &Map<String, Value>, content_id: &str) -> bool {
+    if node.get("description_source_id").and_then(Value::as_str) == Some(content_id) {
+        return true;
+    }
+    properties(node).is_some_and(|p| {
+        p.values().any(|v| {
+            matches!(typed_ref(v), Ok(Some(r)) if r.entity_type == RefType::Content && r.id == content_id)
+        })
+    })
 }
 
 #[cfg(test)]

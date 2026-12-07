@@ -7,8 +7,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use keeper_graph_protocol::generated::read_node;
+use keeper_graph_protocol::walk::GeneratedField;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use ts_rs::TS;
 
 use crate::{Files, FilesError};
@@ -32,6 +34,8 @@ pub struct NodeMark {
     pub title: String,
     /// The node's lifecycle (`active`, `archived`, `merged`, ...), so an archived or merged node reads as such.
     pub lifecycle: String,
+    /// Whether the title is one a model wrote (an approved `okf.describe` proposal), by the contract's one rule.
+    pub title_generated: bool,
 }
 
 /// One entry's node and its tags' texts (sorted, deduplicated).
@@ -61,7 +65,9 @@ impl Files {
         for chunk in entry_ids.chunks(CHUNK_SIZE) {
             let placeholders = placeholders(chunk.len());
             let sql = format!(
-                "SELECT r.entry_id AS entry_id, n.id AS id, n.kind AS kind, n.title AS title, n.lifecycle AS lifecycle \
+                "SELECT r.entry_id AS entry_id, n.id AS id, n.kind AS kind, n.title AS title, \
+                        n.lifecycle AS lifecycle, n.description AS description, \
+                        n.description_source_id AS description_source_id, n.properties AS properties \
                  FROM kg_file_refs r \
                  JOIN kg_nodes n ON n.id = r.node_id \
                  WHERE r.graph = ? AND r.entry_id IN ({placeholders})"
@@ -87,6 +93,7 @@ impl Files {
                     kind: text(&row, "kind"),
                     title: text(&row, "title"),
                     lifecycle: text(&row, "lifecycle"),
+                    title_generated: title_generated(&row),
                 };
                 annotations.insert(
                     entry_id,
@@ -165,4 +172,67 @@ fn text(row: &serde_json::Map<String, Value>, key: &str) -> String {
 
 fn absent_table(error: &keeper_ports::ReplicaError) -> bool {
     error.to_string().contains("no such table")
+}
+
+fn parse_properties(value: Option<&Value>) -> Option<Value> {
+    match value {
+        Some(Value::Object(map)) => Some(Value::Object(map.clone())),
+        Some(Value::String(raw)) => match serde_json::from_str::<Value>(raw) {
+            Ok(Value::Object(map)) => Some(Value::Object(map)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn title_generated(row: &Map<String, Value>) -> bool {
+    let Some(properties) = parse_properties(row.get("properties")) else {
+        return false;
+    };
+    let mut image = Map::with_capacity(5);
+    for key in ["id", "title", "description", "description_source_id"] {
+        if let Some(value) = row.get(key) {
+            image.insert(key.to_owned(), value.clone());
+        }
+    }
+    image.insert("properties".to_owned(), properties);
+    read_node(&image, None, None).has(GeneratedField::Title)
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{json, Map, Value};
+
+    use super::title_generated;
+
+    fn node_row(title: &str, properties: Value) -> Map<String, Value> {
+        let mut row = Map::new();
+        row.insert("id".to_owned(), json!("01JN0000000000000000000001"));
+        row.insert("title".to_owned(), json!(title));
+        row.insert("description".to_owned(), Value::Null);
+        row.insert("description_source_id".to_owned(), Value::Null);
+        row.insert("properties".to_owned(), properties);
+        row
+    }
+
+    #[test]
+    fn a_generated_title_is_marked() {
+        let props = json!({
+            "okf:generator": "okf.describe",
+            "okf:generated_title": "Quarterly Report",
+        })
+        .to_string();
+
+        let generated = node_row("Quarterly Report", Value::String(props.clone()));
+        assert!(title_generated(&generated));
+
+        let edited = node_row("My Q4 Notes", Value::String(props));
+        assert!(!title_generated(&edited));
+
+        let invalid = node_row("Quarterly Report", Value::String("{not json".to_owned()));
+        assert!(!title_generated(&invalid));
+
+        let missing = node_row("Quarterly Report", Value::Null);
+        assert!(!title_generated(&missing));
+    }
 }

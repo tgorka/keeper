@@ -63,7 +63,6 @@ mod state;
 mod thin;
 
 /// Everything went as asked.
-#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
 const EXIT_OK: u8 = 0;
 /// Something failed that might succeed later: the server, the network, storage.
 #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
@@ -183,6 +182,7 @@ struct Scan {
     json: bool,
     state: Option<std::path::PathBuf>,
     help: bool,
+    version: bool,
     first: Option<String>,
 }
 
@@ -193,6 +193,7 @@ impl Scan {
             json: false,
             state: None,
             help: false,
+            version: false,
             first: None,
         };
         let mut words = args.iter().skip(1);
@@ -204,7 +205,8 @@ impl Scan {
                 "--state" | "--data-dir" => {
                     scan.state = words.next().map(std::path::PathBuf::from);
                 }
-                "-h" | "--help" | "-V" | "--version" => scan.help = true,
+                "-h" | "--help" => scan.help = true,
+                "-V" | "--version" => scan.version = true,
                 t if t.starts_with("--state=") || t.starts_with("--data-dir=") => {
                     let value = t.split_once('=').map_or("", |(_, v)| v);
                     scan.state = Some(std::path::PathBuf::from(value));
@@ -441,10 +443,26 @@ async fn local(
     }
 }
 
+fn print_version() -> std::process::ExitCode {
+    use std::io::Write as _;
+    let mut out = std::io::stdout().lock();
+    let _ = writeln!(
+        out,
+        "keeper-cli {} ({})",
+        env!("CARGO_PKG_VERSION"),
+        env!("KEEPER_CLI_BUILD_SHA"),
+    )
+    .and_then(|()| out.flush());
+    std::process::ExitCode::from(EXIT_OK)
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn main() -> std::process::ExitCode {
     let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
     let scan = Scan::of(&args);
+    if scan.version {
+        return print_version();
+    }
     let printer = output::Printer::new(scan.json);
     let code = if scan
         .first
@@ -480,6 +498,12 @@ fn main() -> std::process::ExitCode {
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn main() -> std::process::ExitCode {
+    if std::env::args_os()
+        .skip(1)
+        .any(|a| matches!(a.to_str(), Some("-V" | "--version")))
+    {
+        return print_version();
+    }
     // A diagnostic, on stderr: there is no answer to print and no logging here.
     eprintln!("keeper-cli runs on Linux and macOS only");
     std::process::ExitCode::from(EXIT_PREREQUISITE)

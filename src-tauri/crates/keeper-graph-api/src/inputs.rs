@@ -217,6 +217,20 @@ pub struct ProposalRead {
     pub proposal_id: String,
 }
 
+/// `graph.proposals` (117.3): one page of the open revisions waiting for
+/// the caller, after the revision id `after`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Proposals {
+    pub target: Target,
+    /// The page cursor the previous page answered (`next`).
+    #[serde(default)]
+    pub after: Option<String>,
+    /// 1 to 100.
+    #[serde(default = "fifty")]
+    pub limit: u32,
+}
+
 /// `graph.acknowledge`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]

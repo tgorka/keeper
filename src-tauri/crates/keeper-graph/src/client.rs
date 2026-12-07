@@ -38,13 +38,13 @@ use super::protocol::scope::{
 use super::protocol::walk;
 use super::protocol::wire::{
     self, decode_content, decode_edge, decode_history, decode_node, decode_proposals,
-    HistoryFilter, HistoryPage, NodeView, ProposalRow,
+    decode_proposals_page, HistoryFilter, HistoryPage, NodeView, ProposalRow, ProposalsPage,
 };
 use super::protocol::Refusal;
 use super::write::{Caller, GraphWrite, Writer};
 use keeper_graph_protocol::tag::normalise;
 use keeper_ports::Source;
-use keeper_ports::{LinkState, ReplicaError, Unit};
+use keeper_ports::{ErrorClass, LinkState, ReplicaError, Unit};
 
 /// The tables [`units`] covers: every graph table, the receipts and the
 /// proposals. A revocation of the domain purges all of them
@@ -145,6 +145,21 @@ pub enum GraphClientError {
     /// sealed handles, never through this client.
     #[error("this read is a person's only")]
     PersonOnly,
+}
+
+impl GraphClientError {
+    /// Whether the server was not reached: no link, a replica not syncing
+    /// or closed, or a request nothing came back for. Never a refusal.
+    #[must_use]
+    pub fn is_unreached(&self) -> bool {
+        matches!(
+            self,
+            Self::Offline
+                | Self::Replica(
+                    ReplicaError::Unheard { .. } | ReplicaError::NotSyncing | ReplicaError::Closed
+                )
+        )
+    }
 }
 
 /// One database's graph, as this device's person (or an agent instance,
@@ -458,6 +473,50 @@ impl GraphClient {
         )
     }
 
+    /// Entry `entry_id` of this domain as the server's files read rule
+    /// shows it to this person (`files.resolve`, story 117.3): its current
+    /// revision and place, whether or not this device holds any file unit.
+    /// `None` when it shows none to a person who still reads this domain's
+    /// graph: the entry is `missing` to them, or the server refused this
+    /// one read (a rooted reader outside its roots, a role without files)
+    /// while its `graph.read_status`, asked right after, still answers.
+    /// A refused credential or scope, or a refusal the read authority does
+    /// not outlive, is the caller's refusal (`Err`), never a document's
+    /// absence (review R1).
+    pub fn document(
+        &self,
+        entry_id: &str,
+    ) -> Result<Option<super::marks::Document>, GraphClientError> {
+        let locator = super::protocol::file_ref::text(self.domain(), entry_id);
+        match self.resolve_file(&locator) {
+            Ok(rows) => Ok(rows
+                .first()
+                .and_then(|row| super::marks::Document::of(entry_id, row))),
+            Err(GraphClientError::Replica(
+                error @ (ReplicaError::Rejected { .. }
+                | ReplicaError::Remote {
+                    retryable: false, ..
+                }),
+            )) => {
+                if matches!(error.class(), ErrorClass::Credential | ErrorClass::Revoked) {
+                    return Err(error.into());
+                }
+                // The server answers a caller it no longer derives with the
+                // same `forbidden` as a document outside a rooted reader's
+                // roots: its read authority over the graph, asked now,
+                // tells them apart. Only an authority it positively answers
+                // makes the refusal a hidden document; a probe refused, not
+                // reached or unreadable leaves the refusal standing, never
+                // an unreached server (review R1, fix round 3).
+                match self.current_authority() {
+                    Ok(None) => Ok(None),
+                    Ok(Some(_)) | Err(_) => Err(error.into()),
+                }
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     /// The node `id` (archived ones only with `include_archived`).
     pub fn get_node(
         &self,
@@ -541,6 +600,19 @@ impl GraphClient {
         let params = wire::proposal_params(None, proposal_id).map_err(GraphClientError::Refused)?;
         let rows = self.read(wire::PROPOSAL, params)?;
         decode_proposals(proposal_id, rows).map_err(GraphClientError::Unreadable)
+    }
+
+    /// One page of the open revisions waiting for this person
+    /// (`graph.proposals`, schema 16), after revision id `after`.
+    pub fn proposals(
+        &self,
+        after: Option<&str>,
+        limit: u32,
+    ) -> Result<ProposalsPage, GraphClientError> {
+        let params =
+            wire::proposals_params(None, after, limit).map_err(GraphClientError::Refused)?;
+        let rows = self.read(wire::PROPOSALS, params)?;
+        decode_proposals_page(after, limit, rows).map_err(GraphClientError::Unreadable)
     }
 
     /// One page of retained history after graph position `after`; resume

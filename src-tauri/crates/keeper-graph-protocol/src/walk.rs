@@ -12,7 +12,8 @@ use crate::{is_ulid, Refusal, CONTRACT_VERSION};
 mod row;
 
 pub use row::{
-    parse_row, EdgeDirection, EntryLifecycle, Locator, WalkEdge, WalkNode, WalkRow, Withheld,
+    parse_row, EdgeDirection, EntryLifecycle, Generated, GeneratedField, Locator, WalkEdge,
+    WalkNode, WalkRow, Withheld,
 };
 
 /// Method name for `graph.outline`.

@@ -584,6 +584,7 @@ fn s1195_ac10_an_offline_phone_lists_the_three_notes_with_their_node_marks_and_t
             kind: "Resource".to_owned(),
             title: "Alpha Note".to_owned(),
             lifecycle: "active".to_owned(),
+            title_generated: false,
         })
     );
     assert_eq!(alpha.tags, vec!["shared".to_owned(), "work".to_owned()]);
@@ -596,6 +597,7 @@ fn s1195_ac10_an_offline_phone_lists_the_three_notes_with_their_node_marks_and_t
             kind: "Resource".to_owned(),
             title: "Beta Note".to_owned(),
             lifecycle: "active".to_owned(),
+            title_generated: false,
         })
     );
     assert_eq!(beta.tags, vec!["shared".to_owned()]);

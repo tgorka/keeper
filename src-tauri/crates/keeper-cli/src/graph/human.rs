@@ -2,7 +2,10 @@
 //! as sentences. Rendered from the very document `--json` prints, so the two
 //! can never tell different stories.
 
-use serde_json::Value;
+use std::fmt::Write as _;
+
+use keeper_graph::protocol::generated;
+use serde_json::{Map, Value};
 
 /// A scalar as a person reads it: strings bare, `null` as `none`.
 fn text(value: &Value) -> String {
@@ -52,6 +55,7 @@ pub fn sentence(verb: &str, answer: &Value) -> String {
         "query" => rows(answer),
         "inspect" => inspected(answer),
         "history" | "unreviewed" => page(verb, answer),
+        "proposals" => proposals(answer),
         "proposal" => revisions(answer),
         "outline" | "neighbours" => walk(answer),
         "preview-reversal" => preview(&answer["preview"]),
@@ -163,7 +167,44 @@ fn rows(answer: &Value) -> String {
 fn inspected(answer: &Value) -> String {
     match &answer["rows"] {
         Value::Null => format!("Not found {}.", footer(answer)),
-        found => format!("Found {}:\n  {found}", footer(answer)),
+        found => {
+            let mut out = format!("Found {}:\n  {found}", footer(answer));
+            if let Some(gen) = answer["generated"].as_object() {
+                let fields = gen
+                    .get("fields")
+                    .and_then(Value::as_array)
+                    .map_or(&[][..], Vec::as_slice);
+                if !fields.is_empty() {
+                    out.push_str("\n  generated: ");
+                    for (i, field) in fields.iter().enumerate() {
+                        if i > 0 {
+                            out.push_str(", ");
+                        }
+                        out.push_str(&text(field));
+                    }
+                    if let Some(model) = gen.get("model").and_then(Value::as_str) {
+                        let _ = write!(out, " (model {model})");
+                    }
+                    if let Some(rev) = gen
+                        .get("source")
+                        .and_then(|s| s.get("revision"))
+                        .and_then(generated::revision_text)
+                    {
+                        let _ = write!(out, ", from revision {rev}");
+                    }
+                    if gen.get("stale").and_then(Value::as_bool) == Some(true) {
+                        out.push_str(", stale");
+                    }
+                } else if let Some(in_use) = gen.get("in_use").and_then(Value::as_bool) {
+                    if in_use {
+                        out.push_str("\n  generated");
+                    } else {
+                        out.push_str("\n  generated, not in use");
+                    }
+                }
+            }
+            out
+        }
     }
 }
 
@@ -196,6 +237,50 @@ fn page(verb: &str, answer: &Value) -> String {
     out
 }
 
+fn proposals(answer: &Value) -> String {
+    let page = &answer["page"];
+    let list = page["proposals"].as_array().map_or(&[][..], Vec::as_slice);
+    if list.is_empty() {
+        return String::from("No proposals are waiting for you.");
+    }
+    let mut out = format!(
+        "{} waiting for you:",
+        plural(list.len(), "proposal", "proposals")
+    );
+    for item in list {
+        let ops = item["op_count"]
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .unwrap_or(0);
+        let _ = write!(
+            out,
+            "\n  {}: {} from {}",
+            text(&item["id"]),
+            plural(ops, "operation", "operations"),
+            text(&item["proposer_actor"]),
+        );
+    }
+    if let Some(next) = page["next"].as_str() {
+        let _ = write!(out, "\nMore: --after {next}");
+    }
+    out
+}
+
+fn op_entity(op: &Value) -> String {
+    for key in ["id", "node_id", "target_id"] {
+        if let Some(id) = op[key].as_str() {
+            return id.to_owned();
+        }
+    }
+    text(&op["id"])
+}
+
+fn update_node_properties(op: &Value) -> Option<&Map<String, Value>> {
+    op.get("set_properties")
+        .and_then(Value::as_object)
+        .or_else(|| op["set"].get("properties").and_then(Value::as_object))
+}
+
 fn revisions(answer: &Value) -> String {
     let list = answer["revisions"]
         .as_array()
@@ -203,14 +288,68 @@ fn revisions(answer: &Value) -> String {
         .unwrap_or(&[]);
     let mut out = format!("{}.", plural(list.len(), "revision", "revisions"));
     for r in list {
-        out.push_str(&format!(
+        let _ = write!(
+            out,
             "\n  {} revision {} {} by {}, digest {}",
             text(&r["proposal_id"]),
             text(&r["revision"]),
             text(&r["status"]),
             text(&r["proposer_actor"]),
-            text(&r["digest"])
-        ));
+            text(&r["digest"]),
+        );
+        for op in r["change"]["ops"].as_array().map_or(&[][..], Vec::as_slice) {
+            let kind = text(&op["op"]);
+            let _ = write!(out, "\n    {kind} {}", op_entity(op));
+            match kind.as_str() {
+                "update_node" => {
+                    if let Some(set) = op["set"].as_object() {
+                        for (field, val) in set {
+                            match (field.as_str(), val.as_str()) {
+                                ("title" | "description", Some(s)) => {
+                                    let _ = write!(out, "\n      {field}: {s}");
+                                }
+                                _ => {
+                                    let _ = write!(out, "\n      {field}: {val}");
+                                }
+                            }
+                        }
+                    }
+                    if let Some(props) = update_node_properties(op) {
+                        let is_describe =
+                            props.get(generated::GENERATOR_NAME).and_then(Value::as_str)
+                                == Some(generated::GENERATOR);
+                        if is_describe {
+                            let model = props
+                                .get(generated::MODEL_NAME)
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or("an unknown model");
+                            let source =
+                                props.get(generated::SOURCE_NAME).and_then(Value::as_object);
+                            let entry_id = source
+                                .and_then(|s| s.get("entry_id"))
+                                .and_then(Value::as_str);
+                            let path = entry_id
+                                .map_or("none", |id| answer["sources"][id].as_str().unwrap_or(id));
+                            let rev = source
+                                .and_then(|s| s.get("revision"))
+                                .and_then(generated::revision_text);
+                            let rev_text = rev.as_deref().unwrap_or("none");
+                            let _ = write!(
+                                out,
+                                "\n      generated by {model} from {path} at revision {rev_text}"
+                            );
+                        }
+                    }
+                }
+                "create_content" | "update_content" => {
+                    if let Some(inline) = op["body"]["inline_text"].as_str() {
+                        let _ = write!(out, "\n      text: {inline}");
+                    }
+                }
+                _ => {}
+            }
+        }
     }
     out
 }
@@ -255,8 +394,6 @@ fn status(answer: &Value) -> String {
 }
 
 fn walk(answer: &Value) -> String {
-    use std::fmt::Write as _;
-
     let page = &answer["page"];
     if page["no_root"].as_bool() == Some(true) {
         return String::from("The domain has no root collection.");
@@ -312,6 +449,25 @@ fn walk(answer: &Value) -> String {
 
         if row["repeat"].as_bool() == Some(true) {
             out.push_str(" (repeat)");
+        }
+        if let Some(gen) = node["generated"].as_object() {
+            let fields = gen
+                .get("fields")
+                .and_then(Value::as_array)
+                .map_or(&[][..], Vec::as_slice);
+            if !fields.is_empty() {
+                out.push_str(" [generated: ");
+                for (i, field) in fields.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    out.push_str(&text(field));
+                }
+                if gen.get("stale").and_then(Value::as_bool) == Some(true) {
+                    out.push_str("; stale");
+                }
+                out.push(']');
+            }
         }
     }
 
@@ -481,5 +637,246 @@ mod walk_tests {
             "More: --after w1.x",
         );
         assert_eq!(walk(&answer), expected);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn proposals_lists_each_waiting_revision() {
+        let empty = json!({
+            "ok": true,
+            "page": {
+                "proposals": [],
+                "next": null
+            }
+        });
+        assert_eq!(
+            sentence("proposals", &empty),
+            "No proposals are waiting for you."
+        );
+
+        let page = json!({
+            "ok": true,
+            "page": {
+                "proposals": [
+                    {
+                        "id": "p1/1",
+                        "proposal_id": "p1",
+                        "revision": "1",
+                        "digest": "d1",
+                        "reviewers": ["reviewer"],
+                        "expires_at_ms": null,
+                        "proposer_actor": "agent:describe",
+                        "created_at_ms": 1000,
+                        "op_count": 1
+                    },
+                    {
+                        "id": "p2/3",
+                        "proposal_id": "p2",
+                        "revision": "3",
+                        "digest": "d2",
+                        "reviewers": ["reviewer"],
+                        "expires_at_ms": 9000,
+                        "proposer_actor": "agent:other",
+                        "created_at_ms": 2000,
+                        "op_count": 2
+                    }
+                ],
+                "next": "p2/3"
+            }
+        });
+        let expected = concat!(
+            "2 proposals waiting for you:\n",
+            "  p1/1: 1 operation from agent:describe\n",
+            "  p2/3: 2 operations from agent:other\n",
+            "More: --after p2/3",
+        );
+        assert_eq!(sentence("proposals", &page), expected);
+    }
+
+    #[test]
+    fn proposal_prints_operation_text_and_the_generated_source() {
+        let answer = json!({
+            "ok": true,
+            "sources": {
+                "01E00000000000000000000001": "tgdrive/notes/spec.md"
+            },
+            "revisions": [
+                {
+                    "proposal_id": "p1",
+                    "revision": "1",
+                    "status": "pending",
+                    "proposer_actor": "agent:describe",
+                    "digest": "abc",
+                    "change": {
+                        "ops": [
+                            {
+                                "op": "create_content",
+                                "id": "01C00000000000000000000001",
+                                "owner_node_id": "01N00000000000000000000001",
+                                "body": {"inline_text": "A generated summary."}
+                            },
+                            {
+                                "op": "update_node",
+                                "id": "01N00000000000000000000001",
+                                "set": {
+                                    "title": "Spec Title",
+                                    "description": "Short description."
+                                },
+                                "set_properties": {
+                                    "okf:generator": "okf.describe",
+                                    "okf:model": "claude-sonnet",
+                                    "okf:source_content_id": {
+                                        "entry_id": "01E00000000000000000000001",
+                                        "revision": "7"
+                                    }
+                                }
+                            }
+                        ]
+                    }
+                },
+                {
+                    "proposal_id": "p1",
+                    "revision": "2",
+                    "status": "pending",
+                    "proposer_actor": "agent:describe",
+                    "digest": "def",
+                    "change": {
+                        "ops": [
+                            {
+                                "op": "update_content",
+                                "id": "01C00000000000000000000001",
+                                "body": {"inline_text": "Updated summary."}
+                            },
+                            {
+                                "op": "update_node",
+                                "id": "01N00000000000000000000001",
+                                "set": {
+                                    "description": "Revised description.",
+                                    "properties": {
+                                        "okf:generator": "okf.describe",
+                                        "okf:source_content_id": {
+                                            "entry_id": "01E00000000000000000000002",
+                                            "revision": "9"
+                                        }
+                                    }
+                                }
+                            }
+                        ]
+                    }
+                }
+            ]
+        });
+        let rendered = sentence("proposal", &answer);
+        assert!(rendered.contains("    create_content 01C00000000000000000000001\n"));
+        assert!(rendered.contains("      text: A generated summary.\n"));
+        assert!(rendered.contains("    update_node 01N00000000000000000000001\n"));
+        assert!(rendered.contains("      title: Spec Title\n"));
+        assert!(rendered.contains("      description: Short description.\n"));
+        assert!(rendered.contains(
+            "      generated by claude-sonnet from tgdrive/notes/spec.md at revision 7\n"
+        ));
+        assert!(rendered.contains("    update_content 01C00000000000000000000001\n"));
+        assert!(rendered.contains("      text: Updated summary.\n"));
+        assert!(rendered.contains(
+            "      generated by an unknown model from 01E00000000000000000000002 at revision 9"
+        ));
+    }
+
+    #[test]
+    fn inspect_marks_a_generated_node_and_stale() {
+        let answer = json!({
+            "ok": true,
+            "graph_seq": 12,
+            "completeness": "complete",
+            "projection_version": 1,
+            "engine": "sqlite",
+            "rows": {"id": "01N1", "title": "Spec"},
+            "generated": {
+                "fields": ["description", "summary"],
+                "stale": true,
+                "model": "claude-sonnet",
+                "source": {"entry_id": "01E1", "revision": "4"},
+                "summary_id": "01C1"
+            }
+        });
+        let rendered = sentence("inspect", &answer);
+        assert!(rendered.contains(
+            "\n  generated: description, summary (model claude-sonnet), from revision 4, stale"
+        ));
+    }
+
+    #[test]
+    fn inspect_marks_a_content_not_in_use() {
+        let unused = json!({
+            "ok": true,
+            "graph_seq": 12,
+            "completeness": "complete",
+            "projection_version": 1,
+            "engine": "sqlite",
+            "rows": {"id": "01C1", "owner_node_id": "01N1"},
+            "generated": {"in_use": false}
+        });
+        assert!(sentence("inspect", &unused).ends_with("\n  generated, not in use"));
+
+        let in_use = json!({
+            "ok": true,
+            "graph_seq": 12,
+            "completeness": "complete",
+            "projection_version": 1,
+            "engine": "sqlite",
+            "rows": {"id": "01C1", "owner_node_id": "01N1"},
+            "generated": {"in_use": true}
+        });
+        let rendered = sentence("inspect", &in_use);
+        assert!(rendered.ends_with("\n  generated"));
+        assert!(!rendered.contains("not in use"));
+    }
+
+    #[test]
+    fn walk_rows_print_the_mark() {
+        let answer = json!({
+            "ok": true,
+            "page": {
+                "rows": [
+                    {
+                        "depth": 1,
+                        "edge": {"id": "e1", "type": "contains", "direction": "out"},
+                        "node": {
+                            "id": "n1",
+                            "kind": "Resource",
+                            "title": "Fresh",
+                            "tags": [],
+                            "generated": {"fields": ["description", "summary"], "stale": false}
+                        },
+                        "repeat": false
+                    },
+                    {
+                        "depth": 1,
+                        "edge": {"id": "e2", "type": "contains", "direction": "out"},
+                        "node": {
+                            "id": "n2",
+                            "kind": "Resource",
+                            "title": "Moved",
+                            "tags": [],
+                            "generated": {"fields": ["title"], "stale": true}
+                        },
+                        "repeat": false
+                    }
+                ],
+                "after": null,
+                "no_root": false
+            }
+        });
+        let expected = concat!(
+            "2 rows.\n",
+            "  Fresh (Resource) [generated: description, summary]\n",
+            "  Moved (Resource) [generated: title; stale]",
+        );
+        assert_eq!(sentence("outline", &answer), expected);
     }
 }

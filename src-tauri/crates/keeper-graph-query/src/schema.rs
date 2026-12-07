@@ -43,10 +43,11 @@ pub const GRAPH: [&str; 29] = [
     "CREATE INDEX IF NOT EXISTS idx_edge_props_json_key_value ON edge_props_json(key_id, edge_id)",
 ];
 /// Keeper's own accepted-history and manifest tables, created only by the builder.
-pub const KEEPER: [&str; 4] = [
+pub const KEEPER: [&str; 5] = [
     "CREATE TABLE _kg_entities(id TEXT PRIMARY KEY, entity_type TEXT NOT NULL, body TEXT)",
     "CREATE TABLE _kg_events(sequence INTEGER PRIMARY KEY, digest TEXT NOT NULL, delta TEXT NOT NULL)",
     "CREATE TABLE _kg_manifest(body TEXT NOT NULL)",
+    "CREATE TABLE _kg_marks(id TEXT PRIMARY KEY) WITHOUT ROWID",
     "CREATE TABLE _kg_native(id TEXT PRIMARY KEY, native_id INTEGER NOT NULL)",
 ];
 const SEQUENCE: &str = "CREATE TABLE sqlite_sequence(name,seq)";

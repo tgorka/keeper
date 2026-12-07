@@ -810,7 +810,13 @@ describe("Files on the phone — keeper-files drive and foreground round (119.5)
         mediaType: "text/markdown",
         mtimeMs: 1_764_000_000_000,
         local: LOCAL_PINNED,
-        node: { id: "n-alpha", kind: "Resource", title: "Alpha Note", lifecycle: "active" },
+        node: {
+          id: "n-alpha",
+          kind: "Resource",
+          title: "Alpha Note",
+          lifecycle: "active",
+          titleGenerated: false,
+        },
         tags: ["shared", "alpha-only"],
       },
       {
@@ -822,7 +828,13 @@ describe("Files on the phone — keeper-files drive and foreground round (119.5)
         mediaType: "text/markdown",
         mtimeMs: 1_764_000_000_000,
         local: LOCAL_PINNED,
-        node: { id: "n-beta", kind: "Resource", title: "Beta Note", lifecycle: "active" },
+        node: {
+          id: "n-beta",
+          kind: "Resource",
+          title: "Beta Note",
+          lifecycle: "active",
+          titleGenerated: false,
+        },
         tags: ["shared", "beta-only"],
       },
       {

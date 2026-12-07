@@ -23,7 +23,7 @@ mod wire_vm;
 pub use gate::{propose_gate, to_proposal, wire_gate};
 pub use inputs::{
     Acknowledge, Annotate, Direction, Discard, Entity, EventId, Inspect, Neighbours, Outline, Page,
-    ProposalRead, Query, Reverse, Sync, Target, TargetOnly, Targeted,
+    ProposalRead, Proposals, Query, Reverse, Sync, Target, TargetOnly, Targeted,
 };
 pub use wire_vm::{
     WireDecisionVm, WireKindCountVm, WireNameVm, WireOperationVm, WireProposalStatus,
@@ -83,6 +83,9 @@ fn paged() -> Schema {
 }
 fn revisions() -> Schema {
     schema_of(schemas::revisions_answer())
+}
+fn listed() -> Schema {
+    schema_of(schemas::proposals_answer())
 }
 fn walked() -> Schema {
     schema_of(schemas::walk_answer())
@@ -187,6 +190,13 @@ const WALKED: Option<PageSpec> = Some(PageSpec {
     cursor: "/after",
     limit: "/limit",
     next: "/page/after",
+});
+
+/// `graph.proposals`: the page's `next` revision id.
+const LISTED: Option<PageSpec> = Some(PageSpec {
+    cursor: "/after",
+    limit: "/limit",
+    next: "/page/next",
 });
 
 /// The graph's catalogue: the epic's table, carried whole.
@@ -337,6 +347,16 @@ pub static OPERATIONS: &[OperationSpec] = &[
         &["graph", "proposal"],
         &["/proposal_id"],
     ),
+    OperationSpec {
+        page: LISTED,
+        ..read(
+            "graph.proposals",
+            "the open proposal revisions waiting for the caller, one page",
+            (derived::<Proposals>, listed),
+            &["graph", "proposals"],
+            &[],
+        )
+    },
     command(
         "graph.acknowledge",
         Effect::Decide,

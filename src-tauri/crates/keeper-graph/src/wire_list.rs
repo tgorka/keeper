@@ -3,7 +3,7 @@
 //! constructs the input payload for deciding a rendered proposal, and reads
 //! keeper-hq's answer to that decision.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use keeper_graph_api::{
     WireDecisionVm, WireKindCountVm, WireNameVm, WireOperationVm, WireProposalStatus,
@@ -14,6 +14,7 @@ use keeper_runtime_api::{DomainRef, ErrorCode, Reply};
 use serde_json::{json, Map, Value};
 
 use crate::client::GraphClient;
+use crate::protocol::generated::{GENERATOR, GENERATOR_NAME, SUMMARY};
 use crate::protocol::tag::normalise;
 use crate::protocol::wire::{NodeView, ProposalRow};
 use crate::protocol::{change, proposal};
@@ -130,13 +131,15 @@ pub fn render(
         .and_then(Value::as_array)
         .map_or(&[][..], Vec::as_slice);
     let created = collect_created(ops);
+    let summary_ids = describe_summary_ids(ops);
     let mut node_cache: HashMap<String, Option<NodeView>> = HashMap::new();
     let mut operations = Vec::with_capacity(ops.len());
     let mut counts: Vec<WireKindCountVm> = Vec::new();
     let mut all_names_resolved = true;
 
     for op in ops {
-        let (rendered_op, op_resolved) = render_operation(op, &created, client, &mut node_cache);
+        let (rendered_op, op_resolved) =
+            render_operation(op, &created, &summary_ids, client, &mut node_cache);
         if !op_resolved {
             all_names_resolved = false;
         }
@@ -300,6 +303,7 @@ fn text_value(field: &str, old: Option<&str>, new: &str) -> WireValueVm {
         field: field.to_owned(),
         old: old.map(|old| Value::from(old).to_string()),
         new: Value::from(new).to_string(),
+        generated: false,
     }
 }
 
@@ -345,6 +349,7 @@ fn file_operation(op: &Value, source: &Source) -> (WireOperationVm, bool) {
                 field: (*field).to_owned(),
                 old: None,
                 new: new.to_string(),
+                generated: false,
             })
         })
         .collect();
@@ -581,9 +586,48 @@ fn collect_created(ops: &[Value]) -> HashMap<String, String> {
     created
 }
 
+fn update_node_properties(obj: &Map<String, Value>) -> Option<&Map<String, Value>> {
+    obj.get("set")
+        .and_then(|set| set.get("properties"))
+        .and_then(Value::as_object)
+        .or_else(|| obj.get("set_properties").and_then(Value::as_object))
+}
+
+fn is_describe_update_op(obj: &Map<String, Value>) -> bool {
+    update_node_properties(obj)
+        .and_then(|props| props.get(GENERATOR_NAME))
+        .and_then(Value::as_str)
+        == Some(GENERATOR)
+}
+
+fn describe_summary_ids(ops: &[Value]) -> HashSet<&str> {
+    let mut ids = HashSet::new();
+    for op in ops {
+        let Some(obj) = op.as_object() else {
+            continue;
+        };
+        if obj.get("op").and_then(Value::as_str) != Some("update_node") {
+            continue;
+        }
+        if !is_describe_update_op(obj) {
+            continue;
+        }
+        if let Some(id) = update_node_properties(obj)
+            .and_then(|props| props.get(SUMMARY))
+            .and_then(|summary| summary.get("$ref"))
+            .and_then(|r| r.get("id"))
+            .and_then(Value::as_str)
+        {
+            ids.insert(id);
+        }
+    }
+    ids
+}
+
 fn render_operation(
     op: &Value,
     created: &HashMap<String, String>,
+    summary_ids: &HashSet<&str>,
     client: &GraphClient,
     node_cache: &mut HashMap<String, Option<NodeView>>,
 ) -> (WireOperationVm, bool) {
@@ -602,7 +646,7 @@ fn render_operation(
     let kind = obj.get("op").and_then(Value::as_str).unwrap_or("unknown");
     let names = extract_names(kind, obj, created, client, node_cache);
     let all_resolved = names.iter().all(|name| name.title.is_some());
-    let values = extract_values(kind, obj, client, node_cache);
+    let values = extract_values(kind, obj, summary_ids, client, node_cache);
 
     (
         WireOperationVm {
@@ -676,6 +720,7 @@ fn extract_names(
 fn extract_values(
     kind: &str,
     obj: &Map<String, Value>,
+    summary_ids: &HashSet<&str>,
     client: &GraphClient,
     node_cache: &mut HashMap<String, Option<NodeView>>,
 ) -> Vec<WireValueVm> {
@@ -699,6 +744,12 @@ fn extract_values(
 
     // An update's `set` is its new values field by field, each beside the
     // node's value now; every other field is shown as written.
+    let is_describe = kind == "update_node" && is_describe_update_op(obj);
+    let is_summary_content = matches!(kind, "create_content" | "update_content")
+        && obj
+            .get("id")
+            .and_then(Value::as_str)
+            .is_some_and(|id| summary_ids.contains(id));
     let mut values = Vec::new();
     for (key, value) in fields {
         match (key.as_str(), value.as_object()) {
@@ -710,6 +761,11 @@ fn extract_values(
                             .and_then(|image| image.get(field))
                             .and_then(|old| serde_json::to_string(old).ok()),
                         new: serde_json::to_string(new).unwrap_or_default(),
+                        generated: is_describe
+                            && matches!(
+                                field.as_str(),
+                                "description" | "description_source" | "title"
+                            ),
                     });
                 }
             }
@@ -717,6 +773,7 @@ fn extract_values(
                 field: key.clone(),
                 old: None,
                 new: serde_json::to_string(value).unwrap_or_default(),
+                generated: is_summary_content && key.as_str() == "body",
             }),
         }
     }

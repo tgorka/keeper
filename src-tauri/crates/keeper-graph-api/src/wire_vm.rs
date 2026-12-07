@@ -42,6 +42,10 @@ pub struct WireValueVm {
     pub field: String,
     pub old: Option<String>,
     pub new: String,
+    /// The value is text a model wrote (an `okf.describe` proposal), so the
+    /// app labels it `generated` instead of showing it as a person's text or a
+    /// bare id.
+    pub generated: bool,
 }
 
 /// One operation of the change.

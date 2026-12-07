@@ -1802,6 +1802,7 @@ async fn a_move_and_a_delete_over_the_socket_follow_each_write_mode() {
             field: "path".to_owned(),
             old: Some(text("notes/A/m.txt")),
             new: text("notes/B/n.txt"),
+            generated: false,
         }),
         "{moving:?}"
     );
@@ -1814,10 +1815,12 @@ async fn a_move_and_a_delete_over_the_socket_follow_each_write_mode() {
             field: "path".to_owned(),
             old: None,
             new: text("notes/A/d.txt"),
+            generated: false,
         }) && values.contains(&WireValueVm {
             field: "content_id".to_owned(),
             old: None,
             new: text(&gone_cid),
+            generated: false,
         }),
         "{deleting:?}"
     );

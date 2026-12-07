@@ -1808,10 +1808,17 @@ mod offline {
         /// Built online at `T0` (the authority kept then), then the server
         /// becomes unreachable.
         async fn new() -> Self {
+            Self::seeded(|world| {
+                world.accept(vec![node(&ulid(1), "Concept", "kept", json!({}))]);
+                world.replicate(1, 1, 1, None);
+            })
+            .await
+        }
+
+        /// [`Offline::new`] over the history `seed` accepts and replicates.
+        async fn seeded(seed: impl FnOnce(&mut World)) -> Self {
             let mut rig = Rig::new();
-            rig.world
-                .accept(vec![node(&ulid(1), "Concept", "kept", json!({}))]);
-            rig.world.replicate(1, 1, 1, None);
+            seed(&mut rig.world);
             let clock = Arc::new(AtomicI64::new(T0));
             let person = Arc::new(Person {
                 script: Mutex::new(VecDeque::new()),
@@ -2511,6 +2518,328 @@ mod offline {
         let status = o.person.read_status(DB).expect("re-attested");
         let (fresh, _reader) = reopened(&o);
         assert_eq!(o.lifecycle.regrant(&status, granted(), &fresh), Ok(()));
+    }
+
+    /// 117.3 review R1/R2: `graph.inspect`'s composition over the real
+    /// worker (`crate::module::inspected`): a describe node, its summary
+    /// content, and the document lookup scripted as the server's files read
+    /// rule would answer it.
+    #[cfg(feature = "module")]
+    mod composed {
+        use super::*;
+        use crate::client::GraphClientError;
+        use crate::module::{inspected, DocumentLookup};
+        use crate::protocol::change::NodeFields;
+        use keeper_ports::ReplicaError;
+
+        const ENTRY: &str = "01JE0000000000000000000030";
+
+        /// Node 1 written by a describe from [`ENTRY`] at revision 4, its
+        /// summary content 2 at revision 1.
+        async fn described() -> Offline {
+            Offline::seeded(|world| {
+                let (n, c) = (ulid(1), ulid(2));
+                world.accept(vec![
+                    node(
+                        &n,
+                        "Resource",
+                        "spec.md",
+                        json!({"okf:generator": "okf.describe", "okf:model": "test-model",
+                               "okf:source_content_id": {"entry_id": ENTRY, "revision": "4"}}),
+                    ),
+                    ChangeOp::CreateContent {
+                        id: c.clone(),
+                        owner_node_id: n.clone(),
+                        body: json!({"inline_text": "A spec."}),
+                    },
+                ]);
+                let rev = world.rev(&n);
+                world.accept(vec![ChangeOp::UpdateNode {
+                    id: n,
+                    expected_revision: rev,
+                    set: NodeFields {
+                        title: None,
+                        description: Some(Some("A spec.".to_owned())),
+                        description_source: Some(Some(c.clone())),
+                    },
+                    set_properties: json!({"okf:summary": {"$ref": {
+                        "entity_type": "content", "id": c, "revision": "1"}}})
+                    .as_object()
+                    .expect("props")
+                    .clone(),
+                    remove_properties: Vec::new(),
+                }]);
+                world.replicate(1, 2, 2, None);
+            })
+            .await
+        }
+
+        async fn inspect(o: &Offline, freshness: Freshness, lookup: DocumentLookup) -> Value {
+            inspected(
+                &o.reader,
+                InspectEntity::Node,
+                &ulid(1),
+                false,
+                freshness,
+                lookup,
+                &Cancellation::default(),
+            )
+            .await
+        }
+
+        fn at(revision: &'static str) -> DocumentLookup {
+            Box::new(move |entry_id| {
+                assert_eq!(entry_id, ENTRY);
+                Ok(Some(revision.to_owned()))
+            })
+        }
+
+        fn online(o: &Offline) {
+            o.at(T0 + 60_000, 0);
+            *o.person.then.lock().expect("then") = Step::Answer;
+        }
+
+        /// Online, the composition answers the mark from its parts.
+        #[tokio::test(flavor = "current_thread")]
+        async fn a_described_node_is_read_with_its_inputs() {
+            let o = described().await;
+            online(&o);
+            let answer = inspect(&o, Freshness::Current, at("5")).await;
+            assert_eq!(answer["ok"], json!(true), "{answer}");
+            assert_eq!(answer["completeness"], json!("current"));
+            assert_eq!(
+                answer["generated"]["fields"],
+                json!(["description", "summary"])
+            );
+            assert_eq!(answer["generated"]["stale"], json!(true));
+        }
+
+        /// R1: the server's authority is revoked while the document is
+        /// looked up (the lookup itself answered): the inspect is refused
+        /// and the domain fenced, never the node read before.
+        #[tokio::test(flavor = "current_thread")]
+        async fn a_revocation_during_the_document_lookup_refuses_the_inspect() {
+            let o = described().await;
+            online(&o);
+            let person = o.person.clone();
+            let lookup: DocumentLookup = Box::new(move |_| {
+                *person.then.lock().expect("then") = Step::Fail(QueryError::Forbidden);
+                Ok(Some("4".to_owned()))
+            });
+            let answer = inspect(&o, Freshness::Current, lookup).await;
+            assert_eq!(answer["ok"], json!(false), "{answer}");
+            assert_eq!(answer["error"], json!("forbidden"), "{answer}");
+            assert!(o.lifecycle.is_locked());
+        }
+
+        /// R1: a lookup the server refused (here the credential) is the
+        /// inspect's refusal even while the graph authority still answers;
+        /// a document merely hidden from the person leaves the staleness
+        /// unknown.
+        #[tokio::test(flavor = "current_thread")]
+        async fn a_refused_document_lookup_is_the_inspects_refusal() {
+            let o = described().await;
+            online(&o);
+            let refused: DocumentLookup = Box::new(|_| {
+                Err(GraphClientError::Replica(ReplicaError::Remote {
+                    code: keeper_ports::CREDENTIAL_REFUSED.to_owned(),
+                    message: "refused".to_owned(),
+                    retryable: false,
+                }))
+            });
+            let answer = inspect(&o, Freshness::Current, refused).await;
+            assert_eq!(answer["ok"], json!(false), "{answer}");
+            assert_eq!(answer["error"], json!("forbidden"), "{answer}");
+            let hidden: DocumentLookup = Box::new(|_| Ok(None));
+            let answer = inspect(&o, Freshness::Current, hidden).await;
+            assert_eq!(answer["ok"], json!(true), "{answer}");
+            assert_eq!(answer["generated"]["stale"], Value::Null, "{answer}");
+        }
+
+        /// R1: the worker's own lookup over a real [`GraphClient`] whose
+        /// `files.resolve` answers `forbidden` and whose `graph.read_status`,
+        /// asked to tell a hidden document apart, is not answered.
+        fn unprobed() -> DocumentLookup {
+            use crate::module::tests::{scripted, Answer};
+            let answer: Answer = Box::new(|descriptor, _| match descriptor {
+                crate::annotation::RESOLVE => Some(json!("forbidden")),
+                _ => None,
+            });
+            crate::module::document_lookup(scripted(answer))
+        }
+
+        /// The inspect refused `forbidden`, with no node, rows or generated
+        /// output: never `sync_pending`, never a stale answer.
+        fn refused(answer: &Value) {
+            assert_eq!(answer["ok"], json!(false), "{answer}");
+            assert_eq!(answer["error"], json!("forbidden"), "{answer}");
+            assert!(answer.get("generated").is_none(), "{answer}");
+            assert!(answer.get("rows").is_none(), "{answer}");
+        }
+
+        /// R1, fix round 3: the [`unprobed`] refusal stands under AllowStale
+        /// while the final read is served from the (eligible) offline
+        /// authority, and online under Current.
+        #[tokio::test(flavor = "current_thread")]
+        async fn a_refused_lookup_whose_authority_probe_fails_refuses_the_inspect() {
+            let o = described().await;
+            o.at(T0 + 60_000, 0);
+            // The entity's admission and delivery answer; then unreachable.
+            o.script(vec![Step::Answer, Step::Answer]);
+            refused(&inspect(&o, Freshness::AllowStale, unprobed()).await);
+            online(&o);
+            refused(&inspect(&o, Freshness::Current, unprobed()).await);
+        }
+
+        /// R1, fix round 4: under Current, the reader's server gone after
+        /// the entity (never brought online first), the final gated read is
+        /// `sync_pending`; the [`unprobed`] refusal is still the answer.
+        #[tokio::test(flavor = "current_thread")]
+        async fn a_refused_lookup_stands_when_the_final_read_is_not_reached() {
+            let o = described().await;
+            o.at(T0 + 60_000, 0);
+            o.script(vec![Step::Answer, Step::Answer]);
+            refused(&inspect(&o, Freshness::Current, unprobed()).await);
+            assert!(!o.lifecycle.is_locked());
+        }
+
+        /// R1, fix round 4: under AllowStale, each `read_status` a day and a
+        /// millisecond after the last, the authority kept at the entity's
+        /// delivery is too old when the final read falls back offline; that
+        /// read is refused, and the [`unprobed`] refusal is still the answer.
+        #[tokio::test(flavor = "current_thread")]
+        async fn a_refused_lookup_stands_when_the_offline_final_read_is_ineligible() {
+            let o = described().await;
+            o.at(T0 + 60_000, DAY + 1);
+            o.script(vec![Step::Answer, Step::Answer]);
+            refused(&inspect(&o, Freshness::AllowStale, unprobed()).await);
+            assert!(!o.lifecycle.is_locked());
+        }
+
+        /// R2: the server goes away after the entity's Current read. A
+        /// Current inspect is refused, never served from a stale summary
+        /// read; a stale one allowed is answered `stale`.
+        #[tokio::test(flavor = "current_thread")]
+        async fn a_disconnect_after_the_entity_is_never_answered_current() {
+            let o = described().await;
+            o.at(T0 + 60_000, 0);
+            // The entity's admission and delivery answer; then unreachable.
+            o.script(vec![Step::Answer, Step::Answer]);
+            let answer = inspect(&o, Freshness::Current, at("4")).await;
+            assert_eq!(answer["ok"], json!(false), "{answer}");
+            assert_eq!(answer["error"], json!("sync_pending"), "{answer}");
+            o.script(vec![Step::Answer, Step::Answer]);
+            let answer = inspect(&o, Freshness::AllowStale, at("4")).await;
+            assert_eq!(answer["ok"], json!(true), "{answer}");
+            assert_eq!(answer["completeness"], json!("stale"), "{answer}");
+            assert_eq!(answer["generated"]["stale"], json!(false), "{answer}");
+            // A document not reached is unknown, and the answer stale.
+            online(&o);
+            let unreached: DocumentLookup = Box::new(|_| Err(GraphClientError::Offline));
+            let answer = inspect(&o, Freshness::AllowStale, unreached).await;
+            assert_eq!(answer["completeness"], json!("stale"), "{answer}");
+            assert_eq!(answer["generated"]["stale"], Value::Null, "{answer}");
+            let unreached: DocumentLookup = Box::new(|_| Err(GraphClientError::Offline));
+            let answer = inspect(&o, Freshness::Current, unreached).await;
+            assert_eq!(answer["error"], json!("sync_pending"), "{answer}");
+        }
+
+        /// 117.3 (keeper-hq #171 review M2): the describe approval is
+        /// reversed (the owner loses `okf:summary` and `okf:generator`); the
+        /// retained summary content keeps its durable origin in the worker's
+        /// projection, and `graph.inspect` of it says generated, out of use.
+        /// A person's note beside it stays unmarked.
+        #[tokio::test(flavor = "current_thread")]
+        async fn a_reversed_approvals_retained_content_is_inspected_as_generated() {
+            let (n, c, note) = (ulid(1), ulid(2), ulid(3));
+            let o = Offline::seeded(|world| {
+                world.accept(vec![
+                    node(
+                        &n,
+                        "Resource",
+                        "spec.md",
+                        json!({"okf:generator": "okf.describe", "okf:model": "test-model",
+                               "okf:source_content_id": {"entry_id": ENTRY, "revision": "4"}}),
+                    ),
+                    ChangeOp::CreateContent {
+                        id: c.clone(),
+                        owner_node_id: n.clone(),
+                        body: json!({"inline_text": "A spec."}),
+                    },
+                    ChangeOp::CreateContent {
+                        id: note.clone(),
+                        owner_node_id: n.clone(),
+                        body: json!({"inline_text": "A note."}),
+                    },
+                ]);
+                let rev = world.rev(&n);
+                world.accept(vec![ChangeOp::UpdateNode {
+                    id: n.clone(),
+                    expected_revision: rev,
+                    set: NodeFields {
+                        title: None,
+                        description: Some(Some("A spec.".to_owned())),
+                        description_source: Some(Some(c.clone())),
+                    },
+                    set_properties: json!({"okf:summary": {"$ref": {
+                        "entity_type": "content", "id": c, "revision": "1"}}})
+                    .as_object()
+                    .expect("props")
+                    .clone(),
+                    remove_properties: Vec::new(),
+                }]);
+                // The reversal's image: the node as it was before the approval.
+                let rev = world.rev(&n);
+                world.accept(vec![ChangeOp::UpdateNode {
+                    id: n.clone(),
+                    expected_revision: rev,
+                    set: NodeFields {
+                        title: None,
+                        description: Some(None),
+                        description_source: Some(None),
+                    },
+                    set_properties: Map::new(),
+                    remove_properties: vec![
+                        "okf:summary".to_owned(),
+                        "okf:generator".to_owned(),
+                        "okf:model".to_owned(),
+                        "okf:source_content_id".to_owned(),
+                    ],
+                }]);
+                world.replicate(1, 3, 3, None);
+            })
+            .await;
+            online(&o);
+            let content = |id: String| {
+                let o = &o;
+                async move {
+                    inspected(
+                        &o.reader,
+                        InspectEntity::Content,
+                        &id,
+                        false,
+                        Freshness::Current,
+                        Box::new(|_| Ok(None)),
+                        &Cancellation::default(),
+                    )
+                    .await
+                }
+            };
+            let retained = content(c.clone()).await;
+            assert_eq!(retained["ok"], json!(true), "{retained}");
+            assert_eq!(retained["rows"]["generated_by"], json!("okf.describe"));
+            assert_eq!(
+                retained["generated"],
+                json!({"in_use": false}),
+                "{retained}"
+            );
+            let owner = inspect(&o, Freshness::Current, at("4")).await;
+            assert_eq!(owner["generated"]["fields"], json!([]), "{owner}");
+            let person = content(note).await;
+            assert_eq!(person["ok"], json!(true), "{person}");
+            assert_eq!(person["rows"]["generated_by"], Value::Null);
+            assert_eq!(person["generated"], Value::Null, "{person}");
+        }
     }
 }
 
