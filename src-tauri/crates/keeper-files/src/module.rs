@@ -127,6 +127,8 @@ pub fn code_of(error: &FilesError) -> String {
             .and_then(|value| value["refusal"].as_str().map(str::to_owned))
             .unwrap_or_else(|| "local".to_owned()),
         FilesError::Declined(_) => "declined".to_owned(),
+        FilesError::Labelled(_) => "left_out".to_owned(),
+        FilesError::Reentrant(_) => "reentrant".to_owned(),
     }
 }
 
@@ -141,6 +143,7 @@ fn detail_of(error: &FilesError) -> Option<Value> {
         } => Some(detail.clone()),
         FilesError::Local(refusal) => Some(json!(refusal)),
         FilesError::Declined(declined) => Some(json!(declined)),
+        FilesError::Labelled(path) => Some(json!({"path": path, "reason": "labelled"})),
         _ => None,
     }
 }
@@ -175,10 +178,14 @@ pub fn op_error(error: &FilesError) -> OpError {
         FilesError::Refused { .. }
         | FilesError::Local(_)
         | FilesError::Declined(_)
+        | FilesError::Labelled(_)
         | FilesError::Replica(ReplicaError::Remote { .. } | ReplicaError::Rejected { .. }) => {
             ErrorCode::Refused
         }
-        FilesError::Row(_) | FilesError::Storage(_) | FilesError::Replica(_) => ErrorCode::Internal,
+        FilesError::Row(_)
+        | FilesError::Storage(_)
+        | FilesError::Reentrant(_)
+        | FilesError::Replica(_) => ErrorCode::Internal,
     };
     let op = OpError::new(code, code_of(error), error.to_string());
     match detail_of(error) {

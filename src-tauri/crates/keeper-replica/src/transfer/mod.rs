@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use keeper_ports::transfer::{
     DownloadReference, Downloaded, FileTransfer, PlacementPlan, Progress, ScopedFileTransfer,
-    StagedPut, TransferGrants, UploadAsk, UploadTarget, Uploaded,
+    SignedUrl, StagedPut, TransferGrants, UploadAsk, UploadTarget, Uploaded,
 };
 use keeper_ports::{ReplicaError, StoreOrigin, StoreSlot};
 
@@ -164,7 +164,7 @@ impl FileTransfer for StoreTransfer {
         dest: &std::path::Path,
         progress: &mut dyn FnMut(Progress),
     ) -> Result<Downloaded, ReplicaError> {
-        download::run(self, content_id, None, size, dest, progress)
+        download::run(self, content_id, None, None, size, dest, progress)
     }
 }
 
@@ -239,7 +239,43 @@ impl ScopedFileTransfer for StoreTransfer {
         dest: &std::path::Path,
         progress: &mut dyn FnMut(Progress),
     ) -> Result<Downloaded, ReplicaError> {
-        download::run(self, content_id, Some(reference), size, dest, progress)
+        download::run(
+            self,
+            content_id,
+            Some(reference),
+            None,
+            size,
+            dest,
+            progress,
+        )
+    }
+
+    fn grant_download(
+        &self,
+        content_id: &str,
+        reference: DownloadReference<'_>,
+    ) -> Result<SignedUrl, ReplicaError> {
+        self.grants.grant_download(content_id, Some(reference))
+    }
+
+    fn download_granted(
+        &self,
+        content_id: &str,
+        reference: DownloadReference<'_>,
+        granted: SignedUrl,
+        size: u64,
+        dest: &std::path::Path,
+        progress: &mut dyn FnMut(Progress),
+    ) -> Result<Downloaded, ReplicaError> {
+        download::run(
+            self,
+            content_id,
+            Some(reference),
+            Some(granted),
+            size,
+            dest,
+            progress,
+        )
     }
 
     fn prove_held(

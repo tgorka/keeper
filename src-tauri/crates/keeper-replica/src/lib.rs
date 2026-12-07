@@ -109,6 +109,10 @@ pub(crate) struct GatedTransport {
     /// A refusal the client takes as final lets the round go on, so more
     /// than one can arrive in a round.
     refused_uploads: Vec<(String, Rejection)>,
+    /// Opened to pull only (119.6): every upload method refuses before a
+    /// byte leaves, whatever the client's round asks for — another writer of
+    /// the same file may queue a blob after the replica was admitted.
+    pull_only: bool,
 }
 
 impl GatedTransport {
@@ -121,6 +125,19 @@ impl GatedTransport {
                 "this replica's network is closed",
             ))
         }
+    }
+
+    /// An upload leaves only a replica that is not pull-only (119.6). The
+    /// refusal names no `retryable: false`, so the client keeps the queued
+    /// blob (another writer's pending work) and ends the round failed.
+    fn check_upload(&self) -> Result<(), TransportError> {
+        if self.pull_only {
+            return Err(TransportError::new(
+                PULL_ONLY,
+                "a pull-only replica uploads nothing",
+            ));
+        }
+        self.check()
     }
 
     /// A server-issued segment URL is fetched only on the server's own origin.
@@ -269,7 +286,7 @@ impl Transport for GatedTransport {
         bytes: &[u8],
         media_type: Option<&str>,
     ) -> Result<(), TransportError> {
-        self.check()?;
+        self.check_upload()?;
         let sent = self.inner.blob_upload(blob_id, bytes, media_type);
         self.refused(blob_id, sent.as_ref().err(), true);
         sent
@@ -296,7 +313,7 @@ impl Transport for GatedTransport {
         byte_length: u64,
         media_type: Option<&str>,
     ) -> Result<BlobUploadGrant, TransportError> {
-        self.check()?;
+        self.check_upload()?;
         let granted = self
             .inner
             .blob_upload_grant(blob_id, byte_length, media_type);
@@ -310,6 +327,7 @@ impl Transport for GatedTransport {
         bytes: &[u8],
         media_type: Option<&str>,
     ) -> Result<(), TransportError> {
+        self.check_upload()?;
         self.check_blob_url(url)?;
         let put = self.inner.blob_put_url(blob_id, url, bytes, media_type);
         self.refused(blob_id, put.as_ref().err(), true);
@@ -812,6 +830,18 @@ impl BlobCache {
         )
     }
 
+    /// The rows of the durable blob-upload queue the client reads before
+    /// every round: blobs staged for upload and blobs a commit references
+    /// until the server has them.
+    fn queued_uploads(&self) -> Result<u64, rusqlite::Error> {
+        self.bodies.query_row(
+            "SELECT (SELECT COUNT(*) FROM _syncular_blob_uploads) \
+             + (SELECT COUNT(*) FROM _syncular_blob_commit_refs)",
+            [],
+            |row| row.get(0),
+        )
+    }
+
     /// A commit failed, or never finished, after `staged` were staged for
     /// it: each goes back to how it was — unqueued if it was not queued, its
     /// body dropped if it was not cached — unless a commit in the outbox pins
@@ -1118,6 +1148,9 @@ struct Owner {
     /// that no message names. While it is `Some`, no round runs; each wake
     /// tries again, on this backoff ([`Owner::settled`], R1071K-10).
     settle: Option<Backoff>,
+    /// Opened to pull only ([`SyncularReplica::open_pull_only`]): every
+    /// local write is refused, and no round runs with a commit waiting.
+    pull_only: bool,
 }
 
 impl Owner {
@@ -1171,6 +1204,7 @@ impl Owner {
             store,
             reached: None,
             refused_uploads: Vec::new(),
+            pull_only: false,
         };
         if !linked {
             client.set_transport_enabled(&mut transport, false);
@@ -1210,10 +1244,36 @@ impl Owner {
             upload_refusals: Arc::new(Mutex::new(refusals)),
             superseded_waiting: Arc::new(Mutex::new(superseded_waiting)),
             settle: None,
+            pull_only: false,
         };
         // An outcome may have arrived before the last process ended.
         owner.settle_superseded();
         Ok(owner)
+    }
+
+    /// Make this owner pull only, refused when its outbox — what its next
+    /// round would send — holds a commit, or its durable blob-upload queue
+    /// (which the client re-reads every round) holds a blob. Its transport
+    /// then refuses every upload, so a blob another writer queues later
+    /// never leaves through it either.
+    fn admit_pull_only(&mut self) -> Result<(), ReplicaError> {
+        let unsent = self.client.status_snapshot().outbox;
+        if unsent > 0 {
+            return Err(pull_only_refusal(&format!(
+                "the replica holds {unsent} unsent commits, and a pull-only replica sends nothing"
+            )));
+        }
+        let queued = self.cache.queued_uploads().map_err(|error| {
+            ReplicaError::Client(format!("the replica's blob-upload queue: {error}"))
+        })?;
+        if queued > 0 {
+            return Err(pull_only_refusal(&format!(
+                "the replica holds {queued} blobs queued for upload, and a pull-only replica sends nothing"
+            )));
+        }
+        self.pull_only = true;
+        self.transport.pull_only = true;
+        Ok(())
     }
 
     /// Whether this owner may touch the network now.
@@ -1276,6 +1336,21 @@ impl Owner {
 
     /// One command; `false` to stop.
     fn handle(&mut self, command: Command) -> bool {
+        let command = if self.pull_only {
+            match command {
+                Command::Mutate(_, _, reply) => {
+                    let _ = reply.send(Err(pull_only_refusal("nothing is written to it")));
+                    return true;
+                }
+                Command::CommitSuperseding(_, _, _, reply) => {
+                    let _ = reply.send(Err(pull_only_refusal("nothing is written to it")));
+                    return true;
+                }
+                other => other,
+            }
+        } else {
+            command
+        };
         match command {
             Command::Mutate(ops, earlier, reply) => {
                 let outcome = self.client.mutate(ops).map_err(|error| {
@@ -1700,6 +1775,13 @@ impl Owner {
     }
 
     fn round(&mut self) {
+        if self.pull_only && self.client.status_snapshot().outbox > 0 {
+            // Never reached through this owner (its writes are refused):
+            // its network closes for good rather than send a commit.
+            tracing::error!(database = %self.database, "a pull-only replica holds a commit to send; its network closes");
+            self.schedule.refused = true;
+            return;
+        }
         self.dirty = false;
         self.transport.refused_uploads.clear();
         let mark = self
@@ -1992,6 +2074,17 @@ pub struct SyncularReplica {
     remote: Option<Remote>,
     upload_refusals: Arc<Mutex<Vec<UploadRefusal>>>,
     superseded_waiting: Arc<Mutex<HashMap<String, String>>>,
+    /// Opened with [`SyncularReplica::open_pull_only`]: nothing is written
+    /// through it, nothing is ever sent, and this lock file is held.
+    pull_only: Option<std::fs::File>,
+}
+
+/// The code a pull-only replica's refusals begin with
+/// ([`SyncularReplica::open_pull_only`]).
+pub const PULL_ONLY: &str = "replica.pull_only";
+
+fn pull_only_refusal(why: &str) -> ReplicaError {
+    ReplicaError::Client(format!("{PULL_ONLY}: {why}"))
 }
 
 impl SyncularReplica {
@@ -1999,6 +2092,45 @@ impl SyncularReplica {
     /// subscriptions and start its owner thread. Returns once the file is
     /// open, before any request.
     pub fn open(spec: ReplicaSpec) -> Result<SyncularReplica, ReplicaError> {
+        Self::open_with(spec, None)
+    }
+
+    /// Open the replica at `spec.path` to pull only (119.6's server folder):
+    /// it receives what the server sends and never sends a commit. It is
+    /// refused when the replica holds a commit waiting to be sent (read by
+    /// the owner as it opens: exactly what a round would send), and while
+    /// another pull-only opening holds the state (an exclusive lock on
+    /// `<replica>.pull-only.lock`). Through it every local write and every
+    /// remote command is refused; nothing appended to the file afterwards
+    /// reaches its outbox, and a round never runs with a commit waiting.
+    pub fn open_pull_only(spec: ReplicaSpec) -> Result<SyncularReplica, ReplicaError> {
+        let mut lock = spec.path.as_os_str().to_owned();
+        lock.push(".pull-only.lock");
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(std::path::PathBuf::from(lock))
+            .map_err(|error| ReplicaError::Client(format!("the replica's lock: {error}")))?;
+        match lock.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err(pull_only_refusal(
+                    "another pull-only process holds this replica",
+                ))
+            }
+            Err(std::fs::TryLockError::Error(error)) => {
+                return Err(ReplicaError::Client(format!("the replica's lock: {error}")))
+            }
+        }
+        Self::open_with(spec, Some(lock))
+    }
+
+    fn open_with(
+        spec: ReplicaSpec,
+        pull_only: Option<std::fs::File>,
+    ) -> Result<SyncularReplica, ReplicaError> {
+        let only_pull = pull_only.is_some();
         let path = spec
             .path
             .to_str()
@@ -2025,19 +2157,27 @@ impl SyncularReplica {
         };
         let thread = std::thread::Builder::new()
             .name(format!("hq-{}", spec.database))
-            .spawn(move || match Owner::open(&spec, owner_gate, wake) {
-                Ok(owner) => {
-                    let _ = ready.send(Ok((
-                        owner.state.subscribe(),
-                        Arc::clone(&owner.upload_refusals),
-                        Arc::clone(&owner.superseded_waiting),
-                    )));
-                    owner.run(inbox);
-                    // `run` ends in `stop`; a fault unwinds past this.
-                    owner_stopped.store(true, Ordering::SeqCst);
-                }
-                Err(error) => {
-                    let _ = ready.send(Err(error));
+            .spawn(move || {
+                let opened = Owner::open(&spec, owner_gate, wake).and_then(|mut owner| {
+                    if only_pull {
+                        owner.admit_pull_only()?;
+                    }
+                    Ok(owner)
+                });
+                match opened {
+                    Ok(owner) => {
+                        let _ = ready.send(Ok((
+                            owner.state.subscribe(),
+                            Arc::clone(&owner.upload_refusals),
+                            Arc::clone(&owner.superseded_waiting),
+                        )));
+                        owner.run(inbox);
+                        // `run` ends in `stop`; a fault unwinds past this.
+                        owner_stopped.store(true, Ordering::SeqCst);
+                    }
+                    Err(error) => {
+                        let _ = ready.send(Err(error));
+                    }
                 }
             })
             .map_err(|error| ReplicaError::Client(format!("owner thread: {error}")))?;
@@ -2053,6 +2193,7 @@ impl SyncularReplica {
             remote,
             upload_refusals,
             superseded_waiting,
+            pull_only,
         })
     }
 
@@ -2460,6 +2601,7 @@ impl Replica for SyncularReplica {
             store: remote.store.clone(),
             reached: None,
             refused_uploads: Vec::new(),
+            pull_only: self.pull_only.is_some(),
         };
         let client = SyncRemoteClient::for_operations(remote.client_id.clone())
             .map_err(|error| ReplicaError::Client(error.to_string()))?;
@@ -2477,6 +2619,9 @@ impl Replica for SyncularReplica {
         request_id: &str,
         params: Value,
     ) -> Result<keeper_ports::CommandResult, ReplicaError> {
+        if self.pull_only.is_some() {
+            return Err(pull_only_refusal("it sends no command"));
+        }
         let Some(remote) = &self.remote else {
             return Err(ReplicaError::NotSyncing);
         };
@@ -2490,6 +2635,7 @@ impl Replica for SyncularReplica {
             store: remote.store.clone(),
             reached: None,
             refused_uploads: Vec::new(),
+            pull_only: self.pull_only.is_some(),
         };
         let client = SyncRemoteClient::for_operations(remote.client_id.clone())
             .map_err(|error| ReplicaError::Client(error.to_string()))?;
@@ -2675,6 +2821,7 @@ pub(crate) mod tests {
             store: keeper_ports::StoreSlot::default(),
             reached: None,
             refused_uploads: Vec::new(),
+            pull_only: false,
         };
         let client = SyncRemoteClient::for_operations("c".to_owned()).expect("client");
         let mut query = transport();
@@ -2977,6 +3124,7 @@ pub(crate) mod tests {
             store: keeper_ports::StoreSlot::default(),
             reached: None,
             refused_uploads: Vec::new(),
+            pull_only: false,
         }
     }
 
@@ -3595,6 +3743,7 @@ pub(crate) mod tests {
             remote: None,
             upload_refusals: Arc::clone(&owner.upload_refusals),
             superseded_waiting: Arc::clone(&owner.superseded_waiting),
+            pull_only: None,
         });
         let writer = {
             let (replica, older) = (Arc::clone(&replica), older.clone());

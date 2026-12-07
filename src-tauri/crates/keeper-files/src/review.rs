@@ -352,18 +352,20 @@ impl Files {
                 } => (id, content_id, size),
                 _ => continue,
             };
-            if let Some(file) = self.cache.valid(&content_id, size)? {
-                opened.push(Opened {
-                    entry_id,
-                    content_id,
-                    size,
-                    file,
-                    fetched: false,
-                });
-                continue;
-            }
-            if content_id == EMPTY_CONTENT_ID {
-                let file = self.cache.store_empty()?;
+            let cached = self.cache.valid(&content_id, size)?;
+            if cached.is_some() || content_id == EMPTY_CONTENT_ID {
+                self.may_hand_out(
+                    &content_id,
+                    DownloadReference::Proposal {
+                        proposal_id: &revision.proposal_id,
+                        proposal_revision: &revision.revision,
+                    },
+                    &entry_id,
+                )?;
+                let file = match cached {
+                    Some(file) => file,
+                    None => self.cache.store_empty()?,
+                };
                 opened.push(Opened {
                     entry_id,
                     content_id,

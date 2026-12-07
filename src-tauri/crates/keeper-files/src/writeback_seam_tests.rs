@@ -928,3 +928,319 @@ fn a_local_deletes_note_and_its_removal_reach_the_disk_through_their_folder() {
     );
     assert_eq!(set_aside(folder.path()), 0);
 }
+
+/// A server folder (119.6) over `folder` keeping every file below 10 bytes,
+/// with `a.txt` held there and then grown past the floor upstream: the next
+/// pass decides to let it go.
+fn kept_then_unselected(world: &World, dev: &Device, folder: &Path) -> crate::KeepRule {
+    let id = world.file("a.txt", b"alpha");
+    dev._replica.pull();
+    let rule = crate::KeepRule {
+        drive: DRIVE.to_owned(),
+        folder: folder.to_path_buf(),
+        below: Some(10),
+        pins: Vec::new(),
+    };
+    let first = dev.files.keep(&rule).expect("first pass");
+    assert_eq!(first.arrived, vec!["a.txt".to_owned()]);
+    let big = b"grown past the floor upstream";
+    let cid = world.store.seed(big);
+    world
+        .server
+        .replace_file("owner", &id, &cid, u64::try_from(big.len()).expect("size"));
+    dev._replica.pull();
+    rule
+}
+
+/// 119.6 review R1: a save that lands after a server folder's pass decided
+/// to let a file go is never what goes.
+#[test]
+fn s1196_r1_a_save_after_keeps_decision_is_kept() {
+    let world = World::new();
+    let folder = TempDir::new().expect("folder");
+    let mut dev = device(&world, folder.path());
+    let rule = kept_then_unselected(&world, &dev, folder.path());
+    let path = folder.path().join("a.txt");
+    let saved = path.clone();
+    dev.files.seam.keep_decided = Some(once(move |_| {
+        fs::write(&saved, b"ALPHA").expect("save");
+    }));
+    let report = dev.files.keep(&rule).expect("pass");
+    assert!(report.removed.is_empty(), "{report:?}");
+    assert_eq!(fs::read(&path).expect("the save was removed"), b"ALPHA");
+}
+
+/// 119.6 review R1: a folder chosen again after a server folder's pass
+/// decided to let a file go loses nothing.
+#[test]
+fn s1196_r1_a_folder_chosen_again_after_keeps_decision_loses_nothing() {
+    let world = World::new();
+    let base = TempDir::new().expect("base");
+    let folder = base.path().join("Drive");
+    let mut dev = device(&world, &folder);
+    let rule = kept_then_unselected(&world, &dev, &folder);
+    let elsewhere = base.path().join("Elsewhere");
+    dev.files.seam.keep_decided = Some(once(move |files| {
+        files.set_folder(DRIVE, &elsewhere).expect("chosen again");
+    }));
+    let report = dev.files.keep(&rule).expect("pass");
+    assert!(report.removed.is_empty(), "{report:?}");
+    assert_eq!(fs::read(folder.join("a.txt")).expect("removed"), b"alpha");
+}
+
+/// 119.6 review R6: a same-size save landing right after a fetched file is
+/// published — before its row and record are written, inside the same
+/// timestamp tick as keeper's own write — is read again by the next pass and
+/// named a local edit, never trusted as keeper's bytes. Also the same-size
+/// save whose mtime is put back to the recorded one.
+#[test]
+fn s1196_r6_a_same_size_save_at_publication_is_read_and_named() {
+    let world = World::new();
+    let folder = TempDir::new().expect("folder");
+    let replica = FilesReplica::new(Arc::clone(&world.server), "ana", "ana.1", Role::Editor);
+    for unit in crate::units(DOMAIN, "ana", "ana.1") {
+        replica.subscribe(unit).expect("subscribe");
+    }
+    let state = TempDir::new().expect("state");
+    // The real clock: the record is judged against the file's own times.
+    let mut files = Files::new(
+        "http://stand-in",
+        replica.source(DOMAIN),
+        Some(transfer(&world, state.path())),
+        &Layout::under(state.path()),
+    )
+    .expect("files")
+    .with_probes(Probes {
+        space: Arc::new(|_| Ok(u64::MAX)),
+        open: Arc::new(|_: &Path| OpenFileState::Closed),
+        ..Probes::default()
+    });
+    world.file("a.txt", b"alpha");
+    world.file("b.txt", b"bravo");
+    replica.pull();
+    files.subscribe_drives().expect("drives");
+    replica.pull();
+    let rule = crate::KeepRule {
+        drive: DRIVE.to_owned(),
+        folder: folder.path().to_path_buf(),
+        below: Some(10),
+        pins: Vec::new(),
+    };
+    let a = folder.path().join("a.txt");
+    let saved = a.clone();
+    files.seam.published = Some(once(move |_| {
+        fs::write(&saved, b"ALPHA").expect("save at publication");
+    }));
+    let first = files.keep(&rule).expect("first pass");
+    assert_eq!(first.arrived.len(), 2, "{first:?}");
+    files.seam.published = None;
+
+    // b.txt: rewritten at the same size, its mtime put back.
+    let b = folder.path().join("b.txt");
+    let mtime = fs::metadata(&b).expect("b").modified().expect("mtime");
+    fs::write(&b, b"BRAVO").expect("save b");
+    fs::File::options()
+        .write(true)
+        .open(&b)
+        .expect("open b")
+        .set_modified(mtime)
+        .expect("put the mtime back");
+
+    let next = files.keep(&rule).expect("next pass");
+    assert_eq!(
+        next.local_edits,
+        vec!["a.txt".to_owned(), "b.txt".to_owned()],
+        "{next:?}"
+    );
+    assert_eq!(fs::read(&a).expect("a"), b"ALPHA");
+    assert_eq!(fs::read(&b).expect("b"), b"BRAVO");
+}
+
+/// A server folder over `folder` keeping every file below 1 000 bytes, with
+/// each of `files` (name, bytes) held there and then labelled in this
+/// replica: the next pass takes them out into `.keeper-sync/left-out`.
+fn kept_then_labelled(
+    world: &World,
+    dev: &Device,
+    folder: &Path,
+    files: &[(&str, &[u8])],
+) -> crate::KeepRule {
+    let ids: Vec<String> = files
+        .iter()
+        .map(|(name, bytes)| world.file(name, bytes))
+        .collect();
+    dev._replica.pull();
+    let rule = crate::KeepRule {
+        drive: DRIVE.to_owned(),
+        folder: folder.to_path_buf(),
+        below: Some(1_000),
+        pins: Vec::new(),
+    };
+    let first = dev.files.keep(&rule).expect("first pass");
+    assert_eq!(first.arrived.len(), files.len(), "{first:?}");
+    for id in &ids {
+        dev._replica.hold_sources(DOMAIN, id, &["research"]);
+    }
+    rule
+}
+
+/// The bodies in `folder`'s `.keeper-sync/left-out` (not their notes).
+fn left_out_bodies(folder: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut found: Vec<_> = fs::read_dir(folder.join(".keeper-sync/left-out"))
+        .map(|items| {
+            items
+                .filter_map(Result::ok)
+                .map(|item| item.path())
+                .filter(|path| path.extension().is_none())
+                .map(|path| {
+                    let bytes = fs::read(&path).expect("read");
+                    (path, bytes)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    found.sort();
+    found
+}
+
+/// 119.6 review F3: a save landing on a labelled file in `left-out` while
+/// keeper asks whether it is open (a writer that held it through the move)
+/// is kept and named, never removed on the judgement made before it.
+#[test]
+fn s1196_f3_a_save_during_the_left_out_probe_is_kept() {
+    let world = World::new();
+    let folder = TempDir::new().expect("folder");
+    let mut dev = device(&world, folder.path());
+    let rule = kept_then_labelled(&world, &dev, folder.path(), &[("a.txt", &b"alpha"[..])]);
+    let at = folder.path().to_path_buf();
+    dev.files.seam.left_out_probed = Some(once(move |_| {
+        let (moved, _) = left_out_bodies(&at).remove(0);
+        fs::write(moved, b"a later save").expect("save");
+    }));
+    let report = dev.files.keep(&rule).expect("pass");
+    assert!(report.removed.is_empty(), "{report:?}");
+    assert_eq!(report.kept_aside, vec!["a.txt".to_owned()], "{report:?}");
+    assert_eq!(report.local_edits, vec!["a.txt".to_owned()], "{report:?}");
+    assert!(!folder.path().join("a.txt").exists(), "still served");
+    assert_eq!(left_out_bodies(folder.path())[0].1, b"a later save");
+}
+
+/// 119.6 review F3: a folder bound anew while keeper asks whether a
+/// labelled file in `left-out` is open: the file is kept, not removed.
+#[test]
+fn s1196_f3_a_folder_bound_anew_during_the_left_out_probe_keeps_the_file() {
+    let world = World::new();
+    let base = TempDir::new().expect("base");
+    let folder = base.path().join("Drive");
+    let mut dev = device(&world, &folder);
+    let rule = kept_then_labelled(&world, &dev, &folder, &[("a.txt", &b"alpha"[..])]);
+    let elsewhere = base.path().join("Elsewhere");
+    dev.files.seam.left_out_probed = Some(once(move |files| {
+        files.set_folder(DRIVE, &elsewhere).expect("bound anew");
+    }));
+    let report = dev.files.keep(&rule).expect("pass");
+    assert!(report.removed.is_empty(), "{report:?}");
+    assert_eq!(left_out_bodies(&folder)[0].1, b"alpha");
+}
+
+/// 119.6 review F4: a labelled file whose name is as long as a name may be
+/// (255 bytes) leaves the served folder like any other: unedited, it is
+/// removed; edited, it is kept in `left-out` with its edit.
+#[test]
+fn s1196_f4_a_labelled_file_with_a_255_byte_name_leaves_the_folder() {
+    let world = World::new();
+    let folder = TempDir::new().expect("folder");
+    let dev = device(&world, folder.path());
+    let plain = format!("{}.txt", "a".repeat(251));
+    let edited = format!("{}.txt", "b".repeat(251));
+    assert_eq!((plain.len(), edited.len()), (255, 255));
+    let rule = kept_then_labelled(
+        &world,
+        &dev,
+        folder.path(),
+        &[
+            (plain.as_str(), &b"alpha"[..]),
+            (edited.as_str(), &b"bravo"[..]),
+        ],
+    );
+    fs::write(folder.path().join(&edited), b"an edit").expect("edit");
+    let report = dev.files.keep(&rule).expect("pass");
+    assert_eq!(report.removed, vec![plain.clone()], "{report:?}");
+    assert_eq!(report.kept_aside, vec![edited.clone()], "{report:?}");
+    assert_eq!(report.local_edits, vec![edited.clone()], "{report:?}");
+    assert!(report.failed.is_empty(), "{report:?}");
+    assert!(!folder.path().join(&plain).exists(), "still served");
+    assert!(!folder.path().join(&edited).exists(), "still served");
+    let bodies = left_out_bodies(folder.path());
+    assert_eq!(bodies.len(), 1, "{bodies:?}");
+    assert_eq!(bodies[0].1, b"an edit");
+    let note = bodies[0].0.with_extension("json");
+    let note: serde_json::Value =
+        serde_json::from_slice(&fs::read(note).expect("its note")).expect("json");
+    assert_eq!(note["path"], edited.as_str());
+}
+
+/// 119.6 re-review F4 hygiene: what a crash leaves in `left-out` between a
+/// note and its body — a note still being written (`.json.part`), a note
+/// published before its body moved in (the crash between the two), a note
+/// whose body was removed — is removed by the next pass; a kept edit and
+/// its note stay, and a body is never removed for want of a note.
+#[test]
+fn s1196_f4_the_next_pass_removes_what_a_crash_left_in_left_out() {
+    let world = World::new();
+    let folder = TempDir::new().expect("folder");
+    let dev = device(&world, folder.path());
+    let rule = kept_then_labelled(&world, &dev, folder.path(), &[("a.txt", &b"alpha"[..])]);
+    fs::write(folder.path().join("a.txt"), b"an edit").expect("edit");
+    let report = dev.files.keep(&rule).expect("pass");
+    assert_eq!(report.kept_aside, vec!["a.txt".to_owned()], "{report:?}");
+    let kept = left_out_bodies(folder.path());
+    assert_eq!(kept.len(), 1, "{kept:?}");
+
+    let left = folder.path().join(".keeper-sync/left-out");
+    let crash_note = left.join("01JCRASHBETWEENNOTEANDBODY.json");
+    let part = left.join("01JCRASHWHILEWRITINGNOTE0.json.part");
+    let gone_note = left.join("01JCRASHAFTERBODYREMOVED0.json");
+    let noteless = left.join("01JBODYWITHOUTANOTE000000");
+    fs::write(&crash_note, br#"{"path":"b.txt"}"#).expect("note");
+    fs::write(&part, br#"{"pa"#).expect("part");
+    fs::write(&gone_note, br#"{"path":"c.txt"}"#).expect("note");
+    fs::write(&noteless, b"someone's bytes").expect("body");
+
+    dev.files.keep(&rule).expect("next pass");
+    for orphan in [&crash_note, &part, &gone_note] {
+        assert!(!orphan.exists(), "{} was left", orphan.display());
+    }
+    assert_eq!(
+        fs::read(&noteless).expect("a body was removed"),
+        b"someone's bytes"
+    );
+    assert_eq!(
+        fs::read(&kept[0].0).expect("the kept edit went"),
+        b"an edit"
+    );
+    assert!(
+        kept[0].0.with_extension("json").exists(),
+        "the kept edit's note went"
+    );
+}
+
+/// 119.6 review F5: a `left-out` folder already there with its group's and
+/// others' access is made private (0700) before any labelled file moves in.
+#[cfg(unix)]
+#[test]
+fn s1196_f5_a_shared_left_out_folder_is_made_private_before_use() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let world = World::new();
+    let folder = TempDir::new().expect("folder");
+    let dev = device(&world, folder.path());
+    let rule = kept_then_labelled(&world, &dev, folder.path(), &[("a.txt", &b"alpha"[..])]);
+    let left = folder.path().join(".keeper-sync/left-out");
+    fs::create_dir(&left).expect("left-out");
+    fs::set_permissions(&left, fs::Permissions::from_mode(0o777)).expect("chmod");
+    fs::write(folder.path().join("a.txt"), b"an edit").expect("edit");
+    let report = dev.files.keep(&rule).expect("pass");
+    assert_eq!(report.kept_aside, vec!["a.txt".to_owned()], "{report:?}");
+    let mode = fs::metadata(&left).expect("left-out").permissions().mode() & 0o777;
+    assert_eq!(mode, 0o700, "left-out is {mode:o}");
+}

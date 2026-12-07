@@ -32,6 +32,7 @@
 //! storage, offline, unanswered) · `2` the invocation is wrong or the server
 //! refused the change for good · `4` the put waits in the queue.
 
+mod keep;
 #[cfg(test)]
 mod tests;
 
@@ -53,7 +54,8 @@ use keeper_runtime_api::{ErrorCode, OpError};
 use serde_json::{json, Map, Value};
 
 use crate::grammar::{
-    Parsed, Verb, ACTOR, CLIENT, DATABASE, PART_BYTES, STATE, THRESHOLD, TOKEN_ENV, URL, WAIT_MS,
+    Parsed, Verb, ACTOR, CACHE_BYTES, CLIENT, DATABASE, PART_BYTES, STATE, THRESHOLD, TOKEN_ENV,
+    TOKEN_FILE, URL, WAIT_MS,
 };
 use crate::graph::Local;
 use crate::output::Printer;
@@ -66,12 +68,17 @@ const TOKEN_ENV_DEFAULT: &str = "KEEPER_FILES_TOKEN";
 const WAIT_MS_DEFAULT: u64 = 5000;
 
 /// How the domain is opened: 116.4's `--token-env`, `--wait-ms`, and the
-/// hidden `--threshold` and `--part-bytes` (tests).
+/// hidden `--threshold` and `--part-bytes` (tests); 119.6's `--token-file`
+/// and `--cache-bytes`.
 pub(crate) struct Opening {
     token_env: String,
+    /// A `0600` file holding the token, read in place of `token_env`.
+    token_file: Option<PathBuf>,
     wait: Duration,
     threshold: Option<u64>,
     part_bytes: Option<u64>,
+    /// The cache's ceiling in bytes: past it the least recently used bodies go.
+    cache_bytes: Option<u64>,
 }
 
 fn whole(matches: &ArgMatches, flag: &str) -> Result<Option<u64>, String> {
@@ -92,9 +99,11 @@ impl Opening {
                 .get_one::<String>(TOKEN_ENV)
                 .cloned()
                 .unwrap_or_else(|| TOKEN_ENV_DEFAULT.to_owned()),
+            token_file: matches.get_one::<String>(TOKEN_FILE).map(PathBuf::from),
             wait: Duration::from_millis(whole(matches, WAIT_MS)?.unwrap_or(WAIT_MS_DEFAULT)),
             threshold: whole(matches, THRESHOLD)?,
             part_bytes: whole(matches, PART_BYTES)?,
+            cache_bytes: whole(matches, CACHE_BYTES)?,
         })
     }
 }
@@ -219,6 +228,10 @@ pub(crate) enum Command {
         #[arg(long, default_value_t = 100)]
         limit: u32,
     },
+    /// Keep one drive's pinned files as real files under a folder, read-only
+    /// (119.6): pass after pass, it fetches what the rules select, never
+    /// uploads, and names a local edit. The token comes from --token-file.
+    Keep(keep::KeepArgs),
 }
 
 /// A release mode as typed.
@@ -296,6 +309,7 @@ pub(crate) fn exit_code(answer: &Value) -> u8 {
         | "not_found"
         | "not_a_folder"
         | "not_a_file"
+        | "left_out"
         | "sync.credential_refused" => EXIT_CONFIG,
         code if keeper_files_api::refusal::Code::ALL.iter().any(|known| {
             serde_json::to_value(known)
@@ -310,8 +324,12 @@ pub(crate) fn exit_code(answer: &Value) -> u8 {
     }
 }
 
-/// The bearer token, from the environment variable `--token-env` names.
+/// The bearer token: from `--token-file` when it is given, else from the
+/// environment variable `--token-env` names.
 fn token(args: &Args) -> Result<String, Value> {
+    if let Some(path) = &args.opening.token_file {
+        return token_from_file(path);
+    }
     match std::env::var(&args.opening.token_env) {
         Ok(token) if !token.is_empty() => Ok(token),
         _ => Err(failure(
@@ -324,12 +342,84 @@ fn token(args: &Args) -> Result<String, Value> {
     }
 }
 
+/// The bearer token in the file at `path` (119.6): refused when its group
+/// or anyone else may read it, as keeper-syncd refuses a credential file.
+/// The file is opened once, never through a symlink (and never waiting on
+/// a pipe), and its type and mode are read from that open file, the one
+/// whose bytes are read: a path swapped between a check and a read cannot
+/// hand over another file. The token is never printed; a refusal names the
+/// file and its mode.
+pub(crate) fn token_from_file(path: &Path) -> Result<String, Value> {
+    use std::io::Read as _;
+
+    let refused = |why: String| failure("config", &format!("token file {}: {why}", path.display()));
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let flags = rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK;
+        let flags = i32::try_from(flags.bits()).map_err(|e| refused(e.to_string()))?;
+        options.custom_flags(flags);
+    }
+    let mut file = options.open(path).map_err(|e| refused(e.to_string()))?;
+    let meta = file.metadata().map_err(|e| refused(e.to_string()))?;
+    if !meta.is_file() {
+        return Err(refused("not a file".to_owned()));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = meta.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 {
+            return Err(refused(format!(
+                "mode {mode:04o} lets its group or others read it; it must be 0600"
+            )));
+        }
+    }
+    let mut text = String::new();
+    file.read_to_string(&mut text)
+        .map_err(|e| refused(e.to_string()))?;
+    let token = text.trim();
+    if token.is_empty() {
+        return Err(refused("empty".to_owned()));
+    }
+    Ok(token.to_owned())
+}
+
 /// The replica, linked to the server: reads answer from its file whether
 /// or not the server answers.
-fn open(args: &Args, token: &str) -> Result<Source, Value> {
+fn open(args: &Args, token: &str, extra: &[keeper_ports::Unit]) -> Result<Source, Value> {
+    open_as(args, token, extra, SyncularReplica::open)
+}
+
+/// The replica opened to pull only (`files keep`): refused, with the
+/// `config` code, when it holds a commit to send or another `files keep`
+/// holds it; it never sends anything.
+pub(crate) fn open_pull_only(
+    args: &Args,
+    token: &str,
+    extra: &[keeper_ports::Unit],
+) -> Result<Source, Value> {
+    open_as(args, token, extra, SyncularReplica::open_pull_only).map_err(|refused| {
+        let said = refused["error"].as_str().unwrap_or_default();
+        if said.starts_with(keeper_replica::PULL_ONLY) {
+            failure("config", said)
+        } else {
+            refused
+        }
+    })
+}
+
+fn open_as(
+    args: &Args,
+    token: &str,
+    extra: &[keeper_ports::Unit],
+    opener: fn(ReplicaSpec) -> Result<SyncularReplica, ReplicaError>,
+) -> Result<Source, Value> {
     std::fs::create_dir_all(&args.state).map_err(|e| failure("storage", &e.to_string()))?;
     let url = args.url.trim_end_matches('/');
-    let replica = SyncularReplica::open(ReplicaSpec {
+    let replica = opener(ReplicaSpec {
         database: args.database.clone(),
         path: args.state.join(format!("{}.sqlite", args.database)),
         client_id: Some(args.client.clone()),
@@ -338,7 +428,10 @@ fn open(args: &Args, token: &str) -> Result<Source, Value> {
             token: token.to_owned(),
             store: StoreSlot::default(),
         }),
-        units: keeper_files::units(&args.database, &args.actor, &args.client),
+        units: keeper_files::units(&args.database, &args.actor, &args.client)
+            .into_iter()
+            .chain(extra.iter().cloned())
+            .collect(),
         watch_presence: None,
     })
     .map_err(|e| failure("storage", &e.to_string()))?;
@@ -394,9 +487,14 @@ fn files_over(
     source: &Source,
     transfer: Option<&Arc<dyn ScopedFileTransfer>>,
     layout: &Layout,
+    cache_bytes: Option<u64>,
 ) -> Result<Files, Value> {
     let files = Files::new(url, source.clone(), transfer.cloned(), layout)
         .map_err(|e| files_failure(&e))?;
+    let files = match cache_bytes {
+        Some(bytes) => files.with_cache_ceiling(bytes),
+        None => files,
+    };
     #[cfg(feature = "test-facts-overlay")]
     let files = with_facts_overlay(files)?;
     Ok(files)
@@ -409,9 +507,10 @@ fn opener(
     source: Source,
     transfer: Option<Arc<dyn ScopedFileTransfer>>,
     layout: Layout,
+    cache_bytes: Option<u64>,
 ) -> Opener {
     Arc::new(move || {
-        let files = files_over(&url, &source, transfer.as_ref(), &layout)
+        let files = files_over(&url, &source, transfer.as_ref(), &layout, cache_bytes)
             .map_err(|answer| answer["error"].as_str().unwrap_or_default().to_owned())?;
         if let Err(error) = files.subscribe_drives() {
             tracing::info!(domain = %source.database, %error, "files: the drives are not subscribed");
@@ -429,6 +528,16 @@ const SETTLE_POLL: Duration = Duration::from_millis(20);
 /// the next round alone, which may pull one drive while another waits (the
 /// reserved `.keeper-logs` sorts, and is pulled, before `main`).
 fn settle(source: &Source, files: &Files, limit: Duration) {
+    settle_on(source, files, limit, &Files::subscribe_drives);
+}
+
+/// [`settle`], waiting for the drives `held` subscribes and answers.
+pub(crate) fn settle_on(
+    source: &Source,
+    files: &Files,
+    limit: Duration,
+    held: &dyn Fn(&Files) -> Result<Vec<keeper_files_api::view::DriveVm>, FilesError>,
+) {
     let started = Instant::now();
     // Until `done`, the link ends, or `limit` passes.
     let wait = |done: &dyn Fn(u64) -> bool| {
@@ -453,7 +562,7 @@ fn settle(source: &Source, files: &Files, limit: Duration) {
     if !matches!(source.replica.state().link, LinkState::Connected) {
         return;
     }
-    let Ok(drives) = files.subscribe_drives() else {
+    let Ok(drives) = held(files) else {
         return;
     };
     // A drive list that cannot be read is not waited for.
@@ -553,6 +662,10 @@ pub(crate) fn answer(files: &Files, command: &Command) -> Result<Value, Value> {
                 .map_err(|e| files_failure(&e))?;
             Ok(releases_answer(&page, &|actor| files.actor_name(actor)))
         }
+        Command::Keep(keep) => {
+            let report = files.keep(&keep.rule()).map_err(|e| files_failure(&e))?;
+            Ok(json!({ "keep": report }))
+        }
     }
 }
 
@@ -586,7 +699,7 @@ fn run(args: &Args, command: &Command) -> Value {
         Ok(token) => token,
         Err(answer) => return answer,
     };
-    let source = match open(args, &token) {
+    let source = match open(args, &token, &[]) {
         Ok(source) => source,
         Err(answer) => return answer,
     };
@@ -599,7 +712,13 @@ fn run(args: &Args, command: &Command) -> Value {
             args.state.join("plans"),
             Some(&args.opening),
         )?;
-        let files = files_over(url, &source, transfer.as_ref(), &Layout::under(&args.state))?;
+        let files = files_over(
+            url,
+            &source,
+            transfer.as_ref(),
+            &Layout::under(&args.state),
+            args.opening.cache_bytes,
+        )?;
         settle(&source, &files, args.opening.wait);
         let (flushed, flush_error) = match files.flush() {
             Ok(reports) => (reports.iter().map(put_answer).collect::<Vec<_>>(), None),
@@ -731,15 +850,9 @@ pub(crate) fn sentence(answer: &Value) -> String {
             answer["seq"].as_str().unwrap_or("-")
         );
     }
-    format!(
-        "{} ({})",
-        answer["file"].as_str().unwrap_or_default(),
-        if answer["fetched"] == true {
-            "fetched"
-        } else {
-            "cached"
-        }
-    )
+    // `get`: the cached file's path alone, so a shell reads it as `lfs-object`
+    // printed the store's (119.6); `fetched` says whether it travelled.
+    answer["file"].as_str().unwrap_or_default().to_owned()
 }
 
 fn proposal_line(proposal: &Value) -> String {
@@ -786,6 +899,9 @@ pub(crate) fn fixed(args: &[OsString], printer: &Printer) -> Option<u8> {
         Ok(args) => args,
         Err(sentence) => return Some(crate::usage_text(printer, &sentence)),
     };
+    if let Command::Keep(keep) = &command {
+        return Some(keep::run(&args, keep, printer));
+    }
     let answer = run(&args, &command);
     printer.answer(&answer, sentence);
     Some(exit_code(&answer))
@@ -861,7 +977,7 @@ async fn generated(
         Ok(token) => token,
         Err(answer) => return answer,
     };
-    let source = match open(&args, &token) {
+    let source = match open(&args, &token, &[]) {
         Ok(source) => source,
         Err(answer) => return answer,
     };
@@ -892,13 +1008,25 @@ async fn dispatch(
         Some(&args.opening),
     )?;
     let layout = Layout::under(&args.state);
-    let first = files_over(url, source, transfer.as_ref(), &layout)?;
+    let first = files_over(
+        url,
+        source,
+        transfer.as_ref(),
+        &layout,
+        args.opening.cache_bytes,
+    )?;
     settle(source, &first, args.opening.wait);
     drop(first);
     let binding = FilesBinding {
         server: args.url.clone(),
         domain: args.database.clone(),
-        open: opener(url.to_owned(), source.clone(), transfer, layout),
+        open: opener(
+            url.to_owned(),
+            source.clone(),
+            transfer,
+            layout,
+            args.opening.cache_bytes,
+        ),
     };
     let mut input: Map<String, Value> = parsed.input;
     if let Some(pointer) = &verb.domain {
@@ -960,7 +1088,13 @@ pub(crate) fn bindings_over(
             FilesBinding {
                 server: url.to_owned(),
                 domain: source.database.clone(),
-                open: opener(base.to_owned(), source.clone(), transfer, Layout::under(&dir)),
+                open: opener(
+                    base.to_owned(),
+                    source.clone(),
+                    transfer,
+                    Layout::under(&dir),
+                    None,
+                ),
             }
         })
         .collect()

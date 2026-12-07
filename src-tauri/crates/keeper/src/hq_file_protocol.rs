@@ -17,7 +17,7 @@
 //! |---|---|
 //! | is this URL well formed, which domain and entry | `keeper_files::readonly::parse_file_url` |
 //! | does this device hold the domain | `Hq::domain_link` |
-//! | is the entry a live file of this domain, is its body in the cache at its size | `Files::cached_file` (no re-digest, no transfer, no subscription; `files_readonly_get` checked the digest when it filled the cache) |
+//! | is the entry a live file of this domain, is its body in the cache at its size, may this caller read it now | `Files::cached_file` (no re-digest, no byte from the store, no subscription; `files_readonly_get` checked the digest when it filled the cache; the entry's download grant is asked through `files_readonly_ipc::open_served`'s transfer, and only an unreachable server lets the cache answer) |
 //! | the response: body or `Range`, `served_mime`, `nosniff`, one 404 | [`response`] (tested below) |
 //! | which `Content-Type` it may be served as (never one that runs) | `keeper_core::hq::attachments::served_mime` |
 //! | `Range`, statuses | `crate::note_protocol::read_response` |
@@ -55,7 +55,7 @@ pub fn handle<R: Runtime>(
     };
     // Replica reads and the file read stay off the webview's thread.
     tauri::async_runtime::spawn_blocking(move || {
-        let served = crate::files_readonly_ipc::open_cached(&hq, &domain)
+        let served = crate::files_readonly_ipc::open_served(&hq, &domain)
             .map_err(FilesError::NotFound)
             .and_then(|files| files.cached_file(&domain, &entry_id));
         responder.respond(response(served, range));

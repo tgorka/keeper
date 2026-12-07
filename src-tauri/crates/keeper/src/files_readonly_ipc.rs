@@ -79,12 +79,21 @@ impl keeper_core::hq::approvals::card::DriveFiles for CardFiles {
     }
 }
 
-/// `domain` as `keeper-hq-file://` reads it: the replica as it is and the
-/// cache, with no transfer and no subscription. A media element sends one
-/// request per seek; the entry it names was read, and its body cached, by
-/// `files_readonly_get` through [`open`].
+/// `domain` as a reader of what this device holds: the replica as it is and
+/// the cache, with no transfer and no subscription. It hands out no body
+/// (`Files::cached_file` refuses without a transfer to ask the server).
 pub(crate) fn open_cached(hq: &Hq, domain: &str) -> Result<Files, String> {
     build(hq, domain, false).map(|(_, files)| files)
+}
+
+/// `domain` as `keeper-hq-file://` reads it (119.6): the replica as it is
+/// and the cache, no subscription, with the transfer, so each request asks
+/// the entry's download grant (no byte read) before its cached body is
+/// served; only a server that cannot be reached lets the cache answer. A
+/// media element sends one request per seek; the entry it names was read,
+/// and its body cached, by `files_readonly_get` through [`open`].
+pub(crate) fn open_served(hq: &Hq, domain: &str) -> Result<Files, String> {
+    build(hq, domain, true).map(|(_, files)| files)
 }
 
 fn build(hq: &Hq, domain: &str, transfer: bool) -> Result<(DomainLink, Files), String> {

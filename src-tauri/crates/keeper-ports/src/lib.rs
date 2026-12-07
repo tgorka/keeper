@@ -367,6 +367,12 @@ pub enum ReplicaError {
 /// the transport's own code (`transport.failed`) would hide that.
 pub const CREDENTIAL_REFUSED: &str = "sync.credential_refused";
 
+/// The code a byte grant for a labelled entry (one whose
+/// `files_entry_sources` is not empty, ruling 56) carries when the server
+/// refuses it to a reader with no label: the entry is left out, and the
+/// credential is not in question.
+pub const LABELLED: &str = "files.labelled";
+
 /// What a failed remote call says, read by the server's stable names: the
 /// one classifier every reader of a remote answer uses (the read path's
 /// keeper-graph query errors and, from 112.1, a request's pending

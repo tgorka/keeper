@@ -33,7 +33,7 @@
 
 pub mod store;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
@@ -129,6 +129,49 @@ pub struct Pinned {
     /// Fetches that failed for another reason (offline, the store), by path;
     /// the next round tries again.
     pub failed: Vec<(String, String)>,
+    /// Labelled entries (ruling 56) the pin covers and this device neither
+    /// pinned nor fetched, by path: their `sources` is not empty here, or the
+    /// server refused their bytes as labelled.
+    pub left_out: Vec<String>,
+}
+
+impl Pinned {
+    fn of(entry: Listed) -> Self {
+        Self {
+            entry,
+            arrived: Vec::new(),
+            refused: Vec::new(),
+            failed: Vec::new(),
+            left_out: Vec::new(),
+        }
+    }
+}
+
+/// A drive's pin rules and size floor, compiled once.
+pub(crate) struct RuleSet {
+    set: Option<PatternSet>,
+    floor: Option<u64>,
+}
+
+impl RuleSet {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.set.is_none() && self.floor.is_none()
+    }
+
+    /// Whether a file at `path` of `size` bytes is pinned by a rule: its path
+    /// matches one, or it is smaller than the floor.
+    pub(crate) fn source_of(&self, path: &str, size: Option<u64>) -> PinSource {
+        let by_path = self
+            .set
+            .as_ref()
+            .is_some_and(|set| set.matches(Path::new(path)));
+        let by_size = matches!((self.floor, size), (Some(floor), Some(size)) if size < floor);
+        if by_path || by_size {
+            PinSource::Rule
+        } else {
+            PinSource::None
+        }
+    }
 }
 
 /// What a release pass did on one drive.
@@ -223,6 +266,29 @@ pub(crate) fn content_at(path: &Path) -> Result<Option<String>, FilesError> {
         hasher.update(&buffer[..read]);
     }
     Ok(Some(format!("sha256:{}", hex::encode(hasher.finalize()))))
+}
+
+/// `error` from a byte grant: the server's refusal of a labelled entry's
+/// bytes (ruling 56) as [`FilesError::Labelled`] naming `path`, any other as
+/// itself.
+pub(crate) fn labelled_or(error: keeper_ports::ReplicaError, path: &str) -> FilesError {
+    match error {
+        keeper_ports::ReplicaError::Remote { code, .. } if code == keeper_ports::LABELLED => {
+            FilesError::Labelled(path.to_owned())
+        }
+        other => FilesError::Replica(other),
+    }
+}
+
+/// Whether a `sources` cell holds a non-empty array (as JSON or as its text).
+fn non_empty_sources(cell: &serde_json::Value) -> bool {
+    match cell {
+        serde_json::Value::Array(items) => !items.is_empty(),
+        serde_json::Value::String(text) => serde_json::from_str::<serde_json::Value>(text)
+            .map_or(true, |parsed| non_empty_sources(&parsed)),
+        serde_json::Value::Null => false,
+        _ => true,
+    }
 }
 
 fn file_len(path: &Path) -> Option<u64> {
@@ -602,7 +668,7 @@ impl Files {
         self.local.set_release_ttl(drive, ttl_ms)
     }
 
-    fn drive_named(&self, drive: &str) -> Result<String, FilesError> {
+    pub(crate) fn drive_named(&self, drive: &str) -> Result<String, FilesError> {
         let fold = keeper_paths::names::name_fold(drive);
         self.drives()?
             .into_iter()
@@ -636,7 +702,8 @@ impl Files {
         path: &str,
     ) -> Result<PinSource, FilesError> {
         let pins = self.local.pins(drive)?;
-        if pins.is_empty() && self.local.pin_rules(drive)?.is_empty() {
+        let rules = self.pin_rule_set(drive)?;
+        if pins.is_empty() && rules.is_empty() {
             return Ok(PinSource::None);
         }
         if pins.contains(&entry.id) {
@@ -645,7 +712,7 @@ impl Files {
         if self.ancestor_pinned(entry, &pins)? {
             return Ok(PinSource::Folder);
         }
-        self.rule_pin_of(drive, path)
+        Ok(rules.source_of(path, entry.size))
     }
 
     fn ancestor_pinned(&self, entry: &Entry, pins: &[String]) -> Result<bool, FilesError> {
@@ -665,18 +732,57 @@ impl Files {
         Ok(false)
     }
 
-    pub(crate) fn rule_pin_of(&self, drive: &str, path: &str) -> Result<PinSource, FilesError> {
+    pub(crate) fn rule_pin_of(
+        &self,
+        drive: &str,
+        path: &str,
+        size: Option<u64>,
+    ) -> Result<PinSource, FilesError> {
+        Ok(self.pin_rule_set(drive)?.source_of(path, size))
+    }
+
+    /// `drive`'s pin rules and size floor, compiled once for a pass.
+    pub(crate) fn pin_rule_set(&self, drive: &str) -> Result<RuleSet, FilesError> {
         let rules = self.local.pin_rules(drive)?;
-        if rules.is_empty() {
-            return Ok(PinSource::None);
-        }
-        let set = PatternSet::named("pin rules", &rules)
-            .map_err(|error| FilesError::Row(error.to_string()))?;
-        Ok(if set.matches(Path::new(path)) {
-            PinSource::Rule
+        let set = if rules.is_empty() {
+            None
         } else {
-            PinSource::None
+            Some(
+                PatternSet::named("pin rules", &rules)
+                    .map_err(|error| FilesError::Row(error.to_string()))?,
+            )
+        };
+        Ok(RuleSet {
+            set,
+            floor: self.local.pin_floor(drive)?,
         })
+    }
+
+    /// Set (`Some`) or remove (`None`) `drive`'s size floor (119.6): every
+    /// file smaller than `below` bytes is pinned, as a pin rule pins a path.
+    pub fn set_pin_floor(&self, drive: &str, below: Option<u64>) -> Result<(), FilesError> {
+        self.guard_left()?;
+        self.local.set_pin_floor(drive, below)
+    }
+
+    /// The entries of this domain whose `files_entry_sources` row names a
+    /// source (ruling 56): what a device with no label never pins or
+    /// fetches. Empty where the replica holds no such rows (a person is
+    /// never granted them) or no such table.
+    pub fn labelled_entries(&self) -> Result<HashSet<String>, FilesError> {
+        let rows = match self.source.replica.query(
+            "SELECT id, sources FROM files_entry_sources WHERE domain = ?",
+            &[serde_json::json!(self.at.domain)],
+        ) {
+            Ok(rows) => rows,
+            Err(error) if crate::graph::absent_table(&error) => return Ok(HashSet::new()),
+            Err(error) => return Err(FilesError::from(error)),
+        };
+        Ok(rows
+            .iter()
+            .filter(|row| row.get("sources").is_some_and(non_empty_sources))
+            .filter_map(|row| row.get("id").and_then(|id| id.as_str()).map(str::to_owned))
+            .collect())
     }
 
     fn ttl(&self, drive: &str) -> Result<u64, FilesError> {
@@ -894,22 +1000,37 @@ impl Files {
             let mut written = on_disk;
             let local = &self.local;
             let id = entry.id.clone();
-            let downloaded = transfer.download_file(
-                &content_id,
-                DownloadReference::Entry {
-                    entry_id: &entry.id,
-                },
-                size,
-                &tmp,
-                &mut |step: Progress| {
-                    let step_bytes = (step.total / 100).clamp(1 << 16, PROGRESS_STEP);
-                    if step.done >= written + step_bytes || step.done == step.total {
-                        written = step.done;
-                        let _ = local.set_progress(&id, step.done);
+            let downloaded = transfer
+                .download_file(
+                    &content_id,
+                    DownloadReference::Entry {
+                        entry_id: &entry.id,
+                    },
+                    size,
+                    &tmp,
+                    &mut |step: Progress| {
+                        let step_bytes = (step.total / 100).clamp(1 << 16, PROGRESS_STEP);
+                        if step.done >= written + step_bytes || step.done == step.total {
+                            written = step.done;
+                            let _ = local.set_progress(&id, step.done);
+                        }
+                        progress(step);
+                    },
+                )
+                .map_err(|error| labelled_or(error, &path));
+            let downloaded = match downloaded {
+                Err(FilesError::Labelled(path)) => {
+                    // Nothing of it stays in flight: the server holds it back.
+                    let _ = std::fs::remove_file(tmp.with_added_extension("part"));
+                    let _ = std::fs::remove_file(&tmp);
+                    match &row {
+                        Some(previous) => self.ledger(previous, &generation)?,
+                        None => self.local.delete_row(&entry.id)?,
                     }
-                    progress(step);
-                },
-            )?;
+                    return Err(FilesError::Labelled(path));
+                }
+                other => other?,
+            };
             downloaded.bytes_fetched
         };
         // The path may have been written while the bytes travelled.
@@ -926,9 +1047,17 @@ impl Files {
             let _ = std::fs::remove_file(&tmp);
             return Err(chosen_again(&drive));
         }
+        // The row's time is taken before the bytes are published: a write to
+        // the path after publication is later than it, never within it, so a
+        // server folder's check (119.6) can tell the two apart.
+        let published_at = self.now();
         std::fs::rename(&tmp, &dest).map_err(io("publish"))?;
+        #[cfg(test)]
+        if let Some(hook) = &self.seam.published {
+            hook(self);
+        }
         self.tap(&drive, &path);
-        let done = arrived(entry, &drive, &content_id, size, self.now(), row.as_ref());
+        let done = arrived(entry, &drive, &content_id, size, published_at, row.as_ref());
         self.ledger(&done, &generation)?;
         if !self.record_seen(&entry.id, &drive, &path, &content_id, &dest, &generation)? {
             return Err(chosen_again(&drive));
@@ -974,13 +1103,9 @@ impl Files {
         self.local_path(&drive, "")?;
         self.local.pin(&drive, &entry.id, self.now())?;
         self.local.set_entry_pinned(&entry.id, true)?;
-        let mut report = Pinned {
-            entry: listed.clone(),
-            arrived: Vec::new(),
-            refused: Vec::new(),
-            failed: Vec::new(),
-        };
-        self.fetch_under(&entry, listed, false, &mut report, progress)?;
+        let mut report = Pinned::of(listed.clone());
+        let labelled = self.labelled_entries()?;
+        self.fetch_under(&entry, listed, false, &labelled, &mut report, progress)?;
         Ok(report)
     }
 
@@ -1007,6 +1132,7 @@ impl Files {
         root: &Entry,
         listed: Listed,
         from_sweep: bool,
+        labelled: &HashSet<String>,
         report: &mut Pinned,
         progress: &mut dyn FnMut(Progress),
     ) -> Result<(), FilesError> {
@@ -1023,7 +1149,9 @@ impl Files {
                         stack.push((child, child_listed));
                     }
                 }
-                Kind::File => self.fetch_one(&entry, listed, from_sweep, report, progress)?,
+                Kind::File => {
+                    self.fetch_one(&entry, listed, from_sweep, labelled, report, progress)?;
+                }
             }
         }
         Ok(())
@@ -1034,6 +1162,7 @@ impl Files {
         entry: &Entry,
         listed: Listed,
         from_sweep: bool,
+        labelled: &HashSet<String>,
         report: &mut Pinned,
         progress: &mut dyn FnMut(Progress),
     ) -> Result<(), FilesError> {
@@ -1041,6 +1170,12 @@ impl Files {
             return Ok(());
         }
         let path = listed.path.clone();
+        // A labelled entry is never pinned or fetched here (ruling 56): a
+        // device with no label holds none of it, whatever pins its path.
+        if labelled.contains(&entry.id) {
+            report.left_out.push(path);
+            return Ok(());
+        }
         // Already here as the manifest names it: nothing to read or fetch.
         if let Some(row) = self.local.row(&entry.id)? {
             let dest = self.local_path(&listed.entry.drive, &path)?;
@@ -1070,6 +1205,7 @@ impl Files {
                 }
             }
             Err(FilesError::Local(refusal)) => report.refused.push(refusal),
+            Err(FilesError::Labelled(path)) => report.left_out.push(path),
             Err(FilesError::Storage(error)) => return Err(FilesError::Storage(error)),
             Err(other) => report.failed.push((path, other.to_string())),
         }
@@ -1079,17 +1215,31 @@ impl Files {
     /// Fetch every pinned file of every drive with a folder that is not here
     /// yet (the other device's new file under a pinned folder among them).
     pub fn sync_pins(&self, progress: &mut dyn FnMut(Progress)) -> Result<Vec<Pinned>, FilesError> {
+        self.sync_pins_in(None, progress)
+    }
+
+    /// [`Self::sync_pins`], of `only` when it names a drive: no other
+    /// drive's pin is fetched (119.6's server folder holds one drive).
+    pub(crate) fn sync_pins_in(
+        &self,
+        only: Option<&str>,
+        progress: &mut dyn FnMut(Progress),
+    ) -> Result<Vec<Pinned>, FilesError> {
         self.guard_left()?;
         let mut reports = Vec::new();
+        let labelled = self.labelled_entries()?;
         for drive in self.local.drives()? {
             let Some(folder) = drive.folder.as_deref() else {
                 continue;
             };
-            if drive.drive == DOMAIN_WIDE || self.generation_of(&drive.drive, folder)?.is_none() {
+            if drive.drive == DOMAIN_WIDE
+                || only.is_some_and(|only| only != drive.drive)
+                || self.generation_of(&drive.drive, folder)?.is_none()
+            {
                 continue;
             }
             let mut roots: Vec<String> = self.local.pins(&drive.drive)?;
-            if !self.local.pin_rules(&drive.drive)?.is_empty() {
+            if !self.pin_rule_set(&drive.drive)?.is_empty() {
                 if let Ok(found) = self.drive(&drive.drive) {
                     roots = vec![found.root_id];
                 }
@@ -1100,16 +1250,20 @@ impl Files {
                     continue;
                 };
                 let listed = self.listed(&entry)?;
-                let mut report = Pinned {
-                    entry: listed.clone(),
-                    arrived: Vec::new(),
-                    refused: Vec::new(),
-                    failed: Vec::new(),
-                };
+                let mut report = Pinned::of(listed.clone());
                 if self.local.pins(&drive.drive)?.contains(&id) {
-                    self.fetch_under(&entry, listed, true, &mut report, progress)?;
+                    self.fetch_under(&entry, listed, true, &labelled, &mut report, progress)?;
                 } else {
-                    self.fetch_ruled(&drive.drive, &entry, listed, &mut report, progress)?;
+                    let rules = self.pin_rule_set(&drive.drive)?;
+                    self.fetch_ruled(
+                        &drive.drive,
+                        &entry,
+                        listed,
+                        &rules,
+                        &labelled,
+                        &mut report,
+                        progress,
+                    )?;
                 }
                 reports.push(report);
             }
@@ -1117,11 +1271,14 @@ impl Files {
         Ok(reports)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn fetch_ruled(
         &self,
         drive: &str,
         root: &Entry,
         listed: Listed,
+        rules: &RuleSet,
+        labelled: &HashSet<String>,
         report: &mut Pinned,
         progress: &mut dyn FnMut(Progress),
     ) -> Result<(), FilesError> {
@@ -1136,8 +1293,8 @@ impl Files {
                 match child.kind {
                     Kind::Dir => stack.push((child, child_listed)),
                     Kind::File => {
-                        if self.rule_pin_of(drive, &path)? == PinSource::Rule {
-                            self.fetch_one(&child, child_listed, true, report, progress)?;
+                        if rules.source_of(&path, child.size) == PinSource::Rule {
+                            self.fetch_one(&child, child_listed, true, labelled, report, progress)?;
                         }
                     }
                 }
@@ -1565,16 +1722,8 @@ impl Files {
             return Ok(0);
         }
         let pins = self.local.pins(drive)?;
-        let rules = self.local.pin_rules(drive)?;
-        let rule_set = if rules.is_empty() {
-            None
-        } else {
-            Some(
-                PatternSet::named("pin rules", &rules)
-                    .map_err(|error| FilesError::Row(error.to_string()))?,
-            )
-        };
-        if pins.is_empty() && rule_set.is_none() {
+        let rule_set = self.pin_rule_set(drive)?;
+        if pins.is_empty() && rule_set.is_empty() {
             return Ok(rows
                 .iter()
                 .filter(|row| row.fetch_tmp.is_none())
@@ -1599,12 +1748,12 @@ impl Files {
                     continue;
                 }
             }
-            if let Some(set) = &rule_set {
+            if !rule_set.is_empty() {
                 let matched = if let Some(path) = seen_paths.get(&row.entry_id) {
-                    set.matches(Path::new(path))
+                    rule_set.source_of(path, row.size_bytes) == PinSource::Rule
                 } else if let Some(entry) = &entry {
                     let (_, path) = self.path_of(entry)?;
-                    set.matches(Path::new(&path))
+                    rule_set.source_of(&path, row.size_bytes) == PinSource::Rule
                 } else {
                     false
                 };

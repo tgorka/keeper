@@ -3735,3 +3735,70 @@ this document describes about it are unchanged.
   `keeper-hq-file://file/<domain>/<entryId>`, which serves only a cached body with a valid digest, with `Range`.
   No rename, move, delete, new-file or edit control exists on it. `keeper-cli files ls` with no drive named answers
   the same roots (`read_only_roots`).
+
+## 23. A server keeps a folder too (story 119.6)
+
+`keeper-cli files keep` holds one drive's pins as real files under a folder on a server, read-only, with the
+engine the app uses (`keeper-files`' `Files::keep`); it links neither `keeper-core` nor `tauri`.
+
+```sh
+keeper-cli files --state <dir> --url <hq> --database <domain> --actor <id> --client <id> \
+  --token-file <0600 file> keep --drive <drive> --folder <abs path> \
+  --below 262144 --pin '*.md' --pin '*.txt' [--once] [--interval-ms 60000]
+```
+
+- **What it holds.** Every file smaller than `--below` bytes and every file a `--pin` rule (gitignore dialect)
+  matches; nothing else has a file in the folder (decision 1: a virtual file has no file at its path). Never the
+  reserved device-log drive (`.keeper-logs`, refused as `--drive`), and never an entry whose `files_entry_sources`
+  names a source (ruling 56): each one the rules select is listed in `left_out` and in one `anomaly:` line per pass.
+  A labelled entry the server refuses a grant for (`files.labelled`) is reported the same way. A held file whose
+  entry is labelled since it arrived leaves the folder for keeper's own `.keeper-sync/left-out` (made or narrowed to
+  0700 and owned by keeper's user, else nothing moves; never walked) under a fixed-length name of keeper's, its
+  drive path in the `<id>.json` beside it (written under a temporary name and renamed, before the body moves; a
+  partial note, or a note whose body is not there after a crash, is removed by the next pass, a body never):
+  keeper's bytes are removed there only when their identity is unchanged after the open-file check and the folder
+  is still bound as it was; anything else is kept there (`kept_aside`, `local_edits`).
+- **It never uploads.** Its replica is opened to pull only: refused when it holds a commit to send or a blob queued
+  for upload, or while another `files keep` holds the state (exit 2), and while open it writes nothing, sends no
+  command, never sends a commit and uploads no blob, also one another program queues in the state meanwhile (its
+  transport refuses every upload; that round fails and the blob stays queued for its writer). A pass touches only
+  `--drive`, never another drive the state binds. A held file whose bytes are not the ones keeper put there is a
+  local edit: kept, listed in `local_edits` and one
+  `anomaly:` line per pass; when its path changes upstream it is moved beside it under the conflict name
+  (`conflict_copies`) and the upstream version arrives. Every held file is reached from the handle the folder's
+  binding is proven by, never through a link; a file no longer selected goes the way a delete made elsewhere goes
+  (119.3: moved aside and judged, never while a program may hold it).
+- **The token** comes only from `--token-file`, opened once and never through a link; a file its group or others may
+  read is refused at start (exit 2). Neither argv nor any output carries it.
+- **Restarts and moves.** A killed pass resumes a cut fetch from its bytes on disk and never fetches a completed file
+  again. Stopped, the folder renamed on the same filesystem, and started with `--folder` at the new root, it adopts
+  the folder (119.5's relocation) and fetches nothing. A bound folder whose identity is not proven (a mount gone, a
+  folder replaced, a copied marker) is refused, never bound afresh: only `files folder` binds another. A held file is
+  read again unless its size, mtime and inode are the ones recorded with its bytes and that record was taken at least
+  2 s after the file last changed (a change in the same timestamp tick as keeper's own write could keep all three);
+  so a freshly fetched file is read once more by a later pass. A writer that restores a file's size, mtime and inode
+  is not seen, as in 119.3's write-back.
+- **One pass per change.** Each pass prints one answer (one JSON line under `--json`); the next runs when the
+  replica's rows change or `--interval-ms` passes. `--once` runs one pass: exit 0, or 1 when a fetch failed. Started
+  while the server cannot be reached, each pass asks for the store again until it answers.
+- **A dev container's fetch.** `keeper-cli files get --drive <drive> <path>` prints the cached file's path alone;
+  `--token-file` reads the container's own identity from its secret file, and `--cache-bytes` states the cache's
+  ceiling: the fetch's grant is held first, the least recently used bodies are then set aside — never one a
+  program may hold or one whose entry is pinned, asked again for the whole set before any goes, and when what is
+  left would not make room nothing goes — and the body is downloaded under that same grant; a download that fails
+  (a renewal refused included) drops its partial download and puts the bodies set aside back as far as the
+  ceiling allows (one that no longer fits goes; one missing is an error, never a silent restore). Capped fetches
+  on one cache, from any thread or process, run one at a time: each holds one file lock
+  (`sha256/.evicting/.lock`) from weighing through its download until it settles, so the weighing counts only
+  what is on disk. A capped fetch asked for by the same thread while it holds that lock (a progress callback
+  fetching again) is refused at once as `reentrant`, never left waiting for itself; the callback contract on
+  `Files::get` forbids waiting on one from another thread. Each sets aside into its own `.evicting/<fetch>/`;
+  what a dead process left there is removed by the next holder of the lock (and when the cache opens while no
+  fetch runs). While a fetch runs, the disk
+  holds at most the ceiling plus its one transfer. A body that cannot fit is refused with the space sentence. A
+  labelled entry answers `left_out` (exit 2), cached or empty bodies included. Every cached body keeper
+  hands out — `get`, a revision's bytes, a proposal's body, an approval's body, and a body the app's viewer reads
+  through `keeper-hq-file://` — is first asked of the server for that reference's grant (no byte read): any refusal
+  refuses it, and only a server that cannot be reached leaves the cache to answer; a reader with no transfer to
+  ask serves no cached body. The empty body alone takes the server's not-found as its grant (the store holds no
+  empty object).

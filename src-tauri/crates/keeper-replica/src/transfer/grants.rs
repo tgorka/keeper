@@ -7,7 +7,7 @@ use keeper_ports::transfer::{
     Completion, DownloadReference, HeldPart, PartUrl, SignedUrl, StoreOrigin, TransferGrants,
     UploadAsk, UploadGrant,
 };
-use keeper_ports::{ReplicaError, CREDENTIAL_REFUSED};
+use keeper_ports::{ReplicaError, CREDENTIAL_REFUSED, LABELLED};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -294,9 +294,17 @@ fn decode_json_response(
     let body_result = response.into_body().read_to_string();
 
     if status == 401 || status == 403 {
-        let message = body_result
-            .ok()
-            .and_then(|text| parse_error_body(&text))
+        let parsed = body_result.ok().and_then(|text| parse_error_body(&text));
+        // A labelled entry (ruling 56) is refused to a reader with no label
+        // whatever its credential: the entry is left out, the credential stands.
+        if status == 403 && parsed.as_ref().and_then(|err| err.code.as_deref()) == Some(LABELLED) {
+            return Err(ReplicaError::Remote {
+                code: LABELLED.to_owned(),
+                message: "a labelled entry".to_owned(),
+                retryable: false,
+            });
+        }
+        let message = parsed
             .and_then(|err| err.message)
             .filter(|msg| !msg.is_empty())
             .unwrap_or_else(|| format!("HTTP {status}"));

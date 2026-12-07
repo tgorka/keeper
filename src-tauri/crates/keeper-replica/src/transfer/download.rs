@@ -6,7 +6,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-use keeper_ports::transfer::{DownloadReference, Downloaded, Progress};
+use keeper_ports::transfer::{DownloadReference, Downloaded, Progress, SignedUrl};
 use keeper_ports::ReplicaError;
 use sha2::{Digest, Sha256};
 
@@ -16,11 +16,14 @@ const CHUNK_BYTES: usize = 1024 * 1024;
 const MAX_GRANTS: u32 = 3;
 const MAX_STALLED_ATTEMPTS: u32 = 5;
 
-/// Download `content_id` (`size` bytes) to `dest` via presigned store URLs.
+/// Download `content_id` (`size` bytes) to `dest` via presigned store URLs:
+/// under `granted` when the caller already holds the grant (119.6), else
+/// under one asked for here.
 pub(super) fn run(
     t: &StoreTransfer,
     content_id: &str,
     reference: Option<DownloadReference<'_>>,
+    granted: Option<SignedUrl>,
     size: u64,
     dest: &Path,
     progress: &mut dyn FnMut(Progress),
@@ -49,7 +52,10 @@ pub(super) fn run(
         file.seek(SeekFrom::End(0)).map_err(io_client_err)?;
     }
 
-    let grant = t.grants.grant_download(content_id, reference)?;
+    let grant = match granted {
+        Some(grant) => grant,
+        None => t.grants.grant_download(content_id, reference)?,
+    };
     let mut grants: u32 = 1;
     let mut url = t.checked(&grant.url)?;
 

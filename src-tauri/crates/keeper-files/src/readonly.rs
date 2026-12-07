@@ -595,21 +595,28 @@ pub struct CachedFile {
 }
 
 impl Files {
-    /// Locate a cached body for a file entry without hashing or fetching it.
+    /// Locate a cached body for a file entry without hashing or fetching it,
+    /// once the server lets this caller read the entry now.
     ///
     /// The body's SHA-256 was checked when [`Files::get`] filled the cache (the
     /// transfer verifies before its rename), so a request that only reads a range
     /// does not read the whole body again. A body that is absent or of another
-    /// length is not served, and nothing is fetched.
+    /// length is not served, and nothing is fetched. A body that is here is
+    /// handed out as [`Files::get`] hands one out (119.6): the entry's own
+    /// download grant is asked for (no byte read), and any refusal of it
+    /// refuses the body; only a server that cannot be reached leaves the
+    /// cache to answer. A root opened with no transfer cannot ask, so it
+    /// serves nothing: it never answers for the server by omission.
     ///
     /// # Errors
     ///
     /// Returns [`FilesError::NotFound`] if `domain` does not match this root's
     /// domain or `entry_id` does not resolve to a live entry,
     /// [`FilesError::NotAFile`] if the entry is not a file, [`FilesError::Row`]
-    /// if the file entry is missing its content metadata, or
+    /// if the file entry is missing its content metadata,
     /// [`FilesError::Offline`] if the cached body is absent or its length does
-    /// not match.
+    /// not match or the root has no transfer, or the refusal of the entry's
+    /// download grant ([`FilesError::Labelled`] for a labelled entry).
     pub fn cached_file(&self, domain: &str, entry_id: &str) -> Result<CachedFile, FilesError> {
         // A domain the person left serves nothing, cached or not (119.1).
         self.guard_left()?;
@@ -628,15 +635,27 @@ impl Files {
 
         let path = self.cache().path(content_id)?;
         match std::fs::metadata(&path) {
-            Ok(meta) if meta.is_file() && meta.len() == size => {
-                self.local.note_use(&entry.id, self.now())?;
-                Ok(CachedFile {
-                    file: path,
-                    media_type: entry.media_type,
-                })
-            }
-            _ => Err(FilesError::Offline(format!("{content_id} is not cached"))),
+            Ok(meta) if meta.is_file() && meta.len() == size => {}
+            _ => return Err(FilesError::Offline(format!("{content_id} is not cached"))),
         }
+        if self.transfer.is_none() {
+            return Err(FilesError::Offline(format!(
+                "{content_id} is not served: nothing here can ask the server for it"
+            )));
+        }
+        let listed = self.listed(&entry)?;
+        self.may_hand_out(
+            content_id,
+            keeper_ports::transfer::DownloadReference::Entry {
+                entry_id: &entry.id,
+            },
+            &listed.path,
+        )?;
+        self.local.note_use(&entry.id, self.now())?;
+        Ok(CachedFile {
+            file: path,
+            media_type: entry.media_type,
+        })
     }
 }
 

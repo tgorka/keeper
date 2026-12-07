@@ -102,6 +102,18 @@ struct State {
     pending_hold: Option<Arc<(Mutex<HoldState>, Condvar)>>,
     unreachable: bool,
     target_check: Option<TargetCheck>,
+    /// Store `GET`s started, by content id (119.6).
+    gets_by_object: BTreeMap<String, u64>,
+    /// Content ids whose download grant is refused as labelled (ruling 56).
+    labelled: std::collections::BTreeSet<String>,
+    /// Download-grant refusals by reference (`entry_id`, `proposal_id` or
+    /// `approval_id` of the ask; `*` for every ask): status and code.
+    grant_refusals: BTreeMap<String, (u16, String)>,
+    /// [`StandIn::grant_once_then_refuse`]: whether the one grant is spent,
+    /// the refusal after it, and whether that one grant's URL is expired.
+    grant_once: Option<(bool, u16, String, bool)>,
+    /// Every request to the database's mount, with its body, in order.
+    bodies: Vec<(String, Vec<u8>)>,
 }
 
 struct Plan {
@@ -175,6 +187,11 @@ impl StandIn {
                 pending_hold: None,
                 unreachable: false,
                 target_check: None,
+                gets_by_object: BTreeMap::new(),
+                labelled: std::collections::BTreeSet::new(),
+                grant_refusals: BTreeMap::new(),
+                grant_once: None,
+                bodies: Vec::new(),
             }),
         });
 
@@ -302,6 +319,65 @@ impl StandIn {
     /// How many store `GET`s of an object have started (each request counts once, before its body).
     pub fn store_gets(&self) -> u64 {
         self.shared.store_gets.load(Ordering::SeqCst)
+    }
+
+    /// How many store `GET`s of `content_id` have started.
+    pub fn gets_of(&self, content_id: &str) -> u64 {
+        self.shared
+            .state
+            .lock()
+            .expect("state lock")
+            .gets_by_object
+            .get(content_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Refuse `content_id`'s download grant as keeper-hq refuses a labelled
+    /// entry's to a reader with no label (`403 files.labelled`, ruling 56).
+    pub fn label(&self, content_id: &str) {
+        self.shared
+            .state
+            .lock()
+            .expect("state lock")
+            .labelled
+            .insert(content_id.to_owned());
+    }
+
+    /// Refuse every download grant asked through `reference` (an entry,
+    /// proposal or approval id; `*` for every reference) with `status` and
+    /// `code`, as keeper-hq refuses a reference this caller may not read.
+    pub fn refuse_grant(&self, reference: &str, status: u16, code: &str) {
+        self.shared
+            .state
+            .lock()
+            .expect("state lock")
+            .grant_refusals
+            .insert(reference.to_owned(), (status, code.to_owned()));
+    }
+
+    /// Answer download grants again as before [`StandIn::refuse_grant`].
+    pub fn allow_grants(&self) {
+        self.shared
+            .state
+            .lock()
+            .expect("state lock")
+            .grant_refusals
+            .clear();
+    }
+
+    /// Answer the next download grant (its URL already expired when
+    /// `expired`, so the download must renew it) and refuse every later one
+    /// with `status` and `code`: authority revoked between two grants.
+    pub fn grant_once_then_refuse(&self, status: u16, code: &str, expired: bool) {
+        self.shared.state.lock().expect("state lock").grant_once =
+            Some((false, status, code.to_owned(), expired));
+    }
+
+    /// Every request to the database's mount (`<METHOD> <path>`) with the
+    /// body it carried, in order: what a client sent on the wire.
+    pub fn bodies(&self) -> Vec<(String, Vec<u8>)> {
+        self.shared.state.lock().expect("state lock").bodies.clone()
     }
 
     /// Part numbers answered `200`, in order (repeats included).
@@ -668,12 +744,11 @@ fn handle_server_conn(mut stream: TcpStream, shared: &Shared) {
     let db_prefix = format!("/{}", shared.database);
     let is_grant_path = path.starts_with(&format!("{db_prefix}/"));
     if is_grant_path {
-        shared
-            .state
-            .lock()
-            .expect("state lock")
-            .grant_requests
-            .push(format!("{} {path}", req.method));
+        let mut state = shared.state.lock().expect("state lock");
+        state.grant_requests.push(format!("{} {path}", req.method));
+        state
+            .bodies
+            .push((format!("{} {path}", req.method), body.clone()));
     }
 
     let expected_auth = format!("Bearer {}", shared.token);
@@ -1086,6 +1161,37 @@ fn handle_download_grant(stream: &mut TcpStream, shared: &Shared, body: &[u8]) {
         return;
     };
     let mut state = shared.state.lock().expect("state lock");
+    let refusal = ["entry_id", "proposal_id", "approval_id"]
+        .iter()
+        .filter_map(|field| val.get(*field).and_then(Value::as_str))
+        .chain(std::iter::once("*"))
+        .find_map(|reference| state.grant_refusals.get(reference).cloned());
+    if let Some((status, code)) = refusal {
+        write_json(stream, status, &json!({"code": code, "message": "refused"}));
+        return;
+    }
+    let mut expire_this = false;
+    if let Some((spent, status, code, expired)) = state.grant_once.as_mut() {
+        if *spent {
+            let code = code.clone();
+            write_json(
+                stream,
+                *status,
+                &json!({"code": code, "message": "refused"}),
+            );
+            return;
+        }
+        *spent = true;
+        expire_this = *expired;
+    }
+    if state.labelled.contains(content_id) {
+        write_json(
+            stream,
+            403,
+            &json!({"code": "files.labelled", "message": "a labelled entry"}),
+        );
+        return;
+    }
     if !state.objects.contains_key(content_id) {
         write_json(
             stream,
@@ -1104,6 +1210,9 @@ fn handle_download_grant(stream: &mut TcpStream, shared: &Shared, body: &[u8]) {
     };
     let origin = state.announced_origin(shared.store_port);
     let sig = state.mint_sig();
+    if expire_this {
+        state.expired_up_to = sig;
+    }
     let expires_at_ms = now_ms() + URL_TTL_MS;
     let url = format!("{origin}/get/{hex_digest}?sig={sig}");
     write_json(
@@ -1376,6 +1485,9 @@ fn handle_store_get(
         let cut_limit = state.cut_next.take();
         let silence = state.silence_next.take();
         let pace = state.pace;
+        if matches!(space, StoreKeySpace::Objects) {
+            *state.gets_by_object.entry(content_id.clone()).or_insert(0) += 1;
+        }
         (object, cut_limit, silence, pace)
     };
     shared.store_gets.fetch_add(1, Ordering::SeqCst);

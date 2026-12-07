@@ -864,6 +864,38 @@ impl FilesServer {
             .expect("move_entry refused");
     }
 
+    /// Replaces file `id`'s bytes with `content_id` (`size` bytes) at its
+    /// current revision as `actor` (Editor role), marking the object present.
+    pub fn replace_file(&self, actor: &str, id: &str, content_id: &str, size: u64) {
+        self.add_object(content_id);
+        let expected_revision = self
+            .entry(id)
+            .expect("replace_file: entry not found")
+            .revision;
+        let request_id = self.next_id();
+        let params = json!({
+            "version": 1,
+            "request_id": request_id,
+            "context_id": null,
+            "payload": {
+                "operation": {
+                    "op": "replace",
+                    "id": id,
+                    "expected_revision": expected_revision,
+                    "content_id": content_id,
+                    "size": size,
+                }
+            }
+        });
+        let caller = Caller::Person {
+            actor_id: actor.to_owned(),
+            role: Role::Editor,
+            domain_person: false,
+        };
+        self.apply(&caller, "seed", "files.put", params)
+            .expect("replace_file refused");
+    }
+
     /// Returns the entry with `id`, if present.
     #[must_use]
     pub fn entry(&self, id: &str) -> Option<Entry> {
@@ -1164,6 +1196,23 @@ impl FilesReplica {
             LinkState::Offline
         };
         self.state.send_modify(|state| state.link = link);
+    }
+
+    /// Hold entry `entry_id` of `domain` as labelled with `sources` in this
+    /// replica's `files_entry_sources` (made on first use), as a replica
+    /// holding the labelled-entry rows receives them (ruling 56).
+    pub fn hold_sources(&self, domain: &str, entry_id: &str, sources: &[&str]) {
+        let db = self.db.lock().unwrap_or_else(PoisonError::into_inner);
+        db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS files_entry_sources \
+             (id TEXT PRIMARY KEY, domain TEXT, sources TEXT)",
+        )
+        .expect("create files_entry_sources");
+        db.execute(
+            "INSERT OR REPLACE INTO files_entry_sources (id, domain, sources) VALUES (?1, ?2, ?3)",
+            rusqlite::params![entry_id, domain, serde_json::json!(sources).to_string()],
+        )
+        .expect("insert files_entry_sources");
     }
 
     /// Returns the total number of `remote_command` and `remote_query` calls
