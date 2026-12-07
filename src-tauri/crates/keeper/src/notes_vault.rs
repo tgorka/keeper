@@ -2691,7 +2691,7 @@ pub fn rename_note(vault: &Vault, from_rel: &str, to_rel: &str) -> Result<(), No
     }
     keeper_core_adapter::vault_fs::move_no_replace(&vault.root, from_rel, to_rel).map_err(
         |error| match error {
-            keeper_core_adapter::notes::VaultError::Refused(_) if to.symlink_metadata().is_ok() => {
+            error if keeper_core_adapter::vault_fs::is_already_there(&error) => {
                 NotesError::Name(format!("{to_rel} already exists"))
             }
             other => NotesError::Name(format!(
@@ -2832,21 +2832,19 @@ pub fn asset_url(vault_id: &str, rel: &str) -> String {
 }
 
 /// The sibling file names of a vault-relative directory, for the collision
-/// counter `naming::note_filename` applies.
+/// counter `naming::note_filename` applies; none when the folder cannot be
+/// listed (see [`taken_names`] where that must refuse).
 pub fn siblings(vault: &Vault, rel_dir: &str) -> Vec<String> {
-    let dir = if rel_dir.is_empty() {
-        vault.root.clone()
-    } else {
-        vault.root.join(rel_dir)
-    };
-    std::fs::read_dir(dir)
-        .map(|entries| {
-            entries
-                .filter_map(Result::ok)
-                .map(|entry| entry.file_name().to_string_lossy().into_owned())
-                .collect()
-        })
-        .unwrap_or_default()
+    taken_names(vault, rel_dir).unwrap_or_default()
+}
+
+/// The names in the vault-relative folder `rel_dir`, read from the folder as
+/// it is opened from the vault's root without following a link
+/// (keeper-core-adapter's `vault_fs`): a folder that is not there yet has
+/// none; one behind a link, or one keeper cannot read, is an error.
+pub fn taken_names(vault: &Vault, rel_dir: &str) -> Result<Vec<String>, NotesError> {
+    keeper_core_adapter::vault_fs::siblings(&vault.root, rel_dir)
+        .map_err(|error| vault_fs_error(rel_dir, error))
 }
 
 /// Today's journal path for a vault, from its configured template.

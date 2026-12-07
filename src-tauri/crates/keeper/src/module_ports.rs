@@ -103,9 +103,11 @@ impl NotesVaults for ShellVaults {
             .collect())
     }
 
+    /// Read from the folder opened without following a link (`vault_fs`): a
+    /// folder behind a link or one keeper cannot read is refused, not empty.
     fn siblings(&self, vault: &str, dir: &str) -> Result<Vec<String>, VaultError> {
         let held = notes_vault::vault(vault).ok_or(VaultError::NotFound)?;
-        Ok(notes_vault::siblings(&held, dir))
+        keeper_core_adapter::vault_fs::siblings(&held.root, dir)
     }
 
     fn today(&self) -> String {

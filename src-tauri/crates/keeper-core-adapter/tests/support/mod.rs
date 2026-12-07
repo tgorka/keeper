@@ -829,20 +829,10 @@ impl NotesVaults for DirVaults {
         Ok(revisions)
     }
 
+    /// As the shell's port: read from the folder opened without following a
+    /// link (`vault_fs`), refused when one is on the way.
     fn siblings(&self, vault: &str, dir: &str) -> Result<Vec<String>, VaultError> {
-        let root = self.root(vault)?;
-        let folder = if dir.is_empty() {
-            root.to_path_buf()
-        } else {
-            root.join(dir)
-        };
-        let Ok(entries) = std::fs::read_dir(&folder) else {
-            return Ok(Vec::new());
-        };
-        let mut names: Vec<String> = entries
-            .flatten()
-            .filter_map(|e| e.file_name().into_string().ok())
-            .collect();
+        let mut names = vault_fs::siblings(self.root(vault)?, dir)?;
         names.sort();
         Ok(names)
     }

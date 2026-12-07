@@ -3857,46 +3857,30 @@ fn create_note(
         .unwrap_or_default()
         .trim_matches('/')
         .to_owned();
-    let filename = naming::note_filename(&title, &today(), &notes_vault::siblings(vault, &dest));
+    // A create must never overwrite, and the uniqueness of `filename` rests on
+    // the folder's listing. A folder keeper cannot list (unreadable, or behind
+    // a link, which keeper does not follow) is refused here rather than read
+    // as empty: keeper would not know what else is in there, and a blank note
+    // is the cheapest thing in the app to ask for again. The listing is read
+    // from the folder opened without following a link (`vault_fs`), never by
+    // its path; the no-replace install below is the refusal for a race.
+    let taken = notes_vault::taken_names(vault, &dest).map_err(|_| IpcError {
+        // `NotesInvalid`, the code every other notes refusal uses — there is no
+        // `InvalidInput` in `IpcErrorCode` (DW-170).
+        code: IpcErrorCode::NotesInvalid,
+        message: format!(
+            "keeper won't create this note: keeper couldn't read the folder {dest} to pick a \
+             free name. Nothing has been changed."
+        ),
+        account_id: None,
+        retriable: false,
+    })?;
+    let filename = naming::note_filename(&title, &today(), &taken);
     let rel = if dest.is_empty() {
         filename
     } else {
         format!("{dest}/{filename}")
     };
-
-    // A create must never overwrite. The uniqueness of `filename` rests on
-    // `siblings`, which reports a directory it CANNOT READ as an empty one
-    // (`read_dir(...).unwrap_or_default()`) — so a folder keeper cannot list
-    // yields a name keeper believes is free, and `write_note`'s `atomic_write`
-    // would then replace a note that is already there, in a vault whose next
-    // commit carries the replacement to every machine.
-    //
-    // Unreachable before Story 44.6: every caller passed `dest: None`, so the
-    // only directory ever listed was the vault root, and a root keeper cannot
-    // read is a vault that is already gone. The space seed is the first thing
-    // in this app to choose a subdirectory, which is what makes the backstop
-    // worth its four lines now and not before.
-    //
-    // Refusing rather than picking another name: keeper cannot list the folder
-    // it is writing into, so it does not know what else is in there either, and
-    // a blank note is the cheapest thing in the app to ask for again.
-    if notes_vault::contained(vault, &rel)
-        .map_err(notes_error)?
-        .exists()
-    {
-        // `NotesInvalid`, the code every other notes refusal uses — there is no
-        // `InvalidInput` in `IpcErrorCode`, which the compiler on this host
-        // would have said and could not (DW-170).
-        return Err(IpcError {
-            code: IpcErrorCode::NotesInvalid,
-            message: format!(
-                "keeper won't create this note: {rel} is already there and keeper couldn't read \
-                 its folder to pick a free name. Nothing has been changed."
-            ),
-            account_id: None,
-            retriable: false,
-        });
-    }
 
     let mut pairs = vec![
         ("id".to_owned(), FieldValue::Str(id.clone())),
