@@ -2627,7 +2627,8 @@ fn space_entry_of(vault: &Vault, id: &str) -> Result<IndexEntry, IpcError> {
     if let Ok(entry) = entry_of(&vault.id, id) {
         return notes_vault::read_space_entry(vault, &entry.path).map_err(notes_error);
     }
-    notes_vault::siblings(vault, vault.spaces_dir())
+    notes_vault::taken_names(vault, vault.spaces_dir())
+        .map_err(notes_error)?
         .into_iter()
         .filter_map(|name| {
             notes_vault::read_space_entry(vault, &format!("{}{name}", vault.spaces_prefix())).ok()
@@ -2705,13 +2706,7 @@ pub async fn notes_space_park(
             .into_iter()
             .map(|flag| format!("is:{}", quote(&flag))),
     );
-    let existing = notes_vault::siblings(&vault, vault.spaces_dir())
-        .into_iter()
-        .filter_map(|name| {
-            notes_vault::read_space_entry(&vault, &format!("{}{name}", vault.spaces_prefix())).ok()
-        })
-        .find(|entry| has_flag(entry, "temporary") && entry.title == name);
-    let id = existing.as_ref().map(|entry| entry.id.clone());
+    let id = parked_space_id(&vault, &name)?;
     save_space(
         vault_id.clone(),
         NoteSpaceReq {
@@ -2732,6 +2727,21 @@ pub async fn notes_space_park(
         true,
     )
     .await
+}
+
+/// The temporary space `name` already parked in the vault, to be reused
+/// rather than parked twice. A spaces folder keeper cannot list refuses the
+/// park (C-H1): read as empty, it made a second space whose name could be
+/// the very file the listing could not see.
+fn parked_space_id(vault: &Vault, name: &str) -> Result<Option<String>, IpcError> {
+    Ok(notes_vault::taken_names(vault, vault.spaces_dir())
+        .map_err(notes_error)?
+        .into_iter()
+        .filter_map(|file| {
+            notes_vault::read_space_entry(vault, &format!("{}{file}", vault.spaces_prefix())).ok()
+        })
+        .find(|entry| has_flag(entry, "temporary") && entry.title == name)
+        .map(|entry| entry.id))
 }
 
 fn compose_space_query(
@@ -3106,12 +3116,6 @@ async fn save_space(
     }
 
     let id = crate::sync_ipc::new_ulid();
-    let filename = naming::note_filename(
-        &space.name,
-        &today(),
-        &notes_vault::siblings(&vault, vault.spaces_dir()),
-    );
-    let rel = format!("{}{filename}", vault.spaces_prefix());
     let mut pairs = with_presentation(pairs);
     if let Some(hours) = space.ttl_hours.filter(|hours| *hours > 0) {
         let expires = keeper_core::notes::lifetime::expires_at(notes_vault::now_ms(), hours);
@@ -3128,10 +3132,22 @@ async fn save_space(
     ]);
     let body = format!("# {}\n", space.name);
     let source = format!("{front}\n{body}");
-    notes_vault::write_note(&vault, &rel, &source).map_err(notes_error)?;
+    let rel = create_space_file(&vault, &space.name, &source)?;
     notes_vault::publish_saved_space(&vault_id, vec![rel]).await;
     let def = space_definition(&id, &space.name, &source);
     saved_space_row(&vault_id, space_vm(def, Some(notes_vault::now_ms())))
+}
+
+/// Write a new space's file under a free name in the spaces folder, never
+/// over anything (C-H1): the name is picked against the folder's listing,
+/// refused when keeper cannot list it, and the file is installed only where
+/// nothing has its name. Returns where it landed.
+fn create_space_file(vault: &Vault, name: &str, source: &str) -> Result<String, IpcError> {
+    let taken = notes_vault::taken_names(vault, vault.spaces_dir()).map_err(notes_error)?;
+    let filename = naming::note_filename(name, &today(), &taken);
+    let rel = format!("{}{filename}", vault.spaces_prefix());
+    notes_vault::write_new_note(vault, &rel, source).map_err(notes_error)?;
+    Ok(rel)
 }
 
 /// Rename a note's file to match a new title, keeping it in its own directory.
@@ -3144,7 +3160,8 @@ fn rename_in_place(vault: &Vault, from_rel: &str, title: &str) -> Result<String,
     let dir = from_rel
         .rsplit_once('/')
         .map_or(String::new(), |(dir, _)| dir.to_owned());
-    let filename = naming::note_filename(title, &today(), &notes_vault::siblings(vault, &dir));
+    let taken = notes_vault::taken_names(vault, &dir).map_err(notes_error)?;
+    let filename = naming::note_filename(title, &today(), &taken);
     let to_rel = if dir.is_empty() {
         filename
     } else {
@@ -4175,7 +4192,8 @@ pub async fn notes_rename(
         .path
         .rsplit_once('/')
         .map_or(String::new(), |(dir, _)| dir.to_owned());
-    let filename = naming::note_filename(&title, &today(), &notes_vault::siblings(&vault, &dir));
+    let taken = notes_vault::taken_names(&vault, &dir).map_err(notes_error)?;
+    let filename = naming::note_filename(&title, &today(), &taken);
     let rel = if dir.is_empty() {
         filename
     } else {
@@ -5006,7 +5024,7 @@ pub(crate) fn scan_vault(
             .entries()
             .iter()
             .map(|entry| (entry.id.as_str(), entry.path.as_str(), entry.title.as_str())),
-        |path| notes_vault::read_note(vault, path).ok(),
+        |path| notes_vault::read_note_contained(vault, path).ok(),
         needle,
         limit,
         sink,
@@ -7579,6 +7597,62 @@ mod tests {
             keeper_core::notes::index::IndexBuilder::from_entries(vec![parked]).snapshot();
         assert_eq!(uncategorized_query(&vault, &snapshot), "");
         std::fs::remove_dir_all(vault.local_path).ok();
+    }
+
+    /// C-H1: the spaces folder is a link out of the vault that already holds
+    /// the file a new space "Inbox" would be named. Neither a new space nor
+    /// a parked search's reuse lookup reads the refused listing as empty:
+    /// both refuse, and the file the listing could not see is untouched.
+    #[cfg(unix)]
+    #[test]
+    fn a_new_or_parked_space_never_replaces_a_file_behind_a_link_keeper_does_not_follow() {
+        let vault = test_vault("space-link-out");
+        let outside = vault.root.with_extension("outside");
+        std::fs::create_dir_all(&outside).expect("outside the vault");
+        let filename = naming::note_filename("Inbox", &today(), &[]);
+        std::fs::write(outside.join(&filename), "THEIRS").expect("their file");
+        std::os::unix::fs::symlink(&outside, vault.root.join(vault.spaces_dir())).expect("link");
+
+        assert!(
+            create_space_file(&vault, "Inbox", "# Inbox\n").is_err(),
+            "a new space was written through a link out of the vault"
+        );
+        assert!(
+            parked_space_id(&vault, "actual-All notes").is_err(),
+            "a refused spaces listing was read as no parked search"
+        );
+        assert_eq!(
+            std::fs::read_to_string(outside.join(&filename)).expect("still there"),
+            "THEIRS"
+        );
+        assert_eq!(std::fs::read_dir(&outside).expect("listed").count(), 1);
+        for dir in [&vault.root, &outside] {
+            std::fs::remove_dir_all(dir).ok();
+        }
+    }
+
+    /// A new space whose name is taken in its (readable) folder takes the
+    /// next free name and leaves the other file alone.
+    #[test]
+    fn a_new_space_takes_a_free_name_beside_a_taken_one() {
+        let vault = test_vault("space-taken");
+        let filename = naming::note_filename("Inbox", &today(), &[]);
+        let theirs = format!("{}{filename}", vault.spaces_prefix());
+        std::fs::create_dir_all(vault.root.join(vault.spaces_dir())).expect("spaces");
+        std::fs::write(vault.root.join(&theirs), "THEIRS").expect("their file");
+
+        let rel = create_space_file(&vault, "Inbox", "# Inbox\n").expect("created");
+
+        assert_ne!(rel, theirs);
+        assert_eq!(
+            std::fs::read_to_string(vault.root.join(&theirs)).expect("theirs"),
+            "THEIRS"
+        );
+        assert_eq!(
+            std::fs::read_to_string(vault.root.join(&rel)).expect("ours"),
+            "# Inbox\n"
+        );
+        std::fs::remove_dir_all(&vault.root).ok();
     }
 
     #[test]

@@ -10318,20 +10318,27 @@ fn compose_stub(
 /// **This directory read is the whole of AC5.** Two sessions stopped in the same
 /// minute share a minute-resolution stamp, so a stamp is not a name; only what
 /// is actually on disk can say which names are gone. Inside a vault this is
-/// `notes_vault::siblings`, the same helper `create_note` uses, so a stub and a
-/// hand-made note cannot disagree about whether a name is free.
+/// `notes_vault::taken_names`, the same helper `create_note` uses, so a stub and
+/// a hand-made note cannot disagree about whether a name is free.
+///
+/// A folder that is not there yet holds nothing; one keeper cannot list (behind
+/// a link out of the vault, or unreadable) is an error, never "nothing taken"
+/// (C-H1): a stub named against a listing that was not read could be the very
+/// file the listing missed.
 #[cfg(desktop)]
-fn stub_taken_names(dest: &StubDestination) -> Vec<String> {
+fn stub_taken_names(dest: &StubDestination) -> Result<Vec<String>, NotesError> {
     match dest.vault.as_ref() {
-        Some(vault) => crate::notes_vault::siblings(vault, RECORDING_NOTES_DIR),
-        None => std::fs::read_dir(&dest.dir)
-            .map(|entries| {
-                entries
-                    .flatten()
-                    .map(|entry| entry.file_name().to_string_lossy().into_owned())
-                    .collect()
-            })
-            .unwrap_or_default(),
+        Some(vault) => crate::notes_vault::taken_names(vault, RECORDING_NOTES_DIR),
+        None => match std::fs::read_dir(&dest.dir) {
+            Ok(entries) => Ok(entries
+                .flatten()
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .collect()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(error) => Err(NotesError::Name(format!(
+                "the stub's folder could not be listed: {error}"
+            ))),
+        },
     }
 }
 
@@ -10394,10 +10401,15 @@ fn locate_stub(folder: &Path, dest: &StubDestination, session_id: &str) -> Optio
 
 /// Write the stub's bytes, through the notes writer when it lands in a vault.
 ///
-/// Through `notes_vault::write_note` is what makes the vault case appear in the
-/// notes index — the containment check, the parent creation and the atomic
-/// replace all come with it. Outside a vault there is no writer to reach and no
-/// index to appear in, so this is a plain write to a plain folder.
+/// Through `notes_vault`'s writers is what makes the vault case appear in the
+/// notes index — the containment check and the parent creation come with it.
+/// Outside a vault there is no writer to reach and no index to appear in, so
+/// this is a plain write to a plain folder.
+///
+/// `fresh` is a stub keeper has just named: it is written only where nothing
+/// has the name (`write_new_note`, `create_new`), refused rather than written
+/// over a file the name check could not see (C-H1). A stub that already
+/// exists ([`locate_stub`]) is replaced atomically, as any note save is.
 ///
 /// Both halves fail as a [`NotesError`], so a save that could not land reaches
 /// the surface through the same funnel as every other note write in the app
@@ -10405,20 +10417,38 @@ fn locate_stub(folder: &Path, dest: &StubDestination, session_id: &str) -> Optio
 /// FILE, never the path: this also runs on the finalize path, where everything
 /// is logged.
 #[cfg(desktop)]
-fn write_stub(dest: &StubDestination, path: &Path, contents: &str) -> Result<(), NotesError> {
+fn write_stub(
+    dest: &StubDestination,
+    path: &Path,
+    contents: &str,
+    fresh: bool,
+) -> Result<(), NotesError> {
+    use std::io::Write as _;
     let in_vault = dest.vault.as_ref().and_then(|vault| {
         let rel = relative_session_path(&vault.root, path)?;
         Some((vault, rel))
     });
     if let Some((vault, rel)) = in_vault {
-        return crate::notes_vault::write_note(vault, &rel, contents);
+        return if fresh {
+            crate::notes_vault::write_new_note(vault, &rel, contents)
+        } else {
+            crate::notes_vault::write_note(vault, &rel, contents)
+        };
     }
     let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let failed = |error: std::io::Error| NotesError::Name(format!("{name}: {error}"));
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|error| NotesError::Name(format!("{name}: {error}")))?;
+        std::fs::create_dir_all(parent).map_err(failed)?;
     }
-    std::fs::write(path, contents).map_err(|error| NotesError::Name(format!("{name}: {error}")))
+    if !fresh {
+        return std::fs::write(path, contents).map_err(failed);
+    }
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .and_then(|mut file| file.write_all(contents.as_bytes()))
+        .map_err(failed)
 }
 
 /// "This recording has no identity, so there is no note to file against it."
@@ -10509,12 +10539,23 @@ fn write_recording_note_stub(manifest: &SessionManifest, dest: &StubDestination)
         );
         return;
     }
-    let taken = stub_taken_names(dest);
+    let taken = match stub_taken_names(dest) {
+        Ok(taken) => taken,
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                session = %session_id,
+                "recording note: the stub's folder could not be listed, so no stub is written; \
+                 the recording is finalized and untouched"
+            );
+            return;
+        }
+    };
     let Some(stub) = compose_stub(manifest, dest, &taken) else {
         return;
     };
     let path = dest.dir.join(&stub.filename);
-    match write_stub(dest, &path, &stub.contents) {
+    match write_stub(dest, &path, &stub.contents, true) {
         Ok(()) => tracing::info!(
             session = %session_id,
             in_vault = dest.vault.is_some(),
@@ -10663,16 +10704,18 @@ pub async fn recording_note_stub_save(folder: String, contents: String) -> Resul
     off_async_runtime(move || -> Result<(), IpcError> {
         let folder = PathBuf::from(folder);
         let lookup = stub_lookup(&folder)?.ok_or_else(no_session_identity)?;
-        let path = match locate_stub(&folder, &lookup.dest, &lookup.session_id) {
-            Some(path) => path,
+        let (path, fresh) = match locate_stub(&folder, &lookup.dest, &lookup.session_id) {
+            Some(path) => (path, false),
             None => {
-                let taken = stub_taken_names(&lookup.dest);
+                let taken =
+                    stub_taken_names(&lookup.dest).map_err(|error| to_ipc_error(error.into()))?;
                 let stub = compose_stub(&lookup.manifest, &lookup.dest, &taken)
                     .ok_or_else(no_session_identity)?;
-                lookup.dest.dir.join(stub.filename)
+                (lookup.dest.dir.join(stub.filename), true)
             }
         };
-        write_stub(&lookup.dest, &path, &contents).map_err(|error| to_ipc_error(error.into()))
+        write_stub(&lookup.dest, &path, &contents, fresh)
+            .map_err(|error| to_ipc_error(error.into()))
     })
     .await?
 }
@@ -20150,6 +20193,41 @@ mod tests {
         assert!(
             !source.contains(&root.to_string_lossy().into_owned()),
             "the profile root reached the stub"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// C-H1: the vault's `recordings/` is a link out of the vault that
+    /// already holds the very name the stub would take. The refused listing
+    /// is not read as "nothing taken": no stub is written, and the file it
+    /// could not see keeps its bytes.
+    #[cfg(unix)]
+    #[test]
+    fn a_stub_is_never_written_over_a_file_behind_a_link_keeper_does_not_follow() {
+        let root = stub_temp_root("rec-c-h1-link-out");
+        let recordings = root.join("recordings");
+        std::fs::create_dir_all(&recordings).expect("recordings root");
+        let folder = recordings.join("keeper-rec session");
+        let mut sink = note_stub_sink(&folder, STUB_SESSION_A, Some("Weekly sync"));
+        sink.manifest
+            .set_ended_at("2026-01-02T11:00:00+02:00".to_owned());
+        let vault = stub_vault(&root);
+        let outside = root.join("elsewhere");
+        std::fs::create_dir_all(&outside).expect("a folder outside the vault");
+        std::fs::write(outside.join("2026-01-02-weekly-sync.md"), "THEIRS").expect("their note");
+        std::os::unix::fs::symlink(&outside, vault.root.join("recordings")).expect("the link");
+
+        let dest = stub_destination(&recordings, Some(vault));
+        write_recording_note_stub(&sink.manifest, &dest);
+
+        assert_eq!(
+            std::fs::read_to_string(outside.join("2026-01-02-weekly-sync.md")).expect("theirs"),
+            "THEIRS",
+            "a stub was written over a file the name check never saw"
+        );
+        assert_eq!(
+            markdown_names(&outside),
+            vec!["2026-01-02-weekly-sync.md".to_owned()]
         );
         let _ = std::fs::remove_dir_all(&root);
     }

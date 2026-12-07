@@ -380,7 +380,7 @@ pub struct FolderStatus {
     pub state: String,
     /// What a sync in flight is doing (`scanning`, `fetching`, … `idle`).
     pub phase: String,
-    /// `ahead`, `behind`, `diverged`, `inSync`; absent when unknown.
+    /// `same`, `ahead`, `behind` or `diverged`; absent when unknown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote: Option<String>,
     /// Changes queued to sync.
