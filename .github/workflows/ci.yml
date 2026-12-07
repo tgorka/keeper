@@ -101,6 +101,13 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest
+      # DIAGNOSTIC ONLY (diag/linux-open-probe, never merged): which processes refuse /proc fd stat.
+      - run: python3 scripts/ci-diagnose.py 20
+        continue-on-error: true
+      - run: cargo nextest run --manifest-path src-tauri/Cargo.toml -p keeper-files -p keeper-folder --no-fail-fast
+        continue-on-error: true
+      - run: python3 scripts/ci-diagnose.py 20
+        continue-on-error: true
       - run: cargo nextest run --manifest-path src-tauri/Cargo.toml -p keeper-runtime -p keeper-runtime-api -p keeper-app-api -p keeper-wire -p keeper-wire-api -p keeper-graph-api -p keeper-cli
       - run: cargo nextest run --manifest-path src-tauri/Cargo.toml -p keeper-graph --features module
       # keeper-cli's files engine (119.6: a server keeps a folder on Linux).
