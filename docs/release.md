@@ -216,13 +216,18 @@ build; a value that is not a sha is ignored with a warning rather than believed.
    missing-notarization-material gate (D-1); that no longer matters to the
    rest. The `keeper-cli (x86_64-unknown-linux-gnu)` and `keeper-syncd`
    (`x86_64-unknown-linux-gnu`, `aarch64-apple-darwin`) jobs run independently
-   of it: each builds, packages with a `.sha256`, passes the
-   privileged-credential scan, then waits up to 20 minutes for the tag's draft
+   of it: each first refuses a tag that disagrees with `tauri.conf.json`
+   (`scripts/check-release-tag-version.sh`, the macOS job's own guard), then
+   builds, packages with a `.sha256`, passes the privileged-credential scan,
+   waits for the tag's draft until a 20-minute deadline
    (`scripts/attach-release-companion.sh`) and attaches to it. They never
-   create a release and refuse one that is not a draft — so do not publish
-   before they finish. If the draft came too late, re-run the failed jobs.
-   Check they attached (`gh release view v0.10.4 --json assets`) before
-   claiming the assets shipped.
+   create a release, refuse one that is not a draft, and re-check the draft
+   before every delete and upload (a re-run replaces its own earlier asset,
+   by id, only on a draft; no `--clobber`). Those checks cannot see a
+   publication in the seconds between a check and the request after it, so
+   **do not publish before they finish**. If the draft came too late, re-run
+   the failed jobs. Check they attached (`gh release view v0.10.4 --json
+   assets`) before claiming the assets shipped.
 4. Sync the same tree to hesperia (as above), build and upload the app through
    `release-macos.sh v0.10.4` in its GUI session, and check the actual app,
    updater archive, signature and dmg. Record the manual

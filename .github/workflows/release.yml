@@ -24,22 +24,13 @@ jobs:
         with:
           fetch-depth: 0
 
-      # The tag names the version, but the app's real version lives in
-      # tauri.conf.json and nothing reconciled the two: v0.4.0 published assets
-      # named 0.4.0 wrapping an app that reported 0.3.0, so every updater check
-      # re-offered an update the machine had already installed. Fail here, in
-      # seconds, rather than 16 minutes into a build that can only ship a lie.
+      # Tag must name the app version (scripts/check-release-tag-version.sh
+      # says why). Fail here, in seconds, rather than 16 minutes into a build
+      # that can only ship a lie. The companion jobs below run the same script.
       - name: Tag must match the app version
         env:
           REF: ${{ github.ref_name }}
-        run: |
-          set -euo pipefail
-          conf=$(python3 -c "import json; print(json.load(open('src-tauri/crates/keeper/tauri.conf.json'))['version'])")
-          if [ "${REF#v}" != "$conf" ]; then
-            echo "::error::tag $REF disagrees with tauri.conf.json version $conf — bump the manifests or fix the tag"
-            exit 1
-          fi
-          echo "tag $REF matches the app version"
+        run: bash scripts/check-release-tag-version.sh "$REF"
 
       # An unsigned macOS build is not a lesser release, it is a broken one. Gatekeeper
       # rejects it, and because an ad-hoc signature's identity is a cdhash that changes on
@@ -274,6 +265,11 @@ jobs:
             runner: macos-latest
     steps:
       - uses: actions/checkout@v4
+      # No longer behind the macOS app job, so its tag/version guard runs here.
+      - name: Tag must match the app version
+        env:
+          REF: ${{ github.ref_name }}
+        run: bash scripts/check-release-tag-version.sh "$REF"
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: latest
@@ -321,7 +317,8 @@ jobs:
         run: bun scripts/check-client-secrets.ts "src-tauri/keeper-syncd-$TARGET"
 
       # Waits (bounded) for the hand-created draft of this tag; refuses a
-      # missing or non-draft release. --clobber inside, so a re-run replaces.
+      # missing or non-draft release. A re-run replaces its earlier asset only
+      # while the release is still a draft (no --clobber).
       - name: Attach to the draft release
         working-directory: src-tauri
         env:
@@ -344,6 +341,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      # No longer behind the macOS app job, so its tag/version guard runs here.
+      - name: Tag must match the app version
+        env:
+          REF: ${{ github.ref_name }}
+        run: bash scripts/check-release-tag-version.sh "$REF"
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: latest
