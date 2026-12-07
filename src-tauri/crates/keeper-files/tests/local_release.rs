@@ -518,11 +518,37 @@ fn ac5_open_on_linux_with_a_real_process_holding_the_file() {
     );
     assert!(path.is_file());
 
-    let _ = dev
-        .files
-        .dehydrate(&at("Docs/a.md"))
-        .expect("dehydrate after process exits");
-    assert!(!path.exists());
+    // After the holder exits the answer depends on this machine: `Closed` when
+    // the walk sees every process it may claim to, `OpenUnknown` when one of
+    // them cannot be inspected (GitHub's ubuntu runner: the runner user's own
+    // `systemd --user` refuses `stat` on its descriptors on every walk). The
+    // probe's own report says which, and never Unknown → Closed (AD-125). The
+    // `Closed` decision itself is proven over fixture roots in
+    // `keeper-folder`'s `platform::tests`.
+    let report = keeper_folder::platform::probe_open_file_report(&path);
+    assert!(
+        !report
+            .blind_spots
+            .contains(&keeper_folder::platform::BlindSpot::Walk),
+        "this host's procfs reads, so the walk itself may not be blind: {report:?}"
+    );
+    let after_exit = dev.files.dehydrate(&at("Docs/a.md"));
+    if report.blind_spots.is_empty() {
+        assert_eq!(report.state, OpenFileState::Closed, "{report:?}");
+        let _ = after_exit.expect("dehydrate after process exits");
+        assert!(!path.exists());
+    } else {
+        for spot in &report.blind_spots {
+            eprintln!("blind spot on this host: {spot:?} comm={:?}", spot.comm());
+        }
+        assert_eq!(report.state, OpenFileState::Unknown, "{report:?}");
+        let r_unknown = refusal(after_exit);
+        assert!(
+            matches!(&r_unknown, LocalRefusal::OpenUnknown { path } if path == "Docs/a.md"),
+            "a process this machine cannot inspect refuses the release: {r_unknown:?}"
+        );
+        assert!(path.is_file());
+    }
 }
 
 #[test]

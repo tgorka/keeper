@@ -21,6 +21,53 @@ pub enum OpenFileState {
     Unknown,
 }
 
+/// Something one walk of the process table could not see, so it may not claim
+/// `Closed` (AD-125). See [`probe_open_file_report`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlindSpot {
+    /// The walk itself could not establish what it saw: the target did not
+    /// stat, the process table had no resolvable `self`, did not list or
+    /// stopped listing, or this process's own descriptor table was never read.
+    Walk,
+    /// A process whose descriptors this walk could not compare.
+    Process(u32),
+}
+
+#[cfg(target_os = "linux")]
+impl BlindSpot {
+    /// The process's name as this machine's `/proc` gives it now, for a
+    /// diagnostic line; `None` for [`BlindSpot::Walk`] or once it is gone.
+    pub fn comm(self) -> Option<String> {
+        let BlindSpot::Process(pid) = self else {
+            return None;
+        };
+        std::fs::read_to_string(Path::new(PROC_ROOT).join(pid.to_string()).join("comm"))
+            .ok()
+            .map(|comm| comm.trim_end().to_owned())
+    }
+}
+
+/// One walk's answer together with the blind spots it met.
+///
+/// Every walk that answers `Unknown` names at least one blind spot, and a walk
+/// that met none answers `Closed` or `Open`. `Open` may still list blind spots
+/// met before the opener.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenFileReport {
+    pub state: OpenFileState,
+    pub blind_spots: Vec<BlindSpot>,
+}
+
+#[cfg(target_os = "linux")]
+impl OpenFileReport {
+    fn walk_blind() -> Self {
+        Self {
+            state: OpenFileState::Unknown,
+            blind_spots: vec![BlindSpot::Walk],
+        }
+    }
+}
+
 /// Whether anything on this machine currently has `path` open.
 ///
 /// **The shared implementation both shipping platforms delegate to** (Story
@@ -44,6 +91,19 @@ pub enum OpenFileState {
 #[cfg(target_os = "linux")]
 pub fn probe_open_file_state(path: &Path) -> OpenFileState {
     open_file_state_under_proc(Path::new(PROC_ROOT), path)
+}
+
+/// [`probe_open_file_state`] together with the blind spots its walk met.
+///
+/// What a caller needs to tell "nothing holds the file" from "this machine has
+/// a process keeper may not inspect": a runner whose own `systemd --user`
+/// refuses `stat` on its descriptors answers `Unknown` for every file nothing
+/// holds, and that is the right answer there, not a failure of the walk.
+#[cfg(target_os = "linux")]
+pub fn probe_open_file_report(path: &Path) -> OpenFileReport {
+    open_file_report_under_proc_with(Path::new(PROC_ROOT), path, |descriptor| {
+        std::fs::metadata(descriptor)
+    })
 }
 
 /// Whether anything on this machine currently has `path` open — `Unknown` in
@@ -194,13 +254,24 @@ fn open_file_state_under_proc_with(
     path: &Path,
     stat_descriptor: impl Fn(&Path) -> std::io::Result<std::fs::Metadata>,
 ) -> OpenFileState {
+    open_file_report_under_proc_with(proc_root, path, stat_descriptor).state
+}
+
+/// The walk itself: [`open_file_state_under_proc_with`]'s answer together
+/// with every blind spot it met.
+#[cfg(target_os = "linux")]
+fn open_file_report_under_proc_with(
+    proc_root: &Path,
+    path: &Path,
+    stat_descriptor: impl Fn(&Path) -> std::io::Result<std::fs::Metadata>,
+) -> OpenFileReport {
     use std::os::unix::fs::MetadataExt as _;
 
     // `metadata` and not `symlink_metadata`: whoever has this file open opened
     // the *resolved* file, so the identity to compare against is the target's,
     // never a symlink's own inode.
     let Ok(target) = std::fs::metadata(path) else {
-        return OpenFileState::Unknown;
+        return OpenFileReport::walk_blind();
     };
     let (dev, ino) = (target.dev(), target.ino());
 
@@ -215,24 +286,24 @@ fn open_file_state_under_proc_with(
                 .and_then(|name| name.parse::<u32>().ok())
         });
     let Some(own) = own else {
-        return OpenFileState::Unknown;
+        return OpenFileReport::walk_blind();
     };
 
     let Ok(processes) = std::fs::read_dir(proc_root) else {
-        return OpenFileState::Unknown;
+        return OpenFileReport::walk_blind();
     };
 
     let mut own_seen = false;
-    // A blind spot met so far: the walk goes on looking for an opener, but may
-    // no longer answer `Closed`. See this function's doc.
-    let mut blind = false;
+    // The blind spots met so far: the walk goes on looking for an opener, but
+    // may no longer answer `Closed`. See this function's doc.
+    let mut blind_spots: Vec<BlindSpot> = Vec::new();
 
     'processes: for entry in processes {
         // A `/proc` this process cannot enumerate is a blind spot, not an empty
         // machine; and an enumeration that failed once cannot be trusted to
         // go on, so the walk stops listing here.
         let Ok(entry) = entry else {
-            blind = true;
+            note_blind_spot(&mut blind_spots, BlindSpot::Walk);
             break;
         };
         // `/proc` carries `self`, `net`, `meminfo` and dozens more; a numeric
@@ -254,7 +325,7 @@ fn open_file_state_under_proc_with(
                     // examined, and an unexamined table may not read as "this
                     // process holds nothing".
                     let Ok(fd) = fd else {
-                        blind = true;
+                        note_blind_spot(&mut blind_spots, BlindSpot::Process(pid));
                         continue 'processes;
                     };
                     let open = match stat_descriptor(&fd.path()) {
@@ -284,7 +355,7 @@ fn open_file_state_under_proc_with(
                                 Reasked::DescriptorGone => continue,
                                 Reasked::ProcessGone => continue 'processes,
                                 Reasked::Refused => {
-                                    blind = true;
+                                    note_blind_spot(&mut blind_spots, BlindSpot::Process(pid));
                                     continue;
                                 }
                             }
@@ -293,12 +364,15 @@ fn open_file_state_under_proc_with(
                         // means this descriptor was never compared, so the
                         // walk cannot claim it did not match.
                         Err(_) => {
-                            blind = true;
+                            note_blind_spot(&mut blind_spots, BlindSpot::Process(pid));
                             continue;
                         }
                     };
                     if open.ino() == ino && open.dev() == dev {
-                        return OpenFileState::Open;
+                        return OpenFileReport {
+                            state: OpenFileState::Open,
+                            blind_spots,
+                        };
                     }
                 }
                 if pid == own {
@@ -307,20 +381,39 @@ fn open_file_state_under_proc_with(
             }
             Err(err) => {
                 if unreadable_table_blinds(&entry.path(), &err) {
-                    blind = true;
+                    note_blind_spot(&mut blind_spots, BlindSpot::Process(pid));
                 }
             }
         }
     }
 
-    if own_seen && !blind {
-        OpenFileState::Closed
+    if !own_seen {
+        // `self` named a pid the enumeration did not produce, or whose
+        // descriptor table did not read: the walk never showed that it reads
+        // descriptor tables at all.
+        note_blind_spot(&mut blind_spots, BlindSpot::Walk);
+    }
+    if blind_spots.is_empty() {
+        OpenFileReport {
+            state: OpenFileState::Closed,
+            blind_spots,
+        }
     } else {
-        // A blind spot and no opener, or `self` named a pid the enumeration
-        // did not produce, or whose descriptor table did not read: this walk
-        // never established that it saw everything it may claim to have seen,
-        // so it claims nothing.
-        OpenFileState::Unknown
+        // A blind spot and no opener: this walk never established that it saw
+        // everything it may claim to have seen, so it claims nothing.
+        OpenFileReport {
+            state: OpenFileState::Unknown,
+            blind_spots,
+        }
+    }
+}
+
+/// Record `spot` once: a process with several refused descriptors is one
+/// blind spot.
+#[cfg(target_os = "linux")]
+fn note_blind_spot(blind_spots: &mut Vec<BlindSpot>, spot: BlindSpot) {
+    if !blind_spots.contains(&spot) {
+        blind_spots.push(spot);
     }
 }
 
@@ -464,6 +557,38 @@ mod tests {
         at.to_path_buf()
     }
 
+    /// The real probe's answer for a file nothing holds: `Closed`, unless the
+    /// walk met a process this test may not inspect.
+    ///
+    /// GitHub's ubuntu runner has one: the runner user's own `systemd --user`
+    /// refuses `stat` on its descriptor 0 on every walk, and there `Unknown` is
+    /// the right answer (AD-125), not a failure. The walk's own report decides
+    /// which answer is owed, and a run that met a blind spot prints which
+    /// process it was. A walk that answers `Unknown` without naming a process
+    /// fails: this host's procfs reads, so the walk itself was never blind. The
+    /// `Closed` decision itself is proven over fixture roots
+    /// (`a_permanent_blind_spot_outlasts_the_holder`).
+    #[cfg(target_os = "linux")]
+    fn assert_closed_unless_blind(path: &Path, why: &str) {
+        let report = probe_open_file_report(path);
+        assert!(
+            !report.blind_spots.contains(&BlindSpot::Walk),
+            "this host's procfs reads, so the walk itself may not be blind: {report:?}"
+        );
+        if report.blind_spots.is_empty() {
+            assert_eq!(report.state, OpenFileState::Closed, "{why}");
+        } else {
+            assert_eq!(
+                report.state,
+                OpenFileState::Unknown,
+                "a blind spot refuses `Closed`: {report:?}"
+            );
+            for spot in &report.blind_spots {
+                eprintln!("blind spot on this host: {spot:?} comm={:?}", spot.comm());
+            }
+        }
+    }
+
     /// A descriptor this test holds makes the answer `Open`; dropping it makes
     /// the same path answer `Closed`.
     ///
@@ -493,10 +618,9 @@ mod tests {
         );
 
         drop(held);
-        assert_eq!(
-            probe_open_file_state(&path),
-            OpenFileState::Closed,
-            "and with nothing holding it the release must be allowed to proceed"
+        assert_closed_unless_blind(
+            &path,
+            "and with nothing holding it the release must be allowed to proceed",
         );
     }
 
@@ -516,10 +640,9 @@ mod tests {
         let path = work.path().join("fresh.mp4");
         std::fs::write(&path, b"written and closed again").expect("write");
 
-        assert_eq!(
-            probe_open_file_state(&path),
-            OpenFileState::Closed,
-            "the walk completed and saw this process, so it may say so"
+        assert_closed_unless_blind(
+            &path,
+            "the walk completed and saw this process, so it may say so",
         );
     }
 
@@ -552,10 +675,9 @@ mod tests {
         std::fs::write(&other_path, &content).expect("write the twin");
 
         let held = std::fs::File::open(&held_path).expect("hold a real descriptor");
-        assert_eq!(
-            probe_open_file_state(&other_path),
-            OpenFileState::Closed,
-            "identity is dev+ino, so the twin is releasable while its double is held"
+        assert_closed_unless_blind(
+            &other_path,
+            "identity is dev+ino, so the twin is releasable while its double is held",
         );
         assert_eq!(
             probe_open_file_state(&held_path),
@@ -1029,6 +1151,73 @@ mod tests {
             walk(false),
             OpenFileState::Unknown,
             "with no opener found, a blind spot still refuses `Closed`"
+        );
+    }
+
+    /// A blind spot that never clears outlasts the holder: once the holder is
+    /// gone the answer is `Unknown`, naming the blind process; with no blind
+    /// spot the same departure answers `Closed`, naming none.
+    ///
+    /// The shape of GitHub's ubuntu runner, where the runner user's own
+    /// `systemd --user` refuses `stat` on its descriptors on every walk. Fails
+    /// for a walk that drops a blind spot once the opener it found is gone
+    /// (`Closed` over a process it never compared), and for a report that does
+    /// not name the process it could not see.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_permanent_blind_spot_outlasts_the_holder() {
+        let work = tempfile::tempdir().expect("temp dir");
+        let file = work.path().join("clip.mp4");
+        std::fs::write(&file, b"content").expect("write");
+
+        let root = answerable_proc_root(&work.path().join("proc"));
+        for pid in ["1422", "5678"] {
+            std::fs::create_dir_all(root.join(pid).join("fd")).expect("a pid directory");
+            std::fs::write(
+                root.join(pid).join("stat"),
+                format!("{pid} (p) S 1 1 1 0\n"),
+            )
+            .expect("write stat");
+        }
+        let blind = root.join("1422").join("fd").join("0");
+        std::fs::write(&blind, b"").expect("the blind descriptor");
+        let holder = root.join("5678");
+        let held = holder.join("fd").join("3");
+        std::fs::write(&held, b"").expect("the holder's descriptor");
+
+        let walk = |blind_refuses: bool| {
+            open_file_report_under_proc_with(&root, &file, |path| {
+                if path == blind && blind_refuses {
+                    return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+                }
+                if path == held {
+                    return std::fs::metadata(&file);
+                }
+                std::fs::metadata(path)
+            })
+        };
+        assert_eq!(
+            walk(true).state,
+            OpenFileState::Open,
+            "the holder is seen past the blind spot"
+        );
+
+        std::fs::remove_dir_all(&holder).expect("the holder exits");
+        assert_eq!(
+            walk(true),
+            OpenFileReport {
+                state: OpenFileState::Unknown,
+                blind_spots: vec![BlindSpot::Process(1422)],
+            },
+            "the holder is gone but the blind process was never compared"
+        );
+        assert_eq!(
+            walk(false),
+            OpenFileReport {
+                state: OpenFileState::Closed,
+                blind_spots: Vec::new(),
+            },
+            "with nothing refused, the holder's departure releases the file"
         );
     }
 
