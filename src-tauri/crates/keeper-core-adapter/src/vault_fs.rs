@@ -1093,8 +1093,11 @@ mod tests {
         std::fs::write(root.join("note.md"), "NOTE").unwrap();
         symlink(&outside, root.join("out")).unwrap();
         symlink("me", root.join("me")).unwrap();
-        // A link whose `..` reaches the root: one more climbs out.
+        // A link whose `..` reaches the root: one more climbs out. The
+        // vault's own `vault/wanted` is where a dropped climb would land.
         symlink("..", root.join("top/up")).unwrap();
+        std::fs::create_dir_all(root.join("vault/wanted")).unwrap();
+        std::fs::write(root.join("vault/wanted/n.md"), "DECOY").unwrap();
         for (link, target) in [
             ("via_out", "out/../wanted"),
             ("via_gone", "absent/../wanted"),
