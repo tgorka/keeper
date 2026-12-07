@@ -52,7 +52,7 @@ use crate::protocol::wire::{HistoryFilter, ProposalRow};
 use crate::protocol::worker::InspectEntity;
 use crate::protocol::{change, proposal, walk};
 #[cfg(feature = "human-reads")]
-use crate::query::{Freshness, GraphRemote, HumanReader, Inspected, QueryResult};
+use crate::query::{Completeness, Freshness, GraphRemote, HumanReader, Inspected, QueryResult};
 use crate::query::{GraphReads, QueryError};
 use crate::queue::{resume_sends, Binding, FenceCause, GraphQueue, Restored, State};
 use crate::runtime::{Runtime, VerifiedWorker};
@@ -919,76 +919,154 @@ async fn inspect_projection(
     if let Some(error) = signals(lifecycle, source, Some(&reads)).await {
         return error;
     }
-    match reader(&reads, source, lifecycle) {
-        Ok(reader) => match reader
-            .inspect(
-                entity,
-                &input.id,
-                input.include_archived,
-                freshness,
-                &cancel,
-            )
-            .await
-        {
-            Ok(r) => {
-                let generated = match &r.rows {
-                    None | Some(Inspected::Edge(_)) => Value::Null,
-                    Some(Inspected::Node(v)) => {
-                        match projection_reading(&reader, source, &v.image, &r, &cancel).await {
-                            Ok(reading) => serde_json::to_value(reading).unwrap_or(Value::Null),
+    let reader = match reader(&reads, source, lifecycle) {
+        Ok(reader) => reader,
+        Err(e) => return query_error(&e),
+    };
+    let client = GraphClient::new(source.clone());
+    let lookup: DocumentLookup =
+        Box::new(move |entry_id: String| Ok(client.document(&entry_id)?.map(|d| d.revision)));
+    inspected(
+        &reader,
+        entity,
+        &input.id,
+        input.include_archived,
+        freshness,
+        lookup,
+        &cancel,
+    )
+    .await
+}
+
+/// What a composed inspection reads outside the projection: the current
+/// revision of document entry `entry_id` as the server's files read rule
+/// shows it to the person ([`GraphClient::document`]); run on a blocking
+/// thread.
+#[cfg(feature = "human-reads")]
+pub(crate) type DocumentLookup =
+    Box<dyn FnOnce(String) -> Result<Option<String>, GraphClientError> + Send>;
+
+/// `graph.inspect` over the projection: the entity, then its mark's inputs
+/// (review R1, R2).
+/// - Every projection read of the composition runs under the caller's
+///   `freshness`, at the entity's `graph_seq` (else `projection_moved`),
+///   and the answer's completeness is the weakest of its parts'.
+/// - The document lookup runs before the composition's last projection
+///   read, so that read's delivery gate (no fence, the server's read
+///   authority now the generation's, the offline conditions) has the last
+///   word: a revocation during the lookup refuses the inspect and fences
+///   the domain, as any read's does.
+/// - A lookup the server refused is the inspect's refusal; one that did not
+///   reach the server leaves the staleness unknown only where the caller
+///   allowed a stale answer (which it then is), and is `sync_pending`
+///   otherwise.
+#[cfg(feature = "human-reads")]
+pub(crate) async fn inspected(
+    reader: &HumanReader,
+    entity: InspectEntity,
+    id: &str,
+    include_archived: bool,
+    freshness: Freshness,
+    lookup: DocumentLookup,
+    cancel: &Cancellation,
+) -> Value {
+    let r = match reader
+        .inspect(entity, id, include_archived, freshness, cancel)
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => return query_error(&e),
+    };
+    let mut completeness = r.completeness;
+    let generated = match &r.rows {
+        None | Some(Inspected::Edge(_)) => Value::Null,
+        Some(Inspected::Node(v)) => {
+            match projection_reading(reader, &v.image, r.graph_seq, freshness, lookup, cancel).await
+            {
+                Ok((reading, part)) => {
+                    completeness = weakest(completeness, part);
+                    serde_json::to_value(reading).unwrap_or(Value::Null)
+                }
+                Err(error) => return error,
+            }
+        }
+        Some(Inspected::Content(c)) => {
+            if crate::marks::is_note(c) {
+                Value::Null
+            } else {
+                let owner = match c.get("owner_node_id").and_then(Value::as_str) {
+                    Some(owner_id) => {
+                        match secondary(
+                            reader,
+                            InspectEntity::Node,
+                            owner_id,
+                            r.graph_seq,
+                            freshness,
+                            cancel,
+                        )
+                        .await
+                        {
+                            Ok((rows, part)) => {
+                                completeness = weakest(completeness, part);
+                                match rows {
+                                    Some(Inspected::Node(v)) => Some(v.image),
+                                    _ => None,
+                                }
+                            }
                             Err(error) => return error,
                         }
                     }
-                    Some(Inspected::Content(c)) => {
-                        if crate::marks::is_note(c) {
-                            Value::Null
-                        } else {
-                            let owner = match c.get("owner_node_id").and_then(Value::as_str) {
-                                Some(owner_id) => {
-                                    match reader
-                                        .inspect(
-                                            InspectEntity::Node,
-                                            owner_id,
-                                            true,
-                                            Freshness::AllowStale,
-                                            &cancel,
-                                        )
-                                        .await
-                                    {
-                                        Ok(found) if found.graph_seq != r.graph_seq => {
-                                            return moved();
-                                        }
-                                        Ok(QueryResult {
-                                            rows: Some(Inspected::Node(v)),
-                                            ..
-                                        }) => Some(v.image),
-                                        Ok(_) => None,
-                                        Err(e) => return query_error(&e),
-                                    }
-                                }
-                                None => None,
-                            };
-                            content_mark(c, owner.as_ref())
-                        }
-                    }
+                    None => None,
                 };
-                let rows = match &r.rows {
-                    None => Value::Null,
-                    Some(Inspected::Node(v)) => {
-                        json!({"image": v.image, "tags": v.tags})
-                    }
-                    Some(Inspected::Edge(e) | Inspected::Content(e)) => json!(e),
-                };
-                let mut doc = result(&r, rows);
-                if let Some(obj) = doc.as_object_mut() {
-                    obj.insert("generated".to_owned(), generated);
-                }
-                doc
+                content_mark(c, owner.as_ref())
             }
-            Err(e) => query_error(&e),
-        },
-        Err(e) => query_error(&e),
+        }
+    };
+    let rows = match &r.rows {
+        None => Value::Null,
+        Some(Inspected::Node(v)) => {
+            json!({"image": v.image, "tags": v.tags})
+        }
+        Some(Inspected::Edge(e) | Inspected::Content(e)) => json!(e),
+    };
+    let mut doc = result(&QueryResult { completeness, ..r }, rows);
+    if let Some(obj) = doc.as_object_mut() {
+        obj.insert("generated".to_owned(), generated);
     }
+    doc
+}
+
+/// The weaker of two reads' completeness: a stale part makes the whole
+/// stale.
+#[cfg(feature = "human-reads")]
+fn weakest(a: Completeness, b: Completeness) -> Completeness {
+    if a == Completeness::Stale || b == Completeness::Stale {
+        Completeness::Stale
+    } else {
+        Completeness::Current
+    }
+}
+
+/// A composed inspection's further projection read of `id`, under the
+/// caller's `freshness` and its own delivery gate, at the entity's
+/// position `graph_seq`: its rows and completeness.
+#[cfg(feature = "human-reads")]
+async fn secondary(
+    reader: &HumanReader,
+    entity: InspectEntity,
+    id: &str,
+    graph_seq: u64,
+    freshness: Freshness,
+    cancel: &Cancellation,
+) -> Result<(Option<Inspected>, Completeness), Value> {
+    let found = reader
+        .inspect(entity, id, true, freshness, cancel)
+        .await
+        .map_err(|e| query_error(&e))?;
+    if found.graph_seq != graph_seq {
+        return Err(moved());
+    }
+    Ok((found.rows, found.completeness))
 }
 
 #[cfg(not(feature = "human-reads"))]
@@ -1013,57 +1091,68 @@ fn moved() -> Value {
 }
 
 /// The one rule over `node`, a node image the projection answered at
-/// `answered`'s position: the summary content from that same projection at
-/// that same position (a projection that moved between the two reads is
-/// refused `projection_moved`, retryable, never read across), and the
-/// document's current revision from the server's files read rule. A server
-/// not reached leaves the staleness unknown (`null`), as an offline reading
-/// must.
+/// `graph_seq`, and the completeness of its inputs' reads ([`inspected`]):
+/// the document's current revision first, from `lookup`, then the summary
+/// content from the same projection at the same position (for a node with
+/// a document and no summary, the node again), the composition's last
+/// delivery gate.
 #[cfg(feature = "human-reads")]
 async fn projection_reading(
     reader: &HumanReader,
-    source: &Source,
     node: &Map<String, Value>,
-    answered: &QueryResult<Option<Inspected>>,
+    graph_seq: u64,
+    freshness: Freshness,
+    lookup: DocumentLookup,
     cancel: &Cancellation,
-) -> Result<crate::marks::Reading, Value> {
-    use crate::protocol::generated::{is_describe, read_node, summary_ref};
+) -> Result<(crate::marks::Reading, Completeness), Value> {
+    use crate::protocol::generated::{is_describe, read_node, source_doc, summary_ref};
     if !is_describe(node) {
-        return Ok(read_node(node, None, None));
+        return Ok((read_node(node, None, None), Completeness::Current));
     }
-    let summary = match summary_ref(node) {
-        None => None,
-        Some((id, _)) => {
-            let found = reader
-                .inspect(
-                    InspectEntity::Content,
-                    &id,
-                    true,
-                    Freshness::AllowStale,
-                    cancel,
-                )
+    let mut completeness = Completeness::Current;
+    let doc = source_doc(node);
+    let document = match &doc {
+        None => Ok(None),
+        Some(doc) => {
+            let entry_id = doc.entry_id.clone();
+            let looked = tokio::task::spawn_blocking(move || lookup(entry_id))
                 .await
-                .map_err(|e| query_error(&e))?;
-            if found.graph_seq != answered.graph_seq {
-                return Err(moved());
-            }
-            match found.rows {
-                Some(Inspected::Content(content)) => Some(content),
-                _ => None,
+                .map_err(|e| fail("storage_unavailable", &e.to_string()))?;
+            match looked {
+                Err(error) if error.is_unreached() => {
+                    if freshness == Freshness::Current {
+                        return Err(query_error(&QueryError::SyncPending));
+                    }
+                    completeness = Completeness::Stale;
+                    Ok(None)
+                }
+                // A refusal is answered after the gate below, which fences
+                // the domain when the server's authority is gone.
+                looked => looked,
             }
         }
     };
-    let client = GraphClient::new(source.clone());
-    let image = node.clone();
-    let document = tokio::task::spawn_blocking(move || {
-        crate::marks::document_revision(&client, &image)
-            .ok()
-            .flatten()
-    })
-    .await
-    .ok()
-    .flatten();
-    Ok(read_node(node, summary.as_ref(), document.as_deref()))
+    let last = match (summary_ref(node), &doc) {
+        (Some((id, _)), _) => Some((InspectEntity::Content, id)),
+        (None, Some(_)) => node
+            .get("id")
+            .and_then(Value::as_str)
+            .map(|id| (InspectEntity::Node, id.to_owned())),
+        (None, None) => None,
+    };
+    let mut summary = None;
+    if let Some((entity, id)) = last {
+        let (rows, part) = secondary(reader, entity, &id, graph_seq, freshness, cancel).await?;
+        completeness = weakest(completeness, part);
+        if let Some(Inspected::Content(content)) = rows {
+            summary = Some(content);
+        }
+    }
+    let document = document.map_err(|error| fail("forbidden", &error.to_string()))?;
+    Ok((
+        read_node(node, summary.as_ref(), document.as_deref()),
+        completeness,
+    ))
 }
 
 /// `graph.inspect` through the typed reads (A-20): online only, rows shaped
@@ -1208,11 +1297,18 @@ fn proposal_answer(client: &GraphClient, id: &str) -> Value {
         Ok(rows) => {
             let mut sources = Map::new();
             for entry_id in describe_sources(&rows) {
-                if let Ok(Some(crate::marks::Document {
-                    path: Some(path), ..
-                })) = client.document(&entry_id)
-                {
-                    sources.insert(entry_id, Value::String(path));
+                match client.document(&entry_id) {
+                    Ok(Some(crate::marks::Document {
+                        path: Some(path), ..
+                    })) => {
+                        sources.insert(entry_id, Value::String(path));
+                    }
+                    Ok(_) => {}
+                    // Not reached now: the reader prints the entry id.
+                    Err(e) if e.is_unreached() => {}
+                    // The caller's refusal, learnt after the revisions were
+                    // read: none of them is answered (review R1).
+                    Err(e) => return fail("refused", &e.to_string()),
                 }
             }
             json!({"ok": true, "revisions": rows, "sources": sources})
@@ -2297,25 +2393,35 @@ mod tests {
             descriptor: &str,
             params: Value,
         ) -> Result<Vec<serde_json::Map<String, Value>>, ReplicaError> {
-            match (self.0)(descriptor, &params) {
-                Some(Value::Array(rows)) => Ok(rows
-                    .into_iter()
-                    .filter_map(|row| row.as_object().cloned())
-                    .collect()),
-                Some(Value::String(code)) => Err(ReplicaError::Remote {
-                    code,
-                    message: "refused".into(),
-                    retryable: false,
-                }),
-                _ => Err(ReplicaError::Unheard {
-                    code: "transport.failed".into(),
-                    message: "connection refused".into(),
-                    retryable: true,
-                }),
-            }
+            scripted_answer(&self.0, descriptor, &params)
         }
         fn link(&self) -> LinkState {
             LinkState::Connected
+        }
+    }
+
+    /// The script's answer as the server's: rows, a refusal named by its
+    /// code, or (no answer) a transport failure.
+    fn scripted_answer(
+        answer: &Answer,
+        descriptor: &str,
+        params: &Value,
+    ) -> Result<Vec<serde_json::Map<String, Value>>, ReplicaError> {
+        match answer(descriptor, params) {
+            Some(Value::Array(rows)) => Ok(rows
+                .into_iter()
+                .filter_map(|row| row.as_object().cloned())
+                .collect()),
+            Some(Value::String(code)) => Err(ReplicaError::Remote {
+                code,
+                message: "refused".into(),
+                retryable: false,
+            }),
+            _ => Err(ReplicaError::Unheard {
+                code: "transport.failed".into(),
+                message: "connection refused".into(),
+                retryable: true,
+            }),
         }
     }
 
@@ -2380,14 +2486,33 @@ mod tests {
         );
         let op = &answer["revisions"][0]["change"]["ops"][0]["set_properties"];
         assert_eq!(op["okf:source_content_id"]["revision"], json!("4"));
-        // A document the person may not see names no path: the entry id is
-        // what the reader prints.
-        let hidden = scripted(Box::new(move |descriptor, _| match descriptor {
+        // A document the person may not see, while they still read the
+        // graph, names no path: the entry id is what the reader prints.
+        let hidden = scripted(Box::new({
+            let change = change.clone();
+            move |descriptor, _| match descriptor {
+                PROPOSAL => Some(json!([open(change.clone())])),
+                crate::protocol::wire::READ_STATUS => Some(status_row()),
+                _ => Some(json!("forbidden")),
+            }
+        }));
+        let answer = proposal_answer(&hidden, "01JP0000000000000000000001");
+        assert_eq!(answer["ok"], json!(true), "{answer}");
+        assert_eq!(answer["sources"], json!({}), "{answer}");
+        // Review R1: the same refusal from a person whose graph authority is
+        // gone refuses the whole answer, revisions included.
+        let revoked = scripted(Box::new(move |descriptor, _| match descriptor {
             PROPOSAL => Some(json!([open(change.clone())])),
             _ => Some(json!("forbidden")),
         }));
-        let answer = proposal_answer(&hidden, "01JP0000000000000000000001");
-        assert_eq!(answer["sources"], json!({}), "{answer}");
+        let answer = proposal_answer(&revoked, "01JP0000000000000000000001");
+        assert_eq!(answer["ok"], json!(false), "{answer}");
+        assert!(answer.get("revisions").is_none(), "{answer}");
+    }
+
+    /// `graph.read_status`'s answer to a person who reads the domain.
+    fn status_row() -> Value {
+        json!([{"domain": "work", "authority": {"epoch": "1", "digest": "a".repeat(64)}}])
     }
 
     /// A node a describe approval wrote, as the server holds it: its
@@ -2410,16 +2535,27 @@ mod tests {
                "generated_by": "okf.describe", "body": {"inline_text": "A spec."}})
     }
 
-    /// The server: [`described`], its summary at `summary_revision`, and
-    /// the document's `files.resolve` answer.
+    /// The server: [`described`], its summary at `summary_revision`, the
+    /// document's `files.resolve` answer, and a `graph.read_status` that
+    /// answers.
     fn server(summary_revision: &'static str, document: Option<Value>) -> GraphClient {
-        use crate::protocol::wire::{GET_CONTENT, GET_NODE};
+        server_with(summary_revision, document, status_row())
+    }
+
+    /// [`server`] whose `graph.read_status` answers `status`.
+    fn server_with(
+        summary_revision: &'static str,
+        document: Option<Value>,
+        status: Value,
+    ) -> GraphClient {
+        use crate::protocol::wire::{GET_CONTENT, GET_NODE, READ_STATUS};
         scripted(Box::new(move |descriptor, params| match descriptor {
             GET_NODE if params["id"] == json!(NODE) => Some(json!([described()])),
             GET_CONTENT if params["id"] == json!(CONTENT) => {
                 Some(json!([summary(summary_revision)]))
             }
             crate::annotation::RESOLVE if resolves(params) => document.clone(),
+            READ_STATUS => Some(status.clone()),
             _ => Some(json!([])),
         }))
     }
@@ -2485,5 +2621,251 @@ mod tests {
             .await
             .expect_err("unreached");
         assert_eq!(unreached.code, ErrorCode::Unavailable);
+    }
+
+    /// Review R1 on the typed path: a document read the server refuses
+    /// while the person's graph authority is gone (a revocation between
+    /// the node's read and the document's), or a refused credential, is
+    /// the inspect's refusal, never the node read before it.
+    #[tokio::test(flavor = "current_thread")]
+    async fn inspect_refuses_when_the_document_read_finds_the_caller_refused() {
+        let revoked = inspect_node(server_with(
+            "1",
+            Some(json!("forbidden")),
+            json!("forbidden"),
+        ))
+        .await
+        .expect_err("revoked");
+        assert_eq!(revoked.code, ErrorCode::Refused);
+        let credential = inspect_node(server("1", Some(json!(keeper_ports::CREDENTIAL_REFUSED))))
+            .await
+            .expect_err("credential");
+        assert_eq!(credential.code, ErrorCode::Refused);
+    }
+
+    /// A replica whose server is scripted: everything local is `inner`'s,
+    /// `remote_query` is the script's, and the link is up.
+    struct Served {
+        inner: Arc<dyn keeper_ports::Replica>,
+        answer: Answer,
+    }
+
+    mod served {
+        use super::Served;
+        use keeper_ports::{
+            BlobBody, CommandResult, Covered, Delivery, LinkState, Peer, RefusedCommit, Replica,
+            ReplicaError, ReplicaState, RowOp, RowWrites, Unit, UploadRefusal, WindowBase,
+            WindowState,
+        };
+        use serde_json::{Map, Value};
+
+        impl Replica for Served {
+            fn mutate(&self, ops: Vec<RowOp>) -> Result<String, ReplicaError> {
+                self.inner.mutate(ops)
+            }
+            fn query(
+                &self,
+                sql: &str,
+                params: &[Value],
+            ) -> Result<Vec<Map<String, Value>>, ReplicaError> {
+                self.inner.query(sql, params)
+            }
+            fn query_covered(
+                &self,
+                sql: &str,
+                params: &[Value],
+                base: &WindowBase,
+                units: &[String],
+            ) -> Result<Covered, ReplicaError> {
+                self.inner.query_covered(sql, params, base, units)
+            }
+            fn subscribe(&self, unit: Unit) -> Result<(), ReplicaError> {
+                self.inner.subscribe(unit)
+            }
+            fn set_window(&self, base: &WindowBase, units: &[String]) -> Result<(), ReplicaError> {
+                self.inner.set_window(base, units)
+            }
+            fn window_state(&self, base: &WindowBase) -> Result<WindowState, ReplicaError> {
+                self.inner.window_state(base)
+            }
+            fn set_presence(&self, _: &str, _: Option<Value>) -> Result<(), ReplicaError> {
+                Err(ReplicaError::NotSyncing)
+            }
+            fn presence(&self, scope_key: &str) -> Result<Vec<Peer>, ReplicaError> {
+                self.inner.presence(scope_key)
+            }
+            fn commit_with_blobs(
+                &self,
+                blobs: Vec<BlobBody>,
+                ops: Vec<RowOp>,
+            ) -> Result<String, ReplicaError> {
+                self.inner.commit_with_blobs(blobs, ops)
+            }
+            fn fetch_blob(&self, blob: &str) -> Result<Vec<u8>, ReplicaError> {
+                self.inner.fetch_blob(blob)
+            }
+            fn cached_blob(&self, blob: &str) -> Result<Vec<u8>, ReplicaError> {
+                self.inner.cached_blob(blob)
+            }
+            fn delivery(&self, commit_id: &str) -> Result<Delivery, ReplicaError> {
+                self.inner.delivery(commit_id)
+            }
+            fn row_writes(
+                &self,
+                table: &str,
+                row_id: &str,
+                field: Option<&str>,
+            ) -> Result<RowWrites, ReplicaError> {
+                self.inner.row_writes(table, row_id, field)
+            }
+            fn refused_commits(&self, table: &str) -> Result<Vec<RefusedCommit>, ReplicaError> {
+                self.inner.refused_commits(table)
+            }
+            fn granted(&self, table: &str, variable: &str) -> Result<Vec<String>, ReplicaError> {
+                self.inner.granted(table, variable)
+            }
+            fn revoked_units(&self, base: &WindowBase) -> Result<Vec<String>, ReplicaError> {
+                self.inner.revoked_units(base)
+            }
+            fn upload_refusals(&self) -> Vec<UploadRefusal> {
+                self.inner.upload_refusals()
+            }
+            fn blob_cache_bytes(&self) -> Result<u64, ReplicaError> {
+                self.inner.blob_cache_bytes()
+            }
+            fn mutate_superseding(
+                &self,
+                ops: Vec<RowOp>,
+                earlier: Vec<String>,
+            ) -> Result<String, ReplicaError> {
+                self.inner.mutate_superseding(ops, earlier)
+            }
+            fn remote_query(
+                &self,
+                descriptor: &str,
+                params: Value,
+            ) -> Result<Vec<Map<String, Value>>, ReplicaError> {
+                super::scripted_answer(&self.answer, descriptor, &params)
+            }
+            fn remote_command(
+                &self,
+                _: &str,
+                _: &str,
+                _: Value,
+            ) -> Result<CommandResult, ReplicaError> {
+                Err(ReplicaError::NotSyncing)
+            }
+            fn sync_now(&self) {}
+            fn state(&self) -> ReplicaState {
+                ReplicaState {
+                    link: LinkState::Connected,
+                    ..self.inner.state()
+                }
+            }
+            fn watch(&self) -> tokio::sync::watch::Receiver<ReplicaState> {
+                self.inner.watch()
+            }
+            fn close(&self) {
+                self.inner.close();
+            }
+            fn join(&self) -> bool {
+                self.inner.join()
+            }
+        }
+    }
+
+    /// Review M1 closure, AC16 through the real path: a describe change
+    /// built and read back by the contract's change parser, proposed, then
+    /// read as `graph.proposal` through the runtime's dispatcher and the
+    /// graph facade of a device that holds no file unit; the answer names
+    /// the document's path. A revocation the path lookup meets refuses it.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_proposal_read_through_the_dispatcher_names_its_document() {
+        use crate::protocol::change::{ChangeOp, NodeFields};
+        use crate::protocol::wire::{PROPOSAL, READ_STATUS};
+        let change = Change::new(
+            vec![ChangeOp::UpdateNode {
+                id: NODE.into(),
+                expected_revision: "1".into(),
+                set: NodeFields {
+                    title: None,
+                    description: Some(Some("A spec.".into())),
+                    description_source: Some(Some(CONTENT.into())),
+                },
+                set_properties: json!({
+                    "okf:generator": "okf.describe", "okf:model": "test-model",
+                    "okf:source_content_id": {"entry_id": ENTRY, "revision": "4"}
+                })
+                .as_object()
+                .expect("props")
+                .clone(),
+                remove_properties: Vec::new(),
+            }],
+            None,
+            None,
+            normalise,
+        )
+        .expect("a contract change");
+        let payload = change.payload();
+        assert_eq!(
+            change::parse(&payload, normalise).expect("parses"),
+            change,
+            "the contract parser reads it back"
+        );
+        for revoked in [false, true] {
+            let dir = scratch(if revoked {
+                "proposal-revoked"
+            } else {
+                "proposal-path"
+            });
+            let local = keeper_replica::SyncularReplica::open(keeper_ports::ReplicaSpec {
+                database: "work".to_owned(),
+                path: dir.join("work.sqlite"),
+                client_id: Some("dev1".to_owned()),
+                link: None,
+                units: Vec::new(),
+                watch_presence: None,
+            })
+            .expect("opens");
+            let mut row = proposal_row(payload.clone());
+            "open".clone_into(&mut row.status);
+            let row = serde_json::to_value(row).expect("row");
+            let answer: Answer = Box::new(move |descriptor, params| match descriptor {
+                PROPOSAL => Some(json!([row.clone()])),
+                crate::annotation::RESOLVE if resolves(params) && !revoked => Some(resolved("4")),
+                READ_STATUS if !revoked => Some(status_row()),
+                _ => Some(json!("forbidden")),
+            });
+            let source = Source {
+                database: "work".into(),
+                replica: Arc::new(Served {
+                    inner: Arc::new(local),
+                    answer,
+                }),
+                actor: "ana".into(),
+                client: "dev1".into(),
+            };
+            let dispatcher = dispatcher(module_over(&dir, Ok(source)));
+            let answer = dispatcher
+                .call(
+                    "graph.proposal",
+                    json!({"target": work(), "proposal_id": "01JP0000000000000000000001"}),
+                )
+                .await;
+            if revoked {
+                assert!(answer.is_err(), "{answer:?}");
+            } else {
+                let answer = answer.expect("answered");
+                assert_eq!(
+                    answer["sources"],
+                    json!({ENTRY: "notes/specs/spec.md"}),
+                    "{answer}"
+                );
+                let props = &answer["revisions"][0]["change"]["ops"][0]["set_properties"];
+                assert_eq!(props["okf:source_content_id"]["revision"], json!("4"));
+            }
+            drop(dispatcher);
+            std::fs::remove_dir_all(&dir).expect("cleanup");
+        }
     }
 }

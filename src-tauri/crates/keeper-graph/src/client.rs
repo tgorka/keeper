@@ -44,7 +44,7 @@ use super::protocol::Refusal;
 use super::write::{Caller, GraphWrite, Writer};
 use keeper_graph_protocol::tag::normalise;
 use keeper_ports::Source;
-use keeper_ports::{LinkState, ReplicaError, Unit};
+use keeper_ports::{ErrorClass, LinkState, ReplicaError, Unit};
 
 /// The tables [`units`] covers: every graph table, the receipts and the
 /// proposals. A revocation of the domain purges all of them
@@ -145,6 +145,21 @@ pub enum GraphClientError {
     /// sealed handles, never through this client.
     #[error("this read is a person's only")]
     PersonOnly,
+}
+
+impl GraphClientError {
+    /// Whether the server was not reached: no link, a replica not syncing
+    /// or closed, or a request nothing came back for. Never a refusal.
+    #[must_use]
+    pub fn is_unreached(&self) -> bool {
+        matches!(
+            self,
+            Self::Offline
+                | Self::Replica(
+                    ReplicaError::Unheard { .. } | ReplicaError::NotSyncing | ReplicaError::Closed
+                )
+        )
+    }
 }
 
 /// One database's graph, as this device's person (or an agent instance,
@@ -461,8 +476,13 @@ impl GraphClient {
     /// Entry `entry_id` of this domain as the server's files read rule
     /// shows it to this person (`files.resolve`, story 117.3): its current
     /// revision and place, whether or not this device holds any file unit.
-    /// `None` when it shows none: the entry is `missing` to this person, or
-    /// the server refused the read (a role without files).
+    /// `None` when it shows none to a person who still reads this domain's
+    /// graph: the entry is `missing` to them, or the server refused this
+    /// one read (a rooted reader outside its roots, a role without files)
+    /// while its `graph.read_status`, asked right after, still answers.
+    /// A refused credential or scope, or a refusal the read authority does
+    /// not outlive, is the caller's refusal (`Err`), never a document's
+    /// absence (review R1).
     pub fn document(
         &self,
         entry_id: &str,
@@ -473,11 +493,23 @@ impl GraphClient {
                 .first()
                 .and_then(|row| super::marks::Document::of(entry_id, row))),
             Err(GraphClientError::Replica(
-                ReplicaError::Rejected { .. }
+                error @ (ReplicaError::Rejected { .. }
                 | ReplicaError::Remote {
                     retryable: false, ..
-                },
-            )) => Ok(None),
+                }),
+            )) => {
+                if matches!(error.class(), ErrorClass::Credential | ErrorClass::Revoked) {
+                    return Err(error.into());
+                }
+                // The server answers a caller it no longer derives with the
+                // same `forbidden` as a document outside a rooted reader's
+                // roots: its read authority over the graph, asked now,
+                // tells them apart, failing closed.
+                match self.current_authority()? {
+                    None => Ok(None),
+                    Some(_) => Err(error.into()),
+                }
+            }
             Err(error) => Err(error),
         }
     }
