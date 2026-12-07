@@ -1331,8 +1331,14 @@ fn proposal_answer(client: &GraphClient, id: &str) -> Value {
     }
 }
 
-/// The `generated` member of `graph.inspect` for a content image.
+/// The `generated` member of `graph.inspect` for a content image: its
+/// origin (a marked content, `in_use` while its owner still names it) and,
+/// apart from it, whether it is its owner's generated summary now by *How a
+/// reader tells* (`summary`). A person-edited summary is model-written and in
+/// use, but not a generated summary (117.3-AC4, AC17).
 fn content_mark(content: &Map<String, Value>, owner: Option<&Map<String, Value>>) -> Value {
+    use crate::protocol::generated::read_node;
+    use crate::protocol::walk::GeneratedField;
     if crate::marks::is_note(content) {
         return Value::Null;
     }
@@ -1340,7 +1346,9 @@ fn content_mark(content: &Map<String, Value>, owner: Option<&Map<String, Value>>
         (Some(node), Some(id)) => crate::marks::names_content(node, id),
         _ => false,
     };
-    json!({"in_use": in_use})
+    let summary =
+        owner.is_some_and(|node| read_node(node, Some(content), None).has(GeneratedField::Summary));
+    json!({"in_use": in_use, "summary": summary})
 }
 
 /// A walking read's answer: the server's page, or why there is none. With
@@ -2376,17 +2384,53 @@ pub(crate) mod tests {
         assert_eq!(content_mark(&note_null, Some(&owner_desc)), Value::Null);
         assert_eq!(
             content_mark(&generated, Some(&owner_desc)),
-            json!({"in_use": true})
+            json!({"in_use": true, "summary": false})
         );
         assert_eq!(
             content_mark(&generated, Some(&owner_ref)),
-            json!({"in_use": true})
+            json!({"in_use": true, "summary": false})
         );
         assert_eq!(
             content_mark(&generated, Some(&owner_plain)),
-            json!({"in_use": false})
+            json!({"in_use": false, "summary": false})
         );
-        assert_eq!(content_mark(&generated, None), json!({"in_use": false}));
+        assert_eq!(
+            content_mark(&generated, None),
+            json!({"in_use": false, "summary": false})
+        );
+    }
+
+    /// Closing review K-M1: `okf:summary` records revision 1; the content is
+    /// at revision 2 (a person edited it). It is model-written and in use,
+    /// and not the owner's generated summary; at revision 1 it is.
+    #[test]
+    fn a_person_edited_summary_is_not_marked_a_generated_summary() {
+        let owner = json!({
+            "id": NODE, "kind": "Resource", "title": "t", "description": null,
+            "description_source_id": null, "lifecycle": "active", "revision": "3",
+            "properties": {
+                "okf:generator": "okf.describe",
+                "okf:summary": {"$ref": {"entity_type": "content", "id": CONTENT, "revision": "1"}}
+            }
+        });
+        let owner = owner.as_object().expect("object");
+        let content = |revision: &str| {
+            json!({
+                "id": CONTENT, "owner_node_id": NODE, "revision": revision,
+                "generated_by": "okf.describe", "body": {"inline_text": "summary"}
+            })
+            .as_object()
+            .expect("object")
+            .clone()
+        };
+        assert_eq!(
+            content_mark(&content("2"), Some(owner)),
+            json!({"in_use": true, "summary": false})
+        );
+        assert_eq!(
+            content_mark(&content("1"), Some(owner)),
+            json!({"in_use": true, "summary": true})
+        );
     }
 
     /// A server's reads, scripted per descriptor and params: the only state

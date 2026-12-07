@@ -586,11 +586,10 @@ fn collect_created(ops: &[Value]) -> HashMap<String, String> {
     created
 }
 
+/// The `update_node`'s `set_properties`: where the contract carries
+/// provenance (`set` is closed to title, description and its source).
 fn update_node_properties(obj: &Map<String, Value>) -> Option<&Map<String, Value>> {
-    obj.get("set")
-        .and_then(|set| set.get("properties"))
-        .and_then(Value::as_object)
-        .or_else(|| obj.get("set_properties").and_then(Value::as_object))
+    obj.get("set_properties").and_then(Value::as_object)
 }
 
 fn is_describe_update_op(obj: &Map<String, Value>) -> bool {
