@@ -2007,13 +2007,23 @@ mod tests {
     }
 
     /// Tier 3 on the path it was written for, with a real advisory lock:
-    /// `flock(1)` holds `LOCK_EX` on the file from a child process while the
-    /// gate looks. Linux only — `/proc/locks` is the whole mechanism — and it
-    /// steps aside where util-linux's `flock` is not installed.
+    /// `flock(2)` `LOCK_EX` on the file while the gate looks. Linux only —
+    /// `/proc/locks` is the whole mechanism.
+    ///
+    /// The lock is this process's own, taken and released through
+    /// `File::lock`/`File::unlock`, so "released" is a fact the test controls.
+    /// It used to be held by `flock(1)` and released by killing it, which
+    /// released nothing: `flock -c` forks the command with the locked
+    /// descriptor inherited, so the orphaned `sleep` kept the lock alive. Inside
+    /// a container that went unseen — `/proc/locks` omits a lock whose
+    /// recorded pid no longer exists in the reader's pid namespace, and the
+    /// reaped `flock` was that pid — while on GitHub's ubuntu runner (the
+    /// initial namespace, where the raw pid is printed) the still-held lock
+    /// was rightly vetoed and the "released" look failed (keeper main CI
+    /// 47762912313).
     #[cfg(target_os = "linux")]
     #[test]
     fn a_write_locked_file_is_refused_by_tier_3_until_the_lock_is_released() {
-        use std::io::BufRead as _;
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("ledger.db");
         std::fs::write(&path, b"a database somebody has open").expect("write");
@@ -2032,36 +2042,23 @@ mod tests {
         )
         .expect("fits");
 
-        let Ok(mut holder) = std::process::Command::new("flock")
-            .arg("-x")
-            .arg(&path)
-            .args(["-c", "echo held; exec sleep 30"])
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-        else {
-            eprintln!("skipped: util-linux flock(1) is not installed");
-            return;
-        };
-        let mut line = String::new();
-        std::io::BufReader::new(holder.stdout.take().expect("piped"))
-            .read_line(&mut line)
-            .expect("read");
-        if line.trim() != "held" {
-            let _ = holder.kill();
-            eprintln!("skipped: flock(1) did not take the lock ({line:?})");
-            return;
-        }
-
-        let held = g.is_stable(&path, now_ms);
-        let _ = holder.kill();
-        let _ = holder.wait();
+        let writer = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .expect("open");
+        writer.lock().expect("flock LOCK_EX");
         assert!(
-            matches!(held, StabilityVerdict::Settling { .. }),
-            "a file under an exclusive advisory lock has a writer; got {held:?}"
+            matches!(
+                g.is_stable(&path, now_ms),
+                StabilityVerdict::Settling { .. }
+            ),
+            "a file under an exclusive advisory lock has a writer"
         );
 
-        // Released: the next look clears, on the same entry.
+        // Released, with the descriptor still open: the lock, not the open
+        // file, is what tier 3 vetoes on, and the next look clears on the same
+        // entry.
+        writer.unlock().expect("flock LOCK_UN");
         assert_eq!(g.is_stable(&path, now_ms + 1), StabilityVerdict::Stable);
     }
 
