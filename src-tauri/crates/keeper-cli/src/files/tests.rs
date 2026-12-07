@@ -2141,3 +2141,34 @@ fn releases_name_their_origin_only_to_who_opens_every_source() {
     assert_eq!(outsider["releases"][0]["origin"], Value::Null);
     assert!(!outsider.to_string().contains("sierra"));
 }
+
+/// 119.6 closing review M-714-4: `serve`'s files module under a credential
+/// the server refuses hands out nothing: the open fails (asked again at
+/// every open, never folded into "no transfer, the cache answers"), and the
+/// token the server takes opens.
+#[test]
+fn s1196_m714_4_serve_opens_no_files_under_a_refused_credential() {
+    let world = World::new();
+    let replica = FilesReplica::new(Arc::clone(&world.server), "r", "r.1", Role::Reviewer);
+    let state = TempDir::new().expect("state");
+    let url = world.store.server_url();
+    let refused = bindings_over(
+        state.path(),
+        &url,
+        &[replica.source(DOMAIN)],
+        Some("not-the-token"),
+    );
+    for _ in 0..2 {
+        assert!(
+            (refused[0].open)().is_err(),
+            "a refused credential opened the files module"
+        );
+    }
+    let taken = bindings_over(
+        state.path(),
+        &url,
+        &[replica.source(DOMAIN)],
+        Some(world.store.token()),
+    );
+    assert!((taken[0].open)().is_ok());
+}

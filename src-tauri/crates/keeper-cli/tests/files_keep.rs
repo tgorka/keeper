@@ -704,8 +704,17 @@ fn s1196_r2_files_labelled_after_they_arrived_leave_the_folder_and_an_edit_is_ke
             .is_some_and(|kept| kept.contains(&json!("Docs/draft.md"))),
         "{answer}"
     );
-    // The bodies there; each has its note (`<id>.json`) beside it.
-    let left = f.folder.join(".keeper-sync/left-out");
+    // The bodies there, beside the state and outside the served tree
+    // (M-714-2); each has its note (`<id>.json`) beside it.
+    assert!(
+        !f.folder.join(".keeper-sync/left-out").exists()
+            || std::fs::read_dir(f.folder.join(".keeper-sync/left-out"))
+                .expect("list")
+                .next()
+                .is_none(),
+        "labelled bytes kept inside the served tree"
+    );
+    let left = f.state.join("left-out");
     let kept: Vec<Vec<u8>> = std::fs::read_dir(&left)
         .expect("left-out")
         .map(|item| item.expect("item").path())

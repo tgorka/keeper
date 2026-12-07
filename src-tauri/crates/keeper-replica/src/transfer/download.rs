@@ -28,7 +28,7 @@ pub(super) fn run(
     dest: &Path,
     progress: &mut dyn FnMut(Progress),
 ) -> Result<Downloaded, ReplicaError> {
-    let expected_hex = parse_content_id(content_id)?;
+    parse_content_id(content_id)?;
     let temp_path = part_path(dest)?;
 
     if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -44,9 +44,36 @@ pub(super) fn run(
         .open(&temp_path)
         .map_err(io_client_err)?;
 
+    let downloaded = run_into(t, content_id, reference, granted, size, &mut file, progress);
+    drop(file);
+    if matches!(&downloaded, Err(ReplicaError::Remote { code, .. }) if code == HASH_MISMATCH) {
+        let _ = fs::remove_file(&temp_path);
+    }
+    let downloaded = downloaded?;
+    fs::rename(&temp_path, dest).map_err(io_client_err)?;
+    Ok(downloaded)
+}
+
+const HASH_MISMATCH: &str = "files.hash_mismatch";
+
+/// Download `content_id` (`size` bytes) into `file`, an open file whose
+/// bytes are the resume point, and verify them: on success `file` holds
+/// exactly the content's bytes; on a mismatch it is emptied. Nothing is
+/// named or renamed here: where the file lives is the caller's (119.6
+/// writes a served folder only through its own directory handles).
+pub(super) fn run_into(
+    t: &StoreTransfer,
+    content_id: &str,
+    reference: Option<DownloadReference<'_>>,
+    granted: Option<SignedUrl>,
+    size: u64,
+    file: &mut File,
+    progress: &mut dyn FnMut(Progress),
+) -> Result<Downloaded, ReplicaError> {
+    let expected_hex = parse_content_id(content_id)?;
     let mut from = file.metadata().map_err(io_client_err)?.len();
     if from > size {
-        truncate_to_zero(&mut file)?;
+        truncate_to_zero(file)?;
         from = 0;
     } else if from > 0 {
         file.seek(SeekFrom::End(0)).map_err(io_client_err)?;
@@ -123,7 +150,7 @@ pub(super) fn run(
                         range.start == from && range.end < size && range.total == size
                     });
                 if !valid_range {
-                    truncate_to_zero(&mut file)?;
+                    truncate_to_zero(file)?;
                     from = 0;
                     stalled_attempts += 1;
                     if stalled_attempts >= MAX_STALLED_ATTEMPTS {
@@ -137,7 +164,7 @@ pub(super) fn run(
             }
             200 => {
                 if from > 0 {
-                    truncate_to_zero(&mut file)?;
+                    truncate_to_zero(file)?;
                     from = 0;
                 }
             }
@@ -209,19 +236,16 @@ pub(super) fn run(
         }
     }
 
-    let actual_hex = hash_file_streaming(&mut file, &mut buf)?;
-    drop(file);
+    let actual_hex = hash_file_streaming(file, &mut buf)?;
 
     if actual_hex != expected_hex {
-        let _ = fs::remove_file(&temp_path);
+        truncate_to_zero(file)?;
         return Err(ReplicaError::Remote {
-            code: "files.hash_mismatch".to_owned(),
+            code: HASH_MISMATCH.to_owned(),
             message: format!("downloaded sha256:{actual_hex} does not match {content_id}"),
             retryable: false,
         });
     }
-
-    fs::rename(&temp_path, dest).map_err(io_client_err)?;
 
     Ok(Downloaded {
         size,

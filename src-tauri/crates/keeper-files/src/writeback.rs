@@ -1397,14 +1397,21 @@ fn delete_op(entry: &Entry) -> WireOp {
     }
 }
 
-/// Remove the empty folders from `dir` up to (not including) `folder`.
-fn prune(folder: &Path, dir: &Path) {
-    let mut current = Some(dir);
-    while let Some(dir) = current {
-        if dir == folder || !dir.starts_with(folder) || std::fs::remove_dir(dir).is_err() {
+/// Remove the empty folders `folders` below `root`, deepest first, each
+/// through the handle of the folder above it and never through a link; the
+/// first one that is not empty (or not reached) stops the climb, and `root`
+/// itself stays.
+fn prune(root: &DirHandle, folders: &[&str]) {
+    for depth in (1..=folders.len()).rev() {
+        let (Some(above), Some(name)) = (folders.get(..depth - 1), folders.get(depth - 1)) else {
+            return;
+        };
+        let Ok(parent) = root.descend(above.iter().copied(), false) else {
+            return;
+        };
+        if parent.remove_dir(OsStr::new(name)).is_err() {
             return;
         }
-        current = dir.parent();
     }
 }
 
@@ -1855,17 +1862,17 @@ impl Files {
             let Some(generation) = self.generation_of(&row.drive, folder)? else {
                 continue;
             };
-            // What an earlier local delete left in keeper's own folder (a
-            // crash between a file's move there and its judgement) is
-            // resolved first, through the handle the binding is proven by.
-            if let Ok(Ok(bound)) = self.bound_folder(&row.drive, folder) {
-                if bound.generation == generation {
-                    if let Ok(sync) = bound
-                        .dir
-                        .child(OsStr::new(keeper_folder::volume::MARKER_DIR))
-                    {
-                        self.resolve_set_aside(&row.drive, &generation, &bound.dir, &sync, false)?;
-                    }
+            // The handle the binding is proven by: what an earlier local
+            // delete left in keeper's own folder (a crash between a file's
+            // move there and its judgement) is resolved through it first, and
+            // every file a move upstream moves here moves through it.
+            let root = match self.bound_folder(&row.drive, folder) {
+                Ok(Ok(bound)) if bound.generation == generation => Some(bound.dir),
+                _ => None,
+            };
+            if let Some(root) = &root {
+                if let Ok(sync) = root.child(OsStr::new(keeper_folder::volume::MARKER_DIR)) {
+                    self.resolve_set_aside(&row.drive, &generation, root, &sync, false)?;
                 }
             }
             let waiting = self.waiting_places()?;
@@ -1926,49 +1933,75 @@ impl Files {
                 };
                 // Both places come from folders proven bound at the
                 // generations their records are fenced on, never from a
-                // second read of the folder a re-point may have changed.
-                let (dest_folder, dest_generation) = if moved.drive == seen.drive {
-                    (folder.to_path_buf(), generation.clone())
+                // second read of the folder a re-point may have changed, and
+                // both are reached through the handles that proof was read
+                // through, never through a link (H-714-1).
+                let Some(root) = &root else {
+                    continue;
+                };
+                let (dest_folder, dest_root, dest_generation) = if moved.drive == seen.drive {
+                    let Ok(dest_root) = root.try_clone() else {
+                        continue;
+                    };
+                    (folder.to_path_buf(), dest_root, generation.clone())
                 } else {
                     let Some(dest_folder) = self.local.drive(&moved.drive)?.and_then(|d| d.folder)
                     else {
                         continue;
                     };
-                    let Some(dest) = self.generation_of(&moved.drive, &dest_folder)? else {
+                    let Ok(dest) = self.bound_folder(&moved.drive, &dest_folder)? else {
                         continue;
                     };
-                    (dest_folder, dest)
+                    (dest_folder, dest.dir, dest.generation)
                 };
-                let (Ok(old), Ok(new)) = (
-                    keeper_paths::lexical_join(folder, &seen.path),
-                    keeper_paths::lexical_join(&dest_folder, &moved.path),
-                ) else {
+                let Ok(new) = keeper_paths::lexical_join(&dest_folder, &moved.path) else {
                     continue;
                 };
-                match FileSample::of(&old) {
-                    Ok(Some(sample)) if identity_of(&seen, &sample) => {
-                        if std::fs::symlink_metadata(&new).is_ok() {
+                let old_names: Vec<&str> = seen.path.split('/').collect();
+                let new_names: Vec<&str> = moved.path.split('/').collect();
+                let (Some((old_leaf, old_folders)), Some((new_leaf, new_folders))) =
+                    (old_names.split_last(), new_names.split_last())
+                else {
+                    continue;
+                };
+                let (old_leaf, new_leaf) = (OsStr::new(*old_leaf), OsStr::new(*new_leaf));
+                let old_dir = root.descend(old_folders.iter().copied(), false).ok();
+                let at_old = match old_dir.as_ref().map(|dir| dir.file(old_leaf)) {
+                    None => Ok(None),
+                    Some(Err(error)) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                    Some(found) => found.map(|file| file.map(|(_, sample)| sample)),
+                };
+                match (at_old, &old_dir) {
+                    (Ok(Some(sample)), Some(old_dir)) if identity_of(&seen, &sample) => {
+                        let new_dir = match dest_root.descend(new_folders.iter().copied(), true) {
+                            Ok(dir) => dir,
+                            Err(error) if crate::folder::through_link(&error) => {
+                                tracing::warn!(%error, "files: a moved file did not follow");
+                                continue;
+                            }
+                            Err(error) => return Err(FilesError::storage("follow", &error)),
+                        };
+                        if new_dir.file(new_leaf).is_ok() {
                             continue;
                         }
                         if let Some(parent) = new.parent() {
-                            std::fs::create_dir_all(parent)
-                                .map_err(|error| FilesError::storage("follow", &error))?;
                             self.record_folders(&moved.drive, &entry.parent_id, parent)?;
                         }
-                        if let Err(error) = std::fs::rename(&old, &new) {
+                        if let Err(error) = old_dir.rename_if_absent(old_leaf, &new_dir, new_leaf) {
                             tracing::warn!(%error, "files: a moved file did not follow");
                             continue;
                         }
                         self.moved_seen(&moved, &dest_generation)?;
                         self.tap(&seen.drive, &seen.path);
                         self.tap(&moved.drive, &moved.path);
-                        if let Some(parent) = old.parent() {
-                            prune(folder, parent);
-                        }
+                        prune(root, old_folders);
                     }
-                    Ok(None) => {
-                        if matches!(FileSample::of(&new), Ok(Some(sample)) if identity_of(&seen, &sample))
-                        {
+                    (Ok(None), _) => {
+                        let at_new = dest_root
+                            .descend(new_folders.iter().copied(), false)
+                            .ok()
+                            .and_then(|dir| dir.file(new_leaf).ok().flatten());
+                        if matches!(at_new, Some((_, sample)) if identity_of(&seen, &sample)) {
                             self.moved_seen(&moved, &dest_generation)?;
                         }
                     }
@@ -2448,6 +2481,27 @@ impl Files {
     ) -> Result<bool, FilesError> {
         match FileSample::of(file) {
             Ok(Some(sample)) => {
+                self.record_sample(entry_id, drive, path, content_id, &sample, generation)
+            }
+            _ => Ok(true),
+        }
+    }
+
+    /// [`Self::record_seen`] of the file `name` in `dir`, stat'ed through the
+    /// handle and never through a link.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_seen_in(
+        &self,
+        entry_id: &str,
+        drive: &str,
+        path: &str,
+        content_id: &str,
+        dir: &DirHandle,
+        name: &OsStr,
+        generation: &str,
+    ) -> Result<bool, FilesError> {
+        match dir.file(name) {
+            Ok(Some((_, sample))) => {
                 self.record_sample(entry_id, drive, path, content_id, &sample, generation)
             }
             _ => Ok(true),

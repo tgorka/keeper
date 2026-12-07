@@ -3752,8 +3752,12 @@ keeper-cli files --state <dir> --url <hq> --database <domain> --actor <id> --cli
   reserved device-log drive (`.keeper-logs`, refused as `--drive`), and never an entry whose `files_entry_sources`
   names a source (ruling 56): each one the rules select is listed in `left_out` and in one `anomaly:` line per pass.
   A labelled entry the server refuses a grant for (`files.labelled`) is reported the same way. A held file whose
-  entry is labelled since it arrived leaves the folder for keeper's own `.keeper-sync/left-out` (made or narrowed to
-  0700 and owned by keeper's user, else nothing moves; never walked) under a fixed-length name of keeper's, its
+  entry is labelled since it arrived leaves the folder for keeper's own `left-out` beside its state (`--state`,
+  outside the served tree, and only there: where one rename cannot reach it — another volume, or a sandbox that
+  mounts the folder and the state apart — its bytes are copied in through the opened directories under a temporary
+  name, flushed and renamed, and the original is removed only while it is still the file that was copied; else it
+  stays and the pass lists it in `failed`. Nothing is ever placed in the served folder.), made or narrowed to 0700
+  and owned by keeper's user, else nothing moves; never walked, under a fixed-length name of keeper's, its
   drive path in the `<id>.json` beside it (written under a temporary name and renamed, before the body moves; a
   partial note, or a note whose body is not there after a crash, is removed by the next pass, a body never):
   keeper's bytes are removed there only when their identity is unchanged after the open-file check and the folder
@@ -3799,6 +3803,9 @@ keeper-cli files --state <dir> --url <hq> --database <domain> --actor <id> --cli
   labelled entry answers `left_out` (exit 2), cached or empty bodies included. Every cached body keeper
   hands out — `get`, a revision's bytes, a proposal's body, an approval's body, and a body the app's viewer reads
   through `keeper-hq-file://` — is first asked of the server for that reference's grant (no byte read): any refusal
-  refuses it, and only a server that cannot be reached leaves the cache to answer; a reader with no transfer to
-  ask serves no cached body. The empty body alone takes the server's not-found as its grant (the store holds no
+  refuses it, and only a server that cannot be reached leaves the cache to answer. `serve` asks for its transfer
+  again at each open until the server announces it, so a revocation made while the server was down is heard at
+  the next open, and a credential the server refuses fails the open; `files get` fails on it too. The cache is not
+  an access boundary: its bodies sit on the disk of the user keeper runs as. The empty body alone takes the
+  server's not-found as its grant (the store holds no
   empty object).
