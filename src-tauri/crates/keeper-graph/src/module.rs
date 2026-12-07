@@ -1144,15 +1144,25 @@ async fn projection_reading(
             .map(|id| (InspectEntity::Node, id.to_owned())),
         (None, None) => None,
     };
+    // The last read runs whatever the document's answer (its gate fences
+    // the domain when the server's authority is gone), but a refused
+    // document is the answer even when that read fails: an unreachable or
+    // no longer eligible reader never replaces the refusal.
+    let read = match last {
+        Some((entity, id)) => {
+            Some(secondary(reader, entity, &id, graph_seq, freshness, cancel).await)
+        }
+        None => None,
+    };
+    let document = document.map_err(|error| fail("forbidden", &error.to_string()))?;
     let mut summary = None;
-    if let Some((entity, id)) = last {
-        let (rows, part) = secondary(reader, entity, &id, graph_seq, freshness, cancel).await?;
+    if let Some(read) = read {
+        let (rows, part) = read?;
         completeness = weakest(completeness, part);
         if let Some(Inspected::Content(content)) = rows {
             summary = Some(content);
         }
     }
-    let document = document.map_err(|error| fail("forbidden", &error.to_string()))?;
     Ok((
         read_node(node, summary.as_ref(), document.as_deref()),
         completeness,

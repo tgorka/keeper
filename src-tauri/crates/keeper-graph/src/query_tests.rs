@@ -2656,36 +2656,64 @@ mod offline {
             assert_eq!(answer["generated"]["stale"], Value::Null, "{answer}");
         }
 
-        /// R1, fix round 3: `files.resolve` answers `forbidden` and the
-        /// `graph.read_status` asked to tell a hidden document apart is not
-        /// answered. The lookup is the worker's own over a real
-        /// [`GraphClient`]. The refusal stands under Current, and under
-        /// AllowStale while the reader's own server is gone after the
-        /// entity (the last read admitted on the offline authority): never
-        /// `sync_pending`, never a stale answer with the node.
+        /// R1: the worker's own lookup over a real [`GraphClient`] whose
+        /// `files.resolve` answers `forbidden` and whose `graph.read_status`,
+        /// asked to tell a hidden document apart, is not answered.
+        fn unprobed() -> DocumentLookup {
+            use crate::module::tests::{scripted, Answer};
+            let answer: Answer = Box::new(|descriptor, _| match descriptor {
+                crate::annotation::RESOLVE => Some(json!("forbidden")),
+                _ => None,
+            });
+            crate::module::document_lookup(scripted(answer))
+        }
+
+        /// The inspect refused `forbidden`, with no node, rows or generated
+        /// output: never `sync_pending`, never a stale answer.
+        fn refused(answer: &Value) {
+            assert_eq!(answer["ok"], json!(false), "{answer}");
+            assert_eq!(answer["error"], json!("forbidden"), "{answer}");
+            assert!(answer.get("generated").is_none(), "{answer}");
+            assert!(answer.get("rows").is_none(), "{answer}");
+        }
+
+        /// R1, fix round 3: the [`unprobed`] refusal stands under AllowStale
+        /// while the final read is served from the (eligible) offline
+        /// authority, and online under Current.
         #[tokio::test(flavor = "current_thread")]
         async fn a_refused_lookup_whose_authority_probe_fails_refuses_the_inspect() {
-            use crate::module::document_lookup;
-            use crate::module::tests::{scripted, Answer};
-            fn unprobed() -> DocumentLookup {
-                let answer: Answer = Box::new(|descriptor, _| match descriptor {
-                    crate::annotation::RESOLVE => Some(json!("forbidden")),
-                    _ => None,
-                });
-                document_lookup(scripted(answer))
-            }
             let o = described().await;
             o.at(T0 + 60_000, 0);
             // The entity's admission and delivery answer; then unreachable.
             o.script(vec![Step::Answer, Step::Answer]);
-            let answer = inspect(&o, Freshness::AllowStale, unprobed()).await;
-            assert_eq!(answer["ok"], json!(false), "{answer}");
-            assert_eq!(answer["error"], json!("forbidden"), "{answer}");
-            assert!(answer.get("generated").is_none(), "{answer}");
+            refused(&inspect(&o, Freshness::AllowStale, unprobed()).await);
             online(&o);
-            let answer = inspect(&o, Freshness::Current, unprobed()).await;
-            assert_eq!(answer["ok"], json!(false), "{answer}");
-            assert_eq!(answer["error"], json!("forbidden"), "{answer}");
+            refused(&inspect(&o, Freshness::Current, unprobed()).await);
+        }
+
+        /// R1, fix round 4: under Current, the reader's server gone after
+        /// the entity (never brought online first), the final gated read is
+        /// `sync_pending`; the [`unprobed`] refusal is still the answer.
+        #[tokio::test(flavor = "current_thread")]
+        async fn a_refused_lookup_stands_when_the_final_read_is_not_reached() {
+            let o = described().await;
+            o.at(T0 + 60_000, 0);
+            o.script(vec![Step::Answer, Step::Answer]);
+            refused(&inspect(&o, Freshness::Current, unprobed()).await);
+            assert!(!o.lifecycle.is_locked());
+        }
+
+        /// R1, fix round 4: under AllowStale, each `read_status` a day and a
+        /// millisecond after the last, the authority kept at the entity's
+        /// delivery is too old when the final read falls back offline; that
+        /// read is refused, and the [`unprobed`] refusal is still the answer.
+        #[tokio::test(flavor = "current_thread")]
+        async fn a_refused_lookup_stands_when_the_offline_final_read_is_ineligible() {
+            let o = described().await;
+            o.at(T0 + 60_000, DAY + 1);
+            o.script(vec![Step::Answer, Step::Answer]);
+            refused(&inspect(&o, Freshness::AllowStale, unprobed()).await);
+            assert!(!o.lifecycle.is_locked());
         }
 
         /// R2: the server goes away after the entity's Current read. A
