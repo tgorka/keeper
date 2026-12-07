@@ -9,8 +9,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use keeper_accounts_api::Role;
+use keeper_files::local::Probes;
 use keeper_files::{Files, FilesError, KeepRule, Layout, Target};
+use keeper_files_api::ids::EMPTY_CONTENT_ID;
 use keeper_files_api::local::LocalRefusal;
+use keeper_folder::platform::OpenFileState;
 use keeper_ports::transfer::ScopedFileTransfer;
 use keeper_ports::{Replica, StoreSlot};
 use keeper_replica::transfer::{announced_store, HttpGrants, StoreTransfer, TransferConfig};
@@ -195,7 +198,8 @@ fn s1196_ac2_a_capped_cache_pushes_the_older_body_out() {
         &Layout::under(dev.state.path()),
     )
     .expect("files")
-    .with_cache_ceiling(300_000);
+    .with_cache_ceiling(300_000)
+    .with_probes(open_probe(OpenFileState::Closed));
     let at = |name: &str| Target::Path {
         drive: DRIVE.to_owned(),
         path: format!("Docs/{name}"),
@@ -228,4 +232,311 @@ fn s1196_ac2_a_capped_cache_pushes_the_older_body_out() {
     // The body the ceiling kept is still served from the cache.
     let again = files.get(&at("newer.bin"), &mut |_| {}).expect("cached");
     assert!(!again.fetched);
+}
+
+/// Probes whose open-file probe answers `state` for every file.
+fn open_probe(state: OpenFileState) -> Probes {
+    Probes {
+        open: Arc::new(move |_| state),
+        ..Probes::default()
+    }
+}
+
+/// A capped cache of `ceiling` bytes over `dev`'s replica, whose open-file
+/// probe answers `state`.
+fn capped(world: &World, dev: &Device, ceiling: u64, state: OpenFileState) -> Files {
+    Files::new(
+        SERVER_URL,
+        dev.replica.source(DOMAIN),
+        Some(transfer(world, dev.state.path())),
+        &Layout::under(dev.state.path()),
+    )
+    .expect("files")
+    .with_cache_ceiling(ceiling)
+    .with_probes(open_probe(state))
+}
+
+fn at(name: &str) -> Target {
+    Target::Path {
+        drive: DRIVE.to_owned(),
+        path: format!("Docs/{name}"),
+    }
+}
+
+/// 119.6 review R10/R7: a body a program holds open, or one keeper cannot
+/// tell about, never goes to make room: the next fetch is refused with the
+/// space sentence and fetches nothing.
+#[test]
+fn s1196_r10_an_open_or_unknown_body_is_never_let_go() {
+    for state in [OpenFileState::Open, OpenFileState::Unknown] {
+        let world = World::new();
+        let older = pattern(200_000, 4);
+        world.file("older.bin", &older);
+        world.file("newer.bin", &pattern(200_000, 5));
+        let dev = device(&world, "tool", "tool.1", Role::Reviewer);
+        let files = capped(&world, &dev, 300_000, state);
+        let first = files.get(&at("older.bin"), &mut |_| {}).expect("older");
+        let gets = world.store.store_gets();
+        match files.get(&at("newer.bin"), &mut |_| {}) {
+            Err(FilesError::Local(LocalRefusal::NoSpace { path, .. })) => {
+                assert_eq!(path, "Docs/newer.bin", "{state:?}");
+            }
+            other => panic!("{state:?}: expected the space refusal, got {other:?}"),
+        }
+        assert_eq!(fs::read(&first.file).expect("kept"), older, "{state:?}");
+        assert_eq!(world.store.store_gets(), gets, "{state:?}: fetched");
+    }
+}
+
+/// 119.6 review R7: a fetch the server refuses (a labelled entry) lets no
+/// cached body go, and a body whose entry is pinned never goes.
+#[test]
+fn s1196_r7_a_refused_fetch_and_a_pinned_body_let_nothing_go() {
+    let world = World::new();
+    let older = pattern(200_000, 4);
+    let secret = pattern(200_000, 7);
+    world.file("older.bin", &older);
+    world.file("newer.bin", &pattern(200_000, 5));
+    let secret_id = world.file("secret.bin", &secret);
+    world.store.label(&secret_id);
+    let dev = device(&world, "tool", "tool.1", Role::Reviewer);
+    let files = capped(&world, &dev, 300_000, OpenFileState::Closed);
+    let first = files.get(&at("older.bin"), &mut |_| {}).expect("older");
+
+    match files.get(&at("secret.bin"), &mut |_| {}) {
+        Err(FilesError::Labelled(path)) => assert_eq!(path, "Docs/secret.bin"),
+        other => panic!("expected the labelled refusal, got {other:?}"),
+    }
+    assert_eq!(
+        fs::read(&first.file).expect("a refused fetch let the older body go"),
+        older
+    );
+
+    // Pinned by a rule: it stays, and the newer body does not fit.
+    files
+        .set_pin_rules(DRIVE, &["Docs/older.bin".to_owned()])
+        .expect("pin rule");
+    match files.get(&at("newer.bin"), &mut |_| {}) {
+        Err(FilesError::Local(LocalRefusal::NoSpace { .. })) => {}
+        other => panic!("expected the space refusal, got {other:?}"),
+    }
+    assert_eq!(fs::read(&first.file).expect("a pinned body went"), older);
+}
+
+/// 119.6 review R3: `get` asks the server before it hands out a cached or
+/// empty body: an entry labelled after its body was cached, and an empty
+/// labelled entry, are refused as labelled, not served.
+#[test]
+fn s1196_r3_a_warm_cache_and_an_empty_body_are_refused_once_labelled() {
+    let world = World::new();
+    let body = pattern(50_000, 9);
+    let body_id = world.file("plain.bin", &body);
+    let _ = world.file("twin.bin", &body);
+    let empty_id = world.file("empty.txt", b"");
+    assert_eq!(empty_id, EMPTY_CONTENT_ID);
+    let dev = device(&world, "tool", "tool.1", Role::Reviewer);
+
+    let cached = dev.files.get(&at("plain.bin"), &mut |_| {}).expect("plain");
+    assert!(cached.fetched);
+    assert!(
+        !dev.files
+            .get(&at("empty.txt"), &mut |_| {})
+            .expect("empty")
+            .fetched
+    );
+
+    world.store.label(&body_id);
+    world.store.label(EMPTY_CONTENT_ID);
+    for name in ["plain.bin", "twin.bin", "empty.txt"] {
+        match dev.files.get(&at(name), &mut |_| {}) {
+            Err(FilesError::Labelled(path)) => assert_eq!(path, format!("Docs/{name}")),
+            other => panic!("{name}: expected the labelled refusal, got {other:?}"),
+        }
+    }
+    assert_eq!(
+        world.store.gets_of(&body_id),
+        1,
+        "a labelled body was fetched"
+    );
+}
+
+/// A rule keeping every file of `notes` below 1 000 bytes under `folder`.
+fn small_rule(folder: &Path) -> KeepRule {
+    KeepRule {
+        drive: DRIVE.to_owned(),
+        folder: folder.to_path_buf(),
+        below: Some(1_000),
+        pins: Vec::new(),
+    }
+}
+
+/// Replace file `id`'s bytes upstream with `bytes`.
+fn replace(world: &World, id: &str, bytes: &[u8]) {
+    let cid = world.store.seed(bytes);
+    let size = u64::try_from(bytes.len()).expect("size");
+    world.server.replace_file("owner", id, &cid, size);
+}
+
+/// The id of `Docs/<name>` on the server.
+fn id_of(world: &World, name: &str) -> String {
+    world
+        .server
+        .entries()
+        .into_iter()
+        .find(|entry| entry.name == name && entry.parent_id == world.docs)
+        .expect("entry")
+        .id
+}
+
+/// 119.6 review R1: a file no longer selected goes only from the folder the
+/// binding is proven by: with `Docs` replaced by a link to a folder outside,
+/// the file of the same name there is never touched.
+#[test]
+fn s1196_r1_a_folder_replaced_by_a_link_loses_nothing_outside() {
+    let world = World::new();
+    let small = pattern(500, 11);
+    world.file("small.bin", &small);
+    let server = device(&world, "srv", "srv.1", Role::Reviewer);
+    let base = TempDir::new().expect("base");
+    let folder = base.path().join("folder");
+    let rule = small_rule(&folder);
+    let first = server.files.keep(&rule).expect("first pass");
+    assert_eq!(first.arrived, vec!["Docs/small.bin".to_owned()]);
+
+    replace(&world, &id_of(&world, "small.bin"), &pattern(5_000, 12));
+    server.replica.pull();
+    let outside = base.path().join("outside");
+    fs::create_dir(&outside).expect("outside");
+    fs::write(outside.join("small.bin"), &small).expect("outside file");
+    fs::rename(folder.join("Docs"), base.path().join("Docs.real")).expect("aside");
+    std::os::unix::fs::symlink(&outside, folder.join("Docs")).expect("link");
+    // Past the racy window: a check that followed the link would vouch for
+    // the file outside and let it go.
+    std::thread::sleep(Duration::from_millis(2_200));
+
+    let report = server.files.keep(&rule).expect("next pass");
+    assert!(report.removed.is_empty(), "{report:?}");
+    assert_eq!(
+        fs::read(outside.join("small.bin")).expect("the file outside was removed"),
+        small
+    );
+}
+
+/// 119.6 review R1: a file no longer selected stays while keeper cannot
+/// tell whether a program holds it, and goes once it can (as 119.3's
+/// delete goes).
+#[test]
+fn s1196_r1_a_file_that_may_be_open_is_never_removed() {
+    let world = World::new();
+    world.file("small.bin", &pattern(500, 13));
+    let server = device(&world, "srv", "srv.1", Role::Reviewer);
+    let folder = TempDir::new().expect("folder");
+    let rule = small_rule(folder.path());
+    server.files.keep(&rule).expect("first pass");
+    // Past the racy window, a pass vouches for the file's record.
+    std::thread::sleep(Duration::from_millis(2_200));
+    server.files.keep(&rule).expect("settling pass");
+
+    replace(&world, &id_of(&world, "small.bin"), &pattern(5_000, 14));
+    server.replica.pull();
+    let probing = |state: OpenFileState| {
+        Files::new(
+            SERVER_URL,
+            server.replica.source(DOMAIN),
+            Some(transfer(&world, server.state.path())),
+            &Layout::under(server.state.path()),
+        )
+        .expect("files")
+        .with_probes(open_probe(state))
+    };
+    let held = folder.path().join("Docs/small.bin");
+    let report = probing(OpenFileState::Unknown)
+        .keep(&rule)
+        .expect("unknown pass");
+    assert!(report.removed.is_empty(), "{report:?}");
+    assert!(held.exists(), "a file that may be open was removed");
+
+    let report = probing(OpenFileState::Closed)
+        .keep(&rule)
+        .expect("closed pass");
+    assert_eq!(report.removed, vec!["Docs/small.bin".to_owned()]);
+    assert!(!held.exists());
+}
+
+/// 119.6 review R4: a bound folder whose identity is not proven — gone,
+/// replaced by an empty folder, or a copy carrying its marker — is refused,
+/// never bound afresh and filled.
+#[test]
+fn s1196_r4_a_folder_that_lost_its_identity_is_refused_not_refilled() {
+    let world = World::new();
+    world.file("small.bin", &pattern(500, 15));
+    let server = device(&world, "srv", "srv.1", Role::Reviewer);
+    let base = TempDir::new().expect("base");
+    let folder = base.path().join("folder");
+    let rule = small_rule(&folder);
+    server.files.keep(&rule).expect("first pass");
+    let aside = base.path().join("aside");
+    fs::rename(&folder, &aside).expect("the mount goes");
+
+    let refused = |what: &str| match server.files.keep(&rule) {
+        Err(FilesError::PathRefused(_)) => {}
+        other => panic!("{what}: expected a refusal, got {other:?}"),
+    };
+    refused("gone");
+    assert!(!folder.exists(), "a gone folder was made again");
+
+    fs::create_dir(&folder).expect("an empty folder in its place");
+    refused("replaced");
+    assert_eq!(
+        fs::read_dir(&folder).expect("list").count(),
+        0,
+        "a replaced folder was bound and filled"
+    );
+
+    let markers = folder.join(".keeper-sync");
+    fs::create_dir(&markers).expect("markers");
+    for item in fs::read_dir(aside.join(".keeper-sync")).expect("list") {
+        let item = item.expect("item");
+        if item.file_type().expect("type").is_file() {
+            fs::copy(item.path(), markers.join(item.file_name())).expect("copy");
+        }
+    }
+    refused("a copy of its marker");
+    assert!(!folder.join("Docs").exists(), "a copied marker was trusted");
+}
+
+/// 119.6 review R8: a pass over `notes` touches no other drive this state
+/// binds: another drive's pinned file is not fetched.
+#[test]
+fn s1196_r8_a_pass_fetches_nothing_of_another_bound_drive() {
+    let world = World::new();
+    let other_root = world.server.create_drive("owner", "other");
+    let other_body = pattern(300, 16);
+    let cid = world.store.seed(&other_body);
+    world
+        .server
+        .create_file("owner", &other_root, "x.md", &cid, 300);
+    world.file("small.bin", &pattern(500, 17));
+    let server = device(&world, "srv", "srv.1", Role::Reviewer);
+    let base = TempDir::new().expect("base");
+    let other = base.path().join("other");
+    server
+        .files
+        .set_folder("other", &other)
+        .expect("other folder");
+    server
+        .files
+        .set_pin_rules("other", &["*.md".to_owned()])
+        .expect("other rules");
+
+    let report = server
+        .files
+        .keep(&small_rule(&base.path().join("notes")))
+        .expect("pass");
+    assert_eq!(report.arrived, vec!["Docs/small.bin".to_owned()]);
+    assert!(
+        !other.join("x.md").exists(),
+        "a pass over notes fetched another drive's file"
+    );
+    assert_eq!(world.store.gets_of(&cid), 0);
 }

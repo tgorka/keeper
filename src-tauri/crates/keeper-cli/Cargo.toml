@@ -63,6 +63,8 @@ keeper-wire-api = { path = "../keeper-wire-api" }
 rusqlite = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
+# `files keep`'s token file (story 119.6): opened once, never through a link.
+rustix = { workspace = true }
 
 # `mcp` (story 123.6, MA/AD-8): the MCP door over stdio. 123.1 named the
 # version; only `keeper-cli` links it (MA-G10, `check:app-mcp-free`).

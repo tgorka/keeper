@@ -344,10 +344,26 @@ fn token(args: &Args) -> Result<String, Value> {
 
 /// The bearer token in the file at `path` (119.6): refused when its group
 /// or anyone else may read it, as keeper-syncd refuses a credential file.
-/// The token is never printed; a refusal names the file and its mode.
+/// The file is opened once, never through a symlink (and never waiting on
+/// a pipe), and its type and mode are read from that open file, the one
+/// whose bytes are read: a path swapped between a check and a read cannot
+/// hand over another file. The token is never printed; a refusal names the
+/// file and its mode.
 pub(crate) fn token_from_file(path: &Path) -> Result<String, Value> {
+    use std::io::Read as _;
+
     let refused = |why: String| failure("config", &format!("token file {}: {why}", path.display()));
-    let meta = std::fs::metadata(path).map_err(|e| refused(e.to_string()))?;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let flags = rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK;
+        let flags = i32::try_from(flags.bits()).map_err(|e| refused(e.to_string()))?;
+        options.custom_flags(flags);
+    }
+    let mut file = options.open(path).map_err(|e| refused(e.to_string()))?;
+    let meta = file.metadata().map_err(|e| refused(e.to_string()))?;
     if !meta.is_file() {
         return Err(refused("not a file".to_owned()));
     }
@@ -361,7 +377,9 @@ pub(crate) fn token_from_file(path: &Path) -> Result<String, Value> {
             )));
         }
     }
-    let text = std::fs::read_to_string(path).map_err(|e| refused(e.to_string()))?;
+    let mut text = String::new();
+    file.read_to_string(&mut text)
+        .map_err(|e| refused(e.to_string()))?;
     let token = text.trim();
     if token.is_empty() {
         return Err(refused("empty".to_owned()));

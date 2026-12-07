@@ -1047,9 +1047,17 @@ impl Files {
             let _ = std::fs::remove_file(&tmp);
             return Err(chosen_again(&drive));
         }
+        // The row's time is taken before the bytes are published: a write to
+        // the path after publication is later than it, never within it, so a
+        // server folder's check (119.6) can tell the two apart.
+        let published_at = self.now();
         std::fs::rename(&tmp, &dest).map_err(io("publish"))?;
+        #[cfg(test)]
+        if let Some(hook) = &self.seam.published {
+            hook(self);
+        }
         self.tap(&drive, &path);
-        let done = arrived(entry, &drive, &content_id, size, self.now(), row.as_ref());
+        let done = arrived(entry, &drive, &content_id, size, published_at, row.as_ref());
         self.ledger(&done, &generation)?;
         if !self.record_seen(&entry.id, &drive, &path, &content_id, &dest, &generation)? {
             return Err(chosen_again(&drive));
@@ -1207,6 +1215,16 @@ impl Files {
     /// Fetch every pinned file of every drive with a folder that is not here
     /// yet (the other device's new file under a pinned folder among them).
     pub fn sync_pins(&self, progress: &mut dyn FnMut(Progress)) -> Result<Vec<Pinned>, FilesError> {
+        self.sync_pins_in(None, progress)
+    }
+
+    /// [`Self::sync_pins`], of `only` when it names a drive: no other
+    /// drive's pin is fetched (119.6's server folder holds one drive).
+    pub(crate) fn sync_pins_in(
+        &self,
+        only: Option<&str>,
+        progress: &mut dyn FnMut(Progress),
+    ) -> Result<Vec<Pinned>, FilesError> {
         self.guard_left()?;
         let mut reports = Vec::new();
         let labelled = self.labelled_entries()?;
@@ -1214,7 +1232,10 @@ impl Files {
             let Some(folder) = drive.folder.as_deref() else {
                 continue;
             };
-            if drive.drive == DOMAIN_WIDE || self.generation_of(&drive.drive, folder)?.is_none() {
+            if drive.drive == DOMAIN_WIDE
+                || only.is_some_and(|only| only != drive.drive)
+                || self.generation_of(&drive.drive, folder)?.is_none()
+            {
                 continue;
             }
             let mut roots: Vec<String> = self.local.pins(&drive.drive)?;

@@ -87,8 +87,17 @@ fn file_id(n: usize) -> String {
     format!("01J{:023}", 10 + n)
 }
 
-/// Write `ops` into the replica at `state`, as rows that arrived.
+/// Write `ops` into the replica at `state`, as rows that arrived: nothing of
+/// them waits to be sent.
 fn write_rows(state: &Path, url: &str, ops: Vec<RowOp>) {
+    commit_rows(state, url, ops);
+    let conn = rusqlite::Connection::open(state.join("alpha.sqlite")).expect("open sqlite");
+    conn.execute("DELETE FROM _syncular_outbox", [])
+        .expect("clear the outbox");
+}
+
+/// Commit `ops` into the replica at `state`: they wait in its outbox.
+fn commit_rows(state: &Path, url: &str, ops: Vec<RowOp>) {
     std::fs::create_dir_all(state).expect("state dir");
     let replica = SyncularReplica::open(ReplicaSpec {
         database: "alpha".into(),
@@ -448,7 +457,9 @@ fn a_local_edit_is_never_uploaded_and_is_kept_beside_an_upstream_change() {
 
 /// 119.6-AC9: stopped, the folder renamed to another root, started there:
 /// adopted with no fetch, only the changed file re-hashed and handled as a
-/// local edit; and back the same way.
+/// local edit; and back the same way. A file fetched by a pass is read once
+/// more by a pass at least `RACY_MS` (2 s) after it arrived; from then on its
+/// record vouches for it (review R6).
 #[test]
 fn a_folder_moved_to_another_root_is_adopted_without_a_fetch_and_back() {
     let a = pattern_bytes(700, 21);
@@ -462,6 +473,14 @@ fn a_folder_moved_to_another_root_is_adopted_without_a_fetch_and_back() {
         "{first}"
     );
     let gets = f.store.store_gets();
+    std::thread::sleep(Duration::from_millis(2_200));
+    let (settle, _) = once(&f.state, &f.store, &f.token, &f.folder);
+    assert_eq!(
+        settle["rehashed"].as_array().map(Vec::len),
+        Some(3),
+        "{settle}"
+    );
+    assert_eq!(settle["local_edits"], json!([]), "{settle}");
 
     let moved = f.root.join("moved");
     std::fs::rename(&f.folder, &moved).expect("move the folder");
@@ -639,4 +658,152 @@ fn get_prints_the_cached_path_and_reports_a_labelled_entry_left_out() {
     assert_eq!(answer["code"], "left_out", "{answer}");
     assert_eq!(answer["detail"]["path"], "Docs/graph.md", "{answer}");
     assert_eq!(f.store.gets_of(&content_id(&labelled)), 0);
+}
+
+/// The labelled-entry source row for file `n`.
+fn labelled_row(n: usize) -> RowOp {
+    upsert(
+        "files_entry_sources",
+        json!({"id": file_id(n), "domain": "alpha", "revision": "1",
+               "sources": "[\"research\"]"}),
+    )
+}
+
+/// 119.6 review R2: entries labelled after they arrived leave the served
+/// folder, edited or not; a local edit is kept (never destroyed) in keeper's
+/// own `.keeper-sync/left-out` and named.
+#[test]
+fn s1196_r2_files_labelled_after_they_arrived_leave_the_folder_and_an_edit_is_kept() {
+    let plain = pattern_bytes(1_500, 51);
+    let draft = pattern_bytes(1_600, 52);
+    let f = fixture(&[("plain.md", &plain), ("draft.md", &draft)]);
+    let (first, _) = once(&f.state, &f.store, &f.token, &f.folder);
+    assert_eq!(
+        first["arrived"].as_array().map(Vec::len),
+        Some(2),
+        "{first}"
+    );
+    let edit = b"edited on the server before the label arrived".to_vec();
+    std::fs::write(f.folder.join("Docs/draft.md"), &edit).expect("edit");
+
+    write_rows(
+        &f.state,
+        &f.store.server_url(),
+        vec![labelled_row(0), labelled_row(1)],
+    );
+    let (answer, output) = once(&f.state, &f.store, &f.token, &f.folder);
+    assert_eq!(output.status.code(), Some(0), "{answer}");
+    assert!(
+        regular_files(&f.folder).is_empty(),
+        "labelled bytes stay in the served folder: {answer}"
+    );
+    assert_eq!(answer["local_edits"], json!(["Docs/draft.md"]), "{answer}");
+    assert!(
+        answer["kept_aside"]
+            .as_array()
+            .is_some_and(|kept| kept.contains(&json!("Docs/draft.md"))),
+        "{answer}"
+    );
+    let left = f.folder.join(".keeper-sync/left-out");
+    let kept: Vec<Vec<u8>> = std::fs::read_dir(&left)
+        .expect("left-out")
+        .map(|item| std::fs::read(item.expect("item").path()).expect("read"))
+        .collect();
+    assert!(kept.contains(&edit), "the local edit was not kept");
+    if cfg!(target_os = "linux") {
+        assert_eq!(answer["removed"], json!(["Docs/plain.md"]), "{answer}");
+        assert_eq!(kept.len(), 1, "keeper's own bytes were kept");
+    }
+}
+
+/// 119.6 review R5: the token file is opened once, never through a link: a
+/// symlink to a `0600` token file is refused and nothing is fetched.
+#[test]
+fn s1196_r5_a_token_file_reached_through_a_link_is_refused() {
+    let f = fixture(&[("a.md", b"hello")]);
+    let link = f.root.join("token-link");
+    std::os::unix::fs::symlink(&f.token, &link).expect("symlink");
+    let refused = keep_cmd(&f.state, &f.store, &link, &f.folder)
+        .arg("--once")
+        .output()
+        .expect("run keep");
+    assert_eq!(refused.status.code(), Some(2), "{refused:?}");
+    let said = String::from_utf8_lossy(&refused.stdout);
+    assert!(!said.contains(f.store.token()), "{said}");
+    assert!(!f.folder.exists(), "a refused start wrote the folder");
+    assert_eq!(f.store.store_gets(), 0);
+}
+
+/// 119.6 review R8: a state whose replica holds unsent commits is refused
+/// before any request: keep never sends anything.
+#[test]
+fn s1196_r8_a_state_with_unsent_commits_is_refused_before_any_request() {
+    let f = fixture(&[("a.md", b"hello")]);
+    commit_rows(
+        &f.state,
+        &f.store.server_url(),
+        vec![entry(
+            &file_id(9),
+            "alpha/notes",
+            DOCS,
+            "late.md",
+            Some(b"x"),
+        )],
+    );
+    // The seeding replica's own requests are not keep's.
+    let before = f.store.grant_requests().len();
+    let (answer, output) = once(&f.state, &f.store, &f.token, &f.folder);
+    assert_eq!(output.status.code(), Some(2), "{answer}");
+    assert!(
+        answer["error"]
+            .as_str()
+            .is_some_and(|said| said.contains("unsent")),
+        "{answer}"
+    );
+    assert_eq!(
+        f.store.grant_requests().len(),
+        before,
+        "keep made a request: {:?}",
+        f.store.grant_requests()
+    );
+    assert_eq!(f.store.store_gets(), 0);
+    assert!(!f.folder.exists(), "a refused start wrote the folder");
+}
+
+/// 119.6 review R9: started while the server cannot be reached, keep
+/// fetches the selected file once it can, without a restart.
+#[test]
+fn s1196_r9_an_offline_start_fetches_once_the_server_answers() {
+    let body = pattern_bytes(1_200, 61);
+    let f = fixture(&[("late.md", &body)]);
+    f.store.set_reachable(false);
+    let mut child = Reaped(
+        keep_cmd(&f.state, &f.store, &f.token, &f.folder)
+            .args(["--interval-ms", "200"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn keep"),
+    );
+    let held = f.folder.join("Docs/late.md");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !f.folder.join(".keeper-sync").exists() {
+        assert!(Instant::now() < deadline, "keep never made a pass");
+        assert!(child.try_wait().expect("wait").is_none(), "keep exited");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(!held.exists());
+    f.store.set_reachable(true);
+    while !held.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "the file never arrived after the server answered"
+        );
+        assert!(child.try_wait().expect("wait").is_none(), "keep exited");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    child.kill().expect("stop keep");
+    let _ = child.wait();
+    assert_eq!(std::fs::read(&held).expect("held"), body);
 }

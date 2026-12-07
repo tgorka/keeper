@@ -1,37 +1,72 @@
 //! A server keeps a folder too (story 119.6): one drive's pins held as real
 //! files under a path, read-only, by the same engine the app uses.
 //!
-//! [`Files::keep`] is one pass: it binds the folder (adopting it when it was
-//! moved to another root, 119.5's relocation), sets the drive's pin rules
-//! and size floor, follows what moved or went elsewhere, checks every file it
-//! holds against its `materialized` row, and fetches what the rules select
-//! and is not here. It never queues, uploads or commits anything:
+//! [`Files::keep`] is one pass: it binds the folder the first time, adopts it
+//! when it was moved to another root (119.5's relocation) and otherwise
+//! refuses a folder whose identity is not proven — a mount gone, a directory
+//! replaced, a foreign marker — rather than bind it afresh (only `files
+//! folder` chooses a folder again). It sets the drive's pin rules and size
+//! floor, follows what moved or went elsewhere in that drive alone, checks
+//! every file it holds against its `materialized` row, and fetches what the
+//! rules select and is not here. It never queues, uploads or commits
+//! anything:
 //!
+//! - every held file is reached from the handle the folder's binding is
+//!   proven by, one folder at a time, never through a link;
 //! - a file it holds whose bytes are not the ones it put there is a **local
 //!   edit**: kept, named in one `anomaly:` line per pass, and when its path
 //!   changes upstream moved beside it under 119.3's conflict name, so both
 //!   versions are on disk;
-//! - a file is re-hashed only when its size differs from its row or its
-//!   change time is later than the row's `at_ms`, so a folder renamed to
-//!   another root is adopted with no fetch and no full read;
+//! - a file is read again unless its size, mtime and inode are the ones
+//!   recorded with its bytes **and** that record was taken at least
+//!   [`RACY_MS`] after the file last changed (a change inside the same
+//!   timestamp tick as keeper's own write could keep all three): so a folder
+//!   renamed to another root is adopted with no fetch and no full read, and
+//!   a freshly fetched file is read once more on the next pass;
+//! - a file no longer selected after an upstream change goes the way a
+//!   delete made elsewhere goes (119.3: moved aside and judged, never while a
+//!   program may hold it), and only once its record vouches for it;
 //! - a labelled entry (its `files_entry_sources` names a source, ruling 56)
 //!   is never pinned or fetched; each one the rules select is listed as left
-//!   out, in its own `anomaly:` line per pass;
+//!   out, in its own `anomaly:` line per pass; one already here leaves the
+//!   folder for keeper's own `.keeper-sync/left-out` (this user's only, never
+//!   walked or served), where the bytes keeper put there are removed and
+//!   anything else — a local edit — is kept;
 //! - the reserved device-log drive is never kept (ruling 58).
+//!
+//! What the record cannot see: a writer that puts back the very size, mtime
+//! and inode a file had (or a filesystem whose timestamps are coarser than
+//! [`RACY_MS`]) leaves a change unread until something else about the file
+//! moves; 119.3's write-back trusts the same identity.
 
 use std::collections::BTreeSet;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
 use keeper_files_api::local::{LocalRefusal, PinSource};
 use keeper_files_api::rows::Lifecycle;
 use keeper_folder::anomaly::Anomaly;
+use keeper_folder::platform::OpenFileState;
+use keeper_folder::stability::FileSample;
 use keeper_ports::{Unit, WindowBase};
 use serde::Serialize;
+use sha2::{Digest as _, Sha256};
 
 use crate::folder::DirHandle;
-use crate::local::{content_at, Row};
+use crate::local::{Row, Seen};
+use crate::writeback::{identity_of, TakeOut};
 use crate::{Files, FilesError, DRIVE_VARIABLE, SOURCES_VARIABLE};
+
+/// How long after a file last changed keeper's record of its bytes must be
+/// taken before its size, mtime and inode alone vouch for them: the
+/// coarsest timestamp a supported filesystem keeps (FAT's 2 s). A file
+/// recorded sooner is read again.
+pub const RACY_MS: i64 = 2_000;
+
+/// Keeper's own folder (inside `.keeper-sync`) labelled files leave the
+/// served folder for.
+const LEFT_OUT_DIR: &str = "left-out";
 
 /// What a server folder holds of one drive.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,39 +97,72 @@ pub struct KeepReport {
     pub local_edits: Vec<String>,
     /// Where a local edit was kept when its path changed upstream.
     pub conflict_copies: Vec<String>,
-    /// Held files read again because their size or change time moved.
+    /// Held files read again: their record did not vouch for their bytes.
     pub rehashed: Vec<String>,
     /// Held files let go: no longer selected after an upstream change, or
     /// labelled since they arrived.
     pub removed: Vec<String>,
+    /// Labelled since they arrived, moved out of the folder into keeper's
+    /// own `.keeper-sync/left-out` and kept there: a local edit, or a file a
+    /// program may still hold.
+    pub kept_aside: Vec<String>,
     pub refused: Vec<LocalRefusal>,
     pub failed: Vec<(String, String)>,
 }
 
-/// The change time of `meta`'s file in ms since the epoch.
-#[cfg(unix)]
-fn changed_ms(meta: &std::fs::Metadata) -> i64 {
-    use std::os::unix::fs::MetadataExt as _;
-    meta.ctime()
-        .saturating_mul(1000)
-        .saturating_add(meta.ctime_nsec() / 1_000_000)
-}
-
-#[cfg(not(unix))]
-fn changed_ms(meta: &std::fs::Metadata) -> i64 {
-    meta.modified()
-        .ok()
-        .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
-        .and_then(|elapsed| i64::try_from(elapsed.as_millis()).ok())
-        .unwrap_or(i64::MAX)
-}
-
 /// How a held file stands against its row.
 enum Held {
-    /// The bytes keeper put there.
-    Ours,
-    /// Changed or gone: a local edit.
+    /// The bytes keeper put there; `settled` when its record vouches for
+    /// them without a read (else they were read just now, too soon after
+    /// the file last changed for the record to vouch for them next time).
+    Ours { settled: bool },
+    /// Changed, or something other than a file is at its path.
     Edited,
+    /// Nothing is at its path.
+    Gone,
+}
+
+/// What became of a labelled file taken out of the folder.
+enum Aside {
+    /// It was the bytes keeper put there: removed.
+    Removed,
+    /// Kept in keeper's own folder; `edited` when it is not keeper's bytes.
+    Kept { edited: bool },
+    /// It could not be moved: it stays where it is.
+    Stayed,
+}
+
+/// The content id of what `file` holds, read in steps.
+fn digest(file: &mut std::fs::File) -> std::io::Result<String> {
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0_u8; 1 << 20];
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Ok(format!("sha256:{}", hex::encode(hasher.finalize())))
+}
+
+/// Whether a record taken at `at_ms` vouches for a file last changed at
+/// `mtime_ns`: taken at least [`RACY_MS`] later.
+fn settled(mtime_ns: i128, at_ms: i64) -> bool {
+    mtime_ns.div_euclid(1_000_000) < i128::from(at_ms) - i128::from(RACY_MS)
+}
+
+/// The folder holding `path` (drive-relative) below `root`, each folder
+/// opened through the one above it and never through a link, and the
+/// file's name; `None` when one of them is not a folder reached that way.
+fn reach(root: &DirHandle, path: &str) -> Option<(DirHandle, OsString)> {
+    let names: Vec<&str> = path.split('/').collect();
+    let (leaf, folders) = names.split_last()?;
+    let mut dir = root.try_clone().ok()?;
+    for name in folders {
+        dir = dir.child(OsStr::new(name)).ok()?;
+    }
+    Some((dir, OsString::from(leaf)))
 }
 
 impl Files {
@@ -127,24 +195,40 @@ impl Files {
             )));
         }
         let drive = self.drive_named(&rule.drive)?;
-        let bound_at = self.local.folder_binding(&drive)?.folder;
-        let relocated = match &bound_at {
-            Some(from) if from != &rule.folder => self.relocate_folder(&drive, &rule.folder)?,
-            _ => false,
+        let relocated = match self.local.folder_binding(&drive)?.folder {
+            None => {
+                self.set_folder(&drive, &rule.folder)?;
+                false
+            }
+            Some(from) if from == rule.folder => false,
+            Some(from) => {
+                if !self.relocate_folder(&drive, &rule.folder)? {
+                    return Err(FilesError::PathRefused(format!(
+                        "{} is not the folder {drive} is bound to ({}) moved there; \
+                         only `files folder` binds another",
+                        rule.folder.display(),
+                        from.display()
+                    )));
+                }
+                true
+            }
         };
-        if !relocated {
-            self.set_folder(&drive, &rule.folder)?;
-        }
+        // A bound folder is never bound afresh here: one whose identity is
+        // not proven now is refused, never refilled.
+        let generation = self.generation_of(&drive, &rule.folder)?.ok_or_else(|| {
+            FilesError::PathRefused(format!(
+                "{} is unavailable: it is not proven to be the folder {drive} is bound to \
+                 (a mount gone, a folder replaced); `files folder` binds it again",
+                rule.folder.display()
+            ))
+        })?;
         if self.local.pin_rules(&drive)? != rule.pins {
             self.set_pin_rules(&drive, &rule.pins)?;
         }
         if self.local.pin_floor(&drive)? != rule.below {
             self.set_pin_floor(&drive, rule.below)?;
         }
-        self.follow_remote()?;
-        let generation = self.generation_of(&drive, &rule.folder)?.ok_or_else(|| {
-            FilesError::PathRefused(format!("{} is unavailable", rule.folder.display()))
-        })?;
+        self.follow_drive(&drive)?;
         let mut report = KeepReport {
             drive: drive.clone(),
             folder: rule.folder.clone(),
@@ -155,14 +239,12 @@ impl Files {
             conflict_copies: Vec::new(),
             rehashed: Vec::new(),
             removed: Vec::new(),
+            kept_aside: Vec::new(),
             refused: Vec::new(),
             failed: Vec::new(),
         };
         self.check_held(&drive, &rule.folder, &generation, &mut report)?;
-        for pinned in self.sync_pins(&mut |_| {})? {
-            if pinned.entry.entry.drive != drive {
-                continue;
-            }
+        for pinned in self.sync_pins_in(Some(&drive), &mut |_| {})? {
             report.arrived.extend(pinned.arrived);
             report.left_out.extend(pinned.left_out);
             report.failed.extend(pinned.failed);
@@ -187,6 +269,12 @@ impl Files {
         generation: &str,
         report: &mut KeepReport,
     ) -> Result<(), FilesError> {
+        let Ok(bound) = self.bound_folder(drive, folder)? else {
+            return Ok(());
+        };
+        if bound.generation != generation {
+            return Ok(());
+        }
         let labelled = self.labelled_entries()?;
         let rules = self.pin_rule_set(drive)?;
         let pins = self.local.pins(drive)?;
@@ -206,36 +294,69 @@ impl Files {
                 },
                 _ => continue,
             };
-            let Ok(dest) = keeper_paths::lexical_join(folder, &path) else {
+            // Never through a link: what is not reached this way is not
+            // this folder's, and nothing is done to it.
+            let Some((dir, leaf)) = reach(&bound.dir, &path) else {
                 continue;
             };
             let upstream_moved =
                 live.is_some_and(|entry| entry.content_id.as_deref() != Some(&row.content_id));
-            match self.held(&row, &path, &dest, generation, report)? {
-                Held::Edited => {
-                    let gone = std::fs::symlink_metadata(&dest).is_err();
-                    if gone && upstream_moved {
-                        // Nothing of the edit is left to keep: the upstream
-                        // version arrives at the path.
+            let held = self.held(&row, &path, &dir, &leaf, generation, report)?;
+            if labelled.contains(&row.entry_id) {
+                if matches!(held, Held::Gone) {
+                    continue;
+                }
+                self.decided();
+                match self.leave_out(&bound.dir, &dir, &leaf, &row, generation)? {
+                    Aside::Removed => report.removed.push(path),
+                    Aside::Kept { edited } => {
+                        if edited {
+                            report.local_edits.push(path.clone());
+                        }
+                        report.kept_aside.push(path);
+                    }
+                    Aside::Stayed => {
+                        report.failed.push((
+                            path,
+                            "a labelled file could not be taken out of the folder".to_owned(),
+                        ));
                         continue;
                     }
+                }
+                self.local.delete_row(&row.entry_id)?;
+                self.local.forget_seen(&row.entry_id)?;
+                continue;
+            }
+            match held {
+                Held::Gone => {
+                    // Nothing of an edit is left to keep: when the path
+                    // changed upstream, that version arrives at it.
+                    if !upstream_moved {
+                        report.local_edits.push(path);
+                    }
+                }
+                Held::Edited => {
                     report.local_edits.push(path.clone());
-                    if upstream_moved && !gone {
-                        if let Some(copy) = self.set_aside(&dest, &path)? {
+                    if upstream_moved {
+                        if let Some(copy) = self.set_aside(&dir, &leaf, &path)? {
                             report.conflict_copies.push(copy);
                             self.local.delete_row(&row.entry_id)?;
                             self.local.forget_seen(&row.entry_id)?;
                         }
                     }
                 }
-                Held::Ours => {
+                Held::Ours { settled } => {
                     let Some(entry) = live else { continue };
                     let selected = pins.contains(&entry.id)
                         || rules.source_of(&path, entry.size) == PinSource::Rule;
-                    if labelled.contains(&entry.id) || (upstream_moved && !selected) {
-                        std::fs::remove_file(&dest).map_err(|e| FilesError::storage("keep", &e))?;
-                        self.local.delete_row(&row.entry_id)?;
-                        self.local.forget_seen(&row.entry_id)?;
+                    if !upstream_moved || selected || !settled {
+                        continue;
+                    }
+                    let Some(seen) = self.local.seen(&row.entry_id)? else {
+                        continue;
+                    };
+                    self.decided();
+                    if self.take_out(folder, generation, &seen)? == TakeOut::Removed {
                         report.removed.push(path);
                     }
                 }
@@ -244,50 +365,158 @@ impl Files {
         Ok(())
     }
 
-    /// Whether the file at `dest` still holds `row`'s bytes: read again only
-    /// when its size differs or it changed after the row was written.
+    /// A test's hook between a pass's decision to take a file out and the
+    /// taking.
+    fn decided(&self) {
+        #[cfg(test)]
+        if let Some(hook) = &self.seam.keep_decided {
+            hook(self);
+        }
+    }
+
+    /// Whether `leaf` in `dir` (drive path `path`) still holds `row`'s
+    /// bytes: read again unless its record vouches for them (see the
+    /// module). Bytes read and found to be `row`'s are recorded again, at
+    /// the time the read began, while the folder is still the one bound at
+    /// `generation`.
     fn held(
         &self,
         row: &Row,
         path: &str,
-        dest: &Path,
+        dir: &DirHandle,
+        leaf: &OsStr,
         generation: &str,
         report: &mut KeepReport,
     ) -> Result<Held, FilesError> {
-        let Ok(meta) = std::fs::symlink_metadata(dest) else {
-            return Ok(Held::Edited);
+        let sample = match dir.file(leaf) {
+            Ok(Some((_, sample))) => sample,
+            Ok(None) => return Ok(Held::Edited),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Held::Gone),
+            Err(_) => return Ok(Held::Edited),
         };
-        if !meta.is_file() {
-            return Ok(Held::Edited);
-        }
-        if Some(meta.len()) == row.size_bytes && changed_ms(&meta) <= row.at_ms {
-            return Ok(Held::Ours);
+        let seen = self.local.seen(&row.entry_id)?;
+        if Some(sample.size) == row.size_bytes
+            && seen
+                .as_ref()
+                .is_some_and(|seen| identity_of(seen, &sample) && settled(seen.mtime_ns, row.at_ms))
+        {
+            return Ok(Held::Ours { settled: true });
         }
         report.rehashed.push(path.to_owned());
-        if content_at(dest)?.as_deref() != Some(row.content_id.as_str()) {
+        let verified_at = self.now();
+        let Ok(mut file) = dir.open_file(leaf) else {
+            return Ok(Held::Edited);
+        };
+        let before = file
+            .metadata()
+            .map(|meta| FileSample::from_metadata(&meta))
+            .map_err(|error| FilesError::storage("keep", &error))?;
+        let read = digest(&mut file).map_err(|error| FilesError::storage("keep", &error))?;
+        let after = match dir.file(leaf) {
+            Ok(Some((_, after))) => after,
+            _ => return Ok(Held::Edited),
+        };
+        let unchanged = before.size == after.size
+            && before.mtime_ns == after.mtime_ns
+            && before.inode == after.inode;
+        if read != row.content_id || !unchanged {
             return Ok(Held::Edited);
         }
-        // The same bytes (touched, not changed): trusted again from now on,
-        // while the folder is still the one bound at `generation`.
         self.local.upsert_in(
             &Row {
-                at_ms: self.now(),
+                at_ms: verified_at,
                 ..row.clone()
             },
             generation,
         )?;
-        Ok(Held::Ours)
+        self.local.set_seen(
+            &Seen {
+                entry_id: row.entry_id.clone(),
+                drive: row.drive.clone(),
+                path: path.to_owned(),
+                content_id: row.content_id.clone(),
+                size: after.size,
+                mtime_ns: after.mtime_ns,
+                inode: after.inode,
+            },
+            generation,
+        )?;
+        Ok(Held::Ours {
+            settled: settled(after.mtime_ns, verified_at),
+        })
     }
 
-    /// Move the local edit at `dest` (drive path `path`) beside itself under
-    /// 119.3's conflict name; the copy's drive path, `None` when no free
-    /// name could be taken now (the edit stays, and the next pass tries).
-    fn set_aside(&self, dest: &Path, path: &str) -> Result<Option<String>, FilesError> {
-        let (Some(parent), Some(leaf)) = (dest.parent(), dest.file_name().and_then(OsStr::to_str))
-        else {
+    /// Take the labelled file `leaf` (in `dir`, below the bound folder
+    /// `root`) out of the served folder: one rename moves it into keeper's
+    /// own `.keeper-sync/left-out`, and it is judged there. Exactly the bytes
+    /// keeper put there (the identity recorded with them, their digest, no
+    /// program holding them) are removed; anything else — a local edit, a
+    /// save that landed meanwhile — is kept, never destroyed.
+    fn leave_out(
+        &self,
+        root: &DirHandle,
+        dir: &DirHandle,
+        leaf: &OsStr,
+        row: &Row,
+        generation: &str,
+    ) -> Result<Aside, FilesError> {
+        let Ok(sync) = root.child(OsStr::new(keeper_folder::volume::MARKER_DIR)) else {
+            return Ok(Aside::Stayed);
+        };
+        let Ok(left) = sync.child_or_make(OsStr::new(LEFT_OUT_DIR)) else {
+            return Ok(Aside::Stayed);
+        };
+        if self.local.folder_generation(&row.drive)?.as_deref() != Some(generation) {
+            return Ok(Aside::Stayed);
+        }
+        let name = format!("{}.{}", ulid::Ulid::new(), leaf.to_string_lossy());
+        let name = OsStr::new(&name);
+        let moved = match dir.rename_no_clobber(leaf, &left, name) {
+            // The name is keeper's own and new: nothing is there to keep.
+            Err(error)
+                if crate::folder::no_clobber_unsupported(&error)
+                    && error.kind() != std::io::ErrorKind::CrossesDevices =>
+            {
+                dir.rename_over(leaf, &left, name)
+            }
+            moved => moved,
+        };
+        if moved.is_err() {
+            return Ok(Aside::Stayed);
+        }
+        let seen = self.local.seen(&row.entry_id)?;
+        let ours = match (left.file(name), seen) {
+            (Ok(Some((_, sample))), Some(seen)) if identity_of(&seen, &sample) => left
+                .open_file(name)
+                .and_then(|mut file| digest(&mut file))
+                .is_ok_and(|read| read == row.content_id),
+            _ => false,
+        };
+        if ours
+            && matches!(
+                (self.probes.open)(&left.path().join(name)),
+                OpenFileState::Closed
+            )
+            && left.remove_file(name).is_ok()
+        {
+            return Ok(Aside::Removed);
+        }
+        Ok(Aside::Kept { edited: !ours })
+    }
+
+    /// Move the local edit `leaf` in `dir` (drive path `path`) beside itself
+    /// under 119.3's conflict name; the copy's drive path, `None` when no
+    /// free name could be taken now (the edit stays, and the next pass
+    /// tries).
+    fn set_aside(
+        &self,
+        dir: &DirHandle,
+        leaf: &OsStr,
+        path: &str,
+    ) -> Result<Option<String>, FilesError> {
+        let Some(leaf) = leaf.to_str() else {
             return Ok(None);
         };
-        let dir = DirHandle::open(parent).map_err(|e| FilesError::storage("keep", &e))?;
         let stamp = keeper_paths::conflict_stamp(self.now());
         let mut taken: Vec<String> = dir
             .items()
@@ -307,7 +536,7 @@ impl Files {
             ) else {
                 return Ok(None);
             };
-            match dir.rename_if_absent(OsStr::new(leaf), &dir, OsStr::new(&name)) {
+            match dir.rename_if_absent(OsStr::new(leaf), dir, OsStr::new(&name)) {
                 Ok(()) => {
                     let copy = match path.rsplit_once('/') {
                         Some((folder, _)) => format!("{folder}/{name}"),
@@ -349,7 +578,7 @@ impl Files {
                     report.local_edits.join(",")
                 ),
                 expected: "count=0: nothing writes into a server folder",
-                consequence: "never uploaded; kept beside the upstream version when the path changes upstream",
+                consequence: "never uploaded; kept beside the upstream version when the path changes upstream, and in .keeper-sync/left-out when the entry is labelled",
             }
             .report(&report.drive);
         }

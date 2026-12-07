@@ -306,6 +306,31 @@ impl DirHandle {
         Ok(item.sample.map(|sample| (item.dev, sample)))
     }
 
+    /// The file `name` in this directory, opened to read, never through a
+    /// symlink and never waiting on a pipe.
+    pub(crate) fn open_file(&self, name: &OsStr) -> io::Result<std::fs::File> {
+        use rustix::fs::{openat, Mode, OFlags};
+        let fd = openat(
+            &self.fd,
+            name,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        Ok(std::fs::File::from(fd))
+    }
+
+    /// The directory `name` inside this one, made (readable by this user
+    /// only) when it is not there; never through a symlink.
+    pub(crate) fn child_or_make(&self, name: &OsStr) -> io::Result<Self> {
+        use rustix::fs::{mkdirat, Mode};
+        match mkdirat(&self.fd, name, Mode::RWXU) {
+            Ok(()) => {}
+            Err(error) if error == rustix::io::Errno::EXIST => {}
+            Err(error) => return Err(error.into()),
+        }
+        self.child(name)
+    }
+
     /// Whether this user is refused listing the directory `name` here
     /// (read and search, by the effective ids): the system's own folders
     /// at a volume's root are. Any other failure is not a refusal.
@@ -650,6 +675,26 @@ impl DirHandle {
         Ok(meta
             .is_file()
             .then(|| (0, FileSample::from_metadata(&meta))))
+    }
+
+    /// The file `name` in this directory, opened to read, never through a
+    /// symlink.
+    pub(crate) fn open_file(&self, name: &OsStr) -> io::Result<std::fs::File> {
+        let path = self.path.join(name);
+        if !std::fs::symlink_metadata(&path)?.is_file() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a file"));
+        }
+        std::fs::File::open(path)
+    }
+
+    /// The directory `name` inside this one, made when it is not there.
+    pub(crate) fn child_or_make(&self, name: &OsStr) -> io::Result<Self> {
+        match std::fs::create_dir(self.path.join(name)) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+        self.child(name)
     }
 
     /// Whether this user is refused listing the directory `name` here.

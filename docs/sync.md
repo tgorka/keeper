@@ -3751,19 +3751,32 @@ keeper-cli files --state <dir> --url <hq> --database <domain> --actor <id> --cli
   matches; nothing else has a file in the folder (decision 1: a virtual file has no file at its path). Never the
   reserved device-log drive (`.keeper-logs`, refused as `--drive`), and never an entry whose `files_entry_sources`
   names a source (ruling 56): each one the rules select is listed in `left_out` and in one `anomaly:` line per pass.
-  A labelled entry the server refuses a grant for (`files.labelled`) is reported the same way.
-- **It never uploads.** No put is queued and nothing is committed. A held file whose bytes are not the ones keeper
-  put there is a local edit: kept, listed in `local_edits` and one `anomaly:` line per pass; when its path changes
-  upstream it is moved beside it under the conflict name (`conflict_copies`) and the upstream version arrives.
-- **The token** comes only from `--token-file`; a file its group or others may read is refused at start (exit 2).
-  Neither argv nor any output carries it.
+  A labelled entry the server refuses a grant for (`files.labelled`) is reported the same way. A held file whose
+  entry is labelled since it arrived leaves the folder for keeper's own `.keeper-sync/left-out` (mode 0700, never
+  walked): keeper's bytes are removed there, a local edit is kept there (`kept_aside`, `local_edits`).
+- **It never uploads.** No put is queued and nothing is committed; a `--state` whose replica holds unsent commits is
+  refused before any request (exit 2). A pass touches only `--drive`, never another drive the state binds. A held
+  file whose bytes are not the ones keeper put there is a local edit: kept, listed in `local_edits` and one
+  `anomaly:` line per pass; when its path changes upstream it is moved beside it under the conflict name
+  (`conflict_copies`) and the upstream version arrives. Every held file is reached from the handle the folder's
+  binding is proven by, never through a link; a file no longer selected goes the way a delete made elsewhere goes
+  (119.3: moved aside and judged, never while a program may hold it).
+- **The token** comes only from `--token-file`, opened once and never through a link; a file its group or others may
+  read is refused at start (exit 2). Neither argv nor any output carries it.
 - **Restarts and moves.** A killed pass resumes a cut fetch from its bytes on disk and never fetches a completed file
   again. Stopped, the folder renamed on the same filesystem, and started with `--folder` at the new root, it adopts
-  the folder (119.5's relocation) and fetches nothing; a held file is re-hashed only when its size differs from its
-  `materialized` row or its change time is later than the row's `at_ms`.
+  the folder (119.5's relocation) and fetches nothing. A bound folder whose identity is not proven (a mount gone, a
+  folder replaced, a copied marker) is refused, never bound afresh: only `files folder` binds another. A held file is
+  read again unless its size, mtime and inode are the ones recorded with its bytes and that record was taken at least
+  2 s after the file last changed (a change in the same timestamp tick as keeper's own write could keep all three);
+  so a freshly fetched file is read once more by a later pass. A writer that restores a file's size, mtime and inode
+  is not seen, as in 119.3's write-back.
 - **One pass per change.** Each pass prints one answer (one JSON line under `--json`); the next runs when the
-  replica's rows change or `--interval-ms` passes. `--once` runs one pass: exit 0, or 1 when a fetch failed.
+  replica's rows change or `--interval-ms` passes. `--once` runs one pass: exit 0, or 1 when a fetch failed. Started
+  while the server cannot be reached, each pass asks for the store again until it answers.
 - **A dev container's fetch.** `keeper-cli files get --drive <drive> <path>` prints the cached file's path alone;
   `--token-file` reads the container's own identity from its secret file, and `--cache-bytes` states the cache's
-  ceiling: before a fetch the least recently used bodies go, and a body that cannot fit is refused with the space
-  sentence. A labelled entry answers `left_out` (exit 2).
+  ceiling: once the server grants the fetch, the least recently used bodies go — never one a program may hold or
+  one whose entry is pinned — and a body that cannot fit is refused with the space sentence. A labelled entry
+  answers `left_out` (exit 2), cached or empty bodies included: `get` asks the server's grant (no byte read) before
+  it hands out a cached body, and only a server that cannot be reached leaves the cache to answer.

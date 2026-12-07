@@ -863,6 +863,38 @@ impl FilesServer {
             .expect("move_entry refused");
     }
 
+    /// Replaces file `id`'s bytes with `content_id` (`size` bytes) at its
+    /// current revision as `actor` (Editor role), marking the object present.
+    pub fn replace_file(&self, actor: &str, id: &str, content_id: &str, size: u64) {
+        self.add_object(content_id);
+        let expected_revision = self
+            .entry(id)
+            .expect("replace_file: entry not found")
+            .revision;
+        let request_id = self.next_id();
+        let params = json!({
+            "version": 1,
+            "request_id": request_id,
+            "context_id": null,
+            "payload": {
+                "operation": {
+                    "op": "replace",
+                    "id": id,
+                    "expected_revision": expected_revision,
+                    "content_id": content_id,
+                    "size": size,
+                }
+            }
+        });
+        let caller = Caller::Person {
+            actor_id: actor.to_owned(),
+            role: Role::Editor,
+            domain_person: false,
+        };
+        self.apply(&caller, "seed", "files.put", params)
+            .expect("replace_file refused");
+    }
+
     /// Returns the entry with `id`, if present.
     #[must_use]
     pub fn entry(&self, id: &str) -> Option<Entry> {

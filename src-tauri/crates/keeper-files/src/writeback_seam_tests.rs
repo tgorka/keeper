@@ -928,3 +928,130 @@ fn a_local_deletes_note_and_its_removal_reach_the_disk_through_their_folder() {
     );
     assert_eq!(set_aside(folder.path()), 0);
 }
+
+/// A server folder (119.6) over `folder` keeping every file below 10 bytes,
+/// with `a.txt` held there and then grown past the floor upstream: the next
+/// pass decides to let it go.
+fn kept_then_unselected(world: &World, dev: &Device, folder: &Path) -> crate::KeepRule {
+    let id = world.file("a.txt", b"alpha");
+    dev._replica.pull();
+    let rule = crate::KeepRule {
+        drive: DRIVE.to_owned(),
+        folder: folder.to_path_buf(),
+        below: Some(10),
+        pins: Vec::new(),
+    };
+    let first = dev.files.keep(&rule).expect("first pass");
+    assert_eq!(first.arrived, vec!["a.txt".to_owned()]);
+    let big = b"grown past the floor upstream";
+    let cid = world.store.seed(big);
+    world
+        .server
+        .replace_file("owner", &id, &cid, u64::try_from(big.len()).expect("size"));
+    dev._replica.pull();
+    rule
+}
+
+/// 119.6 review R1: a save that lands after a server folder's pass decided
+/// to let a file go is never what goes.
+#[test]
+fn s1196_r1_a_save_after_keeps_decision_is_kept() {
+    let world = World::new();
+    let folder = TempDir::new().expect("folder");
+    let mut dev = device(&world, folder.path());
+    let rule = kept_then_unselected(&world, &dev, folder.path());
+    let path = folder.path().join("a.txt");
+    let saved = path.clone();
+    dev.files.seam.keep_decided = Some(once(move |_| {
+        fs::write(&saved, b"ALPHA").expect("save");
+    }));
+    let report = dev.files.keep(&rule).expect("pass");
+    assert!(report.removed.is_empty(), "{report:?}");
+    assert_eq!(fs::read(&path).expect("the save was removed"), b"ALPHA");
+}
+
+/// 119.6 review R1: a folder chosen again after a server folder's pass
+/// decided to let a file go loses nothing.
+#[test]
+fn s1196_r1_a_folder_chosen_again_after_keeps_decision_loses_nothing() {
+    let world = World::new();
+    let base = TempDir::new().expect("base");
+    let folder = base.path().join("Drive");
+    let mut dev = device(&world, &folder);
+    let rule = kept_then_unselected(&world, &dev, &folder);
+    let elsewhere = base.path().join("Elsewhere");
+    dev.files.seam.keep_decided = Some(once(move |files| {
+        files.set_folder(DRIVE, &elsewhere).expect("chosen again");
+    }));
+    let report = dev.files.keep(&rule).expect("pass");
+    assert!(report.removed.is_empty(), "{report:?}");
+    assert_eq!(fs::read(folder.join("a.txt")).expect("removed"), b"alpha");
+}
+
+/// 119.6 review R6: a same-size save landing right after a fetched file is
+/// published — before its row and record are written, inside the same
+/// timestamp tick as keeper's own write — is read again by the next pass and
+/// named a local edit, never trusted as keeper's bytes. Also the same-size
+/// save whose mtime is put back to the recorded one.
+#[test]
+fn s1196_r6_a_same_size_save_at_publication_is_read_and_named() {
+    let world = World::new();
+    let folder = TempDir::new().expect("folder");
+    let replica = FilesReplica::new(Arc::clone(&world.server), "ana", "ana.1", Role::Editor);
+    for unit in crate::units(DOMAIN, "ana", "ana.1") {
+        replica.subscribe(unit).expect("subscribe");
+    }
+    let state = TempDir::new().expect("state");
+    // The real clock: the record is judged against the file's own times.
+    let mut files = Files::new(
+        "http://stand-in",
+        replica.source(DOMAIN),
+        Some(transfer(&world, state.path())),
+        &Layout::under(state.path()),
+    )
+    .expect("files")
+    .with_probes(Probes {
+        space: Arc::new(|_| Ok(u64::MAX)),
+        open: Arc::new(|_: &Path| OpenFileState::Closed),
+        ..Probes::default()
+    });
+    world.file("a.txt", b"alpha");
+    world.file("b.txt", b"bravo");
+    replica.pull();
+    files.subscribe_drives().expect("drives");
+    replica.pull();
+    let rule = crate::KeepRule {
+        drive: DRIVE.to_owned(),
+        folder: folder.path().to_path_buf(),
+        below: Some(10),
+        pins: Vec::new(),
+    };
+    let a = folder.path().join("a.txt");
+    let saved = a.clone();
+    files.seam.published = Some(once(move |_| {
+        fs::write(&saved, b"ALPHA").expect("save at publication");
+    }));
+    let first = files.keep(&rule).expect("first pass");
+    assert_eq!(first.arrived.len(), 2, "{first:?}");
+    files.seam.published = None;
+
+    // b.txt: rewritten at the same size, its mtime put back.
+    let b = folder.path().join("b.txt");
+    let mtime = fs::metadata(&b).expect("b").modified().expect("mtime");
+    fs::write(&b, b"BRAVO").expect("save b");
+    fs::File::options()
+        .write(true)
+        .open(&b)
+        .expect("open b")
+        .set_modified(mtime)
+        .expect("put the mtime back");
+
+    let next = files.keep(&rule).expect("next pass");
+    assert_eq!(
+        next.local_edits,
+        vec!["a.txt".to_owned(), "b.txt".to_owned()],
+        "{next:?}"
+    );
+    assert_eq!(fs::read(&a).expect("a"), b"ALPHA");
+    assert_eq!(fs::read(&b).expect("b"), b"BRAVO");
+}

@@ -473,8 +473,21 @@ fn rebase(rel: &str, from: &str, to: &str) -> String {
     format!("{to}{}", rel.get(from.len()..).unwrap_or_default())
 }
 
-fn identity_of(seen: &Seen, sample: &FileSample) -> bool {
+pub(crate) fn identity_of(seen: &Seen, sample: &FileSample) -> bool {
     seen.size == sample.size && seen.mtime_ns == sample.mtime_ns && seen.inode == sample.inode
+}
+
+/// What became of a file a delete took out of its folder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TakeOut {
+    /// Removed: it was exactly the file seen.
+    Removed,
+    /// Left in place: changed, unreachable without a link, open, or the
+    /// folder chosen again.
+    Stayed,
+    /// Left in place only because keeper cannot tell whether a program has
+    /// it open.
+    Unknown,
 }
 
 /// A drive's live tree from the replica.
@@ -1266,6 +1279,12 @@ pub(crate) struct Seam {
     pub(crate) listed: std::sync::atomic::AtomicUsize,
     /// How many drives' skipped folders the passes read.
     pub(crate) reads: std::sync::atomic::AtomicUsize,
+    /// Runs after a server folder's pass decided to take a file out, before
+    /// it is taken (119.6).
+    pub(crate) keep_decided: Option<Hook>,
+    /// Runs right after a fetched file is published at its path, before its
+    /// row and record are written (119.6).
+    pub(crate) published: Option<Hook>,
 }
 
 #[cfg(test)]
@@ -1651,7 +1670,7 @@ impl Files {
         if self.transfer.is_some() {
             self.flush()?;
         }
-        let held = self.follow()?;
+        let held = self.follow(None)?;
         let now = self.now();
         let waiting = self.waiting_places()?;
         let mut scans: Vec<Scan> = Vec::new();
@@ -1804,13 +1823,19 @@ impl Files {
     /// file is as it was seen, and no put of it waits (AD-43's `TakeRemote`,
     /// 119.3). A file changed here stays: a change beats a delete.
     pub fn follow_remote(&self) -> Result<(), FilesError> {
-        self.follow().map(|_| ())
+        self.follow(None).map(|_| ())
     }
 
-    /// [`Self::follow_remote`]; the drive and path of each file deleted
-    /// elsewhere that stays only because keeper cannot tell whether a
-    /// program has it open.
-    fn follow(&self) -> Result<Vec<(String, String)>, FilesError> {
+    /// [`Self::follow_remote`] for `drive` alone: no other drive's binding,
+    /// file or record is touched (119.6's server folder holds one drive).
+    pub(crate) fn follow_drive(&self, drive: &str) -> Result<(), FilesError> {
+        self.follow(Some(drive)).map(|_| ())
+    }
+
+    /// [`Self::follow_remote`] (of `only` when it names a drive); the drive
+    /// and path of each file deleted elsewhere that stays only because
+    /// keeper cannot tell whether a program has it open.
+    fn follow(&self, only: Option<&str>) -> Result<Vec<(String, String)>, FilesError> {
         let _follow_guard = self
             .locks
             .follow
@@ -1821,7 +1846,7 @@ impl Files {
             let Some(folder) = row.folder.as_deref() else {
                 continue;
             };
-            if row.drive == DOMAIN_WIDE {
+            if row.drive == DOMAIN_WIDE || only.is_some_and(|only| only != row.drive) {
                 continue;
             }
             let Some(generation) = self.generation_of(&row.drive, folder)? else {
@@ -1868,7 +1893,9 @@ impl Files {
                             }
                         }
                         if let Some(rules) = rules.as_mut() {
-                            if self.take_remote_delete(folder, &generation, &seen, rules)? {
+                            if self.take_remote_delete(folder, &generation, &seen, rules)?
+                                == TakeOut::Unknown
+                            {
                                 held.push((seen.drive.clone(), seen.path.clone()));
                             }
                             self.tap(&seen.drive, &seen.path);
@@ -1955,6 +1982,33 @@ impl Files {
         Ok(held)
     }
 
+    /// Take the file `seen` names out of `folder` (bound at `generation`)
+    /// exactly as a delete made elsewhere takes it (119.3): through the
+    /// handle the binding is proven by, never through a link, moved aside
+    /// and judged, never while a program may hold it. 119.6's server folder
+    /// lets go of a file it no longer selects this way.
+    pub(crate) fn take_out(
+        &self,
+        folder: &Path,
+        generation: &str,
+        seen: &Seen,
+    ) -> Result<TakeOut, FilesError> {
+        let excludes =
+            ExcludeSet::new(&[]).map_err(|error| FilesError::Storage(error.to_string()))?;
+        let tree = match self.tree(&seen.drive) {
+            Ok(tree) => tree,
+            Err(FilesError::NotFound(_)) => return Ok(TakeOut::Stayed),
+            Err(error) => return Err(error),
+        };
+        let mut rules = Rules {
+            excludes,
+            tree,
+            listings: HashMap::new(),
+            listed: 0,
+        };
+        self.take_remote_delete(folder, generation, seen, &mut rules)
+    }
+
     /// The file `seen` names goes from `folder` (still bound at
     /// `generation`) when it is still exactly as it was seen; its records
     /// go with it, so write-back reads the absence as nothing, and so do the
@@ -1963,37 +2017,38 @@ impl Files {
     /// through, one folder at a time, never through a link, and never into
     /// a place the walk leaves alone (keeper's own folder, an excluded or
     /// refused name, a spelling that collides) — what a walk does not judge
-    /// is never deleted, and nothing outside the folder is. `true` when it
-    /// stays only because keeper cannot tell whether a program has it open.
+    /// is never deleted, and nothing outside the folder is.
+    /// [`TakeOut::Unknown`] when it stays only because keeper cannot tell
+    /// whether a program has it open.
     fn take_remote_delete(
         &self,
         folder: &Path,
         generation: &str,
         seen: &Seen,
         rules: &mut Rules,
-    ) -> Result<bool, FilesError> {
+    ) -> Result<TakeOut, FilesError> {
         if self
             .local
             .row(&seen.entry_id)?
             .is_some_and(|row| row.fetch_tmp.is_some())
         {
-            return Ok(false);
+            return Ok(TakeOut::Stayed);
         }
         let Ok(bound) = self.bound_folder(&seen.drive, folder)? else {
-            return Ok(false);
+            return Ok(TakeOut::Stayed);
         };
         if bound.generation != generation {
-            return Ok(false);
+            return Ok(TakeOut::Stayed);
         }
         let names: Vec<&str> = seen.path.split('/').collect();
         let Some((leaf, folders)) = names.split_last() else {
-            return Ok(false);
+            return Ok(TakeOut::Stayed);
         };
         let Ok(sync) = bound
             .dir
             .child(OsStr::new(keeper_folder::volume::MARKER_DIR))
         else {
-            return Ok(false);
+            return Ok(TakeOut::Stayed);
         };
         // Each folder down to the file, opened through the one above it;
         // past the handle budget the shallowest are closed (they serve only
@@ -2003,13 +2058,13 @@ impl Files {
         for name in folders {
             let child = {
                 let Some(Some(dir)) = chain.last() else {
-                    return Ok(false);
+                    return Ok(TakeOut::Stayed);
                 };
                 if !rules.takes(dir, &prefix, name, ItemKind::Dir) {
-                    return Ok(false);
+                    return Ok(TakeOut::Stayed);
                 }
                 let Ok(child) = dir.child(OsStr::new(name)) else {
-                    return Ok(false);
+                    return Ok(TakeOut::Stayed);
                 };
                 child
             };
@@ -2022,14 +2077,14 @@ impl Files {
             prefix = join(&prefix, name);
         }
         let Some(Some(dir)) = chain.last() else {
-            return Ok(false);
+            return Ok(TakeOut::Stayed);
         };
         if !rules.takes(dir, &prefix, leaf, ItemKind::File) {
-            return Ok(false);
+            return Ok(TakeOut::Stayed);
         }
         let leaf = OsStr::new(leaf);
         if !matches!(dir.file(leaf), Ok(Some((_, sample))) if identity_of(seen, &sample)) {
-            return Ok(false);
+            return Ok(TakeOut::Stayed);
         }
         // A file some program holds open is in use: it stays until a later
         // round finds it closed, as a release would leave it. Where that
@@ -2037,19 +2092,19 @@ impl Files {
         // touched: the answer can take long, and a save may land meanwhile.
         match (self.probes.open)(&dir.path().join(leaf)) {
             OpenFileState::Closed => {}
-            OpenFileState::Open => return Ok(false),
-            OpenFileState::Unknown => return Ok(true),
+            OpenFileState::Open => return Ok(TakeOut::Stayed),
+            OpenFileState::Unknown => return Ok(TakeOut::Unknown),
         }
         if self.local.folder_generation(&seen.drive)?.as_deref() != Some(generation) {
-            return Ok(false);
+            return Ok(TakeOut::Stayed);
         }
         if !self.remove_as_seen(dir, leaf, &sync, seen, generation) {
-            return Ok(false);
+            return Ok(TakeOut::Stayed);
         }
         self.local.forget_seen(&seen.entry_id)?;
         self.local.delete_row(&seen.entry_id)?;
         prune_emptied(&chain, folders, &rules.tree);
-        Ok(false)
+        Ok(TakeOut::Removed)
     }
 
     /// Remove `leaf` from `dir` only while it is the file `seen` names. It

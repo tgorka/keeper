@@ -102,10 +102,11 @@ impl Cache {
     }
 
     /// Make room for `needed` more bytes of `content_id` under `ceiling`
-    /// (119.6): the bodies used least recently go first, never one a process
-    /// holds open (`in_use`) and never `content_id`'s own partial download.
-    /// The bytes the cache holds afterwards, `Err` when they and `needed`
-    /// still pass the ceiling (nothing more could go).
+    /// (119.6): the bodies used least recently go first, never one `in_use`
+    /// answers for (held open, unknown, or pinned: asked again right before
+    /// each removal) and never `content_id`'s own partial download. The
+    /// bytes the cache holds afterwards, `Err` when they and `needed` still
+    /// pass the ceiling (nothing more could go).
     pub(crate) fn make_room(
         &self,
         content_id: &str,
@@ -156,6 +157,10 @@ impl Cache {
             return Ok(Err(held));
         }
         for (path, len) in going {
+            if in_use(&path) {
+                // Opened or pinned since it was weighed: it stays.
+                continue;
+            }
             match std::fs::remove_file(&path) {
                 Ok(()) => held = held.saturating_sub(len),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
