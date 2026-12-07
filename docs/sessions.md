@@ -23,6 +23,13 @@ history because the folder is a git repository, and every visible fact — statu
 freshness, tags, lineage — is derivable from the files alone. Anything a Finder edit
 could desync, keeper does not store.
 
+> **On tgdrive and neuradrive (D-<n>, story 120.4)** the folder is a `keeper-files` drive, not a git
+> repository: a change keeper makes there is sent by the drive's write-back (`docs/notes.md`, *A vault
+> on a `keeper-files` drive*), its history is the manifest's events (`files.history`), and the git
+> repository is frozen as the history before the cutover. The sentences below that speak of a git
+> tree, a commit, a commit's provenance or commit time describe folders still synced through git
+> (`docs/sync.md`), until story 121.4.
+
 ## On disk
 
 ```text
