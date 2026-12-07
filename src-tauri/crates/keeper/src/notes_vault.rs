@@ -2839,9 +2839,10 @@ pub fn siblings(vault: &Vault, rel_dir: &str) -> Vec<String> {
 }
 
 /// The names in the vault-relative folder `rel_dir`, read from the folder as
-/// it is opened from the vault's root without following a link
-/// (keeper-core-adapter's `vault_fs`): a folder that is not there yet has
-/// none; one behind a link, or one keeper cannot read, is an error.
+/// it is opened from the vault's root descriptor, a link followed only inside
+/// the vault (keeper-core-adapter's `vault_fs`): a folder that is not there
+/// yet has none; one behind a link keeper does not follow, or one keeper
+/// cannot read, is an error.
 pub fn taken_names(vault: &Vault, rel_dir: &str) -> Result<Vec<String>, NotesError> {
     keeper_core_adapter::vault_fs::siblings(&vault.root, rel_dir)
         .map_err(|error| vault_fs_error(rel_dir, error))

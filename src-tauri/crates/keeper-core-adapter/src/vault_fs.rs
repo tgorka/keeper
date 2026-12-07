@@ -1,15 +1,19 @@
 //! The vault IO a note write runs on the disk (socket rung C, fix rounds 1
-//! and 2): every read, create, rename and trash bound to the folders it
+//! to 3): every read, create, rename and trash bound to the folders it
 //! opened, never to a path resolved again afterwards.
 //!
 //! - The vault's root is opened once; each folder below it is opened from
-//!   its parent's descriptor with `O_DIRECTORY | O_NOFOLLOW`, so a link
-//!   anywhere on the way — out of the vault or inside it — is refused, and a
-//!   folder swapped for a link after it was opened is never reached: the
-//!   create, read, rename or unlink that follows is an `*at` call on the
+//!   its parent's descriptor with `O_DIRECTORY | O_NOFOLLOW`, and a folder
+//!   swapped for a link after it was opened is never reached: the create,
+//!   read, rename or unlink that follows is an `*at` call on the
 //!   descriptors already held. Every name is checked lexically
 //!   (keeper-paths' [`plain_segments`], AD-65) and against keeper's,
 //!   Obsidian's and git's folders (APFS folding).
+//! - A folder link on the way is followed only when its target stays in
+//!   the vault (owner's ruling, fix round 3): resolved name by name from the
+//!   root's descriptor, never through a path; a link out, a dangling one, a
+//!   loop or one into keeper's, Obsidian's or git's folder is refused.
+//!   `Root::step` alone decides it.
 //! - A source (a note to rename or trash) is moved as the entry it is; a
 //!   link at the note itself moves as a link, its target untouched.
 //! - A rename never replaces: `renameat2(RENAME_NOREPLACE)` on Linux and
@@ -26,9 +30,7 @@
 //!   an entry this call did not make is never unlinked (fix round 3, R4).
 //! - Listing a folder (the names a new note's name must avoid) reads the
 //!   folder opened the same way, never a path (fix round 3, R5).
-//! - A link on the way is refused by `Dir::child` alone, inside the vault
-//!   too: allowing folder links that stay inside the vault is a change
-//!   there and nowhere else.
+//! - A file link (a template) is not followed.
 //! - Elsewhere (no descriptor-relative calls) every write is refused as
 //!   `unsupported_filesystem`.
 //!
@@ -41,7 +43,7 @@
 use std::ffi::{OsStr, OsString};
 use std::hash::{BuildHasher as _, Hasher as _};
 use std::io::{ErrorKind, Write as _};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use keeper_paths::names::same_entry_folded;
@@ -111,27 +113,141 @@ fn names(rel: &str) -> Result<Vec<&OsStr>, VaultError> {
     Ok(names)
 }
 
-fn open_root(root: &Path) -> Result<Dir, VaultError> {
-    Dir::root(root).map_err(|error| VaultError::Unavailable(format!("the vault: {error}")))
+/// The vault's root folder, opened once, and the path it was opened at.
+struct Root {
+    dir: Dir,
+    path: PathBuf,
 }
 
-/// The folder `names` below `from`, each opened from the one before it and
-/// never through a link; a missing one made when `make`.
-fn walk(from: &Dir, names: &[&OsStr], make: bool, rel: &str) -> Result<Dir, VaultError> {
-    let mut at = from.dup().map_err(|error| io_error(rel, &error))?;
-    for name in names {
-        at = if make {
-            at.child_made(name)
-        } else {
-            at.child(name)
-        }
-        .map_err(|error| io_error(rel, &error))?;
+fn open_root(root: &Path) -> Result<Root, VaultError> {
+    let dir =
+        Dir::root(root).map_err(|error| VaultError::Unavailable(format!("the vault: {error}")))?;
+    Ok(Root {
+        dir,
+        path: root.to_owned(),
+    })
+}
+
+/// How many links one walk follows before it takes them for a loop.
+const MAX_LINKS: usize = 40;
+
+/// A link on the way keeper does not follow.
+fn link_refused() -> std::io::Error {
+    std::io::Error::new(ErrorKind::NotADirectory, "a link keeper does not follow")
+}
+
+/// An opened folder and its names below the vault's root, links resolved.
+struct At {
+    dir: Dir,
+    names: Vec<OsString>,
+}
+
+impl Root {
+    fn top(&self) -> std::io::Result<At> {
+        Ok(At {
+            dir: self.dir.dup()?,
+            names: Vec::new(),
+        })
     }
-    Ok(at)
+
+    /// The folder `name` in `at`, made first when missing and `make`.
+    ///
+    /// The one place a link on the way is decided (owner's ruling, fix round
+    /// 3): a folder link is followed only when its target, resolved name by
+    /// name from the vault's root descriptor, stays inside the vault and
+    /// names none of keeper's, Obsidian's or git's folders, and the folder
+    /// reached is opened from the root's descriptor by that walk, never by a
+    /// path. A link out of the vault, a dangling one, a loop (more than
+    /// [`MAX_LINKS`]) and a reserved folder's name that is a link are refused.
+    fn step(&self, at: &At, name: &OsStr, make: bool, links: &mut usize) -> std::io::Result<At> {
+        match at.dir.child(name) {
+            Ok(dir) => {
+                let mut names = at.names.clone();
+                names.push(name.to_owned());
+                Ok(At { dir, names })
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound && make => {
+                at.dir.make(name)?;
+                self.step(at, name, false, links)
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => Err(error),
+            Err(error) => {
+                let Some(target) = at.dir.link_target(name)? else {
+                    return Err(error);
+                };
+                *links += 1;
+                if *links > MAX_LINKS || is_reserved(&name.to_string_lossy()) {
+                    return Err(link_refused());
+                }
+                let mut to = self.top()?;
+                for name in self.inside(&at.names, &target)? {
+                    to = self.step(&to, &name, false, links).map_err(|error| {
+                        if error.kind() == ErrorKind::NotFound {
+                            link_refused()
+                        } else {
+                            error
+                        }
+                    })?;
+                }
+                Ok(to)
+            }
+        }
+    }
+
+    /// The names below the vault's root a link in the folder `base` to
+    /// `target` names: refused when they leave the vault or pass keeper's,
+    /// Obsidian's or git's folder. Lexical only; each name is opened after.
+    fn inside(&self, base: &[OsString], target: &Path) -> std::io::Result<Vec<OsString>> {
+        let (mut names, rest) = if target.is_absolute() {
+            let rest = target
+                .strip_prefix(&self.path)
+                .ok()
+                .map(Path::to_owned)
+                .or_else(|| {
+                    let real = std::fs::canonicalize(&self.path).ok()?;
+                    target.strip_prefix(real).ok().map(Path::to_owned)
+                })
+                .ok_or_else(link_refused)?;
+            (Vec::new(), rest)
+        } else {
+            (base.to_vec(), target.to_owned())
+        };
+        for part in rest.components() {
+            match part {
+                Component::Normal(name) => names.push(name.to_owned()),
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    names.pop().ok_or_else(link_refused)?;
+                }
+                Component::RootDir | Component::Prefix(_) => return Err(link_refused()),
+            }
+        }
+        if names
+            .iter()
+            .any(|name| is_reserved(&name.to_string_lossy()))
+        {
+            return Err(link_refused());
+        }
+        Ok(names)
+    }
+}
+
+/// The folder `names` below the vault's root, each opened from the one
+/// before it (a link followed only by `Root::step`); a missing one made
+/// when `make`.
+fn walk(root: &Root, names: &[&OsStr], make: bool, rel: &str) -> Result<Dir, VaultError> {
+    let mut links = 0;
+    let mut at = root.top().map_err(|error| io_error(rel, &error))?;
+    for name in names {
+        at = root
+            .step(&at, name, make, &mut links)
+            .map_err(|error| io_error(rel, &error))?;
+    }
+    Ok(at.dir)
 }
 
 /// The opened parent folder of `rel` below `root`, and `rel`'s last name.
-fn parent<'a>(root: &Dir, rel: &'a str, make: bool) -> Result<(Dir, &'a OsStr), VaultError> {
+fn parent<'a>(root: &Root, rel: &'a str, make: bool) -> Result<(Dir, &'a OsStr), VaultError> {
     let names = names(rel)?;
     let (last, parents) = names
         .split_last()
@@ -140,13 +256,16 @@ fn parent<'a>(root: &Dir, rel: &'a str, make: bool) -> Result<(Dir, &'a OsStr), 
 }
 
 /// Where the folder `rel` is inside the vault at `root`: refused when a
-/// link or a file stands on the way, or it names keeper's, Obsidian's or
-/// git's folder. What is not there yet is appended by name.
+/// link keeper does not follow or a file stands on the way, or it names
+/// keeper's, Obsidian's or git's folder. What is not there yet is appended
+/// by name.
 pub fn landed(root: &Path, rel: &str) -> Result<PathBuf, VaultError> {
     let names = names(rel)?;
-    let mut at = open_root(root)?;
+    let vault = open_root(root)?;
+    let mut links = 0;
+    let mut at = vault.top().map_err(|error| io_error(rel, &error))?;
     for name in &names {
-        match at.child(name) {
+        match vault.step(&at, name, false, &mut links) {
             Ok(next) => at = next,
             Err(error) if error.kind() == ErrorKind::NotFound => break,
             Err(error) => return Err(io_error(rel, &error)),
@@ -356,10 +475,11 @@ mod seam {
 /// An open folder: every call below it is relative to its descriptor.
 #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
 mod dir {
-    use std::ffi::OsStr;
+    use std::ffi::{OsStr, OsString};
     use std::io::{self, Read as _};
     use std::os::fd::OwnedFd;
-    use std::path::Path;
+    use std::os::unix::ffi::OsStringExt as _;
+    use std::path::{Path, PathBuf};
 
     use rustix::fs::{AtFlags, Mode, OFlags, RenameFlags};
     use rustix::io::Errno;
@@ -391,16 +511,21 @@ mod dir {
             )?))
         }
 
-        /// [`Dir::child`], made first when nothing has its name.
-        pub(super) fn child_made(&self, name: &OsStr) -> io::Result<Dir> {
-            match self.child(name) {
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    match rustix::fs::mkdirat(&self.0, name, Mode::from_bits_truncate(0o777)) {
-                        Ok(()) | Err(Errno::EXIST) => self.child(name),
-                        Err(error) => Err(error.into()),
-                    }
-                }
-                other => other,
+        /// A new folder `name` here; one already there is no error.
+        pub(super) fn make(&self, name: &OsStr) -> io::Result<()> {
+            match rustix::fs::mkdirat(&self.0, name, Mode::from_bits_truncate(0o777)) {
+                Ok(()) | Err(Errno::EXIST) => Ok(()),
+                Err(error) => Err(error.into()),
+            }
+        }
+
+        /// Where the link `name` here points, as it is written; `None` when
+        /// `name` is not a link.
+        pub(super) fn link_target(&self, name: &OsStr) -> io::Result<Option<PathBuf>> {
+            match rustix::fs::readlinkat(&self.0, name, Vec::new()) {
+                Ok(target) => Ok(Some(OsString::from_vec(target.into_bytes()).into())),
+                Err(Errno::INVAL) => Ok(None),
+                Err(error) => Err(error.into()),
             }
         }
 
@@ -520,7 +645,10 @@ mod dir {
         pub(super) fn child(&self, _: &OsStr) -> io::Result<Dir> {
             match *self {}
         }
-        pub(super) fn child_made(&self, _: &OsStr) -> io::Result<Dir> {
+        pub(super) fn make(&self, _: &OsStr) -> io::Result<()> {
+            match *self {}
+        }
+        pub(super) fn link_target(&self, _: &OsStr) -> io::Result<Option<std::path::PathBuf>> {
             match *self {}
         }
         pub(super) fn read(&self, _: &OsStr) -> io::Result<String> {
@@ -750,19 +878,131 @@ mod tests {
         assert_refused(read, "template leaf");
     }
 
+    /// Owner's ruling (fix round 3): a folder link whose target stays in the
+    /// vault is followed for every op, absolute, relative, through `..` and
+    /// through another such link; the folder reached is held, so a swap after
+    /// opening still lands nowhere else.
     #[test]
-    fn links_inside_the_vault_are_not_followed_either_and_reserved_folders_are_refused() {
-        let (_p, root, _outside) = vault();
+    fn a_folder_link_that_stays_in_the_vault_is_followed_for_every_op() {
+        let (_p, root, outside) = vault();
         std::fs::create_dir_all(root.join("real")).unwrap();
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(root.join("real/tpl.md"), "TPL").unwrap();
         symlink(root.join("real"), root.join("alias")).unwrap();
-        std::fs::create_dir_all(root.join(".keeper")).unwrap();
-        symlink(root.join(".keeper"), root.join("k")).unwrap();
+        symlink("real", root.join("rel")).unwrap();
+        symlink("../real", root.join("sub/up")).unwrap();
+        symlink("alias", root.join("chain")).unwrap();
 
-        assert_refused(create_new(&root, "alias/n.md", b"in"), "internal alias");
-        assert_refused(create_new(&root, "k/n.md", b"x"), "reserved alias");
-        assert_refused(create_new(&root, ".KEEPER/n.md", b"x"), "folded reserved");
-        assert_eq!(std::fs::read_dir(root.join("real")).unwrap().count(), 0);
+        create_new(&root, "alias/n.md", b"N").unwrap();
+        create_new(&root, "sub/up/m.md", b"M").unwrap();
+        create_new(&root, "chain/c.md", b"C").unwrap();
+        create_new(&root, "rel/new/deeper/x.md", b"X").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(root.join("real/n.md")).unwrap(),
+            "N"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("real/m.md")).unwrap(),
+            "M"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("real/c.md")).unwrap(),
+            "C"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("real/new/deeper/x.md")).unwrap(),
+            "X"
+        );
+        assert_eq!(read_inside(&root, "rel/tpl.md").unwrap(), "TPL");
+        assert_eq!(read_inside(&root, "sub/up/tpl.md").unwrap(), "TPL");
+        let mut listed = siblings(&root, "chain").unwrap();
+        listed.sort();
+        assert_eq!(listed, ["c.md", "m.md", "n.md", "new", "tpl.md"]);
+        landed(&root, "alias/absent").unwrap();
+
+        move_no_replace(&root, "alias/n.md", "rel/n2.md").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(root.join("real/n2.md")).unwrap(),
+            "N"
+        );
+        assert!(!root.join("real/n.md").exists());
+        trash(&root, "alias/m.md", "g1").unwrap();
+        assert!(!root.join("real/m.md").exists());
+        assert_eq!(
+            std::fs::read_to_string(root.join(".keeper/trash/g1/alias/m.md")).unwrap(),
+            "M"
+        );
+
+        // The folder reached through the link is held: swapped for a link
+        // out after it was opened, the note still lands in it.
+        let before = tree(&outside);
+        swap_after_open(&root, "real", &outside);
+        let created = create_new(&root, "alias/s.md", b"S");
+        no_hook();
+        created.unwrap();
+        assert_eq!(tree(&outside), before);
+        assert_eq!(
+            std::fs::read_to_string(root.join("real-aside/s.md")).unwrap(),
+            "S"
+        );
+    }
+
+    /// Owner's ruling (fix round 3): a link out of the vault (absolute,
+    /// relative, or by a chain of links), a dangling one, a loop, and one
+    /// into keeper's folder (or keeper's folder itself a link) stay refused
+    /// for every op, and nothing is made or moved.
+    #[test]
+    fn links_that_leave_the_vault_dangle_loop_or_reach_reserved_folders_are_refused() {
+        let (_p, root, outside) = vault();
+        std::fs::create_dir_all(root.join("real")).unwrap();
+        std::fs::create_dir_all(root.join("sub2")).unwrap();
+        // A folder the vault's own `outside` would be, were a `..` past the
+        // root dropped instead of refused.
+        std::fs::create_dir_all(root.join("outside")).unwrap();
+        std::fs::create_dir_all(root.join(".keeper")).unwrap();
+        std::fs::write(root.join("note.md"), "NOTE").unwrap();
+        symlink(&outside, root.join("out")).unwrap();
+        symlink("../outside", root.join("out_rel")).unwrap();
+        symlink("out", root.join("chain")).unwrap();
+        symlink("../../outside", root.join("sub2/esc")).unwrap();
+        symlink("sub2/esc", root.join("chain2")).unwrap();
+        symlink("l2", root.join("l1")).unwrap();
+        symlink("l1", root.join("l2")).unwrap();
+        symlink("me", root.join("me")).unwrap();
+        symlink("gone", root.join("dangling")).unwrap();
+        symlink(".keeper", root.join("keep")).unwrap();
+        symlink("real/../.keeper", root.join("keep2")).unwrap();
+        symlink(root.join(".keeper"), root.join("keep3")).unwrap();
+        let before = tree(&outside);
+
+        for link in [
+            "out", "out_rel", "chain", "chain2", "l1", "me", "dangling", "keep", "keep2", "keep3",
+        ] {
+            assert_refused(create_new(&root, &format!("{link}/n.md"), b"x"), link);
+            assert_refused(create_new(&root, &format!("{link}/a/b.md"), b"x"), link);
+            assert_refused(siblings(&root, link), link);
+            assert_refused(read_inside(&root, &format!("{link}/secret.md")), link);
+            assert_refused(
+                move_no_replace(&root, "note.md", &format!("{link}/n.md")),
+                link,
+            );
+            assert_refused(trash(&root, &format!("{link}/secret.md"), "g1"), link);
+            assert_refused(landed(&root, &format!("{link}/x")), link);
+        }
+        assert_eq!(tree(&outside), before);
+        assert_eq!(
+            std::fs::read_to_string(root.join("note.md")).unwrap(),
+            "NOTE"
+        );
+        assert!(!root.join("gone").exists());
         assert_eq!(std::fs::read_dir(root.join(".keeper")).unwrap().count(), 0);
+
+        // keeper's folder itself a link, even into the vault: no trash there.
+        std::fs::remove_dir(root.join(".keeper")).unwrap();
+        symlink("real", root.join(".keeper")).unwrap();
+        assert_refused(trash(&root, "note.md", "g1"), "linked .keeper");
+        assert_eq!(std::fs::read_dir(root.join("real")).unwrap().count(), 0);
+        assert_refused(create_new(&root, ".KEEPER/n.md", b"x"), "folded reserved");
     }
 
     #[test]
@@ -982,7 +1222,7 @@ mod tests {
         assert_eq!(top, ["alias", "linked", "real", "sub"]);
         assert_refused(siblings(&root, "linked"), "folder link out");
         assert_refused(siblings(&root, "linked/deeper"), "through a link");
-        assert_refused(siblings(&root, "alias"), "folder link inside");
+        assert_eq!(siblings(&root, "alias").unwrap(), Vec::<String>::new());
         assert_refused(siblings(&root, "../outside"), "not a vault path");
 
         swap_after_open(&root, "sub", &outside);

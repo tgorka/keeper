@@ -3859,11 +3859,12 @@ fn create_note(
         .to_owned();
     // A create must never overwrite, and the uniqueness of `filename` rests on
     // the folder's listing. A folder keeper cannot list (unreadable, or behind
-    // a link, which keeper does not follow) is refused here rather than read
-    // as empty: keeper would not know what else is in there, and a blank note
-    // is the cheapest thing in the app to ask for again. The listing is read
-    // from the folder opened without following a link (`vault_fs`), never by
-    // its path; the no-replace install below is the refusal for a race.
+    // a link out of the vault, dangling or looping) is refused here rather than
+    // read as empty: keeper would not know what else is in there, and a blank
+    // note is the cheapest thing in the app to ask for again. The listing is
+    // read from the folder opened from the vault's root descriptor (`vault_fs`,
+    // a link followed only inside the vault), never by its path; the
+    // no-replace install below is the refusal for a race.
     let taken = notes_vault::taken_names(vault, &dest).map_err(|_| IpcError {
         // `NotesInvalid`, the code every other notes refusal uses — there is no
         // `InvalidInput` in `IpcErrorCode` (DW-170).
