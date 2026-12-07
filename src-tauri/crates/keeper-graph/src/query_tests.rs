@@ -2656,6 +2656,38 @@ mod offline {
             assert_eq!(answer["generated"]["stale"], Value::Null, "{answer}");
         }
 
+        /// R1, fix round 3: `files.resolve` answers `forbidden` and the
+        /// `graph.read_status` asked to tell a hidden document apart is not
+        /// answered. The lookup is the worker's own over a real
+        /// [`GraphClient`]. The refusal stands under Current, and under
+        /// AllowStale while the reader's own server is gone after the
+        /// entity (the last read admitted on the offline authority): never
+        /// `sync_pending`, never a stale answer with the node.
+        #[tokio::test(flavor = "current_thread")]
+        async fn a_refused_lookup_whose_authority_probe_fails_refuses_the_inspect() {
+            use crate::module::document_lookup;
+            use crate::module::tests::{scripted, Answer};
+            fn unprobed() -> DocumentLookup {
+                let answer: Answer = Box::new(|descriptor, _| match descriptor {
+                    crate::annotation::RESOLVE => Some(json!("forbidden")),
+                    _ => None,
+                });
+                document_lookup(scripted(answer))
+            }
+            let o = described().await;
+            o.at(T0 + 60_000, 0);
+            // The entity's admission and delivery answer; then unreachable.
+            o.script(vec![Step::Answer, Step::Answer]);
+            let answer = inspect(&o, Freshness::AllowStale, unprobed()).await;
+            assert_eq!(answer["ok"], json!(false), "{answer}");
+            assert_eq!(answer["error"], json!("forbidden"), "{answer}");
+            assert!(answer.get("generated").is_none(), "{answer}");
+            online(&o);
+            let answer = inspect(&o, Freshness::Current, unprobed()).await;
+            assert_eq!(answer["ok"], json!(false), "{answer}");
+            assert_eq!(answer["error"], json!("forbidden"), "{answer}");
+        }
+
         /// R2: the server goes away after the entity's Current read. A
         /// Current inspect is refused, never served from a stale summary
         /// read; a stale one allowed is answered `stale`.

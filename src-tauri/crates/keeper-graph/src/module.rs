@@ -923,9 +923,7 @@ async fn inspect_projection(
         Ok(reader) => reader,
         Err(e) => return query_error(&e),
     };
-    let client = GraphClient::new(source.clone());
-    let lookup: DocumentLookup =
-        Box::new(move |entry_id: String| Ok(client.document(&entry_id)?.map(|d| d.revision)));
+    let lookup = document_lookup(GraphClient::new(source.clone()));
     inspected(
         &reader,
         entity,
@@ -945,6 +943,12 @@ async fn inspect_projection(
 #[cfg(feature = "human-reads")]
 pub(crate) type DocumentLookup =
     Box<dyn FnOnce(String) -> Result<Option<String>, GraphClientError> + Send>;
+
+/// The worker's [`DocumentLookup`] over `client`'s `files.resolve`.
+#[cfg(feature = "human-reads")]
+pub(crate) fn document_lookup(client: GraphClient) -> DocumentLookup {
+    Box::new(move |entry_id: String| Ok(client.document(&entry_id)?.map(|d| d.revision)))
+}
 
 /// `graph.inspect` over the projection: the entity, then its mark's inputs
 /// (review R1, R2).
@@ -1757,7 +1761,7 @@ pub fn missing_prerequisite(reason: &str) -> bool {
         .any(|class| reason.starts_with(class))
 }
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::write::{Caller, GraphWrite, Writer};
     use keeper_ports::{CommandResult, ReplicaError};
@@ -2377,7 +2381,7 @@ mod tests {
 
     /// A server's reads, scripted per descriptor and params: the only state
     /// a graph-only device has (no replica, no file unit).
-    type Answer = Box<dyn Fn(&str, &Value) -> Option<Value> + Send + Sync>;
+    pub(crate) type Answer = Box<dyn Fn(&str, &Value) -> Option<Value> + Send + Sync>;
 
     struct Scripted(Answer);
 
@@ -2425,7 +2429,7 @@ mod tests {
         }
     }
 
-    fn scripted(answer: Answer) -> GraphClient {
+    pub(crate) fn scripted(answer: Answer) -> GraphClient {
         GraphClient::over(
             Arc::new(Scripted(answer)),
             &Writer {
@@ -2641,6 +2645,13 @@ mod tests {
             .await
             .expect_err("credential");
         assert_eq!(credential.code, ErrorCode::Refused);
+        // Fix round 3: the document read is refused and the authority
+        // probe asked to tell a hidden document apart is not answered. The
+        // refusal stands: never an unreached server, never `stale: null`.
+        let unprobed = inspect_node(server_with("1", Some(json!("forbidden")), Value::Null))
+            .await
+            .expect_err("unprobed");
+        assert_eq!(unprobed.code, ErrorCode::Refused);
     }
 
     /// A replica whose server is scripted: everything local is `inner`'s,
@@ -2778,7 +2789,9 @@ mod tests {
     /// built and read back by the contract's change parser, proposed, then
     /// read as `graph.proposal` through the runtime's dispatcher and the
     /// graph facade of a device that holds no file unit; the answer names
-    /// the document's path. A revocation the path lookup meets refuses it.
+    /// the document's path. A revocation the path lookup meets refuses it,
+    /// and so does a refused lookup whose authority probe is not answered
+    /// (review R1, fix round 3).
     #[tokio::test(flavor = "current_thread")]
     async fn a_proposal_read_through_the_dispatcher_names_its_document() {
         use crate::protocol::change::{ChangeOp, NodeFields};
@@ -2812,12 +2825,8 @@ mod tests {
             change,
             "the contract parser reads it back"
         );
-        for revoked in [false, true] {
-            let dir = scratch(if revoked {
-                "proposal-revoked"
-            } else {
-                "proposal-path"
-            });
+        for case in ["path", "revoked", "unprobed"] {
+            let dir = scratch(&format!("proposal-{case}"));
             let local = keeper_replica::SyncularReplica::open(keeper_ports::ReplicaSpec {
                 database: "work".to_owned(),
                 path: dir.join("work.sqlite"),
@@ -2832,8 +2841,12 @@ mod tests {
             let row = serde_json::to_value(row).expect("row");
             let answer: Answer = Box::new(move |descriptor, params| match descriptor {
                 PROPOSAL => Some(json!([row.clone()])),
-                crate::annotation::RESOLVE if resolves(params) && !revoked => Some(resolved("4")),
-                READ_STATUS if !revoked => Some(status_row()),
+                crate::annotation::RESOLVE if resolves(params) && case == "path" => {
+                    Some(resolved("4"))
+                }
+                READ_STATUS if case == "path" => Some(status_row()),
+                // The probe after the refused lookup: nothing comes back.
+                READ_STATUS if case == "unprobed" => None,
                 _ => Some(json!("forbidden")),
             });
             let source = Source {
@@ -2852,9 +2865,7 @@ mod tests {
                     json!({"target": work(), "proposal_id": "01JP0000000000000000000001"}),
                 )
                 .await;
-            if revoked {
-                assert!(answer.is_err(), "{answer:?}");
-            } else {
+            if case == "path" {
                 let answer = answer.expect("answered");
                 assert_eq!(
                     answer["sources"],
@@ -2863,6 +2874,8 @@ mod tests {
                 );
                 let props = &answer["revisions"][0]["change"]["ops"][0]["set_properties"];
                 assert_eq!(props["okf:source_content_id"]["revision"], json!("4"));
+            } else {
+                assert!(answer.is_err(), "{case}: {answer:?}");
             }
             drop(dispatcher);
             std::fs::remove_dir_all(&dir).expect("cleanup");

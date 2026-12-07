@@ -504,10 +504,13 @@ impl GraphClient {
                 // The server answers a caller it no longer derives with the
                 // same `forbidden` as a document outside a rooted reader's
                 // roots: its read authority over the graph, asked now,
-                // tells them apart, failing closed.
-                match self.current_authority()? {
-                    None => Ok(None),
-                    Some(_) => Err(error.into()),
+                // tells them apart. Only an authority it positively answers
+                // makes the refusal a hidden document; a probe refused, not
+                // reached or unreadable leaves the refusal standing, never
+                // an unreached server (review R1, fix round 3).
+                match self.current_authority() {
+                    Ok(None) => Ok(None),
+                    Ok(Some(_)) | Err(_) => Err(error.into()),
                 }
             }
             Err(error) => Err(error),
