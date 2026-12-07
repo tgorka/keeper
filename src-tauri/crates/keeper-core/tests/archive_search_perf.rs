@@ -199,71 +199,87 @@ fn search_p95_under_200ms_at_120k_events() {
         let _ = time_search(&conn, filter, true);
     }
 
-    // What the gate measures is each query shape's own cost, not the runner's
-    // load. A p95 over every sample counted a neighbour's burst as keeper's:
-    // CI failed a clean commit at p95 257 ms with a 585 ms max while its
-    // yardstick, timed afterwards, read a quiet 37 ms. So each shape runs
-    // ROUNDS times and keeps its fastest run, the one no neighbour ambushed,
-    // and the yardstick is timed once per round, interleaved with the
-    // searches, and keeps its fastest run too. A query that got slower is
-    // slower in every round, so its fastest run still carries the regression.
-    // Sustained load slows both the queries and the yardstick, which the
-    // scale below absorbs. The verdict is on the slowest shape, which is the
-    // p95 of the shapes (18 of them: the 95th percentile is the last).
+    // The gate is NFR-2 as written: the p95 over every invocation of the
+    // standard query set (each shape SWEEPS times), against a budget adjusted
+    // for this machine. Nothing is dropped from the p95. Surviving a shared
+    // runner rests on a yardstick measured alongside the queries and on
+    // repeating the round:
     //
-    // The yardstick must be exposed to load the way the slowest shape is. One
-    // scan (~30 ms) finds a quiet gap far more easily than that shape
-    // (~120 ms), so under a busy neighbour the scale stayed at 1x while every
-    // run of the shape was hit: with one scan per round, a 150 ms stall every
-    // 300-500 ms plus other cargo builds failed "of" (honor=true) at 312 ms
-    // against a 1.11x scale. So each round's yardstick is SCAN_WINDOW scans
-    // back to back, timed as one window and divided by SCAN_WINDOW: it spends
-    // as long on the CPU as the slowest shape and is still one scan's time,
-    // comparable to the reference. ROUNDS sets the odds that every run of a
-    // shape is ambushed.
-    const ROUNDS: usize = 20;
-    const SCAN_WINDOW: u32 = 4;
-    let mut best = vec![Duration::MAX; queries.len() * 2];
-    let mut scan = Duration::MAX;
-    for _ in 0..ROUNDS {
-        for (i, filter) in queries.iter().enumerate() {
-            best[2 * i] = best[2 * i].min(time_search(&conn, filter, false));
-            best[2 * i + 1] = best[2 * i + 1].min(time_search(&conn, filter, true));
+    // 1. A yardstick window (SCAN_WINDOW scans back to back, ~55 ms) runs after
+    //    every query's pair of shapes, interleaved with the searches, so it is
+    //    exposed to the same load at the same moments. It answers two
+    //    different questions, and each goes where it belongs:
+    //    - Speed: the windows' MEDIAN against the reference's median scales
+    //      the budget. A slower box runs everything proportionally slower; a
+    //      median ignores bursts, so bursts earn no multiplied slack.
+    //    - Stalls: a runner that is frozen or preempted adds wall time to
+    //      whatever is running, regardless of what it is. The windows' p95
+    //      minus their median is the time this machine added to its slowest
+    //      5% of work during the round, measured on code the gate is not
+    //      guarding, and it is added to the budget. A tail keeper causes lands
+    //      in the queries only, never in the windows, so it is not excused.
+    //    CI failed a clean commit at p95 257 ms (max 585 ms) while a
+    //    yardstick timed afterwards read a quiet 37 ms: that is what the
+    //    interleaving and the stall term are for.
+    // 2. A whole round is repeated, up to ROUNDS times, and the gate passes on
+    //    the first round whose p95 is under its own budget. A burst that lands
+    //    on the queries and happens to spare the windows does not repeat in
+    //    every round; a tail keeper causes does, so it fails all of them.
+    const ROUNDS: usize = 3;
+    const SWEEPS: usize = 10;
+    const SCAN_WINDOW: u32 = 2;
+    let mut verdicts = Vec::with_capacity(ROUNDS);
+    for round in 1..=ROUNDS {
+        let mut samples: Vec<(Duration, usize)> = Vec::with_capacity(SWEEPS * queries.len() * 2);
+        let mut windows: Vec<Duration> = Vec::with_capacity(SWEEPS * queries.len());
+        for _ in 0..SWEEPS {
+            for (i, filter) in queries.iter().enumerate() {
+                samples.push((time_search(&conn, filter, false), 2 * i));
+                samples.push((time_search(&conn, filter, true), 2 * i + 1));
+                windows.push((0..SCAN_WINDOW).map(|_| time_scan(&conn)).sum());
+            }
         }
-        let window: Duration = (0..SCAN_WINDOW).map(|_| time_scan(&conn)).sum();
-        scan = scan.min(window / SCAN_WINDOW);
+        samples.sort();
+        windows.sort();
+        let (p95, p95_at) = samples[p95_index(samples.len())];
+        let max = samples.last().expect("samples non-empty").0;
+        let window_median = windows[windows.len() / 2];
+        let stall = windows[p95_index(windows.len())] - window_median;
+        let scan = window_median / SCAN_WINDOW;
+        // Floored at 1: hardware faster than the reference earns no slack, it
+        // just meets the budget the number was written for.
+        let scale = (scan.as_secs_f64() / REFERENCE_SCAN.as_secs_f64()).max(1.0);
+        let allowed = BUDGET.mul_f64(scale) + stall;
+        let verdict = format!(
+            "round {round}: search p95 {p95:?} ({:?}, honor={}; max {max:?}, n={}); scan median \
+             {scan:?} vs reference {REFERENCE_SCAN:?} => {scale:.2}x, stall {stall:?}, budget \
+             {BUDGET:?} -> {allowed:?}",
+            queries[p95_at / 2].query,
+            p95_at % 2 == 1,
+            samples.len()
+        );
+        // A gate whose verdict depends on the machine has to say which machine
+        // it measured. The panic below repeats it, because CI runs under
+        // nextest, which swallows a passing test's stdout — this line is for
+        // the human running it with `--no-capture`; the failure message is for
+        // CI.
+        println!("{verdict}");
+        verdicts.push(verdict);
+        if p95 < allowed {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
     }
-    let (worst_at, worst) = best
-        .iter()
-        .copied()
-        .enumerate()
-        .max_by_key(|(_, d)| *d)
-        .expect("queries non-empty");
-    let worst_query = &queries[worst_at / 2].query;
-    let worst_honor = worst_at % 2 == 1;
-
-    // Floored at 1: hardware faster than the reference earns no slack, it just
-    // meets the budget the number was written for. The reference is a median
-    // and this is a minimum, so the scale can only come out smaller than a
-    // median would give: the change hands out no slack.
-    let scale = (scan.as_secs_f64() / REFERENCE_SCAN.as_secs_f64()).max(1.0);
-    let allowed = BUDGET.mul_f64(scale);
-    // A gate whose verdict depends on the machine has to say which machine it
-    // measured. The assert below repeats it, because CI runs under nextest,
-    // which swallows a passing test's stdout — this line is for the human
-    // running it with `--no-capture`; the failure message is for CI.
-    println!(
-        "slowest query shape {worst:?} ({worst_query:?}, honor={worst_honor}, best of \
-         {ROUNDS}); scan {scan:?} vs reference {REFERENCE_SCAN:?} => {scale:.2}x, \
-         budget {BUDGET:?} -> {allowed:?}"
-    );
-    assert!(
-        worst < allowed,
-        "search {worst_query:?} (honor={worst_honor}) took {worst:?} at best of {ROUNDS} \
-         runs, over the {allowed:?} budget for this machine ({BUDGET:?} x {scale:.2}, from \
-         a {scan:?} scan against a {REFERENCE_SCAN:?} reference)"
-    );
     let _ = std::fs::remove_dir_all(&dir);
+    panic!(
+        "search p95 exceeded this machine's budget in all {ROUNDS} rounds:\n{}",
+        verdicts.join("\n")
+    );
+}
+
+/// The nearest-rank index of the 95th percentile in `len` sorted samples.
+fn p95_index(len: usize) -> usize {
+    ((len as f64 * 0.95).ceil() as usize).clamp(1, len) - 1
 }
 
 fn filter(query: &str) -> SearchFilter {
