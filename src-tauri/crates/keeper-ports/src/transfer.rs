@@ -307,6 +307,29 @@ pub trait ScopedFileTransfer: Send + Sync {
         progress: &mut dyn FnMut(Progress),
     ) -> Result<Downloaded, ReplicaError>;
 
+    /// The download grant for `content_id` through `reference` (no byte
+    /// read), to be held while the caller makes room and then handed to
+    /// [`ScopedFileTransfer::download_granted`] (119.6): what the server
+    /// allowed is what is downloaded, with no second grant asked first.
+    fn grant_download(
+        &self,
+        content_id: &str,
+        reference: DownloadReference<'_>,
+    ) -> Result<SignedUrl, ReplicaError>;
+
+    /// [`ScopedFileTransfer::download_file`] under `granted`, a grant
+    /// [`ScopedFileTransfer::grant_download`] returned; only an expired URL
+    /// asks `reference`'s grant again.
+    fn download_granted(
+        &self,
+        content_id: &str,
+        reference: DownloadReference<'_>,
+        granted: SignedUrl,
+        size: u64,
+        dest: &Path,
+        progress: &mut dyn FnMut(Progress),
+    ) -> Result<Downloaded, ReplicaError>;
+
     /// Ask the server whether `reference` names `content_id` and the store
     /// holds it (119.1's `UnprovenOnRemote`): a download grant is asked for
     /// and no byte is read. `Ok` only on a grant; every other answer, and

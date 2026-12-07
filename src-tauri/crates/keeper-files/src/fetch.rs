@@ -95,27 +95,37 @@ impl Files {
             .transfer
             .as_ref()
             .ok_or_else(|| FilesError::Offline(format!("{content_id} is not cached")))?;
-        if let Some(ceiling) = self.cache_ceiling {
+        let file = self.cache.path(content_id)?;
+        let downloaded = if let Some(ceiling) = self.cache_ceiling {
             // Nothing is let go for a body the server would refuse: the
-            // grant is asked for first (no byte read), then room is made.
-            transfer
-                .prove_held(content_id, reference)
+            // grant is held first (no byte read), room is made under it, and
+            // the body is downloaded under that same grant. What made room
+            // is only set aside until the download ends: a renewal refused
+            // or a transfer failed puts it all back.
+            let granted = transfer
+                .grant_download(content_id, reference)
                 .map_err(|error| labelled_or(error, &listed.path))?;
             let retained = |path: &Path| self.retained(path);
-            if let Err(held) = self.cache.make_room(content_id, size, ceiling, &retained)? {
-                return Err(FilesError::Local(
-                    keeper_files_api::local::LocalRefusal::NoSpace {
-                        path: listed.path,
-                        needed: size,
-                        available: ceiling.saturating_sub(held),
-                    },
-                ));
-            }
+            let aside = match self.cache.make_room(content_id, size, ceiling, &retained)? {
+                Ok(aside) => aside,
+                Err(held) => {
+                    return Err(FilesError::Local(
+                        keeper_files_api::local::LocalRefusal::NoSpace {
+                            path: listed.path,
+                            needed: size,
+                            available: ceiling.saturating_sub(held),
+                        },
+                    ))
+                }
+            };
+            let downloaded =
+                transfer.download_granted(content_id, reference, granted, size, &file, progress);
+            self.cache.settle(aside, downloaded.is_ok())?;
+            downloaded
+        } else {
+            transfer.download_file(content_id, reference, size, &file, progress)
         }
-        let file = self.cache.path(content_id)?;
-        let downloaded = transfer
-            .download_file(content_id, reference, size, &file, progress)
-            .map_err(|error| labelled_or(error, &listed.path))?;
+        .map_err(|error| labelled_or(error, &listed.path))?;
         self.local.note_use(&entry.id, self.now())?;
         Ok(Fetched {
             entry: listed,

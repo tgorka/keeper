@@ -394,6 +394,45 @@ fn s1196_f6_a_body_opened_after_the_weighing_lets_nothing_go() {
     assert_eq!(world.store.gets_of(&big), 0, "the big body was fetched");
 }
 
+/// 119.6 re-review G3: the fetch downloads under the grant it held while it
+/// made room, so authority revoked after that grant cannot strand an
+/// eviction: when the held grant's URL has expired and its renewal is
+/// refused, every body set aside comes back; when the URL is good, the
+/// body arrives under that one grant though every later grant is refused.
+#[test]
+fn s1196_g3_a_grant_refused_after_the_held_one_lets_nothing_go() {
+    let world = World::new();
+    let first_body = pattern(100_000, 41);
+    world.file("first.bin", &first_body);
+    let big_body = pattern(150_000, 42);
+    world.file("big.bin", &big_body);
+    let dev = device(&world, "tool", "tool.1", Role::Reviewer);
+    let files = capped(&world, &dev, 200_000, OpenFileState::Closed);
+    let first = files.get(&at("first.bin"), &mut |_| {}).expect("first");
+
+    world
+        .store
+        .grant_once_then_refuse(403, "files.forbidden", true);
+    match files.get(&at("big.bin"), &mut |_| {}) {
+        Err(FilesError::Replica(_)) => {}
+        other => panic!("expected the refused renewal, got {other:?}"),
+    }
+    assert_eq!(
+        fs::read(&first.file).expect("a refused renewal let the first body go"),
+        first_body
+    );
+
+    world
+        .store
+        .grant_once_then_refuse(403, "files.forbidden", false);
+    let big = files
+        .get(&at("big.bin"), &mut |_| {})
+        .expect("downloaded under the held grant");
+    assert_eq!(big.grants, 1);
+    assert_eq!(fs::read(&big.file).expect("big"), big_body);
+    assert!(!first.file.exists(), "the first body was not let go");
+}
+
 /// 119.6 review R3: `get` asks the server before it hands out a cached or
 /// empty body: an entry labelled after its body was cached, and an empty
 /// labelled entry, are refused as labelled, not served.
@@ -500,6 +539,59 @@ fn s1196_f1_every_cached_hand_out_asks_its_own_reference() {
         .get_approved("o/ap1", &cid, size)
         .expect("offline");
     assert_eq!(world.store.gets_of(&cid), 1, "the body was fetched again");
+}
+
+/// 119.6 re-review G1: `keeper-hq-file://` serves a cached body through
+/// `cached_file`, which asks the entry's own grant first. Two entries share
+/// one cached body: refusing one entry refuses its body while the other is
+/// served with no byte read; a labelled entry is refused as labelled; only
+/// an unreachable server lets the cache answer; and a root with no
+/// transfer to ask the server serves nothing.
+#[test]
+fn s1196_g1_the_served_cache_asks_the_entrys_own_grant() {
+    let world = World::new();
+    let body = pattern(40_000, 51);
+    let cid = world.file("plain.bin", &body);
+    let _ = world.file("twin.bin", &body);
+    let dev = device(&world, "ana", "ana.1", Role::Reviewer);
+    dev.files.get(&at("plain.bin"), &mut |_| {}).expect("plain");
+    let (plain, twin) = (id_of(&world, "plain.bin"), id_of(&world, "twin.bin"));
+    assert_eq!(
+        fs::read(dev.files.cached_file(DOMAIN, &twin).expect("allowed").file).expect("read"),
+        body
+    );
+
+    world.store.refuse_grant(&twin, 403, "files.not_found");
+    assert!(
+        dev.files.cached_file(DOMAIN, &twin).is_err(),
+        "a refused entry's cached body was served"
+    );
+    dev.files.cached_file(DOMAIN, &plain).expect("plain");
+
+    world.store.allow_grants();
+    world.store.label(&cid);
+    match dev.files.cached_file(DOMAIN, &plain) {
+        Err(FilesError::Labelled(path)) => assert_eq!(path, "Docs/plain.bin"),
+        other => panic!("expected the labelled refusal, got {other:?}"),
+    }
+
+    world.store.set_reachable(false);
+    dev.files
+        .cached_file(DOMAIN, &plain)
+        .expect("unreachable: the cache answers");
+
+    let without = Files::new(
+        SERVER_URL,
+        dev.replica.source(DOMAIN),
+        None,
+        &Layout::under(dev.state.path()),
+    )
+    .expect("files");
+    match without.cached_file(DOMAIN, &plain) {
+        Err(FilesError::Offline(_)) => {}
+        other => panic!("a root with no transfer served a body: {other:?}"),
+    }
+    assert_eq!(world.store.gets_of(&cid), 1, "the body was read again");
 }
 
 /// 119.6 review F2: a refusal is never turned into a cached or an empty

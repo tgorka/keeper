@@ -1180,6 +1180,51 @@ fn s1196_f4_a_labelled_file_with_a_255_byte_name_leaves_the_folder() {
     assert_eq!(note["path"], edited.as_str());
 }
 
+/// 119.6 re-review F4 hygiene: what a crash leaves in `left-out` between a
+/// note and its body — a note still being written (`.json.part`), a note
+/// published before its body moved in (the crash between the two), a note
+/// whose body was removed — is removed by the next pass; a kept edit and
+/// its note stay, and a body is never removed for want of a note.
+#[test]
+fn s1196_f4_the_next_pass_removes_what_a_crash_left_in_left_out() {
+    let world = World::new();
+    let folder = TempDir::new().expect("folder");
+    let dev = device(&world, folder.path());
+    let rule = kept_then_labelled(&world, &dev, folder.path(), &[("a.txt", &b"alpha"[..])]);
+    fs::write(folder.path().join("a.txt"), b"an edit").expect("edit");
+    let report = dev.files.keep(&rule).expect("pass");
+    assert_eq!(report.kept_aside, vec!["a.txt".to_owned()], "{report:?}");
+    let kept = left_out_bodies(folder.path());
+    assert_eq!(kept.len(), 1, "{kept:?}");
+
+    let left = folder.path().join(".keeper-sync/left-out");
+    let crash_note = left.join("01JCRASHBETWEENNOTEANDBODY.json");
+    let part = left.join("01JCRASHWHILEWRITINGNOTE0.json.part");
+    let gone_note = left.join("01JCRASHAFTERBODYREMOVED0.json");
+    let noteless = left.join("01JBODYWITHOUTANOTE000000");
+    fs::write(&crash_note, br#"{"path":"b.txt"}"#).expect("note");
+    fs::write(&part, br#"{"pa"#).expect("part");
+    fs::write(&gone_note, br#"{"path":"c.txt"}"#).expect("note");
+    fs::write(&noteless, b"someone's bytes").expect("body");
+
+    dev.files.keep(&rule).expect("next pass");
+    for orphan in [&crash_note, &part, &gone_note] {
+        assert!(!orphan.exists(), "{} was left", orphan.display());
+    }
+    assert_eq!(
+        fs::read(&noteless).expect("a body was removed"),
+        b"someone's bytes"
+    );
+    assert_eq!(
+        fs::read(&kept[0].0).expect("the kept edit went"),
+        b"an edit"
+    );
+    assert!(
+        kept[0].0.with_extension("json").exists(),
+        "the kept edit's note went"
+    );
+}
+
 /// 119.6 review F5: a `left-out` folder already there with its group's and
 /// others' access is made private (0700) before any labelled file moves in.
 #[cfg(unix)]

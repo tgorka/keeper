@@ -68,6 +68,41 @@ pub const RACY_MS: i64 = 2_000;
 /// served folder for.
 const LEFT_OUT_DIR: &str = "left-out";
 
+/// The suffix of a note in `left-out` still being written.
+const NOTE_PART: &str = ".part";
+
+/// Remove what a crash left in `root`'s `left-out` (119.6): a note still
+/// being written, and a note whose body is not beside it (written before
+/// its body moved in, or left after its body was removed). A body, with or
+/// without its note, is never removed here: it may be a person's edit.
+fn tidy_left_out(root: &DirHandle) {
+    let Ok(sync) = root.child(OsStr::new(keeper_folder::volume::MARKER_DIR)) else {
+        return;
+    };
+    let Ok(left) = sync.child(OsStr::new(LEFT_OUT_DIR)) else {
+        return;
+    };
+    let Ok((items, _)) = left.items() else {
+        return;
+    };
+    let names: BTreeSet<&OsStr> = items.iter().map(|item| item.name.as_os_str()).collect();
+    for item in &items {
+        if !matches!(item.kind, crate::folder::ItemKind::File) {
+            continue;
+        }
+        let Some(name) = item.name.to_str() else {
+            continue;
+        };
+        let orphan = name.ends_with(NOTE_PART)
+            || name
+                .strip_suffix(".json")
+                .is_some_and(|id| !names.contains(OsStr::new(id)));
+        if orphan {
+            let _ = left.remove_file(&item.name);
+        }
+    }
+}
+
 /// What a server folder holds of one drive.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeepRule {
@@ -275,6 +310,7 @@ impl Files {
         if bound.generation != generation {
             return Ok(());
         }
+        tidy_left_out(&bound.dir);
         let labelled = self.labelled_entries()?;
         let rules = self.pin_rule_set(drive)?;
         let pins = self.local.pins(drive)?;
@@ -485,7 +521,12 @@ impl Files {
         }
         let id = ulid::Ulid::new().to_string();
         let note = format!("{id}.json");
-        let (name, note) = (OsStr::new(&id), OsStr::new(&note));
+        let part = format!("{note}{NOTE_PART}");
+        let (name, note, part) = (OsStr::new(&id), OsStr::new(&note), OsStr::new(&part));
+        // The note is whole or absent under its name: written and flushed
+        // under a temporary one, then renamed, then the directory flushed,
+        // all before the body moves. What a crash leaves between these
+        // steps (a part, a note with no body) the next pass removes.
         let written = serde_json::to_vec(&serde_json::json!({
             "drive": row.drive,
             "path": path,
@@ -493,9 +534,11 @@ impl Files {
             "content_id": row.content_id,
         }))
         .map_err(std::io::Error::other)
-        .and_then(|bytes| left.write_new(note, &bytes))
+        .and_then(|bytes| left.write_new(part, &bytes))
+        .and_then(|()| left.rename_if_absent(part, &left, note))
         .and_then(|()| left.sync());
         if written.is_err() {
+            let _ = left.remove_file(part);
             let _ = left.remove_file(note);
             return Ok(Aside::Stayed);
         }

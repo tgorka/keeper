@@ -109,6 +109,9 @@ struct State {
     /// Download-grant refusals by reference (`entry_id`, `proposal_id` or
     /// `approval_id` of the ask; `*` for every ask): status and code.
     grant_refusals: BTreeMap<String, (u16, String)>,
+    /// [`StandIn::grant_once_then_refuse`]: whether the one grant is spent,
+    /// the refusal after it, and whether that one grant's URL is expired.
+    grant_once: Option<(bool, u16, String, bool)>,
     /// Every request to the database's mount, with its body, in order.
     bodies: Vec<(String, Vec<u8>)>,
 }
@@ -187,6 +190,7 @@ impl StandIn {
                 gets_by_object: BTreeMap::new(),
                 labelled: std::collections::BTreeSet::new(),
                 grant_refusals: BTreeMap::new(),
+                grant_once: None,
                 bodies: Vec::new(),
             }),
         });
@@ -360,6 +364,14 @@ impl StandIn {
             .expect("state lock")
             .grant_refusals
             .clear();
+    }
+
+    /// Answer the next download grant (its URL already expired when
+    /// `expired`, so the download must renew it) and refuse every later one
+    /// with `status` and `code`: authority revoked between two grants.
+    pub fn grant_once_then_refuse(&self, status: u16, code: &str, expired: bool) {
+        self.shared.state.lock().expect("state lock").grant_once =
+            Some((false, status, code.to_owned(), expired));
     }
 
     /// Every request to the database's mount (`<METHOD> <path>`) with the
@@ -1158,6 +1170,20 @@ fn handle_download_grant(stream: &mut TcpStream, shared: &Shared, body: &[u8]) {
         write_json(stream, status, &json!({"code": code, "message": "refused"}));
         return;
     }
+    let mut expire_this = false;
+    if let Some((spent, status, code, expired)) = state.grant_once.as_mut() {
+        if *spent {
+            let code = code.clone();
+            write_json(
+                stream,
+                *status,
+                &json!({"code": code, "message": "refused"}),
+            );
+            return;
+        }
+        *spent = true;
+        expire_this = *expired;
+    }
     if state.labelled.contains(content_id) {
         write_json(
             stream,
@@ -1184,6 +1210,9 @@ fn handle_download_grant(stream: &mut TcpStream, shared: &Shared, body: &[u8]) {
     };
     let origin = state.announced_origin(shared.store_port);
     let sig = state.mint_sig();
+    if expire_this {
+        state.expired_up_to = sig;
+    }
     let expires_at_ms = now_ms() + URL_TTL_MS;
     let url = format!("{origin}/get/{hex_digest}?sig={sig}");
     write_json(

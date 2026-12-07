@@ -105,16 +105,27 @@ impl Cache {
     /// (119.6): the bodies used least recently go first, never one `in_use`
     /// answers for (held open, unknown, or pinned) and never `content_id`'s
     /// own partial download. The whole set that would go is weighed first
-    /// and asked about again before anything is removed: when what is still
-    /// free to go no longer makes room, nothing goes. The bytes the cache
-    /// holds afterwards, `Err` when they and `needed` still pass the ceiling.
+    /// and asked about again before anything is moved: when what is still
+    /// free to go no longer makes room, nothing goes. What goes is only set
+    /// aside, out of the cache's keys, until [`Cache::settle`] says whether
+    /// the fetch it made room for succeeded: a refused or failed fetch puts
+    /// every body back. `Err` with the bytes held when they and `needed`
+    /// still pass the ceiling.
     pub(crate) fn make_room(
         &self,
         content_id: &str,
         needed: u64,
         ceiling: u64,
         in_use: &dyn Fn(&Path) -> bool,
-    ) -> Result<Result<u64, u64>, FilesError> {
+    ) -> Result<Result<Aside, u64>, FilesError> {
+        let aside_dir = self.dir.join(ASIDE);
+        // Set aside by a fetch that never settled (the process ended): they
+        // were chosen to go, so they go now.
+        if let Ok(left) = std::fs::read_dir(&aside_dir) {
+            for item in left.flatten() {
+                let _ = std::fs::remove_file(item.path());
+            }
+        }
         let own_part = hex_of(content_id).map(|hex| format!("{hex}.part"));
         let mut held = 0_u64;
         let mut bodies = Vec::new();
@@ -138,7 +149,7 @@ impl Cache {
         }
         bodies.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
         if held.saturating_add(needed) <= ceiling {
-            return Ok(Ok(held));
+            return Ok(Ok(Aside::default()));
         }
         // What could go, least recently used first, until the body fits; when
         // even all of it would not make room, nothing goes.
@@ -165,15 +176,56 @@ impl Cache {
         if held.saturating_sub(freed).saturating_add(needed) > ceiling {
             return Ok(Err(held));
         }
-        for (path, len) in going {
-            match std::fs::remove_file(&path) {
-                Ok(()) => held = held.saturating_sub(len),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    held = held.saturating_sub(len);
+        std::fs::create_dir_all(&aside_dir)
+            .map_err(|error| FilesError::storage("cache", &error))?;
+        let mut aside = Aside::default();
+        for (path, _) in going {
+            let Some(name) = path.file_name() else {
+                continue;
+            };
+            let to = aside_dir.join(name);
+            match std::fs::rename(&path, &to) {
+                Ok(()) => aside.moved.push((path, to)),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    let _ = self.settle(aside, false);
+                    return Err(FilesError::storage("cache", &error));
                 }
-                Err(error) => return Err(FilesError::storage("cache", &error)),
             }
         }
-        Ok(Ok(held))
+        Ok(Ok(aside))
     }
+
+    /// End what [`Cache::make_room`] set aside for one fetch: `fetched`, the
+    /// bodies go for good; else each goes back under its key.
+    pub(crate) fn settle(&self, aside: Aside, fetched: bool) -> Result<(), FilesError> {
+        let mut failed = None;
+        for (key, set_aside) in aside.moved {
+            let done = if fetched {
+                std::fs::remove_file(&set_aside)
+            } else {
+                std::fs::rename(&set_aside, &key)
+            };
+            match done {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    failed.get_or_insert(FilesError::storage("cache", &error));
+                }
+            }
+        }
+        failed.map_or(Ok(()), Err)
+    }
+}
+
+/// Where [`Cache::make_room`] sets bodies aside, inside the cache's
+/// directory (one file system, so a move is a rename): no key names it.
+const ASIDE: &str = ".evicting";
+
+/// The bodies [`Cache::make_room`] set aside for one fetch, each with the
+/// key it came from; [`Cache::settle`] ends them.
+#[derive(Debug, Default)]
+#[must_use]
+pub(crate) struct Aside {
+    moved: Vec<(std::path::PathBuf, std::path::PathBuf)>,
 }

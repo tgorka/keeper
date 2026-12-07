@@ -109,6 +109,10 @@ pub(crate) struct GatedTransport {
     /// A refusal the client takes as final lets the round go on, so more
     /// than one can arrive in a round.
     refused_uploads: Vec<(String, Rejection)>,
+    /// Opened to pull only (119.6): every upload method refuses before a
+    /// byte leaves, whatever the client's round asks for — another writer of
+    /// the same file may queue a blob after the replica was admitted.
+    pull_only: bool,
 }
 
 impl GatedTransport {
@@ -121,6 +125,19 @@ impl GatedTransport {
                 "this replica's network is closed",
             ))
         }
+    }
+
+    /// An upload leaves only a replica that is not pull-only (119.6). The
+    /// refusal names no `retryable: false`, so the client keeps the queued
+    /// blob (another writer's pending work) and ends the round failed.
+    fn check_upload(&self) -> Result<(), TransportError> {
+        if self.pull_only {
+            return Err(TransportError::new(
+                PULL_ONLY,
+                "a pull-only replica uploads nothing",
+            ));
+        }
+        self.check()
     }
 
     /// A server-issued segment URL is fetched only on the server's own origin.
@@ -269,7 +286,7 @@ impl Transport for GatedTransport {
         bytes: &[u8],
         media_type: Option<&str>,
     ) -> Result<(), TransportError> {
-        self.check()?;
+        self.check_upload()?;
         let sent = self.inner.blob_upload(blob_id, bytes, media_type);
         self.refused(blob_id, sent.as_ref().err(), true);
         sent
@@ -296,7 +313,7 @@ impl Transport for GatedTransport {
         byte_length: u64,
         media_type: Option<&str>,
     ) -> Result<BlobUploadGrant, TransportError> {
-        self.check()?;
+        self.check_upload()?;
         let granted = self
             .inner
             .blob_upload_grant(blob_id, byte_length, media_type);
@@ -310,6 +327,7 @@ impl Transport for GatedTransport {
         bytes: &[u8],
         media_type: Option<&str>,
     ) -> Result<(), TransportError> {
+        self.check_upload()?;
         self.check_blob_url(url)?;
         let put = self.inner.blob_put_url(blob_id, url, bytes, media_type);
         self.refused(blob_id, put.as_ref().err(), true);
@@ -812,6 +830,18 @@ impl BlobCache {
         )
     }
 
+    /// The rows of the durable blob-upload queue the client reads before
+    /// every round: blobs staged for upload and blobs a commit references
+    /// until the server has them.
+    fn queued_uploads(&self) -> Result<u64, rusqlite::Error> {
+        self.bodies.query_row(
+            "SELECT (SELECT COUNT(*) FROM _syncular_blob_uploads) \
+             + (SELECT COUNT(*) FROM _syncular_blob_commit_refs)",
+            [],
+            |row| row.get(0),
+        )
+    }
+
     /// A commit failed, or never finished, after `staged` were staged for
     /// it: each goes back to how it was — unqueued if it was not queued, its
     /// body dropped if it was not cached — unless a commit in the outbox pins
@@ -1174,6 +1204,7 @@ impl Owner {
             store,
             reached: None,
             refused_uploads: Vec::new(),
+            pull_only: false,
         };
         if !linked {
             client.set_transport_enabled(&mut transport, false);
@@ -1221,7 +1252,10 @@ impl Owner {
     }
 
     /// Make this owner pull only, refused when its outbox — what its next
-    /// round would send — holds a commit.
+    /// round would send — holds a commit, or its durable blob-upload queue
+    /// (which the client re-reads every round) holds a blob. Its transport
+    /// then refuses every upload, so a blob another writer queues later
+    /// never leaves through it either.
     fn admit_pull_only(&mut self) -> Result<(), ReplicaError> {
         let unsent = self.client.status_snapshot().outbox;
         if unsent > 0 {
@@ -1229,7 +1263,16 @@ impl Owner {
                 "the replica holds {unsent} unsent commits, and a pull-only replica sends nothing"
             )));
         }
+        let queued = self.cache.queued_uploads().map_err(|error| {
+            ReplicaError::Client(format!("the replica's blob-upload queue: {error}"))
+        })?;
+        if queued > 0 {
+            return Err(pull_only_refusal(&format!(
+                "the replica holds {queued} blobs queued for upload, and a pull-only replica sends nothing"
+            )));
+        }
         self.pull_only = true;
+        self.transport.pull_only = true;
         Ok(())
     }
 
@@ -2558,6 +2601,7 @@ impl Replica for SyncularReplica {
             store: remote.store.clone(),
             reached: None,
             refused_uploads: Vec::new(),
+            pull_only: self.pull_only.is_some(),
         };
         let client = SyncRemoteClient::for_operations(remote.client_id.clone())
             .map_err(|error| ReplicaError::Client(error.to_string()))?;
@@ -2591,6 +2635,7 @@ impl Replica for SyncularReplica {
             store: remote.store.clone(),
             reached: None,
             refused_uploads: Vec::new(),
+            pull_only: self.pull_only.is_some(),
         };
         let client = SyncRemoteClient::for_operations(remote.client_id.clone())
             .map_err(|error| ReplicaError::Client(error.to_string()))?;
@@ -2776,6 +2821,7 @@ pub(crate) mod tests {
             store: keeper_ports::StoreSlot::default(),
             reached: None,
             refused_uploads: Vec::new(),
+            pull_only: false,
         };
         let client = SyncRemoteClient::for_operations("c".to_owned()).expect("client");
         let mut query = transport();
@@ -3078,6 +3124,7 @@ pub(crate) mod tests {
             store: keeper_ports::StoreSlot::default(),
             reached: None,
             refused_uploads: Vec::new(),
+            pull_only: false,
         }
     }
 

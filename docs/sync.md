@@ -3754,14 +3754,16 @@ keeper-cli files --state <dir> --url <hq> --database <domain> --actor <id> --cli
   A labelled entry the server refuses a grant for (`files.labelled`) is reported the same way. A held file whose
   entry is labelled since it arrived leaves the folder for keeper's own `.keeper-sync/left-out` (made or narrowed to
   0700 and owned by keeper's user, else nothing moves; never walked) under a fixed-length name of keeper's, its
-  drive path in the `<id>.json` beside it: keeper's bytes are removed there only when their identity is unchanged
-  after the open-file check and the folder is still bound as it was; anything else is kept there (`kept_aside`,
-  `local_edits`).
-- **It never uploads.** Its replica is opened to pull only: refused when it holds a commit to send or while another
-  `files keep` holds the state (exit 2), and while open it writes nothing, sends no command and never sends a
-  commit, also one another program appends to the state meanwhile. A pass touches only `--drive`, never another
-  drive the state binds. A held
-  file whose bytes are not the ones keeper put there is a local edit: kept, listed in `local_edits` and one
+  drive path in the `<id>.json` beside it (written under a temporary name and renamed, before the body moves; a
+  partial note, or a note whose body is not there after a crash, is removed by the next pass, a body never):
+  keeper's bytes are removed there only when their identity is unchanged after the open-file check and the folder
+  is still bound as it was; anything else is kept there (`kept_aside`, `local_edits`).
+- **It never uploads.** Its replica is opened to pull only: refused when it holds a commit to send or a blob queued
+  for upload, or while another `files keep` holds the state (exit 2), and while open it writes nothing, sends no
+  command, never sends a commit and uploads no blob, also one another program queues in the state meanwhile (its
+  transport refuses every upload; that round fails and the blob stays queued for its writer). A pass touches only
+  `--drive`, never another drive the state binds. A held file whose bytes are not the ones keeper put there is a
+  local edit: kept, listed in `local_edits` and one
   `anomaly:` line per pass; when its path changes upstream it is moved beside it under the conflict name
   (`conflict_copies`) and the upstream version arrives. Every held file is reached from the handle the folder's
   binding is proven by, never through a link; a file no longer selected goes the way a delete made elsewhere goes
@@ -3781,10 +3783,13 @@ keeper-cli files --state <dir> --url <hq> --database <domain> --actor <id> --cli
   while the server cannot be reached, each pass asks for the store again until it answers.
 - **A dev container's fetch.** `keeper-cli files get --drive <drive> <path>` prints the cached file's path alone;
   `--token-file` reads the container's own identity from its secret file, and `--cache-bytes` states the cache's
-  ceiling: once the server grants the fetch, the least recently used bodies go — never one a program may hold or
-  one whose entry is pinned, asked again for the whole set before any goes, and when what is left would not make
-  room nothing goes — and a body that cannot fit is refused with the space sentence. A labelled entry answers
-  `left_out` (exit 2), cached or empty bodies included. Every cached body keeper hands out — `get`, a revision's
-  bytes, a proposal's body, an approval's body — is first asked of the server for that reference's grant (no byte
-  read): any refusal refuses it, and only a server that cannot be reached leaves the cache to answer. The empty body
-  alone takes the server's not-found as its grant (the store holds no empty object).
+  ceiling: the fetch's grant is held first, the least recently used bodies are then set aside — never one a
+  program may hold or one whose entry is pinned, asked again for the whole set before any goes, and when what is
+  left would not make room nothing goes — and the body is downloaded under that same grant; a download that fails
+  (a renewal refused included) puts every body set aside back. A body that cannot fit is refused with the space
+  sentence. A labelled entry answers `left_out` (exit 2), cached or empty bodies included. Every cached body keeper
+  hands out — `get`, a revision's bytes, a proposal's body, an approval's body, and a body the app's viewer reads
+  through `keeper-hq-file://` — is first asked of the server for that reference's grant (no byte read): any refusal
+  refuses it, and only a server that cannot be reached leaves the cache to answer; a reader with no transfer to
+  ask serves no cached body. The empty body alone takes the server's not-found as its grant (the store holds no
+  empty object).

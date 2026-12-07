@@ -1177,7 +1177,7 @@ fn a_shadowed_domain_lists_its_drives_as_read_only_roots_with_their_freshness() 
 }
 
 #[test]
-fn a_cached_body_is_served_by_entry_without_rehashing_or_a_transfer() {
+fn a_cached_body_is_served_by_entry_without_rehashing_or_a_store_read() {
     let world = World::new();
     let body = pattern(200_000, 7);
     let cid = world.store.seed(&body);
@@ -1201,7 +1201,8 @@ fn a_cached_body_is_served_by_entry_without_rehashing_or_a_transfer() {
         .expect("cached body should be served by entry id");
     assert_eq!(served.file, fetched.file);
     assert_eq!(world.store.store_gets(), gets);
-    assert_eq!(world.store.grant_requests().len(), grants);
+    // One grant asked (no byte read): the server lets this caller read it.
+    assert_eq!(world.store.grant_requests().len(), grants + 1);
 
     let mut flipped = body;
     flipped[0] ^= 0xff;
@@ -1216,7 +1217,7 @@ fn a_cached_body_is_served_by_entry_without_rehashing_or_a_transfer() {
     let on_disk = std::fs::read(&served_after_flip.file).expect("read cached body");
     assert_eq!(on_disk, flipped);
     assert_eq!(world.store.store_gets(), gets);
-    assert_eq!(world.store.grant_requests().len(), grants);
+    assert_eq!(world.store.grant_requests().len(), grants + 2);
 }
 
 #[test]
