@@ -390,9 +390,36 @@ pub(crate) fn token_from_file(path: &Path) -> Result<String, Value> {
 /// The replica, linked to the server: reads answer from its file whether
 /// or not the server answers.
 fn open(args: &Args, token: &str, extra: &[keeper_ports::Unit]) -> Result<Source, Value> {
+    open_as(args, token, extra, SyncularReplica::open)
+}
+
+/// The replica opened to pull only (`files keep`): refused, with the
+/// `config` code, when it holds a commit to send or another `files keep`
+/// holds it; it never sends anything.
+pub(crate) fn open_pull_only(
+    args: &Args,
+    token: &str,
+    extra: &[keeper_ports::Unit],
+) -> Result<Source, Value> {
+    open_as(args, token, extra, SyncularReplica::open_pull_only).map_err(|refused| {
+        let said = refused["error"].as_str().unwrap_or_default();
+        if said.starts_with(keeper_replica::PULL_ONLY) {
+            failure("config", said)
+        } else {
+            refused
+        }
+    })
+}
+
+fn open_as(
+    args: &Args,
+    token: &str,
+    extra: &[keeper_ports::Unit],
+    opener: fn(ReplicaSpec) -> Result<SyncularReplica, ReplicaError>,
+) -> Result<Source, Value> {
     std::fs::create_dir_all(&args.state).map_err(|e| failure("storage", &e.to_string()))?;
     let url = args.url.trim_end_matches('/');
-    let replica = SyncularReplica::open(ReplicaSpec {
+    let replica = opener(ReplicaSpec {
         database: args.database.clone(),
         path: args.state.join(format!("{}.sqlite", args.database)),
         client_id: Some(args.client.clone()),

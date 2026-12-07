@@ -1197,6 +1197,23 @@ impl FilesReplica {
         self.state.send_modify(|state| state.link = link);
     }
 
+    /// Hold entry `entry_id` of `domain` as labelled with `sources` in this
+    /// replica's `files_entry_sources` (made on first use), as a replica
+    /// holding the labelled-entry rows receives them (ruling 56).
+    pub fn hold_sources(&self, domain: &str, entry_id: &str, sources: &[&str]) {
+        let db = self.db.lock().unwrap_or_else(PoisonError::into_inner);
+        db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS files_entry_sources \
+             (id TEXT PRIMARY KEY, domain TEXT, sources TEXT)",
+        )
+        .expect("create files_entry_sources");
+        db.execute(
+            "INSERT OR REPLACE INTO files_entry_sources (id, domain, sources) VALUES (?1, ?2, ?3)",
+            rusqlite::params![entry_id, domain, serde_json::json!(sources).to_string()],
+        )
+        .expect("insert files_entry_sources");
+    }
+
     /// Returns the total number of `remote_command` and `remote_query` calls
     /// attempted, whether or not they reached the server.
     #[must_use]

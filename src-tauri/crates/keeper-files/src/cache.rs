@@ -103,10 +103,11 @@ impl Cache {
 
     /// Make room for `needed` more bytes of `content_id` under `ceiling`
     /// (119.6): the bodies used least recently go first, never one `in_use`
-    /// answers for (held open, unknown, or pinned: asked again right before
-    /// each removal) and never `content_id`'s own partial download. The
-    /// bytes the cache holds afterwards, `Err` when they and `needed` still
-    /// pass the ceiling (nothing more could go).
+    /// answers for (held open, unknown, or pinned) and never `content_id`'s
+    /// own partial download. The whole set that would go is weighed first
+    /// and asked about again before anything is removed: when what is still
+    /// free to go no longer makes room, nothing goes. The bytes the cache
+    /// holds afterwards, `Err` when they and `needed` still pass the ceiling.
     pub(crate) fn make_room(
         &self,
         content_id: &str,
@@ -156,11 +157,15 @@ impl Cache {
         if held.saturating_sub(freed).saturating_add(needed) > ceiling {
             return Ok(Err(held));
         }
+        // Asked again right before anything goes: a body opened or pinned
+        // since it was weighed stays, and when the rest no longer makes room
+        // the fetch is refused with nothing let go.
+        going.retain(|(path, _)| !in_use(path));
+        let freed: u64 = going.iter().map(|(_, len)| len).sum();
+        if held.saturating_sub(freed).saturating_add(needed) > ceiling {
+            return Ok(Err(held));
+        }
         for (path, len) in going {
-            if in_use(&path) {
-                // Opened or pinned since it was weighed: it stays.
-                continue;
-            }
             match std::fs::remove_file(&path) {
                 Ok(()) => held = held.saturating_sub(len),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -169,10 +174,6 @@ impl Cache {
                 Err(error) => return Err(FilesError::storage("cache", &error)),
             }
         }
-        Ok(if held.saturating_add(needed) <= ceiling {
-            Ok(held)
-        } else {
-            Err(held)
-        })
+        Ok(Ok(held))
     }
 }

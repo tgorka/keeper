@@ -55,17 +55,17 @@ impl Files {
         let (Some(content_id), Some(size)) = (entry.content_id.as_deref(), entry.size) else {
             return Err(FilesError::Row(format!("file {} has no content", entry.id)));
         };
-        if self.labelled_entries()?.contains(&entry.id) {
-            return Err(FilesError::Labelled(listed.path));
-        }
         let empty = content_id == EMPTY_CONTENT_ID;
         let cached = if empty {
             None
         } else {
             self.cache.valid(content_id, size)?
         };
+        let reference = DownloadReference::Entry {
+            entry_id: &entry.id,
+        };
         if cached.is_some() || empty {
-            self.may_read(content_id, &entry.id, &listed.path, empty)?;
+            self.may_hand_out(content_id, reference, &listed.path)?;
             let file = match cached {
                 Some(file) => {
                     crate::cache::Cache::touch(&file);
@@ -82,6 +82,9 @@ impl Files {
                 grants: 0,
             });
         }
+        if self.labelled_entries()?.contains(&entry.id) {
+            return Err(FilesError::Labelled(listed.path));
+        }
         if !self
             .pinned_by(&listed.entry.drive, &entry, &listed.path)?
             .is_pinned()
@@ -96,12 +99,7 @@ impl Files {
             // Nothing is let go for a body the server would refuse: the
             // grant is asked for first (no byte read), then room is made.
             transfer
-                .prove_held(
-                    content_id,
-                    DownloadReference::Entry {
-                        entry_id: &entry.id,
-                    },
-                )
+                .prove_held(content_id, reference)
                 .map_err(|error| labelled_or(error, &listed.path))?;
             let retained = |path: &Path| self.retained(path);
             if let Err(held) = self.cache.make_room(content_id, size, ceiling, &retained)? {
@@ -116,15 +114,7 @@ impl Files {
         }
         let file = self.cache.path(content_id)?;
         let downloaded = transfer
-            .download_file(
-                content_id,
-                DownloadReference::Entry {
-                    entry_id: &entry.id,
-                },
-                size,
-                &file,
-                progress,
-            )
+            .download_file(content_id, reference, size, &file, progress)
             .map_err(|error| labelled_or(error, &listed.path))?;
         self.local.note_use(&entry.id, self.now())?;
         Ok(Fetched {
@@ -136,37 +126,42 @@ impl Files {
         })
     }
 
-    /// Whether the server lets this caller read entry `entry_id`'s bytes
-    /// (`content_id`) now: a download grant is asked for and no byte is
-    /// read. A labelled refusal is [`FilesError::Labelled`] naming `path`.
-    /// A server that cannot be reached (no transfer, no answer, a passing
-    /// failure) leaves the decision to what this device holds. For the
-    /// empty body (`empty`), which the store may not hold, only a labelled
-    /// refusal refuses.
-    fn may_read(
+    /// Whether this caller may be handed the cached (or empty) body
+    /// `content_id` through `reference` now (119.6): the one rule every
+    /// cached-body hand-out follows. An entry this replica holds as labelled
+    /// is refused outright. Then the server is asked for that reference's
+    /// download grant (no byte read): its grant lets the body out, and any
+    /// refusal of it — labelled ([`FilesError::Labelled`] naming `path`), a
+    /// refused credential, a forbidden or unknown reference — refuses it.
+    /// Only a server that cannot be reached (no transfer, no answer, a
+    /// passing failure) leaves the decision to what this device holds. The
+    /// empty body is the one exception: the store does not hold it, so the
+    /// server's not-found answer is its grant (no byte to keep from anyone;
+    /// the row that names it is already here).
+    pub(crate) fn may_hand_out(
         &self,
         content_id: &str,
-        entry_id: &str,
+        reference: DownloadReference<'_>,
         path: &str,
-        empty: bool,
     ) -> Result<(), FilesError> {
+        if let DownloadReference::Entry { entry_id } = reference {
+            if self.labelled_entries()?.contains(entry_id) {
+                return Err(FilesError::Labelled(path.to_owned()));
+            }
+        }
         let Some(transfer) = self.transfer.as_ref() else {
             return Ok(());
         };
-        match transfer.prove_held(content_id, DownloadReference::Entry { entry_id }) {
+        match transfer.prove_held(content_id, reference) {
             Ok(()) => Ok(()),
-            Err(error) => match labelled_or(error, path) {
-                FilesError::Labelled(path) => Err(FilesError::Labelled(path)),
-                _ if empty => Ok(()),
-                FilesError::Replica(
-                    ReplicaError::Unheard { .. }
-                    | ReplicaError::NotSyncing
-                    | ReplicaError::Remote {
-                        retryable: true, ..
-                    },
-                ) => Ok(()),
-                other => Err(other),
-            },
+            Err(error) if crate::command::unreachable(&error) => Ok(()),
+            Err(ReplicaError::Remote { code, .. })
+                if content_id == EMPTY_CONTENT_ID
+                    && matches!(code.as_str(), "files.not_found" | "blob.not_found") =>
+            {
+                Ok(())
+            }
+            Err(error) => Err(labelled_or(error, path)),
         }
     }
 
@@ -219,11 +214,20 @@ impl Files {
         size: u64,
     ) -> Result<PathBuf, FilesError> {
         self.guard_left()?;
-        if let Some(file) = self.cache.valid(content_id, size)? {
-            return Ok(file);
-        }
-        if content_id == EMPTY_CONTENT_ID {
-            return self.cache.store_empty();
+        let cached = self.cache.valid(content_id, size)?;
+        let empty = content_id == EMPTY_CONTENT_ID;
+        if cached.is_some() || empty {
+            self.may_hand_out(
+                content_id,
+                DownloadReference::Approval {
+                    approval_id: approval,
+                },
+                approval,
+            )?;
+            return match cached {
+                Some(file) => Ok(file),
+                None => self.cache.store_empty(),
+            };
         }
         let transfer = self
             .transfer

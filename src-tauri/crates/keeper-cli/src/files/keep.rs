@@ -14,14 +14,14 @@
 //! file whose fetch was cut resumes from its bytes on disk, and a completed
 //! one is not fetched again.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use keeper_files::{Files, KeepRule, SOURCES_VARIABLE};
 use keeper_ports::Unit;
 use serde_json::{json, Value};
 
-use super::{failure, files_failure, files_over, open, settle_on, token_from_file, Args};
+use super::{failure, files_failure, files_over, open_pull_only, settle_on, token_from_file, Args};
 use crate::output::Printer;
 use crate::{EXIT_CONFIG, EXIT_FAILURE, EXIT_OK};
 use keeper_files::Layout;
@@ -81,39 +81,10 @@ fn sentence(answer: &Value) -> String {
     )
 }
 
-/// The commits waiting to be sent in the replica at `path` (none when there
-/// is no replica yet), read before any network is opened.
-fn unsent_commits(path: &Path) -> Result<u64, String> {
-    if !path.exists() {
-        return Ok(0);
-    }
-    let conn = rusqlite::Connection::open_with_flags(
-        path,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .map_err(|e| e.to_string())?;
-    let table: bool = conn
-        .query_row(
-            "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' \
-             AND name = '_syncular_outbox')",
-            [],
-            |row| row.get(0),
-        )
-        .map_err(|e| e.to_string())?;
-    if !table {
-        return Ok(0);
-    }
-    conn.query_row("SELECT COUNT(*) FROM _syncular_outbox", [], |row| {
-        row.get::<_, i64>(0)
-    })
-    .map(|count| u64::try_from(count).unwrap_or_default())
-    .map_err(|e| e.to_string())
-}
-
 /// Run `files keep` and return its exit code: `2` when it cannot start (the
-/// token file, the folder, the drive, a state holding unsent commits), else
-/// after `--once`'s pass `0`, or `1` when a fetch failed and waits for the
-/// next pass.
+/// token file, the folder, the drive, a state holding unsent commits or
+/// held by another `files keep`), else after `--once`'s pass `0`, or `1`
+/// when a fetch failed and waits for the next pass.
 pub(crate) fn run(args: &Args, keep: &KeepArgs, printer: &Printer) -> u8 {
     let _ = tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
@@ -135,28 +106,9 @@ pub(crate) fn run(args: &Args, keep: &KeepArgs, printer: &Printer) -> u8 {
             return EXIT_CONFIG;
         }
     };
-    // A replica's round sends what its outbox holds: keep pulls only, so a
-    // state with anything waiting to be sent is refused before any link.
-    let replica = args.state.join(format!("{}.sqlite", args.database));
-    match unsent_commits(&replica) {
-        Ok(0) => {}
-        Ok(count) => {
-            answer(&failure(
-                "config",
-                &format!(
-                    "{} holds {count} unsent commits; files keep never sends anything: \
-                     give it a --state of its own",
-                    args.state.display()
-                ),
-            ));
-            return EXIT_CONFIG;
-        }
-        Err(error) => {
-            answer(&failure("storage", &error));
-            return EXIT_CONFIG;
-        }
-    }
-    let source = match open(args, &token, &[Unit::of(SOURCES_VARIABLE, &args.database)]) {
+    // keep pulls only: its replica is opened to pull only, refused when it
+    // holds anything waiting to be sent, and never sends anything.
+    let source = match open_pull_only(args, &token, &[Unit::of(SOURCES_VARIABLE, &args.database)]) {
         Ok(source) => source,
         Err(refused) => {
             answer(&refused);

@@ -323,6 +323,77 @@ fn s1196_r7_a_refused_fetch_and_a_pinned_body_let_nothing_go() {
     assert_eq!(fs::read(&first.file).expect("a pinned body went"), older);
 }
 
+/// 119.6 review F6: a body opened between the cache's weighing and its
+/// removals makes the fetch's refusal let nothing go (both cached bodies
+/// stay, not the first one only); a refused credential lets nothing go
+/// either.
+#[test]
+fn s1196_f6_a_body_opened_after_the_weighing_lets_nothing_go() {
+    let world = World::new();
+    let first_body = pattern(100_000, 31);
+    let second_body = pattern(100_000, 32);
+    world.file("first.bin", &first_body);
+    world.file("second.bin", &second_body);
+    let big = world.file("big.bin", &pattern(200_000, 33));
+    let dev = device(&world, "tool", "tool.1", Role::Reviewer);
+    // The second body is opened right after it was weighed: its next
+    // question answers Open.
+    let watched: Arc<std::sync::Mutex<(Option<std::path::PathBuf>, u32)>> = Arc::default();
+    let probe = Arc::clone(&watched);
+    let files = Files::new(
+        SERVER_URL,
+        dev.replica.source(DOMAIN),
+        Some(transfer(&world, dev.state.path())),
+        &Layout::under(dev.state.path()),
+    )
+    .expect("files")
+    .with_cache_ceiling(200_000)
+    .with_probes(Probes {
+        open: Arc::new(move |path: &Path| {
+            let mut watched = probe.lock().expect("probe");
+            if watched.0.as_deref() == Some(path) {
+                watched.1 += 1;
+                if watched.1 >= 2 {
+                    return OpenFileState::Open;
+                }
+            }
+            OpenFileState::Closed
+        }),
+        ..Probes::default()
+    });
+    let first = files.get(&at("first.bin"), &mut |_| {}).expect("first");
+    let second = files.get(&at("second.bin"), &mut |_| {}).expect("second");
+    watched.lock().expect("probe").0 = Some(second.file.clone());
+
+    match files.get(&at("big.bin"), &mut |_| {}) {
+        Err(FilesError::Local(LocalRefusal::NoSpace { .. })) => {}
+        other => panic!("expected the space refusal, got {other:?}"),
+    }
+    assert_eq!(
+        fs::read(&first.file).expect("the first body went"),
+        first_body
+    );
+    assert_eq!(
+        fs::read(&second.file).expect("the second body went"),
+        second_body
+    );
+
+    world.store.refuse_grant("*", 401, "sync.auth_required");
+    match files.get(&at("big.bin"), &mut |_| {}) {
+        Err(FilesError::Replica(_)) => {}
+        other => panic!("expected the credential refusal, got {other:?}"),
+    }
+    assert_eq!(
+        fs::read(&first.file).expect("the first body went"),
+        first_body
+    );
+    assert_eq!(
+        fs::read(&second.file).expect("the second body went"),
+        second_body
+    );
+    assert_eq!(world.store.gets_of(&big), 0, "the big body was fetched");
+}
+
 /// 119.6 review R3: `get` asks the server before it hands out a cached or
 /// empty body: an entry labelled after its body was cached, and an empty
 /// labelled entry, are refused as labelled, not served.
@@ -358,6 +429,111 @@ fn s1196_r3_a_warm_cache_and_an_empty_body_are_refused_once_labelled() {
         1,
         "a labelled body was fetched"
     );
+}
+
+/// 119.6 review F1: every cached-body hand-out asks the server about its
+/// own reference first. Two entries share one cached body; refusing one
+/// entry refuses its `get` and its history's bytes while the other entry is
+/// still served from the cache, and an approval's refusal refuses that
+/// approval's cached body while another approval naming it is served. Only
+/// an unreachable server lets the cache answer a refused reference.
+#[test]
+fn s1196_f1_every_cached_hand_out_asks_its_own_reference() {
+    let world = World::new();
+    let body = pattern(50_000, 21);
+    let cid = world.file("plain.bin", &body);
+    let _ = world.file("twin.bin", &body);
+    let size = u64::try_from(body.len()).expect("size");
+    let dev = device(&world, "ana", "ana.1", Role::Reviewer);
+    assert!(
+        dev.files
+            .get(&at("plain.bin"), &mut |_| {})
+            .expect("plain")
+            .fetched
+    );
+    let twin = id_of(&world, "twin.bin");
+    let history = |name: &str| {
+        dev.files
+            .revisions(DRIVE, &format!("Docs/{name}"), 10)
+            .expect("history")
+            .remove(0)
+    };
+    let (plain_rev, twin_rev) = (history("plain.bin"), history("twin.bin"));
+    assert_eq!(dev.files.revision_bytes(&twin_rev).expect("allowed"), body);
+    assert_eq!(
+        dev.files
+            .get_approved("o/ap1", &cid, size)
+            .expect("allowed"),
+        dev.files
+            .get_approved("o/ap2", &cid, size)
+            .expect("allowed")
+    );
+
+    world.store.refuse_grant(&twin, 403, "files.not_found");
+    world.store.refuse_grant("o/ap1", 403, "files.not_found");
+    assert!(
+        dev.files.get(&at("twin.bin"), &mut |_| {}).is_err(),
+        "a refused entry's cached body was handed out"
+    );
+    assert!(
+        dev.files.revision_bytes(&twin_rev).is_err(),
+        "a refused entry's revision bytes were handed out"
+    );
+    assert!(
+        dev.files.get_approved("o/ap1", &cid, size).is_err(),
+        "a refused approval's cached body was handed out"
+    );
+    let plain = dev.files.get(&at("plain.bin"), &mut |_| {}).expect("plain");
+    assert!(!plain.fetched);
+    assert_eq!(dev.files.revision_bytes(&plain_rev).expect("plain"), body);
+    dev.files.get_approved("o/ap2", &cid, size).expect("ap2");
+
+    world.store.set_reachable(false);
+    assert!(
+        !dev.files
+            .get(&at("twin.bin"), &mut |_| {})
+            .expect("offline")
+            .fetched
+    );
+    assert_eq!(dev.files.revision_bytes(&twin_rev).expect("offline"), body);
+    dev.files
+        .get_approved("o/ap1", &cid, size)
+        .expect("offline");
+    assert_eq!(world.store.gets_of(&cid), 1, "the body was fetched again");
+}
+
+/// 119.6 review F2: a refusal is never turned into a cached or an empty
+/// body: a refused credential (401), an ordinary refusal (403) and a
+/// labelled refusal each refuse a warm `get` and an empty one; only an
+/// unreachable server lets either answer from this device.
+#[test]
+fn s1196_f2_a_refusal_never_becomes_a_cached_or_empty_body() {
+    let world = World::new();
+    let body = pattern(30_000, 22);
+    world.file("plain.bin", &body);
+    world.file("empty.txt", b"");
+    let dev = device(&world, "ana", "ana.1", Role::Reviewer);
+    dev.files.get(&at("plain.bin"), &mut |_| {}).expect("plain");
+    dev.files.get(&at("empty.txt"), &mut |_| {}).expect("empty");
+    for (status, code) in [
+        (401, "sync.auth_required"),
+        (403, "files.forbidden"),
+        (403, "files.labelled"),
+    ] {
+        world.store.refuse_grant("*", status, code);
+        for name in ["plain.bin", "empty.txt"] {
+            match dev.files.get(&at(name), &mut |_| {}) {
+                Err(FilesError::Labelled(_)) if code == "files.labelled" => {}
+                Err(FilesError::Replica(_)) if code != "files.labelled" => {}
+                other => panic!("{name} under {status} {code}: got {other:?}"),
+            }
+        }
+    }
+    world.store.set_reachable(false);
+    for name in ["plain.bin", "empty.txt"] {
+        let got = dev.files.get(&at(name), &mut |_| {}).expect("unreachable");
+        assert!(!got.fetched, "{name}");
+    }
 }
 
 /// A rule keeping every file of `notes` below 1 000 bytes under `folder`.

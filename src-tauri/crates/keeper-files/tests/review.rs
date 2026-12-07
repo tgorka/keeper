@@ -152,6 +152,50 @@ fn write_local(dir: &Path, name: &str, bytes: &[u8]) -> PathBuf {
     path
 }
 
+/// 119.6 review F1: a proposal body already in the reviewer's cache is
+/// handed out only while the server grants that proposal revision's
+/// download: refused once the proposal grant is refused, served from the
+/// cache only while the server cannot be reached.
+#[test]
+fn s1196_f1_a_cached_proposal_body_asks_the_proposal_grant() {
+    let world = World::new();
+    let tool = tool_device(&world, "propose");
+    let reviewer = person_device(&world, "r", "r.1", Role::Reviewer);
+    let bytes = b"a proposed body, cached by its reviewer";
+    let proposed = tool
+        .files
+        .propose(
+            &Change::Put {
+                file: write_local(tool.dir.path(), "p.txt", bytes),
+                target: path_target("A/p.txt"),
+            },
+            &Reviewers::Actors(vec!["r".to_owned()]),
+            None,
+            None,
+        )
+        .expect("propose");
+    reviewer.replica.pull();
+    let revision = reviewer
+        .files
+        .proposal(&proposed.detail.proposal_id)
+        .expect("proposal")
+        .remove(0);
+    let opened = reviewer.files.open_revision(&revision).expect("open");
+    assert!(opened[0].fetched);
+    assert!(!reviewer.files.open_revision(&revision).expect("cached")[0].fetched);
+
+    world
+        .store
+        .refuse_grant(&proposed.detail.proposal_id, 403, "files.not_found");
+    assert!(
+        reviewer.files.open_revision(&revision).is_err(),
+        "a refused proposal's cached body was handed out"
+    );
+    world.store.set_reachable(false);
+    let offline = reviewer.files.open_revision(&revision).expect("offline");
+    assert_eq!(fs::read(&offline[0].file).expect("read"), bytes);
+}
+
 #[test]
 fn editor_put_create_and_replace_records_direct_human_events_unlisted_by_unreviewed() {
     let world = World::new();

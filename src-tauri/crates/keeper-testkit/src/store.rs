@@ -106,6 +106,11 @@ struct State {
     gets_by_object: BTreeMap<String, u64>,
     /// Content ids whose download grant is refused as labelled (ruling 56).
     labelled: std::collections::BTreeSet<String>,
+    /// Download-grant refusals by reference (`entry_id`, `proposal_id` or
+    /// `approval_id` of the ask; `*` for every ask): status and code.
+    grant_refusals: BTreeMap<String, (u16, String)>,
+    /// Every request to the database's mount, with its body, in order.
+    bodies: Vec<(String, Vec<u8>)>,
 }
 
 struct Plan {
@@ -181,6 +186,8 @@ impl StandIn {
                 target_check: None,
                 gets_by_object: BTreeMap::new(),
                 labelled: std::collections::BTreeSet::new(),
+                grant_refusals: BTreeMap::new(),
+                bodies: Vec::new(),
             }),
         });
 
@@ -331,6 +338,34 @@ impl StandIn {
             .expect("state lock")
             .labelled
             .insert(content_id.to_owned());
+    }
+
+    /// Refuse every download grant asked through `reference` (an entry,
+    /// proposal or approval id; `*` for every reference) with `status` and
+    /// `code`, as keeper-hq refuses a reference this caller may not read.
+    pub fn refuse_grant(&self, reference: &str, status: u16, code: &str) {
+        self.shared
+            .state
+            .lock()
+            .expect("state lock")
+            .grant_refusals
+            .insert(reference.to_owned(), (status, code.to_owned()));
+    }
+
+    /// Answer download grants again as before [`StandIn::refuse_grant`].
+    pub fn allow_grants(&self) {
+        self.shared
+            .state
+            .lock()
+            .expect("state lock")
+            .grant_refusals
+            .clear();
+    }
+
+    /// Every request to the database's mount (`<METHOD> <path>`) with the
+    /// body it carried, in order: what a client sent on the wire.
+    pub fn bodies(&self) -> Vec<(String, Vec<u8>)> {
+        self.shared.state.lock().expect("state lock").bodies.clone()
     }
 
     /// Part numbers answered `200`, in order (repeats included).
@@ -697,12 +732,11 @@ fn handle_server_conn(mut stream: TcpStream, shared: &Shared) {
     let db_prefix = format!("/{}", shared.database);
     let is_grant_path = path.starts_with(&format!("{db_prefix}/"));
     if is_grant_path {
-        shared
-            .state
-            .lock()
-            .expect("state lock")
-            .grant_requests
-            .push(format!("{} {path}", req.method));
+        let mut state = shared.state.lock().expect("state lock");
+        state.grant_requests.push(format!("{} {path}", req.method));
+        state
+            .bodies
+            .push((format!("{} {path}", req.method), body.clone()));
     }
 
     let expected_auth = format!("Bearer {}", shared.token);
@@ -1115,6 +1149,15 @@ fn handle_download_grant(stream: &mut TcpStream, shared: &Shared, body: &[u8]) {
         return;
     };
     let mut state = shared.state.lock().expect("state lock");
+    let refusal = ["entry_id", "proposal_id", "approval_id"]
+        .iter()
+        .filter_map(|field| val.get(*field).and_then(Value::as_str))
+        .chain(std::iter::once("*"))
+        .find_map(|reference| state.grant_refusals.get(reference).cloned());
+    if let Some((status, code)) = refusal {
+        write_json(stream, status, &json!({"code": code, "message": "refused"}));
+        return;
+    }
     if state.labelled.contains(content_id) {
         write_json(
             stream,

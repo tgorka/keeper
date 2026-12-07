@@ -1285,6 +1285,9 @@ pub(crate) struct Seam {
     /// Runs right after a fetched file is published at its path, before its
     /// row and record are written (119.6).
     pub(crate) published: Option<Hook>,
+    /// Runs right after the open-file probe of a labelled file moved into
+    /// `left-out`, before it is judged again (119.6).
+    pub(crate) left_out_probed: Option<Hook>,
 }
 
 #[cfg(test)]

@@ -307,7 +307,7 @@ impl Files {
                     continue;
                 }
                 self.decided();
-                match self.leave_out(&bound.dir, &dir, &leaf, &row, generation)? {
+                match self.leave_out(&bound.dir, &dir, &leaf, &row, &path, generation)? {
                     Aside::Removed => report.removed.push(path),
                     Aside::Kept { edited } => {
                         if edited {
@@ -370,6 +370,15 @@ impl Files {
     fn decided(&self) {
         #[cfg(test)]
         if let Some(hook) = &self.seam.keep_decided {
+            hook(self);
+        }
+    }
+
+    /// A test's hook right after the open-file probe of a labelled file
+    /// moved into `left-out`, before it is judged again and removed.
+    fn left_out_probed(&self) {
+        #[cfg(test)]
+        if let Some(hook) = &self.seam.left_out_probed {
             hook(self);
         }
     }
@@ -447,30 +456,49 @@ impl Files {
     }
 
     /// Take the labelled file `leaf` (in `dir`, below the bound folder
-    /// `root`) out of the served folder: one rename moves it into keeper's
-    /// own `.keeper-sync/left-out`, and it is judged there. Exactly the bytes
-    /// keeper put there (the identity recorded with them, their digest, no
-    /// program holding them) are removed; anything else — a local edit, a
-    /// save that landed meanwhile — is kept, never destroyed.
+    /// `root`, drive path `path`) out of the served folder: one rename moves
+    /// it into keeper's own private `.keeper-sync/left-out` under a name of
+    /// keeper's of fixed length (any admitted name moves, a 255-byte one
+    /// too), what it was written first beside it (`<id>.json`), and it is
+    /// judged there. Exactly the bytes keeper put there (the identity
+    /// recorded with them, their digest, no program holding them, and the
+    /// same identity on a handle opened again after that slow question, the
+    /// folder still bound as it was) are removed; anything else — a local
+    /// edit, a save that landed meanwhile — is kept, never destroyed.
     fn leave_out(
         &self,
         root: &DirHandle,
         dir: &DirHandle,
         leaf: &OsStr,
         row: &Row,
+        path: &str,
         generation: &str,
     ) -> Result<Aside, FilesError> {
         let Ok(sync) = root.child(OsStr::new(keeper_folder::volume::MARKER_DIR)) else {
             return Ok(Aside::Stayed);
         };
-        let Ok(left) = sync.child_or_make(OsStr::new(LEFT_OUT_DIR)) else {
+        let Ok(left) = sync.private_child_or_make(OsStr::new(LEFT_OUT_DIR)) else {
             return Ok(Aside::Stayed);
         };
         if self.local.folder_generation(&row.drive)?.as_deref() != Some(generation) {
             return Ok(Aside::Stayed);
         }
-        let name = format!("{}.{}", ulid::Ulid::new(), leaf.to_string_lossy());
-        let name = OsStr::new(&name);
+        let id = ulid::Ulid::new().to_string();
+        let note = format!("{id}.json");
+        let (name, note) = (OsStr::new(&id), OsStr::new(&note));
+        let written = serde_json::to_vec(&serde_json::json!({
+            "drive": row.drive,
+            "path": path,
+            "entry_id": row.entry_id,
+            "content_id": row.content_id,
+        }))
+        .map_err(std::io::Error::other)
+        .and_then(|bytes| left.write_new(note, &bytes))
+        .and_then(|()| left.sync());
+        if written.is_err() {
+            let _ = left.remove_file(note);
+            return Ok(Aside::Stayed);
+        }
         let moved = match dir.rename_no_clobber(leaf, &left, name) {
             // The name is keeper's own and new: nothing is there to keep.
             Err(error)
@@ -482,26 +510,47 @@ impl Files {
             moved => moved,
         };
         if moved.is_err() {
+            let _ = left.remove_file(note);
             return Ok(Aside::Stayed);
         }
         let seen = self.local.seen(&row.entry_id)?;
-        let ours = match (left.file(name), seen) {
-            (Ok(Some((_, sample))), Some(seen)) if identity_of(&seen, &sample) => left
-                .open_file(name)
-                .and_then(|mut file| digest(&mut file))
-                .is_ok_and(|read| read == row.content_id),
-            _ => false,
+        let judged = match (left.file(name), seen) {
+            (Ok(Some((_, sample))), Some(seen)) if identity_of(&seen, &sample) => Some(sample),
+            _ => None,
         };
-        if ours
-            && matches!(
-                (self.probes.open)(&left.path().join(name)),
-                OpenFileState::Closed
-            )
-            && left.remove_file(name).is_ok()
-        {
-            return Ok(Aside::Removed);
+        let Some(judged) = judged.filter(|_| {
+            left.open_file(name)
+                .and_then(|mut file| digest(&mut file))
+                .is_ok_and(|read| read == row.content_id)
+        }) else {
+            return Ok(Aside::Kept { edited: true });
+        };
+        if !matches!(
+            (self.probes.open)(&left.path().join(name)),
+            OpenFileState::Closed
+        ) {
+            return Ok(Aside::Kept { edited: false });
         }
-        Ok(Aside::Kept { edited: !ours })
+        self.left_out_probed();
+        // The probe can take long: a writer that held the file through the
+        // move may have saved meanwhile, and the folder may be bound anew.
+        if self.local.folder_generation(&row.drive)?.as_deref() != Some(generation) {
+            return Ok(Aside::Kept { edited: false });
+        }
+        let now = left
+            .open_file(name)
+            .and_then(|file| file.metadata())
+            .map(|meta| FileSample::from_metadata(&meta));
+        if !now.is_ok_and(|now| {
+            now.size == judged.size && now.mtime_ns == judged.mtime_ns && now.inode == judged.inode
+        }) {
+            return Ok(Aside::Kept { edited: true });
+        }
+        if left.remove_file(name).is_err() {
+            return Ok(Aside::Kept { edited: false });
+        }
+        let _ = left.remove_file(note);
+        Ok(Aside::Removed)
     }
 
     /// Move the local edit `leaf` in `dir` (drive path `path`) beside itself

@@ -319,16 +319,34 @@ impl DirHandle {
         Ok(std::fs::File::from(fd))
     }
 
-    /// The directory `name` inside this one, made (readable by this user
-    /// only) when it is not there; never through a symlink.
-    pub(crate) fn child_or_make(&self, name: &OsStr) -> io::Result<Self> {
-        use rustix::fs::{mkdirat, Mode};
+    /// The directory `name` inside this one, made when it is not there, and
+    /// private to this user, never through a symlink: proven on the opened
+    /// directory to be owned by the effective user and 0700. One already
+    /// there with wider modes is narrowed on that descriptor (and checked
+    /// again); one owned by another user is refused.
+    pub(crate) fn private_child_or_make(&self, name: &OsStr) -> io::Result<Self> {
+        use rustix::fs::{fchmod, fstat, mkdirat, Mode};
         match mkdirat(&self.fd, name, Mode::RWXU) {
             Ok(()) => {}
             Err(error) if error == rustix::io::Errno::EXIST => {}
             Err(error) => return Err(error.into()),
         }
-        self.child(name)
+        let child = self.child(name)?;
+        let refused = |why: &str| io::Error::new(io::ErrorKind::PermissionDenied, why.to_owned());
+        let shared = |child: &Self| -> io::Result<bool> {
+            let stat = fstat(&child.fd)?;
+            if stat.st_uid != rustix::process::geteuid().as_raw() {
+                return Err(refused("another user's directory"));
+            }
+            Ok(Mode::from_raw_mode(stat.st_mode).intersects(Mode::RWXG | Mode::RWXO))
+        };
+        if shared(&child)? {
+            fchmod(&child.fd, Mode::RWXU)?;
+            if shared(&child)? {
+                return Err(refused("its group or others keep access"));
+            }
+        }
+        Ok(child)
     }
 
     /// Whether this user is refused listing the directory `name` here
@@ -687,8 +705,9 @@ impl DirHandle {
         std::fs::File::open(path)
     }
 
-    /// The directory `name` inside this one, made when it is not there.
-    pub(crate) fn child_or_make(&self, name: &OsStr) -> io::Result<Self> {
+    /// The directory `name` inside this one, made when it is not there
+    /// (this platform's own access rules keep it).
+    pub(crate) fn private_child_or_make(&self, name: &OsStr) -> io::Result<Self> {
         match std::fs::create_dir(self.path.join(name)) {
             Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}

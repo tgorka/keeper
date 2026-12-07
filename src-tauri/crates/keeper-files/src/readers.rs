@@ -407,7 +407,9 @@ impl Files {
 
     /// The bytes `revision` gave its file, from the cache or fetched into it
     /// by content id (the entry's download grant names the revision's
-    /// content id).
+    /// content id). A cached body is handed out only as
+    /// [`Files::may_hand_out`] lets it: the entry's grant for that content,
+    /// asked for first.
     pub fn revision_bytes(&self, revision: &Revision) -> Result<Vec<u8>, FilesError> {
         let (Some(content_id), Some(size)) = (revision.content_id.as_deref(), revision.size) else {
             return Err(FilesError::NotFound(format!(
@@ -415,22 +417,18 @@ impl Files {
                 revision.event_id
             )));
         };
+        let reference = DownloadReference::Entry {
+            entry_id: &revision.entry_id,
+        };
         let file = if let Some(file) = self.cache.valid(content_id, size)? {
+            self.may_hand_out(content_id, reference, &revision.entry_id)?;
             file
         } else {
             let transfer = self.transfer.as_ref().ok_or_else(|| {
                 FilesError::Offline(format!("revision {} is not here", revision.event_id))
             })?;
             let file = self.cache.path(content_id)?;
-            transfer.download_file(
-                content_id,
-                DownloadReference::Entry {
-                    entry_id: &revision.entry_id,
-                },
-                size,
-                &file,
-                &mut |_| {},
-            )?;
+            transfer.download_file(content_id, reference, size, &file, &mut |_| {})?;
             self.cache.valid(content_id, size)?.ok_or_else(|| {
                 FilesError::Row(format!(
                     "revision {} did not arrive whole",

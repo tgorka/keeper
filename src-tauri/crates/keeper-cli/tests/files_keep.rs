@@ -704,10 +704,13 @@ fn s1196_r2_files_labelled_after_they_arrived_leave_the_folder_and_an_edit_is_ke
             .is_some_and(|kept| kept.contains(&json!("Docs/draft.md"))),
         "{answer}"
     );
+    // The bodies there; each has its note (`<id>.json`) beside it.
     let left = f.folder.join(".keeper-sync/left-out");
     let kept: Vec<Vec<u8>> = std::fs::read_dir(&left)
         .expect("left-out")
-        .map(|item| std::fs::read(item.expect("item").path()).expect("read"))
+        .map(|item| item.expect("item").path())
+        .filter(|path| path.extension().is_none())
+        .map(|path| std::fs::read(path).expect("read"))
         .collect();
     assert!(kept.contains(&edit), "the local edit was not kept");
     if cfg!(target_os = "linux") {
