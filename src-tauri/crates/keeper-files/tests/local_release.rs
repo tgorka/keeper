@@ -10,7 +10,7 @@ use keeper_accounts_api::Role;
 use keeper_files::local::{Probes, DEFAULT_RELEASE_TTL_MS};
 use keeper_files::{Files, FilesError, Layout, Target};
 use keeper_files_api::local::{Declined, FileState, LocalRefusal, PinSource, ReleaseMode, Trigger};
-use keeper_folder::platform::OpenFileState;
+use keeper_folder::platform::{OpenFileReport, OpenFileState};
 use keeper_ports::transfer::ScopedFileTransfer;
 use keeper_ports::{Replica, StoreSlot};
 use keeper_replica::transfer::{announced_store, HttpGrants, StoreTransfer, TransferConfig};
@@ -63,6 +63,8 @@ struct Knobs {
     now: Arc<AtomicI64>,
     free: Arc<AtomicI64>,
     open: Arc<std::sync::Mutex<Option<OpenFileState>>>,
+    /// Every report the real probe gave the engine, in call order.
+    reports: Arc<std::sync::Mutex<Vec<OpenFileReport>>>,
 }
 impl Knobs {
     fn new() -> Self {
@@ -70,6 +72,7 @@ impl Knobs {
             now: Arc::new(AtomicI64::new(T0)),
             free: Arc::new(AtomicI64::new(i64::MAX)),
             open: Arc::new(std::sync::Mutex::new(Some(OpenFileState::Closed))),
+            reports: Arc::new(std::sync::Mutex::new(Vec::new())),
         }
     }
     fn set_now(&self, ms: i64) {
@@ -79,10 +82,16 @@ impl Knobs {
     fn set_open(&self, state: Option<OpenFileState>) {
         *self.open.lock().expect("open") = state;
     }
+    /// The reports the real probe gave the engine since the last call.
+    #[cfg(target_os = "linux")]
+    fn take_reports(&self) -> Vec<OpenFileReport> {
+        std::mem::take(&mut *self.reports.lock().expect("reports"))
+    }
     fn probes(&self) -> Probes {
         let now = Arc::clone(&self.now);
         let free = Arc::clone(&self.free);
         let open = Arc::clone(&self.open);
+        let reports = Arc::clone(&self.reports);
         Probes {
             clock: Arc::new(move || now.load(Ordering::SeqCst)),
             space: Arc::new(move |_| {
@@ -90,12 +99,28 @@ impl Knobs {
             }),
             open: Arc::new(move |path: &Path| match *open.lock().expect("open") {
                 Some(state) => state,
-                None => keeper_folder::platform::probe_open_file_state(path),
+                None => real_open(path, &reports),
             }),
             open_pass: None,
             utc_offset_minutes: 0,
         }
     }
+}
+
+/// The real probe, its report kept for the test: the engine gets that
+/// report's state unchanged, so a test asserts on the very answer the engine
+/// acted on rather than on a second walk of a `/proc` that may have moved.
+#[cfg(target_os = "linux")]
+fn real_open(path: &Path, reports: &std::sync::Mutex<Vec<OpenFileReport>>) -> OpenFileState {
+    let report = keeper_folder::platform::probe_open_file_report(path);
+    let state = report.state;
+    reports.lock().expect("reports").push(report);
+    state
+}
+#[cfg(not(target_os = "linux"))]
+fn real_open(path: &Path, reports: &std::sync::Mutex<Vec<OpenFileReport>>) -> OpenFileState {
+    let _ = reports;
+    keeper_folder::platform::probe_open_file_state(path)
 }
 
 struct Device {
@@ -507,6 +532,7 @@ fn ac5_open_on_linux_with_a_real_process_holding_the_file() {
         thread::sleep(Duration::from_millis(20));
     }
 
+    let _ = dev.knobs.take_reports();
     let while_open = dev.files.dehydrate(&at("Docs/a.md"));
     let _ = child.kill();
     let _ = child.wait();
@@ -516,13 +542,66 @@ fn ac5_open_on_linux_with_a_real_process_holding_the_file() {
         matches!(&r_open, LocalRefusal::Open { path } if path == "Docs/a.md"),
         "expected Open, got {r_open:?}"
     );
+    assert_eq!(
+        decisive(&dev.knobs.take_reports()).state,
+        OpenFileState::Open,
+        "the refusal is the probe's own answer"
+    );
     assert!(path.is_file());
 
-    let _ = dev
-        .files
-        .dehydrate(&at("Docs/a.md"))
-        .expect("dehydrate after process exits");
-    assert!(!path.exists());
+    // After the holder exits the answer depends on this machine: `Closed` when
+    // the walk sees every process it may claim to, `OpenUnknown` when one of
+    // them cannot be inspected (GitHub's ubuntu runner: the runner user's own
+    // `systemd --user` refuses `stat` on its descriptors on every walk). The
+    // report of the very walk the release made says which — a second walk
+    // could meet a different process table — and never Unknown → Closed
+    // (AD-125). The `Closed` decision itself is proven over fixture roots in
+    // `keeper-folder`'s `platform::tests`.
+    let after_exit = dev.files.dehydrate(&at("Docs/a.md"));
+    let reports = dev.knobs.take_reports();
+    for report in &reports {
+        assert!(
+            !report
+                .blind_spots
+                .contains(&keeper_folder::platform::BlindSpot::Walk),
+            "this host's procfs reads, so the walk itself may not be blind: {report:?}"
+        );
+    }
+    let report = decisive(&reports);
+    match report.state {
+        OpenFileState::Closed => {
+            assert!(report.blind_spots.is_empty(), "{report:?}");
+            let _ = after_exit.expect("dehydrate after process exits");
+            assert!(!path.exists());
+        }
+        OpenFileState::Unknown => {
+            assert!(
+                !report.blind_spots.is_empty(),
+                "an Unknown walk names what it could not see: {report:?}"
+            );
+            for spot in &report.blind_spots {
+                eprintln!("blind spot on this host: {spot:?} comm={:?}", spot.comm());
+            }
+            let r_unknown = refusal(after_exit);
+            assert!(
+                matches!(&r_unknown, LocalRefusal::OpenUnknown { path } if path == "Docs/a.md"),
+                "a process this machine cannot inspect refuses the release: {r_unknown:?}"
+            );
+            assert!(path.is_file());
+        }
+        OpenFileState::Open => panic!("nothing holds the file after its holder exited: {report:?}"),
+    }
+}
+
+/// The report a release acted on: the first that did not answer `Closed`, or
+/// the last when every one did. Fails when the engine never asked the probe.
+#[cfg(target_os = "linux")]
+fn decisive(reports: &[OpenFileReport]) -> &OpenFileReport {
+    reports
+        .iter()
+        .find(|report| report.state != OpenFileState::Closed)
+        .or_else(|| reports.last())
+        .expect("the release asked the real probe")
 }
 
 #[test]

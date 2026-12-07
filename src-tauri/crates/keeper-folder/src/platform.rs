@@ -21,6 +21,53 @@ pub enum OpenFileState {
     Unknown,
 }
 
+/// Something one walk of the process table could not see, so it may not claim
+/// `Closed` (AD-125). See [`probe_open_file_report`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlindSpot {
+    /// The walk itself could not establish what it saw: the target did not
+    /// stat, the process table had no resolvable `self`, did not list or
+    /// stopped listing, or this process's own descriptor table was never read.
+    Walk,
+    /// A process whose descriptors this walk could not compare.
+    Process(u32),
+}
+
+#[cfg(target_os = "linux")]
+impl BlindSpot {
+    /// The process's name as this machine's `/proc` gives it now, for a
+    /// diagnostic line; `None` for [`BlindSpot::Walk`] or once it is gone.
+    pub fn comm(self) -> Option<String> {
+        let BlindSpot::Process(pid) = self else {
+            return None;
+        };
+        std::fs::read_to_string(Path::new(PROC_ROOT).join(pid.to_string()).join("comm"))
+            .ok()
+            .map(|comm| comm.trim_end().to_owned())
+    }
+}
+
+/// One walk's answer together with the blind spots it met.
+///
+/// Every walk that answers `Unknown` names at least one blind spot, and a walk
+/// that met none answers `Closed` or `Open`. `Open` may still list blind spots
+/// met before the opener.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenFileReport {
+    pub state: OpenFileState,
+    pub blind_spots: Vec<BlindSpot>,
+}
+
+#[cfg(target_os = "linux")]
+impl OpenFileReport {
+    fn walk_blind() -> Self {
+        Self {
+            state: OpenFileState::Unknown,
+            blind_spots: vec![BlindSpot::Walk],
+        }
+    }
+}
+
 /// Whether anything on this machine currently has `path` open.
 ///
 /// **The shared implementation both shipping platforms delegate to** (Story
@@ -44,6 +91,19 @@ pub enum OpenFileState {
 #[cfg(target_os = "linux")]
 pub fn probe_open_file_state(path: &Path) -> OpenFileState {
     open_file_state_under_proc(Path::new(PROC_ROOT), path)
+}
+
+/// [`probe_open_file_state`] together with the blind spots its walk met.
+///
+/// What a caller needs to tell "nothing holds the file" from "this machine has
+/// a process keeper may not inspect": a runner whose own `systemd --user`
+/// refuses `stat` on its descriptors answers `Unknown` for every file nothing
+/// holds, and that is the right answer there, not a failure of the walk.
+#[cfg(target_os = "linux")]
+pub fn probe_open_file_report(path: &Path) -> OpenFileReport {
+    open_file_report_under_proc_with(Path::new(PROC_ROOT), path, |descriptor| {
+        std::fs::metadata(descriptor)
+    })
 }
 
 /// Whether anything on this machine currently has `path` open — `Unknown` in
@@ -153,22 +213,30 @@ const PROC_ROOT: &str = "/proc";
 /// managed to read a descriptor table must not report the same word as a walk
 /// that read every one of them.
 ///
-/// # Every blind spot refuses
+/// # Every blind spot refuses `Closed`, none hides `Open`
 ///
 /// `Open` is returned on the first match and is definitive. Everything the walk
-/// cannot see resolves to `Unknown`, which
+/// cannot see makes the answer `Unknown` rather than `Closed`, which
 /// `keeper_sync::engine::Engine::dehydrate_entry` turns
 /// into a refusal: a target that cannot be stat'ed, a `proc_root` that cannot
 /// be read or has no resolvable `self`, a dirent that cannot be enumerated
 /// (in `<proc_root>` *or* inside a `<pid>/fd`), a `<pid>` that cannot be
 /// entered, a descriptor whose `stat` fails for any reason but "it is gone" —
-/// or, when the `stat` is refused, whose table still reads when asked again —
-/// and any `read_dir` error that is neither "gone" nor "not yours".
+/// or, when the `stat` is refused, still refuses while its table reads every
+/// time it is asked again — and any `read_dir` error that is neither "gone"
+/// nor "not yours".
 ///
 /// The discipline is applied at every level on purpose. A partially enumerated
 /// descriptor table is the same defect as a partially enumerated `/proc`: it
 /// finds no opener because it stopped looking, and reporting that as `Closed`
 /// is the one direction AD-125 forbids.
+///
+/// A blind spot inside the process table does not stop the walk, though: one
+/// process the walk cannot see says nothing about the processes it can, and
+/// stopping there reported a file a readable process held as `Unknown` instead
+/// of `Open` whenever a blind spot sorted before the opener. So the walk
+/// remembers the blind spot, goes on looking for an opener, and answers
+/// `Unknown` only when it found none.
 #[cfg(target_os = "linux")]
 fn open_file_state_under_proc(proc_root: &Path, path: &Path) -> OpenFileState {
     open_file_state_under_proc_with(proc_root, path, |descriptor| std::fs::metadata(descriptor))
@@ -186,13 +254,24 @@ fn open_file_state_under_proc_with(
     path: &Path,
     stat_descriptor: impl Fn(&Path) -> std::io::Result<std::fs::Metadata>,
 ) -> OpenFileState {
+    open_file_report_under_proc_with(proc_root, path, stat_descriptor).state
+}
+
+/// The walk itself: [`open_file_state_under_proc_with`]'s answer together
+/// with every blind spot it met.
+#[cfg(target_os = "linux")]
+fn open_file_report_under_proc_with(
+    proc_root: &Path,
+    path: &Path,
+    stat_descriptor: impl Fn(&Path) -> std::io::Result<std::fs::Metadata>,
+) -> OpenFileReport {
     use std::os::unix::fs::MetadataExt as _;
 
     // `metadata` and not `symlink_metadata`: whoever has this file open opened
     // the *resolved* file, so the identity to compare against is the target's,
     // never a symlink's own inode.
     let Ok(target) = std::fs::metadata(path) else {
-        return OpenFileState::Unknown;
+        return OpenFileReport::walk_blind();
     };
     let (dev, ino) = (target.dev(), target.ino());
 
@@ -207,20 +286,28 @@ fn open_file_state_under_proc_with(
                 .and_then(|name| name.parse::<u32>().ok())
         });
     let Some(own) = own else {
-        return OpenFileState::Unknown;
+        return OpenFileReport::walk_blind();
     };
 
     let Ok(processes) = std::fs::read_dir(proc_root) else {
-        return OpenFileState::Unknown;
+        return OpenFileReport::walk_blind();
     };
 
     let mut own_seen = false;
+    // The blind spots met so far: the walk goes on looking for an opener, but
+    // may no longer answer `Closed`. See this function's doc.
+    let mut blind_spots: Vec<BlindSpot> = Vec::new();
+    // When this walk stops asking refused descriptors again: set by the first
+    // refusal, shared by every one after it. See [`REFUSED_DESCRIPTORS_BUDGET`].
+    let mut reask_until: Option<std::time::Instant> = None;
 
     'processes: for entry in processes {
         // A `/proc` this process cannot enumerate is a blind spot, not an empty
-        // machine.
+        // machine; and an enumeration that failed once cannot be trusted to
+        // go on, so the walk stops listing here.
         let Ok(entry) = entry else {
-            return OpenFileState::Unknown;
+            note_blind_spot(&mut blind_spots, BlindSpot::Walk);
+            break;
         };
         // `/proc` carries `self`, `net`, `meminfo` and dozens more; a numeric
         // name is the definition of a process entry.
@@ -241,7 +328,8 @@ fn open_file_state_under_proc_with(
                     // examined, and an unexamined table may not read as "this
                     // process holds nothing".
                     let Ok(fd) = fd else {
-                        return OpenFileState::Unknown;
+                        note_blind_spot(&mut blind_spots, BlindSpot::Process(pid));
+                        continue 'processes;
                     };
                     let open = match stat_descriptor(&fd.path()) {
                         Ok(open) => open,
@@ -252,32 +340,45 @@ fn open_file_state_under_proc_with(
                         // of its entries: procfs answers EACCES, not ENOENT,
                         // for a process caught exiting or mid-`exec`, because
                         // the magic link checks ptrace access to a task that is
-                        // being torn down. Measured under process churn (a
-                        // parallel build): about one walk in a hundred met
-                        // such a process, and a release refused as
+                        // being torn down or replaced. Measured under process
+                        // churn (a parallel build): about one walk in a hundred
+                        // met such a process, and a release refused as
                         // `OpenUnknown` a file nothing held (DW-E109-21).
                         //
-                        // So ask the table again, and give the process the
-                        // answer the walk would have given it had it arrived a
-                        // moment later: gone, or not ours, holds nothing this
-                        // walk can claim to see. A table that still reads has
-                        // refused a descriptor for some other reason, and that
-                        // descriptor was never compared.
+                        // So ask again, and give the descriptor the answer the
+                        // walk would have given it had it arrived a moment
+                        // later. See [`ask_a_refused_descriptor_again`].
                         Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
-                            match std::fs::read_dir(entry.path().join("fd")) {
-                                Err(again) if !unreadable_table_blinds(&entry.path(), &again) => {
-                                    continue 'processes;
+                            match ask_a_refused_descriptor_again(
+                                &entry.path(),
+                                &fd.path(),
+                                &stat_descriptor,
+                                *reask_until.get_or_insert_with(|| {
+                                    std::time::Instant::now() + REFUSED_DESCRIPTORS_BUDGET
+                                }),
+                            ) {
+                                Reasked::Answered(open) => open,
+                                Reasked::DescriptorGone => continue,
+                                Reasked::ProcessGone => continue 'processes,
+                                Reasked::Refused => {
+                                    note_blind_spot(&mut blind_spots, BlindSpot::Process(pid));
+                                    continue;
                                 }
-                                _ => return OpenFileState::Unknown,
                             }
                         }
                         // Anything else — ESTALE off a network mount, EIO —
                         // means this descriptor was never compared, so the
                         // walk cannot claim it did not match.
-                        Err(_) => return OpenFileState::Unknown,
+                        Err(_) => {
+                            note_blind_spot(&mut blind_spots, BlindSpot::Process(pid));
+                            continue;
+                        }
                     };
                     if open.ino() == ino && open.dev() == dev {
-                        return OpenFileState::Open;
+                        return OpenFileReport {
+                            state: OpenFileState::Open,
+                            blind_spots,
+                        };
                     }
                 }
                 if pid == own {
@@ -286,19 +387,39 @@ fn open_file_state_under_proc_with(
             }
             Err(err) => {
                 if unreadable_table_blinds(&entry.path(), &err) {
-                    return OpenFileState::Unknown;
+                    note_blind_spot(&mut blind_spots, BlindSpot::Process(pid));
                 }
             }
         }
     }
 
-    if own_seen {
-        OpenFileState::Closed
-    } else {
+    if !own_seen {
         // `self` named a pid the enumeration did not produce, or whose
-        // descriptor table did not read: this walk never established that it
-        // can see anything, so it claims nothing.
-        OpenFileState::Unknown
+        // descriptor table did not read: the walk never showed that it reads
+        // descriptor tables at all.
+        note_blind_spot(&mut blind_spots, BlindSpot::Walk);
+    }
+    if blind_spots.is_empty() {
+        OpenFileReport {
+            state: OpenFileState::Closed,
+            blind_spots,
+        }
+    } else {
+        // A blind spot and no opener: this walk never established that it saw
+        // everything it may claim to have seen, so it claims nothing.
+        OpenFileReport {
+            state: OpenFileState::Unknown,
+            blind_spots,
+        }
+    }
+}
+
+/// Record `spot` once: a process with several refused descriptors is one
+/// blind spot.
+#[cfg(target_os = "linux")]
+fn note_blind_spot(blind_spots: &mut Vec<BlindSpot>, spot: BlindSpot) {
+    if !blind_spots.contains(&spot) {
+        blind_spots.push(spot);
     }
 }
 
@@ -329,6 +450,92 @@ fn unreadable_table_blinds(pid_dir: &Path, err: &std::io::Error) -> bool {
         // failure may not read as "nobody has it open".
         _ => true,
     }
+}
+
+/// How many times [`ask_a_refused_descriptor_again`] asks before it calls a
+/// refusal genuine, and how long it lets the process move on between asks.
+///
+/// An `exec` or an exit is over in microseconds on an idle machine and in a
+/// scheduler slice or two on a loaded one, so a process in passage normally
+/// answers within these asks. Running out of them proves nothing about the
+/// process; it only means this walk could not compare the descriptor and must
+/// stay conservative.
+#[cfg(target_os = "linux")]
+const REFUSED_DESCRIPTOR_ASKS: u32 = 8;
+#[cfg(target_os = "linux")]
+const REFUSED_DESCRIPTOR_PAUSE: std::time::Duration = std::time::Duration::from_millis(2);
+
+/// How long one walk spends asking refused descriptors again, all of them
+/// together, counted from its first refusal.
+///
+/// The asks above bound one descriptor; this bounds the walk, which may meet
+/// any number of them. Once it is spent, every further refusal is a blind spot
+/// without being asked again — `Unknown`, never `Closed` (AD-125).
+#[cfg(target_os = "linux")]
+const REFUSED_DESCRIPTORS_BUDGET: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// What asking a refused descriptor again settled.
+#[cfg(target_os = "linux")]
+enum Reasked {
+    /// The descriptor answered this time: compare it like any other.
+    Answered(std::fs::Metadata),
+    /// The descriptor closed in the meantime; it holds nothing.
+    DescriptorGone,
+    /// The table no longer reads, and [`unreadable_table_blinds`] says the
+    /// process holds nothing the walk could claim to see.
+    ProcessGone,
+    /// Still refused while the table reads, or the table failed in a way that
+    /// blinds the walk: this descriptor was never compared.
+    Refused,
+}
+
+/// Ask a descriptor whose `stat` was refused again, after its table.
+///
+/// A refusal while the table still lists is what a process in passage looks
+/// like: procfs checks ptrace access on the magic link, and a task caught
+/// mid-`exec` or mid-exit fails it for a moment while its table, a plain
+/// directory, still reads. Answering `Unknown` on the first refusal refuses a
+/// release for as long as an `exec` takes — and a holder such as
+/// `sh -c 'exec 3<file; exec sleep 30'` keeps the file open across its own
+/// `exec`, so the same refusal can also hide the opener itself. So each ask
+/// first reads the table (gone or not ours ends it, as it
+/// does for every unreadable table), then the descriptor itself: an answer is
+/// compared, a vanished descriptor holds nothing, and only a refusal that
+/// outlasts every ask — or `until`, the walk's budget for asking again — is
+/// genuine and stays `Unknown`. Never `Closed`: a descriptor this walk could
+/// not compare may be the opener (AD-125).
+#[cfg(target_os = "linux")]
+fn ask_a_refused_descriptor_again(
+    pid_dir: &Path,
+    descriptor: &Path,
+    stat_descriptor: &impl Fn(&Path) -> std::io::Result<std::fs::Metadata>,
+    until: std::time::Instant,
+) -> Reasked {
+    for ask in 0..REFUSED_DESCRIPTOR_ASKS {
+        let left = until.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return Reasked::Refused;
+        }
+        if ask > 0 {
+            std::thread::sleep(REFUSED_DESCRIPTOR_PAUSE.min(left));
+        }
+        if let Err(again) = std::fs::read_dir(pid_dir.join("fd")) {
+            return if unreadable_table_blinds(pid_dir, &again) {
+                Reasked::Refused
+            } else {
+                Reasked::ProcessGone
+            };
+        }
+        match stat_descriptor(descriptor) {
+            Ok(open) => return Reasked::Answered(open),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Reasked::DescriptorGone;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {}
+            Err(_) => return Reasked::Refused,
+        }
+    }
+    Reasked::Refused
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -373,6 +580,38 @@ mod tests {
         at.to_path_buf()
     }
 
+    /// The real probe's answer for a file nothing holds: `Closed`, unless the
+    /// walk met a process this test may not inspect.
+    ///
+    /// GitHub's ubuntu runner has one: the runner user's own `systemd --user`
+    /// refuses `stat` on its descriptor 0 on every walk, and there `Unknown` is
+    /// the right answer (AD-125), not a failure. The walk's own report decides
+    /// which answer is owed, and a run that met a blind spot prints which
+    /// process it was. A walk that answers `Unknown` without naming a process
+    /// fails: this host's procfs reads, so the walk itself was never blind. The
+    /// `Closed` decision itself is proven over fixture roots
+    /// (`a_permanent_blind_spot_outlasts_the_holder`).
+    #[cfg(target_os = "linux")]
+    fn assert_closed_unless_blind(path: &Path, why: &str) {
+        let report = probe_open_file_report(path);
+        assert!(
+            !report.blind_spots.contains(&BlindSpot::Walk),
+            "this host's procfs reads, so the walk itself may not be blind: {report:?}"
+        );
+        if report.blind_spots.is_empty() {
+            assert_eq!(report.state, OpenFileState::Closed, "{why}");
+        } else {
+            assert_eq!(
+                report.state,
+                OpenFileState::Unknown,
+                "a blind spot refuses `Closed`: {report:?}"
+            );
+            for spot in &report.blind_spots {
+                eprintln!("blind spot on this host: {spot:?} comm={:?}", spot.comm());
+            }
+        }
+    }
+
     /// A descriptor this test holds makes the answer `Open`; dropping it makes
     /// the same path answer `Closed`.
     ///
@@ -402,10 +641,9 @@ mod tests {
         );
 
         drop(held);
-        assert_eq!(
-            probe_open_file_state(&path),
-            OpenFileState::Closed,
-            "and with nothing holding it the release must be allowed to proceed"
+        assert_closed_unless_blind(
+            &path,
+            "and with nothing holding it the release must be allowed to proceed",
         );
     }
 
@@ -425,10 +663,9 @@ mod tests {
         let path = work.path().join("fresh.mp4");
         std::fs::write(&path, b"written and closed again").expect("write");
 
-        assert_eq!(
-            probe_open_file_state(&path),
-            OpenFileState::Closed,
-            "the walk completed and saw this process, so it may say so"
+        assert_closed_unless_blind(
+            &path,
+            "the walk completed and saw this process, so it may say so",
         );
     }
 
@@ -461,10 +698,9 @@ mod tests {
         std::fs::write(&other_path, &content).expect("write the twin");
 
         let held = std::fs::File::open(&held_path).expect("hold a real descriptor");
-        assert_eq!(
-            probe_open_file_state(&other_path),
-            OpenFileState::Closed,
-            "identity is dev+ino, so the twin is releasable while its double is held"
+        assert_closed_unless_blind(
+            &other_path,
+            "identity is dev+ino, so the twin is releasable while its double is held",
         );
         assert_eq!(
             probe_open_file_state(&held_path),
@@ -793,6 +1029,276 @@ mod tests {
             observed,
             OpenFileState::Unknown,
             "a descriptor the walk could not compare is not a descriptor that did not match"
+        );
+    }
+
+    /// A descriptor refused once, on a table that still reads, and then
+    /// answered, is compared on its answer: `Open` when it is the target.
+    ///
+    /// The shape of a holder caught in passage — `sh -c 'exec 3<file; exec
+    /// sleep 30'` mid-`exec`, its table listing and its magic links refusing
+    /// for a moment. Fails for a walk that answers `Unknown` on the first
+    /// refusal of a table that still reads, and for a re-ask that clears
+    /// an answered descriptor as if it held nothing.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_descriptor_refused_in_passage_and_then_answered_is_compared() {
+        let work = tempfile::tempdir().expect("temp dir");
+        let file = work.path().join("clip.mp4");
+        std::fs::write(&file, b"content").expect("write");
+        let other = work.path().join("other.mp4");
+        std::fs::write(&other, b"other").expect("write other");
+
+        let root = answerable_proc_root(&work.path().join("proc"));
+        let passing = root.join("1234");
+        std::fs::create_dir_all(passing.join("fd")).expect("the passing pid directory");
+        std::fs::write(passing.join("stat"), "1234 (sh) R 1 1 1 0\n").expect("write stat");
+        let descriptor = passing.join("fd").join("3");
+        std::fs::write(&descriptor, b"").expect("descriptor 3");
+
+        // `held` is what descriptor 3 resolves to once the passage is over.
+        let walk = |held: &Path| {
+            let asks = std::cell::Cell::new(0_u32);
+            let observed = open_file_state_under_proc_with(&root, &file, |path| {
+                if path == descriptor {
+                    asks.set(asks.get() + 1);
+                    if asks.get() == 1 {
+                        return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+                    }
+                    return std::fs::metadata(held);
+                }
+                std::fs::metadata(path)
+            });
+            assert_eq!(asks.get(), 2, "refused once, then asked once more");
+            observed
+        };
+        assert_eq!(
+            walk(&file),
+            OpenFileState::Open,
+            "a process that held the file through its exec holds it"
+        );
+        assert_eq!(
+            walk(&other),
+            OpenFileState::Closed,
+            "a descriptor that answered on another file is one that did not match"
+        );
+    }
+
+    /// A descriptor refused while its table reads and then closed holds
+    /// nothing; the walk goes on to an answer.
+    ///
+    /// Fails for a re-ask that refuses whenever the descriptor does not answer
+    /// with metadata.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_descriptor_refused_and_then_closed_holds_nothing() {
+        let work = tempfile::tempdir().expect("temp dir");
+        let file = work.path().join("clip.mp4");
+        std::fs::write(&file, b"content").expect("write");
+
+        let root = answerable_proc_root(&work.path().join("proc"));
+        let closing = root.join("1234");
+        std::fs::create_dir_all(closing.join("fd")).expect("the closing pid directory");
+        std::fs::write(closing.join("stat"), "1234 (sh) R 1 1 1 0\n").expect("write stat");
+        let descriptor = closing.join("fd").join("3");
+        std::fs::write(&descriptor, b"").expect("descriptor 3");
+
+        let observed = open_file_state_under_proc_with(&root, &file, |path| {
+            if path == descriptor {
+                if descriptor.exists() {
+                    std::fs::remove_file(&descriptor).expect("the descriptor closes");
+                    return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+                }
+                return Err(std::io::Error::from(std::io::ErrorKind::NotFound));
+            }
+            std::fs::metadata(path)
+        });
+        assert_eq!(observed, OpenFileState::Closed);
+    }
+
+    /// An opener the walk can see is `Open` even when a blind spot comes
+    /// before it in the process table; the blind spot alone stays `Unknown`.
+    ///
+    /// Fails for a walk that stops at the first blind spot: a process whose
+    /// descriptor stays refused, listed before the holder, makes a file a
+    /// readable process holds read as `Unknown` instead of `Open`. The roles
+    /// are dealt in the order the walk will list the two tables, so the blind
+    /// one is always met first.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_blind_spot_before_the_opener_does_not_hide_it() {
+        let work = tempfile::tempdir().expect("temp dir");
+        let file = work.path().join("clip.mp4");
+        std::fs::write(&file, b"content").expect("write");
+
+        let root = answerable_proc_root(&work.path().join("proc"));
+        for pid in ["1234", "5678"] {
+            std::fs::create_dir_all(root.join(pid).join("fd")).expect("a pid directory");
+            std::fs::write(
+                root.join(pid).join("stat"),
+                format!("{pid} (p) S 1 1 1 0\n"),
+            )
+            .expect("write stat");
+            std::fs::write(root.join(pid).join("fd").join("3"), b"").expect("descriptor 3");
+        }
+        let listed: Vec<PathBuf> = std::fs::read_dir(&root)
+            .expect("list the root")
+            .map(|entry| entry.expect("an entry").path())
+            .filter(|path| path.ends_with("1234") || path.ends_with("5678"))
+            .collect();
+        let blind = listed[0].join("fd").join("3");
+        let opener = listed[1].join("fd").join("3");
+
+        let walk = |opener_holds: bool| {
+            let blind_asked = std::cell::Cell::new(false);
+            let observed = open_file_state_under_proc_with(&root, &file, |path| {
+                if path == blind {
+                    blind_asked.set(true);
+                    return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+                }
+                if path == opener && opener_holds {
+                    assert!(blind_asked.get(), "the blind spot is met before the opener");
+                    return std::fs::metadata(&file);
+                }
+                std::fs::metadata(path)
+            });
+            assert!(blind_asked.get(), "the walk met the blind spot");
+            observed
+        };
+        assert_eq!(
+            walk(true),
+            OpenFileState::Open,
+            "a process the walk can see holding the file holds it"
+        );
+        assert_eq!(
+            walk(false),
+            OpenFileState::Unknown,
+            "with no opener found, a blind spot still refuses `Closed`"
+        );
+    }
+
+    /// A blind spot that never clears outlasts the holder: once the holder is
+    /// gone the answer is `Unknown`, naming the blind process; with no blind
+    /// spot the same departure answers `Closed`, naming none.
+    ///
+    /// The shape of GitHub's ubuntu runner, where the runner user's own
+    /// `systemd --user` refuses `stat` on its descriptors on every walk. Fails
+    /// for a walk that drops a blind spot once the opener it found is gone
+    /// (`Closed` over a process it never compared), and for a report that does
+    /// not name the process it could not see.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_permanent_blind_spot_outlasts_the_holder() {
+        let work = tempfile::tempdir().expect("temp dir");
+        let file = work.path().join("clip.mp4");
+        std::fs::write(&file, b"content").expect("write");
+
+        let root = answerable_proc_root(&work.path().join("proc"));
+        for pid in ["1422", "5678"] {
+            std::fs::create_dir_all(root.join(pid).join("fd")).expect("a pid directory");
+            std::fs::write(
+                root.join(pid).join("stat"),
+                format!("{pid} (p) S 1 1 1 0\n"),
+            )
+            .expect("write stat");
+        }
+        let blind = root.join("1422").join("fd").join("0");
+        std::fs::write(&blind, b"").expect("the blind descriptor");
+        let holder = root.join("5678");
+        let held = holder.join("fd").join("3");
+        std::fs::write(&held, b"").expect("the holder's descriptor");
+
+        let walk = |blind_refuses: bool| {
+            open_file_report_under_proc_with(&root, &file, |path| {
+                if path == blind && blind_refuses {
+                    return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+                }
+                if path == held {
+                    return std::fs::metadata(&file);
+                }
+                std::fs::metadata(path)
+            })
+        };
+        assert_eq!(
+            walk(true).state,
+            OpenFileState::Open,
+            "the holder is seen past the blind spot"
+        );
+
+        std::fs::remove_dir_all(&holder).expect("the holder exits");
+        assert_eq!(
+            walk(true),
+            OpenFileReport {
+                state: OpenFileState::Unknown,
+                blind_spots: vec![BlindSpot::Process(1422)],
+            },
+            "the holder is gone but the blind process was never compared"
+        );
+        assert_eq!(
+            walk(false),
+            OpenFileReport {
+                state: OpenFileState::Closed,
+                blind_spots: Vec::new(),
+            },
+            "with nothing refused, the holder's departure releases the file"
+        );
+    }
+
+    /// A walk that meets many refused descriptors stops asking them again once
+    /// its budget is spent, and every one it could not compare is a blind spot.
+    ///
+    /// Sixty-four processes, each with one descriptor refused on every ask. A
+    /// walk that gives each its full asks spends sixty-four times the pauses —
+    /// about a second here, and without bound as the table grows — and asks
+    /// `64 × (1 + REFUSED_DESCRIPTOR_ASKS)` times. Within the budget a few
+    /// descriptors are asked again at most (each re-ask after the first waits a
+    /// pause), so the count stays well under two asks per descriptor on any
+    /// machine. Fails for a walk with no budget across descriptors, and for one
+    /// that answers `Closed` or drops a refusal once the budget is spent.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_walk_full_of_refusals_spends_a_bounded_time_asking_again() {
+        const PROCESSES: u32 = 64;
+
+        let work = tempfile::tempdir().expect("temp dir");
+        let file = work.path().join("clip.mp4");
+        std::fs::write(&file, b"content").expect("write");
+
+        let root = answerable_proc_root(&work.path().join("proc"));
+        let pids: Vec<u32> = (0..PROCESSES).map(|n| 4_100_000 + n).collect();
+        for pid in &pids {
+            let dir = root.join(pid.to_string());
+            std::fs::create_dir_all(dir.join("fd")).expect("a pid directory");
+            std::fs::write(dir.join("stat"), format!("{pid} (p) S 1 1 1 0\n")).expect("write stat");
+            std::fs::write(dir.join("fd").join("3"), b"").expect("descriptor 3");
+        }
+
+        let asks = std::cell::Cell::new(0_u32);
+        let report = open_file_report_under_proc_with(&root, &file, |path| {
+            if path.ends_with("fd/3") {
+                asks.set(asks.get() + 1);
+                return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+            }
+            std::fs::metadata(path)
+        });
+
+        assert_eq!(report.state, OpenFileState::Unknown);
+        let mut blind: Vec<BlindSpot> = report.blind_spots.clone();
+        blind.sort_by_key(|spot| match spot {
+            BlindSpot::Process(pid) => *pid,
+            BlindSpot::Walk => 0,
+        });
+        assert_eq!(
+            blind,
+            pids.iter()
+                .map(|pid| BlindSpot::Process(*pid))
+                .collect::<Vec<_>>(),
+            "every refusal past the budget is still a blind spot"
+        );
+        assert!(
+            asks.get() < 2 * PROCESSES,
+            "{} asks for {PROCESSES} refused descriptors: the walk kept asking past its budget",
+            asks.get()
         );
     }
 

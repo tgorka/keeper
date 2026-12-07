@@ -105,6 +105,10 @@ jobs:
       - run: cargo nextest run --manifest-path src-tauri/Cargo.toml -p keeper-graph --features module
       # keeper-cli's files engine (119.6: a server keeps a folder on Linux).
       - run: cargo nextest run --manifest-path src-tauri/Cargo.toml -p keeper-files -p keeper-replica -p keeper-ports
+      # keeper-folder's Linux open-file probe (119.1): its fixture /proc tests are
+      # `cfg(target_os = "linux")`, so the macOS job never runs them. The whole
+      # crate, because it takes under a second.
+      - run: cargo nextest run --manifest-path src-tauri/Cargo.toml -p keeper-folder
 
   recording:
     name: Recording sidecar (unit tests + gapless-concat gate)
