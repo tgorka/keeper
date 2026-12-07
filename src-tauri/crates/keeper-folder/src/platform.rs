@@ -297,6 +297,9 @@ fn open_file_report_under_proc_with(
     // The blind spots met so far: the walk goes on looking for an opener, but
     // may no longer answer `Closed`. See this function's doc.
     let mut blind_spots: Vec<BlindSpot> = Vec::new();
+    // When this walk stops asking refused descriptors again: set by the first
+    // refusal, shared by every one after it. See [`REFUSED_DESCRIPTORS_BUDGET`].
+    let mut reask_until: Option<std::time::Instant> = None;
 
     'processes: for entry in processes {
         // A `/proc` this process cannot enumerate is a blind spot, not an empty
@@ -350,6 +353,9 @@ fn open_file_report_under_proc_with(
                                 &entry.path(),
                                 &fd.path(),
                                 &stat_descriptor,
+                                *reask_until.get_or_insert_with(|| {
+                                    std::time::Instant::now() + REFUSED_DESCRIPTORS_BUDGET
+                                }),
                             ) {
                                 Reasked::Answered(open) => open,
                                 Reasked::DescriptorGone => continue,
@@ -450,12 +456,23 @@ fn unreadable_table_blinds(pid_dir: &Path, err: &std::io::Error) -> bool {
 /// refusal genuine, and how long it lets the process move on between asks.
 ///
 /// An `exec` or an exit is over in microseconds on an idle machine and in a
-/// scheduler slice or two on a loaded one; a refusal that outlives sixteen
-/// milliseconds of asking is not a process in passage.
+/// scheduler slice or two on a loaded one, so a process in passage normally
+/// answers within these asks. Running out of them proves nothing about the
+/// process; it only means this walk could not compare the descriptor and must
+/// stay conservative.
 #[cfg(target_os = "linux")]
 const REFUSED_DESCRIPTOR_ASKS: u32 = 8;
 #[cfg(target_os = "linux")]
 const REFUSED_DESCRIPTOR_PAUSE: std::time::Duration = std::time::Duration::from_millis(2);
+
+/// How long one walk spends asking refused descriptors again, all of them
+/// together, counted from its first refusal.
+///
+/// The asks above bound one descriptor; this bounds the walk, which may meet
+/// any number of them. Once it is spent, every further refusal is a blind spot
+/// without being asked again — `Unknown`, never `Closed` (AD-125).
+#[cfg(target_os = "linux")]
+const REFUSED_DESCRIPTORS_BUDGET: std::time::Duration = std::time::Duration::from_millis(50);
 
 /// What asking a refused descriptor again settled.
 #[cfg(target_os = "linux")]
@@ -484,17 +501,23 @@ enum Reasked {
 /// first reads the table (gone or not ours ends it, as it
 /// does for every unreadable table), then the descriptor itself: an answer is
 /// compared, a vanished descriptor holds nothing, and only a refusal that
-/// outlasts every ask is genuine and stays `Unknown`. Never `Closed`: a
-/// descriptor this walk could not compare may be the opener (AD-125).
+/// outlasts every ask — or `until`, the walk's budget for asking again — is
+/// genuine and stays `Unknown`. Never `Closed`: a descriptor this walk could
+/// not compare may be the opener (AD-125).
 #[cfg(target_os = "linux")]
 fn ask_a_refused_descriptor_again(
     pid_dir: &Path,
     descriptor: &Path,
     stat_descriptor: &impl Fn(&Path) -> std::io::Result<std::fs::Metadata>,
+    until: std::time::Instant,
 ) -> Reasked {
     for ask in 0..REFUSED_DESCRIPTOR_ASKS {
+        let left = until.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return Reasked::Refused;
+        }
         if ask > 0 {
-            std::thread::sleep(REFUSED_DESCRIPTOR_PAUSE);
+            std::thread::sleep(REFUSED_DESCRIPTOR_PAUSE.min(left));
         }
         if let Err(again) = std::fs::read_dir(pid_dir.join("fd")) {
             return if unreadable_table_blinds(pid_dir, &again) {
@@ -1218,6 +1241,64 @@ mod tests {
                 blind_spots: Vec::new(),
             },
             "with nothing refused, the holder's departure releases the file"
+        );
+    }
+
+    /// A walk that meets many refused descriptors stops asking them again once
+    /// its budget is spent, and every one it could not compare is a blind spot.
+    ///
+    /// Sixty-four processes, each with one descriptor refused on every ask. A
+    /// walk that gives each its full asks spends sixty-four times the pauses —
+    /// about a second here, and without bound as the table grows — and asks
+    /// `64 × (1 + REFUSED_DESCRIPTOR_ASKS)` times. Within the budget a few
+    /// descriptors are asked again at most (each re-ask after the first waits a
+    /// pause), so the count stays well under two asks per descriptor on any
+    /// machine. Fails for a walk with no budget across descriptors, and for one
+    /// that answers `Closed` or drops a refusal once the budget is spent.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_walk_full_of_refusals_spends_a_bounded_time_asking_again() {
+        const PROCESSES: u32 = 64;
+
+        let work = tempfile::tempdir().expect("temp dir");
+        let file = work.path().join("clip.mp4");
+        std::fs::write(&file, b"content").expect("write");
+
+        let root = answerable_proc_root(&work.path().join("proc"));
+        let pids: Vec<u32> = (0..PROCESSES).map(|n| 4_100_000 + n).collect();
+        for pid in &pids {
+            let dir = root.join(pid.to_string());
+            std::fs::create_dir_all(dir.join("fd")).expect("a pid directory");
+            std::fs::write(dir.join("stat"), format!("{pid} (p) S 1 1 1 0\n")).expect("write stat");
+            std::fs::write(dir.join("fd").join("3"), b"").expect("descriptor 3");
+        }
+
+        let asks = std::cell::Cell::new(0_u32);
+        let report = open_file_report_under_proc_with(&root, &file, |path| {
+            if path.ends_with("fd/3") {
+                asks.set(asks.get() + 1);
+                return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+            }
+            std::fs::metadata(path)
+        });
+
+        assert_eq!(report.state, OpenFileState::Unknown);
+        let mut blind: Vec<BlindSpot> = report.blind_spots.clone();
+        blind.sort_by_key(|spot| match spot {
+            BlindSpot::Process(pid) => *pid,
+            BlindSpot::Walk => 0,
+        });
+        assert_eq!(
+            blind,
+            pids.iter()
+                .map(|pid| BlindSpot::Process(*pid))
+                .collect::<Vec<_>>(),
+            "every refusal past the budget is still a blind spot"
+        );
+        assert!(
+            asks.get() < 2 * PROCESSES,
+            "{} asks for {PROCESSES} refused descriptors: the walk kept asking past its budget",
+            asks.get()
         );
     }
 
