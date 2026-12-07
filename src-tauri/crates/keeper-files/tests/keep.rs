@@ -551,6 +551,47 @@ fn s1196_h1_h2_overlapping_capped_fetches_keep_the_rollback_and_the_ceiling() {
     assert!(staged.is_empty(), "{staged:?}");
 }
 
+/// 119.6 re-review 5 J1: a progress callback that asks for another cold
+/// capped fetch on the same cache, while the outer capped fetch holds the
+/// cache's lock, is refused at once with `Reentrant` instead of waiting for
+/// its own thread; the outer fetch completes, and the next ordinary capped
+/// fetch takes the lock and fetches.
+#[test]
+fn s1196_j1_a_nested_capped_fetch_from_progress_is_refused_not_deadlocked() {
+    let world = World::new();
+    let outer_body = pattern(100_000, 61);
+    world.file("outer.bin", &outer_body);
+    let inner_body = pattern(40_000, 62);
+    world.file("inner.bin", &inner_body);
+    let dev = device(&world, "tool", "tool.1", Role::Reviewer);
+    let files = capped(&world, &dev, 1_000_000, OpenFileState::Closed);
+    let (done, wait_done) = std::sync::mpsc::channel();
+    // Not scoped: on a deadlock the test fails by its timeout, not a join.
+    std::thread::spawn(move || {
+        let mut nested = None;
+        let outer = files.get(&at("outer.bin"), &mut |progress| {
+            if progress.done > 0 && nested.is_none() {
+                nested = Some(files.get(&at("inner.bin"), &mut |_| {}));
+            }
+        });
+        let after = files.get(&at("inner.bin"), &mut |_| {});
+        let _ = done.send((outer, nested, after));
+    });
+    let (outer, nested, after) = wait_done
+        .recv_timeout(Duration::from_secs(30))
+        .expect("the nested capped fetch waited for its own thread's lock");
+    match nested {
+        Some(Err(FilesError::Reentrant(_))) => {}
+        other => panic!("expected the nested fetch refused as reentrant, got {other:?}"),
+    }
+    let outer = outer.expect("outer");
+    assert!(outer.fetched);
+    assert_eq!(fs::read(&outer.file).expect("outer body"), outer_body);
+    let after = after.expect("the next capped fetch");
+    assert!(after.fetched);
+    assert_eq!(fs::read(&after.file).expect("inner body"), inner_body);
+}
+
 /// 119.6 review R3: `get` asks the server before it hands out a cached or
 /// empty body: an entry labelled after its body was cached, and an empty
 /// labelled entry, are refused as labelled, not served.

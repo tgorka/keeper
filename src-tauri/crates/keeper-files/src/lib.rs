@@ -188,6 +188,12 @@ pub enum FilesError {
     /// left out.
     #[error("{0} is a labelled entry: left out")]
     Labelled(String),
+    /// A capped fetch was asked for on a cache whose capped fetch this same
+    /// thread is already running (119.6): a `get`'s progress callback called
+    /// back into a capped fetch on the same cache. Refused at once, since
+    /// waiting for the cache-wide lock would wait for itself.
+    #[error("a capped fetch on the cache {0} is already running on this thread")]
+    Reentrant(String),
 }
 
 impl FilesError {
@@ -341,6 +347,8 @@ impl Files {
     /// Keep the cache under `bytes` (119.6): before a `get` fetches, the
     /// bodies used least recently go until the new one fits; a body that
     /// cannot fit is refused with the space sentence, and nothing is fetched.
+    /// Capped fetches of one cache run one at a time; a `get`'s progress
+    /// callback must not start another on the same cache (see [`Files::get`]).
     #[must_use]
     pub fn with_cache_ceiling(mut self, bytes: u64) -> Self {
         self.cache_ceiling = Some(bytes);

@@ -5,8 +5,10 @@
 //! after its digest is checked against its key; a download in progress sits
 //! beside it as `<hex>.part` until the transfer verifies and renames it.
 
+use std::cell::RefCell;
 use std::fs::{File, TryLockError};
 use std::io::{BufReader, Read};
+use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
@@ -270,12 +272,24 @@ impl Cache {
             .map_err(|error| FilesError::storage("cache", &error))
     }
 
-    /// The cache-wide lock, held until the returned file is dropped.
-    fn locked(&self) -> Result<File, FilesError> {
+    /// The cache-wide lock, held until the returned guard is dropped. A
+    /// thread that already holds it (a `get`'s progress callback asking for
+    /// another capped fetch on this cache) is refused at once with
+    /// [`FilesError::Reentrant`]: waiting would wait for itself.
+    fn locked(&self) -> Result<Held, FilesError> {
+        let key = std::fs::canonicalize(&self.dir).unwrap_or_else(|_| self.dir.clone());
+        if HELD.with_borrow(|held| held.contains(&key)) {
+            return Err(FilesError::Reentrant(self.dir.display().to_string()));
+        }
         let file = self.lock_file()?;
         file.lock()
             .map_err(|error| FilesError::storage("cache", &error))?;
-        Ok(file)
+        HELD.with_borrow_mut(|held| held.push(key.clone()));
+        Ok(Held {
+            _file: file,
+            key,
+            _thread: PhantomData,
+        })
     }
 
     /// The cache-wide lock when no capped fetch holds it now.
@@ -289,7 +303,7 @@ impl Cache {
     }
 
     /// A directory of its own for the fetch of `hex` admitted under `lock`.
-    fn register(&self, lock: File, hex: String, ceiling: u64) -> Result<Aside, FilesError> {
+    fn register(&self, lock: Held, hex: String, ceiling: u64) -> Result<Aside, FilesError> {
         let dir = self.aside_root().join(ulid::Ulid::new().to_string());
         std::fs::create_dir(&dir).map_err(|error| FilesError::storage("cache", &error))?;
         Ok(Aside {
@@ -357,6 +371,30 @@ const ASIDE: &str = ".evicting";
 /// The cache-wide lock's file, in [`ASIDE`].
 const LOCK: &str = ".lock";
 
+thread_local! {
+    /// The caches (by canonical directory) whose cache-wide lock this
+    /// thread holds, so a nested capped fetch on one of them is refused
+    /// instead of waiting for its own thread.
+    static HELD: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The cache-wide lock, held by this thread: the open file holding it and
+/// the cache's entry in [`HELD`], both let go when this is dropped. Never
+/// sent to another thread, whose [`HELD`] it is not in.
+#[derive(Debug)]
+struct Held {
+    _file: File,
+    key: PathBuf,
+    _thread: PhantomData<*const ()>,
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        let key = &self.key;
+        HELD.with_borrow_mut(|held| held.retain(|other| other != key));
+    }
+}
+
 /// One fetch [`Cache::make_room`] admitted: the cache-wide lock (held
 /// while this lives, so no other capped fetch runs), its directory and the
 /// bodies it set aside, each with the key it came from; [`Cache::settle`]
@@ -364,7 +402,7 @@ const LOCK: &str = ".lock";
 #[derive(Debug)]
 #[must_use]
 pub(crate) struct Aside {
-    lock: File,
+    lock: Held,
     dir: PathBuf,
     hex: String,
     ceiling: u64,

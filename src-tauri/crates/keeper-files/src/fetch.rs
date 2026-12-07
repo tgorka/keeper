@@ -41,6 +41,13 @@ impl Files {
     /// download grant, asked for (no byte read) before a cached or empty
     /// body is handed out; only a server that cannot be reached leaves the
     /// cached body to answer.
+    ///
+    /// `progress` is called synchronously while a capped fetch
+    /// ([`Files::with_cache_ceiling`]) holds its cache's lock: it must not
+    /// call back into a capped fetch of the same cache, nor wait on one it
+    /// starts elsewhere. A nested capped fetch on the same thread is refused
+    /// with [`FilesError::Reentrant`]; one waited for on another thread
+    /// would never be let in.
     pub fn get(
         &self,
         target: &Target,

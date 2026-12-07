@@ -128,6 +128,7 @@ pub fn code_of(error: &FilesError) -> String {
             .unwrap_or_else(|| "local".to_owned()),
         FilesError::Declined(_) => "declined".to_owned(),
         FilesError::Labelled(_) => "left_out".to_owned(),
+        FilesError::Reentrant(_) => "reentrant".to_owned(),
     }
 }
 
@@ -181,7 +182,10 @@ pub fn op_error(error: &FilesError) -> OpError {
         | FilesError::Replica(ReplicaError::Remote { .. } | ReplicaError::Rejected { .. }) => {
             ErrorCode::Refused
         }
-        FilesError::Row(_) | FilesError::Storage(_) | FilesError::Replica(_) => ErrorCode::Internal,
+        FilesError::Row(_)
+        | FilesError::Storage(_)
+        | FilesError::Reentrant(_)
+        | FilesError::Replica(_) => ErrorCode::Internal,
     };
     let op = OpError::new(code, code_of(error), error.to_string());
     match detail_of(error) {

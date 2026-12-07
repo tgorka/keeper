@@ -3790,8 +3790,11 @@ keeper-cli files --state <dir> --url <hq> --database <domain> --actor <id> --cli
   ceiling allows (one that no longer fits goes; one missing is an error, never a silent restore). Capped fetches
   on one cache, from any thread or process, run one at a time: each holds one file lock
   (`sha256/.evicting/.lock`) from weighing through its download until it settles, so the weighing counts only
-  what is on disk. Each sets aside into its own `.evicting/<fetch>/`; what a dead process left there is removed
-  by the next holder of the lock (and when the cache opens while no fetch runs). While a fetch runs, the disk
+  what is on disk. A capped fetch asked for by the same thread while it holds that lock (a progress callback
+  fetching again) is refused at once as `reentrant`, never left waiting for itself; the callback contract on
+  `Files::get` forbids waiting on one from another thread. Each sets aside into its own `.evicting/<fetch>/`;
+  what a dead process left there is removed by the next holder of the lock (and when the cache opens while no
+  fetch runs). While a fetch runs, the disk
   holds at most the ceiling plus its one transfer. A body that cannot fit is refused with the space sentence. A
   labelled entry answers `left_out` (exit 2), cached or empty bodies included. Every cached body keeper
   hands out — `get`, a revision's bytes, a proposal's body, an approval's body, and a body the app's viewer reads
