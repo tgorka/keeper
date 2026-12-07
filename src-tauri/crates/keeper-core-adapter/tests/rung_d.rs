@@ -1,11 +1,11 @@
 //! Socket rung D over the wire dispatcher and `SyncModule`:
 //!
 //! - `sync.status` answers only the ticked folders this device holds, in tick
-//!   order, strips credentials from warnings, starts no sync pass, and rejects
+//!   order, says each warning and error as a code alone, starts no sync pass, and rejects
 //!   unknown input fields;
 //! - `sync.now` is refused under `refuse` (`writes_refused`), refused under
 //!   `propose` (`no_proposal_form`) with no pass run, runs under `apply` with
-//!   credentials stripped from its summary line, and reaches only a ticked
+//!   a summary line built from its counts, a failure as a code alone, and reaches only a ticked
 //!   vault.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -15,6 +15,7 @@ mod support;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
+use keeper_core_adapter::sync::SYNC_PROBLEM_CODES;
 use keeper_notes_api::{SyncNowAnswer, SyncStatusAnswer};
 use keeper_runtime::WireDispatcher;
 use keeper_runtime_api::{Door, ErrorCode, OpError, WriteMode};
@@ -67,25 +68,50 @@ async fn status_names_the_ticked_folders_alone() {
     assert_eq!(vaults, vec!["other", "main"]);
 }
 
-/// The reviewer's probe inputs (H2) and more: remote addresses of every
-/// spelling, query tokens, bare and nested credentials.
-const ENGINE_TEXTS: [&str; 6] = [
+/// Every probe of both reviews (H2, R2: review-redaction.log and
+/// review-fix1-redaction.log) and more: remote addresses of every spelling,
+/// query tokens, encoded keys and tokens, compact, JSON and Digest
+/// authorization, nested causes.
+const ENGINE_TEXTS: [&str; 20] = [
     "fetch https://ana:s3cret@git.example/main.git failed",
     "cause: https://git.example/repo?access_token=synthetic-secret",
     "fetch failed: caused by: Authorization: Bearer synthetic-secret",
     "fetch git@git.example:private/repo failed",
     "push to git.example:private/repo.git: caused by: token synthetic-secret",
     "http 401: caused by: ghp_synthetic0123 rejected",
+    "fetch https://[2001:db8::7]:443/private/repo?token=s%33cret",
+    "connect [2001:db8::7]:443 failed",
+    "connect git.example:443 failed",
+    "Could not resolve host: git.example",
+    "fetch gitbox:private/repo.git failed",
+    "access_%74oken=synthetic-secret",
+    "%67hp_synthetic0123 rejected",
+    "https://ana:s%33cret@git.example/repo",
+    "Authorization: Bearer synthetic-secret",
+    "Authorization:Bearer synthetic-secret",
+    "Authorization: Digest username=\"ana\", realm=\"private\", nonce=\"synthetic-secret\", \
+     response=\"synthetic-response\"",
+    "fetch failed\ncaused by: Bearer synthetic-secret\ncaused by: connect git.example:443",
+    "access_token=synthetic%2Dsecret",
+    "{\"Authorization\":\"Bearer synthetic-secret\"}",
 ];
 
 /// What no reply may carry.
-const FORBIDDEN: [&str; 6] = [
+const FORBIDDEN: [&str; 14] = [
     "s3cret",
+    "s%33cret",
     "ana",
     "synthetic",
     "git.example",
-    "private/repo",
+    "gitbox",
+    "private",
+    "2001:db8",
     "ghp_",
+    "%67hp",
+    "%74oken",
+    "Bearer",
+    "Digest",
+    "nonce",
 ];
 
 fn assert_clean(text: &str) {
@@ -95,7 +121,7 @@ fn assert_clean(text: &str) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn status_carries_no_credential() {
+async fn status_carries_only_codes() {
     let (_world, _dir, sync, host, dispatcher) = setup().await;
     {
         let mut folders = sync.folders.lock().unwrap();
@@ -113,16 +139,31 @@ async fn status_carries_no_credential() {
     assert_clean(&raw.to_string());
     let answer: SyncStatusAnswer = serde_json::from_value(raw).unwrap();
     assert_eq!(answer.folders.len(), ENGINE_TEXTS.len());
-    let warning = answer.folders[0].warning.as_deref().expect("warning");
-    assert_eq!(warning, "fetch <remote> failed");
+    for folder in &answer.folders {
+        for said in [&folder.warning, &folder.error] {
+            let said = said.as_deref().expect("a problem said");
+            assert!(SYNC_PROBLEM_CODES.contains(&said), "{said:?}");
+        }
+    }
+    assert_eq!(answer.folders[5].warning.as_deref(), Some("auth_failed"));
+    assert_eq!(
+        answer.folders[9].warning.as_deref(),
+        Some("remote_unreachable")
+    );
+    assert_eq!(
+        answer.folders[10].warning.as_deref(),
+        Some("unknown_warning")
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_failed_now_carries_no_credential() {
-    let (_world, _dir, sync, host, dispatcher) = setup().await;
-    host.set_writes(WriteMode::Apply);
+async fn a_failed_now_carries_only_a_code() {
     for text in ENGINE_TEXTS {
-        *sync.fail_now.lock().unwrap() = Some(format!("{text}: caused by: {}", ENGINE_TEXTS[2]));
+        // A dispatcher per probe: twenty writes in a row would meet the
+        // write burst limit.
+        let (_world, _dir, sync, host, dispatcher) = setup().await;
+        host.set_writes(WriteMode::Apply);
+        *sync.fail_now.lock().unwrap() = Some(format!("{text}: caused by: {}", ENGINE_TEXTS[13]));
         let err = call(&dispatcher, "sync.now", json!({"vault": "main"}))
             .await
             .expect_err("the pass fails");
@@ -133,7 +174,11 @@ async fn a_failed_now_carries_no_credential() {
             err.detail,
             json!(err.detail)
         ));
-        assert!(err.detail.contains("<remote>") || err.detail.contains("<redacted>"));
+        assert!(
+            SYNC_PROBLEM_CODES.contains(&err.detail.as_str()),
+            "{:?}",
+            err.detail
+        );
     }
 }
 

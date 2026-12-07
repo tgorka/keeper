@@ -1,44 +1,82 @@
-//! The vault IO a note write runs on the disk (socket rung C, fix round 1):
-//! where a vault-relative path lands once every link on the way is followed,
-//! and the two moves that never replace an entry that is already there.
+//! The vault IO a note write runs on the disk (socket rung C, fix rounds 1
+//! and 2): every read, create, rename and trash bound to the folders it
+//! opened, never to a path resolved again afterwards.
 //!
-//! - Containment is keeper-paths' [`landing`] (AD-65): the lexical test, then
-//!   the canonical landing of what exists, which must be under the vault's
-//!   canonical root; a dangling link is refused. The landed names are then
-//!   checked against keeper's, Obsidian's and git's folders (APFS folding), so
-//!   a link inside the vault cannot alias one either.
-//! - A source (a note to rename or trash) is reached through its contained
-//!   parent and moved as the entry it is; a link is never followed.
-//! - [`create_new`] and [`move_no_replace`] install the entry with
-//!   [`rename_no_replace`]: `renameat2(RENAME_NOREPLACE)` on Linux and
+//! - The vault's root is opened once; each folder below it is opened from
+//!   its parent's descriptor with `O_DIRECTORY | O_NOFOLLOW`, so a link
+//!   anywhere on the way — out of the vault or inside it — is refused, and a
+//!   folder swapped for a link after it was opened is never reached: the
+//!   create, read, rename or unlink that follows is an `*at` call on the
+//!   descriptors already held. Every name is checked lexically
+//!   (keeper-paths' [`plain_segments`], AD-65) and against keeper's,
+//!   Obsidian's and git's folders (APFS folding).
+//! - A source (a note to rename or trash) is moved as the entry it is; a
+//!   link at the note itself moves as a link, its target untouched.
+//! - A rename never replaces: `renameat2(RENAME_NOREPLACE)` on Linux and
 //!   Android, `renameatx_np(RENAME_EXCL)` on a Mac or iPhone (rustix's safe
-//!   `renameat_with`), a hard link and then the old name dropped where the
-//!   file system has neither. Each refuses a taken name atomically (APFS's
-//!   own name folding included): two callers racing for one name, one wins,
-//!   the other is refused, no bytes are replaced.
+//!   `renameat_with`). Where the file system has neither, a move or trash is
+//!   refused (`unsupported_filesystem`) rather than copied, linked or
+//!   unlinked by hand (fix round 2, R3). A new note's private temp file may
+//!   still take its name by a hard link there, which refuses a taken name
+//!   just as atomically; no person's note is ever unlinked by it.
+//! - Elsewhere (no descriptor-relative calls) every write is refused as
+//!   `unsupported_filesystem`.
+//!
+//! keeper-agent's sessions `Folder` walks the same way but is private to it
+//! and has no make, read or cross-folder rename; keeper-paths holds no
+//! descriptor code.
 //!
 //! The shell's notes IO and the adapter's tests run these same functions.
 
+use std::ffi::OsStr;
 use std::io::{ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use keeper_paths::names::same_entry_folded;
-use keeper_paths::{landing, BrowseRefusal};
+use keeper_paths::plain_segments;
 
 use crate::notes::VaultError;
+
+use dir::Dir;
 
 /// keeper's, Obsidian's and git's own folders: never written by a note op.
 pub const RESERVED_FOLDERS: [&str; 3] = [".keeper", ".obsidian", ".git"];
 
+/// What a refused move says where the file system cannot rename without
+/// replacing.
+pub const UNSUPPORTED_FILESYSTEM: &str = "unsupported_filesystem";
+
 fn refused(rel: &str, why: &str) -> VaultError {
     VaultError::Refused(format!("{rel}: {why}"))
+}
+
+fn unsupported() -> std::io::Error {
+    std::io::Error::new(ErrorKind::Unsupported, UNSUPPORTED_FILESYSTEM)
+}
+
+/// A link met where a folder or a file is opened without following one.
+fn is_link_on_the_way(error: &std::io::Error) -> bool {
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+    if rustix::io::Errno::from_io_error(error) == Some(rustix::io::Errno::LOOP) {
+        return true;
+    }
+    error.kind() == ErrorKind::NotADirectory
 }
 
 fn io_error(rel: &str, error: &std::io::Error) -> VaultError {
     match error.kind() {
         ErrorKind::NotFound => VaultError::NotFound,
         ErrorKind::AlreadyExists => refused(rel, "already there; nothing was replaced"),
+        ErrorKind::Unsupported => refused(
+            rel,
+            "unsupported_filesystem: this file system cannot move a note without risking \
+             another; nothing was moved",
+        ),
+        _ if is_link_on_the_way(error) => refused(
+            rel,
+            "a link or a file on the way; keeper does not follow it",
+        ),
         _ => VaultError::Unavailable(format!("{rel}: {error}")),
     }
 }
@@ -49,151 +87,345 @@ fn is_reserved(name: &str) -> bool {
         .any(|reserved| same_entry_folded(name, reserved))
 }
 
-/// The canonical vault root and the landed, root-relative names of `rel`.
-fn land(root: &Path, rel: &str) -> Result<(PathBuf, Vec<String>), VaultError> {
-    let canonical_root = root
-        .canonicalize()
-        .map_err(|error| VaultError::Unavailable(format!("the vault: {error}")))?;
-    let names = landing(root, rel).map_err(|refusal| match refusal {
-        BrowseRefusal::Unreadable { reason } => VaultError::Unavailable(reason),
-        _ => refused(rel, "not a path inside the vault"),
-    })?;
-    Ok((canonical_root, names))
+/// `rel`'s names, each a plain name and none keeper's, Obsidian's or git's
+/// folder.
+fn names(rel: &str) -> Result<Vec<&OsStr>, VaultError> {
+    let names = plain_segments(rel).map_err(|_| refused(rel, "not a path inside the vault"))?;
+    if names
+        .iter()
+        .any(|name| is_reserved(&name.to_string_lossy()))
+    {
+        return Err(refused(rel, "keeper does not write there"));
+    }
+    Ok(names)
 }
 
-fn join(root: PathBuf, names: &[String]) -> PathBuf {
-    names.iter().fold(root, |path, name| path.join(name))
+fn open_root(root: &Path) -> Result<Dir, VaultError> {
+    Dir::root(root).map_err(|error| VaultError::Unavailable(format!("the vault: {error}")))
 }
 
-/// Where `rel` lands inside the vault at `root`, every link on the way
-/// followed: refused when it lands outside, through a dangling link, or in
-/// keeper's, Obsidian's or git's folder. What is not there yet is appended
-/// by name.
+/// The folder `names` below `from`, each opened from the one before it and
+/// never through a link; a missing one made when `make`.
+fn walk(from: &Dir, names: &[&OsStr], make: bool, rel: &str) -> Result<Dir, VaultError> {
+    let mut at = from.dup().map_err(|error| io_error(rel, &error))?;
+    for name in names {
+        at = if make {
+            at.child_made(name)
+        } else {
+            at.child(name)
+        }
+        .map_err(|error| io_error(rel, &error))?;
+    }
+    Ok(at)
+}
+
+/// The opened parent folder of `rel` below `root`, and `rel`'s last name.
+fn parent<'a>(root: &Dir, rel: &'a str, make: bool) -> Result<(Dir, &'a OsStr), VaultError> {
+    let names = names(rel)?;
+    let (last, parents) = names
+        .split_last()
+        .ok_or_else(|| refused(rel, "not a path inside the vault"))?;
+    Ok((walk(root, parents, make, rel)?, last))
+}
+
+/// Where the folder `rel` is inside the vault at `root`: refused when a
+/// link or a file stands on the way, or it names keeper's, Obsidian's or
+/// git's folder. What is not there yet is appended by name.
 pub fn landed(root: &Path, rel: &str) -> Result<PathBuf, VaultError> {
-    let (canonical_root, names) = land(root, rel)?;
-    if names.iter().any(|name| is_reserved(name)) {
-        return Err(refused(rel, "keeper does not write there"));
+    let names = names(rel)?;
+    let mut at = open_root(root)?;
+    for name in &names {
+        match at.child(name) {
+            Ok(next) => at = next,
+            Err(error) if error.kind() == ErrorKind::NotFound => break,
+            Err(error) => return Err(io_error(rel, &error)),
+        }
     }
-    Ok(join(canonical_root, &names))
+    Ok(root.join(rel))
 }
 
-/// The entry `rel` names, reached through its contained parent. The entry
-/// itself is moved as it is — a rename never follows a link it moves, so a
-/// link at `rel` moves as a link and its target is untouched.
-pub fn existing_entry(root: &Path, rel: &str) -> Result<PathBuf, VaultError> {
-    keeper_paths::plain_segments(rel).map_err(|_| refused(rel, "not a path inside the vault"))?;
-    let (parent, name) = rel.rsplit_once('/').unwrap_or(("", rel));
-    if name.is_empty() || is_reserved(name) {
-        return Err(refused(rel, "keeper does not write there"));
-    }
-    let path = landed(root, parent)?.join(name);
-    std::fs::symlink_metadata(&path).map_err(|error| io_error(rel, &error))?;
-    Ok(path)
-}
-
-/// The text of the file `rel` names inside the vault (a template): read only
-/// where [`landed`] says it lands.
+/// The text of the file `rel` names inside the vault (a template): read
+/// from its opened parent, never through a link.
 pub fn read_inside(root: &Path, rel: &str) -> Result<String, VaultError> {
-    let path = landed(root, rel)?;
-    std::fs::read_to_string(path).map_err(|error| io_error(rel, &error))
+    let (dir, name) = parent(&open_root(root)?, rel, false)?;
+    seam::before_use();
+    dir.read(name).map_err(|error| io_error(rel, &error))
 }
 
-/// A temp name in `dir`, unique to this process and call.
-fn temp_in(dir: &Path) -> PathBuf {
+/// A temp name, unique to this process and call.
+fn temp_name() -> String {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
-    dir.join(format!(".keeper.{}.{n}.tmp", std::process::id()))
-}
-
-/// Make the missing folders of `path`'s parent and say where the parent is.
-fn make_parent(rel: &str, path: &Path) -> Result<PathBuf, VaultError> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| refused(rel, "not a path inside the vault"))?;
-    std::fs::create_dir_all(parent).map_err(|error| io_error(rel, &error))?;
-    Ok(parent.to_path_buf())
+    format!(".keeper.{}.{n}.tmp", std::process::id())
 }
 
 /// Write `bytes` as the new file `rel` inside the vault: whole or not at all,
 /// and only if nothing is at `rel` (`Refused` otherwise, the entry there
 /// untouched). Returns where it was written.
 pub fn create_new(root: &Path, rel: &str, bytes: &[u8]) -> Result<PathBuf, VaultError> {
-    let path = landed(root, rel)?;
-    let parent = make_parent(rel, &path)?;
-    let temp = temp_in(&parent);
-    let installed = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temp)
+    let (dir, name) = parent(&open_root(root)?, rel, true)?;
+    seam::before_use();
+    let temp = temp_name();
+    let temp = OsStr::new(&temp);
+    // `true` when the rename took the temp's name, `false` when a link
+    // gave the note its name and the temp's is still there.
+    let installed = dir
+        .create(temp)
         .and_then(|mut file| file.write_all(bytes))
-        .and_then(|()| rename_no_replace(&temp, &path));
-    if installed.is_err() {
-        // The temp name goes when the install did not take it.
-        let _ = std::fs::remove_file(&temp);
+        .and_then(|()| match dir.rename_no_replace(temp, &dir, name) {
+            Err(error) if error.kind() == ErrorKind::Unsupported => {
+                dir.link_no_replace(temp, name).map(|()| false)
+            }
+            other => other.map(|()| true),
+        });
+    if !matches!(installed, Ok(true)) {
+        let _ = dir.remove(temp);
     }
     installed.map_err(|error| io_error(rel, &error))?;
-    Ok(path)
+    Ok(root.join(rel))
 }
 
-/// Move the regular file `from` to `to`, both inside the vault, only if
-/// nothing is at `to` (`Refused` otherwise, both entries untouched).
-/// Returns where it landed.
+/// Move the entry `from` to `to`, both inside the vault, only if nothing is
+/// at `to` (`Refused` otherwise, both entries untouched). Returns where it
+/// landed.
 pub fn move_no_replace(root: &Path, from: &str, to: &str) -> Result<PathBuf, VaultError> {
-    let source = existing_entry(root, from)?;
-    let target = landed(root, to)?;
-    install(&source, &target, to)
-}
-
-/// Give `source` the name `target` (refused if taken).
-fn install(source: &Path, target: &Path, to: &str) -> Result<PathBuf, VaultError> {
-    make_parent(to, target)?;
-    rename_no_replace(source, target).map_err(|error| io_error(to, &error))?;
-    Ok(target.to_path_buf())
-}
-
-/// Give the file at `from` the name `to` only where nothing has it, in one
-/// step the kernel makes atomic; a name taken is `AlreadyExists` and its
-/// file is left as it is. The same primitive as the sessions executor's
-/// `publish_new` (keeper-agent).
-pub fn rename_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
-    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
-    {
-        use rustix::fs::{renameat_with, RenameFlags, CWD};
-        use rustix::io::Errno;
-        match renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE) {
-            Ok(()) => return Ok(()),
-            // This file system cannot rename without replacing.
-            Err(errno) if [Errno::INVAL, Errno::NOSYS, Errno::NOTSUP].contains(&errno) => {}
-            Err(errno) => return Err(errno.into()),
-        }
-    }
-    std::fs::hard_link(from, to)?;
-    std::fs::remove_file(from)
+    let root_dir = open_root(root)?;
+    let (source, from_name) = parent(&root_dir, from, false)?;
+    let (target, to_name) = parent(&root_dir, to, true)?;
+    seam::before_use();
+    source
+        .rename_no_replace(from_name, &target, to_name)
+        .map_err(|error| io_error(to, &error))?;
+    Ok(root.join(to))
 }
 
 /// Move the note `rel` to `.keeper/trash/<grave>/<rel>` inside the vault.
-/// The trash folder must be the vault's own `.keeper/trash` (no link on the
-/// way), and nothing is replaced there.
+/// Every folder of the trash is opened without following a link, and
+/// nothing is replaced there.
 pub fn trash(root: &Path, rel: &str, grave: &str) -> Result<PathBuf, VaultError> {
-    let source = existing_entry(root, rel)?;
-    let dest = format!(".keeper/trash/{grave}/{rel}");
-    let (canonical_root, names) = land(root, &dest)?;
-    let asked: Vec<&str> = dest.split('/').collect();
-    if names.len() != asked.len()
-        || names
-            .iter()
-            .zip(&asked)
-            .any(|(landed, asked)| landed != asked)
-    {
-        return Err(refused(rel, "the vault's trash folder is not keeper's own"));
+    let root_dir = open_root(root)?;
+    let (source, name) = parent(&root_dir, rel, false)?;
+    let grave_names =
+        plain_segments(grave).map_err(|_| refused(rel, "not a name for the trash"))?;
+    let rel_names = names(rel)?;
+    let parents = &rel_names[..rel_names.len().saturating_sub(1)];
+    let trash: Vec<&OsStr> = [OsStr::new(".keeper"), OsStr::new("trash")]
+        .into_iter()
+        .chain(grave_names)
+        .chain(parents.iter().copied())
+        .collect();
+    let target = walk(&root_dir, &trash, true, rel)?;
+    seam::before_use();
+    source
+        .rename_no_replace(name, &target, name)
+        .map_err(|error| io_error(rel, &error))?;
+    Ok(root.join(format!(".keeper/trash/{grave}/{rel}")))
+}
+
+/// What a test makes of this thread's vault IO: a look between opening the
+/// folders and using them, and a file system without a no-replace rename.
+mod seam {
+    #[cfg(test)]
+    use std::cell::{Cell, RefCell};
+
+    /// A look run between opening the folders and using them.
+    #[cfg(test)]
+    pub(super) type Look = Box<dyn Fn()>;
+
+    #[cfg(test)]
+    thread_local! {
+        /// Runs once the folders are opened, before they are used.
+        pub(super) static BEFORE_USE: RefCell<Option<Look>> = const { RefCell::new(None) };
+        /// No rename here can refuse a taken name.
+        pub(super) static NO_NOREPLACE: Cell<bool> = const { Cell::new(false) };
     }
-    install(&source, &join(canonical_root, &names), rel)
+
+    pub(super) fn before_use() {
+        #[cfg(test)]
+        BEFORE_USE.with(|hook| {
+            if let Some(hook) = hook.borrow().as_ref() {
+                hook();
+            }
+        });
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+    pub(super) fn no_noreplace() -> bool {
+        #[cfg(test)]
+        return NO_NOREPLACE.with(Cell::get);
+        #[cfg(not(test))]
+        false
+    }
+}
+
+/// An open folder: every call below it is relative to its descriptor.
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+mod dir {
+    use std::ffi::OsStr;
+    use std::io::{self, Read as _};
+    use std::os::fd::OwnedFd;
+    use std::path::Path;
+
+    use rustix::fs::{AtFlags, Mode, OFlags, RenameFlags};
+    use rustix::io::Errno;
+
+    pub(super) struct Dir(OwnedFd);
+
+    const FOLDER: OFlags = OFlags::RDONLY
+        .union(OFlags::DIRECTORY)
+        .union(OFlags::CLOEXEC);
+
+    impl Dir {
+        /// The vault's root, links on the way followed: the place the vault
+        /// is.
+        pub(super) fn root(path: &Path) -> io::Result<Dir> {
+            Ok(Dir(rustix::fs::open(path, FOLDER, Mode::empty())?))
+        }
+
+        pub(super) fn dup(&self) -> io::Result<Dir> {
+            Ok(Dir(self.0.try_clone()?))
+        }
+
+        /// The folder `name` here, refused when it is a link or not a folder.
+        pub(super) fn child(&self, name: &OsStr) -> io::Result<Dir> {
+            Ok(Dir(rustix::fs::openat(
+                &self.0,
+                name,
+                FOLDER | OFlags::NOFOLLOW,
+                Mode::empty(),
+            )?))
+        }
+
+        /// [`Dir::child`], made first when nothing has its name.
+        pub(super) fn child_made(&self, name: &OsStr) -> io::Result<Dir> {
+            match self.child(name) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    match rustix::fs::mkdirat(&self.0, name, Mode::from_bits_truncate(0o777)) {
+                        Ok(()) | Err(Errno::EXIST) => self.child(name),
+                        Err(error) => Err(error.into()),
+                    }
+                }
+                other => other,
+            }
+        }
+
+        /// The text of the regular file `name` here, never through a link.
+        pub(super) fn read(&self, name: &OsStr) -> io::Result<String> {
+            let fd = rustix::fs::openat(
+                &self.0,
+                name,
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                Mode::empty(),
+            )?;
+            let mut file = std::fs::File::from(fd);
+            if !file.metadata()?.is_file() {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a file"));
+            }
+            let mut text = String::new();
+            file.read_to_string(&mut text)?;
+            Ok(text)
+        }
+
+        /// A new file `name` here, refused when anything has its name.
+        pub(super) fn create(&self, name: &OsStr) -> io::Result<std::fs::File> {
+            let fd = rustix::fs::openat(
+                &self.0,
+                name,
+                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::from_bits_truncate(0o666),
+            )?;
+            Ok(std::fs::File::from(fd))
+        }
+
+        pub(super) fn remove(&self, name: &OsStr) -> io::Result<()> {
+            Ok(rustix::fs::unlinkat(&self.0, name, AtFlags::empty())?)
+        }
+
+        /// Give the entry `from` here the name `to_name` in `to`, only where
+        /// nothing has it, in one step the kernel makes atomic; a name taken
+        /// is `AlreadyExists`. A file system that cannot is `Unsupported`,
+        /// and nothing is moved.
+        pub(super) fn rename_no_replace(
+            &self,
+            from: &OsStr,
+            to: &Dir,
+            to_name: &OsStr,
+        ) -> io::Result<()> {
+            if !super::seam::no_noreplace() {
+                match rustix::fs::renameat_with(
+                    &self.0,
+                    from,
+                    &to.0,
+                    to_name,
+                    RenameFlags::NOREPLACE,
+                ) {
+                    Ok(()) => return Ok(()),
+                    Err(errno) if [Errno::INVAL, Errno::NOSYS, Errno::NOTSUP].contains(&errno) => {}
+                    Err(errno) => return Err(errno.into()),
+                }
+            }
+            Err(super::unsupported())
+        }
+
+        /// A second name `to_name` here for the entry `from`, refused when
+        /// taken.
+        pub(super) fn link_no_replace(&self, from: &OsStr, to_name: &OsStr) -> io::Result<()> {
+            Ok(rustix::fs::linkat(
+                &self.0,
+                from,
+                &self.0,
+                to_name,
+                AtFlags::empty(),
+            )?)
+        }
+    }
+}
+
+/// No descriptor-relative calls here: every write is refused.
+#[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+mod dir {
+    use std::ffi::OsStr;
+    use std::io;
+    use std::path::Path;
+
+    pub(super) enum Dir {}
+
+    impl Dir {
+        pub(super) fn root(_: &Path) -> io::Result<Dir> {
+            Err(super::unsupported())
+        }
+        pub(super) fn dup(&self) -> io::Result<Dir> {
+            match *self {}
+        }
+        pub(super) fn child(&self, _: &OsStr) -> io::Result<Dir> {
+            match *self {}
+        }
+        pub(super) fn child_made(&self, _: &OsStr) -> io::Result<Dir> {
+            match *self {}
+        }
+        pub(super) fn read(&self, _: &OsStr) -> io::Result<String> {
+            match *self {}
+        }
+        pub(super) fn create(&self, _: &OsStr) -> io::Result<std::fs::File> {
+            match *self {}
+        }
+        pub(super) fn remove(&self, _: &OsStr) -> io::Result<()> {
+            match *self {}
+        }
+        pub(super) fn rename_no_replace(&self, _: &OsStr, _: &Dir, _: &OsStr) -> io::Result<()> {
+            match *self {}
+        }
+        pub(super) fn link_no_replace(&self, _: &OsStr, _: &OsStr) -> io::Result<()> {
+            match *self {}
+        }
+    }
 }
 
 #[cfg(all(test, unix))]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+    use std::collections::BTreeMap;
     use std::os::unix::fs::symlink;
     use std::sync::{Arc, Barrier};
 
@@ -214,6 +446,37 @@ mod tests {
             Err(VaultError::Refused(_)) => {}
             other => panic!("{what}: expected Refused, got {other:?}"),
         }
+    }
+
+    /// Every file below `dir` and its bytes, links not followed.
+    fn tree(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+        let mut out = BTreeMap::new();
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if std::fs::symlink_metadata(&path).unwrap().is_dir() {
+                out.extend(tree(&path));
+            } else {
+                out.insert(path.clone(), std::fs::read(&path).unwrap_or_default());
+            }
+        }
+        out
+    }
+
+    /// Between opening and use, the folder `rel` is renamed aside and a link
+    /// out of the vault put in its place.
+    fn swap_after_open(root: &Path, rel: &str, outside: &Path) {
+        let (root, rel, outside) = (root.to_owned(), rel.to_owned(), outside.to_owned());
+        seam::BEFORE_USE.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                let at = root.join(&rel);
+                std::fs::rename(&at, root.join(format!("{rel}-aside"))).unwrap();
+                symlink(&outside, &at).unwrap();
+            }));
+        });
+    }
+
+    fn no_hook() {
+        seam::BEFORE_USE.with(|hook| *hook.borrow_mut() = None);
     }
 
     #[test]
@@ -261,7 +524,7 @@ mod tests {
     }
 
     #[test]
-    fn a_parent_swapped_for_a_link_is_refused() {
+    fn a_parent_already_a_link_is_refused() {
         let (_p, root, outside) = vault();
         std::fs::write(outside.join("n.md"), "OUT").unwrap();
         symlink(&outside, root.join("sub")).unwrap();
@@ -276,21 +539,103 @@ mod tests {
     }
 
     #[test]
-    fn links_inside_the_vault_land_inside_and_aliases_of_reserved_folders_are_refused() {
+    fn a_folder_swapped_for_a_link_after_it_was_opened_is_never_reached() {
+        // Create: the note lands in the folder opened, now renamed aside.
+        let (_p, root, outside) = vault();
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        let before = tree(&outside);
+        swap_after_open(&root, "sub", &outside);
+        let created = create_new(&root, "sub/new.md", b"mine");
+        no_hook();
+        created.unwrap();
+        assert_eq!(tree(&outside), before, "create");
+        assert_eq!(
+            std::fs::read_to_string(root.join("sub-aside/new.md")).unwrap(),
+            "mine"
+        );
+
+        // Rename, the source's folder swapped: the outside note stays put.
+        let (_p, root, outside) = vault();
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(root.join("sub/n.md"), "IN").unwrap();
+        std::fs::write(outside.join("n.md"), "OUT").unwrap();
+        let before = tree(&outside);
+        swap_after_open(&root, "sub", &outside);
+        let moved = move_no_replace(&root, "sub/n.md", "m.md");
+        no_hook();
+        moved.unwrap();
+        assert_eq!(tree(&outside), before, "rename source");
+        assert_eq!(std::fs::read_to_string(root.join("m.md")).unwrap(), "IN");
+
+        // Rename, the target's folder swapped: nothing moves out.
+        let (_p, root, outside) = vault();
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(root.join("a.md"), "A").unwrap();
+        let before = tree(&outside);
+        swap_after_open(&root, "sub", &outside);
+        let moved = move_no_replace(&root, "a.md", "sub/a.md");
+        no_hook();
+        moved.unwrap();
+        assert_eq!(tree(&outside), before, "rename target");
+        assert_eq!(
+            std::fs::read_to_string(root.join("sub-aside/a.md")).unwrap(),
+            "A"
+        );
+
+        // Trash, the trash folder swapped: the grave stays in the vault.
+        let (_p, root, outside) = vault();
+        std::fs::create_dir_all(root.join(".keeper/trash")).unwrap();
+        std::fs::write(root.join("t.md"), "T").unwrap();
+        let before = tree(&outside);
+        swap_after_open(&root, ".keeper/trash", &outside);
+        let trashed = trash(&root, "t.md", "g1");
+        no_hook();
+        trashed.unwrap();
+        assert_eq!(tree(&outside), before, "trash");
+        assert_eq!(
+            std::fs::read_to_string(root.join(".keeper/trash-aside/g1/t.md")).unwrap(),
+            "T"
+        );
+
+        // Template, its folder swapped: the vault's template is what is read.
+        let (_p, root, outside) = vault();
+        std::fs::create_dir_all(root.join("tpl")).unwrap();
+        std::fs::write(root.join("tpl/secret.md"), "INSIDE").unwrap();
+        swap_after_open(&root, "tpl", &outside);
+        let read = read_inside(&root, "tpl/secret.md");
+        no_hook();
+        assert_eq!(read.unwrap(), "INSIDE");
+    }
+
+    #[test]
+    fn a_template_swapped_for_a_link_after_its_folder_was_opened_is_not_read() {
+        let (_p, root, outside) = vault();
+        std::fs::create_dir_all(root.join("tpl")).unwrap();
+        std::fs::write(root.join("tpl/t.md"), "INSIDE").unwrap();
+        let (at, secret) = (root.join("tpl/t.md"), outside.join("secret.md"));
+        seam::BEFORE_USE.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                std::fs::remove_file(&at).unwrap();
+                symlink(&secret, &at).unwrap();
+            }));
+        });
+        let read = read_inside(&root, "tpl/t.md");
+        no_hook();
+        assert_refused(read, "template leaf");
+    }
+
+    #[test]
+    fn links_inside_the_vault_are_not_followed_either_and_reserved_folders_are_refused() {
         let (_p, root, _outside) = vault();
         std::fs::create_dir_all(root.join("real")).unwrap();
         symlink(root.join("real"), root.join("alias")).unwrap();
         std::fs::create_dir_all(root.join(".keeper")).unwrap();
         symlink(root.join(".keeper"), root.join("k")).unwrap();
 
-        let made = create_new(&root, "alias/n.md", b"in").unwrap();
-        assert_eq!(
-            std::fs::read_to_string(root.join("real/n.md")).unwrap(),
-            "in"
-        );
-        assert!(made.ends_with("real/n.md"));
+        assert_refused(create_new(&root, "alias/n.md", b"in"), "internal alias");
         assert_refused(create_new(&root, "k/n.md", b"x"), "reserved alias");
         assert_refused(create_new(&root, ".KEEPER/n.md", b"x"), "folded reserved");
+        assert_eq!(std::fs::read_dir(root.join("real")).unwrap().count(), 0);
         assert_eq!(std::fs::read_dir(root.join(".keeper")).unwrap().count(), 0);
     }
 
@@ -327,6 +672,42 @@ mod tests {
         assert_eq!(std::fs::read_to_string(root.join("a.md")).unwrap(), "A");
         assert_eq!(std::fs::read_to_string(root.join("b.md")).unwrap(), "B");
         assert_eq!(std::fs::read_dir(&root).unwrap().count(), 2, "no temp left");
+    }
+
+    #[test]
+    fn without_a_no_replace_rename_a_note_is_never_moved() {
+        let (_p, root, _outside) = vault();
+        std::fs::write(root.join("a.md"), "A").unwrap();
+        seam::NO_NOREPLACE.with(|forced| forced.set(true));
+
+        let moved = move_no_replace(&root, "a.md", "b.md");
+        let trashed = trash(&root, "a.md", "g1");
+        let created = create_new(&root, "c.md", b"C");
+        let over = create_new(&root, "a.md", b"over");
+        seam::NO_NOREPLACE.with(|forced| forced.set(false));
+
+        for (result, what) in [(moved, "move"), (trashed, "trash")] {
+            match result {
+                Err(VaultError::Refused(why)) => {
+                    assert!(why.contains(UNSUPPORTED_FILESYSTEM), "{what}: {why}");
+                }
+                other => panic!("{what}: expected Refused, got {other:?}"),
+            }
+        }
+        assert_eq!(std::fs::read_to_string(root.join("a.md")).unwrap(), "A");
+        assert!(!root.join("b.md").exists());
+        assert!(!root.join(".keeper/trash/g1/a.md").exists());
+        // A new note's own temp still takes its name, never replacing.
+        created.unwrap();
+        assert_eq!(std::fs::read_to_string(root.join("c.md")).unwrap(), "C");
+        assert_refused(over, "create over");
+        assert_eq!(std::fs::read_to_string(root.join("a.md")).unwrap(), "A");
+        let names: Vec<_> = std::fs::read_dir(&root)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .filter(|name| name != ".keeper")
+            .collect();
+        assert_eq!(names.len(), 2, "no temp left: {names:?}");
     }
 
     #[test]

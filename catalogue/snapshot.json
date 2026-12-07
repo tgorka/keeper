@@ -11308,7 +11308,7 @@
             "type": "integer"
           },
           "line": {
-            "description": "The pass in one sentence, any address's credentials removed.",
+            "description": "The pass in one sentence, built from the counts above alone.",
             "type": "string"
           },
           "pulled": {
@@ -11373,7 +11373,7 @@
             "description": "One sync folder behind a ticked vault, as the Sync view shows it. No\nremote address or credential is ever part of it.",
             "properties": {
               "error": {
-                "description": "Why it stopped, any address's credentials removed.",
+                "description": "Why it stopped, as a code (`auth_failed`, `remote_unreachable`,\n`conflict`, `not_running`, `unknown_error`); never the engine's text.",
                 "type": [
                   "string",
                   "null"
@@ -11422,7 +11422,7 @@
                 "type": "string"
               },
               "warning": {
-                "description": "The standing warning, any address's credentials removed.",
+                "description": "The standing warning as a code (`auth_failed`, `remote_unreachable`,\n`conflict`, `not_running`, `unknown_warning`); never the engine's text.",
                 "type": [
                   "string",
                   "null"

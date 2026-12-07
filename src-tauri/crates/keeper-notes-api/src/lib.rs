@@ -390,10 +390,12 @@ pub struct FolderStatus {
     /// The last good sync, in Unix milliseconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_sync_ms: Option<i64>,
-    /// The standing warning, any address's credentials removed.
+    /// The standing warning as a code (`auth_failed`, `remote_unreachable`,
+    /// `conflict`, `not_running`, `unknown_warning`); never the engine's text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
-    /// Why it stopped, any address's credentials removed.
+    /// Why it stopped, as a code (`auth_failed`, `remote_unreachable`,
+    /// `conflict`, `not_running`, `unknown_error`); never the engine's text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -429,6 +431,6 @@ pub struct SyncNowAnswer {
     pub files_changed: u64,
     /// Paths that met a conflict and kept both sides.
     pub conflicts: u32,
-    /// The pass in one sentence, any address's credentials removed.
+    /// The pass in one sentence, built from the counts above alone.
     pub line: String,
 }
