@@ -250,6 +250,25 @@ impl ScopedFileTransfer for StoreTransfer {
         )
     }
 
+    fn download_into(
+        &self,
+        content_id: &str,
+        reference: DownloadReference<'_>,
+        size: u64,
+        file: &mut std::fs::File,
+        progress: &mut dyn FnMut(Progress),
+    ) -> Result<Downloaded, ReplicaError> {
+        download::run_into(
+            self,
+            content_id,
+            Some(reference),
+            None,
+            size,
+            file,
+            progress,
+        )
+    }
+
     fn grant_download(
         &self,
         content_id: &str,

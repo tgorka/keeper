@@ -34,6 +34,7 @@
 pub mod store;
 
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
@@ -255,6 +256,10 @@ pub(crate) fn content_at(path: &Path) -> Result<Option<String>, FilesError> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(FilesError::storage("read", &error)),
     };
+    content_of(file).map(Some)
+}
+
+fn content_of(file: File) -> Result<String, FilesError> {
     let mut reader = BufReader::with_capacity(1 << 20, file);
     let mut hasher = Sha256::new();
     let mut buffer = vec![0_u8; 1 << 20];
@@ -265,7 +270,47 @@ pub(crate) fn content_at(path: &Path) -> Result<Option<String>, FilesError> {
         }
         hasher.update(&buffer[..read]);
     }
-    Ok(Some(format!("sha256:{}", hex::encode(hasher.finalize()))))
+    Ok(format!("sha256:{}", hex::encode(hasher.finalize())))
+}
+
+/// The content id of the regular file `name` in `dir`, opened through the
+/// handle and never through a link; `None` when nothing is there. A link
+/// or anything but a regular file there is not keeper's: `path` is refused
+/// as [`LocalRefusal::Modified`].
+fn content_in(dir: &DirHandle, name: &OsStr, path: &str) -> Result<Option<String>, FilesError> {
+    let file = match dir.open_file(name) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if crate::folder::through_link(&error) => return Err(not_ours(path)),
+        Err(error) => return Err(FilesError::storage("read", &error)),
+    };
+    if !file.metadata().map_err(io("read"))?.is_file() {
+        return Err(not_ours(path));
+    }
+    content_of(file).map(Some)
+}
+
+/// The length of the regular file `name` in `dir`, never through a link.
+fn len_in(dir: &DirHandle, name: &str) -> Option<u64> {
+    dir.file(OsStr::new(name))
+        .ok()
+        .flatten()
+        .map(|(_, sample)| sample.size)
+}
+
+fn not_ours(path: &str) -> FilesError {
+    local(LocalRefusal::Modified {
+        path: path.to_owned(),
+    })
+}
+
+/// Remove `row`'s download in flight (its temp file and partial download)
+/// from `dir`, the folder that holds the file, through the handle.
+fn discard_tmp(dir: &DirHandle, row: Option<&Row>) {
+    if let Some(tmp) = row.and_then(|row| row.fetch_tmp.as_ref()) {
+        let _ = dir.remove_file(OsStr::new(&format!("{tmp}.part")));
+        let _ = dir.remove_file(OsStr::new(tmp));
+    }
 }
 
 /// `error` from a byte grant: the server's refusal of a labelled entry's
@@ -622,18 +667,19 @@ impl Files {
             .map(|bound| bound.generation))
     }
 
-    /// `drive`'s folder and the generation it is bound at, both from one
-    /// snapshot of the binding; the folder must be the bound one now.
-    fn bound_for_fetch(&self, drive: &str) -> Result<(PathBuf, String), FilesError> {
+    /// `drive`'s folder, the generation it is bound at and the handle the
+    /// binding was proven through, all from one snapshot of the binding; the
+    /// folder must be the bound one now.
+    fn bound_for_fetch(&self, drive: &str) -> Result<(PathBuf, Bound), FilesError> {
         let folder = self.local.folder_binding(drive)?.folder.ok_or_else(|| {
             local(LocalRefusal::NoFolder {
                 drive: drive.to_owned(),
             })
         })?;
-        let generation = self.generation_of(drive, &folder)?.ok_or_else(|| {
-            FilesError::PathRefused(format!("{} is unavailable", folder.display()))
-        })?;
-        Ok((folder, generation))
+        let bound = self
+            .bound_folder(drive, &folder)?
+            .map_err(|_| FilesError::PathRefused(format!("{} is unavailable", folder.display())))?;
+        Ok((folder, bound))
     }
 
     /// Write `row` while its drive's folder is still at `generation`.
@@ -903,11 +949,12 @@ impl Files {
                 "{path} is inside keeper's own folder"
             )));
         }
-        // One snapshot of the binding names both the folder the file is
-        // written into and the generation every ledger write below is fenced
-        // on: a fetch that outlives the folder being chosen again records
-        // nothing against the new one.
-        let (folder, generation) = self.bound_for_fetch(&drive)?;
+        // One snapshot of the binding names the folder the file is written
+        // into, the handle it is reached through and the generation every
+        // ledger write below is fenced on: a fetch that outlives the folder
+        // being chosen again records nothing against the new one.
+        let (folder, bound) = self.bound_for_fetch(&drive)?;
+        let generation = bound.generation;
         let row = self.local.row(&entry.id)?;
         #[cfg(test)]
         if let Some(hook) = &self.seam.fetch_bound {
@@ -915,16 +962,33 @@ impl Files {
         }
         let dest = keeper_paths::lexical_join(&folder, &path)
             .map_err(|refusal| FilesError::PathRefused(format!("{refusal:?}")))?;
+        let names: Vec<&str> = path.split('/').collect();
+        let Some((leaf, folders)) = names.split_last() else {
+            return Err(FilesError::PathRefused(path));
+        };
+        let leaf = OsStr::new(*leaf);
+        // Every read and write below goes through the bound folder's handle,
+        // one folder at a time and never through a link (H-714-1): a folder
+        // swapped for a link is not keeper's, and nothing is written through
+        // it.
+        let existing = match bound.dir.descend(folders.iter().copied(), false) {
+            Ok(dir) => Some(dir),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(_) => return Err(not_ours(&path)),
+        };
         let now = self.now();
         // What is at the path now, and whether keeper may replace it.
-        let before = content_at(&dest)?;
-        if let Some(here) = &before {
+        let before = match &existing {
+            Some(dir) => content_in(dir, leaf, &path)?,
+            None => None,
+        };
+        if let (Some(here), Some(dir)) = (&before, &existing) {
             if *here == content_id {
                 let fresh = row
                     .as_ref()
                     .is_none_or(|row| row.content_id != content_id || row.fetch_tmp.is_some());
                 if fresh {
-                    self.discard_tmp(&dest, row.as_ref());
+                    discard_tmp(dir, row.as_ref());
                     self.ledger(
                         &arrived(entry, &drive, &content_id, size, now, row.as_ref()),
                         &generation,
@@ -932,7 +996,15 @@ impl Files {
                 } else {
                     self.local.note_use(&entry.id, now)?;
                 }
-                if !self.record_seen(&entry.id, &drive, &path, &content_id, &dest, &generation)? {
+                if !self.record_seen_in(
+                    &entry.id,
+                    &drive,
+                    &path,
+                    &content_id,
+                    dir,
+                    leaf,
+                    &generation,
+                )? {
                     return Err(chosen_again(&drive));
                 }
                 return Ok(Materialized {
@@ -956,9 +1028,10 @@ impl Files {
             .as_ref()
             .and_then(|row| row.fetch_tmp.clone())
             .unwrap_or_else(|| format!(".keeper.{}.tmp", ulid::Ulid::new()));
-        let tmp = parent.join(&tmp_name);
-        let on_disk = file_len(&tmp)
-            .or_else(|| file_len(&tmp.with_added_extension("part")))
+        let part_name = format!("{tmp_name}.part");
+        let on_disk = existing
+            .as_ref()
+            .and_then(|dir| len_in(dir, &tmp_name).or_else(|| len_in(dir, &part_name)))
             .unwrap_or_default()
             .min(size);
         let needed = size - on_disk;
@@ -981,10 +1054,20 @@ impl Files {
             .transfer
             .as_ref()
             .ok_or_else(|| FilesError::Offline(format!("{path} is not on this device")))?;
-        std::fs::create_dir_all(parent).map_err(io("folder"))?;
+        // The folders down to the file, made where missing, each through the
+        // one above it: this handle is the one the bytes are written and
+        // published through.
+        let dir = match existing {
+            Some(dir) => dir,
+            None => match bound.dir.descend(folders.iter().copied(), true) {
+                Ok(dir) => dir,
+                Err(error) if crate::folder::through_link(&error) => return Err(not_ours(&path)),
+                Err(error) => return Err(FilesError::storage("folder", &error)),
+            },
+        };
         self.record_folders(&drive, &entry.parent_id, parent)?;
         let mut flight = arrived(entry, &drive, &content_id, size, now, row.as_ref());
-        flight.fetch_tmp = Some(tmp_name);
+        flight.fetch_tmp = Some(tmp_name.clone());
         flight.fetch_done = Some(on_disk);
         if let Some(previous) = &row {
             // The bytes still at the path are the ones keeper put there.
@@ -992,22 +1075,29 @@ impl Files {
             flight.revision.clone_from(&previous.revision);
         }
         self.ledger(&flight, &generation)?;
-        let complete = file_len(&tmp) == Some(size)
-            && content_at(&tmp)?.as_deref() == Some(content_id.as_str());
+        let tmp = OsStr::new(&tmp_name);
+        let part = OsStr::new(&part_name);
+        let complete = len_in(&dir, &tmp_name) == Some(size)
+            && content_in(&dir, tmp, &path)?.as_deref() == Some(content_id.as_str());
         let bytes_fetched = if complete {
             0
         } else {
             let mut written = on_disk;
             let local = &self.local;
             let id = entry.id.clone();
+            let mut file = match dir.open_resume(part) {
+                Ok(file) => file,
+                Err(error) if crate::folder::through_link(&error) => return Err(not_ours(&path)),
+                Err(error) => return Err(FilesError::storage("download", &error)),
+            };
             let downloaded = transfer
-                .download_file(
+                .download_into(
                     &content_id,
                     DownloadReference::Entry {
                         entry_id: &entry.id,
                     },
                     size,
-                    &tmp,
+                    &mut file,
                     &mut |step: Progress| {
                         let step_bytes = (step.total / 100).clamp(1 << 16, PROGRESS_STEP);
                         if step.done >= written + step_bytes || step.done == step.total {
@@ -1018,11 +1108,12 @@ impl Files {
                     },
                 )
                 .map_err(|error| labelled_or(error, &path));
+            drop(file);
             let downloaded = match downloaded {
                 Err(FilesError::Labelled(path)) => {
                     // Nothing of it stays in flight: the server holds it back.
-                    let _ = std::fs::remove_file(tmp.with_added_extension("part"));
-                    let _ = std::fs::remove_file(&tmp);
+                    let _ = dir.remove_file(part);
+                    let _ = dir.remove_file(tmp);
                     match &row {
                         Some(previous) => self.ledger(previous, &generation)?,
                         None => self.local.delete_row(&entry.id)?,
@@ -1031,12 +1122,13 @@ impl Files {
                 }
                 other => other?,
             };
+            dir.rename_over(part, &dir, tmp).map_err(io("download"))?;
             downloaded.bytes_fetched
         };
         // The path may have been written while the bytes travelled.
-        let now_there = content_at(&dest)?;
+        let now_there = content_in(&dir, leaf, &path)?;
         if now_there != before {
-            let _ = std::fs::remove_file(&tmp);
+            let _ = dir.remove_file(tmp);
             let mut settled = flight.clone();
             settled.fetch_tmp = None;
             settled.fetch_done = None;
@@ -1044,14 +1136,14 @@ impl Files {
             return Err(local(LocalRefusal::Modified { path }));
         }
         if self.local.folder_generation(&drive)?.as_deref() != Some(generation.as_str()) {
-            let _ = std::fs::remove_file(&tmp);
+            let _ = dir.remove_file(tmp);
             return Err(chosen_again(&drive));
         }
         // The row's time is taken before the bytes are published: a write to
         // the path after publication is later than it, never within it, so a
         // server folder's check (119.6) can tell the two apart.
         let published_at = self.now();
-        std::fs::rename(&tmp, &dest).map_err(io("publish"))?;
+        dir.rename_over(tmp, &dir, leaf).map_err(io("publish"))?;
         #[cfg(test)]
         if let Some(hook) = &self.seam.published {
             hook(self);
@@ -1059,7 +1151,15 @@ impl Files {
         self.tap(&drive, &path);
         let done = arrived(entry, &drive, &content_id, size, published_at, row.as_ref());
         self.ledger(&done, &generation)?;
-        if !self.record_seen(&entry.id, &drive, &path, &content_id, &dest, &generation)? {
+        if !self.record_seen_in(
+            &entry.id,
+            &drive,
+            &path,
+            &content_id,
+            &dir,
+            leaf,
+            &generation,
+        )? {
             return Err(chosen_again(&drive));
         }
         Ok(Materialized {
@@ -1068,16 +1168,6 @@ impl Files {
             fetched: !complete,
             bytes_fetched,
         })
-    }
-
-    fn discard_tmp(&self, dest: &Path, row: Option<&Row>) {
-        if let (Some(parent), Some(tmp)) =
-            (dest.parent(), row.and_then(|row| row.fetch_tmp.as_ref()))
-        {
-            let tmp = parent.join(tmp);
-            let _ = std::fs::remove_file(tmp.with_added_extension("part"));
-            let _ = std::fs::remove_file(tmp);
-        }
     }
 
     /// Record that keeper (a person through keeper) used the file now: the

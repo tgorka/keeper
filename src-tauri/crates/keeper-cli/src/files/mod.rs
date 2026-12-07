@@ -1064,6 +1064,13 @@ async fn dispatch(
 /// replicas `serve` keeps linked): each subscribed to the files' units, its
 /// cache, plans and queue beside the state (`<state>/<domain>.files`), and
 /// its transfer once the server announces its store under `token`.
+///
+/// The transfer is asked for at each open until the server has announced
+/// it (M-714-4): a server that cannot be reached leaves the cache to answer
+/// (`docs/sync.md` §23), and asks again at the next open, so a revocation
+/// made while it was down is heard; a credential the server refuses fails
+/// the open, and no cached body is handed out under it. Once announced, the
+/// transfer asks the server for every hand-out itself.
 pub(crate) fn bindings_over(
     state: &Path,
     url: &str,
@@ -1080,21 +1087,33 @@ pub(crate) fn bindings_over(
                 }
             }
             let dir = state.join(format!("{}.files", source.database));
-            let transfer = token.and_then(|token| {
-                transfer(base, &source.database, token, dir.join("plans"), None)
-                    .ok()
-                    .flatten()
+            let found: std::sync::Mutex<Option<Arc<dyn ScopedFileTransfer>>> =
+                std::sync::Mutex::new(None);
+            let (url, base) = (url.to_owned(), base.to_owned());
+            let (token, source, plans) = (token.map(str::to_owned), source.clone(), dir.join("plans"));
+            let layout = Layout::under(&dir);
+            let domain = source.database.clone();
+            let open: Opener = Arc::new(move || {
+                let held = {
+                    let mut found = found
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if found.is_none() {
+                        if let Some(token) = token.as_deref() {
+                            *found = transfer(&base, &source.database, token, plans.clone(), None)
+                                .map_err(|answer| {
+                                    answer["error"].as_str().unwrap_or_default().to_owned()
+                                })?;
+                        }
+                    }
+                    found.clone()
+                };
+                opener(base.clone(), source.clone(), held, layout.clone(), None)()
             });
             FilesBinding {
-                server: url.to_owned(),
-                domain: source.database.clone(),
-                open: opener(
-                    base.to_owned(),
-                    source.clone(),
-                    transfer,
-                    Layout::under(&dir),
-                    None,
-                ),
+                server: url,
+                domain,
+                open,
             }
         })
         .collect()

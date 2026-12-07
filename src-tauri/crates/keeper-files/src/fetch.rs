@@ -115,7 +115,20 @@ impl Files {
                 .map_err(|error| labelled_or(error, &listed.path))?;
             let retained = |path: &Path| self.retained(path);
             let aside = match self.cache.make_room(content_id, size, ceiling, &retained)? {
-                Ok(aside) => aside,
+                Ok(crate::cache::Room::Admitted(aside)) => aside,
+                // Cached while this fetch waited for the lock, under the
+                // grant just held: answered as it is.
+                Ok(crate::cache::Room::Warm(body)) => {
+                    crate::cache::Cache::touch(&body);
+                    self.local.note_use(&entry.id, self.now())?;
+                    return Ok(Fetched {
+                        entry: listed,
+                        file: body,
+                        fetched: false,
+                        bytes_fetched: 0,
+                        grants: 1,
+                    });
+                }
                 Err(held) => {
                     return Err(FilesError::Local(
                         keeper_files_api::local::LocalRefusal::NoSpace {

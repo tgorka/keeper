@@ -266,6 +266,35 @@ impl DirHandle {
         })
     }
 
+    /// The directory `name` inside this one, made first when nothing is
+    /// there, never through a symlink: a link at `name` is refused, not
+    /// followed.
+    pub(crate) fn child_or_make(&self, name: &OsStr) -> io::Result<Self> {
+        use rustix::fs::{mkdirat, Mode};
+        match mkdirat(&self.fd, name, Mode::from_raw_mode(0o777)) {
+            Ok(()) | Err(rustix::io::Errno::EXIST) => self.child(name),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// The regular file `name` here, opened to read and write and made when
+    /// it is not there, never through a symlink and never truncated: the
+    /// bytes already in it are a resume point.
+    pub(crate) fn open_resume(&self, name: &OsStr) -> io::Result<std::fs::File> {
+        use rustix::fs::{openat, Mode, OFlags};
+        let fd = openat(
+            &self.fd,
+            name,
+            OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::from_raw_mode(0o666),
+        )?;
+        let file = std::fs::File::from(fd);
+        if !file.metadata()?.is_file() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a file"));
+        }
+        Ok(file)
+    }
+
     /// This directory's entries, each stat'ed without following a link;
     /// `true` beside them when one could not be read.
     pub(crate) fn items(&self) -> io::Result<(Vec<Item>, bool)> {
@@ -651,6 +680,37 @@ impl DirHandle {
         Ok(Self { path })
     }
 
+    /// The directory `name` inside this one, made first when nothing is
+    /// there, never through a symlink.
+    pub(crate) fn child_or_make(&self, name: &OsStr) -> io::Result<Self> {
+        match std::fs::create_dir(self.path.join(name)) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+        self.child(name)
+    }
+
+    /// The regular file `name` here, opened to read and write and made when
+    /// it is not there, never truncated.
+    pub(crate) fn open_resume(&self, name: &OsStr) -> io::Result<std::fs::File> {
+        let path = self.path.join(name);
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) if !meta.is_file() => {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a file"));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(path)
+    }
+
     /// This directory's entries; `true` beside them when one could not be read.
     pub(crate) fn items(&self) -> io::Result<(Vec<Item>, bool)> {
         let mut items = Vec::new();
@@ -911,6 +971,50 @@ impl DirHandle {
             fd: self.fd.try_clone()?,
             path: self.path.clone(),
         })
+    }
+
+    /// The folder `names` lead to below this one, each opened through the
+    /// one above it and never through a link; with `make`, a folder that is
+    /// not there is made first. The one walker every read, write and removal
+    /// in a bound folder goes through: a folder swapped for a symlink fails
+    /// the walk (`ELOOP`/`ENOTDIR`) and nothing is reached through it.
+    pub(crate) fn descend<'a>(
+        &self,
+        names: impl IntoIterator<Item = &'a str>,
+        make: bool,
+    ) -> io::Result<Self> {
+        let mut dir = self.try_clone()?;
+        for name in names {
+            let name = OsStr::new(name);
+            dir = if make {
+                dir.child_or_make(name)?
+            } else {
+                dir.child(name)?
+            };
+        }
+        Ok(dir)
+    }
+}
+
+/// Whether `error` is a walk or an open stopped by what is at a name: a
+/// symlink (refused, never followed), or a folder where a file was expected
+/// or the reverse. Keeper did not put such a thing there, and nothing is
+/// written through it.
+pub(crate) fn through_link(error: &io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        use rustix::io::Errno;
+        matches!(
+            Errno::from_io_error(error),
+            Some(Errno::LOOP | Errno::NOTDIR | Errno::ISDIR)
+        ) || error.kind() == io::ErrorKind::InvalidInput
+    }
+    #[cfg(not(unix))]
+    {
+        matches!(
+            error.kind(),
+            io::ErrorKind::NotADirectory | io::ErrorKind::InvalidInput
+        )
     }
 }
 

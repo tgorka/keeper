@@ -133,18 +133,27 @@ impl Cache {
     /// there by a fetch whose process died is removed by the next holder of
     /// the lock. While a fetch runs, the disk holds at most the ceiling plus
     /// its one transfer.
+    ///
+    /// A fetch that waited for the lock asks the cache again once it holds
+    /// it (M-714-3): a body of `content_id` (`needed` bytes) another fetch
+    /// cached meanwhile is [`Room::Warm`], answered as it is, never weighed,
+    /// set aside or downloaded again.
     pub(crate) fn make_room(
         &self,
         content_id: &str,
         needed: u64,
         ceiling: u64,
         in_use: &dyn Fn(&Path) -> bool,
-    ) -> Result<Result<Aside, u64>, FilesError> {
+    ) -> Result<Result<Room, u64>, FilesError> {
         let hex = hex_of(content_id)
             .ok_or_else(|| FilesError::Row(format!("not a content id: {content_id}")))?
             .to_owned();
         let lock = self.locked()?;
         self.recover()?;
+        if let Some(body) = self.valid(content_id, needed)? {
+            drop(lock);
+            return Ok(Ok(Room::Warm(body)));
+        }
         let (held, mut bodies) = self.tally(Some(&hex))?;
         bodies.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
         let mut going = Vec::new();
@@ -189,7 +198,7 @@ impl Cache {
                 }
             }
         }
-        Ok(Ok(aside))
+        Ok(Ok(Room::Admitted(aside)))
     }
 
     /// End the fetch [`Cache::make_room`] admitted, then let the next
@@ -409,6 +418,17 @@ pub(crate) struct Aside {
     moved: Vec<(PathBuf, PathBuf)>,
 }
 
+/// What [`Cache::make_room`] answered a capped fetch that may go on.
+#[derive(Debug)]
+#[must_use]
+pub(crate) enum Room {
+    /// Admitted: it downloads under this, and [`Cache::settle`] ends it.
+    Admitted(Aside),
+    /// The body is cached already (another fetch cached it while this one
+    /// waited): nothing to download, nothing was let go.
+    Warm(PathBuf),
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -446,10 +466,14 @@ mod tests {
     }
 
     fn admitted(cache: &Cache, id: &str, needed: u64, ceiling: u64) -> Aside {
-        cache
+        match cache
             .make_room(id, needed, ceiling, &nothing_in_use)
             .expect("make room")
             .expect("room")
+        {
+            Room::Admitted(aside) => aside,
+            Room::Warm(body) => panic!("{} was cached already", body.display()),
+        }
     }
 
     /// Mark `path` as last used at `secs` past the epoch.
@@ -480,10 +504,11 @@ mod tests {
                 .make_room(&id, needed, 200, &|path: &Path| path == in_use)
                 .expect("make room");
             let answered = match admitted {
-                Ok(aside) => {
+                Ok(Room::Admitted(aside)) => {
                     other.settle(aside, !refuse).expect("settle");
                     Ok(())
                 }
+                Ok(Room::Warm(_)) => Ok(()),
                 Err(held) => Err(held),
             };
             let _ = done.send(answered);

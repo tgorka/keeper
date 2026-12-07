@@ -19,25 +19,25 @@
 //!   versions are on disk;
 //! - a file is read again unless its size, mtime and inode are the ones
 //!   recorded with its bytes **and** that record was taken at least
-//!   [`RACY_MS`] after the file last changed (a change inside the same
-//!   timestamp tick as keeper's own write could keep all three): so a folder
-//!   renamed to another root is adopted with no fetch and no full read, and
-//!   a freshly fetched file is read once more on the next pass;
+//!   [`RACY_MS`] after the file last changed — its mtime and its change
+//!   time, which no writer can set back (a change inside the same timestamp
+//!   tick as keeper's own write could keep all three): so a folder renamed
+//!   to another root is adopted with no fetch and no full read, and a
+//!   freshly fetched file is read once more on the next pass;
 //! - a file no longer selected after an upstream change goes the way a
 //!   delete made elsewhere goes (119.3: moved aside and judged, never while a
 //!   program may hold it), and only once its record vouches for it;
 //! - a labelled entry (its `files_entry_sources` names a source, ruling 56)
 //!   is never pinned or fetched; each one the rules select is listed as left
 //!   out, in its own `anomaly:` line per pass; one already here leaves the
-//!   folder for keeper's own `.keeper-sync/left-out` (this user's only, never
-//!   walked or served), where the bytes keeper put there are removed and
+//!   folder for keeper's own `left-out` beside its state, outside the served
+//!   tree (this user's only, never walked or served), where the bytes keeper put there are removed and
 //!   anything else — a local edit — is kept;
 //! - the reserved device-log drive is never kept (ruling 58).
 //!
-//! What the record cannot see: a writer that puts back the very size, mtime
-//! and inode a file had (or a filesystem whose timestamps are coarser than
-//! [`RACY_MS`]) leaves a change unread until something else about the file
-//! moves; 119.3's write-back trusts the same identity.
+//! What the record cannot see: a filesystem whose timestamps are coarser
+//! than [`RACY_MS`] can leave a change unread until something else about
+//! the file moves; 119.3's write-back trusts the same identity.
 
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
@@ -64,24 +64,18 @@ use crate::{Files, FilesError, DRIVE_VARIABLE, SOURCES_VARIABLE};
 /// recorded sooner is read again.
 pub const RACY_MS: i64 = 2_000;
 
-/// Keeper's own folder (inside `.keeper-sync`) labelled files leave the
-/// served folder for.
+/// Keeper's own folder labelled files leave the served folder for: beside
+/// the state, else inside `.keeper-sync`.
 const LEFT_OUT_DIR: &str = "left-out";
 
 /// The suffix of a note in `left-out` still being written.
 const NOTE_PART: &str = ".part";
 
-/// Remove what a crash left in `root`'s `left-out` (119.6): a note still
-/// being written, and a note whose body is not beside it (written before
-/// its body moved in, or left after its body was removed). A body, with or
-/// without its note, is never removed here: it may be a person's edit.
-fn tidy_left_out(root: &DirHandle) {
-    let Ok(sync) = root.child(OsStr::new(keeper_folder::volume::MARKER_DIR)) else {
-        return;
-    };
-    let Ok(left) = sync.child(OsStr::new(LEFT_OUT_DIR)) else {
-        return;
-    };
+/// Remove what a crash left in a `left-out` (119.6): a note still being
+/// written, and a note whose body is not beside it (written before its body
+/// moved in, or left after its body was removed). A body, with or without
+/// its note, is never removed here: it may be a person's edit.
+fn tidy_left_out(left: &DirHandle) {
     let Ok((items, _)) = left.items() else {
         return;
     };
@@ -138,7 +132,7 @@ pub struct KeepReport {
     /// labelled since they arrived.
     pub removed: Vec<String>,
     /// Labelled since they arrived, moved out of the folder into keeper's
-    /// own `.keeper-sync/left-out` and kept there: a local edit, or a file a
+    /// own `left-out` and kept there: a local edit, or a file a
     /// program may still hold.
     pub kept_aside: Vec<String>,
     pub refused: Vec<LocalRefusal>,
@@ -193,10 +187,7 @@ fn settled(mtime_ns: i128, at_ms: i64) -> bool {
 fn reach(root: &DirHandle, path: &str) -> Option<(DirHandle, OsString)> {
     let names: Vec<&str> = path.split('/').collect();
     let (leaf, folders) = names.split_last()?;
-    let mut dir = root.try_clone().ok()?;
-    for name in folders {
-        dir = dir.child(OsStr::new(name)).ok()?;
-    }
+    let dir = root.descend(folders.iter().copied(), false).ok()?;
     Some((dir, OsString::from(leaf)))
 }
 
@@ -310,12 +301,54 @@ impl Files {
         if bound.generation != generation {
             return Ok(());
         }
-        tidy_left_out(&bound.dir);
+        if let Some(left) = self.state_left_out() {
+            tidy_left_out(&left);
+        }
+        if let Ok(left) = bound
+            .dir
+            .child(OsStr::new(keeper_folder::volume::MARKER_DIR))
+            .and_then(|sync| sync.child(OsStr::new(LEFT_OUT_DIR)))
+        {
+            tidy_left_out(&left);
+        }
         let labelled = self.labelled_entries()?;
         let rules = self.pin_rule_set(drive)?;
         let pins = self.local.pins(drive)?;
         for row in self.local.rows(drive)? {
-            if row.fetch_tmp.is_some() {
+            if let Some(tmp) = row.fetch_tmp.as_deref() {
+                // A download a cut interrupted resumes while its entry is
+                // still wanted here; one whose entry was labelled, deleted
+                // or no longer selected meanwhile leaves nothing of it in
+                // the folder (M-714-2).
+                let entry = self.entry(&row.entry_id)?;
+                let place = entry
+                    .as_ref()
+                    .and_then(|entry| self.path_of(entry).ok())
+                    .filter(|(at, _)| at == drive)
+                    .map(|(_, path)| path);
+                let wanted = entry.as_ref().is_some_and(|entry| {
+                    entry.lifecycle == Lifecycle::Live
+                        && !labelled.contains(&entry.id)
+                        && place.as_deref().is_some_and(|path| {
+                            pins.contains(&entry.id)
+                                || rules.source_of(path, entry.size) == PinSource::Rule
+                        })
+                });
+                if !wanted {
+                    let seen = self
+                        .local
+                        .seen(&row.entry_id)?
+                        .filter(|seen| seen.drive == drive);
+                    let at = seen.as_ref().map(|seen| seen.path.clone()).or(place);
+                    self.drop_flight(
+                        &bound.dir,
+                        &row,
+                        tmp,
+                        at.as_deref(),
+                        seen.is_some(),
+                        generation,
+                    )?;
+                }
                 continue;
             }
             let entry = self.entry(&row.entry_id)?;
@@ -440,7 +473,11 @@ impl Files {
             Err(_) => return Ok(Held::Edited),
         };
         let seen = self.local.seen(&row.entry_id)?;
+        // The change time too: a writer can put back a file's mtime, never
+        // its change time (AC9), so an in-place edit with its mtime restored
+        // is read again and named.
         if Some(sample.size) == row.size_bytes
+            && settled(sample.ctime_ns, row.at_ms)
             && seen
                 .as_ref()
                 .is_some_and(|seen| identity_of(seen, &sample) && settled(seen.mtime_ns, row.at_ms))
@@ -491,16 +528,61 @@ impl Files {
         })
     }
 
+    /// Leave off `row`'s download in flight: its temp file and partial
+    /// download go from the folder of `path` (reached from `root`, never
+    /// through a link), and the row goes too — or, where `held` (bytes of
+    /// keeper's own are at the path), only its flight.
+    fn drop_flight(
+        &self,
+        root: &DirHandle,
+        row: &Row,
+        tmp: &str,
+        path: Option<&str>,
+        held: bool,
+        generation: &str,
+    ) -> Result<(), FilesError> {
+        if let Some((dir, _)) = path.and_then(|path| reach(root, path)) {
+            let _ = dir.remove_file(OsStr::new(&format!("{tmp}.part")));
+            let _ = dir.remove_file(OsStr::new(tmp));
+        }
+        if held {
+            self.local.upsert_in(
+                &Row {
+                    fetch_tmp: None,
+                    fetch_done: None,
+                    ..row.clone()
+                },
+                generation,
+            )?;
+        } else {
+            self.local.delete_row(&row.entry_id)?;
+        }
+        Ok(())
+    }
+
+    /// The state's own `left-out`, private to this user, when it opens.
+    fn state_left_out(&self) -> Option<DirHandle> {
+        let state = self.layout.local_db.parent()?;
+        DirHandle::open(state)
+            .ok()?
+            .private_child_or_make(OsStr::new(LEFT_OUT_DIR))
+            .ok()
+    }
+
     /// Take the labelled file `leaf` (in `dir`, below the bound folder
     /// `root`, drive path `path`) out of the served folder: one rename moves
-    /// it into keeper's own private `.keeper-sync/left-out` under a name of
-    /// keeper's of fixed length (any admitted name moves, a 255-byte one
-    /// too), what it was written first beside it (`<id>.json`), and it is
-    /// judged there. Exactly the bytes keeper put there (the identity
-    /// recorded with them, their digest, no program holding them, and the
-    /// same identity on a handle opened again after that slow question, the
-    /// folder still bound as it was) are removed; anything else — a local
-    /// edit, a save that landed meanwhile — is kept, never destroyed.
+    /// it into keeper's own private `left-out` under a name of keeper's of
+    /// fixed length (any admitted name moves, a 255-byte one too), what it
+    /// was written first beside it (`<id>.json`), and it is judged there.
+    /// That `left-out` is the state's (M-714-2: outside the served tree, so
+    /// a reader of the folder never reaches labelled bytes kept there); only
+    /// where the state lies on another volume than the folder, and one rename
+    /// cannot reach it, is it the folder's own `.keeper-sync/left-out`.
+    /// Exactly the bytes keeper put there (the identity recorded with them,
+    /// their digest, no program holding them, and the same identity on a
+    /// handle opened again after that slow question, the folder still bound
+    /// as it was) are removed; anything else — a local edit, a save that
+    /// landed meanwhile — is kept, never destroyed.
     fn leave_out(
         &self,
         root: &DirHandle,
@@ -510,12 +592,14 @@ impl Files {
         path: &str,
         generation: &str,
     ) -> Result<Aside, FilesError> {
-        let Ok(sync) = root.child(OsStr::new(keeper_folder::volume::MARKER_DIR)) else {
+        let in_folder = root
+            .child(OsStr::new(keeper_folder::volume::MARKER_DIR))
+            .and_then(|sync| sync.private_child_or_make(OsStr::new(LEFT_OUT_DIR)))
+            .ok();
+        let places: Vec<DirHandle> = self.state_left_out().into_iter().chain(in_folder).collect();
+        if places.is_empty() {
             return Ok(Aside::Stayed);
-        };
-        let Ok(left) = sync.private_child_or_make(OsStr::new(LEFT_OUT_DIR)) else {
-            return Ok(Aside::Stayed);
-        };
+        }
         if self.local.folder_generation(&row.drive)?.as_deref() != Some(generation) {
             return Ok(Aside::Stayed);
         }
@@ -523,39 +607,55 @@ impl Files {
         let note = format!("{id}.json");
         let part = format!("{note}{NOTE_PART}");
         let (name, note, part) = (OsStr::new(&id), OsStr::new(&note), OsStr::new(&part));
-        // The note is whole or absent under its name: written and flushed
-        // under a temporary one, then renamed, then the directory flushed,
-        // all before the body moves. What a crash leaves between these
-        // steps (a part, a note with no body) the next pass removes.
-        let written = serde_json::to_vec(&serde_json::json!({
-            "drive": row.drive,
-            "path": path,
-            "entry_id": row.entry_id,
-            "content_id": row.content_id,
-        }))
-        .map_err(std::io::Error::other)
-        .and_then(|bytes| left.write_new(part, &bytes))
-        .and_then(|()| left.rename_if_absent(part, &left, note))
-        .and_then(|()| left.sync());
-        if written.is_err() {
-            let _ = left.remove_file(part);
-            let _ = left.remove_file(note);
-            return Ok(Aside::Stayed);
-        }
-        let moved = match dir.rename_no_clobber(leaf, &left, name) {
-            // The name is keeper's own and new: nothing is there to keep.
-            Err(error)
-                if crate::folder::no_clobber_unsupported(&error)
-                    && error.kind() != std::io::ErrorKind::CrossesDevices =>
-            {
-                dir.rename_over(leaf, &left, name)
+        let mut taken = None;
+        for left in places {
+            // The note is whole or absent under its name: written and flushed
+            // under a temporary one, then renamed, then the directory flushed,
+            // all before the body moves. What a crash leaves between these
+            // steps (a part, a note with no body) the next pass removes.
+            let written = serde_json::to_vec(&serde_json::json!({
+                "drive": row.drive,
+                "path": path,
+                "entry_id": row.entry_id,
+                "content_id": row.content_id,
+            }))
+            .map_err(std::io::Error::other)
+            .and_then(|bytes| left.write_new(part, &bytes))
+            .and_then(|()| left.rename_if_absent(part, &left, note))
+            .and_then(|()| left.sync());
+            if written.is_err() {
+                let _ = left.remove_file(part);
+                let _ = left.remove_file(note);
+                continue;
             }
-            moved => moved,
-        };
-        if moved.is_err() {
-            let _ = left.remove_file(note);
-            return Ok(Aside::Stayed);
+            let moved = match dir.rename_no_clobber(leaf, &left, name) {
+                // The name is keeper's own and new: nothing is there to keep.
+                Err(error)
+                    if crate::folder::no_clobber_unsupported(&error)
+                        && error.kind() != std::io::ErrorKind::CrossesDevices =>
+                {
+                    dir.rename_over(leaf, &left, name)
+                }
+                moved => moved,
+            };
+            match moved {
+                Ok(()) => {
+                    taken = Some(left);
+                    break;
+                }
+                // Another volume: the next place, the folder's own.
+                Err(error) if error.kind() == std::io::ErrorKind::CrossesDevices => {
+                    let _ = left.remove_file(note);
+                }
+                Err(_) => {
+                    let _ = left.remove_file(note);
+                    return Ok(Aside::Stayed);
+                }
+            }
         }
+        let Some(left) = taken else {
+            return Ok(Aside::Stayed);
+        };
         let seen = self.local.seen(&row.entry_id)?;
         let judged = match (left.file(name), seen) {
             (Ok(Some((_, sample))), Some(seen)) if identity_of(&seen, &sample) => Some(sample),
@@ -670,7 +770,7 @@ impl Files {
                     report.local_edits.join(",")
                 ),
                 expected: "count=0: nothing writes into a server folder",
-                consequence: "never uploaded; kept beside the upstream version when the path changes upstream, and in .keeper-sync/left-out when the entry is labelled",
+                consequence: "never uploaded; kept beside the upstream version when the path changes upstream, and in keeper's left-out beside its state when the entry is labelled",
             }
             .report(&report.drive);
         }

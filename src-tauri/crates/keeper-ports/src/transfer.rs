@@ -307,6 +307,20 @@ pub trait ScopedFileTransfer: Send + Sync {
         progress: &mut dyn FnMut(Progress),
     ) -> Result<Downloaded, ReplicaError>;
 
+    /// [`ScopedFileTransfer::download_file`] into `file`, an open file whose
+    /// bytes are the resume point, instead of a path: on success `file` holds
+    /// exactly `content_id`'s bytes. Nothing is named or renamed, so a caller
+    /// that opened `file` through its own directory handle (119.6's served
+    /// folder) decides where the bytes are published.
+    fn download_into(
+        &self,
+        content_id: &str,
+        reference: DownloadReference<'_>,
+        size: u64,
+        file: &mut std::fs::File,
+        progress: &mut dyn FnMut(Progress),
+    ) -> Result<Downloaded, ReplicaError>;
+
     /// The download grant for `content_id` through `reference` (no byte
     /// read), to be held while the caller makes room and then handed to
     /// [`ScopedFileTransfer::download_granted`] (119.6): what the server

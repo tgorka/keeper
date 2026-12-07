@@ -551,6 +551,62 @@ fn s1196_h1_h2_overlapping_capped_fetches_keep_the_rollback_and_the_ceiling() {
     assert!(staged.is_empty(), "{staged:?}");
 }
 
+/// 119.6 closing review M-714-3: a capped fetch that waited for the lock
+/// while another fetched the same body asks the cache again once it holds
+/// it: it answers with that body, never sets it aside to make room for
+/// itself and never downloads it again.
+#[test]
+fn s1196_m714_3_a_fetch_that_waited_answers_with_the_body_cached_meanwhile() {
+    const CEILING: u64 = 400_000;
+    let world = World::new();
+    let body = pattern(300_000, 54);
+    let id = world.file("big.bin", &body);
+    let dev = device(&world, "tool", "tool.1", Role::Reviewer);
+    let a = capped(&world, &dev, CEILING, OpenFileState::Closed);
+    let b = capped(&world, &dev, CEILING, OpenFileState::Closed);
+
+    let (started, wait_started) = std::sync::mpsc::channel();
+    let (go, wait_go) = std::sync::mpsc::channel::<()>();
+    let (b_done, wait_b) = std::sync::mpsc::channel();
+    let first = std::thread::scope(|scope| {
+        let fetch_a = scope.spawn(move || {
+            let mut once = Some((started, wait_go));
+            a.get(&at("big.bin"), &mut |progress| {
+                if progress.done > 0 {
+                    if let Some((started, wait_go)) = once.take() {
+                        let _ = started.send(());
+                        let _ = wait_go.recv_timeout(Duration::from_secs(60));
+                    }
+                }
+            })
+        });
+        wait_started
+            .recv_timeout(Duration::from_secs(60))
+            .expect("fetch A received bytes");
+        let b = &b;
+        scope.spawn(move || {
+            let _ = b_done.send(b.get(&at("big.bin"), &mut |_| {}));
+        });
+        assert!(
+            matches!(
+                wait_b.recv_timeout(Duration::from_millis(500)),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            ),
+            "fetch B ran while A was downloading"
+        );
+        go.send(()).expect("go");
+        fetch_a.join().expect("fetch A").expect("A")
+    });
+    let second = wait_b
+        .recv_timeout(Duration::from_secs(60))
+        .expect("fetch B ran after A")
+        .expect("B");
+    assert!(first.fetched && !second.fetched, "{second:?}");
+    assert_eq!(second.file, first.file);
+    assert_eq!(fs::read(&first.file).expect("A's body went"), body);
+    assert_eq!(world.store.gets_of(&id), 1, "the body was downloaded twice");
+}
+
 /// 119.6 re-review 5 J1: a progress callback that asks for another cold
 /// capped fetch on the same cache, while the outer capped fetch holds the
 /// cache's lock, is refused at once with `Reentrant` instead of waiting for
@@ -966,4 +1022,251 @@ fn s1196_r8_a_pass_fetches_nothing_of_another_bound_drive() {
         "a pass over notes fetched another drive's file"
     );
     assert_eq!(world.store.gets_of(&cid), 0);
+}
+
+/// What `dir` holds, by name (nothing when it is gone).
+fn names_in(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(dir)
+        .map(|items| {
+            items
+                .filter_map(Result::ok)
+                .map(|item| item.file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    names
+}
+
+/// 119.6 closing review H-714-1 (fetch): with `Docs` swapped for a link to a
+/// folder outside, a new selected file under it — directly, and in a folder
+/// still to be made — is refused: no folder, temp file, partial download or
+/// file is written outside, and nothing is fetched.
+#[test]
+fn s1196_h714_1_a_fetch_never_writes_through_a_folder_swapped_for_a_link() {
+    let world = World::new();
+    world.file("small.bin", &pattern(500, 21));
+    let server = device(&world, "srv", "srv.1", Role::Reviewer);
+    let base = TempDir::new().expect("base");
+    let folder = base.path().join("folder");
+    let rule = small_rule(&folder);
+    let first = server.files.keep(&rule).expect("first pass");
+    assert_eq!(first.arrived, vec!["Docs/small.bin".to_owned()]);
+
+    let added = world.file("new.bin", &pattern(600, 22));
+    let sub = world.server.mkdir("owner", &world.docs, "Sub");
+    let deep = world.store.seed(&pattern(700, 23));
+    world
+        .server
+        .create_file("owner", &sub, "deep.bin", &deep, 700);
+    server.replica.pull();
+    let outside = base.path().join("outside");
+    fs::create_dir(&outside).expect("outside");
+    fs::rename(folder.join("Docs"), base.path().join("Docs.real")).expect("aside");
+    std::os::unix::fs::symlink(&outside, folder.join("Docs")).expect("link");
+
+    let report = server.files.keep(&rule).expect("next pass");
+    assert!(report.arrived.is_empty(), "{report:?}");
+    for path in ["Docs/new.bin", "Docs/Sub/deep.bin"] {
+        assert!(
+            report.refused.contains(&LocalRefusal::Modified {
+                path: path.to_owned()
+            }),
+            "{path} not refused: {report:?}"
+        );
+    }
+    assert!(
+        names_in(&outside).is_empty(),
+        "written outside the folder: {:?}",
+        names_in(&outside)
+    );
+    assert_eq!(world.store.gets_of(&added), 0, "a refused file was fetched");
+    assert_eq!(world.store.gets_of(&deep), 0, "a refused file was fetched");
+}
+
+/// 119.6 closing review H-714-1 (publish): the folder a download is written
+/// into is held from its walk to its publication, so `Docs` swapped for a
+/// link while the bytes travel publishes them in the folder walked (moved
+/// aside, still the drive's), never through the link.
+#[test]
+fn s1196_h714_1_a_folder_swapped_mid_download_publishes_nothing_outside() {
+    let world = World::new();
+    let body = pattern(300_000, 24);
+    world.file("big.bin", &body);
+    let server = device(&world, "srv", "srv.1", Role::Reviewer);
+    let base = TempDir::new().expect("base");
+    let folder = base.path().join("folder");
+    fs::create_dir_all(folder.join("Docs")).expect("docs");
+    server.files.set_folder(DRIVE, &folder).expect("folder");
+    let outside = base.path().join("outside");
+    fs::create_dir(&outside).expect("outside");
+    let real = base.path().join("Docs.real");
+    let mut swapped = false;
+    let done = server
+        .files
+        .materialize(&at("big.bin"), &mut |_| {
+            if !swapped {
+                swapped = true;
+                fs::rename(folder.join("Docs"), &real).expect("aside");
+                std::os::unix::fs::symlink(&outside, folder.join("Docs")).expect("link");
+            }
+        })
+        .expect("materialize");
+    assert!(swapped && done.fetched);
+    assert!(
+        names_in(&outside).is_empty(),
+        "written outside the folder: {:?}",
+        names_in(&outside)
+    );
+    assert_eq!(fs::read(real.join("big.bin")).expect("published"), body);
+}
+
+/// 119.6 closing review H-714-1 (follow): a held file moved upstream into a
+/// folder that is a link here does not follow it out of the folder, and is
+/// not fetched there either.
+#[test]
+fn s1196_h714_1_a_moved_file_never_follows_into_a_link() {
+    let world = World::new();
+    let small = pattern(500, 25);
+    world.file("small.bin", &small);
+    let server = device(&world, "srv", "srv.1", Role::Reviewer);
+    let base = TempDir::new().expect("base");
+    let folder = base.path().join("folder");
+    let rule = small_rule(&folder);
+    server.files.keep(&rule).expect("first pass");
+
+    let root = world
+        .server
+        .entries()
+        .into_iter()
+        .find(|entry| entry.id == world.docs)
+        .expect("docs")
+        .parent_id;
+    let moved = world.server.mkdir("owner", &root, "Moved");
+    world
+        .server
+        .move_entry("owner", &id_of(&world, "small.bin"), &moved, "small.bin");
+    server.replica.pull();
+    let outside = base.path().join("outside");
+    fs::create_dir(&outside).expect("outside");
+    std::os::unix::fs::symlink(&outside, folder.join("Moved")).expect("link");
+
+    let report = server.files.keep(&rule).expect("next pass");
+    assert!(
+        names_in(&outside).is_empty(),
+        "written outside the folder: {:?} {report:?}",
+        names_in(&outside)
+    );
+    assert_eq!(
+        fs::read(folder.join("Docs/small.bin")).expect("stays where it was"),
+        small
+    );
+}
+
+/// keeper's own names for a download in flight under `dir`.
+fn in_flight(dir: &Path) -> Vec<String> {
+    names_in(dir)
+        .into_iter()
+        .filter(|name| name.starts_with(".keeper.") && name.contains(".tmp"))
+        .collect()
+}
+
+/// 119.6 closing review M-714-2: a download a cut interrupted leaves its
+/// partial bytes in the folder only while its entry is still wanted; once
+/// the entry is labelled, the next pass removes them.
+#[test]
+fn s1196_m714_2_a_cut_download_of_an_entry_labelled_since_leaves_nothing() {
+    let world = World::new();
+    world.file("big.bin", &pattern(300_000, 29));
+    let entry = id_of(&world, "big.bin");
+    let server = device(&world, "srv", "srv.1", Role::Reviewer);
+    let folder = TempDir::new().expect("folder");
+    fs::create_dir_all(folder.path().join("Docs")).expect("docs");
+    server
+        .files
+        .set_folder(DRIVE, folder.path())
+        .expect("folder");
+    // The body stops part way, its URL expires and its renewal is refused.
+    world.store.cut_next(100_000);
+    let mut cut = false;
+    let failed = server.files.materialize(&at("big.bin"), &mut |progress| {
+        if progress.done > 0 && !cut {
+            cut = true;
+            world.store.expire_urls();
+            world.store.refuse_grant(&entry, 403, "files.forbidden");
+        }
+    });
+    assert!(failed.is_err(), "{failed:?}");
+    world.store.set_reachable(true);
+    let docs = folder.path().join("Docs");
+    assert!(
+        !in_flight(&docs).is_empty(),
+        "the cut left nothing to clean"
+    );
+
+    world.store.allow_grants();
+    world.server.label_entry(&entry);
+    server.replica.pull();
+    server.files.keep(&small_rule(folder.path())).expect("pass");
+    assert!(
+        in_flight(&docs).is_empty(),
+        "a labelled entry's partial download stayed: {:?}",
+        in_flight(&docs)
+    );
+}
+
+/// 119.6 closing review M-714-1 (AC9): an in-place edit of a held file with
+/// its size and mtime put back is still read again (its change time moved):
+/// named as a local edit, and when upstream then changes the entry to content
+/// the rule does not select, the edit is kept, never let go.
+#[test]
+fn s1196_m714_1_an_edit_with_its_mtime_restored_is_named_and_kept() {
+    use std::io::Write as _;
+    let world = World::new();
+    world.file("small.bin", &pattern(500, 26));
+    let server = device(&world, "srv", "srv.1", Role::Reviewer);
+    let folder = TempDir::new().expect("folder");
+    let rule = small_rule(folder.path());
+    server.files.keep(&rule).expect("first pass");
+    // Past the racy window, a pass vouches for the file's record.
+    std::thread::sleep(Duration::from_millis(2_200));
+    server.files.keep(&rule).expect("settling pass");
+
+    let held = folder.path().join("Docs/small.bin");
+    let mtime = fs::metadata(&held)
+        .expect("meta")
+        .modified()
+        .expect("mtime");
+    let edit = pattern(500, 27);
+    {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .open(&held)
+            .expect("open in place");
+        file.write_all(&edit).expect("edit");
+        file.set_modified(mtime).expect("restore mtime");
+    }
+    replace(&world, &id_of(&world, "small.bin"), &pattern(5_000, 28));
+    server.replica.pull();
+    let report = Files::new(
+        SERVER_URL,
+        server.replica.source(DOMAIN),
+        Some(transfer(&world, server.state.path())),
+        &Layout::under(server.state.path()),
+    )
+    .expect("files")
+    .with_probes(open_probe(OpenFileState::Closed))
+    .keep(&rule)
+    .expect("pass");
+    assert!(report.removed.is_empty(), "{report:?}");
+    assert!(
+        report.local_edits.contains(&"Docs/small.bin".to_owned()),
+        "{report:?}"
+    );
+    // Kept beside the upstream version under the conflict name.
+    assert_eq!(report.conflict_copies.len(), 1, "{report:?}");
+    assert_eq!(
+        fs::read(folder.path().join(&report.conflict_copies[0])).expect("the edit was let go"),
+        edit
+    );
 }

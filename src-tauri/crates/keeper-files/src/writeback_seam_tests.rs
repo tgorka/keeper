@@ -1058,7 +1058,8 @@ fn s1196_r6_a_same_size_save_at_publication_is_read_and_named() {
 
 /// A server folder over `folder` keeping every file below 1 000 bytes, with
 /// each of `files` (name, bytes) held there and then labelled in this
-/// replica: the next pass takes them out into `.keeper-sync/left-out`.
+/// replica: the next pass takes them out into keeper's `left-out` beside
+/// the state (M-714-2: outside the served tree).
 fn kept_then_labelled(
     world: &World,
     dev: &Device,
@@ -1084,9 +1085,9 @@ fn kept_then_labelled(
     rule
 }
 
-/// The bodies in `folder`'s `.keeper-sync/left-out` (not their notes).
-fn left_out_bodies(folder: &Path) -> Vec<(PathBuf, Vec<u8>)> {
-    let mut found: Vec<_> = fs::read_dir(folder.join(".keeper-sync/left-out"))
+/// The bodies in `dev`'s `left-out` beside its state (not their notes).
+fn left_out_bodies(left: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut found: Vec<_> = fs::read_dir(left)
         .map(|items| {
             items
                 .filter_map(Result::ok)
@@ -1103,6 +1104,11 @@ fn left_out_bodies(folder: &Path) -> Vec<(PathBuf, Vec<u8>)> {
     found
 }
 
+/// `dev`'s `left-out`, beside its state.
+fn left_out_of(dev: &Device) -> PathBuf {
+    dev._state.path().join("left-out")
+}
+
 /// 119.6 review F3: a save landing on a labelled file in `left-out` while
 /// keeper asks whether it is open (a writer that held it through the move)
 /// is kept and named, never removed on the judgement made before it.
@@ -1112,7 +1118,7 @@ fn s1196_f3_a_save_during_the_left_out_probe_is_kept() {
     let folder = TempDir::new().expect("folder");
     let mut dev = device(&world, folder.path());
     let rule = kept_then_labelled(&world, &dev, folder.path(), &[("a.txt", &b"alpha"[..])]);
-    let at = folder.path().to_path_buf();
+    let at = left_out_of(&dev);
     dev.files.seam.left_out_probed = Some(once(move |_| {
         let (moved, _) = left_out_bodies(&at).remove(0);
         fs::write(moved, b"a later save").expect("save");
@@ -1122,7 +1128,15 @@ fn s1196_f3_a_save_during_the_left_out_probe_is_kept() {
     assert_eq!(report.kept_aside, vec!["a.txt".to_owned()], "{report:?}");
     assert_eq!(report.local_edits, vec!["a.txt".to_owned()], "{report:?}");
     assert!(!folder.path().join("a.txt").exists(), "still served");
-    assert_eq!(left_out_bodies(folder.path())[0].1, b"a later save");
+    assert_eq!(left_out_bodies(&left_out_of(&dev))[0].1, b"a later save");
+    assert!(
+        !folder.path().join(".keeper-sync/left-out").exists()
+            || fs::read_dir(folder.path().join(".keeper-sync/left-out"))
+                .expect("list")
+                .next()
+                .is_none(),
+        "labelled bytes kept inside the served tree"
+    );
 }
 
 /// 119.6 review F3: a folder bound anew while keeper asks whether a
@@ -1140,7 +1154,7 @@ fn s1196_f3_a_folder_bound_anew_during_the_left_out_probe_keeps_the_file() {
     }));
     let report = dev.files.keep(&rule).expect("pass");
     assert!(report.removed.is_empty(), "{report:?}");
-    assert_eq!(left_out_bodies(&folder)[0].1, b"alpha");
+    assert_eq!(left_out_bodies(&left_out_of(&dev))[0].1, b"alpha");
 }
 
 /// 119.6 review F4: a labelled file whose name is as long as a name may be
@@ -1171,7 +1185,7 @@ fn s1196_f4_a_labelled_file_with_a_255_byte_name_leaves_the_folder() {
     assert!(report.failed.is_empty(), "{report:?}");
     assert!(!folder.path().join(&plain).exists(), "still served");
     assert!(!folder.path().join(&edited).exists(), "still served");
-    let bodies = left_out_bodies(folder.path());
+    let bodies = left_out_bodies(&left_out_of(&dev));
     assert_eq!(bodies.len(), 1, "{bodies:?}");
     assert_eq!(bodies[0].1, b"an edit");
     let note = bodies[0].0.with_extension("json");
@@ -1194,10 +1208,10 @@ fn s1196_f4_the_next_pass_removes_what_a_crash_left_in_left_out() {
     fs::write(folder.path().join("a.txt"), b"an edit").expect("edit");
     let report = dev.files.keep(&rule).expect("pass");
     assert_eq!(report.kept_aside, vec!["a.txt".to_owned()], "{report:?}");
-    let kept = left_out_bodies(folder.path());
+    let kept = left_out_bodies(&left_out_of(&dev));
     assert_eq!(kept.len(), 1, "{kept:?}");
 
-    let left = folder.path().join(".keeper-sync/left-out");
+    let left = left_out_of(&dev);
     let crash_note = left.join("01JCRASHBETWEENNOTEANDBODY.json");
     let part = left.join("01JCRASHWHILEWRITINGNOTE0.json.part");
     let gone_note = left.join("01JCRASHAFTERBODYREMOVED0.json");
@@ -1225,8 +1239,9 @@ fn s1196_f4_the_next_pass_removes_what_a_crash_left_in_left_out() {
     );
 }
 
-/// 119.6 review F5: a `left-out` folder already there with its group's and
-/// others' access is made private (0700) before any labelled file moves in.
+/// 119.6 review F5: a `left-out` folder already there (beside the state)
+/// with its group's and others' access is made private (0700) before any
+/// labelled file moves in.
 #[cfg(unix)]
 #[test]
 fn s1196_f5_a_shared_left_out_folder_is_made_private_before_use() {
@@ -1235,7 +1250,9 @@ fn s1196_f5_a_shared_left_out_folder_is_made_private_before_use() {
     let folder = TempDir::new().expect("folder");
     let dev = device(&world, folder.path());
     let rule = kept_then_labelled(&world, &dev, folder.path(), &[("a.txt", &b"alpha"[..])]);
-    let left = folder.path().join(".keeper-sync/left-out");
+    let left = left_out_of(&dev);
+    // The first pass made it private already: made again, shared.
+    let _ = fs::remove_dir(&left);
     fs::create_dir(&left).expect("left-out");
     fs::set_permissions(&left, fs::Permissions::from_mode(0o777)).expect("chmod");
     fs::write(folder.path().join("a.txt"), b"an edit").expect("edit");
