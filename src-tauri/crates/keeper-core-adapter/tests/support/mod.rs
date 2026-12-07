@@ -811,7 +811,8 @@ impl NotesVaults for DirVaults {
 
     fn source(&self, vault: &str, path: &str) -> Option<String> {
         let root = self.root(vault).ok()?;
-        std::fs::read_to_string(root.join(path)).ok()
+        // As the shell's port reads (C-M1): never through a link at the note.
+        keeper_core_adapter::vault_fs::read_inside(root, path).ok()
     }
 
     fn history(&self, vault: &str, path: &str, limit: u32) -> Result<Vec<Revision>, VaultError> {
@@ -949,7 +950,7 @@ pub fn folder(vault: &str, warning: Option<&str>) -> FolderStatus {
         name: format!("Vault {vault}"),
         state: "watching".to_owned(),
         phase: "idle".to_owned(),
-        remote: Some("inSync".to_owned()),
+        remote: Some("same".to_owned()),
         pending: 0,
         settling: 0,
         last_sync_ms: Some(1),

@@ -11495,7 +11495,7 @@
                 "type": "string"
               },
               "remote": {
-                "description": "`ahead`, `behind`, `diverged`, `inSync`; absent when unknown.",
+                "description": "`same`, `ahead`, `behind` or `diverged`; absent when unknown.",
                 "type": [
                   "string",
                   "null"

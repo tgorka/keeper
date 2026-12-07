@@ -209,11 +209,16 @@ holds; an unticked or unknown vault answers `NOT_FOUND`.
   same folder). Under the socket's write mode (`wire.writes`): refused under `refuse`; under
   `propose` refused with `no_proposal_form` (none has a proposal form yet); done as the person
   under `apply`. Only on a ticked vault this device holds; every path stays inside the vault (no
-  `..`, no absolute path, never keeper's, Obsidian's or git's folders).
+  `..`, no absolute path, never keeper's, Obsidian's or git's folders). A folder link on the way
+  is followed only when its target is inside the vault, however the target is spelled; a link
+  out of the vault, a dangling one or a loop is refused. Nothing is ever replaced: where the file
+  system cannot move a note without risking another, a rename or trash is refused with
+  `unsupported_filesystem`. Reads never go through a link at a note itself.
 - Not served: `notes.write` (editing a note's body needs a proposal form first).
 - Sync: `sync.status` covers the sync folders behind the ticked vaults only, never a remote
-  address; any credential inside a message is removed. `sync.now` runs one sync pass of a ticked
-  vault's folder under the same write rules as above.
+  address; a reply carries fixed codes, counts and states only, never a message. `remote` is
+  `same`, `ahead`, `behind` or `diverged`. `sync.now` runs one sync pass of a ticked vault's
+  folder under the same write rules as above.
 - CLI: `keeper-cli notes list --vault <id>`, `keeper-cli sync status`, and the other operations by
   splitting the id at the dot.
 

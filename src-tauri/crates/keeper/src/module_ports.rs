@@ -64,7 +64,8 @@ impl NotesVaults for ShellVaults {
         let held = notes_vault::vault(vault).ok_or(VaultError::NotFound)?;
         let snapshot = notes_vault::snapshot(vault).ok_or(VaultError::NotFound)?;
         let entry = snapshot.by_id(note).ok_or(VaultError::NotFound)?;
-        let source = notes_vault::read_note(&held, &entry.path)
+        // Never through a link at the note, and bounded (C-M1).
+        let source = notes_vault::read_note_contained(&held, &entry.path)
             .map_err(|e| VaultError::Unavailable(e.to_string()))?;
         Ok(NoteBody {
             rev: notes_vault::content_rev(&source),
@@ -82,7 +83,7 @@ impl NotesVaults for ShellVaults {
 
     fn source(&self, vault: &str, path: &str) -> Option<String> {
         let held = notes_vault::vault(vault)?;
-        notes_vault::read_note(&held, path).ok()
+        notes_vault::read_note_contained(&held, path).ok()
     }
 
     fn history(&self, vault: &str, path: &str, limit: u32) -> Result<Vec<Revision>, VaultError> {

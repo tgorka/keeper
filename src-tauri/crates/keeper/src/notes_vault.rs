@@ -1230,7 +1230,7 @@ async fn sync_search(
             for (ordinal, entry) in entries.iter().enumerate() {
                 let stat = format!("{}:{}:{}:{}", entry.size, entry.mtime_ns, entry.ino, entry.path);
                 if stats.get(&entry.id) != Some(&stat) {
-                    if let Some(text) = read_bounded(&vault.join(&entry.path)) {
+                    if let Some(text) = read_bounded(&vault.root, &entry.path) {
                         failed |= !apply(SearchChange::Replace(Box::new(entry.clone()), text));
                     } else {
                         failed = true;
@@ -1622,7 +1622,7 @@ async fn apply_batch(
                 {
                     continue;
                 }
-                let Some(text) = read_bounded(&absolute) else {
+                let Some(text) = read_bounded(&vault.root, rel) else {
                     continue;
                 };
                 let entry = parse_note(rel, &stat, &text, now, &spaces_prefix);
@@ -1752,6 +1752,9 @@ pub struct FileStat {
 struct WalkEntry {
     name: String,
     is_dir: bool,
+    /// A regular file, by `lstat`: a link, a fifo or a device is not a note
+    /// (C-M1), as [`apply_batch`] already decides for one path.
+    is_file: bool,
     stat: FileStat,
 }
 
@@ -1794,6 +1797,7 @@ impl VaultWalk for DiskWalk {
             out.push(WalkEntry {
                 name: entry.file_name().to_string_lossy().into_owned(),
                 is_dir: meta.is_dir(),
+                is_file: meta.is_file(),
                 stat: file_stat(&meta),
             });
         }
@@ -1841,7 +1845,7 @@ fn walk(fs: &mut dyn VaultWalk, excludes: &ExcludeSet) -> Vec<Seen> {
             }
             if entry.is_dir {
                 queue.push(rel);
-            } else if rel.ends_with(".md") {
+            } else if entry.is_file && rel.ends_with(".md") {
                 out.push(Seen {
                     rel,
                     stat: entry.stat,
@@ -2015,7 +2019,7 @@ async fn read_and_parse(
         set.spawn_blocking(move || {
             let mut out = Vec::with_capacity(chunk.len());
             for note in chunk {
-                let Some(text) = read_bounded(&root.join(&note.rel)) else {
+                let Some(text) = read_bounded(&root, &note.rel) else {
                     continue;
                 };
                 out.push(parse_note(
@@ -2051,10 +2055,13 @@ async fn read_and_parse(
 ///
 /// Lossy UTF-8 rather than a refusal: a note with one bad byte is still the
 /// user's note, and refusing to index it would violate the spirit of NFR-30.
-fn read_bounded(path: &Path) -> Option<String> {
-    let bytes = std::fs::read(path).ok()?;
-    let capped = bytes.get(..MAX_INDEXED_BODY).unwrap_or(bytes.as_slice());
-    Some(String::from_utf8_lossy(capped).into_owned())
+/// Read from its folder as opened from the vault's root, never through a link
+/// at the note and never a fifo or device (C-M1): what the index and a
+/// program's query see is what is in the vault.
+fn read_bounded(root: &Path, rel: &str) -> Option<String> {
+    let limit = u64::try_from(MAX_INDEXED_BODY).unwrap_or(u64::MAX);
+    let bytes = keeper_core_adapter::vault_fs::read_up_to(root, rel, limit).ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// Index a note keeper has just written, without waiting for the reconciler
@@ -2416,6 +2423,29 @@ pub fn read_note(vault: &Vault, rel: &str) -> Result<String, NotesError> {
     std::fs::read_to_string(&path).map_err(|error| NotesError::NotFound(format!("{rel}: {error}")))
 }
 
+/// The most a note read for a program on the local socket, or for a content
+/// scan, takes from the disk.
+pub const CONTAINED_READ_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Read a note's text for a program on the local socket or a content scan
+/// (C-M1): from its folder as opened from the vault's root (a folder link
+/// followed only inside the vault), never through a link at the note itself
+/// and never a fifo or device, and refused above [`CONTAINED_READ_BYTES`].
+/// The editor's [`read_note`] is a person opening their own file; this is a
+/// read nobody watches.
+pub fn read_note_contained(vault: &Vault, rel: &str) -> Result<String, NotesError> {
+    contained(vault, rel)?;
+    let bytes =
+        keeper_core_adapter::vault_fs::read_up_to(&vault.root, rel, CONTAINED_READ_BYTES + 1)
+            .map_err(|error| vault_fs_error(rel, error))?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > CONTAINED_READ_BYTES {
+        return Err(NotesError::Name(format!(
+            "{rel}: larger than {CONTAINED_READ_BYTES} bytes; not read"
+        )));
+    }
+    String::from_utf8(bytes).map_err(|_| NotesError::Name(format!("{rel}: not UTF-8")))
+}
+
 /// Read current bytes for a space mutation before the advisory index catches up.
 pub fn read_space_entry(vault: &Vault, rel: &str) -> Result<IndexEntry, NotesError> {
     let path = contained(vault, rel)?;
@@ -2742,24 +2772,49 @@ pub fn contained(vault: &Vault, rel: &str) -> Result<PathBuf, NotesError> {
 /// **Returns a location, never markdown.** It used to compose the embed too,
 /// in a spelling nothing in this app renders; Story 45.13 made
 /// `src/lib/notes/attach.ts` the one place an attachment embed is spelled.
+///
+/// **Never replaces a file (C-H1).** The free name is picked against what
+/// `attachments/` holds, read from the folder as it is opened from the
+/// vault's root ([`taken_names`]): a folder keeper cannot list (behind a link
+/// out of the vault, dangling, looping, unreadable) refuses the import
+/// rather than reading as empty. The copy is then installed only where
+/// nothing has its name (`vault_fs::create_new_from`); a name taken in the
+/// meantime moves on to the next one.
 pub fn import_attachment(vault: &Vault, source: &Path) -> Result<NoteAttachmentVm, NotesError> {
+    use keeper_core_adapter::vault_fs;
     let name = source
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .ok_or_else(|| NotesError::Name("attachment has no file name".to_owned()))?;
-    let dir = vault.root.join(ATTACHMENTS_DIR);
-    std::fs::create_dir_all(&dir)
-        .map_err(|error| NotesError::Name(format!("attachments/: {error}")))?;
-    let chosen = unique_name(&name, &siblings(vault, ATTACHMENTS_DIR));
-    let rel = format!("{ATTACHMENTS_DIR}/{chosen}");
-    let target = dir.join(&chosen);
-    std::fs::copy(source, &target).map_err(|error| NotesError::Name(format!("{rel}: {error}")))?;
-    mark_dirty(&vault.id);
-    Ok(NoteAttachmentVm {
-        url: asset_url(&vault.id, &rel),
-        rel_path: rel,
-    })
+    let mut taken = taken_names(vault, ATTACHMENTS_DIR)?;
+    for _ in 0..ATTACHMENT_NAME_TRIES {
+        let chosen = unique_name(&name, &taken);
+        let rel = format!("{ATTACHMENTS_DIR}/{chosen}");
+        let mut bytes = std::fs::File::open(source)
+            .map_err(|error| NotesError::Name(format!("{name}: {error}")))?;
+        let created = {
+            let _held = file_write(&vault.id, &rel);
+            vault_fs::create_new_from(&vault.root, &rel, &mut bytes)
+        };
+        match created {
+            Ok(_) => {
+                mark_dirty(&vault.id);
+                return Ok(NoteAttachmentVm {
+                    url: asset_url(&vault.id, &rel),
+                    rel_path: rel,
+                });
+            }
+            Err(error) if vault_fs::is_already_there(&error) => taken.push(chosen),
+            Err(error) => return Err(vault_fs_error(&rel, error)),
+        }
+    }
+    Err(NotesError::Name(format!(
+        "{ATTACHMENTS_DIR}/: no free name for {name}; nothing was replaced"
+    )))
 }
+
+/// How many names an attachment tries while other writers keep taking them.
+const ATTACHMENT_NAME_TRIES: usize = 16;
 
 /// A collision-free name inside a directory: `shot.png`, `shot-2.png`, …
 ///
@@ -2831,18 +2886,14 @@ pub fn asset_url(vault_id: &str, rel: &str) -> String {
     )
 }
 
-/// The sibling file names of a vault-relative directory, for the collision
-/// counter `naming::note_filename` applies; none when the folder cannot be
-/// listed (see [`taken_names`] where that must refuse).
-pub fn siblings(vault: &Vault, rel_dir: &str) -> Vec<String> {
-    taken_names(vault, rel_dir).unwrap_or_default()
-}
-
 /// The names in the vault-relative folder `rel_dir`, read from the folder as
 /// it is opened from the vault's root descriptor, a link followed only inside
 /// the vault (keeper-core-adapter's `vault_fs`): a folder that is not there
 /// yet has none; one behind a link keeper does not follow, or one keeper
-/// cannot read, is an error.
+/// cannot read, is an error. Every name keeper picks against a folder's
+/// contents comes from here and refuses on that error: a refused listing
+/// read as "nothing taken" is how a write replaced a file it never saw
+/// (C-H1).
 pub fn taken_names(vault: &Vault, rel_dir: &str) -> Result<Vec<String>, NotesError> {
     keeper_core_adapter::vault_fs::siblings(&vault.root, rel_dir)
         .map_err(|error| vault_fs_error(rel_dir, error))
@@ -4173,7 +4224,8 @@ mod tests {
                     worker_writes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 }
                 if let Work::Publish(_, done) = request {
-                    let entries = siblings(&root, "spaces")
+                    let entries = taken_names(&root, "spaces")
+                        .expect("spaces listed")
                         .into_iter()
                         .map(|name| {
                             read_space_entry(&root, &format!("spaces/{name}")).expect("saved file")
@@ -4788,6 +4840,7 @@ mod tests {
                         .map(|(name, is_dir)| WalkEntry {
                             name: (*name).to_owned(),
                             is_dir: *is_dir,
+                            is_file: !*is_dir,
                             stat: stat(1, 1, 1),
                         })
                         .collect();
@@ -5495,5 +5548,104 @@ mod tests {
         registry().remove(&vault.id);
         drop(receiver);
         std::fs::remove_dir_all(vault.root).expect("cleanup");
+    }
+
+    /// A scratch folder beside the vault's root, outside the vault.
+    fn beside(vault: &Vault) -> PathBuf {
+        let dir = vault.root.with_extension("outside");
+        std::fs::create_dir_all(&dir).expect("outside the vault");
+        dir
+    }
+
+    /// C-H1: `attachments/` is a link out of the vault that already holds
+    /// `image.png`. The import refuses; it never picks `image.png` from an
+    /// empty listing and copies over the file it could not see.
+    #[cfg(unix)]
+    #[test]
+    fn an_attachment_never_replaces_a_file_behind_a_link_keeper_does_not_follow() {
+        let vault = test_vault("attach-link-out");
+        let outside = beside(&vault);
+        std::fs::write(outside.join("image.png"), b"THEIRS").expect("their file");
+        std::os::unix::fs::symlink(&outside, vault.root.join(ATTACHMENTS_DIR)).expect("link");
+        let picked = vault.root.with_extension("picked");
+        std::fs::create_dir_all(&picked).expect("picked folder");
+        std::fs::write(picked.join("image.png"), b"OURS").expect("the picked file");
+
+        let imported = import_attachment(&vault, &picked.join("image.png"));
+
+        assert!(
+            imported.is_err(),
+            "an import through a link out of the vault went through"
+        );
+        assert_eq!(
+            std::fs::read(outside.join("image.png")).expect("still there"),
+            b"THEIRS"
+        );
+        assert_eq!(std::fs::read_dir(&outside).expect("listed").count(), 1);
+        for dir in [&vault.root, &outside, &picked] {
+            std::fs::remove_dir_all(dir).ok();
+        }
+    }
+
+    /// C-H1's other half: through a folder link that stays in the vault the
+    /// import goes on (owner's ruling (b)), under a name nothing has.
+    #[cfg(unix)]
+    #[test]
+    fn an_attachment_through_an_in_vault_link_takes_a_free_name() {
+        let vault = test_vault("attach-link-in");
+        std::fs::create_dir_all(vault.root.join("files")).expect("real folder");
+        std::fs::write(vault.root.join("files/image.png"), b"THEIRS").expect("their file");
+        std::os::unix::fs::symlink("files", vault.root.join(ATTACHMENTS_DIR)).expect("link");
+        let picked = vault.root.with_extension("picked");
+        std::fs::create_dir_all(&picked).expect("picked folder");
+        std::fs::write(picked.join("image.png"), b"OURS").expect("the picked file");
+
+        let imported = import_attachment(&vault, &picked.join("image.png")).expect("imported");
+
+        assert_eq!(imported.rel_path, "attachments/image-2.png");
+        assert_eq!(
+            std::fs::read(vault.root.join("files/image.png")).expect("theirs"),
+            b"THEIRS"
+        );
+        assert_eq!(
+            std::fs::read(vault.root.join("files/image-2.png")).expect("ours"),
+            b"OURS"
+        );
+        for dir in [&vault.root, &picked] {
+            std::fs::remove_dir_all(dir).ok();
+        }
+    }
+
+    /// C-M1: `x.md` is a link to a file outside the vault. The cold walk
+    /// does not index it, and neither the index's read nor a program's read
+    /// goes through it.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_link_is_neither_indexed_nor_read() {
+        let vault = test_vault("file-link");
+        let outside = beside(&vault);
+        std::fs::write(outside.join("credentials"), "# Secret\nkey = 1\n").expect("secret");
+        std::fs::write(vault.root.join("real.md"), "# Real\n").expect("a note");
+        std::os::unix::fs::symlink(outside.join("credentials"), vault.root.join("x.md"))
+            .expect("link");
+
+        let seen = walk(
+            &mut DiskWalk {
+                root: vault.root.clone(),
+            },
+            &vault.excludes,
+        );
+
+        let rels: Vec<&str> = seen.iter().map(|seen| seen.rel.as_str()).collect();
+        assert_eq!(rels, ["real.md"]);
+        assert!(read_bounded(&vault.root, "x.md").is_none());
+        assert!(read_note_contained(&vault, "x.md").is_err());
+        assert_eq!(
+            read_note_contained(&vault, "real.md").expect("a note"),
+            "# Real\n"
+        );
+        for dir in [&vault.root, &outside] {
+            std::fs::remove_dir_all(dir).ok();
+        }
     }
 }
