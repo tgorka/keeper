@@ -3753,8 +3753,11 @@ keeper-cli files --state <dir> --url <hq> --database <domain> --actor <id> --cli
   names a source (ruling 56): each one the rules select is listed in `left_out` and in one `anomaly:` line per pass.
   A labelled entry the server refuses a grant for (`files.labelled`) is reported the same way. A held file whose
   entry is labelled since it arrived leaves the folder for keeper's own `left-out` beside its state (`--state`,
-  outside the served tree; the folder's `.keeper-sync/left-out` only where the state lies on another volume and one
-  rename cannot reach it), made or narrowed to 0700 and owned by keeper's user, else nothing moves; never walked, under a fixed-length name of keeper's, its
+  outside the served tree, and only there: where one rename cannot reach it — another volume, or a sandbox that
+  mounts the folder and the state apart — its bytes are copied in through the opened directories under a temporary
+  name, flushed and renamed, and the original is removed only while it is still the file that was copied; else it
+  stays and the pass lists it in `failed`. Nothing is ever placed in the served folder.), made or narrowed to 0700
+  and owned by keeper's user, else nothing moves; never walked, under a fixed-length name of keeper's, its
   drive path in the `<id>.json` beside it (written under a temporary name and renamed, before the body moves; a
   partial note, or a note whose body is not there after a crash, is removed by the next pass, a body never):
   keeper's bytes are removed there only when their identity is unchanged after the open-file check and the folder

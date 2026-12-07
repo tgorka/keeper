@@ -64,8 +64,8 @@ use crate::{Files, FilesError, DRIVE_VARIABLE, SOURCES_VARIABLE};
 /// recorded sooner is read again.
 pub const RACY_MS: i64 = 2_000;
 
-/// Keeper's own folder labelled files leave the served folder for: beside
-/// the state, else inside `.keeper-sync`.
+/// Keeper's own folder labelled files leave the served folder for, beside
+/// the state.
 const LEFT_OUT_DIR: &str = "left-out";
 
 /// The suffix of a note in `left-out` still being written.
@@ -376,7 +376,7 @@ impl Files {
                     continue;
                 }
                 self.decided();
-                match self.leave_out(&bound.dir, &dir, &leaf, &row, &path, generation)? {
+                match self.leave_out(&dir, &leaf, &row, &path, generation)? {
                     Aside::Removed => report.removed.push(path),
                     Aside::Kept { edited } => {
                         if edited {
@@ -569,37 +569,32 @@ impl Files {
             .ok()
     }
 
-    /// Take the labelled file `leaf` (in `dir`, below the bound folder
-    /// `root`, drive path `path`) out of the served folder: one rename moves
-    /// it into keeper's own private `left-out` under a name of keeper's of
-    /// fixed length (any admitted name moves, a 255-byte one too), what it
-    /// was written first beside it (`<id>.json`), and it is judged there.
-    /// That `left-out` is the state's (M-714-2: outside the served tree, so
-    /// a reader of the folder never reaches labelled bytes kept there); only
-    /// where the state lies on another volume than the folder, and one rename
-    /// cannot reach it, is it the folder's own `.keeper-sync/left-out`.
-    /// Exactly the bytes keeper put there (the identity recorded with them,
-    /// their digest, no program holding them, and the same identity on a
-    /// handle opened again after that slow question, the folder still bound
-    /// as it was) are removed; anything else — a local edit, a save that
-    /// landed meanwhile — is kept, never destroyed.
+    /// Take the labelled file `leaf` (in `dir`, below the bound folder, drive
+    /// path `path`) out of the served folder into keeper's own private
+    /// `left-out` beside the state (M-714-2: outside the served tree, so a
+    /// reader of the folder never reaches labelled bytes kept there), under a
+    /// name of keeper's of fixed length (any admitted name moves, a 255-byte
+    /// one too), what it was written first beside it (`<id>.json`), and judge
+    /// it there. One rename moves it; where one cannot (the state on another
+    /// volume, or a sandbox mounting the two apart: EXDEV) it is copied in
+    /// ([`Self::copy_out`]). Nothing is ever placed in the served folder: when
+    /// neither can be done, it stays. Exactly the bytes keeper put there (the
+    /// identity recorded with them, their digest, no program holding them,
+    /// and the same identity on a handle opened again after that slow
+    /// question, the folder still bound as it was) are removed; anything else
+    /// — a local edit, a save that landed meanwhile — is kept, never
+    /// destroyed.
     fn leave_out(
         &self,
-        root: &DirHandle,
         dir: &DirHandle,
         leaf: &OsStr,
         row: &Row,
         path: &str,
         generation: &str,
     ) -> Result<Aside, FilesError> {
-        let in_folder = root
-            .child(OsStr::new(keeper_folder::volume::MARKER_DIR))
-            .and_then(|sync| sync.private_child_or_make(OsStr::new(LEFT_OUT_DIR)))
-            .ok();
-        let places: Vec<DirHandle> = self.state_left_out().into_iter().chain(in_folder).collect();
-        if places.is_empty() {
+        let Some(left) = self.state_left_out() else {
             return Ok(Aside::Stayed);
-        }
+        };
         if self.local.folder_generation(&row.drive)?.as_deref() != Some(generation) {
             return Ok(Aside::Stayed);
         }
@@ -607,58 +602,60 @@ impl Files {
         let note = format!("{id}.json");
         let part = format!("{note}{NOTE_PART}");
         let (name, note, part) = (OsStr::new(&id), OsStr::new(&note), OsStr::new(&part));
-        let mut taken = None;
-        for left in places {
-            // The note is whole or absent under its name: written and flushed
-            // under a temporary one, then renamed, then the directory flushed,
-            // all before the body moves. What a crash leaves between these
-            // steps (a part, a note with no body) the next pass removes.
-            let written = serde_json::to_vec(&serde_json::json!({
-                "drive": row.drive,
-                "path": path,
-                "entry_id": row.entry_id,
-                "content_id": row.content_id,
-            }))
-            .map_err(std::io::Error::other)
-            .and_then(|bytes| left.write_new(part, &bytes))
-            .and_then(|()| left.rename_if_absent(part, &left, note))
-            .and_then(|()| left.sync());
-            if written.is_err() {
-                let _ = left.remove_file(part);
-                let _ = left.remove_file(note);
-                continue;
-            }
-            let moved = match dir.rename_no_clobber(leaf, &left, name) {
-                // The name is keeper's own and new: nothing is there to keep.
-                Err(error)
-                    if crate::folder::no_clobber_unsupported(&error)
-                        && error.kind() != std::io::ErrorKind::CrossesDevices =>
-                {
-                    dir.rename_over(leaf, &left, name)
-                }
-                moved => moved,
-            };
-            match moved {
-                Ok(()) => {
-                    taken = Some(left);
-                    break;
-                }
-                // Another volume: the next place, the folder's own.
-                Err(error) if error.kind() == std::io::ErrorKind::CrossesDevices => {
-                    let _ = left.remove_file(note);
-                }
-                Err(_) => {
-                    let _ = left.remove_file(note);
-                    return Ok(Aside::Stayed);
-                }
-            }
-        }
-        let Some(left) = taken else {
+        // The note is whole or absent under its name: written and flushed
+        // under a temporary one, then renamed, then the directory flushed,
+        // all before the body moves. What a crash leaves between these steps
+        // (a part, a note with no body) the next pass removes.
+        let written = serde_json::to_vec(&serde_json::json!({
+            "drive": row.drive,
+            "path": path,
+            "entry_id": row.entry_id,
+            "content_id": row.content_id,
+        }))
+        .map_err(std::io::Error::other)
+        .and_then(|bytes| left.write_new(part, &bytes))
+        .and_then(|()| left.rename_if_absent(part, &left, note))
+        .and_then(|()| left.sync());
+        if written.is_err() {
+            let _ = left.remove_file(part);
+            let _ = left.remove_file(note);
             return Ok(Aside::Stayed);
+        }
+        let moved = match dir.rename_no_clobber(leaf, &left, name) {
+            // The name is keeper's own and new: nothing is there to keep.
+            Err(error)
+                if crate::folder::no_clobber_unsupported(&error)
+                    && error.kind() != std::io::ErrorKind::CrossesDevices =>
+            {
+                dir.rename_over(leaf, &left, name)
+            }
+            moved => moved,
+        };
+        // The identity the bytes had where keeper put them: the moved file's
+        // own, or the original's when they were copied.
+        let copied = match moved {
+            Ok(()) => None,
+            Err(error) if error.kind() == std::io::ErrorKind::CrossesDevices => {
+                match self.copy_out(dir, leaf, &left, name) {
+                    Some(original) => Some(original),
+                    None => {
+                        let _ = left.remove_file(note);
+                        return Ok(Aside::Stayed);
+                    }
+                }
+            }
+            Err(_) => {
+                let _ = left.remove_file(note);
+                return Ok(Aside::Stayed);
+            }
         };
         let seen = self.local.seen(&row.entry_id)?;
         let judged = match (left.file(name), seen) {
-            (Ok(Some((_, sample))), Some(seen)) if identity_of(&seen, &sample) => Some(sample),
+            (Ok(Some((_, sample))), Some(seen))
+                if identity_of(&seen, copied.as_ref().unwrap_or(&sample)) =>
+            {
+                Some(sample)
+            }
             _ => None,
         };
         let Some(judged) = judged.filter(|_| {
@@ -694,6 +691,67 @@ impl Files {
         }
         let _ = left.remove_file(note);
         Ok(Aside::Removed)
+    }
+
+    /// Copy the labelled file `leaf` in `dir` into `left` as `name` where no
+    /// rename reaches it (EXDEV), all through the opened directories: its
+    /// bytes, read on one handle, go to a new private file under a temporary
+    /// name (a crash leaves a `.part` the next pass removes), flushed, then
+    /// take `name` without replacing anything, and the directory is flushed;
+    /// only then is the original unlinked from `dir`, and only while the
+    /// file at `leaf` is still the one copied (same size, mtime, change time
+    /// and inode, on the handle and on the name) and no program holds it.
+    /// The original's identity when copied; `None` when it stays where it is
+    /// (nothing of it is left in `left`).
+    fn copy_out(
+        &self,
+        dir: &DirHandle,
+        leaf: &OsStr,
+        left: &DirHandle,
+        name: &OsStr,
+    ) -> Option<FileSample> {
+        let mut source = dir.open_file(leaf).ok()?;
+        let meta = source.metadata().ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        let original = FileSample::from_metadata(&meta);
+        // A program holding it would go on writing to a file no longer
+        // there: it stays, and the next pass tries again.
+        if !matches!(
+            (self.probes.open)(&dir.path().join(leaf)),
+            OpenFileState::Closed
+        ) {
+            return None;
+        }
+        let temp = {
+            let mut temp = name.to_os_string();
+            temp.push(NOTE_PART);
+            temp
+        };
+        let placed = left
+            .copy_new(&mut source, &temp)
+            .and_then(|()| left.rename_if_absent(&temp, left, name))
+            .and_then(|()| left.sync());
+        if placed.is_err() {
+            let _ = left.remove_file(&temp);
+            let _ = left.remove_file(name);
+            return None;
+        }
+        let unchanged = |now: &FileSample| *now == original;
+        let still = source
+            .metadata()
+            .is_ok_and(|meta| unchanged(&FileSample::from_metadata(&meta)))
+            && dir
+                .file(leaf)
+                .is_ok_and(|now| now.is_some_and(|(_, now)| unchanged(&now)));
+        if !still || dir.remove_file(leaf).is_err() {
+            let _ = left.remove_file(name);
+            let _ = left.sync();
+            return None;
+        }
+        let _ = dir.sync();
+        Some(original)
     }
 
     /// Move the local edit `leaf` in `dir` (drive path `path`) beside itself

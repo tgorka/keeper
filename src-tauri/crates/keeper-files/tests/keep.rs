@@ -1215,6 +1215,50 @@ fn s1196_m714_2_a_cut_download_of_an_entry_labelled_since_leaves_nothing() {
     );
 }
 
+/// keeper #724 review M-724-2: a cut download's `.part`, swapped for a link
+/// to a file outside the folder before the download resumes, is never
+/// written through: the resume opens the `.part` without following a link,
+/// so the file outside keeps its bytes.
+#[test]
+fn m724_2_a_resumed_download_never_writes_through_a_part_swapped_for_a_link() {
+    let world = World::new();
+    world.file("big.bin", &pattern(300_000, 31));
+    let entry = id_of(&world, "big.bin");
+    let server = device(&world, "srv", "srv.1", Role::Reviewer);
+    let base = TempDir::new().expect("base");
+    let folder = base.path().join("folder");
+    let docs = folder.join("Docs");
+    fs::create_dir_all(&docs).expect("docs");
+    server.files.set_folder(DRIVE, &folder).expect("folder");
+    world.store.cut_next(100_000);
+    let mut cut = false;
+    let failed = server.files.materialize(&at("big.bin"), &mut |progress| {
+        if progress.done > 0 && !cut {
+            cut = true;
+            world.store.expire_urls();
+            world.store.refuse_grant(&entry, 403, "files.forbidden");
+        }
+    });
+    assert!(failed.is_err(), "{failed:?}");
+    world.store.set_reachable(true);
+    world.store.allow_grants();
+    let part = names_in(&docs)
+        .into_iter()
+        .find(|name| name.ends_with(".part"))
+        .expect("the cut left a .part");
+
+    let outside = base.path().join("outside.bin");
+    fs::write(&outside, b"someone else's bytes").expect("outside");
+    fs::remove_file(docs.join(&part)).expect("part");
+    std::os::unix::fs::symlink(&outside, docs.join(&part)).expect("link");
+    let resumed = server.files.materialize(&at("big.bin"), &mut |_| {});
+    assert_eq!(
+        fs::read(&outside).expect("outside"),
+        b"someone else's bytes",
+        "written through the link: {resumed:?}"
+    );
+}
+
 /// 119.6 closing review M-714-1 (AC9): an in-place edit of a held file with
 /// its size and mtime put back is still read again (its change time moved):
 /// named as a local edit, and when upstream then changes the entry to content

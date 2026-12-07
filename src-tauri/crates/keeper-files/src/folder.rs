@@ -55,6 +55,20 @@ pub(crate) mod seam {
         pub(crate) static MID_COPY: RefCell<Option<Look>> = const { RefCell::new(None) };
         /// Each directory flushed, in order.
         pub(crate) static DIR_SYNCS: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
+        /// A rename into a directory at or below this path from one outside
+        /// it crosses devices (EXDEV), as between two mounts.
+        pub(crate) static CROSS_INTO: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+    }
+
+    /// The error a rename from `from` into `to` meets: EXDEV across the
+    /// [`CROSS_INTO`] boundary.
+    pub(crate) fn crossing(from: &Path, to: &Path) -> std::io::Result<()> {
+        CROSS_INTO.with(|cross| match cross.borrow().as_deref() {
+            Some(apart) if to.starts_with(apart) && !from.starts_with(apart) => {
+                Err(std::io::ErrorKind::CrossesDevices.into())
+            }
+            _ => Ok(()),
+        })
     }
 
     pub(crate) fn no_clobber() -> bool {
@@ -448,6 +462,8 @@ impl DirHandle {
         to_name: &OsStr,
     ) -> io::Result<()> {
         #[cfg(test)]
+        seam::crossing(&self.path, &to.path)?;
+        #[cfg(test)]
         if seam::no_clobber() {
             let _ = (name, to, to_name);
             return Err(io::ErrorKind::Unsupported.into());
@@ -473,6 +489,8 @@ impl DirHandle {
         to: &DirHandle,
         to_name: &OsStr,
     ) -> io::Result<()> {
+        #[cfg(test)]
+        seam::crossing(&self.path, &to.path)?;
         rustix::fs::renameat(&self.fd, name, &to.fd, to_name)?;
         Ok(())
     }
@@ -584,6 +602,28 @@ impl DirHandle {
         let mut file = std::fs::File::from(fd);
         file.write_all(bytes)?;
         file.sync_all()
+    }
+
+    /// Copy what `from` holds from its start into a new file `name` here,
+    /// private to this user, never over anything there and never through a
+    /// link, and flush it to the disk.
+    pub(crate) fn copy_new(&self, from: &mut std::fs::File, name: &OsStr) -> io::Result<()> {
+        use std::io::Seek as _;
+
+        use rustix::fs::{openat, Mode, OFlags};
+        let fd = openat(
+            &self.fd,
+            name,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::from_bits_truncate(0o600),
+        )?;
+        let mut file = std::fs::File::from(fd);
+        from.rewind()?;
+        io::copy(from, &mut file)?;
+        file.sync_all()?;
+        #[cfg(test)]
+        seam::mid_copy(&self.path.join(name));
+        Ok(())
     }
 
     /// The regular file `name` here, at most `limit` bytes of it, never
@@ -912,6 +952,19 @@ impl DirHandle {
             .create_new(true)
             .open(self.path.join(name))?;
         file.write_all(bytes)?;
+        file.sync_all()
+    }
+
+    /// Copy what `from` holds from its start into a new file `name` here,
+    /// never over anything there, and flush it to the disk.
+    pub(crate) fn copy_new(&self, from: &mut std::fs::File, name: &OsStr) -> io::Result<()> {
+        use std::io::Seek as _;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(self.path.join(name))?;
+        from.rewind()?;
+        io::copy(from, &mut file)?;
         file.sync_all()
     }
 

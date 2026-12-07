@@ -1261,3 +1261,149 @@ fn s1196_f5_a_shared_left_out_folder_is_made_private_before_use() {
     let mode = fs::metadata(&left).expect("left-out").permissions().mode() & 0o777;
     assert_eq!(mode, 0o700, "left-out is {mode:o}");
 }
+
+/// Renames from `dev`'s folder into its state cross devices from here on,
+/// as under a unit that mounts the two apart (makistack's `ReadWritePaths`).
+fn state_apart(dev: &Device) {
+    let state = dev._state.path().to_path_buf();
+    crate::folder::seam::CROSS_INTO.with(|cross| *cross.borrow_mut() = Some(state));
+}
+
+/// Nothing of keeper's is in the served folder's `.keeper-sync/left-out`.
+fn nothing_left_in(folder: &Path) {
+    assert!(
+        !folder.join(".keeper-sync/left-out").exists(),
+        "a left-out was made inside the served tree"
+    );
+}
+
+/// Every name in `left`.
+fn names_in(left: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(left)
+        .expect("left-out")
+        .filter_map(Result::ok)
+        .map(|item| item.file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+/// keeper #724 review M-724-1: where one rename cannot reach the state from
+/// the folder (EXDEV), a labelled file still leaves the served tree, copied
+/// into the state's `left-out`: unedited, its copy is removed there; edited,
+/// the copy is kept with its note. The original is gone either way, and
+/// nothing lands in the folder.
+#[cfg(unix)]
+#[test]
+fn m724_1_a_labelled_file_leaves_the_folder_when_the_state_is_another_mount() {
+    let world = World::new();
+    let folder = TempDir::new().expect("folder");
+    let dev = device(&world, folder.path());
+    let rule = kept_then_labelled(
+        &world,
+        &dev,
+        folder.path(),
+        &[("a.txt", &b"alpha"[..]), ("b.txt", &b"bravo"[..])],
+    );
+    fs::write(folder.path().join("b.txt"), b"an edit").expect("edit");
+    state_apart(&dev);
+    let report = dev.files.keep(&rule).expect("pass");
+    assert_eq!(report.removed, vec!["a.txt".to_owned()], "{report:?}");
+    assert_eq!(report.kept_aside, vec!["b.txt".to_owned()], "{report:?}");
+    assert_eq!(report.local_edits, vec!["b.txt".to_owned()], "{report:?}");
+    assert!(report.failed.is_empty(), "{report:?}");
+    assert!(!folder.path().join("a.txt").exists(), "a.txt still served");
+    assert!(!folder.path().join("b.txt").exists(), "b.txt still served");
+    nothing_left_in(folder.path());
+    let bodies = left_out_bodies(&left_out_of(&dev));
+    assert_eq!(bodies.len(), 1, "{bodies:?}");
+    assert_eq!(bodies[0].1, b"an edit");
+    let note: serde_json::Value =
+        serde_json::from_slice(&fs::read(bodies[0].0.with_extension("json")).expect("its note"))
+            .expect("json");
+    assert_eq!(note["path"], "b.txt");
+    assert_eq!(
+        names_in(&left_out_of(&dev)).len(),
+        2,
+        "a temporary copy was left"
+    );
+}
+
+/// M-724-1: a save landing on the original while its bytes are being copied
+/// keeps the original where it is (the copy is dropped, nothing is in
+/// `left-out` and the pass names it failed); the next pass, no longer
+/// crossing, takes the saved bytes out whole.
+#[cfg(unix)]
+#[test]
+fn m724_1_a_save_during_the_copy_keeps_the_original() {
+    let world = World::new();
+    let folder = TempDir::new().expect("folder");
+    let dev = device(&world, folder.path());
+    let rule = kept_then_labelled(&world, &dev, folder.path(), &[("a.txt", &b"alpha"[..])]);
+    state_apart(&dev);
+    let original = folder.path().join("a.txt");
+    let saved = original.clone();
+    crate::folder::seam::MID_COPY.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move |_: &Path| {
+            use std::io::Write as _;
+            let mut file = fs::OpenOptions::new()
+                .append(true)
+                .open(&saved)
+                .expect("open");
+            file.write_all(b" and a save").expect("save");
+        }));
+    });
+    let report = dev.files.keep(&rule).expect("pass");
+    crate::folder::seam::MID_COPY.with(|hook| *hook.borrow_mut() = None);
+    assert!(report.removed.is_empty(), "{report:?}");
+    assert_eq!(report.failed.len(), 1, "{report:?}");
+    assert_eq!(
+        fs::read(&original).expect("the save was lost"),
+        b"alpha and a save"
+    );
+    assert!(
+        names_in(&left_out_of(&dev)).is_empty(),
+        "a copy or note was left"
+    );
+    nothing_left_in(folder.path());
+
+    crate::folder::seam::CROSS_INTO.with(|cross| *cross.borrow_mut() = None);
+    let report = dev.files.keep(&rule).expect("next pass");
+    assert_eq!(report.kept_aside, vec!["a.txt".to_owned()], "{report:?}");
+    assert_eq!(
+        left_out_bodies(&left_out_of(&dev))[0].1,
+        b"alpha and a save"
+    );
+}
+
+/// M-724-1: an original a program holds open is never copied and unlinked
+/// from under it: it stays, and nothing is left in `left-out`.
+#[cfg(unix)]
+#[test]
+fn m724_1_a_held_original_is_not_copied_out() {
+    let world = World::new();
+    let folder = TempDir::new().expect("folder");
+    let inside = folder.path().to_path_buf();
+    let dev = device_probing(
+        &world,
+        folder.path(),
+        Arc::new(move |path: &Path| {
+            if path.starts_with(&inside) {
+                OpenFileState::Open
+            } else {
+                OpenFileState::Closed
+            }
+        }),
+    );
+    let rule = kept_then_labelled(&world, &dev, folder.path(), &[("a.txt", &b"alpha"[..])]);
+    state_apart(&dev);
+    let report = dev.files.keep(&rule).expect("pass");
+    assert!(report.removed.is_empty(), "{report:?}");
+    assert_eq!(report.failed.len(), 1, "{report:?}");
+    assert_eq!(fs::read(folder.path().join("a.txt")).expect("a"), b"alpha");
+    assert!(
+        names_in(&left_out_of(&dev)).is_empty(),
+        "a copy or note was left"
+    );
+    nothing_left_in(folder.path());
+}
