@@ -11,7 +11,7 @@
 //! | [`OUTCOME`] | `request_id` | `[]` or one `kg_receipts` row of the caller's own client scope |
 //! | [`GET_NODE`] | `id`, `include_archived` | `[]` or `[{<node image>, "tags": [<text>…]}]` |
 //! | [`GET_EDGE`] | `id`, `include_archived` | `[]` or `[<edge image>]` |
-//! | [`GET_CONTENT`] | `id`, `include_archived` | `[]` or `[<content image>]` |
+//! | [`GET_CONTENT`] | `id`, `include_archived` | `[]` or `[<content image>]`, from schema 18 with `generated_by` (`null` or `"okf.describe"`) |
 //! | [`HISTORY`] | `after`, `limit`, `filter` | `[{"events": [{"event": <header>, "ops": [<op>…]}], "scanned_through": <decimal>}]` |
 //! | [`UNREVIEWED`] | `after`, `limit` | a [`HISTORY`] page of the unreviewed agent-origin events |
 //! | [`PREVIEW_REVERSAL`] | `event_id` | `[<preview>]` ([`crate::inverse::Preview`]) |

@@ -6,7 +6,10 @@ use std::cell::Cell;
 
 use keeper_graph_protocol::candidate::{apply, Stamp, State, Verdict, MAX_CONTAINMENT_EDGES};
 use keeper_graph_protocol::change::{Change, ChangeOp};
-use keeper_graph_protocol::wire::{decode_edge, decode_history, decode_node};
+use keeper_graph_protocol::vocabulary::EntityType;
+use keeper_graph_protocol::wire::{
+    decode_content, decode_edge, decode_history, decode_node, image_ok,
+};
 use keeper_graph_protocol::Refusal;
 use serde_json::{json, Map, Value};
 
@@ -198,6 +201,61 @@ fn an_inspected_edge_outside_the_edge_rules_is_refused() {
             "{field}"
         );
     }
+}
+
+/// 117.3 (keeper-hq #171 review M2): a content row read answers carries its
+/// durable origin, `generated_by`. A server before schema 18 answers the
+/// contract's four members and still decodes; a schema-18 server adds
+/// `generated_by` (null, or `okf.describe`); any other origin is refused,
+/// never read as a person's note. An event's after-image never carries it.
+#[test]
+fn an_inspected_content_carries_its_origin_and_a_malformed_one_is_refused() {
+    let content = || {
+        json!({"id": X, "owner_node_id": P, "revision": "2", "body": {"inline_text": "t"}})
+            .as_object()
+            .cloned()
+            .unwrap_or_default()
+    };
+    assert_eq!(decode_content(X, vec![content()]), Ok(Some(content())));
+    for origin in [Value::Null, json!("okf.describe")] {
+        let mut row = content();
+        row.insert("generated_by".into(), origin.clone());
+        let decoded = decode_content(X, vec![row]).ok().flatten();
+        assert_eq!(
+            decoded.as_ref().and_then(|c| c.get("generated_by")),
+            Some(&origin),
+            "{origin}"
+        );
+    }
+    for origin in [
+        json!("okf.other"),
+        json!(""),
+        json!(1),
+        json!(true),
+        json!({"model": "m"}),
+        json!(["okf.describe"]),
+    ] {
+        let mut row = content();
+        row.insert("generated_by".into(), origin.clone());
+        assert_eq!(
+            decode_content(X, vec![row]),
+            Err(Refusal::UnsupportedVersion),
+            "{origin}"
+        );
+    }
+    // The origin is the only member a read adds: a sixth is refused.
+    let mut row = content();
+    row.insert("generated_by".into(), json!("okf.describe"));
+    row.insert("model".into(), json!("m"));
+    assert_eq!(
+        decode_content(X, vec![row]),
+        Err(Refusal::UnsupportedVersion)
+    );
+    // An event's after-image is the contract's four members alone.
+    assert!(image_ok(EntityType::Content, X, &content()));
+    let mut after = content();
+    after.insert("generated_by".into(), json!("okf.describe"));
+    assert!(!image_ok(EntityType::Content, X, &after));
 }
 
 fn page(scanned_through: &str, events: usize) -> Map<String, Value> {

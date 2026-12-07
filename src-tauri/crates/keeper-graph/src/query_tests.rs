@@ -2683,6 +2683,103 @@ mod offline {
             let answer = inspect(&o, Freshness::Current, unreached).await;
             assert_eq!(answer["error"], json!("sync_pending"), "{answer}");
         }
+
+        /// 117.3 (keeper-hq #171 review M2): the describe approval is
+        /// reversed (the owner loses `okf:summary` and `okf:generator`); the
+        /// retained summary content keeps its durable origin in the worker's
+        /// projection, and `graph.inspect` of it says generated, out of use.
+        /// A person's note beside it stays unmarked.
+        #[tokio::test(flavor = "current_thread")]
+        async fn a_reversed_approvals_retained_content_is_inspected_as_generated() {
+            let (n, c, note) = (ulid(1), ulid(2), ulid(3));
+            let o = Offline::seeded(|world| {
+                world.accept(vec![
+                    node(
+                        &n,
+                        "Resource",
+                        "spec.md",
+                        json!({"okf:generator": "okf.describe", "okf:model": "test-model",
+                               "okf:source_content_id": {"entry_id": ENTRY, "revision": "4"}}),
+                    ),
+                    ChangeOp::CreateContent {
+                        id: c.clone(),
+                        owner_node_id: n.clone(),
+                        body: json!({"inline_text": "A spec."}),
+                    },
+                    ChangeOp::CreateContent {
+                        id: note.clone(),
+                        owner_node_id: n.clone(),
+                        body: json!({"inline_text": "A note."}),
+                    },
+                ]);
+                let rev = world.rev(&n);
+                world.accept(vec![ChangeOp::UpdateNode {
+                    id: n.clone(),
+                    expected_revision: rev,
+                    set: NodeFields {
+                        title: None,
+                        description: Some(Some("A spec.".to_owned())),
+                        description_source: Some(Some(c.clone())),
+                    },
+                    set_properties: json!({"okf:summary": {"$ref": {
+                        "entity_type": "content", "id": c, "revision": "1"}}})
+                    .as_object()
+                    .expect("props")
+                    .clone(),
+                    remove_properties: Vec::new(),
+                }]);
+                // The reversal's image: the node as it was before the approval.
+                let rev = world.rev(&n);
+                world.accept(vec![ChangeOp::UpdateNode {
+                    id: n.clone(),
+                    expected_revision: rev,
+                    set: NodeFields {
+                        title: None,
+                        description: Some(None),
+                        description_source: Some(None),
+                    },
+                    set_properties: Map::new(),
+                    remove_properties: vec![
+                        "okf:summary".to_owned(),
+                        "okf:generator".to_owned(),
+                        "okf:model".to_owned(),
+                        "okf:source_content_id".to_owned(),
+                    ],
+                }]);
+                world.replicate(1, 3, 3, None);
+            })
+            .await;
+            online(&o);
+            let content = |id: String| {
+                let o = &o;
+                async move {
+                    inspected(
+                        &o.reader,
+                        InspectEntity::Content,
+                        &id,
+                        false,
+                        Freshness::Current,
+                        Box::new(|_| Ok(None)),
+                        &Cancellation::default(),
+                    )
+                    .await
+                }
+            };
+            let retained = content(c.clone()).await;
+            assert_eq!(retained["ok"], json!(true), "{retained}");
+            assert_eq!(retained["rows"]["generated_by"], json!("okf.describe"));
+            assert_eq!(
+                retained["generated"],
+                json!({"in_use": false}),
+                "{retained}"
+            );
+            let owner = inspect(&o, Freshness::Current, at("4")).await;
+            assert_eq!(owner["generated"]["fields"], json!([]), "{owner}");
+            let person = content(note).await;
+            assert_eq!(person["ok"], json!(true), "{person}");
+            assert_eq!(person["rows"]["generated_by"], Value::Null);
+            assert_eq!(person["generated"], Value::Null, "{person}");
+        }
     }
 }
 
