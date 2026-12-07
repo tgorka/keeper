@@ -7,13 +7,38 @@ use std::fmt::Write as _;
 use keeper_graph::protocol::generated;
 use serde_json::{Map, Value};
 
-/// A scalar as a person reads it: strings bare, `null` as `none`.
+/// A scalar as a person reads it: strings bare, `null` as `none`, and
+/// [`shown`] either way.
 fn text(value: &Value) -> String {
     match value {
         Value::Null => "none".to_owned(),
-        Value::String(s) => s.clone(),
-        other => other.to_string(),
+        Value::String(s) => shown(s),
+        other => shown(&other.to_string()),
     }
+}
+
+/// Text another party wrote (a proposer, a model, a path), made safe for the
+/// reader's terminal (closing review K-M2): every control character (ESC
+/// and so every CSI/OSC sequence, CR, LF, tab…) and every bidirectional
+/// format character is written as its `\u{…}` escape, so the text can
+/// neither move the cursor, erase or forge a line, nor reorder what is shown.
+fn shown(s: &str) -> String {
+    let unsafe_char = |c: char| {
+        c.is_control()
+            || matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+    };
+    if !s.chars().any(unsafe_char) {
+        return s.to_owned();
+    }
+    let mut out = String::with_capacity(s.len() + 8);
+    for c in s.chars() {
+        if unsafe_char(c) {
+            let _ = write!(out, "{}", c.escape_unicode());
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 fn count(value: &Value) -> usize {
@@ -159,7 +184,7 @@ fn rows(answer: &Value) -> String {
     let n = count(&answer["rows"]);
     let mut out = format!("{} {}.", plural(n, "row", "rows"), footer(answer));
     for row in answer["rows"].as_array().map(Vec::as_slice).unwrap_or(&[]) {
-        out.push_str(&format!("\n  {row}"));
+        out.push_str(&format!("\n  {}", shown(&row.to_string())));
     }
     out
 }
@@ -168,7 +193,7 @@ fn inspected(answer: &Value) -> String {
     match &answer["rows"] {
         Value::Null => format!("Not found {}.", footer(answer)),
         found => {
-            let mut out = format!("Found {}:\n  {found}", footer(answer));
+            let mut out = format!("Found {}:\n  {}", footer(answer), shown(&found.to_string()));
             if let Some(gen) = answer["generated"].as_object() {
                 let fields = gen
                     .get("fields")
@@ -183,7 +208,7 @@ fn inspected(answer: &Value) -> String {
                         out.push_str(&text(field));
                     }
                     if let Some(model) = gen.get("model").and_then(Value::as_str) {
-                        let _ = write!(out, " (model {model})");
+                        let _ = write!(out, " (model {})", shown(model));
                     }
                     if let Some(rev) = gen
                         .get("source")
@@ -196,11 +221,15 @@ fn inspected(answer: &Value) -> String {
                         out.push_str(", stale");
                     }
                 } else if let Some(in_use) = gen.get("in_use").and_then(Value::as_bool) {
-                    if in_use {
-                        out.push_str("\n  generated");
-                    } else {
-                        out.push_str("\n  generated, not in use");
-                    }
+                    // The mark is the owner's generated summary now; the origin
+                    // alone (edited by a person since, or named another way) is
+                    // said apart and never as "generated".
+                    let summary = gen.get("summary").and_then(Value::as_bool) == Some(true);
+                    out.push_str(match (summary, in_use) {
+                        (true, _) => "\n  generated",
+                        (false, true) => "\n  model-written, not the approved summary",
+                        (false, false) => "\n  generated, not in use",
+                    });
                 }
             }
             out
@@ -261,7 +290,7 @@ fn proposals(answer: &Value) -> String {
         );
     }
     if let Some(next) = page["next"].as_str() {
-        let _ = write!(out, "\nMore: --after {next}");
+        let _ = write!(out, "\nMore: --after {}", shown(next));
     }
     out
 }
@@ -269,16 +298,14 @@ fn proposals(answer: &Value) -> String {
 fn op_entity(op: &Value) -> String {
     for key in ["id", "node_id", "target_id"] {
         if let Some(id) = op[key].as_str() {
-            return id.to_owned();
+            return shown(id);
         }
     }
     text(&op["id"])
 }
 
 fn update_node_properties(op: &Value) -> Option<&Map<String, Value>> {
-    op.get("set_properties")
-        .and_then(Value::as_object)
-        .or_else(|| op["set"].get("properties").and_then(Value::as_object))
+    op.get("set_properties").and_then(Value::as_object)
 }
 
 fn revisions(answer: &Value) -> String {
@@ -306,10 +333,15 @@ fn revisions(answer: &Value) -> String {
                         for (field, val) in set {
                             match (field.as_str(), val.as_str()) {
                                 ("title" | "description", Some(s)) => {
-                                    let _ = write!(out, "\n      {field}: {s}");
+                                    let _ = write!(out, "\n      {}: {}", shown(field), shown(s));
                                 }
                                 _ => {
-                                    let _ = write!(out, "\n      {field}: {val}");
+                                    let _ = write!(
+                                        out,
+                                        "\n      {}: {}",
+                                        shown(field),
+                                        shown(&val.to_string())
+                                    );
                                 }
                             }
                         }
@@ -337,14 +369,16 @@ fn revisions(answer: &Value) -> String {
                             let rev_text = rev.as_deref().unwrap_or("none");
                             let _ = write!(
                                 out,
-                                "\n      generated by {model} from {path} at revision {rev_text}"
+                                "\n      generated by {} from {} at revision {rev_text}",
+                                shown(model),
+                                shown(path),
                             );
                         }
                     }
                 }
                 "create_content" | "update_content" => {
                     if let Some(inline) = op["body"]["inline_text"].as_str() {
-                        let _ = write!(out, "\n      text: {inline}");
+                        let _ = write!(out, "\n      text: {}", shown(inline));
                     }
                 }
                 _ => {}
@@ -414,7 +448,12 @@ fn walk(answer: &Value) -> String {
 
         let edge = &row["edge"];
         if let Some(edge_type) = edge["type"].as_str().filter(|&t| t != "contains") {
-            let _ = write!(out, " via {edge_type} {}", text(&edge["direction"]));
+            let _ = write!(
+                out,
+                " via {} {}",
+                shown(edge_type),
+                text(&edge["direction"])
+            );
         }
 
         let tags = node["tags"].as_array().map_or(&[][..], Vec::as_slice);
@@ -433,11 +472,11 @@ fn walk(answer: &Value) -> String {
         }
 
         if let Some(withheld) = node["withheld"].as_str() {
-            let _ = write!(out, " — {withheld}");
+            let _ = write!(out, " — {}", shown(withheld));
         } else if node["lifecycle"].as_str() == Some("deleted") {
             out.push_str(" — deleted");
         } else if let (Some(drive), Some(path)) = (node["drive"].as_str(), node["path"].as_str()) {
-            let _ = write!(out, " — {drive}:{path}");
+            let _ = write!(out, " — {}:{}", shown(drive), shown(path));
         } else if node["locator"].is_object() {
             let _ = write!(
                 out,
@@ -472,7 +511,7 @@ fn walk(answer: &Value) -> String {
     }
 
     if let Some(after) = page["after"].as_str() {
-        let _ = write!(out, "\nMore: --after {after}");
+        let _ = write!(out, "\nMore: --after {}", shown(after));
     }
 
     out
@@ -756,13 +795,13 @@ mod tests {
                                 "op": "update_node",
                                 "id": "01N00000000000000000000001",
                                 "set": {
-                                    "description": "Revised description.",
-                                    "properties": {
-                                        "okf:generator": "okf.describe",
-                                        "okf:source_content_id": {
-                                            "entry_id": "01E00000000000000000000002",
-                                            "revision": "9"
-                                        }
+                                    "description": "Revised description."
+                                },
+                                "set_properties": {
+                                    "okf:generator": "okf.describe",
+                                    "okf:source_content_id": {
+                                        "entry_id": "01E00000000000000000000002",
+                                        "revision": "9"
                                     }
                                 }
                             }
@@ -785,6 +824,52 @@ mod tests {
         assert!(rendered.contains(
             "      generated by an unknown model from 01E00000000000000000000002 at revision 9"
         ));
+    }
+
+    /// Closing review K-M2: a proposer's text cannot drive the reviewer's
+    /// terminal. ESC (CSI erase, cursor up, OSC title), CR, an embedded
+    /// newline forging an operation line, and bidi overrides all print as
+    /// escapes, and nothing a proposer wrote starts a line.
+    #[test]
+    fn proposal_text_cannot_drive_the_terminal() {
+        let hostile =
+            "ok\u{1b}[1A\u{1b}[2K\u{1b}]0;title\u{7}\r\n    delete_node 01N9\u{202e}gpj.exe";
+        let answer = json!({
+            "ok": true,
+            "sources": {"01E00000000000000000000001": hostile},
+            "revisions": [{
+                "proposal_id": "p1",
+                "revision": "1",
+                "status": "open",
+                "proposer_actor": hostile,
+                "digest": "abc",
+                "change": {"ops": [
+                    {"op": "create_content", "id": "01C00000000000000000000001",
+                     "owner_node_id": "01N00000000000000000000001",
+                     "body": {"inline_text": hostile}},
+                    {"op": "update_node", "id": "01N00000000000000000000001",
+                     "expected_revision": "1",
+                     "set": {"title": hostile, "description": hostile},
+                     "set_properties": {
+                        "okf:generator": "okf.describe",
+                        "okf:model": hostile,
+                        "okf:source_content_id": {
+                            "entry_id": "01E00000000000000000000001", "revision": "7"
+                        }
+                     }}
+                ]}
+            }]
+        });
+        let rendered = sentence("proposal", &answer);
+        for bad in ['\u{1b}', '\r', '\u{7}', '\u{202e}'] {
+            assert!(!rendered.contains(bad), "{bad:?} reached the terminal");
+        }
+        assert!(!rendered.contains("\n    delete_node"));
+        assert!(rendered.contains("ok\\u{1b}[1A\\u{1b}[2K"));
+        assert!(rendered.contains("\\u{d}\\u{a}    delete_node 01N9\\u{202e}gpj.exe"));
+        // The renderer's own lines stay: one per operation.
+        assert!(rendered.contains("\n    create_content 01C00000000000000000000001\n"));
+        assert!(rendered.contains("\n    update_node 01N00000000000000000000001\n"));
     }
 
     #[test]
@@ -819,22 +904,29 @@ mod tests {
             "projection_version": 1,
             "engine": "sqlite",
             "rows": {"id": "01C1", "owner_node_id": "01N1"},
-            "generated": {"in_use": false}
+            "generated": {"in_use": false, "summary": false}
         });
         assert!(sentence("inspect", &unused).ends_with("\n  generated, not in use"));
 
-        let in_use = json!({
-            "ok": true,
-            "graph_seq": 12,
-            "completeness": "complete",
-            "projection_version": 1,
-            "engine": "sqlite",
-            "rows": {"id": "01C1", "owner_node_id": "01N1"},
-            "generated": {"in_use": true}
-        });
-        let rendered = sentence("inspect", &in_use);
-        assert!(rendered.ends_with("\n  generated"));
-        assert!(!rendered.contains("not in use"));
+        let content = |in_use: bool, summary: bool| {
+            json!({
+                "ok": true,
+                "graph_seq": 12,
+                "completeness": "complete",
+                "projection_version": 1,
+                "engine": "sqlite",
+                "rows": {"id": "01C1", "owner_node_id": "01N1"},
+                "generated": {"in_use": in_use, "summary": summary}
+            })
+        };
+        let current = sentence("inspect", &content(true, true));
+        assert!(current.ends_with("\n  generated"));
+        assert!(!current.contains("not in use"));
+        // K-M1: a summary a person edited since approval is in use and is
+        // model-written, but never labelled "generated".
+        let edited = sentence("inspect", &content(true, false));
+        assert!(edited.ends_with("\n  model-written, not the approved summary"));
+        assert!(!edited.contains("generated"));
     }
 
     #[test]

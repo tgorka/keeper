@@ -2830,7 +2830,7 @@ mod offline {
             assert_eq!(retained["rows"]["generated_by"], json!("okf.describe"));
             assert_eq!(
                 retained["generated"],
-                json!({"in_use": false}),
+                json!({"in_use": false, "summary": false}),
                 "{retained}"
             );
             let owner = inspect(&o, Freshness::Current, at("4")).await;

@@ -1223,15 +1223,15 @@ fn a_describe_change_marks_its_generated_values() {
                 "set": {
                     "description": "Model description",
                     "description_source": C1,
-                    "title": "Model title",
-                    "properties": {
-                        "okf:generator": "okf.describe",
-                        "okf:summary": {
-                            "$ref": {
-                                "entity_type": "content",
-                                "id": C1,
-                                "revision": "1"
-                            }
+                    "title": "Model title"
+                },
+                "set_properties": {
+                    "okf:generator": "okf.describe",
+                    "okf:summary": {
+                        "$ref": {
+                            "entity_type": "content",
+                            "id": C1,
+                            "revision": "1"
                         }
                     }
                 }
@@ -1246,6 +1246,9 @@ fn a_describe_change_marks_its_generated_values() {
             }
         ]
     });
+    // The change as the contract carries it (closing review K-M3): the
+    // provenance in `set_properties`, never under `set`.
+    change::parse(&ch, normalise).expect("a contract-shaped describe change");
     scripted.set_answer(
         &format!("graph.proposal:{P1}"),
         vec![remote_proposal_row(P1, "open", 5000, &ch)],
@@ -1267,7 +1270,7 @@ fn a_describe_change_marks_its_generated_values() {
     assert_eq!(flag(1, "description"), Some(true));
     assert_eq!(flag(1, "description_source"), Some(true));
     assert_eq!(flag(1, "title"), Some(true));
-    assert_eq!(flag(1, "properties"), Some(false));
+    assert_eq!(flag(1, "set_properties"), Some(false));
     assert_eq!(flag(2, "description"), Some(false));
 
     let serialized = serde_json::to_value(&ops[1].values).unwrap();
@@ -1277,5 +1280,5 @@ fn a_describe_change_marks_its_generated_values() {
         .any(|v| v["field"] == "description" && v["generated"] == json!(true)));
     assert!(items
         .iter()
-        .any(|v| v["field"] == "properties" && v["generated"] == json!(false)));
+        .any(|v| v["field"] == "set_properties" && v["generated"] == json!(false)));
 }
