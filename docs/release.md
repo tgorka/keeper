@@ -107,13 +107,16 @@ ssh hesperia "osascript -e 'tell application \"Terminal\" to do script \"cd ~/ke
 ssh hesperia 'tail -f /tmp/keeper-release-0.10.4.log'
 ```
 
-Use a **draft** release while building. Nothing in CI makes one on this path —
-the app job fails before its upload, and the agentd job that used to make one
-left with keeper-agentd (104.1) — so create it for the tag first
-(`gh release create v0.10.4 --draft --verify-tag`); the Mac script uploads into
-it and fails when there is none. A release published
-before its `latest.json` is attached can temporarily break the updater endpoint.
-The script names the repository explicitly because the synced copy has no `.git`.
+Use a **draft** release while building. Nothing in CI makes one — the app job
+fails before its upload (D-1), and the agentd job that used to make one left
+with keeper-agentd (104.1) — so create it by hand right after pushing the tag
+(`gh release create v0.10.4 --draft --verify-tag`; `--verify-tag` needs the
+tag on the remote, so the push comes first). The tag build's Linux-side jobs
+wait for that draft and attach `keeper-cli` and `keeper-syncd` to it; the Mac
+script uploads the app into it later and fails when there is none. A release
+published before its `latest.json` is attached can temporarily break the
+updater endpoint. The script names the repository explicitly because the
+synced copy has no `.git`.
 For the historical key rotation and manually reinstalled copies, see the
 v0.6.5 release history. CI could produce updater artifacts itself if it had
 the Apple signing and notarization material.
@@ -207,11 +210,19 @@ build; a value that is not a sha is ignored with a warning rather than believed.
    `src-tauri/Cargo.lock` with `cargo update -w --offline`. Merge the version
    bump through its own PR and wait for its CI. Do not tag a tree whose manifest
    still names the preceding version.
-3. Push an annotated `v0.10.4` tag at the merged bump commit. The tag starts
-   `Release`: the macOS CI job fails its missing-notarization-material gate
-   (D-1); create the **draft** for the tag by hand (above).
-   The `keeper-syncd` jobs depend on the failed macOS CI job and do not attach
-   in this release path; do not claim they shipped with v0.10.4.
+3. Push an annotated `v0.10.4` tag at the merged bump commit, then create the
+   **draft** for it at once: `gh release create v0.10.4 --draft --verify-tag`.
+   The tag starts `Release`. Its macOS CI job fails its
+   missing-notarization-material gate (D-1); that no longer matters to the
+   rest. The `keeper-cli (x86_64-unknown-linux-gnu)` and `keeper-syncd`
+   (`x86_64-unknown-linux-gnu`, `aarch64-apple-darwin`) jobs run independently
+   of it: each builds, packages with a `.sha256`, passes the
+   privileged-credential scan, then waits up to 20 minutes for the tag's draft
+   (`scripts/attach-release-companion.sh`) and attaches to it. They never
+   create a release and refuse one that is not a draft — so do not publish
+   before they finish. If the draft came too late, re-run the failed jobs.
+   Check they attached (`gh release view v0.10.4 --json assets`) before
+   claiming the assets shipped.
 4. Sync the same tree to hesperia (as above), build and upload the app through
    `release-macos.sh v0.10.4` in its GUI session, and check the actual app,
    updater archive, signature and dmg. Record the manual
@@ -298,7 +309,7 @@ build was inert.
 | CI `frontend`: provisioning and environment safety | `node --test scripts/posthog/*.test.mjs`, no credentials or live service; fixtures are not live API evidence |
 | CI `build`: synthetic management-env canary | `POSTHOG_PERSONAL_API_KEY=KEEPER_PRIVILEGED_KEY_MUST_NOT_SHIP_71` is supplied only as a noncredential to the real app build; scanner requires absence from `dist`, the release `keeper` executable and staged `keeper-rec` |
 | Release app pre-upload gate | `scripts/posthog/release-build.mjs` is tauri-action's build runner. It runs Tauri, requires real executable `Contents/MacOS/keeper` and `keeper-rec`, scans `dist` and all regular files in the actual uncompressed `.app`, and returns failure before tauri-action can upload assets |
-| Release companion gate | Both Linux and macOS syncd jobs require app-job success, scan `src-tauri/keeper-syncd-$TARGET` after packaging, then attach it and its checksum to the existing draft; no fallback release creation |
+| Release companion gate | The Linux and macOS syncd jobs and the Linux keeper-cli job run independently of the app job; each scans its packaged executable (`src-tauri/keeper-syncd-$TARGET`, `src-tauri/keeper-cli-x86_64-unknown-linux-gnu`) after packaging, then waits for the tag's hand-created draft and attaches it and its checksum (`scripts/attach-release-companion.sh`); no fallback release creation, and a non-draft release is refused |
 | `posthog.yml` manual operations | Secret-free preflight verifies required `tgorka` reviewer and a single `main` branch policy before the protected personal-key job can start. Main-only trusted checkout and reviewed manifest hash required for apply/smoke. Not a PR status check; never runs with PR code |
 | Egress release note | Diff `docs/egress.md` against the preceding tag and review all changed destinations/consent boundaries |
 
@@ -324,8 +335,9 @@ Before publishing:
 - [ ] App dmg, updater archive, signature, and `latest.json` are uploaded and
   verified from their **downloaded, unpacked** contents. The local build is
   identity-signed but not notarized; record that distinction explicitly.
-- [ ] `keeper-syncd` is **not** included when the CI macOS job fails; state
-  this in the release notes, rather than checking off absent daemon assets.
+- [ ] The `keeper-cli` and `keeper-syncd` jobs of the tag's run attached
+  their assets and `.sha256` sidecars to the draft; a job that did not is
+  re-run, or its absence is stated in the release notes, rather than checked off.
 - [ ] Review the egress diff and confirm fresh-install default-off, separate
   category behavior, revocation and synthetic-only replay using real requests
   on each platform/surface claimed for this release.
