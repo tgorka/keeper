@@ -200,31 +200,22 @@ fn search_p95_under_200ms_at_120k_events() {
     }
 
     // The gate is NFR-2 as written: the p95 over every invocation of the
-    // standard query set (each shape SWEEPS times), against a budget adjusted
-    // for this machine. Nothing is dropped from the p95. Surviving a shared
-    // runner rests on a yardstick measured alongside the queries and on
-    // repeating the round:
+    // standard query set (each shape SWEEPS times), against 200 ms scaled only
+    // by how much slower this machine is than the reference. Nothing is dropped
+    // from the p95 and nothing is added to the budget.
     //
     // 1. A yardstick window (SCAN_WINDOW scans back to back, ~55 ms) runs after
-    //    every query's pair of shapes, interleaved with the searches, so it is
-    //    exposed to the same load at the same moments. It answers two
-    //    different questions, and each goes where it belongs:
-    //    - Speed: the windows' MEDIAN against the reference's median scales
-    //      the budget. A slower box runs everything proportionally slower; a
-    //      median ignores bursts, so bursts earn no multiplied slack.
-    //    - Stalls: a runner that is frozen or preempted adds wall time to
-    //      whatever is running, regardless of what it is. The windows' p95
-    //      minus their median is the time this machine added to its slowest
-    //      5% of work during the round, measured on code the gate is not
-    //      guarding, and it is added to the budget. A tail keeper causes lands
-    //      in the queries only, never in the windows, so it is not excused.
-    //    CI failed a clean commit at p95 257 ms (max 585 ms) while a
-    //    yardstick timed afterwards read a quiet 37 ms: that is what the
-    //    interleaving and the stall term are for.
+    //    every query's pair of shapes, interleaved with the searches. The
+    //    windows' MEDIAN against the reference's median scales the budget,
+    //    floored at 1: a slower box earns proportional slack, a box at or
+    //    above reference speed is held to the flat 200 ms. A median ignores
+    //    bursts, so bursts earn no slack. The windows' p95 is printed as a
+    //    diagnostic of how noisy the round was; it never enters the budget.
     // 2. A whole round is repeated, up to ROUNDS times, and the gate passes on
-    //    the first round whose p95 is under its own budget. A burst that lands
-    //    on the queries and happens to spare the windows does not repeat in
-    //    every round; a tail keeper causes does, so it fails all of them.
+    //    the first round whose p95 is under its own budget. This is bounded
+    //    tolerance of runner noise, not a way to tell runner noise from a
+    //    product tail: an intermittent regression can still pass a round, and
+    //    a runner that stalls in every round still fails the gate.
     const ROUNDS: usize = 3;
     const SWEEPS: usize = 10;
     const SCAN_WINDOW: u32 = 2;
@@ -244,16 +235,16 @@ fn search_p95_under_200ms_at_120k_events() {
         let (p95, p95_at) = samples[p95_index(samples.len())];
         let max = samples.last().expect("samples non-empty").0;
         let window_median = windows[windows.len() / 2];
-        let stall = windows[p95_index(windows.len())] - window_median;
+        let window_p95 = windows[p95_index(windows.len())];
         let scan = window_median / SCAN_WINDOW;
         // Floored at 1: hardware faster than the reference earns no slack, it
         // just meets the budget the number was written for.
         let scale = (scan.as_secs_f64() / REFERENCE_SCAN.as_secs_f64()).max(1.0);
-        let allowed = BUDGET.mul_f64(scale) + stall;
+        let allowed = BUDGET.mul_f64(scale);
         let verdict = format!(
             "round {round}: search p95 {p95:?} ({:?}, honor={}; max {max:?}, n={}); scan median \
-             {scan:?} vs reference {REFERENCE_SCAN:?} => {scale:.2}x, stall {stall:?}, budget \
-             {BUDGET:?} -> {allowed:?}",
+             {scan:?} vs reference {REFERENCE_SCAN:?} => {scale:.2}x (window median \
+             {window_median:?}, p95 {window_p95:?}), budget {BUDGET:?} -> {allowed:?}",
             queries[p95_at / 2].query,
             p95_at % 2 == 1,
             samples.len()

@@ -23,14 +23,14 @@ For the release-time manual measurements CI cannot run unattended, see
   the same corpus — same SQLite, same pages, none of the code under test) and
   scales its budget by how much slower this box is than the reference. The
   yardstick runs as a short window of two scans after every query of the set,
-  interleaved with the searches: the windows' median against the reference
-  sets the speed scale, and their p95 minus their median — the time a stalling
-  or shared runner added to its slowest 5% of work, on code the gate does not
-  guard — is added to the budget. The search p95 itself still counts every
-  invocation; a round that misses its budget is repeated, up to three rounds,
-  and the gate passes on the first that meets it — a tail keeper causes recurs
-  in every round and never shows in the yardstick, a runner's burst does not
-  recur. Every other gate stays absolute.
+  interleaved with the searches, and only the windows' median against the
+  reference sets the speed scale (floored at 1); nothing else is added to the
+  budget. The search p95 itself counts every invocation. A round that misses
+  its budget is repeated, up to three complete rounds, and the gate passes on
+  the first that meets it. The retries are bounded tolerance of runner noise,
+  not a separation of runner noise from product regressions: an intermittent
+  regression can pass a round, and a runner that is noisy in every round fails
+  the gate. Every other gate stays absolute.
 - **NFR-2 reference: an M1 MacBook Pro** (macOS 26.5, `cargo nextest`, dev
   profile — the same unoptimised build CI runs), where the yardstick's median is
   **32 ms** and search p95 lands at 123–126 ms against the flat 200 ms. That
@@ -49,7 +49,7 @@ For the release-time manual measurements CI cannot run unattended, see
 | # | Dimension (PRD) | Threshold | Enforcement point |
 | --- | --- | --- | --- |
 | NFR-1 | Cold start to interactive inbox | < 2 s (full) | **CI slice:** `src-tauri/crates/keeper-core/tests/cold_start_perf.rs::local_init_under_budget_at_100k_events` guards the deterministic offline **subset** (archive open + boot registry reads on a seeded ≥100k-event archive) under `LOCAL_INIT_BUDGET`. **Full figure:** release checklist (needs the webview + lazy per-account SDK activation). |
-| NFR-2 | Offline FTS first results | < 200 ms p95 at 100k+ events | **CI:** `src-tauri/crates/keeper-core/tests/archive_search_perf.rs::search_p95_under_200ms_at_120k_events` (120k-event corpus, over the 100k+ threshold). Budget is machine-adjusted per round: `allowed = 200 ms x max(1, scan median / REFERENCE_SCAN) + (window p95 - window median)`; passes on the first of up to 3 rounds whose search p95 is under it — see "Reference hardware" above. |
+| NFR-2 | Offline FTS first results | < 200 ms p95 at 100k+ events | **CI:** `src-tauri/crates/keeper-core/tests/archive_search_perf.rs::search_p95_under_200ms_at_120k_events` (120k-event corpus, over the 100k+ threshold). Budget is machine-adjusted per round: `allowed = 200 ms x max(1, scan median / REFERENCE_SCAN)`, a flat 200 ms at or above reference speed; passes on the first of up to 3 complete rounds whose search p95 (every invocation) is under it — see "Reference hardware" above. |
 | FR-48 | Command palette latency | ≤ 100 ms at 10k chats | **CI:** `src-tauri/crates/keeper-core/src/palette.rs::latency_under_100ms_at_10k_entries` (10k-entry index). |
 | NFR-3 | Idle memory | ~500 MB with 5 accounts, ~300 MB with 1 account | **Release checklist — measure & flag.** See the assumption note below; these budgets are **not** hard CI gates. |
 | NFR-8 | Crash safety (zero lost persisted events on kill) | Zero previously-committed rows lost; `PRAGMA integrity_check` = `ok` | **CI:** `src-tauri/crates/keeper-core/tests/crash_safety.rs` (real SIGKILL of a writing child for archive ingest, outbox insert, and settings write). |
