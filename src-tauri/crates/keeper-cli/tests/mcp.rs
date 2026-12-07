@@ -53,8 +53,11 @@ struct Transcript(Arc<Mutex<Lines>>);
 
 impl Transcript {
     fn record(&self, out: bool, bytes: &[u8]) {
-        let mut guard = self.0.lock().unwrap();
-        let (lines, sent, received) = &mut *guard;
+        Self::push(&mut self.0.lock().unwrap(), out, bytes);
+    }
+
+    fn push(guard: &mut Lines, out: bool, bytes: &[u8]) {
+        let (lines, sent, received) = guard;
         let (buf, dir) = if out { (sent, '>') } else { (received, '<') };
         buf.extend_from_slice(bytes);
         while let Some(end) = buf.iter().position(|b| *b == b'\n') {
@@ -161,14 +164,18 @@ struct TapWrite<W> {
 }
 
 impl<W: AsyncWrite + Unpin> AsyncWrite for TapWrite<W> {
+    /// The lines written are recorded under the lock the write ran under,
+    /// so an answer read back can never be recorded before its request.
     fn poll_write(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
+        let log = self.log.clone();
+        let mut guard = log.0.lock().unwrap();
         let poll = Pin::new(&mut self.inner).poll_write(cx, buf);
         if let Poll::Ready(Ok(n)) = poll {
-            self.log.record(true, &buf[..n]);
+            Transcript::push(&mut guard, true, &buf[..n]);
         }
         poll
     }
