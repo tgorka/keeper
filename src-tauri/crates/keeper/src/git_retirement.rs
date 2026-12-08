@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
 use keeper_core::git_retirement::{GitRetirementNoticeVm, RetiredDriveVm};
+use keeper_core::org_account::manifest;
 use keeper_core::vm::{IpcError, IpcErrorCode};
 use keeper_settings::{retire, Settings};
 
@@ -39,9 +40,18 @@ fn now_ms() -> i64 {
 }
 
 /// Reconcile git-sync retirement on launch and populate or clear the pending
-/// notice for Settings › Sync.
-pub(crate) fn launch(data_dir: &Path, settings: &Settings, domain: &str, device_id: &str) {
-    let own = match retire::own_git_drives(data_dir) {
+/// notice for Settings › Sync. `replaced` is the repositories cut-over
+/// domains took over (`account_move::replaced`, what the offer readers
+/// filter by): those drives are the domains' now and are not retired.
+pub(crate) fn launch(
+    data_dir: &Path,
+    settings: &Settings,
+    domain: &str,
+    device_id: &str,
+    replaced: &[String],
+) {
+    let is_replaced = manifest::replaced_by(replaced);
+    let own = match retire::own_git_drives(data_dir, &is_replaced) {
         Ok(drives) => drives,
         Err(error) => {
             tracing::warn!(%error, "git retirement: could not read local git drives");
@@ -56,7 +66,7 @@ pub(crate) fn launch(data_dir: &Path, settings: &Settings, domain: &str, device_
         }
     };
     let now = now_ms();
-    match retire::on_launch(settings, device_id, &devices, &own, now) {
+    match retire::on_launch(settings, device_id, &devices, &own, &is_replaced, now) {
         Ok(None) => {
             *lock_pending() = None;
         }

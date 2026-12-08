@@ -117,14 +117,19 @@ fn has_table(conn: &Connection, table: &str) -> Result<bool, rusqlite::Error> {
 /// Read this device's own git drives from `data_dir/sync.db` without writing.
 ///
 /// Missing `sync.db` or `profiles` table yields an empty list. Rows with
-/// unreadable JSON or an empty `remoteUrl` are skipped. The result is sorted
-/// and deduplicated by `(name, remote_host)`.
+/// unreadable JSON, an empty `remoteUrl`, or a remote `is_replaced` says a
+/// domain the person opens took over (120.2's cut-over: that drive is the
+/// domain's now, not a git drive git sync's end retires) are skipped. The
+/// result is sorted and deduplicated by `(name, remote_host)`.
 ///
 /// # Errors
 ///
 /// Returns [`SettingsError::Table`] if an existing `sync.db` cannot be opened
 /// or queried.
-pub fn own_git_drives(data_dir: &Path) -> Result<Vec<OwnDrive>, SettingsError> {
+pub fn own_git_drives(
+    data_dir: &Path,
+    is_replaced: &dyn Fn(&str) -> bool,
+) -> Result<Vec<OwnDrive>, SettingsError> {
     let db_path = data_dir.join(SYNC_DB_FILE);
     if !db_path.exists() {
         return Ok(Vec::new());
@@ -150,7 +155,7 @@ pub fn own_git_drives(data_dir: &Path) -> Result<Vec<OwnDrive>, SettingsError> {
         let Ok(profile) = serde_json::from_str::<ProfileRow>(&raw) else {
             continue;
         };
-        if profile.remote_url.trim().is_empty() {
+        if profile.remote_url.trim().is_empty() || is_replaced(&profile.remote_url) {
             continue;
         }
         seen.insert((profile.name, remote_host(&profile.remote_url)));
@@ -209,7 +214,10 @@ pub fn device_records(settings: &Settings) -> Result<BTreeSet<String>, SettingsE
 /// reinstall adopts its record, so the notice never returns), else the
 /// notice's entries, which may be empty when the person had no git drive.
 /// Writes the person-level retirement record before deleting any remaining
-/// `*/offer:drive:<reference>` records.
+/// `*/offer:drive:<reference>` records. An offer whose remote `is_replaced`
+/// (a cut-over domain took it over, 120.2) is neither listed nor deleted:
+/// readers already hide it, and it is offered again if the domain goes back
+/// to `shadow`. `own` is [`own_git_drives`] under the same `is_replaced`.
 ///
 /// # Errors
 ///
@@ -219,6 +227,7 @@ pub fn on_launch(
     device: &str,
     device_records: &BTreeSet<String>,
     own: &[OwnDrive],
+    is_replaced: &dyn Fn(&str) -> bool,
     now_ms: i64,
 ) -> Result<Option<Vec<NoticeEntry>>, SettingsError> {
     let records = settings.records()?;
@@ -275,6 +284,9 @@ pub fn on_launch(
         };
         let payload = serde_json::from_str::<DriveOfferPayload>(&raw)
             .map_err(|err| SettingsError::Malformed(format!("{}: {err}", record.key)))?;
+        if is_replaced(&payload.remote_url) {
+            continue;
+        }
         let devices = roles_by_ref.get(&reference).cloned().unwrap_or_default();
         offers.push(DriveOffer {
             reference,

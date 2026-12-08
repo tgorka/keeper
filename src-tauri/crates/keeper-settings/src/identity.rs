@@ -9,6 +9,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write as _};
 use std::path::Path;
 use std::thread;
+use std::time::Duration;
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 
@@ -92,13 +93,16 @@ pub fn device_id(data_dir: &Path) -> Result<String, SettingsError> {
             Ok(id)
         }
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-            for _ in 0..8 {
+            // Another launch or keeper-sync's first `device` row (which
+            // claims this file the same way) created it and is writing its
+            // id: adopt that one rather than mint a second.
+            for _ in 0..50 {
                 let text = fs::read_to_string(&path).map_err(io_err)?;
                 let trimmed = text.trim();
                 if !trimmed.is_empty() {
                     return Ok(trimmed.to_owned());
                 }
-                thread::yield_now();
+                thread::sleep(Duration::from_millis(1));
             }
             let mut file = OpenOptions::new()
                 .write(true)

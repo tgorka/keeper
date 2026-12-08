@@ -1934,17 +1934,20 @@ pub fn device_identity(conn: &Connection, default_label: &str) -> Result<DeviceI
     if let Some(found) = existing {
         return Ok(found);
     }
-    // keeper-settings' identity file may be written first on a fresh install;
-    // adopting it keeps one id per device until keeper-sync leaves.
-    let adopted = conn
+    // keeper-settings' identity file is the one id per device until
+    // keeper-sync leaves: adopt it, or claim it with the id minted here. Both
+    // sides create the file exclusively, so a first launch whose settings side
+    // reads this table before this row exists still ends on one id (121.4).
+    let fresh = ulid::Ulid::new().to_string();
+    let dir = conn
         .path()
         .filter(|path| !path.is_empty())
-        .and_then(|path| Path::new(path).parent())
-        .and_then(|dir| std::fs::read_to_string(dir.join("settings-device-id")).ok())
-        .map(|text| text.trim().to_owned())
-        .filter(|id| !id.is_empty());
+        .and_then(|path| Path::new(path).parent());
     let minted = DeviceIdentity {
-        id: adopted.unwrap_or_else(|| ulid::Ulid::new().to_string()),
+        id: match dir {
+            Some(dir) => claim_settings_identity(dir, fresh),
+            None => fresh,
+        },
         label: default_label.to_owned(),
     };
     conn.execute(
@@ -1952,6 +1955,56 @@ pub fn device_identity(conn: &Connection, default_label: &str) -> Result<DeviceI
         (&minted.id, &minted.label),
     )?;
     Ok(minted)
+}
+
+/// keeper-settings' device identity file, beside `sync.db`.
+const SETTINGS_IDENTITY_FILE: &str = "settings-device-id";
+
+/// The id `dir`'s identity file names, creating the file with `fresh` when
+/// there is none. Created exclusively: when the settings side created it
+/// first, its id is waited for and adopted. Any I/O failure keeps `fresh`,
+/// as before the file existed.
+fn claim_settings_identity(dir: &Path, fresh: String) -> String {
+    use std::io::Write as _;
+    let path = dir.join(SETTINGS_IDENTITY_FILE);
+    let read = || {
+        std::fs::read_to_string(&path)
+            .ok()
+            .map(|text| text.trim().to_owned())
+            .filter(|id| !id.is_empty())
+    };
+    if let Some(id) = read() {
+        return id;
+    }
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+    {
+        Ok(mut file) => {
+            if let Err(err) = file
+                .write_all(fresh.as_bytes())
+                .and_then(|()| file.sync_all())
+            {
+                tracing::warn!(error = %err, "the device id was not written to the identity file");
+            }
+            fresh
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            // The settings side created it and is writing its id.
+            for _ in 0..50 {
+                if let Some(id) = read() {
+                    return id;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            fresh
+        }
+        Err(err) => {
+            tracing::warn!(error = %err, "the identity file could not be created");
+            fresh
+        }
+    }
 }
 
 /// Rename this device, returning the label as stored.
@@ -6213,6 +6266,18 @@ mod tests {
         let found = device_identity(&c, "host-a").expect("adopt");
         assert_eq!(found.id, expected);
         assert_eq!(found.label, "host-a");
+    }
+
+    #[test]
+    fn device_identity_claims_the_settings_identity_file_when_it_mints() {
+        // A first launch where keeper-settings read this table before the
+        // row existed then finds the file, not a second minted id (121.4).
+        let dir = tempfile::tempdir().expect("dir");
+        let c = open(dir.path()).expect("open");
+        let minted = device_identity(&c, "host-a").expect("mint");
+        let file = std::fs::read_to_string(dir.path().join("settings-device-id"))
+            .expect("the mint wrote the identity file");
+        assert_eq!(file.trim(), minted.id);
     }
 
     #[test]

@@ -65,6 +65,29 @@ fn hash_file(path: &Path) -> String {
     hex::encode(Sha256::digest(&bytes))
 }
 
+/// The cut-over domain's repository in these tests: `tgdrive` replaced it
+/// (120.2), so its drive is the domain's and not git sync's.
+const TGDRIVE_REMOTE: &str = "https://git.example.org/ana/tgdrive";
+
+fn replaced(url: &str) -> bool {
+    url.trim_end_matches(".git") == TGDRIVE_REMOTE
+}
+
+/// A `sync.db` with a `profiles` row per `(name, remoteUrl)`.
+fn sync_db_with_profiles(dir: &Path, profiles: &[(&str, &str)]) {
+    let conn = Connection::open(dir.join("sync.db")).expect("open sync.db");
+    conn.execute_batch("CREATE TABLE profiles (id TEXT PRIMARY KEY, json TEXT NOT NULL);")
+        .expect("create profiles");
+    for (index, (name, remote)) in profiles.iter().enumerate() {
+        let json = serde_json::json!({ "name": name, "remoteUrl": remote }).to_string();
+        conn.execute(
+            "INSERT INTO profiles (id, json) VALUES (?1, ?2)",
+            [format!("p{index}"), json],
+        )
+        .expect("insert profile");
+    }
+}
+
 #[test]
 fn retirement_notice_propagates_across_offline_device_and_clears_after_all_ack() {
     let hub = Hub::checking_settings();
@@ -76,11 +99,33 @@ fn retirement_notice_propagates_across_offline_device_and_clears_after_all_ack()
 
     let ref_r = "r-notes-ref";
     let ref_s = "s-notes-ref";
+    let ref_t = "tgdrive-ref";
     let offer_r_key = format!("offer:drive:{ref_r}");
     let offer_s_key = format!("offer:drive:{ref_s}");
+    let offer_t_key = format!("offer:drive:{ref_t}");
     let roles_r_key = format!("roles:drive:{ref_r}");
     let roles_s_key = format!("roles:drive:{ref_s}");
+    let roles_t_key = format!("roles:drive:{ref_t}");
 
+    // tgdrive's offer outlives the cut-over: readers only hide it (120.2).
+    settings_h
+        .write(
+            &Device::Person,
+            &offer_t_key,
+            Some(&format!(
+                r#"{{"name":"tgdrive","remote_url":"{TGDRIVE_REMOTE}.git"}}"#
+            )),
+            1_100,
+        )
+        .expect("seed offer tgdrive");
+    settings_h
+        .write(
+            &Device::Device(dev_h.clone()),
+            &roles_t_key,
+            Some(r#"{"notes":"notes"}"#),
+            1_100,
+        )
+        .expect("seed roles tgdrive");
     settings_h
         .write(
             &Device::Person,
@@ -122,11 +167,24 @@ fn retirement_notice_propagates_across_offline_device_and_clears_after_all_ack()
     let devs_h = retire::device_records(&settings_h).expect("device records on H");
     assert_eq!(devs_h, BTreeSet::from([dev_h.clone(), dev_m.clone()]));
 
-    let own_h = vec![OwnDrive {
-        name: "r-notes".to_owned(),
-        remote_host: "git.example.org".to_owned(),
-    }];
-    let notice_h = retire::on_launch(&settings_h, &dev_h, &devs_h, &own_h, 2_000)
+    // H's sync.db still holds tgdrive's profile beside r-notes.
+    let data_h = tempfile::tempdir().expect("tempdir H");
+    sync_db_with_profiles(
+        data_h.path(),
+        &[
+            ("r-notes", "https://git.example.org/ana/r-notes.git"),
+            ("tgdrive", &format!("{TGDRIVE_REMOTE}.git")),
+        ],
+    );
+    let own_h = retire::own_git_drives(data_h.path(), &replaced).expect("own drives H");
+    assert_eq!(
+        own_h,
+        vec![OwnDrive {
+            name: "r-notes".to_owned(),
+            remote_host: "git.example.org".to_owned(),
+        }]
+    );
+    let notice_h = retire::on_launch(&settings_h, &dev_h, &devs_h, &own_h, &replaced, 2_000)
         .expect("on_launch H")
         .expect("H has not acknowledged");
     assert_eq!(
@@ -148,6 +206,10 @@ fn retirement_notice_propagates_across_offline_device_and_clears_after_all_ack()
     rep_h.sync_now();
     assert!(server_value(&hub, &format!("*/{offer_r_key}")).is_none());
     assert!(server_value(&hub, &format!("*/{offer_s_key}")).is_none());
+    assert!(
+        server_value(&hub, &format!("*/{offer_t_key}")).is_some(),
+        "the cut-over drive's offer is the domain's to keep"
+    );
 
     let retired_json = server_value(&hub, &format!("*/{RETIRED_KEY}")).expect("retired record");
     let retired: RetirementRecord = serde_json::from_str(&retired_json).expect("parse retired");
@@ -167,7 +229,7 @@ fn retirement_notice_propagates_across_offline_device_and_clears_after_all_ack()
         name: "s-notes".to_owned(),
         remote_host: "forge.example.net".to_owned(),
     }];
-    let notice_m = retire::on_launch(&settings_m, &dev_m, &devs_m, &own_m, 3_000)
+    let notice_m = retire::on_launch(&settings_m, &dev_m, &devs_m, &own_m, &replaced, 3_000)
         .expect("on_launch M")
         .expect("M has not acknowledged");
     assert_eq!(
@@ -201,12 +263,12 @@ fn retirement_notice_propagates_across_offline_device_and_clears_after_all_ack()
     // Subsequent launches on either device find their acknowledgement.
     rep_h.sync_now();
     assert!(
-        retire::on_launch(&settings_h, &dev_h, &devs_h, &own_h, 6_000)
+        retire::on_launch(&settings_h, &dev_h, &devs_h, &own_h, &replaced, 6_000)
             .expect("second launch H")
             .is_none()
     );
     assert!(
-        retire::on_launch(&settings_m, &dev_m, &devs_m, &own_m, 6_000)
+        retire::on_launch(&settings_m, &dev_m, &devs_m, &own_m, &replaced, 6_000)
             .expect("second launch M")
             .is_none()
     );
@@ -271,7 +333,7 @@ fn forget_own_drives_clears_sync_tables_without_touching_repos_or_device_row() {
     .expect("insert profiles");
     drop(conn);
 
-    let own = retire::own_git_drives(dir.path()).expect("read own drives");
+    let own = retire::own_git_drives(dir.path(), &|_: &str| false).expect("read own drives");
     assert_eq!(
         own,
         vec![

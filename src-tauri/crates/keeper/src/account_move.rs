@@ -667,7 +667,13 @@ pub(crate) fn step(
     }
 
     if crate::git_retirement::GIT_SYNC_RETIRED {
-        crate::git_retirement::launch(data_dir, settings, &linked.domain, &linked.device_id);
+        crate::git_retirement::launch(
+            data_dir,
+            settings,
+            &linked.domain,
+            &linked.device_id,
+            &replaced(&hq),
+        );
     }
 
     Some(MovedFacts {

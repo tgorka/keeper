@@ -609,15 +609,23 @@ pub fn from_offer_values<T: for<'de> Deserialize<'de>>(values: &[(String, String
         .collect()
 }
 
-/// 120.2's rule, run on the records: a drive whose repository a domain the
-/// person opens says it replaced (`replaced_repository`, with that domain's
-/// files writes `open`) is offered no more. `replaced` holds those
-/// repositories; every other drive stays offered.
-pub fn not_replaced(drives: Vec<DriveRecord>, replaced: &[String]) -> Vec<DriveRecord> {
+/// 120.2's rule as a test on one remote: whether a domain the person opens
+/// says it replaced that repository (`replaced_repository`, with that
+/// domain's files writes `open`). `replaced` holds those repositories. The
+/// one matcher every reader of drive records uses, the git-sync retirement
+/// (121.4) included.
+pub fn replaced_by(replaced: &[String]) -> impl Fn(&str) -> bool {
     let replaced: BTreeSet<String> = replaced.iter().map(|url| normalize_remote(url)).collect();
+    move |remote_url| replaced.contains(&normalize_remote(remote_url))
+}
+
+/// 120.2's rule, run on the records: a drive [`replaced_by`] a domain the
+/// person opens is offered no more; every other drive stays offered.
+pub fn not_replaced(drives: Vec<DriveRecord>, replaced: &[String]) -> Vec<DriveRecord> {
+    let is_replaced = replaced_by(replaced);
     drives
         .into_iter()
-        .filter(|drive| !replaced.contains(&normalize_remote(&drive.remote_url)))
+        .filter(|drive| !is_replaced(&drive.remote_url))
         .collect()
 }
 
