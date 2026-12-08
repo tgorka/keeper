@@ -854,9 +854,9 @@ async fn a_create_racing_another_for_its_name_replaces_nothing() {
     f.host.set_writes(WriteMode::Apply);
     // The competing writer lands on the very name this create chose, after
     // the choice and before the install.
-    *support::BEFORE_INSTALL.lock().unwrap() = Some(Box::new(|root, rel| {
+    let _hook = support::before_install(&f.main, |root, rel| {
         std::fs::write(root.join(rel), "THE OTHER WRITER").unwrap();
-    }));
+    });
 
     let err = call(
         &f.dispatcher,
@@ -880,9 +880,9 @@ async fn a_rename_racing_another_for_its_name_replaces_nothing() {
     let f = setup().await;
     write_file(&f.main, "first.md", "title: First\n\nfirst body\n");
     f.host.set_writes(WriteMode::Apply);
-    *support::BEFORE_INSTALL.lock().unwrap() = Some(Box::new(|root, rel| {
+    let _hook = support::before_install(&f.main, |root, rel| {
         std::fs::write(root.join(rel), "THE OTHER WRITER").unwrap();
-    }));
+    });
 
     let err = call(
         &f.dispatcher,
