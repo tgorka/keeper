@@ -5,6 +5,7 @@ use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
 
 pub mod conflict;
+pub mod identity;
 pub mod names;
 mod stamp;
 mod write;

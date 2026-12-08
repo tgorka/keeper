@@ -1935,9 +1935,10 @@ pub fn device_identity(conn: &Connection, default_label: &str) -> Result<DeviceI
         return Ok(found);
     }
     // keeper-settings' identity file is the one id per device until
-    // keeper-sync leaves: adopt it, or claim it with the id minted here. Both
-    // sides create the file exclusively, so a first launch whose settings side
-    // reads this table before this row exists still ends on one id (121.4).
+    // keeper-sync leaves: adopt it, or claim it with the id minted here.
+    // Both sides claim it through `keeper_paths::identity`, so a first launch
+    // whose settings side reads this table before this row exists still ends
+    // on one id (121.4).
     let fresh = ulid::Ulid::new().to_string();
     let dir = conn
         .path()
@@ -1957,51 +1958,14 @@ pub fn device_identity(conn: &Connection, default_label: &str) -> Result<DeviceI
     Ok(minted)
 }
 
-/// keeper-settings' device identity file, beside `sync.db`.
-const SETTINGS_IDENTITY_FILE: &str = "settings-device-id";
-
-/// The id `dir`'s identity file names, creating the file with `fresh` when
-/// there is none. Created exclusively: when the settings side created it
-/// first, its id is waited for and adopted. Any I/O failure keeps `fresh`,
-/// as before the file existed.
+/// The id `dir`'s identity file names, claiming it with `fresh` when there
+/// is none ([`keeper_paths::identity::claim_device_id`]). Any I/O failure
+/// keeps `fresh`, as before the file existed.
 fn claim_settings_identity(dir: &Path, fresh: String) -> String {
-    use std::io::Write as _;
-    let path = dir.join(SETTINGS_IDENTITY_FILE);
-    let read = || {
-        std::fs::read_to_string(&path)
-            .ok()
-            .map(|text| text.trim().to_owned())
-            .filter(|id| !id.is_empty())
-    };
-    if let Some(id) = read() {
-        return id;
-    }
-    match std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&path)
-    {
-        Ok(mut file) => {
-            if let Err(err) = file
-                .write_all(fresh.as_bytes())
-                .and_then(|()| file.sync_all())
-            {
-                tracing::warn!(error = %err, "the device id was not written to the identity file");
-            }
-            fresh
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-            // The settings side created it and is writing its id.
-            for _ in 0..50 {
-                if let Some(id) = read() {
-                    return id;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(1));
-            }
-            fresh
-        }
+    match keeper_paths::identity::claim_device_id(dir, &fresh) {
+        Ok(id) => id,
         Err(err) => {
-            tracing::warn!(error = %err, "the identity file could not be created");
+            tracing::warn!(error = %err, "the device id was not claimed in the identity file");
             fresh
         }
     }

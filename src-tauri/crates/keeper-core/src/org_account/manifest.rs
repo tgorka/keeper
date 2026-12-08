@@ -487,15 +487,16 @@ pub fn offers(
     }
 }
 
-/// `offers` less every drive whose repository a domain this device opens
-/// replaced and whose record is `open` (120.2-AC11; `replaced` is
-/// [`crate::hq::databases::Authorization::replaced`], already normalised):
-/// the person uses that domain's drive now. Back to `shadow`, the domain is
-/// not in `replaced` and the drive is offered again.
+/// `offers` less every drive [`replaced_by`] a domain this device opens
+/// (120.2-AC11; `replaced` is
+/// [`crate::hq::databases::Authorization::replaced`]): the person uses that
+/// domain's drive now. Back to `shadow`, the domain is not in `replaced` and
+/// the drive is offered again.
 pub fn without_cut_over(mut offers: AccountOffersVm, replaced: &[String]) -> AccountOffersVm {
-    offers.drives.retain(|drive| {
-        !replaced.contains(&super::settings_sync::normalize_remote(&drive.remote_url))
-    });
+    let is_replaced = replaced_by(replaced);
+    offers
+        .drives
+        .retain(|drive| !is_replaced(&drive.remote_url));
     offers
 }
 
