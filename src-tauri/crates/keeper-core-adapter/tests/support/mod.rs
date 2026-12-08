@@ -626,10 +626,54 @@ pub struct DirVaults {
 
 /// What runs in a create or rename after the free name is chosen and before
 /// it is installed (`root`, the chosen vault-relative path): a competing
-/// writer, for the race tests. Per test process (nextest runs one test per
-/// process).
-pub type InstallHook = Box<dyn Fn(&Path, &str) + Send + Sync>;
-pub static BEFORE_INSTALL: Mutex<Option<InstallHook>> = Mutex::new(None);
+/// writer, for the race tests.
+pub type InstallHook = Arc<dyn Fn(&Path, &str) + Send + Sync>;
+
+/// Hooks by the vault root they were installed for. `cargo test` runs a
+/// binary's tests as threads of one process, so a hook must reach only the
+/// fixture whose root it names, and leave with the test that set it.
+static BEFORE_INSTALL: Mutex<Vec<(PathBuf, InstallHook)>> = Mutex::new(Vec::new());
+
+/// Removes its hook when dropped, even when the test panics.
+#[must_use = "the hook is removed when the guard drops"]
+pub struct InstallHookGuard(PathBuf);
+
+impl Drop for InstallHookGuard {
+    fn drop(&mut self) {
+        let mut hooks = BEFORE_INSTALL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        hooks.retain(|(root, _)| root != &self.0);
+    }
+}
+
+/// Runs `hook` before every create or rename install under `root`, until the
+/// returned guard drops.
+pub fn before_install(
+    root: &Path,
+    hook: impl Fn(&Path, &str) + Send + Sync + 'static,
+) -> InstallHookGuard {
+    let mut hooks = BEFORE_INSTALL.lock().expect("hooks");
+    assert!(
+        hooks.iter().all(|(r, _)| r != root),
+        "one install hook per root"
+    );
+    hooks.push((root.to_owned(), Arc::new(hook)));
+    InstallHookGuard(root.to_owned())
+}
+
+/// Calls the hook installed for `root`, if any, outside the registry's lock.
+fn run_install_hook(root: &Path, rel: &str) {
+    let hook = BEFORE_INSTALL
+        .lock()
+        .expect("hooks")
+        .iter()
+        .find(|(r, _)| r == root)
+        .map(|(_, hook)| Arc::clone(hook));
+    if let Some(hook) = hook {
+        hook(root, rel);
+    }
+}
 
 impl DirVaults {
     fn root(&self, vault: &str) -> Result<&Path, VaultError> {
@@ -887,9 +931,7 @@ impl NotesVaults for DirVaults {
         if let Some(body) = input.body.as_deref() {
             content.push_str(body);
         }
-        if let Some(hook) = BEFORE_INSTALL.lock().expect("hook").as_ref() {
-            hook(root, &path);
-        }
+        run_install_hook(root, &path);
         vault_fs::create_new(root, &path, content.as_bytes())?;
         let note = path.strip_suffix(".md").unwrap_or(&path).to_owned();
         Ok(CreateAnswer {
@@ -915,9 +957,7 @@ impl NotesVaults for DirVaults {
         if from == to {
             return Ok(());
         }
-        if let Some(hook) = BEFORE_INSTALL.lock().expect("hook").as_ref() {
-            hook(root, to);
-        }
+        run_install_hook(root, to);
         vault_fs::move_no_replace(root, from, to).map(|_| ())
     }
 }
