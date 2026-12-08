@@ -1404,7 +1404,7 @@ back from the repository, and when it stops.
 
 ## D-28 — Repository tokens come from the forge or the organization's broker; keeper runs no server
 
-> **Amended by D-<n> (story 123.4).** "keeper runs no server" now reads "except the local socket of D-<n>": keeper
+> **Amended by D-43 (story 123.4).** "keeper runs no server" now reads "except the local socket of D-43": keeper
 > may open one Unix domain socket per data directory, off until a person switches it on. The rest
 > of the entry stands, and it is kept as written.
 
@@ -1687,7 +1687,7 @@ soul, tools or core memory.
 
 ## D-32 — Matrix is the agents' only live channel; keeper runs no hub and opens no listening socket
 
-> **Amended by D-<n> (story 123.4).** "will **not** … open a listening socket, serve MCP" now reads "except the local socket of D-<n>": keeper
+> **Amended by D-43 (story 123.4).** "will **not** … open a listening socket, serve MCP" now reads "except the local socket of D-43": keeper
 > may open one Unix domain socket per data directory, off until a person switches it on. The rest
 > of the entry stands, and it is kept as written.
 
@@ -2030,7 +2030,7 @@ them, download them from anyone else, send audio anywhere, or start the micropho
 
 ## D-37 — An agent's conversation is a row in a database the person runs, and keeper is only its client
 
-> **Amended by D-<n> (story 123.4).** "keeper opens no listening socket" now reads "except the local socket of D-<n>": keeper
+> **Amended by D-43 (story 123.4).** "keeper opens no listening socket" now reads "except the local socket of D-43": keeper
 > may open one Unix domain socket per data directory, off until a person switches it on. The rest
 > of the entry stands, and it is kept as written.
 
@@ -2300,7 +2300,7 @@ provisional until the coordinator allocates it at landing.
 - **What it amends:** none; it binds 119.2, 119.4, 119.5 and 119.6. **Status / owner:** decided for
   story 119.1 (DF/OQ-12), 2026-11-30.
 
-## D-<n> — keeper may open one local socket, off until you switch it on, and what a caller on it may do
+## D-43 — keeper may open one local socket, off until you switch it on, and what a caller on it may do
 
 Number provisional until the coordinator allocates it at landing.
 
@@ -2357,7 +2357,7 @@ change the socket's own settings.
   request to serve another host.
 - **Status / owner.** Decided for story 123.4, 2026-11-30; the owner.
 
-## D-<n> — The phone holds keeper-files drives (119.5)
+## D-44 — The phone holds keeper-files drives (119.5)
 
 Number provisional until the coordinator allocates it at landing.
 
