@@ -28,7 +28,7 @@ use keeper_core::registry;
 use keeper_files::log::{LogSent, LogWait};
 use keeper_files::readonly::Writes;
 use keeper_settings::move_once::{self, Input, Records};
-use keeper_settings::{bridge, device, moved, Settings};
+use keeper_settings::{bridge, device, identity, moved, Settings};
 use keeper_settings_api::record::{Device, OfferKind};
 use keeper_settings_api::travel::Travel;
 
@@ -92,19 +92,9 @@ fn bound_id(data_dir: &Path, account_id: &str) -> Option<String> {
         .and_then(|mut rows| rows.remove(&key))
 }
 
-/// This install's own device id: `sync.db`'s device ULID on a desktop.
-#[cfg(desktop)]
+/// This install's own device id, from the device-local identity file.
 fn install_id(data_dir: &Path) -> Option<String> {
-    crate::ipc::device_ulid(data_dir)
-        .inspect_err(|error| tracing::warn!(?error, "move: this device's id does not read"))
-        .ok()
-}
-
-/// This install's own device id where there is no `sync.db` (iOS,
-/// Android): one ULID created once in the app's data, which never travels.
-#[cfg(not(desktop))]
-fn install_id(data_dir: &Path) -> Option<String> {
-    moved::local_id(data_dir)
+    identity::device_id(data_dir)
         .inspect_err(|error| tracing::warn!(%error, "move: this device's id does not read"))
         .ok()
 }
@@ -164,7 +154,7 @@ fn personal(hq: &Hq) -> Option<(String, Option<FilesWrites>)> {
 }
 
 /// This device's record writer in the personal domain.
-fn settings(hq: &Hq, domain: &str, device_id: &str) -> Option<Settings> {
+pub(crate) fn settings(hq: &Hq, domain: &str, device_id: &str) -> Option<Settings> {
     let link = hq.domain_link(domain)?;
     Some(Settings::linked(link.source, device_id.to_owned()))
 }
@@ -674,6 +664,16 @@ pub(crate) fn step(
             }
         }
         Err(error) => tracing::warn!(%error, "move: the bridge stopped"),
+    }
+
+    if crate::git_retirement::GIT_SYNC_RETIRED {
+        crate::git_retirement::launch(
+            data_dir,
+            settings,
+            &linked.domain,
+            &linked.device_id,
+            &replaced(&hq),
+        );
     }
 
     Some(MovedFacts {

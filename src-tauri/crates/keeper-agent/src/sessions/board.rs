@@ -169,7 +169,7 @@ pub fn detail(zone: &Path, row: SessionRowVm) -> SessionDetailVm {
                     let readable = card
                         .schedule
                         .as_deref()
-                        .is_none_or(|raw| keeper_sync::tasks::TaskSchedule::parse(raw).is_ok());
+                        .is_none_or(|raw| crate::schedule::Schedule::parse(raw).is_ok());
                     keeper_core::agents::card::CardAgentVm::of(&card, readable, running_on, waiting)
                 }),
         })

@@ -113,6 +113,7 @@ import type {
   ForgeReposVm,
   ForgeRepoVm,
   ForgeSourceVm,
+  GitRetirementNoticeVm,
   HeldRestoreVm,
   HeldSendVm,
   HotkeyVm,
@@ -10690,12 +10691,25 @@ const wireHandlers: Record<string, (payload: Record<string, unknown>) => unknown
   },
 };
 
+let mockGitRetirementNotice: GitRetirementNoticeVm | null = {
+  decision: "D-43",
+  drives: [
+    { name: "r-notes", remoteHost: "git.example.org", here: true },
+    { name: "s-notes", remoteHost: "forge.example.net", here: false },
+  ],
+};
+
 const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = {
   ...hqHandlers,
   ...wireHandlers,
   ...sessionHandlers,
   ...peopleHandlers,
   ...instanceHandlers,
+  git_retirement_notice: () => mockGitRetirementNotice,
+  git_retirement_dismiss: () => {
+    mockGitRetirementNotice = null;
+    return null;
+  },
   push_gateway_get: () => pushGateway,
   push_open_take: () => {
     const target = pushWaiting;

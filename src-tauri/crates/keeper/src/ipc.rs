@@ -6152,43 +6152,26 @@ fn session_path_error(relative: &RelativePath, cause: &std::io::Error) -> IpcErr
     }
 }
 
-/// This device's stable ULID, read the way sync reads it — once per process.
+/// This device's stable ULID — once per process.
 ///
-/// `sync.db`'s device row is the identity of the DEVICE, not of sync: it is what
-/// every commit's `Keeper-Device` trailer publishes, and minting a second one for
-/// recordings would be a second answer to "which machine made this". Read
-/// through `keeper_sync::db` directly rather than through `crate::sync::engine`,
-/// because engine construction legitimately fails without git and a machine with
-/// no git must still be able to record.
+/// The device's ULID lives in the device-local identity file `keeper-settings`
+/// keeps (121.4), adopted once from `sync.db`'s `device` row, so recording
+/// needs neither git nor `keeper-sync`.
 ///
-/// Cached, because the identity cannot change while the process lives and the
-/// uncached read is three bad things on the Record click: it opens and MIGRATES
-/// `sync.db` (which the running engine and `keeper-syncd` also write, with no
-/// busy timeout on this connection, so a sync tick could refuse a recording),
-/// and it forks `hostname` for a label `device_identity` only uses on the very
-/// first call this device ever makes.
+/// Cached, because the identity cannot change while the process lives.
 #[cfg(desktop)]
 pub(crate) fn device_ulid(data_dir: &Path) -> Result<String, IpcError> {
     static DEVICE_ULID: OnceLock<String> = OnceLock::new();
     if let Some(cached) = DEVICE_ULID.get() {
         return Ok(cached.clone());
     }
-    let conn = keeper_sync::db::open(data_dir).map_err(|err| IpcError {
+    let id = keeper_settings::identity::device_id(data_dir).map_err(|err| IpcError {
         code: IpcErrorCode::Internal,
-        message: format!("the device identity could not be opened: {err}"),
+        message: format!("the device identity could not be read: {err}"),
         account_id: None,
         retriable: true,
     })?;
-    // The label seeds the row only when this device has never had one, so it is
-    // computed here rather than above the cache check.
-    let identity = keeper_sync::db::device_identity(&conn, &crate::sync::read_host_label())
-        .map_err(|err| IpcError {
-            code: IpcErrorCode::Internal,
-            message: format!("the device identity could not be read: {err}"),
-            account_id: None,
-            retriable: true,
-        })?;
-    Ok(DEVICE_ULID.get_or_init(|| identity.id).clone())
+    Ok(DEVICE_ULID.get_or_init(|| id).clone())
 }
 
 /// The mobile twin: there is no `sync.db` to read.

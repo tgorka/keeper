@@ -38,6 +38,7 @@ mod file_protocol;
 // Repository sources (Epic 86): the person's GitHub and Forgejo repositories,
 // listed and added as drives. Every target: a phone adds drives too.
 mod forge_ipc;
+mod git_retirement;
 #[cfg(desktop)]
 mod hotkey;
 // The agents server (Epic 106): every target, so the phone pairs too.
@@ -1517,6 +1518,8 @@ pub fn run() {
                 ipc::recording_destination_profiles,
                 ipc::sync_list_settings_get,
                 ipc::sync_list_settings_set,
+                git_retirement::git_retirement_notice,
+                git_retirement::git_retirement_dismiss,
                 ipc::recording_settings_set,
                 ipc::recording_session_summary,
                 ipc::recording_retitle,

@@ -73,6 +73,8 @@ tokio = { workspace = true, features = ["test-util"] }
 # Already in the workspace catalog and linked by both hosts, so no new crate is
 # resolved.
 tracing-subscriber = { workspace = true }
+# tests/identity_race.rs: keeper-settings' side of the one device id (121.4).
+keeper-settings = { path = "../keeper-settings" }
 
 [lints]
 workspace = true

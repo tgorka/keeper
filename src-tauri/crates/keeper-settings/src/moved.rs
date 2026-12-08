@@ -3,11 +3,7 @@
 //! applied after its own changes, and its offers and drive roles kept as records.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write as _};
-use std::path::Path;
 use std::sync::{Mutex, PoisonError};
-use std::thread;
 
 use keeper_ports::{Source, Unit};
 use keeper_settings_api::record::{parse_key, Device, RecordKey};
@@ -280,63 +276,6 @@ pub fn converge(
     }
 
     Ok((written, removed))
-}
-
-fn write_and_sync(file: &mut File, id: &str) -> io::Result<()> {
-    file.write_all(id.as_bytes())?;
-    file.sync_all()
-}
-
-/// Return the device id stored in `dir`, minting and saving one on first call.
-///
-/// This is the id an install with no `sync.db` (iOS, Android) gives its device record; created
-/// once, kept in the app's own data, never travels.
-///
-/// # Errors
-///
-/// Returns [`SettingsError::LocalId`] if the id file cannot be read or created.
-pub fn local_id(dir: &Path) -> Result<String, SettingsError> {
-    let path = dir.join("settings-device-id");
-    let io_err = |error: io::Error| SettingsError::LocalId(format!("{}: {error}", path.display()));
-
-    match fs::read_to_string(&path) {
-        Ok(text) => {
-            let trimmed = text.trim();
-            if !trimmed.is_empty() {
-                return Ok(trimmed.to_owned());
-            }
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(io_err(error)),
-    }
-
-    fs::create_dir_all(dir).map_err(io_err)?;
-    let id = ulid::Ulid::new().to_string();
-
-    match OpenOptions::new().write(true).create_new(true).open(&path) {
-        Ok(mut file) => {
-            write_and_sync(&mut file, &id).map_err(io_err)?;
-            Ok(id)
-        }
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-            for _ in 0..8 {
-                let text = fs::read_to_string(&path).map_err(io_err)?;
-                let trimmed = text.trim();
-                if !trimmed.is_empty() {
-                    return Ok(trimmed.to_owned());
-                }
-                thread::yield_now();
-            }
-            let mut file = OpenOptions::new()
-                .write(true)
-                .truncate(true)
-                .open(&path)
-                .map_err(io_err)?;
-            write_and_sync(&mut file, &id).map_err(io_err)?;
-            Ok(id)
-        }
-        Err(error) => Err(io_err(error)),
-    }
 }
 
 /// This device's drive roles as the `roles:drive:<reference>` records the

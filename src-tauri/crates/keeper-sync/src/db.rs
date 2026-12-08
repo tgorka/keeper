@@ -1934,8 +1934,21 @@ pub fn device_identity(conn: &Connection, default_label: &str) -> Result<DeviceI
     if let Some(found) = existing {
         return Ok(found);
     }
+    // keeper-settings' identity file is the one id per device until
+    // keeper-sync leaves: adopt it, or claim it with the id minted here.
+    // Both sides claim it through `keeper_paths::identity`, so a first launch
+    // whose settings side reads this table before this row exists still ends
+    // on one id (121.4).
+    let fresh = ulid::Ulid::new().to_string();
+    let dir = conn
+        .path()
+        .filter(|path| !path.is_empty())
+        .and_then(|path| Path::new(path).parent());
     let minted = DeviceIdentity {
-        id: ulid::Ulid::new().to_string(),
+        id: match dir {
+            Some(dir) => claim_settings_identity(dir, fresh),
+            None => fresh,
+        },
         label: default_label.to_owned(),
     };
     conn.execute(
@@ -1943,6 +1956,24 @@ pub fn device_identity(conn: &Connection, default_label: &str) -> Result<DeviceI
         (&minted.id, &minted.label),
     )?;
     Ok(minted)
+}
+
+/// The id `dir`'s identity file names, claiming it with `fresh` when there
+/// is none ([`keeper_paths::identity::claim_device_id`]). Any I/O failure
+/// keeps `fresh`, as before the file existed.
+fn claim_settings_identity(dir: &Path, fresh: String) -> String {
+    match keeper_paths::identity::claim_device_id(dir, &fresh) {
+        Ok(claimed) => {
+            if let Some(err) = claimed.unsynced {
+                tracing::warn!(error = %err, "the device id was placed but its directory was not synced");
+            }
+            claimed.id
+        }
+        Err(err) => {
+            tracing::warn!(error = %err, "the device id was not claimed in the identity file");
+            fresh
+        }
+    }
 }
 
 /// Rename this device, returning the label as stored.
@@ -6189,6 +6220,33 @@ mod tests {
         let before = device_identity(&c, "ignored").expect("identity");
         assert!(set_device_label(&c, "\u{feff}").is_err());
         assert_eq!(device_identity(&c, "ignored").expect("identity"), before);
+    }
+
+    #[test]
+    fn device_identity_adopts_settings_device_id_file_on_mint() {
+        let dir = tempfile::tempdir().expect("dir");
+        let expected = "01JD3Q8Z5X0000000000000009";
+        std::fs::write(
+            dir.path().join("settings-device-id"),
+            format!("{expected}\n"),
+        )
+        .expect("write identity file");
+        let c = open(dir.path()).expect("open");
+        let found = device_identity(&c, "host-a").expect("adopt");
+        assert_eq!(found.id, expected);
+        assert_eq!(found.label, "host-a");
+    }
+
+    #[test]
+    fn device_identity_claims_the_settings_identity_file_when_it_mints() {
+        // A first launch where keeper-settings read this table before the
+        // row existed then finds the file, not a second minted id (121.4).
+        let dir = tempfile::tempdir().expect("dir");
+        let c = open(dir.path()).expect("open");
+        let minted = device_identity(&c, "host-a").expect("mint");
+        let file = std::fs::read_to_string(dir.path().join("settings-device-id"))
+            .expect("the mint wrote the identity file");
+        assert_eq!(file.trim(), minted.id);
     }
 
     #[test]

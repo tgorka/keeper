@@ -5363,12 +5363,14 @@ dependencies = [
  "keeper-replica",
  "keeper-settings-api",
  "keeper-testkit",
+ "rusqlite",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.21",
  "toml 0.9.12+spec-1.1.0",
+ "tracing",
  "ulid 1.2.1",
 ]
 
@@ -5398,6 +5400,7 @@ dependencies = [
  "http-body",
  "keeper-folder",
  "keeper-paths",
+ "keeper-settings",
  "reqwest",
  "rlimit",
  "rusqlite",

@@ -24,8 +24,12 @@ hex = { workspace = true }
 thiserror = { workspace = true }
 toml = { workspace = true }
 tempfile = { workspace = true }
-# The device id an install with no `sync.db` mints once (`moved::local_id`).
+# The device id an install mints once (`identity::device_id`).
 ulid = { workspace = true }
+# Reads legacy `sync.db` read-only (plain SQLite, no keeper-sync).
+rusqlite = { workspace = true }
+# Warns when the identity file's directory sync fails after the id is placed.
+tracing = { workspace = true }
 
 [dev-dependencies]
 keeper-testkit = { path = "../keeper-testkit" }

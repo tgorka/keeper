@@ -23,6 +23,10 @@
 //!   written through a [`move_once::Sink`] the record writer implements;
 //!   [`moved`] is what a moved device does on every sync after it, and
 //!   [`bridge`] what it takes from devices still writing the repository.
+//! - [`identity`]: this install's device-local identity file, adopting an
+//!   existing `sync.db` id read-only before minting a new ULID.
+//! - [`retire`]: the device side of git sync's retirement notice and
+//!   acknowledgement.
 //!
 //! An implementation (DF/AD-2/3): it depends on the settings contract, the
 //! ports and the path leaf only. What only the shell can see — the device's
@@ -36,11 +40,13 @@ use keeper_settings_api::Refusal;
 
 pub mod bridge;
 pub mod device;
+pub mod identity;
 pub mod models;
 pub mod move_once;
 pub mod moved;
 pub mod records;
 pub mod restore;
+pub mod retire;
 pub mod seed;
 pub mod stack;
 
@@ -135,10 +141,9 @@ pub enum SettingsError {
     /// A row does not read as its table's.
     #[error("a settings row does not read: {0}")]
     Malformed(String),
-    /// This install's own device id (an install with no `sync.db`) could
-    /// not be read or created.
+    /// This install's own device id could not be read or created.
     #[error("this install's device id: {0}")]
-    LocalId(String),
+    Identity(String),
 }
 
 impl From<Refusal> for SettingsError {
