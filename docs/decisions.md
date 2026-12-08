@@ -2256,7 +2256,7 @@ store, or follow a server-issued URL to an unannounced origin.
 
 keeper takes its transcription and turn models from the `config_values` rows of the organisation's
 general domain (`makidrive`) on its agents server, and **not** from the config repository's
-`_models/`. Number provisional until the coordinator allocates it at landing.
+`_models/`.
 
 - **How:** the operator publishes a set with `hq-admin models put` (files first, rows next,
   `models.active` last). A device reads the active version from its replica of the general
@@ -2301,8 +2301,6 @@ provisional until the coordinator allocates it at landing.
   story 119.1 (DF/OQ-12), 2026-11-30.
 
 ## D-43 — keeper may open one local socket, off until you switch it on, and what a caller on it may do
-
-Number provisional until the coordinator allocates it at landing.
 
 On 2026-11-15, the owner asked for module communication "poprzez grpc poprzez UDS (2 way
 communikaction)" and "mcp (latest 2026 protocol updates)". To the proposal "D-32: zmiana na „tylko
@@ -2358,8 +2356,6 @@ change the socket's own settings.
 - **Status / owner.** Decided for story 123.4, 2026-11-30; the owner.
 
 ## D-44 — The phone holds keeper-files drives (119.5)
-
-Number provisional until the coordinator allocates it at landing.
 
 On iOS and Android, keeper holds `keeper-files` drives using the desktop model inside the app's
 own container rather than a separate phone sync protocol.
