@@ -1963,7 +1963,12 @@ pub fn device_identity(conn: &Connection, default_label: &str) -> Result<DeviceI
 /// keeps `fresh`, as before the file existed.
 fn claim_settings_identity(dir: &Path, fresh: String) -> String {
     match keeper_paths::identity::claim_device_id(dir, &fresh) {
-        Ok(id) => id,
+        Ok(claimed) => {
+            if let Some(err) = claimed.unsynced {
+                tracing::warn!(error = %err, "the device id was placed but its directory was not synced");
+            }
+            claimed.id
+        }
         Err(err) => {
             tracing::warn!(error = %err, "the device id was not claimed in the identity file");
             fresh

@@ -74,5 +74,9 @@ pub fn device_id(data_dir: &Path) -> Result<String, SettingsError> {
         Some(existing) => existing,
         None => ulid::Ulid::new().to_string(),
     };
-    claim_device_id(data_dir, &candidate).map_err(io_err)
+    let claimed = claim_device_id(data_dir, &candidate).map_err(io_err)?;
+    if let Some(error) = claimed.unsynced {
+        tracing::warn!(%error, "the device id was placed but its directory was not synced");
+    }
+    Ok(claimed.id)
 }
