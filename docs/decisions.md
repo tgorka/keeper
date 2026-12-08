@@ -36,7 +36,7 @@ oversight and not a purchase — recorded here because the deferral is load-bear
 
 ## D-2 — Virtual files are pointer files, not filesystem virtualization
 
-> **Amended by D-<n> (story 120.4).** For tgdrive and neuradrive, a virtual file is no longer a
+> **Amended by D-45 (story 120.4).** For tgdrive and neuradrive, a virtual file is no longer a
 > committed LFS pointer: it is a manifest entry whose bytes are in the object store the server names,
 > and nothing is at its path on a device where it is not (D-42, story 119.1). The refusals below —
 > File Provider, FUSE, `fanotify`, on-read hydration — stand. Folders still synced through git keep
@@ -763,8 +763,8 @@ lapses.
 
 ## D-15 — The folder on the phone is a mirror, the remote is the hub, the phone never merges
 
-> **Amended by D-<n> (story 120.4).** For tgdrive and neuradrive the phone holds what story 119.5
-> decided (a `keeper-files` drive in the app's container, D-<n> "The phone holds keeper-files
+> **Amended by D-45 (story 120.4).** For tgdrive and neuradrive the phone holds what story 119.5
+> decided (a `keeper-files` drive in the app's container, D-44 "The phone holds keeper-files
 > drives"), the hub is the person's keeper-hq, and nothing on a phone speaks git for a drive. D-16
 > stays in force for what is still git on a phone (the config repository) until story 121.4 amends
 > it. The entry is kept as written.
@@ -1097,7 +1097,7 @@ time a webview is found not running.
 
 ## D-18 — The store is git, and what that costs
 
-> **Superseded by D-<n> for the drives (story 120.4).** tgdrive and neuradrive are manifest rows in
+> **Superseded by D-45 for the drives (story 120.4).** tgdrive and neuradrive are manifest rows in
 > their domain and bytes in its object store; their git repositories are frozen and archived as
 > their history, which is not imported. Folders still synced through `keeper-sync` keep this entry
 > until story 121.4 removes it. The entry is kept as written.
@@ -2159,8 +2159,8 @@ take a client's word for which device wrote a row.
   drive in the database; a Rust server; an agent runtime independent of `keeper-core`. A peer-to-peer
   channel beside the database is refused: it saves one tailnet half-trip and loses the history.
 
-  > **Amended by D-<n> (story 120.4).** "Notes and the drive in the database" is half done: the drive
-  > is now rows and bytes (D-<n>), notes stay files in a pinned folder of that drive, and notes as
+  > **Amended by D-45 (story 120.4).** "Notes and the drive in the database" is half done: the drive
+  > is now rows and bytes (D-45), notes stay files in a pinned folder of that drive, and notes as
   > rows remain deferred (KG1 R7). The entry is kept as written.
 - **Revisit triggers:** NFR-123 or NFR-124 measured above three times its target (p95 above 300 ms)
   by story 103.1 or after, in either database; one database's load measured slowing the other's;
@@ -2404,7 +2404,7 @@ own container rather than a separate phone sync protocol.
   drive rows (the drive is the only scope key below the domain).
 - **Status / owner.** Decided for story 119.5, 2026-12-02; the owner.
 
-## D-<n> — The drives are rows and bytes the person runs, and git keeps their history
+## D-45 — The drives are rows and bytes the person runs, and git keeps their history
 
 Number provisional until the coordinator allocates it at landing.
 
@@ -2442,15 +2442,16 @@ device carry out an agent's write.
   keeper stops offering the git drive (`src-tauri/crates/keeper/src/account_ipc.rs`; story
   120.2-AC11).
 - **Why:** the ground is the owner's own decision (OI §4): D-18's owner is the architect (D-18,
-  *Status / owner*), and D-18 says nothing but its triggers reopens it (its *Revisit triggers*). Of
-  D-18's four triggers: tgdrive's 157 516 entries are below 10^6 (the data-foundation plan's F13);
-  no record read for this entry shows more than three concurrent writers on one remote; first
-  materialize in minutes does not apply ("pierwszy sync jest ok gdy jest dlugi", OI §5); and a
-  second owner not a git host's tenant is at most anticipated by OI §5's per-person buckets
-  ("ewentualnie bucket w rustfs - latwo zrobic, niz instance repo"), whose reading is the owner's to
-  give and is not claimed here. D-18's own finding was that the measured field cost was keeper's
-  walk cadence, which Epic 70 removed, not git (D-18, *Where the field cost actually was*); this
-  decision rests on what the owner asked for, not on a re-measured cost.
+  *Status / owner*), and D-18 says nothing but its triggers reopens it (its *Revisit triggers*).
+  None of D-18's four triggers has fired: tgdrive's 157 516 entries are below 10^6 (the
+  data-foundation plan's F13); no record read for this entry shows more than three concurrent
+  writers on one remote; first materialize in minutes does not apply ("pierwszy sync jest ok gdy
+  jest dlugi", OI §5); and a second owner not a git host's tenant has not fired, only been
+  anticipated by OI §5's per-person buckets ("ewentualnie bucket w rustfs - latwo zrobic, niz
+  instance repo"; owner ruling 2026-12-08). D-18's own finding was that the measured field cost was
+  keeper's walk cadence, which Epic 70 removed, not git (D-18, *Where the field cost actually was*);
+  this decision rests on what the owner asked for (OI §4), not on a fired trigger or a re-measured
+  cost.
 - **What it costs, stated so it is chosen:** the server must be up for a write to commit (offline it
   waits). There is no `git log` for new history: import reads one pinned git tree, never history, so
   history after F is the manifest's events while the git repo is frozen at F and archived on the

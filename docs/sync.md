@@ -6,7 +6,7 @@ instance, GitHub, or anything else speaking the git protocol. It is built on
 git-LFS, and ships both inside the app and as a standalone Linux daemon
 (`keeper-syncd`).
 
-> **tgdrive and neuradrive no longer sync this way (D-<n>, story 120.4).** From its cutover each
+> **tgdrive and neuradrive no longer sync this way (D-45, story 120.4).** From its cutover each
 > drive is manifest rows in its domain and bytes in the object store the server names, held on a
 > device by `keeper-files` (§22 is the read-only copy before the cutover, §23 a server's folder after
 > it; D-42 says what a file that is not on the device looks like). keeper no longer offers a git
