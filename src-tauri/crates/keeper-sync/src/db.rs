@@ -1934,8 +1934,17 @@ pub fn device_identity(conn: &Connection, default_label: &str) -> Result<DeviceI
     if let Some(found) = existing {
         return Ok(found);
     }
+    // keeper-settings' identity file may be written first on a fresh install;
+    // adopting it keeps one id per device until keeper-sync leaves.
+    let adopted = conn
+        .path()
+        .filter(|path| !path.is_empty())
+        .and_then(|path| Path::new(path).parent())
+        .and_then(|dir| std::fs::read_to_string(dir.join("settings-device-id")).ok())
+        .map(|text| text.trim().to_owned())
+        .filter(|id| !id.is_empty());
     let minted = DeviceIdentity {
-        id: ulid::Ulid::new().to_string(),
+        id: adopted.unwrap_or_else(|| ulid::Ulid::new().to_string()),
         label: default_label.to_owned(),
     };
     conn.execute(
@@ -6189,6 +6198,21 @@ mod tests {
         let before = device_identity(&c, "ignored").expect("identity");
         assert!(set_device_label(&c, "\u{feff}").is_err());
         assert_eq!(device_identity(&c, "ignored").expect("identity"), before);
+    }
+
+    #[test]
+    fn device_identity_adopts_settings_device_id_file_on_mint() {
+        let dir = tempfile::tempdir().expect("dir");
+        let expected = "01JD3Q8Z5X0000000000000009";
+        std::fs::write(
+            dir.path().join("settings-device-id"),
+            format!("{expected}\n"),
+        )
+        .expect("write identity file");
+        let c = open(dir.path()).expect("open");
+        let found = device_identity(&c, "host-a").expect("adopt");
+        assert_eq!(found.id, expected);
+        assert_eq!(found.label, "host-a");
     }
 
     #[test]

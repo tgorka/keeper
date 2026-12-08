@@ -22,7 +22,7 @@ use keeper_ports::{Replica, Source};
 use keeper_settings::device::{self, BoundDevice, ThisDevice};
 use keeper_settings::move_once::{self, Input, Records};
 use keeper_settings::records::{Settings, Written, VALUES};
-use keeper_settings::{bridge, moved, restore, Table, Verbatim};
+use keeper_settings::{bridge, identity, moved, restore, Table, Verbatim};
 use keeper_settings_api::record::Device;
 use keeper_settings_api::travel::Travel;
 use keeper_testkit::hub::{Hub, HubReplica};
@@ -344,10 +344,10 @@ fn an_offer_list_converges_writing_the_added_and_removing_the_dropped_only() {
 fn an_install_without_sync_db_mints_one_id_binds_it_and_moves() {
     let hub = Hub::checking_settings();
     let app_data = tempfile::tempdir().expect("tempdir");
-    let id = moved::local_id(app_data.path()).expect("mint");
+    let id = identity::device_id(app_data.path()).expect("mint");
     assert_eq!(id.len(), 26, "a ULID");
     assert_eq!(
-        moved::local_id(app_data.path()).expect("read"),
+        identity::device_id(app_data.path()).expect("read"),
         id,
         "created once"
     );
@@ -380,7 +380,7 @@ fn an_install_without_sync_db_mints_one_id_binds_it_and_moves() {
 
     // After a restart the same id comes back and is bound already.
     let again = ThisDevice {
-        device_id: moved::local_id(app_data.path()).expect("read again"),
+        device_id: identity::device_id(app_data.path()).expect("read again"),
         ..phone
     };
     let (source, replica) = hub.source("ana", "ana", "phone.1");

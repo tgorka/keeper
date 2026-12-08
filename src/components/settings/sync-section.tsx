@@ -23,6 +23,7 @@
  */
 import { open as openFolder } from "@tauri-apps/plugin-dialog";
 import { useEffect, useState } from "react";
+import { GitRetirementNotice } from "@/components/settings/git-retirement-notice";
 import {
   AddFolderForm,
   type AddFolderPrefill,
@@ -471,6 +472,7 @@ export function SyncSection({ open }: { open: boolean }) {
     <div className="mt-2 flex flex-col gap-3 border-border border-t pt-3 text-sm">
       <p className="font-medium">{SYNC_SECTION_TITLE}</p>
       <p className="text-muted-foreground">{SYNC_SECTION_SENTENCE}</p>
+      {open && <GitRetirementNotice />}
       {readError !== null && <p className="text-destructive text-xs">{readError}</p>}
       {/* Only claim "nothing configured" once a read has actually landed —
           before that the list is unknown, not empty. */}

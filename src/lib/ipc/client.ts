@@ -28,6 +28,7 @@ import type { FailureStateVm } from "./gen/FailureStateVm";
 import type { FilesDeletePlanVm } from "./gen/FilesDeletePlanVm";
 import type { FilesDeleteReceiptVm } from "./gen/FilesDeleteReceiptVm";
 import type { FilesListingVm } from "./gen/FilesListingVm";
+import type { GitRetirementNoticeVm } from "./gen/GitRetirementNoticeVm";
 import type { IpcError } from "./gen/IpcError";
 import type { JobsVm } from "./gen/JobsVm";
 import type { LifecyclePhase } from "./gen/LifecyclePhase";
@@ -561,6 +562,7 @@ export type { ForgeReposVm } from "./gen/ForgeReposVm";
 export type { ForgeRepoVm } from "./gen/ForgeRepoVm";
 export type { ForgeSourceVm } from "./gen/ForgeSourceVm";
 export type { ForgeStateVm } from "./gen/ForgeStateVm";
+export type { GitRetirementNoticeVm } from "./gen/GitRetirementNoticeVm";
 export type { GrantMode } from "./gen/GrantMode";
 export type { GrantScope } from "./gen/GrantScope";
 export type { HeldFileVm } from "./gen/HeldFileVm";
@@ -743,6 +745,7 @@ export type { RemoteDraftVm } from "./gen/RemoteDraftVm";
 export type { ReplyPreviewVm } from "./gen/ReplyPreviewVm";
 export type { ResolveSupportVm } from "./gen/ResolveSupportVm";
 export type { RestoreSignInVm } from "./gen/RestoreSignInVm";
+export type { RetiredDriveVm } from "./gen/RetiredDriveVm";
 export type { RiskTier } from "./gen/RiskTier";
 export type { RoomListBatch } from "./gen/RoomListBatch";
 export type { RoomListOp } from "./gen/RoomListOp";
@@ -3413,6 +3416,16 @@ export async function syncListSettingsSet(
   settings: SyncListSettingsVm,
 ): Promise<SyncListSettingsVm> {
   return await invoke<SyncListSettingsVm>("sync_list_settings_set", { settings });
+}
+
+/** Read the pending one-time git-sync retirement notice, if any. */
+export async function gitRetirementNotice(): Promise<GitRetirementNoticeVm | null> {
+  return await invoke<GitRetirementNoticeVm | null>("git_retirement_notice");
+}
+
+/** Dismiss the one-time git-sync retirement notice so it is not shown again. */
+export async function gitRetirementDismiss(): Promise<void> {
+  await invoke<null>("git_retirement_dismiss");
 }
 
 /**

@@ -19,6 +19,7 @@
 
 pub mod drive;
 pub mod promote;
+pub mod schedule;
 pub mod sessions;
 pub mod surface;
 pub mod zone;
