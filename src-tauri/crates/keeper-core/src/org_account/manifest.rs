@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use super::settings_sync::{
     is_scp_remote, normalize_base_url, normalize_remote, remote_has_secret, DriveRef, ProviderRef,
 };
-use super::state::{AccountOffersVm, DriveOfferVm, MatrixOfferVm, ProviderOfferVm};
+use super::state::{AccountOffersVm, MatrixOfferVm, ProviderOfferVm};
 
 /// Fields a record carries that this build does not know.
 pub type Extra = BTreeMap<String, toml::Value>;
@@ -421,50 +421,16 @@ fn missing<'a, T: Record>(remote: &'a [T], mine: &[T]) -> impl Iterator<Item = &
         .map(|(entry, _)| entry)
 }
 
-/// The drives, providers and Matrix accounts in the repository whose identity
-/// this device does not have. A drive whose remote carries a credential or
-/// names a local path is never offered.
+/// The providers and Matrix accounts in the person's records whose identity
+/// this device does not have. Git drives ended with 121.4 and are offered no
+/// more.
 pub fn offers(
-    remote_drives: &[DriveRecord],
     remote_providers: &[ProviderRecord],
     remote_matrix: &[MatrixRecord],
-    mine_drives: &[DriveRecord],
     mine_providers: &[ProviderRecord],
     mine_matrix: &[MatrixRecord],
 ) -> AccountOffersVm {
     AccountOffersVm {
-        drives: missing(remote_drives, mine_drives)
-            .filter_map(|drive| {
-                if remote_has_secret(&drive.remote_url) {
-                    tracing::warn!(
-                        "a drive record carries a credential in its remote; not offered"
-                    );
-                    return None;
-                }
-                let remote_url = portable_remote(&drive.remote_url)?;
-                Some(DriveOfferVm {
-                    key: drive.identity().reference(),
-                    name: drive.name.clone(),
-                    remote_url,
-                    branch: drive.branch.clone(),
-                    credential: drive.credential.clone(),
-                    notes: drive.notes.clone(),
-                    recordings: drive.recordings.clone(),
-                    sessions: drive.sessions.clone(),
-                    tasks: drive.tasks.clone(),
-                    voices: drive.voices.clone(),
-                    agents: drive.agents.clone(),
-                    excludes: drive.excludes.clone(),
-                    lfs_threshold_bytes: drive.lfs_threshold_bytes,
-                    virtual_patterns: drive.virtual_patterns.clone(),
-                    virtual_over_bytes: drive.virtual_over_bytes,
-                    release_ttl_ms: drive.release_ttl_ms,
-                    tags: drive.tags.clone(),
-                    commit_subject_template: drive.commit_subject_template.clone(),
-                    devices: drive.devices.clone(),
-                })
-            })
-            .collect(),
         providers: missing(remote_providers, mine_providers)
             .map(|provider| ProviderOfferVm {
                 key: provider.identity().reference(),
@@ -485,19 +451,6 @@ pub fn offers(
             })
             .collect(),
     }
-}
-
-/// `offers` less every drive [`replaced_by`] a domain this device opens
-/// (120.2-AC11; `replaced` is
-/// [`crate::hq::databases::Authorization::replaced`]): the person uses that
-/// domain's drive now. Back to `shadow`, the domain is not in `replaced` and
-/// the drive is offered again.
-pub fn without_cut_over(mut offers: AccountOffersVm, replaced: &[String]) -> AccountOffersVm {
-    let is_replaced = replaced_by(replaced);
-    offers
-        .drives
-        .retain(|drive| !is_replaced(&drive.remote_url));
-    offers
 }
 
 fn parse_toml<T: for<'de> Deserialize<'de>>(bytes: &[u8]) -> Result<T, String> {
@@ -620,16 +573,6 @@ pub fn replaced_by(replaced: &[String]) -> impl Fn(&str) -> bool {
     move |remote_url| replaced.contains(&normalize_remote(remote_url))
 }
 
-/// 120.2's rule, run on the records: a drive [`replaced_by`] a domain the
-/// person opens is offered no more; every other drive stays offered.
-pub fn not_replaced(drives: Vec<DriveRecord>, replaced: &[String]) -> Vec<DriveRecord> {
-    let is_replaced = replaced_by(replaced);
-    drives
-        .into_iter()
-        .filter(|drive| !is_replaced(&drive.remote_url))
-        .collect()
-}
-
 /// The person's offer records a moved device keeps (story 121.2): each
 /// merged entry ([`merge_drives`], [`merge_providers`], [`merge_matrix`]) in
 /// JSON, under the key the move gave it (`keeper_settings::move_once`):
@@ -677,40 +620,6 @@ fn offer_values<T: Serialize>(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// 120.2-AC11: a git drive is offered while its domain's record is
-    /// `shadow`, not once it is `open`, and again back on `shadow`; another
-    /// repository's drive is untouched.
-    #[test]
-    fn a_drive_whose_domain_took_over_is_not_offered() {
-        use crate::hq::databases::Authorization;
-        use keeper_accounts_api::discovery::DomainEntry;
-        use keeper_accounts_api::FilesWrites;
-        let entry = |writes: FilesWrites| -> DomainEntry {
-            serde_json::from_value(serde_json::json!({
-                "name": "tgdrive", "mount": "/tgdrive", "kind": "group",
-                "display_name": "tgdrive",
-                "replaced_repository": "https://github.com/acme/tgdrive.git",
-                "files_writes": writes,
-            }))
-            .expect("an entry")
-        };
-        let remote = [
-            drive("https://github.com/acme/tgdrive", "tgdrive", &[]),
-            drive("https://github.com/acme/other", "other", &[]),
-        ];
-        let offered = |writes: FilesWrites| -> Vec<String> {
-            let replaced = Authorization::replaced_by(&[entry(writes)]);
-            without_cut_over(offers(&remote, &[], &[], &[], &[], &[]), &replaced)
-                .drives
-                .into_iter()
-                .map(|d| d.name)
-                .collect()
-        };
-        assert_eq!(offered(FilesWrites::Shadow), ["tgdrive", "other"]);
-        assert_eq!(offered(FilesWrites::Open), ["other"]);
-        assert_eq!(offered(FilesWrites::Shadow), ["tgdrive", "other"]);
-    }
 
     fn drive(url: &str, name: &str, devices: &[&str]) -> DriveRecord {
         DriveRecord {
@@ -894,9 +803,6 @@ mod tests {
         }
         .render()
         .is_ok());
-
-        let offered = offers(&[secret, local], &[], &[], &[], &[], &[]);
-        assert!(offered.drives.is_empty(), "neither is offered");
     }
 
     #[test]
@@ -1019,11 +925,6 @@ mod tests {
 
     #[test]
     fn offers_are_what_the_repository_has_and_this_device_does_not() {
-        let remote_drives = [
-            drive("https://github.com/acme/a", "A", &["studio"]),
-            drive("https://github.com/acme/b", "B", &["studio"]),
-        ];
-        let mine_drives = [drive("https://tg@GITHUB.com/acme/a.git/", "A", &[])];
         let remote_providers = [ProviderRecord {
             kind: "ollama".to_owned(),
             name: "Home".to_owned(),
@@ -1049,16 +950,7 @@ mod tests {
             user_id: "@here:acme.dev".to_owned(),
             ..MatrixRecord::default()
         }];
-        let offered = offers(
-            &remote_drives,
-            &remote_providers,
-            &remote_matrix,
-            &mine_drives,
-            &[],
-            &mine_matrix,
-        );
-        let drive_keys: Vec<&str> = offered.drives.iter().map(|d| d.key.as_str()).collect();
-        assert_eq!(drive_keys, ["drive:https://github.com/acme/b#main^B"]);
+        let offered = offers(&remote_providers, &remote_matrix, &[], &mine_matrix);
         assert_eq!(offered.providers.len(), 1);
         assert_eq!(
             offered.providers[0].key,
@@ -1068,10 +960,8 @@ mod tests {
         assert_eq!(matrix_keys, ["matrix:@tg:acme.dev"]);
 
         let none = offers(
-            &remote_drives,
             &remote_providers,
             &remote_matrix,
-            &remote_drives,
             &remote_providers,
             &remote_matrix,
         );
@@ -1091,8 +981,7 @@ mod tests {
             ]
         );
 
-        // A device with only one of them keeps both in the file and is
-        // offered the other, under a key that names it.
+        // A device with only one of them keeps both in the file.
         let merged = merge_drives(&merged, &mine[..1], Some(&mine[..1]), "phone", &[], true);
         assert_eq!(
             names(&merged),
@@ -1100,12 +989,6 @@ mod tests {
                 ("tgdrive", vec!["hesperia", "phone"]),
                 ("tgdrive-light", vec!["hesperia"])
             ]
-        );
-        let offered = offers(&merged, &[], &[], &mine[..1], &[], &[]);
-        let keys: Vec<&str> = offered.drives.iter().map(|d| d.key.as_str()).collect();
-        assert_eq!(
-            keys,
-            ["drive:https://git.acme.dev/tg/tgdrive#main^tgdrive-light"]
         );
     }
 
@@ -1120,7 +1003,6 @@ mod tests {
             [("Drive", vec!["hesperia", "studio"])],
             "the same drive, not a second one"
         );
-        assert!(offers(&old, &[], &[], &one, &[], &[]).drives.is_empty());
 
         // With two drives here the old record is ambiguous and stays its own.
         let two = [drive(url, "tgdrive", &[]), drive(url, "tgdrive-light", &[])];
@@ -1129,10 +1011,10 @@ mod tests {
     }
 
     /// Story 121.2, AC5: the three drive offer records read back as drive
-    /// records; the forge listing marks the third on the device that uses
-    /// it; only the repository an open domain replaced stops being offered.
+    /// records, and the forge listing marks the third on the device that
+    /// uses it.
     #[test]
-    fn offer_records_feed_the_offers_the_mark_and_120_2s_rule() {
+    fn offer_records_feed_the_mark() {
         let entry = |name: &str| {
             (
                 format!("https://git.example/tg/{name}.git#main#{name}"),
@@ -1146,16 +1028,9 @@ mod tests {
         let drives: Vec<DriveRecord> = from_offer_values(&values);
         assert_eq!(drives.len(), 3);
 
-        let offered = offers(&drives, &[], &[], &[], &[], &[]);
-        assert_eq!(offered.drives.len(), 3);
-
         let (_, elsewhere) =
             crate::forges::mark::marks("https://git.example/tg/notes3.git", &[], &drives, "phone");
         assert_eq!(elsewhere, vec!["mac".to_owned()]);
-
-        let kept = not_replaced(drives, &["https://git.example/tg/tgdrive/".to_owned()]);
-        let names: Vec<&str> = kept.iter().map(|d| d.name.as_str()).collect();
-        assert_eq!(names, vec!["neuradrive", "notes3"]);
     }
 
     /// 121.2 H3: a moved device's drive added and another removed change

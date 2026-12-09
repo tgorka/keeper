@@ -132,7 +132,6 @@ mod linked {
             .into_iter()
             .map(|vault| WireVaultVm {
                 ticked: ticked.contains(&vault.id),
-                remote: None,
                 id: vault.id,
                 name: vault.name,
             })

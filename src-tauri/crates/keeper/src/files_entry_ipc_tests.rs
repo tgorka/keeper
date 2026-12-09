@@ -50,6 +50,31 @@ fn t2b_sync_browse_on_a_files_drive_lists_materialized_entries() {
     assert!(!root_names.contains(&"docs"));
 }
 
+/// The git leg's per-entry facts (LFS oid, release clock, virtual counts) have
+/// no producer on a files drive, so they are not on the wire at all (R3).
+#[test]
+fn t2b_a_listed_entry_carries_no_git_sync_fields() {
+    let world = World::new();
+    world.file("10-notes/alpha.md", b"# Alpha\n");
+    let dev = device(&world, "ana.1", true);
+    let vault = crate::notes_files::register_drive(&dev.held);
+    for subpath in ["", "10-notes"] {
+        let listing = browse_in(
+            &dev.held,
+            vault.as_ref(),
+            subpath.to_owned(),
+            Ok(&dev.files),
+        )
+        .expect("browse");
+        for entry in listing.entries.as_deref().expect("entries") {
+            let json = serde_json::to_value(entry).expect("json");
+            for gone in ["lfsOid", "release", "virtualChildren", "virtualBytes"] {
+                assert!(json.get(gone).is_none(), "{gone} on {}", entry.name);
+            }
+        }
+    }
+}
+
 #[test]
 fn t2b_sync_open_entry_on_a_files_drive_fetches_unpinned_and_refuses_escape() {
     let world = World::new();
