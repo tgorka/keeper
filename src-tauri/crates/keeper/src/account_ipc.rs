@@ -42,7 +42,7 @@ use keeper_core::error::CoreError;
 use keeper_core::forges::{self, ForgeSource};
 use keeper_core::oauth::{OAuthCallback, OAuthFlowRegistry};
 use keeper_core::org_account::attempt::{Attempts, Run};
-use keeper_core::org_account::descriptor::{self, AccountDescriptor, RepoAuthConfig, SetupInput};
+use keeper_core::org_account::descriptor::{self, AccountDescriptor, SetupInput};
 use keeper_core::org_account::device_state::{self, DeviceStateFile, MatrixState, RestorePending};
 use keeper_core::org_account::layout::{self, DeviceClass, DeviceEntry, RepoFiles, Resolution};
 use keeper_core::org_account::manifest::{self, ProviderRecord};
@@ -93,7 +93,6 @@ struct Inner {
     /// The sign-in's grant is dead (a refresh was refused): the next sign-in
     /// the person asks for goes to the identity provider again.
     grant_dead: bool,
-    forge_connected: bool,
     phase: AccountPhase,
     problem: Option<AccountProblem>,
     /// How the person's last sign-in attempt ended (R387), or that it runs.
@@ -110,8 +109,8 @@ struct Inner {
     /// Setups resolved but not yet confirmed, by `setup_id`. Nothing is
     /// written before the person presses Continue.
     setups: HashMap<String, (AccountDescriptor, Option<url::Url>)>,
-    /// Drives, model providers and Matrix accounts the person uses on other
-    /// devices and not on this one, from the last sync that read them.
+    /// Model providers and Matrix accounts the person uses on other devices
+    /// and not on this one, from the last sync that read them.
     offers: AccountOffersVm,
     /// The providers in the person's providers file (`bots.toml`) as the last
     /// sync left it — what adding an offered provider reads.
@@ -671,11 +670,6 @@ fn facts(inner: &Inner) -> AccountFacts {
         this_device: inner.this_device.clone(),
         last_synced_ms: inner.last_synced_ms,
         now_ms: now_ms(),
-        forge_connected: inner.forge_connected,
-        forge_needed: inner
-            .descriptor
-            .as_ref()
-            .is_some_and(|d| matches!(d.config.auth, RepoAuthConfig::Oauth(_))),
         offers: inner.offers.clone(),
         restore: inner.restore.clone(),
         sign_in_link: inner.sign_in_link.link().cloned(),
@@ -905,7 +899,6 @@ fn load_local(platform: &dyn Platform, inner: &mut Inner) -> bool {
         registry::get_account_last_synced_ms(&data_dir, &d.id),
         "when the settings last synced",
     );
-    inner.forge_connected = session::forge_connected(platform, &d);
     if let Some(identity) = inner.identity.clone() {
         let device = inner
             .this_device
@@ -1220,8 +1213,10 @@ async fn converge(
                         }
                         crate::account_move::forget(&data_dir, &d.id);
                     }
-                    // Core drops a forge item that belonged to another person.
-                    let forge_connected = session::forge_connected(platform.as_ref(), &d);
+                    // Core drops a forge item that belonged to another
+                    // person when it reads it; whether one is left does not
+                    // matter here.
+                    session::forge_connected(platform.as_ref(), &d);
                     update(|inner| {
                         if someone_else {
                             inner.devices.clear();
@@ -1233,7 +1228,6 @@ async fn converge(
                             inner.wanted_device =
                                 inner.this_device.take().or(inner.wanted_device.take());
                         }
-                        inner.forge_connected = forge_connected;
                         inner.identity = Some(identity.clone());
                         inner.grant_dead = false;
                     });
@@ -1363,24 +1357,10 @@ async fn converge(
                 .ok()
                 .and_then(Result::ok)
         };
-        let (drives, providers, matrix) = records;
-        // A drive whose domain took over (120.2-AC11) is not offered.
-        let replaced = crate::hq_ipc::service()
-            .map(|hq| hq.replaced_repositories())
-            .unwrap_or_default();
-        let offers = mine.as_ref().map(|mine| {
-            manifest::without_cut_over(
-                manifest::offers(
-                    &drives,
-                    &providers,
-                    &matrix,
-                    mine.drives.as_deref().unwrap_or_default(),
-                    &mine.providers,
-                    &mine.matrix,
-                ),
-                &replaced,
-            )
-        });
+        let (providers, matrix) = records;
+        let offers = mine
+            .as_ref()
+            .map(|mine| manifest::offers(&providers, &matrix, &mine.providers, &mine.matrix));
         update(|inner| {
             if let Some(offers) = offers {
                 inner.offers = offers;
@@ -2155,7 +2135,6 @@ pub async fn account_setup_confirm(
         );
         None
     });
-    let forge_connected = session::forge_connected(state.platform.as_ref(), &d);
     let last_synced_ms = read_or_warn(
         registry::get_account_last_synced_ms(&data_dir, &d.id),
         "when the settings last synced",
@@ -2174,7 +2153,6 @@ pub async fn account_setup_confirm(
             descriptor: Some(d),
             source,
             identity,
-            forge_connected,
             this_device,
             wanted_device,
             last_synced_ms,
@@ -2575,7 +2553,6 @@ pub async fn account_sign_out(state: State<'_, AppState>) -> Result<AccountVm, I
     let vm = update(|inner| {
         inner.identity = None;
         inner.grant_dead = false;
-        inner.forge_connected = false;
         inner.devices.clear();
         inner.repo_faults.clear();
         clear_offers(inner);
@@ -3058,6 +3035,47 @@ mod tests {
 
         *lock(&RUNTIME.inner) = Inner::default();
         std::fs::remove_dir_all(&data_dir).ok();
+    }
+
+    /// An `oauth` account once needed its repository connected; that leg
+    /// ended with git sync (121.4), and nothing connects a forge any more. A
+    /// signed-in account with no forge token is in sync, never stuck at
+    /// "Reconnect the repository".
+    #[test]
+    fn an_oauth_account_without_a_forge_token_is_up_to_date() {
+        let inner = Inner {
+            descriptor: Some(descriptor::parse_json(FORGE).expect("descriptor")),
+            identity: Some(signed_in("s-1")),
+            last_synced_ms: Some(now_ms()),
+            ..Inner::default()
+        };
+        let vm = state::vm(&facts(&inner));
+        assert_eq!(
+            (vm.state, vm.problem),
+            (state::AccountStateVm::Ready, false),
+            "{:?}",
+            vm.sentence
+        );
+    }
+
+    /// Git drives cannot be added any more, so the account offers none: the
+    /// offers on the wire are model providers and Matrix accounts only.
+    #[test]
+    fn the_account_offers_no_drives() {
+        let inner = Inner {
+            descriptor: Some(descriptor::parse_json(FORGE).expect("descriptor")),
+            identity: Some(signed_in("s-1")),
+            ..Inner::default()
+        };
+        let offers = serde_json::to_value(state::vm(&facts(&inner)).offers).expect("json");
+        let mut keys: Vec<&str> = offers
+            .as_object()
+            .expect("an object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["matrix", "providers"]);
     }
 
     /// `restore` runs only on a catalog whose drive list is known. With git

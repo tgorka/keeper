@@ -621,13 +621,13 @@ pub(crate) fn step(
     })
 }
 
-/// The person's drive, provider and Matrix offer records, as the records
-/// the offers and the forge mark read; a drive an open domain replaced is
-/// offered no more. Empty without a linked personal domain.
+/// The person's provider and Matrix offer records, as the records the offers
+/// read. Git drives ended with 121.4 and are offered no more. Empty without a
+/// linked personal domain.
 pub(crate) fn offer_records(
     data_dir: &Path,
     account_id: &str,
-) -> (Vec<DriveRecord>, Vec<ProviderRecord>, Vec<MatrixRecord>) {
+) -> (Vec<ProviderRecord>, Vec<MatrixRecord>) {
     let Some(hq) = crate::hq_ipc::service() else {
         return Default::default();
     };
@@ -647,12 +647,7 @@ pub(crate) fn offer_records(
             .inspect_err(|error| tracing::warn!(%error, "move: offer records do not read"))
             .unwrap_or_default()
     };
-    let drives = manifest::not_replaced(
-        manifest::from_offer_values(&read(OfferKind::Drive)),
-        &replaced(&hq),
-    );
     (
-        drives,
         manifest::from_offer_values(&read(OfferKind::Provider)),
         manifest::from_offer_values(&read(OfferKind::Matrix)),
     )

@@ -4243,59 +4243,6 @@ pub(crate) fn normalise_folder_path(path: &str) -> String {
         .to_ascii_lowercase()
 }
 
-/// Why one path's content is still on this computer, and until when (Story
-/// 56.9, FR-343).
-///
-/// **An absolute instant, never a duration and never a rendered string.** A
-/// countdown is stale the moment it is serialized, and the Files tree does not
-/// poll at all — its listings are on demand and this story does not change
-/// that — so a `23 hr` composed here would be wrong by however long the pane
-/// stayed open on one listing. What crosses is the deadline itself; the
-/// surface subtracts its own clock and renders what is left. This is the one
-/// string this crate deliberately does not compose, and [`Self::detail`] is
-/// why that exception costs nothing.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export)]
-pub struct FilesReleaseVm {
-    /// The absolute instant, ms since the Unix epoch, at or after which keeper
-    /// may take this content away again. `None` when the row is on no release
-    /// clock at all, in which case [`Self::hold`] says so in words.
-    ///
-    /// `#[ts(type = "number | null")]` for the reason
-    /// [`FilesEntryVm::mtime_ms`] states below: ts-rs maps a 64-bit integer to
-    /// `bigint` otherwise, which no `JSON.parse` produces and no comparison
-    /// against a `number` accepts — and every single use of this field is a
-    /// comparison against the surface's own clock.
-    #[ts(type = "number | null")]
-    pub releases_after_ms: Option<i64>,
-    /// Rust's own one or two words for a row that is on no release clock at
-    /// all: it is pinned, or nothing has confirmed its content reached the
-    /// server (FR-341), or its folder releases nothing on a clock. A surface
-    /// draws these instead of a timer, because a timer that never moves is a
-    /// lie with a second hand.
-    ///
-    /// `None` EXACTLY when [`Self::releases_after_ms`] is `Some`, and the two
-    /// are never both empty. That complementary emptiness is a property of
-    /// `keeper_sync::engine::ReleaseSchedule` and is proven by that module's
-    /// own tests over every variant: this crate is deliberately
-    /// `keeper-sync`-free (AD-40), so it cannot see the classifier and carries
-    /// the resolved pair rather than holding a second opinion about it.
-    pub hold: Option<String>,
-    /// The sentence, written for the person who asked, composed in Rust for
-    /// the same reason [`FilesEntrySyncVm::detail`] is: two surfaces must not
-    /// word one fact twice, because that is how they come to word it
-    /// differently.
-    ///
-    /// Always present, whichever of the two fields above it accompanies. It is
-    /// also where the caveat lives that a deadline reaching zero means
-    /// *eligible*, not released — the sweep runs on the first successful sync
-    /// after its own hourly due-gate and is budgeted per pass — which is
-    /// exactly the claim a frontend rendering `due` must not be left to
-    /// invent.
-    pub detail: String,
-}
-
 /// One entry in a browsed synced folder (Story 43.8, FR-153, FR-145, AD-65,
 /// AD-73).
 ///
@@ -4347,23 +4294,6 @@ pub struct FilesEntryVm {
     /// in both cases keeper does not know and says nothing rather than
     /// guessing.
     pub size: Option<FileSizeVm>,
-    /// The object id of the LFS pointer this entry's bytes are, if they are one
-    /// (Story 56.2, FR-336).
-    ///
-    /// **`Some` is what makes [`Self::size`] legible.** A virtual path is about
-    /// 130 bytes on disk and its `size` is the gigabytes the pointer names, so
-    /// without this field a surface has a number it cannot account for and no
-    /// way to tell it apart from an ordinary file's. With it, the row can say
-    /// where the bytes are.
-    ///
-    /// Also the handle the later verbs of this epic need — the store path, the
-    /// batch request and the release ledger are all keyed by oid — carried on
-    /// the entry rather than re-derived, because re-deriving it means reading
-    /// the file again.
-    ///
-    /// `None` for a directory, for an ordinary file, and for an entry whose
-    /// metadata could not be read.
-    pub lfs_oid: Option<String>,
     /// When this entry was last written, ms since the Unix epoch (Story 56.2,
     /// FR-340).
     ///
@@ -4383,15 +4313,6 @@ pub struct FilesEntryVm {
     /// against a `number` accepts.
     #[ts(type = "number | null")]
     pub mtime_ms: Option<i64>,
-    /// When keeper may let this entry's content go again, or why it will not
-    /// (Story 56.9, FR-343).
-    ///
-    /// `None` means release is not a concept for this row: an ordinary file
-    /// whose bytes are the user's own, a folder, a pointer with nothing here
-    /// to release, or a download still in flight. Only a materialized file can
-    /// carry one, and [`Self::new`] enforces that rather than trusting its
-    /// caller.
-    pub release: Option<FilesReleaseVm>,
     /// Whether keeper itself put something here (Story 45.5, FR-178).
     ///
     /// `Some` only for the folder the profile's configuration names as its
@@ -4413,30 +4334,6 @@ pub struct FilesEntryVm {
     /// never offer an action that will fail. The pane renders the reason where
     /// the action would have been.
     pub write: FilesWriteVm,
-    /// How many entries beneath this **directory** are virtual — content that
-    /// is not fetched (Story 69.2, AD-219).
-    ///
-    /// `0` for a file, and `0` for a directory whose marks walk did not read
-    /// the inventory, which is why the folder row says "N not fetched" only
-    /// when N is non-zero: a zero is "nothing to fetch, or nothing known" and
-    /// the row must not claim the first when it means the second.
-    ///
-    /// The count is the reason a folder can carry a Fetch verb at all. Without
-    /// it the pane would have to walk every child to know whether the verb
-    /// applies, which is the walk this listing exists to avoid.
-    pub virtual_children: u32,
-    /// The bytes those children would bring down, from their pointers' own
-    /// `size` (Story 69.2).
-    ///
-    /// The pointer states the object's size, so this is exact rather than an
-    /// estimate — the one number a person needs before pressing Fetch on a
-    /// folder over a phone connection. `0` wherever
-    /// [`Self::virtual_children`] is.
-    ///
-    /// `number` for [`FileSizeVm::bytes`]'s reason: a folder of pointers is
-    /// bytes, not a bigint, and every other size on this wire is a number.
-    #[ts(type = "number")]
-    pub virtual_bytes: u64,
     /// Whether keeper can transcribe this entry here, now (AD-344): a file
     /// whose extension is one of [`crate::transcription::plan::is_media_file`]'s
     /// and whose content is on this computer, or a folder holding a recording
@@ -4473,34 +4370,20 @@ pub struct FilesEntryFacts<'a> {
     pub sync: FilesEntrySyncVm,
     /// `None` when the metadata could not be read. A directory's is discarded.
     pub size_bytes: Option<u64>,
-    /// The pointer's oid when this entry's bytes are pointer text, from
-    /// `keeper_sync::browse::BrowseEntry::lfs_oid`. `None` for every ordinary
-    /// entry.
-    pub lfs_oid: Option<String>,
     /// The dirent's modification time in ms, or `None` when the metadata could
     /// not be read. A directory's is KEPT, unlike its size.
     pub mtime_ms: Option<i64>,
-    /// The schedule `keeper_sync::engine::release_schedules` already resolved
-    /// for this path, or `None` when the ledger holds no row for it. DROPPED
-    /// unless this entry is a materialized file (Story 56.9, FR-343).
-    pub release: Option<FilesReleaseVm>,
     /// The profile's configuration, not the folder's name (Story 45.5).
     pub roles: FilesFolderRoles<'a>,
     /// The location verdict `keeper_paths::WriteScope` already reached.
     pub write: FilesWriteVm,
-    /// How many entries beneath a **directory** are virtual, from the marks
-    /// walk's own inventory. A file's caller passes `0`; the constructor
-    /// discards a file's the way it discards a directory's size.
-    pub virtual_children: u32,
-    /// The bytes those children would bring down. `0` with the count.
-    pub virtual_bytes: u64,
     /// Whether this directory holds a recording session's `manifest.json`,
     /// from the listing's own probe. A file's caller passes `false`.
     pub session_folder: bool,
     /// Whether every audio segment the session's manifest lists is real bytes
     /// here — not an LFS pointer, not virtual — from the listing's probe. Only
-    /// read for a session folder; a file's own content is judged from
-    /// `lfs_oid` and `sync`, so a file's caller passes `true`.
+    /// read for a session folder; a file's own content is judged from `sync`,
+    /// so a file's caller passes `true`.
     pub media_here: bool,
     /// The existing transcript's absolute path, from the listing's probe
     /// ([`crate::transcription::plan::existing_transcript`]).
@@ -4523,26 +4406,10 @@ impl FilesEntryVm {
     /// unconditionally — a caller that passes one for a directory cannot leak
     /// it (Story 45.5).
     ///
-    /// `size_bytes` may already be the LFS pointer's number rather than the
-    /// dirent's, and this constructor cannot tell — it is the same `u64` and
-    /// the substitution happened in `keeper_sync::browse`, which is the only
-    /// place that has the bytes to make it (Story 56.2, FR-336). `lfs_oid` is
-    /// the flag that says so, and it is passed through untouched.
-    ///
     /// `mtime_ms` is passed through untouched for a directory as well as a
     /// file, which is the one place this constructor treats a folder's facts
     /// differently from its size — see the field docs for why that is one rule
     /// and not two.
-    ///
-    /// `release` is GATED where the `mtime_ms` beside it is not, because the
-    /// two facts differ in kind: an mtime is true of anything on disk, where a
-    /// release deadline is a claim about content keeper itself put here and is
-    /// entitled to take away. A directory has no content of its own, a
-    /// `materializing` row promises no finish time at all (Story 56.7), and a
-    /// row that is virtual again has nothing here to release however recently
-    /// its ledger row was written — so this constructor drops all three rather
-    /// than trusting the caller, exactly as it drops a directory's size (Story
-    /// 56.9, FR-343).
     ///
     /// `roles` is the profile's configuration, not the folder's name.
     ///
@@ -4559,13 +4426,9 @@ impl FilesEntryVm {
             is_dir,
             sync,
             size_bytes,
-            lfs_oid,
             mtime_ms,
-            release,
             roles,
             write,
-            virtual_children,
-            virtual_bytes,
             session_folder,
             media_here,
             transcript,
@@ -4575,13 +4438,11 @@ impl FilesEntryVm {
         } else {
             crate::archive::recordings_fts::kind_for_file_name(&name)
         };
-        // Before `name` moves into the row. A file's bytes are the content
-        // only when they are not the pointer standing for it.
-        let content_here = lfs_oid.is_none()
-            && !matches!(
-                sync.status,
-                FilesSyncStatusVm::Virtual | FilesSyncStatusVm::Materializing
-            );
+        // Before `name` moves into the row.
+        let content_here = !matches!(
+            sync.status,
+            FilesSyncStatusVm::Virtual | FilesSyncStatusVm::Materializing
+        );
         let media = !is_dir && content_here && crate::transcription::plan::is_media_file(&name);
         Self {
             name,
@@ -4595,29 +4456,11 @@ impl FilesEntryVm {
             // Not discarded for a directory the way the size is: see the field
             // docs for why the two facts differ even though the rule is one
             // rule.
-            lfs_oid,
             mtime_ms,
-            // A release deadline is a fact about content that is HERE. A row
-            // that is materializING promises no finish time (Story 56.7), a row
-            // that is virtual again has nothing here to release whatever a
-            // stale ledger row says, and a directory has no content of its own
-            // — so this constructor drops it, exactly as it drops a
-            // directory's size, rather than trusting the caller.
-            release: if !is_dir && matches!(sync.status, FilesSyncStatusVm::Materialized) {
-                release
-            } else {
-                None
-            },
             folder_role: roles.role_of(&relative_path, is_dir),
             relative_path,
             sync,
             write,
-            // Dropped for a file for the release deadline's reason inverted: a
-            // file IS the thing that can be fetched, and its own status
-            // already says so — a count on a file row would be a second,
-            // weaker way to say `Virtual` and the two could disagree.
-            virtual_children: if is_dir { virtual_children } else { 0 },
-            virtual_bytes: if is_dir { virtual_bytes } else { 0 },
             transcribable: if is_dir {
                 session_folder && media_here
             } else {
@@ -8906,13 +8749,9 @@ mod tests {
                 is_dir: false,
                 sync: FilesEntrySyncVm::plain(FilesSyncStatusVm::Synced),
                 size_bytes: Some(7),
-                lfs_oid: None,
                 mtime_ms: None,
-                release: None,
                 roles: FilesFolderRoles::default(),
                 write: FilesWriteVm::allowed(),
-                virtual_children: 0,
-                virtual_bytes: 0,
                 session_folder: false,
                 media_here: true,
                 transcript: None,
@@ -8933,13 +8772,9 @@ mod tests {
             is_dir: true,
             sync: FilesEntrySyncVm::plain(FilesSyncStatusVm::Synced),
             size_bytes: None,
-            lfs_oid: None,
             mtime_ms: None,
-            release: None,
             roles: FilesFolderRoles::default(),
             write: FilesWriteVm::allowed(),
-            virtual_children: 0,
-            virtual_bytes: 0,
             session_folder: false,
             media_here: true,
             transcript: None,
@@ -8956,7 +8791,6 @@ mod tests {
                      is_dir: bool,
                      session_folder: bool,
                      status: FilesSyncStatusVm,
-                     lfs_oid: Option<&str>,
                      media_here: bool| {
             FilesEntryVm::new(FilesEntryFacts {
                 name: name.to_owned(),
@@ -8965,13 +8799,9 @@ mod tests {
                 is_dir,
                 sync: FilesEntrySyncVm::plain(status),
                 size_bytes: None,
-                lfs_oid: lfs_oid.map(str::to_owned),
                 mtime_ms: None,
-                release: None,
                 roles: FilesFolderRoles::default(),
                 write: FilesWriteVm::allowed(),
-                virtual_children: 0,
-                virtual_bytes: 0,
                 session_folder,
                 media_here,
                 transcript: None,
@@ -8979,48 +8809,33 @@ mod tests {
             .transcribable
         };
         let synced = FilesSyncStatusVm::Synced;
-        assert!(entry("call.MP4", false, false, synced, None, true));
-        assert!(entry("memo.m4a", false, true, synced, None, true));
+        assert!(entry("call.MP4", false, false, synced, true));
+        assert!(entry("memo.m4a", false, true, synced, true));
         assert!(
             entry(
                 "memo.m4a",
                 false,
                 false,
                 FilesSyncStatusVm::Materialized,
-                None,
                 true
             ),
             "fetched content is here"
         );
         assert!(
-            !entry("notes.md", false, true, synced, None, true),
+            !entry("notes.md", false, true, synced, true),
             "a file is never a session"
         );
         assert!(
-            !entry("clip.mov", true, false, synced, None, true),
+            !entry("clip.mov", true, false, synced, true),
             "a folder named like media is a folder"
         );
-        assert!(entry(
-            "2026-09-28 1400 standup",
-            true,
-            true,
-            synced,
-            None,
-            true
-        ));
+        assert!(entry("2026-09-28 1400 standup", true, true, synced, true));
 
-        assert!(
-            !entry("call.mov", false, false, synced, Some("ab12"), true),
-            "a pointer's content is not here"
-        );
         for status in [FilesSyncStatusVm::Virtual, FilesSyncStatusVm::Materializing] {
-            assert!(
-                !entry("call.mov", false, false, status, None, true),
-                "{status:?}"
-            );
+            assert!(!entry("call.mov", false, false, status, true), "{status:?}");
         }
         assert!(
-            !entry("2026-09-28 1400 standup", true, true, synced, None, false),
+            !entry("2026-09-28 1400 standup", true, true, synced, false),
             "a session with a pointer segment is not transcribable here"
         );
     }
@@ -9484,17 +9299,9 @@ mod tests {
                 "This file has changed and has not been committed yet.",
             ),
             size_bytes: Some(1_500_000),
-            // A virtual path, so the size above is the pointer's number and
-            // the oid is what says so (Story 56.2).
-            lfs_oid: Some(
-                "3f79bb7b435b05321651daefd374cdc681dc06faa65e374e38337b88ca046dea".to_owned(),
-            ),
             mtime_ms: Some(1_700_000_000_123),
-            release: None,
             roles: FilesFolderRoles::default(),
             write: FilesWriteVm::allowed(),
-            virtual_children: 0,
-            virtual_bytes: 0,
             session_folder: false,
             media_here: true,
             transcript: None,
@@ -9525,16 +9332,8 @@ mod tests {
             "json was: {json}"
         );
         assert!(json.contains("\"folderRole\":null"), "json was: {json}");
-        // Story 56.2: the two fields a virtual row needs, camel-cased and
-        // carrying a JSON number rather than a `bigint`. The oid is asserted
-        // beside the size because the pair is the claim — 1.5 MB from a
-        // 130-byte file is only legible when the row says where the bytes are.
-        assert!(
-            json.contains(
-                "\"lfsOid\":\"3f79bb7b435b05321651daefd374cdc681dc06faa65e374e38337b88ca046dea\""
-            ),
-            "json was: {json}"
-        );
+        // Story 56.2: the mtime crosses as a JSON number rather than a
+        // `bigint`.
         assert!(
             json.contains("\"mtimeMs\":1700000000123"),
             "json was: {json}"
@@ -9558,15 +9357,11 @@ mod tests {
             is_dir: true,
             sync: FilesEntrySyncVm::plain(FilesSyncStatusVm::Synced),
             size_bytes: Some(4_096),
-            lfs_oid: None,
             // Offered for the folder as well, and kept: a folder's mtime is a
             // fact about the folder, where its `len()` is not (Story 56.2).
             mtime_ms: Some(1_700_000_000_456),
-            release: None,
             roles: FilesFolderRoles::default(),
             write: FilesWriteVm::allowed(),
-            virtual_children: 0,
-            virtual_bytes: 0,
             session_folder: false,
             media_here: true,
             transcript: None,
@@ -9589,68 +9384,6 @@ mod tests {
         );
     }
 
-    /// Story 56.9, FR-343: only a materialized FILE carries a release
-    /// deadline, and the constructor enforces it rather than asserting it
-    /// somewhere a shell crate would have to be compiled to reach.
-    ///
-    /// 56.7's rule is why `materializing` is in the list: a download in flight
-    /// promises no finish time, so a row mid-materialize must not paint a
-    /// countdown inherited from the ledger row that preceded its release. The
-    /// virtual row is the mirror case — whatever the ledger still says, there
-    /// is nothing here to let go of — and the directory is the same shape as
-    /// the size it already drops.
-    #[test]
-    fn only_a_materialized_file_carries_a_release_deadline() {
-        let offered = FilesReleaseVm {
-            releases_after_ms: Some(1_700_000_000_000),
-            hold: None,
-            detail: "keeper lets this content go on the first sync after the time runs out; \
-                     the copy stays here until then"
-                .to_owned(),
-        };
-        let release_of = |status: FilesSyncStatusVm, is_dir: bool| {
-            FilesEntryVm::new(FilesEntryFacts {
-                name: "clip.mov".to_owned(),
-                relative_path: "2026/clip.mov".to_owned(),
-                absolute_path: "/v/2026/clip.mov".to_owned(),
-                is_dir,
-                sync: FilesEntrySyncVm::plain(status),
-                size_bytes: Some(4_000_000_000),
-                lfs_oid: None,
-                mtime_ms: None,
-                release: Some(offered.clone()),
-                roles: FilesFolderRoles::default(),
-                write: FilesWriteVm::allowed(),
-                virtual_children: 0,
-                virtual_bytes: 0,
-                session_folder: false,
-                media_here: true,
-                transcript: None,
-            })
-            .release
-        };
-        assert_eq!(
-            release_of(FilesSyncStatusVm::Materialized, false),
-            Some(offered.clone()),
-            "the one row whose content is actually here keeps its deadline"
-        );
-        assert_eq!(
-            release_of(FilesSyncStatusVm::Materializing, false),
-            None,
-            "a download in flight promises no finish time (Story 56.7)"
-        );
-        assert_eq!(
-            release_of(FilesSyncStatusVm::Virtual, false),
-            None,
-            "a pointer has nothing here to release, whatever the ledger says"
-        );
-        assert_eq!(
-            release_of(FilesSyncStatusVm::Materialized, true),
-            None,
-            "a folder has no content of its own to let go of"
-        );
-    }
-
     /// An unreadable file has an unknown size, and an empty one has a size of
     /// zero. They are different facts and must stay so.
     #[test]
@@ -9662,13 +9395,9 @@ mod tests {
             is_dir: false,
             sync: FilesEntrySyncVm::plain(FilesSyncStatusVm::Unknown),
             size_bytes: None,
-            lfs_oid: None,
             mtime_ms: None,
-            release: None,
             roles: FilesFolderRoles::default(),
             write: FilesWriteVm::allowed(),
-            virtual_children: 0,
-            virtual_bytes: 0,
             session_folder: false,
             media_here: true,
             transcript: None,
@@ -9681,13 +9410,9 @@ mod tests {
             is_dir: false,
             sync: FilesEntrySyncVm::plain(FilesSyncStatusVm::Synced),
             size_bytes: Some(0),
-            lfs_oid: None,
             mtime_ms: None,
-            release: None,
             roles: FilesFolderRoles::default(),
             write: FilesWriteVm::allowed(),
-            virtual_children: 0,
-            virtual_bytes: 0,
             session_folder: false,
             media_here: true,
             transcript: None,
@@ -9742,13 +9467,9 @@ mod tests {
                 is_dir,
                 sync: FilesEntrySyncVm::plain(FilesSyncStatusVm::Synced),
                 size_bytes: None,
-                lfs_oid: None,
                 mtime_ms: None,
-                release: None,
                 roles,
                 write: FilesWriteVm::allowed(),
-                virtual_children: 0,
-                virtual_bytes: 0,
                 session_folder: false,
                 media_here: true,
                 transcript: None,
@@ -9795,13 +9516,9 @@ mod tests {
             is_dir: true,
             sync: FilesEntrySyncVm::plain(FilesSyncStatusVm::Synced),
             size_bytes: None,
-            lfs_oid: None,
             mtime_ms: None,
-            release: None,
             roles: FilesFolderRoles::default(),
             write: FilesWriteVm::allowed(),
-            virtual_children: 0,
-            virtual_bytes: 0,
             session_folder: false,
             media_here: true,
             transcript: None,

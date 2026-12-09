@@ -14,8 +14,6 @@ import {
   WIRE_REACH_EMPTY,
   WIRE_SWITCH,
   WIRE_UNRESOLVED,
-  WIRE_VAULT_NO_REMOTE,
-  WIRE_VAULT_REMOTE,
   WIRE_VAULTS_EMPTY,
   WIRE_VAULTS_TITLE,
   WIRE_WRITE_SENTENCES,
@@ -217,10 +215,10 @@ describe("LocalApiSection", () => {
     );
   });
 
-  it("ticks a vault beside the ticked ones and says who can change a synced vault (123.8)", async () => {
+  it("ticks a vault beside the ticked ones, naming no sync remote (123.8, 121.4)", async () => {
     const vaults = [
-      { id: "v-main", name: "Notes", remote: "git@example.org:ana/notes.git", ticked: true },
-      { id: "v-scratch", name: "Scratch", remote: null, ticked: false },
+      { id: "v-main", name: "Notes", ticked: true },
+      { id: "v-scratch", name: "Scratch", ticked: false },
     ];
     mockWireSettingsGet.mockResolvedValue(makeSettings({ vaults }));
     mockWireSettingsSet.mockResolvedValue(
@@ -235,8 +233,8 @@ describe("LocalApiSection", () => {
     });
     expect(isChecked(main)).toBe(true);
     expect(isChecked(scratch)).toBe(false);
-    expect(screen.getByText(WIRE_VAULT_REMOTE("git@example.org:ana/notes.git"))).toBeTruthy();
-    expect(screen.getByText(WIRE_VAULT_NO_REMOTE)).toBeTruthy();
+    // Git folder sync ended with 121.4: a vault has no sync remote to name.
+    expect(screen.queryByText(/synced with/i)).toBeNull();
 
     fireEvent.click(scratch);
     await waitFor(() => {

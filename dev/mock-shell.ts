@@ -100,7 +100,6 @@ import type {
   FilesEntrySyncVm,
   FilesEntryVm,
   FilesListingVm,
-  FilesReleaseVm,
   GitRetirementNoticeVm,
   HeldRestoreVm,
   HeldSendVm,
@@ -389,18 +388,9 @@ function browseEntry(name: string, isDir: boolean, size: FileSizeVm | null): Fil
     transcribable: !isDir && /\.(mov|wav|mp4|m4a)$/.test(name),
     transcript:
       name === "meeting.mov" ? "/Volumes/merope/tgdrive/meeting.mov.transcript.json" : null,
-    // Story 56.2's two additions. `lfsOid` is null because none of these rows
-    // is a virtual path, which is the statement that `size` came off a `stat`;
     // `mtimeMs` is a fixed instant so the harness renders identically on every
     // run.
-    lfsOid: null,
     mtimeMs: 1_700_000_000_000,
-    // Story 56.9: no release standing, because release is a fact about content
-    // keeper itself put here and none of these rows is that. The two rows that
-    // are get one below.
-    release: null,
-    virtualChildren: 0,
-    virtualBytes: 0,
     // Writable, because the write path — New file, Delete, and the header's
     // count that gates them — is exactly what a viewing aid has to be able to
     // show. A refusal is a different fixture and this is not it.
@@ -411,29 +401,19 @@ function browseEntry(name: string, isDir: boolean, size: FileSizeVm | null): Fil
 /**
  * A row whose bytes are not where its size says they are (Story 56.7).
  *
- * A sibling rather than two more parameters on {@link browseEntry}, so the rows
+ * A sibling rather than another parameter on {@link browseEntry}, so the rows
  * above it are untouched. The sentence is typed out here because in the real
- * product `sync_ipc::sync_mark` composes it and this file is what stands in for
- * that — a paraphrase would put words on the harness's marks that keeper never
- * says, and reviewing the wrong words is worse than reviewing none.
- *
- * `lfsOid` makes {@link browseEntry}'s statement in reverse: a non-null oid says
- * `size` is the POINTER's number rather than a `stat`'s, which is exactly the
- * claim a virtual row makes and a materialized one does not.
+ * product Rust composes it and this file is what stands in for that — a
+ * paraphrase would put words on the harness's marks that keeper never says.
  */
-function lfsEntry(
-  name: string,
-  size: FileSizeVm,
-  sync: FilesEntrySyncVm,
-  lfsOid: string | null,
-  release: FilesReleaseVm | null = null,
-): FilesEntryVm {
+function syncEntry(name: string, size: FileSizeVm, sync: FilesEntrySyncVm): FilesEntryVm {
   const row = browseEntry(name, false, size);
   // Content that is not here cannot be transcribed, which Rust says on the row.
-  return { ...row, sync, lfsOid, release, transcribable: row.transcribable && lfsOid === null };
+  const here = sync.status !== "virtual" && sync.status !== "materializing";
+  return { ...row, sync, transcribable: row.transcribable && here };
 }
 
-/** Verbatim from `sync_ipc::sync_mark`, for the reason {@link lfsEntry} gives. */
+/** Verbatim from Rust's mark, for the reason {@link syncEntry} gives. */
 const VIRTUAL_SENTENCE =
   "This file's content is not stored on this computer — only a placeholder is, so it takes up almost no space. The size shown is the content's.";
 /** The state a `queued_downloads` row puts a pointer in: queued, running or
@@ -444,23 +424,6 @@ const MATERIALIZING_SENTENCE =
   "keeper has this file's content queued to download to this computer.";
 const MATERIALIZED_SENTENCE =
   "This file's content is on this computer. keeper may release it again later to free the space, and can fetch it back.";
-
-/** Verbatim from `keeper_sync::engine::ReleaseSchedule::sentence`, for the
- *  reason {@link lfsEntry} gives. The deadline beside it is `Date.now()`-relative
- *  and not a fixed instant, unlike every other timestamp in this file: a
- *  countdown frozen at a stored epoch would render `due` for ever, which is the
- *  one thing the cell it is here to show cannot demonstrate. */
-const RELEASE_DUE_SENTENCE =
-  "keeper lets this content go on the first sync after the time runs out; the copy stays here until then";
-const RELEASE_PINNED_SENTENCE =
-  "This path is pinned, so keeper keeps its content on this computer until the pin is lifted";
-/** `ReleaseSchedule::ModeKeeps` — one of the two causes whose word is `Kept` and
- *  whose Release `Engine::dehydrate_entry` refuses on the mode gate, which is why
- *  the pane withholds the button for it (story 56.14). Verbatim, like the two
- *  above: the whole point of the withheld button is that this sentence is what
- *  explains it instead. */
-const RELEASE_MODE_KEEPS_SENTENCE =
-  "This folder is set to keep large-file content on this computer, so nothing is released on a clock";
 
 /** A folder tree with the depth and the awkward names a real drive has. */
 const ENTRIES: FilesEntryVm[] = [
@@ -484,63 +447,20 @@ const ENTRIES: FilesEntryVm[] = [
   // middle one is here because it is the only state that takes the mark's
   // `role="progressbar"` branch, its own arrow glyph and a non-recessive tone —
   // a state nothing can show is a state nobody reviews.
-  lfsEntry(
+  syncEntry(
     "master-2026-04.wav",
     { bytes: 4_294_967_296, label: "4.3 GB" },
     { status: "virtual", detail: VIRTUAL_SENTENCE },
-    "3f79bb7b435b05321651daefd374cdc681dc06faa65e374e38337b88ca046dea",
   ),
-  lfsEntry(
+  syncEntry(
     "master-2026-05.wav",
     { bytes: 4_294_967_296, label: "4.3 GB" },
     { status: "materializing", detail: MATERIALIZING_SENTENCE },
-    // Still a pointer on disk, which is what `browse::classify` requires before
-    // it will call a queued download this content arriving — so `size` is the
-    // pointer's number here exactly as it is for the virtual row above.
-    "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
   ),
-  lfsEntry(
+  syncEntry(
     "master-2026-06.wav",
     { bytes: 4_294_967_296, label: "4.3 GB" },
     { status: "materialized", detail: MATERIALIZED_SENTENCE },
-    null,
-  ),
-  // The two shapes Story 56.9's release cell takes, so both can be looked at:
-  // one row counting down to a real instant, and one row whose words say there
-  // is no clock at all. `hold` and `releasesAfterMs` are never both set —
-  // `ReleaseSchedule` guarantees it and this harness must not be the one place
-  // that reads otherwise.
-  lfsEntry(
-    "master-2026-07.wav",
-    { bytes: 4_294_967_296, label: "4.3 GB" },
-    { status: "materialized", detail: MATERIALIZED_SENTENCE },
-    null,
-    {
-      releasesAfterMs: Date.now() + 23 * 3_600_000 + 30 * 60_000,
-      hold: null,
-      detail: RELEASE_DUE_SENTENCE,
-    },
-  ),
-  lfsEntry(
-    "master-2026-08.wav",
-    { bytes: 4_294_967_296, label: "4.3 GB" },
-    { status: "materialized", detail: MATERIALIZED_SENTENCE },
-    null,
-    { releasesAfterMs: null, hold: "Pinned", detail: RELEASE_PINNED_SENTENCE },
-  ),
-  // The row whose Release the pane WITHHOLDS (story 56.14): the folder's mode
-  // keeps large-file content, so `Engine::dehydrate_entry` refuses on the mode
-  // gate before anything else runs. Its word is `Kept`, which is what the pane
-  // reads; a `releaseTtlMs = 0` row would say `Manual` and keep the button,
-  // because that one releases on request. Here so the withheld state can be
-  // LOOKED at — the two rows above it both offer Release, so without this one the
-  // gate has nothing on screen to show.
-  lfsEntry(
-    "raw-2026-08.tiff",
-    { bytes: 268_435_456, label: "268 MB" },
-    { status: "materialized", detail: MATERIALIZED_SENTENCE },
-    null,
-    { releasesAfterMs: null, hold: "Kept", detail: RELEASE_MODE_KEEPS_SENTENCE },
   ),
 ];
 
@@ -3717,9 +3637,8 @@ const NO_ACCOUNT_VM: OrgAccountVm = {
   device: null,
   devices: [],
   lastSyncedMs: null,
-  forgeConnected: false,
   faults: [],
-  offers: { drives: [], providers: [], matrix: [] },
+  offers: { providers: [], matrix: [] },
   restore: { sentence: null, pending: [], listeningOff: false },
   revision: 0,
 };
@@ -3735,57 +3654,12 @@ const ACCOUNT_THIS_DEVICE: AccountDeviceVm = {
 
 /**
  * What the person uses on their other devices and this one lacks (Epic 84,
- * AD-323): two drives (one signing with the account, one with its own token),
- * a model provider that uses the account, and a Matrix
- * account. Mutable because adding one here takes its offer away — the one-tap
- * endpoint add, a folder save for the same remote, a Matrix sign-in — as the
- * shell's next publish does once the thing exists on this device.
+ * AD-323): a model provider that uses the account, and a Matrix account.
+ * Mutable because adding one here takes its offer away — the one-tap endpoint
+ * add, a Matrix sign-in — as the shell's next publish does once the thing
+ * exists on this device.
  */
 let accountOffers: AccountOffersVm = {
-  drives: [
-    {
-      key: "drive:https://git.acme.dev/tgorka/notes#main^notes",
-      name: "notes",
-      remoteUrl: "https://git.acme.dev/tgorka/notes.git",
-      branch: "main",
-      credential: "account",
-      notes: "notes",
-      recordings: null,
-      voices: null,
-      sessions: null,
-      tasks: "tasks",
-      agents: null,
-      excludes: [".DS_Store", "*.tmp"],
-      lfsThresholdBytes: 8 * 1024 * 1024,
-      virtualPatterns: ["attachments/**"],
-      virtualOverBytes: null,
-      releaseTtlMs: null,
-      tags: ["notes"],
-      commitSubjectTemplate: null,
-      devices: ["iphone-3f2a", "ipad-91c0"],
-    },
-    {
-      key: "drive:git@github.com:tgorka/field-recordings#main^Field recordings",
-      name: "Field recordings",
-      remoteUrl: "git@github.com:tgorka/field-recordings.git",
-      branch: "main",
-      credential: "own",
-      notes: null,
-      recordings: "recordings",
-      voices: "70-comms/voices",
-      sessions: null,
-      tasks: null,
-      agents: null,
-      excludes: [],
-      lfsThresholdBytes: null,
-      virtualPatterns: null,
-      virtualOverBytes: 64 * 1024 * 1024,
-      releaseTtlMs: 72 * 60 * 60 * 1000,
-      tags: [],
-      commitSubjectTemplate: "{profile}: {changed} changed",
-      devices: ["ipad-91c0"],
-    },
-  ],
   providers: [
     {
       key: "provider:hermes:https://hermes.acme.dev",
@@ -3872,7 +3746,6 @@ function signedInAccount(state: AccountStateVm, device = ACCOUNT_THIS_DEVICE): O
           },
         ],
     lastSyncedMs: state === "ready" ? Date.now() : null,
-    forgeConnected: false,
     faults: [],
     // Rust composes offers only after a converge has read the repository, and
     // clears them when the directory is not this person's: so `ready` and
@@ -4134,7 +4007,6 @@ function forgeFailedAccount(device: AccountDeviceVm): OrgAccountVm {
   return {
     ...signedInAccount("needsSignIn", device),
     repoMode: "oauth",
-    forgeConnected: false,
     sentence:
       "Connecting Acme's repository failed (keeper could not open the repository's sign-in page). Sign in again.",
     problem: true,
@@ -9176,10 +9048,10 @@ const wireSettings: WireSettingsVm = {
           },
         ],
   lockHolder: wireParam === "lock" ? "keeper-cli serve, pid 4242" : null,
-  // Story 123.8: the vault ticks, one synced with a remote and one not.
+  // Story 123.8: the vault ticks.
   vaults: [
-    { id: "notes-main", name: "Notes", remote: "git@github.com:ana/notes.git", ticked: false },
-    { id: "notes-local", name: "Scratch", remote: null, ticked: false },
+    { id: "notes-main", name: "Notes", ticked: false },
+    { id: "notes-local", name: "Scratch", ticked: false },
   ],
 };
 const wireOp = (kind: string, title: string | null, id: string): WireOperationVm => ({

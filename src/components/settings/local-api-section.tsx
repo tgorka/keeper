@@ -31,9 +31,6 @@ export const WIRE_REACH_TITLE = "Domains it reaches";
 export const WIRE_REACH_EMPTY = "No domain of yours alone is held on this device yet.";
 export const WIRE_VAULTS_TITLE = "Notes it reads";
 export const WIRE_VAULTS_EMPTY = "No notes vault is held on this device.";
-export const WIRE_VAULT_NO_REMOTE = "Not synced with a remote.";
-export const WIRE_VAULT_REMOTE = (remote: string) =>
-  `Synced with ${remote}. Anyone who can push to it can change what this vault holds, and so what a program reads here.`;
 export const WIRE_WRITES_TITLE = "Changes through the socket";
 export const WIRE_WRITE_SENTENCES: Record<
   "refuse" | "propose" | "apply",
@@ -507,11 +504,6 @@ export function LocalApiSection({ open }: { open: boolean }) {
                       />
                       <span>{entry.name}</span>
                     </label>
-                    <p className="pl-6 text-xs text-muted-foreground">
-                      {entry.remote !== null
-                        ? WIRE_VAULT_REMOTE(entry.remote)
-                        : WIRE_VAULT_NO_REMOTE}
-                    </p>
                   </li>
                 ))}
               </ul>
