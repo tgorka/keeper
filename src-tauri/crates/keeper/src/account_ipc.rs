@@ -2339,7 +2339,10 @@ async fn rename_account_device(
 }
 
 /// Rename this device locally for the account. A device not yet registered
-/// only changes the name its first registration will use. Reached only through
+/// only changes the name its first registration will use. A registered one
+/// renames its own files in the settings clone on disk (no commit, no push:
+/// the repository leg ended with 121.4), so its device settings and its
+/// one-time move keep finding them under the new name. Reached only through
 /// This device's name ([`rename_account_device`], R-HQ-94 amendment 2 (9): one
 /// editable name).
 async fn rename_device(state: State<'_, AppState>, name: String) -> Result<AccountVm, IpcError> {
@@ -2369,6 +2372,9 @@ async fn rename_device(state: State<'_, AppState>, name: String) -> Result<Accou
     if from == to {
         return Ok(current_vm());
     }
+    if let (Some(identity), true) = (&identity, clone.join(".git").exists()) {
+        rename_in_clone(&clone, &d, identity, &from, &to)?;
+    }
     registry::set_account_device_slug(&data_dir, &d.id, &to).map_err(to_ipc_error)?;
     Ok(update(|inner| {
         inner.this_device = Some(to.clone());
@@ -2376,6 +2382,51 @@ async fn rename_device(state: State<'_, AppState>, name: String) -> Result<Accou
             apply_clone(inner, &clone, &d, identity, &to);
         }
     }))
+}
+
+/// Move this device's own files in the settings clone from `from` to `to`,
+/// as the rename's commit used to: only inside the person's own directory,
+/// and only when that directory is theirs.
+fn rename_in_clone(
+    clone: &Path,
+    d: &AccountDescriptor,
+    identity: &Identity,
+    from: &str,
+    to: &str,
+) -> Result<(), IpcError> {
+    let files = WorktreeFiles(clone);
+    let mine = matches!(
+        layout::resolve(
+            &files,
+            &identity.login,
+            &identity.sub,
+            &identity.iss,
+            &d.config.identity_field,
+        ),
+        Resolution::Mine { .. }
+    );
+    if !mine {
+        return Err(refusal(format!(
+            "This device was not renamed: {}/ in the settings repository is not yours.",
+            identity.login
+        )));
+    }
+    let ops = layout::plan_rename(&files, &identity.login, from, to).map_err(account_ipc_error)?;
+    for op in ops {
+        if !(layout::is_own_path(&identity.login, &op.from)
+            && layout::is_own_path(&identity.login, &op.to))
+        {
+            continue;
+        }
+        let (source, target) = (clone.join(&op.from), clone.join(&op.to));
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|error| refusal(format!("This device could not be renamed: {error}")))?;
+        }
+        std::fs::rename(&source, &target)
+            .map_err(|error| refusal(format!("This device could not be renamed: {error}")))?;
+    }
+    Ok(())
 }
 
 /// Send this device's log to the person's log drive now — Settings › About ›
@@ -3007,5 +3058,80 @@ mod tests {
 
         *lock(&RUNTIME.inner) = Inner::default();
         std::fs::remove_dir_all(&data_dir).ok();
+    }
+
+    /// `restore` runs only on a catalog whose drive list is known. With git
+    /// drives gone there is no engine to ask, so the catalog must say "known,
+    /// and empty" — else no device restores its roles, providers or Matrix
+    /// accounts again.
+    #[test]
+    fn the_settings_catalog_knows_there_are_no_git_drives_so_restore_runs() {
+        let data_dir =
+            std::env::temp_dir().join(format!("keeper-account-ipc-catalog-{}", ulid::Ulid::new()));
+        std::fs::create_dir_all(&data_dir).expect("data_dir");
+        let platform = Keychain {
+            data_dir: data_dir.clone(),
+        };
+        let catalog =
+            account_settings::catalog(&platform, &data_dir, "acct").expect("the catalog reads");
+        assert!(catalog.drives_known, "restore would return early");
+        assert!(catalog.drives.is_empty());
+        std::fs::remove_dir_all(&data_dir).ok();
+    }
+
+    fn clone_of(user_sub: &str) -> PathBuf {
+        let clone =
+            std::env::temp_dir().join(format!("keeper-account-ipc-rename-{}", ulid::Ulid::new()));
+        std::fs::create_dir_all(clone.join(".git")).expect(".git");
+        std::fs::create_dir_all(clone.join("tgorka/devices")).expect("devices");
+        std::fs::write(
+            clone.join("tgorka/user.toml"),
+            format!("login = \"tgorka\"\nzitadel_id = \"{user_sub}\"\n"),
+        )
+        .expect("user.toml");
+        for rel in [
+            "tgorka/devices/work-mac.toml",
+            "tgorka/settings.work-mac.toml",
+            "tgorka/device.work-mac.toml",
+        ] {
+            std::fs::write(clone.join(rel), rel).expect("device file");
+        }
+        clone
+    }
+
+    /// A rename reaches no repository any more, but this device's own files
+    /// in the clone follow it: its settings and its one-time move read them
+    /// by the new name.
+    #[test]
+    fn a_rename_moves_this_devices_files_in_the_clone() {
+        let d = descriptor::parse_json(FORGE).expect("descriptor");
+        let clone = clone_of("sub-1");
+        rename_in_clone(&clone, &d, &signed_in("sub-1"), "work-mac", "studio").expect("renamed");
+        for (from, to) in [
+            ("tgorka/devices/work-mac.toml", "tgorka/devices/studio.toml"),
+            (
+                "tgorka/settings.work-mac.toml",
+                "tgorka/settings.studio.toml",
+            ),
+            ("tgorka/device.work-mac.toml", "tgorka/device.studio.toml"),
+        ] {
+            assert!(!clone.join(from).exists(), "{from} stayed");
+            assert_eq!(
+                std::fs::read_to_string(clone.join(to)).expect("moved"),
+                from,
+                "{to} carries {from}'s bytes"
+            );
+        }
+        std::fs::remove_dir_all(&clone).ok();
+    }
+
+    /// Someone else's directory is never rearranged.
+    #[test]
+    fn a_rename_refuses_a_directory_that_is_not_this_persons() {
+        let d = descriptor::parse_json(FORGE).expect("descriptor");
+        let clone = clone_of("someone-else");
+        assert!(rename_in_clone(&clone, &d, &signed_in("sub-1"), "work-mac", "studio").is_err());
+        assert!(clone.join("tgorka/settings.work-mac.toml").exists());
+        std::fs::remove_dir_all(&clone).ok();
     }
 }
