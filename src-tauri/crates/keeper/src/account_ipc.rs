@@ -1,10 +1,9 @@
-//! The organisation account and its config repository (Epic 82, AD-308–AD-316).
+//! The organisation account (Epic 82, AD-308–AD-316).
 //!
 //! `keeper-core` decides — the descriptor, the sign-in, the repository layout,
-//! the sentence the UI shows — and `keeper-sync` moves git bytes; this module
-//! is where the two meet and where the OS is touched. Nothing here chooses a
-//! path to write or words a status: the plan comes from
-//! `org_account::layout`, the status from `org_account::state::vm`.
+//! the sentence the UI shows — and this module is where it meets the OS. The
+//! config-repository network leg ended in 121.4 (R1): keeper only reads any
+//! clone already on disk.
 //!
 //! # No account, no change
 //!
@@ -16,15 +15,11 @@
 //!
 //! # The order a sync runs in
 //!
-//! sign-in (only when the person asked) → the forge leg (`oauth` mode) →
-//! fetch the clone (`data_dir/account/<id>/repo`, a blocking gix call on the
-//! blocking pool) → resolve the person's directory against the sign-in's
-//! `sub` → if it belongs to someone else, stop with no layers → otherwise
-//! publish the create-only files for this person and device → install the two
-//! account layers from the clone. At launch the last step runs first and
-//! alone, from the clone already on disk and before any setting is read, so an
-//! unreachable network means yesterday's settings rather than none; the
-//! network half runs after, in the background.
+//! sign-in (only when the person asked) → resolve the person's directory in
+//! any clone already on disk against the sign-in's `sub` → if it belongs to
+//! someone else, stop with no layers → run the domain move/records step →
+//! install the account layers from the clone on disk. The config-repository
+//! fetch and push leg ended in 121.4 (R1).
 //!
 //! # No timers
 //!
@@ -34,7 +29,7 @@
 //! [`daily_tick`], is a due-check on the tray's existing 1 Hz tick; there is
 //! no interval here (AD-62).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -44,23 +39,17 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use keeper_core::config::{self as layers, AccountLayerSource};
 use keeper_core::device_name::{self, DeviceNameSource, DeviceNameVm};
 use keeper_core::error::CoreError;
-use keeper_core::forges::{self, tokens::ForgeError, ForgeSource};
+use keeper_core::forges::{self, ForgeSource};
 use keeper_core::oauth::{OAuthCallback, OAuthFlowRegistry};
 use keeper_core::org_account::attempt::{Attempts, Run};
-use keeper_core::org_account::descriptor::{self, AccountDescriptor, RepoAuthConfig, SetupInput};
+use keeper_core::org_account::descriptor::{self, AccountDescriptor, SetupInput};
 use keeper_core::org_account::device_state::{self, DeviceStateFile, MatrixState, RestorePending};
-use keeper_core::org_account::layout::{
-    self, DeviceClass, DeviceEntry, PlanInput, RepoFiles, Resolution, UserRecord,
-};
-use keeper_core::org_account::manifest::{
-    self, DriveRecord, DrivesFile, MatrixFile, MatrixRecord, ProviderRecord, ProvidersFile,
-};
-use keeper_core::org_account::session::{self, GitAuth, Identity};
-use keeper_core::org_account::settings_sync::{
-    self, FirstSync, Merged, ProviderRef, SyncedFile, Values,
-};
+use keeper_core::org_account::layout::{self, DeviceClass, DeviceEntry, RepoFiles, Resolution};
+use keeper_core::org_account::manifest::{self, ProviderRecord};
+use keeper_core::org_account::session::{self, Identity};
+use keeper_core::org_account::settings_sync::{self, ProviderRef};
 use keeper_core::org_account::state::{
-    self, problem_of, step_failed, step_problem, AccountAttemptVm, AccountFacts, AccountIdentityVm,
+    self, problem_of, step_problem, AccountAttemptVm, AccountFacts, AccountIdentityVm,
     AccountOffersVm, AccountPhase, AccountProblem, AccountSetupVm, AccountShareVm, AccountStateVm,
     AccountStep, AccountVm, RestoreFacts,
 };
@@ -69,8 +58,6 @@ use keeper_core::platform::Platform;
 use keeper_core::providers::{self, Provider, ProviderKind};
 use keeper_core::registry;
 use keeper_core::vm::{IpcError, IpcErrorCode};
-use keeper_sync::config_repo::{self, Author, PushResult, RepoAuth, RepoSpec, Write};
-use keeper_sync::SyncError;
 use tauri::ipc::Channel;
 use tauri::{AppHandle, Emitter, State};
 
@@ -106,7 +93,6 @@ struct Inner {
     /// The sign-in's grant is dead (a refresh was refused): the next sign-in
     /// the person asks for goes to the identity provider again.
     grant_dead: bool,
-    forge_connected: bool,
     phase: AccountPhase,
     problem: Option<AccountProblem>,
     /// How the person's last sign-in attempt ended (R387), or that it runs.
@@ -123,8 +109,8 @@ struct Inner {
     /// Setups resolved but not yet confirmed, by `setup_id`. Nothing is
     /// written before the person presses Continue.
     setups: HashMap<String, (AccountDescriptor, Option<url::Url>)>,
-    /// Drives, model providers and Matrix accounts the person uses on other
-    /// devices and not on this one, from the last sync that read them.
+    /// Model providers and Matrix accounts the person uses on other devices
+    /// and not on this one, from the last sync that read them.
     offers: AccountOffersVm,
     /// The providers in the person's providers file (`bots.toml`) as the last
     /// sync left it — what adding an offered provider reads.
@@ -236,18 +222,6 @@ pub fn descriptor() -> Option<AccountDescriptor> {
 pub fn egress_inputs() -> (Option<AccountDescriptor>, Option<url::Url>) {
     let inner = lock(&RUNTIME.inner);
     (inner.descriptor.clone(), inner.source.clone())
-}
-
-/// A valid sign-in access token for the configured account — the one API
-/// every consumer of the account as a credential goes through (AD-310).
-pub async fn access_token(platform: &dyn Platform) -> Result<String, AccountError> {
-    let Some(d) = descriptor() else {
-        return Err(AccountError::NeedsSignIn(
-            "No account is set up on this device.".to_owned(),
-        ));
-    };
-    let http = http().map_err(AccountError::Internal)?;
-    oidc::access_token(platform, http, &d).await
 }
 
 /// A model provider's bearer token: the account's access token when the
@@ -605,33 +579,6 @@ pub(crate) fn record_device(
 /// keeper runs, and reading it spawns a process on macOS and Windows.
 static OS_MACHINE_ID: LazyLock<Option<String>> = LazyLock::new(os_machine_id);
 
-/// Whole days since device `slug`'s settings or state file last changed at
-/// the clone's tip (F3): a legacy record untouched this long is taken to be
-/// this machine's own from before a reinstall. `None` when neither file has
-/// a history to read.
-fn untouched_days(root: &Path, login: &str, slug: &str, now_secs: i64) -> Option<u64> {
-    let changed = |rel: String| match config_repo::last_change_secs(root, &rel) {
-        Ok(secs) => secs,
-        Err(error) => {
-            tracing::warn!(%error, rel, "account: a device's history was not read; a reinstall here may not be recognised");
-            None
-        }
-    };
-    let newest = [
-        changed(settings_sync::device_path(login, slug)),
-        changed(device_state::path(login, slug)),
-    ]
-    .into_iter()
-    .flatten()
-    .max()?;
-    days_between(newest, now_secs)
-}
-
-/// Whole days from `then_secs` to `now_secs`; a future time is zero days.
-fn days_between(then_secs: i64, now_secs: i64) -> Option<u64> {
-    u64::try_from(now_secs.saturating_sub(then_secs).max(0) / 86_400).ok()
-}
-
 fn fingerprint(machine_id: &str, sub: &str) -> String {
     use sha2::{Digest, Sha256};
     use std::fmt::Write as _;
@@ -723,11 +670,6 @@ fn facts(inner: &Inner) -> AccountFacts {
         this_device: inner.this_device.clone(),
         last_synced_ms: inner.last_synced_ms,
         now_ms: now_ms(),
-        forge_connected: inner.forge_connected,
-        forge_needed: inner
-            .descriptor
-            .as_ref()
-            .is_some_and(|d| matches!(d.config.auth, RepoAuthConfig::Oauth(_))),
         offers: inner.offers.clone(),
         restore: inner.restore.clone(),
         sign_in_link: inner.sign_in_link.link().cloned(),
@@ -761,27 +703,6 @@ fn update(change: impl FnOnce(&mut Inner)) -> AccountVm {
     };
     publish(&vm);
     vm
-}
-
-fn repo_problem(error: &SyncError, oauth: bool) -> Option<AccountProblem> {
-    match error {
-        SyncError::Cancelled => None,
-        SyncError::Network { .. } => Some(AccountProblem::Offline),
-        SyncError::Auth { .. } => Some(AccountProblem::NeedsSignIn(
-            if oauth {
-                "Reconnect the repository."
-            } else {
-                "Sign in again to keep your settings in sync."
-            }
-            .to_owned(),
-        )),
-        SyncError::Forbidden { host } => Some(AccountProblem::Refused(format!(
-            "{host} does not let your account write to the settings repository. Ask your administrator."
-        ))),
-        other => Some(AccountProblem::Failed(format!(
-            "The settings repository could not be updated: {other}"
-        ))),
-    }
 }
 
 /// The IPC envelope for an account refusal; the sentence is the core's own.
@@ -978,7 +899,6 @@ fn load_local(platform: &dyn Platform, inner: &mut Inner) -> bool {
         registry::get_account_last_synced_ms(&data_dir, &d.id),
         "when the settings last synced",
     );
-    inner.forge_connected = session::forge_connected(platform, &d);
     if let Some(identity) = inner.identity.clone() {
         let device = inner
             .this_device
@@ -1148,11 +1068,6 @@ async fn blocking_idle() {
     drop(RUNTIME.blocking.write().await);
 }
 
-/// The run in flight has reached `step`, for a cancel to name.
-fn at_step(step: AccountStep) {
-    RUNTIME.attempts.at_step(step);
-}
-
 /// Run `work` (the caller holds the gate) through core's attempt boundary
 /// until it finishes or the person cancels, unless a stop came while it was
 /// queued (`queued_at` is the [`epoch`] from before the gate was awaited); a
@@ -1188,14 +1103,6 @@ async fn cancellable_until<T>(
     ran
 }
 
-fn repo_auth(auth: GitAuth) -> RepoAuth {
-    match auth {
-        GitAuth::None => RepoAuth::None,
-        GitAuth::Basic { username, password } => RepoAuth::Basic { username, password },
-        GitAuth::Bearer(token) => RepoAuth::Bearer(token),
-    }
-}
-
 /// Run blocking git work on the blocking pool, counted in
 /// [`Runtime::blocking`] until it returns — even when the run that started
 /// it was cancelled and no longer waits for it.
@@ -1209,100 +1116,6 @@ async fn on_blocking_pool<T: Send + 'static>(
     })
     .await
     .map_err(|error| format!("the repository task ended unexpectedly: {error}"))
-}
-
-/// Run a `keeper-sync` publish on the blocking pool: gix's transport has no
-/// async path. The future is built there and driven by the runtime's own
-/// handle, so only its inputs have to cross threads.
-async fn off_runtime<T, F>(work: impl FnOnce() -> F + Send + 'static) -> Result<T, String>
-where
-    T: Send + 'static,
-    F: Future<Output = T>,
-{
-    let handle = tokio::runtime::Handle::current();
-    on_blocking_pool(move || handle.block_on(work())).await
-}
-
-/// The git credential for the config repository, per `config.auth`.
-async fn repo_credential(
-    platform: &dyn Platform,
-    http: &reqwest::Client,
-    d: &AccountDescriptor,
-) -> Result<RepoAuth, AccountError> {
-    let token = match &d.config.auth {
-        RepoAuthConfig::None => return Ok(RepoAuth::None),
-        RepoAuthConfig::Oauth(_) => oidc::forge_token(platform, http, d).await?,
-        RepoAuthConfig::Same { .. } => oidc::access_token(platform, http, d).await?,
-    };
-    Ok(repo_auth(session::git_credential(d, &token)))
-}
-
-/// Drop the forge connection: the next interactive sign-in runs the forge's
-/// consent again instead of re-sending a token the forge has refused.
-fn disconnect_forge(platform: &dyn Platform, d: &AccountDescriptor) {
-    if let Err(error) = session::forget_forge(platform, &d.id) {
-        tracing::warn!(%error, "account: the forge connection could not be removed");
-    }
-    update(|inner| inner.forge_connected = false);
-}
-
-/// Run one repository operation with `auth`. In `oauth` mode a forge that
-/// refuses the token (401) gets one forced refresh and one retry with the
-/// new token (which `auth` then holds); when that is refused as well, or the
-/// refresh fails, the forge connection is dropped so the next interactive
-/// sign-in reconnects it (spec §3.5).
-async fn with_forge_retry<T, F, Fut>(
-    platform: &dyn Platform,
-    http: &reqwest::Client,
-    d: &AccountDescriptor,
-    auth: &mut RepoAuth,
-    op: F,
-) -> Result<Result<T, SyncError>, String>
-where
-    F: Fn(RepoAuth) -> Fut,
-    Fut: Future<Output = Result<Result<T, SyncError>, String>>,
-{
-    let outcome = with_forge_refresh(platform, http, d, auth, op).await;
-    if matches!(d.config.auth, RepoAuthConfig::Oauth(_)) && forge_refused(&outcome) {
-        disconnect_forge(platform, d);
-    }
-    outcome
-}
-
-/// [`with_forge_retry`] without its consequence: the one refresh and retry,
-/// and a refusal even so handed back as it came — the account's forge
-/// connection is left as it was. For work that must never change the
-/// account's state, the log upload.
-async fn with_forge_refresh<T, F, Fut>(
-    platform: &dyn Platform,
-    http: &reqwest::Client,
-    d: &AccountDescriptor,
-    auth: &mut RepoAuth,
-    op: F,
-) -> Result<Result<T, SyncError>, String>
-where
-    F: Fn(RepoAuth) -> Fut,
-    Fut: Future<Output = Result<Result<T, SyncError>, String>>,
-{
-    let first = op(auth.clone()).await;
-    if !matches!(d.config.auth, RepoAuthConfig::Oauth(_)) || !forge_refused(&first) {
-        return first;
-    }
-    match oidc::forge_token_refreshed(platform, http, d).await {
-        Ok(token) => {
-            *auth = repo_auth(session::git_credential(d, &token));
-            op(auth.clone()).await
-        }
-        Err(error) => {
-            tracing::warn!(%error, "account: the forge token could not be refreshed");
-            first
-        }
-    }
-}
-
-/// Whether the forge refused the token an operation sent (401).
-fn forge_refused<T>(outcome: &Result<Result<T, SyncError>, String>) -> bool {
-    matches!(outcome, Ok(Err(SyncError::Auth { .. })))
 }
 
 /// A refused sign-in (a role taken away, a username keeper cannot use): the
@@ -1325,9 +1138,9 @@ fn clear_offers(inner: &mut Inner) {
     inner.moved = None;
 }
 
-/// Sign in (when `interactive`), connect the forge, fetch, resolve, publish
-/// this person's and this device's files, and install the layers — each step
-/// reported through the subscription as it starts.
+/// Sign in (when `interactive`), resolve any clone on disk, run the domain
+/// move/records step, and install the layers. The config-repository fetch and
+/// push leg ended in 121.4 (R1).
 async fn converge(
     platform: Arc<dyn Platform>,
     flows: Arc<OAuthFlowRegistry>,
@@ -1352,7 +1165,6 @@ async fn converge(
         }
     };
     update(|inner| inner.last_attempt_ms = Some(now_ms()));
-    let oauth = matches!(d.config.auth, RepoAuthConfig::Oauth(_));
     // Each sign-in's authorization page reaches the account's view model, so
     // the setup sheet and Settings › Account can offer it to copy (R470); it
     // leaves the view model when that sign-in ends, a dropped one included.
@@ -1364,10 +1176,6 @@ async fn converge(
     );
 
     // 1. Who is signing in. A background sync never opens a browser.
-    //
-    // `restored`: a person signed in, or reconnected the forge, in this
-    // attempt — the account's credential is back (Story 102.2, R503).
-    let mut restored = false;
     let (known, grant_dead) = {
         let inner = lock(&RUNTIME.inner);
         (inner.identity.clone(), inner.grant_dead)
@@ -1392,7 +1200,6 @@ async fn converge(
                 .await
             {
                 Ok(identity) => {
-                    restored = true;
                     // Someone else signed in on this device: nothing of the
                     // previous person's — layers, forge connection, device
                     // registration, sync time — carries over.
@@ -1406,8 +1213,10 @@ async fn converge(
                         }
                         crate::account_move::forget(&data_dir, &d.id);
                     }
-                    // Core drops a forge item that belonged to another person.
-                    let forge_connected = session::forge_connected(platform.as_ref(), &d);
+                    // Core drops a forge item that belonged to another
+                    // person when it reads it; whether one is left does not
+                    // matter here.
+                    session::forge_connected(platform.as_ref(), &d);
                     update(|inner| {
                         if someone_else {
                             inner.devices.clear();
@@ -1419,7 +1228,6 @@ async fn converge(
                             inner.wanted_device =
                                 inner.this_device.take().or(inner.wanted_device.take());
                         }
-                        inner.forge_connected = forge_connected;
                         inner.identity = Some(identity.clone());
                         inner.grant_dead = false;
                     });
@@ -1463,142 +1271,8 @@ async fn converge(
         }
     }
 
-    // 2. The forge leg, `oauth` mode only: its own consent, in the same sheet.
-    let forge_connected = lock(&RUNTIME.inner).forge_connected;
-    if oauth && !forge_connected {
-        if !interactive {
-            let problem = step_problem(
-                AccountStep::ForgeConnect,
-                &d.id,
-                Some(AccountProblem::NeedsSignIn(
-                    "Reconnect the repository.".to_owned(),
-                )),
-            );
-            update(|inner| {
-                inner.phase = AccountPhase::Idle;
-                inner.problem = problem;
-            });
-            return AccountAttemptVm::Failed;
-        }
-        update(|inner| inner.phase = AccountPhase::SigningIn);
-        // The name the forge shows this device's own application under: the
-        // registered one, or the one registration will start from (pinned
-        // here, since a phone's default is drawn at random).
-        let device = {
-            let mut inner = lock(&RUNTIME.inner);
-            match inner
-                .this_device
-                .clone()
-                .or_else(|| inner.wanted_device.clone())
-            {
-                Some(device) => device,
-                None => {
-                    let device = default_device_name(&data_dir);
-                    inner.wanted_device = Some(device.clone());
-                    device
-                }
-            }
-        };
-        if let Err(ended) = RUNTIME
-            .attempts
-            .step(
-                AccountStep::ForgeConnect,
-                &d.id,
-                oidc::forge_connect(&shows, &flows, http, &d, &identity.login, &device),
-            )
-            .await
-        {
-            update(|inner| {
-                inner.phase = AccountPhase::Idle;
-                inner.problem = ended.problem;
-            });
-            return ended.attempt;
-        }
-        update(|inner| inner.forge_connected = true);
-        restored = true;
-    }
-    // The drives on this account may run what its absence stopped — and
-    // only on a sign-in or a reconnect, never because a credential was
-    // merely produced (R503): producing one proves nothing the server has
-    // accepted.
-    if restored {
-        rearm_drives_after_credential(&platform, registry::ACCOUNT_CREDENTIAL_SOURCE);
-    }
-
-    // 3. The repository credential.
     update(|inner| inner.phase = AccountPhase::Syncing);
-    at_step(AccountStep::Credential);
-    let mut auth = match repo_credential(platform.as_ref(), http, &d).await {
-        Ok(auth) => auth,
-        Err(error) => {
-            let needs_sign_in = matches!(error, AccountError::NeedsSignIn(_));
-            let refused = matches!(error, AccountError::Refused(_));
-            let problem = step_failed(AccountStep::Credential, &d.id, error);
-            update(|inner| {
-                if needs_sign_in && oauth {
-                    inner.forge_connected = false;
-                } else if needs_sign_in {
-                    inner.grant_dead = true;
-                } else if refused {
-                    refuse(inner);
-                }
-                inner.phase = AccountPhase::Idle;
-                inner.problem = problem;
-            });
-            return AccountAttemptVm::Failed;
-        }
-    };
-
-    // 4. Fetch. An unreachable repository keeps the layers already in force.
-    let spec = RepoSpec {
-        url: d.config.url.clone(),
-        branch: d.config.branch.clone(),
-        dir: clone_dir(&data_dir, &d.id),
-    };
-    if let Err(error) = std::fs::create_dir_all(account_dir(&data_dir, &d.id)) {
-        let problem = step_problem(
-            AccountStep::Folder,
-            &d.id,
-            Some(AccountProblem::Failed(format!(
-                "keeper could not make a folder for the settings repository: {error}"
-            ))),
-        );
-        update(|inner| {
-            inner.phase = AccountPhase::Idle;
-            inner.problem = problem;
-        });
-        return AccountAttemptVm::Failed;
-    }
-    at_step(AccountStep::Fetch);
-    let fetched = with_forge_retry(platform.as_ref(), http, &d, &mut auth, |auth| {
-        let (spec, interrupt) = (spec.clone(), interrupt());
-        on_blocking_pool(move || config_repo::clone_or_fetch(&spec, &auth, &interrupt))
-    })
-    .await;
-    match fetched {
-        Ok(Ok(_)) => {}
-        Ok(Err(error)) => {
-            tracing::warn!(%error, "account: the settings repository could not be fetched");
-            let problem = step_problem(AccountStep::Fetch, &d.id, repo_problem(&error, oauth));
-            update(|inner| {
-                inner.phase = AccountPhase::Idle;
-                inner.problem = problem;
-            });
-            return AccountAttemptVm::Failed;
-        }
-        Err(sentence) => {
-            let problem = step_problem(
-                AccountStep::Fetch,
-                &d.id,
-                Some(AccountProblem::Failed(sentence)),
-            );
-            update(|inner| {
-                inner.phase = AccountPhase::Idle;
-                inner.problem = problem;
-            });
-            return AccountAttemptVm::Failed;
-        }
-    }
+    let clone = clone_dir(&data_dir, &d.id);
 
     // 5. Whose directory it is. Someone else's: stop, with no layers.
     //    A device not yet registered for this account takes a name no other
@@ -1610,44 +1284,29 @@ async fn converge(
         let inner = lock(&RUNTIME.inner);
         (inner.this_device.clone(), inner.wanted_device.clone())
     };
-    // Only an install not yet registered needs this machine's fingerprint
-    // and the wanted name's history, and both may block (a spawned `ioreg`,
-    // a walk of the repository's log): off the runtime's workers.
-    let (machine, legacy_days) = match &registered {
-        Some(_) => (None, None),
+    // Only an install not yet registered needs this machine's fingerprint,
+    // which may block (a spawned `ioreg`): off the runtime's workers.
+    let machine = match &registered {
+        Some(_) => None,
         None => {
-            let (sub, root, login) = (
-                identity.sub.clone(),
-                spec.dir.clone(),
-                identity.login.clone(),
-            );
-            let slug = layout::device_slug(
-                &wanted
-                    .clone()
-                    .unwrap_or_else(|| default_device_name(&data_dir)),
-            );
-            on_blocking_pool(move || {
-                (
-                    machine_fingerprint(&sub),
-                    untouched_days(&root, &login, &slug, now_ms() / 1000),
-                )
-            })
-            .await
-            .unwrap_or((None, None))
+            let sub = identity.sub.clone();
+            on_blocking_pool(move || machine_fingerprint(&sub))
+                .await
+                .unwrap_or(None)
         }
     };
     let device = match &registered {
         Some(device) => device.clone(),
         None => {
             let device = layout::free_device_slug(
-                &WorktreeFiles(&spec.dir),
+                &WorktreeFiles(&clone),
                 &identity.login,
                 &wanted.unwrap_or_else(|| default_device_name(&data_dir)),
                 false,
                 device_class(),
                 std::env::consts::OS,
                 machine.as_deref(),
-                legacy_days,
+                None,
             );
             update(|inner| inner.wanted_device = Some(device.clone()));
             device
@@ -1655,7 +1314,7 @@ async fn converge(
     };
     let found = {
         let mut inner = lock(&RUNTIME.inner);
-        apply_clone(&mut inner, &spec.dir, &d, &identity, &device)
+        apply_clone(&mut inner, &clone, &d, &identity, &device)
     };
     if matches!(found, Found::NotMine) {
         let blocked = lock(&RUNTIME.inner).problem.clone();
@@ -1665,15 +1324,12 @@ async fn converge(
     }
 
     // 5b. Story 121.2: once the person's domain is found, this device moves
-    //     its part of the repository into that domain's records, once, and
-    //     bridges what older devices still push. A moved device commits
-    //     nothing more to the repository: steps 6 to 6c are skipped, its
-    //     offers are read from the records and its log goes to the domain.
+    //     its part of the clone on disk into that domain's records, once.
     let moved_facts = {
         let (platform, data_dir, clone, login, slug, id) = (
             Arc::clone(&platform),
             data_dir.clone(),
-            spec.dir.clone(),
+            clone.clone(),
             identity.login.clone(),
             device.clone(),
             d.id.clone(),
@@ -1701,24 +1357,10 @@ async fn converge(
                 .ok()
                 .and_then(Result::ok)
         };
-        let (drives, providers, matrix) = records;
-        // A drive whose domain took over (120.2-AC11) is not offered.
-        let replaced = crate::hq_ipc::service()
-            .map(|hq| hq.replaced_repositories())
-            .unwrap_or_default();
-        let offers = mine.as_ref().map(|mine| {
-            manifest::without_cut_over(
-                manifest::offers(
-                    &drives,
-                    &providers,
-                    &matrix,
-                    mine.drives.as_deref().unwrap_or_default(),
-                    &mine.providers,
-                    &mine.matrix,
-                ),
-                &replaced,
-            )
-        });
+        let (providers, matrix) = records;
+        let offers = mine
+            .as_ref()
+            .map(|mine| manifest::offers(&providers, &matrix, &mine.providers, &mine.matrix));
         update(|inner| {
             if let Some(offers) = offers {
                 inner.offers = offers;
@@ -1748,125 +1390,9 @@ async fn converge(
         }
     }
 
-    // 6. Publish what is missing for this person and this device —
-    //    create-only, own directory only, planned by keeper-core against
-    //    whatever tip each attempt commits on.
-    let login = identity.login.clone();
-    let user = UserRecord {
-        login: login.clone(),
-        display_name: identity.display_name.clone(),
-        sub: identity.sub.clone(),
-        issuer: identity.iss.clone(),
-    };
-    let identity_field = d.config.identity_field.clone();
-    let plan_device = device.clone();
-    let class = device_class();
-    let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-    let plan = move |root: &Path| -> Vec<Write> {
-        let files = WorktreeFiles(root);
-        layout::plan(
-            &files,
-            &PlanInput {
-                login: &login,
-                user: &user,
-                identity_field: &identity_field,
-                device: &plan_device,
-                class,
-                platform: std::env::consts::OS,
-                machine: machine.as_deref(),
-                now_rfc3339: &now,
-                version: KEEPER_VERSION,
-                commit: KEEPER_COMMIT,
-            },
-        )
-        .into_iter()
-        .filter(|write| layout::is_own_path(&login, &write.rel))
-        .map(|write| Write {
-            rel: PathBuf::from(write.rel),
-            bytes: write.bytes,
-            replace: false,
-        })
-        .collect()
-    };
-    let author = Author {
-        name: identity.display_name.clone(),
-        email: identity
-            .email
-            .clone()
-            .unwrap_or_else(|| format!("{}@keeper.invalid", identity.login)),
-    };
-    let message = format!("{}: register {device}", identity.login);
-    at_step(AccountStep::Publish);
-    let pushed = if moved {
-        Ok(Ok(PushResult::NothingToDo))
-    } else {
-        with_forge_retry(platform.as_ref(), http, &d, &mut auth, |auth| {
-            let (spec, author, message, plan, interrupt) = (
-                spec.clone(),
-                author.clone(),
-                message.clone(),
-                plan.clone(),
-                interrupt(),
-            );
-            off_runtime(move || async move {
-                config_repo::commit_and_push(
-                    http, &spec, &auth, &author, &message, plan, &interrupt,
-                )
-                .await
-            })
-        })
-        .await
-    };
-    let problem = match pushed {
-        Ok(Ok(PushResult::Pushed { head })) => {
-            tracing::info!(%head, "account: published this device's files");
-            None
-        }
-        Ok(Ok(PushResult::NothingToDo)) => None,
-        Ok(Err(error)) => {
-            tracing::warn!(%error, "account: this device's files could not be published");
-            repo_problem(&error, oauth)
-        }
-        Err(sentence) => Some(AccountProblem::Failed(sentence)),
-    };
-
-    // 6b. The person's settings and what they use (Epic 84): merged against
-    //     the tip each attempt commits on, written back where they changed,
-    //     then applied here — in its own commit, after the registration.
-    let leg = RepoLeg {
-        http,
-        d: &d,
-        spec: &spec,
-        author: &author,
-        oauth,
-    };
-    // 6a. Which keeper this device runs, so the repository shows whether
-    //     every device updated: its record's version keys, when they differ.
-    let problem = match problem {
-        None if !moved => {
-            publish_version(platform.as_ref(), &leg, &mut auth, &identity.login, &device).await
-        }
-        problem => problem,
-    };
-    let problem = step_problem(AccountStep::Publish, &d.id, problem);
-    at_step(AccountStep::Settings);
-    // A device that will move (its person's domain is known) neither
-    // restores from nor pushes to the repository: its move does both.
-    let settings_problem = if crate::account_move::syncs_repository(&data_dir, &d.id) {
-        step_problem(
-            AccountStep::Settings,
-            &d.id,
-            sync_settings(Arc::clone(&platform), &leg, &mut auth, &identity, &device).await,
-        )
-    } else {
-        None
-    };
-    let problem = problem.or(settings_problem);
-
     // 6c. This device's log, once a day while `diagnostics.log_upload` is
-    //     on — only for a registered device, whose name the path needs. It
-    //     is never the account's problem: a log that did not go is a WARN
-    //     line (`publish_log`'s), and the next sync tries again.
+    //     on — only for a moved, registered device. A log that did not go is
+    //     a WARN line, and the next sync tries again.
     if moved && registered.is_some() {
         let (data_dir, id, device) = (data_dir.clone(), d.id.clone(), device.clone());
         let due = log_checked_secs(&id, MOVED_LOG);
@@ -1894,49 +1420,30 @@ async fn converge(
         })
         .await
         .ok();
-    } else if registered.is_some() {
-        let due = {
-            let rel = log_upload::path(&identity.login, &device);
-            let last_checked = log_checked_secs(&d.id, &rel);
-            let (data_dir, clone) = (data_dir.clone(), spec.dir.clone());
-            on_blocking_pool(move || log_upload_due(&data_dir, &clone, &rel, last_checked))
-                .await
-                .unwrap_or(false)
-        };
-        if due {
-            publish_log(platform.as_ref(), &leg, &mut auth, &identity, &device).await;
-        }
     }
 
-    // 7. The layers, from the clone as it now stands. A first registration
-    //    counts only once the repository holds it.
+    // 7. The layers, from the clone as it now stands.
     let synced = now_ms();
-    if problem.is_none() {
-        if let Err(error) = registry::set_account_last_synced_ms(&data_dir, &d.id, synced) {
-            tracing::warn!(%error, "account: could not record the sync time");
-        }
-        if registered.is_none() {
-            if let Err(error) = registry::set_account_device_slug(&data_dir, &d.id, &device) {
-                tracing::warn!(%error, "account: could not remember this device's name");
-            }
+    if let Err(error) = registry::set_account_last_synced_ms(&data_dir, &d.id, synced) {
+        tracing::warn!(%error, "account: could not record the sync time");
+    }
+    if registered.is_none() {
+        if let Err(error) = registry::set_account_device_slug(&data_dir, &d.id, &device) {
+            tracing::warn!(%error, "account: could not remember this device's name");
         }
     }
     // AD-341: the clone as it now stands may carry newer models; bring the
     // hydrated copy up to date beside it, in the background.
-    if problem.is_none() {
-        crate::transcribe_ipc::spawn_models_fetch(Arc::clone(&platform));
-    }
+    crate::transcribe_ipc::spawn_models_fetch(Arc::clone(&platform));
     update(|inner| {
-        apply_clone(inner, &spec.dir, &d, &identity, &device);
-        if problem.is_none() {
-            inner.last_synced_ms = Some(synced);
-            if registered.is_none() {
-                inner.this_device = Some(device.clone());
-                inner.wanted_device = None;
-            }
+        apply_clone(inner, &clone, &d, &identity, &device);
+        inner.last_synced_ms = Some(synced);
+        if registered.is_none() {
+            inner.this_device = Some(device.clone());
+            inner.wanted_device = None;
         }
         if !matches!(inner.problem, Some(AccountProblem::Blocked { .. })) {
-            inner.problem = problem;
+            inner.problem = None;
         }
         inner.phase = AccountPhase::Idle;
     });
@@ -1951,222 +1458,6 @@ async fn converge(
 /// `build_identity`'s banner names them.
 pub(crate) const KEEPER_VERSION: &str = env!("CARGO_PKG_VERSION");
 const KEEPER_COMMIT: &str = env!("KEEPER_BUILD_SHA");
-
-/// Bring this device's `devices/<slug>.toml` up to the running keeper,
-/// as `"{login}: {device} runs keeper {version}"`. Checked against the clone
-/// the registration just refreshed first, so a sync where nothing changed
-/// costs no fetch and makes no commit.
-async fn publish_version(
-    platform: &dyn Platform,
-    leg: &RepoLeg<'_>,
-    auth: &mut RepoAuth,
-    login: &str,
-    device: &str,
-) -> Option<AccountProblem> {
-    let plan = {
-        let (login, device) = (login.to_owned(), device.to_owned());
-        move |root: &Path| -> Vec<Write> {
-            let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-            layout::plan_version(
-                &WorktreeFiles(root),
-                &login,
-                &device,
-                KEEPER_VERSION,
-                KEEPER_COMMIT,
-                &now,
-            )
-            .into_iter()
-            // The staging guard: only this device's own record is replaced;
-            // every other device's stays create-only.
-            .filter(|write| layout::is_own_record(&login, &device, &write.rel))
-            .map(|write| Write {
-                rel: PathBuf::from(write.rel),
-                bytes: write.bytes,
-                replace: true,
-            })
-            .collect()
-        }
-    };
-    let due = {
-        let (plan, dir) = (plan.clone(), leg.spec.dir.clone());
-        on_blocking_pool(move || !plan(&dir).is_empty())
-            .await
-            .unwrap_or(false)
-    };
-    if !due {
-        return None;
-    }
-    let message = format!("{login}: {device} runs keeper {KEEPER_VERSION}");
-    let http = leg.http;
-    let pushed = with_forge_retry(platform, http, leg.d, auth, |auth| {
-        let (spec, author, message, plan, interrupt) = (
-            leg.spec.clone(),
-            leg.author.clone(),
-            message.clone(),
-            plan.clone(),
-            interrupt(),
-        );
-        off_runtime(move || async move {
-            config_repo::commit_and_push(http, &spec, &auth, &author, &message, plan, &interrupt)
-                .await
-        })
-    })
-    .await;
-    match pushed {
-        Ok(Ok(PushResult::Pushed { head })) => {
-            tracing::info!(%head, version = KEEPER_VERSION, "account: published which keeper this device runs");
-            None
-        }
-        Ok(Ok(PushResult::NothingToDo)) => None,
-        Ok(Err(error)) => {
-            tracing::warn!(%error, "account: which keeper this device runs could not be published");
-            repo_problem(&error, leg.oauth)
-        }
-        Err(sentence) => Some(AccountProblem::Failed(sentence)),
-    }
-}
-
-/// What publishing this device's log came to.
-enum LogPublished {
-    Sent,
-    /// The repository's copy already held these bytes: nothing committed.
-    Unchanged,
-    /// Neither log file holds a line: there was nothing to send.
-    NoLog,
-    /// The tip the push would have landed on records someone else in
-    /// `<login>/`: nothing was written.
-    Blocked,
-    /// The log could not be read, or the repository did not take it.
-    Failed(Option<AccountProblem>),
-}
-
-/// Replace `<login>/logs/<device>.log` with the tail of this device's
-/// keeper.log, as `"{login}: {device} log"`. The bundle carries no time, so a
-/// log that gained no line since the last upload commits nothing.
-///
-/// Never changes the account's state: a forge that refuses the token gets
-/// [`with_forge_refresh`]'s one retry, and a refusal even so is this answer's
-/// failure, not a dropped forge connection.
-async fn publish_log(
-    platform: &dyn Platform,
-    leg: &RepoLeg<'_>,
-    auth: &mut RepoAuth,
-    identity: &Identity,
-    device: &str,
-) -> LogPublished {
-    let login = identity.login.as_str();
-    let bytes = {
-        let device = device.to_owned();
-        match on_blocking_pool(move || log_bundle(&device))
-            .await
-            .and_then(|read| read)
-        {
-            Ok(bytes) if bytes.is_empty() => return LogPublished::NoLog,
-            Ok(bytes) => Arc::new(bytes),
-            Err(sentence) => {
-                tracing::warn!(error = %sentence, "account: this device's log could not be read");
-                return LogPublished::Failed(Some(AccountProblem::Failed(sentence)));
-            }
-        }
-    };
-    // Set by every attempt's plan: whether the tip it planned on records
-    // someone else in `<login>/`.
-    let not_mine = Arc::new(AtomicBool::new(false));
-    let plan = {
-        let (identity, field, device, not_mine) = (
-            identity.clone(),
-            leg.d.config.identity_field.clone(),
-            device.to_owned(),
-            Arc::clone(&not_mine),
-        );
-        move |root: &Path| -> Vec<Write> {
-            let writes = plan_log(root, &identity, &field, &device, &bytes);
-            not_mine.store(writes.is_none(), Ordering::SeqCst);
-            writes.unwrap_or_default()
-        }
-    };
-    let message = format!("{login}: {device} log");
-    let http = leg.http;
-    let pushed = with_forge_refresh(platform, http, leg.d, auth, |auth| {
-        let (spec, author, message, plan, interrupt) = (
-            leg.spec.clone(),
-            leg.author.clone(),
-            message.clone(),
-            plan.clone(),
-            interrupt(),
-        );
-        off_runtime(move || async move {
-            config_repo::commit_and_push(http, &spec, &auth, &author, &message, plan, &interrupt)
-                .await
-        })
-    })
-    .await;
-    let rel = log_upload::path(login, device);
-    match pushed {
-        Ok(Ok(PushResult::Pushed { head })) => {
-            tracing::info!(%head, "account: published this device's log");
-            record_log_checked(&leg.d.id, &rel);
-            LogPublished::Sent
-        }
-        Ok(Ok(PushResult::NothingToDo)) if not_mine.load(Ordering::SeqCst) => {
-            tracing::warn!(
-                login,
-                "account: this device's log was not published: the repository records someone else in this directory"
-            );
-            LogPublished::Blocked
-        }
-        Ok(Ok(PushResult::NothingToDo)) => {
-            record_log_checked(&leg.d.id, &rel);
-            LogPublished::Unchanged
-        }
-        Ok(Err(error)) => {
-            tracing::warn!(%error, "account: this device's log could not be published");
-            LogPublished::Failed(repo_problem(&error, leg.oauth))
-        }
-        Err(sentence) => {
-            tracing::warn!(error = %sentence, "account: this device's log could not be published");
-            LogPublished::Failed(Some(AccountProblem::Failed(sentence)))
-        }
-    }
-}
-
-/// The log write one attempt makes against the worktree at `root` — the
-/// tip it commits on, refreshed by that attempt — or `None` when
-/// `<login>/user.toml` there does not record this sign-in: a directory
-/// reassigned since the last sync gets nothing of this device's.
-fn plan_log(
-    root: &Path,
-    identity: &Identity,
-    identity_field: &str,
-    device: &str,
-    bytes: &[u8],
-) -> Option<Vec<Write>> {
-    let login = identity.login.as_str();
-    let mine = matches!(
-        layout::resolve(
-            &WorktreeFiles(root),
-            login,
-            &identity.sub,
-            &identity.iss,
-            identity_field,
-        ),
-        Resolution::Mine { .. }
-    );
-    if !mine {
-        return None;
-    }
-    let rel = log_upload::path(login, device);
-    // The staging guard: this device's own log is the one log file it may
-    // write.
-    if !log_upload::is_own_log(login, device, &rel) {
-        return Some(Vec::new());
-    }
-    Some(vec![Write {
-        rel: PathBuf::from(rel),
-        bytes: bytes.to_vec(),
-        replace: true,
-    }])
-}
 
 /// The daily-upload clock's name for a moved device's log (story 121.2),
 /// which lives in the person's log drive, not at a repository path.
@@ -2238,122 +1529,6 @@ fn log_bundle(device: &str) -> Result<Vec<u8>, String> {
     ))
 }
 
-/// Whether the daily log upload is due: switched on, and
-/// [`log_upload::is_due`] for the repository's copy (`rel`, in the clone at
-/// `clone`) and `last_checked` ([`log_checked_secs`]). Blocking — a settings
-/// read and a walk of the clone's history. A history that cannot be read is
-/// not a reason to upload on every sync.
-fn log_upload_due(data_dir: &Path, clone: &Path, rel: &str, last_checked: Option<i64>) -> bool {
-    match registry::get_log_upload(data_dir) {
-        Ok(true) => {}
-        Ok(false) => return false,
-        Err(error) => {
-            tracing::warn!(%error, "account: whether to upload this device's log could not be read");
-            return false;
-        }
-    }
-    let present = std::fs::symlink_metadata(clone.join(rel)).is_ok_and(|meta| meta.is_file());
-    let last_change = if present {
-        match config_repo::last_change_secs(clone, rel) {
-            Ok(last) => last,
-            Err(error) => {
-                tracing::warn!(%error, "account: when this device's log was last uploaded could not be read");
-                return false;
-            }
-        }
-    } else {
-        None
-    };
-    log_upload::is_due(present, last_change, last_checked, now_ms() / 1000)
-}
-
-/// What every push to the config repository in one run shares.
-struct RepoLeg<'a> {
-    http: &'static reqwest::Client,
-    d: &'a AccountDescriptor,
-    spec: &'a RepoSpec,
-    author: &'a Author,
-    oauth: bool,
-}
-
-/// Whether a planned file's new bytes went into the attempt's commit.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Staged {
-    /// The repository already says it; nothing to write.
-    Unneeded,
-    /// Written into the commit: it landed exactly when the push did.
-    Written,
-    /// Needed writing and was not (it would not render, or the file may not
-    /// be rewritten): this device's changes to it are still to push.
-    Dropped,
-}
-
-/// One settings file as an attempt merged and staged it.
-struct PlannedFile {
-    merged: Merged,
-    staged: Staged,
-}
-
-/// One manifest as an attempt merged and staged it.
-struct PlannedManifest<T> {
-    records: Vec<T>,
-    staged: Staged,
-}
-
-/// The person's two settings files and three manifests as one attempt
-/// planned them. The last attempt's is kept, so the push's outcome decides
-/// which base is recorded and what is applied.
-struct Planned {
-    shared: Option<PlannedFile>,
-    device: Option<PlannedFile>,
-    /// `None` where the file was not planned (this device's drives could not
-    /// be listed, or the file is not TOML): it offers nothing either.
-    drives: Option<PlannedManifest<DriveRecord>>,
-    providers: Option<PlannedManifest<ProviderRecord>>,
-    matrix: Option<PlannedManifest<MatrixRecord>>,
-    /// This device's own file, `None` where it was not planned (something
-    /// other than a file stands there, or it does not read).
-    device_state: Option<PlannedDevice>,
-}
-
-/// `device.<slug>.toml` as an attempt found it (AD-328).
-struct PlannedDevice {
-    /// The file as the tip holds it: what a first restore reads.
-    tip: Option<DeviceStateFile>,
-}
-
-/// This device's manifests as it last pushed them (R17): what tells a field
-/// changed here from one another device changed.
-struct ManifestBases {
-    drives: Option<Vec<DriveRecord>>,
-    providers: Option<Vec<ProviderRecord>>,
-    matrix: Option<Vec<MatrixRecord>>,
-}
-
-/// Everything a settings plan reads besides the worktree, fixed for the run.
-struct SettingsInput {
-    descriptor: AccountDescriptor,
-    identity: Identity,
-    device: String,
-    class: DeviceClass,
-    mine: account_settings::Mine,
-    /// The synced keys' rows as the local side was read, keyed as stored: a
-    /// row that no longer holds its value at apply time was changed here
-    /// meanwhile.
-    stored: BTreeMap<String, String>,
-    /// Whether this install already restored itself from the account.
-    restored: bool,
-    /// What a restore could not create yet; `None` when it does not read,
-    /// and then this device's file is left alone rather than written
-    /// without it.
-    pending: Option<RestorePending>,
-    local_shared: Values,
-    local_device: Values,
-    base_shared: Option<Values>,
-    base_device: Option<Values>,
-    manifest_bases: ManifestBases,
-}
-
 pub(crate) const DRIVES_MANIFEST: &str = "drives";
 /// The providers' offer base, under the name older builds wrote (DW-E108-6).
 pub(crate) const PROVIDERS_MANIFEST: &str = "bots";
@@ -2377,291 +1552,6 @@ pub(crate) fn manifest_base<T: serde::de::DeserializeOwned>(
             Ok(None)
         }
     }
-}
-
-/// Merge the person's settings files and manifests with this device's,
-/// push what changed as `"{login}: settings from {device}"`, record the
-/// bases, apply what the other devices changed and publish the offers.
-///
-/// Nothing is merged when this device's side cannot be read: its local
-/// changes stay dirty against an unchanged base and go on the next sync.
-async fn sync_settings(
-    platform: Arc<dyn Platform>,
-    leg: &RepoLeg<'_>,
-    auth: &mut RepoAuth,
-    identity: &Identity,
-    device: &str,
-) -> Option<AccountProblem> {
-    let data_dir = platform.data_dir().ok()?;
-    let read = {
-        let (platform, data_dir) = (Arc::clone(&platform), data_dir.clone());
-        let (descriptor, identity, device) = (leg.d.clone(), identity.clone(), device.to_owned());
-        on_blocking_pool(move || -> Result<SettingsInput, CoreError> {
-            let mut mine = account_settings::gather(&platform, &data_dir, &descriptor.id)?;
-            // Written by this device every sync (F3), so a reinstall on this
-            // machine is told from another machine of the same name.
-            if let Some(file) = &mut mine.device {
-                file.machine = machine_fingerprint(&identity.sub);
-            }
-            let id = descriptor.id.as_str();
-            let base_shared =
-                registry::get_account_settings_base(&data_dir, id, SyncedFile::Shared)?;
-            let base_device =
-                registry::get_account_settings_base(&data_dir, id, SyncedFile::Device)?;
-            let pending = registry::get_account_restore_pending(&data_dir, id)
-                .inspect_err(|error| {
-                    tracing::warn!(%error, "account: what waits to be restored does not read");
-                })
-                .ok();
-            Ok(SettingsInput {
-                stored: settings_sync::stored_rows(&data_dir)?,
-                restored: registry::get_account_restored(&data_dir, id)?,
-                pending,
-                local_shared: settings_sync::local_values(
-                    &data_dir,
-                    SyncedFile::Shared,
-                    &mine.catalog,
-                    base_shared.as_ref(),
-                )?,
-                local_device: settings_sync::local_values(
-                    &data_dir,
-                    SyncedFile::Device,
-                    &mine.catalog,
-                    base_device.as_ref(),
-                )?,
-                base_shared,
-                base_device,
-                manifest_bases: ManifestBases {
-                    drives: manifest_base(&data_dir, id, DRIVES_MANIFEST)?,
-                    providers: manifest_base(&data_dir, id, PROVIDERS_MANIFEST)?,
-                    matrix: manifest_base(&data_dir, id, MATRIX_MANIFEST)?,
-                },
-                mine,
-                class: device_class(),
-                device,
-                identity,
-                descriptor,
-            })
-        })
-        .await
-    };
-    let input = match read {
-        Ok(Ok(input)) => Arc::new(input),
-        Ok(Err(error)) => {
-            tracing::warn!(%error, "account: this device's settings could not be read; nothing was merged");
-            return None;
-        }
-        Err(sentence) => return Some(AccountProblem::Failed(sentence)),
-    };
-
-    let kept: Arc<Mutex<Option<Planned>>> = Arc::default();
-    let plan = {
-        let (input, kept) = (Arc::clone(&input), Arc::clone(&kept));
-        move |root: &Path| -> Vec<Write> {
-            let (writes, planned) = plan_settings(root, &input);
-            *lock(kept.as_ref()) = planned;
-            writes
-        }
-    };
-    let message = format!("{}: settings from {device}", identity.login);
-    let http = leg.http;
-    let pushed = with_forge_retry(platform.as_ref(), http, leg.d, auth, |auth| {
-        let (spec, author, message, plan, interrupt) = (
-            leg.spec.clone(),
-            leg.author.clone(),
-            message.clone(),
-            plan.clone(),
-            interrupt(),
-        );
-        off_runtime(move || async move {
-            config_repo::commit_and_push(http, &spec, &auth, &author, &message, plan, &interrupt)
-                .await
-        })
-    })
-    .await;
-    let (landed, problem) = match pushed {
-        Ok(Ok(PushResult::Pushed { head })) => {
-            tracing::info!(%head, "account: published the person's settings");
-            (true, None)
-        }
-        Ok(Ok(PushResult::NothingToDo)) => (true, None),
-        Ok(Err(error)) => {
-            tracing::warn!(%error, "account: the person's settings could not be published");
-            (false, repo_problem(&error, leg.oauth))
-        }
-        Err(sentence) => (false, Some(AccountProblem::Failed(sentence))),
-    };
-    // No attempt planned (the directory stopped being the person's, or no
-    // attempt ran): nothing is recorded or applied.
-    let Some(planned) = lock(kept.as_ref()).take() else {
-        return problem;
-    };
-
-    // What another device changed is applied first: only once it is known
-    // which keys landed can the bases say what this device has synced.
-    let files = [
-        (
-            SyncedFile::Shared,
-            planned.shared.as_ref(),
-            &input.local_shared,
-            input.base_shared.as_ref(),
-        ),
-        (
-            SyncedFile::Device,
-            planned.device.as_ref(),
-            &input.local_device,
-            input.base_device.as_ref(),
-        ),
-    ];
-    let changes: Vec<(String, Option<String>)> = files
-        .iter()
-        .filter_map(|(_, file, _, _)| file.as_ref())
-        .flat_map(|file| file.merged.apply.iter().cloned())
-        .collect();
-    let unapplied = if changes.is_empty() {
-        account_settings::Unapplied::default()
-    } else {
-        let app = RUNTIME.app.get().cloned();
-        let runtime = tokio::runtime::Handle::current();
-        let (platform, data_dir, input) =
-            (Arc::clone(&platform), data_dir.clone(), Arc::clone(&input));
-        // Suppressed: a value another device chose is not a change made
-        // here, and must not send this device straight back to the network.
-        let applied = on_blocking_pool(move || {
-            registry::with_observer_suppressed(|| {
-                account_settings::apply(
-                    app.as_ref(),
-                    &platform,
-                    &data_dir,
-                    &runtime,
-                    &input.mine.catalog,
-                    &changes,
-                    &input.stored,
-                )
-            })
-        })
-        .await;
-        match applied {
-            Ok(unapplied) => unapplied,
-            // Whether anything was written is unknown: record nothing, so
-            // the next sync merges from the old bases.
-            Err(sentence) => {
-                tracing::warn!(%sentence, "account: the pulled settings were not applied");
-                return problem.or(Some(AccountProblem::Failed(sentence)));
-            }
-        }
-    };
-    for (which, file, local, base) in files {
-        let Some(file) = file else {
-            continue;
-        };
-        let written = file.staged.synced(landed);
-        let settled =
-            account_settings::settled_base(&file.merged, written, local, base, &unapplied);
-        if let Err(error) =
-            registry::set_account_settings_base(&data_dir, &leg.d.id, which, &settled)
-        {
-            tracing::warn!(%error, "account: the settings base was not recorded");
-        }
-    }
-    // The account's shared settings are reconciled here now: what that
-    // established about each consent key decides whether an earlier
-    // installation's "on" is adopted — only where the reconciled file has
-    // no value and nothing about the key failed or was overtaken, never
-    // over a value it has (R495 07, R511).
-    if let Some(shared) = planned.shared.as_ref() {
-        let known = keeper_core::telemetry::AccountConsentKnown::from_sync(
-            &shared.merged.file,
-            &|key: &str| unapplied.failed.contains(key) || unapplied.moved.contains(key),
-        );
-        if let Some(app) = RUNTIME.app.get() {
-            crate::telemetry_ipc::account_settled(app, known);
-        }
-    }
-    // A pulled settings file is written with the observer suppressed; the
-    // agents server follows whatever it changed.
-    crate::hq_ipc::reconcile();
-
-    // A manifest whose state is in the repository now takes this device's
-    // list as its base; otherwise the old base stands, and this device's
-    // changes still read as its own next time.
-    let id = leg.d.id.as_str();
-    let mine = &input.mine;
-    record_manifest_base(
-        &data_dir,
-        id,
-        DRIVES_MANIFEST,
-        planned.drives.as_ref(),
-        mine.drives.as_deref(),
-        landed,
-    );
-    record_manifest_base(
-        &data_dir,
-        id,
-        PROVIDERS_MANIFEST,
-        planned.providers.as_ref(),
-        Some(mine.providers.as_slice()),
-        landed,
-    );
-    record_manifest_base(
-        &data_dir,
-        id,
-        MATRIX_MANIFEST,
-        planned.matrix.as_ref(),
-        Some(mine.matrix.as_slice()),
-        landed,
-    );
-
-    let offers = manifest::offers(
-        planned
-            .drives
-            .as_ref()
-            .map_or(&[][..], |p| p.records.as_slice()),
-        planned
-            .providers
-            .as_ref()
-            .map_or(&[][..], |p| p.records.as_slice()),
-        planned
-            .matrix
-            .as_ref()
-            .map_or(&[][..], |p| p.records.as_slice()),
-        mine.drives.as_deref().unwrap_or_default(),
-        &mine.providers,
-        &mine.matrix,
-    );
-    let device_values = planned.device.as_ref().map(|file| file.merged.file.clone());
-    // Read outside the lock, once per sync: every view reads the cached bool.
-    let listening_off = device_values.as_ref().map(|values| {
-        let wake = registry::stored_settings(&data_dir, &["voice.wake_enabled"])
-            .ok()
-            .and_then(|rows| rows.get("voice.wake_enabled").cloned());
-        settings_sync::listening_off(values, wake.as_deref())
-    });
-    update(|inner| {
-        inner.offers = offers;
-        inner.offered_providers = planned.providers.map(|p| p.records).unwrap_or_default();
-        if let Some(off) = listening_off {
-            inner.restore.listening_off = off;
-        }
-    });
-
-    // This device coming back (AD-329): once a sync has landed, the first
-    // time with the tip's own file, then what still waits on every sync.
-    if landed {
-        if let Some(planned_device) = planned.device_state {
-            restore(
-                &platform,
-                &data_dir,
-                &input.descriptor.id,
-                &input.mine,
-                input.restored,
-                input.pending.clone(),
-                planned_device.tip,
-            )
-            .await;
-        }
-    }
-    problem
 }
 
 /// Restore this device from its file at the tip, the first time a sync of
@@ -2917,346 +1807,6 @@ pub fn matrix_account_added(state: &AppState, added: &mut keeper_core::vm::Accou
     note_local_change();
 }
 
-impl Staged {
-    /// Whether the repository now holds what was planned: nothing needed
-    /// writing, or the write went out with a push that landed.
-    fn synced(self, landed: bool) -> bool {
-        match self {
-            Staged::Unneeded => true,
-            Staged::Written => landed,
-            Staged::Dropped => false,
-        }
-    }
-}
-
-/// Store this device's list as the manifest's base once the repository
-/// holds it (R17). Nothing for a manifest that was not planned, or whose
-/// side here could not be read.
-fn record_manifest_base<T: serde::Serialize>(
-    data_dir: &Path,
-    account_id: &str,
-    which: &str,
-    planned: Option<&PlannedManifest<T>>,
-    mine: Option<&[T]>,
-    landed: bool,
-) {
-    let (Some(planned), Some(mine)) = (planned, mine) else {
-        return;
-    };
-    if !planned.staged.synced(landed) {
-        return;
-    }
-    let recorded = serde_json::to_string(mine)
-        .map_err(|error| CoreError::Internal(error.to_string()))
-        .and_then(|json| registry::set_account_manifest_base(data_dir, account_id, which, &json));
-    if let Err(error) = recorded {
-        tracing::warn!(%error, which, "account: a manifest base was not recorded");
-    }
-}
-
-/// One attempt's plan, against the worktree at the tip it commits on: read
-/// both settings files and the three manifests, merge each with this
-/// device's side, and write back exactly the files whose values changed.
-fn plan_settings(root: &Path, input: &SettingsInput) -> (Vec<Write>, Option<Planned>) {
-    let files = WorktreeFiles(root);
-    let identity = &input.identity;
-    let login = identity.login.as_str();
-    let mine = matches!(
-        layout::resolve(
-            &files,
-            login,
-            &identity.sub,
-            &identity.iss,
-            &input.descriptor.config.identity_field,
-        ),
-        Resolution::Mine { .. }
-    );
-    if !mine {
-        return (Vec::new(), None);
-    }
-    let catalog = &input.mine.catalog;
-    // A2': a pulled value that names nothing on this device is not applied.
-    let resolve = |key: &str, value: &str| settings_sync::from_portable(key, value, catalog);
-    let last_change = |rel: &str| match config_repo::last_change_secs(root, rel) {
-        Ok(secs) => secs,
-        Err(error) => {
-            tracing::warn!(%error, rel, "account: a device's settings history was not read; the newer value may not win");
-            None
-        }
-    };
-    let mut writes = Vec::new();
-    let shared = merge_settings_file(
-        &files,
-        login,
-        settings_sync::shared_path(login),
-        SyncedFile::Shared,
-        || settings_sync::seed_shared(&files),
-        &input.local_shared,
-        input.base_shared.as_ref(),
-        &resolve,
-        &mut writes,
-    );
-    let device = merge_settings_file(
-        &files,
-        login,
-        settings_sync::device_path(login, &input.device),
-        SyncedFile::Device,
-        || settings_sync::seed_device(&files, login, input.class, &input.device, &last_change),
-        &input.local_device,
-        input.base_device.as_ref(),
-        &resolve,
-        &mut writes,
-    );
-
-    let me = input.device.as_str();
-    // The devices the person's directory lists at this tip: a slug no longer
-    // there (a rename, a removed device) is pruned from every entry.
-    let known: Vec<String> = layout::devices(&files, login)
-        .into_iter()
-        .map(|entry| entry.slug)
-        .collect();
-    let bases = &input.manifest_bases;
-    let drives = input.mine.drives.as_ref().and_then(|mine| {
-        let rel = manifest::drives_path(login);
-        let current = readable(&files, &rel)?;
-        let remote = parse_manifest(&rel, current.as_deref(), DrivesFile::parse)?;
-        // Until this install restored itself, a record naming it is its own
-        // from before a reinstall and must not lose this device (F8).
-        let merged = manifest::merge_drives(
-            &remote.drives,
-            mine,
-            bases.drives.as_deref(),
-            me,
-            &known,
-            input.restored,
-        );
-        let unchanged = merged == remote.drives;
-        let file = DrivesFile {
-            drives: merged,
-            ..remote
-        };
-        let staged = stage(
-            login,
-            rel,
-            current.is_some(),
-            unchanged,
-            file.drives.is_empty(),
-            || file.render(),
-            &mut writes,
-        );
-        Some(PlannedManifest {
-            records: file.drives,
-            staged,
-        })
-    });
-    let providers = {
-        let rel = manifest::providers_path(login);
-        readable(&files, &rel).and_then(|current| {
-            let remote = parse_manifest(&rel, current.as_deref(), ProvidersFile::parse)?;
-            let merged = manifest::merge_providers(
-                &remote.providers,
-                &input.mine.providers,
-                bases.providers.as_deref(),
-                me,
-                &known,
-                input.restored,
-            );
-            let unchanged = merged == remote.providers;
-            let file = ProvidersFile {
-                providers: merged,
-                ..remote
-            };
-            let staged = stage(
-                login,
-                rel,
-                current.is_some(),
-                unchanged,
-                file.providers.is_empty(),
-                || file.render(),
-                &mut writes,
-            );
-            Some(PlannedManifest {
-                records: file.providers,
-                staged,
-            })
-        })
-    };
-    let matrix = {
-        let rel = manifest::matrix_path(login);
-        readable(&files, &rel).and_then(|current| {
-            let remote = parse_manifest(&rel, current.as_deref(), MatrixFile::parse)?;
-            let merged = manifest::merge_matrix(
-                &remote.accounts,
-                &input.mine.matrix,
-                bases.matrix.as_deref(),
-                me,
-                &known,
-                input.restored,
-            );
-            let unchanged = merged == remote.accounts;
-            let file = MatrixFile {
-                accounts: merged,
-                ..remote
-            };
-            let staged = stage(
-                login,
-                rel,
-                current.is_some(),
-                unchanged,
-                file.accounts.is_empty(),
-                || file.render(),
-                &mut writes,
-            );
-            Some(PlannedManifest {
-                records: file.accounts,
-                staged,
-            })
-        })
-    };
-    let device_state = {
-        let rel = device_state::path(login, me);
-        readable(&files, &rel).and_then(|current| {
-            let tip = match current.as_deref().map(DeviceStateFile::parse).transpose() {
-                Ok(tip) => tip,
-                Err(why) => {
-                    tracing::warn!(rel, %why, "account: this device's file was left as it is");
-                    return None;
-                }
-            };
-            // Before this install restored itself the tip's file is what the
-            // restore reads: it is rewritten only once that ran. And when
-            // this device's drives, their schedules or what waits did not
-            // read, it stays as the tip has it.
-            let restoring = !input.restored && tip.is_some();
-            if let (false, Some(mine), Some(pending)) =
-                (restoring, &input.mine.device, &input.pending)
-            {
-                let file = account_restore::rendered(mine, pending, tip.as_ref());
-                stage(
-                    login,
-                    rel,
-                    current.is_some(),
-                    tip.as_ref().is_some_and(|tip| tip.values_eq(&file)),
-                    file.drives.is_empty() && file.providers.is_empty() && file.matrix.is_empty(),
-                    || file.render(),
-                    &mut writes,
-                );
-            }
-            Some(PlannedDevice { tip })
-        })
-    };
-    (
-        writes,
-        Some(Planned {
-            shared,
-            device,
-            drives,
-            providers,
-            matrix,
-            device_state,
-        }),
-    )
-}
-
-/// The file's bytes (`Some(None)` when it is absent), or `None` when
-/// something other than a regular file stands there — the repository would
-/// refuse to replace it, so it is left alone (`unusable_files` says so).
-fn readable(files: &WorktreeFiles<'_>, rel: &str) -> Option<Option<Vec<u8>>> {
-    (!files.is_non_regular(rel)).then(|| files.read(rel))
-}
-
-/// A manifest as the tip holds it, an empty one when it is absent, or
-/// `None` when it does not read — then it is neither rewritten nor offered
-/// from, so a hand edit gone wrong is not flattened by the next sync.
-fn parse_manifest<T: Default>(
-    rel: &str,
-    current: Option<&[u8]>,
-    parse: fn(&[u8]) -> Result<T, String>,
-) -> Option<T> {
-    match current.map(parse).transpose() {
-        Ok(remote) => Some(remote.unwrap_or_default()),
-        Err(why) => {
-            tracing::warn!(rel, %why, "account: a file in the settings repository was left as it is");
-            None
-        }
-    }
-}
-
-/// Merge one settings file: the tip's copy, or a seed when there is none.
-#[allow(clippy::too_many_arguments)]
-fn merge_settings_file(
-    files: &WorktreeFiles<'_>,
-    login: &str,
-    rel: String,
-    file: SyncedFile,
-    seed: impl FnOnce() -> Option<(Values, FirstSync)>,
-    local: &Values,
-    base: Option<&Values>,
-    resolve: &dyn Fn(&str, &str) -> Option<String>,
-    writes: &mut Vec<Write>,
-) -> Option<PlannedFile> {
-    let current = readable(files, &rel)?;
-    let remote = match current
-        .as_deref()
-        .map(|bytes| Values::parse(bytes, file))
-        .transpose()
-    {
-        Ok(remote) => remote,
-        Err(why) => {
-            tracing::warn!(rel, %why, "account: a settings file was left as it is");
-            return None;
-        }
-    };
-    let seed = if remote.is_none() { seed() } else { None };
-    let merged = settings_sync::merge(remote.as_ref(), seed, local, base, resolve);
-    let staged = stage(
-        login,
-        rel,
-        current.is_some(),
-        !merged.changed,
-        merged.file == Values::default(),
-        || merged.file.render(),
-        writes,
-    );
-    Some(PlannedFile { merged, staged })
-}
-
-/// Write a file back when what it says differs from the tip's copy —
-/// compared as values, so the formatting and comments someone gave it by
-/// hand survive every sync that changes nothing. A file with nothing in it
-/// is never created, and only the five files the person's directory may
-/// have rewritten are touched (AD-324).
-fn stage(
-    login: &str,
-    rel: String,
-    exists: bool,
-    unchanged: bool,
-    empty: bool,
-    render: impl FnOnce() -> Result<String, String>,
-    writes: &mut Vec<Write>,
-) -> Staged {
-    if (exists && unchanged) || (!exists && empty) {
-        return Staged::Unneeded;
-    }
-    if !layout::is_rewritable(login, &rel) {
-        return Staged::Dropped;
-    }
-    match render() {
-        Ok(text) => {
-            writes.push(Write {
-                rel: PathBuf::from(rel),
-                bytes: text.into_bytes(),
-                replace: exists,
-            });
-            Staged::Written
-        }
-        Err(why) => {
-            tracing::warn!(rel, %why, "account: a settings file could not be written out");
-            Staged::Dropped
-        }
-    }
-}
-
 /// One sync: at most every [`SYNC_INTERVAL_MS`] unless `force` or a local
 /// change is waiting, never while another runs, never without someone
 /// signed in.
@@ -3395,286 +1945,6 @@ pub fn setup_link_arrived(app: &AppHandle, link: &str) {
 // ---------------------------------------------------------------------------
 // Drives and model providers (AD-315)
 // ---------------------------------------------------------------------------
-
-/// The profile id in a sync credential key, `sync/<pid>/credential`.
-fn credential_profile(key: &str) -> Option<&str> {
-    key.strip_prefix("sync/")?.strip_suffix("/credential")
-}
-
-/// The drive credential when the drive uses the account or a repository
-/// source: `None` when `key` is not a drive credential or the drive keeps its
-/// own token in the keychain; otherwise a token, sent in keeper-sync's own
-/// spelling like any stored token. A drive is only answered for the account
-/// it was set to use (`account:<id>`), never for one that replaced it.
-///
-/// Which token (AD-330): a drive on the forge an `oauth`-mode account signs
-/// in to gets the forge's own token — the forge accepts nothing else, and
-/// Forgejo takes an OAuth token as the Basic username for git and LFS alike
-/// — and every other drive the sign-in's access token. A forge that is not
-/// connected answers the account's `NeedsSignIn`; the forge token refreshes
-/// itself before it expires, so a refused one is replaced on the next pass.
-///
-/// A drive set to `forge:<source>` (AD-336) gets that source's token, and
-/// only while its remote is at the source's own origin: a token is never
-/// sent to another host, whatever the row says.
-///
-/// `secret_get` is synchronous and is called from the sync engine's async
-/// path, so a refresh must not park a runtime worker (see [`off_worker`]).
-///
-/// The failure is typed where it is known (Story 102.2, R467): a credential
-/// that could not be produced — the account signed out, its forge
-/// connection gone, the drive's remote not known yet — is
-/// [`SyncError::Credential`], whose stopped units the credential's return
-/// re-arms; a drive whose setting no longer fits (a source keeper lost, a
-/// remote off the account's hosts) stays [`SyncError::Config`], which a
-/// sign-in does not change.
-pub fn drive_credential(
-    platform: &Arc<dyn Platform>,
-    key: &str,
-) -> Option<Result<String, SyncError>> {
-    let profile = credential_profile(key)?;
-    let d = descriptor();
-    // No account and no repository source, no change: the drive's own
-    // keychain item, read as before — no registry row, no HTTP client.
-    if d.is_none() && forges::BUILTIN_GITHUB_CLIENT_ID.is_none() {
-        return None;
-    }
-    let data_dir = platform.data_dir().ok()?;
-    let source =
-        registry::get_sync_credential_source(&data_dir, profile, d.as_ref().map(|d| d.id.as_str()))
-            .ok()
-            .flatten()?;
-    if let Some(source_id) = forges::forge_credential_id(&source) {
-        return Some(forge_drive_credential(platform, profile, source_id, d));
-    }
-    let d = d.filter(|_| source == "account")?;
-    // Never the account's token to a remote that is not on one of its own
-    // hosts: GitHub and every other stranger would be handed the person's
-    // sign-in (the hesperia report, 2026-09-24), and would refuse it anyway.
-    let Some(remote) = drive_remote(profile) else {
-        return Some(Err(SyncError::Credential(
-            "keeper does not know this drive's remote yet; it will try again".to_owned(),
-        )));
-    };
-    if !d.serves_remote(&remote) {
-        return Some(Err(SyncError::Config(format!(
-            "this drive's repository is not on {}'s hosts, so it cannot sign in with that \
-             account; choose its credential again",
-            d.name
-        ))));
-    }
-    let forge = matches!(d.config.auth, RepoAuthConfig::Oauth(_))
-        && on_forge(&remote, d.forge_host().as_deref(), &d.repo_host());
-    let platform = Arc::clone(platform);
-    let refresh = move || {
-        tauri::async_runtime::block_on(async move {
-            if forge {
-                let http = http().map_err(AccountError::Internal)?;
-                oidc::forge_token(platform.as_ref(), http, &d).await
-            } else {
-                access_token(platform.as_ref()).await
-            }
-        })
-    };
-    Some(match off_worker(refresh) {
-        Some(Ok(token)) => Ok(token),
-        Some(Err(error)) => Err(SyncError::Credential(format!(
-            "the account credential is unavailable: {error}"
-        ))),
-        None => Err(SyncError::Credential(
-            "the account credential could not be read".to_owned(),
-        )),
-    })
-}
-
-/// A drive set to repository source `source_id`: that source's token for
-/// this drive's remote. `drive_token` refuses a remote that is not at the
-/// source's origin, and on the broker path mints a token for this one
-/// repository only.
-fn forge_drive_credential(
-    platform: &Arc<dyn Platform>,
-    profile: &str,
-    source_id: &str,
-    d: Option<AccountDescriptor>,
-) -> Result<String, SyncError> {
-    let sources = forges::sources(d.as_ref(), forges::BUILTIN_GITHUB_CLIENT_ID);
-    let Some(source) = forges::find(&sources, source_id).cloned() else {
-        return Err(SyncError::Config(format!(
-            "this drive signs in with \"{source_id}\", which keeper no longer has; choose its credential again"
-        )));
-    };
-    let Some(remote) = drive_remote(profile) else {
-        return Err(SyncError::Credential(
-            "keeper does not know this drive's remote yet; it will try again".to_owned(),
-        ));
-    };
-    let platform = Arc::clone(platform);
-    let name = source.name.clone();
-    let refresh = move || {
-        tauri::async_runtime::block_on(async move {
-            let http = http().map_err(ForgeError::Internal)?;
-            forges::tokens::drive_token(platform.as_ref(), http, &source, d.as_ref(), &remote).await
-        })
-    };
-    match off_worker(refresh) {
-        Some(Ok(token)) => Ok(token),
-        Some(Err(error)) => Err(SyncError::Credential(format!(
-            "the {name} credential is unavailable: {error}"
-        ))),
-        None => Err(SyncError::Credential(format!(
-            "the {name} credential could not be read"
-        ))),
-    }
-}
-
-/// Run a blocking credential refresh from a synchronous call that may be on
-/// a runtime worker: on a multi-thread runtime `block_in_place` hands this
-/// worker's other tasks to the rest of the pool first; elsewhere it runs on
-/// a thread of its own. `None` when that thread panicked.
-fn off_worker<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Option<T> {
-    use tokio::runtime::{Handle, RuntimeFlavor};
-
-    match Handle::try_current() {
-        Ok(handle) if handle.runtime_flavor() == RuntimeFlavor::MultiThread => {
-            Some(tokio::task::block_in_place(work))
-        }
-        // A current-thread runtime cannot lend its thread out, and blocking
-        // on the app's runtime from inside it would panic.
-        Ok(_) => std::thread::spawn(work).join().ok(),
-        Err(_) => Some(work()),
-    }
-}
-
-/// Every drive's remote by profile id, as the last listing, save or restore
-/// saw it: `secret_get` runs inside the engine, on every fetch and push, and
-/// must not open `sync.db` for it.
-static DRIVE_REMOTES: LazyLock<Mutex<HashMap<String, String>>> = LazyLock::new(Default::default);
-
-/// Record the drives as they now are; called wherever profiles are listed,
-/// saved or restored.
-pub fn note_drives<'a>(profiles: impl IntoIterator<Item = &'a keeper_sync::SyncProfile>) {
-    let fresh: HashMap<String, String> = profiles
-        .into_iter()
-        .map(|p| (p.id.clone(), p.remote_url.clone()))
-        .collect();
-    *lock(&DRIVE_REMOTES) = fresh;
-}
-
-/// The person's `drives.toml` as the clone on disk holds it, and this
-/// device's name there: what a repository listing marks "on another device"
-/// from. Nothing without an account, a sign-in or a readable file; no
-/// network, like the offers it mirrors.
-pub(crate) fn drive_records(data_dir: &Path) -> (Vec<DriveRecord>, String) {
-    let (id, login, device) = {
-        let inner = lock(&RUNTIME.inner);
-        (
-            inner.descriptor.as_ref().map(|d| d.id.clone()),
-            inner.identity.as_ref().map(|i| i.login.clone()),
-            inner.this_device.clone(),
-        )
-    };
-    let (Some(id), Some(login)) = (id, login) else {
-        return (Vec::new(), String::new());
-    };
-    // A moved device reads its drive offers from the person's records
-    // (story 121.2), never the repository's frozen `drives.toml`.
-    if crate::account_move::has_moved(data_dir, &id) {
-        let (records, _, _) = crate::account_move::offer_records(data_dir, &id);
-        return (
-            records,
-            device.unwrap_or_else(|| default_device_name(data_dir)),
-        );
-    }
-    let clone = clone_dir(data_dir, &id);
-    let records = WorktreeFiles(&clone)
-        .read(&manifest::drives_path(&login))
-        .and_then(|bytes| DrivesFile::parse(&bytes).ok())
-        .map(|file| file.drives)
-        .unwrap_or_default();
-    (
-        records,
-        device.unwrap_or_else(|| default_device_name(data_dir)),
-    )
-}
-
-/// A drive's remote from [`DRIVE_REMOTES`]. On a miss the map is refilled off
-/// this thread from the open engine, and the caller is told to try later.
-fn drive_remote(profile: &str) -> Option<String> {
-    if let Some(remote) = lock(&DRIVE_REMOTES).get(profile) {
-        return Some(remote.clone());
-    }
-    std::thread::spawn(|| {
-        let Some(engine) = crate::sync::engine_if_open() else {
-            return;
-        };
-        match engine.list_profiles() {
-            Ok(profiles) => note_drives(&profiles),
-            Err(error) => tracing::warn!(%error, "account: the drives' remotes could not be read"),
-        }
-    });
-    None
-}
-
-/// Credential source `recovered` is back — the account after a sign-in or a
-/// forge reconnect, a repository source after its Connect (Story 102.2,
-/// R467, R503): re-arm the work it stopped on the drives that use it, off
-/// this thread and only on an engine that is already open — a sign-in
-/// builds no sync engine.
-///
-/// A call site and nothing more: which drives use `recovered` is
-/// `registry::uses_sync_credential_source`'s answer, and what is re-armed
-/// is the engine's.
-///
-/// Before this, a sign-in moved nothing: the owner's tgdrive held its push
-/// two days behind an upload the dead credential had stopped, while he had
-/// signed in again and every pull worked.
-pub(crate) fn rearm_drives_after_credential(platform: &Arc<dyn Platform>, recovered: &str) {
-    let Ok(data_dir) = platform.data_dir() else {
-        return;
-    };
-    let account = descriptor().map(|d| d.id);
-    let recovered = recovered.to_owned();
-    std::thread::spawn(move || {
-        let Some(engine) = crate::sync::engine_if_open() else {
-            return;
-        };
-        let uses = |profile: &str| {
-            registry::uses_sync_credential_source(
-                &data_dir,
-                profile,
-                account.as_deref(),
-                &recovered,
-            )
-        };
-        if let Err(error) = engine.rearm_after_credential(&uses) {
-            tracing::warn!(%error, "account: the work the credential stopped could not be queued again");
-        }
-    });
-}
-
-/// The host a git remote names: a URL's host, or the host of scp-style
-/// `user@host:path`. Lowercase, as hosts compare.
-fn remote_host(remote: &str) -> Option<String> {
-    if let Ok(url) = url::Url::parse(remote) {
-        return url.host_str().map(str::to_ascii_lowercase);
-    }
-    let (authority, _) = remote.split_once(':')?;
-    let host = authority.rsplit('@').next().unwrap_or(authority);
-    (!host.is_empty() && !host.contains('/')).then(|| host.to_ascii_lowercase())
-}
-
-/// Whether a drive on `remote` lives on the forge an `oauth`-mode account
-/// signs in to: its host is the forge's, or — for a descriptor that names
-/// the forge only through its repository — the config repository's.
-fn on_forge(remote: &str, forge_host: Option<&str>, repo_host: &str) -> bool {
-    let Some(host) = remote_host(remote) else {
-        return false;
-    };
-    forge_host
-        .into_iter()
-        .chain([repo_host])
-        .any(|forge| forge.eq_ignore_ascii_case(&host))
-}
 
 /// What the IPC answers for a stored source: core answers `account` only
 /// for a row bound to the configured account, and a drive's `forge:<id>`
@@ -3852,9 +2122,6 @@ pub async fn account_setup_confirm(
         })?;
     }
     descriptor::store(&path, &d).map_err(to_ipc_error)?;
-    // Listings, broker answers and stored errors were the previous
-    // identity's; the new account starts from the servers.
-    crate::forge_ipc::forget_identity();
     layers::install_account_layers(None);
     layers::set_account_faults(Vec::new());
     // A stored session that does not restore is not a stop here — Continue
@@ -3868,7 +2135,6 @@ pub async fn account_setup_confirm(
         );
         None
     });
-    let forge_connected = session::forge_connected(state.platform.as_ref(), &d);
     let last_synced_ms = read_or_warn(
         registry::get_account_last_synced_ms(&data_dir, &d.id),
         "when the settings last synced",
@@ -3887,7 +2153,6 @@ pub async fn account_setup_confirm(
             descriptor: Some(d),
             source,
             identity,
-            forge_connected,
             this_device,
             wanted_device,
             last_synced_ms,
@@ -3912,9 +2177,6 @@ pub async fn account_sign_in(state: State<'_, AppState>) -> Result<AccountVm, Ip
     if descriptor().is_none() {
         return Err(refusal("No account is set up on this device."));
     }
-    // Whoever signs in may not be who was signed in: nothing the forge
-    // sources learnt under the previous sign-in carries over.
-    crate::forge_ipc::forget_identity();
     // sign_in_and_sync supersedes earlier interactive work atomically,
     // before waiting for the account gate. Matrix flows, background sync
     // and model downloads are not stopped by that interactive boundary.
@@ -4023,29 +2285,12 @@ async fn rename_to(
 ) -> Result<DeviceNameVm, IpcError> {
     rename_account_device(state, &after).await?;
     device_name::store(data_dir, &after).map_err(to_ipc_error)?;
-    follow_in_commits(data_dir, &after.name);
     if let Some(hq) = hq {
         if let Err(error) = hq.device_renamed().await {
             tracing::warn!(%error, "the agents server could not be told this device's new name");
         }
     }
     Ok(after)
-}
-
-/// R-HQ-94 amendment 2 (9): the name this device's commits carry (the sync
-/// engine's device label: the `Keeper-Device` trailer, conflict copies)
-/// follows its name, so there is one name to edit. The open engine's copy
-/// and its row, or the row alone before the engine opens; a failure is
-/// logged, never a refusal of a name already stored.
-fn follow_in_commits(data_dir: &Path, name: &str) {
-    let followed = match crate::sync::engine_if_open() {
-        Some(engine) => engine.set_device_label(name),
-        None => keeper_sync::db::open(data_dir)
-            .and_then(|conn| keeper_sync::db::set_device_label(&conn, name).map(|_| ())),
-    };
-    if let Err(error) = followed {
-        tracing::warn!(%error, "the name in this device's commits did not follow its name");
-    }
 }
 
 /// R607-02: this device's record in the account's repository follows its
@@ -4071,15 +2316,13 @@ async fn rename_account_device(
     renamed.map(|_| ())
 }
 
-/// Rename this device's record in the account: its files in the person's
-/// directory move in one commit, and the name is remembered on this
-/// install. A device not yet registered only changes the name its first
-/// registration will use. Reached only through This device's name
-/// ([`rename_account_device`], R-HQ-94 amendment 2 (9): one editable name).
-///
-/// Refused — as the error only, leaving the account's status as it was —
-/// when the directory in the clone is not this person's, or the repository
-/// will not take the move.
+/// Rename this device locally for the account. A device not yet registered
+/// only changes the name its first registration will use. A registered one
+/// renames its own files in the settings clone on disk (no commit, no push:
+/// the repository leg ended with 121.4), so its device settings and its
+/// one-time move keep finding them under the new name. Reached only through
+/// This device's name ([`rename_account_device`], R-HQ-94 amendment 2 (9): one
+/// editable name).
 async fn rename_device(state: State<'_, AppState>, name: String) -> Result<AccountVm, IpcError> {
     let data_dir = state.platform.data_dir().map_err(to_ipc_error)?;
     let to = layout::device_slug(&name);
@@ -4108,76 +2351,7 @@ async fn rename_device(state: State<'_, AppState>, name: String) -> Result<Accou
         return Ok(current_vm());
     }
     if let (Some(identity), true) = (&identity, clone.join(".git").exists()) {
-        let files = WorktreeFiles(&clone);
-        let mine = matches!(
-            layout::resolve(
-                &files,
-                &identity.login,
-                &identity.sub,
-                &identity.iss,
-                &d.config.identity_field,
-            ),
-            Resolution::Mine { .. }
-        );
-        if !mine {
-            return Err(refusal(format!(
-                "This device was not renamed: {}/ in the settings repository is not yours.",
-                identity.login
-            )));
-        }
-        let ops =
-            layout::plan_rename(&files, &identity.login, &from, &to).map_err(account_ipc_error)?;
-        let moves: Vec<(PathBuf, PathBuf)> = ops
-            .into_iter()
-            .filter(|op| {
-                layout::is_own_path(&identity.login, &op.from)
-                    && layout::is_own_path(&identity.login, &op.to)
-            })
-            .map(|op| (PathBuf::from(op.from), PathBuf::from(op.to)))
-            .collect();
-        if !moves.is_empty() {
-            let http =
-                http().map_err(|sentence| account_ipc_error(AccountError::Internal(sentence)))?;
-            let mut auth = repo_credential(state.platform.as_ref(), http, &d)
-                .await
-                .map_err(account_ipc_error)?;
-            let spec = RepoSpec {
-                url: d.config.url.clone(),
-                branch: d.config.branch.clone(),
-                dir: clone.clone(),
-            };
-            let author = Author {
-                name: identity.display_name.clone(),
-                email: identity
-                    .email
-                    .clone()
-                    .unwrap_or_else(|| format!("{}@keeper.invalid", identity.login)),
-            };
-            let message = format!("{}: rename {from} to {to}", identity.login);
-            fresh_interrupt();
-            let moved = with_forge_retry(state.platform.as_ref(), http, &d, &mut auth, |auth| {
-                let (spec, author, message, moves, interrupt) = (
-                    spec.clone(),
-                    author.clone(),
-                    message.clone(),
-                    moves.clone(),
-                    interrupt(),
-                );
-                off_runtime(move || async move {
-                    config_repo::move_and_push(
-                        http, &spec, &auth, &author, &message, &moves, &interrupt,
-                    )
-                    .await
-                })
-            })
-            .await
-            .map_err(|sentence| account_ipc_error(AccountError::Internal(sentence)))?;
-            if let Err(error) = moved {
-                return Err(refusal(format!(
-                    "This device could not be renamed: {error}"
-                )));
-            }
-        }
+        rename_in_clone(&clone, &d, identity, &from, &to)?;
     }
     registry::set_account_device_slug(&data_dir, &d.id, &to).map_err(to_ipc_error)?;
     Ok(update(|inner| {
@@ -4188,9 +2362,54 @@ async fn rename_device(state: State<'_, AppState>, name: String) -> Result<Accou
     }))
 }
 
-/// Send this device's log to the person's directory of the config repository
-/// now — Settings › About › *Send log now* — whether or not the daily upload
-/// is on: pressing the button is the person asking for it.
+/// Move this device's own files in the settings clone from `from` to `to`,
+/// as the rename's commit used to: only inside the person's own directory,
+/// and only when that directory is theirs.
+fn rename_in_clone(
+    clone: &Path,
+    d: &AccountDescriptor,
+    identity: &Identity,
+    from: &str,
+    to: &str,
+) -> Result<(), IpcError> {
+    let files = WorktreeFiles(clone);
+    let mine = matches!(
+        layout::resolve(
+            &files,
+            &identity.login,
+            &identity.sub,
+            &identity.iss,
+            &d.config.identity_field,
+        ),
+        Resolution::Mine { .. }
+    );
+    if !mine {
+        return Err(refusal(format!(
+            "This device was not renamed: {}/ in the settings repository is not yours.",
+            identity.login
+        )));
+    }
+    let ops = layout::plan_rename(&files, &identity.login, from, to).map_err(account_ipc_error)?;
+    for op in ops {
+        if !(layout::is_own_path(&identity.login, &op.from)
+            && layout::is_own_path(&identity.login, &op.to))
+        {
+            continue;
+        }
+        let (source, target) = (clone.join(&op.from), clone.join(&op.to));
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|error| refusal(format!("This device could not be renamed: {error}")))?;
+        }
+        std::fs::rename(&source, &target)
+            .map_err(|error| refusal(format!("This device could not be renamed: {error}")))?;
+    }
+    Ok(())
+}
+
+/// Send this device's log to the person's log drive now — Settings › About ›
+/// *Send log now* — whether or not the daily upload is on: pressing the button
+/// is the person asking for it.
 ///
 /// Every ending is a sentence in the answer; none of them changes the
 /// account's status.
@@ -4210,11 +2429,7 @@ async fn send_log(state: State<'_, AppState>) -> Result<log_upload::LogUploadVm,
     // queues behind a sync, or while it runs, stops it (R410).
     let queued_at = epoch();
     let _gate = RUNTIME.gate.lock().await;
-    let ran = cancellable(
-        queued_at,
-        Box::pin(send_log_now(state.platform.as_ref(), &data_dir)),
-    )
-    .await;
+    let ran = cancellable(queued_at, Box::pin(send_log_now(&data_dir))).await;
     Ok(match ran {
         Run::Finished(answer) => answer,
         Run::Cancelled | Run::NotStarted => log_upload::LogUploadVm::failed(None),
@@ -4222,8 +2437,8 @@ async fn send_log(state: State<'_, AppState>) -> Result<log_upload::LogUploadVm,
 }
 
 /// [`send_log`]'s work, inside the attempt boundary and holding the gate.
-async fn send_log_now(platform: &dyn Platform, data_dir: &Path) -> log_upload::LogUploadVm {
-    use log_upload::LogUploadVm;
+async fn send_log_now(data_dir: &Path) -> log_upload::LogUploadVm {
+    use log_upload::{LogUploadOutcomeVm, LogUploadVm};
     // Read after the wait: a sign-out may have run while a sync held the gate.
     let (d, identity, device) = {
         let inner = lock(&RUNTIME.inner);
@@ -4233,11 +2448,11 @@ async fn send_log_now(platform: &dyn Platform, data_dir: &Path) -> log_upload::L
             inner.this_device.clone(),
         )
     };
-    let (Some(d), Some(identity), Some(device)) = (d, identity, device) else {
+    let (Some(d), Some(_identity), Some(device)) = (d, identity, device) else {
         return LogUploadVm::signed_out();
     };
     // A moved device's log goes to the person's log drive, or says why it
-    // waits; the repository receives nothing from it (story 121.2).
+    // waits (story 121.2). The repository leg ended in 121.4 (R1).
     if crate::account_move::has_moved(data_dir, &d.id) {
         let (data_dir, id, device) = (data_dir.to_path_buf(), d.id.clone(), device.clone());
         let sent = on_blocking_pool(move || match log_bundle(&device) {
@@ -4250,8 +2465,7 @@ async fn send_log_now(platform: &dyn Platform, data_dir: &Path) -> log_upload::L
             Ok(answer) => {
                 if matches!(
                     answer.outcome,
-                    log_upload::LogUploadOutcomeVm::Sent
-                        | log_upload::LogUploadOutcomeVm::Unchanged
+                    LogUploadOutcomeVm::Sent | LogUploadOutcomeVm::Unchanged
                 ) {
                     record_log_checked(&d.id, MOVED_LOG);
                 }
@@ -4260,60 +2474,10 @@ async fn send_log_now(platform: &dyn Platform, data_dir: &Path) -> log_upload::L
             Err(sentence) => LogUploadVm::failed(Some(&AccountProblem::Failed(sentence))),
         };
     }
-    let clone = clone_dir(data_dir, &d.id);
-    if !clone.join(".git").exists() {
-        return LogUploadVm::signed_out();
-    }
-    let blocked = || {
-        LogUploadVm::failed(Some(&AccountProblem::Blocked {
-            login: identity.login.clone(),
-            recorded: None,
-        }))
-    };
-    // Before any network: the clone as the last sync left it already says
-    // whose directory this is. Every push attempt checks again on its tip.
-    if plan_log(&clone, &identity, &d.config.identity_field, &device, &[]).is_none() {
-        return blocked();
-    }
-    let http = match http() {
-        Ok(http) => http,
-        Err(sentence) => return LogUploadVm::failed(Some(&AccountProblem::Failed(sentence))),
-    };
-    let mut auth = match repo_credential(platform, http, &d).await {
-        Ok(auth) => auth,
-        Err(error) => return LogUploadVm::failed(problem_of(error).as_ref()),
-    };
-    let spec = RepoSpec {
-        url: d.config.url.clone(),
-        branch: d.config.branch.clone(),
-        dir: clone.clone(),
-    };
-    let author = Author {
-        name: identity.display_name.clone(),
-        email: identity
-            .email
-            .clone()
-            .unwrap_or_else(|| format!("{}@keeper.invalid", identity.login)),
-    };
-    let leg = RepoLeg {
-        http,
-        d: &d,
-        spec: &spec,
-        author: &author,
-        oauth: matches!(d.config.auth, RepoAuthConfig::Oauth(_)),
-    };
-    let published = publish_log(platform, &leg, &mut auth, &identity, &device).await;
-    // The push refreshed the clone to the remote's tip: keep the account's
-    // layers in step with it, as a rename does.
-    update(|inner| {
-        apply_clone(inner, &clone, &d, &identity, &device);
-    });
-    match published {
-        LogPublished::Sent => LogUploadVm::sent(&identity.login, &device),
-        LogPublished::Unchanged => LogUploadVm::unchanged(&identity.login, &device),
-        LogPublished::NoLog => LogUploadVm::no_log(),
-        LogPublished::Blocked => blocked(),
-        LogPublished::Failed(problem) => LogUploadVm::failed(problem.as_ref()),
+    LogUploadVm {
+        outcome: LogUploadOutcomeVm::Failed,
+        sentence: "This device sends its log once its settings have moved to your domain."
+            .to_owned(),
     }
 }
 
@@ -4386,11 +2550,9 @@ pub async fn account_sign_out(state: State<'_, AppState>) -> Result<AccountVm, I
     let http = http().map_err(|sentence| account_ipc_error(AccountError::Internal(sentence)))?;
     let end_session = oidc::sign_out(state.platform.as_ref(), http, &d).await;
     layers::install_account_layers(None);
-    crate::forge_ipc::forget_identity();
     let vm = update(|inner| {
         inner.identity = None;
         inner.grant_dead = false;
-        inner.forge_connected = false;
         inner.devices.clear();
         inner.repo_faults.clear();
         clear_offers(inner);
@@ -4416,7 +2578,6 @@ pub async fn account_sign_out(state: State<'_, AppState>) -> Result<AccountVm, I
 pub async fn account_forget(state: State<'_, AppState>) -> Result<AccountVm, IpcError> {
     let data_dir = state.platform.data_dir().map_err(to_ipc_error)?;
     let _gate = stop_running().await;
-    crate::forge_ipc::forget_identity();
     if let Some(d) = descriptor() {
         if let Ok(http) = http() {
             if let Err(error) = oidc::sign_out(state.platform.as_ref(), http, &d).await {
@@ -4459,94 +2620,6 @@ pub(crate) fn account_id() -> Option<String> {
         .descriptor
         .as_ref()
         .map(|d| d.id.clone())
-}
-
-#[tauri::command]
-pub fn sync_credential_source_get(
-    state: State<'_, AppState>,
-    profile_id: String,
-) -> Result<String, IpcError> {
-    let data_dir = state.platform.data_dir().map_err(to_ipc_error)?;
-    registry::get_sync_credential_source(&data_dir, &profile_id, account_id().as_deref())
-        .map(credential_source_value)
-        .map_err(to_ipc_error)
-}
-
-#[tauri::command]
-pub fn sync_credential_source_set(
-    state: State<'_, AppState>,
-    profile_id: String,
-    source: String,
-) -> Result<(), IpcError> {
-    let data_dir = state.platform.data_dir().map_err(to_ipc_error)?;
-    let sources = forges::sources(descriptor().as_ref(), forges::BUILTIN_GITHUB_CLIENT_ID);
-    let (source, bound_to) = parse_source(&source, account_id(), Some(&sources))?;
-    if let Some(forge) = source.as_deref().and_then(forges::forge_credential_id) {
-        forge_remote_matches(&state, &profile_id, &sources, forge)?;
-    } else if source.as_deref() == Some("account") {
-        account_remote_matches(&state, &profile_id)?;
-    }
-    registry::set_sync_credential_source(
-        &data_dir,
-        &profile_id,
-        source.as_deref(),
-        bound_to.as_deref(),
-    )
-    .map_err(to_ipc_error)?;
-    note_local_change();
-    Ok(())
-}
-
-/// A drive signs in with a repository source only when its remote is on
-/// that source's site: saved anyway, it would fail every sync.
-fn forge_remote_matches(
-    state: &AppState,
-    profile_id: &str,
-    sources: &[ForgeSource],
-    source_id: &str,
-) -> Result<(), IpcError> {
-    let Some(source) = forges::find(sources, source_id) else {
-        return Err(refusal(format!(
-            "keeper has no repository source \"{source_id}\" on this device."
-        )));
-    };
-    let remote = profile_remote(state, profile_id)?;
-    if forges::remote_on_source(source, &remote) {
-        Ok(())
-    } else {
-        Err(refusal(format!(
-            "This drive's repository isn't on {}.",
-            source.host()
-        )))
-    }
-}
-
-/// A drive signs in with the account only when its remote is on one of the
-/// account's own hosts: anywhere else the person's sign-in would go to a
-/// stranger (`drive_credential` refuses it there too).
-fn account_remote_matches(state: &AppState, profile_id: &str) -> Result<(), IpcError> {
-    let Some(d) = descriptor() else {
-        return Err(refusal("No account is set up on this device."));
-    };
-    if d.serves_remote(&profile_remote(state, profile_id)?) {
-        Ok(())
-    } else {
-        Err(refusal(format!(
-            "This drive's repository isn't on {}'s hosts; choose another way to sign in.",
-            d.name
-        )))
-    }
-}
-
-fn profile_remote(state: &AppState, profile_id: &str) -> Result<String, IpcError> {
-    let profiles = crate::sync_ipc::engine_of(state)?
-        .list_profiles()
-        .map_err(|error| crate::sync_ipc::sync_ipc_error(&error))?;
-    profiles
-        .into_iter()
-        .find(|profile| profile.id == profile_id)
-        .map(|profile| profile.remote_url)
-        .ok_or_else(|| refusal("keeper has no such drive on this device."))
 }
 
 #[tauri::command]
@@ -4706,55 +2779,6 @@ mod tests {
         std::fs::remove_dir_all(&root).ok();
     }
 
-    #[test]
-    fn only_a_drive_credential_key_names_a_profile() {
-        assert_eq!(credential_profile("sync/p1/credential"), Some("p1"));
-        assert_eq!(credential_profile("sync/p1/lfs"), None);
-        assert_eq!(credential_profile("bot_provider_token/p1"), None);
-    }
-
-    /// AD-330: only a drive on the forge's host gets the forge token; a
-    /// drive elsewhere keeps the sign-in token.
-    #[test]
-    fn a_drive_gets_the_forge_token_only_on_the_forge_host() {
-        let forge = Some("electra.example.net");
-        let repo = "electra.example.net";
-        assert!(on_forge(
-            "https://electra.example.net/git/tgorka/tgdrive.git",
-            forge,
-            repo
-        ));
-        assert!(on_forge(
-            "https://tgorka@Electra.Example.Net:8443/git/x.git",
-            forge,
-            repo
-        ));
-        assert!(on_forge(
-            "git@electra.example.net:tgorka/x.git",
-            forge,
-            repo
-        ));
-        assert!(!on_forge("https://github.com/tgorka/x.git", forge, repo));
-        assert!(!on_forge("/Volumes/usb/x.git", forge, repo));
-        // A descriptor that names the forge only through its repository.
-        assert!(on_forge(
-            "https://git.acme.dev/a/b.git",
-            None,
-            "git.acme.dev"
-        ));
-        assert!(!on_forge("https://git.acme.dev/a/b.git", None, "other.dev"));
-    }
-
-    /// F3: whole days since a legacy record last changed; a clock behind the
-    /// commit reads as zero, never as a huge number that would adopt.
-    #[test]
-    fn untouched_days_are_whole_days_and_never_negative() {
-        let day = 86_400;
-        assert_eq!(days_between(0, 30 * day - 1), Some(29));
-        assert_eq!(days_between(0, 30 * day), Some(30));
-        assert_eq!(days_between(10 * day, 0), Some(0));
-    }
-
     /// A5: one machine and one person give one stable fingerprint; another
     /// person on the same machine, or another machine, gives another; the
     /// raw machine id never appears in it.
@@ -4892,99 +2916,6 @@ mod tests {
         std::fs::remove_dir_all(&root).ok();
     }
 
-    fn staged(
-        rel: &str,
-        exists: bool,
-        unchanged: bool,
-        empty: bool,
-        rendered: Result<&str, &str>,
-    ) -> (Staged, Vec<Write>) {
-        let mut writes = Vec::new();
-        let staged = stage(
-            "tgorka",
-            rel.to_owned(),
-            exists,
-            unchanged,
-            empty,
-            || rendered.map(str::to_owned).map_err(str::to_owned),
-            &mut writes,
-        );
-        (staged, writes)
-    }
-
-    /// A file is written only when what it says changes — a sync that
-    /// changed nothing pushes nothing, whatever its formatting — and only
-    /// an existing file is replaced.
-    #[test]
-    fn a_file_is_written_back_only_when_its_values_change() {
-        let rel = "tgorka/settings.toml";
-        let (unneeded, none) = staged(rel, true, true, false, Ok("reformatted"));
-        assert_eq!(unneeded, Staged::Unneeded);
-        assert!(none.is_empty());
-        let (written, changed) = staged(rel, true, false, false, Ok("new"));
-        assert_eq!(written, Staged::Written);
-        assert!(changed[0].replace);
-        assert_eq!(changed[0].bytes, b"new");
-        let (_, created) = staged(rel, false, false, false, Ok("new"));
-        assert_eq!(created.len(), 1);
-        assert!(!created[0].replace);
-    }
-
-    /// An absent file with nothing to say stays absent; one already there
-    /// is still rewritten when its last entry goes.
-    #[test]
-    fn an_empty_file_is_never_created_but_may_be_emptied() {
-        let rel = "tgorka/drives.toml";
-        assert_eq!(
-            staged(rel, false, false, true, Ok("# header\n")).0,
-            Staged::Unneeded
-        );
-        assert_eq!(
-            staged(rel, true, false, true, Ok("# header\n")).0,
-            Staged::Written
-        );
-    }
-
-    /// A file that needed writing and could not be — outside the files keeper
-    /// may replace, or not renderable — is reported dropped, so its base keeps
-    /// this device's changes to push; nothing is written for it.
-    #[test]
-    fn a_write_that_cannot_happen_is_dropped() {
-        for rel in [
-            "tgorka/keeper.toml",
-            "tgorka/user.toml",
-            "tgorka/devices/mac.toml",
-            "alice/devices/mac.toml",
-            "someone/settings.toml",
-            "_template/settings.toml",
-        ] {
-            let (outcome, writes) = staged(rel, true, false, false, Ok("new"));
-            assert_eq!(outcome, Staged::Dropped, "{rel}");
-            assert!(writes.is_empty(), "{rel}");
-        }
-        let (unrendered, writes) = staged("tgorka/settings.toml", true, false, false, Err("no"));
-        assert_eq!(unrendered, Staged::Dropped);
-        assert!(writes.is_empty());
-    }
-
-    /// A manifest that does not read is left alone — neither rewritten nor
-    /// offered from — while an absent one is an empty list.
-    #[test]
-    fn a_manifest_that_does_not_read_is_left_alone() {
-        assert_eq!(
-            parse_manifest("tgorka/drives.toml", None, DrivesFile::parse),
-            Some(DrivesFile::default())
-        );
-        assert_eq!(
-            parse_manifest(
-                "tgorka/drives.toml",
-                Some(&b"[[drive]\nbroken"[..]),
-                DrivesFile::parse
-            ),
-            None
-        );
-    }
-
     fn signed_in(sub: &str) -> Identity {
         Identity {
             iss: "https://id.acme.dev".to_owned(),
@@ -4994,28 +2925,6 @@ mod tests {
             email: None,
             roles: Vec::new(),
         }
-    }
-
-    /// The log plan reads `user.toml` on the tip each attempt commits on: a
-    /// directory reassigned since the last sync, or one nobody claims, gets
-    /// nothing of this device's — the refusal the publish reports as
-    /// blocked rather than as an unchanged log.
-    #[test]
-    fn the_log_is_planned_only_into_a_directory_that_records_this_sign_in() {
-        let root = tree("log-owner");
-        let me = signed_in("s-1");
-        std::fs::write(root.join("tgorka/user.toml"), b"sub = \"s-1\"\n").expect("mine");
-        let writes = plan_log(&root, &me, "sub", "air", b"line\n").expect("mine");
-        assert_eq!(writes.len(), 1);
-        assert_eq!(writes[0].rel, PathBuf::from("tgorka/logs/air.log"));
-        assert_eq!(writes[0].bytes, b"line\n");
-        assert!(writes[0].replace);
-
-        std::fs::write(root.join("tgorka/user.toml"), b"sub = \"someone-else\"\n").expect("taken");
-        assert!(plan_log(&root, &me, "sub", "air", b"line\n").is_none());
-        std::fs::remove_file(root.join("tgorka/user.toml")).expect("unclaimed");
-        assert!(plan_log(&root, &me, "sub", "air", b"line\n").is_none());
-        std::fs::remove_dir_all(&root).ok();
     }
 
     /// An `oauth`-mode descriptor: core's own fixture (descriptor.rs,
@@ -5046,15 +2955,14 @@ mod tests {
         }
     }"#;
 
-    /// A keychain with no forge item, which records what is deleted from it.
-    #[derive(Default)]
+    /// A test platform backed by a temporary data directory.
     struct Keychain {
-        deleted: Mutex<Vec<String>>,
+        data_dir: PathBuf,
     }
 
     impl Platform for Keychain {
         fn data_dir(&self) -> Result<PathBuf, CoreError> {
-            Ok(std::env::temp_dir())
+            Ok(self.data_dir.clone())
         }
         fn keychain_set(&self, _key: &str, _value: &str) -> Result<(), CoreError> {
             Ok(())
@@ -5062,8 +2970,7 @@ mod tests {
         fn keychain_get(&self, _key: &str) -> Result<Option<String>, CoreError> {
             Ok(None)
         }
-        fn keychain_delete(&self, key: &str) -> Result<(), CoreError> {
-            lock(&self.deleted).push(key.to_owned());
+        fn keychain_delete(&self, _key: &str) -> Result<(), CoreError> {
             Ok(())
         }
         fn open_url(&self, _url: &str) -> Result<(), CoreError> {
@@ -5088,28 +2995,161 @@ mod tests {
         }
     }
 
-    /// A forge that refuses the log's push, with no refresh to be had:
-    /// the log's retry hands the refusal back and leaves the forge
-    /// connection where it was, while the account's own retry drops it —
-    /// the difference the log upload depends on.
     #[tokio::test]
-    async fn a_refused_log_push_leaves_the_forge_connection_alone() {
-        let d = descriptor::parse_json(FORGE).expect("descriptor");
-        let http = reqwest::Client::new();
-        let platform = Keychain::default();
-        let refused = |_: RepoAuth| async {
-            Ok::<Result<(), SyncError>, String>(Err(SyncError::Auth {
-                host: "git.acme.dev".to_owned(),
-            }))
+    async fn account_sync_never_reaches_the_config_repository() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let addr = listener.local_addr().expect("local_addr");
+
+        let data_dir =
+            std::env::temp_dir().join(format!("keeper-account-ipc-no-repo-{}", ulid::Ulid::new()));
+        std::fs::create_dir_all(&data_dir).expect("data_dir");
+
+        let mut d = descriptor::parse_json(FORGE).expect("descriptor");
+        d.config.url = format!("http://127.0.0.1:{}/settings.git", addr.port());
+        let id = d.id.clone();
+
+        {
+            let mut inner = lock(&RUNTIME.inner);
+            *inner = Inner {
+                descriptor: Some(d),
+                identity: Some(signed_in("s-1")),
+                ..Inner::default()
+            };
+        }
+
+        let platform: Arc<dyn Platform> = Arc::new(Keychain {
+            data_dir: data_dir.clone(),
+        });
+        let flows = Arc::new(OAuthFlowRegistry::new());
+        let _ = converge(platform, flows, false).await;
+
+        assert!(
+            matches!(listener.accept(), Err(err) if err.kind() == std::io::ErrorKind::WouldBlock),
+            "converge must not connect to the config repository"
+        );
+        assert!(
+            !clone_dir(&data_dir, &id).exists(),
+            "converge must not create the clone directory"
+        );
+
+        *lock(&RUNTIME.inner) = Inner::default();
+        std::fs::remove_dir_all(&data_dir).ok();
+    }
+
+    /// An `oauth` account once needed its repository connected; that leg
+    /// ended with git sync (121.4), and nothing connects a forge any more. A
+    /// signed-in account with no forge token is in sync, never stuck at
+    /// "Reconnect the repository".
+    #[test]
+    fn an_oauth_account_without_a_forge_token_is_up_to_date() {
+        let inner = Inner {
+            descriptor: Some(descriptor::parse_json(FORGE).expect("descriptor")),
+            identity: Some(signed_in("s-1")),
+            last_synced_ms: Some(now_ms()),
+            ..Inner::default()
         };
-        let mut auth = RepoAuth::None;
+        let vm = state::vm(&facts(&inner));
+        assert_eq!(
+            (vm.state, vm.problem),
+            (state::AccountStateVm::Ready, false),
+            "{:?}",
+            vm.sentence
+        );
+    }
 
-        let outcome = with_forge_refresh(&platform, &http, &d, &mut auth, refused).await;
-        assert!(forge_refused(&outcome));
-        assert!(lock(&platform.deleted).is_empty());
+    /// Git drives cannot be added any more, so the account offers none: the
+    /// offers on the wire are model providers and Matrix accounts only.
+    #[test]
+    fn the_account_offers_no_drives() {
+        let inner = Inner {
+            descriptor: Some(descriptor::parse_json(FORGE).expect("descriptor")),
+            identity: Some(signed_in("s-1")),
+            ..Inner::default()
+        };
+        let offers = serde_json::to_value(state::vm(&facts(&inner)).offers).expect("json");
+        let mut keys: Vec<&str> = offers
+            .as_object()
+            .expect("an object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["matrix", "providers"]);
+    }
 
-        let outcome = with_forge_retry(&platform, &http, &d, &mut auth, refused).await;
-        assert!(forge_refused(&outcome));
-        assert_eq!(lock(&platform.deleted).len(), 1);
+    /// `restore` runs only on a catalog whose drive list is known. With git
+    /// drives gone there is no engine to ask, so the catalog must say "known,
+    /// and empty" — else no device restores its roles, providers or Matrix
+    /// accounts again.
+    #[test]
+    fn the_settings_catalog_knows_there_are_no_git_drives_so_restore_runs() {
+        let data_dir =
+            std::env::temp_dir().join(format!("keeper-account-ipc-catalog-{}", ulid::Ulid::new()));
+        std::fs::create_dir_all(&data_dir).expect("data_dir");
+        let platform = Keychain {
+            data_dir: data_dir.clone(),
+        };
+        let catalog =
+            account_settings::catalog(&platform, &data_dir, "acct").expect("the catalog reads");
+        assert!(catalog.drives_known, "restore would return early");
+        assert!(catalog.drives.is_empty());
+        std::fs::remove_dir_all(&data_dir).ok();
+    }
+
+    fn clone_of(user_sub: &str) -> PathBuf {
+        let clone =
+            std::env::temp_dir().join(format!("keeper-account-ipc-rename-{}", ulid::Ulid::new()));
+        std::fs::create_dir_all(clone.join(".git")).expect(".git");
+        std::fs::create_dir_all(clone.join("tgorka/devices")).expect("devices");
+        std::fs::write(
+            clone.join("tgorka/user.toml"),
+            format!("login = \"tgorka\"\nzitadel_id = \"{user_sub}\"\n"),
+        )
+        .expect("user.toml");
+        for rel in [
+            "tgorka/devices/work-mac.toml",
+            "tgorka/settings.work-mac.toml",
+            "tgorka/device.work-mac.toml",
+        ] {
+            std::fs::write(clone.join(rel), rel).expect("device file");
+        }
+        clone
+    }
+
+    /// A rename reaches no repository any more, but this device's own files
+    /// in the clone follow it: its settings and its one-time move read them
+    /// by the new name.
+    #[test]
+    fn a_rename_moves_this_devices_files_in_the_clone() {
+        let d = descriptor::parse_json(FORGE).expect("descriptor");
+        let clone = clone_of("sub-1");
+        rename_in_clone(&clone, &d, &signed_in("sub-1"), "work-mac", "studio").expect("renamed");
+        for (from, to) in [
+            ("tgorka/devices/work-mac.toml", "tgorka/devices/studio.toml"),
+            (
+                "tgorka/settings.work-mac.toml",
+                "tgorka/settings.studio.toml",
+            ),
+            ("tgorka/device.work-mac.toml", "tgorka/device.studio.toml"),
+        ] {
+            assert!(!clone.join(from).exists(), "{from} stayed");
+            assert_eq!(
+                std::fs::read_to_string(clone.join(to)).expect("moved"),
+                from,
+                "{to} carries {from}'s bytes"
+            );
+        }
+        std::fs::remove_dir_all(&clone).ok();
+    }
+
+    /// Someone else's directory is never rearranged.
+    #[test]
+    fn a_rename_refuses_a_directory_that_is_not_this_persons() {
+        let d = descriptor::parse_json(FORGE).expect("descriptor");
+        let clone = clone_of("someone-else");
+        assert!(rename_in_clone(&clone, &d, &signed_in("sub-1"), "work-mac", "studio").is_err());
+        assert!(clone.join("tgorka/settings.work-mac.toml").exists());
+        std::fs::remove_dir_all(&clone).ok();
     }
 }

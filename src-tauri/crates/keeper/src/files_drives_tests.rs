@@ -24,7 +24,6 @@ use keeper_files_api::rows::Lifecycle;
 use keeper_ports::transfer::ScopedFileTransfer;
 use keeper_ports::{Replica, StoreSlot};
 use keeper_replica::transfer::{announced_store, HttpGrants, StoreTransfer, TransferConfig};
-use keeper_sync::browse::EntrySyncStatus;
 use keeper_testkit::files::{FilesReplica, FilesServer};
 use keeper_testkit::store::StandIn;
 use tempfile::TempDir;
@@ -32,8 +31,8 @@ use tempfile::TempDir;
 use super::*;
 
 const SERVER_URL: &str = "http://stand-in";
-const DOMAIN: &str = "alpha";
-const DRIVE: &str = "tg";
+pub(crate) const DOMAIN: &str = "alpha";
+pub(crate) const DRIVE: &str = "tg";
 const SETTLE: u64 = 1_000;
 const T0: i64 = 1_800_000_000_000;
 
@@ -302,7 +301,7 @@ fn s1194_ac11_an_absent_attachment_is_fetched_before_the_export_carries_it() {
     assert!(!pic.exists());
     fetch_absolute(&dev.files, &dev.held, std::slice::from_ref(&pic)).expect("fetch");
     let out = TempDir::new().expect("out");
-    let done = keeper_sync::export::export_note(
+    let done = keeper_folder::export::export_note(
         &dev.path("10-notes"),
         "n.md",
         &["attachments/pic.png".to_owned()],
@@ -358,17 +357,17 @@ fn s1194_ac3_ac7_the_trees_marks_and_the_promote_clock_come_from_the_drive() {
             "60-sessions/active/s/README.md",
             false
         ),
-        EntrySyncStatus::Synced
+        DriveEntryStatus::Synced
     );
     fs::write(dev.path("60-sessions/active/s/new.md"), b"new\n").expect("new");
     assert_eq!(
         entry_status(&dev.files, &dev.held, "60-sessions/active/s/new.md", false),
-        EntrySyncStatus::Waiting { reason: None },
+        DriveEntryStatus::Waiting,
         "only here"
     );
     assert_eq!(
         entry_status(&dev.files, &dev.held, "60-sessions/active", true),
-        EntrySyncStatus::Synced
+        DriveEntryStatus::Synced
     );
 
     // The promote panel's clock: the manifest's revision time, not mtime.

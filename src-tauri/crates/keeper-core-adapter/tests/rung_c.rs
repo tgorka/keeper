@@ -26,8 +26,7 @@ use keeper_runtime::WireDispatcher;
 use keeper_runtime_api::{Door, ErrorCode, OpError, WriteMode};
 use serde_json::{json, Value};
 use support::{
-    compose_with_sync, days_ago, message, session, tree, world, DirSync, DirVaults, TestHost,
-    World, TGDRIVE, TODAY,
+    compose, days_ago, message, session, tree, world, DirVaults, TestHost, World, TGDRIVE, TODAY,
 };
 use tempfile::TempDir;
 
@@ -64,8 +63,7 @@ async fn setup() -> Fixture {
             ("other".to_owned(), other.clone()),
         ],
     });
-    let (_, dispatcher) =
-        compose_with_sync(&world, vaults, DirSync::new(vec![]), Arc::clone(&host));
+    let (_, dispatcher) = compose(&world, vaults, Arc::clone(&host));
     Fixture {
         world,
         host,

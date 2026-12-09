@@ -14,8 +14,6 @@
 //! - [`agents::AgentsModule`] and [`agents::HqModule`] (socket rung B): a
 //!   listed domain's agents and the person's grants, and where this device
 //!   stands with the agents server.
-//! - [`sync::SyncModule`] (socket rung D): the sync folders behind the
-//!   ticked vaults, over the [`sync::SyncFolders`] port the shell implements.
 
 pub mod agents;
 pub mod notes;
@@ -23,7 +21,6 @@ mod notes_read;
 mod notes_write;
 pub mod sessions;
 mod stream;
-pub mod sync;
 pub mod vault_fs;
 
 use keeper_runtime_api::{ErrorCode, OpError};

@@ -25,8 +25,6 @@ import type { DomainsVm } from "./gen/DomainsVm";
 import type { EgressEndpointVm } from "./gen/EgressEndpointVm";
 import type { ExportReceiptVm } from "./gen/ExportReceiptVm";
 import type { FailureStateVm } from "./gen/FailureStateVm";
-import type { FilesDeletePlanVm } from "./gen/FilesDeletePlanVm";
-import type { FilesDeleteReceiptVm } from "./gen/FilesDeleteReceiptVm";
 import type { FilesListingVm } from "./gen/FilesListingVm";
 import type { GitRetirementNoticeVm } from "./gen/GitRetirementNoticeVm";
 import type { IpcError } from "./gen/IpcError";
@@ -495,20 +493,13 @@ export type { ConnectionStatus } from "./gen/ConnectionStatus";
 export type { ConnectionStatusBatch } from "./gen/ConnectionStatusBatch";
 export type { ConsoleFolderVm } from "./gen/ConsoleFolderVm";
 export type { ConsoleModeVm } from "./gen/ConsoleModeVm";
-export type { CopyEntryVm } from "./gen/CopyEntryVm";
-export type { CopyJobState } from "./gen/CopyJobState";
-export type { CopyJobVm } from "./gen/CopyJobVm";
 export type { CouplingCaveatVm } from "./gen/CouplingCaveatVm";
-export type { CredentialChoicesVm } from "./gen/CredentialChoicesVm";
-export type { CredentialChoiceVm } from "./gen/CredentialChoiceVm";
-export type { DaemonPresence } from "./gen/DaemonPresence";
 export type { DefaultAgentChoiceVm } from "./gen/DefaultAgentChoiceVm";
 export type { DefaultAgentVm } from "./gen/DefaultAgentVm";
 export type { DemoBatch } from "./gen/DemoBatch";
 export type { DemoItem } from "./gen/DemoItem";
 export type { DestinationVm } from "./gen/DestinationVm";
 export type { DeviceClassVm } from "./gen/DeviceClassVm";
-export type { DeviceCodeVm } from "./gen/DeviceCodeVm";
 export type { DeviceNameSource } from "./gen/DeviceNameSource";
 export type { DeviceNameVm } from "./gen/DeviceNameVm";
 export type { DiscoveredBridgeVm } from "./gen/DiscoveredBridgeVm";
@@ -522,8 +513,6 @@ export type { DomainsState } from "./gen/DomainsState";
 export type { DomainsVm } from "./gen/DomainsVm";
 export type { DomainVm } from "./gen/DomainVm";
 export type { DraftMirrorBatch } from "./gen/DraftMirrorBatch";
-export type { DriveFolderVm } from "./gen/DriveFolderVm";
-export type { DriveOfferVm } from "./gen/DriveOfferVm";
 export type { EditVersionVm } from "./gen/EditVersionVm";
 export type { Effect } from "./gen/Effect";
 export type { Effort } from "./gen/Effort";
@@ -542,26 +531,12 @@ export type { FailureOperation } from "./gen/FailureOperation";
 export type { FailureStateVm } from "./gen/FailureStateVm";
 export type { FailureSurface } from "./gen/FailureSurface";
 export type { FileSizeVm } from "./gen/FileSizeVm";
-export type { FilesDeletePlanVm } from "./gen/FilesDeletePlanVm";
-export type { FilesDeleteReceiptVm } from "./gen/FilesDeleteReceiptVm";
-export type { FilesDeleteRefusalVm } from "./gen/FilesDeleteRefusalVm";
 export type { FilesEntrySyncVm } from "./gen/FilesEntrySyncVm";
 export type { FilesEntryVm } from "./gen/FilesEntryVm";
 export type { FilesFolderRoleVm } from "./gen/FilesFolderRoleVm";
 export type { FilesListingState } from "./gen/FilesListingState";
 export type { FilesListingVm } from "./gen/FilesListingVm";
-export type { FilesReleaseVm } from "./gen/FilesReleaseVm";
 export type { FilesSyncStatusVm } from "./gen/FilesSyncStatusVm";
-export type { ForgeAddItem } from "./gen/ForgeAddItem";
-export type { ForgeAddReq } from "./gen/ForgeAddReq";
-export type { ForgeAddResultVm } from "./gen/ForgeAddResultVm";
-export type { ForgeKindVm } from "./gen/ForgeKindVm";
-export type { ForgeNoticeVm } from "./gen/ForgeNoticeVm";
-export type { ForgeOwnerVm } from "./gen/ForgeOwnerVm";
-export type { ForgeReposVm } from "./gen/ForgeReposVm";
-export type { ForgeRepoVm } from "./gen/ForgeRepoVm";
-export type { ForgeSourceVm } from "./gen/ForgeSourceVm";
-export type { ForgeStateVm } from "./gen/ForgeStateVm";
 export type { GitRetirementNoticeVm } from "./gen/GitRetirementNoticeVm";
 export type { GrantMode } from "./gen/GrantMode";
 export type { GrantScope } from "./gen/GrantScope";
@@ -621,7 +596,6 @@ export type { NoteAttachSourceVm } from "./gen/NoteAttachSourceVm";
 export type { NoteAttachTargetVm } from "./gen/NoteAttachTargetVm";
 export type { NoteBodyBatch } from "./gen/NoteBodyBatch";
 export type { NoteBodyVm } from "./gen/NoteBodyVm";
-export type { NoteCadenceVm } from "./gen/NoteCadenceVm";
 export type { NoteChangeBatch } from "./gen/NoteChangeBatch";
 export type { NoteConflictChoiceReq } from "./gen/NoteConflictChoiceReq";
 export type { NoteConflictVm } from "./gen/NoteConflictVm";
@@ -673,7 +647,6 @@ export type { NoteTagTerm } from "./gen/NoteTagTerm";
 export type { NoteTagTreeVm } from "./gen/NoteTagTreeVm";
 export type { NoteTemplateVm } from "./gen/NoteTemplateVm";
 export type { NoteTextVm } from "./gen/NoteTextVm";
-export type { NoteVaultSettingsReq } from "./gen/NoteVaultSettingsReq";
 export type { NoteVaultVm } from "./gen/NoteVaultVm";
 export type { NoteWriteVm } from "./gen/NoteWriteVm";
 export type { NotificationPermission } from "./gen/NotificationPermission";
@@ -681,9 +654,6 @@ export type { NotifyTarget } from "./gen/NotifyTarget";
 export type { OldAgentRoomsVm } from "./gen/OldAgentRoomsVm";
 export type { OrgAccountVm } from "./gen/OrgAccountVm";
 export type { OutboxVm } from "./gen/OutboxVm";
-export type { PacedWorkKind } from "./gen/PacedWorkKind";
-export type { PacedWorkStanding } from "./gen/PacedWorkStanding";
-export type { PacedWorkVm } from "./gen/PacedWorkVm";
 export type { PaginationState } from "./gen/PaginationState";
 export type { PaginationStatusBatch } from "./gen/PaginationStatusBatch";
 export type { PaletteActionVm } from "./gen/PaletteActionVm";
@@ -737,8 +707,6 @@ export type { RecordingSourcesVm } from "./gen/RecordingSourcesVm";
 export type { RecordingStatusVm } from "./gen/RecordingStatusVm";
 export type { RecordingTargetVm } from "./gen/RecordingTargetVm";
 export type { RecordingUiState } from "./gen/RecordingUiState";
-export type { RecordingVolumeState } from "./gen/RecordingVolumeState";
-export type { RecordingVolumeVm } from "./gen/RecordingVolumeVm";
 export type { ReleaseCheckOutcome } from "./gen/ReleaseCheckOutcome";
 export type { ReleaseCheckVm } from "./gen/ReleaseCheckVm";
 export type { RemoteDraftVm } from "./gen/RemoteDraftVm";
@@ -798,39 +766,8 @@ export type { SlidesVm } from "./gen/SlidesVm";
 export type { SlideVm } from "./gen/SlideVm";
 export type { SpacesSnapshot } from "./gen/SpacesSnapshot";
 export type { SpaceVm } from "./gen/SpaceVm";
-export type { SyncActivityVm } from "./gen/SyncActivityVm";
-export type { SyncDeviceVm } from "./gen/SyncDeviceVm";
-export type { SyncFootprintVm } from "./gen/SyncFootprintVm";
-export type { SyncGitEngine } from "./gen/SyncGitEngine";
-export type { SyncGitState } from "./gen/SyncGitState";
-export type { SyncGitVm } from "./gen/SyncGitVm";
-export type { SyncListSettingsVm } from "./gen/SyncListSettingsVm";
-export type { SyncOutcomeVm } from "./gen/SyncOutcomeVm";
-export type { SyncParkedVm } from "./gen/SyncParkedVm";
-export type { SyncPendingVm } from "./gen/SyncPendingVm";
-export type { SyncProblemsVm } from "./gen/SyncProblemsVm";
-export type { SyncProfileReq } from "./gen/SyncProfileReq";
-export type { SyncProfileVm } from "./gen/SyncProfileVm";
-export type { SyncProgressVm } from "./gen/SyncProgressVm";
-export type { SyncResetVm } from "./gen/SyncResetVm";
-export type { SyncStatusVm } from "./gen/SyncStatusVm";
-export type { SyncUnspellableVm } from "./gen/SyncUnspellableVm";
-export type { SyncVerifyVm } from "./gen/SyncVerifyVm";
 export type { TagVocabularyEntryVm } from "./gen/TagVocabularyEntryVm";
 export type { TagVocabularyVm } from "./gen/TagVocabularyVm";
-export type { TaskBatchEntryVm } from "./gen/TaskBatchEntryVm";
-export type { TaskBatchIdReq } from "./gen/TaskBatchIdReq";
-export type { TaskBatchOutcomeKind } from "./gen/TaskBatchOutcomeKind";
-export type { TaskBatchReceiptVm } from "./gen/TaskBatchReceiptVm";
-export type { TaskHostKind } from "./gen/TaskHostKind";
-export type { TaskHostVm } from "./gen/TaskHostVm";
-export type { TaskListingVm } from "./gen/TaskListingVm";
-export type { TaskRunLogVm } from "./gen/TaskRunLogVm";
-export type { TaskRunVm } from "./gen/TaskRunVm";
-export type { TaskSaveReq } from "./gen/TaskSaveReq";
-export type { TaskSchedulePreviewVm } from "./gen/TaskSchedulePreviewVm";
-export type { TasksLedgerVm } from "./gen/TasksLedgerVm";
-export type { TaskVm } from "./gen/TaskVm";
 export type { TccPermission } from "./gen/TccPermission";
 export type { TemplateChangeVm } from "./gen/TemplateChangeVm";
 export type { TemplateUpdateAppliedVm } from "./gen/TemplateUpdateAppliedVm";
@@ -848,7 +785,6 @@ export type { ToolName } from "./gen/ToolName";
 export type { TypingBatch } from "./gen/TypingBatch";
 export type { TypistVm } from "./gen/TypistVm";
 export type { UnifiedPushVm } from "./gen/UnifiedPushVm";
-export type { UnknownTaskVm } from "./gen/UnknownTaskVm";
 export type { UnlistedVm } from "./gen/UnlistedVm";
 export type { UrlForm } from "./gen/UrlForm";
 export type { VaultCopyVm } from "./gen/VaultCopyVm";
@@ -912,22 +848,14 @@ import type { ChatInlinePreviewVm } from "./gen/ChatInlinePreviewVm";
 import type { ChoiceVm } from "./gen/ChoiceVm";
 import type { ConfigLayersVm } from "./gen/ConfigLayersVm";
 import type { ConnectionStatusBatch } from "./gen/ConnectionStatusBatch";
-import type { CopyJobVm } from "./gen/CopyJobVm";
 import type { CouplingCaveatVm } from "./gen/CouplingCaveatVm";
-import type { CredentialChoicesVm } from "./gen/CredentialChoicesVm";
-import type { DeviceCodeVm } from "./gen/DeviceCodeVm";
 import type { DeviceNameVm } from "./gen/DeviceNameVm";
 import type { DraftMirrorBatch } from "./gen/DraftMirrorBatch";
-import type { DriveFolderVm } from "./gen/DriveFolderVm";
 import type { EditVersionVm } from "./gen/EditVersionVm";
 import type { EmbeddingModelVm } from "./gen/EmbeddingModelVm";
 import type { EncryptionStatusBatch } from "./gen/EncryptionStatusBatch";
 import type { ExportProgressVm } from "./gen/ExportProgressVm";
 import type { ExportRequestVm } from "./gen/ExportRequestVm";
-import type { ForgeAddReq } from "./gen/ForgeAddReq";
-import type { ForgeAddResultVm } from "./gen/ForgeAddResultVm";
-import type { ForgeReposVm } from "./gen/ForgeReposVm";
-import type { ForgeSourceVm } from "./gen/ForgeSourceVm";
 import type { HeldRestoreVm } from "./gen/HeldRestoreVm";
 import type { HotkeyVm } from "./gen/HotkeyVm";
 import type { HqEnrolmentVm } from "./gen/HqEnrolmentVm";
@@ -980,12 +908,10 @@ import type { NoteSpaceVm } from "./gen/NoteSpaceVm";
 import type { NoteTagTreeVm } from "./gen/NoteTagTreeVm";
 import type { NoteTemplateVm } from "./gen/NoteTemplateVm";
 import type { NoteTextVm } from "./gen/NoteTextVm";
-import type { NoteVaultSettingsReq } from "./gen/NoteVaultSettingsReq";
 import type { NoteVaultVm } from "./gen/NoteVaultVm";
 import type { NoteWriteVm } from "./gen/NoteWriteVm";
 import type { OrgAccountVm } from "./gen/OrgAccountVm";
 import type { OutboxVm } from "./gen/OutboxVm";
-import type { PacedWorkVm } from "./gen/PacedWorkVm";
 import type { PaletteMode } from "./gen/PaletteMode";
 import type { PaletteResultsVm } from "./gen/PaletteResultsVm";
 import type { PanelIntentVm } from "./gen/PanelIntentVm";
@@ -1033,30 +959,7 @@ import type { SessionTreeVm } from "./gen/SessionTreeVm";
 import type { ShellRegistryVm } from "./gen/ShellRegistryVm";
 import type { ShownApprovalVm } from "./gen/ShownApprovalVm";
 import type { SpacesSnapshot } from "./gen/SpacesSnapshot";
-import type { SyncActivityVm } from "./gen/SyncActivityVm";
-import type { SyncDeviceVm } from "./gen/SyncDeviceVm";
-import type { SyncFootprintVm } from "./gen/SyncFootprintVm";
-import type { SyncGitVm } from "./gen/SyncGitVm";
-import type { SyncListSettingsVm } from "./gen/SyncListSettingsVm";
-import type { SyncOutcomeVm } from "./gen/SyncOutcomeVm";
-import type { SyncPendingVm } from "./gen/SyncPendingVm";
-import type { SyncProblemsVm } from "./gen/SyncProblemsVm";
-import type { SyncProfileReq } from "./gen/SyncProfileReq";
-import type { SyncProfileVm } from "./gen/SyncProfileVm";
-import type { SyncProgressVm } from "./gen/SyncProgressVm";
-import type { SyncResetVm } from "./gen/SyncResetVm";
-import type { SyncStatusVm } from "./gen/SyncStatusVm";
-import type { SyncVerifyVm } from "./gen/SyncVerifyVm";
 import type { TagVocabularyVm } from "./gen/TagVocabularyVm";
-import type { TaskBatchIdReq } from "./gen/TaskBatchIdReq";
-import type { TaskBatchReceiptVm } from "./gen/TaskBatchReceiptVm";
-import type { TaskListingVm } from "./gen/TaskListingVm";
-import type { TaskRunLogVm } from "./gen/TaskRunLogVm";
-import type { TaskRunVm } from "./gen/TaskRunVm";
-import type { TaskSaveReq } from "./gen/TaskSaveReq";
-import type { TaskSchedulePreviewVm } from "./gen/TaskSchedulePreviewVm";
-import type { TasksLedgerVm } from "./gen/TasksLedgerVm";
-import type { TaskVm } from "./gen/TaskVm";
 import type { TccPermission } from "./gen/TccPermission";
 import type { TemplateUpdateApplyReq } from "./gen/TemplateUpdateApplyReq";
 import type { TemplateUpdateOfferVm } from "./gen/TemplateUpdateOfferVm";
@@ -3395,29 +3298,6 @@ export async function recordingCaptureSourcesSet(
   return await invoke<RecordingCaptureSourcesVm>("recording_capture_sources_set", { sources });
 }
 
-/**
- * Read how many rows a folder card's lists show, folded and unfolded.
- *
- * Rust defaults (10 / 100) and clamps, and reads `unfolded` as never less than
- * `folded`, so the resolved VM is always coherent even over a hand-edited row.
- */
-export async function syncListSettingsGet(): Promise<SyncListSettingsVm> {
-  return await invoke<SyncListSettingsVm>("sync_list_settings_get");
-}
-
-/**
- * Persist the folder-card list sizes, resolving the EFFECTIVE (clamped) VM.
- *
- * Clamp, not reject — the same contract the recording settings use: a number out
- * of bounds is pulled into range and returned, so the field never sits showing a
- * value the database does not hold.
- */
-export async function syncListSettingsSet(
-  settings: SyncListSettingsVm,
-): Promise<SyncListSettingsVm> {
-  return await invoke<SyncListSettingsVm>("sync_list_settings_set", { settings });
-}
-
 /** Read the pending one-time git-sync retirement notice, if any. */
 export async function gitRetirementNotice(): Promise<GitRetirementNoticeVm | null> {
   return await invoke<GitRetirementNoticeVm | null>("git_retirement_notice");
@@ -4681,168 +4561,6 @@ export async function listenPushOpen(onTapped: () => void): Promise<() => void> 
 // ---------------------------------------------------------------------------
 
 /**
- * List every configured sync profile.
- *
- * Crosses IPC: profile configuration only -- never a credential, which lives in
- * the OS keychain and is referenced by an opaque key the frontend never sees.
- *
- * Rejects with: `unsupported` (no usable git), `internal`.
- */
-export async function syncProfiles(): Promise<SyncProfileVm[]> {
-  return await invoke<SyncProfileVm[]>("sync_profiles");
-}
-
-/**
- * Read a status snapshot for every profile -- what the sync pane renders and
- * what the tray line is composed from.
- *
- * Polled rather than streamed on purpose: the tray must render correctly when
- * no webview is subscribed at all.
- *
- * Rejects with: `unsupported`, `internal`.
- */
-export async function syncStatuses(): Promise<SyncStatusVm[]> {
-  return await invoke<SyncStatusVm[]>("sync_statuses");
-}
-
-/**
- * Create or update a profile, resolving the stored result.
- *
- * Omit `id` to create. The request is validated in Rust before it reaches the
- * engine, so an impossible profile (a relative path, a bidirectional review
- * lane) rejects here rather than half-applying.
- *
- * Rejects with: `unsupported`, `internal` (validation, naming the bad value).
- */
-export async function syncProfileSave(req: SyncProfileReq): Promise<SyncProfileVm> {
-  return await invoke<SyncProfileVm>("sync_profile_save", { req });
-}
-
-/**
- * Forget a profile.
- *
- * Configuration only: the folder and its git repository are left on disk
- * exactly as they are. Removing a profile never deletes content.
- *
- * Rejects with: `unsupported`, `internal`.
- */
-export async function syncProfileRemove(id: string): Promise<void> {
-  await invoke<void>("sync_profile_remove", { id });
-}
-
-/**
- * Pause or resume a profile, resolving its resulting status.
- *
- * A paused profile keeps its journal: resuming re-drives whatever was queued
- * rather than starting over.
- *
- * Rejects with: `unsupported`, `internal` (no such profile).
- */
-export async function syncProfileSetEnabled(id: string, enabled: boolean): Promise<SyncStatusVm> {
-  return await invoke<SyncStatusVm>("sync_profile_set_enabled", { id, enabled });
-}
-
-/**
- * Sync one profile now, ignoring its schedule.
- *
- * Named for the folder, not the app: `syncNow` is the Matrix sync kick and the
- * two must never be confused.
- *
- * Rejects with: `unsupported`, `serverUnreachable` (retriable),
- * `invalidCredentials`, `internal`.
- */
-export async function syncFolderNow(id: string): Promise<SyncOutcomeVm> {
-  return await invoke<SyncOutcomeVm>("sync_folder_now", { id });
-}
-
-/**
- * Reset a diverged phone folder onto the remote (AD-199): the remote's files
- * take every path, the phone's own revisions are kept beside them as conflict
- * copies and pushed, and its history stays under a local ref. Offered only
- * where `SyncStatusVm.resettable` says so; a desktop refuses.
- *
- * Rejects with: `unsupported`, `serverUnreachable` (retriable),
- * `invalidCredentials`, `internal`.
- */
-export async function syncFolderReset(id: string): Promise<SyncResetVm> {
-  return await invoke<SyncResetVm>("sync_folder_reset", { id });
-}
-
-/**
- * Re-read a profile's tracked files and report what the pass found.
- *
- * NOT a digest comparison — keeper records no per-file hash. Each file is read
- * and fails only if it changed under the read, and each large file's object
- * must be present at its recorded size **except** where the folder's own
- * virtual-file policy authorizes that content to stay away, which the pass
- * counts rather than reports (Story 56.6).
- *
- * Resolves `checked` (how many files the pass read), `virtualPaths` (how many
- * were excused on purpose) and `problems`, each still `"<path>: <reason>"`. An
- * empty `problems` means everything checked out; the two counts are what stop a
- * clean pass and a pass that never ran from rendering identically.
- *
- * Rejects with: `unsupported`, `internal`.
- */
-export async function syncVerify(id: string): Promise<SyncVerifyVm> {
-  return await invoke<SyncVerifyVm>("sync_verify", { id });
-}
-
-/**
- * Forget what a profile remembers about its own tree, so the next walk sees it
- * fresh.
- *
- * The counterpart to {@link syncVerify}, and a different question: verify asks
- * "is what I have intact", this asks "is what I *think* I have still what is
- * there". A file copied in with its modification time preserved matches the
- * remembered row exactly, so no amount of re-scanning finds it — clearing the
- * memory is what changes the answer.
- */
-export async function syncRescan(id: string): Promise<void> {
-  await invoke<void>("sync_rescan", { id });
-}
-
-/**
- * What one synced folder costs on this disk, decomposed (Story 55.9).
- *
- * **There is no server total in the answer**, and the absence is deliberate: no
- * generic git request asks a remote how large it is, and a figure that appeared
- * only for hosts with their own API would be worse than none. What comes back
- * is the half that explains the gap a person actually notices — the bytes held
- * here that the remote already has, and the scratch an interrupted run left.
- *
- * Walks a tree that may live on a slow external volume, so it is asked for when
- * a card is on screen rather than folded into the status poll.
- *
- * Rejects with: `syncUnavailable`, `internal` — including for a folder whose
- * volume is not mounted, which cannot be measured and whose absence the card's
- * status line already reports.
- */
-export async function syncFootprint(id: string): Promise<SyncFootprintVm> {
-  return await invoke<SyncFootprintVm>("sync_footprint", { id });
-}
-
-/**
- * Open a synced folder in the OS file manager (Finder on macOS).
- *
- * Takes the profile id, never a path: Rust reads the folder off the stored
- * profile, so this cannot be used to open an arbitrary location on disk the way
- * {@link revealPath} can. That one stays for a path the frontend already
- * legitimately holds -- an export it just produced -- and sync does not widen
- * it.
- *
- * Gate the affordance on `capabilities.revealInFileManager`: a platform with no
- * user-visible file manager rejects rather than doing nothing.
- *
- * Rejects with: `internal` (no such profile, the folder is gone or its volume
- * is not attached, the file manager refused). The message names the folder and
- * the next step, so it is worth showing verbatim.
- */
-export async function syncOpenPath(id: string): Promise<void> {
-  await invoke<void>("sync_open_path", { id });
-}
-
-/**
  * List one directory of one synced folder, for the Files tab (FR-153, AD-65,
  * AD-74, AD-75, Story 43.8).
  *
@@ -5032,108 +4750,6 @@ export async function syncReadText(id: string, subpath: string): Promise<TextFil
 }
 
 /**
- * Ask for one virtual path's content (FR-338, Story 56.3).
- *
- * Takes the profile id and the profile-relative `subpath` this surface was
- * handed by {@link syncBrowse}, never a path and never one composed here
- * (AD-65) — Rust re-resolves it through the same containment rule the listing
- * uses. It is NOT given `FilesEntryVm.absolutePath`.
- *
- * **Two things can happen and both resolve.** If this machine already holds
- * the object, the file on disk becomes the real bytes before this resolves. If
- * it does not, a transfer is queued and this resolves as soon as it is queued —
- * the sync daemon delivers it, so watch `sync_subscribe_progress` for
- * `downloadingLfs` with the path in `current`, and re-read the listing to see
- * the row turn from virtual to materialized. Nothing is returned, because every
- * fact a row needs already has a surface.
- *
- * **A file the user has edited is refused, never overwritten.** So is a path
- * that is not a tracked large file, one outside the folder's subpaths, one that
- * has been deleted, and any path in a folder with large-file support turned
- * off. Each rejection's message is Rust's own sentence, written to be shown
- * verbatim.
- *
- * **A duration is optional, and it is milliseconds** (FR-341, Story 56.17).
- * A positive value REPLACES the folder's own `releaseTtlMs` window for this one
- * path, in BOTH directions: shorter and the content goes sooner than the folder
- * would have let it, longer and it stays after the folder would have let it go.
- * It is not a `min`, not a `max` and not added to the folder's interval.
- *
- * **Omitted and `0` are not quite the same, and the difference is one row.**
- * Omitted means *this caller has no opinion about retention*: nothing is
- * written and any deadline this path already carries is left standing, which is
- * what this verb has meant since Story 56.3 and what every existing caller
- * keeps. `0` means *indefinitely*, explicitly, and withdraws such a deadline.
- * Both leave the path on the folder's own window, so on a path nobody has named
- * a time for they are indistinguishable; they differ on a path asked for "for
- * two hours" whose bytes have not landed yet.
- *
- * **What it cannot buy.** A pin still outranks it — a pinned path is released on
- * no clock at all, whatever duration was named. And content this clone authored
- * that nothing has confirmed the server holds is never released at any age
- * (FR-341), so naming a short duration is not a way to make keeper throw away
- * the only copy of something. Both refusals are decided in Rust, above the
- * deadline, exactly as they were before this argument existed.
- *
- * Rejects with: `syncUnavailable` (the folder is already syncing — the run in
- * progress will finish first), `unsupported`, `internal`.
- */
-export async function syncMaterializeEntry(
-  id: string,
-  subpath: string,
-  keepForMs?: number,
-): Promise<void> {
-  await invoke<void>("sync_materialize_entry", { id, subpath, keepForMs });
-}
-
-/**
- * Let one materialized path go back to being its pointer (FR-343, FR-332,
- * Story 56.9).
- *
- * Addressed exactly like {@link syncMaterializeEntry}: the profile id and the
- * profile-relative `subpath` the listing handed over, never a path composed
- * here (AD-65).
- *
- * **This deletes content from this machine, and refuses five times before it
- * does.** A path whose bytes are not what the folder committed, a path some
- * process may be reading, a path nothing has confirmed the server holds, a
- * pinned path — each is refused by name, and each rejection's message is Rust's
- * own sentence, written to be shown verbatim. On a host that cannot answer "is
- * this file open" without racing, the refusal is that it cannot tell, which is
- * the safe answer rather than a bug.
- *
- * **A path that is already a pointer RESOLVES.** There was nothing to release,
- * which is not a failure; re-read the listing either way.
- *
- * Rejects with: `syncUnavailable` (the folder is already syncing — the run in
- * progress will finish first), `unsupported`, `internal`.
- */
-export async function syncReleaseEntry(id: string, subpath: string): Promise<void> {
-  await invoke<void>("sync_release_entry", { id, subpath });
-}
-
-/**
- * Hold one path's content against release, or stop holding it (FR-334, Story
- * 56.9).
- *
- * A standing instruction about a path, not an operation on bytes: it writes
- * nothing into the folder, it is idempotent, and the path does not have to hold
- * content yet. What it changes is that the release sweep and
- * {@link syncReleaseEntry} will both refuse this path until the pin is lifted —
- * so a pinned row shows no countdown at all.
- *
- * `pinned` is an argument rather than a toggle, so two presses in a row cannot
- * leave the folder in a state neither side expected.
- *
- * Rejects with: `unsupported`, `internal` (no such folder, a drive that is out,
- * a subpath that escapes the folder, a path that is not a tracked large file,
- * a path outside the folder's subpaths).
- */
-export async function syncPinEntry(id: string, subpath: string, pinned: boolean): Promise<void> {
-  await invoke<void>("sync_pin_entry", { id, subpath, pinned });
-}
-
-/**
  * Write an HTML file's rendered page beside it as a PDF (Story 56, macOS).
  *
  * Same stem, same folder: `deck-v8.html` produces `deck-v8.pdf`, and pressing
@@ -5301,173 +4917,6 @@ export async function syncWriteFrontmatter(
 }
 
 /**
- * Word what deleting this selection would do, before it is done (FR-175,
- * UX-DR66, Story 45.3).
- *
- * Every sentence in the returned plan is composed in Rust and rendered
- * verbatim: `question` names the one file or counts the many, `consequence`
- * says whether they sync, `recovery` says where the bytes go, and `refusals`
- * names anything in the selection keeper will not delete. A confirmation
- * assembled in TypeScript from a count and a glyph would be a second reading of
- * the engine's answer, in the one place a wrong reading costs a file.
- *
- * A separate call from {@link syncDeleteEntries} on purpose: the plan is built
- * by the same code the delete runs, so the dialog cannot promise something the
- * command then refuses.
- *
- * Rejects with: `unsupported`, `internal` (no such profile, no vault).
- */
-export async function syncDeletePlan(id: string, subpaths: string[]): Promise<FilesDeletePlanVm> {
-  return await invoke<FilesDeletePlanVm>("sync_delete_plan", { id, subpaths });
-}
-
-/**
- * Move a selection of files into the vault's trash (FR-175, AD-89, NFR-30,
- * Story 45.3).
- *
- * Never an `unlink`: each file is renamed into `<vault>/.keeper/trash/<ulid>/`,
- * which is a tier-0 sync exclusion, so git sees a deletion and the commit that
- * removes the file is preceded by one that still holds it. The reconciler is
- * told and the commit cadence runs, so the removal is announced rather than
- * discovered on the next scan.
- *
- * **The receipt reports a split rather than failing the batch.** A file can
- * vanish between the confirmation and the command; failing the whole call would
- * leave the other four deleted and an error on screen saying nothing happened.
- *
- * Rejects with: `unsupported`, `internal` (no such profile, no vault).
- */
-export async function syncDeleteEntries(
-  id: string,
-  subpaths: string[],
-): Promise<FilesDeleteReceiptVm> {
-  return await invoke<FilesDeleteReceiptVm>("sync_delete_entries", { id, subpaths });
-}
-
-/**
- * Create an empty text file inside a synced folder's notes vault (FR-176,
- * AD-89, AD-65, Story 45.3).
- *
- * `subpath` is the directory -- a profile-relative path the listing produced --
- * and `name` is its own argument. Rust joins them; nothing here composes a path
- * (AD-65).
- *
- * A name that collides is refused rather than overwriting, case-insensitively,
- * because the filesystem keeper ships to is. Returns the new file's
- * profile-relative path, so the caller can re-read the folder and put the
- * cursor on the row it just made.
- *
- * Ask the LISTING's `write.writable` before offering this: that is the
- * directory's own answer, and it is a different question from any entry's.
- *
- * Rejects with: `unsupported`, `internal` (no such profile, no vault, a
- * directory outside the vault, a name that is not a name, a name already
- * taken). The message is written to be shown verbatim.
- */
-export async function syncCreateEntry(id: string, subpath: string, name: string): Promise<string> {
-  return await invoke<string>("sync_create_entry", { id, subpath, name });
-}
-
-/**
- * Read the newest recorded activity for a profile -- what sync has actually
- * done to which files, newest first.
- *
- * Crosses IPC: a repo-relative path, a kind and a timestamp per row, and
- * nothing else -- never file contents. The engine keeps only the newest rows
- * per profile, so this is recent history rather than an audit log; `limit`
- * narrows it further and defaults to whatever the engine considers a page.
- *
- * Rejects with: `unsupported`, `internal` (no such profile).
- */
-export async function syncActivity(id: string, limit?: number): Promise<SyncActivityVm[]> {
-  return await invoke<SyncActivityVm[]>("sync_activity", { id, limit });
-}
-
-/**
- * Read what a profile has seen but not yet carried.
- *
- * Computed at query time from the worktree and the quiescence gate rather than
- * stored, so it cannot disagree with what the next tick will do. A `settling`
- * row carries `sinceMs` (when the quiet window began) -- render it as how long
- * keeper has been waiting, never as a countdown: every new write restarts the
- * window, so a finish time would be a guess.
- *
- * Rejects with: `unsupported`, `internal` (no such profile). A rejection is
- * not an empty list -- an unknown profile rejects rather than reporting calm.
- */
-export async function syncPending(id: string): Promise<SyncPendingVm[]> {
-  return await invoke<SyncPendingVm[]>("sync_pending", { id });
-}
-
-/**
- * Read everything currently wrong with a profile: the live warning/error, the
- * journal units that failed permanently, and the conflict copies still on disk.
- *
- * A list rather than one string, so a single success cannot clear seven
- * distinct conditions. Conflict entries leave on their own once the user
- * deletes the copy they no longer need.
- *
- * Rejects with: `unsupported`, `internal` (no such profile).
- */
-export async function syncProblems(id: string): Promise<SyncProblemsVm> {
-  return await invoke<SyncProblemsVm>("sync_problems", { id });
-}
-
-/**
- * Return one parked journal unit to the pending queue.
- *
- * `unitId` is the `id` of a {@link SyncParkedVm} read from
- * {@link syncProblems}: parking is per unit of work, so retrying one failed
- * push never re-drives the rest.
- *
- * Rejects with: `unsupported`, `internal` (no such profile or unit).
- */
-export async function syncRetryParked(id: string, unitId: number): Promise<void> {
-  await invoke<void>("sync_retry_parked", { id, unitId });
-}
-
-/**
- * Return every stopped unit of one folder to the queue — "Retry all stopped"
- * (Story 102.2). One call: the engine folds identical work (a thousand stopped
- * downloads of one object become one) instead of the webview requeueing each.
- *
- * Resolves with how many stopped rows left the list.
- *
- * Rejects with: `unsupported`, `internal` (no such profile).
- */
-export async function syncRetryAllParked(id: string): Promise<number> {
-  return await invoke<number>("sync_retry_all_parked", { id });
-}
-
-/**
- * Which `git` folder sync resolved, or why there isn't one (Story 34.14).
- *
- * Answers on exactly the machines where the engine will not open, which is the
- * point: it resolves without opening one. `state` is `ok` precisely when
- * `CapabilitiesVm.sync` is true, so this is also the explanation for a missing
- * Sync section rather than a second opinion about it.
- *
- * Never rejects for want of a git -- an absent one is a `state`, not an error.
- */
-export async function syncGitStatus(): Promise<SyncGitVm> {
-  return await invoke<SyncGitVm>("sync_git_status");
-}
-
-/**
- * Name the `git` binary folder sync should use, and get the new report back.
- *
- * An empty string clears the setting and returns to searching `PATH`. The
- * returned {@link SyncGitVm} reflects the path that is now in force, including
- * when it was rejected -- a field that cleared itself on a bad value would be a
- * silent fallback to automatic, which is the defect this exists to end.
- *
- * Rejects with: `unsupported` (no folder sync in this build), `internal`.
- */
-export async function syncGitPathSet(path: string): Promise<SyncGitVm> {
-  return await invoke<SyncGitVm>("sync_git_path_set", { path });
-}
-
-/**
  * Which settings a file decides, and everything wrong with the settings files
  * (Story 46.7, AD-98).
  *
@@ -5488,153 +4937,6 @@ export async function syncGitPathSet(path: string): Promise<SyncGitVm> {
  */
 export async function configLayers(): Promise<ConfigLayersVm> {
   return await invoke<ConfigLayersVm>("config_layers");
-}
-
-/**
- * Store an access token for a profile in the OS keychain.
- *
- * The token goes straight to the keychain under a key derived from the profile
- * id -- never into the config file, never into `sync.db`. It can be read back
- * through {@link syncGetCredential}, which the edit form calls as it opens.
- *
- * Rejects with: `unsupported`, `internal` (no such profile, keychain refusal).
- */
-export async function syncSetCredential(id: string, token: string): Promise<void> {
-  await invoke<void>("sync_set_credential", { id, token });
-}
-
-/**
- * Read a profile's stored access token out of the OS keychain.
- *
- * Resolves `null` when the profile has no stored token, which is an ordinary
- * state rather than a failure -- a public remote needs none. The edit form
- * calls this as it opens, so the field arrives holding the stored token
- * (Story 34.12, overriding AD-34-7). {@link SyncProfileVm} still carries no
- * token: a profile list is read for every folder at once and on a poll, and a
- * secret has no business in it.
- *
- * Rejects with: `unsupported`, `internal` (no such profile, keychain refusal).
- */
-export async function syncGetCredential(id: string): Promise<string | null> {
-  return await invoke<string | null>("sync_get_credential", { id });
-}
-
-/**
- * Forget a profile's stored access token. Clearing a profile that has none is
- * a no-op, so this is safe to offer whether or not one was ever set.
- *
- * Rejects with: `unsupported`, `internal`.
- */
-export async function syncClearCredential(id: string): Promise<void> {
-  await invoke<void>("sync_clear_credential", { id });
-}
-
-/**
- * Read this device's identity -- the name that rides every commit keeper makes.
- *
- * Minted once from the machine's hostname the first time sync opens and the
- * user's from then on, so it is read from the engine rather than re-derived
- * here: a renamed device must not answer with its hostname again.
- *
- * Rejects with: `unsupported` (no usable git), `internal`.
- */
-export async function syncDevice(): Promise<SyncDeviceVm> {
-  return await invoke<SyncDeviceVm>("sync_device");
-}
-
-/**
- * Stream sync progress, resolving the subscription id.
- *
- * Complements {@link syncStatuses} rather than replacing it: this gives a
- * subscribed window sub-second detail, while the polled snapshot is what lets
- * the tray render correctly with no webview subscribed at all.
- *
- * The subscription cleans itself up when the channel closes, so a reload cannot
- * accumulate dead sinks -- but call {@link syncUnsubscribeProgress} on unmount
- * anyway so the engine stops composing events nobody reads.
- *
- * Rejects with: `unsupported`, `internal`.
- */
-export async function syncSubscribeProgress(
-  onProgress: (event: SyncProgressVm) => void,
-): Promise<number> {
-  const channel = new Channel<SyncProgressVm>();
-  // Armed before invoking: the ordering is load-bearing, exactly as in
-  // `subscribe()` above -- an event emitted between invoke and assignment
-  // would otherwise be dropped.
-  channel.onmessage = onProgress;
-  return await invoke<number>("sync_subscribe_progress", { channel });
-}
-
-/**
- * Stop a progress subscription. Unsubscribing an unknown id is a no-op, so a
- * double-unsubscribe from a racing unmount is safe.
- */
-export async function syncUnsubscribeProgress(id: number): Promise<void> {
-  await invoke<void>("sync_unsubscribe_progress", { id });
-}
-
-// ---------------------------------------------------------------------------
-// One-time verified copy (Epic 33, AD-C1..AD-C6)
-//
-// A copy is a job, never a relationship: it is keyed by an opaque id, lives in
-// app memory for the length of the run, and finishing it changes nothing about
-// either folder. Nothing here is written into `profiles` and nothing here joins
-// the sync journal.
-// ---------------------------------------------------------------------------
-
-/**
- * Start copying `source` into `destination`, resolving the job id to poll.
- *
- * `source` may be a file or a directory; `destination` is always a directory
- * the copy lands inside. Resolves as soon as the job is registered — the work
- * itself runs on a blocking thread, because every byte is hashed twice.
- *
- * Rejects with the {@link IpcError} envelope before any job exists when
- * `source` does not exist, or when `destination` sits inside `source` (which
- * would copy the tree into itself); the message names which one it was.
- *
- * `replaceExisting` defaults to `false` in Rust: an existing destination file
- * with identical content is reported `identical`, a differing one is reported
- * `collision` and left untouched. With it set, the old bytes are replaced only
- * after the new ones have passed verification.
- */
-export async function copyStart(
-  source: string,
-  destination: string,
-  replaceExisting?: boolean,
-): Promise<string> {
-  return await invoke<string>("copy_start", {
-    source,
-    destination,
-    replaceExisting,
-  });
-}
-
-/**
- * Read one job's snapshot -- what the copy card polls and renders from.
- *
- * `entries` is empty until the job reaches a terminal state, so a partial
- * report can never be rendered as a finished one, and `error` is the job
- * failing to run at all: one unreadable file is an entry with outcome
- * `failed`, not a failed job.
- *
- * Rejects with the {@link IpcError} envelope for an id nobody minted -- a
- * caller polling an unknown job is a bug worth seeing, not a job that quietly
- * never finishes.
- */
-export async function copyStatus(id: string): Promise<CopyJobVm> {
-  return await invoke<CopyJobVm>("copy_status", { id });
-}
-
-/**
- * Ask a job to stop. Idempotent, and safe at any moment: the engine checks the
- * flag between files and between chunks, leaves no temp file behind, and
- * settles the job `cancelled` with the report of everything that had already
- * finished.
- */
-export async function copyCancel(id: string): Promise<void> {
-  await invoke<void>("copy_cancel", { id });
 }
 
 // ---------------------------------------------------------------------------
@@ -5682,41 +4984,6 @@ async function subscribeWithStringId<TBatch>(
  */
 export async function notesVaults(): Promise<NoteVaultVm[]> {
   return await invoke<NoteVaultVm[]>("notes_vaults");
-}
-
-/**
- * Flag a synced folder as a notes vault, or unflag it (FR-94).
- *
- * `config` absent unflags; unflagging removes no files and moves nothing —
- * keeper only forgets that the folder held a vault.
- *
- * Rejects with: `invalidInput` (a subfolder that is empty, absolute, escapes
- * with `..`, or is `.obsidian`), `unsupported`, `internal`.
- */
-export async function notesVaultFlag(
-  profileId: string,
-  config: NoteVaultSettingsReq | null,
-): Promise<NoteVaultVm> {
-  return await invoke<NoteVaultVm>("notes_vault_flag", { profileId, config });
-}
-
-/**
- * Save one vault's knobs — subfolder, journal template, default template,
- * quick-capture template, quick-capture tag and sync cadence (FR-120, FR-193).
- * Cadence values below the engine's floors are clamped in Rust and the capture
- * tag is folded to its canonical form there, so the returned VM is what is
- * actually in force rather than what was sent.
- *
- * An absent field means "not expressed" and leaves the stored value alone; an
- * empty string clears one.
- *
- * Rejects with: `invalidInput`, `unsupported`, `internal`.
- */
-export async function notesVaultSettingsSave(
-  vaultId: string,
-  settings: NoteVaultSettingsReq,
-): Promise<NoteVaultVm> {
-  return await invoke<NoteVaultVm>("notes_vault_settings_save", { vaultId, settings });
 }
 
 /**
@@ -8290,223 +7557,6 @@ export async function sessionsUnarchive(rootId: string, sessionId: string): Prom
 }
 
 // ---------------------------------------------------------------------------
-// Tasks (Story 57.5/57.6, FR-351, FR-352, AD-137)
-// ---------------------------------------------------------------------------
-
-/**
- * Every stored task, with the host that will actually run each one.
- *
- * `host.sentence` is composed in Rust and rendered verbatim: which host runs a
- * task is decided by `keeper_core::tasks::task_host` over facts the app can
- * establish, never by a platform sniff in the browser — which would be a guess,
- * and which `src/test/no-user-agent-gating.test.ts` forbids by name. AD-137's
- * whole point is that every host claim on screen is true.
- *
- * `host.reason` is non-null only for an **unhosted** task, so a
- * non-null reason is the alarm.
- *
- * `unknown` carries the rows this build cannot read (NFR-43). They are listed
- * rather than dropped, so a task a newer keeper wrote is visible instead of
- * silently absent from a list the user believes is complete.
- *
- * Rejects with: `unsupported` (no usable git), `internal`.
- */
-export async function syncTasks(): Promise<TaskListingVm> {
-  return await invoke<TaskListingVm>("sync_tasks");
-}
-
-/**
- * Put away the Tasks list's notice about the stored tasks keeper removed when
- * it stopped running prompts on a schedule (Story 108.3a, UX-DR-E108-3).
- *
- * Rejects with: `internal`.
- */
-export async function syncTasksRetiredDismiss(): Promise<void> {
-  await invoke<void>("sync_tasks_retired_dismiss");
-}
-
-/**
- * One task's run history, newest first. `limit` is clamped in Rust; omitting it
- * asks for the default page.
- *
- * Rejects with: `unsupported`, `internal`.
- */
-export async function syncTaskHistory(id: string, limit?: number): Promise<TaskRunVm[]> {
-  return await invoke<TaskRunVm[]>("sync_task_history", { id, limit });
-}
-
-/** Read a bounded, whole-line chunk backwards from a run log's tail. */
-export async function syncTaskRunLog(
-  runId: number,
-  cursor: number | null,
-  maxBytes: number,
-): Promise<TaskRunLogVm> {
-  return await invoke<TaskRunLogVm>("sync_task_run_log", { runId, cursor, maxBytes });
-}
-
-export async function syncTasksLedger(): Promise<TasksLedgerVm> {
-  return await invoke<TasksLedgerVm>("sync_tasks_ledger");
-}
-
-export async function syncTasksLedgerSet(
-  profileId: string | null,
-  subfolder?: string | null,
-): Promise<TasksLedgerVm> {
-  return await invoke<TasksLedgerVm>("sync_tasks_ledger_set", { profileId, subfolder });
-}
-
-export async function syncFolderTasksFlag(
-  profileId: string,
-  subfolder: string | null,
-): Promise<TasksLedgerVm> {
-  return await invoke<TasksLedgerVm>("sync_folder_tasks_flag", { profileId, subfolder });
-}
-
-/**
- * Run one task now, resolving the run it recorded.
- *
- * **The refusals are the half worth handling.** A task that is off, a task that
- * does not exist and a task whose lease is held by the other host on this
- * machine all reject — they never resolve with a sad outcome — so a caller that
- * only reads the resolution would show a run that did not happen. The rejection
- * carries the engine's own sentence, which is what the row quotes.
- *
- * Rejects with: `unsupported`, `busy` (a live lease elsewhere), `internal` (off,
- * disabled, or no such task).
- */
-export async function syncTaskRunNow(id: string): Promise<TaskRunVm> {
-  return await invoke<TaskRunVm>("sync_task_run_now", { id });
-}
-
-/**
- * Create or replace a task, resolving the row as the next read reports it.
- *
- * The answer is re-read rather than echoed: the store owns `nextDueMs` and both
- * lease columns and clears the window whenever the schedule, the mode or the
- * enabled flag moves, so the request's own values would show a "next due" that
- * was just discarded. A blank `id` mints one.
- *
- * A schedule that does not parse is **refused, never coerced** (FR-347), and the
- * rejection quotes the expression.
- *
- * Rejects with: `unsupported`, `internal` (an unreadable kind or mode, a
- * schedule that does not parse, `scheduled` with no schedule).
- */
-export async function syncTaskSave(req: TaskSaveReq): Promise<TaskVm> {
-  return await invoke<TaskVm>("sync_task_save", { req });
-}
-
-/**
- * Forget a task and everything it recorded. Deletes a record, never content.
- *
- * Rejects with: `unsupported`, `internal`.
- */
-export async function syncTaskForget(id: string): Promise<void> {
-  await invoke<void>("sync_task_forget", { id });
-}
-
-/**
- * Take several tasks in or out of service in one call, resolving the per-id
- * receipt (Story 59.4).
- *
- * **The receipt is the half worth handling.** A rejection means the task record
- * would not read at all; one id refusing — its baseline moved, its row is one
- * this build cannot decode, its spelling is one keeper could never have stored —
- * arrives as a `refused` entry with keeper's own sentence, beside the entries
- * that were written. N ids in, N entries out, in request order.
- *
- * Each id carries the `updatedMs` the caller was looking at, so a row another
- * writer moved since the render is refused rather than overwritten. Pass `null`
- * per id to skip that check.
- *
- * Rejects with: `unsupported`, `internal` (the task record could not be read).
- */
-export async function syncTasksSetEnabled(
-  ids: TaskBatchIdReq[],
-  enabled: boolean,
-): Promise<TaskBatchReceiptVm> {
-  return await invoke<TaskBatchReceiptVm>("sync_tasks_set_enabled", { ids, enabled });
-}
-
-/**
- * Forget several tasks in one call, resolving the per-id receipt (Story 59.4).
- *
- * Deletes records, never content. An id no longer stored answers `missing`
- * rather than refusing — a row another host forgot first is usually benign — and
- * a row this build cannot read is `refused` rather than deleted (AD-48).
- *
- * Rejects with: `unsupported`, `internal` (the task record could not be read).
- */
-export async function syncTasksForget(ids: string[]): Promise<TaskBatchReceiptVm> {
-  return await invoke<TaskBatchReceiptVm>("sync_tasks_forget", { ids });
-}
-
-/**
- * Everything else this host paces: the per-folder scan, the hourly scratch
- * sweep and each vault's notes cadence (Story 58.7).
- *
- * **Read-only, and not tasks.** These rows are projected from the folder list at
- * read time — nothing stores them, nothing schedules them, and there is no verb
- * to run, edit or forget one. Reading this registers no clock either (AD-142):
- * it is one query a person asked for, not a poll.
- *
- * **No `nextRunMs`, no `lastRun`, and that is structural** (AD-141). The engine
- * holds the next scan and sweep instants in memory only, so a restart discards
- * them; and a scan is triggered by a settled file or a closed write as well as
- * by its interval, so even a live instant would be an upper bound. A key that
- * could carry such a claim is one a future edit would fill in, so the type has
- * none.
- *
- * `cadence` is non-null **only** for `standing === "paced"` — the invariant is
- * enforced in `keeper_core::tasks::paced_work`, so *"paused, about every 15
- * seconds"* cannot arrive here. `sentence` is composed in Rust and rendered
- * verbatim, `TaskVm.host.sentence`'s rule: each one carries a fact the browser
- * cannot re-derive — that a saved file brings the next look forward, that a
- * governed folder's backstop has stood down, that only the running app paces a
- * vault.
- *
- * Rejects with: `unsupported`, `internal`.
- */
-export async function syncPacedWork(): Promise<PacedWorkVm[]> {
-  return await invoke<PacedWorkVm[]>("sync_paced_work");
-}
-
-/**
- * What one written schedule would actually do, computed in Rust (Story 59.7).
- *
- * **There is no second parser in the browser, and there must never be one.** The
- * dialect is exact and small — five-field cron, `@hourly`/`@daily`/`@weekly`,
- * `every <n><unit>` with `s`/`m`/`h`/`d`, a sixty-second floor and a one-year
- * ceiling — and it is implemented once, in `keeper_sync::tasks`. A JavaScript
- * cron library beside it would be a second opinion about the same string, and
- * the one that disagrees is always the one the person is looking at. This
- * follows `recordingPathPreview`'s precedent on its own stated rule: both the
- * clock and the renderer belong to Rust.
- *
- * **A refusal arrives as data and never as a rejection**, because this is called
- * as somebody types and a half-written expression is the ordinary case rather
- * than a fault. `refusal` is `TaskSchedule::parse`'s own sentence, verbatim and
- * quoting the text that was typed rather than a tidied copy — the same sentence
- * a save would refuse with, so the two surfaces cannot word one rule twice.
- * `instants` is empty exactly when `refusal` is set.
- *
- * `instants` are epoch ms, soonest first, each chained from the one before — so
- * they are the real cadence rather than one answer repeated — and there may be
- * fewer than asked for, never more.
- *
- * **`expression` is echoed back, and the caller must check it.** Replies can
- * land out of order, so a slow answer for a half-typed string can arrive after
- * a fast answer for the finished one; rendering it would show a refusal for text
- * the field no longer holds. Compare this against the current value before
- * drawing anything.
- *
- * Rejects with: nothing a refusal covers. `unsupported` only.
- */
-export async function syncTaskSchedulePreview(expression: string): Promise<TaskSchedulePreviewVm> {
-  return await invoke<TaskSchedulePreviewVm>("sync_task_schedule_preview", { expression });
-}
-
-// ---------------------------------------------------------------------------
 // Model providers (Story 61.1; Story 108.3a) — the endpoints notes search asks
 // for embeddings. Registered in the SHARED half of the `invoke_handler`
 // literal: a provider is a URL plus a credential behind the keychain, so none
@@ -9003,19 +8053,6 @@ export async function accountOfferAddProvider(key: string): Promise<void> {
  */
 export type CredentialSource = "keychain" | "account" | `forge:${string}`;
 
-/** Where a drive's git credential comes from (AD-315). */
-export async function syncCredentialSourceGet(profileId: string): Promise<CredentialSource> {
-  return await invoke<CredentialSource>("sync_credential_source_get", { profileId });
-}
-
-/** Choose where a drive's git credential comes from. */
-export async function syncCredentialSourceSet(
-  profileId: string,
-  source: CredentialSource,
-): Promise<void> {
-  await invoke<void>("sync_credential_source_set", { profileId, source });
-}
-
 /** Where a model provider's key comes from (AD-315). */
 export async function providerCredentialSourceGet(providerId: string): Promise<CredentialSource> {
   return await invoke<CredentialSource>("provider_credential_source_get", { providerId });
@@ -9027,95 +8064,6 @@ export async function providerCredentialSourceSet(
   source: CredentialSource,
 ): Promise<void> {
   await invoke<void>("provider_credential_source_set", { providerId, source });
-}
-
-// ---------------------------------------------------------------------------
-// Repository sources (Epic 86, AD-333…AD-338). Rust lists what a source can
-// reach, marks each repository against this device's drives and the account's
-// manifest, and adds the ones picked. No token crosses this boundary: the
-// device-flow code is the only secret-shaped value here, and it is the one the
-// person types into GitHub themselves.
-// ---------------------------------------------------------------------------
-
-/** Every repository source this install can use, each with its state and sentence. */
-export async function forgesList(): Promise<ForgeSourceVm[]> {
-  return await invoke<ForgeSourceVm[]>("forges_list");
-}
-
-/**
- * A source's repositories, marked and grouped. Rust keeps the list in memory
- * per source; `refresh` fetches it again.
- */
-export async function forgeRepos(sourceId: string, refresh: boolean): Promise<ForgeReposVm> {
-  return await invoke<ForgeReposVm>("forge_repos", { sourceId, refresh });
-}
-
-/** Start a device-flow connection; the shell holds the device code itself. */
-export async function forgeConnectStart(sourceId: string): Promise<DeviceCodeVm> {
-  return await invoke<DeviceCodeVm>("forge_connect_start", { sourceId });
-}
-
-/**
- * Wait for the person to approve the code. Resolves with the source on success
- * or on a terminal refusal (its sentence says which); a cancel resolves with
- * `notConnected`.
- */
-export async function forgeConnectWait(sourceId: string): Promise<ForgeSourceVm> {
-  return await invoke<ForgeSourceVm>("forge_connect_wait", { sourceId });
-}
-
-/** Open the held device code's verification page — the only browser keeper opens here. */
-export async function forgeConnectOpen(sourceId: string): Promise<void> {
-  await invoke<void>("forge_connect_open", { sourceId });
-}
-
-/** Stop waiting for approval; the pending `forgeConnectWait` resolves `notConnected`. */
-export async function forgeConnectCancel(sourceId: string): Promise<void> {
-  await invoke<void>("forge_connect_cancel", { sourceId });
-}
-
-/** Forget this device's connection to a source. */
-export async function forgeDisconnect(sourceId: string): Promise<ForgeSourceVm> {
-  return await invoke<ForgeSourceVm>("forge_disconnect", { sourceId });
-}
-
-/** Add several repositories as drives; partial success is reported per repository. */
-export async function forgeReposAdd(req: ForgeAddReq): Promise<ForgeAddResultVm[]> {
-  return await invoke<ForgeAddResultVm[]>("forge_repos_add", { req });
-}
-
-/** Where a batch of drives goes by default; `null` where the platform picks (iOS). */
-export async function forgeDefaultBaseFolder(): Promise<string | null> {
-  return await invoke<string | null>("forge_default_base_folder");
-}
-
-/**
- * Settings › Sync's "New drives go in": the folder and whether the person chose
- * it (otherwise it is keeper's default, `~/keeper/git`). `null` on a phone,
- * whose drives live in the app's container.
- */
-export async function syncDriveFolderGet(): Promise<DriveFolderVm | null> {
-  return await invoke<DriveFolderVm | null>("sync_drive_folder_get");
-}
-
-/**
- * Choose where new drives go; `null` goes back to `~/keeper/git`. A leading
- * `~/` is the home folder; any other relative path is refused with Rust's
- * sentence.
- */
-export async function syncDriveFolderSet(folder: string | null): Promise<DriveFolderVm | null> {
-  return await invoke<DriveFolderVm | null>("sync_drive_folder_set", { folder });
-}
-
-/**
- * The sign-ins a drive at `remoteUrl` may use besides a token of its own (AD-40):
- * the account only on its own hosts, a repository source only at its own
- * origin. Each carries the value `syncCredentialSourceSet` stores, its label
- * and one sentence saying what it means; the form renders them and decides
- * nothing.
- */
-export async function syncCredentialChoices(remoteUrl: string): Promise<CredentialChoicesVm> {
-  return await invoke<CredentialChoicesVm>("sync_credential_choices", { remoteUrl });
 }
 
 /**

@@ -123,7 +123,7 @@ pub fn provider_save(
             "a provider needs a name you will recognise in the picker",
         ));
     }
-    let id = req.id.clone().unwrap_or_else(crate::sync_ipc::new_ulid);
+    let id = req.id.clone().unwrap_or_else(crate::ids::new_ulid);
     let provider = Provider {
         id: id.clone(),
         kind: req.kind,

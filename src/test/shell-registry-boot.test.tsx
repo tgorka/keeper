@@ -52,7 +52,7 @@ const account: AccountVm = {
 };
 
 /** A desktop that syncs and has no sessions zone. */
-const DESKTOP: CapabilitiesVm = { ...DEFAULT_CAPABILITIES, trayIcon: true, sync: true };
+const DESKTOP: CapabilitiesVm = { ...DEFAULT_CAPABILITIES, trayIcon: true };
 
 function viewRows(): HTMLElement[] {
   const nav = screen.getByRole("navigation", { name: "Views" });
@@ -75,7 +75,7 @@ beforeEach(() => {
 });
 
 describe("the shell reads the registry once (124.2-AC4)", () => {
-  it("adds the Sessions and Tasks rows in place when sessions turns on, without a refetch", async () => {
+  it("adds the Sessions row in place when sessions turns on, without a refetch", async () => {
     mockShellRegistry.mockResolvedValue(SHELL_REGISTRY_SNAPSHOT as ShellRegistryVm);
     mockCapabilities.mockResolvedValue(DESKTOP);
     render(<App />);
@@ -85,7 +85,6 @@ describe("the shell reads the registry once (124.2-AC4)", () => {
     await screen.findByRole("navigation", { name: "Views" });
     const before = viewRows();
     expect(before.map((row) => row.textContent)).not.toContain("Sessions");
-    expect(before.map((row) => row.textContent)).not.toContain("Tasks");
 
     act(() => capabilitiesStore.getState().applySnapshot({ ...DESKTOP, sessions: true }));
 
@@ -96,10 +95,8 @@ describe("the shell reads the registry once (124.2-AC4)", () => {
       "Agents",
       "Approvals",
       "Bridges",
-      "Sync",
       "Files",
       "Sessions",
-      "Tasks",
       "Settings",
     ]);
     // In place: every row that was there is the same element.

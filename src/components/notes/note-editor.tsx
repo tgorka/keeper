@@ -1878,9 +1878,7 @@ function NavigationEntry({ target, onSelect }: { target: PanelTargetVm; onSelect
       ? target.noteId
       : target.kind === "file"
         ? target.relativePath
-        : target.kind === "recording"
-          ? target.sessionId
-          : `${target.taskId} · Run ${target.runId}`;
+        : target.sessionId;
   return <DropdownMenuItem onSelect={onSelect}>{title ?? fallback}</DropdownMenuItem>;
 }
 

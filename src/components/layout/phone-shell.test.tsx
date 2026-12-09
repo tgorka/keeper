@@ -10,7 +10,6 @@ import type {
   SessionDetailVm,
   SessionRootVm,
   SessionRowVm,
-  SyncProfileVm,
 } from "@/lib/ipc/client";
 import { accountStore, NO_ACCOUNT } from "@/lib/stores/account";
 import { accountStatusStore } from "@/lib/stores/account-status";
@@ -46,7 +45,6 @@ const bridgeDiscover = vi.fn(
   async (): Promise<BridgeDiscoveryVm> => ({ homeserver: "example.org", networks: [] }),
 );
 const bbctlAvailability = vi.fn();
-const syncProfiles = vi.fn(async (): Promise<SyncProfileVm[]> => []);
 // The Sessions surface (98.2): the zone, its sessions and one session's board.
 const sessionsRoots = vi.fn(async (): Promise<SessionRootVm[]> => []);
 const sessionsList = vi.fn(async (): Promise<SessionRowVm[]> => []);
@@ -106,22 +104,6 @@ vi.mock("@/lib/ipc/client", async (importOriginal) => {
     bridgeCatalog: () => bridgeCatalog(),
     bridgeDiscover: () => bridgeDiscover(),
     bbctlAvailability: () => bbctlAvailability(),
-    // The Sync surface (Story 66.1): the mirror and the per-folder reads.
-    syncProfiles: () => syncProfiles(),
-    syncStatuses: vi.fn(async () => []),
-    syncListSettingsGet: vi.fn(async () => ({ folded: 10, unfolded: 100 })),
-    syncActivity: vi.fn(async () => []),
-    syncPending: vi.fn(async () => []),
-    syncProblems: vi.fn(async () => ({
-      warning: null,
-      error: null,
-      parked: [],
-      conflicts: [],
-      unspellable: [],
-    })),
-    syncSubscribeProgress: vi.fn(async () => 1),
-    syncUnsubscribeProgress: vi.fn(async () => {}),
-    syncGetCredential: vi.fn(async () => null),
     // Unanswered (the mock never resolves), so no voice affordance renders (AD-179).
     voiceAvailability: vi.fn(() => pending),
     voiceWakeGet: vi.fn(() => pending),
@@ -160,18 +142,11 @@ import { PhoneShell, TABLET_NO_ROOM_SENTENCE } from "@/components/layout/phone-s
 import { PROXY_DOCK_LABEL } from "@/components/layout/proxy-dock-sheet";
 import { SETTINGS_PHONE_BACK_TO_LIST } from "@/components/layout/settings-pane";
 import { sidebarViews } from "@/components/layout/sidebar-pane";
-import { COPY_SUBMIT_LABEL } from "@/components/layout/sync-pane";
 import { VERIFY_BANNER_TEXT } from "@/components/layout/verify-banner";
 import {
   SETTINGS_BACK_LABEL,
   SETTINGS_CATEGORIES_LABEL,
 } from "@/components/settings/settings-categories";
-import {
-  SYNC_ADD_TITLE,
-  SYNC_CHOOSE_FOLDER_LABEL,
-  SYNC_REMOTE_URL_LABEL,
-  SYNC_TOKEN_LABEL,
-} from "@/components/sync/add-folder-form";
 import { isChatWindowView, phoneRoutesView } from "@/lib/phone-surfaces";
 import { resetSessionsListStoreForTest } from "@/lib/stores/sessions-list";
 import { resetSessionsRootsStoreForTest } from "@/lib/stores/sessions-roots";
@@ -1235,7 +1210,6 @@ describe("PhoneShell persistent offline pill (Story 14.6)", () => {
     // Story 66.3: the phone's reveal; false on every desktop fixture.
     shareOut: false,
     recording: false,
-    sync: false,
     notes: false,
     sessions: false,
     overlayTitleBar: false,
@@ -1481,7 +1455,7 @@ describe("PhoneShell keyboard inset (Story 13.5)", () => {
 describe("PhoneShell view surfaces (Story 66.1, AD-197)", () => {
   /** The tier a phone hydrates to once its folder links (Epic 66) and that folder has a
    *  sessions zone (98.2): only what the OS refuses is off. */
-  const PHONE_WITH_FOLDER = { ...DEFAULT_CAPABILITIES, sync: true, sessions: true };
+  const PHONE_WITH_FOLDER = { ...DEFAULT_CAPABILITIES, sessions: true };
 
   const draft: ApprovalDraftVm = {
     accountId: account.accountId,
@@ -1595,39 +1569,6 @@ describe("PhoneShell view surfaces (Story 66.1, AD-197)", () => {
     expect(within(stackLevel(1)).getByRole("region", { name: "Bridges" })).toBeInTheDocument();
   });
 
-  it("renders the Sync surface — profile list and the add form — when the folder can sync", async () => {
-    capabilitiesStore.getState().applySnapshot(PHONE_WITH_FOLDER);
-    render(<PhoneShell />);
-    await tapDrawerRow(/^Sync/);
-    expect(primaryViewStore.getState().view).toBe("sync");
-    const level = stackLevel(1);
-    expect(within(level).getByRole("button", { name: "Back to Inbox" })).toBeInTheDocument();
-    const pane = within(level).getByRole("region", { name: "Sync" });
-    // Nothing configured: the add form is the surface, in its phone shape.
-    const form = await within(pane).findByRole("form", { name: SYNC_ADD_TITLE });
-    expect(within(form).getByLabelText(SYNC_REMOTE_URL_LABEL)).toBeInTheDocument();
-    expect(within(form).getByLabelText(SYNC_TOKEN_LABEL)).toBeInTheDocument();
-    expect(within(form).queryByRole("button", { name: SYNC_CHOOSE_FOLDER_LABEL })).toBeNull();
-    expect(within(pane).queryByRole("button", { name: COPY_SUBMIT_LABEL })).toBeNull();
-  });
-
-  it("has no Sync row and no Sync level where the folder cannot sync", async () => {
-    capabilitiesStore.getState().applySnapshot({ ...DEFAULT_CAPABILITIES });
-    render(<PhoneShell />);
-    fireEvent.click(screen.getByRole("button", { name: "Open navigation" }));
-    const nav = await screen.findByRole("navigation", { name: "Views" });
-    expect(within(nav).queryByRole("button", { name: /^Sync/ })).toBeNull();
-    expect(within(nav).queryByRole("button", { name: /^Files/ })).toBeNull();
-    act(() => {
-      leadingDrawerStore.getState().close();
-    });
-    // A stale "sync" view (a chord, a restored state) opens nothing: absent, not blank.
-    act(() => {
-      primaryViewStore.getState().setView("sync");
-    });
-    expect(document.querySelector('[data-level="1"]')).toBeNull();
-  });
-
   it("pops a Settings category with the stack's own back before it leaves Settings", async () => {
     // Story 102.8 (R471): the category is a sub-level of the Settings level,
     // so the header's back, Escape and the edge swipe each return it to the
@@ -1717,7 +1658,7 @@ describe("PhoneShell view surfaces (Story 66.1, AD-197)", () => {
       phoneRoutesView(entry.view, PHONE_WITH_FOLDER),
     );
     expect(labels).toEqual(routable.map((entry) => entry.label));
-    expect(labels).toEqual(expect.arrayContaining(["Approvals", "Bridges", "Sync", "Settings"]));
+    expect(labels).toEqual(expect.arrayContaining(["Approvals", "Bridges", "Settings"]));
 
     // Leave the drawer by Escape, as a finger would, so the first tap below
     // opens a fresh one.
@@ -1750,7 +1691,7 @@ describe("PhoneShell view surfaces (Story 66.1, AD-197)", () => {
 });
 
 describe("PhoneShell sessions board (98.2 #5, UX-DR145)", () => {
-  const PHONE_WITH_ZONE = { ...DEFAULT_CAPABILITIES, sync: true, sessions: true };
+  const PHONE_WITH_ZONE = { ...DEFAULT_CAPABILITIES, sessions: true };
   const SESSION_ROOM = "!session-room:example.org";
 
   const root: SessionRootVm = {
@@ -1851,7 +1792,7 @@ describe("PhoneShell sessions board (98.2 #5, UX-DR145)", () => {
 describe("PhoneShell on an Android tablet", () => {
   // Android's answer: every `cfg!(desktop)` flag false, the folder flags on;
   // whether the device is a tablet is Rust's fact (`PlatformVm.tablet`).
-  const ANDROID = { ...DEFAULT_CAPABILITIES, sync: true, notes: true, sessions: true };
+  const ANDROID = { ...DEFAULT_CAPABILITIES, notes: true, sessions: true };
   const onDevice = (tablet: boolean) => {
     capabilitiesStore.getState().applySnapshot(ANDROID);
     platformStore.getState().applySnapshot({ urlForm: "localhost", tablet, disclosure: null });

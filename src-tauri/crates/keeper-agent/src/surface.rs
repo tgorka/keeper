@@ -116,6 +116,22 @@ pub fn locate(
 mod tests {
     use super::*;
 
+    struct EmptyHistory;
+
+    impl crate::drive::DriveHistory for EmptyHistory {
+        fn log(&self, _: &str, _: usize) -> Result<Vec<crate::drive::DriveRevision>, String> {
+            Err("no history".to_owned())
+        }
+
+        fn bytes(
+            &self,
+            _: &str,
+            _: &crate::drive::DriveRevision,
+        ) -> Result<Option<Vec<u8>>, String> {
+            Ok(None)
+        }
+    }
+
     fn folder(declares: bool) -> (tempfile::TempDir, DriveFolder) {
         let root = tempfile::tempdir().expect("tempdir");
         let write = |rel: &str, text: &str| {
@@ -131,9 +147,15 @@ mod tests {
         }
         write("notes/plans/q3.md", "# Q3\n");
         write("media/talk.txt", "a talk\n");
-        let mut profile = keeper_sync::SyncProfile::new("p1", "tgdrive", root.path(), "unused");
-        profile.agents = Some(Default::default());
-        (root, DriveFolder::of_profile(&profile))
+        let folder = DriveFolder {
+            id: "p1".to_owned(),
+            name: "tgdrive".to_owned(),
+            root: root.path().to_path_buf(),
+            sessions: None,
+            agents: Some("80-agents".to_owned()),
+            history: std::sync::Arc::new(EmptyHistory),
+        };
+        (root, folder)
     }
 
     #[test]

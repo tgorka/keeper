@@ -560,13 +560,6 @@ impl Hq {
         self.domains.subscribe()
     }
 
-    /// The repositories the cut-over domains this device opens replaced, as
-    /// the server last said them ([`Authorization::replaced`], 120.2): the
-    /// git drives keeper offers no more.
-    pub fn replaced_repositories(&self) -> Vec<String> {
-        lock(&self.inner).authorization.replaced.clone()
-    }
-
     fn rediscovery(&self) -> Duration {
         Duration::from_millis(self.rediscovery_ms.load(Ordering::Relaxed))
     }

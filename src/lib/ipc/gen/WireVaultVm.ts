@@ -14,11 +14,6 @@ id: string,
  */
 name: string, 
 /**
- * The sync remote of its folder; `None` for a folder that syncs with
- * none. Anyone who can push to it can change what the vault holds.
- */
-remote: string | null, 
-/**
  * Ticked for the socket now.
  */
 ticked: boolean, };

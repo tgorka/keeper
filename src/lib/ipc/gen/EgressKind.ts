@@ -19,4 +19,4 @@
  * pre-existing single-word variants serialize identically under either rule, so
  * this changed no existing wire value.
  */
-export type EgressKind = "homeserver" | "beeper" | "gitRemote" | "modelProvider" | "update" | "telemetry" | "account" | "forge" | "pushGateway" | "agentsServer";
+export type EgressKind = "homeserver" | "beeper" | "modelProvider" | "update" | "telemetry" | "account" | "pushGateway" | "agentsServer";

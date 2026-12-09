@@ -129,7 +129,6 @@ export function forgetSentence(name: string): string {
 export function accountSyncLine(vm: OrgAccountVm): string {
   const synced = "Your settings sync with this account.";
   const counts = [
-    [vm.offers.drives.length, "drive", "drives"],
     [vm.offers.providers.length, "model provider", "model providers"],
     [vm.offers.matrix.length, "Matrix account", "Matrix accounts"],
   ] as const;

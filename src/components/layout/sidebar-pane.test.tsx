@@ -56,12 +56,11 @@ const other: AccountVm = {
 };
 
 /**
- * A desktop that can sync. `sync` alone no longer tells the tiers apart (Epic
- * 66: a phone can sync too), so a desktop fixture must carry something the
+ * A desktop capability fixture. A desktop fixture must carry something the
  * phone's OS refuses — here the native menu bar — or it reads as a phone and
  * the drawer filter (Story 66.1) drops the rows the phone has no surface for.
  */
-const DESKTOP_WITH_SYNC = { ...DEFAULT_CAPABILITIES, nativeMenuBar: true, sync: true };
+const DESKTOP_CAPABILITIES = { ...DEFAULT_CAPABILITIES, nativeMenuBar: true };
 
 function renderSidebar(collapsed = false, onToggleFold: (() => void) | null = () => {}) {
   return render(
@@ -360,101 +359,43 @@ describe("SidebarPane recordings entry (Story 42.3)", () => {
     expect(screen.getByRole("button", { name: "Recording" })).not.toHaveAttribute("aria-current");
   });
 
-  it("places Recordings immediately after Recording, before Sync and Settings", () => {
-    capabilitiesStore
-      .getState()
-      .applySnapshot({ ...DEFAULT_CAPABILITIES, recording: true, sync: true });
+  it("places Recordings immediately after Recording, before Settings", () => {
+    capabilitiesStore.getState().applySnapshot({ ...DEFAULT_CAPABILITIES, recording: true });
     renderSidebar();
 
     const labels = screen
       .getAllByRole("button")
       .map((button) => button.textContent)
-      .filter(
-        (label) =>
-          label === "Recording" ||
-          label === "Recordings" ||
-          label === "Sync" ||
-          label === "Settings",
-      );
-    expect(labels).toEqual(["Recording", "Recordings", "Sync", "Settings"]);
-  });
-});
-
-describe("SidebarPane sync entry (Story 32.5)", () => {
-  it("hides the Sync entry when the sync capability is off (the default)", () => {
-    renderSidebar();
-    expect(screen.queryByRole("button", { name: "Sync" })).not.toBeInTheDocument();
-  });
-
-  it("shows the Sync entry only when the sync capability is on", () => {
-    // A machine with no usable `git` gets no sync UI at all (AD-41), never a
-    // button whose every command would reject as unsupported.
-    capabilitiesStore.getState().applySnapshot({ ...DEFAULT_CAPABILITIES, sync: true });
-    renderSidebar();
-    expect(screen.getByRole("button", { name: "Sync" })).toBeInTheDocument();
-  });
-
-  it("switches the primary view to sync when the Sync entry is clicked", () => {
-    capabilitiesStore.getState().applySnapshot({ ...DEFAULT_CAPABILITIES, sync: true });
-    renderSidebar();
-    expect(primaryViewStore.getState().view).toBe("inbox");
-
-    fireEvent.click(screen.getByRole("button", { name: "Sync" }));
-
-    expect(primaryViewStore.getState().view).toBe("sync");
-    expect(screen.getByRole("button", { name: "Sync" })).toHaveAttribute("aria-current", "page");
-  });
-
-  it("keeps both gated entries independent, in order, before Settings", () => {
-    capabilitiesStore
-      .getState()
-      .applySnapshot({ ...DEFAULT_CAPABILITIES, recording: true, sync: true });
-    renderSidebar();
-
-    const labels = screen
-      .getAllByRole("button")
-      .map((button) => button.textContent)
-      .filter((label) => label === "Recording" || label === "Sync" || label === "Settings");
-    expect(labels).toEqual(["Recording", "Sync", "Settings"]);
-  });
-
-  it("names the Sync entry on the collapsed rail through its tooltip trigger", () => {
-    capabilitiesStore.getState().applySnapshot({ ...DEFAULT_CAPABILITIES, sync: true });
-    renderSidebar(true);
-    // Collapsed, the label survives only as the accessible name.
-    expect(screen.getByRole("button", { name: "Sync" })).toBeInTheDocument();
+      .filter((label) => label === "Recording" || label === "Recordings" || label === "Settings");
+    expect(labels).toEqual(["Recording", "Recordings", "Settings"]);
   });
 });
 
 describe("SidebarPane files entry (Story 43.8)", () => {
-  it("omits the Files entry entirely when the sync capability is off (the default)", () => {
+  it("shows the Files entry with the default capabilities", () => {
     renderSidebar();
-    // Where no folder can be synced there is nothing for a browser to browse,
-    // so the row is absent rather than empty (FR-153, AD-27).
-    expect(screen.queryByRole("button", { name: "Files" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Files" })).toBeInTheDocument();
   });
 
-  it("places Files immediately after Sync, before Settings", () => {
-    capabilitiesStore.getState().applySnapshot(DESKTOP_WITH_SYNC);
+  it("places Files before Settings", () => {
+    capabilitiesStore.getState().applySnapshot(DESKTOP_CAPABILITIES);
     renderSidebar();
 
     const labels = screen
       .getAllByRole("button")
       .map((button) => button.textContent)
-      .filter((label) => label === "Sync" || label === "Files" || label === "Settings");
-    expect(labels).toEqual(["Sync", "Files", "Settings"]);
+      .filter((label) => label === "Files" || label === "Settings");
+    expect(labels).toEqual(["Files", "Settings"]);
   });
 
-  it("switches the primary view to files, leaving Sync unmarked", () => {
-    capabilitiesStore.getState().applySnapshot(DESKTOP_WITH_SYNC);
+  it("switches the primary view to files", () => {
+    capabilitiesStore.getState().applySnapshot(DESKTOP_CAPABILITIES);
     renderSidebar();
 
     fireEvent.click(screen.getByRole("button", { name: "Files" }));
 
     expect(primaryViewStore.getState().view).toBe("files");
     expect(screen.getByRole("button", { name: "Files" })).toHaveAttribute("aria-current", "page");
-    // The diagnostics pane is a sibling, not the same row.
-    expect(screen.getByRole("button", { name: "Sync" })).not.toHaveAttribute("aria-current");
   });
 });
 
@@ -468,13 +409,13 @@ describe("SidebarPane notes entry (Story 37.1)", () => {
   });
 
   it("shows the Notes entry only when the notes capability is on", () => {
-    capabilitiesStore.getState().applySnapshot({ ...DESKTOP_WITH_SYNC, notes: true });
+    capabilitiesStore.getState().applySnapshot({ ...DESKTOP_CAPABILITIES, notes: true });
     renderSidebar();
     expect(screen.getByRole("button", { name: "Notes" })).toBeInTheDocument();
   });
 
   it("switches the primary view to notes when the Notes entry is clicked", () => {
-    capabilitiesStore.getState().applySnapshot({ ...DESKTOP_WITH_SYNC, notes: true });
+    capabilitiesStore.getState().applySnapshot({ ...DESKTOP_CAPABILITIES, notes: true });
     renderSidebar();
     expect(primaryViewStore.getState().view).toBe("inbox");
 
@@ -484,26 +425,23 @@ describe("SidebarPane notes entry (Story 37.1)", () => {
     expect(screen.getByRole("button", { name: "Notes" })).toHaveAttribute("aria-current", "page");
   });
 
-  it("places Notes after Sync and before Settings", () => {
+  it("places Notes before Settings", () => {
     capabilitiesStore
       .getState()
-      .applySnapshot({ ...DEFAULT_CAPABILITIES, recording: true, sync: true, notes: true });
+      .applySnapshot({ ...DEFAULT_CAPABILITIES, recording: true, notes: true });
     renderSidebar();
 
     const labels = screen
       .getAllByRole("button")
       .map((button) => button.textContent)
-      .filter(
-        (label) =>
-          label === "Recording" || label === "Sync" || label === "Notes" || label === "Settings",
-      );
-    expect(labels).toEqual(["Recording", "Sync", "Notes", "Settings"]);
+      .filter((label) => label === "Recording" || label === "Notes" || label === "Settings");
+    expect(labels).toEqual(["Recording", "Notes", "Settings"]);
   });
 });
 
 describe("SidebarPane as the phone drawer (Story 66.1, AD-197, AD-27)", () => {
   /** The tier a phone hydrates to once its folder links (Epic 66). */
-  const PHONE_WITH_FOLDER = { ...DEFAULT_CAPABILITIES, sync: true };
+  const PHONE_WITH_FOLDER = { ...DEFAULT_CAPABILITIES };
 
   it("keeps only the rows the phone stack can land, in registry order", () => {
     capabilitiesStore.getState().applySnapshot(PHONE_WITH_FOLDER);
@@ -521,7 +459,6 @@ describe("SidebarPane as the phone drawer (Story 66.1, AD-197, AD-27)", () => {
       "Agents",
       "Approvals",
       "Bridges",
-      "Sync",
       "Files",
       "Settings",
     ]);
@@ -533,7 +470,7 @@ describe("SidebarPane as the phone drawer (Story 66.1, AD-197, AD-27)", () => {
   });
 
   it("draws the whole registry off the phone, whatever the flags", () => {
-    capabilitiesStore.getState().applySnapshot({ ...DESKTOP_WITH_SYNC, notes: true });
+    capabilitiesStore.getState().applySnapshot({ ...DESKTOP_CAPABILITIES, notes: true });
     renderSidebar();
     expect(screen.getByRole("button", { name: "Files" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Notes" })).toBeInTheDocument();
@@ -670,7 +607,7 @@ describe("SidebarPane fold (Story 45.20, FR-198, UX-DR81)", () => {
     // of unlabelled glyphs. Every button in the views list is checked, so an
     // entry added later without a name fails here rather than shipping mute.
     capabilitiesStore.setState({
-      capabilities: { ...DEFAULT_CAPABILITIES, recording: true, sync: true, notes: true },
+      capabilities: { ...DEFAULT_CAPABILITIES, recording: true, notes: true },
       hydrated: true,
     });
     renderSidebar(true);
@@ -678,7 +615,7 @@ describe("SidebarPane fold (Story 45.20, FR-198, UX-DR81)", () => {
     const list = document.getElementById("sidebar-views");
     expect(list).toBeInTheDocument();
     const buttons = [...(list?.querySelectorAll("button") ?? [])];
-    expect(buttons.length).toBe(11);
+    expect(buttons.length).toBe(10);
     for (const button of buttons) {
       expect(button).toHaveAccessibleName();
     }
@@ -690,7 +627,6 @@ describe("SidebarPane fold (Story 45.20, FR-198, UX-DR81)", () => {
       "Bridges",
       "Recording",
       "Recordings",
-      "Sync",
       "Files",
       "Notes",
       "Settings",
@@ -751,7 +687,7 @@ describe("SidebarPane glyphs", () => {
    *  cannot see a collision between the halves. */
   function seedEverything() {
     capabilitiesStore.setState({
-      capabilities: { ...DEFAULT_CAPABILITIES, recording: true, sync: true, notes: true },
+      capabilities: { ...DEFAULT_CAPABILITIES, recording: true, notes: true },
       hydrated: true,
     });
     spacesStore.getState().applySnapshot({

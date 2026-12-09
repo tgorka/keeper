@@ -28,7 +28,6 @@ use keeper_core::hq::spoken::{FollowSlot, SpokenStep};
 use keeper_core::hq::timeline::AgentSessionViewVm;
 use keeper_core::hq::vm::{HqEnrolmentVm, HqPairCodeVm, HqStatusVm};
 use keeper_core::hq::{Hq, HqError};
-use keeper_core::platform::Platform;
 use keeper_core::vm::{IpcError, IpcErrorCode, VoiceAgentTargetVm};
 use keeper_replica::SyncularOpener;
 use tauri::async_runtime::JoinHandle;
@@ -399,38 +398,23 @@ fn session(database: String, session_id: String) -> AgentSessionRef {
 /// [`keeper_agent::surface::drive_of`] (AD-65) — never by string arithmetic
 /// here. `None` when the folder declares no drive, or the note is not a file
 /// of it. Blocking: it reads the folder.
-fn note_drive(
-    platform: &Arc<dyn Platform>,
-    vault_id: &str,
-    note_id: &str,
-) -> Option<keeper_agent::surface::DriveRef> {
+fn note_drive(vault_id: &str, note_id: &str) -> Option<keeper_agent::surface::DriveRef> {
     let vault = crate::notes_vault::vault(vault_id)?;
     let path = crate::notes_vault::snapshot(vault_id)?
         .by_id(note_id)?
         .path
         .clone();
-    let profiles =
-        match crate::sync::engine(Arc::clone(platform)).and_then(|engine| engine.list_profiles()) {
-            Ok(profiles) => profiles,
-            Err(error) => {
-                tracing::debug!(%error, "the synced folders could not be read for a note's drive");
-                return None;
-            }
-        };
-    let profile = profiles.iter().find(|profile| profile.id == vault.id)?;
-    keeper_agent::surface::drive_of(
-        &keeper_agent::drive::DriveFolder::of_profile(profile),
-        &vault.config.subfolder,
-        &path,
-    )
+    let held = crate::files_drives::by_id(&vault.id)?;
+    let drive = crate::files_drives::drive_folder(&held, crate::files_drives::opener(&held.domain));
+    keeper_agent::surface::drive_of(&drive, &vault.config.subfolder, &path)
 }
 
 /// What a message sent from the Notes Assistant carries as
 /// `metadata.focus` (109.28): the note's drive and path ([`note_drive`]) and
 /// the editor's caret; none when the note is on no drive.
-fn focus_of(platform: &Arc<dyn Platform>, caret: Option<&AgentNoteCaret>) -> Option<AgentFocus> {
+fn focus_of(caret: Option<&AgentNoteCaret>) -> Option<AgentFocus> {
     let caret = caret?;
-    let note = note_drive(platform, &caret.vault_id, &caret.note_id)?;
+    let note = note_drive(&caret.vault_id, &caret.note_id)?;
     AgentFocus::new(&note.drive, &note.path, &caret.text, caret.line)
 }
 
@@ -608,16 +592,14 @@ pub fn agent_session_page_back(database: String, session_id: String) -> Result<(
 /// the note open in front of the person in the Notes Assistant (109.28).
 #[tauri::command]
 pub async fn agent_send(
-    state: tauri::State<'_, crate::ipc::AppState>,
     database: String,
     session_id: String,
     body: String,
     declines: Vec<ShownApprovalVm>,
     focus: Option<AgentNoteCaret>,
 ) -> Result<(), IpcError> {
-    let platform = Arc::clone(&state.platform);
     blocking(move |hq| {
-        let focus = focus_of(&platform, focus.as_ref());
+        let focus = focus_of(focus.as_ref());
         hq.send(
             &session(database, session_id),
             &body,
@@ -634,16 +616,14 @@ pub async fn agent_send(
 /// (`declines`, Q109-12 a).
 #[tauri::command]
 pub async fn agent_send_line(
-    state: tauri::State<'_, crate::ipc::AppState>,
     database: String,
     session_id: String,
     line: String,
     declines: Vec<ShownApprovalVm>,
     focus: Option<AgentNoteCaret>,
 ) -> Result<(), IpcError> {
-    let platform = Arc::clone(&state.platform);
     blocking(move |hq| {
-        let focus = focus_of(&platform, focus.as_ref());
+        let focus = focus_of(focus.as_ref());
         hq.send_line(
             &session(database, session_id),
             &line,
@@ -778,7 +758,6 @@ pub async fn agent_attach_bytes(request: tauri::ipc::Request<'_>) -> Result<Stri
 /// front of the person, as [`agent_send`] carries it.
 #[tauri::command]
 pub async fn agent_attach_commit(
-    state: tauri::State<'_, crate::ipc::AppState>,
     database: String,
     session_id: String,
     handles: Vec<String>,
@@ -786,9 +765,8 @@ pub async fn agent_attach_commit(
     declines: Vec<ShownApprovalVm>,
     focus: Option<AgentNoteCaret>,
 ) -> Result<(), IpcError> {
-    let platform = Arc::clone(&state.platform);
     blocking(move |hq| {
-        let focus = focus_of(&platform, focus.as_ref());
+        let focus = focus_of(focus.as_ref());
         hq.commit_attachments(
             &session(database, session_id),
             &handles,
@@ -817,16 +795,14 @@ pub fn agent_attach_release(
 /// starts it (109.28), as [`agent_send`] carries it.
 #[tauri::command]
 pub async fn agent_session_new(
-    state: tauri::State<'_, crate::ipc::AppState>,
     database: String,
     agent_actor: String,
     body: String,
     pick: Option<keeper_core::hq::settings::AgentSettingsPick>,
     focus: Option<AgentNoteCaret>,
 ) -> Result<AgentSessionRef, IpcError> {
-    let platform = Arc::clone(&state.platform);
     blocking(move |hq| {
-        let focus = focus_of(&platform, focus.as_ref());
+        let focus = focus_of(focus.as_ref());
         hq.new_session(
             &database,
             &agent_actor,
@@ -891,13 +867,11 @@ pub async fn agent_note_tick_seen(
 /// (R605-02).
 #[tauri::command]
 pub async fn agent_note_drive(
-    state: tauri::State<'_, crate::ipc::AppState>,
     vault_id: String,
     note_id: String,
 ) -> Result<Option<String>, IpcError> {
-    let platform = Arc::clone(&state.platform);
     tauri::async_runtime::spawn_blocking(move || {
-        note_drive(&platform, &vault_id, &note_id).map(|note| note.drive)
+        note_drive(&vault_id, &note_id).map(|note| note.drive)
     })
     .await
     .map_err(|join| IpcError {
@@ -914,14 +888,12 @@ pub async fn agent_note_drive(
 /// and the drive ticked in it as the person, or why not.
 #[tauri::command]
 pub async fn agent_session_for_note(
-    state: tauri::State<'_, crate::ipc::AppState>,
     vault_id: String,
     note_id: String,
     pick: Option<keeper_core::hq::settings::AgentSettingsPick>,
 ) -> Result<Option<AgentNoteSessionVm>, IpcError> {
-    let platform = Arc::clone(&state.platform);
     blocking(move |hq| {
-        let drive = note_drive(&platform, &vault_id, &note_id).map(|note| note.drive);
+        let drive = note_drive(&vault_id, &note_id).map(|note| note.drive);
         hq.session_for_note(drive.as_deref(), pick.as_ref())
     })
     .await

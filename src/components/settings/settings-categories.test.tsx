@@ -108,14 +108,14 @@ describe.each<SettingsLayout>(["rail", "drill"])("SettingsCategories (%s)", (lay
 describe("SettingsCategories rail", () => {
   it("opens on the first category and swaps the sections when another is chosen", () => {
     render(<SettingsCategories layout="rail" sections={everySection()} />);
-    expect(visibleSections()).toEqual(["account", "device-name", "device", "encryption", "setup"]);
+    expect(visibleSections()).toEqual(["account", "device-name", "encryption", "setup"]);
     expect(screen.getByRole("button", { name: "Account & device" })).toHaveAttribute(
       "aria-current",
       "page",
     );
 
     fireEvent.click(screen.getByRole("button", { name: "Sync & drives" }));
-    expect(visibleSections()).toEqual(["sync", "tasks", "jobs", "sync-git"]);
+    expect(visibleSections()).toEqual(["sync", "jobs"]);
     expect(screen.getByRole("button", { name: "Sync & drives" })).toHaveAttribute(
       "aria-current",
       "page",
@@ -145,9 +145,9 @@ describe("SettingsCategories drill", () => {
 
 describe("SettingsCategories deep links", () => {
   it("lands a named section's category at once, and is read only once", () => {
-    settingsUiStore.getState().revealSection("tasks");
+    settingsUiStore.getState().revealSection("jobs");
     render(<SettingsCategories layout="drill" sections={everySection()} />);
-    expect(visibleSections()).toEqual(["sync", "tasks", "jobs", "sync-git"]);
+    expect(visibleSections()).toEqual(["sync", "jobs"]);
     expect(settingsUiStore.getState().reveal).toBeNull();
   });
 

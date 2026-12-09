@@ -27,7 +27,7 @@ attempt: AccountAttemptVm | null, identity: AccountIdentityVm | null,
 /**
  * This device, once it is registered.
  */
-device: AccountDeviceVm | null, devices: Array<AccountDeviceVm>, lastSyncedMs: number | null, forgeConnected: boolean, 
+device: AccountDeviceVm | null, devices: Array<AccountDeviceVm>, lastSyncedMs: number | null, 
 /**
  * `account.toml` faults, one line each.
  */

@@ -119,9 +119,9 @@ fn open(data_dir: &Path) -> Result<Connection, CoreError> {
     )
     .map_err(|e| CoreError::Internal(format!("could not ensure bot_sessions schema: {e}")))?;
     // One row per message (Story 61.4, FR-384). `role` and `finish_reason` are
-    // TEXT rather than enums for `TaskVm.kind`'s reason: a row a newer keeper
-    // wrote must reach the view as the spelling it has, so the pane can show it
-    // instead of hiding it (NFR-43).
+    // TEXT rather than enums so a row a newer keeper wrote reaches the view as
+    // the spelling it has, and the pane can show it instead of hiding it
+    // (NFR-43).
     conn.execute(
         "CREATE TABLE IF NOT EXISTS bot_messages(\
             id TEXT PRIMARY KEY, \

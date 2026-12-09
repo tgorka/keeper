@@ -88,7 +88,6 @@ import {
   useNotesVaultsStore,
 } from "@/lib/stores/notes-vaults";
 import { activePanel, panelsStore, usePanelsStore } from "@/lib/stores/panels";
-import { primaryViewStore } from "@/lib/stores/primary-view";
 import { syncErrorMessage } from "@/lib/stores/sync";
 
 /** The list level's title, and the note level's back target. */
@@ -310,7 +309,6 @@ export function NotesPhoneList({
   const onEmptyAction = () => {
     switch (emptyKind) {
       case "no-vault":
-        primaryViewStore.getState().setView("sync");
         return;
       case "empty-vault":
         onCreate();

@@ -184,7 +184,7 @@ jobs:
       # No desktop plugin, no `keyring` (a mock store off Apple and desktop
       # Linux), no Apple framework and no `ort` in the Android graph.
       - run: bun run check:android-graph
-      - run: cargo check -p keeper -p keeper-core -p keeper-sync -p keeper-agent --target aarch64-linux-android
+      - run: cargo check -p keeper -p keeper-core -p keeper-agent --target aarch64-linux-android
         working-directory: src-tauri
       - run: bun run tauri android build --debug --apk --target aarch64 --ci
       # 98.3 #6 past the declared coordinates (R351): Gradle lists what it

@@ -456,17 +456,3 @@ change = "added"
 reviewer = "socket rungs C and D, Opus 5.5 integrator (code by Gemini 4 Neon slices); the audit lane's review against the built code is owed (DR-9 a)"
 reason = "write: retitles one note's file in its own folder with the view's filename rule, as the person, the note moved as the entry it is (a link at the note moves as a link); both ends' folders are reached from the vault root's descriptor with no-follow opens, component by component, a folder link on the way followed only when its target stays in the vault (out, dangling, looping or reserved targets refused), and the move is a no-replace rename relative to them, so an occupied name (a racing writer's included) is refused and never replaced, and where the file system has no no-replace rename it is refused (unsupported_filesystem); no proposal form, so refused under refuse and propose, done under apply; wire_forbid []"
 sha256 = "abfd49bcaf6a928e093dfc3f5c66b74b70d0c11dd2f9c089892392f3514f786e"
-
-[[classified]]
-id = "sync.status"
-change = "added"
-reviewer = "socket rungs C and D, Opus 5.5 integrator (code by Gemini 4 Neon slices); the audit lane's review against the built code is owed (DR-9 a)"
-reason = "read: the sync folders behind the ticked held vaults alone (state, phase, remote relation, queue, last sync); the warning and error are each one fixed code (auth_failed, remote_unreachable, conflict, not_running, unknown_warning/unknown_error) chosen from the engine's text, which never reaches the reply; nothing written, no pass started; proposal \"none\", wire_forbid []"
-sha256 = "93ad41fb5014ecc9432d660cf61073eedfa68fd263fbab3224dbc9c4ca2646fe"
-
-[[classified]]
-id = "sync.now"
-change = "added"
-reviewer = "socket rungs C and D, Opus 5.5 integrator (code by Gemini 4 Neon slices); the audit lane's review against the built code is owed (DR-9 a)"
-reason = "write: one recorded sync pass (commit, pull, push) of a ticked held vault's folder, as the person's manual sync; its line is built from the pass's counts alone and a failed pass answers one fixed code as sync.status does, the engine's text kept in the local log; no proposal form, so refused under refuse and propose, done under apply; wire_forbid []"
-sha256 = "abfd49bcaf6a928e093dfc3f5c66b74b70d0c11dd2f9c089892392f3514f786e"

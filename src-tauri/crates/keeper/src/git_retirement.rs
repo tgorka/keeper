@@ -12,10 +12,6 @@ use keeper_core::org_account::manifest;
 use keeper_core::vm::{IpcError, IpcErrorCode};
 use keeper_settings::{retire, Settings};
 
-/// Off until the release that removes `keeper-sync` (121.4 T2b) turns it on;
-/// before then git drives still sync, so no device may retire them.
-pub(crate) const GIT_SYNC_RETIRED: bool = false;
-
 struct Pending {
     data_dir: PathBuf,
     domain: String,

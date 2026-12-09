@@ -92,12 +92,6 @@ pub enum PanelTargetVm {
         /// of the session folder.
         session_id: String,
     },
-    /// One recorded attempt at a task.
-    Run {
-        task_id: String,
-        #[ts(type = "number")]
-        run_id: i64,
-    },
 }
 
 #[cfg(test)]
@@ -137,14 +131,6 @@ mod tests {
             .expect("serialize recording"),
             r#"{"kind":"recording","sessionId":"sess-1"}"#
         );
-        assert_eq!(
-            serde_json::to_string(&PanelTargetVm::Run {
-                task_id: "nightly".into(),
-                run_id: 42,
-            })
-            .expect("serialize run"),
-            r#"{"kind":"run","taskId":"nightly","runId":42}"#
-        );
     }
 
     /// A persisted panel list is read back into these variants, so the reverse
@@ -162,10 +148,6 @@ mod tests {
             },
             PanelTargetVm::Recording {
                 session_id: "sess-1".into(),
-            },
-            PanelTargetVm::Run {
-                task_id: "nightly".into(),
-                run_id: 42,
             },
         ] {
             let json = serde_json::to_string(&target).expect("serialize");
@@ -219,9 +201,9 @@ mod tests {
             PanelTargetVm::Recording {
                 session_id: "x".into(),
             },
-            PanelTargetVm::Run {
-                task_id: "x".into(),
-                run_id: 42,
+            PanelTargetVm::File {
+                profile_id: "x".into(),
+                relative_path: String::new(),
             }
         );
     }

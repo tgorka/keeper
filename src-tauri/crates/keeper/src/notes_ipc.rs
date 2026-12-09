@@ -52,7 +52,7 @@ use keeper_core::notes::vm::{
     NoteGalleryVm, NoteIndexProgressVm, NoteLinkTargetVm, NoteListOp, NoteListVm, NoteQueryCheckVm,
     NoteQueryReq, NoteRefVm, NoteRevisionVm, NoteRowVm, NoteSearchBatch, NoteSearchHitVm,
     NoteSearchReq, NoteSpaceReq, NoteSpaceTermsVm, NoteSpaceVm, NoteTagNodeVm, NoteTagTreeVm,
-    NoteTemplateVm, NoteVaultSettingsReq, NoteVaultVm, NoteWriteVm,
+    NoteTemplateVm, NoteVaultVm, NoteWriteVm,
 };
 use keeper_core::notes::vm::{NoteReleaseReq, NoteSpaceRefReq};
 use keeper_core::notes::{
@@ -66,8 +66,7 @@ use keeper_core::vm::ExportReceiptVm;
 use keeper_core::vm::{
     IpcError, IpcErrorCode, RecordingNoteTargetKind, TagVocabularyEntryVm, TagVocabularyVm,
 };
-use keeper_sync::browse;
-use keeper_sync::profile::{NotesCadence, NotesConfig};
+use keeper_folder::listing;
 use tauri::ipc::Channel;
 // `Emitter` and `Manager` serve the window and tray halves, which are
 // `#[cfg(desktop)]` below; on a phone the import would be unused.
@@ -186,16 +185,6 @@ async fn entry_of_soon(vault_id: &str, note_id: &str) -> Result<IndexEntry, IpcE
         }
     }
     entry_of(vault_id, note_id)
-}
-
-/// The engine, for the commands that write a profile.
-fn engine_of(state: &AppState) -> Result<Arc<keeper_sync::engine::Engine>, IpcError> {
-    crate::sync::engine(Arc::clone(&state.platform)).map_err(|error| IpcError {
-        code: IpcErrorCode::Unsupported,
-        message: error.to_string(),
-        account_id: None,
-        retriable: false,
-    })
 }
 
 // ---------------------------------------------------------------------------
@@ -553,7 +542,7 @@ fn last_queries() -> MutexGuard<'static, HashMap<String, Arc<NoteQueryReq>>> {
 
 /// Register a subscription and return its id.
 fn register(body: Option<Arc<BodySub>>, task: tauri::async_runtime::JoinHandle<()>) -> String {
-    let id = crate::sync_ipc::new_ulid();
+    let id = crate::ids::new_ulid();
     subscriptions().insert(id.clone(), Subscription { task, body });
     id
 }
@@ -1641,115 +1630,6 @@ pub async fn notes_vaults(state: State<'_, AppState>) -> Result<Vec<NoteVaultVm>
         .collect())
 }
 
-/// Flag or unflag a synced folder as a vault (FR-94).
-///
-/// `config: None` unflags, and **removes no files** — a vault is a flag on a
-/// profile, so unflagging is a flag write and nothing else (AD-54).
-///
-/// The config arrives as `NoteVaultSettingsReq` rather than `keeper_sync`'s own
-/// `NotesConfig`: the two are field-identical, and `NotesConfig` lives in a crate
-/// with no `ts_rs` and no business acquiring one, so the request type the frontend
-/// already has generated bindings for is what crosses the wire.
-#[tauri::command]
-pub async fn notes_vault_flag(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    profile_id: String,
-    config: Option<NoteVaultSettingsReq>,
-) -> Result<NoteVaultVm, IpcError> {
-    let engine = engine_of(&state)?;
-    let mut profile = engine
-        .list_profiles()
-        .map_err(|error| crate::sync_ipc::sync_ipc_error(&error))?
-        .into_iter()
-        .find(|profile| profile.id == profile_id)
-        .ok_or_else(|| notes_error(NotesError::VaultUnknown(profile_id.clone())))?;
-
-    profile.notes = config.map(|req| apply_settings(NotesConfig::default(), &req));
-    // Also arm the exclusion FR-121 needs, once, at flag time: `.keeper/` is
-    // keeper's cache and must never be committed. `BUILTIN_EXCLUDES` already
-    // covers it, so this is belt and braces for a profile whose excludes a user
-    // has narrowed.
-    if profile.notes.is_some() && !profile.excludes.iter().any(|rule| rule.contains(".keeper")) {
-        profile.excludes.push("**/.keeper/**".to_owned());
-    }
-    engine
-        .upsert_profile(&profile)
-        .map_err(|error| crate::sync_ipc::sync_ipc_error(&error))?;
-    notes_vault::refresh(&app);
-    // The drive's notes role travels in the person's `drives.toml`.
-    crate::account_ipc::note_local_change();
-
-    // An unflagged profile has no vault to describe, and a vault whose folder is
-    // not mounted right now is not registered either. Both answer with what is
-    // true — a view model that says "no longer a vault" — rather than an error the
-    // form would have to special-case. `indexed: false` and a zero count are the
-    // honest values for a folder keeper is not indexing.
-    let Some(vault) = notes_vault::vault(&profile_id) else {
-        return Ok(NoteVaultVm {
-            id: profile.id.clone(),
-            profile_id: profile.id,
-            name: profile.name,
-            subfolder: String::new(),
-            spaces_subfolder: String::new(),
-            root: profile.local_path.to_string_lossy().into_owned(),
-            indexed: false,
-            note_count: 0,
-            unread_count: 0,
-            // A folder keeper is not indexing has no config to read a capture
-            // scaffold or tag out of, so both are absent rather than defaulted.
-            capture_template: None,
-            capture_tag: None,
-            cadence: notes_vault::cadence_vm(&NotesCadence::default()),
-            empty_reason: None,
-        });
-    };
-    let unread = notes_vault::unread_count(state.platform.as_ref(), &vault.id);
-    Ok(notes_vault::vault_vm(&vault, unread))
-}
-
-/// Save the per-vault settings (FR-120).
-#[tauri::command]
-pub async fn notes_vault_settings_save(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    vault_id: String,
-    settings: NoteVaultSettingsReq,
-) -> Result<NoteVaultVm, IpcError> {
-    let engine = engine_of(&state)?;
-    let mut profile = engine
-        .list_profiles()
-        .map_err(|error| crate::sync_ipc::sync_ipc_error(&error))?
-        .into_iter()
-        .find(|profile| profile.id == vault_id)
-        .ok_or_else(|| notes_error(NotesError::VaultUnknown(vault_id.clone())))?;
-    let current = profile.notes.clone().unwrap_or_default();
-    if let Some(requested) = &settings.spaces_subfolder {
-        let vault = vault_of(&vault_id)?;
-        let snapshot = notes_vault::snapshot(&vault_id)
-            .ok_or_else(|| notes_error(NotesError::VaultUnknown(vault_id.clone())))?;
-        if let Some(message) =
-            default_spaces::rename_refusal(vault.spaces_dir(), requested, snapshot.entries().iter())
-        {
-            return Err(IpcError {
-                code: IpcErrorCode::NotesInvalid,
-                message,
-                account_id: None,
-                retriable: false,
-            });
-        }
-    }
-    profile.notes = Some(apply_settings(current, &settings));
-    engine
-        .upsert_profile(&profile)
-        .map_err(|error| crate::sync_ipc::sync_ipc_error(&error))?;
-    notes_vault::refresh(&app);
-    crate::account_ipc::note_local_change();
-    let vault = vault_of(&vault_id)?;
-    let unread = notes_vault::unread_count(state.platform.as_ref(), &vault.id);
-    Ok(notes_vault::vault_vm(&vault, unread))
-}
-
 /// What configuring `tag` as the capture tag would do to this vault's spaces
 /// (Story 45.16, FR-193).
 ///
@@ -1798,64 +1678,6 @@ pub async fn notes_capture_impact(
         })
         .collect())
 }
-
-/// Apply a settings request onto an existing config.
-///
-/// Every field is optional and `None` means **the caller did not express this**,
-/// never "reset it" (AD-34-9): a form that does not show a knob must not be able
-/// to move it.
-///
-/// The cadence is clamped here rather than in the engine, because
-/// `SyncProfile::validate` takes `&self` and therefore *refuses* an out-of-range
-/// value instead of correcting it — so a form that sent 100 ms would fail the save
-/// rather than get the floor. Clamping first means the form shows the value
-/// actually in force (AD-34-8) and the save always lands.
-fn apply_settings(mut config: NotesConfig, req: &NoteVaultSettingsReq) -> NotesConfig {
-    if let Some(subfolder) = &req.spaces_subfolder {
-        config.spaces_subfolder = subfolder.trim().to_owned();
-    }
-    if let Some(subfolder) = req.subfolder.as_ref() {
-        let trimmed = subfolder.trim().trim_matches('/');
-        if !trimmed.is_empty() {
-            config.subfolder = trimmed.to_owned();
-        }
-    }
-    if let Some(template) = req.journal_template.as_ref() {
-        let trimmed = template.trim();
-        if !trimmed.is_empty() {
-            config.journal_template = trimmed.to_owned();
-        }
-    }
-    if let Some(template) = req.default_template.as_ref() {
-        let trimmed = template.trim();
-        config.default_template = (!trimmed.is_empty()).then(|| trimmed.to_owned());
-    }
-    if let Some(template) = req.capture_template.as_ref() {
-        let trimmed = template.trim();
-        config.capture_template = (!trimmed.is_empty()).then(|| trimmed.to_owned());
-    }
-    // Folded on the way in, never on the way out, so the stored value IS the
-    // tag the note will carry and the form cannot show a second spelling of it
-    // (AD-34-8). `capture_tag` also refuses the `template` marker, which is why
-    // this is a call rather than a trim: a capture tagged `template` would make
-    // every captured thought a scaffold (AD-82).
-    if let Some(tag) = req.capture_tag.as_ref() {
-        config.capture_tag = seed::capture_tag(tag);
-    }
-    if let Some(cadence) = req.cadence.as_ref() {
-        config.cadence = NotesCadence {
-            commit_idle_ms: cadence.commit_idle_ms.max(MIN_COMMIT_IDLE_MS),
-            push_interval_ms: cadence.push_interval_ms.max(MIN_PUSH_INTERVAL_MS),
-            push_on_blur: cadence.push_on_blur,
-        };
-    }
-    config
-}
-
-/// The cadence floors `SyncProfile::validate` enforces, mirrored here so a save
-/// is clamped rather than refused.
-const MIN_COMMIT_IDLE_MS: u64 = 500;
-const MIN_PUSH_INTERVAL_MS: u64 = 5_000;
 
 /// The active vault, or `None` when there is nothing to be active.
 ///
@@ -2359,33 +2181,17 @@ pub async fn notes_gallery(
         let folder = folder.clone();
         // A directory of hundreds on a network share can take a long time to
         // stat, and the async runtime carries every other vault's watcher.
-        tokio::task::spawn_blocking(move || {
-            // `Unavailable` and never an empty `Known`: a gallery asks the
-            // engine nothing, and an empty known list would mark every photo
-            // `Synced` — a claim nobody here is entitled to make.
-            //
-            // The gallery already passes `Unavailable`, so every row answers
-            // `Unknown` well before the ledger rung is reached (Story 56.7):
-            // this view can only ever go unread.
-            browse::browse_root(
-                &root,
-                &folder,
-                &excludes,
-                &browse::PendingView::Unavailable,
-                &browse::MaterializedView::none(),
-                &browse::VirtualView::none(),
-            )
-        })
-        .await
-        .map_err(|error| {
-            notes_error(NotesError::Name(format!(
-                "the gallery folder could not be read: {error}"
-            )))
-        })?
+        tokio::task::spawn_blocking(move || listing::browse_root(&root, &folder, &excludes))
+            .await
+            .map_err(|error| {
+                notes_error(NotesError::Name(format!(
+                    "the gallery folder could not be read: {error}"
+                )))
+            })?
     };
 
     let listed = match listing {
-        Ok(keeper_sync::browse::BrowseListing::Listed(dir)) => dir,
+        Ok(listing::BrowseListing::Listed(dir)) => dir,
         Ok(other) => {
             // `Missing` is the only other variant reachable here: `browse_root`
             // asks no volume question, because a vault is not removable media.
@@ -2822,7 +2628,7 @@ impl default_spaces::SeedVault for VaultSeedFiles<'_> {
     }
 
     fn new_id(&mut self) -> String {
-        crate::sync_ipc::new_ulid()
+        crate::ids::new_ulid()
     }
 
     fn now_local(&self) -> String {
@@ -3115,7 +2921,7 @@ async fn save_space(
         return saved_space_row(&vault_id, space_vm(def, Some(notes_vault::now_ms())));
     }
 
-    let id = crate::sync_ipc::new_ulid();
+    let id = crate::ids::new_ulid();
     let mut pairs = with_presentation(pairs);
     if let Some(hours) = space.ttl_hours.filter(|hours| *hours > 0) {
         let expires = keeper_core::notes::lifetime::expires_at(notes_vault::now_ms(), hours);
@@ -3810,7 +3616,7 @@ fn create_note(
     space_template: Option<&str>,
     notices: &mut Vec<String>,
 ) -> Result<NoteRefVm, IpcError> {
-    let id = crate::sync_ipc::new_ulid();
+    let id = crate::ids::new_ulid();
     let body_source = req.body.clone().unwrap_or_default();
     // A title the caller gave, else the first line of the body — which is the
     // whole of "no questions at capture time".
@@ -4137,7 +3943,7 @@ pub async fn notes_journal_today(vault_id: String) -> Result<NoteRefVm, IpcError
 /// configured path template, so applying the collision counter would put today's
 /// entry at `2026-08-02-2.md` and every later lookup would miss it.
 fn create_journal(vault: &Vault, rel: &str, req: &NoteCreateReq) -> Result<NoteRefVm, IpcError> {
-    let id = crate::sync_ipc::new_ulid();
+    let id = crate::ids::new_ulid();
     let title = req.title.clone().unwrap_or_else(today);
     // The journal's template comes from `req.template`, which the caller filled
     // with the shipped journal scaffold or the vault's configured default. No
@@ -7133,9 +6939,6 @@ pub async fn notes_capture_show(app: AppHandle) -> Result<(), IpcError> {
 #[tauri::command]
 pub async fn notes_capture_hide(app: AppHandle) -> Result<(), IpcError> {
     crate::notes_window::hide(&app);
-    // Dismissing the panel is how a captured thought most often ends, so the
-    // vault's commit cadence is forced here rather than waited for (AD-62).
-    notes_vault::flush();
     Ok(())
 }
 
@@ -7184,9 +6987,6 @@ pub async fn notes_capture_close(
 ) -> Result<(), IpcError> {
     let geometry = crate::notes_window::close(&app, &key);
     remember_placement(state.platform.as_ref(), &key, geometry);
-    // Dismissing a capture is how a captured thought most often ends, so the
-    // vault's commit cadence is forced here rather than waited for (AD-62).
-    notes_vault::flush();
     Ok(())
 }
 
@@ -7504,12 +7304,12 @@ pub async fn notes_export(
             .filter(|path| !path.is_file())
             .collect();
         crate::files_drives::fetch_paths(&absent).map_err(|error| {
-            keeper_sync::export::ExportRefusal::CopyFailed {
+            keeper_folder::export::ExportRefusal::CopyFailed {
                 relative_path: rel.clone(),
                 reason: error,
             }
         })?;
-        keeper_sync::export::export_note(&vault.root, &rel, &plan.attachments, &target)
+        keeper_folder::export::export_note(&vault.root, &rel, &plan.attachments, &target)
             .map(|done| (plan, done))
     })
     .await
@@ -7518,7 +7318,7 @@ pub async fn notes_export(
             "could not export {named}: {error}"
         )))
     })?
-    .map_err(|refusal| crate::sync_ipc::export_refused(&refusal))?;
+    .map_err(|refusal| crate::files_entry_ipc::export_refused(&refusal))?;
 
     tracing::info!(
         rel = %named,
@@ -7528,7 +7328,7 @@ pub async fn notes_export(
     );
     Ok(ExportReceiptVm::note(
         done.path.display().to_string(),
-        keeper_sync::export::file_name_of(&named),
+        keeper_folder::export::file_name_of(&named),
         done.written,
         plan,
     ))
@@ -7537,7 +7337,6 @@ pub async fn notes_export(
 #[cfg(test)]
 mod tests {
     use keeper_core::notes::index::NoteTagTerm;
-    use keeper_core::notes::vm::NoteCadenceVm;
 
     use super::*;
 
@@ -7578,8 +7377,8 @@ mod tests {
             name: "mind".to_owned(),
             root: root.clone(),
             local_path: root,
-            config: NotesConfig::default(),
-            excludes: Arc::new(keeper_sync::exclude::ExcludeSet::new(&[]).expect("excludes")),
+            config: notes_vault::VaultConfig::default(),
+            excludes: Arc::new(keeper_folder::exclude::ExcludeSet::new(&[]).expect("excludes")),
         }
     }
 
@@ -7674,7 +7473,7 @@ mod tests {
 
     #[tokio::test]
     async fn multi_drive_subscription_wakes_without_a_primary_change() {
-        let id = crate::sync_ipc::new_ulid();
+        let id = crate::ids::new_ulid();
         let mut req = default_query(None);
         req.vault_ids = vec![id.clone(), "secondary".into()];
         last_queries().insert(id.clone(), Arc::new(req));
@@ -7913,7 +7712,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!(
             "keeper-ipc-data-{tag}-{}-{}",
             std::process::id(),
-            crate::sync_ipc::new_ulid()
+            crate::ids::new_ulid()
         ));
         std::fs::create_dir_all(&dir).expect("data dir");
         dir
@@ -8861,73 +8660,6 @@ mod tests {
     }
 
     #[test]
-    fn a_cadence_below_the_floor_is_clamped_rather_than_refused() {
-        // `SyncProfile::validate` refuses an out-of-range cadence, so a form that
-        // sent 100 ms would fail the save instead of getting the floor.
-        let clamped = apply_settings(
-            NotesConfig::default(),
-            &NoteVaultSettingsReq {
-                subfolder: None,
-                spaces_subfolder: None,
-                journal_template: None,
-                default_template: None,
-                capture_template: None,
-                capture_tag: None,
-                cadence: Some(NoteCadenceVm {
-                    commit_idle_ms: 100,
-                    push_interval_ms: 1_000,
-                    push_on_blur: false,
-                }),
-            },
-        );
-        assert_eq!(clamped.cadence.commit_idle_ms, MIN_COMMIT_IDLE_MS);
-        assert_eq!(clamped.cadence.push_interval_ms, MIN_PUSH_INTERVAL_MS);
-        assert!(!clamped.cadence.push_on_blur);
-    }
-
-    #[test]
-    fn an_unexpressed_setting_leaves_the_stored_value_alone() {
-        // AD-34-9: a form that does not show a knob must not be able to move it.
-        let stored = NotesConfig {
-            subfolder: "second-brain".to_owned(),
-            journal_template: "daily/{yyyy}-{mm}-{dd}.md".to_owned(),
-            default_template: Some("note.md".to_owned()),
-            ..Default::default()
-        };
-        let after = apply_settings(
-            stored.clone(),
-            &NoteVaultSettingsReq {
-                subfolder: None,
-                spaces_subfolder: None,
-                journal_template: None,
-                default_template: None,
-                capture_template: None,
-                capture_tag: None,
-                cadence: None,
-            },
-        );
-        assert_eq!(after.subfolder, stored.subfolder);
-        assert_eq!(after.journal_template, stored.journal_template);
-        assert_eq!(after.default_template, stored.default_template);
-        assert_eq!(after.cadence, stored.cadence);
-
-        // An explicit empty default template clears it — that IS an expression.
-        let cleared = apply_settings(
-            stored,
-            &NoteVaultSettingsReq {
-                subfolder: None,
-                spaces_subfolder: None,
-                journal_template: None,
-                default_template: Some(String::new()),
-                capture_template: None,
-                capture_tag: None,
-                cadence: None,
-            },
-        );
-        assert_eq!(cleared.default_template, None);
-    }
-
-    #[test]
     fn a_space_definition_reads_the_one_level_form_and_the_nested_one() {
         let flat = concat!(
             "---\n",
@@ -9247,8 +8979,8 @@ mod attach_and_table_tests {
             name: "mind".to_owned(),
             root,
             local_path,
-            config: NotesConfig::default(),
-            excludes: Arc::new(keeper_sync::exclude::ExcludeSet::new(&[]).expect("excludes")),
+            config: notes_vault::VaultConfig::default(),
+            excludes: Arc::new(keeper_folder::exclude::ExcludeSet::new(&[]).expect("excludes")),
         }
     }
 

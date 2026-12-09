@@ -3,7 +3,7 @@
  * the suites that render something which depends on one. Each suite overrides
  * only the fields its case is about.
  */
-import type { DriveOfferVm, MatrixOfferVm, OrgAccountVm, ProviderOfferVm } from "@/lib/ipc/client";
+import type { MatrixOfferVm, OrgAccountVm, ProviderOfferVm } from "@/lib/ipc/client";
 
 export function accountVm(over: Partial<OrgAccountVm> = {}): OrgAccountVm {
   return {
@@ -50,39 +50,10 @@ export function accountVm(over: Partial<OrgAccountVm> = {}): OrgAccountVm {
       },
     ],
     lastSyncedMs: null,
-    forgeConnected: false,
     faults: [],
-    offers: { drives: [], providers: [], matrix: [] },
+    offers: { providers: [], matrix: [] },
     restore: { sentence: null, pending: [], listeningOff: false },
     revision: 0,
-    ...over,
-  };
-}
-
-/** A drive another device syncs (Epic 84): a notes vault with a task ledger. */
-export function driveOffer(over: Partial<DriveOfferVm> = {}): DriveOfferVm {
-  return {
-    // Identity is (normalized remote, branch, name), so the key names the branch
-    // and the name below (Epic 85, AD-327/F2).
-    key: "drive:https://git.acme.dev/tgorka/notes#trunk^Acme notes",
-    name: "Acme notes",
-    remoteUrl: "https://git.acme.dev/tgorka/notes.git",
-    branch: "trunk",
-    credential: "own",
-    notes: "vault",
-    recordings: null,
-    voices: null,
-    agents: null,
-    sessions: null,
-    tasks: "ledger",
-    excludes: [".DS_Store"],
-    lfsThresholdBytes: null,
-    virtualPatterns: null,
-    virtualOverBytes: null,
-    releaseTtlMs: null,
-    tags: [],
-    commitSubjectTemplate: null,
-    devices: ["iphone-3f2a", "ipad-91c0"],
     ...over,
   };
 }

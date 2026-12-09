@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::drive::{DriveFolder, DriveHistory, DriveRevision};
 use keeper_core::agents::agentd::DrivePin;
 use keeper_core::agents::label::{
     Integrity, Label, LabelBody, LabelCause, LabelCauseKind, Readers,
@@ -12,7 +13,6 @@ use keeper_core::agents::log::{HostSlug, LineBody, LogLine, LINE_VERSION};
 use keeper_core::agents::session::{compose_session_agent_toml, SessionAgent, SessionKind};
 use keeper_core::sessions::offer::{ChoiceVm, NoteIntentVm, PanelIntentVm};
 use keeper_core::sessions::promote::PromoteState;
-use keeper_sync::SyncProfile;
 use matrix_sdk::ruma::{OwnedRoomId, OwnedUserId};
 
 use super::*;
@@ -160,20 +160,31 @@ fn label(ids: &[&str]) -> Label {
     }
 }
 
-fn profile(root: &Path) -> SyncProfile {
-    let mut profile = SyncProfile::new(
-        "P1".to_owned(),
-        "tgdrive".to_owned(),
-        root.to_owned(),
-        "https://forge.example/tgdrive.git".to_owned(),
-    );
-    profile.sessions = Some(Default::default());
-    profile.agents = Some(Default::default());
-    profile
+struct NoHistory;
+
+impl DriveHistory for NoHistory {
+    fn log(&self, _: &str, _: usize) -> Result<Vec<DriveRevision>, String> {
+        Err("no history".to_owned())
+    }
+
+    fn bytes(&self, _: &str, _: &DriveRevision) -> Result<Option<Vec<u8>>, String> {
+        Ok(None)
+    }
+}
+
+fn profile(root: &Path) -> DriveFolder {
+    DriveFolder {
+        id: "P1".to_owned(),
+        name: "tgdrive".to_owned(),
+        root: root.to_owned(),
+        sessions: Some("60-sessions".to_owned()),
+        agents: Some("80-agents".to_owned()),
+        history: std::sync::Arc::new(NoHistory),
+    }
 }
 
 /// The drive's `_drive.toml`, owned by tgorka and read by `ids`.
-fn declare(profile: &SyncProfile, ids: &[&str]) {
+fn declare(profile: &DriveFolder, ids: &[&str]) {
     let root = profile.agents_root().expect("agents zone");
     std::fs::create_dir_all(&root).expect("agents zone");
     let readers: Vec<String> = ids.iter().map(|id| format!("\"{id}\"")).collect();
@@ -268,9 +279,9 @@ fn append_log(zone: &Path, text: &str) {
         .expect("append");
 }
 
-fn out<'a>(profile: &SyncProfile, vault: &'a Vault, pin: Option<&'a DrivePin>) -> OutOf<'a> {
+fn out<'a>(profile: &DriveFolder, vault: &'a Vault, pin: Option<&'a DrivePin>) -> OutOf<'a> {
     OutOf {
-        profile: crate::drive::DriveFolder::of_profile(profile),
+        profile: profile.clone(),
         vault,
         pin: Ok(pin),
     }
@@ -934,7 +945,7 @@ fn promoting_out_respects_the_label() {
     promote().expect("a label the drive's readers fit is promoted");
 }
 
-type Arrange = dyn Fn(&Path, &SyncProfile) -> Option<DrivePin>;
+type Arrange = dyn Fn(&Path, &DriveFolder) -> Option<DrivePin>;
 
 /// R95K-01, R95K-02: a promotion out is refused — nothing written, the
 /// panel saying so — whenever who reads the session or the drive cannot be
@@ -1095,8 +1106,8 @@ fn a_promotion_never_lands_where_maintenance_commits() {
         let (drive, zone) = drive();
         put(&zone, NOTE_REL, NOTE.as_bytes(), AN_HOUR);
         let mut profile = profile(drive.path());
-        profile.agents.as_mut().expect("agents").subfolder = agents.to_owned();
-        profile.sessions.as_mut().expect("sessions").subfolder = sessions.to_owned();
+        profile.agents = Some(agents.to_owned());
+        profile.sessions = Some(sessions.to_owned());
         declare(&profile, &[TG]);
         let pinned = pin(&[TG]);
         let vault = Vault::at(drive.path());
@@ -1297,126 +1308,12 @@ fn what_the_panel_cannot_read_it_says() {
     );
 }
 
-/// The drive at `root` as a git repository, committing `paths` at the
-/// epoch second `at`.
-fn git(root: &Path, args: &[&str], at: i64) {
-    let date = format!("{at} +0000");
-    let status = std::process::Command::new("git")
-        .current_dir(root)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_AUTHOR_DATE", &date)
-        .env("GIT_COMMITTER_DATE", &date)
-        .args([
-            "-c",
-            "user.name=t",
-            "-c",
-            "user.email=t@h",
-            "-c",
-            "commit.gpgsign=false",
-        ])
-        .args(args)
-        .status()
-        .expect("git");
-    assert!(status.success(), "git {args:?}");
-}
-
 fn set_mtime(path: &Path, age: Duration) {
     std::fs::File::options()
         .write(true)
         .open(path)
         .and_then(|file| file.set_modified(SystemTime::now() - age))
         .expect("mtime");
-}
-
-/// R95K-11: "newer" is told by what changed, not by a file's mtime. A
-/// checkout that leaves the vault copy's mtime newer than the candidate's
-/// does not hide a candidate edited and committed after promotion; and
-/// after the candidate is edited here, a review-only write to the vault
-/// copy — committed or not — does not make the copy the newer one.
-#[test]
-fn staleness_is_by_what_changed_not_by_mtime() {
-    let (drive, zone) = drive();
-    let root = drive.path();
-    put(&zone, NOTE_REL, NOTE.as_bytes(), AN_HOUR);
-    let profile = profile(root);
-    declare(&profile, &[TG]);
-    let pinned = pin(&[TG]);
-    let vault = Vault::at(root);
-    let out = out(&profile, &vault, Some(&pinned));
-    promote_out(
-        &zone,
-        SESSION,
-        &request(TARGET, Some(&sha256_hex(NOTE))),
-        Some(&tgorka()),
-        &out,
-    )
-    .expect("promoted");
-    let t0 = 1_790_000_000;
-    git(root, &["init", "-q"], t0);
-    git(root, &["add", "-A"], t0);
-    git(root, &["commit", "-q", "-m", "promoted"], t0);
-    let candidate = zone.join(SESSION).join(NOTE_REL);
-    std::fs::write(&candidate, NOTE.replace("Three", "Four")).expect("edited");
-    git(root, &["commit", "-q", "-am", "edited"], t0 + 60);
-    // A checkout: the copy's mtime now, the candidate's an hour ago.
-    set_mtime(&candidate, AN_HOUR);
-    set_mtime(&root.join(TARGET), Duration::ZERO);
-    let vm = panel(&zone, SESSION, &out, None).expect("panel");
-    assert_eq!(vm.knowledge[0].state, Some(PromoteState::Stale));
-
-    // Edited again here, then the copy unticked and ticked: review only.
-    std::fs::write(&candidate, NOTE.replace("Three", "Five")).expect("edited");
-    set_mtime(&candidate, AN_HOUR);
-    tick(&zone, "tgorka", false, &out).expect("unticked");
-    tick(&zone, "tgorka", true, &out).expect("ticked");
-    let vm = panel(&zone, SESSION, &out, None).expect("panel");
-    assert_eq!(vm.knowledge[0].state, Some(PromoteState::Stale));
-    git(root, &["commit", "-q", "-am", "ticked"], t0 + 120);
-    set_mtime(&root.join(TARGET), Duration::ZERO);
-    let vm = panel(&zone, SESSION, &out, None).expect("panel");
-    assert_eq!(vm.knowledge[0].state, Some(PromoteState::Stale));
-}
-
-/// R95K2-06: review-only commits never date what a vault copy says, at
-/// the history's edge either: sixteen tick/untick commits after the
-/// candidate changed leave no commit read that says when the copy's text
-/// last changed, so the row is `unknown` — never `ok` by the time of a
-/// tick.
-#[test]
-fn review_commits_past_the_history_read_never_date_the_copy() {
-    let (drive, zone) = drive();
-    let root = drive.path();
-    put(&zone, NOTE_REL, NOTE.as_bytes(), AN_HOUR);
-    let profile = profile(root);
-    declare(&profile, &[TG]);
-    let pinned = pin(&[TG]);
-    let vault = Vault::at(root);
-    let out = out(&profile, &vault, Some(&pinned));
-    promote_out(
-        &zone,
-        SESSION,
-        &request(TARGET, Some(&sha256_hex(NOTE))),
-        Some(&tgorka()),
-        &out,
-    )
-    .expect("promoted");
-    let t0 = 1_790_000_000;
-    git(root, &["init", "-q"], t0);
-    git(root, &["add", "-A"], t0);
-    git(root, &["commit", "-q", "-m", "promoted"], t0);
-    std::fs::write(
-        zone.join(SESSION).join(NOTE_REL),
-        NOTE.replace("Three", "Four"),
-    )
-    .expect("edited");
-    git(root, &["commit", "-q", "-am", "edited"], t0 + 60);
-    for n in 0..16 {
-        tick(&zone, "tgorka", n % 2 == 1, &out).expect("review");
-        git(root, &["commit", "-q", "-am", "review"], t0 + 120 + n);
-    }
-    let vm = panel(&zone, SESSION, &out, None).expect("panel");
-    assert_eq!(vm.knowledge[0].state, Some(PromoteState::Unknown));
 }
 
 /// R95K2-06: before a vault copy has any commit, a tick moves its mtime
@@ -1813,7 +1710,7 @@ fn an_interrupted_promotion_out_publishes_the_version_it_reviewed() {
 /// A drive with `NOTE_REL` in its session, declared and pinned as tgorka's,
 /// whose first promotion of it out to `TARGET` failed in the vault's write:
 /// the row recorded, the reviewed version kept in the zone.
-fn interrupted() -> (tempfile::TempDir, PathBuf, SyncProfile, DrivePin) {
+fn interrupted() -> (tempfile::TempDir, PathBuf, DriveFolder, DrivePin) {
     let (drive, zone) = drive();
     put(&zone, NOTE_REL, NOTE.as_bytes(), AN_HOUR);
     put(&zone, "artifacts/other.md", b"other\n", AN_HOUR);
@@ -1867,8 +1764,8 @@ fn an_agents_folder_the_disk_cannot_vouch_for_is_no_absence() {
             put(&zone, "artifacts/plan.md", b"# Plan\n", AN_HOUR);
             let mut profile = profile(drive.path());
             let agents = profile.agents_root().expect("agents zone");
-            let config = profile.agents.as_mut().expect("agents");
-            config.subfolder = spelling.replace("{}", &config.subfolder);
+            let subfolder = profile.agents.as_mut().expect("agents");
+            *subfolder = spelling.replace("{}", subfolder);
             match shape {
                 "no declaration" => std::fs::create_dir_all(&agents).expect("agents"),
                 "a link to nothing" => {
@@ -2479,7 +2376,7 @@ fn an_unreadable_session_record_keeps_its_promotion() {
 
 /// A drive with `NOTE_REL` and `artifacts/other.md` in its session,
 /// declared and pinned as tgorka's.
-fn harvest_drive() -> (tempfile::TempDir, PathBuf, SyncProfile, DrivePin) {
+fn harvest_drive() -> (tempfile::TempDir, PathBuf, DriveFolder, DrivePin) {
     let (drive, zone) = drive();
     put(&zone, NOTE_REL, NOTE.as_bytes(), AN_HOUR);
     put(&zone, "artifacts/other.md", b"other\n", AN_HOUR);
@@ -4033,15 +3930,15 @@ fn s1194_ac7_staleness_on_a_files_drive_is_by_the_manifests_revision_time() {
     let (drive, zone) = drive();
     let root = drive.path();
     put(&zone, NOTE_REL, NOTE.as_bytes(), AN_HOUR);
-    let git_profile = profile(root);
-    declare(&git_profile, &[TG]);
+    let base = profile(root);
+    declare(&base, &[TG]);
     let pinned = pin(&[TG]);
     let vault = Vault::at(root);
     let manifest = std::sync::Arc::new(Manifest::default());
-    let files_drive = crate::drive::DriveFolder {
+    let files_drive = DriveFolder {
         id: "files-0123456789abcdef0123456789abcdef".to_owned(),
         history: manifest.clone(),
-        ..crate::drive::DriveFolder::of_profile(&git_profile)
+        ..base
     };
     let out = OutOf {
         profile: files_drive,

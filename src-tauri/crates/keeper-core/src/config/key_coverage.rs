@@ -18,11 +18,10 @@ fn service_file_default_matches_registry_fallback() {
 
 /// Coverage: every settings key the crates actually use is classified here.
 ///
-/// This module is the story. `keeper-syncd`'s config derives its accepted-key
-/// set from the type at runtime and so cannot drift; that trick is not
-/// available here, because these keys are `const` strings in function bodies
-/// and two of them are built with `format!`. The honest substitute is to read
-/// the source — the pattern `src/test/command-registration.test.ts` and
+/// These keys are `const` strings in function bodies and two of them are
+/// built with `format!`, so no type can carry the accepted set. The honest
+/// substitute is to read the source — the pattern
+/// `src/test/command-registration.test.ts` and
 /// `src/test/file-scheme-registration.test.ts` already set in this repo, both
 /// of which exist because the alternative was a silent gap.
 mod coverage {
@@ -31,11 +30,7 @@ mod coverage {
     use std::path::{Path, PathBuf};
 
     /// The crates whose `src/` may touch the `settings` table.
-    ///
-    /// `keeper-sync` and `keeper-syncd` are scanned even though they hold no
-    /// call site today: the day one of them grows one is exactly the day this
-    /// test needs to notice.
-    const SCANNED_CRATES: &[&str] = &["keeper-core", "keeper", "keeper-sync", "keeper-syncd"];
+    const SCANNED_CRATES: &[&str] = &["keeper-core", "keeper"];
 
     /// The places a key is not knowable from the source, each with its reason.
     ///
@@ -51,18 +46,14 @@ mod coverage {
     /// a layered value): a synced key goes through
     /// `apply_synced_setting` as above, and the one other key it writes is
     /// the device-local `account.<id>.restored` marker, whose account id is
-    /// only known at runtime, and 121.2's `account.<id>.moved` marker.
-    /// `keeper/src/account_move.rs`'s `write_bridge_base` (story 121.2)
-    /// keeps the bridge's base under the device-local
-    /// `account.<id>.bridged`, whose account id is only known at runtime
-    /// too. A further entry here
+    /// only known at runtime, and 121.2's `account.<id>.moved` marker. A
+    /// further entry here
     /// needs its own reason, and adding one without writing it fails this
     /// test by name.
     const DYNAMIC_SITES: &[(&str, &str)] = &[
         ("keeper-core/src/registry.rs", "import_config_file"),
         ("keeper-core/src/registry.rs", "apply_synced_setting"),
         ("keeper/src/account_settings.rs", "set"),
-        ("keeper/src/account_move.rs", "write_bridge_base"),
     ];
 
     /// Classified keys that live only in `settings_values` records, never the

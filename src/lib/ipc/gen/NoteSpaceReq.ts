@@ -5,11 +5,10 @@
  *
  * A complete description of the space, not a patch: an update rewrites the
  * definition wholesale, so a caller that omits a field is saying "this space
- * has none" rather than "leave it alone". That is the opposite of
- * [`NoteVaultSettingsReq`]'s rule and it is deliberate — a space is a handful
- * of values on one form, all of them on screen at once, so "absent means
- * unchanged" would only be a way for a stale form to resurrect a term the
- * user deleted.
+ * has none" rather than "leave it alone". That is deliberate — a space is a
+ * handful of values on one form, all of them on screen at once, so "absent
+ * means unchanged" would only be a way for a stale form to resurrect a term
+ * the user deleted.
  */
 export type NoteSpaceReq = { baseSpaceId: string | null, pinned: boolean, ttlHours: number | null, text: string | null, 
 /**
