@@ -208,7 +208,7 @@ fn catalog_of(
 ) -> Option<settings_sync::Catalog> {
     match mine {
         Some(mine) => Some(mine.catalog.clone()),
-        None => crate::account_settings::catalog(platform.as_ref(), data_dir, account_id, None)
+        None => crate::account_settings::catalog(platform.as_ref(), data_dir, account_id)
             .inspect_err(|error| tracing::warn!(%error, "move: the catalog does not read"))
             .ok(),
     }

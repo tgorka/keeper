@@ -17,7 +17,7 @@ use std::sync::Arc;
 use keeper_core::error::CoreError;
 use keeper_core::org_account::device_state::{DeviceStateFile, MatrixState, ProviderState};
 use keeper_core::org_account::manifest::{DriveRecord, MatrixRecord, ProviderRecord};
-use keeper_core::org_account::settings_sync::{self, Catalog, LocalDrive};
+use keeper_core::org_account::settings_sync::{self, Catalog};
 use keeper_core::platform::Platform;
 use keeper_core::providers::store;
 use keeper_core::registry;
@@ -44,7 +44,7 @@ pub(crate) fn gather(
     data_dir: &Path,
     account_id: &str,
 ) -> Result<Mine, CoreError> {
-    let catalog = catalog(platform.as_ref(), data_dir, account_id, None)?;
+    let catalog = catalog(platform.as_ref(), data_dir, account_id)?;
 
     let listing = store::list_providers(data_dir)?;
     let mut providers = Vec::with_capacity(listing.rows.len());
@@ -128,13 +128,15 @@ pub(crate) fn gather(
 /// The catalog a pulled setting is translated against, bound to the
 /// configured account and trusting only its own origins (F5): a pulled
 /// "use my account" for a drive or provider elsewhere is not applied.
+/// Git drives ended with 121.4, so the drive list is known and empty: a
+/// setting naming one resolves to nothing, and a files drive resolves
+/// through `files_drives`.
 pub(crate) fn catalog(
     platform: &dyn Platform,
     data_dir: &Path,
     account_id: &str,
-    drives: Option<Vec<LocalDrive>>,
 ) -> Result<Catalog, CoreError> {
-    let mut catalog = Catalog::with_providers(data_dir, drives)?;
+    let mut catalog = Catalog::with_providers(data_dir, Some(Vec::new()))?;
     catalog.account_id = Some(account_id.to_owned());
     catalog.files_drives = crate::files_drives::held_references();
     let descriptor = crate::account_ipc::descriptor().filter(|d| d.id == account_id);

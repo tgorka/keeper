@@ -144,7 +144,7 @@ fn catalog_of(
     data_dir: &Path,
     account_id: &str,
 ) -> Result<Catalog, CoreError> {
-    account_settings::catalog(platform, data_dir, account_id, None)
+    account_settings::catalog(platform, data_dir, account_id)
 }
 
 /// What a saved drive sets moving, as `sync_profile_save` does: the sessions
