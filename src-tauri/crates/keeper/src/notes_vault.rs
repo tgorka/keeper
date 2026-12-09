@@ -51,21 +51,17 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use keeper_core::notes::frontmatter::{FieldValue, Frontmatter};
 use keeper_core::notes::index::{
     link_key, IndexBuilder, IndexCache, IndexEntry, IndexSnapshot, NoteDelta, RecordingTagDelta,
-    FIELD_DEVICE, FIELD_ORIGIN, INDEX_SCHEMA,
+    INDEX_SCHEMA,
 };
 use keeper_core::notes::order;
 use keeper_core::notes::search_index::{NoteDoc, SearchIndex, SEARCH_DB_FILE};
 use keeper_core::notes::vm::NoteSearchStateVm;
 use keeper_core::notes::vm::{
-    NoteAttachmentVm, NoteCadenceVm, NoteDiffVm, NoteHunkVm, NoteIndexProgressVm, NoteRevisionVm,
-    NoteVaultVm,
+    NoteAttachmentVm, NoteDiffVm, NoteHunkVm, NoteIndexProgressVm, NoteRevisionVm, NoteVaultVm,
 };
 use keeper_core::notes::{links, naming, recording_note, tags, templates, NotesError};
 use keeper_core::platform::Platform;
-use keeper_sync::exclude::ExcludeSet;
-use keeper_sync::git::history;
-use keeper_sync::profile::{NotesCadence, NotesConfig, SyncProfile};
-use keeper_sync::provenance::{Provenance, SyncSource};
+use keeper_folder::exclude::ExcludeSet;
 use tauri::{AppHandle, Manager};
 use tokio::sync::{mpsc, watch};
 
@@ -99,18 +95,6 @@ const MAX_INDEXED_BODY: usize = 1024 * 1024;
 /// How many characters of body a row's snippet carries.
 const SNIPPET_CHARS: usize = 240;
 
-/// How many commits the provenance projection reads per vault (AD-63).
-///
-/// Unread state is about recent change: a note nobody has touched in two hundred
-/// commits is read by definition, and an unbounded revwalk on every index
-/// publish is not a steady state.
-const PROVENANCE_COMMITS: u32 = 200;
-
-/// Record and field separators for the `git log` projections. ASCII control
-/// characters, so neither can appear in a sanitized trailer value or a subject.
-const RECORD_SEP: &str = "\u{1e}";
-const FIELD_SEP: &str = "\u{1f}";
-
 /// The scan phases a progress message reports.
 const PHASE_PARSING: &str = "parsing";
 const PHASE_READY: &str = "ready";
@@ -120,6 +104,42 @@ const PHASE_SCANNING: &str = "scanning";
 // The registry
 // ---------------------------------------------------------------------------
 
+/// Where a vault lives inside a notes-flagged folder, by default (AD-54).
+pub(crate) const DEFAULT_NOTES_SUBFOLDER: &str = "notes";
+/// Where a journal entry for a given day is written, by default (FR-99).
+pub(crate) const DEFAULT_JOURNAL_TEMPLATE: &str = "journal/{yyyy}/{yyyy}-{mm}-{dd}.md";
+/// Vault-relative directory holding saved space notes, by default.
+const DEFAULT_SPACES_SUBFOLDER: &str = "spaces";
+
+/// Vault layout and template configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct VaultConfig {
+    /// The vault root, relative to `local_path`.
+    pub subfolder: String,
+    /// Vault-relative directory holding saved space notes.
+    pub spaces_subfolder: String,
+    /// Vault-relative path template for a day's journal entry.
+    pub journal_template: String,
+    /// Vault-relative path of the template a new note starts from, if any.
+    pub default_template: Option<String>,
+    /// Vault-relative path of the template a quick capture starts from, if any.
+    pub capture_template: Option<String>,
+    /// The tag every quick capture carries, in canonical form, if any.
+    pub capture_tag: Option<String>,
+}
+
+impl Default for VaultConfig {
+    fn default() -> Self {
+        Self {
+            subfolder: DEFAULT_NOTES_SUBFOLDER.to_owned(),
+            spaces_subfolder: DEFAULT_SPACES_SUBFOLDER.to_owned(),
+            journal_template: DEFAULT_JOURNAL_TEMPLATE.to_owned(),
+            default_template: None,
+            capture_template: None,
+            capture_tag: None,
+        }
+    }
+}
 /// One registered vault: the profile it rides on, resolved once.
 ///
 /// `root` is **canonicalized at registration** and never re-derived from a
@@ -136,7 +156,7 @@ pub struct Vault {
     /// Canonical profile root. A file link may point anywhere inside it
     /// (FR-109), and nowhere else.
     pub local_path: PathBuf,
-    pub config: NotesConfig,
+    pub config: VaultConfig,
     /// keeper's exclusion rules, compiled once and shared by the scan and the
     /// watcher tap so both agree on what a vault contains.
     pub excludes: Arc<ExcludeSet>,
@@ -179,8 +199,6 @@ struct Slot {
     heads: Arc<HashMap<String, HeadRevision>>,
     /// Work handed to the reconciler. Dropping the slot ends the task.
     work: mpsc::UnboundedSender<Work>,
-    /// The AD-62 cadence, evaluated by the ~1 Hz supervisor tick.
-    cadence: Cadence,
 }
 
 /// What the reconciler is asked to do. Everything else it decides itself.
@@ -189,10 +207,7 @@ enum Work {
     Touched(Vec<String>),
     /// Publish a space mutation before its command promises the rail can reload.
     Publish(Vec<String>, tokio::sync::oneshot::Sender<()>),
-    /// Discard everything and cold-scan — `notes_index_rebuild`, or a lagged
-    /// watcher tap, where a burst that outran the channel degrades to a slower
-    /// correct answer rather than a lost update.
-    Rescan,
+    /// Discard everything and cold-scan — `notes_index_rebuild`.
     Rebuild,
     EmbeddingModelChanged,
     EmbedTick,
@@ -201,11 +216,6 @@ enum Work {
         model: String,
         rows: Result<Vec<(i64, String, Vec<f32>)>, keeper_core::providers::embed::EmbedError>,
     },
-    /// The provenance projection came back. Origin is a *git* fact the pure
-    /// index cannot know, so it arrives as a second pass over the entry set:
-    /// the reconciler stamps `keeper.origin` and `keeper.device` onto each
-    /// entry's fields (which is where `origin:` reads them) and republishes.
-    Heads(HashMap<String, HeadRevision>),
     /// A recording session's canonical tags changed — the tag tree's second
     /// producer reporting in (Story 42.5, FR-143).
     ///
@@ -230,8 +240,9 @@ enum Work {
 static REGISTRY: LazyLock<Mutex<HashMap<String, Slot>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-/// Whether the watcher-tap subscriber is running for this process.
-static TAP_RUNNING: LazyLock<Mutex<bool>> = LazyLock::new(|| Mutex::new(false));
+/// Cached application data directory, captured on [`refresh`] for helpers that
+/// run without an `AppHandle` (such as [`write_conflict_copy`]).
+static DATA_DIR: LazyLock<Mutex<Option<PathBuf>>> = LazyLock::new(|| Mutex::new(None));
 
 /// Lock the registry, recovering a poisoned lock — the map holds plain handles
 /// with no invariant a mid-write panic could break, and notes must never be the
@@ -242,10 +253,11 @@ fn registry() -> MutexGuard<'static, HashMap<String, Slot>> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-fn tap_flag() -> MutexGuard<'static, bool> {
-    TAP_RUNNING
+fn stored_data_dir() -> Option<PathBuf> {
+    DATA_DIR
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
 }
 
 /// Start the notes subsystem: build the registry from the profile set, then
@@ -259,7 +271,6 @@ fn tap_flag() -> MutexGuard<'static, bool> {
 pub fn start(app: &AppHandle) {
     tracing::info!("notes: starting the vault registry");
     refresh(app);
-    start_tap();
 }
 
 /// Rebuild the registry from the current profile set.
@@ -268,40 +279,12 @@ pub fn start(app: &AppHandle) {
 /// vault list *is* a filter over the profile list" (AD-54): flagging a folder
 /// adds a vault, unflagging removes one and deletes nothing.
 pub fn refresh(app: &AppHandle) {
-    // Every early return below says so, at a level the app can actually print.
-    // Two field reports in a row on Story 44.3 turned on "did this even run",
-    // and the answer was unreadable because this function could return three
-    // different ways in silence: no engine, an unreadable profile set, and — the
-    // one that is easiest to miss — a profile set with no flagged vault in it,
-    // which leaves the loops below nothing to iterate and produces exactly the
-    // same blank log as never being called at all.
-    // A keeper-files drive with a `notes` role is a vault too (119.4), keyed
-    // by its `files-<hex>` id, engine or not.
-    let drive_vaults: Vec<Vault> = crate::files_drives::held()
+    let wanted: Vec<Vault> = crate::files_drives::held()
         .iter()
         .filter_map(crate::notes_files::register_drive)
         .collect();
     crate::notes_files::start_files_tap();
-    let profiles = match crate::sync::engine_if_open() {
-        None if drive_vaults.is_empty() => {
-            tracing::info!(
-                "notes: no sync engine yet, so no vaults; the next refresh re-enters here"
-            );
-            return;
-        }
-        None => Vec::new(),
-        Some(engine) => match engine.list_profiles() {
-            Ok(profiles) => profiles,
-            Err(error) => {
-                tracing::warn!(%error, "notes: could not read the profile set; registry unchanged");
-                return;
-            }
-        },
-    };
-    let mut wanted: Vec<Vault> = profiles.iter().filter_map(register_one).collect();
-    wanted.extend(drive_vaults);
     tracing::info!(
-        profiles = profiles.len(),
         vaults = wanted.len(),
         "notes: refreshing the vault registry"
     );
@@ -334,75 +317,17 @@ pub fn refresh(app: &AppHandle) {
     }
     let registered: Vec<Vault> = guard.values().map(|slot| slot.vault.clone()).collect();
     drop(guard);
-    // Seed the default spaces (Story 44.3, FR-156, AD-79), after the lock is
-    // dropped: a command arriving mid-seed must not queue behind it.
-    //
-    // **Every registered vault, not only a newly registered one.** The run plans
-    // against what is on `spaces/` and refuses to write when it cannot read, so
-    // repeating it is free and a run that declined once gets another chance the
-    // next time anything refreshes. Restricting it to first registration bought
-    // one directory listing per refresh and cost exactly that second chance —
-    // which is the difference between a vault that heals itself and one that
-    // needs the user to find a menu item they have no reason to press.
-    //
-    // It deliberately does NOT wait for the first scan: seeding asks the
-    // directory, not an index that has not been built yet, so a cold vault
-    // converges on its first registration instead of on the second.
-    //
-    // **Off this thread, because asking the directory can block forever.**
-    // Measured on the owner's machine: `refresh` sat inside
-    // `default_spaces::seed -> read_dir -> opendir -> __open_nocancel` for the
-    // whole life of the process. A vault on a removable volume can stall an
-    // `open` indefinitely — the drive is asleep, it was pulled mid-call, or
-    // macOS is holding the call while it decides whether this build may read
-    // the volume at all, which a fresh ad-hoc signature makes it do again every
-    // install. `refresh` runs on startup and after every profile write, so a
-    // blocking seed there does not merely delay itself: `start_tap` below never
-    // arms, no later refresh ever retries, and the app comes up with a notes
-    // subsystem that is silent and will not recover. Spawned, the same stall
-    // costs exactly the seeding it was in, and the next refresh tries again.
-    // The untouched new notes a previous run left (AD-304) are settled on the
-    // same thread and the same terms: they are read from the vault, which can
-    // stall like the seeding.
-    //
-    // **Never into a drive that has no history yet.** A seed written before
-    // the first clone makes the folder non-empty, so the engine adopts it
-    // instead of cloning, and the ten default notes become the root commit of
-    // a history the remote has never seen. A desktop merges its way out; a
-    // phone never merges (AD-199) and says "reset this copy" for ever — both
-    // of kalypso's drives, for two weeks (2026-10-18). The seed waits for the
-    // first pass that brings history down, which is also the pass that
-    // usually brings the remote's own ledgers with it; the phone refreshes
-    // after every pass (`phone_synced`) and the desktop on its next refresh.
-    // Asked on the spawned thread, because opening the repository is a read
-    // of the vault's volume like the seed's own.
     let data_dir = app.state::<crate::ipc::AppState>().platform.data_dir().ok();
-    let drives: HashMap<&str, (&str, bool)> = profiles
-        .iter()
-        .map(|p| (p.id.as_str(), (p.branch.as_str(), p.removable)))
-        .collect();
+    if let Some(dir) = &data_dir {
+        *DATA_DIR
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(dir.clone());
+    }
     for vault in registered {
         let data_dir = data_dir.clone();
-        let drive = drives
-            .get(vault.id.as_str())
-            .map(|(branch, removable)| ((*branch).to_owned(), *removable));
         tauri::async_runtime::spawn_blocking(move || {
-            // A keeper-files vault seeds once the manifest holds its subtree
-            // and it is pinned here (119.4): a vault whose spaces are not on
-            // this device would read as unseeded.
-            let seedable = if crate::notes_files::is_files_vault(&vault) {
-                crate::notes_files::seedable(&vault)
-            } else {
-                drive.is_some_and(|(branch, removable)| {
-                    keeper_sync::git::repo::has_history(&vault.local_path, &branch, removable)
-                })
-            };
-            if seedable {
+            if crate::notes_files::seedable(&vault) {
                 crate::notes_ipc::seed_default_spaces(&vault);
-                // The templates go in beside the spaces, on the same terms:
-                // idempotent by construction, planned against the directory
-                // rather than the index, and never on a vault that has
-                // already been offered them (Story 44.7).
                 crate::notes_ipc::seed_default_templates(&vault);
             } else {
                 tracing::info!(
@@ -416,79 +341,6 @@ pub fn refresh(app: &AppHandle) {
             }
         });
     }
-    // A `git` repoint tears the engine down and closes the tap; re-arming here
-    // means the first profile write after a repair puts notes back too.
-    start_tap();
-}
-
-/// Resolve one profile into a vault, or `None` when it is not one.
-///
-/// The root is canonicalized here and nowhere else, and the two ways it can be
-/// missing are not the same thing:
-///
-/// - **The synced folder itself is gone** — an unmounted volume, a folder the
-///   user moved. Skipped without discarding anything: a missing folder is not
-///   evidence of a deletion (AD-48), and the next refresh adopts it back.
-/// - **The synced folder is there and only the subfolder is not.** That is the
-///   ordinary first run: the user flagged a folder a moment ago and nothing has
-///   written a note into it yet. Creating the directory is not "keeper moved my
-///   files" (FR-121) — it is the folder the user just asked for, and refusing to
-///   make it would leave the Notes view saying there is no vault while the
-///   Sync view says there is one.
-fn register_one(profile: &SyncProfile) -> Option<Vault> {
-    let config = profile.notes.clone()?;
-    let root = profile.vault_root()?;
-    if !root.exists() && profile.local_path.is_dir() {
-        if let Err(error) = std::fs::create_dir_all(&root) {
-            tracing::warn!(
-                profile = %profile.id,
-                path = %root.display(),
-                %error,
-                "notes: could not create the vault folder"
-            );
-        }
-    }
-    let canonical = match root.canonicalize() {
-        Ok(canonical) => canonical,
-        Err(error) => {
-            tracing::info!(
-                profile = %profile.id,
-                path = %root.display(),
-                %error,
-                "notes: vault folder is not there right now; leaving it unregistered"
-            );
-            return None;
-        }
-    };
-    let local_path = profile
-        .local_path
-        .canonicalize()
-        .unwrap_or_else(|_| profile.local_path.clone());
-    let excludes = match ExcludeSet::new(&profile.excludes) {
-        Ok(set) => set,
-        Err(error) => {
-            // A malformed user pattern must not cost the vault its index:
-            // keeper's built-in corpus alone is still correct, just less
-            // specific. If even that refuses to compile there is nothing left to
-            // fall back to, so the vault goes unregistered rather than unfiltered.
-            tracing::warn!(profile = %profile.id, %error, "notes: falling back to built-in excludes");
-            match ExcludeSet::new(&[]) {
-                Ok(set) => set,
-                Err(error) => {
-                    tracing::error!(%error, "notes: the built-in exclude corpus did not compile");
-                    return None;
-                }
-            }
-        }
-    };
-    Some(Vault {
-        id: profile.id.clone(),
-        name: profile.name.clone(),
-        root: canonical,
-        local_path,
-        config,
-        excludes: Arc::new(excludes),
-    })
 }
 
 /// Every registered vault, ordered by name so every surface lists them the same
@@ -650,7 +502,6 @@ pub fn vault_vm(vault: &Vault, unread: u32) -> NoteVaultVm {
         unread_count: unread,
         capture_template: vault.config.capture_template.clone(),
         capture_tag: vault.config.capture_tag.clone(),
-        cadence: cadence_vm(&vault.config.cadence),
         // Asked only of an empty keeper-files vault (119.4-AC6).
         empty_reason: (note_count == 0 && crate::notes_files::is_files_vault(vault))
             .then(|| crate::notes_files::empty_reason(vault))
@@ -658,71 +509,9 @@ pub fn vault_vm(vault: &Vault, unread: u32) -> NoteVaultVm {
     }
 }
 
-/// The cadence as the settings form shows it — the values actually in force
-/// (AD-34-8).
-pub fn cadence_vm(cadence: &NotesCadence) -> NoteCadenceVm {
-    NoteCadenceVm {
-        commit_idle_ms: cadence.commit_idle_ms,
-        push_interval_ms: cadence.push_interval_ms,
-        push_on_blur: cadence.push_on_blur,
-    }
-}
-
 // ---------------------------------------------------------------------------
 // The watcher tap and its coalescer
 // ---------------------------------------------------------------------------
-
-/// Subscribe to the engine's watcher tap, once per process (AD-56).
-///
-/// `keeper-sync` already runs one recursive `notify` instance per profile, and
-/// the host's inotify instance budget is a hard ceiling — so notes taps that
-/// stream instead of opening a second watcher over the same subtree, which would
-/// double every event and desynchronize two debouncers over one file.
-///
-/// It does **not** mute keeper's own writes here. The engine's `EchoSuppressor`
-/// is reachable only from inside the engine, and hiding a note keeper wrote from
-/// the sync watcher would also hide it from the thing that commits it. The echo
-/// is suppressed one layer up instead, where it actually matters: a body
-/// subscription compares the disk revision against the revision it last
-/// delivered or wrote (`content_rev`), so keeper's own write reaches the index —
-/// which is correct, the index must reflect it — and reaches no editor as an
-/// external change.
-fn start_tap() {
-    let mut running = tap_flag();
-    if *running {
-        return;
-    }
-    let Some(engine) = crate::sync::engine_if_open() else {
-        // No engine means no watcher to tap and no vaults either; the next
-        // `refresh` re-enters here.
-        return;
-    };
-    *running = true;
-    let mut tap = engine.watch_tap();
-    drop(running);
-    tauri::async_runtime::spawn(async move {
-        loop {
-            match tap.recv().await {
-                Ok((profile_id, path)) => fan_out(&profile_id, &path),
-                // A burst that outran the channel is a correctness question, not
-                // a performance one: rescan rather than guess which updates were
-                // dropped.
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(missed)) => {
-                    tracing::info!(missed, "notes: watcher tap lagged; rescanning every vault");
-                    for slot in registry().values() {
-                        let _ = slot.work.send(Work::Rescan);
-                    }
-                }
-                // The sender is gone: the engine was torn down (a `git`
-                // repoint). Release the flag so the next refresh re-arms.
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                    *tap_flag() = false;
-                    return;
-                }
-            }
-        }
-    });
-}
 
 /// Route one tapped absolute path to the vault that contains it, if any.
 ///
@@ -738,9 +527,6 @@ pub(crate) fn fan_out(profile_id: &str, path: &Path) {
     };
     if is_internal(&rel) || slot.vault.excludes.is_excluded(Path::new(&rel)) {
         return;
-    }
-    if !crate::notes_files::is_files_vault(&slot.vault) {
-        slot.cadence.mark_dirty();
     }
     let _ = slot.work.send(Work::Touched(vec![rel]));
 }
@@ -838,7 +624,6 @@ fn spawn_reconciler(app: &AppHandle, vault: Vault) -> Slot {
         search: search_rx,
         heads: Arc::new(HashMap::new()),
         work: work_tx,
-        cadence: Cadence::default(),
     };
     let handle = app.clone();
     tauri::async_runtime::spawn(async move {
@@ -905,7 +690,7 @@ async fn reconcile(
                 }
                 if acknowledgement.is_some() || coalescer.is_due(Instant::now()) {
                     let batch = coalescer.take();
-                    let changes = apply_batch(&app, &vault, &mut state, &batch, &index).await;
+                    let changes = apply_batch(&vault, &mut state, &batch, &index).await;
                     if !changes.is_empty() {
                         embedding.generation = embedding.generation.wrapping_add(1);
                         embedding.complete = false;
@@ -924,26 +709,23 @@ async fn reconcile(
                     let _ = done.send(());
                 }
             }
-            Some(Work::Rescan | Work::Rebuild) => {
-                let rebuild = matches!(received, Some(Work::Rebuild));
-                if rebuild {
-                    embedding.refused = false;
-                    embedding.retry_at = None;
-                    let writer = Arc::clone(&search);
-                    let dir = vault.keeper_dir();
-                    let _ = tokio::task::spawn_blocking(move || {
-                        *writer.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                        for name in [
-                            "index.json".to_owned(),
-                            SEARCH_DB_FILE.to_owned(),
-                            format!("{SEARCH_DB_FILE}-wal"),
-                            format!("{SEARCH_DB_FILE}-shm"),
-                        ] {
-                            let _ = std::fs::remove_file(dir.join(name));
-                        }
-                    })
-                    .await;
-                }
+            Some(Work::Rebuild) => {
+                embedding.refused = false;
+                embedding.retry_at = None;
+                let writer = Arc::clone(&search);
+                let dir = vault.keeper_dir();
+                let _ = tokio::task::spawn_blocking(move || {
+                    *writer.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                    for name in [
+                        "index.json".to_owned(),
+                        SEARCH_DB_FILE.to_owned(),
+                        format!("{SEARCH_DB_FILE}-wal"),
+                        format!("{SEARCH_DB_FILE}-shm"),
+                    ] {
+                        let _ = std::fs::remove_file(dir.join(name));
+                    }
+                })
+                .await;
                 embedding.generation = embedding.generation.wrapping_add(1);
                 embedding.complete = false;
                 search_progress.send_modify(|vm| {
@@ -1104,7 +886,6 @@ async fn reconcile(
                     }
                 }
             }
-            Some(Work::Heads(heads)) => stamp_heads(&vault, &mut state, heads, &index),
             Some(Work::RecordingTags { session_id, tags }) => {
                 state
                     .recording_tags
@@ -1546,7 +1327,7 @@ async fn cold_start(
         total_estimate: total,
         phase: PHASE_READY.to_owned(),
     });
-    publish(app, vault, index, snapshot);
+    let _ = index.send(snapshot);
     write_cache(vault, state);
 }
 
@@ -1590,7 +1371,6 @@ async fn recording_tag_seed(app: &AppHandle) -> BTreeMap<String, Vec<String>> {
 /// A path whose `(size, mtime_ns, ino)` still matches the index is dropped
 /// before anything is read.
 async fn apply_batch(
-    app: &AppHandle,
     vault: &Vault,
     state: &mut ReconcilerState,
     batch: &[String],
@@ -1647,7 +1427,7 @@ async fn apply_batch(
     }
     let moved = apply_orphan_flags(state);
     reapply(state, &moved);
-    publish(app, vault, index, state.builder.snapshot());
+    let _ = index.send(state.builder.snapshot());
     write_cache(vault, state);
     changes
 }
@@ -1673,65 +1453,6 @@ fn remove(state: &mut ReconcilerState, rel: &str) -> bool {
     state.builder.apply(NoteDelta::Remove {
         path: rel.to_owned(),
     });
-    true
-}
-
-/// Publish a snapshot and refresh the head-provenance projection beside it.
-fn publish(
-    app: &AppHandle,
-    vault: &Vault,
-    index: &watch::Sender<Arc<IndexSnapshot>>,
-    snapshot: Arc<IndexSnapshot>,
-) {
-    let _ = index.send(snapshot);
-    refresh_heads(app, vault);
-}
-
-/// Stamp the provenance projection onto the entry set and republish.
-///
-/// `origin:` is evaluated by the pure query layer over `IndexEntry.fields`, and
-/// the two keys it reads are namespaced (`keeper.origin`, `keeper.device`) so
-/// they cannot collide with a user's own frontmatter. They are written here
-/// rather than in `parse_note` because they are a *git* fact: the bytes of a note
-/// do not say who committed it.
-///
-/// This republishes without asking for another projection, which is what keeps
-/// the two passes from chasing each other forever.
-fn stamp_heads(
-    vault: &Vault,
-    state: &mut ReconcilerState,
-    heads: HashMap<String, HeadRevision>,
-    index: &watch::Sender<Arc<IndexSnapshot>>,
-) {
-    let mut moved = Vec::new();
-    for (path, entry) in &mut state.entries {
-        // A note with no commit yet matches `origin:local`, which is what the
-        // predicate table says: absent reads as local.
-        let (origin, device) = heads.get(path).map_or(("local", ""), |head| {
-            (head.origin.as_str(), head.device.as_str())
-        });
-        let changed =
-            replace_field(entry, FIELD_ORIGIN, origin) | replace_field(entry, FIELD_DEVICE, device);
-        if changed {
-            moved.push(path.clone());
-        }
-    }
-    if let Some(slot) = registry().get_mut(&vault.id) {
-        slot.heads = Arc::new(heads);
-    }
-    if moved.is_empty() {
-        return;
-    }
-    reapply(state, &moved);
-    let _ = index.send(state.builder.snapshot());
-}
-
-/// Set one reserved field, reporting whether it actually moved.
-fn replace_field(entry: &mut IndexEntry, key: &str, value: &str) -> bool {
-    if entry.fields.get(key).map(String::as_str) == Some(value) {
-        return false;
-    }
-    entry.fields.insert(key.to_owned(), value.to_owned());
     true
 }
 
@@ -2657,7 +2378,7 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 fn write_atomic(path: &Path, bytes: &[u8], durability: Durability) -> std::io::Result<()> {
     use std::io::Write as _;
     let dir = path.parent().unwrap_or(Path::new("."));
-    let temp = dir.join(format!(".keeper.{}.tmp", crate::sync_ipc::new_ulid()));
+    let temp = dir.join(format!(".keeper.{}.tmp", crate::ids::new_ulid()));
     let written = std::fs::File::create(&temp)
         .and_then(|mut file| {
             file.write_all(bytes)?;
@@ -2692,11 +2413,10 @@ fn write_atomic(path: &Path, bytes: &[u8], durability: Durability) -> std::io::R
 /// way), replacing nothing (keeper-core-adapter's `vault_fs`).
 pub fn trash_note(vault: &Vault, rel: &str) -> Result<PathBuf, NotesError> {
     contained(vault, rel)?;
-    let grave =
-        keeper_core_adapter::vault_fs::trash(&vault.root, rel, &crate::sync_ipc::new_ulid())
-            .map_err(|error| {
-                NotesError::Name(format!("trash {rel}: {}", vault_fs_error(rel, error)))
-            })?;
+    let grave = keeper_core_adapter::vault_fs::trash(&vault.root, rel, &crate::ids::new_ulid())
+        .map_err(|error| {
+            NotesError::Name(format!("trash {rel}: {}", vault_fs_error(rel, error)))
+        })?;
     touch(&vault.id, vec![rel.to_owned()]);
     mark_dirty(&vault.id);
     Ok(grave)
@@ -2841,7 +2561,7 @@ fn unique_name(name: &str, taken: &[String]) -> String {
     }
     // Ten thousand files of one name is not a real vault, but a name is still
     // owed; a ULID cannot collide with the counters above.
-    format!("{stem}-{}{extension}", crate::sync_ipc::new_ulid())
+    format!("{stem}-{}{extension}", crate::ids::new_ulid())
 }
 
 /// A path's lowercased extension.
@@ -2987,8 +2707,7 @@ pub fn conflicts(vault: &Vault) -> Vec<(String, String)> {
 /// "where does a diverged save put the other side": beside the note, and in
 /// history, never nowhere.
 pub fn write_conflict_copy(vault: &Vault, rel: &str, theirs: &str) -> Option<String> {
-    let device = crate::sync::engine_if_open()
-        .map_or_else(|| "device".to_owned(), |engine| engine.device().label);
+    let device = conflict_device_label();
     let stamp = keeper_paths::conflict_stamp(chrono::Utc::now().timestamp_millis());
     // `rel` is UTF-8, so the name built from its bytes is too; the lossy
     // rendering here is exact.
@@ -3008,38 +2727,43 @@ pub fn write_conflict_copy(vault: &Vault, rel: &str, theirs: &str) -> Option<Str
     }
 }
 
+/// Resolve this device's label for a conflict copy via `keeper_core::device_name::read`.
+fn conflict_device_label() -> String {
+    let host = keeper_core::config::read_host_label();
+    let system = if host == "unknown-host" {
+        ""
+    } else {
+        host.as_str()
+    };
+    stored_data_dir()
+        .and_then(|dir| keeper_core::device_name::read(&dir, system).ok())
+        .map(|vm| vm.name)
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| {
+            if system.is_empty() {
+                "device".to_owned()
+            } else {
+                system.to_owned()
+            }
+        })
+}
+
 // ---------------------------------------------------------------------------
 // Provenance (AD-63)
 // ---------------------------------------------------------------------------
 
-/// The head commit that touched one note, projected from the trailers
-/// `keeper-sync` already writes on every commit.
+/// Head revision provenance for one note. Unpopulated since git folder sync was
+/// removed; kept for the unread and `origin:` projections.
 #[derive(Debug, Clone)]
 pub struct HeadRevision {
     pub rev: String,
-    pub when_ms: i64,
-    pub device: String,
     /// `local` | `agent` | `remote` | `unknown` — the `origin:` predicate's
     /// vocabulary, resolved here because only the shell knows which device this
     /// machine is.
     pub origin: String,
-    pub source: String,
-    pub subject: String,
 }
 
 impl HeadRevision {
-    /// Project into the view model.
-    pub fn vm(&self) -> NoteRevisionVm {
-        NoteRevisionVm {
-            rev: self.rev.clone(),
-            when_ms: self.when_ms,
-            device: self.device.clone(),
-            origin: self.origin.clone(),
-            source: self.source.clone(),
-            subject: self.subject.clone(),
-        }
-    }
-
     /// Whether this revision came from somewhere the user is not.
     ///
     /// An agent's commit, or any device that is not this one. A commit with no
@@ -3051,240 +2775,18 @@ impl HeadRevision {
     }
 }
 
-/// Refresh the head-provenance map for a vault, off the reconciler's thread.
-fn refresh_heads(app: &AppHandle, vault: &Vault) {
-    let app = app.clone();
-    let vault = vault.clone();
-    tauri::async_runtime::spawn(async move {
-        let Ok((vault_id, heads)) =
-            tokio::task::spawn_blocking(move || read_heads(&app, &vault)).await
-        else {
-            return;
-        };
-        // Hand it to the reconciler rather than storing it here: the entry set
-        // is the single mutator's, and stamping `keeper.origin` onto it from a
-        // second thread would be the one lock this design does not have.
-        if let Some(slot) = registry().get(&vault_id) {
-            let _ = slot.work.send(Work::Heads(heads));
-        }
-    });
-}
-
-/// Read the last [`PROVENANCE_COMMITS`] commits touching the vault subfolder and
-/// project one head revision per path.
-///
-/// **One** `git` invocation per publish, not one per note: a revwalk per file
-/// over a 10 000-note vault is 10 000 process spawns, and unread state only ever
-/// concerns notes that changed recently.
-fn read_heads(app: &AppHandle, vault: &Vault) -> (String, HashMap<String, HeadRevision>) {
-    // A keeper-files vault has no commit log to project heads from; its
-    // history is per note, from the manifest (119.4), and the list reads
-    // no head (one server read per note per publish is the shape AD-63's
-    // window exists to avoid).
-    if crate::notes_files::is_files_vault(vault) {
-        return (String::new(), HashMap::new());
-    }
-    let mut heads = HashMap::new();
-    let this_device = crate::sync::engine_if_open().map(|engine| engine.device().label);
-    let prefix = format!("{}/", vault.config.subfolder);
-    if is_phone() {
-        // The same window, walked in-process (Epic 66, AD-198): the last
-        // `PROVENANCE_COMMITS` commits and the vault paths each touched,
-        // first record wins, exactly as the `git log --name-only` arm below.
-        let commits = history::recent_commits(
-            &vault.local_path,
-            &prefix,
-            usize::try_from(PROVENANCE_COMMITS).unwrap_or(usize::MAX),
-        )
-        .inspect_err(|error| tracing::warn!(%error, "notes: the phone could not read its heads"))
-        .unwrap_or_default();
-        for commit in commits {
-            let head = phone_revision(&commit.revision, this_device.as_deref());
-            for path in &commit.paths {
-                if let Some(rel) = path.strip_prefix(&prefix) {
-                    heads.entry(rel.to_owned()).or_insert_with(|| head.clone());
-                }
-            }
-        }
-        return (vault.id.clone(), heads);
-    }
-    let Some(output) = git_out(
-        app,
-        &vault.local_path,
-        &[
-            "log".to_owned(),
-            "--no-color".to_owned(),
-            format!("-n{PROVENANCE_COMMITS}"),
-            "--name-only".to_owned(),
-            format!("--format={RECORD_SEP}%H{FIELD_SEP}%ct{FIELD_SEP}%s{FIELD_SEP}%B{FIELD_SEP}"),
-            "--".to_owned(),
-            vault.config.subfolder.clone(),
-        ],
-    ) else {
-        // A vault whose profile has never committed has an honest empty history,
-        // not an error (AD-63).
-        return (vault.id.clone(), heads);
-    };
-    for record in output.split(RECORD_SEP).skip(1) {
-        let mut fields = record.split(FIELD_SEP);
-        let (Some(rev), Some(when), Some(subject), Some(body), Some(paths)) = (
-            fields.next(),
-            fields.next(),
-            fields.next(),
-            fields.next(),
-            fields.next(),
-        ) else {
-            continue;
-        };
-        let head = revision_of(rev, when, subject, body, this_device.as_deref());
-        for path in paths.lines().map(str::trim).filter(|line| !line.is_empty()) {
-            let Some(rel) = path.strip_prefix(&prefix) else {
-                continue;
-            };
-            // First record wins: `git log` is newest-first, so the first commit
-            // naming a path IS that path's head.
-            heads.entry(rel.to_owned()).or_insert_with(|| head.clone());
-        }
-    }
-    (vault.id.clone(), heads)
-}
-
-/// Assemble one revision from the four `git log` fields.
-fn revision_of(
-    rev: &str,
-    when: &str,
-    subject: &str,
-    body: &str,
-    this_device: Option<&str>,
-) -> HeadRevision {
-    let provenance = Provenance::parse(body);
-    HeadRevision {
-        rev: rev.trim().to_owned(),
-        // `%ct` is committer time in whole seconds.
-        when_ms: when
-            .trim()
-            .parse::<i64>()
-            .unwrap_or(0)
-            .saturating_mul(1_000),
-        device: provenance
-            .as_ref()
-            .map(|p| p.device_label.clone())
-            .unwrap_or_default(),
-        origin: origin_of(provenance.as_ref(), this_device),
-        source: provenance
-            .as_ref()
-            .map_or("unknown", |p| p.source.as_str())
-            .to_owned(),
-        subject: subject.trim().to_owned(),
-    }
-}
-
-/// The same revision, from the in-process walk (Epic 66, AD-198). One
-/// projection for both tiers: the phone's `FileRevision` is handed to
-/// [`revision_of`] as the four `git log` fields it stands for, so `origin:`
-/// and the unread mark cannot mean different things on a phone.
-fn phone_revision(revision: &history::FileRevision, this_device: Option<&str>) -> HeadRevision {
-    revision_of(
-        &revision.id,
-        &revision.committed_secs.to_string(),
-        revision.subject(),
-        &revision.message,
-        this_device,
-    )
-}
-
-/// Whether this build reads history in-process (AD-198). A `const` on the
-/// engine rather than a `cfg`, so both arms of every reader above are
-/// type-checked on every host — the shell crate does not build on Linux, and
-/// a phone arm nobody can compile locally is a phone arm nobody has read.
-fn is_phone() -> bool {
-    keeper_sync::git::cli::GitEngine::HOST == keeper_sync::git::cli::GitEngine::Gix
-}
-
-/// A vault-relative path as the repository names it: under the subfolder.
-fn repo_rel(vault: &Vault, rel: &str) -> String {
-    format!("{}/{rel}", vault.config.subfolder)
-}
-
-/// The `origin:` vocabulary for one commit's trailers.
-fn origin_of(provenance: Option<&Provenance>, this_device: Option<&str>) -> String {
-    let Some(provenance) = provenance else {
-        // No keeper trailers at all: a hand-made commit. Unknown, not local —
-        // claiming a commit we cannot attribute belongs to this machine would
-        // make the unread mark lie in exactly the case it exists for.
-        return "unknown".to_owned();
-    };
-    if provenance.source == SyncSource::Bot {
-        return "agent".to_owned();
-    }
-    match this_device {
-        Some(device) if device == provenance.device_label => "local".to_owned(),
-        Some(_) => "remote".to_owned(),
-        None => "unknown".to_owned(),
-    }
-}
-
-/// Per-note history, rename-following, newest first (FR-114).
-///
-/// A revwalk per call rather than a cached store: "who changed this note" is a
-/// git question and git already has the answer (AD-63).
-///
-/// On a phone the walk is gitoxide's (`history::file_log`) and does **not**
-/// follow renames: the list stops where the filename changed, and the ULID
-/// identity that survives a rename (FR-97) is not consulted for the older
-/// names. Said in the module that reads it rather than hidden.
-pub fn revisions(app: &AppHandle, vault: &Vault, rel: &str, limit: u32) -> Vec<NoteRevisionVm> {
+/// Per-note history, newest first (FR-114).
+pub fn revisions(_app: &AppHandle, vault: &Vault, rel: &str, limit: u32) -> Vec<NoteRevisionVm> {
     if crate::notes_files::is_files_vault(vault) {
         return crate::notes_files::revisions(vault, rel, limit);
     }
-    let this_device = crate::sync::engine_if_open().map(|engine| engine.device().label);
-    if is_phone() {
-        let limit = usize::try_from(limit.clamp(1, 1_000)).unwrap_or(1_000);
-        return history::file_log(&vault.local_path, &repo_rel(vault, rel), limit)
-            .inspect_err(
-                |error| tracing::warn!(%error, "notes: the phone could not read a history"),
-            )
-            .unwrap_or_default()
-            .iter()
-            .map(|revision| phone_revision(revision, this_device.as_deref()).vm())
-            .collect();
-    }
-    let Some(output) = git_out(
-        app,
-        &vault.local_path,
-        &[
-            "log".to_owned(),
-            "--no-color".to_owned(),
-            // `--follow` is what makes a note's history survive the filename
-            // changes its ULID identity already survives (FR-97).
-            "--follow".to_owned(),
-            format!("-n{}", limit.clamp(1, 1_000)),
-            format!("--format={RECORD_SEP}%H{FIELD_SEP}%ct{FIELD_SEP}%s{FIELD_SEP}%B"),
-            "--".to_owned(),
-            format!("{}/{rel}", vault.config.subfolder),
-        ],
-    ) else {
-        return Vec::new();
-    };
-    output
-        .split(RECORD_SEP)
-        .skip(1)
-        .filter_map(|record| {
-            let mut fields = record.split(FIELD_SEP);
-            let (Some(rev), Some(when), Some(subject), Some(body)) =
-                (fields.next(), fields.next(), fields.next(), fields.next())
-            else {
-                return None;
-            };
-            Some(revision_of(rev, when, subject, body, this_device.as_deref()).vm())
-        })
-        .collect()
+    Vec::new()
 }
 
 /// The diff of one note between two revisions, or between a revision and the
 /// working tree (`to_rev: None`).
 pub fn diff(
-    app: &AppHandle,
+    _app: &AppHandle,
     vault: &Vault,
     rel: &str,
     from_rev: &str,
@@ -3293,37 +2795,8 @@ pub fn diff(
     if crate::notes_files::is_files_vault(vault) {
         return crate::notes_files::diff(vault, rel, from_rev, to_rev);
     }
-    if is_phone() {
-        // The same hunk text `git diff --unified=3` prints, from gitoxide,
-        // through the same parser — one reading of a hunk on both tiers.
-        let hunks =
-            history::unified_diff(&vault.local_path, &repo_rel(vault, rel), from_rev, to_rev)
-                .inspect_err(
-                    |error| tracing::warn!(%error, "notes: the phone could not diff a note"),
-                )
-                .map(|text| parse_hunks(&text))
-                .unwrap_or_default();
-        return NoteDiffVm {
-            hunks,
-            from_rev: from_rev.to_owned(),
-            to_rev: to_rev.map(str::to_owned),
-        };
-    }
-    let mut args = vec![
-        "diff".to_owned(),
-        "--no-color".to_owned(),
-        "--unified=3".to_owned(),
-        from_rev.to_owned(),
-    ];
-    if let Some(to_rev) = to_rev {
-        args.push(to_rev.to_owned());
-    }
-    args.push("--".to_owned());
-    args.push(format!("{}/{rel}", vault.config.subfolder));
     NoteDiffVm {
-        hunks: git_out(app, &vault.local_path, &args)
-            .map(|output| parse_hunks(&output))
-            .unwrap_or_default(),
+        hunks: Vec::new(),
         from_rev: from_rev.to_owned(),
         to_rev: to_rev.map(str::to_owned),
     }
@@ -3375,593 +2848,46 @@ fn split_span(span: &str) -> Option<(u32, u32)> {
     }
 }
 
-/// Run the resolved `git` in `repo` and return stdout, or `None` on any failure.
-///
-/// The shell resolves `git` already (`sync::git_resolution`), and history is a
-/// **read**: there is no state to corrupt and nothing to journal, so this needs
-/// no new engine API and `keeper` needs no gitoxide dependency of its own. A
-/// failure — no git, no repository, a path with no history — is `None`, because
-/// an empty history is an honest answer and a missing one is not an error.
-///
-/// **Never on a phone.** Every reader above takes its in-process route first
-/// (`keeper_sync::git::history`, Epic 66, AD-198); this is the desktop's
-/// half, and on the phone it refuses before `Command::new` rather than
-/// spawning a process the OS would deny — the same boundary
-/// `keeper_sync::git::cli` draws for the engine's four verbs.
-fn git_out(app: &AppHandle, repo: &Path, args: &[String]) -> Option<String> {
-    if is_phone() {
-        tracing::warn!(
-            ?args,
-            "notes: a git read reached the binary path on a phone; answering with nothing"
-        );
-        return None;
-    }
-    let platform = Arc::clone(&app.state::<crate::ipc::AppState>().platform);
-    let program = crate::sync::git_resolution(platform.as_ref())
-        .program()
-        .ok()?;
-    let output = std::process::Command::new(program)
-        .args(args)
-        .current_dir(repo)
-        // git must never try to ask a human anything from inside keeper.
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        tracing::debug!(code = ?output.status.code(), "notes: a git read returned non-zero");
-        return None;
-    }
-    Some(String::from_utf8_lossy(&output.stdout).into_owned())
-}
-
-/// The newest commit touching one note, or `None` when git has never seen it.
-///
-/// This is the revision Story 44.8 hands back as the undo of a template update:
-/// the same string [`revisions`] lists, so "undo" and "the history panel" are
-/// looking at one object rather than two that have to agree.
-pub fn head_rev_of(app: &AppHandle, vault: &Vault, rel: &str) -> Option<String> {
-    if crate::notes_files::is_files_vault(vault) {
-        return crate::notes_files::head_rev(vault, rel);
-    }
-    if is_phone() {
-        return history::file_log(&vault.local_path, &repo_rel(vault, rel), 1)
-            .inspect_err(|error| tracing::warn!(%error, "notes: the phone could not read a head"))
-            .ok()?
-            .into_iter()
-            .next()
-            .map(|revision| revision.id);
-    }
-    let out = git_out(
-        app,
-        &vault.local_path,
-        &[
-            "log".to_owned(),
-            "--no-color".to_owned(),
-            "-n1".to_owned(),
-            "--format=%H".to_owned(),
-            "--".to_owned(),
-            format!("{}/{rel}", vault.config.subfolder),
-        ],
-    )?;
-    let rev = out.trim();
-    (!rev.is_empty()).then(|| rev.to_owned())
+/// The newest revision touching one note, or `None` when none is known.
+pub fn head_rev_of(_app: &AppHandle, vault: &Vault, rel: &str) -> Option<String> {
+    crate::notes_files::is_files_vault(vault)
+        .then(|| crate::notes_files::head_rev(vault, rel))
+        .flatten()
 }
 
 /// One note's text as of `rev`, or `None` when that revision does not hold it.
-///
-/// `git show <rev>:<path>` — a read, like [`revisions`] and [`diff`], so it needs
-/// no engine API. Binary-safe by omission: a note is UTF-8 by construction and a
-/// file that is not is not a note keeper will restore.
-pub fn revision_text(app: &AppHandle, vault: &Vault, rel: &str, rev: &str) -> Option<String> {
-    if crate::notes_files::is_files_vault(vault) {
-        return crate::notes_files::revision_text(vault, rel, rev);
-    }
-    if is_phone() {
-        return history::blob_at(&vault.local_path, rev, &repo_rel(vault, rel))
-            .inspect_err(
-                |error| tracing::warn!(%error, "notes: the phone could not read a revision"),
-            )
-            .ok()
-            .flatten()
-            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
-    }
-    git_out(
-        app,
-        &vault.local_path,
-        &[
-            "show".to_owned(),
-            format!("{rev}:{}/{rel}", vault.config.subfolder),
-        ],
-    )
+pub fn revision_text(_app: &AppHandle, vault: &Vault, rel: &str, rev: &str) -> Option<String> {
+    crate::notes_files::is_files_vault(vault)
+        .then(|| crate::notes_files::revision_text(vault, rel, rev))
+        .flatten()
 }
 
-/// Every vault-relative note path whose bytes on disk are NOT what git holds:
-/// modified, staged, renamed or never tracked at all.
+/// Every vault-relative note path whose bytes on disk are not yet committed.
 ///
-/// **One** `git status` for the whole vault, not one call per note — the same
-/// arithmetic [`read_heads`] does, and for the same reason: a per-note process
-/// spawn over a ten-thousand-note vault is not a feature, it is a stall.
-///
-/// `None` means the question could not be asked (no git, no repository). Callers
-/// that gate a destructive action on recoverability must treat that as "nothing
-/// is recoverable", never as "everything is" — which is why this is an `Option`
-/// and not an empty set.
-pub fn uncommitted_paths(app: &AppHandle, vault: &Vault) -> Option<HashSet<String>> {
-    // Nothing on a keeper-files vault is provably recoverable from a
-    // commit; write-back holds what is not delivered yet (119.4).
-    if crate::notes_files::is_files_vault(vault) {
-        return None;
-    }
-    let prefix = format!("{}/", vault.config.subfolder);
-    if is_phone() {
-        return history::dirty_paths(&vault.local_path, &prefix)
-            .map(|paths| {
-                paths
-                    .into_iter()
-                    .filter_map(|path| path.strip_prefix(&prefix).map(str::to_owned))
-                    .collect()
-            })
-            .inspect_err(
-                |error| tracing::warn!(%error, "notes: the phone could not read its status"),
-            )
-            .ok();
-    }
-    let out = git_out(
-        app,
-        &vault.local_path,
-        &[
-            "status".to_owned(),
-            "--porcelain".to_owned(),
-            // NUL-delimited: a path with a space, a quote or a newline in it is
-            // reported verbatim instead of being quoted and escaped, so there is
-            // no unquoting rule here to get wrong.
-            "-z".to_owned(),
-            "--untracked-files=all".to_owned(),
-            "--".to_owned(),
-            vault.config.subfolder.clone(),
-        ],
-    )?;
-
-    let mut dirty = HashSet::new();
-    let mut records = out.split('\0');
-    // `while let` rather than a `for`, because a rename record consumes the field
-    // AFTER it and a `for` would have already taken it.
-    while let Some(record) = records.next() {
-        // `XY <path>`. `get` rather than indexing: a truncated or malformed
-        // record must not panic a read that only ever informs a refusal.
-        let (Some(status), Some(path)) = (record.get(..2), record.get(3..)) else {
-            continue;
-        };
-        // A rename or copy record is followed by its origin path in the next
-        // field; both sides are "not what git holds", and consuming the second
-        // one here is what stops it being read as the next status code.
-        if status.starts_with('R') || status.starts_with('C') {
-            if let Some(rel) = records
-                .next()
-                .and_then(|origin| origin.strip_prefix(&prefix))
-            {
-                dirty.insert(rel.to_owned());
-            }
-        }
-        if let Some(rel) = path.strip_prefix(&prefix) {
-            dirty.insert(rel.to_owned());
-        }
-    }
-    Some(dirty)
+/// `None` means the question cannot be asked (a `keeper-files` vault has no
+/// git working tree; write-back holds what is not delivered yet).
+pub fn uncommitted_paths(_app: &AppHandle, _vault: &Vault) -> Option<HashSet<String>> {
+    None
 }
 
 // ---------------------------------------------------------------------------
-// The cadence (AD-62)
+// Write notifications and background tick
 // ---------------------------------------------------------------------------
-
-/// Where a vault is in the cadence state machine.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-enum Phase {
-    /// Nothing local to commit.
-    #[default]
-    Idle,
-    /// Local changes are settling towards `commit_idle_ms`.
-    Dirty,
-    /// Committed locally, waiting for its push deadline.
-    Ahead,
-}
-
-/// One vault's cadence.
-///
-/// A `Mutex` around four scalars rather than atomics, because the transitions
-/// have to be read and written together: a tick that saw `Dirty` and a change
-/// that arrived between the read and the write must not lose either fact.
-#[derive(Debug, Default)]
-struct Cadence {
-    inner: Mutex<CadenceState>,
-}
-
-#[derive(Debug, Clone, Copy, Default)]
-struct CadenceState {
-    phase: Phase,
-    /// When the vault last changed. The debounce is measured from the LAST
-    /// change, not the first, so a typing burst produces one commit.
-    last_change_ms: i64,
-    /// When a push becomes due.
-    push_deadline_ms: i64,
-    /// Whether a commit or push is in flight for this vault. One at a time: the
-    /// engine already serializes per profile, and asking twice only queues work
-    /// behind itself.
-    in_flight: bool,
-    /// `last_change_ms` as it stood when the in-flight action was claimed.
-    ///
-    /// This is how [`Cadence::finish`] tells "a change arrived while the action
-    /// ran" (keep `Dirty`) from "the phase was simply `Dirty` when the action
-    /// started" (move on). Without it every claim of a `Dirty` vault finished
-    /// `Dirty` again, and `decide` fired `Commit` — one `wake_now`, one full
-    /// walk, one fetch — on every tick of every vault that had ever been
-    /// touched, for the rest of the process. Measured on hesperia, 2026-09-09:
-    /// a meeting recording's note stub dirtied `neuradrive` at 16:44 and the
-    /// folder walked and pulled once a second until the app was restarted.
-    claimed_change_ms: i64,
-}
-
-impl Cadence {
-    fn lock(&self) -> MutexGuard<'_, CadenceState> {
-        self.inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
-    /// A vault path changed.
-    fn mark_dirty(&self) {
-        let mut state = self.lock();
-        state.phase = Phase::Dirty;
-        state.last_change_ms = now_ms();
-    }
-
-    /// Release the in-flight claim without deciding anything about the phase.
-    ///
-    /// For work a caller claimed and then declined to run — a paused folder's
-    /// vault. `finish` cannot serve here: it would move `Ahead` to `Idle` on a
-    /// `false`, discarding a push that is still owed, and the whole point of
-    /// declining is that nothing happened.
-    fn stand_down(&self) {
-        self.lock().in_flight = false;
-    }
-
-    /// An action finished. `ahead` means the vault now has local commits its
-    /// remote does not, which is what schedules the push.
-    fn finish(&self, ahead: bool, push_interval_ms: u64) {
-        let mut state = self.lock();
-        state.in_flight = false;
-        // A change that arrived while the action ran left the phase `Dirty`
-        // *and* moved the clock past the claim; that must survive, or the note
-        // that arrived mid-commit waits for the next unrelated edit. A vault
-        // that was `Dirty` when claimed and untouched since is the ordinary
-        // case, and it moves on — see `claimed_change_ms`.
-        if state.phase == Phase::Dirty && state.last_change_ms > state.claimed_change_ms {
-            return;
-        }
-        if ahead {
-            state.phase = Phase::Ahead;
-            state.push_deadline_ms =
-                now_ms().saturating_add(i64::try_from(push_interval_ms).unwrap_or(i64::MAX));
-        } else {
-            state.phase = Phase::Idle;
-        }
-    }
-}
-
-/// What a tick owes a vault.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Action {
-    /// Nothing due.
-    None,
-    /// The idle window closed: ask the engine to notice and stage what settled.
-    /// The four-tier gate still decides whether a path may be staged — the
-    /// cadence only decides when keeper asks (AD-62).
-    Commit,
-    /// The push deadline passed, or a flush was forced.
-    Push,
-}
-
-/// The pure cadence decision, separated from the side effect so the state
-/// machine is testable against a fixed clock rather than a real one.
-fn decide(state: &CadenceState, cadence: &NotesCadence, now_ms: i64, forced: bool) -> Action {
-    if state.in_flight {
-        return Action::None;
-    }
-    match state.phase {
-        Phase::Dirty => {
-            let idle_ms = now_ms.saturating_sub(state.last_change_ms);
-            if forced || idle_ms >= i64::try_from(cadence.commit_idle_ms).unwrap_or(i64::MAX) {
-                Action::Commit
-            } else {
-                Action::None
-            }
-        }
-        Phase::Ahead if forced || now_ms >= state.push_deadline_ms => Action::Push,
-        Phase::Ahead | Phase::Idle => Action::None,
-    }
-}
 
 /// Mark a vault dirty from outside the watcher tap — keeper's own writes.
-///
-/// On a phone this is also what starts the clock: with no supervisor tick to
-/// evaluate the cadence, the write arms one pass `commit_idle_ms` later
-/// ([`arm_phone_cadence`]).
 pub fn mark_dirty(vault_id: &str) {
     // A keeper-files vault has no cadence: write-back's own settle window
     // uploads what notes wrote (119.4, docs/notes.md § Cadence).
     if crate::notes_files::is_files_id(vault_id) {
         #[cfg(not(desktop))]
         crate::files_phone::arm_after_save();
-        return;
-    }
-    let idle_ms = registry().get(vault_id).map(|slot| {
-        slot.cadence.mark_dirty();
-        slot.vault.config.cadence.commit_idle_ms
-    });
-    if let Some(idle_ms) = idle_ms.filter(|_| is_phone()) {
-        arm_phone_cadence(vault_id, idle_ms);
     }
 }
 
-/// Evaluate the cadence for every vault.
-///
-/// Called from the ~1 Hz tick that already drives the tray, which is the whole
-/// of AD-62: a 1 Hz tick has exactly the resolution a 2 s idle-commit needs, and
-/// two schedulers over one git repository is how you get concurrent index locks.
+/// Tick every vault's background embedding backfill.
 pub fn cadence_tick() {
-    dispatch_cadence(false);
     for slot in registry().values() {
         let _ = slot.work.send(Work::EmbedTick);
-    }
-}
-
-/// Force every vault's outstanding work forward: the main window hiding, the
-/// capture panel hiding after a capture, or a blur on a profile that asked for
-/// `push_on_blur`.
-///
-/// The user walking away is the strongest available signal that the other
-/// machine wants these bytes.
-pub fn flush() {
-    dispatch_cadence(true);
-}
-
-/// Run the cadence over every vault, optionally forcing.
-///
-/// Takes no app handle on purpose: the vault registry and the sync engine are
-/// both process-global, so threading one through would be decoration that the
-/// next reader has to check.
-fn dispatch_cadence(forced: bool) {
-    let now = now_ms();
-    let mut due: Vec<(String, Action, u64)> = Vec::new();
-    {
-        let guard = registry();
-        for slot in guard.values() {
-            let cadence = &slot.vault.config.cadence;
-            let mut state = slot.cadence.lock();
-            // A profile that asked not to push on blur is not forced into a
-            // push; a forced tick still commits, because a local commit costs
-            // nothing and needs no network.
-            let force_this = forced && (cadence.push_on_blur || state.phase != Phase::Ahead);
-            let action = decide(&state, cadence, now, force_this);
-            if action != Action::None {
-                state.in_flight = true;
-                state.claimed_change_ms = state.last_change_ms;
-                due.push((slot.vault.id.clone(), action, cadence.push_interval_ms));
-            }
-        }
-    }
-    if due.is_empty() {
-        return;
-    }
-    // **A paused folder is paused for its vault too**, and this is the only
-    // place that can say so. `Engine::tick` skips a disabled profile before it
-    // reaches the scan or the sweep, but the push arm below calls `sync_once`,
-    // which is deliberately schedule-blind — it is also the Sync now button, and
-    // a person asking for a run now must get one. So the gate belongs to the
-    // automatic caller, not to the engine: without it, pausing a folder still
-    // let keeper commit its vault and push to the remote on its own, which is
-    // the one thing pausing is for.
-    //
-    // Read here rather than at registration, and only when something is due: the
-    // registry is rebuilt at launch and on a vault flag, so a flag captured at
-    // registration would be stale for the whole session after a pause — and this
-    // path is reached only when a vault actually has work, not once a second.
-    // Outside the registry lock, because a profile read takes the database and
-    // holding both would order two locks nothing else orders.
-    let paused = paused_profile_ids();
-    for (vault_id, action, push_interval_ms) in due {
-        if paused.contains(&vault_id) {
-            // The phase is left exactly as it was — `Dirty` stays `Dirty`, an
-            // armed push stays armed — so resuming the folder serves the work
-            // that was waiting instead of losing it. Only the in-flight claim is
-            // released, or this vault would never be considered again.
-            if let Some(slot) = registry().get(&vault_id) {
-                slot.cadence.stand_down();
-            }
-            continue;
-        }
-        tauri::async_runtime::spawn(async move {
-            let ahead = run_cadence_action(&vault_id, action).await;
-            if let Some(slot) = registry().get(&vault_id) {
-                slot.cadence.finish(ahead, push_interval_ms);
-            }
-            // The desktop's supervisor tick will find `Ahead` at its deadline;
-            // the phone has to come back for it itself.
-            if ahead && is_phone() {
-                arm_phone_cadence(&vault_id, push_interval_ms);
-            }
-        });
-    }
-}
-
-/// The ids of every profile that is currently paused.
-///
-/// An unreadable profile set yields an empty set, which pauses nothing: the
-/// cadence's job is to commit and push the user's writing, and a database read
-/// that failed is not evidence that they paused anything. The projection in the
-/// Tasks view reads the same flag from the same rows, so the two agree by
-/// construction.
-fn paused_profile_ids() -> HashSet<String> {
-    let Some(engine) = crate::sync::engine_if_open() else {
-        return HashSet::new();
-    };
-    match engine.list_profiles() {
-        Ok(profiles) => profiles
-            .into_iter()
-            .filter(|profile| !profile.enabled)
-            .map(|profile| profile.id)
-            .collect(),
-        Err(error) => {
-            tracing::warn!(%error, "notes: could not read the profile set; pacing every vault");
-            HashSet::new()
-        }
-    }
-}
-
-/// Perform one cadence action, reporting whether the vault is now ahead of its
-/// remote.
-async fn run_cadence_action(vault_id: &str, action: Action) -> bool {
-    let Some(engine) = crate::sync::engine_if_open() else {
-        return false;
-    };
-    match action {
-        // A phone has no supervisor to wake and no watcher to settle a file
-        // for it (Epic 66, AD-198, NFR-57): the commit and the push are one
-        // act here, on the engine's own pass.
-        Action::Commit if is_phone() => phone_commit_and_push(&engine, vault_id).await,
-        Action::Commit => {
-            // `wake_now`, never `rescan`: the cadence is asking the engine to
-            // notice *now*, and its own next pass walks the tree, applies the
-            // stability gate and commits what settled. No second committer, and
-            // no second scheduler.
-            //
-            // It used to call `rescan`, which is the "Recheck all files" button
-            // — it drops the gate for the WHOLE profile. On a folder that is
-            // both a notes vault and a recordings destination that ran about
-            // once a second, and nothing but a note could ever finish settling:
-            // a recording would stop, write its note stub, the stub would make
-            // the vault dirty, the cadence would fire, and the segments the
-            // recording had just closed lost the episode they needed. The
-            // recording could not sync because it had written a note about
-            // itself.
-            tracing::info!(
-                vault = vault_id,
-                "notes cadence: commit — asking the engine to look now"
-            );
-            engine.wake_now(vault_id);
-            true
-        }
-        Action::Push => {
-            tracing::info!(vault = vault_id, "notes cadence: push — one sync pass");
-            if let Err(error) = engine.sync_once(vault_id, SyncSource::Watch).await {
-                // Offline is the ordinary case, not a fault: the commit already
-                // happened locally, and the push is a journaled unit with
-                // backoff (AD-49). Staying `Ahead` is what retries it.
-                tracing::debug!(%error, "notes: cadence push deferred");
-                return true;
-            }
-            false
-        }
-        Action::None => false,
-    }
-}
-
-/// The phone's commit-and-push of a vault's notes (Epic 66, Story 66.4,
-/// AD-198, AD-202).
-///
-/// The desktop's cadence commits by waking the supervisor and pushes on a
-/// later tick; a phone has neither, so a save is one engine pass:
-/// [`keeper_sync::Engine::phone_push`] declares the container's own writes
-/// settled and runs commit, fetch, fast-forward, push through the phone's own
-/// engine, never a binary (AD-202). A history the phone cannot fast-forward
-/// is the divergence sentence beside the profile (AD-199), and the commit is
-/// kept locally either way.
-///
-/// `true` — still ahead — when the pass refused, which is what re-arms the
-/// retry in [`dispatch_cadence`]. Offline is the ordinary case, not a fault.
-async fn phone_commit_and_push(engine: &keeper_sync::Engine, vault_id: &str) -> bool {
-    !matches!(
-        engine.phone_push(vault_id).await,
-        keeper_sync::PhonePush::Pushed
-    )
-}
-
-/// Arm one delayed cadence pass on the phone (Epic 66, NFR-57).
-///
-/// The desktop evaluates the cadence on the supervisor's 1 Hz tick; a phone
-/// runs no clock on a battery, so a write arms exactly one pass `delay_ms`
-/// later. A burst of autosaves arms a burst of passes, and only the one that
-/// lands after the last write finds the vault idle for `commit_idle_ms` — the
-/// rest see `Action::None` and cost nothing. A pass that leaves the vault
-/// ahead of its remote re-arms itself at `push_interval_ms`, so an offline
-/// save is retried while the app is in front and picked up by the next
-/// foreground sync otherwise.
-fn arm_phone_cadence(vault_id: &str, delay_ms: u64) {
-    let vault_id = vault_id.to_owned();
-    tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-        tracing::debug!(vault_id, delay_ms, "notes: the phone's cadence pass");
-        dispatch_cadence(false);
-    });
-}
-
-/// Re-read the registry and re-walk every vault after a phone sync pass
-/// (Epic 66, NFR-57): a clone that just landed becomes a vault, and a
-/// fast-forward that just wrote notes reaches the index — there is no
-/// watcher tap on a phone to announce either.
-///
-/// A rescan keeps the `.keeper/index.json` cache, so it is one stat per
-/// note plus a parse of whatever the fast-forward changed, not a cold scan.
-#[cfg(not(desktop))]
-pub fn phone_synced(app: &AppHandle) {
-    refresh(app);
-    for slot in registry().values() {
-        let _ = slot.work.send(Work::Rescan);
-    }
-}
-
-/// The bound a quit flush gets. Long enough for a local commit on a warm
-/// repository, short enough that quit is never stuck.
-const QUIT_FLUSH_BOUND: Duration = Duration::from_secs(3);
-
-/// Force every vault's work forward on the quit path, bounded.
-///
-/// Runs inside the existing graceful finalize (AD-39/AD-52) and before the
-/// supervisor is signalled to stop. A flush that exceeds the bound loses
-/// nothing: the commit already happened locally, and an outstanding push is a
-/// journal row the next launch drains (AD-49).
-pub fn flush_for_quit() {
-    let vault_ids: Vec<String> = registry().keys().cloned().collect();
-    if vault_ids.is_empty() {
-        return;
-    }
-    let Some(engine) = crate::sync::engine_if_open() else {
-        return;
-    };
-    // `dispatch_cadence`'s gate, on the one path that does not go through it:
-    // quit is automatic, and a folder somebody paused must not be committed and
-    // pushed because the app is closing.
-    let paused = paused_profile_ids();
-    let vault_ids: Vec<String> = vault_ids
-        .into_iter()
-        // A keeper-files vault is no sync profile: write-back owns it (119.4).
-        .filter(|id| !paused.contains(id) && !crate::notes_files::is_files_id(id))
-        .collect();
-    if vault_ids.is_empty() {
-        return;
-    }
-    let flush = async {
-        tokio::time::timeout(QUIT_FLUSH_BOUND, async {
-            for vault_id in vault_ids {
-                if let Err(error) = engine.sync_once(&vault_id, SyncSource::Manual).await {
-                    tracing::debug!(%error, "notes: quit flush left work journaled");
-                }
-            }
-        })
-        .await
-    };
-    if tauri::async_runtime::block_on(flush).is_err() {
-        tracing::warn!("notes: quit flush exceeded its bound; the journal covers the remainder");
     }
 }
 
@@ -4073,7 +2999,7 @@ mod tests {
             name: "mind".to_owned(),
             root: root.clone(),
             local_path: root,
-            config: NotesConfig::default(),
+            config: VaultConfig::default(),
             excludes: Arc::new(ExcludeSet::new(&[]).expect("built-in excludes")),
         }
     }
@@ -4082,10 +3008,10 @@ mod tests {
     async fn cross_drive_creation_names_the_source_space_without_inheriting_it() {
         use keeper_core::notes::vm::NoteCreateReq;
         let mut source = test_vault("outside-space-source");
-        source.id = crate::sync_ipc::new_ulid();
+        source.id = crate::ids::new_ulid();
         source.name = "Work".into();
         let mut target = test_vault("outside-space-target");
-        target.id = crate::sync_ipc::new_ulid();
+        target.id = crate::ids::new_ulid();
         target.name = "Personal".into();
         write_note(
             &source,
@@ -4129,7 +3055,6 @@ mod tests {
                     search,
                     heads: Arc::new(HashMap::new()),
                     work,
-                    cadence: Cadence::default(),
                 },
             );
         }
@@ -4181,7 +3106,7 @@ mod tests {
         use keeper_core::notes::index::NoteTagTerm;
         use keeper_core::notes::vm::{NoteSpaceParkReq, NoteSpaceReq};
         let mut vault = test_vault("space-publication");
-        vault.id = crate::sync_ipc::new_ulid();
+        vault.id = crate::ids::new_ulid();
         let (work, mut requests) = mpsc::unbounded_channel();
         let (index, index_rx) = watch::channel(Arc::new(IndexSnapshot::default()));
         let (_, progress) = watch::channel(NoteIndexProgressVm {
@@ -4209,7 +3134,6 @@ mod tests {
                 search,
                 heads: Arc::new(HashMap::new()),
                 work,
-                cadence: Cadence::default(),
             },
         );
         // Replace only the AppHandle-dependent worker at this seam. Publication
@@ -4467,9 +3391,9 @@ mod tests {
     async fn a_scope_of_two_spaces_searches_each_drive_through_its_own() {
         use keeper_core::notes::vm::{NoteQueryReq, NoteSpaceRefReq};
         let mut a = test_vault("two-spaces-a");
-        a.id = crate::sync_ipc::new_ulid();
+        a.id = crate::ids::new_ulid();
         let mut b = test_vault("two-spaces-b");
-        b.id = crate::sync_ipc::new_ulid();
+        b.id = crate::ids::new_ulid();
         b.name = "Archive".into();
         let space = |id: &str, query: &str, extra: &str| {
             format!("---\nid: {id}\nkeeper:\n  space: {query}\n{extra}---\n# {id}\n")
@@ -4536,7 +3460,6 @@ mod tests {
                     search,
                     heads: Arc::new(HashMap::new()),
                     work,
-                    cadence: Cadence::default(),
                 },
             );
         }
@@ -5135,158 +4058,6 @@ mod tests {
     }
 
     #[test]
-    fn the_cadence_debounces_from_the_last_change_and_never_runs_two_at_once() {
-        let cadence = NotesCadence {
-            commit_idle_ms: 2_000,
-            push_interval_ms: 30_000,
-            push_on_blur: true,
-        };
-        let dirty = CadenceState {
-            phase: Phase::Dirty,
-            last_change_ms: 10_000,
-            push_deadline_ms: 0,
-            in_flight: false,
-            claimed_change_ms: 0,
-        };
-        // Still typing.
-        assert_eq!(decide(&dirty, &cadence, 11_500, false), Action::None);
-        // Quiet for the whole debounce.
-        assert_eq!(decide(&dirty, &cadence, 12_000, false), Action::Commit);
-        // A forced flush does not wait for the debounce — hiding the window IS
-        // the signal.
-        assert_eq!(decide(&dirty, &cadence, 10_100, true), Action::Commit);
-        // One action in flight at a time.
-        assert_eq!(
-            decide(
-                &CadenceState {
-                    in_flight: true,
-                    ..dirty
-                },
-                &cadence,
-                99_999,
-                true
-            ),
-            Action::None
-        );
-
-        let ahead = CadenceState {
-            phase: Phase::Ahead,
-            last_change_ms: 10_000,
-            push_deadline_ms: 40_000,
-            in_flight: false,
-            claimed_change_ms: 0,
-        };
-        assert_eq!(decide(&ahead, &cadence, 39_000, false), Action::None);
-        assert_eq!(decide(&ahead, &cadence, 40_000, false), Action::Push);
-        assert_eq!(
-            decide(&ahead, &cadence, 11_000, true),
-            Action::Push,
-            "a forced flush brings the push deadline forward"
-        );
-        assert_eq!(
-            decide(&CadenceState::default(), &cadence, 99_999, true),
-            Action::None,
-            "an idle vault has nothing to flush"
-        );
-    }
-
-    #[test]
-    fn a_change_during_a_commit_survives_it() {
-        // The coalesce rule from AD-62's state machine: changes arriving while
-        // committing accumulate into the next Dirty window rather than being
-        // finished away into Idle.
-        let cadence = Cadence::default();
-        cadence.lock().in_flight = true;
-        cadence.mark_dirty();
-        cadence.finish(false, 30_000);
-        assert_eq!(cadence.lock().phase, Phase::Dirty);
-        assert!(!cadence.lock().in_flight);
-    }
-
-    /// A vault that was `Dirty` when its commit was claimed, and untouched
-    /// since, leaves `Dirty` when the commit finishes — or `decide` fires
-    /// `Commit` on every tick for the rest of the process. Measured on hesperia
-    /// (2026-09-09): one note stub written by a meeting recording put
-    /// `neuradrive` on a one-second `wake_now` → full walk → fetch loop that
-    /// only a restart ended.
-    #[test]
-    fn a_claimed_commit_with_no_further_change_leaves_dirty_behind() {
-        let cadence = Cadence::default();
-        cadence.mark_dirty();
-        // The claim, exactly as `dispatch_cadence` makes it.
-        {
-            let mut state = cadence.lock();
-            state.in_flight = true;
-            state.claimed_change_ms = state.last_change_ms;
-        }
-        cadence.finish(true, 30_000);
-        let state = *cadence.lock();
-        assert_eq!(
-            state.phase,
-            Phase::Ahead,
-            "the commit landed; the push is what is owed now"
-        );
-        assert!(!state.in_flight);
-        assert_eq!(
-            decide(
-                &state,
-                &NotesCadence::default(),
-                state.last_change_ms + 60_000,
-                false
-            ),
-            Action::Push,
-            "and the next decision is the push, never another commit"
-        );
-
-        // The same claim, finished with nothing ahead: idle, not dirty.
-        let idle = Cadence::default();
-        idle.mark_dirty();
-        {
-            let mut state = idle.lock();
-            state.in_flight = true;
-            state.claimed_change_ms = state.last_change_ms;
-        }
-        idle.finish(false, 30_000);
-        assert_eq!(idle.lock().phase, Phase::Idle);
-    }
-
-    /// Declining a paused folder's vault must cost it nothing.
-    ///
-    /// `dispatch_cadence` claims a due vault (`in_flight = true`) before it
-    /// knows whether the folder is paused, because the claim has to happen under
-    /// the registry lock and the paused set is read outside it. So the decline
-    /// path releases the claim and touches nothing else: `finish(false, ..)`
-    /// cannot serve here, since it would move an `Ahead` vault to `Idle` and
-    /// discard a push that is still owed — and the whole point of declining is
-    /// that nothing happened.
-    #[test]
-    fn standing_down_releases_the_claim_and_keeps_the_work_that_was_owed() {
-        for phase in [Phase::Dirty, Phase::Ahead] {
-            let cadence = Cadence::default();
-            {
-                let mut state = cadence.lock();
-                state.phase = phase;
-                state.push_deadline_ms = 40_000;
-                state.in_flight = true;
-            }
-            cadence.stand_down();
-            let state = *cadence.lock();
-            assert!(!state.in_flight, "{phase:?}");
-            assert_eq!(state.phase, phase, "{phase:?}: the work is still owed");
-            assert_eq!(state.push_deadline_ms, 40_000, "{phase:?}");
-        }
-        // The contrast that makes the two methods two methods: `finish` decides.
-        let finished = Cadence::default();
-        {
-            let mut state = finished.lock();
-            state.phase = Phase::Ahead;
-            state.in_flight = true;
-        }
-        finished.finish(false, 30_000);
-        assert_eq!(finished.lock().phase, Phase::Idle);
-    }
-
-    #[test]
     fn an_attachment_name_collides_into_a_counter() {
         assert_eq!(unique_name("shot.png", &[]), "shot.png");
         assert_eq!(
@@ -5353,31 +4124,13 @@ mod tests {
     fn a_head_revision_from_another_device_or_an_agent_is_foreign() {
         let mut head = HeadRevision {
             rev: "abc".to_owned(),
-            when_ms: 0,
-            device: "mini".to_owned(),
             origin: "local".to_owned(),
-            source: "watch".to_owned(),
-            subject: "notes(mind): 1".to_owned(),
         };
         assert!(!head.is_foreign());
         for origin in ["agent", "remote", "unknown"] {
             head.origin = origin.to_owned();
             assert!(head.is_foreign(), "{origin} must count as foreign");
         }
-    }
-
-    #[test]
-    fn an_untrailered_commit_is_unknown_rather_than_local() {
-        assert_eq!(origin_of(None, Some("mini")), "unknown");
-        let mine = Provenance::new("01P", "mini", "01D", "mini.local", SyncSource::Watch);
-        assert_eq!(origin_of(Some(&mine), Some("mini")), "local");
-        assert_eq!(origin_of(Some(&mine), Some("laptop")), "remote");
-        let bot = Provenance::new("01P", "mini", "01D", "mini.local", SyncSource::Bot);
-        assert_eq!(
-            origin_of(Some(&bot), Some("mini")),
-            "agent",
-            "an agent's commit is an agent's commit even on this machine"
-        );
     }
 
     #[test]
@@ -5448,7 +4201,7 @@ mod tests {
     async fn a_space_definition_is_a_service_file_of_the_plain_list_only() {
         use keeper_core::notes::vm::{NoteQueryReq, NoteSpaceRefReq};
         let mut vault = test_vault("space-service-file");
-        vault.id = crate::sync_ipc::new_ulid();
+        vault.id = crate::ids::new_ulid();
         let platform = ScratchPlatform {
             data_dir: vault.root.join(".test-data"),
         };
@@ -5499,7 +4252,6 @@ mod tests {
                 search,
                 heads: Arc::new(HashMap::new()),
                 work,
-                cadence: Cadence::default(),
             },
         );
         let list = |hide_service_files: bool, spaces: Vec<NoteSpaceRefReq>| {

@@ -113,8 +113,7 @@ mod linked {
         })
     }
 
-    /// Every vault this device holds, with its folder's sync remote and
-    /// whether it is ticked (story 123.8, DR-13).
+    /// Every vault this device holds and whether it is ticked (story 123.8, DR-13).
     fn vaults(data_dir: &std::path::Path) -> Vec<WireVaultVm> {
         let ticked = keeper_runtime::parse_vaults(
             keeper_core::registry::get_setting(data_dir, "wire.vaults")
@@ -122,20 +121,11 @@ mod linked {
                 .flatten()
                 .as_deref(),
         );
-        let remotes: HashMap<String, String> = crate::sync::engine_if_open()
-            .and_then(|engine| engine.list_profiles().ok())
-            .unwrap_or_default()
-            .into_iter()
-            .map(|profile| (profile.id, profile.remote_url))
-            .collect();
         crate::notes_vault::vaults()
             .into_iter()
             .map(|vault| WireVaultVm {
                 ticked: ticked.contains(&vault.id),
-                remote: remotes
-                    .get(&vault.id)
-                    .filter(|url| !url.trim().is_empty())
-                    .cloned(),
+                remote: None,
                 id: vault.id,
                 name: vault.name,
             })

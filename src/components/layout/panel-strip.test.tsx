@@ -2,13 +2,7 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import type { ReactNode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { FOLD_STRIP_HEAD_SLOT, FOLD_STRIP_NAME_SLOT } from "@/components/layout/fold-strip";
-import type {
-  FilesEntryVm,
-  FilesListingVm,
-  NoteVaultVm,
-  TaskRunLogVm,
-  TaskRunVm,
-} from "@/lib/ipc/client";
+import type { FilesEntryVm, FilesListingVm, NoteVaultVm } from "@/lib/ipc/client";
 
 /** Test id for the stand-in the note panel's own suite explains. */
 const EDITOR_STUB_TESTID = "note-editor-stub";
@@ -34,9 +28,6 @@ const syncBrowse = vi.fn();
 const syncOpenEntry = vi.fn();
 const revealPath = vi.fn();
 const syncReadText = vi.fn();
-const syncTasks = vi.fn();
-const syncTaskHistory = vi.fn();
-const syncTaskRunLog = vi.fn();
 vi.mock("@/lib/ipc/client", () => ({
   syncBrowse: (id: unknown, subpath: unknown) => syncBrowse(id, subpath),
   syncOpenEntry: (id: unknown, subpath: unknown) => syncOpenEntry(id, subpath),
@@ -61,18 +52,6 @@ vi.mock("@/lib/ipc/client", () => ({
   syncReadFrontmatter: vi.fn(async () => ""),
   syncWriteFrontmatter: vi.fn(async () => ""),
   tagsVocabulary: vi.fn(async () => ({ entries: [] })),
-  // Run facts and log share the pane's outcome vocabulary, not its TaskDetail.
-  syncTasks: () => syncTasks(),
-  syncTaskHistory: (id: unknown) => syncTaskHistory(id),
-  syncTaskRunLog: (...args: unknown[]) => syncTaskRunLog(...args),
-  syncTaskRunNow: vi.fn(),
-  syncTaskSave: vi.fn(),
-  syncTaskForget: vi.fn(),
-  syncTasksSetEnabled: vi.fn(),
-  syncTasksForget: vi.fn(),
-  syncTaskSchedulePreview: vi.fn(),
-  syncPacedWork: vi.fn(),
-  syncProfiles: vi.fn(async () => []),
 }));
 
 import { EXPORT_FILE_LABEL } from "@/components/export/export-file-button";
@@ -90,7 +69,6 @@ import {
   PanelStrip,
   panelFileGoneSentence,
 } from "@/components/layout/panel-strip";
-import { taskOutcomeText } from "@/components/layout/tasks-pane";
 import { DOCUMENT_VIEWER_TESTID } from "@/components/viewers/document-viewer";
 import {
   MEDIA_VIEWER_ELEMENT_TESTID,
@@ -170,8 +148,6 @@ beforeEach(() => {
   syncOpenEntry.mockReset();
   revealPath.mockReset();
   syncReadText.mockReset();
-  syncTasks.mockReset();
-  syncTaskHistory.mockReset();
 });
 
 describe("the panel strip", () => {
@@ -952,185 +928,6 @@ describe("a file in a panel", () => {
     expect(
       screen.getByRole("button", { name: `${PANEL_UNFOLD_LABEL}: notes.md` }),
     ).toBeInTheDocument();
-  });
-});
-
-/** A run remains readable independently of its task configuration and log availability. */
-describe("a run in a panel", () => {
-  const report = "61194 bytes; 83 files: 1 copied, 82 identical, 0 left alone, 0 failed";
-  const run: TaskRunVm = {
-    id: 42,
-    taskId: "archive",
-    startedMs: 1_000,
-    finishedMs: 2_000,
-    outcome: "ok",
-    unknownOutcome: null,
-    detail: report,
-    trigger: "requested",
-    lateByMs: null,
-    host: "daemon",
-    ledgerEntry: "2026/run.md",
-  };
-  const tail: TaskRunLogVm = {
-    text: "latest line\n",
-    nextCursor: 100,
-    totalBytes: 112,
-    path: "/ledger/archive/2026/run.md",
-    changedFiles: 1,
-    modifiedMs: 123,
-  };
-  beforeEach(() => {
-    syncTaskHistory.mockResolvedValue([run]);
-    syncTasks.mockResolvedValue({ tasks: [], unknown: [] });
-    syncTaskRunLog.mockReset().mockResolvedValue(tail);
-    panelsStore.getState().setActiveTarget({ kind: "run", taskId: "archive", runId: 42 });
-  });
-
-  it("renders the selected run and its report, not task configuration", async () => {
-    await mount();
-    expect(await screen.findByText(report)).toBeInTheDocument();
-    expect(screen.getByRole("heading", { name: "Run 42 · archive" })).toBeInTheDocument();
-    expect(await screen.findByRole("region", { name: "Run log" })).toHaveTextContent("latest line");
-    expect(screen.queryByTestId("task-detail")).not.toBeInTheDocument();
-    expect(screen.queryByText("No files changed.")).not.toBeInTheDocument();
-    expect(syncTaskRunLog).toHaveBeenCalledWith(42, null, 65_536);
-  });
-
-  it("uses the resolved task name while keeping run lookup bound to its id", async () => {
-    syncTasks.mockResolvedValue({
-      tasks: [{ id: "archive", description: "Nightly photos" }],
-      unknown: [],
-    });
-    await mount();
-    expect(
-      await screen.findByRole("heading", { name: "Run 42 · Nightly photos" }),
-    ).toBeInTheDocument();
-    expect(syncTaskHistory).toHaveBeenCalledWith("archive");
-    expect(await screen.findByRole("region", { name: "Run log" })).toHaveTextContent("latest line");
-  });
-
-  // 124.3: the run kind moved out of the strip and still says a run's outcome
-  // in the Tasks pane's own words, not the wire's.
-  it("words the outcome as the Tasks pane does", async () => {
-    syncTaskHistory.mockResolvedValue([{ ...run, outcome: "failed" }]);
-    await mount();
-    expect(
-      await screen.findByText(taskOutcomeText({ ...run, outcome: "failed" })),
-    ).toBeInTheDocument();
-    expect(screen.queryByText("failed")).not.toBeInTheDocument();
-  });
-
-  it("keeps the visible text anchored when an older chunk arrives", async () => {
-    await mount();
-    const viewport = await screen.findByRole("region", { name: "Run log" });
-    const oldText = viewport.firstElementChild;
-    if (!oldText) throw new Error("expected log content");
-    viewport.scrollTop = 30;
-    const position = vi.spyOn(oldText, "getBoundingClientRect");
-    position.mockReturnValue({ top: 10, bottom: 90 } as DOMRect);
-    let answer: (value: typeof tail) => void = () => {
-      throw new Error("request not made");
-    };
-    syncTaskRunLog.mockImplementationOnce(
-      () =>
-        new Promise((resolve) => {
-          answer = resolve;
-        }),
-    );
-    fireEvent.click(screen.getByRole("button", { name: "Load older" }));
-    expect(screen.getByRole("button", { name: "Loading older…" })).toBeDisabled();
-    // The anchor was 10px from the screen top before prepending and moved 40px.
-    position
-      .mockReturnValueOnce({ top: 10, bottom: 90 } as DOMRect)
-      .mockReturnValueOnce({ top: 10, bottom: 90 } as DOMRect)
-      .mockReturnValue({ top: 50, bottom: 130 } as DOMRect);
-    await act(async () => answer({ ...tail, text: "older line\n", nextCursor: null }));
-    expect(viewport.textContent).toBe("older line\nlatest line\n");
-    expect(viewport.scrollTop).toBe(70);
-    expect(screen.getByText("Beginning of log")).toBeInTheDocument();
-    expect(syncTaskRunLog).toHaveBeenLastCalledWith(42, 100, 65_536);
-  });
-
-  it("renders a missing ledger sentence instead of an empty log or spinner", async () => {
-    syncTaskRunLog.mockRejectedValue({
-      code: "unavailable",
-      message: "This run has no ledger entry. Choose a ledger folder in Settings → Tasks.",
-    });
-    await mount();
-    expect(await screen.findByRole("alert")).toHaveTextContent("This run has no ledger entry.");
-    expect(screen.queryByText("Loading log…")).not.toBeInTheDocument();
-    expect(screen.getByText(report)).toBeInTheDocument();
-  });
-
-  it("uses the wire count, not the visible text, for the no-change caption", async () => {
-    syncTaskRunLog.mockResolvedValue({
-      ...tail,
-      changedFiles: 0,
-      text: "left-alone collision.txt\n",
-    });
-    await mount();
-    expect(await screen.findByText("No files changed.")).toBeInTheDocument();
-    expect(screen.getByRole("region", { name: "Run log" })).toHaveTextContent(
-      "left-alone collision.txt",
-    );
-    syncTaskRunLog.mockResolvedValue({ ...tail, changedFiles: null, text: "" });
-    await act(async () =>
-      panelsStore.getState().setActiveTarget({ kind: "run", taskId: "archive", runId: 43 }),
-    );
-    await waitFor(() => expect(syncTaskRunLog).toHaveBeenCalledWith(43, null, 65_536));
-    expect(screen.queryByText("No files changed.")).not.toBeInTheDocument();
-  });
-
-  it("bounds the mounted window and returns to the tail", async () => {
-    let page = 0;
-    syncTaskRunLog.mockImplementation(async (_id: number, cursor: number | null) => ({
-      ...tail,
-      totalBytes: 2_000_000,
-      nextCursor: 2_000_000 - ++page * 65_536,
-      text: `${cursor === null ? "TAIL" : `OLD${page}`}\n`.padEnd(65_536, "x"),
-    }));
-    await mount();
-    const viewport = await screen.findByRole("region", { name: "Run log" });
-    for (let index = 0; index < 17; index++) {
-      await act(async () => fireEvent.click(screen.getByRole("button", { name: "Load older" })));
-    }
-    expect(new TextEncoder().encode(viewport.textContent ?? "").byteLength).toBeLessThanOrEqual(
-      1_048_576,
-    );
-    expect(viewport.textContent).not.toContain("TAIL");
-    await act(async () =>
-      fireEvent.click(screen.getByRole("button", { name: "Return to latest" })),
-    );
-    expect(viewport.textContent).toContain("TAIL");
-    expect(viewport.children).toHaveLength(1);
-  });
-
-  it("does not splice a replaced file or late response into another run", async () => {
-    await mount();
-    await screen.findByRole("region", { name: "Run log" });
-    syncTaskRunLog
-      .mockResolvedValueOnce({ ...tail, modifiedMs: 999, text: "wrong generation" })
-      .mockResolvedValueOnce({ ...tail, modifiedMs: 999, text: "replacement tail" });
-    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Load older" })));
-    expect(screen.getByRole("region", { name: "Run log" })).toHaveTextContent("replacement tail");
-    expect(screen.queryByText("wrong generation")).not.toBeInTheDocument();
-    let answer: (value: typeof tail) => void = () => {
-      throw new Error("request not made");
-    };
-    syncTaskRunLog.mockImplementationOnce(
-      () =>
-        new Promise((resolve) => {
-          answer = resolve;
-        }),
-    );
-    fireEvent.click(screen.getByRole("button", { name: "Load older" }));
-    syncTaskRunLog.mockResolvedValue({ ...tail, text: "run 43 content" });
-    await act(async () =>
-      panelsStore.getState().setActiveTarget({ kind: "run", taskId: "archive", runId: 43 }),
-    );
-    await act(async () => answer({ ...tail, text: "late run 42" }));
-    expect(screen.getByRole("region", { name: "Run log" })).toHaveTextContent("run 43 content");
-    expect(screen.queryByText("late run 42")).not.toBeInTheDocument();
   });
 });
 

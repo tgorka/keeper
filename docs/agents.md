@@ -486,18 +486,15 @@ outside content, and who reads the drive beyond the session's database. No op ch
 device: its card offers Deny only, saying `"<path>" is over 1 MB; agents can't change files that
 large.`, and the commit is refused again on the disk (R606-10). *Allow once* is offered only when
 every check passes here, in this order: the digest recomputed from the rows here is the parked one;
-this device keeps the drive (a synced folder whose `_drive.toml` names it), commits to it and has
-its disk; the session still ticks the drive and leaves `drive_write` and `drive` on; keeper-sync's
-`agent_write_check` accepts the path over this checkout with an agent host's scope (never `.git`,
-`.keeper`, git's own files, an ignored, untracked or LFS-routed path, a folder or a link); the file
-at `HEAD` and on the disk is the version the agent read; and one authoritative showability assessment
+this device keeps the drive, commits to it and has
+its disk; the session still ticks the drive and leaves `drive_write` and `drive` on; the drive
+write check accepts the path over this checkout with an agent host's scope (never `.git`,
+`.keeper`, git's own files, a folder or a link); the file
+on disk is the version the agent read; and one authoritative showability assessment
 accepts the complete card, before deciding or consuming and again after consuming. Otherwise the card
 says why and offers *Deny* only, and *Deny* tells the agent that reason. *Allow* decides, waits for the
-server, takes the approval (`approved → consumed` by this device), checks again — and once more right before the commit, keeper-sync's `agent_apply_check` over every
-path it changes with the bytes it puts there (no pointer as text)
-(a `.gitattributes` that began routing the file through LFS since the card was drawn refuses it)
-and the profile's LFS size rule over the new text, so no agent write makes an LFS object — makes
-one commit of exactly the request through `Engine::commit_paths` with the trailer
+server, takes the approval (`approved → consumed` by this device), checks again right before
+writing, applies the requested paths with the trailer
 `Approval-Record: <database>/<approval id>` (an approval id another database also holds never
 matches it; R606-11), and writes the `applied` message (`applied.<approval id>`, V18),
 each in its own commit. The card's last line is that message's outcome ("Written as 1a2b3c4 on
@@ -1725,9 +1722,8 @@ left behind (`src-tauri/crates/keeper-core/src/agents_cleanup.rs:1-26`, `:37-50`
 agent copy's keychain items and its store under `<data_dir>/agents/`; and the setting
 `agents.claims_lease`. Each step is idempotent and logs a WARN line if it fails. Nothing touches a
 drive. The ⌘9 bots' tables are dropped once, the first time a 108.3a build opens `keeper.db`
-(`keeper-core/src/registry.rs:184`, `:188-201`), all but `bot_providers`, which notes search keeps; stored bot
-tasks leave `sync.db`, each named once in a WARN line, and Tasks shows one notice
-(`keeper-sync/src/db.rs:4858-4870`; UX-DR-E108-3). The phone's Matrix pusher is removed by its
+(`keeper-core/src/registry.rs:184`, `:188-201`), all but `bot_providers`, which notes search keeps.
+The phone's Matrix pusher is removed by its
 own path for one more release (DW-E108-1). **Owed:** the messenger smoke and a live *Leave old
 agent rooms* against Synapse on delectra, and the upgrade from 0.10.x on hesperia and kalypso.
 

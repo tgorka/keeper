@@ -47,7 +47,6 @@
 import { emit } from "@tauri-apps/api/event";
 import { mockConvertFileSrc, mockIPC, mockWindows } from "@tauri-apps/api/mocks";
 import { IDLE_RECORDING_STATUS } from "@/hooks/use-recording-session";
-import { remoteOnSourceHost } from "@/lib/forge-repos";
 import type {
   AccountDeviceVm,
   AccountOffersVm,
@@ -91,14 +90,10 @@ import type {
   ChatInlinePreviewVm,
   ChatInlineRowVm,
   ChoiceVm,
-  CopyJobVm,
-  CredentialChoicesVm,
   DefaultAgentVm,
-  DeviceCodeVm,
   DeviceNameVm,
   DocumentVm,
   DomainsVm,
-  DriveFolderVm,
   FailureOperation,
   FailureStateVm,
   FileSizeVm,
@@ -106,13 +101,6 @@ import type {
   FilesEntryVm,
   FilesListingVm,
   FilesReleaseVm,
-  ForgeAddReq,
-  ForgeAddResultVm,
-  ForgeNoticeVm,
-  ForgeOwnerVm,
-  ForgeReposVm,
-  ForgeRepoVm,
-  ForgeSourceVm,
   GitRetirementNoticeVm,
   HeldRestoreVm,
   HeldSendVm,
@@ -131,7 +119,6 @@ import type {
   NoteIntentVm,
   OldAgentRoomsVm,
   OrgAccountVm,
-  PacedWorkVm,
   PaginationStatusBatch,
   PanelIntentVm,
   PlatformVm,
@@ -154,21 +141,6 @@ import type {
   ShellRegistryVm,
   SignInLinkVm,
   SpacesSnapshot,
-  SyncActivityVm,
-  SyncFootprintVm,
-  SyncProblemsVm,
-  SyncProfileReq,
-  SyncProfileVm,
-  SyncStatusVm,
-  SyncVerifyVm,
-  TaskBatchEntryVm,
-  TaskBatchIdReq,
-  TaskBatchReceiptVm,
-  TaskListingVm,
-  TaskRunVm,
-  TaskSaveReq,
-  TaskSchedulePreviewVm,
-  TaskVm,
   TextFileVm,
   TimelineBatch,
   TimelineItemVm,
@@ -211,22 +183,6 @@ import UNIFIEDPUSH_FIXTURE from "./unifiedpush-fixture.json";
 /** Roughly now, so relative timestamps read as "3 min ago" rather than 1970. */
 const NOW = Date.now();
 const ago = (minutes: number) => NOW - minutes * 60_000;
-
-/**
- * Verbatim the shape `keeper_sync::engine::held_push_sentence` composes (Story
- * 102.2), for tgdrive's upload 704972 as the owner's `sync.db` held it.
- */
-const HELD_PUSH_SENTENCE =
-  "Publishing is on hold until 40-media/recordings/2026/2026-10-16 14.07 test/manifest.json reaches the remote, and its upload stopped: the account credential is unavailable: Reconnect the repository. Retry all stopped puts every stopped transfer of this folder back in the queue.";
-
-/**
- * When tgdrive's last upload stops under the mock shell (Story 102.2, R503):
- * until then its push is held while the upload still moves and the card reads
- * as syncing; from then the held push's sentence and "Retry all stopped"
- * arrive through the ordinary status poll, with no push failing again — what
- * `Engine::project_held_push` does when an upload parks.
- */
-const UPLOAD_STOPS_AT = NOW + 12_000;
 
 /**
  * Enough rows to judge DENSITY, which is the thing a screenshot of three items
@@ -1463,7 +1419,6 @@ const ANSWERS: Record<string, unknown> = {
       // the phone with a sessions zone (98.2): the mock's folders have one.
       ({
         ...DEFAULT_CAPABILITIES,
-        sync: true,
         // Share-out is iOS's alone (`cfg!(target_os = "ios")`).
         shareOut: MOCK_PLATFORM === "phone",
         notes: true,
@@ -1481,7 +1436,6 @@ const ANSWERS: Record<string, unknown> = {
         shareOut: false,
         recording: true,
         transcription: true,
-        sync: true,
         notes: true,
         sessions: true,
         overlayTitleBar: true,
@@ -1557,7 +1511,6 @@ const ANSWERS: Record<string, unknown> = {
       unreadCount: 0,
       captureTemplate: null,
       captureTag: null,
-      cadence: { commitIdleMs: 2000 },
     },
     // The session zone, flagged as a vault — see {@link sessionNotes}. Two
     // vaults on one profile is also the shape `notePathForFile`'s
@@ -1574,7 +1527,6 @@ const ANSWERS: Record<string, unknown> = {
       unreadCount: 0,
       captureTemplate: null,
       captureTag: null,
-      cadence: { commitIdleMs: 2000 },
     },
   ],
   notes_vault_active: "v1",
@@ -1630,248 +1582,7 @@ const ANSWERS: Record<string, unknown> = {
     })),
     notices: [],
   },
-  // Annotated `satisfies SyncProfileVm[]` since Story 56.12, which is a change
-  // of policy for this row and worth the sentence. It used to answer six of the
-  // twenty-odd fields on purpose, on the argument that under-specified is the
-  // harmless failure. That stopped being true the moment the folder settings
-  // form became reachable under the mock shell: it calls `profile.excludes
-  // .join`, and `undefined.join` blanks the whole window. The rule the Files
-  // listing follows — annotate the shapes a consumer DEREFERENCES — now applies
-  // here, and `satisfies` is what stops the next field added in Rust from
-  // quietly reintroducing the same white page.
-  sync_profiles: [
-    {
-      id: "p1",
-      name: "tgdrive",
-      localPath: "/Volumes/merope/tgdrive",
-      remoteUrl: "git@electra:tgdrive.git",
-      branch: "main",
-      direction: "bidirectional",
-      lane: "main",
-      subpaths: [],
-      excludes: ["*.tmp", ".DS_Store"],
-      removable: true,
-      lfsMode: "materialize",
-      lfsThresholdBytes: 4 * 1024 * 1024,
-      virtualPatterns: ["scans/**"],
-      virtualOverBytes: 8 * 1024 * 1024,
-      releaseTtlMs: 24 * 60 * 60 * 1000,
-      settleMs: null,
-      effectiveSettleMs: 10_000,
-      pollIntervalMs: null,
-      effectivePollIntervalMs: 15_000,
-      tags: [],
-      commitSubjectTemplate: "",
-      authorOverride: null,
-      enabled: true,
-      notes: true,
-      notesSubfolder: "notes",
-      recordings: true,
-      recordingsSubfolder: "recordings",
-      voices: true,
-      voicesSubfolder: "70-comms/voices",
-      agents: true,
-      agentsSubfolder: "80-agents",
-      sessions: true,
-      sessionsSubfolder: "60-sessions",
-      tasks: true,
-      tasksSubfolder: "tasks",
-      folderOwned: [],
-    },
-    {
-      // The second folder exists to make the owned-elsewhere marker reachable
-      // by hand: its `.keeper/keeper.toml` decides the virtualization policy,
-      // so opening its settings shows those controls disabled with the reason
-      // beside them, and a save from that form omits the keys.
-      id: "p2",
-      name: "neuradrive",
-      localPath: "/Volumes/merope/neuradrive",
-      remoteUrl: "git@electra:neuradrive.git",
-      branch: "main",
-      direction: "bidirectional",
-      lane: "main",
-      subpaths: [],
-      excludes: [],
-      removable: false,
-      lfsMode: "pointerOnly",
-      lfsThresholdBytes: 4 * 1024 * 1024,
-      virtualPatterns: ["raw/**", "!raw/keep-these/**"],
-      virtualOverBytes: 32 * 1024 * 1024,
-      releaseTtlMs: 0,
-      settleMs: null,
-      effectiveSettleMs: 5_000,
-      pollIntervalMs: null,
-      effectivePollIntervalMs: 15_000,
-      tags: [],
-      commitSubjectTemplate: "",
-      authorOverride: null,
-      enabled: true,
-      notes: false,
-      notesSubfolder: null,
-      recordings: false,
-      recordingsSubfolder: "recordings",
-      voices: false,
-      voicesSubfolder: "voices",
-      agents: false,
-      agentsSubfolder: "80-agents",
-      sessions: false,
-      sessionsSubfolder: "60-sessions",
-      tasks: false,
-      tasksSubfolder: "tasks",
-      folderOwned: ["releaseTtlMs", "virtualOverBytes", "virtualPatterns"],
-    },
-    {
-      // The third folder is the floor-only state (Story 56.16): a size floor
-      // and no patterns at all, which is what the owner had saved when every
-      // one of his 16 GB downloaded anyway. Its settings form is the only
-      // place `SYNC_VIRTUAL_OVER_ALONE_NOTE` and the between-the-two-sizes
-      // line can be looked at without typing the state in by hand, and a state
-      // nothing can show is a state nobody reviews.
-      id: "p3",
-      name: "tgdrive-light",
-      localPath: "/Volumes/merope/tgdrive-light",
-      remoteUrl: "git@electra:tgdrive.git",
-      branch: "main",
-      direction: "bidirectional",
-      lane: "main",
-      subpaths: [],
-      excludes: [],
-      removable: false,
-      lfsMode: "materialize",
-      lfsThresholdBytes: 262_144,
-      virtualPatterns: [],
-      virtualOverBytes: 1024 * 1024,
-      releaseTtlMs: 24 * 60 * 60 * 1000,
-      settleMs: null,
-      effectiveSettleMs: 10_000,
-      pollIntervalMs: null,
-      effectivePollIntervalMs: 15_000,
-      tags: [],
-      commitSubjectTemplate: "",
-      authorOverride: null,
-      enabled: true,
-      notes: false,
-      notesSubfolder: null,
-      recordings: false,
-      recordingsSubfolder: "recordings",
-      voices: false,
-      voicesSubfolder: "voices",
-      agents: false,
-      agentsSubfolder: "80-agents",
-      sessions: false,
-      sessionsSubfolder: "60-sessions",
-      tasks: false,
-      tasksSubfolder: "tasks",
-      folderOwned: [],
-    },
-  ] satisfies SyncProfileVm[],
-  sync_statuses: [
-    { profileId: "p1", profileName: "tgdrive", lastSyncMs: ago(3) },
-    { profileId: "p2", profileName: "neuradrive", lastSyncMs: ago(41) },
-    { profileId: "p3", profileName: "tgdrive-light", lastSyncMs: ago(12) },
-  ].map((status) => ({
-    ...status,
-    state: "watching",
-    phase: "idle",
-    line: `${status.profileName} — remote comparison unknown`,
-    filesDone: 0,
-    filesTotal: null,
-    bytesDone: 0,
-    bytesTotal: null,
-    pending: 0,
-    settling: 0,
-    queuedFiles: 0,
-    queuedBytes: 0,
-    warning: null,
-    error: null,
-    needsAttention: false,
-    resettable: false,
-    heldPush: false,
-    // tgdrive as the owner's was on 2026-10-19 (Story 102.2): its push held
-    // behind an upload the signed-out account stopped. `sync_retry_all_parked`
-    // below clears it, so the way out can be pressed under the mock shell.
-    ...(status.profileId === "p1"
-      ? {
-          state: "needsAttention",
-          line: `${status.profileName} — ${HELD_PUSH_SENTENCE}`,
-          error: HELD_PUSH_SENTENCE,
-          needsAttention: true,
-          heldPush: true,
-        }
-      : {}),
-  })) satisfies SyncStatusVm[],
-  sync_problems: {
-    warning: null,
-    error: null,
-    // Stopped uploads first, as `db::list_parked` orders them (Story 102.2).
-    parked: [
-      {
-        id: 704972,
-        kind: "lfsUpload",
-        attempts: 1,
-        lastError: "the account credential is unavailable: Reconnect the repository.",
-      },
-      {
-        id: 704801,
-        kind: "pull",
-        attempts: 1,
-        lastError: "the account credential is unavailable: Reconnect the repository.",
-      },
-    ],
-    conflicts: [],
-    unspellable: [],
-  } satisfies SyncProblemsVm,
-  // One row restored from history (Story 102.2) beside an ordinary arrival.
-  sync_activity: [
-    {
-      tsMs: ago(2),
-      kind: "restored",
-      path: "70-comms/meetings/2026/2026-10-06 1300 coin-fund-jackson-contact/manifest.sync-conflict-20261010-205450-maczek.json",
-      sizeBytes: 1896,
-      delivery: "inProgress",
-      failure: null,
-      unitId: 705000,
-    },
-    {
-      tsMs: ago(9),
-      kind: "added",
-      path: "10-notes/2026-10-18-untitled.md",
-      sizeBytes: 212,
-      delivery: "success",
-      failure: null,
-      unitId: null,
-    },
-  ] satisfies SyncActivityVm[],
-  sync_git_status: { available: true, path: "/usr/bin/git", version: "2.53.0" },
-  // No token stored for either folder. Without this the edit form's keychain
-  // read falls through to `fallback`, which answers `null` — the same answer,
-  // by accident rather than on purpose. Spelled out so the form's opening read
-  // is a fixture rather than a coincidence.
-  sync_get_credential: null,
   config_layers: { overrides: [], faults: [], mainFolder: null },
-  // The folder card's footprint sentence and the Check-files report, both of
-  // which used to fall through to `fallback` and render nothing at all under
-  // the mock shell — so the two surfaces Story 56.12 added counts to could not
-  // be looked at on Linux without a Tauri build.
-  sync_footprint: {
-    onDisk: 218_000_000_000n,
-    lfsCache: 91_000_000_000n,
-    reclaimable: 74_000_000_000n,
-    scratch: 1_400_000_000n,
-    content: 410_000_000_000n,
-    virtualPaths: 118,
-    materializedPaths: 3,
-    onDiskLabel: "218 GB",
-    lfsCacheLabel: "91 GB",
-    reclaimableLabel: "74 GB",
-    scratchLabel: "1.4 GB",
-    contentLabel: "410 GB",
-  } satisfies SyncFootprintVm,
-  sync_verify: {
-    checked: 1_284,
-    virtualPaths: 118,
-    problems: [],
-  } satisfies SyncVerifyVm,
   notes_capture_windows: [],
   // Sessions. Until now this whole feature fell through to `fallback`, which
   // answers `null` for `sessions_detail` and blanks the pane — so the one
@@ -2047,17 +1758,13 @@ const ANSWERS: Record<string, unknown> = {
  * fixtures, which is a maintenance burden for a viewing aid.
  */
 function fallback(command: string): unknown {
-  if (
-    /^(notes_(list|spaces|templates|backlinks|history)|sync_(profiles|statuses|activity|pending|problems))/.test(
-      command,
-    )
-  ) {
+  if (/^(notes_(list|spaces|templates|backlinks|history))/.test(command)) {
     return [];
   }
   if (/(_get|_read|_status|_settings|_vm)$/.test(command)) {
     return null;
   }
-  if (/^(notes_subscribe|sync_subscribe|.*_subscribe)/.test(command)) {
+  if (/^(notes_subscribe|.*_subscribe)/.test(command)) {
     return "sub-mock";
   }
   return null;
@@ -3390,602 +3097,6 @@ const FOLDER_MIGRATION = {
   trashes: ["refs", "prompts"],
 };
 
-/**
- * Every state a Tasks row can be in (Epic 57, Story 57.6, AD-137).
- *
- * The point of this block is the *host* column. That decision is
- * `keeper_core::tasks::task_host`'s and it is not re-derived here — these are
- * its outputs, quoted from the `HOST_SENTENCE_*` and `UNHOSTED_*` constants in
- * `keeper-core/src/tasks.rs` — so what a browser on Linux shows is what the
- * real command would answer on the machine each row describes. A sentence typed
- * loosely here would make the pane look right while the app claimed a host it
- * does not have, which is the exact failure AD-137 exists to prevent.
- *
- * Seven rows and one unreadable one, because the surface has that many branches:
- * a scheduled task with a window ahead of it, one mid-run holding a lease, one
- * hosted by an enabled unit that does **not** linger (so its schedule stops at
- * logout), one whose last run failed, a manual one nothing schedules, a
- * switched-off one, an **unhosted** one that looks enabled and will never fire,
- * and a row a newer keeper wrote that this build shows rather than drops
- * (NFR-43).
- */
-const HOST_SENTENCES = {
-  daemon: "the keeper-syncd unit on this machine runs this, logged in or not",
-  daemonUntilLogout:
-    "the keeper-syncd unit on this machine runs this while you are logged in — lingering is off, so its schedule stops when your session ends",
-  app: "keeper runs this — only while keeper is running",
-  appOtherDataDir:
-    "keeper runs this — only while keeper is running; the keeper-syncd unit here reads a different data directory, so it never sees this task",
-  onRequest: "nothing schedules this — it runs when you ask",
-  off: "switched off — nothing runs this, not even a request",
-  unhosted: "nothing will run this",
-} as const;
-
-const UNHOSTED_FOLDER_GONE = "it names a folder keeper does not sync, so no host here can run it";
-
-/** How long from now, in minutes — `ago`'s mirror, for a window still ahead. */
-const ahead = (minutes: number) => NOW + minutes * 60_000;
-
-const TASK_RUNS: Record<string, TaskRunVm[]> = {
-  // A healthy nightly: three clean passes.
-  "01JNIGHTLYSYNCAAAAAAAAAAAA": [3, 1_443, 2_883].map((minutes, index) => ({
-    id: 300 - index,
-    taskId: "01JNIGHTLYSYNCAAAAAAAAAAAA",
-    startedMs: ago(minutes),
-    finishedMs: ago(minutes - 1),
-    outcome: "ok",
-    unknownOutcome: null,
-    detail: "3 synced, 0 already syncing, 0 waiting, 0 failed",
-    // Its schedule came due and this host served it on time (Story 74.5).
-    trigger: "scheduled",
-    lateByMs: 0,
-    host: "01DEVICE#4188",
-    ledgerEntry: null,
-  })),
-  // Mid-run: the newest attempt has no `finishedMs` and no outcome, which is
-  // what "running now" is made of. The lease on the row below matches it.
-  "01JRELEASESWEEPBBBBBBBBBBB": [
-    {
-      id: 411,
-      taskId: "01JRELEASESWEEPBBBBBBBBBBB",
-      startedMs: ago(2),
-      finishedMs: null,
-      outcome: null,
-      unknownOutcome: null,
-      detail: null,
-      trigger: "requested",
-      lateByMs: null,
-      host: "01DEVICE#912",
-      ledgerEntry: null,
-    },
-    {
-      id: 410,
-      taskId: "01JRELEASESWEEPBBBBBBBBBBB",
-      startedMs: ago(362),
-      finishedMs: ago(360),
-      outcome: "ok",
-      unknownOutcome: null,
-      detail: "looked at 1 284 objects, released 96, reclaimed 74 GB",
-      // The host timer woke and ran it, 41 minutes past the window — the
-      // shape that was invisible before AD-253.
-      trigger: "timer",
-      lateByMs: 41 * 60_000,
-      host: "01DEVICE#912",
-      ledgerEntry: null,
-    },
-  ],
-  // A failure, with the tally first and the reason after it — the shape
-  // `perform_sync_task` composes.
-  "01JVAULTPUSHCCCCCCCCCCCCCC": [
-    {
-      id: 502,
-      taskId: "01JVAULTPUSHCCCCCCCCCCCCCC",
-      startedMs: ago(9),
-      finishedMs: ago(8),
-      outcome: "failed",
-      unknownOutcome: null,
-      detail:
-        "0 synced, 0 already syncing, 0 waiting, 1 failed: could not resolve host git.tgorka.dev",
-      trigger: "scheduled",
-      lateByMs: 0,
-      host: "01DEVICE#4188",
-      ledgerEntry: null,
-    },
-    {
-      id: 501,
-      taskId: "01JVAULTPUSHCCCCCCCCCCCCCC",
-      startedMs: ago(69),
-      finishedMs: ago(68),
-      outcome: "deferred",
-      unknownOutcome: null,
-      detail: "0 synced, 0 already syncing, 1 waiting, 0 failed",
-      trigger: "scheduled",
-      lateByMs: 0,
-      host: "01DEVICE#4188",
-      ledgerEntry: null,
-    },
-  ],
-  // A run a newer keeper recorded: the spelling is carried and rendered
-  // verbatim rather than flattened to "unknown".
-  "01JARCHIVETRIMDDDDDDDDDDDD": [
-    {
-      id: 601,
-      taskId: "01JARCHIVETRIMDDDDDDDDDDDD",
-      startedMs: ago(1_500),
-      finishedMs: ago(1_499),
-      outcome: null,
-      unknownOutcome: "sublimated",
-      detail: "recorded by keeper 0.9.0",
-      // Recorded before AD-253: the row says nothing about why it ran,
-      // rather than claiming a schedule it cannot vouch for.
-      trigger: null,
-      lateByMs: null,
-      host: "01DEVICE#77",
-      ledgerEntry: null,
-    },
-  ],
-};
-
-/**
- * The per-kind fields a `sync`, `release`, `verify` or `gc` row leaves empty.
- *
- * Every key exists on every kind on the wire, so a fixture that omitted them
- * would be a shape the shell never sends — and the point of this harness is to
- * answer exactly what the shell answers.
- */
-const NO_KIND_PAYLOAD = {
-  copySource: null,
-  copyDestination: null,
-  copySourceFacts: null,
-  copyDestinationFacts: null,
-  replaceExisting: false,
-  pruneDestination: false,
-  refreshMissing: true,
-  copyLookbackMs: 300_000,
-  ledgerPath: null,
-  // No ledger folder in the harness's fixtures, so no mark (Story 74.4).
-  markMs: null,
-} satisfies Partial<TaskVm>;
-
-const TASKS: TaskVm[] = [
-  {
-    id: "01JNIGHTLYSYNCAAAAAAAAAAAA",
-    ...NO_KIND_PAYLOAD,
-    kind: "sync",
-    mode: "scheduled",
-    enabled: true,
-    profileId: null,
-    profile: null,
-    schedule: "0 3 * * *",
-    description: "nightly backup of the photos",
-    onMissed: "run_now",
-    missedDelayMs: null,
-    nextDueMs: ahead(957),
-    runningHost: null,
-    leaseUntilMs: null,
-    updatedMs: NOW - 2000,
-    lastRun: TASK_RUNS["01JNIGHTLYSYNCAAAAAAAAAAAA"][0],
-    host: { kind: "app", sentence: HOST_SENTENCES.app, reason: null },
-  },
-  {
-    id: "01JRELEASESWEEPBBBBBBBBBBB",
-    ...NO_KIND_PAYLOAD,
-    kind: "release",
-    mode: "scheduled",
-    enabled: true,
-    profileId: "p1",
-    profile: "keeper",
-    schedule: "every 6h",
-    // Blank rather than absent, and the only fixture that is: a person cleared
-    // the box once. It must render as nothing, exactly as a null does — the
-    // store keeps the two apart and the view deliberately does not.
-    description: "",
-    // skip, because a release sweep deletes: a window nobody
-    // served is better dropped than served at an instant nobody chose.
-    onMissed: "skip",
-    // Stored even though `skip` never reads it, which is the store's rule: a
-    // policy change must not throw away a number somebody typed. So the ⌘8 form
-    // shows the box on this row too, because a value it holds may never be
-    // hidden behind a policy that ignores it.
-    missedDelayMs: 45 * 60_000,
-    nextDueMs: ahead(358),
-    // Mid-run and holding the lease: the other host on this machine cannot
-    // claim this task until the lease expires or this one hands it back.
-    runningHost: "01DEVICE#912",
-    leaseUntilMs: ahead(58),
-    updatedMs: NOW - 3000,
-    lastRun: TASK_RUNS["01JRELEASESWEEPBBBBBBBBBBB"][0],
-    host: { kind: "daemon", sentence: HOST_SENTENCES.daemon, reason: null },
-  },
-  {
-    id: "01JLOGROTATEFFFFFFFFFFFFFF",
-    ...NO_KIND_PAYLOAD,
-    kind: "release",
-    mode: "scheduled",
-    enabled: true,
-    profileId: null,
-    profile: null,
-    schedule: "0 4 * * *",
-    description: null,
-    // delay, so a 04:00 sweep missed overnight does not fire in the
-    // same second the machine comes back.
-    onMissed: "delay",
-    // Four hours, and the reason this fixture exists: it is the only row whose
-    // delay is NOT keeper's own thirty minutes, so the form's note has to compose
-    // its sentence rather than recite a constant.
-    missedDelayMs: 4 * 60 * 60_000,
-    nextDueMs: ahead(1_017),
-    runningHost: null,
-    leaseUntilMs: null,
-    updatedMs: NOW - 4000,
-    // Never run yet, and the point of the row is the sentence: the unit IS
-    // enabled and DOES read this database, so the daemon really is the host —
-    // but `loginctl enable-linger` was never run here, so a `--user` unit dies
-    // with the session and the 04:00 sweep stops the first time this person
-    // logs out. `systemctl --user is-enabled` cannot see that; the file
-    // `enable-linger` creates can, and that is what the app stats.
-    lastRun: null,
-    host: { kind: "daemon", sentence: HOST_SENTENCES.daemonUntilLogout, reason: null },
-  },
-  {
-    id: "01JVAULTPUSHCCCCCCCCCCCCCC",
-    ...NO_KIND_PAYLOAD,
-    kind: "sync",
-    mode: "scheduled",
-    enabled: true,
-    profileId: "p2",
-    profile: "notes",
-    schedule: "@hourly",
-    description: null,
-    onMissed: "run_now",
-    missedDelayMs: null,
-    nextDueMs: ahead(51),
-    runningHost: null,
-    leaseUntilMs: null,
-    updatedMs: NOW - 5000,
-    lastRun: TASK_RUNS["01JVAULTPUSHCCCCCCCCCCCCCC"][0],
-    // The Linux default: a unit IS enabled here, and it reads a different data
-    // directory, so it never sees this row. Saying only "keeper runs this"
-    // would leave the user believing the enabled unit is the host.
-    host: { kind: "app", sentence: HOST_SENTENCES.appOtherDataDir, reason: null },
-  },
-  {
-    id: "01JARCHIVETRIMDDDDDDDDDDDD",
-    ...NO_KIND_PAYLOAD,
-    kind: "release",
-    mode: "manual",
-    enabled: true,
-    profileId: "p3",
-    profile: "archive",
-    // Remembered, not obeyed: a manual task's schedule is stored and ignored,
-    // so the row must not read as though something will fire it.
-    schedule: "@weekly",
-    description: "trim the archive by hand, quarterly",
-    onMissed: "run_now",
-    missedDelayMs: null,
-    nextDueMs: null,
-    runningHost: null,
-    leaseUntilMs: null,
-    updatedMs: NOW - 6000,
-    lastRun: TASK_RUNS["01JARCHIVETRIMDDDDDDDDDDDD"][0],
-    host: { kind: "onRequest", sentence: HOST_SENTENCES.onRequest, reason: null },
-  },
-  {
-    id: "01JORPHANEDTASKEEEEEEEEEEE",
-    ...NO_KIND_PAYLOAD,
-    kind: "sync",
-    mode: "scheduled",
-    enabled: true,
-    // The folder is gone: the id names no current profile, so `profile` is null
-    // and nothing on this machine can run the task. It still looks enabled,
-    // which is the whole reason the row has to say otherwise.
-    profileId: "01JNOSUCHPROFILE",
-    profile: null,
-    schedule: "30 4 * * *",
-    // Named, and this is the row where a name earns its keep: the id is a ULID
-    // nobody chose and the folder it pointed at is gone, so without this there
-    // is nothing on the row a person could recognise it by.
-    description: "push the old vault — folder was moved, needs repointing",
-    onMissed: "run_now",
-    missedDelayMs: null,
-    nextDueMs: ahead(1_407),
-    runningHost: null,
-    leaseUntilMs: null,
-    updatedMs: NOW - 7000,
-    lastRun: null,
-    host: {
-      kind: "unhosted",
-      sentence: HOST_SENTENCES.unhosted,
-      reason: UNHOSTED_FOLDER_GONE,
-    },
-  },
-  {
-    id: "01JPAUSEDSWEEPFFFFFFFFFFFF",
-    ...NO_KIND_PAYLOAD,
-    kind: "release",
-    mode: "off",
-    enabled: true,
-    profileId: "p1",
-    profile: "keeper",
-    schedule: "0 2 * * *",
-    description: null,
-    onMissed: "run_now",
-    missedDelayMs: null,
-    nextDueMs: null,
-    runningHost: null,
-    leaseUntilMs: null,
-    updatedMs: NOW - 8000,
-    lastRun: null,
-    // Off, and deliberately NOT unhosted: nothing is wrong with this row and
-    // the user switched it off on purpose.
-    host: { kind: "off", sentence: HOST_SENTENCES.off, reason: null },
-  },
-  {
-    ...NO_KIND_PAYLOAD,
-    id: "01JCOPYNOTESGGGGGGGGGGGGGG",
-    kind: "copy",
-    mode: "manual",
-    enabled: true,
-    profileId: null,
-    profile: null,
-    schedule: "@daily",
-    description: "copy notes to the light drive",
-    copySource: "/Volumes/merope/tgdrive/10-notes",
-    copyDestination: "/Volumes/merope/tgdrive-light/10-notes",
-    copySourceFacts: {
-      path: "/Volumes/merope/tgdrive/10-notes",
-      drive: "tgdrive",
-      driveId: "p1",
-      exists: true,
-    },
-    copyDestinationFacts: {
-      path: "/Volumes/merope/tgdrive-light/10-notes",
-      drive: "tgdrive-light",
-      driveId: "p3",
-      exists: true,
-    },
-    onMissed: "run_now",
-    missedDelayMs: null,
-    nextDueMs: null,
-    runningHost: null,
-    leaseUntilMs: null,
-    updatedMs: NOW - 9000,
-    lastRun: null,
-    host: { kind: "onRequest", sentence: HOST_SENTENCES.onRequest, reason: null },
-  },
-];
-
-const TASK_LISTING: TaskListingVm = {
-  tasks: TASKS,
-  unknown: [
-    {
-      id: "01JTELEPORTTASKGGGGGGGGGGG",
-      reason: "unknown task kind 'teleport'",
-    },
-  ],
-  // `?retired=1`: an install upgraded from a build that ran prompts on a
-  // schedule, whose two stored tasks were removed at first launch (Story
-  // 108.3a, UX-DR-E108-3) — the Tasks list's one notice.
-  retired: new URLSearchParams(window.location.search).has("retired")
-    ? ["Morning digest", "Weekly review"]
-    : [],
-};
-
-/**
- * The sentences `keeper_core::tasks` composes for the paced class (Story 58.7),
- * copied verbatim for `HOST_SENTENCES`'s reason: this file renders what Rust
- * would send, and a paraphrase here would show a screen the app never draws.
- */
-const PACED_SENTENCES = {
-  scanPaced:
-    "keeper looks for changes on this cadence while it is running. The cadence is a backstop and not the only trigger: a file the watcher sees settle, or a write that closes, brings the next look forward.",
-  scanGoverned:
-    "a scheduled sync task decides when this folder is looked at, so the paced backstop has stood down. A file the watcher sees settle still brings a look forward.",
-  sweepPaced:
-    "keeper deletes transfer scratch this folder will never use again, on this cadence, while it is running.",
-  notesPaced:
-    "the app commits this vault after the quiet window and pushes within the deadline. Only the running app paces it — keeper-syncd never does.",
-  notesUnregistered:
-    "keeper has no vault registered for this folder, so nothing paces it: the vault folder could not be found when the registry was last built. The registry is rebuilt at launch, and when a vault is flagged or unflagged — not when a drive comes back.",
-  paused: "this folder is paused, so nothing here is paced and no cadence is in force.",
-  removableClause:
-    " The folder is on removable media, so nothing happens at all while the drive is away.",
-} as const;
-
-/**
- * What this host paces, as the projection would answer it: two folders, one of
- * them holding a vault and one of them paused.
- *
- * The shapes worth looking at are the negatives — a paused folder whose rows
- * carry no cadence at all, and a governed scan row whose backstop has stood
- * down (Story 58.8) — because those are the two the section's wording exists
- * for. `satisfies PacedWorkVm[]` for `sync_profiles`'s reason: `dev/` is inside
- * the typecheck, so a field added in Rust breaks the build here rather than
- * blanking a section at run time.
- */
-const PACED_WORK = [
-  {
-    id: "scan:p1",
-    kind: "scan",
-    profileId: "p1",
-    profile: "keeper",
-    standing: "paced",
-    cadence: "about every 15 seconds",
-    sentence: PACED_SENTENCES.scanPaced,
-  },
-  {
-    id: "sweep:p1",
-    kind: "scratchSweep",
-    profileId: "p1",
-    profile: "keeper",
-    standing: "paced",
-    cadence: "every 1 hour",
-    sentence: PACED_SENTENCES.sweepPaced,
-  },
-  // A vault, and the one row in the pane that says keeper-syncd will not do it.
-  {
-    id: "notes:p1",
-    kind: "notesCadence",
-    profileId: "p1",
-    profile: "keeper",
-    standing: "paced",
-    cadence: "committed after 2 seconds of quiet, pushed within 30 seconds",
-    sentence: PACED_SENTENCES.notesPaced,
-  },
-  // Governed: a scheduled Sync task took this folder's paced backstop, so the
-  // row advertises no cadence and says which surface decides instead. On
-  // removable media too, so the clause rides the governed sentence.
-  {
-    id: "scan:p2",
-    kind: "scan",
-    profileId: "p2",
-    profile: "photos",
-    standing: "governed",
-    cadence: null,
-    sentence: `${PACED_SENTENCES.scanGoverned}${PACED_SENTENCES.removableClause}`,
-  },
-  // The sweep carries the same clause on removable media: with the drive away
-  // its own `read_dir` finds nothing, so an unhedged deletion claim would be
-  // describing work that is not happening.
-  {
-    id: "sweep:p2",
-    kind: "scratchSweep",
-    profileId: "p2",
-    profile: "photos",
-    standing: "paced",
-    cadence: "every 1 hour",
-    sentence: `${PACED_SENTENCES.sweepPaced}${PACED_SENTENCES.removableClause}`,
-  },
-  // A vault the registry does not hold — the shape that used to claim a cadence
-  // while nothing at all was pacing it.
-  {
-    id: "notes:p2",
-    kind: "notesCadence",
-    profileId: "p2",
-    profile: "photos",
-    standing: "unregistered",
-    cadence: null,
-    sentence: PACED_SENTENCES.notesUnregistered,
-  },
-  // Paused, and every row of the folder says the same thing: `tick` skips a
-  // disabled profile before it reaches any of this work.
-  {
-    id: "scan:p3",
-    kind: "scan",
-    profileId: "p3",
-    profile: "archive",
-    standing: "paused",
-    cadence: null,
-    sentence: PACED_SENTENCES.paused,
-  },
-  {
-    id: "sweep:p3",
-    kind: "scratchSweep",
-    profileId: "p3",
-    profile: "archive",
-    standing: "paused",
-    cadence: null,
-    sentence: PACED_SENTENCES.paused,
-  },
-] satisfies PacedWorkVm[];
-
-/**
- * What a written schedule would do (Story 59.7). Answered from the REAL
- * dialect rather than with a fixed happy preview, because Story 58.4 already
- * shipped three mock fixtures describing schedules the parser refuses and the
- * trap is the same one: a mock that accepts everything makes the dev shell
- * the only place a bad expression looks fine. `keeper-sync/src/tasks.rs`'s
- * `every_schedule_the_dev_harness_shows_is_one_this_dialect_accepts` reads
- * every schedule literal in this file through `TaskSchedule::parse` — and it
- * extracts them by splitting on the field name, so this comment deliberately
- * does not spell that token out: it tripped the guard once by describing it.
- *
- * The refusal sentences are `TaskSchedule::parse`'s own, copied verbatim —
- * including the `{original:?}` quoting, which is Rust's `Debug` for a string
- * and therefore double quotes. A paraphrase here would let the app's real
- * wording change while the dev shell went on showing the old one.
- */
-export function mockSchedulePreview(expression: string): TaskSchedulePreviewVm {
-  const original = expression.trim();
-  const lowered = original.toLowerCase();
-  const quoted = JSON.stringify(original);
-  const refuse = (sentence: string) => ({ expression, refusal: sentence, instants: [] });
-  const malformed = () =>
-    refuse(
-      "task schedule must be a 5-field cron expression (minute hour day-of-month month day-of-week), one of @hourly, @daily or @weekly, or every <n><unit> with unit s/m/h/d, got " +
-        quoted,
-    );
-  // Each branch settles two things: the gap between fires, and HOW MANY the
-  // real command will answer with. That second one is not cosmetic. An
-  // interval schedule fires `interval_ms` after the END of the previous run
-  // (`tasks.rs:534-541`, re-derived by `Engine::next_task_window` from
-  // `finished_ms`), so instants two and three would depend on how long the
-  // first run takes — arithmetic dressed as knowledge. `preview_schedule`
-  // therefore answers exactly ONE instant for an interval and up to the full
-  // count for a cron pattern, which names wall-clock instants and has no such
-  // dependency. A dev shell that showed three for `every 6h` would be more
-  // generous than the app.
-  //
-  // The gap for a cron form here is a plain day: the real command walks a
-  // calendar and this does not, and it says so rather than pretending. What
-  // the dev shell exercises is the SHAPE of the answer and the refusals,
-  // which is what the form renders.
-  let everyMs: number;
-  let chained: boolean;
-  if (lowered.startsWith("@")) {
-    const alias = { "@hourly": 3_600_000, "@daily": 86_400_000, "@weekly": 604_800_000 }[lowered];
-    if (alias === undefined) {
-      return malformed();
-    }
-    everyMs = alias;
-    // Aliases desugar to cron, never to an interval — `@daily` keeps meaning
-    // night rather than drifting to the last restart.
-    chained = true;
-  } else if (lowered.startsWith("every")) {
-    const match =
-      /^every\s+(\d+)\s*(s|m|h|d|sec|secs|second|seconds|min|mins|minute|minutes|hour|hours|day|days)$/.exec(
-        lowered,
-      );
-    if (match === null) {
-      return malformed();
-    }
-    const unit = match[2].charAt(0) as "s" | "m" | "h" | "d";
-    everyMs = Number(match[1]) * { s: 1_000, m: 60_000, h: 3_600_000, d: 86_400_000 }[unit];
-    // The floor and the ceiling, with the parser's own two sentences. `every
-    // 30s` is in the grammar precisely so it is told about the floor rather
-    // than about an unknown unit.
-    if (everyMs < 60_000) {
-      return refuse(
-        `task schedule must not fire more often than once a minute (60000 ms), got ${quoted}`,
-      );
-    }
-    if (everyMs > 366 * 86_400_000) {
-      return refuse(
-        `task schedule must not fire less often than once a year (${366 * 86_400_000} ms) — write a calendar pattern instead, got ${quoted}`,
-      );
-    }
-    chained = false;
-  } else {
-    const fields = original.split(/\s+/);
-    if (original === "" || fields.length !== 5) {
-      return malformed();
-    }
-    // The one cron refusal a person actually meets: a date that parses and
-    // names no instant. 30 February is the parser's own example.
-    if (fields[2] === "30" && fields[3] === "2") {
-      return refuse(`task schedule matches no instant, got ${quoted}`);
-    }
-    everyMs = 86_400_000;
-    chained = true;
-  }
-  const from = Date.now();
-  return {
-    expression,
-    refusal: null,
-    instants: (chained ? [1, 2, 3] : [1]).map((n) => from + everyMs * n),
-  };
-}
-
 // ---------------------------------------------------------------------------
 // Model providers (Story 108.3a) — the endpoints notes search asks. Three
 // tenants of different kinds: a loopback Ollama with no key, a LAN Hermes with
@@ -4352,7 +3463,6 @@ let recordingSettings: RecordingSettingsVm = {
   destinationKind: "profile",
   destinationProfileId: "p1",
   destinationProfileName: "tgdrive",
-  destinationVolume: null,
   pathTemplate: "{yyyy}/{yyyy}-{mm}-{dd} {HH}{MM} {slug}",
   echoCancellation: false,
 };
@@ -4563,14 +3673,6 @@ const telemetryStatus = () => {
     consentPinned: telemetryPinned,
   };
 };
-
-// A browser has no filesystem. These are explicitly fixture files, dated on
-// either side of a day boundary so the date controls can be exercised honestly.
-const COPY_FIXTURES = [
-  { path: "mock-old.txt", bytes: 32, mtimeMs: Date.UTC(2026, 8, 14) },
-  { path: "mock-new.txt", bytes: 64, mtimeMs: Date.UTC(2026, 8, 16) },
-];
-const copyJobs = new Map<string, CopyJobVm>();
 
 // ---------------------------------------------------------------------------
 // The optional account (Epic 82).
@@ -4935,18 +4037,6 @@ function listeningDecided(): void {
 }
 
 /**
- * One spelling for a remote on both sides of a comparison, close enough to
- * `normalize_remote` for a viewing aid: no trailing `/` or `.git`, one case.
- */
-function mockRemoteKey(remoteUrl: string, branch: string): string {
-  return `${remoteUrl
-    .trim()
-    .replace(/\/+$/, "")
-    .replace(/\.git$/, "")
-    .toLowerCase()}#${branch}`;
-}
-
-/**
  * A Matrix sign-in as Rust answers it. SSO names nobody up front, so the id is
  * the offered one on that homeserver when there is one — which is who the
  * browser would have signed in.
@@ -5132,363 +4222,7 @@ function mockQrSvg(link: string): string {
   return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${size + 8} ${size + 8}" shape-rendering="crispEdges"><rect width="100%" height="100%" fill="#fff"/><g fill="#000">${cells.join("")}</g></svg>`;
 }
 
-// ---------------------------------------------------------------------------
-// Repository sources (Epic 86, UX-DR120). Every state of the Browse sheet is
-// reachable from the URL:
-//   - `?account=ready` — two sources: the account's Forgejo (you + the `keeper`
-//     org) and GitHub through the broker (you + two orgs, a restricted-org
-//     notice, one owner the app is not installed on). Other `account=` values
-//     put the account's forge in `needsSignIn` / `unreachable`.
-//   - no account — GitHub alone, by device flow, `notConnected`: Connect shows
-//     a code, and the wait resolves connected after a few seconds (or on
-//     Cancel, `notConnected`).
-//   - `?github=notConnected | unreachable | empty` — GitHub in that state
-//     (`empty`: connected with nothing to list); `?forges=none` — no source,
-//     so every entry point is absent.
-//   - `?github=noGrants` — the broker answers no grants and a device-flow
-//     client id exists, so GitHub is `notConnected` through the broker and
-//     still offers Connect GitHub (`canConnect`, surface #2).
-//   - `?github=fails` — GitHub's first listing fails ("Can't reach …"), and
-//     the shell REMEMBERS it: `forges_list` answers GitHub `unreachable` until
-//     a `forge_repos(…, refresh: true)` succeeds, which is what Try again has
-//     to send (surface #1). A listing that re-read only the sources would stay
-//     stuck here, as it would in the app.
-//   - some repositories are read-only (`r` below), archived or mirrors: their
-//     rows say keeper only downloads them, and the batch adds them pull-only.
-//   - the batch step: a drive named `playground` comes back "holds other
-//     files", the rest are added.
-// ---------------------------------------------------------------------------
-
-const forgesParam = new URLSearchParams(window.location.search).get("forges");
-const githubParam = new URLSearchParams(window.location.search).get("github");
 const BROKER_HOST = "electra.siren-alsephina.ts.net:8455";
-/** The device-flow client id the mock's GitHub source can connect with. */
-const MOCK_GITHUB_CLIENT_ID = "Iv1.0000mockclient";
-/** GitHub through the broker while an account is set up; device flow without one. */
-let githubVia: ForgeSourceVm["via"] =
-  accountVm.configured && githubParam !== "notConnected" ? "broker" : "deviceFlow";
-let githubConnected =
-  githubParam === "connected" ||
-  githubParam === "empty" ||
-  githubParam === "fails" ||
-  (githubVia === "broker" && githubParam !== "unreachable" && githubParam !== "noGrants");
-/** The open device-flow wait, so Cancel can end it as the shell's flag does. */
-let githubConnectSettle: ((connected: boolean) => void) | null = null;
-/** `?github=fails`: the next GitHub listing fails once. */
-let githubFailsNext = githubParam === "fails";
-/**
- * Why a source's last listing failed, as the shell's `LAST_ERROR` holds it:
- * `forges_list` answers the source from this until a listing replaces it or
- * the account changes.
- */
-const forgeErrors = new Map<string, Pick<ForgeSourceVm, "state" | "sentence">>();
-/** Settings › Sync's "New drives go in", as the person chose it; `null` is keeper's default. */
-let chosenDriveFolder: string | null = null;
-const MOCK_HOME = "/Users/tgorka";
-
-function mockDriveFolder(): DriveFolderVm | null {
-  if (MOCK_REDUCED) {
-    return null;
-  }
-  return chosenDriveFolder === null
-    ? { path: `${MOCK_HOME}/keeper/git`, chosen: false }
-    : { path: chosenDriveFolder, chosen: true };
-}
-
-function withStoredError(source: ForgeSourceVm): ForgeSourceVm {
-  const stored = forgeErrors.get(source.id);
-  return stored === undefined ? source : { ...source, ...stored };
-}
-
-function githubSource(): ForgeSourceVm {
-  const base = {
-    id: "github",
-    kind: "github" as const,
-    name: "GitHub",
-    host: "github.com",
-    via: githubVia,
-    credential: "forge:github",
-    // The built-in client id exists in the mock whatever `via` is, so the
-    // broker's no-grants answer still offers Connect GitHub.
-    canConnect: true,
-    appsUrl: `https://github.com/settings/connections/applications/${MOCK_GITHUB_CLIENT_ID}`,
-  };
-  if (githubParam === "unreachable") {
-    return {
-      ...base,
-      canConnect: false,
-      appsUrl: null,
-      state: "unreachable",
-      login: null,
-      sentence: `Your account has no GitHub access on ${BROKER_HOST}. Ask its administrator to add you.`,
-    };
-  }
-  return githubConnected
-    ? { ...base, state: "connected", login: "tgorka", sentence: null }
-    : { ...base, state: "notConnected", login: null, sentence: null };
-}
-
-function accountForgeSource(): ForgeSourceVm {
-  const base = {
-    id: "account-forge",
-    kind: "forgejo" as const,
-    name: accountVm.name ?? "Forgejo",
-    host: accountVm.repoHost ?? "git.acme.dev",
-    via: "accountForge" as const,
-    login: accountVm.identity?.login ?? null,
-    credential: "account",
-    canConnect: false,
-    appsUrl: null,
-  };
-  if (accountVm.state === "ready" || accountVm.state === "syncing") {
-    return { ...base, state: "connected", sentence: null };
-  }
-  if (accountVm.state === "offline") {
-    return { ...base, state: "unreachable", sentence: `Can't reach ${base.host}.` };
-  }
-  return { ...base, state: "needsSignIn", sentence: accountVm.sentence };
-}
-
-function forgeSources(): ForgeSourceVm[] {
-  if (forgesParam === "none") {
-    return [];
-  }
-  const sources = accountVm.configured ? [accountForgeSource(), githubSource()] : [githubSource()];
-  return sources.map(withStoredError);
-}
-
-/** `[owner, name, description, minutes since update, size in kB, flags]`; flags p/f/a/t/m/r (r: read-only). */
-type RepoSeed = readonly [string, string, string | null, number, number, string?];
-
-const GITHUB_REPOS: readonly RepoSeed[] = [
-  ["tgorka", "keeper", "Beeper-style Matrix client that keeps your folders in sync.", 12, 184_320],
-  ["tgorka", "dotfiles", "Shell, editor and terminal configuration.", 180, 2_140, "p"],
-  ["tgorka", "field-recordings", "Raw audio from walks, sorted by place.", 60 * 26, 9_800_000, "p"],
-  ["tgorka", "playground", "Throwaway experiments.", 60 * 24 * 3, 512, "p"],
-  ["tgorka", "notes-template", "A starting point for a notes vault.", 60 * 24 * 40, 64, "t"],
-  ["tgorka", "matrix-rust-sdk", "Matrix Client-Server SDK for Rust.", 60 * 24 * 9, 96_000, "f"],
-  [
-    "tgorka",
-    "tauri",
-    "Build smaller, faster, and more secure desktop applications.",
-    60 * 24 * 30,
-    210_000,
-    "f",
-  ],
-  ["tgorka", "old-blog", "The blog before the blog.", 60 * 24 * 900, 18_000, "a"],
-  ["tgorka", "thesis", "LaTeX sources and figures.", 60 * 24 * 1200, 44_000, "pa"],
-  ["tgorka", "photos-2025", null, 60 * 24 * 60, 12_400_000, "p"],
-  [
-    "tgorka",
-    "recipes",
-    "Things worth cooking twice, with a very long description that has to truncate at one line because nobody wants a paragraph in a list row.",
-    60 * 24 * 5,
-    320,
-  ],
-  ["tgorka", "homelab", "Ansible for the machines under the desk.", 60 * 24 * 2, 1_280, "p"],
-  ["tgorka", "cv", null, 60 * 24 * 120, 900, "p"],
-  ["tgorka", "gitea-mirror", "Mirror of an old self-hosted forge.", 60 * 24 * 14, 6_000, "m"],
-  ["tgorka", "advent-of-code", "Solutions, mostly Rust.", 60 * 24 * 280, 1_700],
-  ["tgorka", "keyboard-layouts", "QMK keymaps.", 60 * 24 * 45, 250],
-  ["makistack", "infra", "Terraform and the runbooks that go with it.", 45, 5_600, "p"],
-  ["makistack", "handbook", "How we work.", 60 * 5, 3_300, "pr"],
-  [
-    "makistack",
-    "github-broker",
-    "Short-lived GitHub App tokens for the team's tools.",
-    90,
-    420,
-    "p",
-  ],
-  [
-    "makistack",
-    "design-system",
-    "Tokens, components and the check that keeps them honest.",
-    60 * 24,
-    12_000,
-  ],
-  ["makistack", "api", "The public API.", 60 * 3, 28_000, "pr"],
-  ["makistack", "web", "The marketing site.", 60 * 24 * 4, 64_000],
-  ["makistack", "mobile", "iOS and Android apps.", 60 * 24 * 6, 140_000, "p"],
-  ["makistack", "legacy-admin", "Replaced by api/admin.", 60 * 24 * 400, 20_000, "pa"],
-  ["makistack", "project-template", "Scaffolding for a new service.", 60 * 24 * 70, 80, "t"],
-  [
-    "makistack",
-    "openapi-generator",
-    "OpenAPI Generator, with our patches.",
-    60 * 24 * 20,
-    190_000,
-    "f",
-  ],
-  ["makistack", "roadmap", null, 60 * 24 * 2, 40, "p"],
-  ["makistack", "brand", "Logos, fonts and the rules for using them.", 60 * 24 * 33, 88_000, "p"],
-  ["hesperia-labs", "sensor-firmware", "Firmware for the field sensors.", 60 * 8, 4_200, "p"],
-  ["hesperia-labs", "datasets", "Published measurement sets.", 60 * 24 * 11, 2_400_000],
-  ["hesperia-labs", "notebooks", "Analysis notebooks.", 60 * 24, 38_000, "p"],
-  ["hesperia-labs", "papers", "Drafts and camera-ready versions.", 60 * 24 * 16, 15_000, "p"],
-  ["hesperia-labs", "calibration", "Calibration curves per sensor batch.", 60 * 24 * 90, 700, "pa"],
-];
-
-const FORGEJO_REPOS: readonly RepoSeed[] = [
-  ["tgorka", "notes", "The notes vault.", 20, 48_000, "p"],
-  ["tgorka", "journal", "Daily pages.", 60 * 10, 6_100, "p"],
-  ["tgorka", "scratch", null, 60 * 24 * 8, 90, "p"],
-  ["keeper", "keeper-config", "Shared settings for keeper on every device.", 60 * 2, 120, "p"],
-  ["keeper", "policies", "What the admins decided, readable by everyone.", 60 * 24 * 6, 80, "pr"],
-  ["keeper", "team-notes", "What the team writes down.", 60 * 24, 21_000, "p"],
-  ["keeper", "recordings", "Meeting recordings.", 60 * 24 * 3, 3_600_000, "p"],
-  ["keeper", "archive-2024", "Last year's drive.", 60 * 24 * 300, 9_000, "pa"],
-];
-
-/** Drives this device has for a repository before the harness added anything. */
-const FORGE_ADDED: Record<string, string[]> = {
-  "tgorka/dotfiles": ["dotfiles"],
-  "makistack/infra": ["infra"],
-  "keeper/keeper-config": ["keeper-config"],
-};
-/** Device slugs from the account's manifest that sync a repository elsewhere. */
-const FORGE_ELSEWHERE: Record<string, string[]> = {
-  "tgorka/notes": ["iphone-3f2a"],
-  "tgorka/field-recordings": ["iphone-3f2a", "ipad-91c0"],
-  "makistack/handbook": ["ipad-91c0"],
-  "keeper/team-notes": ["ipad-91c0"],
-};
-
-/** Rust's one sentence for a repository keeper can only read, in its order. */
-function pullOnlySentence(canPush: boolean, archived: boolean, mirror: boolean): string | null {
-  if (!canPush) {
-    return "You can only read this repository, so keeper only downloads it.";
-  }
-  if (archived) {
-    return "This repository is archived, so keeper only downloads it.";
-  }
-  if (mirror) {
-    return "This repository is a mirror, so keeper only downloads it.";
-  }
-  return null;
-}
-
-function forgeRepoVm(host: string, seed: RepoSeed): ForgeRepoVm {
-  const [owner, name, description, minutes, sizeKb, flags = ""] = seed;
-  const fullName = `${owner}/${name}`;
-  const cloneUrl = `https://${host}/${fullName}.git`;
-  // Marked as `forges::mark` does: this device's drives on the same remote.
-  const here = (ANSWERS.sync_profiles as SyncProfileVm[])
-    .filter((profile) => mockRemoteKey(profile.remoteUrl, "") === mockRemoteKey(cloneUrl, ""))
-    .map((profile) => profile.name);
-  const archived = flags.includes("a");
-  const mirror = flags.includes("m");
-  const canPush = !flags.includes("r");
-  const sentence = pullOnlySentence(canPush, archived, mirror);
-  return {
-    fullName,
-    owner,
-    name,
-    description,
-    private: flags.includes("p"),
-    fork: flags.includes("f"),
-    archived,
-    template: flags.includes("t"),
-    mirror,
-    defaultBranch: "main",
-    cloneUrl,
-    webUrl: `https://${host}/${fullName}`,
-    updatedMs: ago(minutes),
-    sizeKb,
-    canPush,
-    addedAs: [...new Set([...(FORGE_ADDED[fullName] ?? []), ...here])],
-    elsewhere: FORGE_ELSEWHERE[fullName] ?? [],
-    pullOnly: sentence !== null,
-    pullOnlySentence: sentence,
-  };
-}
-
-function forgeReposVm(sourceId: string): ForgeReposVm {
-  const github = sourceId === "github";
-  const seeds = github ? (githubParam === "empty" ? [] : GITHUB_REPOS) : FORGEJO_REPOS;
-  const host = github ? "github.com" : (accountVm.repoHost ?? "git.acme.dev");
-  const repos = seeds.map((seed) => forgeRepoVm(host, seed));
-  const logins = [...new Set(repos.map((repo) => repo.owner))];
-  const owners: ForgeOwnerVm[] = [
-    ...logins.filter((login) => login === "tgorka"),
-    ...logins.filter((login) => login !== "tgorka").sort(),
-  ].map((login) => ({
-    login,
-    isYou: login === "tgorka",
-    count: repos.filter((repo) => repo.owner === login).length,
-  }));
-  const notices: ForgeNoticeVm[] =
-    github && repos.length > 0
-      ? [
-          {
-            sentence:
-              "Some organizations haven't approved keeper, so their private repositories are hidden.",
-            link: `https://github.com/settings/connections/applications/${MOCK_GITHUB_CLIENT_ID}`,
-          },
-          ...(githubVia === "broker"
-            ? [
-                {
-                  sentence: "keeper's GitHub app tgdev isn't installed on siren-alsephina.",
-                  link: null,
-                },
-              ]
-            : []),
-        ]
-      : [];
-  return { sourceId, repos, owners, notices, truncated: false, fetchedMs: Date.now() };
-}
-
-/**
- * A drive the batch add saved, whole — the fields `sync_profile_save` would
- * store for a fresh add with keeper's defaults — so the empty-state entry
- * point (no fixture drive to copy) adds a drive every surface can render.
- * Pull-only when the repository is, as the shell adds it.
- */
-function forgeAddedProfile(
-  id: string,
-  item: ForgeAddReq["repos"][number],
-  folder: string,
-  repo: ForgeRepoVm,
-): SyncProfileVm {
-  return {
-    id,
-    name: item.driveName,
-    localPath: folder,
-    remoteUrl: repo.cloneUrl,
-    branch: repo.defaultBranch,
-    direction: repo.pullOnly ? "pullOnly" : "bidirectional",
-    lane: "main",
-    subpaths: [],
-    excludes: [],
-    removable: false,
-    lfsMode: "materialize",
-    lfsThresholdBytes: 4 * 1024 * 1024,
-    virtualPatterns: [],
-    virtualOverBytes: 8 * 1024 * 1024,
-    releaseTtlMs: 24 * 60 * 60 * 1000,
-    settleMs: null,
-    effectiveSettleMs: 10_000,
-    pollIntervalMs: null,
-    effectivePollIntervalMs: 15_000,
-    tags: [],
-    commitSubjectTemplate: "",
-    authorOverride: null,
-    enabled: true,
-    notes: false,
-    notesSubfolder: null,
-    recordings: false,
-    recordingsSubfolder: "recordings",
-    voices: false,
-    voicesSubfolder: "voices",
-    agents: false,
-    agentsSubfolder: "80-agents",
-    sessions: false,
-    sessionsSubfolder: "60-sessions",
-    tasks: false,
-    tasksSubfolder: "tasks",
-    folderOwned: [],
-  };
-}
 
 /**
 /** Answer after `ms`, so a loading state is on screen long enough to look at. */
@@ -6134,7 +4868,6 @@ let hqEnrollStarted = false;
 // ?devicename=pending|refused keeps a rename pending across Settings mounts for browser checks.
 const deviceNameScenario = new URLSearchParams(window.location.search).get("devicename");
 const DEVICE_NAME_SYSTEM = deviceNameScenario === "runs" ? "hesperia" : "iPhone";
-ANSWERS.sync_device = { id: "01DEVICE", label: DEVICE_NAME_SYSTEM };
 const DEVICE_NAMES_TAKEN = hqParam === "enrolled" ? ["hesperia"] : [];
 let deviceNameStored: string | null = null;
 function deviceNameVm(): DeviceNameVm {
@@ -10839,7 +9572,7 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
     TIMELINE_STREAMS.delete(id);
     return null;
   },
-  ...transcriptionMockHandlers(() => ANSWERS.sync_profiles as SyncProfileVm[]),
+  ...transcriptionMockHandlers(() => []),
   ...mediaBlockMockHandlers(),
   "plugin:dialog|open": (payload) => {
     const options = payload.options;
@@ -10848,61 +9581,6 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
       : attachmentsScenario === "chips"
         ? "/fixtures/agent-photo.png"
         : "/Volumes/merope/tgdrive/meeting.mov";
-  },
-  // tgdrive before its last upload stops (`UPLOAD_STOPS_AT`): the push is held
-  // while the upload moves, so the card reads as syncing and offers nothing.
-  sync_statuses: () =>
-    (ANSWERS.sync_statuses as SyncStatusVm[]).map((status) =>
-      status.heldPush && Date.now() < UPLOAD_STOPS_AT
-        ? {
-            ...status,
-            state: "syncing",
-            line: `${status.profileName} — uploading 40-media/recordings/2026/2026-10-16 14.07 test/manifest.json`,
-            error: null,
-            needsAttention: false,
-            heldPush: false,
-          }
-        : status,
-    ),
-  // "Retry all stopped" (Story 102.2): the stopped rows leave the list and the
-  // held push's sentence goes with them, as `Engine::retry_all_parked` does.
-  sync_retry_all_parked: (payload) => {
-    const problems = ANSWERS.sync_problems as SyncProblemsVm;
-    const moved = problems.parked.length;
-    problems.parked = [];
-    for (const status of ANSWERS.sync_statuses as SyncStatusVm[]) {
-      if (status.profileId === payload.id && status.heldPush) {
-        Object.assign(status, {
-          state: "watching",
-          line: `${status.profileName} — remote comparison unknown`,
-          error: null,
-          needsAttention: false,
-          heldPush: false,
-        });
-      }
-    }
-    return moved;
-  },
-  sync_folder_tasks_flag: (payload) => {
-    const profile = (ANSWERS.sync_profiles as SyncProfileVm[]).find(
-      (p) => p.id === payload.profileId,
-    );
-    const subfolder = payload.subfolder === null ? null : String(payload.subfolder);
-    if (profile) {
-      profile.tasks = subfolder !== null;
-      profile.tasksSubfolder = subfolder ?? "tasks";
-    }
-    return {
-      chosenProfileId: profile?.id ?? null,
-      resolvedProfileId: profile?.id ?? null,
-      resolvedProfileName: profile?.name ?? null,
-      root: profile && subfolder ? `${profile.localPath}/${subfolder}` : null,
-      subfolder: subfolder ?? "tasks",
-      subfolderSource: "folder-file",
-      writable: true,
-      exists: true,
-      notice: null,
-    };
   },
   // One rail group per drive the search covers: the selection, or the active
   // drive when nothing is selected — `notes_spaces(vault_id, vault_ids)`.
@@ -10966,53 +9644,6 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
       hidden: 0,
     });
     return "sub-mock-changes";
-  },
-  copy_start: (payload) => {
-    const source = String(payload.source ?? "");
-    const destination = String(payload.destination ?? "");
-    if (source === "" || destination === "") {
-      throw {
-        code: "internal",
-        message: "Choose a source and a destination.",
-        accountId: null,
-        retriable: false,
-      };
-    }
-    // The mark, not a typed window (AD-256): a run the shell reports covers
-    // everything newer than the last successful one's high-water mtime, and the
-    // harness answers exactly what the engine answers — a file behind the mark
-    // is absent from the report rather than listed as skipped.
-    const since = typeof payload.modifiedSinceMs === "number" ? payload.modifiedSinceMs : null;
-    const entries = COPY_FIXTURES.filter((file) => since === null || file.mtimeMs > since).map(
-      (file) => ({
-        path: file.path,
-        bytes: file.bytes,
-        outcome: "copied",
-        reason: null,
-      }),
-    );
-    const id = `mock-copy-${copyJobs.size + 1}`;
-    const bytes = entries.reduce((sum, entry) => sum + entry.bytes, 0);
-    copyJobs.set(id, {
-      id,
-      source,
-      destination,
-      state: "done",
-      filesDone: entries.length,
-      filesTotal: entries.length,
-      bytesDone: bytes,
-      bytesTotal: bytes,
-      current: null,
-      entries,
-      error: null,
-    });
-    return id;
-  },
-  copy_status: (payload) => {
-    const job = copyJobs.get(String(payload.id));
-    if (!job)
-      throw { code: "not_found", message: "No such copy job.", accountId: null, retriable: false };
-    return job;
   },
   auto_update_get: () => autoUpdate,
   // Always a hold, never a verdict to restart: a harness that answered
@@ -11331,249 +9962,6 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
     voiceWatcher?.onmessage?.(voiceIdle());
     return null;
   },
-  // --- Tasks (Epic 57, Story 57.6) ---------------------------------------
-  //
-  // Handlers rather than `ANSWERS` entries, because four of the five depend on
-  // WHICH task was asked about — and because the flow worth looking at is
-  // pressing Run now on a task the engine refuses. A table could not refuse.
-  sync_tasks: () => TASK_LISTING,
-  sync_tasks_retired_dismiss: () => {
-    TASK_LISTING.retired = [];
-    return null;
-  },
-  // Not a task, and answered beside the tasks because the pane reads both in one
-  // pass. A static answer: nothing about it depends on the payload, and nothing
-  // in the app can change it — the class is read-only by construction.
-  sync_paced_work: () => PACED_WORK,
-  sync_task_schedule_preview: (payload) => mockSchedulePreview(String(payload.expression ?? "")),
-  sync_task_history: (payload) => {
-    const runs = TASK_RUNS[String(payload.id)] ?? [];
-    // The clamp the command applies, mirrored so a caller asking for two rows
-    // is not quietly handed ten.
-    const limit = typeof payload.limit === "number" ? payload.limit : 20;
-    return runs.slice(0, Math.max(1, limit));
-  },
-  // The refusals, which are the half of Run now worth seeing. A thrown value
-  // rejects the `invoke`, and `client.ts` normalises it into the `IpcError`
-  // envelope the pane quotes on the row — so a busy task and an off one each
-  // read the way they will in the app, rather than resolving with a run that
-  // never happened.
-  sync_task_run_now: (payload) => {
-    const id = String(payload.id);
-    const task = TASKS.find((candidate) => candidate.id === id);
-    if (task === undefined) {
-      throw { code: "internal", message: `no such task: ${id}`, accountId: null, retriable: false };
-    }
-    if (!task.enabled || task.mode === "off") {
-      throw {
-        code: "internal",
-        message: `task ${id} is off, so nothing runs it — not even a request`,
-        accountId: null,
-        retriable: false,
-      };
-    }
-    if (task.runningHost !== null) {
-      throw {
-        code: "busy",
-        message: `${id} is already running on ${task.runningHost}`,
-        accountId: null,
-        retriable: true,
-      };
-    }
-    const run: TaskRunVm = {
-      id: 900 + TASKS.indexOf(task),
-      taskId: id,
-      startedMs: NOW,
-      finishedMs: NOW + 1_200,
-      outcome: "ok",
-      unknownOutcome: null,
-      detail: "no folders to sync",
-      // A person pressed Run now, and a request has no window to be late for
-      // (Story 74.5).
-      trigger: "requested",
-      lateByMs: null,
-      host: "01DEVICE#4188",
-      ledgerEntry: null,
-    };
-    // Recorded, so the next read shows the run rather than the pane appearing
-    // to have done nothing — the same reason `sync_profile_save` is stateful.
-    TASK_RUNS[id] = [run, ...(TASK_RUNS[id] ?? [])];
-    task.lastRun = run;
-    return run;
-  },
-  sync_task_save: (payload) => {
-    const req = payload.req as TaskSaveReq;
-    const id = req.id === "" ? `01JMOCKSAVED${TASKS.length}` : req.id;
-    if (req.mode === "scheduled" && req.schedule === null) {
-      throw {
-        code: "internal",
-        message: `task '${id}' is scheduled with no schedule: it would report itself enabled and never run`,
-        accountId: null,
-        retriable: false,
-      };
-    }
-    const missing =
-      req.kind === "copy"
-        ? !req.copySource
-          ? "a source path"
-          : !req.copyDestination
-            ? "a destination path"
-            : null
-        : null;
-    if (missing !== null) {
-      throw {
-        code: "internal",
-        message: `task '${id}' is a ${req.kind} task, so it needs ${missing}: choose one before saving`,
-        accountId: null,
-        retriable: false,
-      };
-    }
-    const existing = TASKS.find((candidate) => candidate.id === req.id);
-    // The lost-update refusal, mirrored so the flow worth looking at is
-    // reachable in the dev shell: a form that seeded from a reading somebody
-    // else has since moved is refused, and the refusal is what the form renders.
-    // Every fixture carries a distinct `updatedMs`, so passing a stale one is
-    // the whole of the setup.
-    if (req.baselineUpdatedMs !== null) {
-      if (existing === undefined) {
-        throw {
-          code: "internal",
-          message: `task '${req.id}' no longer exists: it was forgotten elsewhere since this was opened, so there is nothing to change`,
-          accountId: null,
-          retriable: false,
-        };
-      }
-      if (existing.updatedMs !== req.baselineUpdatedMs) {
-        throw {
-          code: "internal",
-          message: `task '${req.id}' was changed elsewhere since this was opened (last written at ${existing.updatedMs}, this edit started from ${req.baselineUpdatedMs}): refusing to write stale values over it — re-read it and try again`,
-          accountId: null,
-          retriable: false,
-        };
-      }
-    }
-    // The delay's floor, mirrored for the reason the lost-update refusal above
-    // is: the sentence a person meets when they type five minutes is worth being
-    // able to look at. Only the floor, and only its own words — the ceiling is
-    // unreachable from a box that speaks minutes without deliberate effort, and a
-    // second copy of a rule is a second copy to drift. `900000` and `1800000` are
-    // `TASK_MISSED_GRACE_MS` and `TASK_MISSED_DELAY_MS`; if either moves, this
-    // string is prose in a dev harness and the real refusal is still Rust's.
-    if (req.missedDelayMs !== null && req.missedDelayMs < 900_000) {
-      throw {
-        code: "internal",
-        message: `invalid sync configuration: task missed-window delay must be at least the grace period (900000 ms), because the grace period is the interval that concludes nobody was home — a shorter delay would elapse before the window it holds back counted as missed, which is run_now wearing delay's name, got ${req.missedDelayMs} ms`,
-        accountId: null,
-        retriable: false,
-      };
-    }
-    const prior = existing ?? TASKS[0];
-    const saved: TaskVm = {
-      ...prior,
-      id,
-      kind: req.kind,
-      mode: req.mode,
-      enabled: req.enabled,
-      profileId: req.profileId,
-      schedule: req.schedule,
-      copySource: req.copySource,
-      copyDestination: req.copyDestination,
-      replaceExisting: req.replaceExisting,
-      // Echoed verbatim, `""` included: the real store keeps a blank a person
-      // typed apart from a description that was never there, so a mock that
-      // collapsed them would hide the one case the view has to render as absence.
-      description: req.description,
-      onMissed: req.onMissed,
-      // Echoed verbatim too, `null` included: `null` is *use keeper's own
-      // delay*, and a mock that filled the constant in here would hide the one
-      // fact the form's note is composed around.
-      missedDelayMs: req.missedDelayMs,
-      // The store owns the window and clears it on any of these three moving,
-      // so echoing the request's value back would show a "next due" the real
-      // command would have discarded.
-      nextDueMs: null,
-      runningHost: null,
-      leaseUntilMs: null,
-      // Written by the store on every save, which is what makes the baseline a
-      // moving target and the guard above worth having.
-      updatedMs: NOW,
-    };
-    if (existing === undefined) {
-      TASKS.push(saved);
-    } else {
-      TASKS.splice(TASKS.indexOf(existing), 1, saved);
-    }
-    return saved;
-  },
-  sync_task_forget: (payload) => {
-    const at = TASKS.findIndex((candidate) => candidate.id === String(payload.id));
-    if (at >= 0) {
-      TASKS.splice(at, 1);
-    }
-    return null;
-  },
-  // The batched pair the Tasks pane's multi-selection drives (Story 59.4).
-  // Stateful and per-id, for the reason `sync_task_save` above is: the flow
-  // worth looking at is selecting five rows, pressing Disable, and reading a
-  // receipt in which the ids that went and the ids that did not are told apart.
-  // Each entry keeps the wire's invariant — `effect` only on `saved`, `reason`
-  // only on `refused` — because the pane branches on exactly that.
-  sync_tasks_set_enabled: (payload) => {
-    const ids = (payload.ids ?? []) as TaskBatchIdReq[];
-    const enabled = payload.enabled === true;
-    const entries: TaskBatchEntryVm[] = ids.map((wanted) => {
-      const existing = TASKS.find((candidate) => candidate.id === wanted.id);
-      if (existing === undefined) {
-        // `missing` and not `refused`: a well-formed id whose row another host
-        // forgot is usually benign, and the two want different words on screen.
-        return { id: wanted.id, outcome: "missing", effect: null, reason: null };
-      }
-      // The lost-update refusal, per id — the same rule and the same sentence
-      // `sync_task_save` above mirrors. Unreachable in a shell with one writer
-      // unless two batches race, which is the honest state of affairs. The
-      // sentence below is a stand-in: the shipped wording is Rust's
-      // (`db::upsert_task`), and this copy only exists so the pane has something
-      // to render against the mock.
-      //
-      // `!= null` and not `!== null`: a caller that omits the baseline sends
-      // `undefined`, and refusing that as stale would be a refusal production
-      // never makes.
-      if (wanted.baselineUpdatedMs != null && existing.updatedMs !== wanted.baselineUpdatedMs) {
-        return {
-          id: wanted.id,
-          outcome: "refused",
-          effect: null,
-          reason: `task '${wanted.id}' was changed elsewhere since this was opened (last written at ${existing.updatedMs}, this edit started from ${wanted.baselineUpdatedMs}): refusing to write stale values over it — re-read it and try again`,
-        };
-      }
-      // `rearmed` only when the row was out of service and is coming back,
-      // because that is the distinction the effect exists to carry.
-      const effect = !existing.enabled && enabled ? "rearmed" : "updated";
-      existing.enabled = enabled;
-      // The window follows `db::upsert_task`'s three rearm edges
-      // (`db.rs:3316-3329`): a disable returns `updated` and **keeps** the
-      // window, while a disabled→enabled transition returns `rearmed` and clears
-      // it (`next_due_ms = NULL`) — deliberate anti-catch-up, `db.rs:3181-3185`.
-      if (effect === "rearmed") {
-        existing.nextDueMs = null;
-      }
-      existing.updatedMs = Date.now();
-      return { id: wanted.id, outcome: "saved", effect, reason: null };
-    });
-    return { entries } satisfies TaskBatchReceiptVm;
-  },
-  sync_tasks_forget: (payload) => {
-    const ids = (payload.ids ?? []) as string[];
-    const entries: TaskBatchEntryVm[] = ids.map((id) => {
-      const at = TASKS.findIndex((candidate) => candidate.id === id);
-      if (at < 0) {
-        return { id, outcome: "missing", effect: null, reason: null };
-      }
-      TASKS.splice(at, 1);
-      return { id, outcome: "forgotten", effect: null, reason: null };
-    });
-    return { entries } satisfies TaskBatchReceiptVm;
-  },
   // Two sessions, two shapes: a table would answer the flat one for both and
   // the folder-shaped row would render as something it is not.
   sessions_detail: (payload) =>
@@ -11592,90 +9980,6 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
       ? FOLDER_MIGRATION
       : { needed: false, creates: [], rewrites: [], trashes: [] },
   sessions_migrate: () => null,
-  // The folder settings form's one write. Stateful, for the reason the two
-  // space writes below are: the flow being looked at is press Save, watch the
-  // form re-seed, and a shell that accepted the save and re-answered the old
-  // profile would make that flow look broken in exactly the way it is being
-  // looked at for.
-  //
-  // It merges the way `parse_req` does — every `Option` left `null` means "the
-  // caller did not express this", so the stored value stands — which is what
-  // makes the DW-116 property visible here rather than only in a Rust test. It
-  // also strips the keys the fixture's folder file owns, exactly as
-  // `profile::as_stored` does, so the second folder's controls demonstrate the
-  // revert they exist to prevent.
-  sync_profile_save: (payload) => {
-    const req = payload.req as SyncProfileReq;
-    const profiles = ANSWERS.sync_profiles as SyncProfileVm[];
-    // An add sends `id: null` and must APPEND. Falling back to `profiles[0]`
-    // for the shape while keeping a fresh id is what stops "Add folder" from
-    // renaming the first fixture folder, which is half the flow this handler
-    // exists to make inspectable.
-    const existing = profiles.find((candidate) => candidate.id === req.id);
-    const prior = existing ?? { ...profiles[0], id: `p${profiles.length + 1}`, folderOwned: [] };
-    const owned = new Set(prior.folderOwned);
-    const merged: SyncProfileVm = {
-      ...prior,
-      name: req.name,
-      localPath: req.localPath,
-      remoteUrl: req.remoteUrl,
-      branch: req.branch,
-      direction: req.direction,
-      lane: req.lane,
-      subpaths: req.subpaths,
-      excludes: req.excludes,
-      removable: req.removable,
-      lfsMode: req.lfsMode,
-      lfsThresholdBytes: req.lfsThresholdBytes ?? prior.lfsThresholdBytes,
-      virtualPatterns: req.virtualPatterns ?? prior.virtualPatterns,
-      virtualOverBytes: req.virtualOverBytes ?? prior.virtualOverBytes,
-      releaseTtlMs: req.releaseTtlMs ?? prior.releaseTtlMs,
-      settleMs: req.settleMs ?? prior.settleMs,
-      pollIntervalMs: req.pollIntervalMs ?? prior.pollIntervalMs,
-      tags: req.tags,
-      commitSubjectTemplate: req.commitSubjectTemplate ?? prior.commitSubjectTemplate,
-      authorOverride: req.authorOverride ?? prior.authorOverride,
-      notes: req.notes ?? prior.notes,
-      notesSubfolder: req.notesSubfolder ?? prior.notesSubfolder,
-      recordings: req.recordings ?? prior.recordings,
-      recordingsSubfolder: req.recordingsSubfolder ?? prior.recordingsSubfolder,
-      voices: req.voices ?? prior.voices,
-      voicesSubfolder: req.voicesSubfolder ?? prior.voicesSubfolder,
-      sessions: req.sessions ?? prior.sessions,
-      sessionsSubfolder: req.sessionsSubfolder ?? prior.sessionsSubfolder,
-      agents: req.agents ?? prior.agents,
-      agentsSubfolder: req.agentsSubfolder ?? prior.agentsSubfolder,
-    };
-    const stored: SyncProfileVm = {
-      ...merged,
-      virtualPatterns: owned.has("virtualPatterns")
-        ? prior.virtualPatterns
-        : merged.virtualPatterns,
-      virtualOverBytes: owned.has("virtualOverBytes")
-        ? prior.virtualOverBytes
-        : merged.virtualOverBytes,
-      releaseTtlMs: owned.has("releaseTtlMs") ? prior.releaseTtlMs : merged.releaseTtlMs,
-      excludes: owned.has("excludes") ? prior.excludes : merged.excludes,
-    };
-    ANSWERS.sync_profiles =
-      existing === undefined
-        ? [...profiles, stored]
-        : profiles.map((candidate) => (candidate.id === stored.id ? stored : candidate));
-    // Epic 84: a drive the account offered is no longer offered once this
-    // device syncs it, as the shell's next converge would publish.
-    const added = mockRemoteKey(stored.remoteUrl, stored.branch);
-    if (
-      accountOffers.drives.some((offer) => mockRemoteKey(offer.remoteUrl, offer.branch) === added)
-    ) {
-      withdrawOffers({
-        ...accountOffers,
-        drives: accountOffers.drives.filter(
-          (offer) => mockRemoteKey(offer.remoteUrl, offer.branch) !== added,
-        ),
-      });
-    }
-    return stored;
-  },
   // The two space writes MUTATE the fixture rather than answering and forgetting.
   // A shell that accepted a save and then re-answered the old five would make
   // the editor look broken in exactly the way it is being looked at for — the
@@ -12396,7 +10700,6 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
   // Each of the four account changes clears the remembered listing failures,
   // as the shell does with `forges::forget_identity()` (surface #1).
   account_setup_confirm: (payload) => {
-    forgeErrors.clear();
     const name = String(payload.deviceName ?? ACCOUNT_THIS_DEVICE.name);
     const setupId = String(payload.setupId ?? "");
     return accountSignInFlow(
@@ -12443,7 +10746,6 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
     return later(900, () => answer);
   },
   account_sign_in: () => {
-    forgeErrors.clear();
     return accountSignInFlow(accountVm.device ?? ACCOUNT_THIS_DEVICE);
   },
   account_cancel_sign_in: () => {
@@ -12487,7 +10789,6 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
     if (name !== previous) deviceNameMayLeave(previous);
     deviceNameStored = name;
     deviceAccountFollows();
-    ANSWERS.sync_device = { id: "01DEVICE", label: deviceNameVm().name };
     deviceRenamed(previous);
     return deviceNameVm();
   },
@@ -12496,7 +10797,6 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
     if (previous !== DEVICE_NAME_SYSTEM) deviceNameMayLeave(previous);
     deviceNameStored = null;
     deviceAccountFollows();
-    ANSWERS.sync_device = { id: "01DEVICE", label: deviceNameVm().name };
     deviceRenamed(previous);
     return deviceNameVm();
   },
@@ -12523,11 +10823,9 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
     return { link, qrSvg: mockQrSvg(link) };
   },
   account_sign_out: () => {
-    forgeErrors.clear();
     return setAccount(signedInAccount("signedOut"));
   },
   account_forget: () => {
-    forgeErrors.clear();
     // Rust clears every source row bound to the forgotten account, so no drive
     // or endpoint switches to the next account by itself.
     for (const [key, source] of credentialSources) {
@@ -12536,38 +10834,6 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
       }
     }
     return setAccount(NO_ACCOUNT_VM);
-  },
-  sync_credential_source_get: (payload) =>
-    credentialSources.get(`sync/${String(payload.profileId)}`) ?? "keychain",
-  sync_credential_source_set: (payload) => {
-    const value = String(payload.source);
-    const profile = (ANSWERS.sync_profiles as SyncProfileVm[]).find(
-      (candidate) => candidate.id === String(payload.profileId),
-    );
-    const refuse = (message: string) => {
-      throw { code: "internal", message, accountId: null, retriable: false };
-    };
-    // The shell refuses a `forge:<id>` whose drive's remote is not on that
-    // source's site (surface #21), and the account anywhere but its own
-    // repository host, in its own words.
-    if (value.startsWith("forge:")) {
-      const source = forgeSources().find((candidate) => `forge:${candidate.id}` === value);
-      if (source !== undefined && !remoteOnSourceHost(profile?.remoteUrl ?? "", source.host)) {
-        refuse(`This drive's repository isn't on ${source.host}.`);
-      }
-    }
-    if (value === "account") {
-      if (!accountVm.configured) {
-        refuse("No account is set up on this device.");
-      }
-      if (!remoteOnSourceHost(profile?.remoteUrl ?? "", accountVm.repoHost ?? "git.acme.dev")) {
-        refuse(
-          `This drive's repository isn't on ${accountVm.name ?? "the account"}'s hosts; choose another way to sign in.`,
-        );
-      }
-    }
-    credentialSources.set(`sync/${String(payload.profileId)}`, value);
-    return null;
   },
   provider_credential_source_get: (payload) =>
     credentialSources.get(`providers/${String(payload.providerId)}`) ?? "keychain",
@@ -12620,174 +10886,6 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
       providers: accountOffers.providers.filter((candidate) => candidate.key !== key),
     });
     return null;
-  },
-  // Epic 86: repository sources. See the block above `HANDLERS`.
-  forges_list: () => forgeSources(),
-  // The shell's `LAST_ERROR`: a failed listing is remembered and answers the
-  // source in `forges_list`; only a listing that succeeds replaces it, and a
-  // non-refresh read while it stands fails the same way (surface #1).
-  forge_repos: (payload) => {
-    const sourceId = String(payload.sourceId);
-    const refresh = payload.refresh === true;
-    return new Promise<ForgeReposVm>((resolve, reject) =>
-      setTimeout(() => {
-        if (sourceId === "github" && (githubFailsNext || (!refresh && forgeErrors.has(sourceId)))) {
-          githubFailsNext = false;
-          const sentence = "Can't reach api.github.com.";
-          forgeErrors.set(sourceId, { state: "unreachable", sentence });
-          reject({
-            code: "serverUnreachable",
-            message: sentence,
-            accountId: null,
-            retriable: true,
-          });
-          return;
-        }
-        forgeErrors.delete(sourceId);
-        resolve(forgeReposVm(sourceId));
-      }, 700),
-    );
-  },
-  forge_connect_start: (): DeviceCodeVm => ({
-    userCode: "WDJB-MJHT",
-    verificationUri: "https://github.com/login/device",
-    expiresIn: 899,
-  }),
-  forge_connect_wait: () =>
-    new Promise<ForgeSourceVm>((resolve) => {
-      // A second wait ends the first, as the shell's second start cancels the
-      // first poll: the older promise resolves `notConnected` instead of
-      // hanging forever under a panel that is gone.
-      githubConnectSettle?.(false);
-      const approve = setTimeout(() => githubConnectSettle?.(true), 6000);
-      const settle = (connected: boolean) => {
-        clearTimeout(approve);
-        if (githubConnectSettle === settle) {
-          githubConnectSettle = null;
-        }
-        githubConnected = connected;
-        if (connected) {
-          forgeErrors.delete("github");
-        }
-        resolve(githubSource());
-      };
-      githubConnectSettle = settle;
-    }),
-  forge_connect_open: () => {
-    if (githubConnectSettle === null) {
-      throw { code: "internal", message: "No code is waiting.", accountId: null, retriable: false };
-    }
-    console.info("[mock-shell] would open https://github.com/login/device");
-    return null;
-  },
-  forge_connect_cancel: () => {
-    githubConnectSettle?.(false);
-    return null;
-  },
-  forge_disconnect: () => {
-    githubConnected = false;
-    githubVia = "deviceFlow";
-    forgeErrors.delete("github");
-    return githubSource();
-  },
-  forge_default_base_folder: () => mockDriveFolder()?.path ?? null,
-  sync_drive_folder_get: () => mockDriveFolder(),
-  // Rust's rules: empty resets to the default, `~/` is the home folder, and any
-  // other relative path is refused in its own words.
-  sync_drive_folder_set: (payload) => {
-    if (mockDriveFolder() === null) {
-      return null;
-    }
-    const folder = typeof payload.folder === "string" ? payload.folder.trim() : "";
-    if (folder === "") {
-      chosenDriveFolder = null;
-    } else if (folder.startsWith("/")) {
-      chosenDriveFolder = folder;
-    } else if (folder === "~" || folder.startsWith("~/")) {
-      chosenDriveFolder = `${MOCK_HOME}${folder.slice(1)}`;
-    } else {
-      throw {
-        code: "internal",
-        message: `${folder} is not a full path. Choose a folder that starts with / or ~/.`,
-        accountId: null,
-        retriable: false,
-      };
-    }
-    return mockDriveFolder();
-  },
-  // Rust's `credential_choices`: the account only for a remote on its own
-  // repository host; a source only at its own origin, and never the account's
-  // forge a second time. GitHub through the broker names the account.
-  sync_credential_choices: (payload): CredentialChoicesVm => {
-    const remoteUrl = String(payload.remoteUrl ?? "");
-    const accountName = accountVm.name ?? "organisation";
-    const account =
-      accountVm.configured && remoteOnSourceHost(remoteUrl, accountVm.repoHost ?? "git.acme.dev")
-        ? {
-            value: "account",
-            label: `Use my ${accountName} account`,
-            detail: `keeper signs this folder's git requests in with your ${accountName} sign-in, so no token is stored for it.`,
-          }
-        : null;
-    const forges = forgeSources()
-      .filter(
-        (source) => source.credential !== "account" && remoteOnSourceHost(remoteUrl, source.host),
-      )
-      .map((source) =>
-        source.via === "broker" && accountVm.configured
-          ? {
-              value: source.credential,
-              label: `${source.name} access through ${accountName}`,
-              detail: `${accountName} gives keeper a one-hour ${source.name} token for this repository only, as you; nothing is stored for this folder.`,
-            }
-          : {
-              value: source.credential,
-              label: `Sign in with ${source.name}`,
-              detail: `keeper uses your ${source.name} connection, so no token is stored for this folder.`,
-            },
-      );
-    return { account, forges };
-  },
-  // Rust's batch add: each repository's folder is `<base>/<name>`; the one
-  // named `playground` holds other files, which is the conflict the step has
-  // to show on its own row while the rest are added.
-  forge_repos_add: (payload) => {
-    const req = payload.req as ForgeAddReq;
-    const vm = forgeReposVm(req.sourceId);
-    const credential =
-      forgeSources().find((candidate) => candidate.id === req.sourceId)?.credential ??
-      `forge:${req.sourceId}`;
-    return later(1200, () =>
-      req.repos.map((item): ForgeAddResultVm => {
-        const repo = vm.repos.find((candidate) => candidate.fullName === item.fullName);
-        const folder = item.folder ?? `${req.baseFolder ?? "/container"}/${item.driveName}`;
-        if (repo === undefined) {
-          return { fullName: item.fullName, profileId: null, sentence: "That repository is gone." };
-        }
-        // The shell refuses a repository already synced here, whatever folder
-        // the batch names (surface #4): a second drive of it goes through the
-        // single form only.
-        if (repo.addedAs.length > 0) {
-          return {
-            fullName: item.fullName,
-            profileId: null,
-            sentence: `Already syncing here as ${repo.addedAs[0]}.`,
-          };
-        }
-        if (item.driveName === "playground") {
-          return {
-            fullName: item.fullName,
-            profileId: null,
-            sentence: `${folder} holds other files.`,
-          };
-        }
-        const profiles = ANSWERS.sync_profiles as SyncProfileVm[];
-        const id = `p${profiles.length + 1}`;
-        ANSWERS.sync_profiles = [...profiles, forgeAddedProfile(id, item, folder, repo)];
-        credentialSources.set(`sync/${id}`, credential);
-        return { fullName: item.fullName, profileId: id, sentence: null };
-      }),
-    );
   },
   // The three Matrix sign-ins, so the add-account screen can be driven to the
   // end here. Each answers the account Rust would, and takes away the account's

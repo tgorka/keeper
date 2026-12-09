@@ -62,14 +62,12 @@ use keeper_core::vm::{
     RecordingNoteStubVm, RecordingNoteTargetVm, RecordingPathPreviewVm, RecordingPermissionVm,
     RecordingProfileVm, RecordingSearchVm, RecordingSessionMetaVm, RecordingSettingsVm,
     RecordingSourcesVm, RecordingStatusVm, RecordingSummaryVm, RecordingTargetVm, RecordingUiState,
-    RecordingVolumeState, RecordingVolumeVm, RemoteDraftVm, ResolveSupportVm, RoomListBatch,
-    ScreenRecordingAccess, SearchFilterVm, SearchHitVm, SpacesSnapshot, SyncListSettingsVm,
-    TccPermission, TimelineBatch, TypingBatch, VerificationFlowVm,
+    RemoteDraftVm, ResolveSupportVm, RoomListBatch, ScreenRecordingAccess, SearchFilterVm,
+    SearchHitVm, SpacesSnapshot, TccPermission, TimelineBatch, TypingBatch, VerificationFlowVm,
 };
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use tauri::ipc::Channel;
 use tauri::State;
-use ts_rs::TS;
 
 /// The build-target [`Recorder`] impl behind the recording IPC commands (Story
 /// 16.5). The `Recorder` trait is not object-safe (its async methods are RPITIT),
@@ -115,10 +113,6 @@ pub struct AppState {
     /// spawning the blocking job, `export_cancel` sets it, and the job deregisters
     /// itself on any terminal phase. The `AtomicU64` mints monotonic ids.
     pub exports: Arc<ExportRegistry>,
-    /// Live and recently-finished one-time copy jobs (Epic 33). A copy is a
-    /// job rather than a relationship, so it lives here in app memory and
-    /// never reaches `profiles` or the sync journal.
-    pub copies: Arc<crate::copy_ipc::CopyRegistry>,
     /// Live `bbctl` self-hosted-bridge runs (Story 6.7). Maps each `sessionId` to
     /// its driver-task abort handle, keyed also by `(accountId, networkId)` so a
     /// second run for the same target replaces the first rather than spawning a
@@ -499,7 +493,6 @@ impl AppState {
             account_flows: Arc::new(OAuthFlowRegistry::new()),
             beeper_flows: Arc::new(BeeperFlowRegistry::new()),
             exports: Arc::new(ExportRegistry::default()),
-            copies: Arc::new(crate::copy_ipc::CopyRegistry::default()),
             bbctl_runs: Arc::new(BbctlRunRegistry::default()),
             paused_at: Mutex::new(None),
             nav_state: Mutex::new(None),
@@ -865,12 +858,6 @@ impl IosPlatform {
     ///   not), and the refusal's sentence in the log. The next start tries
     ///   again, except after a clash — a name on both sides — which the
     ///   refusal says will not resolve itself (DW-1241).
-    ///
-    /// Before the move, the phone folders in `sync.db` are rewritten relative
-    /// to the old directory (`keeper_sync::db::store_folder_paths_relative_at`,
-    /// Q8(b)), so after it they resolve under the new one. If that rewrite
-    /// fails the move does not happen: a folder still stored absolute would
-    /// point into the emptied old directory.
     pub fn resolve() -> Self {
         let Some(own) = dirs::data_dir().map(|base| base.join(DATA_DIR_NAME)) else {
             tracing::error!("iOS answered no data directory");
@@ -887,18 +874,6 @@ impl IosPlatform {
             };
         };
         let shared = keeper_core::container::group_data_dir(&group);
-        if let Err(err) = keeper_sync::db::store_folder_paths_relative_at(&own) {
-            tracing::error!(
-                %err,
-                path = %own.display(),
-                "keeper did not move its data into the App Group container because it could \
-                 not first store the phone's folders relative to it; it keeps using its own \
-                 container"
-            );
-            return Self {
-                data_dir: Some(own),
-            };
-        }
         let data_dir = match keeper_core::container::move_into_group_container(&own, &shared) {
             Ok(moved) => {
                 tracing::info!(?moved, path = %shared.display(), "data directory: the App Group container");
@@ -1711,7 +1686,7 @@ pub fn capabilities(state: State<'_, AppState>) -> Result<CapabilitiesVm, IpcErr
 
 /// The facts [`capabilities`] answers with — also what a contributed
 /// action's condition is evaluated against, per call (story 124.1).
-pub(crate) fn capabilities_of(state: &AppState) -> CapabilitiesVm {
+pub(crate) fn capabilities_of(_state: &AppState) -> CapabilitiesVm {
     CapabilitiesVm {
         tray_icon: cfg!(desktop),
         global_hotkey: cfg!(desktop),
@@ -1729,32 +1704,13 @@ pub(crate) fn capabilities_of(state: &AppState) -> CapabilitiesVm {
         // OS-version probe in the shell adapter (AD-35), not a bare `cfg!(desktop)`.
         // Any detection failure defaults to `false` (safe-hide).
         recording: crate::macos_version::recording_supported(),
-        // Folder sync (Story 23.5, AD-41/AD-51) needs a `git` binary that clears
-        // the engine's version floor. Derived from the same resolution
-        // [`sync_git_status`] reports (Story 34.14), so the capability cannot say
-        // yes where `Engine::open` says no: before that it asked only whether a
-        // file called `git` existed, and a machine whose first `PATH` git was
-        // 2.23 got a full Sync surface over an engine that had refused to open.
-        sync: git_report(state).state == SyncGitState::Ok,
         // The overlay title bar (Story 34.2) is a pure platform fact, not a probe:
         // `titleBarStyle`/`hiddenTitle` in `tauri.conf.json` are macOS-only keys, so
         // only a desktop macOS build floats the window controls over the webview and
         // needs the app to supply its own drag region and traffic-light clearance.
         overlay_title_bar: cfg!(all(desktop, target_os = "macos")),
-        // Notes (Story 35.2, FR-122, AD-54): a vault IS a synced folder, so notes
-        // cannot be available where folder sync is not. `sync` on every target
-        // since Epic 66 (AD-200) — see `notes_available`.
-        notes: notes_available(state),
-        // Sessions (FR-223, AD-107): the same construction as notes — a sessions
-        // root IS a synced folder plus a flag. On the Mac, `sync`; on the phone
-        // (98.2, AD-413) `sync` and a sessions zone here, so a phone with no
-        // flagged folder has no board (AD-27) and one whose zone just landed
-        // says so (`CAPABILITIES_CHANGED_EVENT`).
-        sessions: sessions_capability_of(
-            &git_report(state),
-            cfg!(desktop),
-            crate::sessions_root::any(),
-        ),
+        notes: notes_available(_state),
+        sessions: sessions_capability_of(cfg!(desktop), crate::sessions_root::any()),
         // On-device transcription (AD-349): the engine's own availability
         // probe — Apple silicon and macOS ≥ 15 on the Mac, `Unsupported`
         // everywhere else. The models are a separate state.
@@ -1828,34 +1784,14 @@ pub fn platform_plugin() -> tauri::plugin::TauriPlugin<tauri::Wry> {
     .build()
 }
 
-/// Whether this build and this machine can show notes (FR-122).
-///
-/// Derived from the same `git` resolution `CapabilitiesVm.sync` reports, because a
-/// vault is a folder keeper syncs: a machine whose `git` the engine refuses has no
-/// sync surface and must not get a notes surface over an engine that never opened.
-///
-/// `sync` on every target since Epic 66 (Story 66.4, AD-200): the folder is on
-/// the phone now, and notes are the desktop's readers in the phone's stack. The
-/// `cfg!(desktop)` that used to sit in front is gone; the git-ok gate stays,
-/// which on a phone is the engine's own answer (`engine: gix`, AD-198). What
-/// stays desktop-only is decided by name below — sessions (AD-201) — and by
-/// the window-bound notes commands staying in the desktop's extra handler
-/// list.
-pub(crate) fn notes_available(state: &AppState) -> bool {
-    notes_capability_of(&git_report(state))
+/// Whether this build can show notes (FR-122): true on every tier.
+pub(crate) fn notes_available(_state: &AppState) -> bool {
+    true
 }
 
-/// The notes gate over a git report, pure: `sync`, on every tier.
-fn notes_capability_of(report: &SyncGitVm) -> bool {
-    report.state == SyncGitState::Ok
-}
-
-/// The sessions board's gate (98.2 #6, AD-27): `sync`, and on the phone a
-/// sessions zone here as well — a board over no zone would be columns saying
-/// nothing true. The tier and the zone are parameters so both states are
-/// asserted from any host.
-fn sessions_capability_of(report: &SyncGitVm, desktop: bool, zone_here: bool) -> bool {
-    notes_capability_of(report) && (desktop || zone_here)
+/// The sessions board's gate (98.2 #6, AD-27): desktop, or a sessions zone here.
+fn sessions_capability_of(desktop: bool, zone_here: bool) -> bool {
+    desktop || zone_here
 }
 
 /// Said when a capability that can change while keeper runs has changed —
@@ -1869,10 +1805,8 @@ pub const CAPABILITIES_CHANGED_EVENT: &str = "keeper://capabilities-changed";
 /// the tray, which decides at menu-build time whether the notes section exists at
 /// all (AD-61: a section omitted from the first menu can never appear).
 #[cfg(desktop)]
-pub fn notes_capability(app: &tauri::AppHandle) -> bool {
-    use tauri::Manager as _;
-
-    notes_available(&app.state::<AppState>())
+pub fn notes_capability(_app: &tauri::AppHandle) -> bool {
+    true
 }
 
 /// The mobile twins of the four desktop-only notes commands (AD-27, AD-33).
@@ -1981,186 +1915,6 @@ pub fn notes_open_file(vault_id: String, rel_path: String) -> Result<(), IpcErro
     )))
 }
 
-/// The tray's folder-sync snapshot, re-exported so the ~1 Hz tick reaches it
-/// the same way it reaches [`recording_snapshot`].
-#[cfg(desktop)]
-pub fn sync_tray_snapshot(
-    app: &tauri::AppHandle,
-) -> (keeper_sync::progress::TraySyncState, String) {
-    crate::sync_ipc::tray_snapshot(app)
-}
-
-/// Which `git` folder sync can drive here (Story 34.14).
-///
-/// Four failures rather than one, because they need four different next steps:
-/// "install git" is useless advice for a git that is installed and too old, and
-/// "upgrade git" is useless for one whose system `gitconfig` is malformed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export)]
-#[serde(rename_all = "camelCase")]
-pub enum SyncGitState {
-    /// This build has no folder sync at all. Since Epic 66 no shipping target
-    /// answers this — a phone answers `Ok` with `engine: gix` — and it stays
-    /// in the wire contract for a target that has not earned the folder yet.
-    Unsupported,
-    /// A binary cleared the floor. `CapabilitiesVm.sync` is `true` exactly here.
-    Ok,
-    /// Nothing called `git` at any candidate path.
-    Missing,
-    /// Something is there and cannot run: a stray non-executable file, or a git
-    /// that exits non-zero on `--version`.
-    Unusable,
-    /// It runs and reports a version below the floor.
-    TooOld,
-}
-
-/// Which engine drives the folder here (Epic 66, AD-198).
-///
-/// `git` where a binary was resolved and the shim spawns it; `gix` on a phone,
-/// where nothing is spawned and the four things the shim exists for are refused
-/// by sentence. The frontend may read it — a phone renders no version floor —
-/// and must not gate on it: `state` is the capability.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export)]
-#[serde(rename_all = "lowercase")]
-pub enum SyncGitEngine {
-    Git,
-    Gix,
-}
-
-/// The resolved `git`, or why there isn't one — Settings → Sync's report.
-///
-/// This exists because the refusal used to be invisible. `Engine::open` rejects a
-/// git below the floor, the shell logged that at `debug` (opt-in, so nobody saw
-/// it), and the capability probe disagreed with the engine — so the Sync surface
-/// could appear and then do nothing at all.
-#[derive(Debug, Clone, Serialize, Deserialize, TS)]
-#[ts(export)]
-#[serde(rename_all = "camelCase")]
-pub struct SyncGitVm {
-    pub state: SyncGitState,
-    /// `git` on a desktop, `gix` on a phone — see [`SyncGitEngine`].
-    pub engine: SyncGitEngine,
-    /// `git 2.52 at /opt/homebrew/bin/git (clears the 2.42 floor)` when one was
-    /// chosen. Worded as `keeper-syncd doctor` words it — one fact, one spelling.
-    /// `None` on a phone: there is no binary and no floor to report.
-    pub summary: Option<String>,
-    /// Why nothing was chosen, naming every candidate that was tried and what
-    /// to do about it. `None` when a binary was chosen.
-    pub problem: Option<String>,
-    /// The path the owner set explicitly, or `None` for automatic resolution.
-    /// Present even when it was rejected: a field that cleared itself on a bad
-    /// value would be a silent fallback to auto, which is the defect being fixed.
-    pub configured_path: Option<String>,
-}
-
-/// Resolve `git` and project the answer, without opening the engine.
-///
-/// Deliberately engine-free: the whole point is that it answers on exactly the
-/// machines where the engine will not open.
-///
-/// A phone answers a phone-shaped report (Epic 66, AD-198): `Ok`, `engine:
-/// gix`, no summary, no problem, no configured path. Nothing is resolved and
-/// nothing spawned — iOS refuses `posix_spawn`, so a search would only report
-/// every candidate as unusable — and `CapabilitiesVm.sync` follows the same
-/// `state == Ok` rule it always did, which is what makes the Sync surface
-/// appear on the phone. Decided by `GitEngine::HOST`, the same constant
-/// `Engine::open` decides by, so the report and the engine cannot disagree.
-fn git_report(state: &AppState) -> SyncGitVm {
-    use keeper_sync::git::cli::GitEngine;
-    use keeper_sync::GitReject;
-
-    if GitEngine::HOST == GitEngine::Gix {
-        return SyncGitVm {
-            state: SyncGitState::Ok,
-            engine: SyncGitEngine::Gix,
-            summary: None,
-            problem: None,
-            configured_path: None,
-        };
-    }
-
-    let platform = state.platform.as_ref();
-    let resolution = crate::sync::git_resolution(platform);
-    let rejected = resolution.rejected();
-    let vm_state = if resolution.chosen().is_some() {
-        SyncGitState::Ok
-    } else if rejected
-        .iter()
-        .any(|r| matches!(r.cause, GitReject::TooOld { .. }))
-    {
-        // Ranked, not first-wins: "you have git, upgrade it" is the most
-        // actionable thing to say when a search met several kinds of failure.
-        SyncGitState::TooOld
-    } else if rejected.iter().any(|r| {
-        matches!(
-            r.cause,
-            GitReject::Unusable { .. } | GitReject::NotExecutable
-        )
-    }) {
-        SyncGitState::Unusable
-    } else {
-        SyncGitState::Missing
-    };
-    SyncGitVm {
-        state: vm_state,
-        engine: SyncGitEngine::Git,
-        summary: resolution.summary(),
-        problem: match resolution.chosen() {
-            Some(_) => None,
-            None => Some(resolution.refusal()),
-        },
-        configured_path: crate::sync::configured_git_path(platform),
-    }
-}
-
-/// The `git` report Settings → Sync renders.
-///
-/// Registered on every platform: the report is what tells a desktop user their
-/// `git` is unusable, and a phone answers `Ok` with `engine: gix` (Epic 66).
-#[tauri::command]
-pub fn sync_git_status(state: State<'_, AppState>) -> Result<SyncGitVm, IpcError> {
-    Ok(git_report(&state))
-}
-
-/// Point keeper at a specific `git` binary, or clear the choice with `""`.
-///
-/// Returns the fresh report rather than `()`, and **does not reject** a path
-/// that fails: the path is stored, the refusal is reported, and nothing falls
-/// back to a PATH search. Rejecting-without-storing would leave a mistyped path
-/// silently reverted to automatic, which is the same class of silent
-/// substitution this whole story removes.
-///
-/// The report is composed *after* [`crate::sync::repoint_engine`] so it
-/// describes the process that is now running rather than the one that was: the
-/// engine caches a `GitCli` built from the old setting, so a write that only
-/// forgot the resolution changed this report and `CapabilitiesVm.sync` while
-/// every push, merge and worktree call kept using the previous binary — the
-/// capability disagreeing with the engine again, which is the thing this
-/// command exists to stop.
-#[tauri::command]
-pub fn sync_git_path_set(state: State<'_, AppState>, path: String) -> Result<SyncGitVm, IpcError> {
-    #[cfg(desktop)]
-    {
-        let data_dir = state.platform.data_dir().map_err(to_ipc_error)?;
-        keeper_core::registry::set_sync_git_path(&data_dir, path.trim()).map_err(to_ipc_error)?;
-        crate::sync::repoint_engine(Arc::clone(&state.platform));
-        Ok(git_report(&state))
-    }
-    #[cfg(not(desktop))]
-    {
-        let _ = (state, path);
-        Err(IpcError {
-            code: IpcErrorCode::Unsupported,
-            message: "this is a phone: keeper syncs with its own engine here and drives no git \
-                      binary, so there is none to point it at"
-                .to_owned(),
-            account_id: None,
-            retriable: false,
-        })
-    }
-}
-
 /// Where every file-set setting came from, and everything wrong with the
 /// settings files (Story 46.7, AD-98).
 ///
@@ -2187,20 +1941,6 @@ pub fn config_layers() -> Result<ConfigLayersVm, IpcError> {
         keeper_core::config::overrides(),
         keeper_core::config::faults(),
         keeper_core::config::main_folder(),
-    );
-    // The two fault sources meet here and nowhere earlier. AD-40 keeps
-    // `keeper-sync` free of `keeper-core` and `keeper-core` free of
-    // `keeper-sync` (`bun run check:core-sync-free` asserts both edges), so the
-    // shell is the only crate that can see a folder tier's faults and the app
-    // layers' faults at the same time. A user does not care which crate
-    // noticed; one list.
-    // On every target since Epic 66: the folder tier is installed on a phone too.
-    let vm = vm.with_folder_faults(
-        keeper_sync::profile::folder_faults()
-            .iter()
-            // Fully qualified rather than imported, for the one use it has.
-            .map(|fault| keeper_core::vm::ConfigFaultVm::folder(&fault.path, fault.message.clone()))
-            .collect(),
     );
     Ok(vm)
 }
@@ -3110,8 +2850,8 @@ fn removable_session(
     let conn = keeper_core::archive::db::open_readonly_archive_db(data_dir)
         .map_err(CoreError::from)
         .map_err(to_ipc_error)?;
-    let table = destination_profile_table(platform, ProfileTableNeed::Chosen);
-    let destination = effective_recording_destination(data_dir, &|_need| table.clone());
+    let table = destination_profile_table(platform);
+    let destination = effective_recording_destination(data_dir, &|| table.clone());
     let roots: Vec<keeper_core::archive::KnownRoot> = recordings_roots(&destination, &table)
         .iter()
         .map(RecordingsRootPlan::known)
@@ -3193,18 +2933,13 @@ pub async fn recording_remove(
 ) -> Result<RecordingRemovedVm, IpcError> {
     use tauri::Emitter;
 
-    let platform = Arc::clone(&state.platform);
     let reserved = Arc::clone(&state.reserved_recording_folders);
-    let resolving = Arc::clone(&platform);
+    let resolving = Arc::clone(&state.platform);
     let id = session_id.clone();
     let (removable, size) = off_async_runtime(move || -> Result<_, IpcError> {
         let data_dir = resolving.data_dir().map_err(to_ipc_error)?;
         let removable = removable_session(&resolving, &data_dir, &id)?;
         let claim = claim_for_removal(&reserved, &removable.session.folder, &id)?;
-        // Before the deletion, so no commit can meet it undeclared: on a
-        // removable drive a session that is most of the folder would read as
-        // the drive pulled mid-walk, and the profile would stop.
-        declare_removal(&resolving, &removable.session.path);
         let size = keeper_core::recording::removal::remove(&removable.session)
             .map_err(|refusal| crate::transcribe_ipc::refused(refusal.to_string()))?;
         drop(claim);
@@ -3240,8 +2975,6 @@ pub async fn recording_remove(
         notes_failed = notes.failed.len(),
         "recording removal: the recording's folder is deleted and its notes no longer name it"
     );
-    let folder = removable.session.path.clone();
-    tauri::async_runtime::spawn(async move { sync_removed_session(platform, folder).await });
     Ok(RecordingRemovedVm {
         folder: removable.display,
         bytes: size.bytes,
@@ -3250,32 +2983,6 @@ pub async fn recording_remove(
         open_notes: notes.open,
         notes_failed: notes.failed,
     })
-}
-
-/// Tell the sync engine the folder about to be deleted is keeper's own
-/// deletion (`Engine::declare_deletions`). Best-effort:
-/// a plain folder no profile holds has nothing to tell, and an engine that
-/// cannot open is a log line — the removal still happens.
-#[cfg(desktop)]
-fn declare_removal(platform: &Arc<dyn Platform>, folder: &Path) {
-    let engine = match crate::sync::engine(Arc::clone(platform)) {
-        Ok(engine) => engine,
-        Err(error) => {
-            tracing::warn!(%error, "recording removal: no sync engine to tell of the deletion");
-            return;
-        }
-    };
-    match crate::sync::profile_for_path(engine.as_ref(), folder) {
-        Ok(Some(profile)) => {
-            if let Err(error) = engine.declare_deletions(&profile.id, folder) {
-                tracing::warn!(%error, profile = %profile.id, "recording removal: the deletion could not be declared");
-            }
-        }
-        Ok(None) => {}
-        Err(error) => {
-            tracing::warn!(%error, "recording removal: the sync profiles could not be read")
-        }
-    }
 }
 
 /// Claim a session folder for its removal, held until the folder is gone —
@@ -3309,38 +3016,6 @@ fn claim_for_removal(
         ));
     }
     Ok(claim)
-}
-
-/// Hand a removed session's deletion to its drive's sync now — best-effort:
-/// the folder is already gone, and the next scheduled sync commits the
-/// deletion anyway.
-#[cfg(desktop)]
-async fn sync_removed_session(platform: Arc<dyn Platform>, folder: PathBuf) {
-    let engine = match crate::sync::engine(platform) {
-        Ok(engine) => engine,
-        Err(error) => {
-            tracing::warn!(%error, "recording removal: no sync engine; the deletion syncs later");
-            return;
-        }
-    };
-    let profile = match crate::sync::profile_for_path(engine.as_ref(), &folder) {
-        Ok(Some(profile)) => profile,
-        Ok(None) => return,
-        Err(error) => {
-            tracing::warn!(%error, "recording removal: the sync profiles could not be read");
-            return;
-        }
-    };
-    if let Err(error) = engine
-        .sync_once(&profile.id, keeper_sync::provenance::SyncSource::Manual)
-        .await
-    {
-        tracing::warn!(
-            %error,
-            profile = %profile.id,
-            "recording removal: the deletion did not sync now; the next sync carries it"
-        );
-    }
 }
 
 /// Mobile twin of [`recording_remove_preview`]: recording is desktop-only.
@@ -3827,53 +3502,8 @@ pub async fn chat_inline_preview(
     // `(id, name, found, capped)` per drive walked.
     let mut walked: Vec<(String, String, Vec<String>, bool)> = Vec::new();
     if let Some(query) = query {
-        let profiles = crate::sync_ipc::engine_of(&state).and_then(|engine| {
-            engine
-                .list_profiles()
-                .map_err(|error| crate::sync_ipc::sync_ipc_error(&error))
-        });
-        let profiles = match profiles {
-            Ok(profiles) => profiles,
-            Err(error) => {
-                tracing::warn!(
-                    ?error,
-                    "chat: this device's drives could not be listed for a file reference"
-                );
-                unread = true;
-                Vec::new()
-            }
-        };
         let walk = tokio::task::spawn_blocking(move || {
-            let limits = keeper_sync::bots_fs::Limits {
-                max_read_bytes: 0,
-                max_entries: 0,
-                max_matches: 0,
-                max_paths: inline::INLINE_WALK_KEEP,
-                max_walk_entries: inline::INLINE_WALK_ENTRIES,
-                max_write_bytes: 0,
-                max_match_line_bytes: 0,
-            };
-            let mut found: Vec<(String, String, Vec<String>, bool)> = profiles
-                .into_iter()
-                // An unplugged removable drive has nothing to offer.
-                .filter(|profile| profile.local_path.is_dir())
-                .map(|profile| {
-                    let found = keeper_sync::bots_fs::find_names(
-                        &profile.local_path,
-                        "",
-                        &limits,
-                        &inline::walk_enters,
-                        &|name| inline::walk_finds(&query, name),
-                    );
-                    match found {
-                        Ok(found) => (profile.id, profile.name, found.paths, found.walk_capped),
-                        Err(error) => {
-                            tracing::warn!(profile = %profile.id, ?error, "chat: a drive could not be walked for a file reference");
-                            (profile.id, profile.name, Vec::new(), true)
-                        }
-                    }
-                })
-                .collect();
+            let mut found: Vec<(String, String, Vec<String>, bool)> = Vec::new();
             // A keeper-files drive offers its files by name from the
             // manifest's rows, pinned here or not, with no fetch and no disk
             // walk, within the same bounds (119.4).
@@ -6560,61 +6190,11 @@ fn retitle_session_folder(
     })
 }
 
-/// When a committed segment is PUBLISHED (Story 41.5, FR-136, AD-70) — this
-/// session's copy of the destination profile's `PushPolicy`, read ONCE at start.
-///
-/// Platform-free for [`DestinationProfileRow`]'s reason: `keeper-sync`'s
-/// `PushPolicy` exists only on desktop, and what a driver sink needs of it is one
-/// question — is a segment that just closed worth asking about now?
-///
-/// A session-captured COPY rather than a per-segment read, because a policy the
-/// sink re-read would be a policy that can change mid-session: an edit made while
-/// a meeting is being recorded would start pushing gigabyte objects over the
-/// uplink that meeting runs on. The policy in force is the one that was in force
-/// when Record was pressed.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-enum SessionPushPolicy {
-    /// `PushPolicy::Immediate` — every committed segment is worth publishing now.
-    PerSegment,
-    /// `PushPolicy::SessionEnd` — the profile default, and the reason it is the
-    /// `Default` here too: it publishes nothing while the recorder runs, so every
-    /// degrade path (no engine, unreadable profile, no recordings block) lands on
-    /// the quiet answer rather than on someone's uplink.
-    #[default]
-    AtSessionEnd,
-    /// `PushPolicy::Window { .. }` — the engine owns the clock, so the sink asks
-    /// on every segment and whether this instant is inside the quiet hours is the
-    /// engine's answer, never a second implementation of the window here.
-    InQuietHours,
-}
-
-impl SessionPushPolicy {
-    /// Whether a segment that just committed is worth asking the engine about.
-    ///
-    /// `SessionEnd` is the only policy that answers no, and it answers no HERE
-    /// rather than inside the engine: an ask IS a policy read, and a policy read
-    /// per rotation is the surprise this story exists to prevent.
-    fn asks_at_segment(self) -> bool {
-        !matches!(self, Self::AtSessionEnd)
-    }
-}
-
-/// What is asking a profile to push (Story 41.5): one segment's commit, or the
-/// end of the session. Carried rather than inferred, so the engine's decision and
-/// its log line can both name the cause.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RecordingPushTrigger {
-    /// A segment closed and its commit is due.
-    SegmentCommitted,
-    /// The session finalized — `manifest.json` is written and the folder is done.
-    SessionEnd,
-}
-
 /// What the engine knows LOCALLY about one path's durability (Story 41.6,
 /// FR-138) — the four facts, and nothing derived.
 ///
-/// A shell-local mirror of `keeper_sync::engine::PathDurability` for
-/// [`SessionPushPolicy`]'s reason: the type has to exist on a platform
+/// A shell-local mirror of `keeper_sync::engine::PathDurability`:
+/// the type has to exist on a platform
 /// `keeper-sync` is not linked into, so the port stays platform-free and the
 /// mapping into a [`RecordingDurabilityVm`] is one total function that compiles
 /// and is tested on a machine with no `git` at all.
@@ -6655,10 +6235,6 @@ struct SegmentDurability {
 /// `Result` is [`Self::path_durability`]'s, and its caller swallows it too — it
 /// exists so the degrade has a sentence to log.
 trait RecordingSyncPort: Send + Sync {
-    /// This profile's push policy, read once per session by
-    /// [`begin_recording_sync`]. Unreadable ⇒ [`SessionPushPolicy::AtSessionEnd`].
-    fn push_policy(&self, profile_id: &str) -> SessionPushPolicy;
-
     /// Ensure this profile's `.gitattributes` carries the LFS rule for
     /// `extension`, writing it at most once (FR-137). `Ok(true)` means this call
     /// wrote it.
@@ -6680,7 +6256,7 @@ trait RecordingSyncPort: Send + Sync {
     /// LFS object that may be gigabytes is a network operation, and it must not
     /// run on the driver task. The implementation hands it to the runtime and the
     /// outcome is logged where it lands (NFR-32).
-    fn request_push(&self, profile_id: &str, trigger: RecordingPushTrigger);
+    fn request_push(&self, profile_id: &str);
 
     /// What the engine knows LOCALLY about `path` right now (Story 41.6,
     /// FR-138) — is it committed, is that commit pushed, has it been verified,
@@ -6709,8 +6285,6 @@ struct RecordingSyncSession {
     /// assertion by contract (Story 41.4), and 48 refusals would be 48 warn lines
     /// about a fact that was already known before the first rotation.
     recordings_root: PathBuf,
-    /// The push policy in force for this session.
-    push: SessionPushPolicy,
     /// The engine seam itself.
     port: Arc<dyn RecordingSyncPort>,
 }
@@ -6742,7 +6316,6 @@ fn begin_recording_sync(
     } else {
         port?
     };
-    let push = port.push_policy(&profile_id);
     match port.ensure_lfs_rule(&profile_id, media_extension) {
         Ok(true) => tracing::info!(
             profile = %profile_id,
@@ -6766,7 +6339,6 @@ fn begin_recording_sync(
     Some(RecordingSyncSession {
         profile_id,
         recordings_root: destination.root.clone(),
-        push,
         port,
     })
 }
@@ -6779,10 +6351,6 @@ fn begin_recording_sync(
 struct FilesRecordingSync;
 
 impl RecordingSyncPort for FilesRecordingSync {
-    fn push_policy(&self, _profile_id: &str) -> SessionPushPolicy {
-        SessionPushPolicy::default()
-    }
-
     fn ensure_lfs_rule(&self, _profile_id: &str, _extension: &str) -> Result<bool, String> {
         Ok(false)
     }
@@ -6791,7 +6359,7 @@ impl RecordingSyncPort for FilesRecordingSync {
         false
     }
 
-    fn request_push(&self, _profile_id: &str, _trigger: RecordingPushTrigger) {}
+    fn request_push(&self, _profile_id: &str) {}
 
     fn path_durability(&self, profile_id: &str, path: &Path) -> Result<SegmentDurability, String> {
         let held = crate::files_drives::by_id(profile_id)
@@ -7029,10 +6597,6 @@ impl RecordingSink {
             return;
         }
         sync.port.note_finished(&sync.profile_id, path);
-        if sync.push.asks_at_segment() {
-            sync.port
-                .request_push(&sync.profile_id, RecordingPushTrigger::SegmentCommitted);
-        }
     }
 
     /// The end of the session: the ONE `manifest.json` write, then the policy's
@@ -7098,8 +6662,7 @@ impl RecordingSink {
         // its hours. Which of those happens is the engine's decision — this only
         // says the session is over.
         if let Some(sync) = self.sync.as_ref() {
-            sync.port
-                .request_push(&sync.profile_id, RecordingPushTrigger::SessionEnd);
+            sync.port.request_push(&sync.profile_id);
         }
         // Story 42.4 (FR-142): the minute the recording stops is the entire
         // window in which anything will ever be written about it, so the note
@@ -7136,168 +6699,6 @@ impl RecordingSink {
             );
         }
     }
-}
-
-/// Story 41.1's `PushPolicy`, reduced to the one question a sink asks of it.
-///
-/// **Exhaustive by construction — no `_` arm**, for the reason
-/// `sync_ipc`'s error mapping has none: which answer a new policy variant gets is
-/// a decision about someone's uplink, and `_` would make it silently.
-#[cfg(desktop)]
-impl From<&keeper_sync::profile::PushPolicy> for SessionPushPolicy {
-    fn from(policy: &keeper_sync::profile::PushPolicy) -> Self {
-        match policy {
-            keeper_sync::profile::PushPolicy::Immediate => Self::PerSegment,
-            keeper_sync::profile::PushPolicy::SessionEnd => Self::AtSessionEnd,
-            keeper_sync::profile::PushPolicy::Window { .. } => Self::InQuietHours,
-        }
-    }
-}
-
-/// The engine seam itself (Story 41.5): a [`RecordingSyncPort`] over this
-/// process's one `Engine` plus the Story 41.4 assertion tap.
-///
-/// Deliberately thin. Every method is a translation — an `Engine` call, its error
-/// into a sentence, its outcome into the one fact a sink can act on — because the
-/// decisions belong on one side or the other: the policy in the engine, the
-/// swallowing in the sink.
-#[cfg(desktop)]
-struct EngineRecordingSync {
-    engine: Arc<keeper_sync::engine::Engine>,
-    /// Minted once, at session start. Cheap to clone and it outlives nothing: a
-    /// send after the engine is gone is a dropped message, never a dangling
-    /// handle (Story 41.4).
-    tap: keeper_sync::engine::FinishedTap,
-}
-
-#[cfg(desktop)]
-impl RecordingSyncPort for EngineRecordingSync {
-    fn push_policy(&self, profile_id: &str) -> SessionPushPolicy {
-        let profiles = match self.engine.list_profiles() {
-            Ok(profiles) => profiles,
-            Err(error) => {
-                tracing::warn!(
-                    %error,
-                    profile = %profile_id,
-                    "recordings sync: the push policy could not be read, so nothing is published until this session ends"
-                );
-                return SessionPushPolicy::default();
-            }
-        };
-        profiles
-            .iter()
-            .find(|profile| profile.id == profile_id)
-            .and_then(|profile| profile.recordings.as_ref())
-            .map(|recordings| SessionPushPolicy::from(&recordings.push))
-            .unwrap_or_default()
-    }
-
-    fn ensure_lfs_rule(&self, profile_id: &str, extension: &str) -> Result<bool, String> {
-        self.engine
-            .ensure_lfs_rule(profile_id, extension)
-            .map_err(|error| error.to_string())
-    }
-
-    fn note_finished(&self, profile_id: &str, path: &Path) -> bool {
-        // The tap warns on its own dropped assertion (Story 41.4), and a dropped
-        // assertion costs a settle window and nothing else — there is nothing to
-        // add here and nothing to handle.
-        self.tap.note_finished(profile_id, path)
-    }
-
-    fn request_push(&self, profile_id: &str, trigger: RecordingPushTrigger) {
-        let engine = Arc::clone(&self.engine);
-        let profile_id = profile_id.to_owned();
-        let engine_trigger = match trigger {
-            RecordingPushTrigger::SegmentCommitted => {
-                keeper_sync::engine::PushTrigger::SegmentCommitted
-            }
-            RecordingPushTrigger::SessionEnd => keeper_sync::engine::PushTrigger::SessionEnd,
-        };
-        // SPAWNED, never awaited: the caller is a driver sink on a capture path
-        // and a push is an upload — of an object that can be gigabytes. The
-        // driver task also folds every sidecar event into the live snapshot, so
-        // awaiting here would put the recording's own status behind the network.
-        tauri::async_runtime::spawn(async move {
-            match engine
-                .push_recordings_if_due(&profile_id, engine_trigger)
-                .await
-            {
-                Ok(true) => tracing::info!(
-                    profile = %profile_id,
-                    ?trigger,
-                    "recordings sync: the profile pushed"
-                ),
-                Ok(false) => tracing::debug!(
-                    profile = %profile_id,
-                    ?trigger,
-                    "recordings sync: the push policy says not now, so the commits stay local until it does"
-                ),
-                Err(error) => tracing::warn!(
-                    %error,
-                    profile = %profile_id,
-                    ?trigger,
-                    "recordings sync: the push was refused; the segments are committed locally and a later push publishes them"
-                ),
-            }
-        });
-    }
-
-    fn path_durability(&self, profile_id: &str, path: &Path) -> Result<SegmentDurability, String> {
-        self.engine
-            .path_durability(profile_id, path)
-            .map(SegmentDurability::from)
-            .map_err(|error| error.to_string())
-    }
-}
-
-/// The engine's own durability reading, mirrored into the platform-free shape
-/// (Story 41.6) — a field-for-field translation and nothing more, for the same
-/// reason [`SessionPushPolicy`]'s `From` is a translation: the decision (which
-/// state these four facts add up to) belongs in exactly one place, and that
-/// place is [`durability_state`], which compiles on a machine with no engine.
-#[cfg(desktop)]
-impl From<keeper_sync::engine::PathDurability> for SegmentDurability {
-    fn from(facts: keeper_sync::engine::PathDurability) -> Self {
-        Self {
-            committed: facts.committed,
-            pushed: facts.pushed,
-            verified: facts.verified,
-            problem: facts.problem,
-        }
-    }
-}
-
-/// This process's engine seam for a recording session, or `None` when there is no
-/// engine to be had (Story 41.5).
-///
-/// `crate::sync::engine` caches, so this is a slot read on every start after the
-/// first. A failure means no usable `git` (AD-41) — a degrade, not an error: the
-/// session records to disk, the destination resolution has already said why
-/// nothing is synced, and Record still works on a machine that never had git.
-#[cfg(desktop)]
-fn recording_sync_port(platform: &Arc<dyn Platform>) -> Option<Arc<dyn RecordingSyncPort>> {
-    match crate::sync::engine(Arc::clone(platform)) {
-        Ok(engine) => {
-            let tap = engine.finished_tap();
-            Some(Arc::new(EngineRecordingSync { engine, tap }))
-        }
-        Err(error) => {
-            tracing::warn!(
-                %error,
-                "recordings sync: there is no sync engine on this machine, so this session is recorded to disk only"
-            );
-            None
-        }
-    }
-}
-
-/// iOS links no `keeper-sync` at all, so there is no engine to seam onto — and no
-/// synced destination either ([`destination_profile_table`] answers with an empty
-/// table there), which is why this `None` is never even consulted.
-#[cfg(not(desktop))]
-fn recording_sync_port(_platform: &Arc<dyn Platform>) -> Option<Arc<dyn RecordingSyncPort>> {
-    None
 }
 
 // --- Story 42.1: a session is a row --------------------------------------
@@ -7719,21 +7120,8 @@ pub async fn recording_start(
     // renders under, what the disk guard probes — and the profile half is what
     // the driver task commits into. Re-resolving either per segment would let a
     // settings edit repoint a running session (AD-25).
-    let destination = effective_recording_destination(&data_dir, &|need| {
-        destination_profile_table(&state.platform, need)
-    });
-    // Story 41.7, AD-48: the destination is a synced folder on a pendrive that is
-    // not in the port. Refuse — do NOT redirect. Story 41.2's three degrades all
-    // mean "this destination stopped being a destination"; this one means "your
-    // destination is fine and is not here", and a recording that quietly landed
-    // on the boot disk instead would be the exact outcome Epic 41 refuses. The
-    // refusal happens HERE, before the recovery pass (which writes manifests) and
-    // long before `create_dir_all`, so nothing at all is created — and it names
-    // the drive, because an `EPERM` on `/Volumes/merope/tgdrive/recordings` is
-    // not something anyone can act on.
-    if let Some(refusal) = destination_volume_refusal(&destination) {
-        return Err(refusal);
-    }
+    let destination =
+        effective_recording_destination(&data_dir, &|| destination_profile_table(&state.platform));
     let directory = destination.root.clone();
     // Best-effort pre-record recovery of any session a prior crash left stale
     // (Story 17.3, FR-73, AD-37): reconcile every orphaned `recording` manifest
@@ -7968,11 +7356,7 @@ pub async fn recording_start(
     // change it makes happens while nothing is recording (FR-137). `None` for a
     // plain folder and for a machine with no engine: both record to disk and
     // commit nothing, which is the degrade this epic is built around (NFR-34).
-    let sync = begin_recording_sync(
-        &destination,
-        media_extension,
-        recording_sync_port(&state.platform),
-    );
+    let sync = begin_recording_sync(&destination, media_extension, None);
     // Story 42.1: open this session's archive half and insert its row. HERE,
     // because a row needs both halves of what has just become true: the folder
     // exists (so there is a path to describe) and the destination is resolved (so
@@ -8628,16 +8012,6 @@ struct DestinationProfileRow {
     /// Whether watch mode is armed. A paused profile is neither a destination nor
     /// a collision — see [`enclosing_destination_profile`].
     enabled: bool,
-    /// The removable media the folder lives on, and whether it is here right now
-    /// (Story 41.7, AD-48) — `None` for a folder on a disk that is always there.
-    ///
-    /// Removability is the OPTION and the status is inside it, so "not removable,
-    /// but its volume is absent" cannot be written down. Filled by
-    /// [`scan_destination_volume`], which asks `keeper-sync`'s `volume::scan` —
-    /// the one attachment test there is (Story 27.3): a marker at or above the
-    /// folder, never an `exists()` on the mountpoint, which cannot tell an absent
-    /// drive from a foreign one and cannot follow a stick re-mounted elsewhere.
-    volume: Option<DestinationVolume>,
 }
 
 /// Where one profile's recordings live: the resolved root, and the
@@ -8675,59 +8049,6 @@ impl DestinationProfileRow {
     }
 }
 
-/// A destination profile's removable volume: what it is called, and whether it
-/// is attached (Story 41.7, AD-48).
-///
-/// The shell-side, `keeper-sync`-free shape of `volume::VolumeStatus`, for the
-/// same reason [`DestinationProfileRow`] is the shell-side shape of
-/// `SyncProfile`: the resolution and its refusal stay ordinary total functions
-/// that compile on iOS and are asserted in tests with no engine, no `git` and no
-/// pendrive.
-///
-/// **The STATUS is never cached.** It is re-scanned every time the profile table
-/// is built — every settings read, every destination picker load, every
-/// `recording_start`. A cached `Absent` is the one value that would outlive the
-/// thing it describes: the drive goes back in the port and the app would keep
-/// refusing until something invalidated an entry nobody would think to
-/// invalidate. The scan itself is one `stat` of `.keeper-sync/volume.json` per
-/// ancestor of the folder, which is cheaper than being wrong about a plugged-in
-/// drive. The NAME is remembered, and only the name — see [`VOLUME_NAMES`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct DestinationVolume {
-    /// What the volume calls itself: its marker's `label`, which
-    /// `Engine::adopt_volume` set to the mount point's own name ("merope") the
-    /// first time the volume was seen. Never sliced out of `local_path` — the
-    /// mountpoint is the one part of a volume's identity that moves (Story 27.3),
-    /// and a stick re-mounted elsewhere is the same stick with the same name.
-    ///
-    /// `None` when this build has never had the volume's marker in front of it:
-    /// a detached drive carries its own name away with it, and inventing one from
-    /// the path is exactly the guess this field refuses to make. The refusal and
-    /// the card both have an unnamed phrasing for that case.
-    name: Option<String>,
-    /// Whether the volume is here right now.
-    status: DestinationVolumeStatus,
-}
-
-/// Whether a destination's removable volume is attached (Story 41.7).
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum DestinationVolumeStatus {
-    /// The volume the profile is bound to is attached. Recording proceeds.
-    Attached,
-    /// No marker at or above the folder: the media is not here
-    /// (`VolumeStatus::Absent`, which maps to `ProfileState::MediaAbsent`).
-    Absent,
-    /// Something is mounted where the profile's volume lives but is not provably
-    /// that volume: a foreign marker (`VolumeStatus::Foreign` — a second stick at
-    /// the first one's mountpoint), or a marker that would not read.
-    ///
-    /// Folded into one state because the two take the SAME action from the person
-    /// holding the drive — look at what is actually plugged in — while `Absent`
-    /// takes a different one. `detail` carries the specific reason into the
-    /// refusal so the sentence is still precise.
-    Unexpected { detail: String },
-}
-
 /// This machine's sync profiles, or the reason there are none to be had.
 ///
 /// `Err` carries a sentence for a `warn` line rather than an [`IpcError`],
@@ -8736,31 +8057,6 @@ enum DestinationVolumeStatus {
 /// recorder keeps working (NFR-34). Only the settings WRITE turns it into a
 /// refusal, and only for a submitted profile id it cannot verify.
 type DestinationProfileTable = Result<Vec<DestinationProfileRow>, String>;
-
-/// Why the destination resolution is asking for the profile table (Story 41.2),
-/// which decides what the answer is allowed to COST.
-///
-/// The two are not interchangeable. An explicit choice is a promise the user
-/// made, so resolving it may build the engine — a `keeper.db` read, a `git`
-/// probe and a `sync.db` open — because recording somewhere other than the folder
-/// they picked is not an option. The single-flagged-profile default is a
-/// convenience, so it uses an engine only if one is already open: on a machine
-/// with no usable `git` the engine can never be built, and `git_resolution`
-/// deliberately does not cache a refusal (so a `brew install git` takes effect
-/// without a relaunch), which would make every settings read — and every
-/// keystroke of the template preview, which resolves the same root — pay a full
-/// `PATH` search with a process spawn per candidate to be told the same thing
-/// again. The cost of that asymmetry is one narrow window: between boot and
-/// `start_supervisor` building the engine, the implicit default reads as the
-/// folder answer. Nothing is persisted from a read, so the window costs a fresh
-/// install's first pane paint and never a written destination.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ProfileTableNeed {
-    /// Resolving an explicitly stored profile id, or validating a submission.
-    Chosen,
-    /// Looking for the implicit default with neither key set.
-    Default,
-}
 
 /// The recordings destination as a resolved DECISION rather than a path (Story
 /// 41.2, FR-131, UX-DR47): the absolute root, which of the two settings keys
@@ -8781,16 +8077,6 @@ struct RecordingDestination {
     /// only. Resolved from the id on every read, never cached beside it, which is
     /// what makes a rename show up with the same root.
     profile_name: Option<String>,
-    /// The chosen profile's removable media, under
-    /// [`RecordingDestinationKind::Profile`] only and only when the folder is on
-    /// any (Story 41.7).
-    ///
-    /// Carried on the DECISION rather than looked up again by whoever needs it,
-    /// so the sentence the card prints and the refusal `recording_start` raises
-    /// come from the same scan of the same volume. Read by
-    /// [`destination_volume_refusal`]; every other caller only wants
-    /// [`Self::root`] and is unaffected.
-    volume: Option<DestinationVolume>,
 }
 
 /// The EFFECTIVE recordings destination (Story 41.2): the chosen sync profile's
@@ -8814,7 +8100,7 @@ struct RecordingDestination {
 /// runs on every visit to the Recording pane.
 fn effective_recording_destination(
     data_dir: &Path,
-    profiles: &dyn Fn(ProfileTableNeed) -> DestinationProfileTable,
+    profiles: &dyn Fn() -> DestinationProfileTable,
 ) -> RecordingDestination {
     let stored_dir = match keeper_core::registry::get_recording_destination_dir(data_dir) {
         Ok(stored) => stored,
@@ -8858,7 +8144,7 @@ fn resolve_recording_destination(
     stored_dir: Option<String>,
     stored_profile_id: Option<String>,
     data_dir: &Path,
-    profiles: &dyn Fn(ProfileTableNeed) -> DestinationProfileTable,
+    profiles: &dyn Fn() -> DestinationProfileTable,
 ) -> RecordingDestination {
     let folder_key_set = stored_dir.is_some();
     let folder = RecordingDestination {
@@ -8866,9 +8152,6 @@ fn resolve_recording_destination(
         kind: RecordingDestinationKind::Folder,
         profile_id: None,
         profile_name: None,
-        // The plain folder is wherever the owner pointed it; keeper knows of no
-        // volume behind it, and claiming one would be inventing a fact.
-        volume: None,
     };
     let Some(id) = stored_profile_id else {
         // An explicitly chosen folder is an answer; only the absence of BOTH keys
@@ -8884,7 +8167,7 @@ fn resolve_recording_destination(
             "both recording destination keys are set; the synced folder wins and the next write clears the other"
         );
     }
-    let rows = match profiles(ProfileTableNeed::Chosen) {
+    let rows = match profiles() {
         Ok(rows) => rows,
         Err(reason) => {
             tracing::warn!(
@@ -8928,7 +8211,6 @@ fn resolve_recording_destination(
         kind: RecordingDestinationKind::Profile,
         profile_id: Some(row.id),
         profile_name: Some(row.name),
-        volume: row.volume,
     }
 }
 
@@ -8947,9 +8229,9 @@ fn resolve_recording_destination(
 /// and the picker is right there. With none, the surface is exactly today's.
 fn default_recording_destination(
     folder: RecordingDestination,
-    profiles: &dyn Fn(ProfileTableNeed) -> DestinationProfileTable,
+    profiles: &dyn Fn() -> DestinationProfileTable,
 ) -> RecordingDestination {
-    let rows = match profiles(ProfileTableNeed::Default) {
+    let rows = match profiles() {
         Ok(rows) => rows,
         Err(reason) => {
             tracing::debug!(
@@ -8961,9 +8243,9 @@ fn default_recording_destination(
     };
     let mut flagged = rows.into_iter().filter_map(|row| {
         let root = row.recordings.filter(|_| row.enabled)?.root;
-        Some((row.id, row.name, root, row.volume))
+        Some((row.id, row.name, root))
     });
-    let Some((id, name, root, volume)) = flagged.next() else {
+    let Some((id, name, root)) = flagged.next() else {
         return folder;
     };
     if flagged.next().is_some() {
@@ -8984,7 +8266,6 @@ fn default_recording_destination(
         kind: RecordingDestinationKind::Profile,
         profile_id: Some(id),
         profile_name: Some(name),
-        volume,
     }
 }
 
@@ -8998,8 +8279,7 @@ fn default_recording_destination(
 /// threaded in for the engine the resolution may need, exactly as Story 40.4's
 /// `sync_retitled_session` takes one.
 pub(crate) fn effective_destination_dir(data_dir: &Path, platform: &Arc<dyn Platform>) -> PathBuf {
-    effective_recording_destination(data_dir, &|need| destination_profile_table(platform, need))
-        .root
+    effective_recording_destination(data_dir, &|| destination_profile_table(platform)).root
 }
 
 /// This machine's sync profiles, reduced to [`DestinationProfileRow`]s.
@@ -9014,35 +8294,11 @@ pub(crate) fn effective_destination_dir(data_dir: &Path, platform: &Arc<dyn Plat
 /// engine that is already open (`start_supervisor` opens one at boot on every
 /// machine where sync works at all).
 #[cfg(desktop)]
-fn destination_profile_table(
-    platform: &Arc<dyn Platform>,
-    need: ProfileTableNeed,
-) -> DestinationProfileTable {
-    // A keeper-files drive with a `recordings` role is a destination too
-    // (119.4), engine or not.
-    let drives: Vec<DestinationProfileRow> = crate::files_drives::held()
+fn destination_profile_table(_platform: &Arc<dyn Platform>) -> DestinationProfileTable {
+    Ok(crate::files_drives::held()
         .iter()
         .filter_map(files_destination_row)
-        .collect();
-    let engine = match need {
-        ProfileTableNeed::Chosen => {
-            crate::sync::engine(Arc::clone(platform)).map_err(|error| error.to_string())
-        }
-        ProfileTableNeed::Default => crate::sync::engine_if_open()
-            .ok_or_else(|| "no sync engine is open on this machine".to_owned()),
-    };
-    let profiles =
-        engine.and_then(|engine| engine.list_profiles().map_err(|error| error.to_string()));
-    match profiles {
-        Ok(profiles) => {
-            let mut rows: Vec<DestinationProfileRow> =
-                profiles.iter().map(destination_profile_row).collect();
-            rows.extend(drives);
-            Ok(rows)
-        }
-        Err(error) if drives.is_empty() => Err(error),
-        Err(_) => Ok(drives),
-    }
+        .collect())
 }
 
 /// A `keeper-files` drive as a recordings destination: its `recordings`
@@ -9067,7 +8323,6 @@ fn files_destination_row(held: &crate::files_drives::HeldDrive) -> Option<Destin
         local_path: held.folder.clone(),
         recordings: Some(RecordingsPlace { root, subfolder }),
         enabled: true,
-        volume: None,
     })
 }
 
@@ -9076,142 +8331,8 @@ fn files_destination_row(held: &crate::files_drives::HeldDrive) -> Option<Destin
 /// with. An empty table is the truth on that platform, not a degrade — which is
 /// why this is `Ok`.
 #[cfg(not(desktop))]
-fn destination_profile_table(
-    platform: &Arc<dyn Platform>,
-    need: ProfileTableNeed,
-) -> DestinationProfileTable {
-    let _ = (platform, need);
+fn destination_profile_table(_platform: &Arc<dyn Platform>) -> DestinationProfileTable {
     Ok(Vec::new())
-}
-
-/// The one place a `SyncProfile` becomes a [`DestinationProfileRow`], so "where
-/// do this profile's recordings live" is asked of `keeper-sync` once
-/// ([`keeper_sync::SyncProfile::recordings_root`]) and never reimplemented — and,
-/// since Story 41.7, so is "and is that place plugged in".
-#[cfg(desktop)]
-fn destination_profile_row(profile: &keeper_sync::SyncProfile) -> DestinationProfileRow {
-    DestinationProfileRow {
-        id: profile.id.clone(),
-        name: profile.name.clone(),
-        local_path: profile.local_path.clone(),
-        // The root and the head it was composed from, taken from the SAME block
-        // in one expression, so the pair cannot describe two different profiles
-        // and cannot be half-written (Story 46.10, DW-196). The join itself stays
-        // `keeper-sync`'s: `recordings_root()` is the one definition of it.
-        recordings: profile
-            .recordings_root()
-            .zip(profile.recordings.as_ref())
-            .map(|(root, recordings)| RecordingsPlace {
-                root,
-                subfolder: recordings.subfolder.trim().to_owned(),
-            }),
-        enabled: profile.enabled,
-        // Only a profile that says it is on removable media is scanned. For every
-        // ordinary folder this is the whole cost of the feature: one boolean.
-        volume: profile.removable.then(|| scan_destination_volume(profile)),
-    }
-}
-
-/// Ask `keeper-sync` whether this removable profile's volume is attached (Story
-/// 41.7, AD-48).
-///
-/// Delegates to `volume::scan`, which is the ONLY attachment test in the
-/// codebase and must stay so. The tempting alternative — `local_path.exists()`,
-/// or a probe of the mountpoint — is wrong in both directions Story 27.3 was
-/// written about: it reads a second stick mounted at the first one's mountpoint
-/// as "attached" (and would record a session into a stranger's disk), and it
-/// reads the same stick re-mounted at a different mountpoint as "gone". The
-/// marker travels with the filesystem; the path does not.
-///
-/// Every outcome is a [`DestinationVolume`] rather than an error, because the
-/// caller is building a table that must not fail: an unreadable marker is a
-/// reason to refuse a START, never a reason for the settings pane to fail to
-/// load — which would leave the owner with no way to change the very destination
-/// that broke it.
-#[cfg(desktop)]
-fn scan_destination_volume(profile: &keeper_sync::SyncProfile) -> DestinationVolume {
-    use keeper_sync::volume::{self, VolumeStatus};
-
-    match volume::scan(&profile.local_path, profile.volume_id.as_deref()) {
-        Ok(VolumeStatus::Present { marker }) => DestinationVolume {
-            // The marker is in front of us, so this is the moment — the only
-            // moment — the volume's own name can be learned. Remember it, so the
-            // refusal after it is unplugged can still say "merope".
-            name: remember_volume_name(&marker.volume_id, &marker.label),
-            status: DestinationVolumeStatus::Attached,
-        },
-        Ok(VolumeStatus::Absent) => DestinationVolume {
-            name: recalled_volume_name(profile.volume_id.as_deref()),
-            status: DestinationVolumeStatus::Absent,
-        },
-        Ok(VolumeStatus::Foreign { found_id }) => DestinationVolume {
-            name: recalled_volume_name(profile.volume_id.as_deref()),
-            status: DestinationVolumeStatus::Unexpected {
-                detail: format!("a different volume ({found_id}) is mounted there"),
-            },
-        },
-        Err(error) => DestinationVolume {
-            name: recalled_volume_name(profile.volume_id.as_deref()),
-            status: DestinationVolumeStatus::Unexpected {
-                detail: error.to_string(),
-            },
-        },
-    }
-}
-
-/// Volume ids to the labels their markers carried, learned as they are scanned
-/// (Story 41.7).
-///
-/// **Why this exists.** A volume's name lives in its marker, at its mount root —
-/// so the moment a drive is unplugged, the name goes with it, and the refusal
-/// that most needs to say "merope is not attached" is exactly the one that can no
-/// longer read it. Nothing else persists a label: `SyncProfile` binds a volume by
-/// ULID (deliberately — a label is cosmetic and never matched on), and slicing a
-/// name out of `local_path` is the guess Story 27.3 exists to forbid.
-///
-/// **What it may and may not hold.** Names only. Never a
-/// [`DestinationVolumeStatus`] — memoizing "absent" is the one thing that could
-/// make a replugged drive keep failing, and this map is deliberately incapable of
-/// it. A label is also stable in a way a status is not: `VolumeMarker::ensure`
-/// fills an empty label once and never renames a volume another profile named.
-///
-/// **Lifetime: this process.** Not persisted, not invalidated, not bounded by
-/// time — it is bounded by the number of removable volumes one machine has ever
-/// had attached during one run of the app, which is a handful of short strings.
-/// A restart with the drive already out simply falls back to the unnamed
-/// phrasing, which is honest; the alternative — persisting labels into the
-/// registry — would be a second, staler place a volume is named.
-#[cfg(desktop)]
-static VOLUME_NAMES: LazyLock<Mutex<HashMap<String, String>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-
-/// Learn `label` for `volume_id` and hand it back, or hand back what was already
-/// learned when this marker carries no label of its own.
-#[cfg(desktop)]
-fn remember_volume_name(volume_id: &str, label: &str) -> Option<String> {
-    let label = label.trim();
-    let mut names = plain_lock(&VOLUME_NAMES);
-    if label.is_empty() {
-        // A marker minted somewhere nameless. Not a reason to forget a name an
-        // earlier scan of the same volume did learn.
-        return names.get(volume_id).cloned();
-    }
-    // A volume that has been relabelled keeps the newest name its marker gave;
-    // the id, never the label, is what identity is bound to.
-    let known = names.entry(volume_id.to_owned()).or_default();
-    if known.as_str() != label {
-        known.clear();
-        known.push_str(label);
-    }
-    Some(known.clone())
-}
-
-/// What this process last saw the volume `volume_id` call itself — `None` for a
-/// profile bound to no volume yet, or a volume this run has never had attached.
-#[cfg(desktop)]
-fn recalled_volume_name(volume_id: Option<&str>) -> Option<String> {
-    let volume_id = volume_id?;
-    plain_lock(&VOLUME_NAMES).get(volume_id).cloned()
 }
 
 /// The enabled profile whose folder CONTAINS `path`, deepest match first (Story
@@ -9422,22 +8543,11 @@ fn recordings_roots(
     destination: &RecordingDestination,
     table: &DestinationProfileTable,
 ) -> Vec<RecordingsRootPlan> {
-    fn present(volume: Option<&DestinationVolume>) -> bool {
-        volume.is_none_or(|volume| volume.status == DestinationVolumeStatus::Attached)
-    }
-    let mut plans = Vec::new();
-    if present(destination.volume.as_ref()) {
-        plans.push(RecordingsRootPlan {
-            root: destination.root.clone(),
-            kind: destination.kind,
-            profile_id: destination.profile_id.clone(),
-        });
-    } else {
-        tracing::info!(
-            profile = destination.profile_id.as_deref().unwrap_or("-"),
-            "archive rebuild: the destination's drive is not attached, so its rows stay as they are"
-        );
-    }
+    let mut plans = vec![RecordingsRootPlan {
+        root: destination.root.clone(),
+        kind: destination.kind,
+        profile_id: destination.profile_id.clone(),
+    }];
     let rows = match table {
         Ok(rows) => rows,
         Err(reason) => {
@@ -9456,13 +8566,6 @@ fn recordings_roots(
             tracing::debug!(
                 profile = %row.id,
                 "archive rebuild: a paused folder's recordings are not indexed; its rows wait for it"
-            );
-            continue;
-        }
-        if !present(row.volume.as_ref()) {
-            tracing::info!(
-                profile = %row.id,
-                "archive rebuild: this folder's drive is not attached, so its rows stay as they are"
             );
             continue;
         }
@@ -9513,7 +8616,7 @@ fn recordings_roots(
 ///
 /// The seam between deciding what to do and doing it: production hands each
 /// step to the archive writer, a test hands it to a `Vec` and asserts one
-/// rebuild per root per trigger, and a forget for a folder that was removed.
+/// rebuild per root per trigger.
 enum RecordingsIndexStep {
     /// Walk one root and reconcile its rows, with its repository's answer for
     /// durability when it has one.
@@ -9521,9 +8624,6 @@ enum RecordingsIndexStep {
         plan: RecordingsRootPlan,
         probe: Option<DurabilityProbe>,
     },
-    /// Forget a removed synced folder's rows: keeper no longer knows that
-    /// folder, so nothing can walk it, and its sessions leave the index.
-    Forget { profile_id: String },
 }
 
 /// Why the index is being refreshed, and what the refresh owes besides the
@@ -9532,52 +8632,33 @@ enum RecordingsIndexStep {
 pub(crate) struct RecordingsIndexTrigger {
     /// The trigger, for the log line, and nothing else is carried about it.
     reason: &'static str,
-    /// Synced folders removed since the last refresh, whose rows go first.
-    forget: Vec<String>,
 }
 
 impl RecordingsIndexTrigger {
     /// A refresh for this reason, owing nothing but the walk.
     pub(crate) fn because(reason: &'static str) -> Self {
-        Self {
-            reason,
-            forget: Vec::new(),
-        }
+        Self { reason }
     }
 
-    /// The same refresh, also forgetting this removed folder's rows.
-    pub(crate) fn forgetting(mut self, profile_id: String) -> Self {
-        self.forget.push(profile_id);
-        self
-    }
-
-    /// Fold a later trigger into this one: one refresh answers both, and it
-    /// owes every forget either owed. The later reason is the one logged,
-    /// because it is the one the refresh is now late for.
+    /// Fold a later trigger into this one: one refresh answers both. The later
+    /// reason is the one logged, because it is the one the refresh is now late
+    /// for.
     fn fold(&mut self, later: Self) {
         self.reason = later.reason;
-        self.forget.extend(later.forget);
     }
 }
 
-/// Emit the steps one refresh takes, in order: every forget the trigger
-/// owes, then one rebuild per planned root — a profile root's with the probe
-/// `probe_for` builds over its repository, the plain folder's with none.
+/// Emit the steps one refresh takes, in order: one rebuild per planned root —
+/// a profile root's with the probe `probe_for` builds over its repository, the
+/// plain folder's with none.
 ///
 /// Pure in the sense that matters: what goes into `sink`, and in what order,
-/// depends on `plans` and `trigger` alone, so a test can hand it a fake sink
-/// and count.
+/// depends on `plans` alone, so a test can hand it a fake sink and count.
 fn recordings_index_steps(
     plans: Vec<RecordingsRootPlan>,
-    trigger: &RecordingsIndexTrigger,
     probe_for: &dyn Fn(&str) -> Option<DurabilityProbe>,
     sink: &dyn Fn(RecordingsIndexStep),
 ) {
-    for profile_id in &trigger.forget {
-        sink(RecordingsIndexStep::Forget {
-            profile_id: profile_id.clone(),
-        });
-    }
     for plan in plans {
         let probe = plan.profile_id.as_deref().and_then(probe_for);
         sink(RecordingsIndexStep::Rebuild { plan, probe });
@@ -9616,8 +8697,8 @@ fn recordings_index_plans(platform: &Arc<dyn Platform>) -> Option<Vec<Recordings
             return None;
         }
     };
-    let table = destination_profile_table(platform, ProfileTableNeed::Chosen);
-    let destination = effective_recording_destination(&data_dir, &|_need| table.clone());
+    let table = destination_profile_table(platform);
+    let destination = effective_recording_destination(&data_dir, &|| table.clone());
     Some(recordings_roots(&destination, &table))
 }
 
@@ -9657,7 +8738,6 @@ fn run_recordings_index_rebuild(handles: &RecordingsIndexHandles, trigger: Recor
         tracing::info!(
             reason = trigger.reason,
             roots = plans.len(),
-            forgetting = trigger.forget.len(),
             "archive rebuild: following every recordings root"
         );
         let skip: HashSet<PathBuf> = plain_lock(&handles.reserved).clone();
@@ -9679,13 +8759,9 @@ fn run_recordings_index_rebuild(handles: &RecordingsIndexHandles, trigger: Recor
                 request.probe = probe;
                 archive.rebuild_recordings(request);
             }
-            RecordingsIndexStep::Forget { profile_id } => {
-                archive.forget_recordings_root("profile".to_owned(), Some(profile_id));
-            }
         };
         recordings_index_steps(
             plans,
-            trigger,
             &|profile_id| durability_probe(&handles.platform, profile_id),
             &sink,
         );
@@ -10009,47 +9085,8 @@ fn spawn_recordings_index_thread(handles: RecordingsIndexHandles, trigger: Recor
 /// `None` when there is no engine to ask — [`recording_sync_port`] has said
 /// why — and the rebuild then writes `local`, which on a machine with no
 /// usable `git` is exactly true.
-#[cfg(desktop)]
-fn durability_probe(platform: &Arc<dyn Platform>, profile_id: &str) -> Option<DurabilityProbe> {
-    let port = recording_sync_port(platform)?;
-    Some(durability_probe_over(port, profile_id))
-}
-
-/// iOS links no `keeper-sync`, so there is no repository to ask and — since
-/// [`destination_profile_table`] answers with an empty table there — no
-/// profile root this is ever asked about.
-#[cfg(not(desktop))]
 fn durability_probe(_platform: &Arc<dyn Platform>, _profile_id: &str) -> Option<DurabilityProbe> {
     None
-}
-
-/// A probe over any [`RecordingSyncPort`] — the engine's in production, a
-/// scripted double in a test — asking it about each session folder by its
-/// absolute path, as the status poll does.
-///
-/// A port that has an engine and still cannot read a folder logs it and
-/// answers `None` for that folder alone: the rebuild treats that as no answer
-/// — `local`, floored where the floor applies, so a transient read failure
-/// never lowers a row.
-///
-/// Reached from the desktop probe above and from tests; a phone build has no
-/// port to hand it, so it is not compiled there.
-#[cfg(any(desktop, test))]
-fn durability_probe_over(port: Arc<dyn RecordingSyncPort>, profile_id: &str) -> DurabilityProbe {
-    let profile_id = profile_id.to_owned();
-    DurabilityProbe(Box::new(move |folder: &Path| {
-        match port.path_durability(&profile_id, folder) {
-            Ok(facts) => Some(durability_state(&facts)),
-            Err(error) => {
-                tracing::warn!(
-                    %error,
-                    profile = %profile_id,
-                    "archive rebuild: the repository could not be read for a session folder, so its row says local"
-                );
-                None
-            }
-        }
-    }))
 }
 
 /// Map a loaded [`SessionManifest`] to the read-only [`RecordingSummaryVm`] the
@@ -10174,40 +9211,12 @@ fn stub_destination(beside: &Path, vault: Option<crate::notes_vault::Vault>) -> 
 /// A profile that is simply not a vault is not a degrade and says nothing.
 #[cfg(desktop)]
 fn session_vault(profile_id: &str) -> Option<crate::notes_vault::Vault> {
-    if let Some(vault) = crate::notes_vault::vault(profile_id) {
-        return Some(vault);
-    }
-    let flagged = crate::sync::engine_if_open()
-        .and_then(|engine| engine.list_profiles().ok())
-        .is_some_and(|profiles| {
-            profiles
-                .iter()
-                .any(|profile| profile.id == profile_id && profile.notes.is_some())
-        });
-    if flagged {
-        tracing::warn!(
-            profile = %profile_id,
-            "recording note: this destination holds a notes vault but no indexed vault resolved \
-             for it, so the stub is written beside the session folder instead"
-        );
-    }
-    None
+    crate::notes_vault::vault(profile_id)
 }
 
-/// The enclosing sync profile's id for a session folder.
-///
-/// The commands have only a folder, where the sink has the session's own
-/// destination profile. The two agree by construction: Story 41.2 refuses a
-/// plain-folder destination that sits inside a synced profile's tree, so a
-/// session folder is inside a profile's tree exactly when that profile was its
-/// destination.
 #[cfg(desktop)]
-fn stub_profile_id(folder: &Path) -> Option<String> {
-    let engine = crate::sync::engine_if_open()?;
-    crate::sync::profile_for_path(&engine, folder)
-        .ok()
-        .flatten()
-        .map(|profile| profile.id)
+fn stub_profile_id(_folder: &Path) -> Option<String> {
+    None
 }
 
 /// The session's immutable identity (Story 40.3), or `None` for a manifest that
@@ -10843,14 +9852,13 @@ pub async fn recording_retitle(
     title: Option<String>,
 ) -> Result<RecordingSummaryVm, IpcError> {
     let data_dir = state.platform.data_dir().map_err(to_ipc_error)?;
-    let platform = Arc::clone(&state.platform);
     let reserved = Arc::clone(&state.reserved_recording_folders);
     // `async` per AD-34-5, and the whole move goes to the blocking pool as one
     // unit: two registry reads, a manifest load, a directory create, a rename and
     // a manifest write, any of which can be on a slow removable volume.
     let source = PathBuf::from(folder);
     let moving = source.clone();
-    let resolving = Arc::clone(&platform);
+    let resolving = Arc::clone(&state.platform);
     let (manifest, destination, root) = off_async_runtime(
         move || -> Result<(SessionManifest, PathBuf, PathBuf), IpcError> {
             let root = effective_destination_dir(&data_dir, &resolving);
@@ -10911,14 +9919,6 @@ pub async fn recording_retitle(
     // updates nothing — the consequence that function documents, and a stale row
     // for a legacy session is a smaller wrong than refusing the rename.
     index_retitled_session(&state, &root, &destination, &manifest);
-    // Detached, never awaited (Story 40.4). The leg below is a whole sync cycle
-    // — commit, pull, LFS drain, push — and awaiting it would make Save sit out
-    // a network timeout against an unreachable remote for a rename that has
-    // ALREADY succeeded on disk and is the answer being returned on the very
-    // next line. The spec's "profile paused or offline ⇒ the rename still
-    // succeeded locally and is returned" row is exactly this.
-    let moved = destination.clone();
-    tauri::async_runtime::spawn(async move { sync_retitled_session(platform, moved).await });
     Ok(manifest_summary(&destination, &manifest))
 }
 
@@ -11052,188 +10052,6 @@ pub async fn recording_meta_update(
     Err(to_ipc_error(CoreError::Unsupported(
         "recording metadata is desktop-only".to_owned(),
     )))
-}
-
-/// How deep below a retitled session folder the prime walk descends.
-///
-/// A session folder holds its segments and its `manifest.json`, and any nesting
-/// is the recorder's own — one or two levels at most. The cap only has to stop a
-/// pathological tree (a user-planted symlink farm is already excluded by the
-/// symlink skip) from turning a rename into an unbounded walk.
-#[cfg(desktop)]
-const RETITLE_PRIME_MAX_DEPTH: usize = 8;
-
-/// How many entries the prime walk visits before it stops.
-///
-/// An hour of rotated segments is in the hundreds, so this is far above any real
-/// session; tripping it is logged, and the only consequence is that the files
-/// past the budget serve an ordinary settle window and the move splits into two
-/// commits — the same outcome as no priming at all.
-#[cfg(desktop)]
-const RETITLE_PRIME_MAX_VISITS: usize = 50_000;
-
-/// Every regular file under a just-moved session folder, absolute.
-///
-/// Iterative over an explicit stack, bounded on depth and on visits, and
-/// symlink-skipping: a symlinked entry can point outside the session (or at its
-/// own ancestor), and declaring a path settled is a claim about bytes this move
-/// actually carried. Total and best-effort — an unreadable directory or entry is
-/// logged at debug and skipped, because a file that is missed is only a file
-/// that settles the slow way.
-#[cfg(desktop)]
-fn moved_session_files(folder: &Path) -> Vec<PathBuf> {
-    let mut files: Vec<PathBuf> = Vec::new();
-    let mut pending: Vec<(PathBuf, usize)> = vec![(folder.to_path_buf(), 0)];
-    let mut visits = 0usize;
-    'walk: while let Some((directory, depth)) = pending.pop() {
-        let entries = match std::fs::read_dir(&directory) {
-            Ok(entries) => entries,
-            Err(error) => {
-                tracing::debug!(%error, "retitle: a moved directory could not be listed for priming");
-                continue;
-            }
-        };
-        for entry in entries {
-            if visits == RETITLE_PRIME_MAX_VISITS {
-                tracing::warn!(
-                    budget = RETITLE_PRIME_MAX_VISITS,
-                    "retitle: stopping the prime walk at its visit budget; the rest of the move may commit separately"
-                );
-                break 'walk;
-            }
-            visits += 1;
-            let Ok(entry) = entry else { continue };
-            let Ok(file_type) = entry.file_type() else {
-                continue;
-            };
-            if file_type.is_symlink() {
-                continue;
-            }
-            if file_type.is_dir() {
-                if depth < RETITLE_PRIME_MAX_DEPTH {
-                    pending.push((entry.path(), depth + 1));
-                }
-                continue;
-            }
-            files.push(entry.path());
-        }
-    }
-    files
-}
-
-/// Hand a retitled session's move to sync as ONE commit (Story 40.4) —
-/// best-effort, and never able to fail the rename that already happened.
-///
-/// **Why sync is poked here at all.** git records no rename metadata; it infers
-/// one at diff time from content, which is all `git log --follow` needs — but
-/// only if the disappearance and the arrival are in the SAME commit. Left to the
-/// watcher they would not be: `collect_stable_changes` admits a deletion at once
-/// (there is no file left to sample) while every moved file arrives at an
-/// absolute path the stability gate has never observed — and an unobserved path
-/// is `Settling` by construction, because one sample is not two. The next tick
-/// would commit the delete alone, the add would land a window later, and
-/// `--follow` stops at the split.
-///
-/// **Why priming, and not merely syncing now.** Triggering a sync is not enough
-/// on its own for exactly that reason: a single pass would still hold every
-/// arrival. So the destination's files are declared already-settled first
-/// ([`keeper_sync::Engine::prime_moved_paths`]) — which is the truth, since a
-/// renamed file has been quiet for as long as it existed under its old name —
-/// and only then is the sync triggered. One pass, both halves, one commit.
-///
-/// **The one gap this does not close.** A supervisor tick that walks the tree
-/// in the window between the rename and the prime still sees a bare deletion,
-/// and commits it alone. Nothing here can prevent that — the engine decides
-/// when to walk (`Engine::scan_due`: a watcher wake, an elapsed settle window,
-/// or the paced backstop), and by the time this code runs the rename has
-/// already happened. The window is the walk plus one `sync.db` transaction —
-/// single-digit milliseconds for a session folder — against a watcher whose
-/// debouncer holds a rename event for `DEFAULT_DEBOUNCE_MS` (500 ms) before a
-/// 1 Hz tick can act on it, so losing the race needs a volume slow enough, or a
-/// session large enough, to spend half a second listing a directory. Closing it
-/// outright would take an engine-side barrier declared BEFORE the rename — a
-/// per-profile hold that makes the walk skip the profile until the move is
-/// announced complete — which is a change to the scan schedule, not to this
-/// leg. Losing costs `--follow` across this one rename and nothing else.
-///
-/// **Why every failure is swallowed.** The rename has already succeeded locally
-/// and has already been returned to the caller. No git, no engine, no profile, a
-/// paused profile, an unreachable remote or a sync error are each logged and
-/// dropped — a folder that was renamed must never be reported as a failure, and
-/// the next scheduled sync still picks the change up (as two commits, which
-/// costs `--follow` and nothing else).
-#[cfg(desktop)]
-async fn sync_retitled_session(platform: Arc<dyn Platform>, folder: PathBuf) {
-    let engine = match crate::sync::engine(platform) {
-        Ok(engine) => engine,
-        Err(error) => {
-            tracing::warn!(
-                %error,
-                "retitle: no sync engine, so a synced move commits on the next sync instead"
-            );
-            return;
-        }
-    };
-    let profile = match crate::sync::profile_for_path(engine.as_ref(), &folder) {
-        Ok(Some(profile)) => profile,
-        Ok(None) => {
-            tracing::debug!(
-                "retitle: the session is not inside a synced folder; nothing to commit"
-            );
-            return;
-        }
-        Err(error) => {
-            tracing::warn!(%error, "retitle: the sync profiles could not be read");
-            return;
-        }
-    };
-    // The walk and the prime are both synchronous disk work (a `read_dir` per
-    // level, an `lstat` per file, one short `sync.db` transaction), so they go
-    // to the blocking pool rather than occupying a runtime worker on a slow
-    // removable volume.
-    let priming = {
-        let engine = Arc::clone(&engine);
-        let profile_id = profile.id.clone();
-        tokio::task::spawn_blocking(move || {
-            let files = moved_session_files(&folder);
-            engine.prime_moved_paths(&profile_id, &files)
-        })
-        .await
-    };
-    match priming {
-        Ok(Ok(primed)) => tracing::debug!(
-            profile = %profile.id,
-            primed,
-            "retitle: the moved files are declared settled, so the move can commit as one change"
-        ),
-        // Both failures cost the single commit and nothing else, so the sync is
-        // still worth running: two commits beat an uncommitted move.
-        Ok(Err(error)) => tracing::warn!(
-            %error,
-            profile = %profile.id,
-            "retitle: the moved files could not be primed; the move may commit as two commits"
-        ),
-        Err(error) => tracing::warn!(
-            %error,
-            profile = %profile.id,
-            "retitle: the prime task failed; the move may commit as two commits"
-        ),
-    }
-    match engine
-        .sync_once(&profile.id, keeper_sync::provenance::SyncSource::Manual)
-        .await
-    {
-        Ok(outcome) => tracing::info!(
-            profile = %profile.id,
-            committed = outcome.committed.is_some(),
-            "retitle: the move was handed to sync as one change"
-        ),
-        Err(error) => tracing::warn!(
-            %error,
-            profile = %profile.id,
-            "retitle: a later sync will commit the move (as two commits)"
-        ),
-    }
 }
 
 /// Mobile stub for [`recording_retitle`] (Story 40.4): recording is a
@@ -11650,53 +10468,7 @@ pub async fn recording_settings_get(
     let data_dir = state.platform.data_dir().map_err(to_ipc_error)?;
     let platform = Arc::clone(&state.platform);
     off_async_runtime(move || {
-        read_recording_settings(&data_dir, &|need| {
-            destination_profile_table(&platform, need)
-        })
-    })
-    .await?
-}
-
-/// Read the folder-card list sizes (folded / unfolded).
-///
-/// `async` for the same reason [`recording_settings_get`] is: the Sync pane
-/// hydrates from this on every visit, and a `keeper.db` read belongs off the main
-/// thread. The registry getters default and clamp, so the VM is always in bounds.
-#[tauri::command]
-pub async fn sync_list_settings_get(
-    state: State<'_, AppState>,
-) -> Result<SyncListSettingsVm, IpcError> {
-    let data_dir = state.platform.data_dir().map_err(to_ipc_error)?;
-    off_async_runtime(move || read_sync_list_settings(&data_dir)).await?
-}
-
-/// The blocking body of [`sync_list_settings_get`], shared with the setter's
-/// re-read so there is one definition of "effective sizes" and the write path can
-/// never return a pair the read path would not.
-fn read_sync_list_settings(data_dir: &Path) -> Result<SyncListSettingsVm, IpcError> {
-    Ok(SyncListSettingsVm {
-        folded: keeper_core::registry::get_sync_list_folded(data_dir).map_err(to_ipc_error)?,
-        unfolded: keeper_core::registry::get_sync_list_unfolded(data_dir).map_err(to_ipc_error)?,
-    })
-}
-
-/// Persist the folder-card list sizes, returning what was actually stored.
-///
-/// Returns the re-read VM rather than the input: both values are clamped, so
-/// echoing the request back would leave the UI displaying a number that is not in
-/// the database.
-#[tauri::command]
-pub async fn sync_list_settings_set(
-    state: State<'_, AppState>,
-    settings: SyncListSettingsVm,
-) -> Result<SyncListSettingsVm, IpcError> {
-    let data_dir = state.platform.data_dir().map_err(to_ipc_error)?;
-    off_async_runtime(move || -> Result<SyncListSettingsVm, IpcError> {
-        keeper_core::registry::set_sync_list_folded(&data_dir, settings.folded)
-            .map_err(to_ipc_error)?;
-        keeper_core::registry::set_sync_list_unfolded(&data_dir, settings.unfolded)
-            .map_err(to_ipc_error)?;
-        read_sync_list_settings(&data_dir)
+        read_recording_settings(&data_dir, &|| destination_profile_table(&platform))
     })
     .await?
 }
@@ -11712,7 +10484,7 @@ pub async fn sync_list_settings_set(
 /// asserted without an engine.
 fn read_recording_settings(
     data_dir: &Path,
-    profiles: &dyn Fn(ProfileTableNeed) -> DestinationProfileTable,
+    profiles: &dyn Fn() -> DestinationProfileTable,
 ) -> Result<RecordingSettingsVm, IpcError> {
     let destination = effective_recording_destination(data_dir, profiles);
     Ok(RecordingSettingsVm {
@@ -11724,7 +10496,6 @@ fn read_recording_settings(
         destination_kind: destination.kind,
         destination_profile_id: destination.profile_id,
         destination_profile_name: destination.profile_name,
-        destination_volume: destination.volume.as_ref().map(destination_volume_vm),
         fps: keeper_core::registry::get_recording_fps(data_dir).map_err(to_ipc_error)?,
         codec: keeper_core::registry::get_recording_codec(data_dir).map_err(to_ipc_error)?,
         scale_percent: keeper_core::registry::get_recording_scale_percent(data_dir)
@@ -11842,31 +10613,6 @@ enum DestinationRefusal {
         /// Whether that folder can be chosen as the destination instead.
         offers_recordings: bool,
     },
-    /// The chosen synced folder lives on removable media that is not attached
-    /// (Story 41.7, AD-48). Raised at START, never at the settings write: the
-    /// choice is perfectly good, the drive is simply in a drawer, and refusing to
-    /// let someone choose their pendrive because it is unplugged right now would
-    /// be a worse surface than the one this story is fixing.
-    VolumeAbsent {
-        /// The volume's own name — the actionable half of the sentence, and the
-        /// whole reason `merope is not attached` beats an `EPERM` on a path.
-        /// `None` when this run has never seen the drive and so cannot name it;
-        /// the sentence then describes it instead of guessing at a name.
-        volume: Option<String>,
-        /// The synced folder that lives on it.
-        profile: String,
-    },
-    /// Something is mounted where the chosen synced folder's volume lives, but it
-    /// is not that volume (Story 41.7): a second stick at the same mountpoint, or
-    /// a marker that would not read. `detail` is `keeper-sync`'s own account.
-    VolumeUnexpected {
-        /// The volume the profile expects, when this run has seen it before.
-        volume: Option<String>,
-        /// The synced folder that lives on it.
-        profile: String,
-        /// What was found instead.
-        detail: String,
-    },
 }
 
 impl DestinationRefusal {
@@ -11903,32 +10649,6 @@ impl DestinationRefusal {
             } => format!(
                 "that folder is inside the synced folder \"{profile}\", so recordings there would be committed by it without anything saying so — choose a folder outside it, or let \"{profile}\" say it holds recordings"
             ),
-            Self::VolumeAbsent {
-                volume: Some(volume),
-                profile,
-            } => format!(
-                "\"{volume}\" is not attached, so the synced folder \"{profile}\" is not on this machine right now — plug the drive in, or pick another destination. Nothing was recorded."
-            ),
-            Self::VolumeAbsent {
-                volume: None,
-                profile,
-            } => format!(
-                "the removable drive holding the synced folder \"{profile}\" is not attached — plug it in, or pick another destination. Nothing was recorded."
-            ),
-            Self::VolumeUnexpected {
-                volume: Some(volume),
-                profile,
-                detail,
-            } => format!(
-                "the synced folder \"{profile}\" expects the volume \"{volume}\", but {detail} — check which drive is plugged in, or pick another destination. Nothing was recorded."
-            ),
-            Self::VolumeUnexpected {
-                volume: None,
-                profile,
-                detail,
-            } => format!(
-                "the synced folder \"{profile}\" is not on the removable volume it expects: {detail} — check which drive is plugged in, or pick another destination. Nothing was recorded."
-            ),
         }
     }
 
@@ -11953,65 +10673,6 @@ impl DestinationRefusal {
             account_id: None,
             retriable: self.retriable(),
         }
-    }
-}
-
-/// A scanned volume as the settings VM carries it (Story 41.7).
-///
-/// The `Unexpected` detail stays shell-side: the card says "a different volume is
-/// mounted where yours lives" and the REFUSAL carries `keeper-sync`'s specific
-/// account, because a resting settings pane is not the place for a marker's parse
-/// error but a refused Start absolutely is.
-fn destination_volume_vm(volume: &DestinationVolume) -> RecordingVolumeVm {
-    RecordingVolumeVm {
-        name: volume.name.clone(),
-        state: match volume.status {
-            DestinationVolumeStatus::Attached => RecordingVolumeState::Attached,
-            DestinationVolumeStatus::Absent => RecordingVolumeState::Absent,
-            DestinationVolumeStatus::Unexpected { .. } => RecordingVolumeState::Unexpected,
-        },
-    }
-}
-
-/// Whether a resolved destination's volume forbids starting a recording (Story
-/// 41.7) — `None` when it does not.
-///
-/// The counterpart to [`resolve_recording_destination`]'s deliberate silence: the
-/// resolution stays total and keeps naming the folder the owner chose, and THIS
-/// is where "that folder is not here right now" stops a Start. Called before
-/// anything is created — before the pre-record recovery pass, which writes
-/// manifests, and long before `create_dir_all` — so a refused Start leaves the
-/// filesystem exactly as it found it.
-///
-/// A plain folder has no volume and can never be refused here, which keeps
-/// Story 19.5's destination gate the only judge of an ordinary folder.
-fn destination_volume_refusal(destination: &RecordingDestination) -> Option<IpcError> {
-    let volume = destination.volume.as_ref()?;
-    // A resolved profile destination always carries its name; the fallback keeps
-    // the sentence from being built around an empty pair of quotes if it ever
-    // does not.
-    let profile = destination
-        .profile_name
-        .clone()
-        .or_else(|| volume.name.clone())
-        .unwrap_or_else(|| "this synced folder".to_owned());
-    match &volume.status {
-        DestinationVolumeStatus::Attached => None,
-        DestinationVolumeStatus::Absent => Some(
-            DestinationRefusal::VolumeAbsent {
-                volume: volume.name.clone(),
-                profile,
-            }
-            .into_error(),
-        ),
-        DestinationVolumeStatus::Unexpected { detail } => Some(
-            DestinationRefusal::VolumeUnexpected {
-                volume: volume.name.clone(),
-                profile,
-                detail: detail.clone(),
-            }
-            .into_error(),
-        ),
     }
 }
 
@@ -12042,7 +10703,7 @@ enum DestinationChoice {
 /// one of the two carries the consequence, so it is normalised to the profile.
 fn destination_choice(
     settings: &RecordingSettingsVm,
-    profiles: &dyn Fn(ProfileTableNeed) -> DestinationProfileTable,
+    profiles: &dyn Fn() -> DestinationProfileTable,
 ) -> Result<DestinationChoice, IpcError> {
     match settings.destination_kind {
         RecordingDestinationKind::Profile => {
@@ -12055,7 +10716,7 @@ fn destination_choice(
             // Unverifiable is refused here, unlike on the read side: storing a
             // choice keeper cannot resolve would hand the user a destination that
             // silently is not the one they picked.
-            let rows = profiles(ProfileTableNeed::Chosen).map_err(|reason| {
+            let rows = profiles().map_err(|reason| {
                 tracing::warn!(
                     %reason,
                     "recording settings: a synced destination cannot be verified, so it is refused"
@@ -12086,7 +10747,7 @@ fn destination_choice(
             // with and must still be able to choose where it records (NFR-34), so
             // here the missing table skips the check out loud rather than
             // becoming a refusal.
-            let rows = match profiles(ProfileTableNeed::Chosen) {
+            let rows = match profiles() {
                 Ok(rows) => rows,
                 Err(reason) => {
                     tracing::warn!(
@@ -12134,13 +10795,7 @@ pub async fn recording_destination_profiles(
     let platform = Arc::clone(&state.platform);
     // `async` per AD-34-5: this opens `sync.db` and, on a machine whose `git` has
     // never been resolved, probes for one — neither belongs on the main thread.
-    off_async_runtime(move || {
-        destination_profile_vms(&destination_profile_table(
-            &platform,
-            ProfileTableNeed::Chosen,
-        ))
-    })
-    .await
+    off_async_runtime(move || destination_profile_vms(&destination_profile_table(&platform))).await
 }
 
 /// The picker rows for a profile table, dropping the ones that are not a
@@ -12223,8 +10878,8 @@ pub async fn recording_settings_set(
         live_snapshot(&state.recording_run).is_some_and(|(snapshot, ..)| snapshot.state.is_live());
     let platform = Arc::clone(&state.platform);
     let saved = off_async_runtime(move || {
-        write_recording_settings(&data_dir, &settings, session_live, &|need| {
-            destination_profile_table(&platform, need)
+        write_recording_settings(&data_dir, &settings, session_live, &|| {
+            destination_profile_table(&platform)
         })
     })
     .await??;
@@ -12249,7 +10904,7 @@ fn write_recording_settings(
     data_dir: &Path,
     settings: &RecordingSettingsVm,
     session_live: bool,
-    profiles: &dyn Fn(ProfileTableNeed) -> DestinationProfileTable,
+    profiles: &dyn Fn() -> DestinationProfileTable,
 ) -> Result<RecordingSettingsVm, IpcError> {
     // Reject BEFORE any write: a rejected request must leave the settings table
     // byte-for-byte as it was, not half-applied with only the echo row refused.
@@ -13381,46 +12036,6 @@ pub async fn session_restore(state: State<'_, AppState>) -> Result<Vec<AccountVm
     auth::find_restorable_accounts(state.platform.as_ref()).map_err(to_ipc_error)
 }
 
-/// Every folder-sync profile's remote URL, handed to the pure `compute_egress` as
-/// plain data (Story 23.7).
-///
-/// Data rather than a type, because AD-40 keeps `keeper-core` free of `keeper-sync`:
-/// the crate that computes the disclosure cannot see a `SyncProfile`, so the shell
-/// — the one place that links both — projects the profile set down to the only
-/// field the disclosure needs. Read live on every call, never cached, which is what
-/// makes adding or removing a profile change the disclosed set immediately.
-///
-/// **A missing engine is not an error here.** The engine cannot exist without a
-/// usable `git` (AD-41), and without the engine no push, fetch or clone can happen
-/// in this process — so "no engine" and "no folder-sync egress" are the same fact,
-/// and an empty list is the honest answer rather than a swallowed failure. Failing
-/// the whole egress list on a machine that simply has no `git` would hide the
-/// account destinations too, which is strictly less honest.
-///
-/// **A failed profile read *is* an error.** Here the engine exists — sync is live —
-/// and we cannot say what it reaches. Returning a short list would present a partial
-/// disclosure as a complete one, the single thing this surface must never do, so the
-/// error propagates and Settings → About says it could not load the list.
-/// On every target since Epic 66 (AD-204): a phone contacts the sync remote
-/// host too, and the disclosure moves with the truth.
-fn sync_remote_urls(state: &AppState) -> Result<Vec<String>, IpcError> {
-    let engine = match crate::sync::engine(Arc::clone(&state.platform)) {
-        Ok(engine) => engine,
-        Err(error) => {
-            tracing::debug!(
-                %error,
-                "egress: no folder-sync engine on this machine, so no sync remote is disclosed"
-            );
-            return Ok(Vec::new());
-        }
-    };
-    let profiles = match engine.list_profiles() {
-        Ok(profiles) => profiles,
-        Err(error) => return Err(crate::sync_ipc::sync_ipc_error(&error)),
-    };
-    Ok(profiles.into_iter().map(|p| p.remote_url).collect())
-}
-
 /// Report the live set of network destinations keeper contacts (Story 11.2,
 /// NFR-11, UX-DR17; Story 23.7; Story 61.1, FR-371). Reads the accounts registry
 /// from the same path
@@ -13463,7 +12078,6 @@ pub async fn egress_list(
             (row.homeserver_url, provider)
         })
         .collect();
-    let sync_remotes = sync_remote_urls(&state)?;
     // Read from the same table Settings > Model providers writes, so a provider
     // added there is disclosed here on the next open with no cache in between. A row
     // whose `kind` this build cannot read contributes nothing: `provider_base_urls`
@@ -13478,7 +12092,6 @@ pub async fn egress_list(
         .extend(keeper_core::registry::get_agents_server_url(&data_dir).map_err(to_ipc_error)?);
     let mut destinations = compute_egress(
         &accounts,
-        &sync_remotes,
         &provider_base_urls,
         &agents_servers,
         &crate::hq_ipc::stores(),
@@ -13498,14 +12111,6 @@ pub async fn egress_list(
     destinations.extend(keeper_core::egress::org_account_egress(
         descriptor.as_ref(),
         source.as_ref(),
-    ));
-    // Repository sources (Epic 86, AD-53): a forge's hosts while this device
-    // holds a connection to it, and the broker's while one is configured —
-    // core decides which are in use.
-    destinations.extend(keeper_core::egress::forge_egress(
-        state.platform.as_ref(),
-        descriptor.as_ref(),
-        keeper_core::forges::BUILTIN_GITHUB_CLIENT_ID,
     ));
     // The push gateway the person named (98.1 #8, R330): only the iPhone
     // registers a pusher to it, and only while the setting holds an address
@@ -13702,42 +12307,20 @@ mod tests {
         assert!(!build_commit().is_empty());
     }
 
-    /// Epic 66, Story 66.4 (AD-200, AD-201): the phone's git report — `Ok`
-    /// with `engine: gix` — turns notes on; a desktop whose git the engine
-    /// refuses has none. 98.2 #6: the phone's board is there exactly when a
-    /// sessions zone is.
     #[test]
-    fn the_phone_shaped_report_opens_notes() {
-        let phone = SyncGitVm {
-            state: SyncGitState::Ok,
-            engine: SyncGitEngine::Gix,
-            summary: None,
-            problem: None,
-            configured_path: None,
-        };
-        assert!(notes_capability_of(&phone));
+    fn sessions_capability_requires_desktop_or_zone() {
         assert!(
-            sessions_capability_of(&phone, false, true),
+            sessions_capability_of(false, true),
             "a phone with a sessions zone has the board"
         );
         assert!(
-            !sessions_capability_of(&phone, false, false),
+            !sessions_capability_of(false, false),
             "a phone with none has no board"
         );
         assert!(
-            sessions_capability_of(&phone, true, false),
+            sessions_capability_of(true, false),
             "the Mac's board needs no zone to be offered"
         );
-
-        let refused = SyncGitVm {
-            state: SyncGitState::Missing,
-            engine: SyncGitEngine::Git,
-            summary: None,
-            problem: Some("no git".to_owned()),
-            configured_path: None,
-        };
-        assert!(!notes_capability_of(&refused));
-        assert!(!sessions_capability_of(&refused, false, true));
     }
 
     #[test]
@@ -14644,7 +13227,7 @@ mod tests {
     /// real engine — which would open this machine's own `sync.db` as a side
     /// effect of asserting a frame rate — and so the "no synced folders at all"
     /// state, which is most machines, is the default every test runs under.
-    fn no_profiles(_need: ProfileTableNeed) -> DestinationProfileTable {
+    fn no_profiles() -> DestinationProfileTable {
         Ok(Vec::new())
     }
 
@@ -15034,24 +13617,6 @@ mod tests {
                 subfolder: "recordings".to_owned(),
             }),
             enabled: true,
-            volume: None,
-        }
-    }
-
-    /// Story 41.7: the same row, on a removable volume in the given state.
-    fn removable_row(
-        id: &str,
-        name: &str,
-        local: &str,
-        volume: Option<&str>,
-        status: DestinationVolumeStatus,
-    ) -> DestinationProfileRow {
-        DestinationProfileRow {
-            volume: Some(DestinationVolume {
-                name: volume.map(str::to_owned),
-                status,
-            }),
-            ..flagged_row(id, name, local)
         }
     }
 
@@ -15082,7 +13647,6 @@ mod tests {
             kind: RecordingDestinationKind::Profile,
             profile_id: Some(row.id.clone()),
             profile_name: Some(row.name.clone()),
-            volume: row.volume.clone(),
         }
     }
 
@@ -15117,7 +13681,6 @@ mod tests {
             kind: RecordingDestinationKind::Folder,
             profile_id: None,
             profile_name: None,
-            volume: None,
         };
         assert_eq!(
             recordings_roots(&folder, &table),
@@ -15129,59 +13692,26 @@ mod tests {
         );
     }
 
-    /// A paused profile's root is not indexed, and neither is a removable
-    /// profile's whose drive is out or whose mountpoint holds a stranger's
-    /// disk — those rows stay exactly as they are.
+    /// A paused profile's root is not indexed — those rows stay as they are.
     #[test]
-    fn recordings_roots_leave_out_a_paused_folder_and_a_drive_that_is_not_here() {
+    fn recordings_roots_leave_out_a_paused_folder() {
         let mut paused = flagged_row("old", "old stick", "/Volumes/old");
         paused.enabled = false;
-        let out = removable_row(
-            "merope",
-            "merope",
-            "/Volumes/merope",
-            Some("merope"),
-            DestinationVolumeStatus::Absent,
-        );
-        let foreign = removable_row(
-            "stick",
-            "stick",
-            "/Volumes/stick",
-            Some("stick"),
-            DestinationVolumeStatus::Unexpected {
-                detail: "a different volume (01OTHER) is mounted there".to_owned(),
-            },
-        );
-        let here = removable_row(
-            "ssd",
-            "ssd",
-            "/Volumes/ssd",
-            Some("ssd"),
-            DestinationVolumeStatus::Attached,
-        );
+        let here = flagged_row("ssd", "ssd", "/Volumes/ssd");
         let folder = RecordingDestination {
             root: PathBuf::from("/Users/x/Movies/keeper"),
             kind: RecordingDestinationKind::Folder,
             profile_id: None,
             profile_name: None,
-            volume: None,
         };
-        let table = Ok(vec![paused, out.clone(), foreign, here]);
+        let table = Ok(vec![paused, here]);
         assert_eq!(
             recordings_roots(&folder, &table),
             vec![
                 folder_plan("/Users/x/Movies/keeper"),
                 profile_plan("ssd", "/Volumes/ssd/recordings"),
             ],
-            "only the plain folder and the drive that is attached"
-        );
-
-        // The destination itself on a drive that is out: nothing is indexed at
-        // all for it, not even as the destination.
-        assert_eq!(
-            recordings_roots(&destination_of(&out), &table),
-            vec![profile_plan("ssd", "/Volumes/ssd/recordings")],
-            "an unplugged destination is left alone like any other unplugged root"
+            "only the plain folder and the enabled drive"
         );
     }
 
@@ -15194,7 +13724,6 @@ mod tests {
             kind: RecordingDestinationKind::Folder,
             profile_id: None,
             profile_name: None,
-            volume: None,
         };
         let table: DestinationProfileTable = Err("no usable git".to_owned());
         assert_eq!(
@@ -15241,7 +13770,6 @@ mod tests {
             kind: RecordingDestinationKind::Folder,
             profile_id: None,
             profile_name: None,
-            volume: None,
         };
         let under = flagged_row("under", "under", "/Users/x/Movies/keeper");
         let table = Ok(vec![
@@ -15268,7 +13796,6 @@ mod tests {
             kind: RecordingDestinationKind::Folder,
             profile_id: None,
             profile_name: None,
-            volume: None,
         };
         let table = Ok(vec![tgdrive]);
         assert_eq!(
@@ -15281,7 +13808,6 @@ mod tests {
     fn recording_sink(lines: &Mutex<Vec<String>>) -> impl Fn(RecordingsIndexStep) + '_ {
         move |step| {
             let line = match step {
-                RecordingsIndexStep::Forget { profile_id } => format!("forget {profile_id}"),
                 RecordingsIndexStep::Rebuild { plan, probe } => format!(
                     "rebuild {} {} {}",
                     plan.root_kind(),
@@ -15315,13 +13841,10 @@ mod tests {
             profile_plan("neuradrive", "/Volumes/neura/70-comms/meetings"),
         ];
         let lines = Mutex::new(Vec::new());
-        let trigger = RecordingsIndexTrigger::because("a synced folder was removed")
-            .forgetting("gone".to_owned());
-        recordings_index_steps(plans, &trigger, &a_probe, &recording_sink(&lines));
+        recordings_index_steps(plans, &a_probe, &recording_sink(&lines));
         assert_eq!(
             lines.into_inner().expect("sink lines"),
             vec![
-                "forget gone".to_owned(),
                 "rebuild folder /Users/x/Movies/keeper unprobed".to_owned(),
                 "rebuild profile /Volumes/tg/recordings probed".to_owned(),
                 "rebuild profile /Volumes/neura/70-comms/meetings probed".to_owned(),
@@ -15347,42 +13870,29 @@ mod tests {
                 runs.push(trigger.clone());
                 if runs.len() == 1 {
                     // Three saves land while the first refresh is walking.
-                    for id in ["a", "b", "c"] {
-                        let folded = gate.claim(
-                            RecordingsIndexTrigger::because("a synced folder was removed")
-                                .forgetting(id.to_owned()),
-                        );
+                    for _ in 0..3 {
+                        let folded = gate.claim(RecordingsIndexTrigger::because(
+                            "a synced folder was removed",
+                        ));
                         assert!(
                             folded.is_none(),
                             "a trigger during a run is folded, not run"
                         );
                     }
                 }
-                recordings_index_steps(
-                    plans.clone(),
-                    trigger,
-                    &|_profile_id| None,
-                    &recording_sink(&lines),
-                );
+                recordings_index_steps(plans.clone(), &|_profile_id| None, &recording_sink(&lines));
             },
         );
         assert_eq!(runs.len(), 2, "one refresh now and one after, never four");
-        assert_eq!(runs[0].forget, Vec::<String>::new());
         assert_eq!(
             runs[1],
             RecordingsIndexTrigger {
                 reason: "a synced folder was removed",
-                forget: vec!["a".to_owned(), "b".to_owned(), "c".to_owned()],
             },
-            "the rerun owes every forget the burst carried"
+            "the rerun carries the folded trigger reason"
         );
         let lines = lines.into_inner().expect("sink lines");
-        assert_eq!(
-            lines.len(),
-            2 + 3 + 2,
-            "two rebuilds, then three forgets and two rebuilds"
-        );
-        assert_eq!(lines[2], "forget a");
+        assert_eq!(lines.len(), 2 + 2, "two rebuilds, then two rebuilds");
         // And the gate is open again afterwards.
         assert!(
             gate.claim(RecordingsIndexTrigger::because("later"))
@@ -15399,15 +13909,13 @@ mod tests {
         let gate = RecordingsIndexGate::new();
         assert_eq!(gate.take_deferred(), None, "nothing waits at first");
         gate.defer(RecordingsIndexTrigger::because("a synced folder was saved"));
-        gate.defer(
-            RecordingsIndexTrigger::because("a synced folder was removed")
-                .forgetting("gone".to_owned()),
-        );
+        gate.defer(RecordingsIndexTrigger::because(
+            "a synced folder was removed",
+        ));
         assert_eq!(
             gate.take_deferred(),
             Some(RecordingsIndexTrigger {
                 reason: "a synced folder was removed",
-                forget: vec!["gone".to_owned()],
             })
         );
         assert_eq!(gate.take_deferred(), None, "handed back once");
@@ -15434,45 +13942,6 @@ mod tests {
         );
     }
 
-    /// The probe a profile root's rebuild carries asks the port about each
-    /// session folder by its absolute path and folds the answer exactly as
-    /// the banner does — `verified` over `pushed` over `committed` over
-    /// `local` — and a port that cannot read a folder is no answer at all.
-    #[test]
-    fn the_rebuild_probe_asks_the_port_about_the_folder_and_folds_its_facts() {
-        let facts = |committed: bool, pushed: bool, verified: bool| SegmentDurability {
-            committed,
-            pushed,
-            verified,
-            problem: None,
-        };
-        let port = Arc::new(CountingSyncPort::scripted(vec![
-            Ok(facts(true, true, true)),
-            Ok(facts(true, true, false)),
-            Ok(facts(true, false, false)),
-            Ok(facts(false, false, false)),
-            Err("the repository would not open".to_owned()),
-        ]));
-        let probe =
-            durability_probe_over(Arc::clone(&port) as Arc<dyn RecordingSyncPort>, "tgdrive");
-        let folder = Path::new("/Volumes/tg/recordings/2026/2026-09-08 10.01 gsd");
-        assert_eq!(probe.ask(folder), Some(RecordingDurabilityState::Verified));
-        assert_eq!(probe.ask(folder), Some(RecordingDurabilityState::Pushed));
-        assert_eq!(probe.ask(folder), Some(RecordingDurabilityState::Committed));
-        assert_eq!(probe.ask(folder), Some(RecordingDurabilityState::Local));
-        assert_eq!(
-            probe.ask(folder),
-            None,
-            "a folder the port cannot read has no answer"
-        );
-        assert_eq!(port.durability_asks(), 5);
-        assert_eq!(
-            port.count(&SyncCall::Durability(folder.to_path_buf())),
-            5,
-            "every ask named the session folder's absolute path"
-        );
-    }
-
     /// The `tgdrive` fixture the matrix names, as a one-row table.
     fn tgdrive_table() -> DestinationProfileTable {
         Ok(vec![flagged_row("tgd", "tgdrive", "/Volumes/tg")])
@@ -15481,7 +13950,7 @@ mod tests {
     /// The effective settings, read against a hand-built profile table so every
     /// degrade row is asserted on a machine with no `git` at all.
     fn read_with(dir: &Path, table: DestinationProfileTable) -> RecordingSettingsVm {
-        read_recording_settings(dir, &|_| table.clone())
+        read_recording_settings(dir, &|| table.clone())
             .expect("the destination read must never fail, whatever the profile answer is")
     }
 
@@ -15632,7 +14101,7 @@ mod tests {
 
         // And the next write settles it: one key in force, the other cleared.
         let request = folder_request(&dir, "/Users/x/Recordings");
-        write_recording_settings(&dir, &request, false, &|_| tgdrive_table())
+        write_recording_settings(&dir, &request, false, &|| tgdrive_table())
             .expect("a folder outside every synced tree is accepted");
         assert_eq!(
             keeper_core::registry::get_recording_destination_profile(&dir).expect("profile key"),
@@ -15706,7 +14175,7 @@ mod tests {
         ];
         for (label, id, table, expected, retriable) in cases {
             let request = profile_request(&dir, id);
-            let error = write_recording_settings(&dir, &request, false, &|_| table.clone())
+            let error = write_recording_settings(&dir, &request, false, &|| table.clone())
                 .expect_err(label);
             assert_eq!(
                 error.code,
@@ -15742,7 +14211,7 @@ mod tests {
         let before = read_with(&dir, tgdrive_table());
 
         let request = folder_request(&dir, "/Volumes/tg/inbox");
-        let error = write_recording_settings(&dir, &request, false, &|_| tgdrive_table())
+        let error = write_recording_settings(&dir, &request, false, &|| tgdrive_table())
             .expect_err("a folder inside a synced tree is the ambiguous case");
         assert_eq!(error.code, IpcErrorCode::RecordingDestinationRefused);
         assert!(
@@ -15773,7 +14242,7 @@ mod tests {
         unflagged.recordings = None;
         let table = Ok(vec![unflagged]);
         let inside = folder_request(&dir, "/Users/x/work/screencasts");
-        let error = write_recording_settings(&dir, &inside, false, &|_| table.clone())
+        let error = write_recording_settings(&dir, &inside, false, &|| table.clone())
             .expect_err("an un-flagged synced folder still commits by accident");
         assert!(
             error.message.contains("work notes"),
@@ -15797,7 +14266,7 @@ mod tests {
         let dir = settings_temp_dir();
         let request = folder_request(&dir, "/Volumes/tg/recordings");
 
-        let effective = write_recording_settings(&dir, &request, false, &|_| tgdrive_table())
+        let effective = write_recording_settings(&dir, &request, false, &|| tgdrive_table())
             .expect("the same place, said the other way, is not a refusal");
         assert_eq!(
             effective.destination_kind,
@@ -15821,7 +14290,7 @@ mod tests {
         );
         // A trailing separator is the same folder: `Path` compares components.
         let with_slash = folder_request(&dir, "/Volumes/tg/recordings/");
-        let again = write_recording_settings(&dir, &with_slash, false, &|_| tgdrive_table())
+        let again = write_recording_settings(&dir, &with_slash, false, &|| tgdrive_table())
             .expect("a trailing separator names the same place");
         assert_eq!(again.destination_kind, RecordingDestinationKind::Profile);
         let _ = std::fs::remove_dir_all(&dir);
@@ -15835,7 +14304,7 @@ mod tests {
         let dir = settings_temp_dir();
 
         let outside = folder_request(&dir, "/Users/x/Recordings");
-        let stored = write_recording_settings(&dir, &outside, false, &|_| tgdrive_table())
+        let stored = write_recording_settings(&dir, &outside, false, &|| tgdrive_table())
             .expect("a folder outside every synced tree is accepted");
         assert_eq!(stored.destination_kind, RecordingDestinationKind::Folder);
         assert_eq!(stored.destination_dir, "/Users/x/Recordings");
@@ -15845,7 +14314,7 @@ mod tests {
         );
 
         let synced = profile_request(&dir, Some("tgd"));
-        let chosen = write_recording_settings(&dir, &synced, false, &|_| tgdrive_table())
+        let chosen = write_recording_settings(&dir, &synced, false, &|| tgdrive_table())
             .expect("a flagged, enabled profile is accepted");
         assert_eq!(chosen.destination_kind, RecordingDestinationKind::Profile);
         assert_eq!(
@@ -15863,7 +14332,7 @@ mod tests {
         // answers are asserted here: with one flagged synced folder it resolves to
         // that folder (nothing written), and with none it is `~/Movies/keeper`.
         let blank = folder_request(&dir, "   ");
-        let cleared = write_recording_settings(&dir, &blank, false, &|_| tgdrive_table())
+        let cleared = write_recording_settings(&dir, &blank, false, &|| tgdrive_table())
             .expect("a blank folder is not a refusal");
         assert_eq!(
             keeper_core::registry::get_recording_destination_dir(&dir).expect("folder key"),
@@ -15894,7 +14363,7 @@ mod tests {
     fn settings_set_accepts_a_plain_folder_with_no_engine_to_check_against() {
         let dir = settings_temp_dir();
         let request = folder_request(&dir, "/Users/x/Recordings");
-        let stored = write_recording_settings(&dir, &request, false, &|_| {
+        let stored = write_recording_settings(&dir, &request, false, &|| {
             Err("git is not available on this machine".to_owned())
         })
         .expect("capture never degrades because sync is unavailable");
@@ -15968,433 +14437,6 @@ mod tests {
         let no_engine = read_with(&dir, Err("no sync engine is open".to_owned()));
         assert_eq!(no_engine.destination_kind, RecordingDestinationKind::Folder);
         assert_eq!(no_engine.destination_dir, plain_answer(&dir));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// The default asks for the profile table with a different NEED than a chosen
-    /// id does, because the two are allowed to cost different things: a chosen
-    /// destination may build the engine, the implicit default may not.
-    #[test]
-    fn the_default_never_asks_for_an_engine_it_may_build() {
-        let dir = settings_temp_dir();
-        let asked = Mutex::new(Vec::new());
-        let table = |need: ProfileTableNeed| -> DestinationProfileTable {
-            asked.lock().expect("lock").push(need);
-            tgdrive_table()
-        };
-
-        // Neither key set ⇒ the DEFAULT need.
-        let _ = read_recording_settings(&dir, &table).expect("read");
-        assert_eq!(
-            *asked.lock().expect("lock"),
-            vec![ProfileTableNeed::Default]
-        );
-
-        // An explicit choice ⇒ the CHOSEN need, which may pay for a `git` probe.
-        asked.lock().expect("lock").clear();
-        keeper_core::registry::set_recording_destination_profile(&dir, "tgd").expect("choose");
-        let _ = read_recording_settings(&dir, &table).expect("read");
-        assert_eq!(*asked.lock().expect("lock"), vec![ProfileTableNeed::Chosen]);
-
-        // An explicit folder answers without asking at all.
-        asked.lock().expect("lock").clear();
-        keeper_core::registry::set_recording_destination_profile(&dir, "").expect("clear");
-        keeper_core::registry::set_recording_destination_dir(&dir, "/Users/x/Recordings")
-            .expect("choose a folder");
-        let _ = read_recording_settings(&dir, &table).expect("read");
-        assert!(
-            asked.lock().expect("lock").is_empty(),
-            "a stored folder is an answer; nothing needs the synced folders to say so"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    // --- Story 41.7: a destination that is sometimes not plugged in --------
-
-    /// The resolved DECISION for a hand-built table, which is what the start
-    /// pre-flight judges — `read_with`'s sibling for the half of this story that
-    /// never reaches the VM.
-    fn resolve_with(dir: &Path, table: DestinationProfileTable) -> RecordingDestination {
-        effective_recording_destination(dir, &|_| table.clone())
-    }
-
-    /// A throwaway mount root carrying a real volume marker labelled `label`,
-    /// plus the profile that lives on it — the fixture for every assertion that
-    /// has to go through `volume::scan` rather than a hand-built row.
-    fn mounted_volume(label: &str) -> (PathBuf, keeper_sync::SyncProfile) {
-        let root = std::env::temp_dir().join(format!(
-            "keeper-ipc-volume-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(root.join("tgdrive")).expect("create the fake mount root");
-        let marker = keeper_sync::volume::VolumeMarker::new(label, 0);
-        keeper_sync::volume::VolumeMarker::write(&root, &marker).expect("mint the marker");
-
-        let mut profile = keeper_sync::SyncProfile::new(
-            "tgd",
-            "tgdrive",
-            root.join("tgdrive"),
-            "https://example/r.git",
-        );
-        profile.recordings = Some(keeper_sync::profile::RecordingsConfig::default());
-        profile.removable = true;
-        profile.volume_id = Some(marker.volume_id.clone());
-        (root, profile)
-    }
-
-    /// Matrix row "removable destination, attached": it records normally, the
-    /// pre-flight has nothing to say, and the card is handed the volume's own name
-    /// so it can state that this folder is on a drive before Record is pressed.
-    #[test]
-    fn an_attached_removable_destination_records_and_says_it_is_removable() {
-        let dir = settings_temp_dir();
-        keeper_core::registry::set_recording_destination_profile(&dir, "tgd")
-            .expect("choose the synced folder");
-        let table = Ok(vec![removable_row(
-            "tgd",
-            "tgdrive",
-            "/Volumes/merope/tgdrive",
-            Some("merope"),
-            DestinationVolumeStatus::Attached,
-        )]);
-
-        let vm = read_with(&dir, table.clone());
-        assert_eq!(vm.destination_kind, RecordingDestinationKind::Profile);
-        assert_eq!(
-            vm.destination_dir, "/Volumes/merope/tgdrive/recordings",
-            "an attached drive is an ordinary destination"
-        );
-        assert_eq!(
-            vm.destination_volume,
-            Some(RecordingVolumeVm {
-                name: Some("merope".to_owned()),
-                state: RecordingVolumeState::Attached,
-            }),
-            "the card must be able to say the folder is on removable media WITHOUT a failure first"
-        );
-        assert!(
-            destination_volume_refusal(&resolve_with(&dir, table)).is_none(),
-            "an attached volume is not a reason to refuse a start"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// Matrix rows "removable destination, detached" and "card open while
-    /// detached": the start is REFUSED by the volume's name, and — the hardest
-    /// Never in this story — the destination does NOT quietly become the plain
-    /// folder. The card keeps naming the folder the owner chose and says the drive
-    /// is not attached.
-    #[test]
-    fn a_detached_volume_refuses_the_start_by_name_instead_of_redirecting() {
-        let dir = settings_temp_dir();
-        keeper_core::registry::set_recording_destination_profile(&dir, "tgd")
-            .expect("choose the synced folder");
-        let table = Ok(vec![removable_row(
-            "tgd",
-            "tgdrive",
-            "/Volumes/merope/tgdrive",
-            Some("merope"),
-            DestinationVolumeStatus::Absent,
-        )]);
-
-        let vm = read_with(&dir, table.clone());
-        assert_eq!(
-            vm.destination_kind,
-            RecordingDestinationKind::Profile,
-            "an unplugged drive is not a fourth degrade: the destination is still the synced folder"
-        );
-        assert_eq!(
-            vm.destination_dir, "/Volumes/merope/tgdrive/recordings",
-            "the card must not start naming the plain folder behind the owner's back"
-        );
-        assert_ne!(vm.destination_dir, plain_answer(&dir));
-        assert_eq!(
-            vm.destination_volume,
-            Some(RecordingVolumeVm {
-                name: Some("merope".to_owned()),
-                state: RecordingVolumeState::Absent,
-            }),
-            "the card says the drive is not attached without being asked"
-        );
-
-        let error = destination_volume_refusal(&resolve_with(&dir, table))
-            .expect("a start onto an unplugged drive must be refused");
-        assert_eq!(error.code, IpcErrorCode::RecordingDestinationRefused);
-        assert!(
-            !error.retriable,
-            "nothing keeper does can attach a drive, so an automatic retry would only spin"
-        );
-        assert!(
-            error.message.contains("merope") && error.message.contains("not attached"),
-            "the refusal must name the VOLUME — an EPERM on a path is not actionable — got {:?}",
-            error.message
-        );
-        assert!(
-            error.message.contains("tgdrive"),
-            "and the synced folder it belongs to, got {:?}",
-            error.message
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// Matrix row "volume returns": the refusal is a statement about right now,
-    /// not a latch. Nothing is written when the start is refused, so the next one
-    /// after a replug simply works — no re-choosing, no clearing, no relaunch.
-    #[test]
-    fn replugging_the_volume_lets_the_next_start_succeed_with_no_other_action() {
-        let dir = settings_temp_dir();
-        keeper_core::registry::set_recording_destination_profile(&dir, "tgd")
-            .expect("choose the synced folder");
-        let detached = Ok(vec![removable_row(
-            "tgd",
-            "tgdrive",
-            "/Volumes/merope/tgdrive",
-            Some("merope"),
-            DestinationVolumeStatus::Absent,
-        )]);
-        let attached = Ok(vec![removable_row(
-            "tgd",
-            "tgdrive",
-            "/Volumes/merope/tgdrive",
-            Some("merope"),
-            DestinationVolumeStatus::Attached,
-        )]);
-
-        assert!(destination_volume_refusal(&resolve_with(&dir, detached)).is_some());
-        assert_eq!(
-            keeper_core::registry::get_recording_destination_profile(&dir).expect("profile key"),
-            Some("tgd".to_owned()),
-            "a refused start is a refusal, not a silent unchoosing"
-        );
-
-        let after = resolve_with(&dir, attached);
-        assert!(
-            destination_volume_refusal(&after).is_none(),
-            "the drive is back; the only action required was plugging it in"
-        );
-        assert_eq!(
-            after.root,
-            PathBuf::from("/Volumes/merope/tgdrive/recordings")
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// Matrix row "non-removable profile": an ordinary synced folder carries no
-    /// volume at all, so there is no removable wording anywhere and nothing this
-    /// story added can refuse a start.
-    #[test]
-    fn a_non_removable_synced_destination_says_nothing_about_drives() {
-        let dir = settings_temp_dir();
-        keeper_core::registry::set_recording_destination_profile(&dir, "tgd")
-            .expect("choose the synced folder");
-
-        let vm = read_with(&dir, tgdrive_table());
-        assert_eq!(vm.destination_kind, RecordingDestinationKind::Profile);
-        assert_eq!(
-            vm.destination_volume, None,
-            "a folder on a disk that is always there has no drive to talk about"
-        );
-        assert!(destination_volume_refusal(&resolve_with(&dir, tgdrive_table())).is_none());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// The regression this story is most able to cause: Story 41.2's three honest
-    /// degrades must STILL degrade, even when the profile they are about happens
-    /// to be on a drive that is also unplugged. Gone, paused and unflagged mean
-    /// "this is not a destination any more" — the folder answer, with a `warn` —
-    /// and none of them may become a hard refusal.
-    #[test]
-    fn the_three_existing_degrades_still_degrade_when_the_volume_is_absent_too() {
-        let dir = settings_temp_dir();
-        keeper_core::registry::set_recording_destination_profile(&dir, "tgd")
-            .expect("choose the synced folder");
-        let plain = plain_answer(&dir);
-
-        let absent = || {
-            removable_row(
-                "tgd",
-                "tgdrive",
-                "/Volumes/merope/tgdrive",
-                Some("merope"),
-                DestinationVolumeStatus::Absent,
-            )
-        };
-        let mut unflagged = absent();
-        unflagged.recordings = None;
-        let mut paused = absent();
-        paused.enabled = false;
-
-        for (label, table) in [
-            ("un-flagged behind our back", Ok(vec![unflagged])),
-            ("paused", Ok(vec![paused])),
-            ("deleted", Ok(Vec::new())),
-        ] {
-            let vm = read_with(&dir, table.clone());
-            assert_eq!(
-                vm.destination_kind,
-                RecordingDestinationKind::Folder,
-                "{label}: 41.2's degrade must survive 41.7"
-            );
-            assert_eq!(vm.destination_dir, plain, "{label}");
-            assert_eq!(
-                vm.destination_volume, None,
-                "{label}: the plain folder is not on anyone's pendrive"
-            );
-            assert!(
-                destination_volume_refusal(&resolve_with(&dir, table)).is_none(),
-                "{label}: a degrade is an answer, and this story must not turn it into a failure"
-            );
-        }
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// A volume this run has never had in front of it cannot be named, so the
-    /// refusal DESCRIBES it rather than guessing — and in particular never spells
-    /// a name out of the mountpoint, which is the one part of a volume's identity
-    /// that moves (Story 27.3).
-    #[test]
-    fn an_unnamed_volume_is_described_rather_than_guessed_at() {
-        let dir = settings_temp_dir();
-        keeper_core::registry::set_recording_destination_profile(&dir, "tgd")
-            .expect("choose the synced folder");
-        let table = Ok(vec![removable_row(
-            "tgd",
-            "tgdrive",
-            "/Volumes/merope/tgdrive",
-            None,
-            DestinationVolumeStatus::Absent,
-        )]);
-
-        let error = destination_volume_refusal(&resolve_with(&dir, table.clone()))
-            .expect("an unplugged drive is refused whether or not it can be named");
-        assert!(
-            error
-                .message
-                .contains("the removable drive holding the synced folder \"tgdrive\""),
-            "with no name to use, the sentence describes the drive, got {:?}",
-            error.message
-        );
-        assert!(
-            !error.message.contains("merope") && !error.message.contains("/Volumes"),
-            "and it never invents one out of the path, got {:?}",
-            error.message
-        );
-        assert_eq!(
-            read_with(&dir, table).destination_volume,
-            Some(RecordingVolumeVm {
-                name: None,
-                state: RecordingVolumeState::Absent,
-            }),
-            "the card is told the name is unknown, not handed a guess"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// A DIFFERENT volume mounted where the profile's own one lives is refused
-    /// too, and with its own sentence: `Absent` says "plug it in", this says "look
-    /// at what is plugged in". Treating it as absent, or as present, are the two
-    /// mistakes `VolumeStatus::Foreign` exists to prevent.
-    #[test]
-    fn a_foreign_volume_is_refused_with_what_was_found_instead() {
-        let dir = settings_temp_dir();
-        keeper_core::registry::set_recording_destination_profile(&dir, "tgd")
-            .expect("choose the synced folder");
-        let table = Ok(vec![removable_row(
-            "tgd",
-            "tgdrive",
-            "/Volumes/merope/tgdrive",
-            Some("merope"),
-            DestinationVolumeStatus::Unexpected {
-                detail: "a different volume (01STRANGER) is mounted there".to_owned(),
-            },
-        )]);
-
-        let error = destination_volume_refusal(&resolve_with(&dir, table.clone()))
-            .expect("a stranger's drive is not this destination");
-        assert!(
-            error.message.contains("merope") && error.message.contains("01STRANGER"),
-            "the refusal names both what was expected and what was found, got {:?}",
-            error.message
-        );
-        assert_eq!(
-            read_with(&dir, table).destination_volume,
-            Some(RecordingVolumeVm {
-                name: Some("merope".to_owned()),
-                state: RecordingVolumeState::Unexpected,
-            }),
-            "the card distinguishes it from a plain absence"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// The whole loop through the REAL mechanism — `volume::scan`, a real marker,
-    /// a real unplug — rather than a hand-built row: the name is learned while the
-    /// drive is attached, survives the unplug so the refusal can still say it, and
-    /// the refusal creates nothing. Then the drive comes back and the next start
-    /// is simply allowed.
-    #[test]
-    fn a_real_unplug_is_named_refused_and_creates_nothing_until_the_drive_returns() {
-        let dir = settings_temp_dir();
-        keeper_core::registry::set_recording_destination_profile(&dir, "tgd")
-            .expect("choose the synced folder");
-        let (root, profile) = mounted_volume("merope");
-        let recordings = profile
-            .recordings_root()
-            .expect("a flagged profile has a root");
-        let table = |profile: &keeper_sync::SyncProfile| -> DestinationProfileTable {
-            Ok(vec![destination_profile_row(profile)])
-        };
-
-        // Attached: the marker is readable, so this is where the name is learned.
-        let attached = resolve_with(&dir, table(&profile));
-        assert_eq!(attached.root, recordings);
-        assert_eq!(
-            attached.volume,
-            Some(DestinationVolume {
-                name: Some("merope".to_owned()),
-                status: DestinationVolumeStatus::Attached,
-            })
-        );
-        assert!(destination_volume_refusal(&attached).is_none());
-
-        // Unplugged: the marker goes with the media, exactly as a yanked pendrive
-        // takes its `.keeper-sync/volume.json` with it.
-        std::fs::remove_dir_all(root.join(keeper_sync::volume::MARKER_DIR)).expect("unplug");
-        let detached = resolve_with(&dir, table(&profile));
-        assert_eq!(
-            detached.volume,
-            Some(DestinationVolume {
-                name: Some("merope".to_owned()),
-                status: DestinationVolumeStatus::Absent,
-            }),
-            "the status is re-scanned but the NAME is remembered, which is what lets the refusal say it"
-        );
-        let error =
-            destination_volume_refusal(&detached).expect("an unplugged drive refuses the start");
-        assert!(error.message.contains("merope"), "{:?}", error.message);
-        assert!(
-            !recordings.exists(),
-            "the refusal must run before anything is created — nothing at all was written"
-        );
-
-        // Replugged: same marker, same volume id, and the next start is allowed
-        // with no other action taken anywhere.
-        let marker = keeper_sync::volume::VolumeMarker {
-            schema_version: keeper_sync::volume::MARKER_VERSION,
-            volume_id: profile.volume_id.clone().expect("bound"),
-            label: "merope".to_owned(),
-            profile_ids: vec![profile.id.clone()],
-            created_ms: 0,
-        };
-        keeper_sync::volume::VolumeMarker::write(&root, &marker).expect("replug");
-        assert!(
-            destination_volume_refusal(&resolve_with(&dir, table(&profile))).is_none(),
-            "plugging the drive back in is the only action a replug needs"
-        );
-
-        let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -16478,52 +14520,6 @@ mod tests {
             enclosing_destination_profile(&rows, Path::new("/Users/x/Recordings"))
                 .map(|row| &row.id),
             None
-        );
-    }
-
-    /// The one place a profile becomes a destination row: the recordings root comes
-    /// from `keeper-sync` itself, so "where do this profile's recordings live" is
-    /// never reimplemented here.
-    #[test]
-    fn a_profile_row_takes_its_recordings_root_from_the_profile() {
-        let mut profile =
-            keeper_sync::SyncProfile::new("tgd", "tgdrive", "/Volumes/tg", "https://example/r.git");
-        assert_eq!(
-            destination_profile_row(&profile).recordings,
-            None,
-            "a profile that has not said it holds recordings is not a destination"
-        );
-
-        profile.recordings = Some(keeper_sync::profile::RecordingsConfig::default());
-        let row = destination_profile_row(&profile);
-        assert_eq!(row.id, "tgd");
-        assert_eq!(row.name, "tgdrive");
-        assert_eq!(row.local_path, PathBuf::from("/Volumes/tg"));
-        assert_eq!(
-            row.recordings_root().map(Path::to_path_buf),
-            profile.recordings_root(),
-            "one definition of the recordings root, and it is keeper-sync's"
-        );
-        assert!(row.enabled);
-        assert_eq!(
-            row.volume, None,
-            "a profile that is not on removable media has no volume to talk about"
-        );
-
-        // The pendrive the field report is about. The folder does not exist on
-        // this machine, so `volume::scan` finds no marker at or above it — which
-        // is precisely what a drive in a drawer looks like. The profile has never
-        // been bound to a volume, so there is no name to recall either, and the
-        // row says so instead of inventing one out of "/Volumes/tg".
-        profile.removable = true;
-        let removable = destination_profile_row(&profile);
-        assert_eq!(
-            removable.volume,
-            Some(DestinationVolume {
-                name: None,
-                status: DestinationVolumeStatus::Absent,
-            }),
-            "a removable profile whose volume is nowhere reads as absent, not as attached"
         );
     }
 
@@ -18547,10 +16543,9 @@ mod tests {
     /// so a test can assert both the COUNT and what came last.
     #[derive(Debug, Clone, PartialEq, Eq)]
     enum SyncCall {
-        PushPolicy,
         EnsureLfsRule(String),
         NoteFinished(PathBuf),
-        Push(RecordingPushTrigger),
+        Push,
         /// Story 41.6: the status poll asking about a path. Recorded like every
         /// other call so "a plain folder asks the engine nothing" stays one
         /// assertion over one vector.
@@ -18571,7 +16566,6 @@ mod tests {
     /// read failure are all just the next row of a `Vec`, and none of them needs a
     /// remote to refuse anything.
     struct CountingSyncPort {
-        policy: SessionPushPolicy,
         /// An engine that says no to everything: the LFS rule cannot be written
         /// and every assertion is dropped. The recorder must not be able to tell.
         refuses: bool,
@@ -18583,9 +16577,8 @@ mod tests {
     }
 
     impl CountingSyncPort {
-        fn new(policy: SessionPushPolicy) -> Self {
+        fn new() -> Self {
             Self {
-                policy,
                 refuses: false,
                 calls: Mutex::new(Vec::new()),
                 durability: Mutex::new(Vec::new()),
@@ -18596,7 +16589,6 @@ mod tests {
         /// profile it cannot read degrades to.
         fn refusing() -> Self {
             Self {
-                policy: SessionPushPolicy::default(),
                 refuses: true,
                 calls: Mutex::new(Vec::new()),
                 durability: Mutex::new(Vec::new()),
@@ -18606,7 +16598,6 @@ mod tests {
         /// A port whose durability answers are these, in order.
         fn scripted(answers: Vec<Result<SegmentDurability, String>>) -> Self {
             Self {
-                policy: SessionPushPolicy::default(),
                 refuses: false,
                 calls: Mutex::new(Vec::new()),
                 durability: Mutex::new(answers),
@@ -18632,8 +16623,8 @@ mod tests {
                 .count()
         }
 
-        fn pushes(&self, trigger: RecordingPushTrigger) -> usize {
-            self.count(&SyncCall::Push(trigger))
+        fn pushes(&self) -> usize {
+            self.count(&SyncCall::Push)
         }
 
         /// How many times the status poll asked about durability.
@@ -18646,11 +16637,6 @@ mod tests {
     }
 
     impl RecordingSyncPort for CountingSyncPort {
-        fn push_policy(&self, _profile_id: &str) -> SessionPushPolicy {
-            self.record(SyncCall::PushPolicy);
-            self.policy
-        }
-
         fn ensure_lfs_rule(&self, _profile_id: &str, extension: &str) -> Result<bool, String> {
             self.record(SyncCall::EnsureLfsRule(extension.to_owned()));
             if self.refuses {
@@ -18665,8 +16651,8 @@ mod tests {
             !self.refuses
         }
 
-        fn request_push(&self, _profile_id: &str, trigger: RecordingPushTrigger) {
-            self.record(SyncCall::Push(trigger));
+        fn request_push(&self, _profile_id: &str) {
+            self.record(SyncCall::Push);
         }
 
         fn path_durability(
@@ -18703,7 +16689,6 @@ mod tests {
             kind: RecordingDestinationKind::Profile,
             profile_id: Some("profile-1".to_owned()),
             profile_name: Some("tgdrive".to_owned()),
-            volume: None,
         }
     }
 
@@ -18715,7 +16700,6 @@ mod tests {
             kind: RecordingDestinationKind::Folder,
             profile_id: None,
             profile_name: None,
-            volume: None,
         }
     }
 
@@ -18806,7 +16790,7 @@ mod tests {
     fn a_forty_eight_rotation_session_writes_one_lfs_rule_one_manifest_and_asserts_every_segment() {
         let root = scan_temp_dir("rec-41-5-counts");
         let folder = root.join("keeper-rec session");
-        let port = Arc::new(CountingSyncPort::new(SessionPushPolicy::AtSessionEnd));
+        let port = Arc::new(CountingSyncPort::new());
         let sync = begin_recording_sync(&profile_destination(&root), "mov", Some(port.clone()))
             .expect("a profile destination opens the sync seam");
         let mut sink = recording_sink_in(&folder, Some(sync));
@@ -18814,11 +16798,6 @@ mod tests {
         // The rule is written at START, before a single event is folded — the
         // working tree does not change under a running recorder.
         assert_eq!(port.count(&SyncCall::EnsureLfsRule("mov".to_owned())), 1);
-        assert_eq!(
-            port.count(&SyncCall::PushPolicy),
-            1,
-            "the policy in force is read once, at start"
-        );
 
         sink.handle(RecordingEvent::PreflightStarted);
         sink.handle(RecordingEvent::CaptureStarted);
@@ -18927,7 +16906,7 @@ mod tests {
     fn the_default_session_end_policy_asks_for_no_push_until_the_session_ends() {
         let root = scan_temp_dir("rec-41-5-session-end");
         let folder = root.join("keeper-rec session");
-        let port = Arc::new(CountingSyncPort::new(SessionPushPolicy::AtSessionEnd));
+        let port = Arc::new(CountingSyncPort::new());
         let sync = begin_recording_sync(&profile_destination(&root), "mov", Some(port.clone()))
             .expect("the sync seam");
         let mut sink = recording_sink_in(&folder, Some(sync));
@@ -18938,61 +16917,25 @@ mod tests {
             close_segment(&mut sink, index);
         }
         assert_eq!(
-            port.pushes(RecordingPushTrigger::SegmentCommitted),
+            port.pushes(),
             0,
             "no push may be asked for while the recorder is running"
         );
-        assert_eq!(port.pushes(RecordingPushTrigger::SessionEnd), 0);
 
         sink.handle(RecordingEvent::Stopping);
         sink.handle(RecordingEvent::Finalized);
 
         assert_eq!(
-            port.pushes(RecordingPushTrigger::SessionEnd),
+            port.pushes(),
             1,
             "exactly one push, and only once the session ended"
         );
-        assert_eq!(port.pushes(RecordingPushTrigger::SegmentCommitted), 0);
         assert_eq!(
             port.calls().last(),
-            Some(&SyncCall::Push(RecordingPushTrigger::SessionEnd)),
+            Some(&SyncCall::Push),
             "the session's last word to the engine is its push"
         );
         let _ = std::fs::remove_dir_all(&root);
-    }
-
-    /// The two policies that publish mid-session ask on every committed segment.
-    ///
-    /// `Immediate` means now; `Window` means the engine's clock decides, and the
-    /// only way it can decide is to be asked — the window is never evaluated here
-    /// (a second implementation of the quiet hours is how two answers happen).
-    #[test]
-    fn a_policy_that_publishes_mid_session_asks_at_every_closed_segment() {
-        for policy in [
-            SessionPushPolicy::PerSegment,
-            SessionPushPolicy::InQuietHours,
-        ] {
-            let root = scan_temp_dir("rec-41-5-mid-session");
-            let folder = root.join("keeper-rec session");
-            let port = Arc::new(CountingSyncPort::new(policy));
-            let sync = begin_recording_sync(&profile_destination(&root), "mov", Some(port.clone()))
-                .expect("the sync seam");
-            let mut sink = recording_sink_in(&folder, Some(sync));
-            drive_synthetic_session(&mut sink, 48);
-
-            assert_eq!(
-                port.pushes(RecordingPushTrigger::SegmentCommitted),
-                48,
-                "{policy:?}: one push request per committed segment"
-            );
-            assert_eq!(
-                port.pushes(RecordingPushTrigger::SessionEnd),
-                1,
-                "{policy:?}: the finalized manifest's own commit is still published once"
-            );
-            assert_eq!(port.assertions(), 48, "{policy:?}");
-            let _ = std::fs::remove_dir_all(&root);
-        }
     }
 
     /// A plain folder is not a synced folder, and the sink must not treat it like
@@ -19002,7 +16945,7 @@ mod tests {
     fn a_plain_folder_destination_makes_no_engine_call_at_all() {
         let root = scan_temp_dir("rec-41-5-folder");
         let folder = root.join("keeper-rec session");
-        let port = Arc::new(CountingSyncPort::new(SessionPushPolicy::PerSegment));
+        let port = Arc::new(CountingSyncPort::new());
         assert!(
             begin_recording_sync(&folder_destination(&root), "mov", Some(port.clone())).is_none(),
             "there is no profile to open a seam onto"
@@ -19053,7 +16996,7 @@ mod tests {
         );
         assert_eq!(port.assertions(), 48, "every segment is still asserted");
         assert_eq!(
-            port.pushes(RecordingPushTrigger::SessionEnd),
+            port.pushes(),
             1,
             "the session still says it ended; the engine still decides what that costs"
         );
@@ -19069,7 +17012,7 @@ mod tests {
         let recordings_root = root.join("recordings");
         std::fs::create_dir_all(&recordings_root).expect("recordings root");
         let folder = root.join("elsewhere");
-        let port = Arc::new(CountingSyncPort::new(SessionPushPolicy::PerSegment));
+        let port = Arc::new(CountingSyncPort::new());
         let sync = begin_recording_sync(
             &profile_destination(&recordings_root),
             "mov",
@@ -19083,11 +17026,6 @@ mod tests {
             port.assertions(),
             0,
             "a path the engine would refuse is never asserted"
-        );
-        assert_eq!(
-            port.pushes(RecordingPushTrigger::SegmentCommitted),
-            0,
-            "nothing was committed here, so there is nothing to publish per segment"
         );
         let written = SessionManifest::load(&folder).expect("the finalized manifest");
         assert_eq!(written.segments.len(), 3, "the recording is unaffected");
@@ -19731,7 +17669,7 @@ mod tests {
         let folder = root.join("keeper-rec session");
         let spy = Arc::new(ArchiveSpy::default());
         let archive = archive_session(spy.clone(), &profile_destination(&root));
-        let port = Arc::new(CountingSyncPort::new(SessionPushPolicy::AtSessionEnd));
+        let port = Arc::new(CountingSyncPort::new());
         let sync = begin_recording_sync(&profile_destination(&root), "mov", Some(port.clone()))
             .expect("the sync seam");
         let mut sink = recording_sink_indexed(&folder, Some(sync), Some(archive));
@@ -19927,9 +17865,9 @@ mod tests {
             name: "tgdrive".to_owned(),
             root,
             local_path: local_path.to_path_buf(),
-            config: keeper_sync::profile::NotesConfig::default(),
+            config: crate::notes_vault::VaultConfig::default(),
             excludes: Arc::new(
-                keeper_sync::exclude::ExcludeSet::new(&[]).expect("built-in excludes"),
+                keeper_folder::exclude::ExcludeSet::new(&[]).expect("built-in excludes"),
             ),
         }
     }
@@ -20493,7 +18431,7 @@ mod tests {
         let folder = root.join("keeper-rec session");
         let spy = Arc::new(ArchiveSpy::default());
         let archive = archive_session(spy.clone(), &folder_destination(&root));
-        let port = Arc::new(CountingSyncPort::new(SessionPushPolicy::PerSegment));
+        let port = Arc::new(CountingSyncPort::new());
         assert!(
             begin_recording_sync(&folder_destination(&root), "mov", Some(port.clone())).is_none(),
             "a plain folder has no profile to open a sync seam onto"
@@ -20536,7 +18474,7 @@ mod tests {
         let folder = root.join("keeper-rec session");
         let dropping = Arc::new(DroppingArchive::default());
         let archive = archive_session(dropping.clone(), &profile_destination(&root));
-        let port = Arc::new(CountingSyncPort::new(SessionPushPolicy::AtSessionEnd));
+        let port = Arc::new(CountingSyncPort::new());
         let sync = begin_recording_sync(&profile_destination(&root), "mov", Some(port))
             .expect("the sync seam");
 

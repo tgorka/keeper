@@ -26,23 +26,19 @@ pub enum PrimaryView {
     Recording,
     /// Saved recordings library view.
     Recordings,
-    /// Sync status and controls view.
-    Sync,
     /// Files browser view.
     Files,
     /// Notes view.
     Notes,
     /// Agent sessions view.
     Sessions,
-    /// Scheduled tasks view.
-    Tasks,
     /// Application settings view.
     Settings,
 }
 
 impl PrimaryView {
     /// All primary views in declaration order.
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 11] = [
         Self::Inbox,
         Self::Archive,
         Self::Agents,
@@ -50,11 +46,9 @@ impl PrimaryView {
         Self::Bridges,
         Self::Recording,
         Self::Recordings,
-        Self::Sync,
         Self::Files,
         Self::Notes,
         Self::Sessions,
-        Self::Tasks,
         Self::Settings,
     ];
 
@@ -69,11 +63,9 @@ impl PrimaryView {
             Self::Bridges => "bridges",
             Self::Recording => "recording",
             Self::Recordings => "recordings",
-            Self::Sync => "sync",
             Self::Files => "files",
             Self::Notes => "notes",
             Self::Sessions => "sessions",
-            Self::Tasks => "tasks",
             Self::Settings => "settings",
         }
     }
@@ -88,8 +80,6 @@ pub enum SettingsSectionId {
     Account,
     /// Device name settings section.
     DeviceName,
-    /// Device settings section.
-    Device,
     /// Encryption settings section.
     Encryption,
     /// Setup settings section.
@@ -122,12 +112,8 @@ pub enum SettingsSectionId {
     ModelProviders,
     /// Sync settings section.
     Sync,
-    /// Tasks settings section.
-    Tasks,
     /// Jobs settings section.
     Jobs,
-    /// Git sync settings section.
-    SyncGit,
     /// Recording settings section.
     Recording,
     /// Transcription settings section.
@@ -148,10 +134,9 @@ pub enum SettingsSectionId {
 
 impl SettingsSectionId {
     /// All settings sections in declaration order.
-    pub const ALL: [Self; 30] = [
+    pub const ALL: [Self; 27] = [
         Self::Account,
         Self::DeviceName,
-        Self::Device,
         Self::Encryption,
         Self::Setup,
         Self::Notifications,
@@ -168,9 +153,7 @@ impl SettingsSectionId {
         Self::NotesSearch,
         Self::ModelProviders,
         Self::Sync,
-        Self::Tasks,
         Self::Jobs,
-        Self::SyncGit,
         Self::Recording,
         Self::Transcription,
         Self::Shortcuts,
@@ -187,7 +170,6 @@ impl SettingsSectionId {
         match self {
             Self::Account => "account",
             Self::DeviceName => "device-name",
-            Self::Device => "device",
             Self::Encryption => "encryption",
             Self::Setup => "setup",
             Self::Notifications => "notifications",
@@ -204,9 +186,7 @@ impl SettingsSectionId {
             Self::NotesSearch => "notes-search",
             Self::ModelProviders => "model-providers",
             Self::Sync => "sync",
-            Self::Tasks => "tasks",
             Self::Jobs => "jobs",
-            Self::SyncGit => "sync-git",
             Self::Recording => "recording",
             Self::Transcription => "transcription",
             Self::Shortcuts => "shortcuts",
@@ -290,13 +270,11 @@ pub enum PanelKind {
     File,
     /// Recording panel.
     Recording,
-    /// Run panel.
-    Run,
 }
 
 impl PanelKind {
     /// All panel kinds in declaration order.
-    pub const ALL: [Self; 4] = [Self::Note, Self::File, Self::Recording, Self::Run];
+    pub const ALL: [Self; 3] = [Self::Note, Self::File, Self::Recording];
 
     /// Kebab-case identifier matching this variant's serialized form.
     #[must_use]
@@ -305,7 +283,6 @@ impl PanelKind {
             Self::Note => "note",
             Self::File => "file",
             Self::Recording => "recording",
-            Self::Run => "run",
         }
     }
 }
@@ -341,11 +318,9 @@ pub static CONTRIBUTIONS: Contributions = Contributions {
         PrimaryView::Bridges.id(),
         PrimaryView::Recording.id(),
         PrimaryView::Recordings.id(),
-        PrimaryView::Sync.id(),
         PrimaryView::Files.id(),
         PrimaryView::Notes.id(),
         PrimaryView::Sessions.id(),
-        PrimaryView::Tasks.id(),
         PrimaryView::Settings.id(),
     ],
     category_order: &[
@@ -418,20 +393,12 @@ pub static CONTRIBUTIONS: Contributions = Contributions {
             condition: Condition::on(CapabilityFlag::Recording),
         },
         ViewContribution {
-            id: PrimaryView::Sync.id(),
-            title: "Sync",
-            icon: "folder-sync",
-            component: Some(PrimaryView::Sync.id()),
-            document_area: DocumentArea::None,
-            condition: Condition::on(CapabilityFlag::Sync),
-        },
-        ViewContribution {
             id: PrimaryView::Files.id(),
             title: "Files",
             icon: "folder-tree",
             component: Some(PrimaryView::Files.id()),
             document_area: DocumentArea::Beside,
-            condition: Condition::on(CapabilityFlag::Sync),
+            condition: Condition::ALWAYS,
         },
         ViewContribution {
             id: PrimaryView::Notes.id(),
@@ -450,14 +417,6 @@ pub static CONTRIBUTIONS: Contributions = Contributions {
             condition: Condition::on(CapabilityFlag::Sessions),
         },
         ViewContribution {
-            id: PrimaryView::Tasks.id(),
-            title: "Tasks",
-            icon: "calendar-clock",
-            component: Some(PrimaryView::Tasks.id()),
-            document_area: DocumentArea::BesideWhileHolding,
-            condition: Condition::on(CapabilityFlag::Sessions),
-        },
-        ViewContribution {
             id: PrimaryView::Settings.id(),
             title: "Settings",
             icon: "settings",
@@ -473,7 +432,6 @@ pub static CONTRIBUTIONS: Contributions = Contributions {
             sections: &[
                 SettingsSectionId::Account.id(),
                 SettingsSectionId::DeviceName.id(),
-                SettingsSectionId::Device.id(),
                 SettingsSectionId::Encryption.id(),
                 SettingsSectionId::Setup.id(),
             ],
@@ -512,12 +470,7 @@ pub static CONTRIBUTIONS: Contributions = Contributions {
         SettingsCategoryDecl {
             id: SettingsCategoryId::Sync.id(),
             title: "Sync & drives",
-            sections: &[
-                SettingsSectionId::Sync.id(),
-                SettingsSectionId::Tasks.id(),
-                SettingsSectionId::Jobs.id(),
-                SettingsSectionId::SyncGit.id(),
-            ],
+            sections: &[SettingsSectionId::Sync.id(), SettingsSectionId::Jobs.id()],
         },
         SettingsCategoryDecl {
             id: SettingsCategoryId::Recording.id(),
@@ -564,12 +517,6 @@ pub static CONTRIBUTIONS: Contributions = Contributions {
             category: SettingsCategoryId::Account.id(),
             component: SettingsSectionId::DeviceName.id(),
             condition: Condition::ALWAYS,
-        },
-        SettingsSectionContribution {
-            id: SettingsSectionId::Device.id(),
-            category: SettingsCategoryId::Account.id(),
-            component: SettingsSectionId::Device.id(),
-            condition: Condition::on(CapabilityFlag::Sync),
         },
         SettingsSectionContribution {
             id: SettingsSectionId::Encryption.id(),
@@ -665,24 +612,12 @@ pub static CONTRIBUTIONS: Contributions = Contributions {
             id: SettingsSectionId::Sync.id(),
             category: SettingsCategoryId::Sync.id(),
             component: SettingsSectionId::Sync.id(),
-            condition: Condition::on(CapabilityFlag::Sync),
-        },
-        SettingsSectionContribution {
-            id: SettingsSectionId::Tasks.id(),
-            category: SettingsCategoryId::Sync.id(),
-            component: SettingsSectionId::Tasks.id(),
-            condition: Condition::on(CapabilityFlag::Sync),
+            condition: Condition::ALWAYS,
         },
         SettingsSectionContribution {
             id: SettingsSectionId::Jobs.id(),
             category: SettingsCategoryId::Sync.id(),
             component: SettingsSectionId::Jobs.id(),
-            condition: Condition::ALWAYS,
-        },
-        SettingsSectionContribution {
-            id: SettingsSectionId::SyncGit.id(),
-            category: SettingsCategoryId::Sync.id(),
-            component: SettingsSectionId::SyncGit.id(),
             condition: Condition::ALWAYS,
         },
         SettingsSectionContribution {
@@ -751,11 +686,6 @@ pub static CONTRIBUTIONS: Contributions = Contributions {
             id: PanelKind::Recording.id(),
             fallback_name: Some("Recording"),
             component: None,
-        },
-        PanelKindDecl {
-            id: PanelKind::Run.id(),
-            fallback_name: None,
-            component: Some(PanelKind::Run.id()),
         },
     ],
     slots: &[
@@ -843,16 +773,16 @@ mod tests {
 
     #[test]
     fn contribution_counts_match_expected_totals() {
-        assert_eq!(PrimaryView::ALL.len(), 13);
-        assert_eq!(CONTRIBUTIONS.view_order.len(), 13);
-        assert_eq!(CONTRIBUTIONS.views.len(), 13);
+        assert_eq!(PrimaryView::ALL.len(), 11);
+        assert_eq!(CONTRIBUTIONS.view_order.len(), 11);
+        assert_eq!(CONTRIBUTIONS.views.len(), 11);
         assert_eq!(SettingsCategoryId::ALL.len(), 10);
         assert_eq!(CONTRIBUTIONS.category_order.len(), 10);
         assert_eq!(CONTRIBUTIONS.categories.len(), 10);
-        assert_eq!(SettingsSectionId::ALL.len(), 30);
-        assert_eq!(CONTRIBUTIONS.sections.len(), 30);
-        assert_eq!(PanelKind::ALL.len(), 4);
-        assert_eq!(CONTRIBUTIONS.panel_kinds.len(), 4);
+        assert_eq!(SettingsSectionId::ALL.len(), 27);
+        assert_eq!(CONTRIBUTIONS.sections.len(), 27);
+        assert_eq!(PanelKind::ALL.len(), 3);
+        assert_eq!(CONTRIBUTIONS.panel_kinds.len(), 3);
         // Files' header slot is the files module's since 123.7.
         assert_eq!(CONTRIBUTIONS.slots.len(), 1);
         assert_eq!(CONTRIBUTIONS.fills.len(), 2);

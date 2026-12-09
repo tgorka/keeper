@@ -87,6 +87,8 @@ because the "why not" will otherwise be re-asked every time somebody sees Dropbo
 
 ## D-3 — Scheduled work is keeper's own; scheduled *self-update* is not
 
+> **Superseded by D-46 (121.4).**
+
 keeper will hold named tasks with a schedule, a last run and a last result, runnable on the sync
 daemon and on the desktop app and drivable from `cron`. It will **not** let a schedule replace or
 restart a keeper binary. Recorded here because the two look like one feature and only one of them
@@ -800,9 +802,8 @@ shortcut.
   - *libgit2* (`git2`), which has push, merge and worktrees: a second git implementation
     beside gitoxide, a C library with its own TLS and ssh stacks to audit for AD-53, a
     second LFS story, and a second place every refusal would have to be worded. gitoxide
-    already carries fetch, clone, commit and the filter pipeline keeper forked
-    (`docs/upstream/gitoxide-filter-process-leak.md`); what it lacked for the phone was
-    one wire protocol, which D-16 writes in nine hundred lines.
+    already carries fetch, clone, commit and the filter pipeline keeper forked;
+    what it lacked for the phone was one wire protocol, which D-16 writes in nine hundred lines.
   - *Sparse or materialised by default*: sparse-checkout patterns are a CLI verb, and a
     materialising clone would pull every LFS object onto a phone over the air on first
     sync. Fully virtual is the only default that is honest without a filter driver — a
@@ -858,6 +859,8 @@ shortcut.
 - **Status / owner:** decided. Owner is the architect; Epic 66, Story 66.2 implements it.
 
 ## D-16 — A push keeper does itself
+
+> **Superseded by D-46 (121.4).**
 
 keeper will push a phone's commits by speaking `git-receive-pack` over smart HTTP itself —
 one `GET` for the advertisement, one `POST` with a single ref update and a pack written by
@@ -1085,6 +1088,8 @@ time a webview is found not running.
 
 ## D-18 — The store is git, and what that costs
 
+> **Superseded by D-46 for the repositories not cut over (121.4).**
+
 keeper's folder sync stores the tree in a git repository with git-LFS for content above a
 threshold, and it will keep doing so. This is recorded here because it was never a decision
 before: `epics.md` enters git as an owner premise ("synchronize a local folder with a server
@@ -1169,6 +1174,8 @@ files inside the hundred milliseconds a keystroke allows, and this is the answer
   are the bars, measured on hesperia before any story closes.
 
 ## D-22 — A copy stays a job; two named options let it delete and refill, and the default is unchanged
+
+> **Superseded by D-46 (121.4).**
 
 keeper's verified copy (epic 33, AD-C1) was written as a job, never a relationship: it walks
 a source once, moves the bytes, reports each file, and changes nothing about either folder
@@ -1403,6 +1410,8 @@ back from the repository, and when it stops.
   the `account.<id>.restored` marker.
 
 ## D-28 — Repository tokens come from the forge or the organization's broker; keeper runs no server
+
+> **Superseded by D-46 (121.4).**
 
 > **Amended by D-43 (story 123.4).** "keeper runs no server" now reads "except the local socket of D-43": keeper
 > may open one Unix domain socket per data directory, off until a person switches it on. The rest
@@ -2378,3 +2387,49 @@ own container rather than a separate phone sync protocol.
 - **Subscription.** The phone subscribes to every drive its domain grants it, receiving whole
   drive rows (the drive is the only scope key below the domain).
 - **Status / owner.** Decided for story 119.5, 2026-12-02; the owner.
+
+## D-46 — keeper without keeper-sync: git folder sync ends (121.4)
+
+Number provisional: the coordinator allocates the next free D number at landing.
+
+Owner decision DF/OQ-10: `keeper-sync` leaves after the last drive's cutover. Remaining git drives
+are not migrated, their folders on disk are not removed, and each device is told explicitly rather
+than left to discover it.
+
+- **What ends:** crates `keeper-sync` and the Linux daemon `keeper-syncd` are deleted; git sync
+  profiles, Settings › Sync folder list, the Tasks view (D-3 tasks), copy jobs (D-22),
+  forges/repository sources (D-28), the phone's git push (D-16 `push_http`), keeper as a git-lfs
+  filter, and the folder tier all end.
+- **What stays:** `keeper-files` drives (a person's domain drives, 119.x/120.x) for notes,
+  recordings, transcription, sessions, and viewers.
+- **Retirement record, acknowledgement, and notice:** on first launch each device shows a one-time
+  notice in Settings listing the git drives keeper no longer syncs, backed by the retirement record
+  `drives.retired` and per-device acknowledgement `drives.retired.ack`. Folders stay on disk with
+  `.git` untouched; nothing is deleted. For a former git drive whose repo config names keeper as the
+  git-lfs filter, keeper refuses (exit 1) and git passes content through; run `git lfs install`
+  there.
+- **Dispositions of the 433 inventory uses:**
+
+| Disposition | Count |
+| --- | ---: |
+| Moved to `keeper-paths` by 113.7 | 31 |
+| Moved to `keeper-folder` by 119.1 | 24 |
+| Re-pointed onto `keeper-files` by 119.4 | 27 |
+| Closed by 120.2 | 25 |
+| Closed by 120.3 (`keeper-hq`) | 25 |
+| Closed by 121.2 | 7 |
+| Closed by 121.3 | 6 |
+| Moved by 121.4 | 13 |
+| Ended with the feature | 273 |
+| Kept | 2 |
+
+- **Moves in 121.4:**
+
+| Component | Destination |
+| --- | --- |
+| Log rotation, filter, and panic hook | Crate `keeper-logfile` |
+| Recording's device identity | Device-local identity file kept by `keeper-settings` (same ULID) |
+| Card schedule parser | `keeper-agent` |
+
+- **What it supersedes:** D-3, D-16, D-22, D-28, and D-18 for repositories not cut over.
+- **Status / owner:** decided for story 121.4 (DF/OQ-10), 2026-12-09; the owner.

@@ -24,20 +24,17 @@ mod account_settings;
 // board's writes into a notes vault, desktop-only.
 mod agent_ports;
 mod build_identity;
-// The copy engine drives `keeper_sync`, which links on every target since
-// Epic 66 (AD-198); its three commands sit in the shared handler list.
-mod copy_ipc;
 mod debug_log;
 mod failure_notice;
 #[cfg(desktop)]
 #[cfg(target_os = "macos")]
 mod pdf_export;
-// The `keeper-file://` asset scheme (Story 45.7). Every target since Epic 66
-// (AD-200): it serves files out of a synced folder, and a phone now has one.
+// The `keeper-file://` asset scheme (Story 45.7): it serves files out of a
+// `keeper-files` drive's folder (119.4), on every target.
 mod file_protocol;
-// Repository sources (Epic 86): the person's GitHub and Forgejo repositories,
-// listed and added as drives. Every target: a phone adds drives too.
-mod forge_ipc;
+// What stays of the file commands once git sync ended (121.4): the files arm
+// of the viewers', sessions' and export's commands, and their helpers.
+mod files_entry_ipc;
 mod git_retirement;
 #[cfg(desktop)]
 mod hotkey;
@@ -97,13 +94,8 @@ mod share_ios;
 // What the app's modules add to the interface (story 124.1): the runtime
 // composed on every target, its `shell_registry` command, and the contributed
 // actions the palette, the cheat sheet and the menu merge.
+mod ids;
 mod shell_registry;
-// Folder sync (Epic 29): the engine wiring and its command surface, on every
-// target since Epic 66 (AD-198). What the phone does differently — no
-// supervisor, no watcher, a sync on open, on foreground and on pull-to-refresh
-// (NFR-57) — is decided in `sync`, not by absence.
-mod sync;
-mod sync_ipc;
 mod telemetry_ipc;
 // On-device transcription (Epic 87, AD-339): the engine's macOS port over
 // the vendored FluidAudio fork, and the command surface over the port —
@@ -224,93 +216,33 @@ static QUIT_CONFIRMED: AtomicBool = AtomicBool::new(false);
 #[cfg(desktop)]
 static QUIT_CONFIRM_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 
-/// Serve a `lfs clean|smudge` invocation and exit, if that is what this process
-/// was started for (DW-121).
+/// Refuse a git `lfs` filter invocation, if that is what this process was
+/// started for (121.4).
 ///
-/// `Engine::open` registers `filter.lfs.clean`/`smudge` as
-/// `std::env::current_exe()`, which in a desktop run is **this** binary. Until
-/// now only `keeper-syncd` could answer, so every filter invocation from the app
-/// failed — silently, because keeper sets `filter.lfs.required=false` on purpose
-/// and git cannot tell a filter that failed from one that was never there. The
-/// visible symptom was LFS-tracked files reading as permanently modified under
-/// plain `git`, differently on macOS and Linux.
+/// Until 121.4 keeper served git-lfs's filter for its git drives and wrote
+/// itself into each repository's `filter.lfs.*` config. Git sync has ended,
+/// but those folders stay on disk, `.git` and its config included, and plain
+/// `git` in one of them still starts this binary as the filter. Opening the
+/// GUI there is what git records as a filter that succeeded and produced
+/// nothing (DW-140); keeper set `filter.lfs.required=false`, so exiting
+/// non-zero, silent on stdout, lets git pass the content through unfiltered.
 ///
-/// Called first, before the Tauri builder exists, and returns `false` for every
-/// ordinary launch. Two rules make that safe: the parse demands `lfs` as the very
-/// first argument (Finder passes none, older macOS passes `-psn_…`), and nothing
-/// here writes to stdout except object bytes, because git reads stdout as content.
-///
-/// Desktop-only: a phone cannot be a git filter — iOS spawns nothing, so no
-/// `git` will ever invoke this binary — and its engine registers no filter
-/// driver at all (`Engine::open_with_engine`, AD-198).
+/// Called first, before the Tauri builder exists. The parse demands `lfs` as
+/// the very first argument (Finder passes none, older macOS passes `-psn_…`).
 #[cfg(desktop)]
-fn served_as_lfs_filter() -> bool {
-    use keeper_sync::lfs::filter;
-
-    // Skipping argv[0]: the parse wants the verb first, and argv[0] is the path
-    // git invoked us by.
-    let Some(invocation) = filter::parse_args(std::env::args().skip(1)) else {
-        return false;
-    };
-    let stdin = std::io::stdin();
-    let stdout = std::io::stdout();
-    let served = match invocation {
-        filter::Invocation::Single { direction, repo } => {
-            filter::run(&repo, direction, &mut stdin.lock(), &mut stdout.lock())
-        }
-        filter::Invocation::Process { repo } => {
-            filter::run_process(&repo, &mut stdin.lock(), &mut stdout.lock())
-        }
-        // Claimed but not implementable by this build — an older binary reached
-        // by a config a newer one wrote. Exiting non-zero and silent on stdout
-        // is the honest answer; opening the GUI here is what git records as a
-        // filter that succeeded and produced nothing (DW-140).
-        filter::Invocation::Unsupported => {
-            eprintln!("keeper: this build cannot serve that lfs filter invocation");
-            std::process::exit(1);
-        }
-    };
-    if let Err(err) = served {
-        // stderr, never stdout. git shows this in `GIT_TRACE` and on a required
-        // filter's failure, and it is the only channel that is not content.
-        eprintln!("keeper: lfs filter failed: {err}");
+fn refuse_lfs_filter_invocation() {
+    if std::env::args().nth(1).as_deref() == Some("lfs") {
+        // stderr, never stdout: git reads stdout as content.
+        eprintln!(
+            "keeper: keeper no longer serves git-lfs (git sync ended); install git-lfs and run `git lfs install` in this repository"
+        );
         std::process::exit(1);
     }
-    true
 }
 
-/// A phone is never invoked as a git filter (see above).
+/// A phone is never invoked as a git filter: iOS spawns nothing.
 #[cfg(not(desktop))]
-fn served_as_lfs_filter() -> bool {
-    false
-}
-
-/// Whether two paths name the same directory on this machine.
-///
-/// Component equality first, because it is free and answers almost every case
-/// (`Path` already ignores a trailing separator and `.` components). The
-/// `canonicalize` pass behind it exists so a *correct* `mainSyncFolder` is
-/// never reported as wrong: a sync profile's stored `local_path` and the path
-/// the owner typed into `~/.keeper/keeper.toml` routinely differ by a symlink
-/// macOS inserted — `/tmp` is `/private/tmp`, an external volume can be
-/// reached through more than one mount point — and a *false* "your main folder
-/// is not a sync folder" would send someone to fix a file that is already
-/// right. Both sides get the same treatment, and a failure on either side
-/// (a path that vanished between the two calls) falls back to the plain
-/// comparison rather than claiming a match.
-///
-/// Two `stat`-class syscalls at most, on a path already known to exist. Not a
-/// walk: nothing in `setup` may touch a tree before the window is up.
-#[cfg(desktop)]
-fn same_folder(a: &std::path::Path, b: &std::path::Path) -> bool {
-    if a == b {
-        return true;
-    }
-    matches!(
-        (std::fs::canonicalize(a), std::fs::canonicalize(b)),
-        (Ok(left), Ok(right)) if left == right
-    )
-}
+fn refuse_lfs_filter_invocation() {}
 
 /// The settings layers every launch reads through, once per process, before
 /// the first setting it reads: the TOML stack (AD-98/AD-99,
@@ -333,11 +265,8 @@ pub(crate) fn install_settings_layers(platform: &dyn keeper_core::platform::Plat
         // either, since only `~/.keeper/` may name one.
         let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
         keeper_core::config::install_launch_layers(home.as_deref(), &host);
-        // Every target since Epic 66: the phone has folders now.
-        keeper_sync::profile::install_folder_tier(keeper_sync::profile::FolderTier::new(
-            host,
-            keeper_core::config::main_folder(),
-        ));
+        // The folder tier (a git folder's own `.keeper/` overlay) ended with
+        // git sync (121.4); the main folder's `[settings]` are the stack's.
         account_ipc::watch_settings(platform.data_dir().ok());
         account_ipc::boot(platform);
     });
@@ -352,13 +281,11 @@ pub(crate) fn install_settings_layers(platform: &dyn keeper_core::platform::Plat
 /// `keeper-media://` protocol, and the IPC `invoke_handler`. The sequential
 /// `builder` rebinding below preserves the exact desktop registration order.
 ///
-/// A `lfs clean|smudge` invocation is served and returns before any of that: git
-/// starts this binary as a filter, and a filter must not open a window.
+/// A git `lfs` filter invocation is refused before any of that: git may still
+/// start this binary as a filter in a former git drive's folder (121.4).
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    if served_as_lfs_filter() {
-        return;
-    }
+    refuse_lfs_filter_invocation();
     let context = tauri::generate_context!();
     // The data directory's lock, before anything opens the data (story 123.3,
     // A-2, SR-4): before `ipc::AppState::new` opens `archive.db` and the
@@ -852,22 +779,8 @@ pub fn run() {
                             ipc::recording_snapshot(&state)
                         };
                         tray::apply_recording_state(&handle, &snapshot);
-                        // Sync renders straight after recording and only into
-                        // the gap it leaves: `apply_sync_state` returns
-                        // immediately while a recording line or error hold is
-                        // installed, so the two never fight over one icon.
-                        //
-                        // The tick still runs at 1 Hz even though no glyph
-                        // animates any more: it is what polls the engine for a
-                        // state change at all, and `apply_sync_state` writes only
-                        // on a transition.
-                        let (sync_state, sync_line) = ipc::sync_tray_snapshot(&handle);
-                        tray::apply_sync_state(&handle, sync_state, &sync_line);
-                        // Notes rides the same clock, deliberately (AD-62): a 1 Hz
-                        // tick has exactly the resolution a 2 s idle-commit needs,
-                        // and two schedulers over one git repository is how you get
-                        // concurrent index locks. The tray labels and the cadence
-                        // are both evaluated here, and each writes only on a
+                        // Notes rides the same clock: the tray labels and the
+                        // embedding backfill's tick, each writing only on a
                         // change.
                         tray::apply_notes_state(&handle, &notes_ipc::tray_snapshot(&handle));
                         notes_vault::cadence_tick();
@@ -940,113 +853,18 @@ pub fn run() {
                 });
             }
 
-            // Drive folder sync (Epics 26/29). Until this existed the app built
-            // the engine but never ran its loop, so a folder configured in
-            // Settings sat still until someone pressed "Sync now" and no remote
-            // change ever arrived on its own — continuous sync existed only in
-            // `keeper-syncd`. Started after the state is managed so the platform
-            // port is live; a machine without git has no sync capability and the
-            // call returns quietly. Stopped on the quit path so an in-flight push
-            // aborts resumably rather than mid-write.
-            //
-            // A phone runs no supervisor and no watcher (Epic 66, AD-198,
-            // NFR-57): it syncs every folder once here, on open, again on
-            // `RunEvent::Resumed` below, and on pull-to-refresh through
-            // `sync_folder_now` — a battery is not a wall socket.
-            #[cfg(desktop)]
-            {
-                let state = app.state::<ipc::AppState>();
-                sync::start_supervisor(std::sync::Arc::clone(&state.platform));
-            }
+            // A phone runs no watcher (Epic 66, AD-198, NFR-57): it refreshes
+            // its `keeper-files` drives once here, on open, again on
+            // `RunEvent::Resumed` below — a battery is not a wall socket.
             #[cfg(not(desktop))]
-            {
-                sync::phone_sync_all(app.handle(), "open");
-                files_phone::phone_files_all(app.handle(), "launch");
-            }
+            files_phone::phone_files_all(app.handle(), "launch");
 
-            // AD-101's phase two: the one fact about the layer stack that
-            // could not be checked until the engine existed.
-            //
-            // **`mainSyncFolder` is the hinge of the entire shared layer, and
-            // a wrong one fails silently.** Phase one can prove the path
-            // exists and is a directory; it cannot prove it is a SYNC folder,
-            // because that lives in `sync.db`, which the supervisor above has
-            // just opened. So a typo that happens to name a real directory
-            // reads two files that are not there, finds nothing, and disables
-            // `<main>/.keeper/keeper.toml` and `keeper.<host>.toml` whole —
-            // looking, from outside, exactly like a configuration that works.
-            // That is the worst failure mode this story can have, so it is
-            // checked here and said out loud twice: in the log, and in
-            // Settings through `config::push_fault`.
-            //
-            // It names the fault and changes nothing else. The keys that layer
-            // did apply stay applied: unwinding them at this point would mean
-            // re-seeding the debug gate, the three hotkeys and the tray from a
-            // different stack halfway through boot, which is a worse thing
-            // than a folder that is honestly reported as wrong.
-            #[cfg(desktop)]
-            if let Some(main) = keeper_core::config::main_folder() {
-                // No engine means no usable `git`, which the `git` report
-                // already says far more usefully than a fault blaming the
-                // folder for git's absence would. Nothing to check against.
-                if let Some(engine) = sync::engine_if_open() {
-                    match engine.list_profiles() {
-                        // Disabled profiles count. A paused folder is still a
-                        // sync folder whose `.keeper/*.toml` phase one read off
-                        // the disk, so its layer really is in force and calling
-                        // it missing would be a fault about nothing.
-                        Ok(profiles) => {
-                            if !profiles.iter().any(|p| same_folder(&p.local_path, &main)) {
-                                let fault = keeper_core::config::LayerFault::late(
-                                    keeper_core::config::LayerFaultKind::MainFolderNotAProfile,
-                                    main.clone(),
-                                    "mainSyncFolder names a folder keeper does not sync, so the \
-                                     keeper.toml files inside it were not read. Add that folder \
-                                     in Settings > Sync, or point mainSyncFolder at a folder you \
-                                     already sync.",
-                                );
-                                tracing::error!(
-                                    fault = %fault,
-                                    "settings: the shared layer is not in force"
-                                );
-                                keeper_core::config::push_fault(fault);
-                            }
-                        }
-                        Err(error) => {
-                            // An unreadable profile list is the engine's
-                            // problem, not the folder's. Saying "your main
-                            // folder is wrong" here would send someone to edit
-                            // a file that is fine.
-                            tracing::warn!(
-                                %error,
-                                "settings: could not check mainSyncFolder against the sync folders"
-                            );
-                        }
-                    }
-                }
-            }
-
-            // Build the vault registry and tap the engine's watcher (Epic 35,
-            // AD-54/AD-56). After the supervisor, because the tap is the engine's
-            // and there is nothing to subscribe to before it exists; a machine
-            // with no usable `git` has no engine, therefore no vaults, and this
-            // returns quietly — `CapabilitiesVm.notes` is already false there.
-            //
-            // On every target since Epic 66 (Story 66.4, AD-200): the phone's
-            // engine opened synchronously in `phone_sync_all` above, so the
-            // registry sees it here; a vault whose clone has not landed yet is
-            // adopted by `notes_vault::phone_synced` when the pass ends. The
-            // tap subscribes to a watcher the phone never arms — the phone's
-            // index is refreshed after each sync pass instead.
+            // Build the vault registry over the drives that hold a `notes`
+            // role (119.4), and tap their folders' watcher.
             notes_vault::start(app.handle());
 
-            // Build the sessions-root registry beside it (Phase 7, AD-107/108):
-            // the same construction over the same engine tap, and the same quiet
-            // return where no engine exists — `CapabilitiesVm.sessions` is
-            // already false there. On every target since 98.2 (AD-413): the
-            // phone reads its zones and moves cards; it taps no watcher, and a
-            // zone whose clone has not landed yet is adopted by
-            // `sessions_root::phone_synced` when the pass ends.
+            // The sessions-root registry beside it, over the drives that hold
+            // a `sessions` role.
             sessions_root::start(app.handle());
 
             // The account's network half (Epic 82): sign-in state is already
@@ -1086,8 +904,6 @@ pub fn run() {
                 // surface: the report is what tells a desktop user their `git`
                 // is unusable, and a phone gets `unsupported` rather than an
                 // `invoke` rejection the frontend would have to special-case.
-                ipc::sync_git_status,
-                ipc::sync_git_path_set,
                 // In the shared body rather than spliced in as a desktop
                 // `$extra` (Story 46.7): `~/.keeper/*.toml` is read by
                 // `keeper_core::config`, which has no desktop gate, so the
@@ -1248,23 +1064,8 @@ pub fn run() {
                 account_ipc::account_sign_out,
                 account_ipc::account_forget,
                 account_ipc::account_offer_add_provider,
-                account_ipc::sync_credential_source_get,
-                account_ipc::sync_credential_source_set,
                 account_ipc::provider_credential_source_get,
                 account_ipc::provider_credential_source_set,
-                // Repository sources (Epic 86): every target, like drives.
-                forge_ipc::forges_list,
-                forge_ipc::forge_repos,
-                forge_ipc::forge_connect_start,
-                forge_ipc::forge_connect_open,
-                forge_ipc::forge_connect_wait,
-                forge_ipc::forge_connect_cancel,
-                forge_ipc::forge_disconnect,
-                forge_ipc::forge_repos_add,
-                forge_ipc::forge_default_base_folder,
-                forge_ipc::sync_drive_folder_get,
-                forge_ipc::sync_drive_folder_set,
-                forge_ipc::sync_credential_choices,
                 // On-device transcription (Epic 87, AD-339): every target in
                 // the shared body, the engine port decides — a Mac answers for
                 // real, everything else says `Unsupported` — so the frontend
@@ -1516,8 +1317,6 @@ pub fn run() {
                 ipc::recording_capture_sources_set,
                 ipc::recording_path_preview,
                 ipc::recording_destination_profiles,
-                ipc::sync_list_settings_get,
-                ipc::sync_list_settings_set,
                 git_retirement::git_retirement_notice,
                 git_retirement::git_retirement_dismiss,
                 ipc::recording_settings_set,
@@ -1530,108 +1329,25 @@ pub fn run() {
                 ipc::recording_note_stub_dismiss,
                 ipc::recovered_sessions_list,
                 ipc::recovered_session_acknowledge,
-                // The folder surfaces — sync, the Files reads and writes, the
-                // Tasks verbs, the copy engine, sessions and notes — on every
-                // target since Epic 66 (AD-198): `keeper-sync` links on the
-                // phone. Which of them a phone *renders* is `CapabilitiesVm`
-                // (`sync` true there; `notes` and `sessions` their own
-                // stories'), never the handler list. The commands that need
-                // a window or a file manager stay in the desktop splice below
-                // with `Unsupported` twins on the phone.
-                sync_ipc::sync_profiles,
-                sync_ipc::sync_statuses,
-                sync_ipc::sync_profile_save,
-                sync_ipc::sync_profile_remove,
-                sync_ipc::sync_profile_set_enabled,
-                sync_ipc::sync_folder_now,
-                sync_ipc::sync_folder_reset,
-                sync_ipc::sync_verify,
-                sync_ipc::sync_rescan,
-                sync_ipc::sync_footprint,
-                sync_ipc::sync_open_path,
-                // The Files tab's listing command and its actions (Story 43.8; the text
-                // read added by Story 45.6). Desktop-only with the rest of sync: a build
-                // with no folder sync has no synced folder to browse.
-                sync_ipc::sync_browse,
-                sync_ipc::sync_open_entry,
-                sync_ipc::sync_read_text,
-                sync_ipc::sync_export_pdf,
-                // On-demand hydration for one virtual path (Story 56.3, FR-338).
-                // Beside the read commands because it is the same address — profile id
-                // plus the subpath the listing produced — and desktop-only with the
-                // rest of sync.
-                sync_ipc::sync_materialize_entry,
-                // And the two verbs beside it that the row offers once the content is
-                // here (Story 56.9, FR-343, FR-334): let it go again, and hold it
-                // against being let go. Desktop-only with the rest of sync — `mod
-                // sync_ipc` is itself `#[cfg(desktop)]`, so neither has a
-                // `#[cfg(not(desktop))]` twin to name.
-                sync_ipc::sync_release_entry,
-                sync_ipc::sync_pin_entry,
-                // The document reader (Story 45.8). Returns a bounded projection of a
-                // PDF, DOCX, PPTX or XLSX; the bytes themselves never cross IPC.
-                sync_ipc::sync_read_document,
-                // Export (Story 45.21). Reads inside the profile, writes outside it, so
-                // it is here rather than with the write commands below: it needs no
-                // vault and refuses nothing for being outside one.
-                sync_ipc::sync_export_entry,
-                // Share out (Story 66.3, AD-200): the phone's reveal, addressed like
-                // `sync_open_entry` and refused on a desktop with a sentence naming
-                // Finder. Registered everywhere so the handler list is one list.
+                // The file commands over a `keeper-files` drive's folder: the
+                // viewers' reads, export, and the write half through
+                // `notes_vault`'s single writer (`keeper_paths::WriteScope`).
+                // Their names predate 121.4, which ended git folder sync.
+                files_entry_ipc::sync_browse,
+                files_entry_ipc::sync_open_entry,
+                files_entry_ipc::sync_read_text,
+                files_entry_ipc::sync_export_pdf,
+                files_entry_ipc::sync_read_document,
+                files_entry_ipc::sync_export_entry,
+                // Share out (Story 66.3, AD-200): the phone's reveal, refused on
+                // a desktop with a sentence naming Finder. Registered everywhere
+                // so the handler list is one list.
                 share_ios::share_out,
-                // And the write half (Story 45.3, AD-89, which retired AD-75). Every
-                // one of these goes through `notes_vault`'s single writer and refuses
-                // anything outside a notes vault; the decisions are in
-                // `keeper_paths::WriteScope` (and `keeper_sync::files_write::collides`
-                // for a taken name), and these are the call sites.
-                sync_ipc::sync_write_entry,
-                sync_ipc::sync_delete_plan,
-                sync_ipc::sync_delete_entries,
-                sync_ipc::sync_create_entry,
-                // A file's own properties (Story 50.4, FR-283). Beside the write
-                // commands because they are one question: the same `WriteScope::route`
-                // decides whether a file's properties may be read and whether they may
-                // be written, so a panel is never offered where a write would refuse.
-                sync_ipc::sync_read_frontmatter,
-                sync_ipc::sync_write_frontmatter,
-                sync_ipc::sync_subscribe_progress,
-                sync_ipc::sync_unsubscribe_progress,
-                sync_ipc::sync_activity,
-                sync_ipc::sync_pending,
-                sync_ipc::sync_problems,
-                sync_ipc::sync_retry_parked,
-                sync_ipc::sync_retry_all_parked,
-                sync_ipc::sync_set_credential,
-                sync_ipc::sync_get_credential,
-                sync_ipc::sync_clear_credential,
-                sync_ipc::sync_device,
-                // The Tasks surface (Epic 57, FR-351, AD-137): the five verbs the ⌘8
-                // view drives, over the engine door Stories 57.1–57.4 built. Desktop
-                // only with the rest of sync — `mod sync_ipc` is itself
-                // `#[cfg(desktop)]`, so none of them has a `#[cfg(not(desktop))]` twin
-                // to name, and iOS is not a task host at all (AD-137: the OS owns the
-                // runtime, `pause_all()` runs on backgrounding).
-                sync_ipc::sync_tasks,
-                sync_ipc::sync_tasks_retired_dismiss,
-                sync_ipc::sync_task_history,
-                sync_ipc::sync_task_run_log,
-                sync_ipc::sync_tasks_ledger,
-                sync_ipc::sync_tasks_ledger_set,
-                sync_ipc::sync_folder_tasks_flag,
-                sync_ipc::sync_task_run_now,
-                sync_ipc::sync_task_save,
-                sync_ipc::sync_task_forget,
-                sync_ipc::sync_paced_work,
-                sync_ipc::sync_task_schedule_preview,
-                // The batched pair (Story 59.4): the Tasks pane's multi-selection acts
-                // on several ids in one call and renders the per-id receipt. The
-                // single-id `sync_task_save` / `sync_task_forget` above stay — the edit
-                // form and the one-row Forget are still their callers.
-                sync_ipc::sync_tasks_set_enabled,
-                sync_ipc::sync_tasks_forget,
-                copy_ipc::copy_start,
-                copy_ipc::copy_status,
-                copy_ipc::copy_cancel,
+                files_entry_ipc::sync_write_entry,
+                // A file's own properties (Story 50.4, FR-283): the same
+                // `WriteScope::route` decides read and write.
+                files_entry_ipc::sync_read_frontmatter,
+                files_entry_ipc::sync_write_frontmatter,
                 sessions_ipc::sessions_roots,
                 sessions_ipc::sessions_list,
                 sessions_ipc::sessions_rescan,
@@ -1681,8 +1397,6 @@ pub fn run() {
                 sessions_ipc::sessions_search,
                 sessions_ipc::sessions_search_cancel,
                 notes_ipc::notes_vaults,
-                notes_ipc::notes_vault_flag,
-                notes_ipc::notes_vault_settings_save,
                 notes_ipc::notes_vault_active,
                 notes_ipc::notes_vault_set_active,
                 notes_ipc::notes_capture_impact,
@@ -1829,18 +1543,6 @@ pub fn run() {
                     if let Err(error) = window.hide() {
                         tracing::warn!(%error, "could not hide main window on close");
                     }
-                    // The window going away is the strongest available signal that
-                    // the other machine wants these bytes, so it force-flushes every
-                    // notes vault (FR-115, AD-62). A commit needs no network; a push
-                    // that cannot complete is a journal row (AD-49), so nothing here
-                    // can block the close.
-                    notes_vault::flush();
-                }
-                // Losing focus is the weaker version of the same signal, and it is
-                // the one that fires when the user switches app without hiding
-                // anything. `push_on_blur` decides whether it reaches the network.
-                WindowEvent::Focused(false) => {
-                    notes_vault::flush();
                 }
                 // Keeper back in front is one of the things that clear a
                 // refusal to listen for the phrase (Epic 65, AD-190): the
@@ -1961,46 +1663,6 @@ pub fn run() {
                 // `kill_on_drop`) if it hangs. Bounded — quit is never stuck.
                 ipc::finalize_recording_for_quit(&state);
             }
-            // Flush every notes vault before the supervisor is signalled
-            // (FR-115, AD-62): quitting mid-typing must not lose the note. The
-            // wait is bounded, and bounding it is safe precisely because the
-            // commit already happened locally and an outstanding push is a
-            // journal row the next launch drains — the work is queued, not
-            // dropped.
-            #[cfg(desktop)]
-            notes_vault::flush_for_quit();
-            // Ask the sync supervisor to stop before the account teardown
-            // below: the engine finishes the unit it holds and leaves its
-            // journal row intact, so an interrupted push is re-driven next
-            // launch instead of being killed mid-write.
-            //
-            // ...and hand this host's task leases back in the same call
-            // (Story 57.5, AD-137, NFR-42). Signalling alone was not enough
-            // and the gap was a race the app loses: `start_supervisor` drops
-            // the spawned task's `JoinHandle` (`sync.rs:445-451`), nothing
-            // here awaits it, and `Engine::run`'s post-loop `finalize()` —
-            // which is what reaches `db::release_host_leases` — therefore
-            // may never be polled before the process exits. A task holding
-            // a lease at quit would then be unrunnable by ANY host for the
-            // whole of `TASK_LEASE_MS`, and the lease names a pid the next
-            // launch cannot prove dead.
-            //
-            // Releasing them the instant the signal is sent was not the fix
-            // either, and this arm is why: the process does NOT exit here —
-            // the bounded `shutdown_all` below runs first — so a supervisor
-            // already inside a task run keeps going, with a git child that
-            // has no `kill_on_drop`. `finalize_for_quit` therefore settles
-            // in-flight runs within a bounded budget and only then releases,
-            // and it never releases a lease whose run is still executing:
-            // freeing that one let the daemon on a shared `sync.db` start a
-            // second concurrent run over the same working tree.
-            //
-            // Deliberately NOT on the window-close path: closing hides the
-            // window and keeps the host (`WindowEvent::CloseRequested`
-            // above), so releasing there would stop tasks the user never
-            // asked to stop.
-            #[cfg(desktop)]
-            sync::finalize_for_quit();
             // A short, bounded graceful shutdown: `shutdown_all` awaits each
             // account's `sync.stop()`. Bounding it keeps quit responsive even if a
             // network teardown hangs.
@@ -2047,14 +1709,9 @@ pub fn run() {
             voice_island::resumed();
             #[cfg(target_os = "ios")]
             voice_notify::resumed();
-            // The folder on the phone syncs on foreground (Epic 66,
-            // NFR-57): no supervisor ticks here, so this and
-            // pull-to-refresh are the only times a remote change arrives.
+            // The phone's drives refresh on foreground (Epic 66, NFR-57).
             #[cfg(not(desktop))]
-            {
-                sync::phone_sync_all(app_handle, "foreground");
-                files_phone::phone_files_all(app_handle, "foreground");
-            }
+            files_phone::phone_files_all(app_handle, "foreground");
         }
         // `RunEvent::Reopen` is an Apple-platform variant (there is no dock on
         // Linux/Windows), so this arm is gated on macOS specifically rather than on

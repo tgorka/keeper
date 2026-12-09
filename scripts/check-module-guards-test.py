@@ -8,6 +8,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import shutil
 import signal
 import subprocess
 import sys
@@ -174,5 +175,80 @@ with tempfile.TemporaryDirectory(prefix="keeper-module-guards-") as temporary:
     # A real cargo parse error must remain an error, including its diagnostic.
     (root / "Cargo.toml").write_text("[invalid\n")
     run("cargo failure RED", "check-module-edges.py", "error: unclosed table, expected `]`", env)
+
+with tempfile.TemporaryDirectory(prefix="keeper-sync-retired-") as temporary:
+    root = Path(temporary)
+    wf = root / "wf"
+    wf.mkdir()
+    clean_workflow = "jobs:\n  cli:\n    steps:\n      - run: cargo build -p keeper-cli\n"
+    (wf / "release.yml").write_text(clean_workflow)
+    base_members = ["crates/keeper", "crates/keeper-agent", "crates/keeper-core"]
+
+    def write_workspace(members=base_members):
+        (root / "Cargo.toml").write_text(
+            '[workspace]\nresolver = "2"\nmembers = ' + json.dumps(members) +
+            '\nexclude = ["vendor/keeper-sync"]\n')
+
+    def crate(name, deps=None, kind="dependencies", base="crates"):
+        path = root / base / name
+        path.mkdir(parents=True, exist_ok=True)
+        (path / "lib.rs").write_text("")
+        text = f'[package]\nname = "{name}"\nversion = "0.0.0"\nedition = "2021"\n[lib]\npath = "lib.rs"\n'
+        if deps:
+            text += f"[{kind}]\n"
+            for dep in deps:
+                dep_name, dep_path = dep if isinstance(dep, tuple) else (dep, f"../{dep}")
+                text += f'{dep_name} = {{ path = "{dep_path}" }}\n'
+        (path / "Cargo.toml").write_text(text)
+
+    write_workspace()
+    for name in ("keeper", "keeper-agent", "keeper-core"):
+        crate(name)
+    crate("keeper-sync", base="vendor")
+    env = dict(os.environ, KEEPER_MODULE_MANIFEST=str(root / "Cargo.toml"),
+               KEEPER_WORKFLOWS=str(wf), CARGO_NET_OFFLINE="true",
+               CARGO_TERM_COLOR="never")
+
+    run("sync-retired baseline GREEN", "check-sync-retired.py", env=env)
+
+    crate("keeper", [("keeper-sync", "../../vendor/keeper-sync")])
+    run("sync-retired keeper normal dep RED", "check-sync-retired.py",
+        "keeper links retired keeper-sync", env)
+    crate("keeper")
+    run("sync-retired keeper normal dep reverted GREEN", "check-sync-retired.py", env=env)
+
+    crate("keeper-agent", [("keeper-sync", "../../vendor/keeper-sync")], kind="dev-dependencies")
+    run("sync-retired keeper-agent dev dep RED", "check-sync-retired.py",
+        "keeper-agent links retired keeper-sync", env)
+    crate("keeper-agent")
+    run("sync-retired keeper-agent dev dep reverted GREEN", "check-sync-retired.py", env=env)
+
+    crate("keeper-syncd")
+    write_workspace([*base_members, "crates/keeper-syncd"])
+    run("sync-retired member keeper-syncd RED", "check-sync-retired.py",
+        "retired crate keeper-syncd", env)
+    write_workspace()
+    shutil.rmtree(root / "crates/keeper-syncd")
+    run("sync-retired member keeper-syncd reverted GREEN", "check-sync-retired.py", env=env)
+
+    (root / "crates/keeper-sync").mkdir()
+    run("sync-retired stray dir RED", "check-sync-retired.py",
+        "crates/keeper-sync exists again", env)
+    shutil.rmtree(root / "crates/keeper-sync")
+    run("sync-retired stray dir reverted GREEN", "check-sync-retired.py", env=env)
+
+    (wf / "release.yml").write_text(
+        "jobs:\n  cli:\n    steps:\n      - run: cargo build --release -p keeper-syncd\n")
+    run("sync-retired workflow syncd RED", "check-sync-retired.py",
+        "a workflow builds or ships", env)
+    (wf / "release.yml").write_text(clean_workflow)
+    run("sync-retired workflow syncd reverted GREEN", "check-sync-retired.py", env=env)
+
+    (wf / "release.yml").write_text(
+        "jobs:\n  cli:\n    steps:\n      - run: cargo check -p keeper -p keeper-sync\n")
+    run("sync-retired workflow sync RED", "check-sync-retired.py",
+        "a workflow builds or ships", env)
+    (wf / "release.yml").write_text(clean_workflow)
+    run("sync-retired workflow sync reverted GREEN", "check-sync-retired.py", env=env)
 
 print("module guard on-disk acceptance tests passed")

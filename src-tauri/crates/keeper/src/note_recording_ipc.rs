@@ -481,8 +481,9 @@ pub fn media_block_without_session(text: String, session_id: String) -> Option<S
 mod tests {
     use std::sync::Arc;
 
-    use keeper_sync::exclude::ExcludeSet;
-    use keeper_sync::profile::NotesConfig;
+    use keeper_folder::exclude::ExcludeSet;
+
+    use crate::notes_vault::VaultConfig;
 
     use super::*;
 
@@ -503,7 +504,7 @@ mod tests {
             name: "mind".to_owned(),
             root: root.clone(),
             local_path: root,
-            config: NotesConfig::default(),
+            config: VaultConfig::default(),
             excludes: Arc::new(ExcludeSet::new(&[]).expect("built-in excludes")),
         }
     }

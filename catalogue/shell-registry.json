@@ -85,18 +85,6 @@
       }
     },
     {
-      "id": "sync",
-      "module": "app",
-      "title": "Sync",
-      "icon": "folder-sync",
-      "component": "sync",
-      "documentArea": "none",
-      "condition": {
-        "capability": "sync",
-        "tier": null
-      }
-    },
-    {
       "id": "files",
       "module": "app",
       "title": "Files",
@@ -104,7 +92,7 @@
       "component": "files",
       "documentArea": "beside",
       "condition": {
-        "capability": "sync",
+        "capability": null,
         "tier": null
       }
     },
@@ -127,18 +115,6 @@
       "icon": "flask-conical",
       "component": "sessions",
       "documentArea": "beside",
-      "condition": {
-        "capability": "sessions",
-        "tier": null
-      }
-    },
-    {
-      "id": "tasks",
-      "module": "app",
-      "title": "Tasks",
-      "icon": "calendar-clock",
-      "component": "tasks",
-      "documentArea": "beside-while-holding",
       "condition": {
         "capability": "sessions",
         "tier": null
@@ -178,15 +154,6 @@
           "component": "device-name",
           "condition": {
             "capability": null,
-            "tier": null
-          }
-        },
-        {
-          "id": "device",
-          "module": "app",
-          "component": "device",
-          "condition": {
-            "capability": "sync",
             "tier": null
           }
         },
@@ -358,16 +325,7 @@
           "module": "app",
           "component": "sync",
           "condition": {
-            "capability": "sync",
-            "tier": null
-          }
-        },
-        {
-          "id": "tasks",
-          "module": "app",
-          "component": "tasks",
-          "condition": {
-            "capability": "sync",
+            "capability": null,
             "tier": null
           }
         },
@@ -375,15 +333,6 @@
           "id": "jobs",
           "module": "app",
           "component": "jobs",
-          "condition": {
-            "capability": null,
-            "tier": null
-          }
-        },
-        {
-          "id": "sync-git",
-          "module": "app",
-          "component": "sync-git",
           "condition": {
             "capability": null,
             "tier": null
@@ -517,12 +466,6 @@
       "module": "app",
       "fallbackName": "Recording",
       "component": null
-    },
-    {
-      "id": "run",
-      "module": "app",
-      "fallbackName": null,
-      "component": "run"
     }
   ],
   "slots": [

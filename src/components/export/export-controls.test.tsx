@@ -158,7 +158,7 @@ beforeEach(() => {
   toastError.mockReset();
   capabilitiesStore
     .getState()
-    .applySnapshot({ ...DEFAULT_CAPABILITIES, sync: true, revealInFileManager: true });
+    .applySnapshot({ ...DEFAULT_CAPABILITIES, revealInFileManager: true });
 });
 
 /** The note door: the item as it is mounted, inside a real Radix menu. */
@@ -280,7 +280,7 @@ describe("the file door — a panel's header", () => {
   it("offers no Reveal where the platform has no file manager, and still exports", async () => {
     capabilitiesStore
       .getState()
-      .applySnapshot({ ...DEFAULT_CAPABILITIES, sync: true, revealInFileManager: false });
+      .applySnapshot({ ...DEFAULT_CAPABILITIES, revealInFileManager: false });
     await mountFilePanel();
     fireEvent.click(await screen.findByRole("button", { name: EXPORT_FILE_LABEL }));
 

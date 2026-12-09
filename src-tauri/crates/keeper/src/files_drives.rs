@@ -297,6 +297,14 @@ pub(crate) fn by_id(id: &str) -> Option<HeldDrive> {
     held().into_iter().find(|held| held.id() == id)
 }
 
+/// Resolve `root_id` to a [`DriveFolder`] for the sessions runtime.
+pub(crate) fn sessions_drive(root_id: &str) -> Result<DriveFolder, keeper_core::vm::IpcError> {
+    let held = by_id(root_id).ok_or_else(|| {
+        crate::files_entry_ipc::open_failure(format!("This device holds no drive {root_id}."))
+    })?;
+    Ok(drive_folder(&held, opener(&held.domain)))
+}
+
 // ── roles and references in settings and the device file (AC12) ───────
 
 /// What this device does with a drive's recordings and voices, for its
@@ -505,35 +513,45 @@ pub(crate) fn inline_names(
     inline_names_in(&files, held, matches).map_err(|error| error.to_string())
 }
 
-/// A sessions tree entry's mark on a `keeper-files` drive (119.4), in the
-/// Files pane's words (`browse::EntrySyncStatus`): a folder is synced; a
-/// file delivered with its content is synced; one whose change waits in the
-/// outbox, or that is only here, is waiting; a path the drive holds but this
-/// device does not is virtual; one the drive cannot answer is unknown.
+/// A sessions tree or Files pane entry's durability status on a `keeper-files` drive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DriveEntryStatus {
+    /// A folder, or a file delivered with its content.
+    Synced,
+    /// A file whose change waits in the outbox or exists only on this device.
+    Waiting,
+    /// A path the drive holds that this device has not fetched.
+    Virtual,
+    /// A path whose status the drive could not answer.
+    Unknown,
+}
+
+/// A sessions tree or Files pane entry's mark on a `keeper-files` drive:
+/// a folder is synced; a file delivered with its content is synced; one whose
+/// change waits in the outbox, or that is only here, is waiting; a path the
+/// drive holds but this device does not is virtual; one the drive cannot answer
+/// is unknown.
 pub(crate) fn entry_status(
     files: &Files,
     held: &HeldDrive,
     subpath: &str,
     is_dir: bool,
-) -> keeper_sync::browse::EntrySyncStatus {
-    use keeper_sync::browse::EntrySyncStatus;
+) -> DriveEntryStatus {
     if is_dir {
-        return EntrySyncStatus::Synced;
+        return DriveEntryStatus::Synced;
     }
     match files.path_durability(&held.drive, subpath) {
-        Ok(Some(PathDurability::Pushed)) => EntrySyncStatus::Synced,
-        Ok(Some(PathDurability::Committed | PathDurability::Local)) => {
-            EntrySyncStatus::Waiting { reason: None }
-        }
+        Ok(Some(PathDurability::Pushed)) => DriveEntryStatus::Synced,
+        Ok(Some(PathDurability::Committed | PathDurability::Local)) => DriveEntryStatus::Waiting,
         Ok(None) => match files.in_drive(&held.drive, subpath) {
-            Ok(true) => EntrySyncStatus::Virtual,
-            Ok(false) => EntrySyncStatus::Waiting { reason: None },
-            Err(_) => EntrySyncStatus::Unknown,
+            Ok(true) => DriveEntryStatus::Virtual,
+            Ok(false) => DriveEntryStatus::Waiting,
+            Err(_) => DriveEntryStatus::Unknown,
         },
-        Err(_) => EntrySyncStatus::Unknown,
+        Err(_) => DriveEntryStatus::Unknown,
     }
 }
 
 #[cfg(test)]
 #[path = "files_drives_tests.rs"]
-mod tests;
+pub(crate) mod tests;

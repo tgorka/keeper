@@ -111,8 +111,8 @@ Use a **draft** release while building. Nothing in CI makes one — the app job
 fails before its upload (D-1), and the agentd job that used to make one left
 with keeper-agentd (104.1) — so create it by hand right after pushing the tag
 (`gh release create v0.10.4 --draft --verify-tag`; `--verify-tag` needs the
-tag on the remote, so the push comes first). The tag build's Linux-side jobs
-wait for that draft and attach `keeper-cli` and `keeper-syncd` to it; the Mac
+tag on the remote, so the push comes first). The tag build's Linux-side job
+waits for that draft and attaches `keeper-cli` to it; the Mac
 script uploads the app into it later and fails when there is none. A release
 published before its `latest.json` is attached can temporarily break the
 updater endpoint. The script names the repository explicitly because the
@@ -214,14 +214,13 @@ build; a value that is not a sha is ignored with a warning rather than believed.
    **draft** for it at once: `gh release create v0.10.4 --draft --verify-tag`.
    The tag starts `Release`. Its macOS CI job fails its
    missing-notarization-material gate (D-1); that no longer matters to the
-   rest. The `keeper-cli (x86_64-unknown-linux-gnu)` and `keeper-syncd`
-   (`x86_64-unknown-linux-gnu`, `aarch64-apple-darwin`) jobs run independently
-   of it: each first refuses a tag that disagrees with `tauri.conf.json`
+   rest. The `keeper-cli (x86_64-unknown-linux-gnu)` job runs independently
+   of it: it first refuses a tag that disagrees with `tauri.conf.json`
    (`scripts/check-release-tag-version.sh`, the macOS job's own guard), then
    builds, packages with a `.sha256`, passes the privileged-credential scan,
    waits for the tag's draft until a 20-minute deadline
-   (`scripts/attach-release-companion.sh`) and attaches to it. They never
-   create a release, refuse one that is not a draft, and re-check the draft
+   (`scripts/attach-release-companion.sh`) and attaches to it. It never
+   creates a release, refuses one that is not a draft, and re-checks the draft
    before every delete and upload (a re-run replaces its own earlier asset,
    by id, only on a draft; no `--clobber`). Those checks cannot see a
    publication in the seconds between a check and the request after it, so
@@ -314,7 +313,7 @@ build was inert.
 | CI `frontend`: provisioning and environment safety | `node --test scripts/posthog/*.test.mjs`, no credentials or live service; fixtures are not live API evidence |
 | CI `build`: synthetic management-env canary | `POSTHOG_PERSONAL_API_KEY=KEEPER_PRIVILEGED_KEY_MUST_NOT_SHIP_71` is supplied only as a noncredential to the real app build; scanner requires absence from `dist`, the release `keeper` executable and staged `keeper-rec` |
 | Release app pre-upload gate | `scripts/posthog/release-build.mjs` is tauri-action's build runner. It runs Tauri, requires real executable `Contents/MacOS/keeper` and `keeper-rec`, scans `dist` and all regular files in the actual uncompressed `.app`, and returns failure before tauri-action can upload assets |
-| Release companion gate | The Linux and macOS syncd jobs and the Linux keeper-cli job run independently of the app job; each scans its packaged executable (`src-tauri/keeper-syncd-$TARGET`, `src-tauri/keeper-cli-x86_64-unknown-linux-gnu`) after packaging, then waits for the tag's hand-created draft and attaches it and its checksum (`scripts/attach-release-companion.sh`); no fallback release creation, and a non-draft release is refused |
+| Release companion gate | The Linux keeper-cli job runs independently of the app job; it scans its packaged executable (`src-tauri/keeper-cli-x86_64-unknown-linux-gnu`) after packaging, then waits for the tag's hand-created draft and attaches it and its checksum (`scripts/attach-release-companion.sh`); no fallback release creation, and a non-draft release is refused |
 | `posthog.yml` manual operations | Secret-free preflight verifies required `tgorka` reviewer and a single `main` branch policy before the protected personal-key job can start. Main-only trusted checkout and reviewed manifest hash required for apply/smoke. Not a PR status check; never runs with PR code |
 | Egress release note | Diff `docs/egress.md` against the preceding tag and review all changed destinations/consent boundaries |
 
@@ -340,9 +339,11 @@ Before publishing:
 - [ ] App dmg, updater archive, signature, and `latest.json` are uploaded and
   verified from their **downloaded, unpacked** contents. The local build is
   identity-signed but not notarized; record that distinction explicitly.
-- [ ] The `keeper-cli` and `keeper-syncd` jobs of the tag's run attached
-  their assets and `.sha256` sidecars to the draft; a job that did not is
-  re-run, or its absence is stated in the release notes, rather than checked off.
+- [ ] The `keeper-cli` job of the tag's run attached its asset and `.sha256`
+  sidecar to the draft; if it did not, re-run it or state its absence in the
+  release notes rather than checking it off.
+- [ ] The release notes state that git folder sync ended and what an existing
+  install should do (linking `docs/sync.md`).
 - [ ] Review the egress diff and confirm fresh-install default-off, separate
   category behavior, revocation and synthetic-only replay using real requests
   on each platform/surface claimed for this release.
@@ -420,7 +421,7 @@ admin must, under **Settings → Branches → Branch protection rules** for `mai
 - **Rust** — `rustfmt --check`, clippy `-D warnings`, cargo-nextest.
 - **Tauri build** — `tauri build --no-bundle` with a synthetic management-env canary, followed by credential exclusion over frontend assets, the app executable and staged recording sidecar.
 - **iOS (compile check)** — `cargo check --workspace --target aarch64-apple-ios` (Rust, device-free compile gate; no signing/simulator).
-- **Android (compile and debug APK)** — on `ubuntu-latest` with the image's SDK and NDK: `bun run check:android-graph`, `cargo check -p keeper -p keeper-core -p keeper-sync -p keeper-agent --target aarch64-linux-android`, then `tauri android build --debug --apk --target aarch64`, then the resolved-classpath licence scan (`./gradlew -q :app:dependencies` for the debug and release runtime classpaths, checked by `the_resolved_android_classpath_is_licensed`; docs/android.md § What Gradle resolves), the debug-signed APK (the runner's throwaway debug key) uploaded as the `keeper-android-debug-apk` artifact (Epic 98, story 98.3 #1; docs/android.md). No release signing in CI. Its first green run is owed on story 98.3's pull request.
+- **Android (compile and debug APK)** — on `ubuntu-latest` with the image's SDK and NDK: `bun run check:android-graph`, `cargo check -p keeper -p keeper-core -p keeper-agent --target aarch64-linux-android`, then `tauri android build --debug --apk --target aarch64`, then the resolved-classpath licence scan (`./gradlew -q :app:dependencies` for the debug and release runtime classpaths, checked by `the_resolved_android_classpath_is_licensed`; docs/android.md § What Gradle resolves), the debug-signed APK (the runner's throwaway debug key) uploaded as the `keeper-android-debug-apk` artifact (Epic 98, story 98.3 #1; docs/android.md). No release signing in CI. Its first green run is owed on story 98.3's pull request.
 - **Recording sidecar (gapless-concat, NFR-22)** — `swift test` on the `keeper-rec` package (rotation unit tests + the gapless-concat gate, fixtures generated on the runner; no capture hardware, no signing). Maps to the `recording` job in `ci.yml`.
 
 These correspond to the `licenses`, `frontend`, `rust`, `build`, `ios`, `android`, and `recording` jobs in

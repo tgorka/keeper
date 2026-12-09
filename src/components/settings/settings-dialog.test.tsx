@@ -245,41 +245,8 @@ vi.mock("@/lib/ipc/client", () => ({
   verificationCancel: vi.fn(() => Promise.resolve()),
   iosSyncDisclosureShownGet: vi.fn(() => Promise.resolve(true)),
   iosSyncDisclosureShownSet: vi.fn(() => Promise.resolve()),
-  // Folder sync (Epic 29): only read when the `sync` capability is on, which
-  // the default desktop tier below leaves off.
-  syncProfiles: vi.fn(() => Promise.resolve([])),
-  syncTasks: vi.fn(async () => ({ tasks: [], unknown: [] })),
-  syncTasksLedger: vi.fn(async () => ({
-    chosenProfileId: null,
-    resolvedProfileId: null,
-    resolvedProfileName: null,
-    root: null,
-    subfolder: "tasks",
-  })),
-  syncTasksLedgerSet: vi.fn(async () => undefined),
-  syncStatuses: vi.fn(() => Promise.resolve([])),
-  syncProfileSave: vi.fn(),
-  syncProfileRemove: vi.fn(),
-  syncProfileSetEnabled: vi.fn(),
-  syncFolderNow: vi.fn(),
-  syncVerify: vi.fn(),
-  syncDevice: vi.fn(() => Promise.resolve({ id: "01DEVICE", label: "iPhone" })),
-  // Settings › Sync's "New drives go in": absent here, as on a phone.
-  syncDriveFolderGet: vi.fn(() => Promise.resolve(null)),
-  // The git report (Story 34.14) renders BESIDE the `sync` gate, so it mounts on
-  // every desktop tier including one with sync off. `unsupported` is the default
-  // here because that is the one state which renders nothing, leaving every
-  // pre-existing assertion in this file untouched; the cases that care opt in.
-  syncGitStatus: vi.fn(() =>
-    Promise.resolve({
-      state: "unsupported",
-      summary: null,
-      problem: null,
-      engine: "git",
-      configuredPath: null,
-    }),
-  ),
-  syncGitPathSet: vi.fn(),
+  gitRetirementNotice: vi.fn(() => Promise.resolve(null)),
+  gitRetirementDismiss: vi.fn(() => Promise.resolve()),
   // Settings → Quick capture (Story 45.16). The section hydrates the vault
   // mirror and, once it has a vault, reads the template list and the
   // consequence of the configured tag. Mocked here because a module factory
@@ -289,7 +256,6 @@ vi.mock("@/lib/ipc/client", () => ({
   notesVaultActive: vi.fn(() => Promise.resolve(null)),
   notesTemplates: vi.fn(() => Promise.resolve([])),
   notesCaptureImpact: vi.fn(() => Promise.resolve([])),
-  notesVaultSettingsSave: vi.fn(),
   capabilities: vi.fn(),
   // Settings › Agents & voice: the old agent rooms' count (108.2).
   oldAgentRoomsGet: vi.fn(() => Promise.resolve({ remaining: 0, left: 0, failure: null })),
@@ -321,11 +287,6 @@ import {
   STORAGE_HONESTY_SENTENCE,
 } from "@/components/settings/at-rest-encryption-choice";
 import {
-  DEVICE_NAME_RESET,
-  DEVICE_NAME_SAVE,
-  DEVICE_NAME_TITLE,
-} from "@/components/settings/device-name-section";
-import {
   BADGE_NOT_LIVE_SENTENCE,
   NO_BACKGROUND_SYNC_SENTENCE,
 } from "@/components/settings/no-background-sync-disclosure";
@@ -348,13 +309,8 @@ import {
   VOICE_SHORTCUT_LABEL,
   VOICE_SHORTCUT_NOTE,
 } from "@/components/settings/settings-dialog";
-import { SYNC_GIT_TITLE } from "@/components/settings/sync-git-row";
-import { SYNC_SECTION_SENTENCE, SYNC_SECTION_TITLE } from "@/components/settings/sync-section";
 import type { AccountVm } from "@/lib/ipc/client";
 import {
-  deviceNameGet,
-  deviceNameReset,
-  deviceNameSet,
   dockBadgeModeSet,
   encryptionPosture,
   type HotkeyVm,
@@ -375,9 +331,6 @@ import {
   setHonorRemoteDeletions,
   setUndoSendAgentWindow,
   setUndoSendWindow,
-  syncDevice,
-  syncGitStatus,
-  syncProfiles,
   undoSendAgentWindow,
   undoSendWindow,
   unifiedpushConfirm,
@@ -393,7 +346,6 @@ import { encryptionStatusStore } from "@/lib/stores/encryption-status";
 import { keyBackupStore } from "@/lib/stores/key-backup";
 import { notesVaultsStore, resetNotesVaultsStoreForTest } from "@/lib/stores/notes-vaults";
 import { settingsUiStore } from "@/lib/stores/settings-ui";
-import { resetSyncStoreForTest } from "@/lib/stores/sync";
 import { verificationStore } from "@/lib/stores/verification";
 import { voiceStore } from "@/lib/stores/voice";
 import { wizardStore } from "@/lib/stores/wizard";
@@ -417,8 +369,6 @@ const mockMenuBarGet = vi.mocked(menuBarPresenceGet);
 const mockPermissionState = vi.mocked(notificationPermissionState);
 const mockOpenAppSettings = vi.mocked(iosOpenAppSettings);
 const mockBadgeModeSet = vi.mocked(dockBadgeModeSet);
-const mockSyncProfiles = vi.mocked(syncProfiles);
-const mockGitStatus = vi.mocked(syncGitStatus);
 const mockVoiceAvailability = vi.mocked(voiceAvailability);
 const mockVoiceHotkeyGet = vi.mocked(voiceHotkeyGet);
 const mockVoiceHotkeySet = vi.mocked(voiceHotkeySet);
@@ -454,7 +404,6 @@ const DESKTOP_CAPABILITIES = {
   // Story 66.3: the phone's reveal; false on every desktop fixture.
   shareOut: false,
   recording: false,
-  sync: false,
   notes: false,
   sessions: false,
   overlayTitleBar: false,
@@ -532,19 +481,6 @@ beforeEach(() => {
   mockOpenAppSettings.mockResolvedValue(undefined);
   mockBadgeModeSet.mockClear();
   mockBadgeModeSet.mockResolvedValue(undefined);
-  mockGitStatus.mockClear();
-  // Pinned here rather than left to the `vi.mock` factory: `unsupported` is the
-  // one state the git row renders nothing for, which is what keeps every
-  // assertion in `describe("SettingsDialog")` untouched by it. The placement
-  // describe overrides this, and overriding a default that is re-established
-  // every test is a decision; overriding one that merely survived is a guess.
-  mockGitStatus.mockResolvedValue({
-    state: "unsupported",
-    summary: null,
-    problem: null,
-    engine: "git",
-    configuredPath: null,
-  });
   // Unanswered (the project's ES2020 lib has no Promise.withResolvers): the
   // line draws nothing, so no other assertion meets it.
   accountsStore.getState().clear();
@@ -582,7 +518,6 @@ afterEach(() => {
   keyBackupStore.getState().reset();
   verificationStore.setState({ flow: null, modalOpen: false, activeAccountId: null });
   capabilitiesStore.setState({ capabilities: DEFAULT_CAPABILITIES, hydrated: false });
-  resetSyncStoreForTest();
   voiceStore.setState({ state: null, unavailable: undefined, wake: null });
 });
 
@@ -1319,72 +1254,6 @@ describe("SettingsDialog", () => {
     );
   });
 
-  // ── Sync section (Epic 29, Story 29.4) ─────────────────────────────────────
-  it("does not render the Sync section at all when the sync capability is off", async () => {
-    mockPosture.mockResolvedValue(false);
-    // beforeEach hydrated the desktop tier with sync: false — a machine with no
-    // usable git gets no sync UI, not a disabled one.
-    render(<SettingsDialog open onOpenChange={() => {}} />);
-    await screen.findByText(STORAGE_HONESTY_SENTENCE);
-
-    expect(screen.queryByText(SYNC_SECTION_TITLE)).not.toBeInTheDocument();
-    expect(screen.queryByText(SYNC_SECTION_SENTENCE)).not.toBeInTheDocument();
-    expect(mockSyncProfiles).not.toHaveBeenCalled();
-  });
-
-  it("renders the Sync section when the sync capability is on", async () => {
-    mockPosture.mockResolvedValue(false);
-    capabilitiesStore.getState().applySnapshot({ ...DESKTOP_CAPABILITIES, sync: true });
-    render(<SettingsDialog open onOpenChange={() => {}} />);
-
-    expect(await screen.findByText(SYNC_SECTION_TITLE)).toBeInTheDocument();
-    expect(screen.getByText(SYNC_SECTION_SENTENCE)).toBeInTheDocument();
-    await waitFor(() => expect(mockSyncProfiles).toHaveBeenCalled());
-  });
-
-  it.each([
-    "save",
-    "reset",
-  ] as const)("refreshes the authoritative commit label after %s without reopening Settings", async (operation) => {
-    const original = {
-      name: "iPhone",
-      source: "system",
-      system: "iPhone",
-      sentence: "System.",
-    } as const;
-    const changed = {
-      name: "kalypso",
-      source: "you",
-      system: "iPhone",
-      sentence: "Override.",
-    } as const;
-    vi.mocked(deviceNameGet).mockResolvedValueOnce(operation === "save" ? original : changed);
-    vi.mocked(deviceNameSet).mockResolvedValueOnce(changed);
-    vi.mocked(deviceNameReset).mockResolvedValueOnce(original);
-    // A distinct answer proves we re-read native state rather than copying the name field.
-    vi.mocked(syncDevice)
-      .mockReset()
-      .mockResolvedValue({ id: "01DEVICE", label: "iPhone" })
-      .mockResolvedValueOnce({ id: "01DEVICE", label: "old-native-label" })
-      .mockResolvedValueOnce({ id: "01DEVICE", label: "new-native-label" });
-    mockPosture.mockResolvedValue(false);
-    capabilitiesStore.getState().applySnapshot({ ...DESKTOP_CAPABILITIES, sync: true });
-    render(<SettingsDialog open onOpenChange={() => {}} />);
-    showCategory("Account & device");
-    expect(await screen.findByText("old-native-label")).toBeInTheDocument();
-    const input = await screen.findByRole("textbox", { name: DEVICE_NAME_TITLE });
-    if (operation === "save") {
-      fireEvent.change(input, { target: { value: "kalypso" } });
-    }
-    fireEvent.click(
-      screen.getByRole("button", {
-        name: operation === "save" ? DEVICE_NAME_SAVE : DEVICE_NAME_RESET,
-      }),
-    );
-    expect(await screen.findByText("new-native-label")).toBeInTheDocument();
-    expect(screen.queryByText("old-native-label")).toBeNull();
-  });
-
   it("shows the old agent rooms the accounts are still in, on every tier, and leaves them (108.2)", async () => {
     vi.mocked(oldAgentRoomsGet).mockResolvedValueOnce({ remaining: 2, left: 0, failure: null });
     vi.mocked(oldAgentRoomsLeave).mockResolvedValueOnce({ remaining: 0, left: 2, failure: null });
@@ -1397,57 +1266,6 @@ describe("SettingsDialog", () => {
     fireEvent.click(screen.getByRole("button", { name: OLD_AGENT_ROOMS_LEAVE }));
     expect(await screen.findByText(oldAgentRoomsLeftSentence(2))).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: OLD_AGENT_ROOMS_LEAVE })).toBeNull();
-  });
-});
-
-/**
- * The placement, which is the whole decision in DW-122 and the one thing a unit
- * test of the component in isolation cannot check.
- *
- * `capabilities.sync` IS "a usable git was found", so the Sync section is absent
- * on exactly the machines the report exists for. Putting the report inside that
- * section would make it unreachable precisely when it is the only thing worth
- * reading, and nothing else in this suite would notice.
- *
- * A sibling of `describe("SettingsDialog")` rather than a case inside it,
- * because it asserts what that describe's own tests take for granted. That is
- * why the mock and store hooks above are file-scoped: this block inherits the
- * same baseline every other test gets, and its `beforeEach` below overrides one
- * pinned value rather than depending on which value happened to survive.
- */
-describe("SettingsDialog git report placement", () => {
-  beforeEach(() => {
-    // Overrides the file-scoped `unsupported`, which renders nothing: a report
-    // that renders nothing cannot demonstrate where it renders.
-    mockGitStatus.mockResolvedValue({
-      state: "tooOld",
-      summary: null,
-      problem: "/usr/local/bin/git is 2.23, below the 2.42 floor",
-      engine: "git",
-      configuredPath: null,
-    });
-  });
-
-  it("renders the git report with the sync capability OFF, where the Sync section is not", async () => {
-    mockPosture.mockResolvedValue(false);
-    capabilitiesStore.getState().applySnapshot(DESKTOP_CAPABILITIES);
-    render(<SettingsDialog open onOpenChange={() => {}} />);
-
-    expect(await screen.findByText(SYNC_GIT_TITLE)).toBeInTheDocument();
-    expect(
-      screen.getByText("/usr/local/bin/git is 2.23, below the 2.42 floor"),
-    ).toBeInTheDocument();
-    // The section it explains the absence of is genuinely absent.
-    expect(screen.queryByText(SYNC_SECTION_TITLE)).not.toBeInTheDocument();
-  });
-
-  it("renders it with the capability ON too, so a pinned path can still be cleared", async () => {
-    mockPosture.mockResolvedValue(false);
-    capabilitiesStore.getState().applySnapshot({ ...DESKTOP_CAPABILITIES, sync: true });
-    render(<SettingsDialog open onOpenChange={() => {}} />);
-
-    expect(await screen.findByText(SYNC_GIT_TITLE)).toBeInTheDocument();
-    expect(screen.getByText(SYNC_SECTION_TITLE)).toBeInTheDocument();
   });
 });
 
@@ -1478,7 +1296,6 @@ describe("SettingsDialog quick capture", () => {
           unreadCount: 0,
           captureTemplate: null,
           captureTag: null,
-          cadence: { commitIdleMs: 2000, pushIntervalMs: 30000, pushOnBlur: true },
         },
       ],
       activeVaultId: "v1",

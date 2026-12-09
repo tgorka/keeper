@@ -1153,9 +1153,6 @@ pub fn registry_sections(
 pub enum TrayMenu {
     /// Presence only (Story 10.3): no live session, no folder syncing.
     Idle,
-    /// The folder-sync rendering (Story 29.2), which REPLACES the idle menu on
-    /// the first sync tick — so it carries whatever the idle menu carries.
-    Sync,
     /// A live session (Story 18.1).
     Recording,
     /// The hold over a terminal failed session (Story 18.4).
@@ -1165,7 +1162,7 @@ pub enum TrayMenu {
 /// The registry ids one tray rendering offers. Membership only — the order the
 /// tray shows them in is the registry's (see [`tray_recording_verbs`]).
 ///
-/// - **Idle / Sync**: start, and nothing else. A stop and a folder reveal belong
+/// - **Idle**: start, and nothing else. A stop and a folder reveal belong
 ///   to a session that exists; the idle tray had no way to begin one at all,
 ///   which is the absence Story 46.16 fills.
 /// - **Recording**: stop + the folder reveal (Story 18.1). Not start: there is
@@ -1176,7 +1173,7 @@ pub enum TrayMenu {
 ///   second restart path with different words.
 fn tray_verb_ids(menu: TrayMenu) -> &'static [&'static str] {
     match menu {
-        TrayMenu::Idle | TrayMenu::Sync => &[RECORDING_START_ID],
+        TrayMenu::Idle => &[RECORDING_START_ID],
         TrayMenu::Recording => &[RECORDING_STOP_ID, RECORDING_OPEN_FOLDER_ID],
         TrayMenu::Error => &[RECORDING_OPEN_FOLDER_ID],
     }
@@ -2663,12 +2660,7 @@ mod tests {
 
     /// Every tray rendering, so a fifth cannot be added without deciding what it
     /// offers: a new variant makes this array fail to compile-length-match below.
-    const TRAY_MENUS: [TrayMenu; 4] = [
-        TrayMenu::Idle,
-        TrayMenu::Sync,
-        TrayMenu::Recording,
-        TrayMenu::Error,
-    ];
+    const TRAY_MENUS: [TrayMenu; 3] = [TrayMenu::Idle, TrayMenu::Recording, TrayMenu::Error];
 
     fn tray_ids(menu: TrayMenu) -> Vec<String> {
         tray_recording_verbs(menu, true)
@@ -2680,16 +2672,8 @@ mod tests {
     #[test]
     fn the_tray_offers_the_start_verb_exactly_where_a_session_can_begin() {
         // The reported absence: from the menu-bar icon there was no way to begin
-        // a recording in ANY state. It belongs in the two renderings that mean
-        // "no session" — and the sync one is not optional, because it REPLACES
-        // the idle menu on the first sync tick, so a verb only in the idle menu
-        // vanishes for as long as a folder syncs.
+        // a recording in ANY state. It belongs in the idle rendering ("no session").
         assert_eq!(tray_ids(TrayMenu::Idle), [RECORDING_START_ID]);
-        assert_eq!(
-            tray_ids(TrayMenu::Sync),
-            [RECORDING_START_ID],
-            "the sync menu replaces the idle one and must carry the same verb"
-        );
 
         // …and nowhere else. A start item that lingered into a live session
         // would offer a second recording; one in the error hold would be a

@@ -134,7 +134,7 @@ from `src-tauri/` after changing the dependency graph. New advisory IDs still fa
   keeper-graph-query's exact pin is `=0.39.1`. matrix-sdk 0.19.1 still asks for rusqlite
   0.40, so `matrix-sdk-sqlite` comes from the vendored copy in `tools/matrix-sdk-sqlite`
   (its requirement moved to 0.41 only; D-39). `libsqlite3-sys` is `links = "sqlite3"`,
-  so the whole graph (keeper-core, keeper-sync, syncular-client, the graph worker) still
+  so the whole graph (keeper-core, syncular-client, the graph worker) still
   shares one version (`bun run check:one-sqlite`).
 
 No unmaintained crate is replaced in this lane. Each follow-up upgrades or replaces

@@ -28,14 +28,7 @@ import type { PrimaryView } from "@/lib/stores/primary-view";
 import { presentViews, shellRegistryStore } from "@/lib/stores/shell-registry";
 
 /** The full-screen level-1 surfaces the phone stack renders. */
-export type PhoneSurface =
-  | "settings"
-  | "approval"
-  | "bridges"
-  | "sync"
-  | "files"
-  | "notes"
-  | "sessions";
+export type PhoneSurface = "settings" | "approval" | "bridges" | "files" | "notes" | "sessions";
 
 /**
  * The surface a view opens on the phone, or `null` where the phone has none
@@ -55,7 +48,6 @@ export function phoneSurfaceFor(
   capabilities: CapabilitiesVm,
 ): PhoneSurface | null {
   switch (view) {
-    case "sync":
     case "files":
     case "notes":
     case "sessions":

@@ -524,11 +524,8 @@ use keeper_core::notes::naming::note_filename;
 use keeper_core::notes::order::NoteOrder;
 use keeper_core_adapter::notes::{scan, NoteBody, NotesModule, NotesVaults, Reach, VaultError};
 use keeper_core_adapter::sessions::SessionsModule;
-use keeper_core_adapter::sync::{SyncFolders, SyncModule, SyncPass};
 use keeper_core_adapter::vault_fs;
-use keeper_notes_api::{
-    CreateAnswer, CreateInput, FolderStatus, NoteHit, NoteRef, Revision, SyncNowAnswer,
-};
+use keeper_notes_api::{CreateAnswer, CreateInput, NoteHit, NoteRef, Revision};
 use keeper_runtime::{app_module, system_now_ms, AppInfo, Runtime, WireDispatcher};
 use keeper_runtime_api::{
     DomainRef, EdgeFacts, Facts, Listener, Module, OpError, OpenProposals, ProposalMade, WireHost,
@@ -962,82 +959,6 @@ impl NotesVaults for DirVaults {
     }
 }
 
-/// In-memory stand-in for the shell's sync folders, recording each `sync.now`
-/// pass by vault id; `fail_now`, when set, is the engine's error text a pass
-/// fails with.
-pub struct DirSync {
-    pub folders: Mutex<Vec<FolderStatus>>,
-    pub passes: Mutex<Vec<String>>,
-    pub fail_now: Mutex<Option<String>>,
-}
-
-impl DirSync {
-    /// Build a [`DirSync`] holding `folders` with no recorded passes.
-    pub fn new(folders: Vec<FolderStatus>) -> Arc<Self> {
-        Arc::new(Self {
-            folders: Mutex::new(folders),
-            passes: Mutex::new(Vec::new()),
-            fail_now: Mutex::new(None),
-        })
-    }
-}
-
-/// Build a default watching [`FolderStatus`] for `vault` with an optional
-/// `warning`.
-pub fn folder(vault: &str, warning: Option<&str>) -> FolderStatus {
-    FolderStatus {
-        vault: vault.to_owned(),
-        name: format!("Vault {vault}"),
-        state: "watching".to_owned(),
-        phase: "idle".to_owned(),
-        remote: Some("same".to_owned()),
-        pending: 0,
-        settling: 0,
-        last_sync_ms: Some(1),
-        warning: warning.map(str::to_owned),
-        error: None,
-    }
-}
-
-impl SyncFolders for DirSync {
-    fn status(&self, vault: &str) -> Result<FolderStatus, VaultError> {
-        self.folders
-            .lock()
-            .expect("folders")
-            .iter()
-            .find(|f| f.vault == vault)
-            .cloned()
-            .ok_or(VaultError::NotFound)
-    }
-
-    fn sync_now(&self, vault: &str) -> SyncPass {
-        let held = self
-            .folders
-            .lock()
-            .expect("folders")
-            .iter()
-            .any(|f| f.vault == vault);
-        let result = if held {
-            self.passes.lock().expect("passes").push(vault.to_owned());
-            match self.fail_now.lock().expect("fail_now").clone() {
-                Some(text) => Err(VaultError::Unavailable(text)),
-                None => Ok(SyncNowAnswer {
-                    vault: vault.to_owned(),
-                    committed: true,
-                    pushed: true,
-                    pulled: false,
-                    files_changed: 1,
-                    conflicts: 0,
-                    line: format!("pushed to https://ana:s3cret@git.example/{vault}.git"),
-                }),
-            }
-        } else {
-            Err(VaultError::NotFound)
-        };
-        Box::pin(async move { result })
-    }
-}
-
 /// Snapshot every file under `root` recursively (relative path with `/` to
 /// bytes), for checking that a call wrote nothing.
 pub fn tree(root: &Path) -> BTreeMap<String, Vec<u8>> {
@@ -1068,12 +989,11 @@ pub fn tree(root: &Path) -> BTreeMap<String, Vec<u8>> {
     out
 }
 
-/// keeper's runtime with the adapter's modules over `world`'s `Hq`, `vaults`,
-/// and `sync`, behind the wire dispatcher on `host`.
-pub fn compose_with_sync(
+/// keeper's runtime with the adapter's modules over `world`'s `Hq` and
+/// `vaults`, behind the wire dispatcher on `host`.
+pub fn compose(
     world: &World,
     vaults: Arc<dyn NotesVaults>,
-    sync: Arc<DirSync>,
     host: Arc<TestHost>,
 ) -> (Runtime, WireDispatcher) {
     let info = AppInfo {
@@ -1083,7 +1003,7 @@ pub fn compose_with_sync(
         domains: Vec::new(),
         reserved_actions: Vec::new(),
     };
-    // The vaults `notes.vaults` and `sync.status` answer: the ones the dispatcher reaches.
+    // The vaults `notes.vaults` answers: the ones the dispatcher reaches.
     let reacher = Arc::clone(&host);
     let reach: Reach = Arc::new(move || reacher.vaults());
     let modules: Vec<Arc<dyn Module>> = vec![
@@ -1100,22 +1020,11 @@ pub fn compose_with_sync(
             Arc::clone(&world.hq),
             SERVER.to_owned(),
         )),
-        Arc::new(NotesModule::new(vaults, Arc::clone(&reach))),
-        Arc::new(SyncModule::new(sync, reach)),
+        Arc::new(NotesModule::new(vaults, reach)),
     ];
     let (runtime, _) = Runtime::build(info, modules).expect("the composition starts");
     let dispatcher = runtime.wire_dispatcher(host);
     (runtime, dispatcher)
-}
-
-/// keeper's runtime with the adapter's modules over `world`'s `Hq` and
-/// `vaults` (no sync folders), behind the wire dispatcher on `host`.
-pub fn compose(
-    world: &World,
-    vaults: Arc<dyn NotesVaults>,
-    host: Arc<TestHost>,
-) -> (Runtime, WireDispatcher) {
-    compose_with_sync(world, vaults, DirSync::new(Vec::new()), host)
 }
 
 pub fn target(domain: &str) -> Value {

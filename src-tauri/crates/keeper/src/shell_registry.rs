@@ -130,7 +130,6 @@ fn flag_of(capabilities: &CapabilitiesVm, flag: CapabilityFlag) -> bool {
         CapabilityFlag::RevealInFileManager => capabilities.reveal_in_file_manager,
         CapabilityFlag::ShareOut => capabilities.share_out,
         CapabilityFlag::Recording => capabilities.recording,
-        CapabilityFlag::Sync => capabilities.sync,
         CapabilityFlag::Notes => capabilities.notes,
         CapabilityFlag::Sessions => capabilities.sessions,
         CapabilityFlag::OverlayTitleBar => capabilities.overlay_title_bar,
@@ -155,16 +154,16 @@ mod tests {
     }
 
     const FIXTURE: ActionContribution = ActionContribution {
-        id: "fixture-on-sync",
-        title: "Fixture on sync",
+        id: "fixture-on-notes",
+        title: "Fixture on notes",
         category: "Fixture",
         keywords: &["fixture"],
         shortcut: None,
         requires_open_chat: false,
         toggle_group: None,
-        condition: Condition::on(CapabilityFlag::Sync),
+        condition: Condition::on(CapabilityFlag::Notes),
     };
-    static ON_SYNC: ActionContribution = FIXTURE;
+    static ON_NOTES: ActionContribution = FIXTURE;
     static ON_DESKTOP: ActionContribution = ActionContribution {
         id: "fixture-on-desktop",
         condition: Condition::DESKTOP,
@@ -176,7 +175,7 @@ mod tests {
         ..FIXTURE
     };
 
-    fn capabilities(sync: bool) -> CapabilitiesVm {
+    fn capabilities(notes: bool) -> CapabilitiesVm {
         CapabilitiesVm {
             tray_icon: false,
             global_hotkey: false,
@@ -187,8 +186,7 @@ mod tests {
             reveal_in_file_manager: false,
             share_out: false,
             recording: false,
-            sync,
-            notes: false,
+            notes,
             sessions: false,
             overlay_title_bar: false,
             transcription: false,
@@ -203,10 +201,10 @@ mod tests {
     /// the extras the palette, the cheat sheet and the menu are given.
     #[test]
     fn an_action_whose_condition_fails_is_dropped() {
-        let all = || vec![&ON_SYNC, &ON_DESKTOP, &ALWAYS];
+        let all = || vec![&ON_NOTES, &ON_DESKTOP, &ALWAYS];
         assert_eq!(
             ids(&present(all(), &capabilities(true), true)),
-            ["fixture-on-sync", "fixture-on-desktop", "fixture-always"]
+            ["fixture-on-notes", "fixture-on-desktop", "fixture-always"]
         );
         assert_eq!(
             ids(&present(all(), &capabilities(false), true)),
@@ -214,11 +212,11 @@ mod tests {
         );
         assert_eq!(
             ids(&present(all(), &capabilities(true), false)),
-            ["fixture-on-sync", "fixture-always"]
+            ["fixture-on-notes", "fixture-always"]
         );
-        let rows = present(vec![&ON_SYNC], &capabilities(true), true);
+        let rows = present(vec![&ON_NOTES], &capabilities(true), true);
         let row = &rows[0];
-        assert_eq!(row.title, "Fixture on sync");
+        assert_eq!(row.title, "Fixture on notes");
         assert_eq!(row.category, "Fixture");
         assert_eq!(row.keywords, ["fixture"]);
         assert!(!row.requires_recording);

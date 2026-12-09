@@ -20,8 +20,6 @@ import { BridgesPane } from "@/components/layout/bridges-pane";
 import { FilesPane } from "@/components/layout/files-pane";
 import { RecordingPane } from "@/components/layout/recording-pane";
 import { SettingsPane } from "@/components/layout/settings-pane";
-import { SyncPane } from "@/components/layout/sync-pane";
-import { TASKS_PANEL_EMPTY_SENTENCE, TasksPane } from "@/components/layout/tasks-pane";
 import { NotesPane } from "@/components/notes/notes-pane";
 import { RecordingsPane } from "@/components/recordings/recordings-pane";
 import { SessionsPane } from "@/components/sessions/sessions-pane";
@@ -34,11 +32,9 @@ export const VIEWS: Readonly<Record<string, ComponentType>> = {
   bridges: BridgesPane,
   recording: RecordingPane,
   recordings: RecordingsPane,
-  sync: SyncPane,
   files: FilesPane,
   notes: NotesPane,
   sessions: SessionsPane,
-  tasks: TasksPane,
   settings: SettingsPane,
 };
 
@@ -47,9 +43,7 @@ export const VIEWS: Readonly<Record<string, ComponentType>> = {
  * words for it. Tasks: the strip is there only while a panel holds something
  * (Story 59.13), so its empty sentence names the gesture that fills it.
  */
-export const VIEW_PANEL_EMPTY_SENTENCES: Readonly<Record<string, string>> = {
-  tasks: TASKS_PANEL_EMPTY_SENTENCE,
-};
+export const VIEW_PANEL_EMPTY_SENTENCES: Readonly<Record<string, string>> = {};
 
 /** What an unbound view says in place of its pane. */
 export const UNBOUND_VIEW_SENTENCE = "This view is not available in this build of keeper.";

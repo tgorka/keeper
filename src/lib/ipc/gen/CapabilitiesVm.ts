@@ -67,31 +67,12 @@ shareOut: boolean,
  */
 recording: boolean, 
 /**
- * Folder sync (Story 23.5, AD-41/AD-51) can run here: `true` only on
- * desktop **with a usable `git` binary**, which is why this is a runtime
- * probe rather than a `cfg!`. gitoxide implements neither push, nor
- * worktree mutation, nor sparse patterns, nor merge, so without `git` the
- * engine cannot be constructed at all — and every sync surface stays
- * absent rather than failing when pressed (AD-27, "no dead buttons").
- */
-sync: boolean, 
-/**
- * Notes (Phase 5, FR-122) can run here: `sync && desktop`, computed in the
- * shell like every other flag in this struct. It sits beside `sync` because
- * it is strictly narrower — a vault is a folder keeper already syncs plus a
- * flag, so a build without folder sync has nowhere to put one, and iOS gets
- * `false` for both. When it is `false` every notes affordance is **absent**
- * from the DOM rather than disabled, which is the whole of FR-122.
+ * Notes (Phase 5, FR-122) can run here: true on every tier.
  */
 notes: boolean, 
 /**
- * Sessions (Phase 7, FR-223) can run here: `sync && desktop`, computed in
- * the shell like every other flag in this struct. It sits beside `notes`
- * because it is the same construction — a sessions root is a folder keeper
- * already syncs plus a flag (AD-107), so a build without folder sync has
- * nowhere to put one, and iOS gets `false` for both. When it is `false`
- * every sessions affordance is **absent** from the DOM rather than
- * disabled, which is the whole of FR-223.
+ * Sessions (Phase 7, FR-223) can run here: desktop, or a held drive with
+ * a sessions zone on reduced tiers.
  */
 sessions: boolean, 
 /**

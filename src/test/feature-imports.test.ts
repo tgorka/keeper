@@ -258,16 +258,14 @@ describe("no feature imports another's components (124.3, MA-G12)", () => {
   });
 
   it("fails when an allow-listed import is deleted, until its line is removed", () => {
-    // A one-line import on the list (DW-E124-3), deleted outright.
-    const module = "transcription/transcript-viewer";
+    // A one-line import on the list, deleted outright.
+    const module = "files/read-only-root";
     const line = `${FILES_PANE} -> ${module}`;
     expect(ALLOWED).toContain(line);
     const dropped = mutated(FILES_PANE, (text) =>
       text
         .split("\n")
-        .filter(
-          (row) => !/^import .* from "@\/components\/transcription\/transcript-viewer";$/.test(row),
-        )
+        .filter((row) => !/^import .* from "@\/components\/files\/read-only-root";$/.test(row))
         .join("\n"),
     );
     const { stale } = check(dropped);
@@ -288,7 +286,6 @@ describe("no feature imports another's components (124.3, MA-G12)", () => {
     const seen = new Set([...files].flatMap(([file, text]) => edgesOf(file, text).map(pair)));
     for (const known of [
       "capture/capture-document.tsx -> notes/note-editor",
-      "layout/tasks-pane.tsx -> sync/task-form",
       "agents/session-view.tsx -> chat/composer",
     ]) {
       expect(seen, known).toContain(known);

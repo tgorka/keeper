@@ -292,11 +292,6 @@ pub(crate) fn compose_runtime(data_dir: &Path) -> Result<Composed, String> {
         // `Hq` the Agents window reads.
         Arc::new(keeper_core_adapter::notes::NotesModule::new(
             Arc::new(crate::module_ports::ShellVaults),
-            Arc::clone(&reach),
-        )),
-        // Socket rungs C and D: the sync folders behind the ticked vaults.
-        Arc::new(keeper_core_adapter::sync::SyncModule::new(
-            Arc::new(crate::module_ports::ShellVaults),
             reach,
         )),
     ];

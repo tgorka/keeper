@@ -96,7 +96,6 @@ import { PhoneInboxHeader } from "@/components/layout/phone-inbox-header";
 import { PhoneSearchSurface } from "@/components/layout/phone-search-surface";
 import { SETTINGS_PHONE_BACK_TO_LIST, SettingsPane } from "@/components/layout/settings-pane";
 import { OFFLINE_PILL_TEXT } from "@/components/layout/sidebar-pane";
-import { SyncPane } from "@/components/layout/sync-pane";
 import { VerifyBanner } from "@/components/layout/verify-banner";
 import { NotesPhoneList, NotesPhoneNote } from "@/components/notes/notes-phone-pane";
 import { SESSIONS_PANE_TITLE } from "@/components/sessions/sessions-pane";
@@ -1090,8 +1089,6 @@ export function PhoneShell() {
                 <ApprovalPane />
               ) : shownSurface === "bridges" ? (
                 <BridgesPane />
-              ) : shownSurface === "sync" ? (
-                <SyncPane />
               ) : shownSurface === "files" ? (
                 <FilesPhonePane />
               ) : (

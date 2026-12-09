@@ -112,11 +112,7 @@ pub const MAX_BODY_BYTES: usize = 256 * 1024;
 /// `notes.create` takes at most this many tags.
 pub const MAX_TAGS: usize = 64;
 
-/// The sync module's id (socket rung D): the sync folders behind the ticked
-/// vaults.
-pub const SYNC_MODULE: &str = "sync";
-
-/// An input with nothing in it (`notes.vaults`, `sync.status`).
+/// An input with nothing in it (`notes.vaults`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "catalogue", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
@@ -362,75 +358,4 @@ pub struct RenameInput {
     pub note: String,
     /// 1 to 200 characters.
     pub title: String,
-}
-
-// ------------------------------------------------------------- socket rung D
-
-/// One sync folder behind a ticked vault, as the Sync view shows it. No
-/// remote address or credential is ever part of it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "catalogue", derive(schemars::JsonSchema))]
-#[serde(deny_unknown_fields)]
-pub struct FolderStatus {
-    /// The vault's id (its sync folder's).
-    pub vault: String,
-    pub name: String,
-    /// `idle`, `watching`, `syncing`, `offline`, `mediaAbsent`, `paused` or
-    /// `needsAttention`.
-    pub state: String,
-    /// What a sync in flight is doing (`scanning`, `fetching`, … `idle`).
-    pub phase: String,
-    /// `same`, `ahead`, `behind` or `diverged`; absent when unknown.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub remote: Option<String>,
-    /// Changes queued to sync.
-    pub pending: u32,
-    /// Files seen and still settling before they queue.
-    pub settling: u32,
-    /// The last good sync, in Unix milliseconds.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_sync_ms: Option<i64>,
-    /// The standing warning as a code (`auth_failed`, `remote_unreachable`,
-    /// `conflict`, `not_running`, `unknown_warning`); never the engine's text.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub warning: Option<String>,
-    /// Why it stopped, as a code (`auth_failed`, `remote_unreachable`,
-    /// `conflict`, `not_running`, `unknown_error`); never the engine's text.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
-}
-
-/// `sync.status`' answer: the folders of the ticked vaults this device holds,
-/// in the tick's order, and no other.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "catalogue", derive(schemars::JsonSchema))]
-#[serde(deny_unknown_fields)]
-pub struct SyncStatusAnswer {
-    pub folders: Vec<FolderStatus>,
-}
-
-/// `sync.now`'s input.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "catalogue", derive(schemars::JsonSchema))]
-#[serde(deny_unknown_fields)]
-pub struct SyncNowInput {
-    /// The ticked vault whose folder syncs now.
-    pub vault: String,
-}
-
-/// `sync.now`'s answer: what the one pass did, as the Sync view's "Sync now"
-/// says it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "catalogue", derive(schemars::JsonSchema))]
-#[serde(deny_unknown_fields)]
-pub struct SyncNowAnswer {
-    pub vault: String,
-    pub committed: bool,
-    pub pushed: bool,
-    pub pulled: bool,
-    pub files_changed: u64,
-    /// Paths that met a conflict and kept both sides.
-    pub conflicts: u32,
-    /// The pass in one sentence, built from the counts above alone.
-    pub line: String,
 }

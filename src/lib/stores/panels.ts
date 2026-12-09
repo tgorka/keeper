@@ -306,8 +306,6 @@ export function sameTarget(a: PanelTargetVm | null, b: PanelTargetVm | null): bo
       return b.kind === "file" && a.profileId === b.profileId && a.relativePath === b.relativePath;
     case "recording":
       return b.kind === "recording" && a.sessionId === b.sessionId;
-    case "run":
-      return b.kind === "run" && a.taskId === b.taskId && a.runId === b.runId;
   }
 }
 
@@ -341,8 +339,8 @@ export function isRestorableTarget(target: PanelTargetVm): boolean {
       );
     case "recording":
       return target.sessionId !== "";
-    case "run":
-      return target.taskId !== "" && Number.isSafeInteger(target.runId) && target.runId > 0;
+    default:
+      return false;
   }
 }
 
@@ -440,13 +438,6 @@ function isTarget(value: unknown): value is PanelTargetVm {
       );
     case "recording":
       return "sessionId" in value && typeof value.sessionId === "string";
-    case "run":
-      return (
-        "taskId" in value &&
-        typeof value.taskId === "string" &&
-        "runId" in value &&
-        typeof value.runId === "number"
-      );
     default:
       return false;
   }

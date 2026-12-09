@@ -7,8 +7,7 @@
 //! - [`ShellVaults`]: implements [`NotesVaults`] (`vaults`, `search`, `read`,
 //!   `name`, `index`, `source`, `history`, `siblings`, `today`, `now_ms`,
 //!   `create`, `trash`, `rename`) over the notes view's own functions
-//!   (AD-56: vault IO is the shell's) and [`SyncFolders`] (`status`,
-//!   `sync_now`) over the sync engine. The adapter checks every vault-relative
+//!   (AD-56: vault IO is the shell's). The adapter checks every vault-relative
 //!   path before these methods run; which vault a wire caller reaches is the
 //!   dispatcher's (`Scope::Vault`, `wire.vaults`), never these ports'.
 
@@ -18,11 +17,7 @@ use keeper_core::notes::index::IndexSnapshot;
 use keeper_core::notes::live_editor::split_note;
 use keeper_core::notes::vm::NoteCreateReq;
 use keeper_core_adapter::notes::{NoteBody, NotesVaults, VaultError};
-use keeper_core_adapter::sync::{SyncFolders, SyncPass};
-use keeper_notes_api::{
-    CreateAnswer, CreateInput, FolderStatus, NoteHit, NoteRef, Revision, SyncNowAnswer,
-};
-use keeper_sync::provenance::SyncSource;
+use keeper_notes_api::{CreateAnswer, CreateInput, NoteHit, NoteRef, Revision};
 
 use crate::notes_vault;
 
@@ -154,54 +149,6 @@ impl NotesVaults for ShellVaults {
     fn rename(&self, vault: &str, from: &str, to: &str) -> Result<(), VaultError> {
         let held = notes_vault::vault(vault).ok_or(VaultError::NotFound)?;
         notes_vault::rename_note(&held, from, to).map_err(|e| VaultError::Refused(e.to_string()))
-    }
-}
-
-fn camel_string<T: serde::Serialize>(value: &T) -> String {
-    serde_json::to_value(value)
-        .ok()
-        .and_then(|v| v.as_str().map(str::to_owned))
-        .unwrap_or_default()
-}
-
-impl SyncFolders for ShellVaults {
-    fn status(&self, vault: &str) -> Result<FolderStatus, VaultError> {
-        let engine = crate::sync::engine_if_open()
-            .ok_or_else(|| VaultError::Unavailable("sync is not running".to_owned()))?;
-        let status = engine.status(vault).map_err(|_| VaultError::NotFound)?;
-        Ok(FolderStatus {
-            vault: vault.to_owned(),
-            name: status.profile_name,
-            state: camel_string(&status.state),
-            phase: camel_string(&status.phase),
-            remote: status.remote_relation.as_ref().map(camel_string),
-            pending: status.pending,
-            settling: status.settling,
-            last_sync_ms: status.last_sync_ms,
-            warning: status.warning,
-            error: status.error,
-        })
-    }
-
-    fn sync_now(&self, vault: &str) -> SyncPass {
-        let id = vault.to_owned();
-        Box::pin(async move {
-            let engine = crate::sync::engine_if_open()
-                .ok_or_else(|| VaultError::Unavailable("sync is not running".to_owned()))?;
-            let outcome = engine
-                .sync_once_recording(&id, SyncSource::Manual)
-                .await
-                .map_err(|e| VaultError::Unavailable(e.to_string()))?;
-            Ok(SyncNowAnswer {
-                vault: id,
-                committed: outcome.committed.is_some(),
-                pushed: outcome.pushed,
-                pulled: outcome.pulled,
-                files_changed: outcome.files_changed,
-                conflicts: u32::try_from(outcome.conflicts.len()).unwrap_or(u32::MAX),
-                line: crate::sync_ipc::outcome_line(&outcome),
-            })
-        })
     }
 }
 

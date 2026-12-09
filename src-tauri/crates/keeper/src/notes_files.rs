@@ -18,11 +18,10 @@ use keeper_files::readers::Revision;
 use keeper_files::Files;
 use keeper_files_api::roles::{FilesRef, DRIVE_ID_PREFIX, NOTES};
 use keeper_files_api::rows::{Operation, OriginClass};
-use keeper_sync::exclude::ExcludeSet;
-use keeper_sync::profile::NotesConfig;
+use keeper_folder::exclude::ExcludeSet;
 
 use crate::files_drives::HeldDrive;
-use crate::notes_vault::Vault;
+use crate::notes_vault::{Vault, VaultConfig};
 
 /// The most revisions a note's history lists.
 const HISTORY_MAX: usize = 1_000;
@@ -77,9 +76,9 @@ pub(crate) fn register_drive(held: &HeldDrive) -> Option<Vault> {
         }
     };
     let excludes = ExcludeSet::new(&[]).ok()?;
-    let config = NotesConfig {
+    let config = VaultConfig {
         subfolder,
-        ..NotesConfig::default()
+        ..VaultConfig::default()
     };
     Some(Vault {
         id: held.id(),
@@ -195,12 +194,17 @@ pub(crate) fn diff_in(
         Some(rev) => revision_text_in(files, held, vault, rel, rev).unwrap_or_default(),
         None => std::fs::read_to_string(vault.root.join(rel)).unwrap_or_default(),
     };
-    let text = keeper_sync::git::history::text_diff(&before, &after).unwrap_or_default();
+    let text = text_diff(&before, &after);
     NoteDiffVm {
         from_rev: from_rev.to_owned(),
         to_rev: to_rev.map(str::to_owned),
         hunks: crate::notes_vault::parse_hunks(&text),
     }
+}
+
+/// Unified diff (3 lines of context, histogram) between two note revisions.
+fn text_diff(before: &str, after: &str) -> String {
+    similar::udiff::unified_diff(similar::Algorithm::Histogram, before, after, 3, None)
 }
 
 /// Why an empty vault is empty, when the drive says (UX-DR-E119-1).

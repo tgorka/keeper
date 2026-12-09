@@ -111,7 +111,6 @@ function seedVaults(): void {
       indexed: true,
       noteCount: 2,
       unreadCount: 0,
-      cadence: { commitIdleMs: 1000, pushIntervalMs: 5000, pushOnBlur: true },
     }) as NoteVaultVm;
   notesVaultsStore
     .getState()
@@ -322,7 +321,6 @@ describe("a note knows its file", () => {
         indexed: true,
         noteCount: 0,
         unreadCount: 0,
-        cadence: { commitIdleMs: 1000, pushIntervalMs: 5000, pushOnBlur: true },
       } as NoteVaultVm,
     ]);
     openOn("# Meeting\n", "inbox/meeting.md");

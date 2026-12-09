@@ -39,7 +39,7 @@
 //! is, and where the click goes.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use keeper_core::palette::{
     tray_notes_labels, tray_recording_verbs, TrayMenu, TrayNotesLabels, TrayNotesState,
@@ -49,7 +49,6 @@ use keeper_core::vm::{
     RecordingDurabilityState, RecordingDurabilityVm, RecordingStatusVm, RecordingUiState,
     VoiceStateVm,
 };
-use keeper_sync::progress::TraySyncState;
 use tauri::image::Image;
 use tauri::menu::{Menu, MenuBuilder, MenuItem, MenuItemBuilder};
 use tauri::tray::{TrayIcon, TrayIconBuilder, TrayIconId};
@@ -241,30 +240,6 @@ const ERROR_ICON_PNG: &[u8] = include_bytes!("../icons/tray-fault-template@2x.pn
 /// and nothing is happening (Story 21.4).
 const IDLE_ICON_PNG: &[u8] = include_bytes!("../icons/tray-idle-template@2x.png");
 
-/// The folder-sync glyph set (Story 29.2, AD-51).
-///
-/// Armed is the aperture's core drawn hollow — configured, lit, nothing in
-/// flight. Active is the `working` state, a dashed aperture. The transfer states
-/// put an arrow in the aperture, and paused and warning put their own marks
-/// there.
-///
-/// The direction marks replaced a four-frame rotating ring. The animation said
-/// "something is happening" and nothing about *what*, so a 40 GB upload and a
-/// directory scan drew the same picture; a direction says it without moving,
-/// which is why the tray no longer advances a frame counter.
-///
-/// There is deliberately no separate "refresh" glyph any more. Active used to
-/// carry circular arrows meaning "something is happening", which is precisely
-/// what a dashed aperture already says — and at menu-bar size a redundant mark
-/// costs legibility it cannot repay.
-const SYNC_ARMED_ICON_PNG: &[u8] = include_bytes!("../icons/tray-sync-template@2x.png");
-const SYNC_ACTIVE_ICON_PNG: &[u8] = include_bytes!("../icons/tray-working-template@2x.png");
-const SYNC_UP_ICON_PNG: &[u8] = include_bytes!("../icons/tray-sync-up-template@2x.png");
-const SYNC_DOWN_ICON_PNG: &[u8] = include_bytes!("../icons/tray-sync-down-template@2x.png");
-const SYNC_UPDOWN_ICON_PNG: &[u8] = include_bytes!("../icons/tray-sync-updown-template@2x.png");
-const SYNC_PAUSED_ICON_PNG: &[u8] = include_bytes!("../icons/tray-sync-paused-template@2x.png");
-const SYNC_WARNING_ICON_PNG: &[u8] = include_bytes!("../icons/tray-sync-warning-template@2x.png");
-
 /// The colour the authored glyph is repainted in on every platform that is not
 /// macOS — the accent, lichen, chosen because it separates from both a dark and a
 /// light panel.
@@ -402,23 +377,6 @@ struct TrayState {
     /// error line is static (the terminal `error` never changes), so the tick
     /// only needs this flag to avoid rebuilding the menu every second.
     error_rendered: bool,
-    /// The disabled folder-sync status line, when the sync menu is installed
-    /// (Story 29.3). Held for the same reason as `status_item`: each tick
-    /// refreshes it with `set_text` rather than rebuilding the menu, so an open
-    /// menu stays open and nothing flickers.
-    ///
-    /// Mutually exclusive with the recording rendering — recording owns the
-    /// tray whenever it is live or holding an error, and sync waits.
-    sync_item: Option<MenuItem<Wry>>,
-    /// What the sync renderer last actually pushed to this tray: the glyph on
-    /// screen and the words in the status line (AD-34-1). `None` means nothing
-    /// has been pushed yet, so the next sync tick writes unconditionally.
-    ///
-    /// It lives in the slot rather than a module `static` precisely so that
-    /// dropping the tray forgets it — a rebuilt menu-bar item starts on the
-    /// idle mark and has to be painted once, whatever the engine happens to be
-    /// reporting at that moment.
-    sync_memo: Option<SyncMemo>,
     /// The notes items of whichever menu is currently installed (Story 36.7).
     ///
     /// `None` means the installed menu has none — either the notes capability is
@@ -894,8 +852,6 @@ pub fn set_tray_presence(app: &AppHandle, enabled: bool) {
             icon,
             status_item: None,
             error_rendered: false,
-            sync_item: None,
-            sync_memo: None,
             notes: sections.notes,
             voice: sections.voice,
         });
@@ -1063,8 +1019,6 @@ fn force_present(app: &AppHandle, snapshot: &RecordingStatusVm) {
                 icon: icon.clone(),
                 status_item: None,
                 error_rendered: false,
-                sync_item: None,
-                sync_memo: None,
                 notes: sections.notes,
                 voice: sections.voice,
             });
@@ -1199,8 +1153,6 @@ fn store_rendered_mode(tray_id: &TrayIconId, item: Option<MenuItem<Wry>>, error_
         if state.icon.id() == tray_id {
             state.status_item = item;
             state.error_rendered = error_rendered;
-            state.sync_item = None;
-            state.sync_memo = None;
             // The recording and error menus carry no notes or voice section,
             // so the held handles are no longer in any installed menu. The
             // idle restore re-adopts fresh ones.
@@ -1367,6 +1319,216 @@ fn format_status_line(elapsed_secs: u64, segments_closed: u32, bytes: u64) -> St
         segments_closed.saturating_add(1),
         format_size(bytes)
     )
+}
+
+/// The last notes model this process composed, so a freshly installed menu can be
+/// repainted from it.
+///
+/// A module `static` rather than a [`TrayState`] field because it survives the
+/// slot's build/drop cycle: the model describes the vault, not the menu-bar item,
+/// and a tray toggled off and on again should come back saying the same thing.
+static NOTES_MODEL: Mutex<Option<NotesTray>> = Mutex::new(None);
+
+fn notes_slot() -> MutexGuard<'static, Option<NotesTray>> {
+    NOTES_MODEL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// The last composed model, or the empty one.
+fn notes_model() -> NotesTray {
+    notes_slot().clone().unwrap_or_default()
+}
+
+/// Render the notes section from the composed model (Story 36.7, AD-61).
+///
+/// Called by the same ~1 Hz tick that drives recording and sync. Two rules:
+///
+/// 1. **Never `set_menu`.** Labels move through `set_text` and enablement through
+///    `set_enabled` on the retained handles, so an open menu is not closed by an
+///    update and Linux — where the menu cannot be replaced at all — behaves
+///    identically to macOS.
+/// 2. **A write happens on a change, never on a tick.** The model is diffed
+///    against the last one this process pushed, and a tick that would say the same
+///    thing returns without touching the OS.
+pub fn apply_notes_state(app: &AppHandle, model: &NotesTray) {
+    let _ = app;
+    {
+        let mut slot = notes_slot();
+        if slot.as_ref() == Some(model) {
+            return;
+        }
+        *slot = Some(model.clone());
+    }
+    // Clone the handles out and mutate lock-free: every `MenuItem` call blocks on
+    // an internal main-thread dispatch, and `set_tray_presence` — which can run
+    // ON the main thread — takes the same lock.
+    let items = {
+        let guard = tray_guard();
+        guard.as_ref().and_then(|state| state.notes.clone())
+    };
+    if let Some(items) = items {
+        paint_notes(&items, model);
+    }
+}
+
+/// The last voice labels this process pushed, so a tick that would say the
+/// same thing returns without touching the OS (AD-34-1). A module `static`
+/// for the notes model's reason: it outlives the slot, and a tray toggled off
+/// and on comes back saying what the turn says.
+static VOICE_MODEL: Mutex<Option<keeper_core::voice_reach::TrayVoiceLabels>> = Mutex::new(None);
+
+/// Render the voice section from the turn's snapshot (Story 63.5, FR-421).
+///
+/// Called by the same ~1 Hz tick that drives recording, sync and notes, with
+/// `voice_ipc::voice_snapshot()` — Rust's own turn, not anything the webview
+/// mirrored, which is what lets the label follow idle / listening / speaking
+/// while the window is hidden. The notes renderer's two rules hold: never
+/// `set_menu`, and a write happens on a change, never on a tick. With no
+/// voice items (unsupported, or a recording rendering displacing the
+/// section) the memo still moves, so the next adopted menu is diffed against
+/// the truth and not against a label from before the recording.
+pub fn apply_voice_state(app: &AppHandle, snapshot: &VoiceStateVm) {
+    let _ = app;
+    let labels = keeper_core::voice_reach::tray_voice_labels(snapshot);
+    {
+        let mut slot = VOICE_MODEL
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if slot.as_ref() == Some(&labels) {
+            return;
+        }
+        *slot = Some(labels.clone());
+    }
+    let items = {
+        let guard = tray_guard();
+        guard.as_ref().and_then(|state| state.voice.clone())
+    };
+    if let Some(items) = items {
+        set_label(&items.status, &labels.status);
+        set_label(&items.talk, labels.verb);
+    }
+}
+
+/// The listening item's last painted words, memoised like [`VOICE_MODEL`]
+/// so a tick writes only on a change.
+static LISTENING_MODEL: Mutex<Option<String>> = Mutex::new(None);
+
+/// Render the listening switch from the stored choice (Epic 68, AD-218).
+/// Rides the same 1 Hz tick as [`apply_voice_state`]: the choice is written
+/// by `voice_wake_set` from five surfaces, some without a window, and a
+/// tick that reads two settings rows is how the tray follows all of them
+/// without a second event path. A write happens on a change, never on a
+/// tick; an unreadable registry leaves the previous words.
+pub fn apply_listening_state(app: &AppHandle) {
+    let Some(label) = listening_label(app) else {
+        return;
+    };
+    {
+        let mut slot = LISTENING_MODEL
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if slot.as_deref() == Some(label.as_str()) {
+            return;
+        }
+        *slot = Some(label.clone());
+    }
+    let items = {
+        let guard = tray_guard();
+        guard.as_ref().and_then(|state| state.voice.clone())
+    };
+    if let Some(items) = items {
+        set_label(&items.listening, &label);
+    }
+}
+
+/// Flip the listening switch from the tray (Epic 68, AD-218) through
+/// `voice_ipc::voice_wake_toggle`, the one command every surface calls. Off
+/// the event thread: switching on asks for the microphone by name, and the
+/// OS draws that dialog on the main thread the click arrived on.
+fn toggle_listening(app: &AppHandle) {
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let state = app.state::<crate::ipc::AppState>();
+        if let Err(error) = crate::voice_ipc::voice_wake_toggle(state).await {
+            tracing::warn!(error = %error.message, "tray: could not toggle listening");
+        }
+    });
+}
+
+/// Push one model onto one set of retained handles. Best-effort throughout: a
+/// failed label write leaves the previous text, which is stale rather than wrong,
+/// and the next change retries.
+fn paint_notes(items: &NotesItems, model: &NotesTray) {
+    // With no vault the two create verbs stay ENABLED: choosing them opens
+    // Settings → Sync, because the action is achievable and a disabled row that
+    // explains nothing is worse than a row that takes you where you need to go.
+    // The wording is therefore the only thing carrying the state, and it is
+    // composed in `keeper-core` where it can be tested (Story 47.4, DW-195) —
+    // this file cannot be compiled on two of the three hosts keeper is written
+    // on, so a sentence assembled here is a sentence nobody can check.
+    let labels = items.labels.painted(TrayNotesState {
+        vault: model.vault_id.is_some(),
+        hotkey_registered: model.hotkey_registered,
+    });
+    set_label(&items.new_note, &labels.new_note);
+    set_label(&items.capture, &labels.capture);
+    set_label(&items.journal, &labels.journal);
+
+    for (slot, item) in items.recent.iter().enumerate() {
+        match model.recent.get(slot) {
+            Some((_, title)) => {
+                set_label(item, &truncate_title(title));
+                set_enabled(item, true);
+            }
+            None => {
+                set_label(item, NOTE_EMPTY_SLOT);
+                set_enabled(item, false);
+            }
+        }
+    }
+
+    set_label(&items.unread, &unread_label(model.unread));
+    set_enabled(&items.unread, model.unread > 0);
+}
+
+fn set_label(item: &MenuItem<Wry>, label: &str) {
+    if let Err(error) = item.set_text(label) {
+        tracing::warn!(%error, "tray: could not update a notes menu label");
+    }
+}
+
+fn set_enabled(item: &MenuItem<Wry>, enabled: bool) {
+    if let Err(error) = item.set_enabled(enabled) {
+        tracing::warn!(%error, "tray: could not update a notes menu item's state");
+    }
+}
+
+/// The unread line's wording. Singular is spelled out rather than pluralised with
+/// a bracketed `(s)`, because this is a sentence a person reads.
+fn unread_label(unread: u32) -> String {
+    match unread {
+        0 => NOTE_NO_UNREAD.to_owned(),
+        1 => "1 note changed by your agent".to_owned(),
+        many => format!("{many} notes changed by your agent"),
+    }
+}
+
+/// A note title, capped for the menu.
+///
+/// Truncated on a character boundary and marked with an ellipsis, so a long title
+/// cannot stretch the menu to the width of the screen and a cut is visible as a
+/// cut. Pure.
+fn truncate_title(title: &str) -> String {
+    let trimmed = title.trim();
+    if trimmed.is_empty() {
+        return NOTE_EMPTY_SLOT.to_owned();
+    }
+    if trimmed.chars().count() <= NOTE_TITLE_CAP {
+        return trimmed.to_owned();
+    }
+    let kept: String = trimmed.chars().take(NOTE_TITLE_CAP - 1).collect();
+    format!("{}\u{2026}", kept.trim_end())
 }
 
 #[cfg(test)]
@@ -1571,18 +1733,7 @@ mod tests {
     #[cfg(not(target_os = "macos"))]
     #[test]
     fn every_shipped_glyph_repaints_for_the_panel() {
-        for bytes in [
-            IDLE_ICON_PNG,
-            RECORDING_ICON_PNG,
-            ERROR_ICON_PNG,
-            SYNC_ARMED_ICON_PNG,
-            SYNC_UP_ICON_PNG,
-            SYNC_DOWN_ICON_PNG,
-            SYNC_UPDOWN_ICON_PNG,
-            SYNC_ACTIVE_ICON_PNG,
-            SYNC_PAUSED_ICON_PNG,
-            SYNC_WARNING_ICON_PNG,
-        ] {
+        for bytes in [IDLE_ICON_PNG, RECORDING_ICON_PNG, ERROR_ICON_PNG] {
             let authored = Image::from_bytes(bytes).expect("glyph decodes");
             let painted = tray_glyph(bytes).expect("glyph repaints");
             assert_eq!(painted.width(), authored.width());
@@ -1836,12 +1987,7 @@ mod tests {
         // router actually handles — a projected verb with a `tray-` id nobody
         // matches, or a forwarded id that is not the start verb, would be a menu
         // item that does nothing when clicked.
-        for menu in [
-            TrayMenu::Idle,
-            TrayMenu::Sync,
-            TrayMenu::Recording,
-            TrayMenu::Error,
-        ] {
+        for menu in [TrayMenu::Idle, TrayMenu::Recording, TrayMenu::Error] {
             for verb in tray_recording_verbs(menu, true) {
                 let id = tray_verb_item_id(&verb.id);
                 assert!(
@@ -1851,779 +1997,5 @@ mod tests {
                 );
             }
         }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Folder sync (Stories 29.2 / 29.3, AD-51)
-// ---------------------------------------------------------------------------
-
-/// The sync menu's disabled status line.
-const SYNC_STATUS_ID: &str = "tray-sync-status";
-
-/// Pick the sync glyph for a state.
-///
-/// Pure so the precedence is testable without a tray: **warning outranks
-/// transferring outranks activity outranks paused outranks armed**, because a
-/// problem must never be hidden by something else happening to be busy.
-///
-/// Every state is one still asset, so the glyph is a function of state alone —
-/// the reason this no longer takes a frame. What used to be carried by motion is
-/// now carried by the aperture, and carried better: an arrow says which way the
-/// bytes are going, where a spinning ring only said that something was.
-/// `Active` — scanning, committing, verifying — gets the dashed aperture, which
-/// is the same "working" claim without the promise of a transfer.
-fn sync_glyph(state: TraySyncState) -> Option<&'static [u8]> {
-    match state {
-        TraySyncState::Absent => None,
-        TraySyncState::Warning => Some(SYNC_WARNING_ICON_PNG),
-        TraySyncState::Transferring => Some(SYNC_UPDOWN_ICON_PNG),
-        TraySyncState::Uploading => Some(SYNC_UP_ICON_PNG),
-        TraySyncState::Downloading => Some(SYNC_DOWN_ICON_PNG),
-        TraySyncState::Active => Some(SYNC_ACTIVE_ICON_PNG),
-        TraySyncState::Paused => Some(SYNC_PAUSED_ICON_PNG),
-        TraySyncState::Armed => Some(SYNC_ARMED_ICON_PNG),
-    }
-}
-
-/// Which glyph is on the tray, as an identity cheap enough to compare on every
-/// tick: the address of the `&'static [u8]` asset [`sync_glyph`] returned.
-///
-/// Derived from the asset instead of declared beside it, so it cannot drift
-/// from the mapping it describes, and so the animation is compared frame by
-/// frame for free — a frame IS a different asset. Decoding the image to
-/// compare it, or hashing the PNG, would cost more per tick than the repaint
-/// this exists to avoid. Two byte-identical assets the linker chose to merge
-/// would compare equal, which is the right answer anyway: the same bytes
-/// render the same glyph.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct SyncGlyphId(usize);
-
-impl SyncGlyphId {
-    fn of(glyph: &'static [u8]) -> Self {
-        Self(glyph.as_ptr() as usize)
-    }
-}
-
-/// What the sync renderer last pushed to a tray (AD-34-1), held in
-/// [`TrayState`] so it dies with the tray it describes.
-#[derive(Debug, Clone)]
-struct SyncMemo {
-    /// The glyph that is on screen.
-    glyph: SyncGlyphId,
-    /// The status line as installed. `Arc<str>` because the memo is cloned out
-    /// of the slot on every ~1 Hz tick, and the steady state — the one this
-    /// exists to make free — must not allocate to discover it has nothing to
-    /// do.
-    line: Arc<str>,
-}
-
-/// What a sync tick still owes the tray.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct SyncWrites {
-    /// `set_icon` plus the `set_icon_as_template` that must follow it.
-    icon: bool,
-    /// The status line: a `set_text`, or the menu install that carries it.
-    text: bool,
-}
-
-impl SyncWrites {
-    /// A tray nothing has been pushed to yet.
-    const BOTH: Self = Self {
-        icon: true,
-        text: true,
-    };
-
-    /// Nothing to push: the tick returns without touching the OS.
-    fn is_empty(self) -> bool {
-        !self.icon && !self.text
-    }
-}
-
-/// Diff this tick's rendering against what the tray was last given (AD-34-1).
-///
-/// Pure, and a returned value rather than an inline `if`, because the property
-/// worth testing is a negative — N identical ticks perform ONE write — and a
-/// `TrayIcon` cannot be built in a unit test to observe it.
-fn sync_writes(
-    memo: Option<&SyncMemo>,
-    installed: bool,
-    glyph: SyncGlyphId,
-    line: &str,
-) -> SyncWrites {
-    match memo {
-        // A fresh or rebuilt tray carries the idle mark and no sync menu.
-        None => SyncWrites::BOTH,
-        Some(memo) => SyncWrites {
-            icon: memo.glyph != glyph,
-            // A displaced menu has to be reinstalled even when the words did
-            // not change, or the sync line never comes back.
-            text: !installed || &*memo.line != line,
-        },
-    }
-}
-
-/// How many ~1 s ticks a busy glyph survives after the engine stops reporting
-/// one. Long enough to swallow a scan that begins and ends between two ticks,
-/// short enough that the menu bar is not lying about what is happening now.
-const BUSY_DWELL_TICKS: u8 = 3;
-
-/// The busy state being held, and for how many more ticks.
-static SYNC_DWELL: Mutex<Option<(TraySyncState, u8)>> = Mutex::new(None);
-
-/// Smooth the reported state so short work cannot blink the menu bar.
-///
-/// The engine reports what is true at the instant it is asked. A scan that
-/// takes 40 ms is true, and rendering it faithfully at 1 Hz turned the glyph
-/// into a strobe: armed, working, armed, working, on a folder where nothing
-/// was happening. Slowing the scans (`Engine::scan_is_due`) removed the cause;
-/// this removes the symptom for every OTHER short unit of work — a small
-/// commit, a fast merge — which no cadence change can prevent.
-///
-/// Only the fall BACK to rest is delayed. Escalation is immediate: a problem,
-/// a transfer, or the last profile going away all render on the tick they
-/// happen. Delaying bad news to keep the icon calm would be the dishonest
-/// version of this.
-fn dwelled(reported: TraySyncState) -> TraySyncState {
-    let mut held = SYNC_DWELL
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    match reported {
-        // Busy: show it, and arm the hold. Each direction holds as *itself*, so
-        // an upload that ends does not decay through a generic "transferring"
-        // glyph on its way back to armed.
-        TraySyncState::Transferring
-        | TraySyncState::Uploading
-        | TraySyncState::Downloading
-        | TraySyncState::Active => {
-            *held = Some((reported, BUSY_DWELL_TICKS));
-            reported
-        }
-        // Something the user must see, or nothing left to render.
-        TraySyncState::Warning | TraySyncState::Absent => {
-            *held = None;
-            reported
-        }
-        // At rest. Keep showing the recent work until its hold expires.
-        TraySyncState::Armed | TraySyncState::Paused => match *held {
-            Some((state, ticks)) if ticks > 0 => {
-                *held = Some((state, ticks - 1));
-                state
-            }
-            _ => {
-                *held = None;
-                reported
-            }
-        },
-    }
-}
-
-/// Build the sync tray menu: the notes section, the projected recording verbs, a
-/// disabled status line, then Show and Quit.
-///
-/// The notes items are here too, and not only in the idle menu, because this menu
-/// replaces that one on the first sync tick — on macOS, where `set_menu` works.
-/// Omitting them here would make the section vanish the moment a folder started
-/// syncing, which is most of the time. The recording verbs are here for exactly
-/// the same reason (Story 46.16), in the same slot as in the idle menu, so
-/// "New Recording" neither moves nor disappears when a folder starts syncing.
-fn build_sync_menu(app: &AppHandle, line: &str) -> Option<(Menu<Wry>, MenuItem<Wry>, Sections)> {
-    let sections = build_sections(app);
-    let verbs = build_recording_verbs(app, TrayMenu::Sync)?;
-    let status = menu_item(app, SYNC_STATUS_ID, line, false)?;
-    let show = menu_item(app, SHOW_ID, "Show keeper", true)?;
-    let quit = menu_item(app, QUIT_ID, "Quit", true)?;
-    let builder = add_notes_section(MenuBuilder::new(app), sections.notes.as_ref());
-    let builder = add_voice_section(builder, sections.voice.as_ref());
-    match add_recording_verbs(builder, &verbs)
-        .items(&[&status, &show, &quit])
-        .build()
-    {
-        Ok(menu) => Some((menu, status, sections)),
-        Err(error) => {
-            tracing::warn!(%error, "tray: could not build the sync menu");
-            None
-        }
-    }
-}
-
-/// Render the tray from the folder-sync snapshot (Stories 29.2 / 29.3).
-///
-/// Called by the same ~1 Hz tick that drives recording, immediately after it.
-/// Two rules keep the two subsystems from fighting over one icon:
-///
-/// 1. **Recording always wins.** If a recording status line or the error hold
-///    is installed, this returns immediately. A capture in progress is the more
-///    urgent thing to show, and it is the one that forced the tray into
-///    existence in the first place.
-/// 2. **Sync never forces presence.** Unlike a live recording (Story 18.2),
-///    sync renders only into a tray the user already opted into. Silently
-///    summoning a menu-bar item because a background folder started syncing
-///    would be a surprise, and the in-app surfaces carry the same information.
-///
-/// And one rule about when it writes at all:
-///
-/// 3. **A write happens on a transition, never on a tick** (AD-34-1). The
-///    engine reports the same state second after second; the glyph and the
-///    status line are each diffed against what this tray was last given, and a
-///    tick that would push neither returns without touching the OS.
-///
-/// Follows `apply_recording_state`'s lock discipline exactly: handles are
-/// cloned out, every `TrayIcon`/`MenuItem` call runs lock-free (each blocks on
-/// an internal main-thread dispatch), and the held item — with the memo of what
-/// actually landed — is stored back under a fresh lock checked against the
-/// tray id.
-pub fn apply_sync_state(app: &AppHandle, state: TraySyncState, line: &str) {
-    let (tray, sync_item, memo, recording_owns) = {
-        let guard = tray_guard();
-        match guard.as_ref() {
-            Some(tray_state) => (
-                Some(tray_state.icon.clone()),
-                tray_state.sync_item.clone(),
-                tray_state.sync_memo.clone(),
-                tray_state.status_item.is_some() || tray_state.error_rendered,
-            ),
-            None => (None, None, None, false),
-        }
-    };
-    let Some(tray) = tray else {
-        return;
-    };
-    if recording_owns {
-        return;
-    }
-
-    // Smooth the glyph, never the words: the status line below still reports
-    // exactly what the engine said this tick.
-    let state = dwelled(state);
-    let Some(glyph) = sync_glyph(state) else {
-        // No profiles at all: leave the plain idle tray exactly as it was, and
-        // tear down a sync menu if one is still installed. `restore_idle` drops
-        // the held line and the memo with it, and only once the idle menu is
-        // really installed — a failed teardown is then retried next tick
-        // instead of forgetting that the sync menu is still on screen.
-        if sync_item.is_some() {
-            restore_idle(app, &tray);
-        }
-        return;
-    };
-    let id = SyncGlyphId::of(glyph);
-
-    // AD-34-1: a write happens on a transition, never on a tick. The engine
-    // reports the same state second after second, and this used to decode the
-    // same PNG and push it again every second — the flicker the user saw. The
-    // icon and the line are diffed apart because they move on different
-    // cadences: a pending count changes while the glyph holds still, and
-    // neither should drag the other onto the tray.
-    let writes = sync_writes(memo.as_ref(), sync_item.is_some(), id, line);
-    if writes.is_empty() {
-        return;
-    }
-
-    let (item, line_landed) = match sync_item {
-        // Steady state: refresh the text only. No menu rebuild, no flicker, and
-        // an open menu stays open.
-        Some(item) => {
-            let mut landed = true;
-            if writes.text {
-                if let Err(error) = item.set_text(line) {
-                    tracing::warn!(%error, "tray: could not refresh the sync status line");
-                    landed = false;
-                }
-            }
-            (item, landed)
-        }
-        // First sync tick since the tray went idle: install the menu once. It
-        // is built around this line, so no separate text write is owed.
-        None => {
-            let Some((menu, item, sections)) = build_sync_menu(app, line) else {
-                return;
-            };
-            if let Err(error) = tray.set_menu(Some(menu)) {
-                tracing::warn!(%error, "tray: could not install the sync menu");
-                return;
-            }
-            // Fresh menu, fresh notes and voice handles: adopt them and repaint
-            // from the retained model, exactly as the idle restore does.
-            adopt_sections(tray.id(), sections);
-            (item, true)
-        }
-    };
-
-    let glyph_landed = !writes.icon || push_sync_glyph(&tray, glyph);
-    // Remember only a tick whose writes actually landed. A failed push has to
-    // stay pending, or the next tick would skip its retry and leave the wrong
-    // glyph — or a stale claim — on the tray until the state happens to change.
-    let pushed = (line_landed && glyph_landed).then(|| SyncMemo {
-        glyph: id,
-        line: Arc::from(line),
-    });
-    store_sync_render(tray.id(), Some(item), pushed);
-}
-
-/// Decode and install a sync glyph, reporting whether it landed.
-///
-/// A thin alias over [`set_tray_glyph`] kept for the call site's vocabulary:
-/// the icon is cosmetic, so a decode or set failure keeps whatever glyph is
-/// already up rather than desyncing the menu that was just installed — but the
-/// caller must not memoise a glyph that never reached the OS.
-fn push_sync_glyph(tray: &TrayIcon, glyph: &'static [u8]) -> bool {
-    set_tray_glyph(tray, glyph)
-}
-
-/// The last notes model this process composed, so a freshly installed menu can be
-/// repainted from it.
-///
-/// A module `static` rather than a [`TrayState`] field because it survives the
-/// slot's build/drop cycle: the model describes the vault, not the menu-bar item,
-/// and a tray toggled off and on again should come back saying the same thing.
-static NOTES_MODEL: Mutex<Option<NotesTray>> = Mutex::new(None);
-
-fn notes_slot() -> MutexGuard<'static, Option<NotesTray>> {
-    NOTES_MODEL
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-/// The last composed model, or the empty one.
-fn notes_model() -> NotesTray {
-    notes_slot().clone().unwrap_or_default()
-}
-
-/// Render the notes section from the composed model (Story 36.7, AD-61).
-///
-/// Called by the same ~1 Hz tick that drives recording and sync. Two rules:
-///
-/// 1. **Never `set_menu`.** Labels move through `set_text` and enablement through
-///    `set_enabled` on the retained handles, so an open menu is not closed by an
-///    update and Linux — where the menu cannot be replaced at all — behaves
-///    identically to macOS.
-/// 2. **A write happens on a change, never on a tick.** The model is diffed
-///    against the last one this process pushed, and a tick that would say the same
-///    thing returns without touching the OS.
-pub fn apply_notes_state(app: &AppHandle, model: &NotesTray) {
-    let _ = app;
-    {
-        let mut slot = notes_slot();
-        if slot.as_ref() == Some(model) {
-            return;
-        }
-        *slot = Some(model.clone());
-    }
-    // Clone the handles out and mutate lock-free: every `MenuItem` call blocks on
-    // an internal main-thread dispatch, and `set_tray_presence` — which can run
-    // ON the main thread — takes the same lock.
-    let items = {
-        let guard = tray_guard();
-        guard.as_ref().and_then(|state| state.notes.clone())
-    };
-    if let Some(items) = items {
-        paint_notes(&items, model);
-    }
-}
-
-/// The last voice labels this process pushed, so a tick that would say the
-/// same thing returns without touching the OS (AD-34-1). A module `static`
-/// for the notes model's reason: it outlives the slot, and a tray toggled off
-/// and on comes back saying what the turn says.
-static VOICE_MODEL: Mutex<Option<keeper_core::voice_reach::TrayVoiceLabels>> = Mutex::new(None);
-
-/// Render the voice section from the turn's snapshot (Story 63.5, FR-421).
-///
-/// Called by the same ~1 Hz tick that drives recording, sync and notes, with
-/// `voice_ipc::voice_snapshot()` — Rust's own turn, not anything the webview
-/// mirrored, which is what lets the label follow idle / listening / speaking
-/// while the window is hidden. The notes renderer's two rules hold: never
-/// `set_menu`, and a write happens on a change, never on a tick. With no
-/// voice items (unsupported, or a recording rendering displacing the
-/// section) the memo still moves, so the next adopted menu is diffed against
-/// the truth and not against a label from before the recording.
-pub fn apply_voice_state(app: &AppHandle, snapshot: &VoiceStateVm) {
-    let _ = app;
-    let labels = keeper_core::voice_reach::tray_voice_labels(snapshot);
-    {
-        let mut slot = VOICE_MODEL
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if slot.as_ref() == Some(&labels) {
-            return;
-        }
-        *slot = Some(labels.clone());
-    }
-    let items = {
-        let guard = tray_guard();
-        guard.as_ref().and_then(|state| state.voice.clone())
-    };
-    if let Some(items) = items {
-        set_label(&items.status, &labels.status);
-        set_label(&items.talk, labels.verb);
-    }
-}
-
-/// The listening item's last painted words, memoised like [`VOICE_MODEL`]
-/// so a tick writes only on a change.
-static LISTENING_MODEL: Mutex<Option<String>> = Mutex::new(None);
-
-/// Render the listening switch from the stored choice (Epic 68, AD-218).
-/// Rides the same 1 Hz tick as [`apply_voice_state`]: the choice is written
-/// by `voice_wake_set` from five surfaces, some without a window, and a
-/// tick that reads two settings rows is how the tray follows all of them
-/// without a second event path. A write happens on a change, never on a
-/// tick; an unreadable registry leaves the previous words.
-pub fn apply_listening_state(app: &AppHandle) {
-    let Some(label) = listening_label(app) else {
-        return;
-    };
-    {
-        let mut slot = LISTENING_MODEL
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if slot.as_deref() == Some(label.as_str()) {
-            return;
-        }
-        *slot = Some(label.clone());
-    }
-    let items = {
-        let guard = tray_guard();
-        guard.as_ref().and_then(|state| state.voice.clone())
-    };
-    if let Some(items) = items {
-        set_label(&items.listening, &label);
-    }
-}
-
-/// Flip the listening switch from the tray (Epic 68, AD-218) through
-/// `voice_ipc::voice_wake_toggle`, the one command every surface calls. Off
-/// the event thread: switching on asks for the microphone by name, and the
-/// OS draws that dialog on the main thread the click arrived on.
-fn toggle_listening(app: &AppHandle) {
-    let app = app.clone();
-    tauri::async_runtime::spawn(async move {
-        let state = app.state::<crate::ipc::AppState>();
-        if let Err(error) = crate::voice_ipc::voice_wake_toggle(state).await {
-            tracing::warn!(error = %error.message, "tray: could not toggle listening");
-        }
-    });
-}
-
-/// Push one model onto one set of retained handles. Best-effort throughout: a
-/// failed label write leaves the previous text, which is stale rather than wrong,
-/// and the next change retries.
-fn paint_notes(items: &NotesItems, model: &NotesTray) {
-    // With no vault the two create verbs stay ENABLED: choosing them opens
-    // Settings → Sync, because the action is achievable and a disabled row that
-    // explains nothing is worse than a row that takes you where you need to go.
-    // The wording is therefore the only thing carrying the state, and it is
-    // composed in `keeper-core` where it can be tested (Story 47.4, DW-195) —
-    // this file cannot be compiled on two of the three hosts keeper is written
-    // on, so a sentence assembled here is a sentence nobody can check.
-    let labels = items.labels.painted(TrayNotesState {
-        vault: model.vault_id.is_some(),
-        hotkey_registered: model.hotkey_registered,
-    });
-    set_label(&items.new_note, &labels.new_note);
-    set_label(&items.capture, &labels.capture);
-    set_label(&items.journal, &labels.journal);
-
-    for (slot, item) in items.recent.iter().enumerate() {
-        match model.recent.get(slot) {
-            Some((_, title)) => {
-                set_label(item, &truncate_title(title));
-                set_enabled(item, true);
-            }
-            None => {
-                set_label(item, NOTE_EMPTY_SLOT);
-                set_enabled(item, false);
-            }
-        }
-    }
-
-    set_label(&items.unread, &unread_label(model.unread));
-    set_enabled(&items.unread, model.unread > 0);
-}
-
-fn set_label(item: &MenuItem<Wry>, label: &str) {
-    if let Err(error) = item.set_text(label) {
-        tracing::warn!(%error, "tray: could not update a notes menu label");
-    }
-}
-
-fn set_enabled(item: &MenuItem<Wry>, enabled: bool) {
-    if let Err(error) = item.set_enabled(enabled) {
-        tracing::warn!(%error, "tray: could not update a notes menu item's state");
-    }
-}
-
-/// The unread line's wording. Singular is spelled out rather than pluralised with
-/// a bracketed `(s)`, because this is a sentence a person reads.
-fn unread_label(unread: u32) -> String {
-    match unread {
-        0 => NOTE_NO_UNREAD.to_owned(),
-        1 => "1 note changed by your agent".to_owned(),
-        many => format!("{many} notes changed by your agent"),
-    }
-}
-
-/// A note title, capped for the menu.
-///
-/// Truncated on a character boundary and marked with an ellipsis, so a long title
-/// cannot stretch the menu to the width of the screen and a cut is visible as a
-/// cut. Pure.
-fn truncate_title(title: &str) -> String {
-    let trimmed = title.trim();
-    if trimmed.is_empty() {
-        return NOTE_EMPTY_SLOT.to_owned();
-    }
-    if trimmed.chars().count() <= NOTE_TITLE_CAP {
-        return trimmed.to_owned();
-    }
-    let kept: String = trimmed.chars().take(NOTE_TITLE_CAP - 1).collect();
-    format!("{}\u{2026}", kept.trim_end())
-}
-
-/// Store the held sync line and the memo of what actually reached the tray,
-/// unless the slot was rebuilt (presence toggled off→on) while the menu was
-/// installed lock-free — in which case the fresh tray's own state wins, and
-/// this tick's writes went to a menu-bar item that no longer exists.
-fn store_sync_render(tray_id: &TrayIconId, item: Option<MenuItem<Wry>>, memo: Option<SyncMemo>) {
-    let mut guard = tray_guard();
-    if let Some(state) = guard.as_mut() {
-        if state.icon.id() == tray_id {
-            state.sync_item = item;
-            state.sync_memo = memo;
-        }
-    }
-}
-
-#[cfg(test)]
-mod sync_tray_tests {
-    use super::*;
-
-    #[test]
-    fn a_warning_glyph_is_never_masked_by_activity_or_pause() {
-        // The precedence that matters: a user must not miss a problem because
-        // some other profile happens to be transferring.
-        assert_eq!(
-            sync_glyph(TraySyncState::Warning).map(<[u8]>::len),
-            Some(SYNC_WARNING_ICON_PNG.len())
-        );
-        assert_eq!(
-            sync_glyph(TraySyncState::Paused).map(<[u8]>::len),
-            Some(SYNC_PAUSED_ICON_PNG.len())
-        );
-    }
-
-    #[test]
-    fn no_profiles_means_no_sync_glyph_at_all() {
-        // Absent must leave the plain idle tray alone rather than claiming it.
-        assert!(sync_glyph(TraySyncState::Absent).is_none());
-    }
-    /// One test, not four: `dwelled` keeps its hold in a process-wide static,
-    /// and cargo runs tests in parallel threads that would interleave on it.
-    #[test]
-    fn a_busy_glyph_is_held_briefly_but_bad_news_is_not() {
-        *SYNC_DWELL
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-
-        // Nothing held: rest renders as rest.
-        assert_eq!(dwelled(TraySyncState::Armed), TraySyncState::Armed);
-
-        // A single tick of work, then quiet — the reason the menu bar blinked.
-        assert_eq!(dwelled(TraySyncState::Active), TraySyncState::Active);
-        for tick in 0..BUSY_DWELL_TICKS {
-            assert_eq!(
-                dwelled(TraySyncState::Armed),
-                TraySyncState::Active,
-                "tick {tick} fell back to armed while the hold was live"
-            );
-        }
-        assert_eq!(
-            dwelled(TraySyncState::Armed),
-            TraySyncState::Armed,
-            "the hold expires; it does not pin the glyph forever"
-        );
-
-        // A problem during a hold shows at once, and ends the hold.
-        assert_eq!(dwelled(TraySyncState::Active), TraySyncState::Active);
-        assert_eq!(dwelled(TraySyncState::Warning), TraySyncState::Warning);
-        assert_eq!(
-            dwelled(TraySyncState::Armed),
-            TraySyncState::Armed,
-            "a warning clears the hold rather than resuming it"
-        );
-
-        // The last profile going away must tear the glyph down immediately,
-        // not linger for three seconds on a folder that no longer exists.
-        assert_eq!(dwelled(TraySyncState::Active), TraySyncState::Active);
-        assert_eq!(dwelled(TraySyncState::Absent), TraySyncState::Absent);
-
-        // Transferring outranks Active and is held in its own right.
-        assert_eq!(
-            dwelled(TraySyncState::Transferring),
-            TraySyncState::Transferring
-        );
-        assert_eq!(dwelled(TraySyncState::Paused), TraySyncState::Transferring);
-    }
-
-    #[test]
-    fn every_direction_is_its_own_glyph() {
-        // The whole point of the corner mark: three transfer states a user can
-        // tell apart. Sharing an asset between any two would silently reduce
-        // "which way are the bytes going" back to "something is happening".
-        let up = SyncGlyphId::of(sync_glyph(TraySyncState::Uploading).expect("up"));
-        let down = SyncGlyphId::of(sync_glyph(TraySyncState::Downloading).expect("down"));
-        let both = SyncGlyphId::of(sync_glyph(TraySyncState::Transferring).expect("both"));
-        assert_ne!(up, down);
-        assert_ne!(up, both);
-        assert_ne!(down, both);
-    }
-
-    #[test]
-    fn working_differs_from_both_armed_and_every_transfer() {
-        // Scanning or committing is work, not transfer, so it must not draw as
-        // one — but it must still differ from armed, or "busy" and "idle" become
-        // the same picture. Armed is the hollow core; this is the dashed
-        // aperture.
-        let active = SyncGlyphId::of(sync_glyph(TraySyncState::Active).expect("active"));
-        for other in [
-            TraySyncState::Armed,
-            TraySyncState::Uploading,
-            TraySyncState::Downloading,
-            TraySyncState::Transferring,
-            TraySyncState::Paused,
-            TraySyncState::Warning,
-        ] {
-            assert_ne!(
-                active,
-                SyncGlyphId::of(sync_glyph(other).expect("a glyph")),
-                "active must not share an asset with {other:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn every_glyph_decodes_at_the_same_size_as_the_idle_mark() {
-        // A differently-sized template would jump in the menu bar on every
-        // state change.
-        let idle = Image::from_bytes(IDLE_ICON_PNG).expect("idle decodes");
-        for bytes in [
-            SYNC_ARMED_ICON_PNG,
-            SYNC_PAUSED_ICON_PNG,
-            SYNC_WARNING_ICON_PNG,
-            SYNC_UP_ICON_PNG,
-            SYNC_DOWN_ICON_PNG,
-            SYNC_UPDOWN_ICON_PNG,
-            SYNC_ACTIVE_ICON_PNG,
-        ] {
-            let image = Image::from_bytes(bytes).expect("sync glyph decodes");
-            assert_eq!(image.width(), idle.width());
-            assert_eq!(image.height(), idle.height());
-        }
-    }
-
-    #[test]
-    fn an_unchanged_tick_writes_nothing_at_all() {
-        // The story in one assertion: the engine reports the same state every
-        // second, and the tray used to decode and re-push the identical PNG
-        // every second with it.
-        let glyph = SyncGlyphId::of(sync_glyph(TraySyncState::Armed).expect("armed has a glyph"));
-        let line = "Photos — up to date";
-        assert_eq!(
-            sync_writes(None, false, glyph, line),
-            SyncWrites::BOTH,
-            "a tray with nothing on it yet owes both writes"
-        );
-        let memo = SyncMemo {
-            glyph,
-            line: Arc::from(line),
-        };
-        for tick in 0..5 {
-            assert!(
-                sync_writes(Some(&memo), true, glyph, line).is_empty(),
-                "tick {tick} repainted a tray that had not changed"
-            );
-        }
-    }
-
-    #[test]
-    fn a_change_reaches_the_tray_on_the_very_next_tick() {
-        // De-duplication must not become coalescing: there is no dwell here,
-        // only a diff, so a real transition costs no extra tick.
-        let armed = SyncGlyphId::of(sync_glyph(TraySyncState::Armed).expect("armed"));
-        let line = "Photos — up to date";
-        let memo = SyncMemo {
-            glyph: armed,
-            line: Arc::from(line),
-        };
-
-        let warning = SyncGlyphId::of(sync_glyph(TraySyncState::Warning).expect("warning"));
-        let escalated = sync_writes(Some(&memo), true, warning, line);
-        assert!(escalated.icon, "a new glyph must repaint on this tick");
-        assert!(
-            !escalated.text,
-            "the words did not change, so the line is left alone"
-        );
-
-        let relabelled = sync_writes(Some(&memo), true, armed, "Photos — 3 waiting to sync");
-        assert!(
-            relabelled.text,
-            "new words must reach the line on this tick"
-        );
-        assert!(
-            !relabelled.icon,
-            "the glyph did not change, so the icon is left alone"
-        );
-    }
-
-    #[test]
-    fn a_change_of_direction_repaints_the_icon() {
-        // The de-duplication memoises the GLYPH, and that is what makes this
-        // work: a direction change is a different asset, so it writes. Were the
-        // memo keyed on some coarser "is it transferring" notion instead, an
-        // upload turning into a download would keep the old arrow on screen —
-        // the tray would be stale in exactly the case the arrows exist for.
-        let line = "Photos — Transferring · 40 MB";
-        let mut memo = SyncMemo {
-            glyph: SyncGlyphId::of(sync_glyph(TraySyncState::Uploading).expect("up")),
-            line: Arc::from(line),
-        };
-        for state in [
-            TraySyncState::Downloading,
-            TraySyncState::Transferring,
-            TraySyncState::Uploading,
-        ] {
-            let glyph = SyncGlyphId::of(sync_glyph(state).expect("a glyph"));
-            assert!(
-                sync_writes(Some(&memo), true, glyph, line).icon,
-                "{state:?} was skipped, so the tray kept the previous direction"
-            );
-            memo.glyph = glyph;
-        }
-
-        // And the converse, which is the reason the memo exists: an unchanged
-        // direction on the next tick must not touch the OS.
-        let same = SyncGlyphId::of(sync_glyph(TraySyncState::Uploading).expect("up"));
-        assert!(!sync_writes(Some(&memo), true, same, line).icon);
-    }
-
-    #[test]
-    fn a_rebuilt_tray_is_painted_again() {
-        // The memo lives in the tray slot, so toggling presence off→on drops it
-        // with the tray: the fresh menu-bar item carries the idle mark and must
-        // be painted even though the composed state never changed.
-        let glyph = SyncGlyphId::of(sync_glyph(TraySyncState::Active).expect("active"));
-        let line = "Photos — Committing — 1/3 files";
-        assert_eq!(sync_writes(None, true, glyph, line), SyncWrites::BOTH);
-        let memo = SyncMemo {
-            glyph,
-            line: Arc::from(line),
-        };
-
-        // And a menu the recording renderer displaced is reinstalled even when
-        // the words are the ones already memoised.
-        let restored = sync_writes(Some(&memo), false, glyph, line);
-        assert!(restored.text, "a displaced sync menu must be reinstalled");
-        assert!(!restored.icon, "its glyph was never taken down");
     }
 }

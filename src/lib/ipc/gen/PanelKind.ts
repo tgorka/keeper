@@ -3,4 +3,4 @@
 /**
  * Identifier of a document-area panel kind contributed by the app module.
  */
-export type PanelKind = "note" | "file" | "recording" | "run";
+export type PanelKind = "note" | "file" | "recording";

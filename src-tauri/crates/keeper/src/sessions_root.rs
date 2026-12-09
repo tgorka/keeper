@@ -28,7 +28,6 @@ use keeper_agent::sessions::scan::{
 };
 use keeper_core::sessions::model::WORKSPACE_DIR;
 use keeper_core::sessions::vm::{SessionRootVm, SessionRowVm};
-use keeper_sync::SyncProfile;
 use tauri::{AppHandle, Emitter};
 use tokio::sync::mpsc;
 
@@ -63,65 +62,28 @@ struct Slot {
 static REGISTRY: LazyLock<Mutex<HashMap<String, Slot>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-#[cfg(desktop)]
-static TAP_RUNNING: LazyLock<Mutex<bool>> = LazyLock::new(|| Mutex::new(false));
-
 fn registry() -> MutexGuard<'static, HashMap<String, Slot>> {
     REGISTRY
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-#[cfg(desktop)]
-fn tap_flag() -> MutexGuard<'static, bool> {
-    TAP_RUNNING
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-/// Start the sessions subsystem: build the registry from the profile set, then
-/// subscribe to the sync engine's watcher tap. Called from `setup()` after the
-/// sync supervisor, beside `notes_vault::start`, and idempotent for the same
-/// reasons.
-///
-/// On a phone (98.2, AD-413) there is no watcher to tap: a zone is rescanned
-/// after each sync pass ([`phone_synced`]) and after a card move.
+/// Start the sessions subsystem: build the registry from the held drives and
+/// subscribe to the `keeper-files` tap. Called from `setup()` beside
+/// `notes_vault::start`, and idempotent for the same reasons.
 pub fn start(app: &AppHandle) {
     tracing::info!("sessions: starting the root registry");
     refresh(app);
-    #[cfg(desktop)]
-    start_tap(app);
 }
 
-/// Rebuild the registry from the current profile set. The root list *is* a
-/// filter over the profile list (AD-107): flagging adds a root, unflagging
-/// removes one and deletes nothing.
+/// Rebuild the registry from the currently held `keeper-files` drives.
 pub fn refresh(app: &AppHandle) {
-    // A keeper-files drive with a `sessions` role is a root too (119.4),
-    // keyed by its `files-<hex>` id, engine or not.
-    let drives: Vec<Root> = crate::files_drives::held()
+    let wanted: Vec<Root> = crate::files_drives::held()
         .iter()
         .filter_map(register_drive)
         .collect();
     start_files_tap(app);
-    let profiles = match crate::sync::engine_if_open() {
-        None if drives.is_empty() => {
-            tracing::info!("sessions: no sync engine yet, so no roots; the next refresh re-enters");
-            return;
-        }
-        None => Vec::new(),
-        Some(engine) => match engine.list_profiles() {
-            Ok(profiles) => profiles,
-            Err(error) => {
-                tracing::warn!(%error, "sessions: could not read the profile set; registry unchanged");
-                return;
-            }
-        },
-    };
-    let mut wanted: Vec<Root> = profiles.iter().filter_map(register_one).collect();
-    wanted.extend(drives);
     tracing::info!(
-        profiles = profiles.len(),
         roots = wanted.len(),
         "sessions: refreshing the root registry"
     );
@@ -150,9 +112,6 @@ pub fn refresh(app: &AppHandle) {
     #[cfg(not(desktop))]
     let has_roots = guard.len();
     drop(guard);
-    // A phone finishes a crashed card move before each sync pass instead
-    // ([`finish_interrupted_before_pass`]), so a pass never commits half of
-    // one; the sweep here would race the launch's first pass.
     #[cfg(desktop)]
     finish_interrupted(fresh);
     // On a phone `CapabilitiesVm.sessions` is whether a zone is here
@@ -168,56 +127,6 @@ pub fn refresh(app: &AppHandle) {
 /// capability (98.2 #6).
 pub fn any() -> bool {
     !registry().is_empty()
-}
-
-/// Re-read the registry and rescan every zone after a phone sync pass (98.2,
-/// NFR-57), as [`crate::notes_vault::phone_synced`] does for vaults: a clone
-/// that just landed is a zone from then on, and a fast-forward that just
-/// moved cards reaches the board — there is no watcher tap on a phone.
-#[cfg(not(desktop))]
-pub fn phone_synced(app: &AppHandle) {
-    refresh(app);
-    for slot in registry().values() {
-        let _ = slot.work.send(());
-    }
-}
-
-/// Finish whatever plan a crash left in the sessions zone of each of these
-/// profiles, before a phone's sync pass runs (98.2, R346).
-///
-/// A card move writes its neighbours' `order:` first and the card last, under
-/// a journal; a phone killed between the two leaves half a move on disk, and
-/// the pass after it would commit and push that half. So every phone pass —
-/// the launch's first one included — runs the same executor the move itself
-/// runs, `resume_all`, over the zones first: the plan is finished whole, or
-/// (when its guarded write refuses because the bytes changed) its journal is
-/// cleared and nothing further is written. Awaited, not spawned: the point is
-/// that the pass starts after it. Nothing else on a phone holds a zone lock
-/// but keeper's own move, so the wait is bounded by that move.
-#[cfg(not(desktop))]
-pub async fn finish_interrupted_before_pass(profiles: &[SyncProfile]) {
-    let zones: Vec<PathBuf> = profiles
-        .iter()
-        .filter_map(register_one)
-        .map(|root| root.root)
-        .collect();
-    if zones.is_empty() {
-        return;
-    }
-    let swept = tauri::async_runtime::spawn_blocking(move || {
-        let unfinished = keeper_agent::sessions::resume_all(zones.iter().map(PathBuf::as_path));
-        for (zone, error) in unfinished {
-            tracing::warn!(
-                zone = %zone.display(),
-                %error,
-                "sessions: an interrupted card move could not be finished"
-            );
-        }
-    })
-    .await;
-    if let Err(error) = swept {
-        tracing::warn!(%error, "sessions: the sweep before the phone's pass did not finish");
-    }
 }
 
 /// Finish whatever plan a crash left in each of these zones (AD-368), off the
@@ -251,40 +160,10 @@ fn finish_interrupted(zones: Vec<(String, PathBuf)>) {
     });
 }
 
-/// A `Root` for a sessions-flagged profile whose zone exists on disk right
-/// now. Adopt-only (FR-222): a missing zone leaves the root unregistered — and
-/// logged — rather than scaffolded.
-fn register_one(profile: &SyncProfile) -> Option<Root> {
-    profile.sessions.as_ref()?;
-    let root = profile.sessions_root()?;
-    let canonical = match root.canonicalize() {
-        Ok(canonical) => canonical,
-        Err(error) => {
-            tracing::info!(
-                profile = %profile.id,
-                path = %root.display(),
-                %error,
-                "sessions: zone folder is not there right now; leaving it unregistered"
-            );
-            return None;
-        }
-    };
-    Some(Root {
-        id: profile.id.clone(),
-        name: profile.name.clone(),
-        subfolder: profile
-            .sessions
-            .as_ref()
-            .map(|s| s.subfolder.trim().to_owned())
-            .unwrap_or_default(),
-        root: canonical,
-    })
-}
-
 /// A `Root` for a `keeper-files` drive with a `sessions` role whose zone is
-/// on disk now (119.4); adopt-only, as [`register_one`]. The role's folder
-/// is joined onto the drive's through `keeper_paths::resolve` only: a zone
-/// that climbs out, or lands outside through a link, is never registered.
+/// on disk now (119.4); adopt-only. The role's folder is joined onto the
+/// drive's through `keeper_paths::resolve` only: a zone that climbs out, or
+/// lands outside through a link, is never registered.
 pub(crate) fn register_drive(held: &crate::files_drives::HeldDrive) -> Option<Root> {
     let subfolder = held
         .roles
@@ -387,53 +266,6 @@ fn spawn_scanner(app: &AppHandle, root: Root) -> Slot {
         rows: None,
         work,
     }
-}
-
-/// Subscribe to the engine's watcher tap and mark the owning root dirty for
-/// any change under its zone. Workspace changes count — they move the
-/// freshness signal — but they enter the same coalesced rescan as everything
-/// else; nothing about workspace content is read beyond `lstat` (AD-113).
-#[cfg(desktop)]
-fn start_tap(app: &AppHandle) {
-    let mut running = tap_flag();
-    if *running {
-        return;
-    }
-    let Some(engine) = crate::sync::engine_if_open() else {
-        return;
-    };
-    *running = true;
-    let mut tap = engine.watch_tap();
-    drop(running);
-    let app = app.clone();
-    tauri::async_runtime::spawn(async move {
-        loop {
-            match tap.recv().await {
-                Ok((profile_id, path)) => {
-                    let guard = registry();
-                    if let Some(slot) = guard.get(&profile_id) {
-                        if path.starts_with(&slot.root.root) {
-                            let _ = slot.work.send(());
-                        }
-                    }
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(missed)) => {
-                    tracing::info!(
-                        missed,
-                        "sessions: watcher tap lagged; rescanning every root"
-                    );
-                    for slot in registry().values() {
-                        let _ = slot.work.send(());
-                    }
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                    *tap_flag() = false;
-                    let _ = app; // keep the handle alive to here
-                    return;
-                }
-            }
-        }
-    });
 }
 
 /// Every registered root, projected for the board's switcher (FR-224).

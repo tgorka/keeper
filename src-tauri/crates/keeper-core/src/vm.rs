@@ -193,27 +193,10 @@ pub struct CapabilitiesVm {
     /// every non-macOS desktop, and iOS. Computed in the shell from a runtime
     /// OS-version probe, keeping `keeper-core` free of `cfg(target_os)` (AD-26).
     pub recording: bool,
-    /// Folder sync (Story 23.5, AD-41/AD-51) can run here: `true` only on
-    /// desktop **with a usable `git` binary**, which is why this is a runtime
-    /// probe rather than a `cfg!`. gitoxide implements neither push, nor
-    /// worktree mutation, nor sparse patterns, nor merge, so without `git` the
-    /// engine cannot be constructed at all — and every sync surface stays
-    /// absent rather than failing when pressed (AD-27, "no dead buttons").
-    pub sync: bool,
-    /// Notes (Phase 5, FR-122) can run here: `sync && desktop`, computed in the
-    /// shell like every other flag in this struct. It sits beside `sync` because
-    /// it is strictly narrower — a vault is a folder keeper already syncs plus a
-    /// flag, so a build without folder sync has nowhere to put one, and iOS gets
-    /// `false` for both. When it is `false` every notes affordance is **absent**
-    /// from the DOM rather than disabled, which is the whole of FR-122.
+    /// Notes (Phase 5, FR-122) can run here: true on every tier.
     pub notes: bool,
-    /// Sessions (Phase 7, FR-223) can run here: `sync && desktop`, computed in
-    /// the shell like every other flag in this struct. It sits beside `notes`
-    /// because it is the same construction — a sessions root is a folder keeper
-    /// already syncs plus a flag (AD-107), so a build without folder sync has
-    /// nowhere to put one, and iOS gets `false` for both. When it is `false`
-    /// every sessions affordance is **absent** from the DOM rather than
-    /// disabled, which is the whole of FR-223.
+    /// Sessions (Phase 7, FR-223) can run here: desktop, or a held drive with
+    /// a sessions zone on reduced tiers.
     pub sessions: bool,
     /// The window's title bar is a transparent overlay over the webview, so the
     /// native window controls float over page content (Story 34.2, AD-34-2):
@@ -1585,14 +1568,6 @@ pub enum EgressKind {
     Homeserver,
     /// Beeper's `api.beeper.com` service endpoint (present iff a Beeper account exists).
     Beeper,
-    /// The remote *host* of a folder-sync profile's repository (Story 23.7).
-    ///
-    /// The host alone, never the full remote URL: a remote URL carries a path, can
-    /// carry a username, and — in a profile whose token was stored in the URL
-    /// instead of the keychain — a credential. An egress disclosure answers "where
-    /// do bytes go", and the host is the whole of that answer; the rest is only
-    /// material to leak onto a screen the user may be sharing.
-    GitRemote,
     /// The *host* of one model provider notes search calls for embeddings — a
     /// Hermes gateway, an Ollama server or an OpenAI-compatible endpoint (Story
     /// 61.1, FR-371; Story 108.3a).
@@ -1612,10 +1587,6 @@ pub enum EgressKind {
     /// settings repository, or the forge's own sign-in (Epic 82). Present only
     /// while an account is configured.
     Account,
-    /// A repository source keeper lists from (Epic 86): GitHub's hosts while
-    /// a device-flow connection exists, and the organisation's GitHub broker
-    /// plus GitHub's API while the descriptor names one.
-    Forge,
     /// The host of the push gateway the person named in `push.gateway_url`
     /// (98.1 #8, Q6). keeper never contacts it: the homeserver does, with
     /// event ids for this device. Present only on a phone, and only while
@@ -3471,56 +3442,6 @@ pub struct RecordingProfileVm {
     pub subfolder: String,
 }
 
-/// Whether the recordings destination's volume is here right now (Story 41.7,
-/// AD-48).
-///
-/// The three answers `keeper-sync`'s `VolumeStatus` gives, reduced to what a
-/// surface can say a sentence about. Deliberately NOT a boolean: "a different
-/// stick is mounted where yours lives" and "no stick at all" take different
-/// actions from the person holding the drive, and collapsing them would make
-/// the card tell one of the two a lie.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export)]
-pub enum RecordingVolumeState {
-    /// The volume the profile is bound to is attached: recording into it works.
-    Attached,
-    /// No volume marker at or above the folder — the media is not attached.
-    /// A first-class state, not a fault (AD-48), and the one that makes
-    /// `recording_start` refuse rather than quietly record somewhere else.
-    Absent,
-    /// Something is mounted where this profile's volume lives, but it is not
-    /// provably that volume — a foreign marker, or one that could not be read.
-    /// Refused for the same reason `Absent` is, with a different sentence.
-    Unexpected,
-}
-
-/// The recordings destination's removable media, when it has any (Story 41.7).
-///
-/// Present ⇒ the destination's synced folder is on removable media; absent ⇒ it
-/// is on a disk that is always there, and no surface says anything about drives.
-/// Modelling removability as the OPTION rather than as a `removable: bool`
-/// beside a state is what makes "not removable, but the volume is absent"
-/// unrepresentable instead of merely unlikely.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export)]
-pub struct RecordingVolumeVm {
-    /// What the volume calls itself: its marker's label — the mount point's own
-    /// name, `"merope"`, recorded when the volume was adopted. Never derived by
-    /// slicing the local path apart: a stick re-mounted somewhere else is the
-    /// same volume with the same name, and the path is the one thing about it
-    /// that moves.
-    ///
-    /// `null` when the shell has never had this volume's marker in front of it —
-    /// a drive that has been out since the app launched carries its own name
-    /// away with it. The card has an unnamed phrasing for that; it does not
-    /// invent a name.
-    pub name: Option<String>,
-    /// Whether that volume is attached right now.
-    pub state: RecordingVolumeState,
-}
-
 /// The user-configurable recording settings (Story 17.5 + 19.5 + 40.2 + 41.2,
 /// FR-72, FR-131): the segment size, the duration-cap rotation fallback, the
 /// destination, the path template, the frame rate, the codec, the capture scale
@@ -3601,16 +3522,6 @@ pub struct RecordingSettingsVm {
     /// Resolved from the id on every read rather than cached beside it, which is
     /// what makes a rename show up here immediately with the same resolved root.
     pub destination_profile_name: Option<String>,
-    /// The chosen profile's removable media (Story 41.7), `None` under `Folder`
-    /// and for a synced folder on a disk that is always there.
-    ///
-    /// Output only, and re-scanned on every read for the same reason the name
-    /// is re-resolved: the answer changes when someone plugs a drive in, and a
-    /// value cached beside the choice would say "not attached" about a stick
-    /// that is sitting in the port. This is what lets the card say a
-    /// destination is on removable media BEFORE Record is pressed, instead of
-    /// letting the person find out from a failure (AD-48).
-    pub destination_volume: Option<RecordingVolumeVm>,
     /// Capture frame rate (Story 19.5): 10, 15, 30 (default), or 60,
     /// normalized on read/write; the sidecar's `fps`.
     pub fps: u32,
@@ -4015,27 +3926,6 @@ pub struct TagVocabularyEntryVm {
     /// producers: notes and recording sessions. The same number the sidebar
     /// node shows, because it is the same number.
     pub count: u32,
-}
-
-/// How many rows a folder card's lists show, folded and unfolded.
-///
-/// One pair for every list on the card rather than one pair per list: a user
-/// setting this is answering "how much of this card do I want to read", and three
-/// separate controls for one intent is how a settings pane stops being usable.
-///
-/// The setter clamps (folded `1..=50`, unfolded `10..=1000`) and returns the
-/// effective VM, so the UI never shows an unsaved value; `unfolded` is also read
-/// as never less than `folded`, because two independent rows can otherwise store
-/// an "unfold" that reveals fewer rows than the fold it opened.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export)]
-pub struct SyncListSettingsVm {
-    /// Rows visible before unfolding (default 10).
-    pub folded: u32,
-    /// Rows visible after unfolding (default 100). Also the `LIMIT` the activity
-    /// query runs with, so it bounds what the card can show at all.
-    pub unfolded: u32,
 }
 
 /// Why a browsed directory has no entries — or that it has them (Story 43.8,
@@ -5896,9 +5786,9 @@ impl BotSessionVm {
 /// token count arrives as `null` and renders as absent — this is the app that
 /// refuses to print a number it did not measure.
 ///
-/// `role` and `finishReason` are strings rather than enums for `TaskVm.kind`'s
-/// reason: a row a newer keeper wrote must reach the view as the spelling it
-/// has, so the pane can show it instead of hiding it (NFR-43). `finishReason`
+/// `role` and `finishReason` are strings rather than enums so a row a newer
+/// keeper wrote reaches the view as the spelling it has, and the pane can show
+/// it instead of hiding it (NFR-43). `finishReason`
 /// also carries the provider's own invented word verbatim, which is more use in
 /// a caption than keeper's guess at which of its own arms it belongs to.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/keeper-core", "crates/keeper-paths", "crates/keeper-logfile", "crates/keeper-folder", "crates/keeper", "crates/keeper-sync", "crates/keeper-syncd", "crates/keeper-ported", "crates/keeper-llm", "crates/keeper-agent", "crates/keeper-nse", "crates/keeper-graph-protocol", "crates/keeper-graph-query", "crates/keeper-cli", "crates/keeper-ports", "crates/keeper-replica", "crates/keeper-testkit", "crates/keeper-graph", "crates/keeper-accounts-api", "crates/keeper-settings-api", "crates/keeper-settings", "crates/keeper-files-api", "crates/keeper-accounts", "crates/keeper-files", "crates/keeper-runtime-api", "crates/keeper-app-api", "crates/keeper-graph-api", "crates/keeper-runtime", "crates/keeper-wire-api", "crates/keeper-wire", "crates/keeper-jobs-api", "crates/keeper-jobs", "crates/keeper-sessions-api", "crates/keeper-notes-api", "crates/keeper-core-adapter"]
+members = ["crates/keeper-core", "crates/keeper-paths", "crates/keeper-logfile", "crates/keeper-folder", "crates/keeper", "crates/keeper-ported", "crates/keeper-llm", "crates/keeper-agent", "crates/keeper-nse", "crates/keeper-graph-protocol", "crates/keeper-graph-query", "crates/keeper-cli", "crates/keeper-ports", "crates/keeper-replica", "crates/keeper-testkit", "crates/keeper-graph", "crates/keeper-accounts-api", "crates/keeper-settings-api", "crates/keeper-settings", "crates/keeper-files-api", "crates/keeper-accounts", "crates/keeper-files", "crates/keeper-runtime-api", "crates/keeper-app-api", "crates/keeper-graph-api", "crates/keeper-runtime", "crates/keeper-wire-api", "crates/keeper-wire", "crates/keeper-jobs-api", "crates/keeper-jobs", "crates/keeper-sessions-api", "crates/keeper-notes-api", "crates/keeper-core-adapter"]
 
 [workspace.package]
 version = "0.13.1"
@@ -19,6 +19,9 @@ unwrap_used = "warn"
 
 [workspace.dependencies]
 blake3 = "1.8.5"
+# A note's unified diff in the shell (121.4: replaces gix's blob diff, which
+# left with `keeper-sync`). Apache-2.0.
+similar = "3.2.1"
 # Tauri shell. The `tray-icon` feature backs the opt-in menu-bar presence (Story 10.3,
 # FR-53); the dock-badge port uses the in-core `set_badge_count` API (no extra feature).
 # The feature is desktop-only and is added by the `keeper` crate through a
@@ -141,7 +144,7 @@ security-framework = "3"
 # are already resolved in the lock transitively (tao/wry/muda), so no new crate version is
 # pulled; the only Cargo.lock change is the dependency edge on the `keeper` crate (iOS-only
 # target table, the single audited `NSURLIsExcludedFromBackupKey` FFI behind
-# `Platform::exclude_from_backup`) and on `keeper-sync` (macOS-only target table,
+# `Platform::exclude_from_backup`) and on `keeper-folder` (macOS-only target table,
 # `files_write::finder_trash`'s SAFE `NSFileManager trashItemAtURL:` binding — no unsafe).
 # The feature list names exactly the Foundation surfaces those two calls touch (NSURL + its
 # NSError result, NSString path, NSNumber value, NSFileManager). MIT — passes the cargo-deny
@@ -251,71 +254,11 @@ rustls = { version = "0.23", default-features = false, features = ["std", "tls12
 tokio-rustls = { version = "0.26", default-features = false, features = ["tls12"] }
 
 # ---------------------------------------------------------------------------
-# Folder Sync phase (Epics 23–31, AD-40 … AD-53). Consumed by `keeper-sync`
-# (the engine) and `keeper-syncd` (the standalone Linux daemon). None of these
+# Folder machinery (first the Folder Sync phase, Epics 23–31; since 121.4,
+# when git folder sync ended, `keeper-folder` and its users). None of these
 # may ever appear in `keeper-core`'s tree — `bun run check:core-sync-free`
 # enforces that mechanically.
 # ---------------------------------------------------------------------------
-# gitoxide: clone, fetch, checkout, status, index, objects, commits,
-# .gitattributes/filters, progress and interruption (AD-41). `default-features
-# = false` keeps the tree lean, but a hash feature is MANDATORY — omitting
-# `sha1` fails the build inside gix-hash with non-exhaustive-match errors.
-# `blocking-http-transport-reqwest-rust-tls` resolves onto the same reqwest
-# 0.13 the Beeper client already uses, so no second TLS stack is linked.
-# Push, worktree mutation, sparse-checkout patterns and gc are NOT implemented
-# upstream and are not planned (issue #306 closed NOT_PLANNED 2026-07-22);
-# those four shell out to the `git` binary via `keeper_sync::git::cli`. See
-# `docs/upstream/gitoxide-feature-gaps.md` for what each one needs.
-# MIT OR Apache-2.0 — passes `cargo deny check`.
-#
-# **A fork pin, for one fix: `process` filters are reaped.**
-#
-# `filter.lfs.process` names a long-running helper and gitoxide starts one per
-# pipeline; upstream never stops one. `gix_filter::driver::State::shutdown` is
-# the only code in the gitoxide workspace that waits a filter child, it has no
-# caller outside gix-filter's own tests, and it takes `self` by value so
-# `State` could not reap on `Drop`. `impl Clone for State` then resets
-# `running`, so every per-thread clone `index_as_worktree` makes owns and
-# abandons children of its own. Measured on the shipped bundle: 274 zombies
-# plus 32 live helpers for one folder after 10h29m, against a
-# `kern.maxprocperuid` of 2666 — a four-day fuse to a host that cannot
-# `fork()`. The alternative was the single-shot `clean`/`smudge` pair, which
-# gitoxide does wait on and which buffers each file twice over (RSS measured
-# oscillating 72-465 MB on a folder of video); see
-# `docs/upstream/gitoxide-filter-process-leak.md`.
-#
-# The branch is `tgorka/gitoxide` — `State::shutdown_mut` plus `impl Drop for
-# State`, filed upstream as tgorka/gitoxide#1 (lifecycle tests) and #2 (the
-# fix) — cherry-picked onto the `gix-filter-v0.33.0` release tag. That tag is
-# also where `gix` 0.86.0 and `gix-quote` 0.7.2 were published, so every crate
-# in this tree is the same code crates.io serves, plus the `Drop`.
-#
-# It is a git source rather than a `[patch.crates-io]` entry on gix-filter
-# alone, and it has to be: a patched gix-filter keeps its intra-repo path deps,
-# so `gix-hash` would enter the tree twice — once from the registry with `sha1`
-# on, once from git without it — and the build fails inside gix-hash with the
-# non-exhaustive matches the note above describes.
-#
-# Retire this the moment the fix is released upstream: restore
-# `version = "0.86"` (or later), drop the `git`/`branch` keys here and on
-# `gix-quote`, and re-run the reaping proof in
-# `docs/upstream/gitoxide-filter-process-leak.md`.
-gix = { git = "https://github.com/tgorka/gitoxide", branch = "keeper/gix-filter-0.33-reap", default-features = false, features = [
-    "sha1",
-    "blocking-http-transport-reqwest-rust-tls",
-    "credentials",
-    "attributes",
-    "worktree-mutation",
-    "status",
-    "index",
-    "dirwalk",
-    "excludes",
-    "revision",
-    "blob-diff",
-    "parallel",
-    "progress-tree",
-    "tracing",
-] }
 # Filesystem watching for sync watch mode (Story 26.2). inotify on Linux —
 # including IN_CLOSE_WRITE, which shortens the quiescence window — FSEvents on
 # macOS, and a PollWatcher fallback for network/FUSE mounts. CC0-1.0, which is
@@ -344,19 +287,18 @@ hex = "0.4"
 # (tmp-then-rename, the recording manifest precedent). Already in the lock.
 # MIT OR Apache-2.0.
 tempfile = "3"
-# CLI argument parsing for `keeper-syncd` only (Story 30.1). Not linked into
-# the Tauri app. MIT OR Apache-2.0 — passes `cargo deny check`.
-clap = { version = "4", features = ["derive", "env"] }
-# `keeper-syncd`'s on-disk profile configuration (Story 30.2). MIT OR
+# CLI argument parsing (`keeper-cli`). Not linked into the Tauri app. MIT OR
 # Apache-2.0 — passes `cargo deny check`.
+clap = { version = "4", features = ["derive", "env"] }
+# TOML configuration files. MIT OR Apache-2.0 — passes `cargo deny check`.
 toml = "0.9"
 # Byte-preserving edits of a note's `keeper-media` block (Epic 88, AD-354):
 # a marker is added, renamed or removed and every other byte, comments
 # included, stays. Already in Cargo.lock at this version through
 # `proc-macro-crate`, so the tree gains no package. MIT OR Apache-2.0.
 toml_edit = "0.25.12"
-# `geteuid` and `O_NOFOLLOW` for keeper-sync's strict secrets directory
-# (S-34), and the sessions executor's directory handles in keeper-agent
+# `geteuid` and `O_NOFOLLOW` for strict secrets directories (S-34), and the
+# sessions executor's directory handles in keeper-agent
 # (`openat`, `renameat`, `fsync`). Already in Cargo.lock at 1.1.4 through
 # tempfile and tokio, so the tree gains no package.
 # `Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT`.
@@ -370,54 +312,15 @@ rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }
 # difference hash (96.4, Q13). PNG only; already in Cargo.lock at 0.25.10
 # through tauri, so no new crate. MIT OR Apache-2.0.
 image = { version = "0.25", default-features = false, features = ["png"] }
-# Exact-length streaming request bodies for LFS uploads (Story 25.3). This is
-# not optional sugar: `reqwest::Body::wrap_stream` and `Body::from(File)` both
-# yield an unknown-size body and therefore `Transfer-Encoding: chunked`, which
-# pre-signed S3 PUTs (Forgejo's SERVE_DIRECT mode) reject. The fix is
-# `Body::wrap` over an `http_body::Body` whose `size_hint()` is
-# `SizeHint::with_exact(size)`, so `RequestBuilder` sets a real
-# `Content-Length` — without ever buffering the object. Both crates are
-# already resolved in Cargo.lock as reqwest's own dependencies, so this adds
-# no new crate to the tree. MIT (http-body) / MIT (bytes).
-http-body = "1"
-bytes = "1"
-# HTTP Basic credentials for the LFS endpoints (Story 34.15). git-lfs takes the
-# access token as a plain `Authorization: Basic base64("<token>:")`, and unlike
-# `git` there is no credential helper in the way to encode it for us. Already
-# resolved in the lock as a dependency of both gix-transport and reqwest, so a
-# direct dep pulls no new crate version. MIT OR Apache-2.0 — passes
-# `cargo deny check`.
+# Base64 encoding (HTTP Basic credentials and the like). Already resolved in the
+# lock through reqwest, so a direct dep pulls no new crate version. MIT OR
+# Apache-2.0 — passes `cargo deny check`.
 base64 = "0.22"
 # The Android secret store's AEAD (Epic 98, story 98.3 #2): XChaCha20-Poly1305
 # over one file whose key the Android Keystore wraps. Already resolved in the
 # lock as matrix-sdk-store-encryption's cipher, so this adds no new package.
 # Apache-2.0 OR MIT.
 chacha20poly1305 = "0.10"
-# C-style unquoting for `.gitattributes` pattern fields (Story 46.1). A
-# gitattributes line whose pattern holds a space MUST be quoted — git decides
-# to unquote from the line's FIRST BYTE, so a backslash escape is read as an
-# attribute separator and the rule silently covers nothing. Reading such a line
-# back needs the inverse, and `gix-attributes` already unquotes with exactly
-# this crate, so keeper's idempotence check and gitoxide's parser agree by
-# construction rather than by two hand-rolled decoders. It has no encoder,
-# which is why `lfs::stage::quote_pattern` is written by hand against
-# `ansi_c::undo`. Already resolved in the lock as gix-attributes' own
-# dependency, so a direct dep pulls no new crate. MIT OR Apache-2.0 — passes
-# `cargo deny check`.
-#
-# Same git source as `gix` above, so `gix-attributes`' unquoting and keeper's
-# own read-back are one copy of one crate rather than two builds of 0.7.2 from
-# two sources.
-gix-quote = { git = "https://github.com/tgorka/gitoxide", branch = "keeper/gix-filter-0.33-reap" }
-# The pack writer behind the phone's push (Story 66.5, AD-202). `gix` pulls
-# `gix-pack` with `default-features = false`, which leaves out `generate` — the
-# feature that turns a set of object ids into a v2 pack (`data::output`). The
-# phone has no `git` binary to run `git push`, so `keeper-sync::git::push_http`
-# writes the pack itself and hands it to `git-receive-pack` over HTTP. Adds no
-# new crate: `gix-pack` is already in the lock through `gix-odb`, and `generate`
-# only enables `gix-traverse`/`gix-diff` edges that `gix` resolves anyway. Same
-# git source as `gix` for the same reason `gix-quote` gives above.
-gix-pack = { git = "https://github.com/tgorka/gitoxide", branch = "keeper/gix-filter-0.33-reap", default-features = false, features = ["generate"] }
 # ---------------------------------------------------------------------------
 # Document rendering (Story 45.8, FR-181, FR-182). Consumed by `keeper-core`
 # only: DOCX, PPTX and XLSX are a ZIP of XML, so keeper parses them in Rust and

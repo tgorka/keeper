@@ -17,7 +17,6 @@ const desktopCapabilities: CapabilitiesVm = {
   // Story 66.3: the phone's reveal; false on every desktop fixture.
   shareOut: false,
   recording: true,
-  sync: true,
   notes: true,
   sessions: true,
   overlayTitleBar: true,
@@ -43,7 +42,6 @@ describe("capabilitiesStore", () => {
       // Story 66.3: the phone's reveal; false on every desktop fixture.
       shareOut: false,
       recording: false,
-      sync: false,
       notes: false,
       sessions: false,
       overlayTitleBar: false,
@@ -92,7 +90,6 @@ describe("isReducedCapabilityPlatform", () => {
     // is true on the phone alone (Story 66.3) — so they are the flags that
     // must NOT flip the verdict; the cases below own them.
     const neutral: Partial<Record<keyof CapabilitiesVm, true>> = {
-      sync: true,
       notes: true,
       sessions: true,
       shareOut: true,
@@ -111,9 +108,7 @@ describe("isReducedCapabilityPlatform", () => {
     // (AD-200). The tier is told by what the OS refuses — tray, hotkey, menu
     // bar, updater, sidecar, reveal — not by whether a folder can sync; the
     // first phone that could sync must not read as a desktop.
-    capabilitiesStore
-      .getState()
-      .applySnapshot({ ...DEFAULT_CAPABILITIES, sync: true, notes: true });
+    capabilitiesStore.getState().applySnapshot({ ...DEFAULT_CAPABILITIES, notes: true });
     expect(isReducedCapabilityPlatform(capabilitiesStore.getState())).toBe(true);
   });
 
@@ -123,7 +118,6 @@ describe("isReducedCapabilityPlatform", () => {
     // would read as a desktop and drop to the desktop frame.
     capabilitiesStore.getState().applySnapshot({
       ...DEFAULT_CAPABILITIES,
-      sync: true,
       notes: true,
       sessions: true,
     });
@@ -134,9 +128,7 @@ describe("isReducedCapabilityPlatform", () => {
     // Story 66.3 (AD-200): `shareOut` is the phone's reveal, true on iOS
     // only. A phone-only truth folded in as tier-telling would flip the
     // phone to the desktop tier the moment it could share.
-    capabilitiesStore
-      .getState()
-      .applySnapshot({ ...DEFAULT_CAPABILITIES, sync: true, shareOut: true });
+    capabilitiesStore.getState().applySnapshot({ ...DEFAULT_CAPABILITIES, shareOut: true });
     expect(isReducedCapabilityPlatform(capabilitiesStore.getState())).toBe(true);
   });
 });
