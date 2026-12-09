@@ -19,9 +19,7 @@ pub const BUILTIN_GITHUB_CLIENT_ID: Option<&str> = None;
 /// The GitHub source's id, built-in or from `[[forges]]`.
 pub const GITHUB_ID: &str = "github";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "lowercase")]
-#[ts(export, rename = "ForgeKindVm")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ForgeKind {
     Github,
     Forgejo,

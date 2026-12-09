@@ -24,12 +24,6 @@ pub struct Seen {
 }
 
 impl Seen {
-    pub fn form(&self) -> HashMap<String, String> {
-        url::form_urlencoded::parse(self.body.as_bytes())
-            .into_owned()
-            .collect()
-    }
-
     pub fn json(&self) -> serde_json::Value {
         serde_json::from_str(&self.body).unwrap_or(serde_json::Value::Null)
     }
@@ -52,11 +46,6 @@ impl Reply {
             headers: Vec::new(),
             body: body.to_owned(),
         }
-    }
-
-    pub fn header(mut self, name: &str, value: &str) -> Reply {
-        self.headers.push((name.to_owned(), value.to_owned()));
-        self
     }
 }
 

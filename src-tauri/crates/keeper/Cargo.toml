@@ -57,14 +57,12 @@ keeper-settings = { path = "../keeper-settings" }
 # Story 121.2's move: the personal domain's kind and the offer record kinds.
 keeper-accounts-api = { path = "../keeper-accounts-api" }
 keeper-settings-api = { path = "../keeper-settings-api" }
-# Folder sync (Epic 29, AD-40) — on every target since Epic 66 (AD-198).
-# It sat in the desktop-only table below for eight epics on the belief that
-# gitoxide had no place in an iOS bundle; `cargo check -p keeper-sync --target
-# aarch64-apple-ios` passes (hesperia, 2026-09-05), and what the phone cannot
-# do — spawn the `git` binary — is refused by sentence at the one boundary
-# that spawns (`keeper_sync::git::cli`). The engine is tauri-free, so this
-# edge goes one way only.
-keeper-sync = { path = "../keeper-sync" }
+# The folder machinery a `keeper-files` drive's folder uses (119.1): the
+# excludes, a note's export, the volume marker and the disk listing. Git
+# folder sync (`keeper-sync`) ended with 121.4.
+keeper-folder = { path = "../keeper-folder" }
+# A note's unified diff between two revisions of a `keeper-files` drive.
+similar = { workspace = true }
 # The turn loop, the drive tool host and the task runner (AD-367). On every
 # target: ⌘9 runs on the phone too, armed with no drive.
 keeper-agent = { path = "../keeper-agent" }

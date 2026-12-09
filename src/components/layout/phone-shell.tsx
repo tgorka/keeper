@@ -96,12 +96,12 @@ import { PhoneInboxHeader } from "@/components/layout/phone-inbox-header";
 import { PhoneSearchSurface } from "@/components/layout/phone-search-surface";
 import { SETTINGS_PHONE_BACK_TO_LIST, SettingsPane } from "@/components/layout/settings-pane";
 import { OFFLINE_PILL_TEXT } from "@/components/layout/sidebar-pane";
-import { SyncPane } from "@/components/layout/sync-pane";
 import { VerifyBanner } from "@/components/layout/verify-banner";
 import { NotesPhoneList, NotesPhoneNote } from "@/components/notes/notes-phone-pane";
 import { SESSIONS_PANE_TITLE } from "@/components/sessions/sessions-pane";
 import { SessionsPhoneBoard, SessionsPhoneList } from "@/components/sessions/sessions-phone-pane";
 import { SETTINGS_BACK_LABEL } from "@/components/settings/settings-categories";
+import { DrivesSyncPane } from "@/components/sync/drives-sync-panel";
 import { useKeyboardInset } from "@/hooks/use-keyboard-inset";
 import { useReducedMotion } from "@/hooks/use-reduced-motion";
 import { useShellLayout } from "@/hooks/use-shell-layout";
@@ -1091,7 +1091,7 @@ export function PhoneShell() {
               ) : shownSurface === "bridges" ? (
                 <BridgesPane />
               ) : shownSurface === "sync" ? (
-                <SyncPane />
+                <DrivesSyncPane />
               ) : shownSurface === "files" ? (
                 <FilesPhonePane />
               ) : (

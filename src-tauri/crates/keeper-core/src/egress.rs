@@ -155,25 +155,20 @@ fn remote_host(remote_url: &str) -> Option<String> {
     Some(host.to_ascii_lowercase())
 }
 
-/// Compute the live egress destination set from the accounts, the folder-sync
-/// profiles' remotes, the configured AI providers and the update endpoint
-/// (Story 11.2, NFR-11; Story 23.7; Story 61.1, FR-371).
+/// Compute the live egress destination set from the accounts, the configured
+/// AI providers, the agents server, announced object stores and the update
+/// endpoint (Story 11.2, NFR-11; Story 61.1, FR-371).
 ///
 /// `accounts` is `[(homeserver_url, provider)]` read from the same registry the
-/// session-restore path uses. `sync_remotes` is the `remote_url` of every profile
-/// in the live folder-sync profile set, passed as plain strings because AD-40 bars
-/// this crate from depending on `keeper-sync` — so adding a profile adds its host
-/// here on the next read, and removing the profile removes it, with no cache to go
-/// stale. `provider_base_urls` is the base URL of every configured AI provider
-/// (`providers::store::provider_base_urls`), read the same way and for the same
-/// reason: a provider the user added is a destination on the next open, and one
-/// they removed is gone from it.
+/// session-restore path uses. `provider_base_urls` is the base URL of every
+/// configured AI provider (`providers::store::provider_base_urls`): a provider
+/// the user added is a destination on the next open, and one they removed is
+/// gone from it.
 ///
 /// The returned order is deterministic: each distinct homeserver (in
 /// first-seen order, deduplicated), then `api.beeper.com` once when any account is
-/// Beeper, then each distinct sync remote *host* (first-seen, deduplicated — two
-/// profiles on one host are one entry, because they are one destination), then
-/// each distinct AI provider *host* on the same rule, then the agents server
+/// Beeper, then each distinct AI provider *host* (first-seen, deduplicated),
+/// then the agents server
 /// (`agents_servers`: `agents.server_url` as stored, and every server a request
 /// may still reach) once per host and port — one row however many of its
 /// databases this device holds, since they share it, and none for a blank
@@ -191,7 +186,6 @@ fn remote_host(remote_url: &str) -> Option<String> {
 /// [`is_beeper_homeserver`] on the URL.
 pub fn compute_egress(
     accounts: &[(String, Provider)],
-    sync_remotes: &[String],
     provider_base_urls: &[String],
     agents_servers: &[String],
     object_stores: &[String],
@@ -228,26 +222,6 @@ pub fn compute_egress(
             url: BEEPER_API_ENDPOINT.to_owned(),
             kind: EgressKind::Beeper,
             label: "Beeper account service".to_owned(),
-        });
-    }
-
-    // One entry per distinct remote host across the live profile set. Deduplicated
-    // by host rather than by remote URL: a person with four repositories on one
-    // forge has one destination, and four identical rows would overstate the
-    // egress surface as surely as omitting one would understate it.
-    let mut seen_remote_hosts: Vec<String> = Vec::new();
-    for remote_url in sync_remotes {
-        let Some(host) = remote_host(remote_url) else {
-            continue;
-        };
-        if seen_remote_hosts.contains(&host) {
-            continue;
-        }
-        seen_remote_hosts.push(host.clone());
-        endpoints.push(EgressEndpointVm {
-            url: host,
-            kind: EgressKind::GitRemote,
-            label: "Folder sync remote".to_owned(),
         });
     }
 
@@ -436,52 +410,6 @@ pub fn org_account_egress(
     endpoints
 }
 
-/// The repository sources in use (Epic 86), as [`EgressKind::Forge`] hosts:
-/// the web and API hosts of each source this device holds a device-flow
-/// connection to, and — while the descriptor names a `[github_broker]` —
-/// the broker and GitHub's API, which the broker's tokens are sent to. The
-/// account's own forge is already an [`EgressKind::Account`] row. Nothing
-/// configured or connected, nothing listed (AD-53).
-pub fn forge_egress(
-    platform: &dyn crate::platform::Platform,
-    descriptor: Option<&crate::org_account::descriptor::AccountDescriptor>,
-    builtin_github_client_id: Option<&str>,
-) -> Vec<EgressEndpointVm> {
-    use crate::forges::{tokens, TokenVia};
-    let mut named: Vec<(String, String)> = Vec::new();
-    if let Some(broker) = descriptor.and_then(|d| d.github_broker.as_ref()) {
-        named.push((broker.url.clone(), "GitHub access broker".to_owned()));
-        named.push((
-            crate::org_account::descriptor::GITHUB_API_BASE.to_owned(),
-            "GitHub repositories".to_owned(),
-        ));
-    }
-    let connected = crate::forges::sources(descriptor, builtin_github_client_id)
-        .into_iter()
-        .filter(|source| source.via != TokenVia::AccountForge)
-        .filter(|source| tokens::has_connection(platform, source));
-    for source in connected {
-        let label = format!("{} repositories", source.name);
-        named.push((source.web_base, label.clone()));
-        named.push((source.api_base, label));
-    }
-    let mut endpoints: Vec<EgressEndpointVm> = Vec::new();
-    for (url, label) in named {
-        let Some(host) = remote_host(&url) else {
-            continue;
-        };
-        if endpoints.iter().any(|e| e.url == host) {
-            continue;
-        }
-        endpoints.push(EgressEndpointVm {
-            url: host,
-            kind: EgressKind::Forge,
-            label,
-        });
-    }
-    endpoints
-}
-
 /// The row an egress list carries for the push gateway (98.1 #8, Q6).
 pub const PUSH_GATEWAY_LABEL: &str =
     "Push gateway — the agents server sends it ids for this device";
@@ -547,13 +475,6 @@ mod tests {
     /// The canonical update endpoint used across the matrix tests.
     const UPDATE: &str = EGRESS_UPDATE_ENDPOINT;
 
-    /// The account-only matrix rows below assert the disclosure for a machine with
-    /// no folder-sync profile configured. Named rather than written as a bare `&[]`
-    /// so each row still reads as a statement about the *whole* live state — "no
-    /// profiles" is one of the inputs those rows pin, not an argument they happen
-    /// to leave empty (Story 23.7).
-    const NO_REMOTES: &[String] = &[];
-
     /// The same statement for the AI providers (Story 61.1): every row that
     /// predates this feature pins "no provider configured" as an input, so a
     /// provider row appearing where nobody added one would fail an existing
@@ -568,7 +489,7 @@ mod tests {
     /// Matrix row 1 — No accounts: exactly one entry, the update endpoint.
     #[test]
     fn no_accounts_yields_only_the_update_endpoint() {
-        let out = compute_egress(&[], NO_REMOTES, NO_PROVIDERS, &[], &[], UPDATE);
+        let out = compute_egress(&[], NO_PROVIDERS, &[], &[], UPDATE);
         assert_eq!(shape(&out), vec![(EgressKind::Update, UPDATE)]);
     }
 
@@ -583,7 +504,7 @@ mod tests {
             vec!["agents.example.org".to_owned()],
             vec!["https://me:pw@a.example.org".to_owned()],
         ] {
-            let out = compute_egress(&[], NO_REMOTES, NO_PROVIDERS, &stored, &[], UPDATE);
+            let out = compute_egress(&[], NO_PROVIDERS, &stored, &[], UPDATE);
             assert_eq!(
                 shape(&out),
                 vec![(EgressKind::Update, UPDATE)],
@@ -592,7 +513,6 @@ mod tests {
         }
         let out = compute_egress(
             &[],
-            NO_REMOTES,
             NO_PROVIDERS,
             &[
                 "http://100.64.0.7:8790/hq/".to_owned(),
@@ -622,7 +542,7 @@ mod tests {
             "   ".to_owned(),
             "file:///tmp/bucket".to_owned(),
         ];
-        let out = compute_egress(&[], NO_REMOTES, NO_PROVIDERS, &[], &stores, UPDATE);
+        let out = compute_egress(&[], NO_PROVIDERS, &[], &stores, UPDATE);
         let store_rows: Vec<&EgressEndpointVm> = out
             .iter()
             .filter(|e| e.label == OBJECT_STORE_LABEL)
@@ -635,7 +555,6 @@ mod tests {
 
         let two = compute_egress(
             &[],
-            NO_REMOTES,
             NO_PROVIDERS,
             &[],
             &[
@@ -653,7 +572,6 @@ mod tests {
 
         let shared = compute_egress(
             &[],
-            NO_REMOTES,
             NO_PROVIDERS,
             &["http://s.example.org:9000/hq".to_owned()],
             &["http://s.example.org:9000/bucket".to_owned()],
@@ -664,7 +582,7 @@ mod tests {
             "object store sharing host:port with an agents server must be skipped"
         );
 
-        let none = compute_egress(&[], NO_REMOTES, NO_PROVIDERS, &[], &[], UPDATE);
+        let none = compute_egress(&[], NO_PROVIDERS, &[], &[], UPDATE);
         assert!(!none.iter().any(|e| e.label == OBJECT_STORE_LABEL));
     }
 
@@ -672,7 +590,7 @@ mod tests {
     #[test]
     fn one_non_beeper_account_has_homeserver_and_update_only() {
         let accounts = vec![("https://matrix.example.org".to_owned(), Provider::Password)];
-        let out = compute_egress(&accounts, NO_REMOTES, NO_PROVIDERS, &[], &[], UPDATE);
+        let out = compute_egress(&accounts, NO_PROVIDERS, &[], &[], UPDATE);
         assert_eq!(
             shape(&out),
             vec![
@@ -690,7 +608,7 @@ mod tests {
     #[test]
     fn one_beeper_account_by_provider_adds_beeper_api() {
         let accounts = vec![("https://matrix.beeper.com".to_owned(), Provider::Beeper)];
-        let out = compute_egress(&accounts, NO_REMOTES, NO_PROVIDERS, &[], &[], UPDATE);
+        let out = compute_egress(&accounts, NO_PROVIDERS, &[], &[], UPDATE);
         assert_eq!(
             shape(&out),
             vec![
@@ -710,7 +628,7 @@ mod tests {
             // Deliberately not the Beeper provider tag — host detection must win.
             Provider::Password,
         )];
-        let out = compute_egress(&accounts, NO_REMOTES, NO_PROVIDERS, &[], &[], UPDATE);
+        let out = compute_egress(&accounts, NO_PROVIDERS, &[], &[], UPDATE);
         assert_eq!(
             shape(&out),
             vec![
@@ -728,7 +646,7 @@ mod tests {
             ("https://matrix.example.org".to_owned(), Provider::Password),
             ("https://matrix.example.org".to_owned(), Provider::Oidc),
         ];
-        let out = compute_egress(&accounts, NO_REMOTES, NO_PROVIDERS, &[], &[], UPDATE);
+        let out = compute_egress(&accounts, NO_PROVIDERS, &[], &[], UPDATE);
         assert_eq!(
             shape(&out),
             vec![
@@ -752,7 +670,7 @@ mod tests {
             ("https://matrix.beeper.com".to_owned(), Provider::Beeper),
             ("https://matrix.beeper.com".to_owned(), Provider::Beeper),
         ];
-        let out = compute_egress(&accounts, NO_REMOTES, NO_PROVIDERS, &[], &[], UPDATE);
+        let out = compute_egress(&accounts, NO_PROVIDERS, &[], &[], UPDATE);
         assert_eq!(
             out.iter().filter(|e| e.kind == EgressKind::Beeper).count(),
             1,
@@ -774,7 +692,7 @@ mod tests {
     #[test]
     fn malformed_homeserver_url_is_shown_verbatim_and_not_beeper() {
         let accounts = vec![("not a url".to_owned(), Provider::Password)];
-        let out = compute_egress(&accounts, NO_REMOTES, NO_PROVIDERS, &[], &[], UPDATE);
+        let out = compute_egress(&accounts, NO_PROVIDERS, &[], &[], UPDATE);
         assert_eq!(
             shape(&out),
             vec![
@@ -794,7 +712,7 @@ mod tests {
     #[test]
     fn malformed_url_with_beeper_provider_still_adds_beeper_api() {
         let accounts = vec![("::::garbage".to_owned(), Provider::Beeper)];
-        let out = compute_egress(&accounts, NO_REMOTES, NO_PROVIDERS, &[], &[], UPDATE);
+        let out = compute_egress(&accounts, NO_PROVIDERS, &[], &[], UPDATE);
         assert_eq!(
             shape(&out),
             vec![
@@ -814,7 +732,7 @@ mod tests {
             ("https://matrix.example.org".to_owned(), Provider::Password),
             ("https://matrix.beeper.com".to_owned(), Provider::Beeper),
         ];
-        let out = compute_egress(&accounts, NO_REMOTES, NO_PROVIDERS, &[], &[], UPDATE);
+        let out = compute_egress(&accounts, NO_PROVIDERS, &[], &[], UPDATE);
         assert_eq!(
             shape(&out),
             vec![
@@ -832,191 +750,6 @@ mod tests {
         vec![("https://matrix.example.org".to_owned(), Provider::Password)]
     }
 
-    /// Story 23.7 AC, first half — adding a profile changes the disclosed set:
-    /// exactly one new entry, carrying that profile's remote host.
-    #[test]
-    fn adding_a_sync_profile_discloses_exactly_one_entry_for_its_remote_host() {
-        let accounts = one_account();
-        let before = compute_egress(&accounts, NO_REMOTES, NO_PROVIDERS, &[], &[], UPDATE);
-        let remotes = vec!["https://github.com/tgorka/notes.git".to_owned()];
-        let after = compute_egress(&accounts, &remotes, NO_PROVIDERS, &[], &[], UPDATE);
-
-        assert_eq!(
-            shape(&after),
-            vec![
-                (EgressKind::Homeserver, "https://matrix.example.org"),
-                (EgressKind::GitRemote, "github.com"),
-                (EgressKind::Update, UPDATE),
-            ]
-        );
-        assert_eq!(
-            after.len(),
-            before.len() + 1,
-            "adding one profile must add exactly one disclosed destination"
-        );
-    }
-
-    /// Story 23.7 AC, second half — removing the profile removes the entry, and the
-    /// disclosure returns to exactly what it was before. Computed from the live set
-    /// on every call, so there is no cache that could keep a departed host on screen.
-    #[test]
-    fn removing_the_sync_profile_removes_its_entry_again() {
-        let accounts = one_account();
-        let remotes = vec!["https://github.com/tgorka/notes.git".to_owned()];
-        let with_profile = compute_egress(&accounts, &remotes, NO_PROVIDERS, &[], &[], UPDATE);
-        let without_profile = compute_egress(&accounts, NO_REMOTES, NO_PROVIDERS, &[], &[], UPDATE);
-
-        assert!(
-            with_profile
-                .iter()
-                .any(|e| e.kind == EgressKind::GitRemote && e.url == "github.com"),
-            "the profile's host must be disclosed while the profile exists"
-        );
-        assert_eq!(
-            shape(&without_profile),
-            vec![
-                (EgressKind::Homeserver, "https://matrix.example.org"),
-                (EgressKind::Update, UPDATE),
-            ],
-            "removing the profile must remove its entry and nothing else"
-        );
-    }
-
-    /// Two profiles on one forge are one destination, so the host is disclosed once.
-    /// Repeating it would overstate the egress surface — a list that inflates is as
-    /// dishonest as one that omits, and this one is read as a security claim.
-    #[test]
-    fn two_profiles_on_the_same_host_disclose_that_host_once() {
-        let remotes = vec![
-            "https://github.com/tgorka/notes.git".to_owned(),
-            // Same host, different repository — and a different case, which is the
-            // same host to DNS and must be the same host here.
-            "https://GitHub.com/tgorka/archive.git".to_owned(),
-        ];
-        let out = compute_egress(&one_account(), &remotes, NO_PROVIDERS, &[], &[], UPDATE);
-
-        assert_eq!(
-            out.iter()
-                .filter(|e| e.kind == EgressKind::GitRemote)
-                .count(),
-            1,
-            "two profiles on one host must collapse to a single entry"
-        );
-        assert_eq!(
-            shape(&out),
-            vec![
-                (EgressKind::Homeserver, "https://matrix.example.org"),
-                (EgressKind::GitRemote, "github.com"),
-                (EgressKind::Update, UPDATE),
-            ]
-        );
-    }
-
-    /// The interesting case, and the honest one: a profile whose remote is a local
-    /// path or a pendrive (AD-48) reaches no network, so it discloses NO network
-    /// egress. Naming a directory as a "destination" would fabricate a network claim
-    /// in the one surface that exists to be unfabricated.
-    #[test]
-    fn a_local_path_or_pendrive_remote_discloses_no_network_egress() {
-        let remotes = vec![
-            "/Volumes/pendrive/vault.git".to_owned(),
-            "file:///srv/repos/archive.git".to_owned(),
-            "../sibling-mirror".to_owned(),
-            "~/Repositories/notes.git".to_owned(),
-            "C:\\Users\\tg\\vault".to_owned(),
-            // A directory whose own name contains a colon: legal on disk, and not a
-            // host. The colon comes after a slash, which is git's own scp-like test.
-            "/srv/repos/a:b".to_owned(),
-            "".to_owned(),
-        ];
-        let out = compute_egress(&one_account(), &remotes, NO_PROVIDERS, &[], &[], UPDATE);
-
-        assert_eq!(
-            shape(&out),
-            vec![
-                (EgressKind::Homeserver, "https://matrix.example.org"),
-                (EgressKind::Update, UPDATE),
-            ],
-            "a remote with no network host must add no egress entry at all"
-        );
-    }
-
-    /// A username or a token in the remote URL must never reach the disclosed
-    /// string. Settings → About is a screen people open to reassure themselves and
-    /// show to other people; a token rendered there is a credential leak dressed as
-    /// an honesty feature. Only the host survives.
-    #[test]
-    fn a_username_or_token_in_the_remote_url_never_reaches_the_disclosed_string() {
-        let remotes = vec![
-            // scp-like shorthand: the `git@` userinfo is dropped.
-            "git@gitlab.example.org:team/notes.git".to_owned(),
-            // https with a token pasted into the URL instead of the keychain.
-            "https://oauth2:ghp_liveTokenValue@forge.example.net/team/archive.git".to_owned(),
-            // ssh with an explicit user and port.
-            "ssh://deploy@ssh.example.com:2222/srv/git/vault.git".to_owned(),
-        ];
-        let out = compute_egress(&one_account(), &remotes, NO_PROVIDERS, &[], &[], UPDATE);
-
-        assert_eq!(
-            shape(&out),
-            vec![
-                (EgressKind::Homeserver, "https://matrix.example.org"),
-                (EgressKind::GitRemote, "gitlab.example.org"),
-                (EgressKind::GitRemote, "forge.example.net"),
-                (EgressKind::GitRemote, "ssh.example.com"),
-                (EgressKind::Update, UPDATE),
-            ]
-        );
-        for endpoint in &out {
-            for leak in [
-                "git@",
-                "oauth2",
-                "ghp_liveTokenValue",
-                "deploy",
-                "team/notes.git",
-                "team/archive.git",
-                "/srv/git/vault.git",
-            ] {
-                assert!(
-                    !endpoint.url.contains(leak),
-                    "the disclosed string {:?} must not carry {leak:?} — a disclosure \
-                     names the host, never the credential or the path",
-                    endpoint.url
-                );
-            }
-        }
-    }
-
-    /// The full acceptance scenario: accounts and profiles together, in the pinned
-    /// order — homeservers, `api.beeper.com`, each sync host, the update endpoint
-    /// last. The update endpoint stays last because it is the one destination that is
-    /// true regardless of what the user configured.
-    #[test]
-    fn a_fleet_with_accounts_and_profiles_discloses_both_in_a_stable_order() {
-        let accounts = vec![
-            ("https://matrix.example.org".to_owned(), Provider::Password),
-            ("https://matrix.beeper.com".to_owned(), Provider::Beeper),
-        ];
-        let remotes = vec![
-            "https://github.com/tgorka/notes.git".to_owned(),
-            "/Volumes/pendrive/vault.git".to_owned(),
-            "git@gitlab.example.org:team/archive.git".to_owned(),
-        ];
-        let out = compute_egress(&accounts, &remotes, NO_PROVIDERS, &[], &[], UPDATE);
-
-        assert_eq!(
-            shape(&out),
-            vec![
-                (EgressKind::Homeserver, "https://matrix.example.org"),
-                (EgressKind::Homeserver, "https://matrix.beeper.com"),
-                (EgressKind::Beeper, BEEPER_API_ENDPOINT),
-                (EgressKind::GitRemote, "github.com"),
-                (EgressKind::GitRemote, "gitlab.example.org"),
-                (EgressKind::Update, UPDATE),
-            ]
-        );
-    }
-
     /// Story 61.1, FR-371: a provider is disclosed as a HOST, and a credential
     /// pasted into its URL cannot reach the screen.
     ///
@@ -1028,7 +761,7 @@ mod tests {
     #[test]
     fn a_provider_is_disclosed_as_a_host_and_never_as_a_url() {
         let providers = vec!["https://oauth2:ghp_live@gw.example.org/v1".to_owned()];
-        let out = compute_egress(&one_account(), NO_REMOTES, &providers, &[], &[], UPDATE);
+        let out = compute_egress(&one_account(), &providers, &[], &[], UPDATE);
 
         assert_eq!(
             shape(&out),
@@ -1069,7 +802,7 @@ mod tests {
             "/srv/models".to_owned(),
             "   ".to_owned(),
         ];
-        let out = compute_egress(&one_account(), NO_REMOTES, &providers, &[], &[], UPDATE);
+        let out = compute_egress(&one_account(), &providers, &[], &[], UPDATE);
 
         assert_eq!(
             out.iter()
@@ -1087,22 +820,20 @@ mod tests {
     #[test]
     fn adding_a_provider_adds_its_host_and_removing_it_removes_the_entry() {
         let accounts = one_account();
-        let remotes = vec!["https://github.com/tgorka/notes.git".to_owned()];
         let providers = vec!["http://127.0.0.1:8642".to_owned()];
 
-        let with_provider = compute_egress(&accounts, &remotes, &providers, &[], &[], UPDATE);
+        let with_provider = compute_egress(&accounts, &providers, &[], &[], UPDATE);
         assert_eq!(
             shape(&with_provider),
             vec![
                 (EgressKind::Homeserver, "https://matrix.example.org"),
-                (EgressKind::GitRemote, "github.com"),
                 (EgressKind::ModelProvider, "127.0.0.1"),
                 (EgressKind::Update, UPDATE),
             ],
-            "providers disclose after the sync remotes, and the update endpoint stays last"
+            "providers disclose before the update endpoint"
         );
 
-        let without_provider = compute_egress(&accounts, &remotes, NO_PROVIDERS, &[], &[], UPDATE);
+        let without_provider = compute_egress(&accounts, NO_PROVIDERS, &[], &[], UPDATE);
         assert!(
             !without_provider
                 .iter()
@@ -1113,7 +844,6 @@ mod tests {
             shape(&without_provider),
             vec![
                 (EgressKind::Homeserver, "https://matrix.example.org"),
-                (EgressKind::GitRemote, "github.com"),
                 (EgressKind::Update, UPDATE),
             ],
             "removing the provider must remove its entry and nothing else"
@@ -1136,15 +866,8 @@ mod tests {
             created_ms: 1,
         };
         let accounts = one_account();
-        let without = compute_egress(&accounts, NO_REMOTES, NO_PROVIDERS, &[], &[], UPDATE);
-        let with = compute_egress(
-            &accounts,
-            NO_REMOTES,
-            &[provider.base_url],
-            &[],
-            &[],
-            UPDATE,
-        );
+        let without = compute_egress(&accounts, NO_PROVIDERS, &[], &[], UPDATE);
+        let with = compute_egress(&accounts, &[provider.base_url], &[], &[], UPDATE);
 
         let providers: Vec<(&str, &str)> = with
             .iter()
@@ -1181,12 +904,10 @@ mod tests {
         const ALL_KINDS: &[EgressKind] = &[
             EgressKind::Homeserver,
             EgressKind::Beeper,
-            EgressKind::GitRemote,
             EgressKind::ModelProvider,
             EgressKind::Update,
             EgressKind::Telemetry,
             EgressKind::Account,
-            EgressKind::Forge,
             EgressKind::PushGateway,
             EgressKind::AgentsServer,
         ];
@@ -1197,25 +918,21 @@ mod tests {
             match kind {
                 EgressKind::Homeserver => {}
                 EgressKind::Beeper => {}
-                EgressKind::GitRemote => {}
                 EgressKind::ModelProvider => {}
                 EgressKind::Update => {}
                 EgressKind::Telemetry => {}
                 EgressKind::Account => {}
-                EgressKind::Forge => {}
                 EgressKind::PushGateway => {}
                 EgressKind::AgentsServer => {}
             }
         }
 
-        // Everything switched on at once: a Beeper account, a networked profile
-        // and a configured AI provider.
+        // Everything switched on at once: a Beeper account and a configured AI
+        // provider.
         let accounts = vec![("https://matrix.beeper.com".to_owned(), Provider::Beeper)];
-        let remotes = vec!["https://github.com/tgorka/notes.git".to_owned()];
         let providers = vec!["https://gw.example.org/v1".to_owned()];
         let mut out = compute_egress(
             &accounts,
-            &remotes,
             &providers,
             &["https://agents.example.org".to_owned()],
             &[],
@@ -1233,10 +950,6 @@ mod tests {
         let account =
             account_fixture(r#""config": { "url": "https://id.acme.dev/git/keeper-config.git" }"#);
         out.extend(org_account_egress(Some(&account), None));
-        let p = crate::forges::testing::FakePlatform::default();
-        let enterprise = account_fixture(ENTERPRISE);
-        connect(&p, &enterprise, "ghe");
-        out.extend(forge_egress(&p, Some(&enterprise), None));
         out.extend(push_egress(Some("https://push.example.org")));
 
         for kind in ALL_KINDS {
@@ -1266,10 +979,7 @@ mod tests {
 
     #[test]
     fn no_account_discloses_nothing_new() {
-        let p = crate::forges::testing::FakePlatform::default();
         assert!(org_account_egress(None, None).is_empty());
-        // keeper's own GitHub client exists, but nothing is connected to it.
-        assert!(forge_egress(&p, None, Some("Iv1.builtin")).is_empty());
     }
 
     /// 98.1 #8: the gateway the person set is one row, its host — and its
@@ -1332,82 +1042,6 @@ mod tests {
         );
         assert!(!rows[0].label.contains("upAbc"), "{}", rows[0].label);
         assert!(unifiedpush_egress(None).is_empty());
-    }
-
-    const ENTERPRISE: &str = r#""config": { "url": "https://git.acme.dev/c.git" },
-        "forges": [ { "kind": "github", "id": "ghe", "name": "Acme GitHub",
-                      "web_base": "https://ghe.acme.dev",
-                      "api_base": "https://ghe.acme.dev/api/v3", "client_id": "Iv1.x" } ]"#;
-
-    /// A device-flow connection to `source_id` in `p`'s keychain.
-    fn connect(
-        p: &crate::forges::testing::FakePlatform,
-        d: &crate::org_account::descriptor::AccountDescriptor,
-        source_id: &str,
-    ) {
-        let sources = crate::forges::sources(Some(d), Some("Iv1.builtin"));
-        let source = crate::forges::find(&sources, source_id).expect("source");
-        let token = crate::forges::tokens::StoredForgeToken {
-            access_token: "t".to_owned(),
-            refresh_token: None,
-            expires_ms: None,
-            login: "tg".to_owned(),
-            client_id: source.client_id.clone().expect("client"),
-        };
-        crate::forges::tokens::store_session(p, source, &token).expect("connect");
-    }
-
-    fn forge_rows(
-        p: &crate::forges::testing::FakePlatform,
-        d: &crate::org_account::descriptor::AccountDescriptor,
-    ) -> Vec<(String, String)> {
-        forge_egress(p, Some(d), Some("Iv1.builtin"))
-            .into_iter()
-            .map(|e| {
-                assert_eq!(e.kind, EgressKind::Forge);
-                (e.url, e.label)
-            })
-            .collect()
-    }
-
-    /// A source's hosts appear while this device holds a connection to it,
-    /// the broker's while one is configured, and never otherwise (AD-53).
-    #[test]
-    fn forge_hosts_are_disclosed_only_while_in_use() {
-        let p = crate::forges::testing::FakePlatform::default();
-        let enterprise = account_fixture(ENTERPRISE);
-        assert!(
-            forge_rows(&p, &enterprise).is_empty(),
-            "configured but never connected"
-        );
-        connect(&p, &enterprise, "ghe");
-        assert_eq!(
-            forge_rows(&p, &enterprise),
-            [(
-                "ghe.acme.dev".to_owned(),
-                "Acme GitHub repositories".to_owned()
-            )]
-        );
-
-        let brokered = account_fixture(
-            r#""config": { "url": "https://git.acme.dev/c.git" },
-               "github_broker": { "url": "https://electra.example.net:8455" }"#,
-        );
-        let broker_rows = [
-            (
-                "electra.example.net".to_owned(),
-                "GitHub access broker".to_owned(),
-            ),
-            (
-                "api.github.com".to_owned(),
-                "GitHub repositories".to_owned(),
-            ),
-        ];
-        assert_eq!(forge_rows(&p, &brokered), broker_rows);
-        connect(&p, &brokered, "github");
-        let mut connected = broker_rows.to_vec();
-        connected.push(("github.com".to_owned(), "GitHub repositories".to_owned()));
-        assert_eq!(forge_rows(&p, &brokered), connected);
     }
 
     #[test]
@@ -1502,7 +1136,7 @@ mod tests {
     /// #2, R464).
     #[test]
     fn the_update_row_names_what_this_build_contacts() {
-        let phone = compute_egress(&[], &[], &[], &[], &[], EGRESS_RELEASE_CHECK_ENDPOINT);
+        let phone = compute_egress(&[], &[], &[], &[], EGRESS_RELEASE_CHECK_ENDPOINT);
         let row = phone.last().expect("the update row");
         assert_eq!(row.kind, EgressKind::Update);
         assert_eq!(
@@ -1513,7 +1147,7 @@ mod tests {
             row.label,
             "Release check (reads the latest version, downloads nothing)"
         );
-        let desktop = compute_egress(&[], &[], &[], &[], &[], EGRESS_UPDATE_ENDPOINT);
+        let desktop = compute_egress(&[], &[], &[], &[], EGRESS_UPDATE_ENDPOINT);
         assert_eq!(
             desktop.last().map(|row| row.label.as_str()),
             Some("Signed app updates")

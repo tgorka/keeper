@@ -1,16 +1,15 @@
-//! Shell call sites of story 121.2: this device's one move of its part of
-//! the config repository into the person's personal domain, and what a moved
-//! device does instead of writing the repository — the bridge from older
-//! devices, offers from the records, and the log in the reserved drive.
-//! Every decision is `keeper_settings::{move_once, bridge}`'s,
+//! This device's one-time move of its part of the config repository into
+//! the person's personal domain, and what a moved device does instead of
+//! writing the repository — offers from the records, and the log in the
+//! reserved drive. Every decision is `keeper_settings::move_once`'s,
 //! `keeper_files::log`'s or keeper-core's; this opens the domain through
 //! [`Hq::domain_link`], hands them this device's table and catalog, and
 //! keeps what they answer.
 //!
-//! The move runs when the account first finds the person's domain, after the
-//! clone is fetched. It is gated by the device-local `account.<id>.moved`
-//! marker alone: once set, [`has_moved`] stops every commit this device
-//! would make to the repository (`account_ipc`'s converge, *Send log now*).
+//! The move runs when the account first finds the person's domain, reading
+//! the clone already on disk (keeper no longer fetches the repository); the
+//! bridge from older devices has ended. It is gated by the device-local
+//! `account.<id>.moved` marker alone.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -37,8 +36,7 @@ use crate::account_settings::{Mine, RecordCatalog, RecordTable};
 
 /// The first keeper release that moves. A device whose record in
 /// `<login>/devices/` names an older one (or none), and that has no
-/// `settings_devices` record, still writes the repository: the bridge runs
-/// while one is left.
+/// `settings_devices` record, is reported in [`MovedFacts::older`].
 const FIRST_MOVING: &str = "0.13.0";
 
 fn now_ms() -> i64 {
@@ -53,15 +51,6 @@ fn now_ms() -> i64 {
 /// commits nothing more there.
 pub(crate) fn has_moved(data_dir: &Path, account_id: &str) -> bool {
     move_once::has_moved(&RecordTable { data_dir }, account_id)
-}
-
-/// Whether converge's step 6b still restores from and pushes to the
-/// repository: only while no personal domain is known here and this device
-/// has not moved (`move_once::syncs_repository`). A device that will move
-/// takes both from its move.
-pub(crate) fn syncs_repository(data_dir: &Path, account_id: &str) -> bool {
-    let personal_domain = crate::hq_ipc::service().is_some_and(|hq| personal(&hq).is_some());
-    move_once::syncs_repository(&RecordTable { data_dir }, account_id, personal_domain)
 }
 
 /// A synced setting changed on this device (the settings observer): once
@@ -207,29 +196,6 @@ fn local_and_base(
         );
     }
     (local, base)
-}
-
-/// The bridge's base as this device kept it; `None` when there is none (or
-/// it does not read), and then the bridge only takes the repository as its
-/// base ([`bridge::step`]).
-fn read_bridge_base(data_dir: &Path, account_id: &str) -> Option<BTreeMap<String, String>> {
-    let key = bridge::base_key(account_id);
-    registry::stored_settings(data_dir, &[key.as_str()])
-        .ok()
-        .and_then(|mut rows| rows.remove(&key))
-        .and_then(|text| serde_json::from_str(&text).ok())
-}
-
-fn write_bridge_base(data_dir: &Path, account_id: &str, base: &BTreeMap<String, String>) {
-    let written = serde_json::to_string(base)
-        .map_err(|error| error.to_string())
-        .and_then(|text| {
-            registry::set_setting(data_dir, &bridge::base_key(account_id), &text)
-                .map_err(|error| error.to_string())
-        });
-    if let Err(error) = written {
-        tracing::warn!(%error, "move: the bridge's base was not kept");
-    }
 }
 
 /// The catalog the records translate through: [`Mine`]'s, which knows this
@@ -524,10 +490,11 @@ pub(crate) fn forget(data_dir: &Path, account_id: &str) {
     }
 }
 
-/// Converge's step 5b (blocking), once the clone is fetched: move this
-/// device's part into the person's domain if it has not moved, then bridge
-/// what older devices still push. `None` when no personal domain is linked
-/// here yet, or the move did not complete (it runs again next sync).
+/// Converge's step 5b (blocking): move this device's part into the person's
+/// domain from the clone already on disk if it has not moved (keeper no
+/// longer fetches the repository, and the bridge from older devices has
+/// ended). `None` when no personal domain is linked here yet, or the move
+/// did not complete (it runs again next sync).
 pub(crate) fn step(
     platform: &Arc<dyn Platform>,
     data_dir: &Path,
@@ -541,12 +508,12 @@ pub(crate) fn step(
     let linked = link(&hq, data_dir, account_id, sub, slug)?;
     let catalog = catalog_of(platform, data_dir, account_id, None)?;
     let table = RecordTable { data_dir };
-    let tr = RecordCatalog(&catalog);
-    let travel = Travel::contract();
-    let now = now_ms();
     let settings = &linked.settings;
 
     if !move_once::has_moved(&table, account_id) {
+        let tr = RecordCatalog(&catalog);
+        let travel = Travel::contract();
+        let now = now_ms();
         // Read before the restore applies the records over the table: an
         // unpushed change here is this device's own, and wins (D-26).
         let (local, base) = local_and_base(data_dir, &catalog, account_id);
@@ -607,10 +574,6 @@ pub(crate) fn step(
                 return None;
             }
         }
-        match bridge::seed(clone, login, &travel) {
-            Ok(seeded) => write_bridge_base(data_dir, account_id, &seeded),
-            Err(error) => tracing::warn!(%error, "move: the bridge's base was not read"),
-        }
         if let Err(error) = settings.reconcile(now) {
             tracing::warn!(%error, "move: refused writes were not reconciled");
         }
@@ -633,48 +596,20 @@ pub(crate) fn step(
         .inspect_err(|error| tracing::warn!(%error, "move: the device inventory does not read"))
         .unwrap_or_default();
     let inventory = bridge::moved(inventory, &records);
-    let mut sink = Records {
-        settings,
-        table: &table,
-        tr: &tr,
-        account_id,
-        now_ms: now,
-    };
-    let kept = read_bridge_base(data_dir, account_id);
-    let had_base = kept.is_some();
-    match bridge::step(clone, login, &inventory, &travel, kept, &mut sink) {
-        Ok((report, base)) => {
-            if !report.written.is_empty() {
-                tracing::info!(
-                    written = report.written.len(),
-                    "move: bridged older devices' changes"
-                );
-            }
-            match base {
-                Some(base) => write_bridge_base(data_dir, account_id, &base),
-                // Stopped after its last diff: the base goes, so it runs once.
-                None if had_base => {
-                    if let Err(error) =
-                        registry::delete_setting(data_dir, &bridge::base_key(account_id))
-                    {
-                        tracing::warn!(%error, "move: the bridge's base was not dropped");
-                    }
-                }
-                None => {}
-            }
-        }
-        Err(error) => tracing::warn!(%error, "move: the bridge stopped"),
+    // The bridge from older devices has ended; drop any stored bridge base.
+    if let Err(error) = registry::delete_setting(data_dir, &bridge::base_key(account_id)) {
+        tracing::warn!(%error, "move: the bridge's base was not dropped");
     }
 
-    if crate::git_retirement::GIT_SYNC_RETIRED {
-        crate::git_retirement::launch(
-            data_dir,
-            settings,
-            &linked.domain,
-            &linked.device_id,
-            &replaced(&hq),
-        );
-    }
+    // Git sync has ended (121.4): this device's git drives are named once in
+    // the retirement notice, and its record written.
+    crate::git_retirement::launch(
+        data_dir,
+        settings,
+        &linked.domain,
+        &linked.device_id,
+        &replaced(&hq),
+    );
 
     Some(MovedFacts {
         domain: linked.domain,

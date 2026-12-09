@@ -123,14 +123,7 @@ type Glyph = {
 const GLYPHS: Glyph[] = [
   { name: "tray-idle-template", base: "idle", note: "presence only, no sync configured" },
   { name: "tray-live-template", base: "live", note: "a recording is running" },
-  { name: "tray-working-template", base: "working", note: "sync active, nothing on the wire" },
   { name: "tray-fault-template", base: "fault", note: "a failed session holds the tray" },
-  { name: "tray-sync-template", base: "idle", badge: "ring", note: "sync armed" },
-  { name: "tray-sync-up-template", base: "idle", badge: "up", note: "uploading" },
-  { name: "tray-sync-down-template", base: "idle", badge: "down", note: "downloading" },
-  { name: "tray-sync-updown-template", base: "idle", badge: "updown", note: "both ways" },
-  { name: "tray-sync-paused-template", base: "paused", note: "sync paused — the bot rests" },
-  { name: "tray-sync-warning-template", base: "idle", badge: "alert", note: "sync warning" },
 ];
 
 /**
@@ -144,14 +137,7 @@ const GLYPHS: Glyph[] = [
 const EXPECTED: Record<string, { partial: number; holes: number; box: string }> = {
   "tray-idle-template": { partial: 72, holes: 1, box: "3,3,18,18" },
   "tray-live-template": { partial: 82, holes: 1, box: "3,3,18,18" },
-  "tray-working-template": { partial: 90, holes: 1, box: "3,3,18,18" },
   "tray-fault-template": { partial: 84, holes: 1, box: "3,3,18,18" },
-  "tray-sync-template": { partial: 98, holes: 1, box: "1,3,18,20" },
-  "tray-sync-up-template": { partial: 87, holes: 0, box: "2,3,18,20" },
-  "tray-sync-down-template": { partial: 87, holes: 0, box: "2,3,18,20" },
-  "tray-sync-updown-template": { partial: 83, holes: 0, box: "1,3,18,20" },
-  "tray-sync-paused-template": { partial: 60, holes: 1, box: "3,3,18,18" },
-  "tray-sync-warning-template": { partial: 84, holes: 0, box: "3,3,18,20" },
 };
 
 // ---------------------------------------------------------------------------

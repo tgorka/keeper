@@ -24,6 +24,7 @@ static SUBSCRIPTIONS: LazyLock<Mutex<HashMap<String, JoinHandle<()>>>> =
 /// Log `cause` with the sentence at `WARN` and make it the standing failure
 /// of `operation` (and `account`, where the operation is per account) until
 /// it [`recovered`].
+#[cfg(any(target_os = "ios", target_os = "android"))]
 pub fn tell(
     operation: FailureOperation,
     account: Option<&str>,

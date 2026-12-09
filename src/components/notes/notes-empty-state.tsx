@@ -29,10 +29,10 @@ export type NotesEmptyKind =
   | "no-search-matches";
 
 /** The exact copy, kept verbatim from the experience spine. */
-const COPY: Record<NotesEmptyKind, { message: string; action: string }> = {
+const COPY: Record<NotesEmptyKind, { message: string; action: string | null }> = {
   "no-vault": {
     message: "No notes vault yet. Flag a folder you already sync and it becomes one.",
-    action: "Open Settings → Sync",
+    action: null,
   },
   "empty-vault": {
     message: "This vault is empty. Write the first note.",
@@ -89,9 +89,11 @@ export function NotesEmptyState({
       {detail !== null && detail !== undefined && (
         <p className="max-w-[36ch] text-center text-muted-foreground text-xs">{detail}</p>
       )}
-      <Button type="button" variant="outline" size="sm" onClick={onAction}>
-        {action}
-      </Button>
+      {action !== null && (
+        <Button type="button" variant="outline" size="sm" onClick={onAction}>
+          {action}
+        </Button>
+      )}
     </div>
   );
 }

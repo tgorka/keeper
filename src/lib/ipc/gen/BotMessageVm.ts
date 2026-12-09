@@ -9,9 +9,9 @@
  * token count arrives as `null` and renders as absent — this is the app that
  * refuses to print a number it did not measure.
  *
- * `role` and `finishReason` are strings rather than enums for `TaskVm.kind`'s
- * reason: a row a newer keeper wrote must reach the view as the spelling it
- * has, so the pane can show it instead of hiding it (NFR-43). `finishReason`
+ * `role` and `finishReason` are strings rather than enums so a row a newer
+ * keeper wrote reaches the view as the spelling it has, and the pane can show
+ * it instead of hiding it (NFR-43). `finishReason`
  * also carries the provider's own invented word verbatim, which is more use in
  * a caption than keeper's guess at which of its own arms it belongs to.
  */

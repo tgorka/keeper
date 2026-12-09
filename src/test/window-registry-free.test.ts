@@ -111,7 +111,7 @@ describe("no separate window reaches the shell registry (124.2-AC6)", () => {
 
   it.each([
     ["the panel strip", "components/layout/panel-strip.tsx", "lib/contributions/panels.tsx"],
-    ["the Files pane", "components/layout/files-pane.tsx", "lib/contributions/files.tsx"],
+    ["the sidebar", "components/layout/sidebar-pane.tsx", "lib/contributions/icons.ts"],
   ])("reaches %s's binding module, which no window may (124.3-AC7)", (_, host, map) => {
     expect(forbidden(map)).toBe(true);
     expect(forbiddenPaths(host).some((path) => path.endsWith(map))).toBe(true);

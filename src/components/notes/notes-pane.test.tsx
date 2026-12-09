@@ -42,7 +42,6 @@ const VAULT_A: NoteVaultVm = {
   // the one this suite means: no capture template, no capture tag.
   captureTemplate: null,
   captureTag: null,
-  cadence: { commitIdleMs: 2000, pushIntervalMs: 30000, pushOnBlur: true },
 };
 
 const VAULT_B: NoteVaultVm = {
@@ -934,17 +933,6 @@ describe("NotesPane empty states", () => {
     await screen.findByText("This vault is empty. Write the first note.");
     expect(screen.queryByText(/not on this device/)).not.toBeInTheDocument();
   });
-
-  it("offers Settings → Sync, not an empty list, when no folder is a vault", async () => {
-    vaultList = [];
-    renderPane();
-
-    await screen.findByText(
-      "No notes vault yet. Flag a folder you already sync and it becomes one.",
-    );
-    fireEvent.click(screen.getByRole("button", { name: "Open Settings → Sync" }));
-    expect(primaryViewStore.getState().view).toBe("sync");
-  });
 });
 
 describe("NotesPane rail", () => {
@@ -1329,7 +1317,9 @@ describe("NotesPane — new note", () => {
     vaultList = [];
     renderPane();
 
-    await screen.findByRole("button", { name: "Open Settings → Sync" });
+    await screen.findByText(
+      "No notes vault yet. Flag a folder you already sync and it becomes one.",
+    );
     expect(screen.queryByRole("button", { name: "New note from search" })).not.toBeInTheDocument();
   });
 });

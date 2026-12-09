@@ -464,13 +464,10 @@ The check has two layers:
   after a build, scan the unstripped Rust staticlib under `gen/apple/Externals/`. With no
   IPA present the scan is skipped and the graph result governs the outcome.
 
-**What the seam no longer excludes (Epic 66, AD-198).** `keeper-sync` links on iOS
-since Epic 66: it sat in the desktop-only target table for eight epics on the belief
-that gitoxide had no place in the phone bundle, and `cargo check -p keeper-sync
---target aarch64-apple-ios` passed on hesperia in 25 s (2026-09-05) — nobody had
-linked it. The phone build now carries the sync engine, the `sync_*`, `copy_*`,
-`sessions_*` and notes commands, and the `keeper-note://` and `keeper-file://`
-schemes. What stays desktop-only, and why:
+**What the seam keeps desktop-only.** Git folder sync (`keeper-sync`) ended in Story 121.4
+(D-46); drives on the phone use `keeper-files` (Story 119.5, D-44), alongside the `sessions_*`
+and notes commands and the `keeper-note://` and `keeper-file://` schemes. What stays
+desktop-only, and why:
 
 - The five plugins above (tray, hotkey, autostart, updater, process): no iOS concept.
 - `agent_ports` (the sessions board's writes into a notes vault), `notes_window` (the
@@ -481,18 +478,6 @@ schemes. What stays desktop-only, and why:
   left keeper with the agents' runtime (108.2, 108.3c), so the phone builds the whole
   crate — the sessions runtime, promotion and the surface — and the `cfg(phone)` split
   of 98.2 (AD-413) and its `check:agent-phone` are gone with them.
-- Inside `keeper-sync`, `git/cli.rs` is the one module that spawns a process. On
-  iOS every verb on it refuses **before** `Command::new` with one sentence naming
-  the phone and the in-process route (`GitEngine::Gix`, `GitCli::phone()`); the
-  engine reaches those routes itself — fetch, fast-forward checkout, commit and
-  push are gitoxide and `git::push_http` — and never asks for a binary
-  (`Engine::open_with_engine`). `git_report` answers `state: ok, engine: gix` with no
-  version, which is what makes `CapabilitiesVm.sync` true on the phone.
-- No LFS filter driver is registered in a phone's repositories (a driver is a
-  process), no supervisor loop runs and no watcher is armed: the phone syncs on
-  open, on `RunEvent::Resumed` and on pull-to-refresh (`sync_folder_now`), and its
-  profiles are fully virtual by default (AD-199).
-
 The Linux dev host still cannot compile the `keeper` crate at all, so this seam is
 proven only by the iOS `cargo check` on a Mac and by CI.
 
@@ -573,16 +558,6 @@ path change, so it is journaled:
 - Once every entry has moved, the group container is the data directory even if the
   done marker could not be written; the next start writes it.
 
-A phone folder is stored in `sync.db` **relative to the data directory**
-(`keeper_sync::db::upsert_profile`), and read back absolute against wherever the
-directory is now, so the move — and any change of the app container's own path across
-an update — carries the folders along. Rows an older keeper stored absolute are
-rewritten when `sync.db` opens, and once more just before the move, while they still
-name the old directory; if that rewrite fails, the move does not happen. A phone row
-stored under a *previous* app container's path (`…/<UUID>/…/dev.tgorka.keeper/sync/<its
-id>` — iOS can give the container a new path across a reinstall or an update) is
-rewritten the same way, because its folder moved with the rest. A folder a person chose
-outside the data directory (every desktop folder) is stored as it was.
 
 Secrets stay in the keychain, never in either container. The keychain group is the
 app's own application identifier, so the items written before the entitlement existed
@@ -661,12 +636,9 @@ longer — is proposed deferred work ([agents.md](agents.md#a-push-from-the-agen
 Its memory under the 24 MB ceiling and its decryption on the phone are measured on the
 device after enrolment (98.1 #12), not here.
 
-**Proved on Linux:** the move (`keeper-core/src/container.rs`, its tests) and the folder
-rewrite (`keeper-sync/src/db.rs`, `a_folder_under_the_data_directory_follows_it_…`,
-`an_older_absolute_folder_is_made_relative_…`,
-`a_phone_folder_under_a_previous_app_container_…`). **Not yet proved anywhere:** that iOS
-answers nil without the entitlement and a path with it, and that the move keeps an
-existing install's accounts, messages and folder — the kalypso runs owed in the epic.
+**Proved on Linux:** the move (`keeper-core/src/container.rs`, its tests). **Not yet proved
+anywhere:** that iOS answers nil without the entitlement and a path with it, and that the move
+keeps an existing install's accounts, messages and folder — the kalypso runs owed in the epic.
 
 ## Push
 
@@ -731,36 +703,12 @@ Face ID, and the time an action takes from a background launch.
 
 ## The folder on the phone
 
-Until Epic 66 the phone had no folder, so everything the folder carries — Files, Notes,
-and the sessions board — was absent by one construction. This section is what a folder on
-the phone *is* now (AD-198, AD-199, AD-202; [decisions.md](decisions.md) D-15 and D-16),
-stated with the line that decides each fact, so the next reader checks the code rather
-than this prose.
-
-### What a profile on the phone is
-
-A profile on the phone is a remote URL, a branch, a name and a credential — nothing
-else. The sheet is the desktop's add-folder form with the phone's shape: on the reduced
-tier the folder field, the pickers, Direction, the recordings, voices and agents switches
-and the whole Advanced disclosure are absent (the sessions switch is there since 98.2:
-the phone's board reads a zone, and a drive offered by your account keeps its flag), the access-token field is first-order, and a
-save no longer requires a path (`src/components/sync/add-folder-form.tsx:1617`,
-`:1651-1664`, `:2296-2297`; Story 66.1), so it sends `localPath: ""`. Rust assigns the
-folder: `<app data dir>/sync/<profile id>`, created there and excluded from backup like
-the rest of the container (`src-tauri/crates/keeper/src/sync_ipc.rs:1313-1355`,
-`phone_shaped_request`; `IosPlatform::exclude_from_backup`, `crates/keeper/src/ipc.rs:948`)
-— a clone is a mirror of a remote that already holds it, and iCloud copying it twice a
-day would be the phone's biggest upload. The credential goes to the keychain through the
-same `sync_set_credential` the desktop uses, pinned to
-`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly` (`ipc.rs:841-849`), and reaches gix
-only through its programmatic `set_credentials` callback
-(`src-tauri/crates/keeper-sync/src/git/fetch.rs:9-14`, `:140`; AD-53): never a helper,
-never a process argument, never a URL.
-
-**The remote is the hub, never the Mac.** The phone mirrors a profile the Mac already
-syncs; the two devices never talk to each other, and DW-220's inverted route — the Mac
-serving the phone — is refused for the reason it was deferred (D-15).
-
+On iOS, keeper holds `keeper-files` drives under `<app data dir>/files/<drive id>` (excluded
+from iCloud backups; Story 119.5, [decisions.md](decisions.md) D-44). Git folder sync
+(`keeper-sync`, D-16 `push_http`) ended in Story 121.4 (D-46). Default pins keep the notes
+vault and sessions zone on the phone; every other file is fetched on open within the 2 GiB
+unpinned fetch budget, and sync/uploads run only while keeper is in front (foreground round,
+pull-to-refresh, or after a note save).
 ### The sessions board on the phone (98.2)
 
 The phone reads a drive's sessions zone and moves its cards; it writes no session.
@@ -781,19 +729,8 @@ The phone reads a drive's sessions zone and moves its cards; it writes no sessio
   which keeper no longer opens (`sessions-phone-pane.tsx:49-51`).
 - **What it writes.** `sessions_task_move` only: the moved card's `status:` and
   `order:`, and its neighbours' `order:` when the gap it lands in has collapsed — never
-  `run:`, `assignee:` or a body (`compile_move`). Other hosts may commit to the same drive
-  at any time, so the move goes through `Engine::phone_write` (R346): a
-  pull-only pass first, so the move is planned over the remote's current bytes; a folder
-  that is diverged, busy or failing refuses the move with the engine's own sentence and
-  nothing is written; then the move, then one pass that commits and pushes it through the
-  phone's own engine (`Engine::phone_push`, D-16). The command answers what the push did
-  (`SessionTaskMoveVm.unpushed`, shown on the board): `null` once it is on the remote,
-  else the sentence. A push that can land later on its own — the folder busy with another
-  pass, the remote unreachable — is tried again every 30 s while keeper is in front, and
-  at the next foreground sync otherwise; a divergence is not retried (§ *Fast-forward
-  only*). A paused folder is neither pulled nor pushed: the move is written and declared
-  settled, so the first pass after the folder is resumed pushes it (the one after, if
-  keeper was closed in between — the declaration lives in memory).
+  `run:`, `assignee:` or a body (`compile_move`). Moves sync through the drive's
+  foreground `keeper-files` round.
 - **What stays on the Mac.** Creating, archiving, deleting, migrating sessions, the
   space and template editors, file verbs and *Allow* on a card's schedule keep their
   `unsupported` twins; keeper has no session-log or approvals writer on any target
@@ -814,208 +751,6 @@ The phone reads a drive's sessions zone and moves its cards; it writes no sessio
   offers no way into an old agent room, and an agent's approvals are decided in Agents
   ([agents.md](agents.md)).
 
-### Fully virtual by default, and why
-
-A new profile on the phone gets `virtual_patterns = ["**"]` before it is stored
-(`sync_ipc.rs:1284-1288`; `SyncProfile::make_fully_virtual`,
-`src-tauri/crates/keeper-sync/src/profile/mod.rs:1024`, `:1076-1080` — only when no
-pattern is set, so an edit keeps what was chosen). Every LFS-tracked file is therefore
-the committed pointer, byte for byte (D-2), until it is opened; `lfs_mode` stays
-`Materialize`, so an open brings the bytes through the batch client
-(`sync_materialize_entry`, `sync_ipc.rs:3600`) and a second open reads them without a
-fetch. The reason is not taste but a process: `filter.lfs.process` is a filter *driver*,
-a child process git spawns, and a phone spawns nothing — so the Gix arm of
-`Engine::open_with_engine` registers no driver at all
-(`src-tauri/crates/keeper-sync/src/engine.rs:1371`, `:1408-1409`), and a folder whose
-pointers stayed pointers is the only shape that is honest without one.
-
-### Which engine answers, and what it refuses
-
-`GitEngine::HOST` is `Gix` when the target is iOS and `Binary` everywhere else
-(`src-tauri/crates/keeper-sync/src/git/cli.rs:118-122`); `Engine::open` takes
-`GitCli::phone()` on that arm — no `git` resolved, no probe, no version floor
-(`engine.rs:1353-1372`) — and `git_report` answers `state: ok, engine: gix` with no
-version, which is what makes `CapabilitiesVm.sync` true on the phone
-(`crates/keeper/src/ipc.rs:1704-1713`; `sync_git_path_set` refuses there with *"this is
-a phone: keeper syncs with its own engine here and drives no git binary, so there is
-none to point it at"*, `:1792-1794`).
-
-`git/cli.rs` is the one module in the workspace that spawns `git`, and on the phone every
-verb on it refuses **before** `Command::new`, with one sentence naming the phone and the
-route keeper takes instead (`cli.rs:157-184`, `phone_refusal`; the boundary tests are
-beside it):
-
-| Verb | The sentence |
-| --- | --- |
-| push | this is a phone: keeper pushes with its own engine here, never through a git binary |
-| checkout (`merge`, `switch`, `symbolic-ref`, `rev-parse`) | this is a phone: keeper checks out with its own engine here, and a history it cannot fast-forward is named rather than merged |
-| history (`merge-base`, `--is-ancestor`, `diff --name-only`) | this is a phone: keeper reads history with its own engine here |
-| worktree (`add`, `remove`, `prune`) | this is a phone: a review lane needs a linked worktree, which only a git binary can make — run this lane on the Mac |
-| sparse-checkout (`set`, `disable`) | this is a phone: a folder here is fully virtual rather than sparse, so subpaths are not applied |
-| gc | this is a phone: keeper does not repack here; the Mac keeps this folder's objects bounded |
-| `--version` | this is a phone: there is no git binary to probe, and keeper does not need one |
-
-The first three are routes the engine takes itself — fetch and clone (`git/fetch.rs`),
-commit (`git/commit.rs`), a fast-forward checkout and ancestry
-(`git/repo.rs:2391`, `:2411`, `:2478`) and the push below — so a person never meets those
-sentences. The last four are walls: a worktree lane and a profile with subpaths are
-refused at their first sync, and the Mac keeps the objects bounded.
-
-Two Files commands refuse on the phone too, because the thing they would hand a file to
-does not exist there (AD-203): `sync_open_path` — *"this is a phone: there is no file
-manager to open a folder in"* (`sync_ipc.rs:2800`) — and `sync_open_entry` — *"this is
-a phone: there is no application to hand `<path>` to — share it out instead"*
-(`:3521`). `revealInFileManager` is false there, so nothing offers the first; the second
-is what a share sheet replaces **[pending 66.3:** cite `src/components/files/**`,
-`crates/keeper/src/share_ios.rs` and the `shareOut` capability**]**.
-
-### When it syncs
-
-A phone runs no supervisor and arms no watcher: there is no 1 Hz tick to drain a journal
-on a battery, and iOS suspends the process the moment it leaves the foreground (NFR-57).
-The folder converges at three moments and no other — on open (`crates/keeper/src/lib.rs:686-690`),
-on `RunEvent::Resumed` (`lib.rs:1565-1572`) and on pull-to-refresh (`sync_folder_now`,
-`sync_ipc.rs:1479`) — every one of them through `Engine::sync_once_recording`
-(`engine.rs:8722`), so a failure lands beside the profile where the Sync surface reads
-it, exactly as the desktop's tick records one (`crates/keeper/src/sync.rs:600-654`,
-`phone_sync_all`). Best-effort and spawned: nothing here blocks the launch or the
-foreground transition.
-
-### Fast-forward only, and the divergence sentence
-
-The phone's apply step is `Engine::apply_in_process` (`engine.rs:6112-6169`), decided by
-ancestry rather than by the fetch's single `fast_forward` bit, because that bit is false
-both when this copy is *ahead* of the remote and when the two have diverged, and only
-the second is a problem. Three shapes:
-
-1. The remote's tip is already in this copy's history: nothing to apply; the push leg
-   publishes what the phone has.
-2. This copy's tip is in the remote's history: a fast-forward, written by
-   `git::repo::fast_forward` (`git/repo.rs:2448-2482`) — worktree, then index, then the
-   reference, and the reference last on purpose, so a kill mid-way leaves the branch
-   where it was rather than `HEAD` naming a tree the index does not hold. A path that
-   still carries an unseen local change is git's own refusal, answered as a transient
-   error so the next pass tries again once the commit has taken it.
-3. Neither. **There is no merge on a phone.** The pass ends as a permanent error whose
-   sentence is composed in one place (`engine.rs:713-725`, `phone_divergence_sentence`):
-
-   > this phone has N commit(s) the remote does not; push them, or reset this copy — nothing is merged on a phone
-
-   `N` is `git::repo::commits_ahead` (`repo.rs:2411`). It is recorded beside the profile
-   by `record_failure` (`engine.rs:5064`) and rendered by the Sync surface as the folder's
-   *Needs attention* status with the sentence under it
-   (`src/components/layout/sync-pane.tsx:1055-1057`, `:1239-1242`). The Mac merges; the
-   phone only ever says so. The Rust proof is
-   `a_phone_names_a_divergence_and_merges_nothing` — two bare repositories, a
-   git-driven "Mac" and a Gix engine — beside `a_phone_clones_and_fast_forwards_with_gitoxide`
-   in `engine.rs`'s tests (Story 66.2).
-
-   **"Reset this copy" is the second way out** (kalypso, 2026-10-18). Beside the
-   sentence — `SyncStatusVm.resettable`, decided by `keeper_sync::engine::is_phone_divergence`
-   — the Sync card offers *Reset this copy* (`sync_folder_reset` →
-   `Engine::phone_reset` → `git::reset::reset_to`). The remote wins every path, by the
-   same worktree-index-reference writes a fast-forward makes, and nothing the phone held
-   is lost: its history is kept under the local ref `refs/keeper/reset/<stamp>`, each
-   file its own commits changed and the remote holds differently is written beside the
-   remote's as a `.sync-conflict-<stamp>-<device>` copy, a file only the phone has stays
-   at its path, and the next pass commits and pushes both, so the Mac sees the pair. A
-   phone deletion is not re-applied. No network: the reset moves onto the
-   `refs/remotes/origin/<branch>` the divergence was measured against.
-
-   **A phone's first fetch is one commit deep** (`PHONE_FIRST_FETCH_DEPTH`): kalypso's
-   tgdrive is a ~1 GB pack, and a whole history could not arrive inside the ten-minute
-   fetch deadline before iOS suspended keeper — a pack does not resume. Both the clone of
-   an empty folder and the first fetch into an adopted one ask for the tip alone; later
-   fetches keep that boundary. Ancestry still answers above it (gitoxide reads the
-   boundary as a root), `git::history` stops there instead of failing on a parent it was
-   never sent, and the status row reports *behind*/*ahead* where a walk proves it and
-   never *diverged* from a truncated walk. Proofs:
-   `a_phone_clones_one_commit_deep_and_still_follows_diverges_and_resets` and
-   `a_phone_that_rooted_its_own_history_fetches_one_commit_deep_and_resets`.
-
-   **The sessions board meets this more than notes do.** A drive's sessions zone is
-   written from other hosts often, so a card moved on top of the phone's last
-   fast-forward would almost always diverge. That is why a move pulls first and is refused
-   — nothing written — when the pull already names a divergence (R346, `Engine::phone_write`).
-   What remains is a remote commit landing in the seconds between that pull and the push,
-   or a move made offline or in a paused folder: the move stays on the phone, the board
-   says so, and until DW-1273's replay or reset exists the way out is removing the
-   folder and adding it again.
-
-### A push keeper does itself
-
-gitoxide has no push and will not grow one (upstream #306, closed NOT_PLANNED
-2026-07-22), and the phone may not spawn `git`, so `keeper-sync` speaks the wire protocol
-itself: `src-tauri/crates/keeper-sync/src/git/push_http.rs` (Story 66.5, AD-202, D-16).
-One `GET …/info/refs?service=git-receive-pack` for the advertisement, one
-`POST …/git-receive-pack` carrying `old new refs/heads/<lane>` with `report-status` and
-`side-band-64k` (only the capabilities the server advertised), and a pack of every object
-reachable from the local tip and not from the remote's, written by `gix-pack` as plain
-base entries — no deltas, no thin pack (`push_http.rs:1-50`, the module's own account of
-the trade). The phone's commit calls it from one seam, `Engine::push_after_commit`
-(`engine.rs:6547-6572`), reached from `push_once` only on the Gix arm (`:6518-6538`;
-the desktop still spawns `git push`, `:6539-6541`, AD-41), after the same gate the desktop
-applies: a push is refused while any LFS upload is outstanding (`:6679-6689`,
-`SyncError::LfsUploadPending`) so a pointer never travels ahead of its object, and a
-phone that holds nothing the remote lacks sends nothing (`:6709-6714`).
-
-What is refused, in the words the person reads:
-
-- **Before a byte is sent** (AD-50 at the client, `push_http.rs:289-328`,
-  `fast_forward_guard`): a remote tip this copy has never fetched —
-  *"the remote's `<lane>` is at `<id>`, which this copy has never fetched; local `<lane>`
-  is at `<id>` — fetch first, keeper never force-pushes a lane"* (`:307`) — and a
-  rewritten history — *"non-fast-forward: the remote's `<lane>` is at `<id>` and local
-  `<lane>` at `<id>` does not descend from it — keeper never force-pushes a lane"*
-  (`:323`). Both are `SyncError::Diverged`, and the integration test counts the
-  server's `POST`s to prove no pack left the phone
-  (`crates/keeper-sync/tests/push_http.rs`, the loopback `git receive-pack --stateless-rpc`).
-- **From the status line** (`:472-490`, `check_status`): 401 is `Auth` for the host,
-  403 `Forbidden`, 404 *"`<host>` has no repository at that URL, or it is not visible to
-  these credentials"* (forges answer 404 for both and the wire does not say which), 5xx
-  `Network`.
-- **From the server's report**: an `ng` line or a side-band fatal becomes *"`<host>`
-  refused the push: `<the server's lines>`"* unless the text classifies as a divergence
-  first (`:209-228`); a report that names the ref neither `ok` nor `ng` is *"`<host>`
-  answered the push without a status for `<ref>`"* rather than a claimed success
-  (`:229-237`). Every server line — the hook's stderr included — passes through
-  `scrub_userinfo` before it becomes an error (`:204-207`, NFR-26); the test's
-  pre-receive hook prints a token and asserts it never reaches the caller.
-
-The credential is one `Authorization: Basic` header built through the same sensitive
-path the LFS client uses (`:454-461`, `batch::sensitive_auth`), and the request URL never
-carries userinfo: a URL that arrives with `user:token@` is stripped before use
-(`:434-440`). This is the one new network *request shape* the phone makes; the host it
-reaches is a row `egress.md` already lists.
-
-### Reachable on the phone, failing at run time
-
-Wave A's report named what compiles for the phone and would fail there if reached, so
-it is written here rather than discovered. None of these has a surface on the phone
-today; each is a seam a later story must either refuse with a sentence or leave
-unreachable:
-
-- **An `ssh://` remote.** `lfs/ssh.rs` runs `git-lfs-authenticate` by spawning `ssh`
-  (`src-tauri/crates/keeper-sync/src/lfs/ssh.rs:325`), and gitoxide's own ssh transport
-  is a spawned `ssh` too (`:296-297`). Nothing refuses an ssh remote when a phone profile
-  is saved (`sync_ipc.rs:990-1051`, `parse_req`, checks direction, lane and LFS mode and
-  not the scheme), so the first sync fails on the spawn and the failure is recorded as an
-  error with no next step. DW-241.
-- **Release.** `SyncPlatform::open_file_state` answers `Unknown` on iOS, so
-  `sync_release_entry` (`sync_ipc.rs:3663-3680`) and the TTL sweep refuse — by design
-  (AD-125); a phone that cannot ask "is this file open" does not release.
-- **Trash outside a vault.** `files_write::trash_unmanaged`
-  (in `src-tauri/crates/keeper-sync/src/files_write.rs`) falls to the freedesktop.org
-  home trash off `$HOME` (`files_write::os_trash`) everywhere but macOS, which on a phone is a
-  directory under the app container — reachable through `sync_delete_entries` for a
-  non-vault path. DW-242.
-- **Export and copy.** `sync_export_entry` and the `copy_*` commands compile and run,
-  and the phone has no destination picker; the frontend never offers them (the copy
-  card is absent on the reduced tier, `src/components/layout/sync-pane.tsx:897-900`).
-- **A worktree lane, or subpaths.** Refused at the first sync by the `cli.rs` sentences
-  above; the phone form offers neither.
-- **`openfiles::raise`.** `setrlimit` is best-effort; a refusal only logs.
-
 ### Files and Notes on the phone
 
 **[pending 66.3:** the Files pane as a phone surface — browse, open text/markdown/media/PDF
@@ -1026,11 +761,10 @@ through `keeper-file://`, materialise on first open, share out through
 flag in `crates/keeper/src/ipc.rs` and `keeper-core/src/vm.rs`, and the 430×932 measure.**]**
 
 **[pending 66.4:** Notes on the phone — list, search, rendered read, the editor, quick
-capture as a sheet beside `src/capture-main.tsx`; a save is a gix commit and the push
-above; cite `src/components/notes/**`, `src/components/capture/**`, the `notes` arm of
-`phone-surfaces.ts`, `notes_available` in `crates/keeper/src/ipc.rs` (the `cfg!(desktop)`
-gate dropped, the git-ok gate kept on the desktop), and the phone parts of
-`notes_ipc.rs` / `notes_vault.rs`.**]**
+capture as a sheet beside `src/capture-main.tsx`; saves sync through `keeper-files` in the
+foreground round; cite `src/components/notes/**`, `src/components/capture/**`, the `notes`
+arm of `phone-surfaces.ts`, `notes_available` in `crates/keeper/src/ipc.rs`, and the phone
+parts of `notes_ipc.rs` / `notes_vault.rs`.**]**
 
 ## Limitations
 
@@ -1079,9 +813,7 @@ phone; every other entry is fetched on open up to `keeper_files::PHONE_FETCH_BUD
 `LocalRefusal::OverBudget` and deletes nothing (R1, D-42). "Only while keeper is in
 front" is `phone_files_all` on launch and `RunEvent::Resumed` plus `files_phone_round` on
 pull-to-refresh — there is no background transfer. When the phone and another device both
-change a file, 119.3's conflict copy is kept beside it instead of merging. Non-drive
-repositories still use `keeper-sync` (`<app data dir>/sync/<profile id>`, gitoxide
-in-process via `GitEngine::HOST = Gix` and `push_http`, D-16) until Story 121.4.
+change a file, 119.3's conflict copy is kept beside it instead of merging.
 
 The fourth item is Notes on the phone (`CapabilitiesVm.notes`, `src/components/notes/**`,
 `src/components/capture/**`, `notes_available` in `crates/keeper/src/ipc.rs`): notes live
@@ -1098,12 +830,7 @@ sessions stays on your Mac" is every lifecycle verb's `unsupported` twin
 (`crates/keeper/src/sessions_ipc.rs`, DW-410). The bridge runner: `bridges-pane.tsx`
 gates the runner on `bridgeSidecar`, which is `cfg!(desktop)` (`ipc.rs:1430`);
 discovery, provisioning and health are on the phone since Story 66.1.
-Tasks: a task is one of keeper's own verbs and never a shell string
-(`keeper-sync/src/tasks.rs:148-161`, the closed `TaskKind`), so the wall is not a spawn;
-it is that a schedule needs a host that is awake, and a phone process is suspended the
-moment it leaves the foreground (NFR-57) — `keeper runs this — only while keeper is
-running` (`keeper-core/src/tasks.rs:95`) is already the Mac's sentence, and on a phone it
-would be true for minutes at a time (DW-238). Screen recording: `recording` is
+Screen recording: `recording` is
 `macos_version::recording_supported()` (`ipc.rs:1435`), false off macOS; an audio memo
 on the phone is a different feature (DW-239). The summon hotkey: `hotkey.rs` is
 `#[cfg(desktop)]` (`lib.rs:41-42`) and `globalHotkey` is `cfg!(desktop)` (`ipc.rs:1426`),

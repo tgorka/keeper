@@ -19,6 +19,22 @@
 use keeper_core::sessions::vm::{SessionRootVm, SessionRowVm};
 use keeper_core::vm::{IpcError, IpcErrorCode};
 
+/// The trimmed sessions zone subfolder declared by `drive`, or empty when none.
+fn zone_subfolder(drive: &keeper_agent::drive::DriveFolder) -> &str {
+    drive.sessions.as_deref().map(str::trim).unwrap_or_default()
+}
+
+/// The write scope for `drive`, including its live notes vault (if any) and the
+/// AD-113 session workspace fence.
+fn drive_scope(drive: &keeper_agent::drive::DriveFolder) -> keeper_paths::WriteScope<'_> {
+    let vault = crate::notes_vault::vault(&drive.id);
+    keeper_paths::WriteScope::new(
+        &drive.name,
+        vault.as_ref().map(|vault| vault.config.subfolder.as_str()),
+    )
+    .with_sessions(drive.sessions.as_deref())
+}
+
 /// The refusal every desktop-only twin returns on a phone — the board there
 /// reads and moves cards (98.2), and these verbs stay on the Mac, so the
 /// phone's board offers none of them.
@@ -122,14 +138,9 @@ const SESSION_TREE_DIR_UNDELETABLE: &str =
 /// lazy browsing would trade one git query for five. AD-114 already decided
 /// this for the board; the tree is the same decision one level down.
 ///
-/// **The sync mark is the Files tab's, not a second opinion.** `pending` is
-/// asked once for the whole tree and every entry is classified through
-/// [`keeper_sync::browse::status_of`] — the same function the listing and the
-/// delete confirmation go through — then worded by the Files pane's own
-/// wording function, `sync_ipc::sessions_sync_mark`, rather than by a count of
-/// sentences that goes stale the moment a state is added.
-/// A session file that the Files pane calls excluded is called excluded here,
-/// in those words, because it is one fact asked from two places.
+/// **The sync mark is the Files tab's, not a second opinion.** Every entry is
+/// classified by the drive (`files_drives::entry_status`) and worded by
+/// `files_entry_ipc::entry_mark`, the Files pane's own wording function.
 ///
 /// **The lock is the write fence, asked** (AD-113). `workspace/` entries carry
 /// [`keeper_paths::WriteRefusal::SessionWorkspace`]'s own sentence
@@ -142,15 +153,12 @@ const SESSION_TREE_DIR_UNDELETABLE: &str =
 /// exclude pattern).
 #[tauri::command]
 pub async fn sessions_tree(
-    state: tauri::State<'_, crate::ipc::AppState>,
     root_id: String,
     session_id: String,
 ) -> Result<keeper_core::sessions::vm::SessionTreeVm, IpcError> {
     use keeper_core::sessions::files;
     use keeper_core::sessions::vm::{SessionEntryVm, SessionTreeVm};
     use keeper_core::vm::FileSizeVm;
-    use keeper_sync::browse;
-    use keeper_sync::exclude::ExcludeSet;
 
     let (session_path, raw, truncated) =
         tokio::task::block_in_place(|| crate::sessions_root::tree(&root_id, &session_id))
@@ -161,67 +169,20 @@ pub async fn sessions_tree(
                 retriable: false,
             })?;
 
-    // A sessions root IS a sync profile (AD-107), so the engine, the excludes
-    // and the write scope all come off the profile the root id already names.
-    let profile = crate::sync_ipc::sessions_profile(&state, &root_id)?;
-    let zone = profile
-        .sessions
-        .as_ref()
-        .map(|sessions| sessions.subfolder.trim().to_owned())
-        .unwrap_or_default();
-    let excludes = ExcludeSet::new(&profile.excludes).map_err(|error| IpcError {
-        code: IpcErrorCode::Internal,
-        message: error.to_string(),
-        account_id: None,
-        retriable: false,
-    })?;
-    let (_vault, scope) = crate::sync_ipc::sessions_scope(&profile);
+    let drive = crate::files_drives::sessions_drive(&root_id)?;
+    let zone = zone_subfolder(&drive);
+    let scope = drive_scope(&drive);
 
-    // Once for the whole tree, exactly as a listing asks once for a whole
-    // directory. An engine that cannot answer does not fail the tree: the
-    // files still come back, marked unknown with the engine's own words.
-    // A keeper-files drive's root (119.4) asks the drive, never the engine:
-    // each entry's durability from its outbox and manifest, worded as the
-    // Files pane words it.
-    let is_files = crate::sync_ipc::is_files_root(&root_id);
-    let (pending, mut unavailable) = if is_files {
-        (browse::PendingView::from_pending(Vec::new()), None)
-    } else {
-        match crate::sync_ipc::sessions_pending(&state, &root_id).await {
-            Ok(files) => (browse::PendingView::from_pending(files), None),
-            Err(error) => (browse::PendingView::Unavailable, Some(error)),
-        }
-    };
-    // Opened after the await: nothing of the drive is held across it.
-    let files_root = is_files.then(|| {
+    let mut unavailable = None;
+    let files_root = (|| {
         let held = crate::files_drives::by_id(&root_id)?;
         let hq = crate::hq_ipc::service()?;
         let files = crate::files_readonly_ipc::open_cached(&hq, &held.domain).ok()?;
         Some((held, files))
-    });
-    if matches!(files_root, Some(None)) {
+    })();
+    if files_root.is_none() {
         unavailable = Some("the drive could not be read".to_owned());
     }
-
-    // Per tree, not per row: `HashSet::new()` allocates nothing, but building
-    // this inside the map would claim it is per-entry state, beside a `pending`
-    // and an `excludes` that are per tree and hoisted for that reason.
-    //
-    // This surface reads no ledger (Story 56.7), and the asymmetry that leaves
-    // is worth naming: `materializing` IS reachable here, because it is decided
-    // from `PendingReason::Incoming` plus pointer text and `sessions_pending`
-    // supplies the first half — while `materialized` is not, so a hydrated
-    // recording the Files pane words as content on this computer reads `Synced`
-    // in this tree. That divergence is between a more specific truth and a less
-    // specific one, never between a truth and a lie, which is the polarity
-    // `MaterializedView` documents: unlike an empty `PendingView::Known`, which
-    // would call every entry synced and be wrong, an empty `MaterializedView`
-    // cannot be. A later story that wants this tree to say it too replaces this
-    // binding with a read of `Engine::materialized_paths` through a
-    // `sessions_materialized` accessor beside [`crate::sync_ipc::sessions_pending`],
-    // mapped by `MaterializedView::from_paths`.
-    let materialized = browse::MaterializedView::none();
-
     let entries = raw
         .into_iter()
         .map(|entry| {
@@ -245,20 +206,10 @@ pub async fn sessions_tree(
                     .map(|refusal| refusal.to_string())
             };
             let status = match &files_root {
-                Some(Some((held, files))) => {
+                Some((held, files)) => {
                     crate::files_drives::entry_status(files, held, &subpath, entry.is_dir)
                 }
-                Some(None) => browse::EntrySyncStatus::Unknown,
-                None => browse::status_of(
-                    &profile.local_path,
-                    &subpath,
-                    entry.is_dir,
-                    &excludes,
-                    &pending,
-                    // Hoisted above this map, where the sentence explaining what
-                    // an empty view means for this surface lives with it.
-                    &materialized,
-                ),
+                None => crate::files_drives::DriveEntryStatus::Unknown,
             };
             SessionEntryVm {
                 name: entry.name,
@@ -266,7 +217,7 @@ pub async fn sessions_tree(
                 parent: entry.parent,
                 depth: entry.depth,
                 is_dir: entry.is_dir,
-                sync: crate::sync_ipc::sessions_sync_mark(&status, unavailable.as_deref()),
+                sync: crate::files_entry_ipc::entry_mark(status, unavailable.as_deref()),
                 locked: scope
                     .session_workspace_lock(&subpath, entry.is_dir)
                     .then(|| {
@@ -275,11 +226,7 @@ pub async fn sessions_tree(
                         }
                         .to_string()
                     }),
-                absolute_path: profile
-                    .local_path
-                    .join(&subpath)
-                    .to_string_lossy()
-                    .into_owned(),
+                absolute_path: drive.root.join(&subpath).to_string_lossy().into_owned(),
                 undeletable,
                 subpath,
                 size: (!entry.is_dir).then(|| FileSizeVm::new(entry.size)),
@@ -320,7 +267,6 @@ pub async fn sessions_tree(
 /// Rejects with: `internal` (unknown root or session).
 #[tauri::command]
 pub fn sessions_refs(
-    state: tauri::State<'_, crate::ipc::AppState>,
     root_id: String,
     session_id: String,
 ) -> Result<keeper_core::sessions::vm::SessionReferencesVm, IpcError> {
@@ -336,12 +282,8 @@ pub fn sessions_refs(
             retriable: false,
         })?;
 
-    let profile = crate::sync_ipc::sessions_profile(&state, &root_id)?;
-    let zone = profile
-        .sessions
-        .as_ref()
-        .map(|sessions| sessions.subfolder.trim().to_owned())
-        .unwrap_or_default();
+    let drive = crate::files_drives::sessions_drive(&root_id)?;
+    let zone = zone_subfolder(&drive);
     let prefix = format!("{zone}/{}", sources.path);
 
     /// The three questions, answered from the registries that already hold
@@ -385,12 +327,12 @@ pub fn sessions_refs(
 
     let probe = Probe {
         root_id: &root_id,
-        zone: &zone,
-        local_path: &profile.local_path,
+        zone,
+        local_path: &drive.root,
         // A profile that is not also a vault answers no notes, which is the
         // honest answer rather than an error: a sessions zone in a folder with
         // no vault flag has files and no note index (AD-90).
-        snapshot: crate::notes_vault::snapshot(&profile.id),
+        snapshot: crate::notes_vault::snapshot(&drive.id),
     };
 
     let found: Vec<(String, refs::RawRef)> = sources
@@ -412,7 +354,7 @@ pub fn sessions_refs(
                         // A vault id IS the profile id (AD-90) — composed here,
                         // where that identity is known, rather than in the pure
                         // module, which should not be asserting it.
-                        vault_id: profile.id.clone(),
+                        vault_id: drive.id.clone(),
                         note_id: note_id.clone(),
                     }),
                     None,
@@ -420,7 +362,7 @@ pub fn sessions_refs(
                 ),
                 RefTarget::File { subpath } => (
                     Some(PanelTargetVm::File {
-                        profile_id: profile.id.clone(),
+                        profile_id: drive.id.clone(),
                         relative_path: subpath.clone(),
                     }),
                     None,
@@ -867,7 +809,7 @@ fn migrate_input(
         today: today(),
     };
     input.ids = (0..keeper_core::sessions::migrate::id_count(&input))
-        .map(|_| crate::sync_ipc::new_ulid())
+        .map(|_| crate::ids::new_ulid())
         .collect();
     input
 }
@@ -1222,7 +1164,6 @@ pub fn sessions_set_pinned(
 #[cfg(desktop)]
 #[tauri::command]
 pub async fn sessions_archive(
-    state: tauri::State<'_, crate::ipc::AppState>,
     root_id: String,
     session_id: String,
     choices: Vec<keeper_core::sessions::offer::ChoiceVm>,
@@ -1230,7 +1171,7 @@ pub async fn sessions_archive(
     revision: String,
 ) -> Result<(), IpcError> {
     let zone = crate::sessions_root::zone_of(&root_id).ok_or_else(|| root_error(&root_id))?;
-    let profile = crate::sync_ipc::sessions_profile(&state, &root_id)?;
+    let drive = crate::files_drives::sessions_drive(&root_id)?;
     let year = today()[..4].parse::<i32>().unwrap_or(1970);
     tauri::async_runtime::spawn_blocking(move || {
         keeper_agent::promote::offer::archive(
@@ -1241,9 +1182,9 @@ pub async fn sessions_archive(
                 revision: &revision,
                 empty_workspace,
                 year,
-                root: &profile.local_path,
+                root: &drive.root,
             },
-            profile.effective_settle_ms(),
+            keeper_files::writeback::SETTLE_MS,
             chrono::Utc::now().timestamp_millis(),
         )
     })
@@ -1278,17 +1219,16 @@ pub fn sessions_archive(
 #[cfg(desktop)]
 fn reviewing_person(
     data_dir: &std::path::Path,
-    profile: &keeper_sync::SyncProfile,
+    drive: &keeper_agent::drive::DriveFolder,
 ) -> Result<String, String> {
     let signed_in: Vec<String> = keeper_core::registry::list_accounts(data_dir)
         .map_err(|error| error.to_string())?
         .into_iter()
         .map(|row| row.user_id)
         .collect();
-    let owner =
-        keeper_agent::surface::declared(&keeper_agent::drive::DriveFolder::of_profile(profile))
-            .ok()
-            .map(|decl| decl.owner.to_string());
+    let owner = keeper_agent::surface::declared(drive)
+        .ok()
+        .map(|decl| decl.owner.to_string());
     let person = keeper_core::sessions::tasks::allowing_person(owner.as_deref(), &signed_in)
         .map_err(|refusal| refusal.to_string())?;
     keeper_core::agents::knowledge::reviewer(&person)
@@ -1321,16 +1261,16 @@ pub async fn sessions_promote_panel(
     let zone = crate::sessions_root::zone_of(&root_id).ok_or_else(|| root_error(&root_id))?;
     let row = crate::sessions_root::row_of(&root_id, &session_id)
         .ok_or_else(|| session_error(&session_id))?;
-    let profile = crate::sync_ipc::sessions_profile(&state, &root_id)?;
+    let drive = crate::files_drives::sessions_drive(&root_id)?;
     tauri::async_runtime::spawn_blocking(move || {
-        let me = reviewing_person(&data_dir, &profile)
+        let me = reviewing_person(&data_dir, &drive)
             .ok()
             .map(|person| format!("human:{person}"));
         keeper_agent::promote::offer::panel_for(
             &zone,
             &row.path,
             &keeper_agent::promote::OutOf {
-                profile: crate::sync_ipc::sessions_drive(&profile),
+                profile: drive,
                 vault: &crate::agent_ports::drive::NotesVaultWriter,
                 // No device pins a drive since 108.2 (This Mac as a
                 // host is gone): a promotion out of an agent's session is
@@ -1372,7 +1312,6 @@ pub fn sessions_promote_panel(
 #[cfg(desktop)]
 #[tauri::command]
 pub async fn sessions_promote(
-    state: tauri::State<'_, crate::ipc::AppState>,
     root_id: String,
     session_id: String,
     source: String,
@@ -1382,7 +1321,7 @@ pub async fn sessions_promote(
     let zone = crate::sessions_root::zone_of(&root_id).ok_or_else(|| root_error(&root_id))?;
     let row = crate::sessions_root::row_of(&root_id, &session_id)
         .ok_or_else(|| session_error(&session_id))?;
-    let profile = crate::sync_ipc::sessions_profile(&state, &root_id)?;
+    let _drive = crate::files_drives::sessions_drive(&root_id)?;
     tauri::async_runtime::spawn_blocking(move || {
         keeper_agent::promote::promote_in(
             &zone,
@@ -1390,7 +1329,7 @@ pub async fn sessions_promote(
             &source,
             &target,
             &note,
-            profile.effective_settle_ms(),
+            keeper_files::writeback::SETTLE_MS,
             chrono::Utc::now().timestamp_millis(),
         )
     })
@@ -1449,10 +1388,10 @@ pub async fn sessions_promote_to(
     let zone = crate::sessions_root::zone_of(&root_id).ok_or_else(|| root_error(&root_id))?;
     let row = crate::sessions_root::row_of(&root_id, &session_id)
         .ok_or_else(|| session_error(&session_id))?;
-    let profile = crate::sync_ipc::sessions_profile(&state, &root_id)?;
+    let drive = crate::files_drives::sessions_drive(&root_id)?;
     tauri::async_runtime::spawn_blocking(move || {
         use keeper_agent::sessions::verbs::VerbError;
-        let person = match reviewing_person(&data_dir, &profile) {
+        let person = match reviewing_person(&data_dir, &drive) {
             Ok(person) => Some(person),
             Err(why) if keeper_core::agents::knowledge::is_note(&source) => {
                 return Err(VerbError::Refused(why))
@@ -1472,7 +1411,7 @@ pub async fn sessions_promote_to(
             expected.as_deref(),
             reviewer.as_ref(),
             &keeper_agent::promote::OutOf {
-                profile: crate::sync_ipc::sessions_drive(&profile),
+                profile: drive,
                 vault: &crate::agent_ports::drive::NotesVaultWriter,
                 // No device pins a drive since 108.2 (This Mac as a
                 // host is gone): a promotion out of an agent's session is
@@ -1517,7 +1456,6 @@ pub fn sessions_promote_to(
 #[cfg(desktop)]
 #[tauri::command]
 pub async fn sessions_knowledge_read(
-    state: tauri::State<'_, crate::ipc::AppState>,
     root_id: String,
     session_id: String,
     path: String,
@@ -1526,7 +1464,7 @@ pub async fn sessions_knowledge_read(
     let zone = crate::sessions_root::zone_of(&root_id).ok_or_else(|| root_error(&root_id))?;
     let row = crate::sessions_root::row_of(&root_id, &session_id)
         .ok_or_else(|| session_error(&session_id))?;
-    let profile = crate::sync_ipc::sessions_profile(&state, &root_id)?;
+    let drive = crate::files_drives::sessions_drive(&root_id)?;
     tauri::async_runtime::spawn_blocking(move || {
         keeper_agent::promote::offer::read_note(
             &zone,
@@ -1534,7 +1472,7 @@ pub async fn sessions_knowledge_read(
             &path,
             copy,
             &keeper_agent::promote::OutOf {
-                profile: crate::sync_ipc::sessions_drive(&profile),
+                profile: drive,
                 vault: &crate::agent_ports::drive::NotesVaultWriter,
                 // No device pins a drive since 108.2 (This Mac as a
                 // host is gone): a promotion out of an agent's session is
@@ -1604,9 +1542,9 @@ pub async fn sessions_knowledge_review(
     let zone = crate::sessions_root::zone_of(&root_id).ok_or_else(|| root_error(&root_id))?;
     let row = crate::sessions_root::row_of(&root_id, &session_id)
         .ok_or_else(|| session_error(&session_id))?;
-    let profile = crate::sync_ipc::sessions_profile(&state, &root_id)?;
+    let drive = crate::files_drives::sessions_drive(&root_id)?;
     tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
-        let localpart = reviewing_person(&data_dir, &profile)?;
+        let localpart = reviewing_person(&data_dir, &drive)?;
         let at = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
         keeper_agent::promote::review(
             &zone,
@@ -1617,7 +1555,7 @@ pub async fn sessions_knowledge_review(
             reviewed,
             &expected,
             &keeper_agent::promote::OutOf {
-                profile: crate::sync_ipc::sessions_drive(&profile),
+                profile: drive,
                 vault: &crate::agent_ports::drive::NotesVaultWriter,
                 // No device pins a drive since 108.2 (This Mac as a
                 // host is gone): a promotion out of an agent's session is
@@ -1726,10 +1664,7 @@ pub async fn sessions_spaces(
         crate::sessions_root::zone_spaces(&root_id).ok_or_else(|| root_error(&root_id))?;
     if !read.seeded {
         let defaults = spaces::plan(spaces::SeedMode::FirstRun, None);
-        let ids: Vec<String> = defaults
-            .iter()
-            .map(|_| crate::sync_ipc::new_ulid())
-            .collect();
+        let ids: Vec<String> = defaults.iter().map(|_| crate::ids::new_ulid()).collect();
         let compiled = spaces::compile_seed(&defaults, &ids, &today());
         let zone_for_run = zone.clone();
         tauri::async_runtime::spawn_blocking(move || {
@@ -1818,7 +1753,6 @@ fn space_vm(
 #[cfg(desktop)]
 #[tauri::command]
 pub fn sessions_space_files(
-    state: tauri::State<'_, crate::ipc::AppState>,
     root_id: String,
     session_id: String,
 ) -> Result<Vec<keeper_core::sessions::vm::SessionSpaceFilesVm>, IpcError> {
@@ -1833,12 +1767,8 @@ pub fn sessions_space_files(
 
     // The zone subfolder, so every row carries a path the frontend can open
     // without composing one (AD-65) — `sessions_tree`'s rule, and its spelling.
-    let profile = crate::sync_ipc::sessions_profile(&state, &root_id)?;
-    let zone_prefix = profile
-        .sessions
-        .as_ref()
-        .map(|sessions| sessions.subfolder.trim().to_owned())
-        .unwrap_or_default();
+    let drive = crate::files_drives::sessions_drive(&root_id)?;
+    let zone_prefix = zone_subfolder(&drive);
     let prefix = format!("{zone_prefix}/{}", pool.path);
 
     // Which contract this session follows, from its own top-level names —
@@ -2034,7 +1964,7 @@ pub async fn sessions_space_save(
         &rel,
         source.as_deref(),
         &edit,
-        &crate::sync_ipc::new_ulid(),
+        &crate::ids::new_ulid(),
         &today(),
     );
     tauri::async_runtime::spawn_blocking(move || {
@@ -2157,7 +2087,7 @@ pub async fn sessions_space_delete(root_id: String, space_id: String) -> Result<
         });
     }
     let zone = crate::sessions_root::zone_of(&root_id).ok_or_else(|| root_error(&root_id))?;
-    let compiled = spaces::compile_delete(&space_id, &crate::sync_ipc::new_ulid());
+    let compiled = spaces::compile_delete(&space_id, &crate::ids::new_ulid());
     tauri::async_runtime::spawn_blocking(move || {
         keeper_agent::sessions::exec::run(&zone, compiled)
     })
@@ -2201,10 +2131,7 @@ pub async fn sessions_spaces_restore(
         return Ok(SessionSpacesRestoredVm { names: Vec::new() });
     }
     let names: Vec<String> = missing.iter().map(|space| space.name.to_owned()).collect();
-    let ids: Vec<String> = missing
-        .iter()
-        .map(|_| crate::sync_ipc::new_ulid())
-        .collect();
+    let ids: Vec<String> = missing.iter().map(|_| crate::ids::new_ulid()).collect();
     let compiled = spaces::compile_seed(&missing, &ids, &today());
     tauri::async_runtime::spawn_blocking(move || {
         keeper_agent::sessions::exec::run(&zone, compiled)
@@ -2365,7 +2292,7 @@ pub async fn sessions_template_install(
     // The skeleton, not a rendered session: `_template/` gets the contract and
     // an empty record, and keeper composes the seed log and seed prompt fresh
     // per create, with that session's own title.
-    let files = template::zone_skeleton(&date, &crate::sync_ipc::new_ulid());
+    let files = template::zone_skeleton(&date, &crate::ids::new_ulid());
     // What is already there decides trash-then-write versus plain write, and
     // reading it is the shell's job — the domain opens nothing (AD-108).
     let present: Vec<String> = std::fs::read_dir(zone.join(&dest))
@@ -2377,7 +2304,7 @@ pub async fn sessions_template_install(
                 .collect()
         })
         .unwrap_or_default();
-    let compiled = template::compile_install(&dest, &files, &present, &crate::sync_ipc::new_ulid());
+    let compiled = template::compile_install(&dest, &files, &present, &crate::ids::new_ulid());
     let zone_root = zone.clone();
     tauri::async_runtime::spawn_blocking(move || {
         keeper_agent::sessions::exec::run(&zone_root, compiled)
@@ -2461,7 +2388,6 @@ pub fn sessions_template_install(
 #[cfg(desktop)]
 #[tauri::command]
 pub fn sessions_template_entries(
-    state: tauri::State<'_, crate::ipc::AppState>,
     root_id: String,
     name: Option<String>,
 ) -> Result<Vec<keeper_core::sessions::vm::SessionTemplateEntryVm>, IpcError> {
@@ -2473,12 +2399,8 @@ pub fn sessions_template_entries(
     // The zone subfolder, so every row carries a path the frontend can open
     // without composing one (AD-65) — `sessions_space_files`' mechanism, and its
     // spelling.
-    let profile = crate::sync_ipc::sessions_profile(&state, &root_id)?;
-    let zone_prefix = profile
-        .sessions
-        .as_ref()
-        .map(|sessions| sessions.subfolder.trim().to_owned())
-        .unwrap_or_default();
+    let drive = crate::files_drives::sessions_drive(&root_id)?;
+    let zone_prefix = zone_subfolder(&drive);
     let prefix = format!("{zone_prefix}/{rel}");
 
     // One walk, shared with the picker — see this command's own doc. `excluded`
@@ -2847,17 +2769,9 @@ fn template_dir(
 /// re-reads — and the webview opens both through the one file target without
 /// joining anything.
 #[cfg(desktop)]
-fn template_subpath(
-    state: &tauri::State<'_, crate::ipc::AppState>,
-    root_id: &str,
-    zone_rel: &str,
-) -> Result<String, IpcError> {
-    let profile = crate::sync_ipc::sessions_profile(state, root_id)?;
-    let zone_prefix = profile
-        .sessions
-        .as_ref()
-        .map(|sessions| sessions.subfolder.trim().to_owned())
-        .unwrap_or_default();
+fn template_subpath(root_id: &str, zone_rel: &str) -> Result<String, IpcError> {
+    let drive = crate::files_drives::sessions_drive(root_id)?;
+    let zone_prefix = zone_subfolder(&drive);
     Ok(format!("{zone_prefix}/{zone_rel}"))
 }
 
@@ -2922,7 +2836,6 @@ fn entry_kind(
 #[cfg(desktop)]
 #[tauri::command]
 pub async fn sessions_template_file_new(
-    state: tauri::State<'_, crate::ipc::AppState>,
     root_id: String,
     name: Option<String>,
     rel: String,
@@ -2944,7 +2857,7 @@ pub async fn sessions_template_file_new(
     if zone.join(&landed).exists() {
         return Err(entry_taken_error(&compiled.rel));
     }
-    let subpath = template_subpath(&state, &root_id, &landed)?;
+    let subpath = template_subpath(&root_id, &landed)?;
     let plan = compiled.plan;
     tauri::async_runtime::spawn_blocking(move || keeper_agent::sessions::exec::run(&zone, plan))
         .await
@@ -3068,7 +2981,6 @@ pub fn sessions_template_dir_new(
 #[cfg(desktop)]
 #[tauri::command]
 pub async fn sessions_template_rename_entry(
-    state: tauri::State<'_, crate::ipc::AppState>,
     root_id: String,
     name: Option<String>,
     rel: String,
@@ -3086,7 +2998,7 @@ pub async fn sessions_template_rename_entry(
     let compiled =
         template::compile_entry_rename(&dir, &rel, &new_name, kind).map_err(entry_error)?;
     let landed = format!("{dir}/{}", compiled.rel);
-    let subpath = template_subpath(&state, &root_id, &landed)?;
+    let subpath = template_subpath(&root_id, &landed)?;
     if compiled.rel == rel {
         // A journal row and a commit for a move that is not one would be noise on
         // a synced drive — `sessions_template_rename`'s rule, one level down.
@@ -3160,7 +3072,7 @@ pub async fn sessions_template_delete_entry(
     let rel = template::entry_rel(&rel).map_err(entry_error)?;
     let source = zone.join(&dir).join(&rel);
     let kind = entry_kind(&source, &rel)?;
-    let compiled = template::compile_entry_delete(&dir, &rel, kind, &crate::sync_ipc::new_ulid())
+    let compiled = template::compile_entry_delete(&dir, &rel, kind, &crate::ids::new_ulid())
         .map_err(entry_error)?;
     let plan = compiled.plan;
     tauri::async_runtime::spawn_blocking(move || keeper_agent::sessions::exec::run(&zone, plan))
@@ -3248,11 +3160,7 @@ fn properties_refusal(error: keeper_core::file_properties::PropertiesRefusal) ->
 /// or when it is not inside any session the last scan found — three states with
 /// one honest answer, because the caller's next move is the same for all three.
 #[cfg(desktop)]
-fn session_of_subpath(
-    state: &tauri::State<'_, crate::ipc::AppState>,
-    root_id: &str,
-    subpath: &str,
-) -> Result<(String, String), IpcError> {
+fn session_of_subpath(root_id: &str, subpath: &str) -> Result<(String, String), IpcError> {
     let elsewhere = || IpcError {
         code: IpcErrorCode::Internal,
         message: format!(
@@ -3266,12 +3174,8 @@ fn session_of_subpath(
     // The profile's own value rather than the registry's copy of it: the zone the
     // subpath was composed with is the one `resolve_session_file` will compose it
     // with again, and one source cannot disagree with itself.
-    let profile = crate::sync_ipc::sessions_profile(state, root_id)?;
-    let zone = profile
-        .sessions
-        .as_ref()
-        .map(|sessions| sessions.subfolder.trim().to_owned())
-        .unwrap_or_default();
+    let drive = crate::files_drives::sessions_drive(root_id)?;
+    let zone = zone_subfolder(&drive);
     let zone_relative = if zone.is_empty() {
         subpath
     } else {
@@ -3306,7 +3210,6 @@ fn session_of_subpath(
 /// profile-relative subpath — composed here and only here (AD-65).
 #[cfg(desktop)]
 fn resolve_session_file(
-    state: &tauri::State<'_, crate::ipc::AppState>,
     root_id: &str,
     session_id: &str,
     rel: &str,
@@ -3316,14 +3219,10 @@ fn resolve_session_file(
     let zone_root = crate::sessions_root::zone_of(root_id).ok_or_else(|| root_error(root_id))?;
     let row = crate::sessions_root::row_of(root_id, session_id)
         .ok_or_else(|| session_error(session_id))?;
-    let profile = crate::sync_ipc::sessions_profile(state, root_id)?;
-    let zone = profile
-        .sessions
-        .as_ref()
-        .map(|sessions| sessions.subfolder.trim().to_owned())
-        .unwrap_or_default();
+    let drive = crate::files_drives::sessions_drive(root_id)?;
+    let zone = zone_subfolder(&drive);
     let subpath = format!("{zone}/{}/{rel}", row.path);
-    let (_vault, scope) = crate::sync_ipc::sessions_scope(&profile);
+    let scope = drive_scope(&drive);
     if scope.in_session_workspace(&subpath) {
         return Err(IpcError {
             code: IpcErrorCode::Internal,
@@ -3371,7 +3270,6 @@ fn taken_in(dir: &std::path::Path) -> std::collections::BTreeSet<String> {
 #[cfg(desktop)]
 #[tauri::command]
 pub async fn sessions_file_new(
-    state: tauri::State<'_, crate::ipc::AppState>,
     root_id: String,
     session_id: String,
     parent: String,
@@ -3412,15 +3310,8 @@ pub async fn sessions_file_new(
         format!("{parent}/{name}")
     };
 
-    let (zone_root, session_path, subpath) =
-        resolve_session_file(&state, &root_id, &session_id, &rel)?;
-    let content = files::render_new(
-        kind,
-        None,
-        title.trim(),
-        &crate::sync_ipc::new_ulid(),
-        &today(),
-    );
+    let (zone_root, session_path, subpath) = resolve_session_file(&root_id, &session_id, &rel)?;
+    let content = files::render_new(kind, None, title.trim(), &crate::ids::new_ulid(), &today());
     let compiled = files::compile_new(&session_path, &rel, &content).map_err(file_verb_error)?;
     tauri::async_runtime::spawn_blocking(move || {
         keeper_agent::sessions::exec::run(&zone_root, compiled)
@@ -3473,7 +3364,6 @@ pub async fn sessions_file_new(
 #[cfg(desktop)]
 #[tauri::command]
 pub async fn sessions_dir_new(
-    state: tauri::State<'_, crate::ipc::AppState>,
     root_id: String,
     session_id: String,
     rel: String,
@@ -3490,14 +3380,10 @@ pub async fn sessions_dir_new(
     let zone_root = crate::sessions_root::zone_of(&root_id).ok_or_else(|| root_error(&root_id))?;
     let row = crate::sessions_root::row_of(&root_id, &session_id)
         .ok_or_else(|| session_error(&session_id))?;
-    let profile = crate::sync_ipc::sessions_profile(&state, &root_id)?;
-    let zone = profile
-        .sessions
-        .as_ref()
-        .map(|sessions| sessions.subfolder.trim().to_owned())
-        .unwrap_or_default();
+    let drive = crate::files_drives::sessions_drive(&root_id)?;
+    let zone = zone_subfolder(&drive);
     let subpath = format!("{zone}/{}/{rel}", row.path);
-    let (_vault, scope) = crate::sync_ipc::sessions_scope(&profile);
+    let scope = drive_scope(&drive);
     if scope.in_session_workspace(&subpath) {
         return Err(IpcError {
             code: IpcErrorCode::Internal,
@@ -3567,7 +3453,6 @@ pub async fn sessions_dir_new(
 #[cfg(desktop)]
 #[tauri::command]
 pub async fn sessions_file_new_kind(
-    state: tauri::State<'_, crate::ipc::AppState>,
     root_id: String,
     session_id: String,
     kind: String,
@@ -3682,13 +3567,12 @@ pub async fn sessions_file_new_kind(
         None => name,
     };
 
-    let (zone_root, session_path, subpath) =
-        resolve_session_file(&state, &root_id, &session_id, &rel)?;
+    let (zone_root, session_path, subpath) = resolve_session_file(&root_id, &session_id, &rel)?;
     let content = files::render_new(
         files::NewFileKind::Markdown,
         Some(tag),
         &title,
-        &crate::sync_ipc::new_ulid(),
+        &crate::ids::new_ulid(),
         &today,
     );
     // `compile_new` leads with `MkDir` whenever `rel` has a parent, so a
@@ -3730,7 +3614,6 @@ pub async fn sessions_file_new_kind(
 #[cfg(desktop)]
 #[tauri::command]
 pub async fn sessions_file_delete(
-    state: tauri::State<'_, crate::ipc::AppState>,
     root_id: String,
     session_id: String,
     rel: String,
@@ -3738,9 +3621,8 @@ pub async fn sessions_file_delete(
     use keeper_core::sessions::files;
 
     files::check_deletable(&rel).map_err(file_verb_error)?;
-    let (zone_root, session_path, _subpath) =
-        resolve_session_file(&state, &root_id, &session_id, &rel)?;
-    let compiled = files::compile_delete(&session_path, &rel, &crate::sync_ipc::new_ulid())
+    let (zone_root, session_path, _subpath) = resolve_session_file(&root_id, &session_id, &rel)?;
+    let compiled = files::compile_delete(&session_path, &rel, &crate::ids::new_ulid())
         .map_err(file_verb_error)?;
     tauri::async_runtime::spawn_blocking(move || {
         keeper_agent::sessions::exec::run(&zone_root, compiled)
@@ -3805,7 +3687,6 @@ pub async fn sessions_file_delete(
 #[cfg(desktop)]
 #[tauri::command]
 pub async fn sessions_file_rename(
-    state: tauri::State<'_, crate::ipc::AppState>,
     profile_id: String,
     subpath: String,
     block: String,
@@ -3815,15 +3696,14 @@ pub async fn sessions_file_rename(
     use keeper_core::sessions::{files, refs};
 
     let root_id = profile_id;
-    let (session_id, rel) = session_of_subpath(&state, &root_id, &subpath)?;
+    let (session_id, rel) = session_of_subpath(&root_id, &subpath)?;
     files::check_rewritable(&rel).map_err(file_verb_error)?;
     // Recomposed rather than trusted, and the recomposition is the round trip's
     // proof: `resolve_session_file` builds the subpath from the profile's zone and
     // the row's path, so a `rel` the split got wrong could not come back as the
     // subpath that was asked about. It is also where the real write fence is asked
     // (AD-113).
-    let (zone_root, session_path, subpath) =
-        resolve_session_file(&state, &root_id, &session_id, &rel)?;
+    let (zone_root, session_path, subpath) = resolve_session_file(&root_id, &session_id, &rel)?;
 
     // Read once, and rewrite from that read: the pool carries every file's bytes,
     // which is both what the title splice needs and what every pointer rewrite
@@ -3874,7 +3754,7 @@ pub async fn sessions_file_rename(
     // domain's containment rule: `resolve_session_file` is where
     // `WriteScope::in_session_workspace` is asked (AD-113), and a rename has two
     // ends.
-    let (_, _, new_subpath) = resolve_session_file(&state, &root_id, &session_id, &to)?;
+    let (_, _, new_subpath) = resolve_session_file(&root_id, &session_id, &to)?;
 
     // The renamed file's own bytes carry both edits when it also pointed at
     // itself; every other pool file carries only the rewrite, and a file with no
@@ -3945,12 +3825,8 @@ pub async fn sessions_file_rename(
 /// is gone), `unsupported` (mobile).
 #[cfg(desktop)]
 #[tauri::command]
-pub fn sessions_file_path(
-    state: tauri::State<'_, crate::ipc::AppState>,
-    profile_id: String,
-    subpath: String,
-) -> Result<String, IpcError> {
-    let profile = crate::sync_ipc::sessions_profile(&state, &profile_id)?;
+pub fn sessions_file_path(profile_id: String, subpath: String) -> Result<String, IpcError> {
+    let drive = crate::files_drives::sessions_drive(&profile_id)?;
     let gone = || IpcError {
         code: IpcErrorCode::Internal,
         message: format!(
@@ -3960,7 +3836,7 @@ pub fn sessions_file_path(
         account_id: None,
         retriable: false,
     };
-    let resolved = keeper_paths::resolve(&profile.local_path, &subpath)
+    let resolved = keeper_paths::resolve(&drive.root, &subpath)
         .map_err(|refusal| IpcError {
             code: IpcErrorCode::Internal,
             message: refusal.to_string(),
@@ -4113,25 +3989,8 @@ async fn move_card(
     Ok(())
 }
 
-/// How long a phone waits before it pushes a deferred move again — the notes
-/// cadence's own push interval (`NotesCadence::push_interval_ms`'s default).
-#[cfg(not(desktop))]
-const MOVE_PUSH_RETRY: std::time::Duration = std::time::Duration::from_secs(30);
-
-/// A card moved on the phone (98.2 #4, D-16, R346). A phone runs no
-/// supervisor to commit it and no tick to push it, and a drive agents write
-/// to from other hosts has usually moved since the last foreground pass — so
-/// [`keeper_sync::Engine::phone_write`] pulls first, the move is planned over
-/// the remote's current bytes, and one pass commits and pushes it through the
-/// phone's own engine.
-///
-/// A folder that is diverged, busy or failing refuses before anything is
-/// written, with the engine's own sentence. After the move the answer is the
-/// push's: on the remote, or the sentence saying why not; a push that can
-/// land later on its own — a busy folder, an unreachable remote — is re-armed
-/// ([`arm_move_push`]), as the notes cadence re-arms a save's. A paused
-/// folder is neither pulled nor pushed; the move is written and declared
-/// settled, so the first pass after the folder is resumed pushes it.
+/// A card moved on the phone (98.2 #4, D-16, R346): write the move and arm the
+/// phone's `keeper-files` upload pass.
 #[cfg(not(desktop))]
 async fn move_and_publish(
     root_id: &str,
@@ -4140,67 +3999,9 @@ async fn move_and_publish(
     status: keeper_core::sessions::shape::TaskStatus,
     index: u32,
 ) -> Result<keeper_core::sessions::vm::SessionTaskMoveVm, IpcError> {
-    if crate::sync_ipc::is_files_root(root_id) {
-        move_card(root_id, session_id, rel, status, index).await?;
-        crate::files_phone::arm_after_save();
-        return Ok(keeper_core::sessions::vm::SessionTaskMoveVm { unpushed: None });
-    }
-    let engine = crate::sync::engine_if_open().ok_or_else(|| IpcError {
-        code: IpcErrorCode::SyncUnavailable,
-        message: "The card was not moved: sync is not running on this phone, so its folder \
-                  could not be brought up to date first."
-            .to_owned(),
-        account_id: None,
-        retriable: true,
-    })?;
-    let moved = engine
-        .phone_write(root_id, || {
-            move_card(root_id, session_id, rel, status, index)
-        })
-        .await;
-    match moved {
-        Ok(((), push)) => {
-            if push.retry() {
-                arm_move_push(root_id.to_owned());
-            }
-            Ok(keeper_core::sessions::vm::SessionTaskMoveVm {
-                unpushed: push.unpushed(),
-            })
-        }
-        Err(keeper_sync::PhoneWriteError::Pull(err)) => {
-            let mut error = crate::sync_ipc::sync_ipc_error(&err);
-            error.message = format!("The card was not moved — {}", error.message);
-            Err(error)
-        }
-        Err(keeper_sync::PhoneWriteError::Write(error)) => Err(error),
-    }
-}
-
-/// Push a deferred move again [`MOVE_PUSH_RETRY`] from now, and again after
-/// that for as long as the push can still land on its own
-/// ([`keeper_sync::PhonePush::retry`]) — the notes cadence's re-arm
-/// (`notes_vault::arm_phone_cadence`) for a folder that need not be a vault.
-/// iOS suspends the process when keeper leaves the front, which ends the
-/// chain; the next foreground sync commits and pushes whatever is left.
-#[cfg(not(desktop))]
-fn arm_move_push(root_id: String) {
-    tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(MOVE_PUSH_RETRY).await;
-        let Some(engine) = crate::sync::engine_if_open() else {
-            return;
-        };
-        let paused = engine.list_profiles().is_ok_and(|profiles| {
-            profiles
-                .iter()
-                .any(|profile| profile.id == root_id && !profile.enabled)
-        });
-        if paused {
-            return;
-        }
-        if engine.phone_push(&root_id).await.retry() {
-            arm_move_push(root_id);
-        }
-    });
+    move_card(root_id, session_id, rel, status, index).await?;
+    crate::files_phone::arm_after_save();
+    Ok(keeper_core::sessions::vm::SessionTaskMoveVm { unpushed: None })
 }
 
 /// A person's *Allow* on a card whose schedule an agent wrote (92.2, Q16):
@@ -4245,19 +4046,9 @@ pub async fn sessions_task_allow_schedule(
             .into_iter()
             .map(|row| row.user_id)
             .collect();
-        let owner = crate::sync::engine_if_open()
-            .and_then(|engine| engine.list_profiles().ok())
-            .and_then(|profiles| {
-                profiles
-                    .into_iter()
-                    .find(|profile| profile.id == profile_id)
-            })
-            .and_then(|profile| {
-                keeper_agent::surface::declared(&keeper_agent::drive::DriveFolder::of_profile(
-                    &profile,
-                ))
-                .ok()
-            })
+        let owner = crate::files_drives::sessions_drive(&profile_id)
+            .ok()
+            .and_then(|drive| keeper_agent::surface::declared(&drive).ok())
             .map(|decl| decl.owner.to_string());
         keeper_core::sessions::tasks::allowing_person(owner.as_deref(), &signed_in)
             .map_err(|refusal| refusal.to_string())
@@ -4412,7 +4203,6 @@ const CANDIDATE_BUDGET: usize = 500;
 #[cfg(desktop)]
 #[tauri::command]
 pub fn sessions_ref_candidates(
-    state: tauri::State<'_, crate::ipc::AppState>,
     root_id: String,
     session_id: String,
     query: String,
@@ -4429,13 +4219,9 @@ pub fn sessions_ref_candidates(
     let row = crate::sessions_root::row_of(&root_id, &session_id)
         .ok_or_else(|| session_error(&session_id))?;
     let zone_root = crate::sessions_root::zone_of(&root_id).ok_or_else(|| root_error(&root_id))?;
-    let profile = crate::sync_ipc::sessions_profile(&state, &root_id)?;
-    let zone = profile
-        .sessions
-        .as_ref()
-        .map(|sessions| sessions.subfolder.trim().to_owned())
-        .unwrap_or_default();
-    let (_vault, scope) = crate::sync_ipc::sessions_scope(&profile);
+    let drive = crate::files_drives::sessions_drive(&root_id)?;
+    let zone = zone_subfolder(&drive);
+    let scope = drive_scope(&drive);
 
     let query = query.trim();
     let mut candidates: Vec<SessionRefCandidateVm> = Vec::new();
@@ -4472,7 +4258,7 @@ pub fn sessions_ref_candidates(
 
     // Then the vault, newest first. A profile that is not also a vault answers
     // nothing here, which is the honest answer rather than an error (AD-90).
-    if let Some(snapshot) = crate::notes_vault::snapshot(&profile.id) {
+    if let Some(snapshot) = crate::notes_vault::snapshot(&drive.id) {
         let mut notes: Vec<&keeper_core::notes::index::IndexEntry> = snapshot
             .entries()
             .iter()
@@ -4611,7 +4397,6 @@ pub fn sessions_ref_candidates(
 #[cfg(desktop)]
 #[tauri::command]
 pub async fn sessions_ref_add(
-    state: tauri::State<'_, crate::ipc::AppState>,
     root_id: String,
     session_id: String,
     req: keeper_core::sessions::vm::SessionRefAddReq,
@@ -4624,19 +4409,15 @@ pub async fn sessions_ref_add(
     let zone_root = crate::sessions_root::zone_of(&root_id).ok_or_else(|| root_error(&root_id))?;
     let row = crate::sessions_root::row_of(&root_id, &session_id)
         .ok_or_else(|| session_error(&session_id))?;
-    let profile = crate::sync_ipc::sessions_profile(&state, &root_id)?;
-    let zone = profile
-        .sessions
-        .as_ref()
-        .map(|sessions| sessions.subfolder.trim().to_owned())
-        .unwrap_or_default();
+    let drive = crate::files_drives::sessions_drive(&root_id)?;
+    let zone = zone_subfolder(&drive);
 
     // The promotion is computed against what `artifacts/` holds *now*, not
     // against a name the picker precomputed: the list may be minutes old and a
     // stale destination is how two promotions land on one file.
     let promotion = match (&pick, req.promote) {
         (Pick::Path { subpath }, true) => add_ref::promotion(
-            &zone,
+            zone,
             &row.path,
             subpath,
             &taken_in(&zone_root.join(&row.path).join("artifacts")),
@@ -4645,7 +4426,7 @@ pub async fn sessions_ref_add(
     };
 
     let line = add_ref::line(
-        &zone,
+        zone,
         &row.path,
         &pick,
         req.label.as_deref(),
@@ -4654,8 +4435,7 @@ pub async fn sessions_ref_add(
     .map_err(add_ref_error)?;
 
     let rel = req.file.trim().to_owned();
-    let (zone_root, session_path, _subpath) =
-        resolve_session_file(&state, &root_id, &session_id, &rel)?;
+    let (zone_root, session_path, _subpath) = resolve_session_file(&root_id, &session_id, &rel)?;
 
     // Read the target's current bytes, or `None` when it does not exist yet —
     // which is the create case and the only one that is not guarded.
@@ -4674,7 +4454,7 @@ pub async fn sessions_ref_add(
         // and therefore in every space that lists it.
         None => (
             None,
-            add_ref::seeded(&rel, &crate::sync_ipc::new_ulid(), &today(), &line),
+            add_ref::seeded(&rel, &crate::ids::new_ulid(), &today(), &line),
         ),
     };
 
@@ -4795,7 +4575,7 @@ pub async fn sessions_search(
             retriable: false,
         });
     }
-    let id = crate::sync_ipc::new_ulid();
+    let id = crate::ids::new_ulid();
     let scan_id = id.clone();
     let scan_root = root_id.clone();
     let task = tauri::async_runtime::spawn(async move {

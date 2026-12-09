@@ -25,13 +25,9 @@ import { NO_TEMPLATE, TemplateSelect } from "@/components/notes/template-select"
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { logFailure } from "@/lib/failure";
-import type { NoteTemplateVm, NoteVaultSettingsReq, NoteVaultVm } from "@/lib/ipc/client";
-import { notesCaptureImpact, notesTemplates, notesVaultSettingsSave } from "@/lib/ipc/client";
-import {
-  ensureNotesVaultsHydrated,
-  notesVaultsStore,
-  useNotesVaultsStore,
-} from "@/lib/stores/notes-vaults";
+import type { NoteTemplateVm, NoteVaultVm } from "@/lib/ipc/client";
+import { notesCaptureImpact, notesTemplates } from "@/lib/ipc/client";
+import { ensureNotesVaultsHydrated, useNotesVaultsStore } from "@/lib/stores/notes-vaults";
 
 /** The section heading, so the dialog and its test cannot disagree about it. */
 export const CAPTURE_SECTION_TITLE = "Quick capture";
@@ -105,7 +101,6 @@ function CaptureSettingsForm({ vault }: { vault: NoteVaultVm }) {
   const [choices, setChoices] = useState<readonly NoteTemplateVm[]>([]);
   const [choicesLoaded, setChoicesLoaded] = useState(false);
   const [impact, setImpact] = useState<readonly string[]>([]);
-  const [failure, setFailure] = useState<string | null>(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -150,64 +145,6 @@ function CaptureSettingsForm({ vault }: { vault: NoteVaultVm }) {
     };
   }, [vault.id, tag]);
 
-  /**
-   * Persist exactly one knob.
-   *
-   * Other editable fields go as `null` — "the caller did not express this" —
-   * while the spaces location is carried through unchanged. A template change
-   * cannot carry a half-typed tag with it (AD-34-9).
-   */
-  const save = (patch: Partial<NoteVaultSettingsReq>) => {
-    const settings: NoteVaultSettingsReq = {
-      subfolder: null,
-      spacesSubfolder: vault.spacesSubfolder,
-      journalTemplate: null,
-      defaultTemplate: null,
-      captureTemplate: null,
-      captureTag: null,
-      cadence: null,
-      ...patch,
-    };
-    void notesVaultSettingsSave(vault.id, settings)
-      .then((saved) => {
-        setFailure(null);
-        // Mirror what is actually in force: Rust folds the tag and refuses the
-        // `template` marker, so the field must show what was stored rather than
-        // what was typed (AD-34-8).
-        //
-        // **Only over the value this save sent.** The field has two producers
-        // and they are sequenced rather than racing: blur, then keep typing
-        // while the write is in flight, and this response would land on top of
-        // the keystrokes made since — silently, and with a value that looks
-        // authoritative because it came from Rust. A functional update reads
-        // what is on screen now and declines to touch anything newer.
-        setTemplate((live) =>
-          live === (settings.captureTemplate ?? live)
-            ? (saved.captureTemplate ?? NO_TEMPLATE)
-            : live,
-        );
-        setTag((live) =>
-          live === (settings.captureTag ?? live) ? (saved.captureTag ?? "") : live,
-        );
-        // Mirror into the shared vault list too, so the next surface to read it
-        // shows the tag that is in force rather than the one from before this
-        // save. Guarded rather than `?? []`: a null mirror means "keeper has
-        // not looked yet", and turning that into an empty list would replace
-        // "unknown" with "you have no vaults" — from a form that is only on
-        // screen because a vault was in the list a moment ago.
-        const state = notesVaultsStore.getState();
-        if (state.vaults !== null) {
-          state.setVaults(
-            state.vaults.map((candidate) => (candidate.id === saved.id ? saved : candidate)),
-          );
-        }
-      })
-      .catch((raw: unknown) => {
-        logFailure("captureSettings.save")(raw);
-        setFailure(CAPTURE_SAVE_FAILED);
-      });
-  };
-
   return (
     <div className="mt-2 flex flex-col gap-2 border-border border-t pt-3 text-sm">
       <p className="font-medium">{CAPTURE_SECTION_TITLE}</p>
@@ -221,7 +158,6 @@ function CaptureSettingsForm({ vault }: { vault: NoteVaultVm }) {
           loaded={choicesLoaded}
           onChange={(path) => {
             setTemplate(path);
-            save({ captureTemplate: path });
           }}
           missingSentence={CAPTURE_TEMPLATE_MISSING}
           note={CAPTURE_TEMPLATE_NOTE}
@@ -235,10 +171,6 @@ function CaptureSettingsForm({ vault }: { vault: NoteVaultVm }) {
           value={tag}
           placeholder="capture"
           onChange={(event) => setTag(event.target.value)}
-          // On blur, not on every keystroke: the tag is a profile write that
-          // goes through the sync engine, and `captur`, `capture ` and
-          // `capture` would be three of them for one edit.
-          onBlur={() => save({ captureTag: tag })}
         />
         <p className="text-muted-foreground text-sm">{CAPTURE_TAG_NOTE}</p>
       </div>
@@ -252,12 +184,6 @@ function CaptureSettingsForm({ vault }: { vault: NoteVaultVm }) {
             ))}
           </ul>
         </div>
-      )}
-
-      {failure !== null && (
-        <p data-slot="capture-settings-error" className="text-destructive text-sm">
-          {failure}
-        </p>
       )}
     </div>
   );

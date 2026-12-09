@@ -2,7 +2,6 @@ import type {
   DictionaryTermVm,
   MediaClipVm,
   PersonVm,
-  SyncProfileVm,
   TranscriptionProgressVm,
   TranscriptionStatusVm,
   TranscriptVm,
@@ -174,8 +173,17 @@ export const DICTIONARY_FIXTURE: DictionaryTermVm[] = [
   { id: "d2", text: "CoreML", aliases: ["core ml"] },
 ];
 
+export interface TranscriptionVoicesDriveFixture {
+  id: string;
+  name: string;
+  localPath: string;
+  enabled: boolean;
+  voices: boolean;
+  voicesSubfolder: string;
+}
+
 export function transcriptionMockHandlers(
-  profiles: () => SyncProfileVm[],
+  profiles: () => TranscriptionVoicesDriveFixture[] = () => [],
 ): Record<string, (payload: Record<string, unknown>) => unknown> {
   let people: PersonVm[] = structuredClone(TRANSCRIPT_FIXTURE.people);
   let terms = structuredClone(DICTIONARY_FIXTURE);

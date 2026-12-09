@@ -45,9 +45,7 @@ evidence.
 
 **keeper works fully without an account.** With no descriptor nothing changes: no file is
 read that can fail, no network request is made, and Settings › Account shows only a paste
-field and a sentence saying so. The one feature that can work without an account is
-browsing GitHub through keeper's own GitHub app, and only once that app is registered and
-you connect it (see *Browse your repositories*).
+field and a sentence saying so.
 
 **What the account is not:**
 - **User management for other people.** keeper shows who you are, your roles and your
@@ -850,11 +848,7 @@ change here. The device then writes its drives, model providers and Matrix accou
 offer records (only its own place in each entry changes, as `drives.toml` did) and its drive
 roles as its own `roles:drive` records.
 
-Every drive in `drives.toml` becomes an offer record. Your other devices offer those drives
-from the records, and the forge listing marks a repository *On <device>* from them. A drive
-whose repository a domain says it replaced is no longer offered once that domain's files
-writes are `open` (120.2's rule). Other git drives stay offered until git sync for them
-ends (121.4).
+Git folder sync ended in 121.4 (D-46), so git drives are no longer offered.
 
 Settings › Account says where your settings live now and names each device whose recorded
 keeper version in `<login>/devices/*.toml` is below the first release that moves. A device
@@ -1020,14 +1014,9 @@ drive or provider, the next sync applies it. A `voice.target` of the older forms
 travel. A recording folder (`recording.destination_dir`)
 works the same way: it applies only when that folder exists on this device.
 
-### Drives, model providers and Matrix accounts are offered
+### Model providers and Matrix accounts are offered
 
-Three more files list what you use, and on which devices:
-- **`drives.toml`:** each drive's name, remote URL and branch; its roles (notes,
-  recordings, sessions, tasks, voices) and their subfolders; the policy a synced folder may carry
-  (excludes, the LFS threshold, virtual-file patterns and size floor, the release time,
-  tags, the commit subject); and whether it uses your account, its own token, or none.
-  The local folder, the direction and the other per-device choices stay on each device.
+Two more files list what you use, and on which devices:
 - **`bots.toml`:** each model provider's kind, name, base URL and read timeout, and whether
   it uses your account or its own key. The file keeps its name for devices on older builds
   (DW-E108-6), and a list of bots one of them wrote under a provider is kept as it is and
@@ -1037,19 +1026,12 @@ Three more files list what you use, and on which devices:
 
 Each entry names the devices that use it. Adding one on a device adds that device, and
 removing it removes that device. An entry no device uses leaves the file. Two devices have
-the same drive when its remote, branch and name match, the same provider when its kind and
-base URL match, and the same Matrix account when its user id matches. A drive record
-written before names counted still matches when exactly one drive here has its remote and
-branch.
+the same provider when its kind and base URL match, and the same Matrix account when its
+user id matches.
 
-**Nothing is added by itself.** A drive needs a folder on this device, a provider needs a
-key unless it uses the account, and a Matrix account needs you to sign in. keeper
-therefore *offers* what your other devices use and this one does not, under **From your
-account**:
-- **Settings › Sync** lists each drive with its host, its roles and the devices that
-  have it. *Add…* opens the add-folder form filled in, and you choose the folder (on iOS
-  keeper assigns it, as usual). When the drive uses your account and the account is
-  signed in, the account is already chosen.
+**Nothing is added by itself.** A provider needs a key unless it uses the account, and a
+Matrix account needs you to sign in. keeper therefore *offers* what your other devices use
+and this one does not, under **From your account**:
 - **Settings › Notes › Model providers** lists each provider with its kind and host. When it
   uses your account and the account is usable, *Add* adds it in one step. Otherwise *Add…*
   opens the provider form filled in and asks for its key.
@@ -1062,7 +1044,7 @@ account**:
 Each block appears only when it has something to offer. An offer stays until you add it
 here, or until no other device uses it (DW-304). Settings › Account sums it up in one
 line, for example: "Your settings sync with this account. Last synced 14:02. On your
-other devices: 2 drives, 1 model provider, 1 Matrix account."
+other devices: 1 model provider, 1 Matrix account."
 
 ### This device's own file
 
@@ -1194,8 +1176,6 @@ day, even if you never open it.
 - It does not run while keeper is quit or the Mac is asleep. keeper syncs at its next
   launch instead. On iPhone and iPad, where an app in the background is suspended, keeper
   syncs when you open it (DW-314).
-- keeper-syncd, the Linux background service, does not use the account, and does not pull
-  the config repository.
 
 While the daily log upload is on (see *This device's log*), every sync, the background one
 included, looks for `<login>/logs/<device>.log` in the repository. When it is not there
@@ -1298,187 +1278,6 @@ that names several services can be replayed at any of them, so keep the list sho
   notes*), your rooms and history are all there.
 - A restored device starts this sign-in once by itself (see *A device that comes back*).
 - The Matrix session stays in this device's keychain and never travels.
-
-## Browse your repositories
-
-*Browse repositories…* lists the repositories you can reach on your account's forge and on
-GitHub, shows which of them you already sync, and adds the ones you pick as drives. It
-sits beside *Add a folder* in Settings › Sync, and in the Sync pane while it is empty. It
-appears only when keeper has somewhere to look:
-- **your account's forge**, when your settings repository lives on a forge in `oauth` mode
-  and the descriptor gives `config.api_base`;
-- **GitHub**, when the descriptor names a GitHub broker (see *GitHub through your
-  organization's broker*) or a GitHub OAuth App (see *Repository sources in the
-  descriptor*), or once keeper's own GitHub app is registered. keeper's own app needs no
-  account, but it is not registered yet, so today GitHub needs a descriptor that names one
-  (DW-323).
-
-With none of these, nothing new appears and nothing is contacted.
-
-A switcher at the top of the sheet picks the source, and keeper remembers the last one
-you used. A source keeper cannot use right now says why, in one sentence, with the one
-thing that helps: *Connect GitHub*, *Sign in*, or *Try again*.
-
-### Your account's forge
-
-keeper lists the forge with the sign-in it already holds for your settings repository, and
-asks for no new consent. It reads who you are from the forge's userinfo, then searches the
-repositories you can reach:
-- your own;
-- those of organizations whose teams you are on;
-- those you collaborate on.
-
-According to Forgejo's code, a public repository of another person on which you can only
-read is left out.
-
-Forgejo does not say whether an owner is a person or an organization. Your own
-repositories come first, as *You*, and every other owner is a group of its own (DW-328).
-
-keeper searches rather than asking for *your repositories*, because that list needs
-`read:user`, which a grant of `openid profile write:repository` lacks. Widening the grant
-would make everyone revoke keeper on the forge first (see *Operator notes*).
-
-### GitHub
-
-What the GitHub list holds depends on where keeper's GitHub tokens come from:
-- **Through your organization's broker** (see *GitHub through your organization's
-  broker*): the owners the broker lets you reach, each listed with a short-lived token for
-  that owner. An owner the broker cannot serve says why, and the others still list.
-- **Through your own connection** (*Connect GitHub*): your repositories, those you
-  collaborate on, and those of every organization you belong to.
-
-When the descriptor names a broker, keeper uses it. Your own connection is offered only
-when the broker has no grants for you and a GitHub OAuth App is configured. Having no
-grants is not an outage. The sheet says "Your account has no GitHub access on
-`<broker host>`. Ask its administrator to add you.", shows no older list, and offers
-*Connect GitHub* when it can.
-
-**Connecting GitHub yourself.**
-- *Connect GitHub* shows a code. *Open github.com* copies it and opens GitHub's device
-  page, where you paste it and approve keeper. keeper opens that page only when it is an
-  https page on the source's own host or a subdomain of it. Any other page gets
-  "`<host>` gave keeper an approval page elsewhere, so keeper does not open it." keeper
-  waits while you approve, and *Cancel* stops waiting, even when GitHub's answer is
-  already on its way: a cancelled connection is never stored. If the page cannot be
-  opened or the code copied, the sheet says so, and the code stays selectable.
-- keeper asks GitHub for `repo` and `read:org`. GitHub has no read-only scope for private
-  repositories, and `read:org` lets keeper see your organizations.
-- The connection is kept in this device's keychain (`forge/<source id>/<client id>/session`)
-  and never leaves the device. Each source and OAuth App has its own item, so a
-  descriptor's own GitHub app never shares, or replaces, a connection made through
-  keeper's. When GitHub made the connection an expiring one, keeper refreshes it a minute
-  early. Reading a connection never deletes it; only *Disconnect* does.
-- **Disconnect** deletes it from the keychain, together with any item an earlier build
-  kept at `forge/<source id>/session`. GitHub offers no way for an app without a secret to
-  revoke a token, so if you want keeper gone on GitHub too, remove it under GitHub ›
-  Settings › Applications; the sheet links keeper's own page there (DW-327).
-
-**Organizations that hide repositories.**
-- **An organization that has not approved keeper** shows only its public repositories.
-  GitHub turns this restriction on by default for new organizations, and hides the rest
-  without an error. When GitHub does name it, keeper says "Some organizations haven't
-  approved keeper, so their private repositories are hidden." It links the page where you
-  ask the organization's owners to approve keeper. Only they can (DW-326).
-- **An organization that uses single sign-on** hides its repositories until you authorize
-  keeper for it. keeper says "Repositories of organizations that use single sign-on are
-  hidden until you authorize keeper for them.", with GitHub's link when GitHub gives one.
-
-### The list
-
-- **Grouped by owner:** *You* first, then organizations and other people, A to Z. Each row
-  shows a lock for a private repository, the chips *Fork*, *Archived*, *Template* and
-  *Mirror*, the description, when it last changed and its size.
-- **What you already sync:**
-  - a repository that a drive on this device syncs reads *Syncing here as `<drive>`* and
-    cannot be selected;
-  - one your other devices sync reads *On `<devices>`*, from `drives.toml`.
-
-  URLs are compared normalized, as for references, so `https://GitHub.com/a/b.git` and
-  `https://github.com/a/b` are one repository.
-- **What keeper can only download.** A repository you can only read, an archived one and
-  a mirror say so on their row: "You can only read this repository, so keeper only
-  downloads it.", "This repository is archived, so keeper only downloads it." or "This
-  repository is a mirror, so keeper only downloads it." keeper adds such a repository as a
-  download-only drive, so it never piles up changes that GitHub or the forge would refuse.
-  Through a broker, a repository counts as writable only when one of your grants gives
-  write access to its contents.
-- **Finding one:** search by name, owner or description; filter by owner; show forks and
-  archived repositories with their switches (both off at first); sort by last update or by
-  name.
-- **At most 1,000 per source.** Past that, keeper says "Only the first 1,000 are listed;
-  search looks only through those." (DW-329). A repository beyond them can still be
-  added by its URL in *Add a folder*.
-- **Fetched when you look, kept in memory.** keeper fetches a source's list the first
-  time you open it and when you choose *Refresh*. It keeps the list only while keeper
-  runs, only for the person who is signed in, and writes nothing about it to disk. Signing
-  in, signing out, forgetting the account and setting one up all forget it. Nothing is
-  fetched in the background. Offline, the sheet shows the failing request's own sentence,
-  which names the host that failed (for example "Can't reach `<host>`."), followed by
-  "Showing the list from `<HH:MM>`." when a list was already fetched.
-- **Trying again means trying again.** *Try again*, and *Sign in* once you have signed in,
-  fetch the list afresh, so a source that failed once recovers without a restart.
-
-### Adding repositories as drives
-
-- **One.** *Add…* on a row opens *Add a folder* filled in: the repository's name as the
-  drive's name, its folder (`<new drives folder>/<name>`, see below), its clone URL, its
-  default branch, *Download only* where keeper can only download it, and the sign-in its
-  source gives. You can change any of them. This is also the way to add a second drive of
-  one repository in another folder.
-- **Which sign-ins the form offers.** keeper asks Rust for the sign-ins a drive at the
-  form's remote may use (`sync_credential_choices`), each with a label and one sentence
-  saying what it means, and offers only those:
-  - *Use my `<account>` account* only for a repository on one of the account's own hosts
-    (its sign-in, config repository and forge). For a GitHub repository it is never
-    offered, and keeper refuses both to save it and to hand the account's token over:
-    GitHub would be given your account's sign-in, and refuse it anyway.
-  - *GitHub access through `<account>`* for a GitHub repository when the account names a
-    broker: the broker gives keeper a one-hour token for that one repository, as you.
-  - *Sign in with GitHub* for a GitHub repository through your own GitHub connection.
-  - Change the remote to another host and the choices follow it; a choice the new remote
-    cannot use goes back to the drive's own token.
-- **Several.** Tick them (⌘A anywhere in the sheet, outside a text field, ticks every
-  visible one not yet added) and choose *Add `<n>` drives…*. The count and the batch are
-  the ticked repositories that are still listed and not yet added.
-  - **Where they go.** On a desktop, new drives go in `~/keeper/git` unless you choose
-    another folder under Settings › Sync › *New drives go in* (`sync.drive_folder`,
-    machine-local; *Use default* goes back). The batch starts from that folder and you can
-    change it for one batch. Each repository goes into `<folder>/<name>`, and you can rename
-    each one. On iPhone and iPad keeper places the folders itself, as for any drive.
-  - **Which folders keeper uses.** A folder must be a full path ("Choose a full folder
-    path."; `~/` means your home folder). It must be absent (keeper creates it), empty
-    (a Finder `.DS_Store` or folder icon does not count), or already a clone of that
-    repository. A folder that holds other files, or a name used twice, blocks only its own
-    row.
-  - **Never on, in or around another drive.** A folder that is already a drive's folder,
-    lies inside one, or contains one is refused. keeper compares the real paths, and on a
-    Mac ignores the difference between upper and lower case, as the disk does.
-  - **What keeper refuses.** A repository that already syncs on this device is refused,
-    with "Already syncing here as `<name>`." Add a second drive of it through *Add…*.
-  - **The result.** The others are added and start syncing, and each row says how it went.
-    If a row fails, keeper removes the empty folders it made for it. Renaming a row clears
-    its old result. One batch runs at a time.
-
-**Which sign-in a drive added this way uses:**
-- **A repository on your account's forge** uses your account, so it gets the forge's own
-  token (see *One sign-in: drives, model providers and Matrix*).
-- **A GitHub repository** uses its source, recorded as `forge:<source id>`, for example
-  `forge:github`.
-  - Through a broker, the drive gets a one-hour token for its one repository: with write
-    access to its contents when one of your grants allows it, and read access otherwise,
-    in which case the drive only downloads.
-  - Through your own connection, it gets that connection's token.
-- **Only on the source's host.** keeper gives a source's token only to a drive whose
-  remote is on that source's host (for GitHub, `https://github.com/…`). Any other drive
-  asks you to sign in, and nothing is sent. Choosing a source for a drive on another host
-  is refused: "This drive's repository isn't on `<host>`."
-- **The token's spelling.** It is sent the way keeper sends any drive token: as the Basic
-  user name with an empty password. GitHub accepts that for a connection's token, on git
-  and LFS alike (tested). With a broker's installation token it has not been tried yet
-  (DW-325).
-- **It travels.** Which sign-in each drive uses travels in `settings.<device>.toml`, so a
-  restored device keeps it, once it can get that source's token itself (see *What travels
-  from this device, and what never does*).
 
 ## GitHub through your organization's broker
 

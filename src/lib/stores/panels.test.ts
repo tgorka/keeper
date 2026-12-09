@@ -24,8 +24,8 @@ const B: PanelTargetVm = { kind: "file", profileId: "p1", relativePath: "b.pdf" 
 const C: PanelTargetVm = { kind: "file", profileId: "p1", relativePath: "c.csv" };
 const NOTE_ONE: PanelTargetVm = { kind: "note", vaultId: "v1", noteId: "n1" };
 const NOTE_TWO: PanelTargetVm = { kind: "note", vaultId: "v1", noteId: "n2" };
-const TASK_ONE: PanelTargetVm = { kind: "run", taskId: "nightly", runId: 42 };
-const TASK_TWO: PanelTargetVm = { kind: "run", taskId: "nightly", runId: 43 };
+const RECORDING_ONE: PanelTargetVm = { kind: "recording", sessionId: "rec-1" };
+const RECORDING_TWO: PanelTargetVm = { kind: "recording", sessionId: "rec-2" };
 
 function store() {
   return panelsStore.getState();
@@ -222,30 +222,30 @@ describe("the panel list", () => {
     expect(store().panels.filter((panel) => panel.target?.kind === "note")).toHaveLength(2);
   });
 
-  it("previews and pins a specific run without losing the previous run", () => {
-    store().openPanel(TASK_ONE);
-    expect(shown()).toEqual([TASK_ONE]);
+  it("previews and pins a recording without losing the previous one", () => {
+    store().openPanel(RECORDING_ONE);
+    expect(shown()).toEqual([RECORDING_ONE]);
 
-    store().setActiveTarget(TASK_TWO);
-    expect(shown()).toEqual([TASK_TWO]);
+    store().setActiveTarget(RECORDING_TWO);
+    expect(shown()).toEqual([RECORDING_TWO]);
 
-    store().openPanel(TASK_TWO);
+    store().openPanel(RECORDING_TWO);
 
-    expect(shown()).toEqual([TASK_ONE, TASK_TWO]);
-    expect(activePanel(store()).target).toEqual(TASK_TWO);
+    expect(shown()).toEqual([RECORDING_ONE, RECORDING_TWO]);
+    expect(activePanel(store()).target).toEqual(RECORDING_TWO);
   });
 
-  it("focuses the panel already holding a run rather than opening a second", () => {
-    store().setActiveTarget(TASK_ONE);
-    store().openPanel(TASK_TWO);
+  it("focuses the panel already holding a recording rather than opening a second", () => {
+    store().setActiveTarget(RECORDING_ONE);
+    store().openPanel(RECORDING_TWO);
     const [first] = store().panels;
     if (first === undefined) {
       throw new Error("expected two panels");
     }
 
-    store().openPanel(TASK_ONE);
+    store().openPanel(RECORDING_ONE);
 
-    expect(shown()).toEqual([TASK_ONE, TASK_TWO]);
+    expect(shown()).toEqual([RECORDING_ONE, RECORDING_TWO]);
     expect(store().activeId).toBe(first.id);
   });
 });
@@ -801,25 +801,19 @@ describe("what a restored target is allowed to be", () => {
     expect(isRestorableTarget({ kind: "recording", sessionId: "" })).toBe(false);
   });
 
-  it("drops retired task targets and malformed run identities from cookies", () => {
-    expect(isRestorableTarget({ kind: "run", taskId: "", runId: 42 })).toBe(false);
-    expect(isRestorableTarget(TASK_ONE)).toBe(true);
+  it("drops retired task and run targets from cookies", () => {
+    const retiredRun = { kind: "run", taskId: "nightly", runId: 42 };
+    expect(isRestorableTarget(retiredRun as unknown as PanelTargetVm)).toBe(false);
 
     const cookie = `${PANELS_COOKIE}=${encodeURIComponent(
       JSON.stringify({
         v: 1,
         a: 0,
-        t: [
-          { kind: "task", taskId: "nightly" },
-          { kind: "run", taskId: "nightly", runId: -1 },
-          { kind: "run", taskId: "nightly", runId: "42" },
-          { kind: "run", taskId: "", runId: 42 },
-          TASK_ONE,
-        ],
+        t: [{ kind: "task", taskId: "nightly" }, retiredRun, RECORDING_ONE],
       }),
     )}`;
 
-    expect(readPanelTargets(cookie).targets).toEqual([TASK_ONE]);
+    expect(readPanelTargets(cookie).targets).toEqual([RECORDING_ONE]);
   });
 
   it("drops a refused target on the way back in", () => {
@@ -856,12 +850,11 @@ describe("target identity", () => {
         { kind: "file", profileId: "x", relativePath: "y" },
       ),
     ).toBe(false);
-    // The sharper half of the same claim: a recording target and a task target
-    // carry ONE string each, so a comparison that reached past the tag would
-    // make them indistinguishable whenever a session and a task were named
-    // alike — and focus a recording when the Tasks pane asked for a task.
     expect(
-      sameTarget({ kind: "recording", sessionId: "x" }, { kind: "run", taskId: "x", runId: 42 }),
+      sameTarget(
+        { kind: "recording", sessionId: "x" },
+        { kind: "note", vaultId: "x", noteId: "x" },
+      ),
     ).toBe(false);
   });
 });

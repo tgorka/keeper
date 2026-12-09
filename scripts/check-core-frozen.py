@@ -12,10 +12,11 @@ CORE = Path(__file__).resolve().parents[1] / "src-tauri/crates/keeper-core/src"
 FROZEN = set("""
 account agents agents_cleanup archive asset_url auth backup badge bots bridge
 bridges capture chat config container demo device_name disclosure document drafts
-egress error failure file_asset file_properties forges graph hq inbox media notes
+egress error failure file_asset file_properties forges git_retirement graph hq inbox
+media notes
 notify oauth old_agent_rooms org_account palette panels platform providers
 recording registry release_check secret_file send sessions sign_in_link
-sign_in_sheet signals size tasks telemetry text_file timeline toml_order
+sign_in_sheet signals size telemetry text_file timeline toml_order
 transcription update vault_link verification vm voice voice_reach
 """.split())
 
@@ -27,4 +28,4 @@ on_disk = {p.name if p.is_dir() else p.stem for p in CORE.iterdir()
 new = sorted((declared | on_disk) - FROZEN)
 if new:
     raise SystemExit("keeper-core frozen: new top-level module(s): " + ", ".join(new))
-print("keeper-core frozen module ceiling passed (61 allowed names)")
+print(f"keeper-core frozen module ceiling passed ({len(FROZEN)} allowed names)")
