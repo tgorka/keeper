@@ -145,6 +145,21 @@ impl Files {
             .collect()
     }
 
+    /// Every entry of folder `parent_id`, whatever its lifecycle, its own row
+    /// excluded, ordered by fold, then id.
+    pub(crate) fn rows_under(&self, parent_id: &str) -> Result<Vec<Entry>, FilesError> {
+        self.source
+            .replica
+            .query(
+                "SELECT * FROM files_entries WHERE parent_id = ? AND id <> parent_id \
+                 ORDER BY name_fold, id",
+                &[json!(parent_id)],
+            )?
+            .iter()
+            .map(entry_of)
+            .collect()
+    }
+
     /// The live child of `parent_id` whose stored fold is `fold`.
     pub(crate) fn child_by_fold(
         &self,

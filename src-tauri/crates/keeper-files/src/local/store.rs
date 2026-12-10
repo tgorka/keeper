@@ -470,6 +470,60 @@ impl LocalStore {
         format!("pin_floor:{}:{}:{drive}", self.server, self.domain)
     }
 
+    /// The destination folder id recorded for an in-flight cross-drive split
+    /// move of `source_id`, if any.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilesError::Storage`] on SQLite failure.
+    pub fn split_target(&self, source_id: &str) -> Result<Option<String>, FilesError> {
+        let conn = self.conn();
+        let value: Option<String> = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = ?1",
+                params![self.split_target_key(source_id)],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(db_err)?;
+        Ok(value)
+    }
+
+    /// Record `target_id` as the destination folder id for a cross-drive split
+    /// move of `source_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilesError::Storage`] on SQLite failure.
+    pub fn set_split_target(&self, source_id: &str, target_id: &str) -> Result<(), FilesError> {
+        let conn = self.conn();
+        conn.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+            params![self.split_target_key(source_id), target_id],
+        )
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    /// Remove any recorded destination folder id for `source_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilesError::Storage`] on SQLite failure.
+    pub fn clear_split_target(&self, source_id: &str) -> Result<(), FilesError> {
+        let conn = self.conn();
+        conn.execute(
+            "DELETE FROM meta WHERE key = ?1",
+            params![self.split_target_key(source_id)],
+        )
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    fn split_target_key(&self, source_id: &str) -> String {
+        format!("split_move:{}:{}:{source_id}", self.server, self.domain)
+    }
+
     /// The change time (ns) a folder write-back cannot list (`dev`, `ino`)
     /// had on a pass when nothing this device had on its disk was missing
     /// (119.2), if any.

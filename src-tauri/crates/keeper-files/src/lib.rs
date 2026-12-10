@@ -41,6 +41,7 @@
 //! An implementation (DF/AD-2/3): it depends on the files contract, the
 //! ports and the two leaves (`keeper-paths`, `keeper-folder`) only.
 
+mod across;
 pub mod cache;
 mod command;
 pub mod facts;

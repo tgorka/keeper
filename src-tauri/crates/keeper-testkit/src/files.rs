@@ -864,6 +864,34 @@ impl FilesServer {
             .expect("move_entry refused");
     }
 
+    /// Deletes `id` at its current revision as `actor` (Editor role).
+    pub fn delete_entry(&self, actor: &str, id: &str) {
+        let expected_revision = self
+            .entry(id)
+            .expect("delete_entry: entry not found")
+            .revision;
+        let request_id = self.next_id();
+        let params = json!({
+            "version": 1,
+            "request_id": request_id,
+            "context_id": null,
+            "payload": {
+                "operation": {
+                    "op": "delete",
+                    "id": id,
+                    "expected_revision": expected_revision,
+                }
+            }
+        });
+        let caller = Caller::Person {
+            actor_id: actor.to_owned(),
+            role: Role::Editor,
+            domain_person: false,
+        };
+        self.apply(&caller, "seed", "files.delete", params)
+            .expect("delete_entry refused");
+    }
+
     /// Replaces file `id`'s bytes with `content_id` (`size` bytes) at its
     /// current revision as `actor` (Editor role), marking the object present.
     pub fn replace_file(&self, actor: &str, id: &str, content_id: &str, size: u64) {

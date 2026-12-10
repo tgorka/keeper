@@ -16,8 +16,9 @@ use keeper_files_api::reversal::Preview;
 use keeper_files_api::review::{
     DecideItem, DecideReceipt, ProposalsPage, ProposedDetail, UnreviewedPage, PAGE_MAX,
 };
-use keeper_files_api::rows::{Kind, Outcome, Proposal};
+use keeper_files_api::rows::{Entry, Kind, Outcome, Proposal};
 use keeper_files_api::wire::{Decision, ProposedChange, Reviewers, WireOp};
+use keeper_files_api::CHANGE_LIMIT;
 use keeper_ports::transfer::DownloadReference;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -161,29 +162,12 @@ impl Files {
                 }
             }
             Change::Move { target, to } => {
-                let entry = self.resolve(target)?;
-                let Target::Path { drive, path } = to else {
-                    return Err(FilesError::NameRefused(
-                        "move destination must be a path".to_owned(),
-                    ));
-                };
-                let segments = keeper_paths::plain_segments(path)
-                    .map_err(|refusal| FilesError::PathRefused(format!("{refusal:?}")))?;
-                let Some(leaf) = segments.last().and_then(|leaf| leaf.to_str()) else {
-                    return Err(FilesError::PathRefused(path.clone()));
-                };
-                keeper_files_api::names::admit_name(leaf)
-                    .map_err(|_| FilesError::NameRefused(leaf.to_owned()))?;
-                let parent_path = path.rsplit_once('/').map_or("", |(parent, _)| parent);
-                let parent = self.resolve_path(drive, parent_path)?;
-                if parent.kind != Kind::Dir {
-                    return Err(FilesError::NotAFolder(parent.id));
-                }
+                let (entry, parent, leaf) = self.resolve_move(target, to)?;
                 Ok(WireOp::Move {
                     id: entry.id,
                     expected_revision: entry.revision,
                     parent_id: parent.id,
-                    name: leaf.to_owned(),
+                    name: leaf,
                     provenance: None,
                 })
             }
@@ -205,22 +189,67 @@ impl Files {
         change: &Change,
         change_set_id: Option<&str>,
     ) -> Result<Committed, FilesError> {
-        let descriptor = match change {
+        let (descriptor, op) = match change {
             Change::Put { .. } => {
                 return Err(FilesError::Storage(
                     "put goes through Files::put".to_owned(),
                 ));
             }
-            Change::Move { .. } => "files.move",
-            Change::Delete { .. } => "files.delete",
+            Change::Move { target, to } => {
+                let (entry, parent, leaf) = self.resolve_move(target, to)?;
+                if entry.kind == Kind::Dir
+                    && !entry.is_root()
+                    && entry.drive_key != parent.drive_key
+                    && (self.cross_charge(&entry)? > CHANGE_LIMIT
+                        || self.local_store().split_target(&entry.id)?.is_some())
+                {
+                    return self.move_across(&entry, &parent, &leaf, change_set_id);
+                }
+                (
+                    "files.move",
+                    WireOp::Move {
+                        id: entry.id,
+                        expected_revision: entry.revision,
+                        parent_id: parent.id,
+                        name: leaf,
+                        provenance: None,
+                    },
+                )
+            }
+            Change::Delete { .. } => ("files.delete", self.operation(change)?),
         };
-        let op = self.operation(change)?;
         let mut payload = json!({ "operation": op });
         if let (Some(change_set_id), Some(map)) = (change_set_id, payload.as_object_mut()) {
             map.insert("change_set_id".to_owned(), json!(change_set_id));
         }
         let request_id = ulid::Ulid::new().to_string();
         self.expect_committed(descriptor, request_id, payload)
+    }
+
+    fn resolve_move(
+        &self,
+        target: &Target,
+        to: &Target,
+    ) -> Result<(Entry, Entry, String), FilesError> {
+        let entry = self.resolve(target)?;
+        let Target::Path { drive, path } = to else {
+            return Err(FilesError::NameRefused(
+                "move destination must be a path".to_owned(),
+            ));
+        };
+        let segments = keeper_paths::plain_segments(path)
+            .map_err(|refusal| FilesError::PathRefused(format!("{refusal:?}")))?;
+        let Some(leaf) = segments.last().and_then(|leaf| leaf.to_str()) else {
+            return Err(FilesError::PathRefused(path.clone()));
+        };
+        keeper_files_api::names::admit_name(leaf)
+            .map_err(|_| FilesError::NameRefused(leaf.to_owned()))?;
+        let parent_path = path.rsplit_once('/').map_or("", |(parent, _)| parent);
+        let parent = self.resolve_path(drive, parent_path)?;
+        if parent.kind != Kind::Dir {
+            return Err(FilesError::NotAFolder(parent.id));
+        }
+        Ok((entry, parent, leaf.to_owned()))
     }
 
     /// Submit `change` as a new proposal through `files.propose`.
@@ -635,7 +664,7 @@ impl Files {
         }
     }
 
-    fn expect_committed(
+    pub(crate) fn expect_committed(
         &self,
         descriptor: &str,
         request_id: String,
