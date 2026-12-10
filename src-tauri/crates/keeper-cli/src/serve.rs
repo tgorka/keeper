@@ -7,6 +7,9 @@
 //! `--domain` (the reach list, each a `(server, domain)` pair on the token's
 //! server, CR-8) and `--writes refuse|apply`. A `serve` holds no `propose`
 //! mode: nothing here can decide a proposal (DR-5, CR-7).
+//! Before checking the reach list, `serve` keeps the person's domains from the
+//! server (refreshing them periodically while serving) and holds each listed
+//! domain's directory, as the app does.
 //!
 //! Exit codes: `0` stopped by a signal; `2` `--writes propose`; `3` the
 //! state is not keeper-cli's, is unsafe, is locked by another process,
@@ -132,6 +135,9 @@ fn wire_host(state: &Path, policy: WirePolicy, held: Vec<HeldDomain>) -> GraphWi
 }
 
 async fn serve(args: Args, writes: WriteMode, lock: Arc<DataLock>, printer: &Printer) -> u8 {
+    let token = std::env::var("KEEPER_GRAPH_TOKEN")
+        .ok()
+        .filter(|t| !t.is_empty());
     let (_, bindings) = match crate::graph::open_domains(
         &args.state,
         &args.url,
@@ -159,14 +165,37 @@ async fn serve(args: Args, writes: WriteMode, lock: Arc<DataLock>, printer: &Pri
         .collect();
     // The reach list, checked once here and again at every call (MA/OQ-3):
     // the replica's half, then the domain's kind (123.7, A-9, A-22 d).
+    let discovery_error = match token.as_deref() {
+        Some(tok) => {
+            let (state, url, tok) = (args.state.clone(), args.url.clone(), tok.to_owned());
+            match tokio::task::spawn_blocking(move || {
+                crate::reach::keep_discovered(&state, &url, &tok)
+            })
+            .await
+            {
+                Ok(Ok(())) => None,
+                Ok(Err(sentence)) => Some(sentence),
+                Err(error) => Some(error.to_string()),
+            }
+        }
+        None => None,
+    };
+    let listed_refs: Vec<DomainRef> = args
+        .domain
+        .iter()
+        .map(|n| DomainRef::new(&args.url, n))
+        .collect();
+    crate::reach::follow_directory(&held, &listed_refs, crate::reach::DIRECTORY_WAIT).await;
     let mut listed = Vec::with_capacity(args.domain.len());
-    for name in &args.domain {
-        let pair = DomainRef::new(&args.url, name);
+    for (name, pair) in args.domain.iter().zip(listed_refs) {
         let refusal = match held.iter().find(|h| h.domain == pair) {
             None => Some(format!("{name} cannot be served: it is not opened here")),
-            Some(h) => listable(&args.state, &h.source, &pair)
-                .err()
-                .map(|why| format!("{name} cannot be served: {why}")),
+            Some(h) => listable(&args.state, &h.source, &pair).err().map(|why| {
+                match (why == keeper_accounts::NotListable::KindUnknown.sentence(), discovery_error.as_deref()) {
+                    (true, Some(err)) => format!("{name} cannot be served: {why} (the server's list of domains could not be read: {err})"),
+                    _ => format!("{name} cannot be served: {why}"),
+                }
+            }),
         };
         if let Some(detail) = refusal {
             return refuse(printer, "not_listable", &detail);
@@ -182,7 +211,6 @@ async fn serve(args: Args, writes: WriteMode, lock: Arc<DataLock>, printer: &Pri
     // per domain; the files' transfer under the token the replicas link with.
     let sources: Vec<Source> = held.iter().map(|h| h.source.clone()).collect();
     let jobs = crate::jobs::bindings_over(&args.state, &args.url, &sources);
-    let token = std::env::var("KEEPER_GRAPH_TOKEN").ok();
     let files = crate::files::bindings_over(&args.state, &args.url, &sources, token.as_deref());
     let host = wire_host(&args.state, policy, held);
     let config = crate::graph::serve_config(&args.state);
@@ -209,7 +237,26 @@ async fn serve(args: Args, writes: WriteMode, lock: Arc<DataLock>, printer: &Pri
     printer.answer(&json!({"ok": true, "serving": socket}), |_| {
         format!("keeper-cli is serving {socket}; stop it with Ctrl-C")
     });
+    let rediscovery = token.map(|tok| {
+        let (state, url) = (args.state.clone(), args.url.clone());
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(crate::reach::REDISCOVERY);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            tick.tick().await;
+            loop {
+                tick.tick().await;
+                let (state, url, tok) = (state.clone(), url.clone(), tok.clone());
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = crate::reach::keep_discovered(&state, &url, &tok);
+                })
+                .await;
+            }
+        })
+    });
     stop.await;
+    if let Some(task) = rediscovery {
+        task.abort();
+    }
     server.stop().await;
     EXIT_OK
 }

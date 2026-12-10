@@ -56,6 +56,8 @@ mod modes;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod output;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+mod reach;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod serve;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod state;

@@ -208,14 +208,7 @@ pub fn save_domains(
     server: &ServerUrl,
     domains: &keeper_accounts::DomainsVm,
 ) -> std::io::Result<()> {
-    let path = domains_file(data_dir, server);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let bytes = serde_json::to_vec(domains).map_err(std::io::Error::other)?;
-    let staged = path.with_extension("json.new");
-    std::fs::write(&staged, bytes)?;
-    std::fs::rename(staged, path)
+    keeper_accounts::keep_view(data_dir, server, domains)
 }
 
 /// What the server last said about this device: whether it was removed,
