@@ -27,6 +27,8 @@
 //! The replica, the cache (`cache/`), the upload plans (`plans/`) and the
 //! queue (`files-queue.json`) live under `--state`; the bearer token is read
 //! from the environment variable `--token-env` names and never printed.
+//! When a successful discovery answer no longer lists a held domain, its files
+//! state is left locally and every verb refuses with `left`.
 //!
 //! Exit codes: `0` done · `1` failed, may succeed later (server, store,
 //! storage, offline, unanswered) · `2` the invocation is wrong or the server
@@ -42,13 +44,16 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use clap::{ArgMatches, FromArgMatches as _};
+use keeper_accounts_api::discovery::Discovery;
 use keeper_files::module::{failure_answer as files_failure, put_answer, FilesBinding, Opener};
 use keeper_files::{Files, FilesError, Layout, Target};
 use keeper_files_api::catalogue::MODULE;
 use keeper_files_api::local::{ReleaseMode, Trigger};
 use keeper_ports::transfer::ScopedFileTransfer;
-use keeper_ports::{Link, LinkState, ReplicaError, ReplicaSpec, Source, StoreSlot};
-use keeper_replica::transfer::{announced_store, HttpGrants, StoreTransfer, TransferConfig};
+use keeper_ports::{Link, LinkState, Replica as _, ReplicaError, ReplicaSpec, Source, StoreSlot};
+use keeper_replica::transfer::{
+    announced_store, discovery_body, HttpGrants, StoreTransfer, TransferConfig,
+};
 use keeper_replica::SyncularReplica;
 use keeper_runtime_api::{ErrorCode, OpError};
 use serde_json::{json, Map, Value};
@@ -309,6 +314,7 @@ pub(crate) fn exit_code(answer: &Value) -> u8 {
         | "not_found"
         | "not_a_folder"
         | "not_a_file"
+        | "left"
         | "left_out"
         | "sync.credential_refused" => EXIT_CONFIG,
         code if keeper_files_api::refusal::Code::ALL.iter().any(|known| {
@@ -385,6 +391,133 @@ pub(crate) fn token_from_file(path: &Path) -> Result<String, Value> {
         return Err(refused("empty".to_owned()));
     }
     Ok(token.to_owned())
+}
+
+enum Membership {
+    Listed,
+    NotListed,
+    Unknown,
+}
+
+fn membership(url: &str, database: &str, token: &str) -> Membership {
+    let Ok(body) = discovery_body(url.trim_end_matches('/'), token, REQUEST_TIMEOUT) else {
+        return Membership::Unknown;
+    };
+    let Ok(discovery) = serde_json::from_value::<Discovery>(body) else {
+        return Membership::Unknown;
+    };
+    if discovery
+        .databases
+        .iter()
+        .any(|entry| entry.name == database)
+    {
+        Membership::Listed
+    } else {
+        Membership::NotListed
+    }
+}
+
+fn replica_path(args: &Args) -> PathBuf {
+    args.state.join(format!("{}.sqlite", args.database))
+}
+
+fn left_answer() -> Value {
+    failure("left", keeper_files_api::local::LEFT_SENTENCE)
+}
+
+fn remove_replica_files(path: &Path) {
+    let mut wal = path.as_os_str().to_os_string();
+    wal.push("-wal");
+    let mut shm = path.as_os_str().to_os_string();
+    shm.push("-shm");
+    for candidate in [path, Path::new(&wal), Path::new(&shm)] {
+        if let Err(error) = std::fs::remove_file(candidate) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                tracing::warn!(
+                    path = %candidate.display(),
+                    %error,
+                    "failed to remove left domain replica file"
+                );
+            }
+        }
+    }
+}
+
+fn leave_domain(args: &Args) -> Result<(), Value> {
+    let server = args.url.trim_end_matches('/');
+    let layout = Layout::under(&args.state);
+    keeper_files::local::leave(&layout, server, &args.database)
+        .map_err(|e| failure("storage", &e.to_string()))?;
+    let path = replica_path(args);
+    if path.exists() {
+        match SyncularReplica::open(ReplicaSpec {
+            database: args.database.clone(),
+            path: path.clone(),
+            client_id: Some(args.client.clone()),
+            link: None,
+            units: Vec::new(),
+            watch_presence: None,
+        }) {
+            Ok(replica) => {
+                let outbox = replica.state().outbox;
+                replica.close();
+                replica.join();
+                if outbox == 0 {
+                    remove_replica_files(&path);
+                } else {
+                    tracing::info!(
+                        database = %args.database,
+                        outbox,
+                        "keeping left domain replica because it holds unsent writes"
+                    );
+                }
+            }
+            Err(error) => {
+                tracing::warn!(
+                    database = %args.database,
+                    %error,
+                    "keeping left domain replica because it could not be opened"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn admit(args: &Args, token: &str) -> Result<(), Value> {
+    let server = args.url.trim_end_matches('/');
+    let layout = Layout::under(&args.state);
+    let replica_file = replica_path(args);
+    match membership(server, &args.database, token) {
+        Membership::Listed => {
+            if keeper_files::local::has_left(&layout, server, &args.database) {
+                keeper_files::local::clear_left(&layout, server, &args.database)
+                    .map_err(|e| failure("storage", &e.to_string()))?;
+            }
+            Ok(())
+        }
+        Membership::NotListed => {
+            if layout.local_db.is_file() || replica_file.exists() {
+                leave_domain(args)?;
+                Err(left_answer())
+            } else {
+                Err(failure(
+                    "not_found",
+                    &format!(
+                        "the server does not open domain {} to this credential",
+                        args.database
+                    ),
+                ))
+            }
+        }
+        Membership::Unknown => {
+            if keeper_files::local::has_left(&layout, server, &args.database) {
+                Err(left_answer())
+            } else {
+                Ok(())
+            }
+        }
+    }
 }
 
 /// The replica, linked to the server: reads answer from its file whether
@@ -699,6 +832,9 @@ fn run(args: &Args, command: &Command) -> Value {
         Ok(token) => token,
         Err(answer) => return answer,
     };
+    if let Err(answer) = admit(args, &token) {
+        return answer;
+    }
     let source = match open(args, &token, &[]) {
         Ok(source) => source,
         Err(answer) => return answer,
@@ -977,6 +1113,9 @@ async fn generated(
         Ok(token) => token,
         Err(answer) => return answer,
     };
+    if let Err(answer) = admit(&args, &token) {
+        return answer;
+    }
     let source = match open(&args, &token, &[]) {
         Ok(source) => source,
         Err(answer) => return answer,

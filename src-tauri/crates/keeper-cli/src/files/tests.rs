@@ -2846,3 +2846,217 @@ fn renamed_recorded_split_target_is_not_reused() {
         "notes:Bulk must no longer be live"
     );
 }
+
+fn write_token_file(dir: &Path, token: &str) -> PathBuf {
+    let path = dir.join("token");
+    fs::write(&path, token).expect("write token file");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("0600");
+    }
+    path
+}
+
+#[test]
+fn a_domain_the_person_left_is_refused_locally_and_its_cache_goes() {
+    let store = StandIn::start(DOMAIN);
+    let server = FilesServer::new(DOMAIN);
+    let replica = FilesReplica::new(Arc::clone(&server), "a", "a.c", Role::Editor);
+    let state = TempDir::new().expect("state");
+    let server_url = store.server_url();
+    let trimmed_url = server_url.trim_end_matches('/');
+    let layout = Layout::under(state.path());
+    {
+        let _files = Files::new(trimmed_url, replica.source(DOMAIN), None, &layout)
+            .expect("seed files state");
+    }
+    fs::create_dir_all(&layout.cache_dir).expect("create cache dir");
+    fs::write(layout.cache_dir.join("x"), b"cached body").expect("write cached body");
+
+    let token_dir = TempDir::new().expect("token dir");
+    let token_path = write_token_file(token_dir.path(), store.token());
+
+    store.set_listed(false);
+    let args = Args {
+        state: state.path().to_path_buf(),
+        url: server_url.clone(),
+        database: DOMAIN.to_owned(),
+        actor: "a".to_owned(),
+        client: "a.c".to_owned(),
+        opening: Opening {
+            token_env: "KEEPER_TEST_UNUSED".to_owned(),
+            token_file: Some(token_path),
+            wait: Duration::from_millis(200),
+            threshold: None,
+            part_bytes: None,
+            cache_bytes: None,
+        },
+    };
+
+    let before = store.grant_requests().len();
+    let answer = super::run(
+        &args,
+        &Command::Releases {
+            after: "0".to_owned(),
+            limit: 100,
+        },
+    );
+    assert_eq!(answer["code"], json!("left"));
+    assert_eq!(exit_code(&answer), 2);
+    assert_eq!(
+        answer["error"],
+        json!(keeper_files_api::local::LEFT_SENTENCE)
+    );
+    assert!(!layout.cache_dir.exists());
+    assert!(keeper_files::local::has_left(&layout, trimmed_url, DOMAIN));
+    assert_eq!(store.grant_requests().len(), before);
+
+    let second = super::run(
+        &args,
+        &Command::Releases {
+            after: "0".to_owned(),
+            limit: 100,
+        },
+    );
+    assert_eq!(second["code"], json!("left"));
+    assert_eq!(exit_code(&second), 2);
+    assert_eq!(
+        second["error"],
+        json!(keeper_files_api::local::LEFT_SENTENCE)
+    );
+    assert_eq!(store.grant_requests().len(), before);
+
+    store.set_listed(true);
+    let rejoined = super::run(
+        &args,
+        &Command::Releases {
+            after: "0".to_owned(),
+            limit: 100,
+        },
+    );
+    assert_ne!(rejoined["code"], json!("left"));
+    assert!(!keeper_files::local::has_left(&layout, trimmed_url, DOMAIN));
+}
+
+/// A generated verb (`files ls`) takes the same gate as the hand-written ones:
+/// once the domain is left it answers `left` without calling its mount.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_generated_verb_on_a_left_domain_answers_left_without_the_server() {
+    let store = StandIn::start(DOMAIN);
+    let server = FilesServer::new(DOMAIN);
+    let replica = FilesReplica::new(Arc::clone(&server), "a", "a.c", Role::Editor);
+    let state = TempDir::new().expect("state");
+    let server_url = store.server_url();
+    let trimmed_url = server_url.trim_end_matches('/').to_owned();
+    let layout = Layout::under(state.path());
+    {
+        let _files = Files::new(&trimmed_url, replica.source(DOMAIN), None, &layout)
+            .expect("seed files state");
+    }
+    fs::create_dir_all(&layout.cache_dir).expect("create cache dir");
+    fs::write(layout.cache_dir.join("x"), b"cached body").expect("write cached body");
+    let token_dir = TempDir::new().expect("token dir");
+    let token_path = write_token_file(token_dir.path(), store.token());
+    store.set_listed(false);
+
+    let verbs: Vec<Verb> = crate::compose::linked()
+        .into_iter()
+        .map(Verb::linked)
+        .collect();
+    let matches = crate::root(&verbs)
+        .try_get_matches_from([
+            "keeper-cli",
+            "files",
+            "--state",
+            "/x",
+            "ls",
+            "--drive",
+            DRIVE,
+        ])
+        .expect("parse cli");
+    let (_, module) = matches.subcommand().expect("the files module");
+    let (word, vm) = module.subcommand().expect("a verb");
+    let verb = verbs
+        .iter()
+        .find(|v| v.module == MODULE && v.word == word)
+        .expect("ls is generated");
+    let local = Local {
+        state: state.path().to_path_buf(),
+        url: Some(server_url.clone()),
+        database: vec![DOMAIN.to_owned()],
+        actor: vec!["a".to_owned()],
+        client: vec!["a.c".to_owned()],
+        worker: None,
+        macos_evidence: false,
+        kept: false,
+    };
+    let opening = || Opening {
+        token_env: "KEEPER_TEST_UNUSED".to_owned(),
+        token_file: Some(token_path.clone()),
+        wait: Duration::from_millis(200),
+        threshold: None,
+        part_bytes: None,
+        cache_bytes: None,
+    };
+    for _ in 0..2 {
+        let parsed = grammar::input(verb, vm).expect("input");
+        let answer = generated(&local, opening(), verb, parsed, None).await;
+        assert_eq!(answer["code"], json!("left"), "{answer}");
+        assert_eq!(exit_code(&answer), 2);
+        assert!(
+            store.grant_requests().is_empty(),
+            "the domain's mount was called"
+        );
+    }
+    assert!(!layout.cache_dir.exists());
+    assert!(keeper_files::local::has_left(&layout, &trimmed_url, DOMAIN));
+}
+
+#[test]
+fn a_removed_device_keeps_its_copy() {
+    let store = StandIn::start(DOMAIN);
+    let server = FilesServer::new(DOMAIN);
+    let replica = FilesReplica::new(Arc::clone(&server), "a", "a.c", Role::Editor);
+    let state = TempDir::new().expect("state");
+    let server_url = store.server_url();
+    let trimmed_url = server_url.trim_end_matches('/');
+    let layout = Layout::under(state.path());
+    {
+        let _files = Files::new(trimmed_url, replica.source(DOMAIN), None, &layout)
+            .expect("seed files state");
+    }
+    fs::create_dir_all(&layout.cache_dir).expect("create cache dir");
+    let cached = layout.cache_dir.join("x");
+    fs::write(&cached, b"cached body").expect("write cached body");
+
+    let token_dir = TempDir::new().expect("token dir");
+    let token_path = write_token_file(token_dir.path(), "wrong-token");
+
+    let args = Args {
+        state: state.path().to_path_buf(),
+        url: server_url.clone(),
+        database: DOMAIN.to_owned(),
+        actor: "a".to_owned(),
+        client: "a.c".to_owned(),
+        opening: Opening {
+            token_env: "KEEPER_TEST_UNUSED".to_owned(),
+            token_file: Some(token_path),
+            wait: Duration::from_millis(200),
+            threshold: None,
+            part_bytes: None,
+            cache_bytes: None,
+        },
+    };
+
+    let answer = super::run(
+        &args,
+        &Command::Releases {
+            after: "0".to_owned(),
+            limit: 100,
+        },
+    );
+    assert_ne!(answer["code"], json!("left"));
+    assert!(!keeper_files::local::has_left(&layout, trimmed_url, DOMAIN));
+    assert!(cached.is_file());
+}
