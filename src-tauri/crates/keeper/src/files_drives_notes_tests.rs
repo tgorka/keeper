@@ -134,10 +134,21 @@ fn s1194_ac1_a_drive_vault_creates_from_a_template_and_trashes_across_replicas()
     assert!(grave.starts_with(va.keeper_dir().join("trash")));
 
     a.pass(&mut wb());
+    assert!(
+        !world.server.entries().iter().any(
+            |e| e.name == "retire.md" && e.lifecycle == keeper_files_api::rows::Lifecycle::Live
+        ),
+        "the trash reached the server as a delete"
+    );
     b.follow();
     assert!(
         !vb.root.join("retire.md").exists(),
         "trashed note left vault b after sync"
+    );
+    a.follow();
+    assert!(
+        !va.root.join("retire.md").exists(),
+        "the trash is not undone by following the server"
     );
     assert!(
         !vb.keeper_dir().join("trash").exists(),

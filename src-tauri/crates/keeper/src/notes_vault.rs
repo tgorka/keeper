@@ -2690,6 +2690,9 @@ fn write_atomic(path: &Path, bytes: &[u8], durability: Durability) -> std::io::R
 /// The note is moved as the entry it is, through its parent as it lands
 /// inside the vault, into the vault's own `.keeper/trash` (no link on the
 /// way), replacing nothing (keeper-core-adapter's `vault_fs`).
+///
+/// The grave is then rewritten onto a fresh inode so keeper-files write-back
+/// does not treat a file moved into an excluded folder as still present (119.4).
 pub fn trash_note(vault: &Vault, rel: &str) -> Result<PathBuf, NotesError> {
     contained(vault, rel)?;
     let grave =
@@ -2697,9 +2700,62 @@ pub fn trash_note(vault: &Vault, rel: &str) -> Result<PathBuf, NotesError> {
             .map_err(|error| {
                 NotesError::Name(format!("trash {rel}: {}", vault_fs_error(rel, error)))
             })?;
+    if let Err(error) = rekey_trashed_file(&grave) {
+        tracing::warn!(
+            path = %grave.display(),
+            %error,
+            "notes: could not give trashed note a fresh file identity; keeping moved grave"
+        );
+    }
     touch(&vault.id, vec![rel.to_owned()]);
     mark_dirty(&vault.id);
     Ok(grave)
+}
+
+/// Give a trashed note's grave a fresh inode by copying it over itself. Only
+/// a regular file is rewritten: a link is never followed.
+fn rekey_trashed_file(grave: &Path) -> std::io::Result<()> {
+    use std::io::Write as _;
+
+    let meta = std::fs::symlink_metadata(grave)?;
+    if !meta.file_type().is_file() {
+        return Ok(());
+    }
+    let bytes = std::fs::read(grave)?;
+    let meta = Some(meta);
+    let mut temp_name = grave
+        .file_name()
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "grave path has no file name",
+            )
+        })?
+        .to_os_string();
+    temp_name.push(format!(".tmp-{}", crate::sync_ipc::new_ulid()));
+    let temp = grave.with_file_name(temp_name);
+
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp)?;
+    let swapped = (|mut file: std::fs::File| -> std::io::Result<()> {
+        file.write_all(&bytes)?;
+        if let Some(meta) = meta {
+            if let Ok(modified) = meta.modified() {
+                let _ = file.set_modified(modified);
+            }
+            let _ = file.set_permissions(meta.permissions());
+        }
+        file.sync_all()
+    })(file)
+    .and_then(|()| std::fs::rename(&temp, grave));
+
+    if let Err(error) = swapped {
+        let _ = std::fs::remove_file(&temp);
+        return Err(error);
+    }
+    Ok(())
 }
 
 /// Rename a note inside the vault, keeping its bytes.

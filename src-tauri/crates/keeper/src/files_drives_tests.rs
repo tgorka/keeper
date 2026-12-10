@@ -174,9 +174,13 @@ pub(crate) fn device_using(world: &World, client: &str, pins: Option<DeviceUse>)
     let state = TempDir::new().expect("state");
     let now = Arc::new(AtomicI64::new(T0));
     let clock = Arc::clone(&now);
+    // The open probe the shell gives `keeper-files` on this platform
+    // (`files_readonly_ipc::open`): libproc on macOS, the default elsewhere.
     let probes = Probes {
         clock: Arc::new(move || clock.load(Ordering::SeqCst)),
         space: Arc::new(|_| Ok(u64::MAX)),
+        #[cfg(target_os = "macos")]
+        open: Arc::new(crate::macos_open_probe::probe_open_file_state),
         ..Probes::default()
     };
     let files = Files::new(
