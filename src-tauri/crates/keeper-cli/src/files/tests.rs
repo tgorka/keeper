@@ -2857,6 +2857,76 @@ fn write_token_file(dir: &Path, token: &str) -> PathBuf {
     }
     path
 }
+fn seed_replica(state: &Path, database: &str, client: &str) {
+    let replica = SyncularReplica::open(ReplicaSpec {
+        database: database.to_owned(),
+        path: state.join(format!("{database}.sqlite")),
+        client_id: Some(client.to_owned()),
+        link: None,
+        units: Vec::new(),
+        watch_presence: None,
+    })
+    .expect("seed replica");
+    replica.close();
+    replica.join();
+}
+
+fn seed_replica_with_outbox(state: &Path, database: &str, client: &str) {
+    use keeper_ports::RowOp;
+    let replica = SyncularReplica::open(ReplicaSpec {
+        database: database.to_owned(),
+        path: state.join(format!("{database}.sqlite")),
+        client_id: Some(client.to_owned()),
+        link: None,
+        units: Vec::new(),
+        watch_presence: None,
+    })
+    .expect("seed replica");
+    let Value::Object(values) = json!({
+        "id": "m-offline-1",
+        "session_id": "local.1",
+        "page_key": "local.1/2026-10",
+        "role": "person",
+        "body": "offline",
+        "created_at_ms": 1_792_000_000_000_i64,
+        "author_actor": "",
+        "author_client": "",
+    }) else {
+        unreachable!()
+    };
+    replica
+        .mutate(vec![RowOp::Upsert {
+            table: "messages".to_owned(),
+            values,
+            base_version: None,
+        }])
+        .expect("enqueue offline commit");
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while replica.state().outbox == 0 && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(replica.state().outbox > 0, "expected pending outbox commit");
+    replica.close();
+    replica.join();
+}
+
+fn test_args(state: &Path, server_url: &str, database: &str, token_path: PathBuf) -> Args {
+    Args {
+        state: state.to_path_buf(),
+        url: server_url.to_owned(),
+        database: database.to_owned(),
+        actor: "a".to_owned(),
+        client: "a.c".to_owned(),
+        opening: Opening {
+            token_env: "KEEPER_TEST_UNUSED".to_owned(),
+            token_file: Some(token_path),
+            wait: Duration::from_millis(200),
+            threshold: None,
+            part_bytes: None,
+            cache_bytes: None,
+        },
+    }
+}
 
 #[test]
 fn a_domain_the_person_left_is_refused_locally_and_its_cache_goes() {
@@ -2871,6 +2941,7 @@ fn a_domain_the_person_left_is_refused_locally_and_its_cache_goes() {
         let _files = Files::new(trimmed_url, replica.source(DOMAIN), None, &layout)
             .expect("seed files state");
     }
+    seed_replica(state.path(), DOMAIN, "a.c");
     fs::create_dir_all(&layout.cache_dir).expect("create cache dir");
     fs::write(layout.cache_dir.join("x"), b"cached body").expect("write cached body");
 
@@ -2954,6 +3025,7 @@ async fn a_generated_verb_on_a_left_domain_answers_left_without_the_server() {
         let _files = Files::new(&trimmed_url, replica.source(DOMAIN), None, &layout)
             .expect("seed files state");
     }
+    seed_replica(state.path(), DOMAIN, "a.c");
     fs::create_dir_all(&layout.cache_dir).expect("create cache dir");
     fs::write(layout.cache_dir.join("x"), b"cached body").expect("write cached body");
     let token_dir = TempDir::new().expect("token dir");
@@ -3026,6 +3098,7 @@ fn a_removed_device_keeps_its_copy() {
         let _files = Files::new(trimmed_url, replica.source(DOMAIN), None, &layout)
             .expect("seed files state");
     }
+    seed_replica(state.path(), DOMAIN, "a.c");
     fs::create_dir_all(&layout.cache_dir).expect("create cache dir");
     let cached = layout.cache_dir.join("x");
     fs::write(&cached, b"cached body").expect("write cached body");
@@ -3059,4 +3132,245 @@ fn a_removed_device_keeps_its_copy() {
     assert_ne!(answer["code"], json!("left"));
     assert!(!keeper_files::local::has_left(&layout, trimmed_url, DOMAIN));
     assert!(cached.is_file());
+}
+#[test]
+fn unknown_discovery_kind_is_still_listed_and_not_left() {
+    let store = StandIn::start(DOMAIN);
+    store.set_listed_kind("future_kind");
+    let state = TempDir::new().expect("state");
+    let server_url = store.server_url();
+    let trimmed_url = server_url.trim_end_matches('/');
+    let layout = Layout::under(state.path());
+    seed_replica(state.path(), DOMAIN, "a.c");
+    fs::create_dir_all(&layout.cache_dir).expect("create cache dir");
+    let cached = layout.cache_dir.join("keep");
+    fs::write(&cached, b"cached body").expect("write cached body");
+
+    let token_dir = TempDir::new().expect("token dir");
+    let token_path = write_token_file(token_dir.path(), store.token());
+    let args = test_args(state.path(), &server_url, DOMAIN, token_path);
+
+    let answer = super::run(
+        &args,
+        &Command::Releases {
+            after: "0".to_owned(),
+            limit: 100,
+        },
+    );
+    assert_ne!(answer["code"], json!("left"), "{answer}");
+    assert_ne!(answer["code"], json!("not_found"), "{answer}");
+    assert!(!keeper_files::local::has_left(&layout, trimmed_url, DOMAIN));
+    assert!(cached.is_file());
+    assert!(state.path().join(format!("{DOMAIN}.sqlite")).is_file());
+}
+
+#[test]
+fn typo_domain_in_shared_state_returns_not_found_and_keeps_other_domain() {
+    let store = StandIn::start(DOMAIN);
+    let state = TempDir::new().expect("state");
+    let server_url = store.server_url();
+    let trimmed_url = server_url.trim_end_matches('/');
+    let layout = Layout::under(state.path());
+    seed_replica(state.path(), DOMAIN, "a.c");
+    let local_store = keeper_files::local::LocalStore::open(&layout.local_db, trimmed_url, DOMAIN)
+        .expect("local store");
+    local_store.pin(DRIVE, "e1", 1).expect("pin");
+    drop(local_store);
+    fs::create_dir_all(&layout.cache_dir).expect("create cache dir");
+    let cached = layout.cache_dir.join("x");
+    fs::write(&cached, b"cached body").expect("write cached body");
+    fs::write(&layout.queue_file, b"[]").expect("write queue");
+
+    let token_dir = TempDir::new().expect("token dir");
+    let token_path = write_token_file(token_dir.path(), store.token());
+    let args = test_args(state.path(), &server_url, "typo", token_path);
+
+    let answer = super::run(
+        &args,
+        &Command::Releases {
+            after: "0".to_owned(),
+            limit: 100,
+        },
+    );
+    assert_eq!(answer["code"], json!("not_found"), "{answer}");
+    assert_eq!(exit_code(&answer), 2);
+    assert!(cached.is_file(), "other domain cache must remain");
+    assert!(
+        layout.queue_file.is_file(),
+        "other domain queue must remain"
+    );
+    assert!(state.path().join(format!("{DOMAIN}.sqlite")).is_file());
+    assert!(!state.path().join("typo.sqlite").exists());
+    assert!(!keeper_files::local::has_left(&layout, trimmed_url, "typo"));
+    assert!(!keeper_files::local::has_left(&layout, trimmed_url, DOMAIN));
+}
+
+#[test]
+fn leaving_one_of_two_domains_fences_it_and_keeps_shared_state() {
+    let store = StandIn::start(DOMAIN);
+    let state = TempDir::new().expect("state");
+    let server_url = store.server_url();
+    let trimmed_url = server_url.trim_end_matches('/');
+    let layout = Layout::under(state.path());
+    seed_replica(state.path(), DOMAIN, "a.c");
+    seed_replica(state.path(), "beta", "a.c");
+    let alpha_store = keeper_files::local::LocalStore::open(&layout.local_db, trimmed_url, DOMAIN)
+        .expect("alpha store");
+    alpha_store.pin(DRIVE, "e1", 1).expect("pin alpha");
+    drop(alpha_store);
+    let beta_store = keeper_files::local::LocalStore::open(&layout.local_db, trimmed_url, "beta")
+        .expect("beta store");
+    beta_store.pin(DRIVE, "e2", 1).expect("pin beta");
+    drop(beta_store);
+    fs::create_dir_all(&layout.cache_dir).expect("create cache dir");
+    let cached = layout.cache_dir.join("shared");
+    fs::write(&cached, b"shared cache").expect("write cached");
+    fs::write(&layout.queue_file, b"[]").expect("write queue");
+
+    let token_dir = TempDir::new().expect("token dir");
+    let token_path = write_token_file(token_dir.path(), store.token());
+    store.set_listed(false);
+    let args = test_args(state.path(), &server_url, DOMAIN, token_path);
+
+    let answer = super::run(
+        &args,
+        &Command::Releases {
+            after: "0".to_owned(),
+            limit: 100,
+        },
+    );
+    assert_eq!(answer["code"], json!("left"), "{answer}");
+    assert!(keeper_files::local::has_left(&layout, trimmed_url, DOMAIN));
+    assert!(!keeper_files::local::has_left(&layout, trimmed_url, "beta"));
+    assert!(cached.is_file(), "shared cache must stay for beta");
+    assert!(
+        layout.queue_file.is_file(),
+        "shared queue must stay for beta"
+    );
+    assert!(state.path().join("beta.sqlite").is_file());
+    assert!(!state.path().join(format!("{DOMAIN}.sqlite")).exists());
+    let beta_check = keeper_files::local::LocalStore::open(&layout.local_db, trimmed_url, "beta")
+        .expect("beta store");
+    assert_eq!(beta_check.pins(DRIVE).expect("beta pins").len(), 1);
+}
+
+#[test]
+fn leaving_with_empty_outbox_removes_replica_and_sidecars() {
+    let store = StandIn::start(DOMAIN);
+    let state = TempDir::new().expect("state");
+    let server_url = store.server_url();
+    let trimmed_url = server_url.trim_end_matches('/');
+    let layout = Layout::under(state.path());
+    seed_replica(state.path(), DOMAIN, "a.c");
+    let replica_file = state.path().join(format!("{DOMAIN}.sqlite"));
+    let wal_file = state.path().join(format!("{DOMAIN}.sqlite-wal"));
+    let shm_file = state.path().join(format!("{DOMAIN}.sqlite-shm"));
+    assert!(replica_file.is_file());
+
+    let token_dir = TempDir::new().expect("token dir");
+    let token_path = write_token_file(token_dir.path(), store.token());
+    store.set_listed(false);
+    let args = test_args(state.path(), &server_url, DOMAIN, token_path);
+
+    let answer = super::run(
+        &args,
+        &Command::Releases {
+            after: "0".to_owned(),
+            limit: 100,
+        },
+    );
+    assert_eq!(answer["code"], json!("left"), "{answer}");
+    assert!(keeper_files::local::has_left(&layout, trimmed_url, DOMAIN));
+    assert!(!replica_file.exists(), "replica must be removed");
+    assert!(!wal_file.exists(), "wal sidecar must be removed");
+    assert!(!shm_file.exists(), "shm sidecar must be removed");
+}
+
+#[test]
+fn leaving_with_pending_outbox_keeps_replica_copy() {
+    let store = StandIn::start(DOMAIN);
+    let state = TempDir::new().expect("state");
+    let server_url = store.server_url();
+    let trimmed_url = server_url.trim_end_matches('/');
+    let layout = Layout::under(state.path());
+    seed_replica_with_outbox(state.path(), DOMAIN, "a.c");
+    let replica_file = state.path().join(format!("{DOMAIN}.sqlite"));
+    assert!(replica_file.is_file());
+
+    let token_dir = TempDir::new().expect("token dir");
+    let token_path = write_token_file(token_dir.path(), store.token());
+    store.set_listed(false);
+    let args = test_args(state.path(), &server_url, DOMAIN, token_path);
+
+    let answer = super::run(
+        &args,
+        &Command::Releases {
+            after: "0".to_owned(),
+            limit: 100,
+        },
+    );
+    assert_eq!(answer["code"], json!("left"), "{answer}");
+    assert!(keeper_files::local::has_left(&layout, trimmed_url, DOMAIN));
+    assert!(
+        replica_file.is_file(),
+        "replica with pending outbox commits must be kept"
+    );
+}
+
+#[test]
+fn left_domain_with_discovery_401_answers_left_locally_without_mount_call() {
+    let store = StandIn::start(DOMAIN);
+    let state = TempDir::new().expect("state");
+    let server_url = store.server_url();
+    let trimmed_url = server_url.trim_end_matches('/');
+    let layout = Layout::under(state.path());
+    keeper_files::local::fence_left(&layout, trimmed_url, DOMAIN).expect("mark left");
+    assert!(keeper_files::local::has_left(&layout, trimmed_url, DOMAIN));
+
+    let token_dir = TempDir::new().expect("token dir");
+    let token_path = write_token_file(token_dir.path(), "wrong-token");
+    let args = test_args(state.path(), &server_url, DOMAIN, token_path);
+
+    let before = store.grant_requests().len();
+    let answer = super::run(
+        &args,
+        &Command::Releases {
+            after: "0".to_owned(),
+            limit: 100,
+        },
+    );
+    assert_eq!(answer["code"], json!("left"), "{answer}");
+    assert_eq!(exit_code(&answer), 2);
+    assert_eq!(
+        answer["error"],
+        json!(keeper_files_api::local::LEFT_SENTENCE)
+    );
+    assert_eq!(store.grant_requests().len(), before);
+}
+
+#[test]
+fn fresh_state_for_unlisted_domain_returns_not_found_and_writes_nothing() {
+    let store = StandIn::start(DOMAIN);
+    store.set_listed(false);
+    let state = TempDir::new().expect("state");
+    let server_url = store.server_url();
+    let layout = Layout::under(state.path());
+
+    let token_dir = TempDir::new().expect("token dir");
+    let token_path = write_token_file(token_dir.path(), store.token());
+    let args = test_args(state.path(), &server_url, DOMAIN, token_path);
+
+    let answer = super::run(
+        &args,
+        &Command::Releases {
+            after: "0".to_owned(),
+            limit: 100,
+        },
+    );
+    assert_eq!(answer["code"], json!("not_found"), "{answer}");
+    assert_eq!(exit_code(&answer), 2);
+    assert!(!layout.local_db.exists());
+    assert!(!layout.cache_dir.exists());
+    assert!(!state.path().join(format!("{DOMAIN}.sqlite")).exists());
+    assert_eq!(fs::read_dir(state.path()).expect("read state").count(), 0);
 }

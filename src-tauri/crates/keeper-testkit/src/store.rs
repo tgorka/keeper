@@ -103,6 +103,7 @@ struct State {
     unreachable: bool,
     target_check: Option<TargetCheck>,
     unlisted: bool,
+    listed_kind: String,
     /// Store `GET`s started, by content id (119.6).
     gets_by_object: BTreeMap<String, u64>,
     /// Content ids whose download grant is refused as labelled (ruling 56).
@@ -188,6 +189,7 @@ impl StandIn {
                 pending_hold: None,
                 unreachable: false,
                 unlisted: false,
+                listed_kind: "general".to_owned(),
                 target_check: None,
                 gets_by_object: BTreeMap::new(),
                 labelled: std::collections::BTreeSet::new(),
@@ -294,6 +296,11 @@ impl StandIn {
     /// request under `/<database>/` is answered `401 sync.credential_refused`.
     pub fn set_listed(&self, listed: bool) {
         self.shared.state.lock().expect("state lock").unlisted = !listed;
+    }
+
+    /// Set the `kind` string reported for this database in discovery (`GET /databases`).
+    pub fn set_listed_kind(&self, kind: &str) {
+        self.shared.state.lock().expect("state lock").listed_kind = kind.to_owned();
     }
 
     /// An upload grant whose `target` `check` refuses is answered `400
@@ -783,9 +790,13 @@ fn handle_server_conn(mut stream: TcpStream, shared: &Shared) {
     }
 
     if req.method == "GET" && path == "/databases" {
-        let (unlisted, origin) = {
+        let (unlisted, listed_kind, origin) = {
             let state = shared.state.lock().expect("state lock");
-            (state.unlisted, state.announced_origin(shared.store_port))
+            (
+                state.unlisted,
+                state.listed_kind.clone(),
+                state.announced_origin(shared.store_port),
+            )
         };
         let databases = if unlisted {
             json!([])
@@ -793,7 +804,7 @@ fn handle_server_conn(mut stream: TcpStream, shared: &Shared) {
             json!([{
                 "name": shared.database,
                 "mount": db_prefix,
-                "kind": "general",
+                "kind": listed_kind,
                 "display_name": shared.database,
                 "store": origin,
             }])

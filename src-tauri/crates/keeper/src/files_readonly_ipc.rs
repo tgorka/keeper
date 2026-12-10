@@ -236,3 +236,262 @@ pub async fn files_readonly_get(domain: String, entry_id: String) -> Result<(), 
     .map_err(|error| refusal(error.to_string()))?
     .map_err(refusal)
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Mutex};
+
+    use keeper_core::error::CoreError;
+    use keeper_core::hq::pairing::PairingCode;
+    use keeper_core::hq::push::{PushTarget, PushedItem};
+    use keeper_core::hq::routes::{
+        Answer, Attested, AuthConfig, Discovery, Enrolled, Enrolment, Issued, Redeemed, RouteError,
+        Routes,
+    };
+    use keeper_core::hq::signin::NoAccount;
+    use keeper_core::hq::{DeviceHosts, Hq};
+    use keeper_core::platform::Platform;
+    use keeper_core::vm::NotifyTarget;
+    use keeper_files::Layout;
+    use keeper_ports::server::ServerUrl;
+    use keeper_testkit::FakeOpener;
+    use tempfile::TempDir;
+
+    use super::*;
+
+    struct TestPlatform {
+        data_dir: PathBuf,
+        keychain: Mutex<HashMap<String, String>>,
+    }
+
+    impl TestPlatform {
+        fn new(data_dir: PathBuf) -> Self {
+            Self {
+                data_dir,
+                keychain: Mutex::new(HashMap::new()),
+            }
+        }
+    }
+
+    impl Platform for TestPlatform {
+        fn data_dir(&self) -> Result<PathBuf, CoreError> {
+            Ok(self.data_dir.clone())
+        }
+        fn keychain_set(&self, key: &str, value: &str) -> Result<(), CoreError> {
+            self.keychain
+                .lock()
+                .expect("keychain")
+                .insert(key.to_owned(), value.to_owned());
+            Ok(())
+        }
+        fn keychain_get(&self, key: &str) -> Result<Option<String>, CoreError> {
+            Ok(self.keychain.lock().expect("keychain").get(key).cloned())
+        }
+        fn keychain_delete(&self, key: &str) -> Result<(), CoreError> {
+            self.keychain.lock().expect("keychain").remove(key);
+            Ok(())
+        }
+        fn open_url(&self, _: &str) -> Result<(), CoreError> {
+            Ok(())
+        }
+        fn notify(&self, _: &str, _: &str, _: &NotifyTarget) -> Result<(), CoreError> {
+            Ok(())
+        }
+        fn sidecar_path(&self, _: &str) -> Result<PathBuf, CoreError> {
+            Err(CoreError::Unsupported("unused".to_owned()))
+        }
+        fn exclude_from_backup(&self, _: &Path) -> Result<(), CoreError> {
+            Ok(())
+        }
+        fn set_badge_count(&self, _: Option<u32>) -> Result<(), CoreError> {
+            Ok(())
+        }
+    }
+
+    struct TestRoutes {
+        discovery: Mutex<Result<Discovery, RouteError>>,
+    }
+
+    impl TestRoutes {
+        fn new(databases: &[&str]) -> Self {
+            Self {
+                discovery: Mutex::new(Ok(Self::make(databases))),
+            }
+        }
+
+        fn make(databases: &[&str]) -> Discovery {
+            Discovery {
+                actor_id: "ana".to_owned(),
+                client_id: "ana.1".to_owned(),
+                databases: databases.iter().map(|d| (*d).to_owned()).collect(),
+                entries: Vec::new(),
+            }
+        }
+
+        fn set(&self, databases: &[&str]) {
+            *self.discovery.lock().expect("discovery") = Ok(Self::make(databases));
+        }
+    }
+
+    impl Routes for TestRoutes {
+        fn discover<'a>(&'a self, _: &'a ServerUrl, _: &'a str) -> Answer<'a, Discovery> {
+            let answer = self.discovery.lock().expect("discovery").clone();
+            Box::pin(async move { answer })
+        }
+        fn redeem<'a>(
+            &'a self,
+            _: &'a ServerUrl,
+            _: &'a PairingCode,
+            _: &'a str,
+            _: &'a str,
+        ) -> Answer<'a, Redeemed> {
+            let discovery = self
+                .discovery
+                .lock()
+                .expect("discovery")
+                .clone()
+                .expect("discovery");
+            Box::pin(async move {
+                Ok(Redeemed {
+                    token: "0123456789abcdef".to_owned(),
+                    discovery,
+                })
+            })
+        }
+        fn start<'a>(&'a self, _: &'a ServerUrl, _: &'a str) -> Answer<'a, Issued> {
+            Box::pin(async { Err(RouteError::Unreachable("unused".to_owned())) })
+        }
+        fn revoke<'a>(&'a self, _: &'a ServerUrl, _: &'a str, _: &'a str) -> Answer<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+        fn set_push_target<'a>(
+            &'a self,
+            _: &'a ServerUrl,
+            _: &'a str,
+            _: Option<&'a PushTarget>,
+        ) -> Answer<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+        fn push_item<'a>(
+            &'a self,
+            _: &'a ServerUrl,
+            _: &'a str,
+            _: &'a PushedItem,
+        ) -> Answer<'a, Vec<u8>> {
+            Box::pin(async { Err(RouteError::Unreachable("unused".to_owned())) })
+        }
+        fn auth_config<'a>(&'a self, _: &'a ServerUrl) -> Answer<'a, AuthConfig> {
+            Box::pin(async { Err(RouteError::Unreachable("unused".to_owned())) })
+        }
+        fn enroll<'a>(
+            &'a self,
+            _: &'a ServerUrl,
+            _: &'a str,
+            _: &'a str,
+            _: &'a str,
+            _: Option<&'a str>,
+        ) -> Answer<'a, Enrolled> {
+            Box::pin(async { Err(RouteError::Unreachable("unused".to_owned())) })
+        }
+        fn attest<'a>(&'a self, _: &'a ServerUrl, _: &'a str, _: &'a str) -> Answer<'a, Attested> {
+            Box::pin(async { Err(RouteError::Unreachable("unused".to_owned())) })
+        }
+        fn enrolments<'a>(&'a self, _: &'a ServerUrl, _: &'a str) -> Answer<'a, Vec<Enrolment>> {
+            Box::pin(async { Err(RouteError::Unreachable("unused".to_owned())) })
+        }
+    }
+
+    async fn until(what: &str, mut ok: impl FnMut() -> bool) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !ok() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for {what}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shell_refuses_a_left_domain_with_left_sentence_and_reopens_on_rejoin() {
+        let data_dir = TempDir::new().expect("data_dir");
+        let platform = Arc::new(TestPlatform::new(data_dir.path().to_path_buf()));
+        let opener = Arc::new(FakeOpener::default());
+        let routes = Arc::new(TestRoutes::new(&["makidrive", "crew"]));
+        let hq = Hq::new(
+            platform,
+            opener,
+            Arc::clone(&routes) as Arc<dyn Routes>,
+            Arc::new(NoAccount),
+            "keeper on test".to_owned(),
+            || DeviceHosts::same("test"),
+        );
+
+        hq.set_server("https://hq.example.org")
+            .await
+            .expect("set server");
+        hq.pair_redeem("0000-0000-0000-0000-0000-0000")
+            .await
+            .expect("pair");
+        until("crew linked", || hq.domain_link("crew").is_some()).await;
+
+        assert!(open_cached(&hq, "crew").is_ok(), "crew opens while held");
+        let (server_name, state_dir) = hq.files_state("crew").expect("crew files state");
+        let layout = Layout::under(&state_dir);
+        std::fs::create_dir_all(&layout.cache_dir).expect("cache dir");
+        let cached = layout.cache_dir.join("body");
+        std::fs::write(&cached, b"cached").expect("cached body");
+
+        // Drop crew from discovery and restart to apply the departure.
+        // FakeOpener does not create on-disk sqlite files; seed them so reopen() sees held domains.
+        let server = ServerUrl::parse("https://hq.example.org")
+            .expect("parse server")
+            .expect("server url");
+        for db in ["makidrive", "crew"] {
+            let replica = keeper_core::hq::databases::replica(data_dir.path(), &server, db, "ana");
+            std::fs::create_dir_all(replica.parent().expect("replica parent"))
+                .expect("replica dir");
+            std::fs::write(&replica, b"").expect("seed replica");
+        }
+
+        routes.set(&["makidrive"]);
+        hq.start().await.expect("restart after leave");
+        until("crew left", || {
+            hq.domain_link("crew").is_none()
+                && keeper_files::local::has_left(&layout, &server_name, "crew")
+        })
+        .await;
+
+        assert!(!cached.exists(), "cached body removed on leave");
+
+        let left_err = match open_cached(&hq, "crew") {
+            Ok(_) => panic!("left domain must not open"),
+            Err(err) => err,
+        };
+        assert_eq!(left_err, keeper_files_api::local::LEFT_SENTENCE);
+
+        let missing_err = match open_cached(&hq, "never-held") {
+            Ok(_) => panic!("unknown domain must not open"),
+            Err(err) => err,
+        };
+        assert_eq!(missing_err, "This device holds no copy of never-held.");
+
+        // Rejoin crew: left marker clears and shell opens it again.
+        routes.set(&["makidrive", "crew"]);
+        hq.start().await.expect("restart after rejoin");
+        until("crew rejoined", || hq.domain_link("crew").is_some()).await;
+        assert!(!keeper_files::local::has_left(
+            &layout,
+            &server_name,
+            "crew"
+        ));
+        assert!(
+            open_cached(&hq, "crew").is_ok(),
+            "crew reopens after rejoin"
+        );
+
+        hq.shutdown().await;
+    }
+}
