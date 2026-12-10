@@ -64,7 +64,7 @@
     },
     {
       "name": "url_password",
-      "regex": "[a-z][a-z0-9+.\\-]*://[^/\\s:@]+:[^/\\s@]+@"
+      "regex": "[a-z][a-z0-9+.\\-]*://[^/\\s:@\"]+:[^/\\s@\"]+@"
     }
   ],
   "credentialChoices": ["account", "own", "none"],
@@ -439,6 +439,18 @@
       "key": "push.gateway_url",
       "value": "https://git.example.org/ana/notes",
       "refusal": null
+    },
+    {
+      "name": "accept matrix offer json with url and user_id",
+      "key": "offer:matrix:@ana:example.org",
+      "value": "{\"devices\":[\"mac\"],\"homeserver_url\":\"https://matrix.example.org\",\"kind\":\"oidc\",\"user_id\":\"@ana:example.org\"}",
+      "refusal": null
+    },
+    {
+      "name": "refuse matrix offer json with url_password in homeserver_url",
+      "key": "offer:matrix:@ana:example.org",
+      "value": "{\"devices\":[\"mac\"],\"homeserver_url\":\"https://ana:secret@matrix.example.org\",\"kind\":\"oidc\",\"user_id\":\"@ana:example.org\"}",
+      "refusal": "settings.credential_value"
     },
     {
       "name": "accept look-alike short bearer",

@@ -27,7 +27,10 @@ pub const PATTERNS: &[(&str, &str)] = &[
     ),
     ("posthog_key", r"\bph[xc]_[A-Za-z0-9]{20,}"),
     ("bearer", r"\b[Bb]earer [A-Za-z0-9._~+/\-]{16,}=*"),
-    ("url_password", r"[a-z][a-z0-9+.\-]*://[^/\s:@]+:[^/\s@]+@"),
+    (
+        "url_password",
+        r#"[a-z][a-z0-9+.\-]*://[^/\s:@"]+:[^/\s@"]+@"#,
+    ),
 ];
 
 #[allow(clippy::expect_used)]
