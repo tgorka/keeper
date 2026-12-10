@@ -631,6 +631,7 @@ async fn settings_change_model_effort_and_switch_a_tool_off_never_on() {
 
     // Switching it back on widens what the agent may do: refused in every
     // mode, and nothing is written.
+    world.outbox_at(TGDRIVE, 5).await;
     let before = outboxes(&world);
     let on = call(
         &d,
