@@ -102,6 +102,8 @@ struct State {
     pending_hold: Option<Arc<(Mutex<HoldState>, Condvar)>>,
     unreachable: bool,
     target_check: Option<TargetCheck>,
+    unlisted: bool,
+    listed_kind: String,
     /// Store `GET`s started, by content id (119.6).
     gets_by_object: BTreeMap<String, u64>,
     /// Content ids whose download grant is refused as labelled (ruling 56).
@@ -186,6 +188,8 @@ impl StandIn {
                 unpaced_upload_tail: 0,
                 pending_hold: None,
                 unreachable: false,
+                unlisted: false,
+                listed_kind: "general".to_owned(),
                 target_check: None,
                 gets_by_object: BTreeMap::new(),
                 labelled: std::collections::BTreeSet::new(),
@@ -286,6 +290,17 @@ impl StandIn {
     /// never starts and the put waits with its source.
     pub fn set_reachable(&self, reachable: bool) {
         self.shared.state.lock().expect("state lock").unreachable = !reachable;
+    }
+
+    /// While `false`, discovery (`GET /databases`) omits this database and any
+    /// request under `/<database>/` is answered `401 sync.credential_refused`.
+    pub fn set_listed(&self, listed: bool) {
+        self.shared.state.lock().expect("state lock").unlisted = !listed;
+    }
+
+    /// Set the `kind` string reported for this database in discovery (`GET /databases`).
+    pub fn set_listed_kind(&self, kind: &str) {
+        self.shared.state.lock().expect("state lock").listed_kind = kind.to_owned();
     }
 
     /// An upload grant whose `target` `check` refuses is answered `400
@@ -775,23 +790,40 @@ fn handle_server_conn(mut stream: TcpStream, shared: &Shared) {
     }
 
     if req.method == "GET" && path == "/databases" {
-        let origin = shared
-            .state
-            .lock()
-            .expect("state lock")
-            .announced_origin(shared.store_port);
+        let (unlisted, listed_kind, origin) = {
+            let state = shared.state.lock().expect("state lock");
+            (
+                state.unlisted,
+                state.listed_kind.clone(),
+                state.announced_origin(shared.store_port),
+            )
+        };
+        let databases = if unlisted {
+            json!([])
+        } else {
+            json!([{
+                "name": shared.database,
+                "mount": db_prefix,
+                "kind": listed_kind,
+                "display_name": shared.database,
+                "store": origin,
+            }])
+        };
         let payload = json!({
             "actorId": "a",
             "clientId": "a.c",
-            "databases": [{
-                "name": shared.database,
-                "mount": db_prefix,
-                "kind": "general",
-                "display_name": shared.database,
-                "store": origin,
-            }]
+            "databases": databases,
         });
         write_json(&mut stream, 200, &payload);
+        return;
+    }
+
+    if is_grant_path && shared.state.lock().expect("state lock").unlisted {
+        write_json(
+            &mut stream,
+            401,
+            &json!({"code": "sync.credential_refused", "message": "unauthorized"}),
+        );
         return;
     }
 

@@ -397,6 +397,21 @@ pub fn leave(layout: &Layout, server: &str, domain: &str) -> Result<(), FilesErr
     Ok(())
 }
 
+/// Record that this device left `domain` and drop only its rows in the local
+/// store (`mark_left`), keeping shared directory state (`cache/`, `plans/`,
+/// `files-queue.json`) intact when another domain shares `layout`.
+///
+/// # Errors
+///
+/// Returns [`FilesError::Storage`] on SQLite failure.
+pub fn fence_left(layout: &Layout, server: &str, domain: &str) -> Result<(), FilesError> {
+    if !layout.local_db.parent().is_some_and(Path::is_dir) {
+        return Ok(());
+    }
+    let store = LocalStore::open(&layout.local_db, server, domain)?;
+    store.mark_left()
+}
+
 /// Whether this device recorded leaving the domain whose state `layout` holds.
 #[must_use]
 pub fn has_left(layout: &Layout, server: &str, domain: &str) -> bool {

@@ -27,6 +27,8 @@
 //! The replica, the cache (`cache/`), the upload plans (`plans/`) and the
 //! queue (`files-queue.json`) live under `--state`; the bearer token is read
 //! from the environment variable `--token-env` names and never printed.
+//! When a successful discovery answer no longer lists a held domain, its files
+//! state is left locally and every verb refuses with `left`.
 //!
 //! Exit codes: `0` done · `1` failed, may succeed later (server, store,
 //! storage, offline, unanswered) · `2` the invocation is wrong or the server
@@ -47,8 +49,12 @@ use keeper_files::{Files, FilesError, Layout, Target};
 use keeper_files_api::catalogue::MODULE;
 use keeper_files_api::local::{ReleaseMode, Trigger};
 use keeper_ports::transfer::ScopedFileTransfer;
-use keeper_ports::{Link, LinkState, ReplicaError, ReplicaSpec, Source, StoreSlot};
-use keeper_replica::transfer::{announced_store, HttpGrants, StoreTransfer, TransferConfig};
+use keeper_ports::{
+    Link, LinkState, Replica as _, ReplicaError, ReplicaSpec, Source, StoreOrigin, StoreSlot,
+};
+use keeper_replica::transfer::{
+    announced_store, discovery_body, HttpGrants, StoreTransfer, TransferConfig,
+};
 use keeper_replica::SyncularReplica;
 use keeper_runtime_api::{ErrorCode, OpError};
 use serde_json::{json, Map, Value};
@@ -309,6 +315,7 @@ pub(crate) fn exit_code(answer: &Value) -> u8 {
         | "not_found"
         | "not_a_folder"
         | "not_a_file"
+        | "left"
         | "left_out"
         | "sync.credential_refused" => EXIT_CONFIG,
         code if keeper_files_api::refusal::Code::ALL.iter().any(|known| {
@@ -387,6 +394,163 @@ pub(crate) fn token_from_file(path: &Path) -> Result<String, Value> {
     Ok(token.to_owned())
 }
 
+enum Membership {
+    Listed(Option<StoreOrigin>),
+    NotListed,
+    Unknown(ReplicaError),
+}
+
+fn membership(url: &str, database: &str, token: &str) -> Membership {
+    let body = match discovery_body(url.trim_end_matches('/'), token, REQUEST_TIMEOUT) {
+        Ok(body) => body,
+        Err(error) => return Membership::Unknown(error),
+    };
+    let Some(databases) = body.get("databases").and_then(Value::as_array) else {
+        return Membership::Unknown(ReplicaError::Client(
+            "databases response missing databases array".to_owned(),
+        ));
+    };
+    if let Some(entry) = databases
+        .iter()
+        .find(|entry| entry.get("name").and_then(Value::as_str) == Some(database))
+    {
+        let store = entry
+            .get("store")
+            .and_then(Value::as_str)
+            .and_then(StoreOrigin::parse);
+        Membership::Listed(store)
+    } else {
+        Membership::NotListed
+    }
+}
+
+fn has_other_replica(state: &Path, database: &str) -> bool {
+    let own = format!("{database}.sqlite");
+    let Ok(entries) = std::fs::read_dir(state) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            return false;
+        };
+        name.ends_with(".sqlite")
+            && name != "files.sqlite"
+            && name != own
+            && !name.ends_with(".blob-access.sqlite")
+            && entry.path().is_file()
+    })
+}
+
+fn replica_path(args: &Args) -> PathBuf {
+    args.state.join(format!("{}.sqlite", args.database))
+}
+
+fn left_answer() -> Value {
+    failure("left", keeper_files_api::local::LEFT_SENTENCE)
+}
+
+fn remove_replica_files(path: &Path) {
+    let mut wal = path.as_os_str().to_os_string();
+    wal.push("-wal");
+    let mut shm = path.as_os_str().to_os_string();
+    shm.push("-shm");
+    for candidate in [path, Path::new(&wal), Path::new(&shm)] {
+        if let Err(error) = std::fs::remove_file(candidate) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                tracing::warn!(
+                    path = %candidate.display(),
+                    %error,
+                    "failed to remove left domain replica file"
+                );
+            }
+        }
+    }
+}
+
+fn leave_domain(args: &Args) -> Result<(), Value> {
+    let server = args.url.trim_end_matches('/');
+    let layout = Layout::under(&args.state);
+    let leave_result = if has_other_replica(&args.state, &args.database) {
+        keeper_files::local::fence_left(&layout, server, &args.database)
+    } else {
+        keeper_files::local::leave(&layout, server, &args.database)
+    };
+    leave_result.map_err(|e| failure("storage", &e.to_string()))?;
+    let path = replica_path(args);
+    if path.exists() {
+        match SyncularReplica::open(ReplicaSpec {
+            database: args.database.clone(),
+            path: path.clone(),
+            client_id: Some(args.client.clone()),
+            link: None,
+            units: Vec::new(),
+            watch_presence: None,
+        }) {
+            Ok(replica) => {
+                let outbox = replica.state().outbox;
+                replica.close();
+                replica.join();
+                if outbox == 0 {
+                    remove_replica_files(&path);
+                } else {
+                    tracing::info!(
+                        database = %args.database,
+                        outbox,
+                        "keeping left domain replica because it holds unsent writes"
+                    );
+                }
+            }
+            Err(error) => {
+                tracing::warn!(
+                    database = %args.database,
+                    %error,
+                    "keeping left domain replica because it could not be opened"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn admit(args: &Args, token: &str) -> Result<Result<Option<StoreOrigin>, ReplicaError>, Value> {
+    let server = args.url.trim_end_matches('/');
+    let layout = Layout::under(&args.state);
+    let replica_file = replica_path(args);
+    match membership(server, &args.database, token) {
+        Membership::Listed(store) => {
+            if keeper_files::local::has_left(&layout, server, &args.database) {
+                keeper_files::local::clear_left(&layout, server, &args.database)
+                    .map_err(|e| failure("storage", &e.to_string()))?;
+            }
+            Ok(Ok(store))
+        }
+        Membership::NotListed => {
+            let held = replica_file.exists()
+                || keeper_files::local::has_left(&layout, server, &args.database);
+            if held {
+                leave_domain(args)?;
+                Err(left_answer())
+            } else {
+                Err(failure(
+                    "not_found",
+                    &format!(
+                        "the server does not open domain {} to this credential",
+                        args.database
+                    ),
+                ))
+            }
+        }
+        Membership::Unknown(error) => {
+            if keeper_files::local::has_left(&layout, server, &args.database) {
+                Err(left_answer())
+            } else {
+                Ok(Err(error))
+            }
+        }
+    }
+}
+
 /// The replica, linked to the server: reads answer from its file whether
 /// or not the server answers.
 fn open(args: &Args, token: &str, extra: &[keeper_ports::Unit]) -> Result<Source, Value> {
@@ -453,7 +617,19 @@ fn transfer(
     plans: PathBuf,
     opening: Option<&Opening>,
 ) -> Result<Option<Arc<dyn ScopedFileTransfer>>, Value> {
-    let store = match announced_store(url, database, token, REQUEST_TIMEOUT) {
+    let announced = announced_store(url, database, token, REQUEST_TIMEOUT);
+    transfer_from(url, database, token, plans, opening, announced)
+}
+
+fn transfer_from(
+    url: &str,
+    database: &str,
+    token: &str,
+    plans: PathBuf,
+    opening: Option<&Opening>,
+    announced: Result<Option<StoreOrigin>, ReplicaError>,
+) -> Result<Option<Arc<dyn ScopedFileTransfer>>, Value> {
+    let store = match announced {
         Ok(store) => store,
         Err(ReplicaError::Unheard { .. } | ReplicaError::NotSyncing) => return Ok(None),
         Err(error) => return Err(failure(&replica_code(&error), &error.to_string())),
@@ -699,18 +875,23 @@ fn run(args: &Args, command: &Command) -> Value {
         Ok(token) => token,
         Err(answer) => return answer,
     };
+    let announced = match admit(args, &token) {
+        Ok(announced) => announced,
+        Err(answer) => return answer,
+    };
     let source = match open(args, &token, &[]) {
         Ok(source) => source,
         Err(answer) => return answer,
     };
     let answer = (|| {
         let url = args.url.trim_end_matches('/');
-        let transfer = transfer(
+        let transfer = transfer_from(
             url,
             &args.database,
             &token,
             args.state.join("plans"),
             Some(&args.opening),
+            announced,
         )?;
         let files = files_over(
             url,
@@ -977,11 +1158,15 @@ async fn generated(
         Ok(token) => token,
         Err(answer) => return answer,
     };
+    let announced = match admit(&args, &token) {
+        Ok(announced) => announced,
+        Err(answer) => return answer,
+    };
     let source = match open(&args, &token, &[]) {
         Ok(source) => source,
         Err(answer) => return answer,
     };
-    let answer = dispatch(&args, &token, &source, verb, parsed, deadline_ms)
+    let answer = dispatch(&args, &token, &source, verb, parsed, deadline_ms, announced)
         .await
         .unwrap_or_else(|answer| answer);
     source.replica.close();
@@ -998,14 +1183,16 @@ async fn dispatch(
     verb: &Verb,
     parsed: Parsed,
     deadline_ms: Option<u64>,
+    announced: Result<Option<StoreOrigin>, ReplicaError>,
 ) -> Result<Value, Value> {
     let url = args.url.trim_end_matches('/');
-    let transfer = transfer(
+    let transfer = transfer_from(
         url,
         &args.database,
         token,
         args.state.join("plans"),
         Some(&args.opening),
+        announced,
     )?;
     let layout = Layout::under(&args.state);
     let first = files_over(
