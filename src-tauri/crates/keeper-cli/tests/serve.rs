@@ -619,3 +619,739 @@ fn ac13_state_marker() {
         assert_eq!(status.code(), Some(0), "SIGTERM status: {status}");
     }
 }
+
+mod fresh_state_standin {
+    use std::collections::{BTreeMap, BTreeSet, HashMap};
+    use std::io::{Read as _, Write as _};
+    use std::net::{SocketAddr, TcpListener, TcpStream};
+    use std::path::Path;
+    use std::process::{Command, Stdio};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::thread::JoinHandle;
+    use std::time::{Duration, Instant};
+
+    use keeper_graph::wire_host::Ineligible;
+    use keeper_ports::server::ServerUrl;
+    use keeper_ports::Unit;
+    use keeper_wire_api::client::Client;
+    use keeper_wire_api::Code;
+    use serde_json::{json, Value};
+    use ssp2::decode::WIRE_VERSION;
+    use ssp2::model::{Change, Frame, LiveStatus, Message, MsgKind, Op, SubStatus};
+    use ssp2::primitives::Writer;
+    use ssp2::registration::{registration_digest, unit_id};
+    use ssp2::segment::{
+        encode_row, encode_rows_segment, Column, ColumnType, ColumnValue, RowsSegment, SegmentRow,
+    };
+    use ssp2::{decode_message, encode_message};
+
+    use super::{
+        fresh_state_dir, read_first_line, stop, wait_exit, wait_serving, Reaped, WAIT_EXIT_TIMEOUT,
+        WAIT_SERVING_TIMEOUT,
+    };
+
+    const STANDIN_TOKEN: &str = "standin-serve-token";
+    const ECHO_DIGEST: [u8; 32] = [7; 32];
+
+    #[derive(Clone)]
+    struct DomainSpec {
+        kind: String,
+        actors: Vec<String>,
+        commit_seq: i64,
+        live_commits: Vec<(i64, String)>,
+        unit_scopes: HashMap<String, Vec<(String, String)>>,
+        seen_units: BTreeSet<Vec<(String, String)>>,
+        seen_digests: Vec<[u8; 32]>,
+        sync_requests: usize,
+    }
+
+    impl DomainSpec {
+        fn new(kind: &str, actors: &[&str]) -> Self {
+            Self {
+                kind: kind.to_owned(),
+                actors: actors.iter().map(|id| (*id).to_owned()).collect(),
+                commit_seq: 1,
+                live_commits: Vec::new(),
+                unit_scopes: HashMap::new(),
+                seen_units: BTreeSet::new(),
+                seen_digests: Vec::new(),
+                sync_requests: 0,
+            }
+        }
+    }
+
+    struct Shared {
+        domains: BTreeMap<String, DomainSpec>,
+        discovery_requests: usize,
+    }
+
+    struct StandInServer {
+        addr: SocketAddr,
+        shared: Arc<Mutex<Shared>>,
+        stop: Arc<AtomicBool>,
+        thread: Option<JoinHandle<()>>,
+    }
+
+    impl StandInServer {
+        fn start(domains: &[(&str, &str, &[&str])]) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind stand-in server");
+            let addr = listener.local_addr().expect("stand-in local addr");
+            let mut map = BTreeMap::new();
+            for &(name, kind, actors) in domains {
+                map.insert(name.to_owned(), DomainSpec::new(kind, actors));
+            }
+            let shared = Arc::new(Mutex::new(Shared {
+                domains: map,
+                discovery_requests: 0,
+            }));
+            let stop = Arc::new(AtomicBool::new(false));
+
+            let shared_t = Arc::clone(&shared);
+            let stop_t = Arc::clone(&stop);
+            let thread = std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    if stop_t.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let Ok(stream) = stream else {
+                        break;
+                    };
+                    let shared = Arc::clone(&shared_t);
+                    std::thread::spawn(move || handle_connection(stream, &shared));
+                }
+            });
+
+            Self {
+                addr,
+                shared,
+                stop,
+                thread: Some(thread),
+            }
+        }
+
+        fn url(&self) -> String {
+            format!("http://{}/", self.addr)
+        }
+
+        fn discovery_requests(&self) -> usize {
+            self.shared.lock().unwrap().discovery_requests
+        }
+
+        fn sync_requests(&self, db: &str) -> usize {
+            self.shared
+                .lock()
+                .unwrap()
+                .domains
+                .get(db)
+                .map_or(0, |d| d.sync_requests)
+        }
+
+        fn seen_units(&self, db: &str) -> BTreeSet<Vec<(String, String)>> {
+            self.shared
+                .lock()
+                .unwrap()
+                .domains
+                .get(db)
+                .map(|d| d.seen_units.clone())
+                .unwrap_or_default()
+        }
+
+        fn seen_digests(&self, db: &str) -> Vec<[u8; 32]> {
+            self.shared
+                .lock()
+                .unwrap()
+                .domains
+                .get(db)
+                .map(|d| d.seen_digests.clone())
+                .unwrap_or_default()
+        }
+
+        fn add_person(&self, db: &str, actor_id: &str) {
+            let mut guard = self.shared.lock().unwrap();
+            let domain = guard.domains.get_mut(db).expect("known domain");
+            domain.commit_seq += 1;
+            let seq = domain.commit_seq;
+            domain.actors.push(actor_id.to_owned());
+            domain.live_commits.push((seq, actor_id.to_owned()));
+        }
+    }
+
+    impl Drop for StandInServer {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            let _ = TcpStream::connect(self.addr);
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+
+    fn actors_columns() -> Vec<Column> {
+        vec![
+            Column {
+                name: "id".into(),
+                ty: ColumnType::String,
+                nullable: false,
+            },
+            Column {
+                name: "kind".into(),
+                ty: ColumnType::String,
+                nullable: false,
+            },
+            Column {
+                name: "display_name".into(),
+                ty: ColumnType::String,
+                nullable: false,
+            },
+            Column {
+                name: "family".into(),
+                ty: ColumnType::String,
+                nullable: true,
+            },
+            Column {
+                name: "dir".into(),
+                ty: ColumnType::String,
+                nullable: false,
+            },
+            Column {
+                name: "created_at_ms".into(),
+                ty: ColumnType::Integer,
+                nullable: false,
+            },
+            Column {
+                name: "author_actor".into(),
+                ty: ColumnType::String,
+                nullable: false,
+            },
+            Column {
+                name: "author_client".into(),
+                ty: ColumnType::String,
+                nullable: false,
+            },
+        ]
+    }
+
+    fn person_row(db: &str, actor_id: &str) -> Vec<Option<ColumnValue>> {
+        vec![
+            Some(ColumnValue::String(actor_id.to_owned())),
+            Some(ColumnValue::String("person".to_owned())),
+            Some(ColumnValue::String(actor_id.to_owned())),
+            None,
+            Some(ColumnValue::String(db.to_owned())),
+            Some(ColumnValue::Integer(1)),
+            Some(ColumnValue::String("server".to_owned())),
+            Some(ColumnValue::String("server".to_owned())),
+        ]
+    }
+
+    fn encode_actors_segment(schema_version: i32, db: &str, actors: &[String]) -> Vec<u8> {
+        let rows: Vec<SegmentRow> = actors
+            .iter()
+            .map(|actor_id| SegmentRow {
+                server_version: 1,
+                values: person_row(db, actor_id),
+            })
+            .collect();
+        encode_rows_segment(&RowsSegment {
+            table: "actors".to_owned(),
+            schema_version,
+            columns: actors_columns(),
+            blocks: if rows.is_empty() {
+                Vec::new()
+            } else {
+                vec![rows]
+            },
+        })
+    }
+
+    fn encode_actor_change(db: &str, actor_id: &str, row_version: i64) -> Change {
+        let mut writer = Writer::new();
+        encode_row(&mut writer, &actors_columns(), &person_row(db, actor_id));
+        Change {
+            table_index: 0,
+            row_id: actor_id.to_owned(),
+            op: Op::Upsert,
+            row_version,
+            scopes: vec![("dir".to_owned(), db.to_owned())],
+            row: Some(writer.into_bytes()),
+        }
+    }
+
+    fn write_http(stream: &mut TcpStream, status: &str, content_type: &str, body: &[u8]) {
+        let head = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        let _ = stream.write_all(head.as_bytes());
+        let _ = stream.write_all(body);
+        let _ = stream.flush();
+    }
+
+    fn handle_connection(mut stream: TcpStream, shared: &Arc<Mutex<Shared>>) {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 8192];
+        let head_end = loop {
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break Some(pos + 4);
+            }
+            match stream.read(&mut chunk) {
+                Ok(0) | Err(_) => break None,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            }
+        };
+        let Some(head_end) = head_end else {
+            return;
+        };
+        let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
+        let mut lines = head.lines();
+        let Some(request_line) = lines.next() else {
+            return;
+        };
+        let mut parts = request_line.split_whitespace();
+        let method = parts.next().unwrap_or_default();
+        let target = parts.next().unwrap_or_default();
+        let path = target.split('?').next().unwrap_or(target);
+
+        let mut content_len = 0usize;
+        let mut auth: Option<String> = None;
+        for line in lines {
+            if let Some((name, value)) = line.split_once(':') {
+                if name.eq_ignore_ascii_case("content-length") {
+                    content_len = value.trim().parse().unwrap_or(0);
+                } else if name.eq_ignore_ascii_case("authorization") {
+                    auth = Some(value.trim().to_owned());
+                }
+            }
+        }
+
+        while buf.len() < head_end + content_len {
+            match stream.read(&mut chunk) {
+                Ok(0) | Err(_) => return,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            }
+        }
+        let body = &buf[head_end..head_end + content_len];
+
+        let expected_auth = format!("Bearer {STANDIN_TOKEN}");
+        if auth.as_deref() != Some(expected_auth.as_str()) {
+            write_http(
+                &mut stream,
+                "401 Unauthorized",
+                "application/json",
+                br#"{"error":"sync.auth_required"}"#,
+            );
+            return;
+        }
+
+        if method == "GET" && path == "/databases" {
+            let payload = {
+                let mut guard = shared.lock().unwrap();
+                guard.discovery_requests += 1;
+                let databases: Vec<Value> = guard
+                    .domains
+                    .iter()
+                    .map(|(name, spec)| {
+                        json!({
+                            "name": name,
+                            "mount": format!("/{name}"),
+                            "kind": spec.kind,
+                            "display_name": name,
+                        })
+                    })
+                    .collect();
+                serde_json::to_vec(&json!({
+                    "actorId": "a1",
+                    "clientId": "c1",
+                    "databases": databases,
+                }))
+                .unwrap()
+            };
+            write_http(&mut stream, "200 OK", "application/json", &payload);
+            return;
+        }
+
+        if method == "POST" {
+            if let Some(db) = path.strip_prefix('/').and_then(|p| p.strip_suffix("/sync")) {
+                let Ok(req) = decode_message(body) else {
+                    write_http(&mut stream, "400 Bad Request", "application/json", b"{}");
+                    return;
+                };
+                let response = {
+                    let mut guard = shared.lock().unwrap();
+                    let Some(domain) = guard.domains.get_mut(db) else {
+                        write_http(&mut stream, "404 Not Found", "application/json", b"{}");
+                        return;
+                    };
+                    domain.sync_requests += 1;
+
+                    let mut schema_version = 18i32;
+                    let mut pull_cursor = -1i64;
+                    let mut progress_ids = Vec::new();
+                    for frame in &req.frames {
+                        match frame {
+                            Frame::ReqHeader {
+                                schema_version: v, ..
+                            } => schema_version = *v,
+                            Frame::PullHeader {
+                                cursor,
+                                registration_digest: digest,
+                                ..
+                            } => {
+                                pull_cursor = *cursor;
+                                domain.seen_digests.push(*digest);
+                            }
+                            Frame::Unit { scopes } => {
+                                domain.seen_units.insert(scopes.clone());
+                                let id = unit_id(scopes);
+                                domain.unit_scopes.insert(id, scopes.clone());
+                            }
+                            Frame::Progress { id, .. } => {
+                                progress_ids.push(id.clone());
+                            }
+                            _ => {}
+                        }
+                    }
+
+                    let mut frames = vec![Frame::RespHeader {
+                        required_schema_version: None,
+                        latest_schema_version: None,
+                        log_epoch: "standin-epoch".to_owned(),
+                        reset_required: false,
+                    }];
+                    for id in progress_ids {
+                        frames.push(Frame::SubStart {
+                            id: id.clone(),
+                            status: SubStatus::Active,
+                            reason_code: String::new(),
+                            bootstrap: true,
+                            fenced: Vec::new(),
+                        });
+                        if domain
+                            .unit_scopes
+                            .get(&id)
+                            .is_some_and(|s| s.as_slice() == [("dir".to_owned(), db.to_owned())])
+                        {
+                            frames.push(Frame::SegmentInline {
+                                payload: encode_actors_segment(schema_version, db, &domain.actors),
+                            });
+                        }
+                        frames.push(Frame::SubEnd {
+                            next_cursor: domain.commit_seq,
+                            bootstrap_state: None,
+                        });
+                    }
+                    frames.push(Frame::LiveStart {
+                        status: LiveStatus::Active,
+                        reason_code: String::new(),
+                    });
+                    if pull_cursor >= 0 {
+                        for (seq, actor_id) in &domain.live_commits {
+                            if *seq > pull_cursor {
+                                frames.push(Frame::Commit {
+                                    commit_seq: *seq,
+                                    created_at_ms: 2,
+                                    actor_id: "server".to_owned(),
+                                    tables: vec!["actors".to_owned()],
+                                    changes: vec![encode_actor_change(db, actor_id, *seq)],
+                                });
+                            }
+                        }
+                    }
+                    frames.push(Frame::LiveEnd {
+                        through_seq: domain.commit_seq,
+                        echo_digest: Some(ECHO_DIGEST),
+                    });
+                    encode_message(&Message {
+                        wire_version: WIRE_VERSION,
+                        msg_kind: MsgKind::Response,
+                        frames,
+                    })
+                };
+                write_http(
+                    &mut stream,
+                    "200 OK",
+                    "application/vnd.syncular.sync.v2",
+                    &response,
+                );
+                return;
+            }
+        }
+
+        write_http(&mut stream, "404 Not Found", "application/json", b"{}");
+    }
+
+    fn unit_pairs(unit: &Unit) -> Vec<(String, String)> {
+        unit.scopes
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    }
+
+    fn spawn_serve_against(
+        state: &Path,
+        url: &str,
+        databases: &[&str],
+        domains: &[&str],
+    ) -> Reaped {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_keeper-cli"));
+        cmd.args(["--json", "serve", "--state"])
+            .arg(state)
+            .args(["--url", url, "--actor", "a1", "--client", "c1"])
+            .env("KEEPER_GRAPH_TOKEN", STANDIN_TOKEN);
+        for db in databases {
+            cmd.args(["--database", db]);
+        }
+        for domain in domains {
+            cmd.args(["--domain", domain]);
+        }
+        Reaped(
+            cmd.stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn keeper-cli serve"),
+        )
+    }
+
+    /// A123-01 / F-123-4 (a): on a fresh state directory with `--database mine
+    /// --database other --domain mine`, `serve` fetches `GET /databases`,
+    /// writes the kept view, syncs `dir` and serves `mine` (`app.domains`
+    /// returns only `mine`, `accounts.domains` reports `personal`), answers
+    /// uniform `NOT_FOUND` for `other`, and sends zero subscriptions (`dir`,
+    /// graph, jobs, or files) for `other`.
+    #[tokio::test]
+    async fn a123_01_fresh_state_serves_listed_domain_and_subscribes_nothing_for_unlisted() {
+        let standin = StandInServer::start(&[
+            ("mine", "personal", &["a1"]),
+            ("other", "personal", &["a1"]),
+        ]);
+        let url = standin.url();
+        let dir = fresh_state_dir();
+        let mut server = spawn_serve_against(dir.path(), &url, &["mine", "other"], &["mine"]);
+        let _sock = wait_serving(&mut server);
+
+        assert!(
+            standin.discovery_requests() >= 1,
+            "serve must fetch GET /databases on fresh state"
+        );
+        let parsed_url = ServerUrl::parse(&url).unwrap().unwrap();
+        assert!(
+            keeper_accounts::kept_view_path(dir.path(), &parsed_url).exists(),
+            "serve must persist kept accounts view after GET /databases"
+        );
+
+        let client = Client::connect(dir.path(), "test")
+            .await
+            .expect("connect to serve");
+        let unknown = client
+            .call("nope.nothing", json!({}), Default::default())
+            .await
+            .expect_err("nope.nothing must fail");
+        assert_eq!(unknown.code, Code::NotFound);
+
+        let offered = client
+            .call("app.domains", json!({}), Default::default())
+            .await
+            .expect("app.domains");
+        let offered_names: Vec<&str> = offered["domains"]
+            .as_array()
+            .expect("domains array")
+            .iter()
+            .map(|d| d["domain"].as_str().expect("domain string"))
+            .collect();
+        assert_eq!(offered_names, vec!["mine"]);
+
+        let accounts = client
+            .call(
+                "accounts.domains",
+                json!({"target": {"server": &url, "domain": "mine"}}),
+                Default::default(),
+            )
+            .await
+            .expect("accounts.domains for mine");
+        assert_eq!(accounts["domains"][0]["name"], "mine");
+        assert_eq!(accounts["domains"][0]["kind"], "personal");
+
+        for op in [
+            "accounts.domains",
+            "graph.read_status",
+            "jobs.ls",
+            "files.drives",
+        ] {
+            let err = client
+                .call(
+                    op,
+                    json!({"target": {"server": &url, "domain": "other"}}),
+                    Default::default(),
+                )
+                .await
+                .expect_err("unlisted domain must be hidden");
+            assert_eq!(
+                err, unknown,
+                "{op} on unlisted domain must answer uniform NOT_FOUND"
+            );
+        }
+
+        // Wait until `mine` has synced its post-eligibility units (dir, graph,
+        // jobs, files) and `other` has completed at least one sync round.
+        let expected_mine_units: Vec<Vec<(String, String)>> =
+            std::iter::once(Unit::of("dir", "mine"))
+                .chain(keeper_graph::client::units("mine", "a1", "c1"))
+                .chain(keeper_files::units("mine", "a1", "c1"))
+                .map(|u| unit_pairs(&u))
+                .collect();
+        let expected_jobs_open = unit_pairs(&keeper_jobs::Jobs::units("mine", 0)[0]);
+
+        let deadline = Instant::now() + WAIT_SERVING_TIMEOUT;
+        loop {
+            let mine_units = standin.seen_units("mine");
+            let has_mine = expected_mine_units.iter().all(|u| mine_units.contains(u))
+                && mine_units.contains(&expected_jobs_open);
+            if has_mine && standin.sync_requests("other") >= 1 {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for sync rounds: mine_units={mine_units:?}, other_reqs={}",
+                standin.sync_requests("other")
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+
+        assert!(
+            standin.seen_units("other").is_empty(),
+            "unlisted domain `other` must send zero subscriptions, saw: {:?}",
+            standin.seen_units("other")
+        );
+        let empty_digest = registration_digest(std::iter::empty::<&[(String, String)]>());
+        for digest in standin.seen_digests("other") {
+            assert_eq!(
+                digest, empty_digest,
+                "unlisted domain `other` must advertise only the empty registration digest"
+            );
+        }
+
+        drop(client);
+        let status = stop(&mut server);
+        assert_eq!(status.code(), Some(0), "SIGTERM status: {status}");
+
+        // Also verify `other.sqlite` persisted zero registered units on disk.
+        let conn =
+            rusqlite::Connection::open(dir.path().join("other.sqlite")).expect("open other.sqlite");
+        let unit_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM _syncular_units", [], |row| row.get(0))
+            .expect("count _syncular_units");
+        assert_eq!(
+            unit_count, 0,
+            "unlisted domain `other` must persist zero rows in _syncular_units"
+        );
+    }
+
+    /// A123-01 (b): a two-person domain in `--domain` on a fresh state exits `3`
+    /// (`not_listable`), leaves no socket, and never subscribes graph/jobs/files.
+    #[test]
+    fn a123_01_fresh_state_two_person_domain_exits_3_with_no_socket() {
+        let standin = StandInServer::start(&[("team", "group", &["a1", "a2"])]);
+        let url = standin.url();
+        let dir = fresh_state_dir();
+        let mut child = spawn_serve_against(dir.path(), &url, &["team"], &["team"]);
+        let line = read_first_line(&mut child, WAIT_SERVING_TIMEOUT);
+        let status = wait_exit(&mut child, WAIT_EXIT_TIMEOUT);
+
+        assert_eq!(
+            status.code(),
+            Some(3),
+            "expected exit 3 for two-person domain, got {status}; line={line}"
+        );
+        let value: Value = serde_json::from_str(line.trim()).expect("one JSON line");
+        assert_eq!(value["ok"], Value::Bool(false), "line={line}");
+        assert_eq!(value["error"], "not_listable", "line={line}");
+        assert_eq!(
+            value["detail"],
+            format!(
+                "team cannot be served: {}",
+                Ineligible::OtherPerson.sentence()
+            ),
+            "line={line}"
+        );
+        assert!(
+            !keeper_wire_api::socket_path(dir.path()).exists(),
+            "refused serve must leave no socket"
+        );
+        assert_eq!(
+            standin.seen_units("team"),
+            BTreeSet::from([vec![("dir".to_owned(), "team".to_owned())]]),
+            "refused domain must not subscribe graph, jobs, or files"
+        );
+    }
+
+    /// A123-01 (c): a second person joining the served personal domain via a
+    /// live directory update causes the next call on `serve` to answer uniform
+    /// `NOT_FOUND` and drops the domain from `app.domains`.
+    #[tokio::test]
+    async fn a123_01_second_person_joining_makes_next_call_not_found() {
+        let standin = StandInServer::start(&[("mine", "personal", &["a1"])]);
+        let url = standin.url();
+        let dir = fresh_state_dir();
+        let mut server = spawn_serve_against(dir.path(), &url, &["mine"], &["mine"]);
+        let _sock = wait_serving(&mut server);
+
+        let client = Client::connect(dir.path(), "test")
+            .await
+            .expect("connect to serve");
+        let unknown = client
+            .call("nope.nothing", json!({}), Default::default())
+            .await
+            .expect_err("nope.nothing must fail");
+        assert_eq!(unknown.code, Code::NotFound);
+
+        let before = client
+            .call(
+                "accounts.domains",
+                json!({"target": {"server": &url, "domain": "mine"}}),
+                Default::default(),
+            )
+            .await
+            .expect("mine is initially served");
+        assert_eq!(before["domains"][0]["kind"], "personal");
+
+        // A second person joins `mine`'s directory; the replica pulls the live
+        // commit on its next heartbeat (HEARTBEAT = 5 s).
+        standin.add_person("mine", "a2");
+
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let refusal = loop {
+            match client
+                .call(
+                    "accounts.domains",
+                    json!({"target": {"server": &url, "domain": "mine"}}),
+                    Default::default(),
+                )
+                .await
+            {
+                Err(err) => break err,
+                Ok(_) => {
+                    assert!(
+                        Instant::now() < deadline,
+                        "timed out waiting for second-person directory update to hide `mine`"
+                    );
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            }
+        };
+        assert_eq!(
+            refusal, unknown,
+            "domain with a second person must answer uniform NOT_FOUND"
+        );
+
+        let offered = client
+            .call("app.domains", json!({}), Default::default())
+            .await
+            .expect("app.domains");
+        assert_eq!(offered, json!({"domains": []}));
+
+        drop(client);
+        let status = stop(&mut server);
+        assert_eq!(status.code(), Some(0), "SIGTERM status: {status}");
+    }
+}

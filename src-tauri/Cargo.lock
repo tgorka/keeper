@@ -4945,6 +4945,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "syncular-ssp2",
  "tempfile",
  "tiktoken-rs",
  "tokio",

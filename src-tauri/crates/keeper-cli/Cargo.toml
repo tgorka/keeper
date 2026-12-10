@@ -96,3 +96,5 @@ keeper-core-adapter = { path = "../keeper-core-adapter" }
 keeper-core = { path = "../keeper-core" }
 keeper-ports = { path = "../keeper-ports" }
 keeper-replica = { path = "../keeper-replica" }
+# Fresh-state `serve` process tests (A123-01 / F-123-4): local SSP2 stand-in server.
+syncular-ssp2 = "=0.97.0"

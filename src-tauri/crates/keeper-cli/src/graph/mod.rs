@@ -94,7 +94,7 @@ use keeper_graph::client::units;
 use keeper_graph::module::{missing_prerequisite, render, DomainBinding, GraphConfig};
 use keeper_graph_api::MODULE;
 use keeper_ports::server::ServerUrl;
-use keeper_ports::{Link, ReplicaSpec, Source};
+use keeper_ports::{Link, ReplicaSpec, Source, Unit};
 use keeper_replica::SyncularReplica;
 use keeper_runtime_api::{ErrorCode, OpError};
 use serde_json::{json, Map, Value};
@@ -173,6 +173,7 @@ fn open(
     actor: &str,
     client: &str,
     token: Option<&str>,
+    initial_units: Vec<Unit>,
 ) -> Result<Source, OpError> {
     let token = token.ok_or_else(|| {
         OpError::new(
@@ -194,7 +195,7 @@ fn open(
             token: token.to_owned(),
             store: Default::default(),
         }),
-        units: units(database, actor, client),
+        units: initial_units,
         watch_presence: None,
     })
     .map_err(|e| unavailable(&e))?;
@@ -220,8 +221,46 @@ pub(crate) fn serve_config(state: &Path) -> GraphConfig {
 /// Each database with its actor and client, and its binding.
 pub(crate) type Opened = (Vec<(String, String, String)>, Vec<DomainBinding>);
 
-/// One replica per `--database`, kept linked (the composition root's part,
-/// SR-5): the verbs and `serve` open them alike.
+fn open_domains_with(
+    state: &Path,
+    url: &str,
+    database: &[String],
+    actor: &[String],
+    client: &[String],
+    subscribe_graph: bool,
+) -> Result<Opened, Value> {
+    let triples = domains(database, actor, client)?;
+    let token = std::env::var("KEEPER_GRAPH_TOKEN").ok();
+    let bindings = triples
+        .iter()
+        .map(|(database, actor, client)| {
+            let initial_units = if subscribe_graph {
+                units(database, actor, client)
+            } else {
+                Vec::new()
+            };
+            DomainBinding {
+                server: url.to_owned(),
+                database: database.clone(),
+                actor: actor.clone(),
+                client: client.clone(),
+                source: open(
+                    state,
+                    url,
+                    database,
+                    actor,
+                    client,
+                    token.as_deref(),
+                    initial_units,
+                ),
+            }
+        })
+        .collect();
+    Ok((triples, bindings))
+}
+
+/// One replica per `--database`, kept linked with the graph's units (the
+/// composition root's part, SR-5), for the in-process graph verbs.
 pub(crate) fn open_domains(
     state: &Path,
     url: &str,
@@ -229,19 +268,21 @@ pub(crate) fn open_domains(
     actor: &[String],
     client: &[String],
 ) -> Result<Opened, Value> {
-    let triples = domains(database, actor, client)?;
-    let token = std::env::var("KEEPER_GRAPH_TOKEN").ok();
-    let bindings = triples
-        .iter()
-        .map(|(database, actor, client)| DomainBinding {
-            server: url.to_owned(),
-            database: database.clone(),
-            actor: actor.clone(),
-            client: client.clone(),
-            source: open(state, url, database, actor, client, token.as_deref()),
-        })
-        .collect();
-    Ok((triples, bindings))
+    open_domains_with(state, url, database, actor, client, true)
+}
+
+/// One replica per `--database`, kept linked with no initial subscriptions
+/// (`serve`, F-123-4): `serve` subscribes `dir`, graph, jobs and files only
+/// for listed `--domain` entries, so an unlisted `--database` subscribes
+/// nothing.
+pub(crate) fn open_domains_unsubscribed(
+    state: &Path,
+    url: &str,
+    database: &[String],
+    actor: &[String],
+    client: &[String],
+) -> Result<Opened, Value> {
+    open_domains_with(state, url, database, actor, client, false)
 }
 
 /// 113.5's in-process arguments, as a module's flags gave them.
