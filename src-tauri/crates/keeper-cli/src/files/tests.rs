@@ -2172,3 +2172,172 @@ fn s1196_m714_4_serve_opens_no_files_under_a_refused_credential() {
     );
     assert!((taken[0].open)().is_ok());
 }
+
+#[test]
+fn a_folder_of_200_entries_moves_to_another_drive_in_batches() {
+    use std::collections::{HashMap, HashSet};
+
+    use keeper_files_api::rows::{Kind, Lifecycle};
+
+    let world = World::new();
+    let other_root = world.server.create_drive("owner", "other");
+    let notes_root = world
+        .server
+        .entries()
+        .into_iter()
+        .find(|e| e.is_root() && e.name == DRIVE)
+        .expect("notes drive root")
+        .id;
+    let bulk = world.server.mkdir("owner", &notes_root, "Bulk");
+
+    let mut original_cids: HashMap<String, String> = HashMap::with_capacity(200);
+    let mut id_f150 = String::new();
+    for i in 0..200 {
+        let name = format!("f{i:03}.txt");
+        let body = format!("bulk-file-{i:03}\n");
+        let cid = world.store.seed(body.as_bytes());
+        let id = world
+            .server
+            .create_file("owner", &bulk, &name, &cid, body.len() as u64);
+        if i == 150 {
+            id_f150.clone_from(&id);
+        }
+        original_cids.insert(id, cid);
+    }
+
+    let dev = person(&world, "ed", "ed.1", Role::Editor);
+    dev.files.subscribe_drives().expect("subscribe drives");
+    dev.replica.pull();
+
+    let bytes_before = world.store.store_bytes_received();
+    world
+        .server
+        .move_entry("owner", &id_f150, &bulk, "g150.txt");
+
+    let move_args = [
+        "move",
+        "--drive",
+        DRIVE,
+        "Bulk",
+        "--to-drive",
+        "other",
+        "--to",
+        "Bulk",
+    ];
+    let err = run_err(&dev.files, &move_args);
+    assert_eq!(err["code"], "conflict", "{err}");
+
+    let other_drive_key = keeper_files_api::ids::drive_key(DOMAIN, "other");
+    let notes_drive_key = keeper_files_api::ids::drive_key(DOMAIN, DRIVE);
+
+    let mid = world.server.entries();
+    let other_bulks: Vec<_> = mid
+        .iter()
+        .filter(|e| {
+            e.drive_key == other_drive_key
+                && e.parent_id == other_root
+                && e.name == "Bulk"
+                && e.kind == Kind::Dir
+                && e.lifecycle == Lifecycle::Live
+        })
+        .collect();
+    assert_eq!(
+        other_bulks.len(),
+        1,
+        "expected one live Bulk folder in other after first batch"
+    );
+    let other_bulk_id = other_bulks[0].id.clone();
+
+    let in_other = mid
+        .iter()
+        .filter(|e| {
+            e.parent_id == other_bulk_id && e.kind == Kind::File && e.lifecycle == Lifecycle::Live
+        })
+        .count();
+    assert!(
+        in_other > 0 && in_other < 200,
+        "expected partial move into other:Bulk, got {in_other}"
+    );
+    assert!(
+        mid.iter().any(|e| {
+            e.id == bulk && e.drive_key == notes_drive_key && e.lifecycle == Lifecycle::Live
+        }),
+        "notes:Bulk must remain live after interrupted move"
+    );
+    let in_notes = mid
+        .iter()
+        .filter(|e| e.parent_id == bulk && e.kind == Kind::File && e.lifecycle == Lifecycle::Live)
+        .count();
+    assert_eq!(
+        in_other + in_notes,
+        200,
+        "every file must remain in either notes:Bulk or other:Bulk"
+    );
+
+    dev.replica.pull();
+    let ok = run_ok(&dev.files, &move_args);
+    assert_eq!(ok["outcome"], "accepted", "{ok}");
+
+    let after = world.server.entries();
+    let final_other_bulks: Vec<_> = after
+        .iter()
+        .filter(|e| {
+            e.drive_key == other_drive_key
+                && e.name == "Bulk"
+                && e.kind == Kind::Dir
+                && e.lifecycle == Lifecycle::Live
+        })
+        .collect();
+    assert_eq!(
+        final_other_bulks.len(),
+        1,
+        "resume must reuse the single Bulk folder in other"
+    );
+    assert_eq!(final_other_bulks[0].id, other_bulk_id);
+
+    let moved_files: Vec<_> = after
+        .iter()
+        .filter(|e| {
+            e.parent_id == other_bulk_id && e.kind == Kind::File && e.lifecycle == Lifecycle::Live
+        })
+        .collect();
+    assert_eq!(moved_files.len(), 200);
+
+    let moved_ids: HashSet<&str> = moved_files.iter().map(|e| e.id.as_str()).collect();
+    let expected_ids: HashSet<&str> = original_cids.keys().map(String::as_str).collect();
+    assert_eq!(moved_ids, expected_ids);
+
+    let moved_names: HashSet<&str> = moved_files.iter().map(|e| e.name.as_str()).collect();
+    assert!(moved_names.contains("g150.txt"));
+    assert!(!moved_names.contains("f150.txt"));
+    for i in 0..200 {
+        if i != 150 {
+            let expected_name = format!("f{i:03}.txt");
+            assert!(
+                moved_names.contains(expected_name.as_str()),
+                "missing {expected_name}"
+            );
+        }
+    }
+
+    assert!(
+        !after
+            .iter()
+            .any(|e| e.id == bulk && e.lifecycle == Lifecycle::Live),
+        "notes:Bulk must no longer be live after move completes"
+    );
+    assert_eq!(world.store.store_bytes_received(), bytes_before);
+
+    for cid in original_cids.values() {
+        let live_for_cid = after
+            .iter()
+            .filter(|e| {
+                e.lifecycle == Lifecycle::Live && e.content_id.as_deref() == Some(cid.as_str())
+            })
+            .count();
+        assert_eq!(
+            live_for_cid, 1,
+            "expected exactly one live entry for content_id {cid}"
+        );
+    }
+}
