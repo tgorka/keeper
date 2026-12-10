@@ -6,6 +6,13 @@ instance, GitHub, or anything else speaking the git protocol. It is built on
 git-LFS, and ships both inside the app and as a standalone Linux daemon
 (`keeper-syncd`).
 
+> **tgdrive and neuradrive no longer sync this way (D-45, story 120.4).** From its cutover each
+> drive is manifest rows in its domain and bytes in the object store the server names, held on a
+> device by `keeper-files` (§22 is the read-only copy before the cutover, §23 a server's folder after
+> it; D-42 says what a file that is not on the device looks like). keeper no longer offers a git
+> folder whose domain took over. Their git repositories are frozen and archived as their history.
+> Every other folder still syncs as this document describes until story 121.4 removes `keeper-sync`.
+
 The design and its evidence live in
 `_bmad-output/planning-artifacts/research-sync-2026-07-25.md` (research) and the
 `AD-40 … AD-53` block of the Architecture Spine (decisions). This document is
@@ -234,6 +241,9 @@ just edited, and a local delete never removes a file someone else just edited.
 
 Every conflict raises a non-blocking warning naming both paths. Nothing stops.
 
+> For tgdrive and neuradrive no remote revision exists: a concurrent edit is kept as
+> `keeper-files`' conflict copy (story 119.3), as the note at the top says.
+
 ### When keeper does ask
 
 Only for conditions no policy can decide:
@@ -295,6 +305,10 @@ with no error at all.
 ---
 
 ## 7. Review lanes — the bot-to-human airlock
+
+> For tgdrive and neuradrive this airlock is gone: an agent writes the drive itself, in the drive's
+> own domain, after a person's approval the server checks, and no device or branch carries the
+> change (story 120.2; `syncular/README.md` § *An agent's write*).
 
 A profile with `direction = pushOnly` and `lane = worktree` is designed for
 autonomous agents.
@@ -831,6 +845,10 @@ refuses to do, and what this deliberately does not attempt.
 None of it is a filesystem trick. A virtual file *is* the pointer git already
 committed, which is both the reason the design works and the cost it accepts;
 the last two sections say so plainly.
+
+> For tgdrive and neuradrive a virtual file is not a pointer: it is a manifest entry whose bytes are
+> in the object store, and nothing is at its path on a device where it is not (D-42). This chapter
+> describes folders still synced through git.
 
 ### The four states a row can be in
 
@@ -3376,6 +3394,10 @@ D-3 names a launchd agent as the revisit trigger.
 
 ## 15. Making a folder visible to agents
 
+> For tgdrive and neuradrive this section is replaced by §23 (`keeper-cli files keep`, story 119.6):
+> a server holds a drive's pins as a read-only folder, and an agent reads the drive through its
+> domain's manifest. What follows applies to folders still synced through git.
+
 The reason to run `keeper-syncd` on a dev box or a container rather than the
 desktop app: an autonomous agent working in that environment sees a plain
 directory, kept in step with a repository, with no application running.
@@ -3495,6 +3517,9 @@ component stack (at most 20 distinct errors per window load).
 ---
 
 ## 18. Current implementation status
+
+> Since story 120.4 this section covers git-synced folders only; tgdrive and neuradrive are
+> `keeper-files` drives (see the note at the top).
 
 This document describes the designed behaviour. As of 2026-09-09 the engine and
 the `keeper-syncd` daemon implement §§1–8, §10, §11 and §13, and prove them
