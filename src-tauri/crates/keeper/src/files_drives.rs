@@ -536,4 +536,20 @@ pub(crate) fn entry_status(
 
 #[cfg(test)]
 #[path = "files_drives_tests.rs"]
-mod tests;
+pub(crate) mod tests;
+
+#[cfg(test)]
+#[path = "files_drives_notes_tests.rs"]
+mod notes_tests;
+
+#[cfg(test)]
+#[path = "files_drives_sessions_tests.rs"]
+mod sessions_tests;
+
+#[cfg(test)]
+#[path = "files_drives_recordings_tests.rs"]
+mod recordings_tests;
+
+#[cfg(test)]
+#[path = "files_drives_inline_tests.rs"]
+mod inline_tests;

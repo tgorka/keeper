@@ -31,16 +31,16 @@ use tempfile::TempDir;
 
 use super::*;
 
-const SERVER_URL: &str = "http://stand-in";
-const DOMAIN: &str = "alpha";
-const DRIVE: &str = "tg";
-const SETTLE: u64 = 1_000;
-const T0: i64 = 1_800_000_000_000;
+pub(crate) const SERVER_URL: &str = "http://stand-in";
+pub(crate) const DOMAIN: &str = "alpha";
+pub(crate) const DRIVE: &str = "tg";
+pub(crate) const SETTLE: u64 = 1_000;
+pub(crate) const T0: i64 = 1_800_000_000_000;
 
 pub(crate) struct World {
-    server: Arc<FilesServer>,
-    store: Arc<StandIn>,
-    root: String,
+    pub(crate) server: Arc<FilesServer>,
+    pub(crate) store: Arc<StandIn>,
+    pub(crate) root: String,
 }
 
 impl World {
@@ -57,7 +57,7 @@ impl World {
         }
     }
 
-    fn folder(&self, path: &str) -> String {
+    pub(crate) fn folder(&self, path: &str) -> String {
         let mut parent = self.root.clone();
         for name in path.split('/') {
             let existing = self.server.entries().into_iter().find(|e| {
@@ -84,18 +84,18 @@ impl World {
     }
 
     /// How many object reads the store served.
-    fn gets(&self) -> u64 {
+    pub(crate) fn gets(&self) -> u64 {
         self.store.store_gets()
     }
 }
 
 pub(crate) struct Device {
-    replica: Arc<FilesReplica>,
+    pub(crate) replica: Arc<FilesReplica>,
     pub(crate) files: Files,
     pub(crate) held: HeldDrive,
     _state: TempDir,
     _folder: TempDir,
-    now: Arc<AtomicI64>,
+    pub(crate) now: Arc<AtomicI64>,
 }
 
 impl Device {
@@ -103,7 +103,7 @@ impl Device {
         self.held.folder.join(rel)
     }
 
-    fn pass(&self, wb: &mut WriteBack) {
+    pub(crate) fn pass(&self, wb: &mut WriteBack) {
         for _ in 0..6 {
             let report = self.files.write_back(wb).expect("pass");
             if report.drives.iter().all(|d| d.settling.is_empty()) {
@@ -114,7 +114,7 @@ impl Device {
         self.replica.pull();
     }
 
-    fn follow(&self) {
+    pub(crate) fn follow(&self) {
         self.replica.pull();
         self.files.follow_remote().expect("follow");
         self.files.sync_pins(&mut |_| {}).expect("pins");
@@ -144,7 +144,7 @@ fn transfer(world: &World, state: &Path) -> Arc<dyn ScopedFileTransfer> {
     Arc::new(StoreTransfer::new(grants, &world.store.base_url(), slot, config).expect("transfer"))
 }
 
-fn roles() -> DriveRoles {
+pub(crate) fn roles() -> DriveRoles {
     let mut roles = DriveRoles::default();
     roles.set(NOTES, "10-notes").expect("notes");
     roles.set(SESSIONS, "60-sessions").expect("sessions");
@@ -155,6 +155,12 @@ fn roles() -> DriveRoles {
 
 /// A person's device of the drive, its roles set; default pins when asked.
 pub(crate) fn device(world: &World, client: &str, pins: bool) -> Device {
+    device_using(world, client, pins.then(DeviceUse::default))
+}
+
+/// [`device`] whose default pins, when `pins` is set, are those of a device
+/// used as `pins` says (records, transcribes).
+pub(crate) fn device_using(world: &World, client: &str, pins: Option<DeviceUse>) -> Device {
     let caller = Caller::Person {
         actor_id: "ana".to_owned(),
         role: Role::Editor,
@@ -187,10 +193,8 @@ pub(crate) fn device(world: &World, client: &str, pins: bool) -> Device {
     let folder = TempDir::new().expect("folder");
     files.set_folder(DRIVE, folder.path()).expect("folder");
     files.set_roles(DRIVE, &roles()).expect("roles");
-    if pins {
-        assert!(files
-            .start_default_pins(DRIVE, DeviceUse::default())
-            .expect("pins"));
+    if let Some(using) = pins {
+        assert!(files.start_default_pins(DRIVE, using).expect("pins"));
     }
     let held = held_in(&files, DOMAIN)
         .expect("held")
@@ -209,7 +213,7 @@ pub(crate) fn device(world: &World, client: &str, pins: bool) -> Device {
     dev
 }
 
-fn wb() -> WriteBack {
+pub(crate) fn wb() -> WriteBack {
     WriteBack::new().without_watcher().with_settle_ms(SETTLE)
 }
 

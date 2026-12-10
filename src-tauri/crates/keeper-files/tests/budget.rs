@@ -458,3 +458,88 @@ fn s1195_ac7_on_a_phone_release_by_hand_and_by_the_sweep_refuse_open_unknown_and
         bytes
     );
 }
+
+/// Exercises the real `keeper_folder::platform::probe_open_file_state` fallback
+/// that non-Linux shell builds (including iOS) use. Not run on Linux because
+/// the `/proc` probe answers there instead of returning `Unknown`.
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn s1195_ac7_the_probe_a_non_linux_shell_build_gets_refuses_open_unknown_by_hand_and_by_the_sweep()
+{
+    let world = World::new();
+    let open_bytes = pattern(256, 31);
+    let closed_bytes = pattern(256, 32);
+    let _ = world.file(&world.docs, "open.md", &open_bytes);
+    let _ = world.file(&world.docs, "closed.md", &closed_bytes);
+    let dev = device_with_budget(&world, PHONE_FETCH_BUDGET_BYTES);
+    dev.knobs.set_open(None);
+    dev.files
+        .set_release_mode(
+            DRIVE,
+            Some(&ReleaseMode::Scheduled {
+                slot: "03:00".to_owned(),
+            }),
+        )
+        .expect("set scheduled");
+
+    let _ = dev
+        .files
+        .materialize(&at("Docs/open.md"), &mut |_| {})
+        .expect("materialize open");
+    let _ = dev
+        .files
+        .materialize(&at("Docs/closed.md"), &mut |_| {})
+        .expect("materialize closed");
+
+    let open_handle = fs::File::open(dev.path("Docs/open.md")).expect("hold open");
+
+    for (path, expected) in [
+        ("Docs/open.md", &open_bytes),
+        ("Docs/closed.md", &closed_bytes),
+    ] {
+        let r = refusal(dev.files.dehydrate(&at(path)));
+        assert!(
+            matches!(&r, LocalRefusal::OpenUnknown { path: p } if p == path),
+            "expected OpenUnknown for {path}, got {r:?}"
+        );
+        assert!(!r.sentence().is_empty());
+        assert_eq!(fs::read(dev.path(path)).expect("read"), *expected);
+    }
+
+    let after_due = T0 + 10 * ttl_ms();
+    let day_start = ((after_due / DAY_MS) + 1) * DAY_MS;
+    let slot_03_00 = day_start + 3 * HOUR_MS;
+
+    dev.knobs.set_now(day_start + 2 * HOUR_MS);
+    let _ = dev.files.release(Trigger::Schedule).expect("arm schedule");
+
+    dev.knobs.set_now(slot_03_00);
+    let reports = dev
+        .files
+        .release(Trigger::Schedule)
+        .expect("scheduled sweep");
+    let report = reports
+        .iter()
+        .find(|report| report.drive == DRIVE)
+        .expect("drive report");
+    assert!(report.released.is_empty());
+    for (path, expected) in [
+        ("Docs/open.md", &open_bytes),
+        ("Docs/closed.md", &closed_bytes),
+    ] {
+        assert!(
+            report
+                .refused
+                .iter()
+                .any(|r| matches!(r, LocalRefusal::OpenUnknown { path: p } if p == path)),
+            "expected OpenUnknown for {path} in sweep refusals, got {:?}",
+            report.refused
+        );
+        assert_eq!(
+            fs::read(dev.path(path)).expect("read after sweep"),
+            *expected
+        );
+    }
+
+    drop(open_handle);
+}

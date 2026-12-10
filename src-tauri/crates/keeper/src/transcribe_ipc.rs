@@ -311,7 +311,7 @@ fn bank_path(root: &Path, rel: &str) -> Result<PathBuf, String> {
 }
 
 /// Execute a bank edit the core planned: every write, then every delete.
-fn execute_plan(root: &Path, plan: &BankPlan) -> Result<(), String> {
+pub(crate) fn execute_plan(root: &Path, plan: &BankPlan) -> Result<(), String> {
     for write in &plan.writes {
         let path = bank_path(root, &write.rel_path)?;
         write_atomic(&path, &write.bytes)
@@ -395,12 +395,12 @@ fn now_stamp() -> String {
 // ---------------------------------------------------------------------------
 
 /// A drive that keeps voices, resolved.
-struct VoicesDrive {
-    profile_id: String,
-    name: String,
-    local_path: PathBuf,
-    root: PathBuf,
-    subfolder: String,
+pub(crate) struct VoicesDrive {
+    pub(crate) profile_id: String,
+    pub(crate) name: String,
+    pub(crate) local_path: PathBuf,
+    pub(crate) root: PathBuf,
+    pub(crate) subfolder: String,
 }
 
 impl VoicesDrive {
@@ -414,17 +414,56 @@ impl VoicesDrive {
             subfolder: voices.subfolder.clone(),
         })
     }
+
+    /// A `keeper-files` drive with a `voices` role (119.4), its folder joined
+    /// onto the drive's through `keeper_paths` only.
+    fn of_held(held: &crate::files_drives::HeldDrive) -> Option<Self> {
+        let subfolder = held.roles.get(keeper_files_api::roles::VOICES)?.to_owned();
+        if subfolder.is_empty() {
+            return None;
+        }
+        let root = if held.folder.is_dir() {
+            keeper_paths::landing(&held.folder, &subfolder)
+                .and_then(|_| keeper_paths::lexical_join(&held.folder, &subfolder))
+        } else {
+            keeper_paths::lexical_join(&held.folder, &subfolder)
+        };
+        let root = match root {
+            Ok(root) => root,
+            Err(refusal) => {
+                tracing::warn!(drive = %held.drive, ?refusal, "transcription: a drive's voices folder is refused");
+                return None;
+            }
+        };
+        Some(Self {
+            profile_id: held.id(),
+            name: held.drive.clone(),
+            local_path: held.folder.clone(),
+            root,
+            subfolder,
+        })
+    }
 }
 
-/// Every enabled drive that keeps voices, in the engine's order.
+/// Every enabled drive that keeps voices, in the engine's order, followed by
+/// every held `keeper-files` drive with a `voices` role (119.4).
 fn voices_drives(platform: &Arc<dyn Platform>) -> Vec<VoicesDrive> {
-    match crate::sync::engine(Arc::clone(platform)) {
+    let sync = match crate::sync::engine(Arc::clone(platform)) {
         Ok(engine) => drives_of(&engine),
         Err(error) => {
             tracing::debug!(%error, "transcription: no sync engine, so no voices drive");
             Vec::new()
         }
-    }
+    };
+    voices_drives_with_held(sync, &crate::files_drives::held())
+}
+
+pub(crate) fn voices_drives_with_held(
+    mut drives: Vec<VoicesDrive>,
+    held: &[crate::files_drives::HeldDrive],
+) -> Vec<VoicesDrive> {
+    drives.extend(held.iter().filter_map(VoicesDrive::of_held));
+    drives
 }
 
 fn drives_of(engine: &keeper_sync::engine::Engine) -> Vec<VoicesDrive> {
@@ -441,7 +480,7 @@ fn drives_of(engine: &keeper_sync::engine::Engine) -> Vec<VoicesDrive> {
 
 /// The contract's rule: the deepest voices drive containing `path`, else the
 /// first voices drive, else none.
-fn drive_for_path(drives: Vec<VoicesDrive>, path: &Path) -> Option<VoicesDrive> {
+pub(crate) fn drive_for_path(drives: Vec<VoicesDrive>, path: &Path) -> Option<VoicesDrive> {
     let containing = drives
         .iter()
         .enumerate()
@@ -1337,11 +1376,12 @@ pub fn after_recording(platform: Arc<dyn Platform>, folder: PathBuf, profile_id:
         }
         // The engine the session committed through is already open; the hook
         // never opens one of its own.
-        let keeps_voices = crate::sync::engine_if_open().is_some_and(|engine| {
-            drives_of(&engine)
-                .iter()
-                .any(|drive| drive.profile_id == profile_id)
-        });
+        let sync = crate::sync::engine_if_open()
+            .map(|engine| drives_of(&engine))
+            .unwrap_or_default();
+        let keeps_voices = voices_drives_with_held(sync, &crate::files_drives::held())
+            .iter()
+            .any(|drive| drive.profile_id == profile_id);
         if !keeps_voices {
             tracing::info!(
                 profile = %profile_id,
