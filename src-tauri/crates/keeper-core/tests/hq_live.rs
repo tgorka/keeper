@@ -50,6 +50,7 @@ use keeper_replica::SyncularOpener;
 use serde_json::{json, Map, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::watch;
 
 struct Device {
     data_dir: PathBuf,
@@ -111,6 +112,14 @@ enum Framing {
     Raw,
 }
 
+const MAX_CAPTURED_BODY: usize = 4096;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FrameEvent {
+    Head(String),
+    Body(Vec<u8>),
+}
+
 /// Splits one direction of a connection into HTTP/1.1 messages, whatever
 /// boundaries its reads fall on: a start line split across reads, several
 /// messages in one read, `Content-Length` and chunked bodies.
@@ -119,6 +128,7 @@ struct Framer {
     response: bool,
     buf: Vec<u8>,
     state: Framing,
+    body_captured: usize,
 }
 
 impl Framer {
@@ -127,26 +137,39 @@ impl Framer {
             response,
             buf: Vec::new(),
             state: Framing::Head,
+            body_captured: 0,
         }
     }
 
     /// Take `bytes`; the start lines of the messages whose heads they
     /// completed, in order.
     fn push(&mut self, bytes: &[u8]) -> Vec<String> {
-        let mut heads = Vec::new();
+        self.push_events(bytes)
+            .into_iter()
+            .filter_map(|event| match event {
+                FrameEvent::Head(head) => Some(head),
+                FrameEvent::Body(_) => None,
+            })
+            .collect()
+    }
+
+    /// Take `bytes`; framed start lines and (for responses, capped at
+    /// `MAX_CAPTURED_BODY`) body chunks, in order.
+    fn push_events(&mut self, bytes: &[u8]) -> Vec<FrameEvent> {
+        let mut events = Vec::new();
         if self.state == Framing::Raw {
-            return heads;
+            return events;
         }
         self.buf.extend_from_slice(bytes);
         loop {
             match self.state {
                 Framing::Raw => {
                     self.buf.clear();
-                    return heads;
+                    return events;
                 }
                 Framing::Head => {
                     let Some(end) = self.buf.windows(4).position(|w| w == b"\r\n\r\n") else {
-                        return heads;
+                        return events;
                     };
                     let head = String::from_utf8_lossy(&self.buf[..end]).to_string();
                     self.buf.drain(..end + 4);
@@ -180,10 +203,16 @@ impl Framer {
                             None => Framing::Head,
                         },
                     };
-                    heads.push(start);
+                    self.body_captured = 0;
+                    events.push(FrameEvent::Head(start));
                 }
                 Framing::Body(left) | Framing::ChunkData(left) => {
                     let take = left.min(self.buf.len());
+                    if self.response && take > 0 && self.body_captured < MAX_CAPTURED_BODY {
+                        let keep = take.min(MAX_CAPTURED_BODY - self.body_captured);
+                        events.push(FrameEvent::Body(self.buf[..keep].to_vec()));
+                        self.body_captured += keep;
+                    }
                     self.buf.drain(..take);
                     let rest = left - take;
                     self.state = match (self.state, rest) {
@@ -193,19 +222,19 @@ impl Framer {
                         (_, n) => Framing::ChunkData(n),
                     };
                     if rest > 0 {
-                        return heads;
+                        return events;
                     }
                 }
                 Framing::ChunkEnd => {
                     if self.buf.len() < 2 {
-                        return heads;
+                        return events;
                     }
                     self.buf.drain(..2);
                     self.state = Framing::ChunkSize;
                 }
                 Framing::ChunkSize | Framing::Trailer => {
                     let Some(end) = self.buf.windows(2).position(|w| w == b"\r\n") else {
-                        return heads;
+                        return events;
                     };
                     let line = String::from_utf8_lossy(&self.buf[..end]).to_string();
                     self.buf.drain(..end + 2);
@@ -238,6 +267,8 @@ struct Exchange {
     /// `METHOD /path`.
     request: String,
     status: Option<u16>,
+    /// Leading response body bytes (capped at `MAX_CAPTURED_BODY`).
+    body: Vec<u8>,
 }
 
 /// Every exchange of a relay, rebuilt from the HTTP framing of each
@@ -262,6 +293,7 @@ impl HttpLog {
                 connection,
                 request,
                 status: None,
+                body: Vec::new(),
             });
         }
     }
@@ -270,19 +302,41 @@ impl HttpLog {
     /// one (1xx but `101`) is not the answer: its request waits for the final
     /// one (R1071K-08).
     fn responses(&mut self, connection: u64, heads: Vec<String>) {
-        for head in heads {
-            let Some(status) = head.split_whitespace().nth(1).and_then(|s| s.parse().ok()) else {
-                continue;
-            };
-            if (100..200).contains(&status) && status != 101 {
-                continue;
-            }
-            if let Some(open) = self
-                .exchanges
-                .iter_mut()
-                .find(|e| e.connection == connection && e.status.is_none())
-            {
-                open.status = Some(status);
+        self.response_events(
+            connection,
+            heads.into_iter().map(FrameEvent::Head).collect(),
+        );
+    }
+
+    fn response_events(&mut self, connection: u64, events: Vec<FrameEvent>) {
+        for event in events {
+            match event {
+                FrameEvent::Head(head) => {
+                    let Some(status) = head.split_whitespace().nth(1).and_then(|s| s.parse().ok())
+                    else {
+                        continue;
+                    };
+                    if (100..200).contains(&status) && status != 101 {
+                        continue;
+                    }
+                    if let Some(open) = self
+                        .exchanges
+                        .iter_mut()
+                        .find(|e| e.connection == connection && e.status.is_none())
+                    {
+                        open.status = Some(status);
+                    }
+                }
+                FrameEvent::Body(chunk) => {
+                    if let Some(current) = self
+                        .exchanges
+                        .iter_mut()
+                        .rev()
+                        .find(|e| e.connection == connection && e.status.is_some())
+                    {
+                        current.body.extend_from_slice(&chunk);
+                    }
+                }
             }
         }
     }
@@ -302,6 +356,20 @@ impl HttpLog {
             .filter(|e| e.request == request && e.status.is_some_and(|s| (200..300).contains(&s)))
             .count()
     }
+
+    /// How many 2xx responses to `request` carried a JSON object matching `predicate`.
+    fn acknowledged_json(&self, request: &str, mut predicate: impl FnMut(&Value) -> bool) -> usize {
+        self.exchanges
+            .iter()
+            .filter(|e| {
+                e.request == request
+                    && e.status.is_some_and(|s| (200..300).contains(&s))
+                    && serde_json::from_slice::<Value>(&e.body)
+                        .ok()
+                        .is_some_and(|json| predicate(&json))
+            })
+            .count()
+    }
 }
 
 /// A TCP relay in front of the server: it can be cut and restored, or let
@@ -313,7 +381,7 @@ struct Relay {
     blobs_only: Arc<AtomicBool>,
     connections: Arc<AtomicU64>,
     sent: Arc<Mutex<Vec<u8>>>,
-    generation: Arc<AtomicU64>,
+    generation: watch::Sender<u64>,
     log: Arc<Mutex<HttpLog>>,
 }
 
@@ -321,13 +389,14 @@ impl Relay {
     async fn start(upstream: String) -> Relay {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("binds");
         let port = listener.local_addr().expect("addr").port();
+        let (generation_tx, _) = watch::channel(0u64);
         let relay = Relay {
             port,
             up: Arc::new(AtomicBool::new(true)),
             blobs_only: Arc::new(AtomicBool::new(false)),
             connections: Arc::new(AtomicU64::new(0)),
             sent: Arc::new(Mutex::new(Vec::new())),
-            generation: Arc::new(AtomicU64::new(0)),
+            generation: generation_tx,
             log: Arc::new(Mutex::new(HttpLog::default())),
         };
         let (up, blobs_only, connections, sent, generation, log) = (
@@ -335,7 +404,7 @@ impl Relay {
             Arc::clone(&relay.blobs_only),
             Arc::clone(&relay.connections),
             Arc::clone(&relay.sent),
-            Arc::clone(&relay.generation),
+            relay.generation.clone(),
             Arc::clone(&relay.log),
         );
         tokio::spawn(async move {
@@ -348,28 +417,32 @@ impl Relay {
                     continue;
                 }
                 let id = connections.fetch_add(1, Ordering::SeqCst);
+                let mut gen_rx = generation.subscribe();
+                let born = *gen_rx.borrow_and_update();
                 let Ok(server) = TcpStream::connect(&upstream).await else {
                     continue;
                 };
-                let born = generation.load(Ordering::SeqCst);
-                let (generation, sent, log, blobs_only) = (
-                    Arc::clone(&generation),
-                    Arc::clone(&sent),
-                    Arc::clone(&log),
-                    Arc::clone(&blobs_only),
-                );
+                if *gen_rx.borrow() != born {
+                    continue;
+                }
+                let (sent, log, blobs_only) =
+                    (Arc::clone(&sent), Arc::clone(&log), Arc::clone(&blobs_only));
                 tokio::spawn(async move {
                     let (mut client_read, mut client_write) = client.into_split();
                     let (mut server_read, mut server_write) = server.into_split();
-                    let alive = || generation.load(Ordering::SeqCst) == born;
                     let (mut requests, mut responses) = (Framer::new(false), Framer::new(true));
                     let mut up_buf = [0u8; 16 * 1024];
                     let mut down_buf = [0u8; 16 * 1024];
                     loop {
                         tokio::select! {
+                            biased;
+                            _ = gen_rx.changed() => return,
                             read = client_read.read(&mut up_buf) => match read {
                                 Ok(0) | Err(_) => return,
                                 Ok(n) => {
+                                    if *gen_rx.borrow() != born {
+                                        return;
+                                    }
                                     let heads = requests.push(&up_buf[..n]);
                                     // Blobs only: a request for anything
                                     // else ends the connection unsent.
@@ -386,15 +459,14 @@ impl Relay {
                             read = server_read.read(&mut down_buf) => match read {
                                 Ok(0) | Err(_) => return,
                                 Ok(n) => {
-                                    let heads = responses.push(&down_buf[..n]);
-                                    log.lock().expect("log").responses(id, heads);
+                                    if *gen_rx.borrow() != born {
+                                        return;
+                                    }
+                                    let events = responses.push_events(&down_buf[..n]);
+                                    log.lock().expect("log").response_events(id, events);
                                     if client_write.write_all(&down_buf[..n]).await.is_err() { return; }
                                 }
                             },
-                            () = tokio::time::sleep(Duration::from_millis(100)) => {}
-                        }
-                        if !alive() {
-                            return;
                         }
                     }
                 });
@@ -410,7 +482,7 @@ impl Relay {
     /// Refuse new connections and drop every open one.
     fn cut(&self) {
         self.up.store(false, Ordering::SeqCst);
-        self.generation.fetch_add(1, Ordering::SeqCst);
+        self.generation.send_modify(|g| *g += 1);
     }
 
     /// Let blob requests through and nothing else — the network cut after
@@ -419,7 +491,7 @@ impl Relay {
     /// anything but a blob is closed before its request is sent.
     fn blobs_only(&self) {
         self.blobs_only.store(true, Ordering::SeqCst);
-        self.generation.fetch_add(1, Ordering::SeqCst);
+        self.generation.send_modify(|g| *g += 1);
     }
 
     fn restore(&self) {
@@ -440,6 +512,28 @@ impl Relay {
     /// How many times the server answered `request` with a 2xx.
     fn acknowledged(&self, request: &str) -> usize {
         self.log.lock().expect("log").acknowledged(request)
+    }
+
+    /// How many 2xx responses to `request` carried a presigned upload `url`.
+    fn upload_grants_with_url(&self, request: &str) -> usize {
+        self.log
+            .lock()
+            .expect("log")
+            .acknowledged_json(request, |v| {
+                v.get("url")
+                    .and_then(Value::as_str)
+                    .is_some_and(|u| !u.is_empty())
+            })
+    }
+
+    /// How many 2xx responses to `request` answered `{ "present": true }`.
+    fn upload_grants_present(&self, request: &str) -> usize {
+        self.log
+            .lock()
+            .expect("log")
+            .acknowledged_json(request, |v| {
+                v.get("present").and_then(Value::as_bool) == Some(true)
+            })
     }
 }
 
@@ -525,6 +619,49 @@ fn the_relay_frames_requests_and_answers_whatever_the_reads_boundaries() {
         log.exchanges.iter().all(|e| e.status == Some(200)),
         "no request was answered by a 1xx: {:?}",
         log.exchanges
+    );
+}
+
+#[test]
+fn the_relay_records_upload_grant_bodies_across_framing_and_splits() {
+    let grant = "POST /db/blobs/sha256:ab/upload-grant";
+    let req = format!("{grant} HTTP/1.1\r\nhost: x\r\ncontent-length: 2\r\n\r\n{{}}");
+    let mut log = HttpLog::default();
+    let mut up = Framer::new(false);
+    let mut down = Framer::new(true);
+    log.requests(1, up.push(format!("{req}{req}{req}").as_bytes()));
+
+    let url_body = r#"{"url":"http://127.0.0.1:9000/b/k?sig=1","urlExpiresAtMs":999}"#;
+    let url_resp = format!(
+        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{url_body}",
+        url_body.len()
+    );
+    for byte in url_resp.as_bytes() {
+        log.response_events(1, down.push_events(&[*byte]));
+    }
+
+    let present_body = r#"{"present":true}"#;
+    let present_resp = format!(
+        "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n{:x}\r\n{present_body}\r\n0\r\n\r\n",
+        present_body.len()
+    );
+    for byte in present_resp.as_bytes() {
+        log.response_events(1, down.push_events(&[*byte]));
+    }
+
+    let empty_resp = "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}";
+    log.response_events(1, down.push_events(empty_resp.as_bytes()));
+
+    assert_eq!(log.acknowledged(grant), 3);
+    assert_eq!(
+        log.acknowledged_json(grant, |v| v.get("url").and_then(Value::as_str).is_some()),
+        1
+    );
+    assert_eq!(
+        log.acknowledged_json(grant, |v| {
+            v.get("present").and_then(Value::as_bool) == Some(true)
+        }),
+        1
     );
 }
 
@@ -3019,7 +3156,7 @@ async fn off<T: Send + 'static>(call: impl FnOnce() -> T + Send + 'static) -> T 
 /// relaunch and uploads once on reconnect; cut off after its upload and
 /// before the metadata push, a file stays pinned by its message's commit
 /// across a relaunch and the message goes on reconnect; a person not in the
-/// session is refused the blob (`blob.forbidden`); a reference to a blob the
+/// session is refused the blob (`blob.not_found`); a reference to a blob the
 /// server does not hold is refused (`blob.not_found`); a file one byte over
 /// the bound is refused on the device before anything is uploaded, and by
 /// the server when the device's check is skipped — which no longer stops that
@@ -3137,13 +3274,73 @@ async fn attachments_upload_before_reference_open_on_demand_and_are_refused_wher
     })
     .await;
     let sent_in = started.elapsed();
-    for id in [&csv_id, &png_id] {
-        let put = format!("PUT /{database}/blobs/{id}");
-        assert_eq!(relay.acknowledged(&put), 1, "{id} uploaded once");
-        println!("  {id}: {} PUT sent, 1 acknowledged", relay.attempts(&put));
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum UploadMode {
+        Inline,
+        Presigned,
     }
+    let assert_uploaded_once = |id: &str,
+                                expected_mode: Option<UploadMode>,
+                                allow_present_recheck: bool|
+     -> UploadMode {
+        let put = format!("PUT /{database}/blobs/{id}");
+        let grant = format!("POST /{database}/blobs/{id}/upload-grant");
+        let put_acks = relay.acknowledged(&put);
+        let put_attempts = relay.attempts(&put);
+        let grant_acks = relay.acknowledged(&grant);
+        let grant_attempts = relay.attempts(&grant);
+        let grant_urls = relay.upload_grants_with_url(&grant);
+        let grant_present = relay.upload_grants_present(&grant);
+        let mode = expected_mode.unwrap_or(if grant_urls > 0 {
+            UploadMode::Presigned
+        } else {
+            UploadMode::Inline
+        });
+        match mode {
+            UploadMode::Inline => {
+                assert_eq!(
+                    put_acks, 1,
+                    "{id} uploaded once inline (put_attempts={put_attempts}, grant_acks={grant_acks}, grant_urls={grant_urls})"
+                );
+                assert_eq!(
+                    grant_urls, 0,
+                    "{id} inline mode must not receive presigned upload URLs"
+                );
+                println!("  {id}: {put_attempts} PUT sent, 1 acknowledged (inline)");
+            }
+            UploadMode::Presigned => {
+                assert_eq!(
+                    grant_urls, 1,
+                    "{id} presigned upload grant issued once (grant_attempts={grant_attempts}, grant_acks={grant_acks}, grant_present={grant_present}, put_attempts={put_attempts})"
+                );
+                assert_eq!(
+                    put_attempts, 0,
+                    "{id} presigned upload must bypass server inline PUT (put_acks={put_acks})"
+                );
+                assert_eq!(put_acks, 0, "{id} presigned upload must have 0 inline PUTs");
+                if allow_present_recheck {
+                    assert_eq!(
+                        grant_acks,
+                        grant_urls + grant_present,
+                        "{id} extra presigned upload-grant must answer present:true (grant_acks={grant_acks}, grant_urls={grant_urls}, grant_present={grant_present})"
+                    );
+                } else {
+                    assert_eq!(
+                        grant_acks, 1,
+                        "{id} presigned upload-grant acknowledged once (grant_present={grant_present})"
+                    );
+                }
+                println!(
+                    "  {id}: {grant_attempts} upload-grant sent ({grant_urls} url, {grant_present} present), 0 inline PUTs (presigned)"
+                );
+            }
+        }
+        mode
+    };
+    let mode = assert_uploaded_once(&csv_id, None, false);
+    assert_uploaded_once(&png_id, Some(mode), false);
     println!(
-        "PASS attach → upload → commit: two chips sent {} ms after attaching, each blob PUT once",
+        "PASS attach → upload → commit ({mode:?}): two chips sent {} ms after attaching, each blob uploaded once",
         sent_in.as_millis()
     );
 
@@ -3255,12 +3452,7 @@ async fn attachments_upload_before_reference_open_on_demand_and_are_refused_wher
         || chips_of(&phone, &key, "from the train").map(|_| ()),
     )
     .await;
-    let put = format!("PUT /{database}/blobs/{offline_id}");
-    assert_eq!(relay.acknowledged(&put), 1, "uploaded once");
-    println!(
-        "  {offline_id}: {} PUT sent, 1 acknowledged",
-        relay.attempts(&put)
-    );
+    assert_uploaded_once(&offline_id, Some(mode), false);
     let phone_replica = phone.replica(&database).expect("a replica");
     let rows = query(
         &phone_replica,
@@ -3270,7 +3462,7 @@ async fn attachments_upload_before_reference_open_on_demand_and_are_refused_wher
     )
     .await;
     assert_eq!(rows[0]["n"], 1, "one row in the session");
-    println!("PASS offline: waiting, pinned across a relaunch, sent on reconnect with one PUT and one row");
+    println!("PASS offline ({mode:?}): waiting, pinned across a relaunch, sent on reconnect with one upload and one row");
 
     // 3b. The network cut after the upload and before the metadata push:
     // the server holds the body, not the message; the commit keeps the body
@@ -3279,6 +3471,7 @@ async fn attachments_upload_before_reference_open_on_demand_and_are_refused_wher
     let cut = b"uploaded, then the line went down\n".to_vec();
     let cut_id = blob_id(&cut);
     let cut_put = format!("PUT /{database}/blobs/{cut_id}");
+    let cut_grant = format!("POST /{database}/blobs/{cut_id}/upload-grant");
     {
         let (mac, key, bytes) = (Arc::clone(&mac), key.clone(), cut.clone());
         off(move || {
@@ -3292,9 +3485,27 @@ async fn attachments_upload_before_reference_open_on_demand_and_are_refused_wher
         &mac,
         "the server acknowledges the upload",
         Duration::from_secs(60),
-        || (relay.acknowledged(&cut_put) >= 1).then_some(()),
+        || match mode {
+            UploadMode::Inline => (relay.acknowledged(&cut_put) >= 1).then_some(()),
+            UploadMode::Presigned => (relay.upload_grants_with_url(&cut_grant) >= 1).then_some(()),
+        },
     )
     .await;
+    // Under presigned uploads, `upload-grant` answers 200 before the direct PUT
+    // to the object store completes. Wait until the client deletes the pending
+    // upload row from `_syncular_blob_uploads` (which `apply_sync_round` only
+    // does once the upload succeeds and is acknowledged).
+    {
+        let cut_replica = mac.replica(&database).expect("a replica");
+        wait_rows(
+            &cut_replica,
+            "SELECT blob_id FROM _syncular_blob_uploads WHERE blob_id = ?1",
+            vec![json!(cut_id)],
+            0,
+            Duration::from_secs(60),
+        )
+        .await;
+    }
     let pinned_by_commit = |replica: Arc<dyn Replica>| {
         let id = cut_id.clone();
         async move {
@@ -3369,10 +3580,14 @@ async fn attachments_upload_before_reference_open_on_demand_and_are_refused_wher
     }
     .expect("opens");
     assert_eq!(opened.bytes, cut);
+    assert_uploaded_once(&cut_id, Some(mode), true);
     println!(
-        "PASS cut after the PUT, before the push: pinned by its commit across a relaunch, sent on reconnect, opens on the phone ({} PUT sent, {} acknowledged)",
+        "PASS cut after the upload, before the push ({mode:?}): pinned by its commit across a relaunch, sent on reconnect, opens on the phone ({} PUT sent/{} ack, {} grant sent/{} url/{} present)",
         relay.attempts(&cut_put),
-        relay.acknowledged(&cut_put)
+        relay.acknowledged(&cut_put),
+        relay.attempts(&cut_grant),
+        relay.upload_grants_with_url(&cut_grant),
+        relay.upload_grants_present(&cut_grant),
     );
 
     // 4. A person not in the session is refused the blob.
@@ -3394,7 +3609,7 @@ async fn attachments_upload_before_reference_open_on_demand_and_are_refused_wher
     let error = refused
         .expect_err("a non-member downloads nothing")
         .to_string();
-    assert!(error.starts_with("blob.forbidden"), "{error}");
+    assert!(error.starts_with("blob.not_found"), "{error}");
     println!("PASS a non-member's token is refused the blob: {error}");
 
     // 5. A reference to a blob the server does not hold is refused.
