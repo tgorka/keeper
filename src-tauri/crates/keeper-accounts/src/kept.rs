@@ -29,6 +29,23 @@ pub fn kept_view_path(data_dir: &Path, server: &ServerUrl) -> PathBuf {
         .join("domains.json")
 }
 
+/// Keep `view` for `server` under `data_dir` (staged `domains.json.new`, then renamed), the file
+/// [`read_kept_view`] and [`listable_now`] read.
+///
+/// # Errors
+///
+/// Returns any I/O or serialisation error encountered while staging or renaming the file.
+pub fn keep_view(data_dir: &Path, server: &ServerUrl, view: &DomainsVm) -> std::io::Result<()> {
+    let path = kept_view_path(data_dir, server);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let bytes = serde_json::to_vec(view).map_err(std::io::Error::other)?;
+    let staged = path.with_extension("json.new");
+    std::fs::write(&staged, bytes)?;
+    std::fs::rename(staged, path)
+}
+
 /// Why the kept view could not be read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KeptViewError {
