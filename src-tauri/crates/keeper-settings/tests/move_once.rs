@@ -1,11 +1,16 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
-use keeper_settings::move_once::{drive_reference, run, Input, Sink, SinkError};
+use keeper_ports::Replica;
+use keeper_settings::move_once::{drive_reference, run, Input, Records, Sink, SinkError};
+use keeper_settings::records::{Settings, VALUES};
+use keeper_settings::{Table, Verbatim};
 use keeper_settings_api::record::Device;
 use keeper_settings_api::travel::Travel;
 use keeper_settings_api::Refusal;
+use keeper_testkit::hub::Hub;
 use tempfile::TempDir;
 
 const LOGIN: &str = "tg";
@@ -549,4 +554,125 @@ fn a_sink_refusal_is_reported_and_nothing_else_stops() {
         .records
         .contains_key(&("*".to_string(), "offer:matrix:@tg:example".to_string(),)));
     assert!(sink.moved());
+}
+
+#[derive(Default)]
+struct MemTable(Mutex<BTreeMap<String, String>>);
+
+impl Table for MemTable {
+    fn get(&self, key: &str) -> Option<String> {
+        self.0.lock().expect("lock table").get(key).cloned()
+    }
+
+    fn set(&self, key: &str, value: &str) -> Result<(), String> {
+        self.0
+            .lock()
+            .expect("lock table")
+            .insert(key.to_owned(), value.to_owned());
+        Ok(())
+    }
+
+    fn remove(&self, key: &str) -> Result<(), String> {
+        self.0.lock().expect("lock table").remove(key);
+        Ok(())
+    }
+
+    fn rows(&self) -> BTreeMap<String, String> {
+        self.0.lock().expect("lock table").clone()
+    }
+}
+
+#[test]
+fn real_shaped_matrix_offer_moves_through_records_sink() {
+    let tmp = tempfile::tempdir().expect("create tempdir");
+    let repo = tmp.path().join("repo");
+    let person_dir = repo.join("ana");
+    fs::create_dir_all(&person_dir).expect("create repo/ana directory");
+
+    fs::write(
+        person_dir.join("matrix.toml"),
+        r#"[[account]]
+user_id = "@ana:example.org"
+homeserver_url = "https://matrix.example.org"
+kind = "oidc"
+devices = ["mac"]
+
+[[account]]
+user_id = "@secret:example.org"
+homeserver_url = "https://ana:secret@matrix.example.org"
+kind = "oidc"
+devices = ["mac"]
+"#,
+    )
+    .expect("write matrix.toml");
+
+    let hub = Hub::new();
+    let (source, replica) = hub.owner_source("ana", "ana", "mac.1");
+    let settings = Settings::linked(source, DEVICE_ID.to_owned());
+    let table = MemTable::default();
+    let empty = BTreeMap::new();
+    let input = Input {
+        repo: &repo,
+        login: "ana",
+        device_name: DEVICE_NAME,
+        device_id: DEVICE_ID,
+        local: &empty,
+        base: &empty,
+    };
+    let mut sink = Records {
+        settings: &settings,
+        table: &table,
+        tr: &Verbatim,
+        account_id: "acct",
+        now_ms: 1_000,
+    };
+
+    let report = run(&input, &Travel::contract(), &mut sink).expect("move_once::run");
+    Replica::sync_now(&*replica);
+
+    assert!(
+        report
+            .moved
+            .iter()
+            .any(|moved| moved.device == Device::Person
+                && moved.key == "offer:matrix:@ana:example.org"),
+        "expected offer:matrix:@ana:example.org to move; moved={:?}, refused={:?}",
+        report.moved,
+        report.refused
+    );
+    assert!(
+        report.refused.iter().any(|refused| {
+            refused.key == "offer:matrix:@secret:example.org"
+                && refused.refusal == Refusal::CredentialValue
+        }),
+        "expected offer:matrix:@secret:example.org refused with CredentialValue: {:?}",
+        report.refused
+    );
+    assert_eq!(
+        report.refused.len(),
+        1,
+        "only the credential-bearing Matrix offer may be refused: {:?}",
+        report.refused
+    );
+
+    let rows = hub.rows(VALUES);
+    let stored = rows
+        .iter()
+        .find(|row| {
+            row.get("id").and_then(serde_json::Value::as_str)
+                == Some("*/offer:matrix:@ana:example.org")
+        })
+        .and_then(|row| row.get("value").and_then(serde_json::Value::as_str))
+        .expect("moved Matrix offer row must be synced to hub");
+    let parsed: serde_json::Value = serde_json::from_str(stored).expect("valid offer JSON");
+    assert_eq!(parsed["homeserver_url"], "https://matrix.example.org");
+    assert_eq!(parsed["kind"], "oidc");
+    assert_eq!(parsed["user_id"], "@ana:example.org");
+    assert!(
+        !rows.iter().any(|row| {
+            row.get("id").and_then(serde_json::Value::as_str)
+                == Some("*/offer:matrix:@secret:example.org")
+        }),
+        "credential-bearing Matrix offer must not be synced to hub"
+    );
 }
