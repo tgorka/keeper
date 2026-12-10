@@ -12,7 +12,7 @@ use crate::{Files, FilesError};
 
 impl Files {
     /// Charge the server assesses for moving `entry` across drives: `2` for a
-    /// file, `2 * (live descendants + 1)` for a folder.
+    /// file, `2 * (descendant rows of every lifecycle + 1)` for a folder.
     pub(crate) fn cross_charge(&self, entry: &Entry) -> Result<usize, FilesError> {
         if entry.kind == Kind::File {
             return Ok(2);
@@ -20,7 +20,7 @@ impl Files {
         let mut descendants: usize = 0;
         let mut stack = vec![entry.id.clone()];
         while let Some(dir_id) = stack.pop() {
-            for child in self.children(&dir_id)? {
+            for child in self.rows_under(&dir_id)? {
                 descendants = descendants.saturating_add(1);
                 if child.kind == Kind::Dir {
                     stack.push(child.id);
@@ -82,12 +82,14 @@ impl Files {
         units: &mut Vec<(WireOp, usize)>,
         planned_dirs: &mut Vec<String>,
     ) -> Result<(), FilesError> {
+        let target_fold = keeper_paths::names::name_fold(target_name);
         let (tid, needs_create) = match self.local_store().split_target(&src.id)? {
             Some(id) => match self.entry(&id)? {
                 Some(existing)
                     if existing.lifecycle == Lifecycle::Live
                         && existing.kind == Kind::Dir
-                        && existing.parent_id == target_parent_id =>
+                        && existing.parent_id == target_parent_id
+                        && existing.name_fold == target_fold =>
                 {
                     (id, false)
                 }
@@ -103,7 +105,9 @@ impl Files {
         }
         for child in self.children(&src.id)? {
             let charge = self.cross_charge(&child)?;
-            if charge <= CHANGE_LIMIT {
+            let needs_split = child.kind == Kind::Dir
+                && (charge > CHANGE_LIMIT || self.local_store().split_target(&child.id)?.is_some());
+            if !needs_split {
                 units.push((
                     WireOp::Move {
                         id: child.id,

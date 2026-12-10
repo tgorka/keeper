@@ -2341,3 +2341,508 @@ fn a_folder_of_200_entries_moves_to_another_drive_in_batches() {
         );
     }
 }
+
+#[test]
+fn large_drive_root_move_is_refused_and_drive_survives() {
+    use keeper_files_api::rows::{Kind, Lifecycle};
+
+    let world = World::new();
+    let other_root = world.server.create_drive("owner", "other");
+    let notes_root = world
+        .server
+        .entries()
+        .into_iter()
+        .find(|e| e.is_root() && e.name == DRIVE)
+        .expect("notes drive root")
+        .id;
+
+    for i in 0..70 {
+        let name = format!("r{i:03}.txt");
+        let body = format!("root-file-{i:03}\n");
+        let cid = world.store.seed(body.as_bytes());
+        world
+            .server
+            .create_file("owner", &notes_root, &name, &cid, body.len() as u64);
+    }
+
+    let dev = person(&world, "ed", "ed.1", Role::Editor);
+    dev.files.subscribe_drives().expect("subscribe drives");
+    dev.replica.pull();
+
+    let err = run_err(
+        &dev.files,
+        &[
+            "move",
+            "--entry",
+            &notes_root,
+            "--to-drive",
+            "other",
+            "--to",
+            "NotesCopy",
+        ],
+    );
+    assert_ne!(err["code"], Value::Null, "{err}");
+
+    let after = world.server.entries();
+    assert!(
+        after
+            .iter()
+            .any(|e| e.id == notes_root && e.lifecycle == Lifecycle::Live),
+        "notes drive root must remain live"
+    );
+    let still_in_notes = after
+        .iter()
+        .filter(|e| {
+            e.parent_id == notes_root && e.kind == Kind::File && e.lifecycle == Lifecycle::Live
+        })
+        .count();
+    assert_eq!(still_in_notes, 70, "all 70 files must remain in notes root");
+    let in_other = after
+        .iter()
+        .filter(|e| {
+            e.parent_id == other_root && e.id != other_root && e.lifecycle == Lifecycle::Live
+        })
+        .count();
+    assert_eq!(in_other, 0, "other drive must remain untouched");
+}
+
+#[test]
+fn cross_drive_move_resumes_when_remainder_is_within_change_limit() {
+    use std::collections::HashSet;
+
+    use keeper_files_api::rows::{Kind, Lifecycle};
+
+    let world = World::new();
+    let other_root = world.server.create_drive("owner", "other");
+    let notes_root = world
+        .server
+        .entries()
+        .into_iter()
+        .find(|e| e.is_root() && e.name == DRIVE)
+        .expect("notes drive root")
+        .id;
+    let bulk = world.server.mkdir("owner", &notes_root, "Bulk");
+
+    let mut id_f065 = String::new();
+    for i in 0..70 {
+        let name = format!("f{i:03}.txt");
+        let body = format!("small-bulk-{i:03}\n");
+        let cid = world.store.seed(body.as_bytes());
+        let id = world
+            .server
+            .create_file("owner", &bulk, &name, &cid, body.len() as u64);
+        if i == 65 {
+            id_f065 = id;
+        }
+    }
+
+    let dev = person(&world, "ed", "ed.1", Role::Editor);
+    dev.files.subscribe_drives().expect("subscribe drives");
+    dev.replica.pull();
+
+    world
+        .server
+        .move_entry("owner", &id_f065, &bulk, "g065.txt");
+
+    let move_args = [
+        "move",
+        "--drive",
+        DRIVE,
+        "Bulk",
+        "--to-drive",
+        "other",
+        "--to",
+        "Bulk",
+    ];
+    let err = run_err(&dev.files, &move_args);
+    assert_eq!(err["code"], "conflict", "{err}");
+
+    let other_drive_key = keeper_files_api::ids::drive_key(DOMAIN, "other");
+    let mid = world.server.entries();
+    let other_bulk_id = mid
+        .iter()
+        .find(|e| {
+            e.drive_key == other_drive_key
+                && e.parent_id == other_root
+                && e.name == "Bulk"
+                && e.kind == Kind::Dir
+                && e.lifecycle == Lifecycle::Live
+        })
+        .expect("other:Bulk created in batch 1")
+        .id
+        .clone();
+    let moved_in_batch1 = mid
+        .iter()
+        .filter(|e| {
+            e.parent_id == other_bulk_id && e.kind == Kind::File && e.lifecycle == Lifecycle::Live
+        })
+        .count();
+    assert_eq!(moved_in_batch1, 63, "batch 1 must move 63 files, leaving 7");
+
+    dev.replica.pull();
+    let ok = run_ok(&dev.files, &move_args);
+    assert_eq!(ok["outcome"], "accepted", "{ok}");
+
+    let after = world.server.entries();
+    let final_bulks: Vec<_> = after
+        .iter()
+        .filter(|e| {
+            e.drive_key == other_drive_key
+                && e.parent_id == other_root
+                && e.name == "Bulk"
+                && e.kind == Kind::Dir
+                && e.lifecycle == Lifecycle::Live
+        })
+        .collect();
+    assert_eq!(final_bulks.len(), 1);
+    assert_eq!(final_bulks[0].id, other_bulk_id);
+
+    let moved_names: HashSet<_> = after
+        .iter()
+        .filter(|e| {
+            e.parent_id == other_bulk_id && e.kind == Kind::File && e.lifecycle == Lifecycle::Live
+        })
+        .map(|e| e.name.as_str())
+        .collect();
+    assert_eq!(moved_names.len(), 70);
+    assert!(moved_names.contains("g065.txt"));
+    assert!(!moved_names.contains("f065.txt"));
+    assert!(
+        !after
+            .iter()
+            .any(|e| e.id == bulk && e.lifecycle == Lifecycle::Live),
+        "notes:Bulk must be deleted after resume"
+    );
+}
+
+#[test]
+fn nested_cross_drive_split_resumes_into_existing_child_folder() {
+    use std::collections::HashSet;
+
+    use keeper_files_api::rows::{Kind, Lifecycle};
+
+    let world = World::new();
+    let other_root = world.server.create_drive("owner", "other");
+    let notes_root = world
+        .server
+        .entries()
+        .into_iter()
+        .find(|e| e.is_root() && e.name == DRIVE)
+        .expect("notes drive root")
+        .id;
+    let bulk = world.server.mkdir("owner", &notes_root, "Bulk");
+    let child_c = world.server.mkdir("owner", &bulk, "C");
+
+    let mut id_f065 = String::new();
+    for i in 0..70 {
+        let name = format!("f{i:03}.txt");
+        let body = format!("nested-file-{i:03}\n");
+        let cid = world.store.seed(body.as_bytes());
+        let id = world
+            .server
+            .create_file("owner", &child_c, &name, &cid, body.len() as u64);
+        if i == 65 {
+            id_f065 = id;
+        }
+    }
+
+    let dev = person(&world, "ed", "ed.1", Role::Editor);
+    dev.files.subscribe_drives().expect("subscribe drives");
+    dev.replica.pull();
+
+    world
+        .server
+        .move_entry("owner", &id_f065, &child_c, "g065.txt");
+
+    let move_args = [
+        "move",
+        "--drive",
+        DRIVE,
+        "Bulk",
+        "--to-drive",
+        "other",
+        "--to",
+        "Bulk",
+    ];
+    let err = run_err(&dev.files, &move_args);
+    assert_eq!(err["code"], "conflict", "{err}");
+
+    let other_drive_key = keeper_files_api::ids::drive_key(DOMAIN, "other");
+    let mid = world.server.entries();
+    let other_bulk_id = mid
+        .iter()
+        .find(|e| {
+            e.drive_key == other_drive_key
+                && e.parent_id == other_root
+                && e.name == "Bulk"
+                && e.kind == Kind::Dir
+                && e.lifecycle == Lifecycle::Live
+        })
+        .expect("other:Bulk created")
+        .id
+        .clone();
+    let other_c_id = mid
+        .iter()
+        .find(|e| {
+            e.drive_key == other_drive_key
+                && e.parent_id == other_bulk_id
+                && e.name == "C"
+                && e.kind == Kind::Dir
+                && e.lifecycle == Lifecycle::Live
+        })
+        .expect("other:Bulk/C created")
+        .id
+        .clone();
+    let in_other_c = mid
+        .iter()
+        .filter(|e| {
+            e.parent_id == other_c_id && e.kind == Kind::File && e.lifecycle == Lifecycle::Live
+        })
+        .count();
+    assert!(in_other_c > 0 && in_other_c < 70, "got {in_other_c}");
+
+    dev.replica.pull();
+    let ok = run_ok(&dev.files, &move_args);
+    assert_eq!(ok["outcome"], "accepted", "{ok}");
+
+    let after = world.server.entries();
+    let final_cs: Vec<_> = after
+        .iter()
+        .filter(|e| {
+            e.drive_key == other_drive_key
+                && e.parent_id == other_bulk_id
+                && e.name == "C"
+                && e.kind == Kind::Dir
+                && e.lifecycle == Lifecycle::Live
+        })
+        .collect();
+    assert_eq!(final_cs.len(), 1);
+    assert_eq!(final_cs[0].id, other_c_id);
+
+    let moved_names: HashSet<_> = after
+        .iter()
+        .filter(|e| {
+            e.parent_id == other_c_id && e.kind == Kind::File && e.lifecycle == Lifecycle::Live
+        })
+        .map(|e| e.name.as_str())
+        .collect();
+    assert_eq!(moved_names.len(), 70);
+    assert!(moved_names.contains("g065.txt"));
+    assert!(!moved_names.contains("f065.txt"));
+    assert!(
+        !after
+            .iter()
+            .any(|e| (e.id == bulk || e.id == child_c) && e.lifecycle == Lifecycle::Live),
+        "source Bulk and C must no longer be live"
+    );
+}
+
+#[test]
+fn cross_drive_move_counts_deleted_descendants_when_splitting() {
+    use keeper_files_api::rows::{Kind, Lifecycle};
+
+    let world = World::new();
+    let other_root = world.server.create_drive("owner", "other");
+    let notes_root = world
+        .server
+        .entries()
+        .into_iter()
+        .find(|e| e.is_root() && e.name == DRIVE)
+        .expect("notes drive root")
+        .id;
+    let bulk = world.server.mkdir("owner", &notes_root, "Bulk");
+    let child_c = world.server.mkdir("owner", &bulk, "C");
+
+    for i in 0..40 {
+        let name = format!("b{i:02}.txt");
+        let body = format!("bulk-live-{i:02}\n");
+        let cid = world.store.seed(body.as_bytes());
+        world
+            .server
+            .create_file("owner", &bulk, &name, &cid, body.len() as u64);
+    }
+    for i in 0..70 {
+        let name = format!("c{i:02}.txt");
+        let body = format!("c-file-{i:02}\n");
+        let cid = world.store.seed(body.as_bytes());
+        let id = world
+            .server
+            .create_file("owner", &child_c, &name, &cid, body.len() as u64);
+        if i >= 50 {
+            world.server.delete_entry("owner", &id);
+        }
+    }
+
+    let dev = person(&world, "ed", "ed.1", Role::Editor);
+    dev.files.subscribe_drives().expect("subscribe drives");
+    dev.replica.pull();
+
+    let ok = run_ok(
+        &dev.files,
+        &[
+            "move",
+            "--drive",
+            DRIVE,
+            "Bulk",
+            "--to-drive",
+            "other",
+            "--to",
+            "Bulk",
+        ],
+    );
+    assert_eq!(ok["outcome"], "accepted", "{ok}");
+
+    let other_drive_key = keeper_files_api::ids::drive_key(DOMAIN, "other");
+    let after = world.server.entries();
+    let other_bulk_id = after
+        .iter()
+        .find(|e| {
+            e.drive_key == other_drive_key
+                && e.parent_id == other_root
+                && e.name == "Bulk"
+                && e.kind == Kind::Dir
+                && e.lifecycle == Lifecycle::Live
+        })
+        .expect("other:Bulk")
+        .id
+        .clone();
+    let other_c_id = after
+        .iter()
+        .find(|e| {
+            e.drive_key == other_drive_key
+                && e.parent_id == other_bulk_id
+                && e.name == "C"
+                && e.kind == Kind::Dir
+                && e.lifecycle == Lifecycle::Live
+        })
+        .expect("other:Bulk/C")
+        .id
+        .clone();
+    let bulk_files = after
+        .iter()
+        .filter(|e| {
+            e.parent_id == other_bulk_id && e.kind == Kind::File && e.lifecycle == Lifecycle::Live
+        })
+        .count();
+    let c_files = after
+        .iter()
+        .filter(|e| {
+            e.parent_id == other_c_id && e.kind == Kind::File && e.lifecycle == Lifecycle::Live
+        })
+        .count();
+    assert_eq!(bulk_files, 40);
+    assert_eq!(c_files, 50);
+    assert!(
+        !after
+            .iter()
+            .any(|e| (e.id == bulk || e.id == child_c) && e.lifecycle == Lifecycle::Live),
+        "source Bulk and C must no longer be live"
+    );
+}
+
+#[test]
+fn renamed_recorded_split_target_is_not_reused() {
+    use keeper_files_api::rows::{Kind, Lifecycle};
+
+    let world = World::new();
+    let other_root = world.server.create_drive("owner", "other");
+    let notes_root = world
+        .server
+        .entries()
+        .into_iter()
+        .find(|e| e.is_root() && e.name == DRIVE)
+        .expect("notes drive root")
+        .id;
+    let bulk = world.server.mkdir("owner", &notes_root, "Bulk");
+
+    let mut id_f065 = String::new();
+    for i in 0..70 {
+        let name = format!("f{i:03}.txt");
+        let body = format!("rename-target-{i:03}\n");
+        let cid = world.store.seed(body.as_bytes());
+        let id = world
+            .server
+            .create_file("owner", &bulk, &name, &cid, body.len() as u64);
+        if i == 65 {
+            id_f065 = id;
+        }
+    }
+
+    let dev = person(&world, "ed", "ed.1", Role::Editor);
+    dev.files.subscribe_drives().expect("subscribe drives");
+    dev.replica.pull();
+
+    world
+        .server
+        .move_entry("owner", &id_f065, &bulk, "g065.txt");
+
+    let move_args = [
+        "move",
+        "--drive",
+        DRIVE,
+        "Bulk",
+        "--to-drive",
+        "other",
+        "--to",
+        "Bulk",
+    ];
+    let err = run_err(&dev.files, &move_args);
+    assert_eq!(err["code"], "conflict", "{err}");
+
+    let other_drive_key = keeper_files_api::ids::drive_key(DOMAIN, "other");
+    let mid = world.server.entries();
+    let first_target_id = mid
+        .iter()
+        .find(|e| {
+            e.drive_key == other_drive_key
+                && e.parent_id == other_root
+                && e.name == "Bulk"
+                && e.kind == Kind::Dir
+                && e.lifecycle == Lifecycle::Live
+        })
+        .expect("first other:Bulk")
+        .id
+        .clone();
+
+    world
+        .server
+        .move_entry("owner", &first_target_id, &other_root, "MovedAside");
+
+    dev.replica.pull();
+    let ok = run_ok(&dev.files, &move_args);
+    assert_eq!(ok["outcome"], "accepted", "{ok}");
+
+    let after = world.server.entries();
+    let new_bulk = after
+        .iter()
+        .find(|e| {
+            e.drive_key == other_drive_key
+                && e.parent_id == other_root
+                && e.name == "Bulk"
+                && e.kind == Kind::Dir
+                && e.lifecycle == Lifecycle::Live
+        })
+        .expect("new other:Bulk created");
+    assert_ne!(new_bulk.id, first_target_id);
+
+    let in_moved_aside = after
+        .iter()
+        .filter(|e| {
+            e.parent_id == first_target_id && e.kind == Kind::File && e.lifecycle == Lifecycle::Live
+        })
+        .count();
+    let in_new_bulk = after
+        .iter()
+        .filter(|e| {
+            e.parent_id == new_bulk.id && e.kind == Kind::File && e.lifecycle == Lifecycle::Live
+        })
+        .count();
+    assert_eq!(in_moved_aside, 63);
+    assert_eq!(in_new_bulk, 7);
+    assert!(
+        !after
+            .iter()
+            .any(|e| e.id == bulk && e.lifecycle == Lifecycle::Live),
+        "notes:Bulk must no longer be live"
+    );
+}

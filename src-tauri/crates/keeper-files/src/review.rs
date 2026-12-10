@@ -198,6 +198,7 @@ impl Files {
             Change::Move { target, to } => {
                 let (entry, parent, leaf) = self.resolve_move(target, to)?;
                 if entry.kind == Kind::Dir
+                    && !entry.is_root()
                     && entry.drive_key != parent.drive_key
                     && (self.cross_charge(&entry)? > CHANGE_LIMIT
                         || self.local_store().split_target(&entry.id)?.is_some())
