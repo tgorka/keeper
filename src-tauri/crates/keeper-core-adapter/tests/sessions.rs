@@ -205,6 +205,7 @@ async fn ac10_no_read_moves_the_read_point_or_writes_a_commit() {
         .expect("open")
         .expect("ok");
     assert_eq!(event["message"]["id"], "a2");
+    world.outbox_at(TGDRIVE, 3).await;
     let after_write = world.marks(TGDRIVE, "s");
     assert_eq!(after_write.0, before.0, "the read point stays");
     tokio::time::sleep(Duration::from_secs(1)).await;
@@ -286,6 +287,8 @@ async fn send_is_refused_then_needs_a_proposal_then_is_the_person_s() {
     world.write(NEURADRIVE, session("theirs", days_ago(1), None));
     let outboxes =
         |world: &World| [TGDRIVE, NEURADRIVE].map(|database| world.marks(database, "s").1);
+    world.outbox_at(TGDRIVE, 3).await;
+    world.outbox_at(NEURADRIVE, 2).await;
     let before = outboxes(&world);
     for id in ["nope", "theirs"] {
         let unknown = call(
