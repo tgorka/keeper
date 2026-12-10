@@ -278,6 +278,11 @@ pub fn spawn_write_back_driver() {
 }
 
 #[cfg_attr(not(desktop), allow(dead_code))]
+fn track_cards(domain: &str, wb: &WriteBack) {
+    write_back_cards().insert(domain.to_owned(), wb.cards());
+}
+
+#[cfg_attr(not(desktop), allow(dead_code))]
 fn write_back_domain(
     hq: &Arc<Hq>,
     domain: &str,
@@ -285,7 +290,7 @@ fn write_back_domain(
 ) {
     let (wb, last) = domains.entry(domain.to_owned()).or_insert_with(|| {
         let wb = WriteBack::new();
-        write_back_cards().insert(domain.to_owned(), wb.cards());
+        track_cards(domain, &wb);
         (wb, None)
     });
     let now_ms = std::time::SystemTime::now()
@@ -306,3 +311,7 @@ fn write_back_domain(
         tracing::debug!(%error, "files: a write-back pass did not run");
     }
 }
+
+#[cfg(test)]
+#[path = "files_ipc_conflicts_tests.rs"]
+mod conflicts_tests;

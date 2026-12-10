@@ -3803,7 +3803,7 @@ fn space_source(vault: &Vault, space_id: &str) -> Option<SpaceForCreate> {
 /// out-parameter rather than a return value because the note is created either
 /// way: a notice is something to say about a note that exists, never a reason
 /// not to write one.
-fn create_note(
+pub(crate) fn create_note(
     vault: &Vault,
     req: &NoteCreateReq,
     seed: &seed::Seed,
