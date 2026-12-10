@@ -138,7 +138,7 @@ async fn serve(args: Args, writes: WriteMode, lock: Arc<DataLock>, printer: &Pri
     let token = std::env::var("KEEPER_GRAPH_TOKEN")
         .ok()
         .filter(|t| !t.is_empty());
-    let (_, bindings) = match crate::graph::open_domains(
+    let (_, bindings) = match crate::graph::open_domains_unsubscribed(
         &args.state,
         &args.url,
         &args.database,
@@ -207,11 +207,22 @@ async fn serve(args: Args, writes: WriteMode, lock: Arc<DataLock>, printer: &Pri
         domains: listed,
         writes,
     };
-    // The jobs and files modules act on the same replicas (story 123.7): one
-    // per domain; the files' transfer under the token the replicas link with.
-    let sources: Vec<Source> = held.iter().map(|h| h.source.clone()).collect();
-    let jobs = crate::jobs::bindings_over(&args.state, &args.url, &sources);
-    let files = crate::files::bindings_over(&args.state, &args.url, &sources, token.as_deref());
+    // Only listed domains subscribe graph, jobs and files units (F-123-4):
+    // an unlisted `--database` subscribes nothing, and a refused `--domain`
+    // exited above before any of these ran.
+    let listed_sources: Vec<Source> = held
+        .iter()
+        .filter(|h| policy.domains.contains(&h.domain))
+        .map(|h| h.source.clone())
+        .collect();
+    for (domain, subscribed) in keeper_graph::client::follow(&listed_sources, &args.domain) {
+        if let Err(error) = subscribed {
+            tracing::info!(%domain, %error, "graph: a domain's graph is not subscribed");
+        }
+    }
+    let jobs = crate::jobs::bindings_over(&args.state, &args.url, &listed_sources);
+    let files =
+        crate::files::bindings_over(&args.state, &args.url, &listed_sources, token.as_deref());
     let host = wire_host(&args.state, policy, held);
     let config = crate::graph::serve_config(&args.state);
     let runtime = match crate::compose::build(config, Some(&args.url), bindings, jobs, files) {
