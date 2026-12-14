@@ -15,6 +15,9 @@ use tauri::ipc::Channel;
 /// What `wire_settings_set` changes; a field left out stays as it is.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
+// Read only by the macOS socket; elsewhere the command answers `unsupported`
+// after deserializing, so the fields are never read there.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub struct WireSettingsChange {
     pub enabled: Option<bool>,
     pub writes: Option<String>,
