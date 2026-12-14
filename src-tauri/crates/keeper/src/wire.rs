@@ -241,37 +241,7 @@ pub(crate) fn compose_runtime(data_dir: &Path) -> Result<Composed, String> {
         )
         .with_vaults(move || crate::module_ports::reached_vaults(&vaults_dir)),
     );
-    let domains: Vec<DomainBinding> = sources
-        .into_iter()
-        .map(|source| DomainBinding {
-            server: server.clone(),
-            database: source.database.clone(),
-            actor: source.actor.clone(),
-            client: source.client.clone(),
-            source: Ok(source),
-        })
-        .collect();
-    let info = AppInfo {
-        version: env!("CARGO_PKG_VERSION").to_owned(),
-        build: option_env!("KEEPER_BUILD_SHA").unwrap_or("dev").to_owned(),
-        snapshot_digest: format!("{:x}", Sha256::digest(SNAPSHOT)),
-        domains: domains
-            .iter()
-            .map(|d| DomainVm {
-                server: d.server.clone(),
-                domain: d.database.clone(),
-            })
-            .collect(),
-        // The wire builds no palette: its runtime reserves no action id.
-        reserved_actions: Vec::new(),
-    };
-    let config = GraphConfig {
-        state,
-        worker: None,
-        macos_evidence: false,
-        worker_sha256: None,
-        ledger: None,
-    };
+    let (info, graph) = graph_parts(&server, state, sources);
     // Story 123.7: the accounts module reads the view keeper-core keeps under
     // the data directory for this device's agents server.
     let accounts = keeper_accounts::module::AccountsConfig {
@@ -283,7 +253,7 @@ pub(crate) fn compose_runtime(data_dir: &Path) -> Result<Composed, String> {
         Arc::new(move || crate::module_ports::reached_vaults(&reach_dir));
     let mut modules: Vec<Arc<dyn Module>> = vec![
         keeper_runtime::app_module(),
-        Arc::new(GraphModule::new(config, domains)),
+        Arc::new(graph),
         Arc::new(keeper_accounts::module::AccountsModule::new(accounts)),
         Arc::new(keeper_jobs::module::JobsModule::new(jobs)),
         Arc::new(keeper_files::module::FilesModule::new(files)),
@@ -321,6 +291,64 @@ pub(crate) fn compose_runtime(data_dir: &Path) -> Result<Composed, String> {
         local,
         host,
     })
+}
+
+/// The runtime's info and the graph module over `sources` (the paired
+/// `server`'s domains, their graph state under `state`): worker-free, with
+/// no `human-reads` (A-5). The socket's runtime and the app's own graph
+/// edits ([`compose_graph`]) use the same module, queue files and fences.
+fn graph_parts(
+    server: &str,
+    state: PathBuf,
+    sources: Vec<keeper_ports::Source>,
+) -> (AppInfo, GraphModule) {
+    let domains: Vec<DomainBinding> = sources
+        .into_iter()
+        .map(|source| DomainBinding {
+            server: server.to_owned(),
+            database: source.database.clone(),
+            actor: source.actor.clone(),
+            client: source.client.clone(),
+            source: Ok(source),
+        })
+        .collect();
+    let info = AppInfo {
+        version: env!("CARGO_PKG_VERSION").to_owned(),
+        build: option_env!("KEEPER_BUILD_SHA").unwrap_or("dev").to_owned(),
+        snapshot_digest: format!("{:x}", Sha256::digest(SNAPSHOT)),
+        domains: domains
+            .iter()
+            .map(|d| DomainVm {
+                server: d.server.clone(),
+                domain: d.database.clone(),
+            })
+            .collect(),
+        // The wire builds no palette: its runtime reserves no action id.
+        reserved_actions: Vec::new(),
+    };
+    let config = GraphConfig {
+        state,
+        worker: None,
+        macos_evidence: false,
+        worker_sha256: None,
+        ledger: None,
+    };
+    (info, GraphModule::new(config, domains))
+}
+
+/// The graph module alone over `Hq::sources()`, behind the in-process
+/// dispatcher: what the Graph view's edits and send driver call. Composing
+/// it subscribes no other module's units and opens nothing else.
+pub(crate) fn compose_graph(data_dir: &Path) -> Result<LocalDispatcher, String> {
+    let sources = crate::hq_ipc::service()
+        .map(|hq| hq.sources())
+        .unwrap_or_default();
+    let (server, state) = server_and_state(data_dir);
+    let (info, graph) = graph_parts(&server, state, sources);
+    let modules: Vec<Arc<dyn Module>> = vec![Arc::new(graph)];
+    Runtime::build(info, modules)
+        .map(|(_, local)| local)
+        .map_err(|error| error.to_string())
 }
 
 /// The runtime the socket dispatches to, composed at a switch-on; each

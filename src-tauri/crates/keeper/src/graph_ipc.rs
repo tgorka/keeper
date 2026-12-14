@@ -58,7 +58,7 @@ mod linked {
     };
     use keeper_ports::server::ServerUrl;
     use keeper_ports::{LinkState, Source};
-    use serde_json::{json, Value};
+    use serde_json::json;
 
     use super::failure;
 
@@ -73,9 +73,12 @@ mod linked {
 
     /// The domains whose graph rows unit this run made sure of.
     static HELD_ROWS: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Mutex::default);
-
     /// Wakes the send driver at once (an edit was kept).
     static WAKE: LazyLock<tokio::sync::Notify> = LazyLock::new(tokio::sync::Notify::new);
+
+    /// Held while an edit is kept and while the driver sends: an edit that
+    /// joins a waiting one withdraws it before the driver can send it.
+    static KEEPING: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(tokio::sync::Mutex::default);
 
     fn internal(message: impl Into<String>) -> IpcError {
         failure(IpcErrorCode::Internal, message)
@@ -122,23 +125,29 @@ mod linked {
         }
     }
 
-    /// The domain's graph queue: the file the graph module opens.
-    fn queue(source: &Source) -> Result<GraphQueue, String> {
+    /// The domain's graph queue: the file the graph module opens; `None`
+    /// while it does not exist (nothing was ever kept: it is not made here).
+    fn queue(source: &Source) -> Result<Option<GraphQueue>, String> {
         let data_dir = data_dir().map_err(|e| e.message)?;
         let (server, state) = crate::wire::server_and_state(&data_dir);
+        let path = ui::queue_file(&state, &source.database);
+        if !path.exists() {
+            return Ok(None);
+        }
         let url = ServerUrl::parse(&server)
             .ok()
             .flatten()
             .ok_or_else(|| "storage_unavailable".to_owned())?;
-        GraphQueue::open(
-            &ui::queue_file(&state, &source.database),
-            Binding::of(&url, source),
-        )
-        .map_err(|e| e.code().to_owned())
+        GraphQueue::open(&path, Binding::of(&url, source))
+            .map(Some)
+            .map_err(|e| e.code().to_owned())
     }
 
     fn intents(source: &Source) -> Result<Vec<Intent>, String> {
-        queue(source)?.intents().map_err(|e| e.code().to_owned())
+        match queue(source)? {
+            Some(queue) => queue.intents().map_err(|e| e.code().to_owned()),
+            None => Ok(Vec::new()),
+        }
     }
 
     fn remembered(domain: &str) -> BTreeMap<String, Remembered> {
@@ -148,6 +157,15 @@ mod linked {
             .get(domain)
             .cloned()
             .unwrap_or_default()
+    }
+
+    fn remember(domain: &str, kept: impl IntoIterator<Item = (String, Remembered)>) {
+        REMEMBERED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(domain.to_owned())
+            .or_default()
+            .extend(kept);
     }
 
     fn forget(domain: &str, request_id: &str) {
@@ -161,14 +179,33 @@ mod linked {
     }
 
     /// This device's edits of the domain over `graph`, or why the queue
-    /// could not be read (the overlay is then empty).
-    fn overlay(graph: &Graph<'_>, source: &Source) -> (Overlay, Option<String>) {
+    /// could not be read (shown, and no edit is planned over it). The
+    /// waiting edits this run did not know yet are remembered, so what
+    /// they move outlives their payload once they are accepted.
+    fn overlay(graph: &Graph<'_>, source: &Source) -> Overlay {
         match intents(source) {
-            Ok(intents) => (
-                Overlay::new(graph, intents, &remembered(&source.database)),
-                None,
-            ),
-            Err(code) => (Overlay::empty(), Some(ui::queue_sentence(&code))),
+            Ok(intents) => {
+                let overlay = Overlay::new(graph, intents, &remembered(&source.database));
+                remember(&source.database, overlay.learned());
+                overlay
+            }
+            Err(code) => Overlay::unreadable(ui::queue_sentence(&code)),
+        }
+    }
+
+    /// Let go of the records of the domain's settled edits (accepted ones
+    /// the replica now holds, withdrawn ones another change holds).
+    fn acknowledge_settled(graph: &Graph<'_>, source: &Source, overlay: &Overlay) {
+        let settled = overlay.settled(graph);
+        if settled.is_empty() {
+            return;
+        }
+        if let Ok(Some(mut q)) = queue(source) {
+            for request_id in settled {
+                if q.acknowledge(&request_id).is_ok() {
+                    forget(&source.database, &request_id);
+                }
+            }
         }
     }
 
@@ -214,7 +251,7 @@ mod linked {
         blocking(move || {
             let source = source(&domain)?;
             let graph = Graph::new(source.replica.as_ref(), &domain);
-            let (overlay, _) = overlay(&graph, &source);
+            let overlay = overlay(&graph, &source);
             Ok(ui::node_answer(
                 &graph,
                 &overlay,
@@ -232,7 +269,7 @@ mod linked {
         blocking(move || {
             let source = source(&domain)?;
             let graph = Graph::new(source.replica.as_ref(), &domain);
-            let (overlay, _) = overlay(&graph, &source);
+            let overlay = overlay(&graph, &source);
             let name = crate::hq_ipc::service()
                 .and_then(|hq| crate::files_readonly_ipc::open_cached(&hq, &domain).ok())
                 .and_then(|files| files.entry(&entry_id).ok().flatten())
@@ -272,7 +309,7 @@ mod linked {
             let domain = held.domain.clone();
             let source = source(&domain)?;
             let graph = Graph::new(source.replica.as_ref(), &domain);
-            let (overlay, _) = overlay(&graph, &source);
+            let overlay = overlay(&graph, &source);
             let hq = crate::hq_ipc::service()
                 .ok_or_else(|| internal("the agents server is not started yet"))?;
             let files = crate::files_readonly_ipc::open_cached(&hq, &domain).map_err(internal)?;
@@ -296,6 +333,7 @@ mod linked {
                     create_for_entry: None,
                     create_title: None,
                     archived_node: None,
+                    queue_sentence: overlay.unreadable.clone(),
                 })),
             }
         })
@@ -311,7 +349,7 @@ mod linked {
         blocking(move || {
             let source = source(&domain)?;
             let graph = Graph::new(source.replica.as_ref(), &domain);
-            let (overlay, _) = overlay(&graph, &source);
+            let overlay = overlay(&graph, &source);
             let limit = usize::try_from(limit).unwrap_or(ui::MAX_STRUCTURE_NODES);
             Ok(ui::neighbourhood(&graph, &overlay, &node_id, depth, limit))
         })
@@ -342,7 +380,7 @@ mod linked {
         blocking(move || {
             let source = source(&domain)?;
             let graph = Graph::new(source.replica.as_ref(), &domain);
-            let (overlay, _) = overlay(&graph, &source);
+            let overlay = overlay(&graph, &source);
             let limit = usize::try_from(limit).unwrap_or(ui::MAX_LIST);
             Ok(ui::suggest(&graph, &overlay, field, &text, &kinds, limit))
         })
@@ -353,8 +391,8 @@ mod linked {
         blocking(move || {
             let source = source(&domain)?;
             let graph = Graph::new(source.replica.as_ref(), &domain);
-            let (overlay, fenced) = overlay(&graph, &source);
-            Ok(ui::pending_vm(&domain, &overlay, fenced))
+            let overlay = overlay(&graph, &source);
+            Ok(ui::pending_vm(&domain, &overlay))
         })
         .await
     }
@@ -362,28 +400,37 @@ mod linked {
     pub async fn dismiss(domain: String, request_id: String) -> Result<GraphPendingVm, IpcError> {
         blocking(move || {
             let source = source(&domain)?;
-            queue(&source)
-                .and_then(|mut q| q.acknowledge(&request_id).map_err(|e| e.code().to_owned()))
-                .map_err(|code| internal(ui::queue_sentence(&code)))?;
+            if let Some(mut q) =
+                queue(&source).map_err(|code| internal(ui::queue_sentence(&code)))?
+            {
+                q.acknowledge(&request_id)
+                    .map_err(|e| internal(ui::queue_sentence(e.code())))?;
+            }
             forget(&domain, &request_id);
             let graph = Graph::new(source.replica.as_ref(), &domain);
-            let (overlay, fenced) = overlay(&graph, &source);
-            Ok(ui::pending_vm(&domain, &overlay, fenced))
+            let overlay = overlay(&graph, &source);
+            Ok(ui::pending_vm(&domain, &overlay))
         })
         .await
     }
 
     /// Plan the edit over the replica and the waiting edits, then keep it
-    /// through the graph module's `graph.enqueue`; the send driver sends
-    /// it.
+    /// through the graph module ([`ui::keep`]: `graph.enqueue`, and the
+    /// waiting edits it joins withdrawn); the send driver sends it. Held
+    /// against the driver, so a waiting edit is never sent while it is
+    /// being joined.
     pub async fn edit(domain: String, edit: GraphEditVm) -> Result<GraphEditResultVm, IpcError> {
+        let _keeping = KEEPING.lock().await;
         let planning_domain = domain.clone();
-        let planned = blocking(move || {
+        let (planned, link) = blocking(move || {
             let source = source(&planning_domain)?;
             let graph = Graph::new(source.replica.as_ref(), &planning_domain);
-            let (overlay, _) = overlay(&graph, &source);
+            let overlay = overlay(&graph, &source);
             let mut mint = || ulid::Ulid::new().to_string();
-            Ok(ui::plan(&graph, &overlay, &edit, &mut mint))
+            Ok((
+                ui::plan(&graph, &overlay, &edit, &mut mint),
+                source.replica.state().link,
+            ))
         })
         .await?;
         let planned = match planned {
@@ -399,36 +446,27 @@ mod linked {
         };
         let data_dir = data_dir()?;
         let (server, _) = crate::wire::server_and_state(&data_dir);
-        let composed = crate::wire::compose_runtime(&data_dir).map_err(internal)?;
-        let mut input = planned.change.payload();
-        if let Value::Object(fields) = &mut input {
-            fields.insert(
-                "target".to_owned(),
-                json!({"server": server, "domain": domain}),
-            );
-        }
-        let reply = composed.local.call("graph.enqueue", input).await;
-        let vm = ui::kept(&reply, &planned);
+        let local = crate::wire::compose_graph(&data_dir).map_err(internal)?;
+        let target = json!({"server": server, "domain": domain});
+        let vm = ui::keep(&planned, link, &target, |op, input| local.call(op, input)).await;
         if let (true, Some(request_id)) = (vm.kept, &vm.request_id) {
-            REMEMBERED
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .entry(domain)
-                .or_default()
-                .insert(
+            remember(
+                &domain,
+                [(
                     request_id.clone(),
                     Remembered {
                         summary: planned.summary.clone(),
-                        touch: planned.touch.clone(),
+                        moves: planned.moves.clone(),
                     },
-                );
+                )],
+            );
             WAKE.notify_one();
         }
         Ok(vm)
     }
 
     /// Send each domain's waiting edits while its link is connected, and
-    /// let go of the accepted ones the replica now holds.
+    /// let go of the settled ones.
     pub fn spawn_send_driver() {
         tauri::async_runtime::spawn(async {
             loop {
@@ -441,31 +479,24 @@ mod linked {
         });
     }
 
-    /// One look at every held domain's queue.
+    /// One look at every held domain's queue (a domain that never kept an
+    /// edit has no queue file and is skipped without making one).
     async fn send_round() {
         let Some(hq) = crate::hq_ipc::service() else {
             return;
         };
+        let _keeping = KEEPING.lock().await;
         let sources = hq.sources();
         let due = tauri::async_runtime::spawn_blocking(move || {
             sources
                 .into_iter()
                 .filter(|source| {
                     let graph = Graph::new(source.replica.as_ref(), &source.database);
-                    let Ok(intents) = intents(source) else {
+                    let overlay = overlay(&graph, source);
+                    if overlay.unreadable.is_some() {
                         return false;
-                    };
-                    let overlay = Overlay::new(&graph, intents, &remembered(&source.database));
-                    let arrived = overlay.arrived();
-                    if !arrived.is_empty() {
-                        if let Ok(mut q) = queue(source) {
-                            for request_id in arrived {
-                                if q.acknowledge(&request_id).is_ok() {
-                                    forget(&source.database, &request_id);
-                                }
-                            }
-                        }
                     }
+                    acknowledge_settled(&graph, source, &overlay);
                     ui::should_send(source.replica.state().link, &overlay)
                 })
                 .collect::<Vec<Source>>()
@@ -479,10 +510,10 @@ mod linked {
             return;
         };
         let (server, _) = crate::wire::server_and_state(&data_dir);
-        let composed = match crate::wire::compose_runtime(&data_dir) {
-            Ok(composed) => composed,
+        let local = match crate::wire::compose_graph(&data_dir) {
+            Ok(local) => local,
             Err(error) => {
-                tracing::warn!(%error, "graph: edits not sent, the runtime did not compose");
+                tracing::warn!(%error, "graph: edits not sent, the graph module did not compose");
                 return;
             }
         };
@@ -492,7 +523,7 @@ mod linked {
                 continue;
             }
             let input = json!({"target": {"server": server, "domain": source.database}});
-            if let Err(error) = composed.local.call("graph.resume", input).await {
+            if let Err(error) = local.call("graph.resume", input).await {
                 tracing::info!(domain = %source.database, reason = %error.reason,
                     "graph: waiting edits not sent this round");
             }
