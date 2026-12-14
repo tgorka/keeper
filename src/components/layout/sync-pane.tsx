@@ -101,6 +101,7 @@ import {
   SYNC_CONFLICT_SENTENCE,
   SYNC_CONFLICT_TITLE,
 } from "@/components/sync/conflict-copies";
+import { DrivesSyncSection } from "@/components/sync/drives-sync-panel";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import {
   AlertDialog,
@@ -907,6 +908,7 @@ export function SyncPane() {
             add form keep their own padding, because a sentence flush against
             the window frame reads as a mistake. */}
         <div data-slot="sync-body" className="flex flex-col">
+          <DrivesSyncSection />
           {readError !== null && (
             <p role="alert" className="px-6 pt-4 text-destructive text-sm">
               {readError}

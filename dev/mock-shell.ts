@@ -99,6 +99,7 @@ import type {
   DocumentVm,
   DomainsVm,
   DriveFolderVm,
+  DrivesSyncVm,
   FailureOperation,
   FailureStateVm,
   FileSizeVm,
@@ -156,6 +157,7 @@ import type {
   SpacesSnapshot,
   SyncActivityVm,
   SyncFootprintVm,
+  SyncNowVm,
   SyncProblemsVm,
   SyncProfileReq,
   SyncProfileVm,
@@ -9993,6 +9995,236 @@ const instanceHandlers: Record<string, (payload: Record<string, unknown>) => unk
 
 const domainsParam = new URLSearchParams(window.location.search).get("domains") ?? "listed";
 
+// The Sync pane's drives (`keeper_files::sync_view`). Four domains, one per
+// state the pane draws: connected with an upload in flight, offline with
+// three changes in its outbox and a queued put, read-only with write-back
+// problems and a conflict copy, and one this device cannot read now.
+// `?drivesSync=empty`: no domain, the empty state. The sentences are copies
+// of the Rust constants, for viewing only.
+const drivesSyncParam = new URLSearchParams(window.location.search).get("drivesSync") ?? "states";
+const MOCK_DRIVES_SYNC = { uploadDone: 1_610_612_736 };
+function mockDriveCard(domain: string, drive: string, folder: string | null) {
+  return {
+    domain,
+    drive,
+    folder,
+    mode: null,
+    modeSentence: null,
+    materialized: 12,
+    materializedBytes: 3_565_158,
+    pinned: 2,
+    warning: null,
+    error: null,
+    writeBack: null,
+  };
+}
+function mockDrivesSync(): DrivesSyncVm {
+  if (drivesSyncParam === "empty") {
+    return {
+      server: "https://hq.example.org",
+      serverSentence: "Paired with hq.example.org.",
+      domains: [],
+      empty: "This device holds no drive yet.",
+    };
+  }
+  const uploadTotal = 6_442_450_944;
+  // Moves on each read and starts over, so the bar is seen moving.
+  const uploadDone = MOCK_DRIVES_SYNC.uploadDone % uploadTotal;
+  MOCK_DRIVES_SYNC.uploadDone += 268_435_456;
+  const percent = Math.floor((uploadDone * 100) / uploadTotal);
+  const emptyQueue = { count: 0, bytes: 0, sentence: null, items: [] };
+  return {
+    server: "https://hq.example.org",
+    serverSentence: "Paired with hq.example.org.",
+    empty: null,
+    domains: [
+      {
+        domain: "tgdrive",
+        displayName: "Tgdrive",
+        writable: true,
+        writesSentence: "Writable: what you change here goes to the server.",
+        link: "connected",
+        linkSentence: "Connected.",
+        outbox: 0,
+        queue: emptyQueue,
+        noDrive: null,
+        error: null,
+        drives: [
+          {
+            drive: "tgdrive",
+            folderLine: "/Users/ana/Drives/tgdrive",
+            hasFolder: true,
+            holdingsSentence: "12 files on this device (3.4 MB) · 2 pinned",
+            releaseSentence: "Release: automatic",
+            arriving: null,
+            upload: {
+              path: "Video/holiday-2026.mov",
+              done: uploadDone,
+              total: uploadTotal,
+              percent,
+              sentence: "Uploading.",
+            },
+            card: {
+              ...mockDriveCard("tgdrive", "tgdrive", "/Users/ana/Drives/tgdrive"),
+              writeBack: {
+                domain: "tgdrive",
+                drive: "tgdrive",
+                warning: null,
+                error: null,
+                problems: [],
+                settling: ["Notes/today.md"],
+                uploading: {
+                  path: "Video/holiday-2026.mov",
+                  done: uploadDone,
+                  total: uploadTotal,
+                  sentence: "Uploading.",
+                },
+                conflicts: [],
+              },
+            },
+          },
+        ],
+      },
+      {
+        domain: "neuradrive",
+        displayName: "Neuradrive",
+        writable: true,
+        writesSentence: "Writable: what you change here goes to the server.",
+        link: "offline",
+        linkSentence: "Can't reach the server; keeper keeps trying. 3 changes wait on this device.",
+        outbox: 3,
+        queue: {
+          count: 1,
+          bytes: 2_516_582,
+          sentence: "1 file waits to be sent (2.4 MB).",
+          items: [
+            {
+              requestId: "01JQUEUED0000000000000000",
+              drive: "research",
+              name: "scan-0142.pdf",
+              size: "2.4 MB",
+              refused: false,
+              sentence: "Waiting to be sent.",
+            },
+          ],
+        },
+        noDrive: null,
+        error: null,
+        drives: [
+          {
+            drive: "research",
+            folderLine: "No folder on this device.",
+            hasFolder: false,
+            holdingsSentence: "0 files on this device (0 B) · 0 pinned",
+            releaseSentence: "Release: only when you ask",
+            arriving: "Still arriving from the server.",
+            upload: null,
+            card: {
+              ...mockDriveCard("neuradrive", "research", null),
+              materialized: 0,
+              materializedBytes: 0,
+              pinned: 0,
+              mode: { mode: "manual" },
+            },
+          },
+        ],
+      },
+      {
+        domain: "household",
+        displayName: "Household",
+        writable: false,
+        writesSentence: "Read-only copy of its git repository: change it in the git-synced folder.",
+        link: "connected",
+        linkSentence: "Connected.",
+        outbox: 0,
+        queue: emptyQueue,
+        noDrive: null,
+        error: null,
+        drives: [
+          {
+            drive: "papers",
+            folderLine: "/Users/ana/Drives/papers",
+            hasFolder: true,
+            holdingsSentence: "12 files on this device (3.4 MB) · 2 pinned",
+            releaseSentence: "Release: daily at 03:30",
+            arriving: null,
+            upload: null,
+            card: {
+              ...mockDriveCard("household", "papers", "/Users/ana/Drives/papers"),
+              mode: { mode: "scheduled", slot: "03:30" },
+              writeBack: {
+                domain: "household",
+                drive: "papers",
+                warning: null,
+                error: null,
+                problems: [
+                  {
+                    path: "bad\uFFFD.txt",
+                    escaped: "bad\\xff.txt",
+                    problem: "unspellable",
+                    sentence:
+                      "This name is not text, so the drive cannot name it. The file stays here; rename it to send it.",
+                  },
+                  {
+                    path: "Taxes/Notes.txt",
+                    escaped: null,
+                    problem: "caseCollision",
+                    sentence:
+                      "Another name here differs from this one only in capitals, and a Mac keeps only one of them. The file stays here; you must rename one of them.",
+                  },
+                  ...Array.from({ length: 6 }, (_, i) => ({
+                    path: `Scans/page-${i + 1}.tiff`,
+                    escaped: null,
+                    problem: "failed" as const,
+                    sentence: "This file could not be sent. keeper tries again.",
+                  })),
+                ],
+                settling: [],
+                uploading: null,
+                conflicts: ["Taxes/plan.sync-conflict-20261201-091500-mac2.md"],
+              },
+            },
+          },
+        ],
+      },
+      {
+        domain: "archive",
+        displayName: "Archive",
+        writable: false,
+        writesSentence: "This domain has no files.",
+        link: "stopped",
+        linkSentence: "This device does not hold a copy of this domain yet.",
+        outbox: 0,
+        queue: emptyQueue,
+        noDrive: null,
+        error: "This device holds no copy of archive.",
+        drives: [],
+      },
+    ],
+  };
+}
+function mockSyncNow(domain: string): SyncNowVm {
+  if (domain === "neuradrive") {
+    return {
+      domain,
+      sent: 0,
+      waiting: 1,
+      refused: 0,
+      dropped: 0,
+      sentence:
+        "1 file still waits for the network. The drive folders are being checked for changes. Pinned files are brought up to date once the server has every change.",
+    };
+  }
+  return {
+    domain,
+    sent: 0,
+    waiting: 0,
+    refused: 0,
+    dropped: 0,
+    sentence:
+      "Nothing was waiting to be sent. The drive folders are being checked for changes. Pinned files are up to date.",
+  };
+}
 const readOnlyParam = new URLSearchParams(window.location.search).get("readonly") ?? "current";
 const MOCK_READ_ONLY_LABEL = "tgdrive · read-only copy";
 // `?readonly=writable`: a drive this device writes back (119.2), whose
@@ -12291,6 +12523,10 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
   },
   files_set_release_mode: (): null => null,
   files_phone_round: (): string[] => [],
+  // The Sync pane's drives; see `mockDrivesSync`.
+  files_sync_overview: (): DrivesSyncVm => mockDrivesSync(),
+  files_sync_now: (payload): SyncNowVm => mockSyncNow(String(payload.domain ?? "")),
+  files_sync_reveal: (): null => null,
   sync_browse: (payload): FilesListingVm => {
     const subpath = String(payload.subpath ?? "");
     return {
