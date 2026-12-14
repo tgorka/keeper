@@ -4805,6 +4805,7 @@ dependencies = [
  "keeper-core-adapter",
  "keeper-files",
  "keeper-files-api",
+ "keeper-folder",
  "keeper-graph",
  "keeper-graph-api",
  "keeper-jobs",

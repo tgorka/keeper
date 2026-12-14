@@ -135,6 +135,12 @@ tempfile = { workspace = true }
 # object store with real drive folders on disk.
 keeper-testkit = { path = "../keeper-testkit" }
 
+# The drive tests read the report of each `/proc` walk keeper-files' default
+# open probe made on Linux, to tell a host that cannot answer (AD-125) from a
+# defect. Already in the tree through keeper-files; only the edge is new.
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+keeper-folder = { path = "../keeper-folder" }
+
 # Desktop-only surfaces (Story 12.2, compile seam): these crates are
 # `#![cfg(not(target_os = "ios"))]`-style desktop plugins, so iOS must never link
 # them. Cargo target tables only understand real target cfgs (never tauri-build's
