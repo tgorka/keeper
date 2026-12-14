@@ -15,10 +15,12 @@
 
       # A package that cannot be built yet says why when it is built, not when
       # it is evaluated, so `nix flake check` and `nix flake show` still pass
-      # over the whole flake.
+      # over the whole flake. It names keeper's program as the real package
+      # does, so `lib.getExe` over it (the module's `autostart`) evaluates and
+      # the person reaches this sentence at build instead of a getExe error.
       refusal =
         name: message:
-        pkgs.runCommand name { } ''
+        pkgs.runCommand name { meta.mainProgram = "keeper"; } ''
           echo ${pkgs.lib.escapeShellArg message} >&2
           exit 1
         '';
