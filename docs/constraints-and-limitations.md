@@ -164,10 +164,15 @@ crate is compiled, linted and tested on Linux by CI (`rust-linux-shell`) and pac
   keyring** (`crates/keeper/src/linux_secrets.rs`). keeper asks the session bus once; with
   gnome-keyring or KWallet present a sign-in survives a reboot. Without one (a container,
   CI, a compositor with no keyring daemon) it uses keyring's `linux-native` keyutils backend,
-  whose keys end with the login session. A secret an older build left in keyutils is moved to
-  the Secret Service on first read; a delete removes both copies or fails. The secret crosses
-  the local session bus unencrypted (`dbus-secret-service` without a crypto feature, as
-  libsecret's `plain` session).
+  whose keys end with the login session. Beside a Secret Service, keyutils is the second
+  store: a secret an older build left there, or one the Secret Service would not take (a
+  locked keyring whose unlock prompt is dismissed or unanswered for 60 s), is kept there with
+  a warning and wins over the Secret Service's copy on read — it is the newer one, since every
+  write that reaches the Secret Service clears keyutils — then is moved over. A delete removes
+  both copies or fails. The secret crosses the local session bus unencrypted
+  (`dbus-secret-service` without a crypto feature, as libsecret's `plain` session). Without a
+  Secret Service the at-rest passphrase choice is refused (`DesktopVm.passphrase_refusal`):
+  the passphrase would end with the session.
 - **Shortcuts are Alt-based** (owner ruling, 2026-12-14): ⌘ → Alt, and the ⌥ of a ⌘⌥ chord →
   Ctrl; Super is never bound and AltGr never fires one. Decided once in Rust
   (`keeper_core::platform::desktop`, `PlatformVm.desktop.chord`) and read by `src/lib/chord.ts`.
@@ -178,8 +183,15 @@ crate is compiled, linted and tested on Linux by CI (`rust-linux-shell`) and pac
   (`tauri-plugin-single-instance`); there is no data-directory lock on Linux otherwise.
 - **No title bar under a tiling compositor** (Hyprland, sway, niri, river), decided from the
   session's environment (`platform::desktop::Session`).
-- **Updater off in a Nix store install** (`CapabilitiesVm.in_app_updater` false); About runs
-  the read-only release check and says to update through Nix.
+- **No in-app updater** (`CapabilitiesVm.in_app_updater` false on all of Linux: the Linux
+  release carries no updater artifacts); About runs the read-only release check and says how
+  that copy updates — through Nix, or by unpacking the new tarball.
+- **No "Launch at login" switch in a Nix install**: the autostart plugin would write the
+  unwrapped store binary of one generation; the NixOS module's `programs.keeper.autostart`
+  starts the wrapper instead.
+- **Security copy is per desktop** (`DesktopVm.storage_honesty` and its siblings): disk
+  encryption (LUKS) where the Mac names FileVault, the desktop's keyring where it names the
+  Keychain.
 - **The tray glyph is repainted, not templated.** `icon_as_template` is macOS-only, so the
   authored monochrome-black template would be a black-on-black silhouette on the default
   dark panel. Off macOS `tray::tray_glyph` repaints the same shape in the brand tone with a

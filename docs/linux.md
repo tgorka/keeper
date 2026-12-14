@@ -33,6 +33,16 @@ through its desktop entry, and keeps gnome-keyring on as the Secret Service
 (`programs.keeper.secretService`, default `true`; nixarchy enables
 gnome-keyring itself, so this changes nothing there).
 
+**Start at login:** `programs.keeper.autostart = true;` (default `false`)
+installs `/etc/xdg/autostart/dev.tgorka.keeper.desktop`, which runs the
+package's wrapped `bin/keeper` and stays valid across updates and garbage
+collection. A Nix install has no "Launch at login" switch in Settings (it says
+so there): the switch would write the unwrapped binary of one store
+generation, which starts without the wrapper's environment (TLS, media,
+schemas) and disappears at the next garbage collection. If your session does
+not run XDG autostart entries (Hyprland started without a session manager
+such as uwsm), put `exec-once = keeper` in the Hyprland config instead.
+
 Without the module: `environment.systemPackages = [ keeper.packages.x86_64-linux.default ];`
 (or `home.packages` under home-manager), or the overlay
 `nixpkgs.overlays = [ keeper.overlays.default ];` and `pkgs.keeper`.
@@ -41,11 +51,19 @@ Without the module: `environment.systemPackages = [ keeper.packages.x86_64-linux
 read-only, so keeper's in-app updater is off in a Nix install; Settings ›
 About says so and *Check for updates* tells you when a newer release is out.
 
+**Git repositories keeper syncs** get keeper's own executable as their Git LFS
+filter (`filter.lfs.clean`/`smudge`). Under Nix that is a store path of the
+generation keeper ran from; after an update and a garbage collection, plain
+`git` in those repositories skips the LFS filter (it is not marked required)
+until keeper opens them again and writes the current path.
+
 ### Before the first Linux release is published
 
 `nix/release.json` pins the published tarball. Until a release has carried a
-Linux tarball its `hash` is `null` and `.#keeper` refuses with a sentence that
-points here. Build a tarball from a checkout and install that instead:
+Linux tarball its `hash` is `null` and building `.#keeper` refuses with a
+sentence that points here (evaluation still succeeds, so `nix flake check`
+and `nix flake show` pass). Build a tarball from a checkout and install that
+instead:
 
 ```sh
 scripts/build-linux.sh                         # → dist-linux/keeper-<v>-x86_64-linux.tar.gz
@@ -71,8 +89,11 @@ fresh home and its own session bus and fails on an early exit or a panic.
 The Nix package (`nix/package.nix`) is a binary package over that tarball:
 `autoPatchelfHook` points the executables at nixpkgs' GTK/WebKitGTK/libsoup,
 `wrapGAppsHook3` supplies GIO modules (TLS through glib-networking), GStreamer
-plugins and schemas, and the tray's dlopened `libayatana-appindicator` is put
-on the RPATH. A source build inside Nix is not offered: the frontend's bun
+plugins (base, good, bad, ugly and libav, so the `.mp4`/`.m4a` recordings a Mac
+syncs play in the app) and schemas, and the tray's dlopened
+`libayatana-appindicator` is put on the RPATH. A tarball run outside Nix plays
+only what the distribution's GStreamer plugins decode. A source build inside
+Nix is not offered: the frontend's bun
 dependencies would need a fixed-output derivation of `node_modules` that
 changes with every lockfile bump, and the Rust build pulls a vendored Swift
 bridge path that only matters on macOS — the cost buys nothing the tarball's
@@ -117,10 +138,26 @@ git commit -m "pin the v<version> linux tarball" nix/release.json
 - **Secrets** live in the Secret Service (gnome-keyring, KWallet) and survive
   a reboot; where none answers, in the kernel session keyring, which forgets
   them at logout. A secret an older build left in the session keyring is moved
-  to the Secret Service on first use.
+  to the Secret Service on first use. A Secret Service that answers but will
+  not store a secret (a locked login keyring whose unlock prompt is dismissed
+  or left unanswered for 60 seconds) does not fail the sign-in: the secret is
+  kept in the session keyring, with a warning in the log, and moved to the
+  Secret Service the next time keeper reads it there.
+- **Encryption at rest.** `keeper.db` and `archive.db` rely on your disk
+  encryption (LUKS), if you set one up; first run and Settings say so. The
+  optional passphrase for the Matrix stores is kept in the Secret Service; on
+  a desktop without one keeper refuses that choice, because the session
+  keyring would forget the passphrase at logout and the encrypted stores with
+  it.
 - **Reveal** is "Show in file manager": the freedesktop `FileManager1`
   `ShowItems` call (Nautilus, Dolphin…), falling back to the OpenURI portal on
   the folder. Open uses the default app through xdg-open / the portal.
 - **No screen recording, no transcription, no graph worker** (macOS-only
   engines; the graph worker runs only inside keeper-hq's agent image).
-- **Updater**: off in a Nix install (above).
+- **Updater**: none on Linux. The Linux release carries no updater artifacts,
+  so neither a Nix install nor the tarball downloads updates itself; Settings ›
+  About says how that copy is updated, and *Check for updates* tells you when
+  a newer release is out.
+- **One keeper per session** needs a session bus. Where the session-bus
+  address cannot be read (for example `DBUS_SESSION_BUS_ADDRESS=disabled:` in
+  a container) keeper starts without that check and logs a warning.
