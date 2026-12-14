@@ -116,7 +116,7 @@ mod linked {
         let source = hq
             .domain_link(domain)
             .map(|link| link.source)
-            .ok_or_else(|| failure(IpcErrorCode::NotFound, format!("{domain} is not held here")))?;
+            .ok_or_else(|| internal(format!("{domain} is not held here")))?;
         hold_rows(&source);
         Ok(source)
     }
