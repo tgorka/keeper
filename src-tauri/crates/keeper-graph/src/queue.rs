@@ -978,8 +978,10 @@ impl GraphQueue {
     }
 
     /// Withdraw an entry that was never sent, is suspended or is locked:
-    /// it is never sent again, and its payload is deleted.
-    pub fn discard(&mut self, request_id: &str, now_ms: i64) -> Result<(), QueueError> {
+    /// it is never sent again, and its payload is deleted. Answers the state
+    /// it was withdrawn from (the update requires that state still holds),
+    /// so a caller can tell a never-sent entry from a suspended one.
+    pub fn discard(&mut self, request_id: &str, now_ms: i64) -> Result<State, QueueError> {
         let from = self.state_of(request_id)?;
         self.advance(
             request_id,
@@ -989,7 +991,8 @@ impl GraphQueue {
             ", last_cause = ?5",
             &[&"discarded"],
         )?;
-        self.clean_payloads()
+        self.clean_payloads()?;
+        Ok(from)
     }
 
     /// Delete a terminal entry's record once its caller has read it.

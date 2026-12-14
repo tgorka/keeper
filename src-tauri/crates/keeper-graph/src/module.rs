@@ -441,8 +441,10 @@ impl GraphFacade {
         let request_id = input.request_id;
         reply(
             match lifecycle.with_queue(|q| q.discard(&request_id, now_ms())) {
-                Ok(()) => json!({"ok": true, "request_id": request_id,
-                                     "state": State::Withdrawn.as_str()}),
+                // `was`: the state it was withdrawn from (a never-sent entry
+                // may be kept again; a suspended or locked one never is).
+                Ok(was) => json!({"ok": true, "request_id": request_id,
+                                      "state": State::Withdrawn.as_str(), "was": was.as_str()}),
                 Err(e) => lifecycle_error(&e),
             },
         )

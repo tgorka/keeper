@@ -355,7 +355,8 @@ pub enum GraphEditVm {
     RestoreNode {
         node_id: String,
     },
-    /// A node for a file or folder entry that has none (its `Resource`).
+    /// A node for a file or folder entry that has none: a file's
+    /// `Resource`, a folder's `Collection` (by the manifest's kind).
     CreateEntryNode {
         entry_id: String,
         title: String,

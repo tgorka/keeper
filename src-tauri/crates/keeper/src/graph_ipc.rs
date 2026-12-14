@@ -49,6 +49,8 @@ mod linked {
     use keeper_core::platform::Platform as _;
     use keeper_core::vm::{IpcError, IpcErrorCode};
     use keeper_files::Files;
+    use keeper_files_api::rows::Kind;
+    use keeper_graph::protocol::file_ref::EntryKind;
     use keeper_graph::queue::{Binding, GraphQueue, Intent};
     use keeper_graph::ui::{self, Graph, Overlay, Remembered};
     use keeper_graph_api::{
@@ -77,10 +79,16 @@ mod linked {
     static WAKE: LazyLock<tokio::sync::Notify> = LazyLock::new(tokio::sync::Notify::new);
 
     /// Held while an edit is planned and kept (enqueue, then the waiting
-    /// edits it joins withdrawn), and by the send driver only while it
-    /// reads the queues and before each `graph.resume` starts: never across
-    /// a send, so an edit never waits on the network. A joined edit the
-    /// driver takes meanwhile is handled by [`ui::keep`].
+    /// edits it joins withdrawn), and by the send driver while it reads the
+    /// queues; never across a send, so an edit never waits on the network.
+    /// The driver also takes it for a moment before each `graph.resume`,
+    /// which only waits out a keep already in progress: a keep may start
+    /// right after, while that resume restores its snapshot and sends. So
+    /// this lock orders nothing the queue relies on; a joined edit the
+    /// driver takes meanwhile is handled by [`ui::keep`], and the queue's
+    /// own transitions (an entry is first sent only from `queued`, and
+    /// withdrawn only while it is not being sent) decide which of the two
+    /// wins.
     static KEEPING: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(tokio::sync::Mutex::default);
 
     fn internal(message: impl Into<String>) -> IpcError {
@@ -220,6 +228,20 @@ mod linked {
             let files = files.as_ref()?;
             let entry = files.entry(entry_id).ok()??;
             files.path_of(&entry).ok()
+        }
+    }
+
+    /// What an entry of the domain is by the manifest (a folder's node is a
+    /// `Collection`); `None` while the manifest does not know it.
+    fn entry_kind(domain: &str) -> impl Fn(&str) -> Option<EntryKind> {
+        let files: Option<Files> = crate::hq_ipc::service()
+            .and_then(|hq| crate::files_readonly_ipc::open_cached(&hq, domain).ok());
+        move |entry_id: &str| {
+            let entry = files.as_ref()?.entry(entry_id).ok()??;
+            Some(match entry.kind {
+                Kind::Dir => EntryKind::Dir,
+                Kind::File => EntryKind::File,
+            })
         }
     }
 
@@ -420,8 +442,9 @@ mod linked {
     /// Plan the edit over the replica and the waiting edits, then keep it
     /// through the graph module ([`ui::keep`]: `graph.enqueue`, and the
     /// waiting edits it joins withdrawn); the send driver sends it. Held
-    /// against the driver's restore, so no send pass starts while a waiting
-    /// edit is being joined.
+    /// against the driver's scan of the queues; a send pass that already
+    /// started may still take a joined edit meanwhile, which `ui::keep`
+    /// answers.
     pub async fn edit(domain: String, edit: GraphEditVm) -> Result<GraphEditResultVm, IpcError> {
         let _keeping = KEEPING.lock().await;
         let planning_domain = domain.clone();
@@ -431,7 +454,13 @@ mod linked {
             let overlay = overlay(&graph, &source);
             let mut mint = || ulid::Ulid::new().to_string();
             Ok((
-                ui::plan(&graph, &overlay, &edit, &mut mint),
+                ui::plan(
+                    &graph,
+                    &overlay,
+                    &edit,
+                    &entry_kind(&planning_domain),
+                    &mut mint,
+                ),
                 source.replica.state().link,
             ))
         })
@@ -526,8 +555,9 @@ mod linked {
             if source.replica.state().link != LinkState::Connected {
                 continue;
             }
-            // Not while an edit is being kept: its pass would take the
-            // waiting edit the new one joins. Let go before the sends.
+            // Wait out a keep in progress (a keep may still start during
+            // this pass; `ui::keep` answers a joined edit taken meanwhile).
+            // Let go before the sends.
             drop(KEEPING.lock().await);
             let input = json!({"target": {"server": server, "domain": source.database}});
             if let Err(error) = local.call("graph.resume", input).await {

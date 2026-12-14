@@ -41,7 +41,7 @@ use serde_json::{json, Map, Value};
 
 use crate::annotation::resource_node;
 use crate::protocol::change::{Change, ChangeOp, NodeFields};
-use crate::protocol::file_ref::{self, SUMMARY};
+use crate::protocol::file_ref::{self, EntryKind, SUMMARY};
 use crate::protocol::generated::{
     read_node, revision_text, GENERATED_TITLE, GENERATOR_NAME, MODEL_NAME, SOURCE_NAME,
 };
@@ -76,6 +76,17 @@ pub const NO_NODE: &str = "This node is not in the graph on this device.";
 /// sent for: it would be planned on a revision the server has not accepted.
 pub const SENDING: &str = "The previous change of this node is still being sent: make this \
      edit once it is saved.";
+/// Said after an edit's summary when it stays kept beside an earlier edit
+/// of the same node the send driver took meanwhile ([`keep`]): both name
+/// the same revisions, so at most one of them is accepted.
+pub const BESIDE: &str = "kept on this device. An earlier edit of this node changed while it \
+     was being kept, so this edit may come back as changed elsewhere.";
+/// Said of an edit joining an earlier one the queue suspended meanwhile:
+/// this device's identity in the domain changed, and an edit is never sent
+/// under another identity.
+pub const ACCOUNT_CHANGED: &str = "This device's account in this domain changed while the edit \
+     was being kept: the earlier edit of this node is not sent under it, and this edit was not \
+     kept.";
 /// Said of an edit made while the server refuses this device: keeping it
 /// would lock the domain's graph on this device (a credential fence).
 pub const REFUSED_DEVICE: &str = "The server refused this device: the edit was not kept. \
@@ -2095,11 +2106,15 @@ fn update(current: &Current) -> ChangeOp {
 
 /// The change `edit` is over `graph` and this device's waiting edits, its
 /// new ids from `mint`; or the sentence of why it is refused before
-/// anything is kept.
+/// anything is kept. `entry_kind` answers what an entry is by this
+/// device's manifest: a folder's node is a `Collection` naming it by
+/// `okf:directory` (the server binds a `Collection` to a `dir` only), any
+/// other entry's a `Resource`.
 pub fn plan(
     graph: &Graph<'_>,
     overlay: &Overlay,
     edit: &GraphEditVm,
+    entry_kind: &dyn Fn(&str) -> Option<EntryKind>,
     mint: &mut dyn FnMut() -> String,
 ) -> Result<Planned, String> {
     if let Some(sentence) = &overlay.unreadable {
@@ -2447,10 +2462,17 @@ pub fn plan(
             }
             let id = mint();
             created_node = Some(id.clone());
-            (
-                vec![resource_node(&id, graph.domain, entry_id, title)],
-                format!("Create a node for {}", quoted(title)),
-            )
+            if entry_kind(entry_id) == Some(EntryKind::Dir) {
+                (
+                    vec![collection_node(&id, graph.domain, entry_id, title)],
+                    format!("Create a collection for {}", quoted(title)),
+                )
+            } else {
+                (
+                    vec![resource_node(&id, graph.domain, entry_id, title)],
+                    format!("Create a node for {}", quoted(title)),
+                )
+            }
         }
     };
     let lifecycle = |id: &str| {
@@ -2510,6 +2532,23 @@ pub fn plan(
         created_node,
         replaces,
     })
+}
+
+/// The `create_node` of folder entry `entry_id`'s `Collection` node `id` in
+/// `domain`, titled `title`: its `okf:directory` names the entry.
+fn collection_node(id: &str, domain: &str, entry_id: &str, title: &str) -> ChangeOp {
+    let mut properties = Map::new();
+    properties.insert(
+        file_ref::DIRECTORY.to_owned(),
+        Value::String(file_ref::text(domain, entry_id)),
+    );
+    ChangeOp::CreateNode {
+        id: id.to_owned(),
+        kind: "Collection".to_owned(),
+        title: title.to_owned(),
+        description: None,
+        properties,
+    }
 }
 
 /// Said of an edit that cannot be one change with the waiting edit of the
@@ -2815,13 +2854,18 @@ pub fn kept(reply: &Reply, planned: &Planned) -> GraphEditResultVm {
 /// the module would take that as a credential fence and lock every edit
 /// waiting here.
 ///
-/// A joined edit that cannot be withdrawn has left the queue's never-sent
-/// state meanwhile (the send driver took it). The change just kept is then
-/// withdrawn too, so it never waits behind its own earlier edit, each
-/// joined edit already withdrawn is kept again as it was, and the person
-/// is told it is [`SENDING`]. Should the kept change itself have been taken
-/// meanwhile, both stay: it names the same revisions as the joined edit, so
-/// at most one of them is accepted.
+/// A joined edit may have changed between planning and keeping: the send
+/// driver took it (it left the never-sent state, so it cannot be
+/// withdrawn), or this device's identity changed and the queue suspended
+/// it (withdrawn, it says so). Either way the change just kept must not
+/// stand on it, so it is withdrawn, but only after each joined edit it
+/// already withdrew that was never sent is kept again as it was: at every
+/// moment an open entry holds those edits. A suspended edit is never kept
+/// again (that would send it under another identity). When a joined edit
+/// cannot be kept again, or the change just kept was itself taken
+/// meanwhile, the change stays kept beside the edit being sent: they name
+/// the same revisions, so at most one of them is accepted, and the person
+/// is told this one may come back as changed elsewhere.
 pub async fn keep<F, Fut>(
     planned: &Planned,
     link: LinkState,
@@ -2833,12 +2877,7 @@ where
     Fut: Future<Output = Reply>,
 {
     if link == LinkState::Refused {
-        return GraphEditResultVm {
-            kept: false,
-            request_id: None,
-            sentence: REFUSED_DEVICE.to_owned(),
-            created_node: None,
-        };
+        return not_kept(REFUSED_DEVICE);
     }
     let enqueue = |change: &Change| {
         let mut input = change.payload();
@@ -2857,31 +2896,63 @@ where
     let Some(own) = vm.request_id.clone().filter(|_| vm.kept) else {
         return vm;
     };
-    for (at, joined) in planned.replaces.iter().enumerate() {
-        let Err(error) = discard(&joined.request_id).await else {
-            continue;
-        };
-        tracing::info!(request_id = %joined.request_id, reason = %error.reason,
-            "graph: a joined edit is being sent; the edit joining it is withdrawn");
-        if let Err(error) = discard(&own).await {
-            tracing::warn!(request_id = %own, reason = %error.reason,
-                "graph: the joining edit was taken too; at most one of them is accepted");
-            return vm;
-        }
-        for earlier in &planned.replaces[..at] {
-            if let Err(error) = enqueue(&earlier.change).await {
-                tracing::warn!(request_id = %earlier.request_id, reason = %error.reason,
-                    "graph: a withdrawn joined edit was not kept again");
+    let mut withdrawn: Vec<&Joined> = Vec::new();
+    let mut changed = None;
+    for joined in &planned.replaces {
+        match discard(&joined.request_id).await {
+            Ok(answer) if was_never_sent(&answer) => withdrawn.push(joined),
+            Ok(_) => {
+                tracing::info!(request_id = %joined.request_id,
+                    "graph: a joined edit was suspended meanwhile; it is not kept again");
+                changed = Some(ACCOUNT_CHANGED);
+                break;
+            }
+            Err(error) => {
+                tracing::info!(request_id = %joined.request_id, reason = %error.reason,
+                    "graph: a joined edit is being sent; the edit joining it is withdrawn");
+                changed = Some(SENDING);
+                break;
             }
         }
-        return GraphEditResultVm {
-            kept: false,
-            request_id: None,
-            sentence: SENDING.to_owned(),
-            created_node: None,
-        };
     }
-    vm
+    let Some(sentence) = changed else {
+        return vm;
+    };
+    let beside = || GraphEditResultVm {
+        sentence: format!("{}: {BESIDE}", planned.summary),
+        ..vm.clone()
+    };
+    for earlier in withdrawn {
+        if let Err(error) = enqueue(&earlier.change).await {
+            tracing::warn!(request_id = %earlier.request_id, reason = %error.reason,
+                "graph: a withdrawn joined edit was not kept again; the edit holding it stays");
+            return beside();
+        }
+    }
+    if let Err(error) = discard(&own).await {
+        tracing::warn!(request_id = %own, reason = %error.reason,
+            "graph: the joining edit was taken too; at most one of them is accepted");
+        return beside();
+    }
+    not_kept(sentence)
+}
+
+fn not_kept(sentence: &str) -> GraphEditResultVm {
+    GraphEditResultVm {
+        kept: false,
+        request_id: None,
+        sentence: sentence.to_owned(),
+        created_node: None,
+    }
+}
+
+/// Whether `graph.discard` withdrew an entry never sent (`was`), which may
+/// be kept again under a new request id.
+fn was_never_sent(answer: &Value) -> bool {
+    answer
+        .get("was")
+        .and_then(Value::as_str)
+        .is_some_and(|was| was == State::Queued.as_str() || was == State::AwaitingApproval.as_str())
 }
 
 /// One change's operations, worded (for an edit whose summary this run

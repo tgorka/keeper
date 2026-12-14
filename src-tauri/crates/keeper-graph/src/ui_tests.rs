@@ -18,12 +18,23 @@ use tempfile::tempdir;
 
 use crate::module::{DomainBinding, GraphConfig, GraphModule};
 use crate::protocol::change::{Change, ChangeOp};
+use crate::protocol::file_ref::{self, EntryKind};
 use crate::queue::{Binding, GraphQueue, Intent, Resolution, State};
 use crate::ui::{
-    collections, entry_answer, intent_sentence, keep, neighbourhood, node_answer, plan, queue_file,
-    suggest, waiting, Graph, Overlay, Planned, Remembered, MAX_CONNECTIONS, REFUSED_DEVICE,
-    SENDING,
+    collections, entry_answer, intent_sentence, keep, neighbourhood, node_answer,
+    plan as plan_over, queue_file, suggest, waiting, Graph, Overlay, Planned, Remembered,
+    ACCOUNT_CHANGED, BESIDE, MAX_CONNECTIONS, REFUSED_DEVICE, SENDING,
 };
+
+/// `edit` planned where the manifest says every entry is a file.
+fn plan(
+    graph: &Graph<'_>,
+    overlay: &Overlay,
+    edit: &GraphEditVm,
+    mint: &mut dyn FnMut() -> String,
+) -> Result<Planned, String> {
+    plan_over(graph, overlay, edit, &|_| Some(EntryKind::File), mint)
+}
 
 const DB: &str = "tgdrive";
 const SERVER: &str = "https://hq.example";
@@ -745,21 +756,18 @@ async fn an_edit_joining_one_the_driver_took_meanwhile_is_withdrawn() {
     assert_eq!(open, vec![(a_id, State::Submitting)]);
 }
 
-/// B joins two waiting edits (it connects two nodes each only a waiting
-/// edit creates); the driver takes the second before B withdraws it. The
-/// first, already withdrawn, is kept again as it was: nothing is lost.
-#[tokio::test(flavor = "current_thread")]
-async fn a_joined_edit_already_withdrawn_is_kept_again_when_another_was_taken() {
-    let dir = tempdir().expect("dir");
-    let replica = open(dir.path());
-    seeded(&replica);
-    let d = dispatcher(dir.path(), &replica);
-    let graph = Graph::new(replica.as_ref(), DB);
+/// Two offline creations P and Q, kept as A1 and A2, and B connecting P to
+/// Q, which joins both: `(b, a1, a2, p, q)`.
+async fn joining_two(
+    graph: &Graph<'_>,
+    state: &Path,
+    d: &keeper_runtime::LocalDispatcher,
+) -> (Planned, String, String, String, String) {
     let mut mint = minter();
-    let mut create = |title: &str, overlay: &Overlay| {
+    let mut create = |title: &str| {
         plan(
-            &graph,
-            overlay,
+            graph,
+            &Overlay::empty(),
             &GraphEditVm::CreateNode {
                 title: title.to_owned(),
                 node_kind: "Concept".to_owned(),
@@ -768,25 +776,25 @@ async fn a_joined_edit_already_withdrawn_is_kept_again_when_another_was_taken() 
         )
         .expect("planned")
     };
-    let p = create("Plan", &Overlay::empty());
-    let q = create("Quote", &Overlay::empty());
+    let p = create("Plan");
+    let q = create("Quote");
     let p_id = p.created_node.clone().expect("p");
     let q_id = q.created_node.clone().expect("q");
-    let a1 = kept(&p, LinkState::Offline, &d)
+    let a1 = kept(&p, LinkState::Offline, d)
         .await
         .request_id
         .expect("a1");
-    let a2 = kept(&q, LinkState::Offline, &d)
+    let a2 = kept(&q, LinkState::Offline, d)
         .await
         .request_id
         .expect("a2");
     let overlay = Overlay::new(
-        &graph,
-        queue(dir.path()).intents().expect("intents"),
+        graph,
+        queue(state).intents().expect("intents"),
         &BTreeMap::new(),
     );
     let b = plan(
-        &graph,
+        graph,
         &overlay,
         &GraphEditVm::Connect {
             node_id: p_id.clone(),
@@ -798,6 +806,20 @@ async fn a_joined_edit_already_withdrawn_is_kept_again_when_another_was_taken() 
     )
     .expect("b");
     assert_eq!(joined_ids(&b), vec![a1.clone(), a2.clone()]);
+    (b, a1, a2, p_id, q_id)
+}
+
+/// B joins two waiting edits (it connects two nodes each only a waiting
+/// edit creates); the driver takes the second before B withdraws it. The
+/// first, already withdrawn, is kept again as it was: nothing is lost.
+#[tokio::test(flavor = "current_thread")]
+async fn a_joined_edit_already_withdrawn_is_kept_again_when_another_was_taken() {
+    let dir = tempdir().expect("dir");
+    let replica = open(dir.path());
+    seeded(&replica);
+    let d = dispatcher(dir.path(), &replica);
+    let graph = Graph::new(replica.as_ref(), DB);
+    let (b, a1, a2, p_id, q_id) = joining_two(&graph, dir.path(), &d).await;
 
     queue(dir.path())
         .mark(&a2, State::Queued, State::Submitting, Some("sent"), 11)
@@ -816,6 +838,92 @@ async fn a_joined_edit_already_withdrawn_is_kept_again_when_another_was_taken() 
         .expect("a1 kept again");
     assert_ne!(again.0, a1);
     assert!(again.2.contains(&p_id) && !again.2.contains(&q_id));
+}
+
+/// As above, but keeping A1 again fails (the queue's storage is busy, say).
+/// B, which still holds P's creation, is then not withdrawn: P's creation
+/// is never held by no open entry, and the person is told B stays beside
+/// the edit being sent.
+#[tokio::test(flavor = "current_thread")]
+async fn a_joined_edit_that_cannot_be_kept_again_leaves_the_joining_edit_kept() {
+    let dir = tempdir().expect("dir");
+    let replica = open(dir.path());
+    seeded(&replica);
+    let d = dispatcher(dir.path(), &replica);
+    let graph = Graph::new(replica.as_ref(), DB);
+    let (b, a1, a2, p_id, _) = joining_two(&graph, dir.path(), &d).await;
+
+    queue(dir.path())
+        .mark(&a2, State::Queued, State::Submitting, Some("sent"), 11)
+        .expect("the driver sends a2");
+    let enqueues = AtomicUsize::new(0);
+    let vm = keep(&b, LinkState::Offline, &target(), |op, input| {
+        let refuse = op == "graph.enqueue" && enqueues.fetch_add(1, Ordering::SeqCst) == 1;
+        let d = &d;
+        async move {
+            if refuse {
+                Err(keeper_runtime_api::OpError::new(
+                    keeper_runtime_api::ErrorCode::Unavailable,
+                    "storage_unavailable",
+                    "database is locked",
+                ))
+            } else {
+                d.call(op, input).await
+            }
+        }
+    })
+    .await;
+    assert_eq!(enqueues.load(Ordering::SeqCst), 2, "B, then A1 again");
+    assert!(vm.kept, "{vm:?}");
+    assert_eq!(vm.sentence, format!("{}: {BESIDE}", b.summary));
+    let b_id = vm.request_id.expect("b's request");
+    let open = open_entries(dir.path());
+    assert!(!open.iter().any(|(rid, _, _)| *rid == a1), "{open:?}");
+    assert!(
+        open.iter().any(|(rid, state, payload)| *rid == b_id
+            && *state == State::Queued
+            && payload.contains(&p_id)),
+        "B still holds P's creation: {open:?}"
+    );
+    assert!(open
+        .iter()
+        .any(|(rid, state, _)| *rid == a2 && *state == State::Submitting));
+}
+
+/// A1 is suspended (this device's identity in the domain changed) and the
+/// driver takes A2 before B is kept. A1's creation is never kept again
+/// under a new request id (that would send it under another identity), B
+/// is withdrawn, and the person is told why.
+#[tokio::test(flavor = "current_thread")]
+async fn a_joined_edit_suspended_meanwhile_is_never_kept_again() {
+    let dir = tempdir().expect("dir");
+    let replica = open(dir.path());
+    seeded(&replica);
+    let d = dispatcher(dir.path(), &replica);
+    let graph = Graph::new(replica.as_ref(), DB);
+    let (b, a1, a2, p_id, _) = joining_two(&graph, dir.path(), &d).await;
+
+    let mut q = queue(dir.path());
+    q.mark(
+        &a1,
+        State::Queued,
+        State::Suspended,
+        Some("identity_changed"),
+        11,
+    )
+    .expect("a1 suspended");
+    q.mark(&a2, State::Queued, State::Submitting, Some("sent"), 12)
+        .expect("the driver sends a2");
+    let vm = kept(&b, LinkState::Offline, &d).await;
+    assert!(!vm.kept);
+    assert_eq!(vm.sentence, ACCOUNT_CHANGED);
+    let open = open_entries(dir.path());
+    assert!(
+        !open.iter().any(|(_, _, payload)| payload.contains(&p_id)),
+        "P's creation is not re-minted: {open:?}"
+    );
+    let open: Vec<(String, State)> = open.into_iter().map(|(rid, s, _)| (rid, s)).collect();
+    assert_eq!(open, vec![(a2, State::Submitting)]);
 }
 
 // ── N-M-2: no connection to a node waiting to be archived ───────────────
@@ -1250,6 +1358,50 @@ fn an_entry_without_a_node_offers_one_titled_by_its_name() {
     let node = waiting.node.expect("waiting node");
     assert!(node.pending);
     assert_eq!(node.kind, "Resource");
+}
+
+/// "Create node" on a folder makes a `Collection` naming the folder by
+/// `okf:directory` (the server binds a `Collection` to a `dir` only, and a
+/// `Resource` on a folder never joins the collections outline); the graph
+/// module keeps it, and the folder's entry shows it waiting.
+#[tokio::test(flavor = "current_thread")]
+async fn a_folder_s_node_is_a_collection_naming_it() {
+    let dir = tempdir().expect("dir");
+    let replica = open(dir.path());
+    seeded(&replica);
+    let d = dispatcher(dir.path(), &replica);
+    let graph = Graph::new(replica.as_ref(), DB);
+    let folder = id(72);
+    let made = plan_over(
+        &graph,
+        &Overlay::empty(),
+        &GraphEditVm::CreateEntryNode {
+            entry_id: folder.clone(),
+            title: "reports".to_owned(),
+        },
+        &|entry| (entry == folder).then_some(EntryKind::Dir),
+        &mut minter(),
+    )
+    .expect("planned");
+    let ChangeOp::CreateNode {
+        kind, properties, ..
+    } = &made.change.ops()[0]
+    else {
+        panic!("{:?}", made.change.ops());
+    };
+    assert_eq!(kind, "Collection");
+    assert_eq!(
+        properties.get(file_ref::DIRECTORY),
+        Some(&json!(file_ref::text(DB, &folder)))
+    );
+    assert!(kept(&made, LinkState::Offline, &d).await.kept);
+    let overlay = Overlay::new(
+        &graph,
+        queue(dir.path()).intents().expect("intents"),
+        &BTreeMap::new(),
+    );
+    let waiting = entry_answer(&graph, &overlay, &folder, Some("reports"), &no_files);
+    assert_eq!(waiting.node.expect("waiting node").kind, "Collection");
 }
 
 #[test]
