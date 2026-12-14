@@ -47,6 +47,23 @@ fn held_drive(id: &str) -> Result<HeldDrive, IpcError> {
         .ok_or_else(|| failure(format!("This device holds no drive {id}.")))
 }
 
+/// `held` for a save: refused, with the shadow reason, unless its domain's
+/// discovery entry says `files_writes: open` now. The pane hands no fenced
+/// drive an edit id; this holds even if one reaches here another way.
+fn writable_drive(id: &str) -> Result<HeldDrive, IpcError> {
+    let held = held_drive(id)?;
+    let writes = crate::hq_ipc::service()
+        .and_then(|hq| crate::files_readonly_ipc::writes(&hq, &held.domain));
+    let verdict = keeper_files::readonly::write_verdict(writes);
+    if verdict.writable {
+        return Ok(held);
+    }
+    tracing::info!(domain = %held.domain, "files: a save into a read-only drive was refused");
+    Err(failure(verdict.reason.unwrap_or_else(|| {
+        keeper_files::readonly::SHADOW_REASON.to_owned()
+    })))
+}
+
 fn missing_sentence(held: &HeldDrive, subpath: &str) -> String {
     format!(
         "{subpath} is no longer in {}. It was moved, renamed or deleted outside keeper.",
@@ -161,7 +178,7 @@ pub(crate) async fn write_entry(
 ) -> Result<(), IpcError> {
     let named = subpath.clone();
     let route = blocking(&named, "save", move || {
-        let held = held_drive(&id)?;
+        let held = writable_drive(&id)?;
         let vault = crate::notes_vault::vault(&held.id());
         let scope = scope_for(&held, vault.as_ref());
         let route = scope
@@ -226,7 +243,7 @@ pub(crate) async fn write_frontmatter(
     let named = subpath.clone();
     let root = id.clone();
     let (route, sessions, landed) = blocking(&named, "save", move || {
-        let held = held_drive(&id)?;
+        let held = writable_drive(&id)?;
         let resolved = resolve(&held, &subpath)?;
         let sessions = held.roles.get(keeper_files_api::roles::SESSIONS).is_some();
         let vault = crate::notes_vault::vault(&held.id());
