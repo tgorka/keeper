@@ -27,9 +27,40 @@ pub fn nix_install() -> bool {
     *NIX
 }
 
+/// Whether this process's secret store keeps a secret across a reboot: the
+/// Mac's Keychain always; Linux only when a Secret Service answered
+/// (`linux_secrets`), not the kernel session keyring it falls back to.
+fn lasting_secrets() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        crate::linux_secrets::persistent()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        true
+    }
+}
+
 /// The desktop facts written into the webview; `None` on a phone.
 pub fn facts() -> Option<DesktopVm> {
-    desktop().map(|desktop| desktop::desktop_facts(desktop, nix_install()))
+    desktop().map(|desktop| desktop::desktop_facts(desktop, nix_install(), lasting_secrets()))
+}
+
+/// How this copy takes a new version when it has no in-app updater; `None`
+/// where the signed updater runs, and on a phone (its own `release_check`).
+pub fn update_how() -> Option<&'static str> {
+    desktop().and_then(|desktop| desktop::update_how(desktop, nix_install()))
+}
+
+/// Why keeper does not write its own launch-at-login entry here (a Nix
+/// install), or `None` where the autostart plugin's switch works.
+pub fn launch_at_login_refusal() -> Option<&'static str> {
+    desktop().and_then(|desktop| desktop::launch_at_login_refusal(desktop, nix_install()))
+}
+
+/// Why the at-rest passphrase cannot be chosen on this desktop, if it cannot.
+pub fn passphrase_refusal() -> Option<&'static str> {
+    desktop().and_then(|_| desktop::passphrase_refusal(lasting_secrets()))
 }
 
 /// How chords are written on this build.

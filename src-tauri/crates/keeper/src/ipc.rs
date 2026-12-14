@@ -1734,10 +1734,14 @@ pub(crate) fn capabilities_of(state: &AppState) -> CapabilitiesVm {
     CapabilitiesVm {
         tray_icon: cfg!(desktop),
         global_hotkey: cfg!(desktop),
-        launch_at_login: cfg!(desktop),
-        // A Nix store install is read-only: the updater could only fail, so
-        // About says how Nix updates it instead (`DesktopVm.updates`).
-        in_app_updater: cfg!(desktop) && !crate::desktop_facts::nix_install(),
+        // A Nix install leaves launch at login to the NixOS module
+        // (`programs.keeper.autostart`): the plugin would write the unwrapped
+        // store binary of one generation (`DesktopVm.launchAtLogin`).
+        launch_at_login: cfg!(desktop) && crate::desktop_facts::launch_at_login_refusal().is_none(),
+        // Only the Mac's release carries updater artifacts; every Linux copy
+        // (Nix store or tarball) is told how it updates instead
+        // (`DesktopVm.updates`, `release_check`).
+        in_app_updater: cfg!(desktop) && crate::desktop_facts::update_how().is_none(),
         // Linux gets no menu bar: under a tiling compositor it would be a band
         // of Mac menus inside every tile, and every item is in the palette and
         // the cheat sheet already. The Edit menu's clipboard keys are the
@@ -2685,10 +2689,17 @@ pub fn cancel_beeper(state: State<'_, AppState>, email: String) -> Result<(), Ip
 /// Persist the app-wide at-rest encryption posture (Story 2.6, AD-22). Writes
 /// `on`/`off` to the `settings` table in `keeper.db`. Sync — the value is a
 /// non-secret app-wide flag; the per-account passphrase is generated and stored
-/// (Keychain only) later, inside `add_account`. Failures funnel through
-/// [`to_ipc_error`].
+/// (in the OS secret store only) later, inside `add_account`. Turning it on is
+/// refused where that store forgets secrets at logout (Linux without a Secret
+/// Service, `DesktopVm.passphraseRefusal`): the passphrase would be lost and the
+/// encrypted stores with it. Failures funnel through [`to_ipc_error`].
 #[tauri::command]
 pub fn set_encryption_posture(state: State<'_, AppState>, enabled: bool) -> Result<(), IpcError> {
+    if enabled {
+        if let Some(refusal) = crate::desktop_facts::passphrase_refusal() {
+            return Err(to_ipc_error(CoreError::Unsupported(refusal.to_owned())));
+        }
+    }
     auth::set_encryption_posture(state.platform.as_ref(), enabled).map_err(to_ipc_error)
 }
 
@@ -12535,12 +12546,16 @@ pub fn launch_at_login_get() -> Result<bool, IpcError> {
 
 /// Set launch-at-login (Story 10.3, FR-53, AD-25). Enables/disables the LaunchAgent
 /// through the autostart plugin (authoritative — no shadow source of truth). Off by
-/// default; only ever toggled by an explicit user action. Errors funnel through
-/// [`to_ipc_error`].
+/// default; only ever toggled by an explicit user action. Refused on a Nix install,
+/// where the NixOS module's `programs.keeper.autostart` starts keeper through its
+/// wrapper instead. Errors funnel through [`to_ipc_error`].
 #[cfg(desktop)]
 #[tauri::command]
 pub fn launch_at_login_set(app: tauri::AppHandle, enabled: bool) -> Result<(), IpcError> {
     use tauri_plugin_autostart::ManagerExt;
+    if let Some(refusal) = crate::desktop_facts::launch_at_login_refusal() {
+        return Err(to_ipc_error(CoreError::Unsupported(refusal.to_owned())));
+    }
     let manager = app.autolaunch();
     let result = if enabled {
         manager.enable()
@@ -12735,19 +12750,20 @@ pub async fn release_check(
 }
 
 /// [`release_check`] on a desktop. Where the signed in-app updater runs it
-/// checks and installs, so this refuses; a Nix store install cannot update
-/// itself (`inAppUpdater` is `false` there), so it reads the latest release
-/// and says how Nix takes it. Downloads and installs nothing.
+/// checks and installs, so this refuses; a build without it (every Linux copy:
+/// the Nix store is read-only and the tarball release carries no updater
+/// artifacts) reads the latest release and says how that copy takes it.
+/// Downloads and installs nothing.
 #[cfg(desktop)]
 #[tauri::command]
 pub async fn release_check(
     app: tauri::AppHandle,
 ) -> Result<keeper_core::release_check::ReleaseCheckVm, IpcError> {
-    if !crate::desktop_facts::nix_install() {
+    let Some(how) = crate::desktop_facts::update_how() else {
         return Err(to_ipc_error(CoreError::Unsupported(
             "a desktop checks for updates with its in-app updater".to_owned(),
         )));
-    }
+    };
     let installed = app.package_info().version.to_string();
     let http = match crate::account_ipc::http() {
         Ok(http) => http,
@@ -12761,12 +12777,7 @@ pub async fn release_check(
             });
         }
     };
-    Ok(keeper_core::release_check::check_with(
-        http,
-        &installed,
-        keeper_core::platform::desktop::NIX_UPDATE_HOW,
-    )
-    .await)
+    Ok(keeper_core::release_check::check_with(http, &installed, how).await)
 }
 
 /// The tail of the app log, for the in-app diagnostics surface.
@@ -13540,8 +13551,8 @@ pub async fn egress_list(
         &provider_base_urls,
         &agents_servers,
         &crate::hq_ipc::stores(),
-        // A Nix store install has no updater; it reads the release tag only.
-        if cfg!(desktop) && !crate::desktop_facts::nix_install() {
+        // A build without the in-app updater reads the release tag only.
+        if cfg!(desktop) && crate::desktop_facts::update_how().is_none() {
             EGRESS_UPDATE_ENDPOINT
         } else {
             EGRESS_RELEASE_CHECK_ENDPOINT

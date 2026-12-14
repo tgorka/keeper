@@ -9,6 +9,11 @@ const LINUX: DesktopVm = {
   closeAndQuit: "",
   updates: null,
   shortcutNotRegistered: null,
+  launchAtLogin: null,
+  encryptionExplanation: "",
+  storageHonesty: "",
+  storesUnencrypted: "",
+  passphraseRefusal: null,
 };
 
 function desktop(vm: DesktopVm | undefined) {

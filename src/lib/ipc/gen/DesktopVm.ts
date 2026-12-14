@@ -26,4 +26,26 @@ updates: string | null,
  * What Settings › Shortcuts says under a global shortcut the OS did not
  * register; `None` where the front's own macOS sentences apply.
  */
-shortcutNotRegistered: string | null, };
+shortcutNotRegistered: string | null, 
+/**
+ * Why Settings has no launch-at-login switch here and what starts keeper
+ * at login instead; `None` where the switch works.
+ */
+launchAtLogin: string | null, 
+/**
+ * The first-run explanation of the at-rest passphrase: where it is kept.
+ */
+encryptionExplanation: string, 
+/**
+ * What protects `keeper.db` and `archive.db`, which no passphrase covers.
+ */
+storageHonesty: string, 
+/**
+ * Settings' status line for Matrix stores without a passphrase.
+ */
+storesUnencrypted: string, 
+/**
+ * Why the at-rest passphrase cannot be chosen on this desktop (its
+ * secrets end with the session); `None` where it can.
+ */
+passphraseRefusal: string | null, };

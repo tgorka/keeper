@@ -111,13 +111,87 @@ pub fn installed_by_nix(executable: &Path) -> bool {
 }
 
 /// How a Nix-installed keeper learns about and takes a new version.
-pub const NIX_UPDATE_HOW: &str =
+const NIX_UPDATE_HOW: &str =
     "update it through Nix: `nix flake update keeper`, then rebuild your system";
 
 /// About's line on a Nix install, in place of the in-app updater.
-pub const NIX_UPDATES: &str = "This copy of keeper was installed by Nix into the read-only Nix \
+const NIX_UPDATES: &str = "This copy of keeper was installed by Nix into the read-only Nix \
      store, so it cannot update itself. Check for updates tells you when a new version is out; \
      update it through Nix (`nix flake update keeper`, then rebuild).";
+
+/// How a keeper unpacked from the Linux release tarball takes a new version.
+const TARBALL_UPDATE_HOW: &str = "download its Linux tarball from the release page on GitHub \
+     and unpack it in place of this copy";
+
+/// About's line on a tarball install: the Linux release carries no updater
+/// artifacts (`tauri.linux.conf.json` turns them off), so nothing could be
+/// downloaded and installed in place.
+const TARBALL_UPDATES: &str = "This copy of keeper was unpacked from the Linux release \
+     tarball, which has no in-app updater. Check for updates tells you when a new version is \
+     out; download its tarball from the release page and unpack it in place of this copy.";
+
+/// How a desktop without the signed in-app updater takes a new version — the
+/// end of Check for updates' "is available —" sentence. `None` where the
+/// updater runs: only the Mac's release carries updater artifacts, so every
+/// Linux copy (Nix or tarball) checks the release and is told how instead.
+pub fn update_how(desktop: Desktop, nix: bool) -> Option<&'static str> {
+    match desktop {
+        Desktop::Mac => None,
+        Desktop::Linux if nix => Some(NIX_UPDATE_HOW),
+        Desktop::Linux => Some(TARBALL_UPDATE_HOW),
+    }
+}
+
+/// Why a Nix install has no launch-at-login switch, and what starts it at
+/// login instead. The autostart plugin writes the running executable's path,
+/// which under Nix is the unwrapped binary inside one store generation: it
+/// would start without the wrapper's environment (TLS, GStreamer, schemas)
+/// and disappear at the next garbage collection.
+const NIX_LAUNCH_AT_LOGIN: &str = "keeper was installed by Nix, so Nix starts it at login: set \
+     `programs.keeper.autostart = true;` in your NixOS configuration and rebuild.";
+
+/// Whether keeper may write its own launch-at-login entry here; `Some`
+/// carries the sentence that says why not and what to do instead.
+pub fn launch_at_login_refusal(desktop: Desktop, nix: bool) -> Option<&'static str> {
+    (desktop == Desktop::Linux && nix).then_some(NIX_LAUNCH_AT_LOGIN)
+}
+
+/// Why the at-rest passphrase cannot be chosen where secrets last only until
+/// logout: the passphrase is the only key to the encrypted Matrix stores, and
+/// the kernel session keyring (the fallback without a Secret Service) forgets
+/// it at logout or reboot.
+const PASSPHRASE_NEEDS_A_LASTING_KEYRING: &str = "No keyring that survives a reboot answered on \
+     this desktop (no Secret Service), so keeper keeps its secrets only until you log out. A \
+     passphrase kept there would be lost at logout, and the encrypted Matrix stores with it, so \
+     this choice is off here. Run gnome-keyring or KWallet and restart keeper to have it.";
+
+/// Whether the at-rest passphrase may be chosen; `Some` carries the reason
+/// it may not. `lasting_secrets` is whether this process's secret store keeps
+/// a secret across a reboot (the Mac's Keychain always does).
+pub fn passphrase_refusal(lasting_secrets: bool) -> Option<&'static str> {
+    (!lasting_secrets).then_some(PASSPHRASE_NEEDS_A_LASTING_KEYRING)
+}
+
+/// The first-run explanation of the at-rest passphrase, per desktop.
+const MAC_ENCRYPTION_EXPLANATION: &str = "Your Matrix session and crypto state can be encrypted \
+     at rest with a passphrase. Turning this on generates a passphrase kept only in your \
+     Keychain; it applies to every Account you add.";
+const LINUX_ENCRYPTION_EXPLANATION: &str = "Your Matrix session and crypto state can be \
+     encrypted at rest with a passphrase. Turning this on generates a passphrase kept only in \
+     your desktop's keyring; it applies to every Account you add.";
+
+/// What protects `keeper.db` and `archive.db`, which are never
+/// passphrase-encrypted (AD-22): the Mac's FileVault, Linux's disk
+/// encryption only where the person set one up.
+const MAC_STORAGE_HONESTY: &str = "keeper.db and archive.db are not passphrase-encrypted in \
+     this version and rely on your Mac's FileVault.";
+const LINUX_STORAGE_HONESTY: &str = "keeper.db and archive.db are not passphrase-encrypted in \
+     this version and rely on your disk encryption (for example LUKS), if you set it up.";
+
+/// Settings' status line for Matrix stores without a passphrase.
+const MAC_STORES_UNENCRYPTED: &str = "Matrix stores are not encrypted — FileVault only.";
+const LINUX_STORES_UNENCRYPTED: &str =
+    "Matrix stores are not encrypted — disk encryption only, if you set it up.";
 
 /// What closing the window and quitting do on a Mac.
 const MAC_CLOSE_AND_QUIT: &str = "Closing the window with ⌘W keeps keeper running in the \
@@ -143,8 +217,11 @@ pub fn close_hides(desktop: Desktop, tray_present: bool) -> bool {
     }
 }
 
-/// The facts a desktop build writes into its webview.
-pub fn desktop_facts(desktop: Desktop, nix: bool) -> DesktopVm {
+/// The facts a desktop build writes into its webview. `lasting_secrets` is
+/// whether this process's secret store survives a reboot.
+pub fn desktop_facts(desktop: Desktop, nix: bool, lasting_secrets: bool) -> DesktopVm {
+    let launch_at_login = launch_at_login_refusal(desktop, nix).map(str::to_owned);
+    let passphrase_refusal = passphrase_refusal(lasting_secrets).map(str::to_owned);
     match desktop {
         Desktop::Mac => DesktopVm {
             chord: ChordStyle::Apple,
@@ -152,13 +229,23 @@ pub fn desktop_facts(desktop: Desktop, nix: bool) -> DesktopVm {
             close_and_quit: MAC_CLOSE_AND_QUIT.to_owned(),
             updates: None,
             shortcut_not_registered: None,
+            launch_at_login,
+            encryption_explanation: MAC_ENCRYPTION_EXPLANATION.to_owned(),
+            storage_honesty: MAC_STORAGE_HONESTY.to_owned(),
+            stores_unencrypted: MAC_STORES_UNENCRYPTED.to_owned(),
+            passphrase_refusal,
         },
         Desktop::Linux => DesktopVm {
             chord: ChordStyle::Linux,
             reveal_label: "Show in file manager".to_owned(),
             close_and_quit: LINUX_CLOSE_AND_QUIT.to_owned(),
-            updates: nix.then(|| NIX_UPDATES.to_owned()),
+            updates: Some(if nix { NIX_UPDATES } else { TARBALL_UPDATES }.to_owned()),
             shortcut_not_registered: Some(LINUX_SHORTCUT_NOT_REGISTERED.to_owned()),
+            launch_at_login,
+            encryption_explanation: LINUX_ENCRYPTION_EXPLANATION.to_owned(),
+            storage_honesty: LINUX_STORAGE_HONESTY.to_owned(),
+            stores_unencrypted: LINUX_STORES_UNENCRYPTED.to_owned(),
+            passphrase_refusal,
         },
     }
 }
@@ -313,18 +400,72 @@ mod tests {
 
     #[test]
     fn desktop_facts_name_the_file_manager_and_the_updater() {
-        let mac = desktop_facts(Desktop::Mac, false);
+        let mac = desktop_facts(Desktop::Mac, false, true);
         assert_eq!(mac.chord, ChordStyle::Apple);
         assert_eq!(mac.reveal_label, "Reveal in Finder");
         assert!(mac.updates.is_none());
-        let linux = desktop_facts(Desktop::Linux, false);
+        let linux = desktop_facts(Desktop::Linux, false, true);
         assert_eq!(linux.reveal_label, "Show in file manager");
         assert!(!linux.close_and_quit.contains('⌘'));
-        assert!(linux.updates.is_none(), "a tarball install is not Nix's");
-        let nix = desktop_facts(Desktop::Linux, true);
+        assert!(linux
+            .updates
+            .is_some_and(|line| line.contains("tarball") && !line.contains("Nix")));
+        let nix = desktop_facts(Desktop::Linux, true, true);
         assert!(nix
             .updates
             .is_some_and(|line| line.contains("nix flake update")));
+    }
+
+    #[test]
+    fn only_the_mac_runs_the_in_app_updater() {
+        // The Linux release carries no updater artifacts, so a tarball copy
+        // offering "Download and install" could only fail.
+        assert_eq!(update_how(Desktop::Mac, false), None);
+        assert!(update_how(Desktop::Linux, false).is_some_and(|how| how.contains("tarball")));
+        assert!(update_how(Desktop::Linux, true).is_some_and(|how| how.contains("nix flake")));
+    }
+
+    #[test]
+    fn a_nix_install_leaves_launch_at_login_to_the_nixos_module() {
+        assert_eq!(launch_at_login_refusal(Desktop::Mac, false), None);
+        assert_eq!(launch_at_login_refusal(Desktop::Linux, false), None);
+        let nix = desktop_facts(Desktop::Linux, true, true);
+        assert!(nix
+            .launch_at_login
+            .is_some_and(|line| line.contains("programs.keeper.autostart")));
+    }
+
+    #[test]
+    fn linux_security_copy_names_no_mac_protection() {
+        let linux = desktop_facts(Desktop::Linux, false, true);
+        for line in [
+            &linux.encryption_explanation,
+            &linux.storage_honesty,
+            &linux.stores_unencrypted,
+        ] {
+            assert!(
+                !line.contains("Keychain") && !line.contains("FileVault") && !line.contains("Mac"),
+                "{line}"
+            );
+        }
+        let mac = desktop_facts(Desktop::Mac, false, true);
+        assert!(mac.storage_honesty.contains("FileVault"));
+        assert!(mac.encryption_explanation.contains("Keychain"));
+    }
+
+    #[test]
+    fn the_passphrase_is_refused_while_secrets_end_with_the_session() {
+        assert_eq!(
+            desktop_facts(Desktop::Linux, false, true).passphrase_refusal,
+            None
+        );
+        assert!(desktop_facts(Desktop::Linux, false, false)
+            .passphrase_refusal
+            .is_some_and(|line| line.contains("Secret Service")));
+        assert_eq!(
+            desktop_facts(Desktop::Mac, false, true).passphrase_refusal,
+            None
+        );
     }
 
     #[test]

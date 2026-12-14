@@ -211,7 +211,13 @@ import {
   markFreshTranscribed,
   mediaBlockMockHandlers,
 } from "./media-block-fixture";
-import { MOCK_ACTIONS, MOCK_LINUX, MOCK_LINUX_FACTS, MOCK_NIX } from "./mock-desktop";
+import {
+  MOCK_ACTIONS,
+  MOCK_LINUX,
+  MOCK_LINUX_FACTS,
+  MOCK_LINUX_UPDATE_HOW,
+  MOCK_NIX,
+} from "./mock-desktop";
 import { graphMockHandlers } from "./mock-graph";
 import { transcriptionMockHandlers } from "./transcription-fixture";
 import UNIFIEDPUSH_FIXTURE from "./unifiedpush-fixture.json";
@@ -1507,9 +1513,10 @@ const ANSWERS: Record<string, unknown> = {
     : ({
         trayIcon: true,
         globalHotkey: true,
-        launchAtLogin: true,
-        // Linux (Lane L): no menu bar, and no updater in a Nix store install.
-        inAppUpdater: !MOCK_NIX,
+        // Linux (Lane L): no menu bar and no updater (the Linux release has no
+        // updater artifacts); a Nix install leaves launch at login to NixOS.
+        launchAtLogin: !MOCK_NIX,
+        inAppUpdater: !MOCK_LINUX,
         nativeMenuBar: !MOCK_LINUX,
         bridgeSidecar: true,
         revealInFileManager: true,
@@ -13195,11 +13202,12 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
       setupId.includes("denied") ? "denied" : setupId.includes("forge") ? "forgeFailed" : "done",
     );
   },
-  // The phone tier's Check for updates (102.9, R464), as
-  // `keeper_core::release_check` words each answer: `?release=current` or
-  // `?release=failed`, else a newer release. A desktop has the updater.
+  // The phone tier's and every Linux copy's Check for updates (102.9, R464;
+  // Lane L), as `keeper_core::release_check` words each answer:
+  // `?release=current` or `?release=failed`, else a newer release. A Mac has
+  // the updater.
   release_check: (): Promise<ReleaseCheckVm> => {
-    if (!MOCK_REDUCED) {
+    if (!MOCK_REDUCED && !MOCK_LINUX) {
       return Promise.reject({
         code: "unsupported",
         message: "a desktop checks for updates with its in-app updater",
@@ -13207,7 +13215,9 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
         retriable: false,
       });
     }
-    const install = MOCK_PLATFORM === "tablet" ? "bun run install:android" : "bun run install:ios";
+    const install = MOCK_LINUX
+      ? MOCK_LINUX_UPDATE_HOW
+      : `install it from your Mac with \`${MOCK_PLATFORM === "tablet" ? "bun run install:android" : "bun run install:ios"}\``;
     const param = new URLSearchParams(window.location.search).get("release");
     const answer: ReleaseCheckVm =
       param === "current"
@@ -13229,7 +13239,7 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
               outcome: "newer",
               installed: "0.10.5",
               latest: "0.11.0",
-              sentence: `keeper 0.11.0 is available — install it from your Mac with \`${install}\`.`,
+              sentence: `keeper 0.11.0 is available — ${install}.`,
             };
     return later(900, () => answer);
   },

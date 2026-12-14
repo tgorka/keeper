@@ -292,6 +292,18 @@ pub struct DesktopVm {
     /// What Settings › Shortcuts says under a global shortcut the OS did not
     /// register; `None` where the front's own macOS sentences apply.
     pub shortcut_not_registered: Option<String>,
+    /// Why Settings has no launch-at-login switch here and what starts keeper
+    /// at login instead; `None` where the switch works.
+    pub launch_at_login: Option<String>,
+    /// The first-run explanation of the at-rest passphrase: where it is kept.
+    pub encryption_explanation: String,
+    /// What protects `keeper.db` and `archive.db`, which no passphrase covers.
+    pub storage_honesty: String,
+    /// Settings' status line for Matrix stores without a passphrase.
+    pub stores_unencrypted: String,
+    /// Why the at-rest passphrase cannot be chosen on this desktop (its
+    /// secrets end with the session); `None` where it can.
+    pub passphrase_refusal: Option<String>,
 }
 
 /// A phone's or tablet's list of what it does differently

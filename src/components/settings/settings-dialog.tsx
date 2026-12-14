@@ -625,6 +625,10 @@ const BACKGROUND_QUIT_SENTENCE =
   DESKTOP_FACTS?.closeAndQuit ??
   "Closing the window with ⌘W keeps keeper running in the background: it stays signed in, keeps syncing, and still shows notifications. Quitting with ⌘Q stops syncing and notifications until you open keeper again. keeper never runs a background push service, so it cannot notify you while it is quit.";
 
+/** Why this desktop has no "Launch at login" switch and what starts keeper at login
+ * instead (a Nix install: the NixOS module), as Rust words it; `null` where the switch works. */
+const LAUNCH_AT_LOGIN_ELSEWHERE = DESKTOP_FACTS?.launchAtLogin ?? null;
+
 /** The dock-badge mode options and their honest labels (Story 10.3). */
 const DOCK_BADGE_OPTIONS: ReadonlyArray<{ value: DockBadgeMode; label: string }> = [
   { value: "all", label: "All unreads" },
@@ -790,6 +794,9 @@ export function BackgroundSection({ open }: { open: boolean }) {
             onCheckedChange={onLaunchChange}
           />
         </div>
+      )}
+      {!launchAtLogin && LAUNCH_AT_LOGIN_ELSEWHERE !== null && (
+        <p className="mt-1 text-muted-foreground">{LAUNCH_AT_LOGIN_ELSEWHERE}</p>
       )}
       {trayIcon && (
         <div className="flex items-center justify-between gap-2">

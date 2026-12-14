@@ -81,3 +81,53 @@ describe("AtRestEncryptionChoice", () => {
     await waitFor(() => expect(onResolved).toHaveBeenCalledTimes(1));
   });
 });
+
+describe("AtRestEncryptionChoice on a Linux desktop without a lasting keyring", () => {
+  const REFUSAL = "No keyring that survives a reboot answered on this desktop.";
+  const HONESTY = "keeper.db and archive.db rely on your disk encryption, if you set it up.";
+
+  afterEach(() => {
+    window.__KEEPER_PLATFORM__ = undefined;
+    vi.resetModules();
+  });
+
+  it("speaks no Mac protection and keeps the passphrase off under Rust's sentence", async () => {
+    window.__KEEPER_PLATFORM__ = {
+      urlForm: "scheme",
+      tablet: false,
+      disclosure: null,
+      desktop: {
+        chord: "linux",
+        revealLabel: "Show in file manager",
+        closeAndQuit: "",
+        updates: null,
+        shortcutNotRegistered: null,
+        launchAtLogin: null,
+        encryptionExplanation: "A passphrase kept only in your desktop's keyring.",
+        storageHonesty: HONESTY,
+        storesUnencrypted: "",
+        passphraseRefusal: REFUSAL,
+      },
+    };
+    // Dynamic on purpose: the copy is read from Rust's facts once, at module load
+    // (as in the app), so the module must load again after the facts are written.
+    vi.resetModules();
+    const linux = await import("@/components/settings/at-rest-encryption-choice");
+    const client = await import("@/lib/ipc/client");
+    const setPosture = vi.mocked(client.setEncryptionPosture);
+    setPosture.mockClear();
+    const onResolved = vi.fn();
+    render(<linux.AtRestEncryptionChoice onResolved={onResolved} />);
+
+    expect(screen.getByText(REFUSAL)).toBeInTheDocument();
+    expect(screen.getByText(HONESTY)).toBeInTheDocument();
+    expect(document.body.textContent).not.toMatch(/Keychain|FileVault/);
+    const toggle = screen.getByRole("switch", { name: CHOICE_SWITCH_LABEL });
+    expect(toggle).toBeDisabled();
+
+    fireEvent.click(toggle);
+    fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+    await waitFor(() => expect(setPosture).toHaveBeenCalledWith(false));
+    expect(onResolved).toHaveBeenCalledTimes(1);
+  });
+});

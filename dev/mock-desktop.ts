@@ -7,7 +7,8 @@
  *
  * Imported first by the mock's injected script (`vite.config.ts`). A viewing
  * aid only: the sentences are copied from Rust and the Rust tests own them.
- * `?platform=linux&nix=1` is a Nix store install (no in-app updater).
+ * `?platform=linux&nix=1` is a Nix store install (no launch-at-login switch);
+ * `&keyring=session` a desktop without a Secret Service (no passphrase choice).
  */
 import type { PlatformVm } from "@/lib/ipc/client";
 
@@ -17,6 +18,13 @@ const params = new URLSearchParams(window.location.search);
 export const MOCK_LINUX = params.get("platform") === "linux";
 /** Whether the Linux mock is a Nix store install. */
 export const MOCK_NIX = MOCK_LINUX && params.get("nix") === "1";
+/** Whether the Linux mock found no Secret Service (secrets end with the session). */
+const MOCK_SESSION_KEYRING = MOCK_LINUX && params.get("keyring") === "session";
+
+/** How this Linux copy takes a new version (Rust's `update_how`). */
+export const MOCK_LINUX_UPDATE_HOW = MOCK_NIX
+  ? "update it through Nix: `nix flake update keeper`, then rebuild your system"
+  : "download its Linux tarball from the release page on GitHub and unpack it in place of this copy";
 
 /** Registry actions as `palette_query`/`cheat_sheet_sections` answer them on this
  *  build: the Mac's glyph chord, or Rust's `chord_label` for Linux. */
@@ -43,9 +51,20 @@ export const MOCK_LINUX_FACTS: PlatformVm = {
       "With the tray icon on, closing the window keeps keeper running in the background: it stays signed in, keeps syncing, and still shows notifications; choose Quit in the tray menu to stop it. With the tray icon off, closing the window quits keeper. Launching keeper again brings an open window forward. keeper never runs a background push service, so it cannot notify you while it is quit.",
     updates: MOCK_NIX
       ? "This copy of keeper was installed by Nix into the read-only Nix store, so it cannot update itself. Check for updates tells you when a new version is out; update it through Nix (`nix flake update keeper`, then rebuild)."
-      : null,
+      : "This copy of keeper was unpacked from the Linux release tarball, which has no in-app updater. Check for updates tells you when a new version is out; download its tarball from the release page and unpack it in place of this copy.",
     shortcutNotRegistered:
       "This shortcut isn't registered with the desktop right now. Another app may already own it, or this desktop hands out no global shortcuts; reassign it below, or bind a key to `keeper` in your desktop's own settings.",
+    launchAtLogin: MOCK_NIX
+      ? "keeper was installed by Nix, so Nix starts it at login: set `programs.keeper.autostart = true;` in your NixOS configuration and rebuild."
+      : null,
+    encryptionExplanation:
+      "Your Matrix session and crypto state can be encrypted at rest with a passphrase. Turning this on generates a passphrase kept only in your desktop's keyring; it applies to every Account you add.",
+    storageHonesty:
+      "keeper.db and archive.db are not passphrase-encrypted in this version and rely on your disk encryption (for example LUKS), if you set it up.",
+    storesUnencrypted: "Matrix stores are not encrypted — disk encryption only, if you set it up.",
+    passphraseRefusal: MOCK_SESSION_KEYRING
+      ? "No keyring that survives a reboot answered on this desktop (no Secret Service), so keeper keeps its secrets only until you log out. A passphrase kept there would be lost at logout, and the encrypted Matrix stores with it, so this choice is off here. Run gnome-keyring or KWallet and restart keeper to have it."
+      : null,
   },
 };
 
