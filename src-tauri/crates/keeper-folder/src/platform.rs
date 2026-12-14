@@ -175,13 +175,11 @@ const PROC_ROOT: &str = "/proc";
 ///
 /// **No process whose descriptor table this process is permitted to read holds
 /// this inode open.** `<pid>/fd` is mode `0500`, so a process owned by another
-/// uid — root included — is not looked into, and neither is one whose
-/// descriptors the kernel refuses for its credentials ([`Credentials`]: a
-/// capability this process lacks, another group); this is the one narrowing
-/// the answer carries. It is stated rather than discovered because the
-/// alternative is worse: demanding *total* completeness makes the answer
-/// `Unknown` on every Linux box that has ever booted (pid 1 alone guarantees
-/// it), which is the refuse-everything failure mode Story 56.11 exists to end.
+/// uid — root included — is a blind spot, and this is the one narrowing the
+/// answer carries. It is stated rather than discovered because the alternative
+/// is worse: demanding *total* completeness makes the answer `Unknown` on every
+/// Linux box that has ever booted (pid 1 alone guarantees it), which is the
+/// refuse-everything failure mode Story 56.11 exists to end.
 ///
 /// What is **not** narrowed is a process keeper cannot even *identify*: a
 /// `<pid>` that is listed but cannot be entered, so even its world-readable
@@ -302,9 +300,6 @@ fn open_file_report_under_proc_with(
     // When this walk stops asking refused descriptors again: set by the first
     // refusal, shared by every one after it. See [`REFUSED_DESCRIPTORS_BUDGET`].
     let mut reask_until: Option<std::time::Instant> = None;
-    // This walk's own credentials, read at its first lasting refusal. See
-    // [`Credentials`].
-    let mut reader: Option<Option<Credentials>> = None;
 
     'processes: for entry in processes {
         // A `/proc` this process cannot enumerate is a blind spot, not an empty
@@ -366,19 +361,6 @@ fn open_file_report_under_proc_with(
                                 Reasked::DescriptorGone => continue,
                                 Reasked::ProcessGone => continue 'processes,
                                 Reasked::Refused => {
-                                    // A refusal the kernel's own rule
-                                    // explains is a table this walk is not
-                                    // permitted to read: the documented
-                                    // narrowing, as for another uid's.
-                                    let mine = reader.get_or_insert_with(|| {
-                                        Credentials::read(&proc_root.join("self"))
-                                    });
-                                    if mine.as_ref().is_some_and(|mine| {
-                                        Credentials::read(&entry.path())
-                                            .is_some_and(|target| mine.is_refused(&target))
-                                    }) {
-                                        continue 'processes;
-                                    }
                                     note_blind_spot(&mut blind_spots, BlindSpot::Process(pid));
                                     continue;
                                 }
@@ -467,90 +449,6 @@ fn unreadable_table_blinds(pid_dir: &Path, err: &std::io::Error) -> bool {
         // something that is not one — is unclassified, and an unclassified
         // failure may not read as "nobody has it open".
         _ => true,
-    }
-}
-
-/// The credentials the kernel weighs before it lets one process read another's
-/// descriptors, as `<pid>/status` gives them.
-///
-/// procfs answers `stat` on `<pid>/fd/<n>` only after
-/// `ptrace_may_access(PTRACE_MODE_READ_FSCREDS)`, and that check refuses for
-/// as long as the target keeps these credentials: the reader's fsuid and fsgid
-/// must equal the target's real, effective and saved ids, and the target's
-/// permitted capabilities must lie within the reader's effective ones
-/// (`kernel/ptrace.c`, `security/commoncap.c`). Such a process is the same kind
-/// of process `<pid>/fd`'s mode keeps out when its owner is another uid: one
-/// whose descriptor table this walk is not permitted to read. Two everyday
-/// shapes meet it with the owner's own uid:
-///
-/// * a capability raised by a NixOS `security.wrappers` entry, such as the
-///   `cap_ipc_lock` NixOS's `services.gnome.gnome-keyring` gives the
-///   `gnome-keyring-daemon` it starts through `/run/wrappers/bin`: its table
-///   lists, but every descriptor in it refuses;
-/// * a process of the same user started under another primary group.
-///
-/// Read only once a refusal has outlasted the asks this walk gives it, so a
-/// process in passage (`exec`, exit) is asked again first, and the rule only
-/// ever names a refusal the kernel keeps making while these credentials hold.
-#[cfg(target_os = "linux")]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Credentials {
-    /// Real, effective, saved and filesystem uid.
-    uids: [u32; 4],
-    /// Real, effective, saved and filesystem gid.
-    gids: [u32; 4],
-    permitted: u64,
-    effective: u64,
-}
-
-#[cfg(target_os = "linux")]
-impl Credentials {
-    /// `CAP_SYS_PTRACE`: a reader holding it is refused for no credential.
-    const CAP_SYS_PTRACE: u64 = 1 << 19;
-
-    /// `<pid_dir>/status`'s credentials; `None` when it does not read or is
-    /// missing a line, which explains no refusal.
-    fn read(pid_dir: &Path) -> Option<Self> {
-        Self::parse(&std::fs::read_to_string(pid_dir.join("status")).ok()?)
-    }
-
-    fn parse(status: &str) -> Option<Self> {
-        let field = |name: &str| {
-            status
-                .lines()
-                .find_map(|line| line.strip_prefix(name)?.strip_prefix(':'))
-                .map(str::trim)
-        };
-        let ids = |name: &str| -> Option<[u32; 4]> {
-            let mut ids = field(name)?.split_whitespace().map(str::parse::<u32>);
-            let parsed = [
-                ids.next()?.ok()?,
-                ids.next()?.ok()?,
-                ids.next()?.ok()?,
-                ids.next()?.ok()?,
-            ];
-            ids.next().is_none().then_some(parsed)
-        };
-        let caps = |name: &str| u64::from_str_radix(field(name)?, 16).ok();
-        Some(Self {
-            uids: ids("Uid")?,
-            gids: ids("Gid")?,
-            permitted: caps("CapPrm")?,
-            effective: caps("CapEff")?,
-        })
-    }
-
-    /// Whether the kernel refuses this reader every look at `target`'s
-    /// descriptors, for as long as both keep these credentials.
-    fn is_refused(&self, target: &Self) -> bool {
-        if self.effective & Self::CAP_SYS_PTRACE != 0 {
-            return false;
-        }
-        let [.., fsuid] = self.uids;
-        let [.., fsgid] = self.gids;
-        target.uids[..3].iter().any(|&uid| uid != fsuid)
-            || target.gids[..3].iter().any(|&gid| gid != fsgid)
-            || target.permitted & !self.effective != 0
     }
 }
 
@@ -1343,151 +1241,6 @@ mod tests {
                 blind_spots: Vec::new(),
             },
             "with nothing refused, the holder's departure releases the file"
-        );
-    }
-
-    /// `<pid>/status` as procfs writes it, cut to the lines [`Credentials`]
-    /// reads, every id of each kind equal.
-    #[cfg(target_os = "linux")]
-    fn status(uid: u32, gid: u32, permitted: u64, effective: u64) -> String {
-        format!(
-            "Name:\tp\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\nGid:\t{gid}\t{gid}\t{gid}\t{gid}\n\
-             CapInh:\t0000000000000000\nCapPrm:\t{permitted:016x}\nCapEff:\t{effective:016x}\n"
-        )
-    }
-
-    /// A descriptor the kernel refuses for the holder's credentials is one
-    /// this walk is not permitted to read: `Closed`, naming no blind spot, as
-    /// for another uid's table — and only then.
-    ///
-    /// The shape of a NixOS desktop: `gnome-keyring-daemon`, started through
-    /// `/run/wrappers/bin` with `cap_ipc_lock`, runs as the person's own uid
-    /// and its table lists, but procfs refuses `stat` on every descriptor in
-    /// it, so every walk answered `Unknown` and a file deleted on another
-    /// device never left this one. Fails for a walk that blinds on a refusal
-    /// the kernel's credential rule explains, and for one that narrows a
-    /// refusal the rule does not explain (same credentials, a reader holding
-    /// the capability or `CAP_SYS_PTRACE`, an unreadable `status`).
-    #[test]
-    #[cfg(target_os = "linux")]
-    fn a_refusal_the_holders_credentials_explain_is_not_a_blind_spot() {
-        const CAP_IPC_LOCK: u64 = 1 << 14;
-        const CAP_SYS_PTRACE: u64 = 1 << 19;
-
-        let work = tempfile::tempdir().expect("temp dir");
-        let file = work.path().join("retire.md");
-        std::fs::write(&file, b"soon gone").expect("write");
-        let root = answerable_proc_root(&work.path().join("proc"));
-        let me = root.join(std::process::id().to_string());
-        let keyring = root.join("1422");
-        std::fs::create_dir_all(keyring.join("fd")).expect("a pid directory");
-        let refused = keyring.join("fd").join("0");
-        std::fs::write(&refused, b"").expect("the refused descriptor");
-
-        let walk = |reader: Option<String>, target: Option<String>| {
-            for (dir, status) in [(&me, reader), (&keyring, target)] {
-                let path = dir.join("status");
-                match status {
-                    Some(status) => std::fs::write(&path, status).expect("write status"),
-                    None => {
-                        let _ = std::fs::remove_file(&path);
-                    }
-                }
-            }
-            open_file_report_under_proc_with(&root, &file, |path| {
-                if path == refused {
-                    return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
-                }
-                std::fs::metadata(path)
-            })
-        };
-        let closed = OpenFileReport {
-            state: OpenFileState::Closed,
-            blind_spots: Vec::new(),
-        };
-        let blind = OpenFileReport {
-            state: OpenFileState::Unknown,
-            blind_spots: vec![BlindSpot::Process(1422)],
-        };
-
-        assert_eq!(
-            walk(
-                Some(status(1000, 100, 0, 0)),
-                Some(status(1000, 100, CAP_IPC_LOCK, CAP_IPC_LOCK))
-            ),
-            closed,
-            "a capability this walk lacks: the kernel refuses for as long as it is held"
-        );
-        assert_eq!(
-            walk(
-                Some(status(1000, 100, 0, 0)),
-                Some(status(1000, 1001, 0, 0))
-            ),
-            closed,
-            "another primary group: the kernel refuses for as long as it is held"
-        );
-        assert_eq!(
-            walk(Some(status(1000, 100, 0, 0)), Some(status(1000, 100, 0, 0))),
-            blind,
-            "the same credentials explain no refusal"
-        );
-        assert_eq!(
-            walk(
-                Some(status(1000, 100, CAP_IPC_LOCK, CAP_IPC_LOCK)),
-                Some(status(1000, 100, CAP_IPC_LOCK, CAP_IPC_LOCK))
-            ),
-            blind,
-            "a capability this walk holds too explains no refusal"
-        );
-        assert_eq!(
-            walk(
-                Some(status(1000, 100, CAP_SYS_PTRACE, CAP_SYS_PTRACE)),
-                Some(status(1000, 1001, CAP_IPC_LOCK, CAP_IPC_LOCK))
-            ),
-            blind,
-            "a reader with CAP_SYS_PTRACE is refused for no credential"
-        );
-        assert_eq!(
-            walk(Some(status(1000, 100, 0, 0)), None),
-            blind,
-            "credentials that do not read explain nothing"
-        );
-        assert_eq!(
-            walk(None, Some(status(1000, 100, CAP_IPC_LOCK, CAP_IPC_LOCK))),
-            blind,
-            "nor do the walk's own"
-        );
-
-        let holder = root.join("5678");
-        std::fs::create_dir_all(holder.join("fd")).expect("a pid directory");
-        std::os::unix::fs::symlink(&file, holder.join("fd").join("3")).expect("the holder");
-        assert_eq!(
-            walk(
-                Some(status(1000, 100, 0, 0)),
-                Some(status(1000, 100, CAP_IPC_LOCK, CAP_IPC_LOCK))
-            )
-            .state,
-            OpenFileState::Open,
-            "a process the walk may not read hides no other process's opener"
-        );
-    }
-
-    /// This host's own `status` reads as [`Credentials`], so the rule is live
-    /// on a real procfs and not only over fixtures. Fails for a parser that
-    /// misses procfs's real layout, which would leave every refusal a blind
-    /// spot again.
-    #[test]
-    #[cfg(target_os = "linux")]
-    fn this_hosts_own_status_reads_as_credentials() {
-        if !procfs_is_readable() {
-            return;
-        }
-        let mine = Credentials::read(&Path::new(PROC_ROOT).join("self"))
-            .expect("procfs's own status carries every credential line");
-        assert_eq!(
-            Credentials::read(&Path::new(PROC_ROOT).join(std::process::id().to_string())),
-            Some(mine),
-            "self and this pid are one process"
         );
     }
 
