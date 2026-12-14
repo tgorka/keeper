@@ -48,6 +48,12 @@ mod files_ipc;
 mod files_readonly_ipc;
 // The Sync pane's drives: each held domain's link, queue and drives.
 mod files_sync_ipc;
+// An open drive's writes from the Files pane: upload, rename, delete, a new
+// folder, a file opened or shown from its folder. Every target.
+mod files_organise_ipc;
+// The viewers' entry commands for a keeper-files drive (`files-<hex>`),
+// branched to from `sync_ipc`'s commands of the same names.
+mod files_edit_ipc;
 // keeper's path readers over a keeper-files drive's folder (119.4).
 mod files_drives;
 // keeper-files on iPhone and Android (119.5): app-container folders and
@@ -1121,6 +1127,15 @@ pub fn run() {
                 files_sync_ipc::files_sync_overview,
                 files_sync_ipc::files_sync_now,
                 files_sync_ipc::files_sync_reveal,
+                files_organise_ipc::files_upload_plan,
+                files_organise_ipc::files_upload_run,
+                files_organise_ipc::files_upload_cancel,
+                files_organise_ipc::files_rename,
+                files_organise_ipc::files_delete_plan,
+                files_organise_ipc::files_delete,
+                files_organise_ipc::files_make_folder,
+                files_organise_ipc::files_open_here,
+                files_organise_ipc::files_reveal_here,
                 files_phone::files_phone_round,
                 // The jobs of the domains this device holds (122.4).
                 jobs_ipc::jobs_subscribe,

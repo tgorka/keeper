@@ -1,10 +1,10 @@
-//! Shell call sites of `keeper_files::readonly` (story 118.4): the read-only
-//! root of each drive whose domain is still fenced (`files_writes: shadow`),
-//! its listings, and a file brought into the device cache. Every decision —
-//! which domains have a root, the label, the write verdict and its reason,
-//! the freshness state and its sentence, what a listing holds — is
-//! `keeper-files`'; this opens the domain through [`Hq::domain_link`] and
-//! answers what it says.
+//! Shell call sites of `keeper_files::readonly` (story 118.4): the root of
+//! each drive of every held domain — a read-only copy while its domain is
+//! fenced (`files_writes: shadow`), writable once it is open — its listings,
+//! and a file brought into the device cache. Every decision — which domains
+//! have a root, the label, the write verdict and its reason, the freshness
+//! state and its sentence, what a listing holds — is `keeper-files`'; this
+//! opens the domain through [`Hq::domain_link`] and answers what it says.
 //!
 //! A domain this device does not hold has no link, so it has no root, no
 //! listing and no file here (DF/OQ-16): nothing is asked of its server.
@@ -38,7 +38,7 @@ fn hq() -> Result<Arc<Hq>, IpcError> {
 /// The domain's `files_writes` as discovery last said it, mapped for
 /// `keeper-files`; `None` when this device does not open the domain or it
 /// has no manifest.
-fn writes(hq: &Hq, domain: &str) -> Option<Writes> {
+pub(crate) fn writes(hq: &Hq, domain: &str) -> Option<Writes> {
     hq.domains()
         .borrow()
         .domains
@@ -151,23 +151,15 @@ fn now_ms() -> i64 {
         .unwrap_or_default()
 }
 
-/// The read-only roots of every fenced domain this device holds. A domain
-/// whose roots cannot be read now is left out and logged; the others still
-/// answer.
+/// The roots of every domain this device holds, on every target: a fenced
+/// domain's drives as read-only copies, an open domain's by their names and
+/// writable (`Files::drive_root_vms` decides both). Offline, the replica's
+/// drives still answer. A domain whose roots cannot be read now is left out
+/// and logged; the others still answer.
 #[tauri::command]
 pub async fn files_readonly_roots() -> Result<Vec<ReadOnlyRootVm>, IpcError> {
     let hq = hq()?;
     tauri::async_runtime::spawn_blocking(move || {
-        #[cfg(desktop)]
-        let domains: Vec<(String, Option<Writes>)> = hq
-            .domains()
-            .borrow()
-            .domains
-            .iter()
-            .filter(|entry| entry.files_writes.map(Writes::from) == Some(Writes::Shadow))
-            .map(|entry| (entry.name.clone(), Some(Writes::Shadow)))
-            .collect();
-        #[cfg(not(desktop))]
         let domains: Vec<(String, Option<Writes>)> = hq
             .domains()
             .borrow()
@@ -178,16 +170,14 @@ pub async fn files_readonly_roots() -> Result<Vec<ReadOnlyRootVm>, IpcError> {
         let mut roots = Vec::new();
         for (domain, domain_writes) in domains {
             let answered = open(&hq, &domain, false).and_then(|files| {
-                #[cfg(desktop)]
-                let vms = files.read_only_root_vms(domain_writes, now_ms());
-                #[cfg(not(desktop))]
-                let vms = files.drive_root_vms(domain_writes, now_ms());
-                vms.map_err(|error| error.to_string())
+                files
+                    .drive_root_vms(domain_writes, now_ms())
+                    .map_err(|error| error.to_string())
             });
             match answered {
                 Ok(found) => roots.extend(found),
                 Err(error) => {
-                    tracing::info!(%domain, %error, "files: a read-only root is not shown");
+                    tracing::info!(%domain, %error, "files: a drive root is not shown");
                 }
             }
         }
