@@ -458,6 +458,11 @@ fn tray_guard() -> MutexGuard<'static, Option<TrayState>> {
     }
 }
 
+/// Whether a tray icon is up right now — the person's or a recording's.
+pub fn present() -> bool {
+    tray_guard().is_some()
+}
+
 /// Raise and focus the main window (the tray "Show keeper" action + a re-summon path).
 /// Best-effort: a missing window or a show/focus failure is logged, never a panic.
 pub fn show_main_window(app: &AppHandle) {

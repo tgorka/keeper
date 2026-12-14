@@ -252,6 +252,46 @@ pub struct PlatformVm {
     pub tablet: bool,
     /// The reduced build's "On this …" disclosure; `None` on a desktop.
     pub disclosure: Option<PlatformDisclosureVm>,
+    /// How this desktop names and binds things (`platform::desktop_facts`):
+    /// the app-shortcut modifier, the file manager's name, what closing and
+    /// quitting do, and who updates keeper. Absent on a phone; a front that
+    /// has no answer yet behaves as the Mac does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub desktop: Option<DesktopVm>,
+}
+
+/// Which modifier keeper's own shortcuts use (`platform::desktop_facts`).
+/// Text editing inside fields keeps the platform's conventions either way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub enum ChordStyle {
+    /// ⌘ is the app modifier, ⌥ the second; shown as glyphs (`⌘⌥N`).
+    Apple,
+    /// Alt is the app modifier and Ctrl takes ⌥'s place beside it, because
+    /// ⌥ *is* Alt there; Super is never bound (a tiling compositor owns it).
+    /// Shown spelled out (`Ctrl+Alt+N`).
+    Linux,
+}
+
+/// What a desktop build tells the front about itself (Lane L, Linux).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct DesktopVm {
+    /// The app-shortcut modifier and how a chord is written.
+    pub chord: ChordStyle,
+    /// The label of every "show this file in the file manager" control.
+    pub reveal_label: String,
+    /// What closing the window and quitting do, worded for this desktop.
+    pub close_and_quit: String,
+    /// Why keeper does not update itself here and how it is updated
+    /// instead; `None` where the signed in-app updater runs.
+    pub updates: Option<String>,
+    /// What Settings › Shortcuts says under a global shortcut the OS did not
+    /// register; `None` where the front's own macOS sentences apply.
+    pub shortcut_not_registered: Option<String>,
 }
 
 /// A phone's or tablet's list of what it does differently

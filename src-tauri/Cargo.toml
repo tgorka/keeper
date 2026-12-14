@@ -50,6 +50,9 @@ tauri-plugin-autostart = "2"
 # Both are MIT/Apache — pass `cargo deny check`.
 tauri-plugin-updater = "2"
 tauri-plugin-process = "2"
+# One keeper per Linux session (Lane L): a second launch or a `keeper://` link
+# (a new process's argument on Linux) reaches the running app. MIT/Apache.
+tauri-plugin-single-instance = { version = "2", features = ["deep-link"] }
 # RFC 8785 JSON canonicalization for the knowledge graph's digests
 # (`keeper-graph-protocol`): request, event-delta and vector digests are
 # SHA-256 over these bytes, and keeper-hq's server computes the same bytes in

@@ -268,6 +268,7 @@ pub fn voice_hotkey_set(
 ) -> Result<HotkeyVm, IpcError> {
     use tauri_plugin_global_shortcut::GlobalShortcutExt;
     require_present()?;
+    crate::hotkey::refuse_in_this_session()?;
     let data_dir = state.platform.data_dir().map_err(to_ipc_error)?;
     let new_shortcut = validate_voice_hotkey(&accelerator)?;
     let previous = keeper_core::registry::get_voice_hotkey(&data_dir).map_err(to_ipc_error)?;

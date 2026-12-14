@@ -125,6 +125,19 @@ fn install_command(device: Device) -> &'static str {
 /// An installed version or a tag keeper cannot read is a failure with its
 /// sentence, never a guess either way.
 pub fn verdict(installed: &str, tag: &str, device: Device) -> ReleaseCheckVm {
+    verdict_with(
+        installed,
+        tag,
+        &format!(
+            "install it from your Mac with `{}`",
+            install_command(device)
+        ),
+    )
+}
+
+/// [`verdict`] for a build installed some other way (a Nix store install):
+/// `how` ends the "is available —" sentence.
+pub fn verdict_with(installed: &str, tag: &str, how: &str) -> ReleaseCheckVm {
     let failed = |sentence: String| ReleaseCheckVm {
         outcome: ReleaseCheckOutcome::Failed,
         installed: installed.to_owned(),
@@ -151,10 +164,7 @@ pub fn verdict(installed: &str, tag: &str, device: Device) -> ReleaseCheckVm {
         ReleaseCheckVm {
             outcome: ReleaseCheckOutcome::Newer,
             installed: installed.to_owned(),
-            sentence: format!(
-                "keeper {shown} is available — install it from your Mac with `{}`.",
-                install_command(device)
-            ),
+            sentence: format!("keeper {shown} is available — {how}."),
             latest: Some(shown),
         }
     } else {
@@ -239,8 +249,22 @@ async fn check_at(
     installed: &str,
     device: Device,
 ) -> ReleaseCheckVm {
+    let how = format!(
+        "install it from your Mac with `{}`",
+        install_command(device)
+    );
+    check_how_at(http, url, installed, &how).await
+}
+
+/// [`check_at`] with the "how to install it" clause given.
+async fn check_how_at(
+    http: &reqwest::Client,
+    url: &str,
+    installed: &str,
+    how: &str,
+) -> ReleaseCheckVm {
     match latest_tag(http, url).await {
-        Ok(tag) => verdict(installed, &tag, device),
+        Ok(tag) => verdict_with(installed, &tag, how),
         Err(reason) => ReleaseCheckVm {
             outcome: ReleaseCheckOutcome::Failed,
             installed: installed.to_owned(),
@@ -255,6 +279,12 @@ async fn check_at(
 /// `installed`, this build's version. Downloads and installs nothing.
 pub async fn check(http: &reqwest::Client, installed: &str, device: Device) -> ReleaseCheckVm {
     check_at(http, EGRESS_RELEASE_CHECK_ENDPOINT, installed, device).await
+}
+
+/// [`check`] for a desktop that cannot install updates itself (a Nix store
+/// install): `how` says how the new version is taken instead.
+pub async fn check_with(http: &reqwest::Client, installed: &str, how: &str) -> ReleaseCheckVm {
+    check_how_at(http, EGRESS_RELEASE_CHECK_ENDPOINT, installed, how).await
 }
 
 #[cfg(test)]

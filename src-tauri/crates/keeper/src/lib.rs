@@ -28,6 +28,9 @@ mod build_identity;
 // Epic 66 (AD-198); its three commands sit in the shared handler list.
 mod copy_ipc;
 mod debug_log;
+// How this desktop names and binds things, and the Linux session's answers
+// (Lane L): every target, `None`/no-op off the desktop.
+mod desktop_facts;
 mod failure_notice;
 #[cfg(desktop)]
 #[cfg(target_os = "macos")]
@@ -67,11 +70,14 @@ mod hq_ipc;
 mod ipc;
 mod jobs_ipc;
 mod lifecycle;
+// The Linux credential store: Secret Service with a keyutils fallback.
+#[cfg(target_os = "linux")]
+mod linux_secrets;
 #[cfg(target_os = "macos")]
 mod macos_open_probe;
 mod macos_version;
 mod media_protocol;
-#[cfg(desktop)]
+#[cfg(all(desktop, not(target_os = "linux")))]
 mod menu;
 // The `keeper-note://` asset scheme (AD-59). Every target since Epic 66: a
 // vault is a synced folder, and the phone has folder sync now (AD-198).
@@ -390,7 +396,19 @@ pub fn run() {
     if let Err(error) = shell_registry::start() {
         panic!("keeper's modules failed their start check: {error}");
     }
-    let builder = tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    // One keeper per Linux session (Lane L). Linux has no data-directory lock
+    // (the socket's is macOS-only) and no Dock: launching keeper again from a
+    // launcher or a Hyprland binding, or opening a `keeper://` link (which
+    // Linux delivers as a new process's argument), reaches the running keeper
+    // instead — the link through the deep-link plugin's `on_open_url`, the
+    // launch by bringing the window forward. Registered first, as the plugin
+    // requires.
+    #[cfg(target_os = "linux")]
+    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
+        tray::show_main_window(app);
+    }));
+    let builder = builder
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_deep_link::init())
         // Native file-picker for the composer attach button (Story 3.7). Returns
@@ -670,7 +688,9 @@ pub fn run() {
             // `registry_sections()` the ⌘? cheat sheet renders. No accelerators are
             // bound (the JS hooks own every binding); the shortcut is display-only
             // label text. A menu click routes through `on_menu_event` below.
-            #[cfg(desktop)]
+            // Not on Linux (`CapabilitiesVm.native_menu_bar`): there the palette
+            // and the cheat sheet are the registry's surfaces.
+            #[cfg(all(desktop, not(target_os = "linux")))]
             {
                 let native_menu = menu::build_menu(app.handle())?;
                 app.set_menu(native_menu)?;
@@ -678,6 +698,11 @@ pub fn run() {
                     menu::handle_menu_event(app, event.id().as_ref());
                 });
             }
+
+            // The Linux session's window (Lane L): no toolkit title bar under a
+            // tiling compositor (Hyprland, sway, niri, river).
+            #[cfg(target_os = "linux")]
+            desktop_facts::adapt_main_window(app.handle());
 
             // Register the OS-global summon/hide hotkey (Story 9.4): the persisted-or-
             // default accelerator, whose press handler toggles the main window on focus
@@ -1866,15 +1891,24 @@ pub fn run() {
                 }
                 WindowEvent::CloseRequested { api, .. } => {
                     api.prevent_close();
-                    if let Err(error) = window.hide() {
-                        tracing::warn!(%error, "could not hide main window on close");
-                    }
                     // The window going away is the strongest available signal that
                     // the other machine wants these bytes, so it force-flushes every
                     // notes vault (FR-115, AD-62). A commit needs no network; a push
                     // that cannot complete is a journal row (AD-49), so nothing here
                     // can block the close.
                     notes_vault::flush();
+                    // On Linux a hidden keeper with no tray icon could not be
+                    // quit, so there closing quits (`platform::desktop::close_hides`)
+                    // through the same `ExitRequested` path as the tray's Quit.
+                    let desktop = desktop_facts::desktop()
+                        .unwrap_or(keeper_core::platform::desktop::Desktop::Mac);
+                    if !keeper_core::platform::desktop::close_hides(desktop, tray::present()) {
+                        window.app_handle().exit(0);
+                        return;
+                    }
+                    if let Err(error) = window.hide() {
+                        tracing::warn!(%error, "could not hide main window on close");
+                    }
                 }
                 // Losing focus is the weaker version of the same signal, and it is
                 // the one that fires when the user switches app without hiding
