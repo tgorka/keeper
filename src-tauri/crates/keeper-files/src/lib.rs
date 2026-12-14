@@ -36,6 +36,9 @@
 //! - [`writeback`]: a pinned folder is real files (story 119.2): a watcher
 //!   and the completeness gate per drive folder; what a person saves, moves
 //!   or deletes there is uploaded, then named in the manifest.
+//! - [`sync_view`]: the Sync view of the drives this device holds (each
+//!   domain's link, its waiting puts, each drive's holdings and write-back),
+//!   and what *Sync now* did.
 //! - [`Files`]: one domain of one server, as one device holds it.
 //!
 //! An implementation (DF/AD-2/3): it depends on the files contract, the
@@ -59,6 +62,7 @@ pub mod queue;
 pub mod readers;
 pub mod readonly;
 pub mod review;
+pub mod sync_view;
 pub mod tree;
 pub mod writeback;
 #[cfg(test)]

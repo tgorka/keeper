@@ -1,0 +1,757 @@
+//! The Sync view of the drives this device holds: per domain, its link with
+//! the agents server, the puts waiting in its queue, and per drive what it
+//! holds here and what write-back is doing in its folder; and what *Sync
+//! now* did. Every sentence and every verdict is decided here; the shell
+//! fills in what only it can read (the server's status line, the domain's
+//! link, the write-back cards) and the webview renders the view model.
+
+use keeper_ports::LinkState;
+use serde::Serialize;
+use ts_rs::TS;
+
+use crate::local::DriveCardVm;
+use crate::readonly::Writes;
+use crate::writeback::WriteBackVm;
+use crate::{Files, FilesError, PutOutcome, PutReport};
+
+/// The view's empty state: no held domain has a drive on this device.
+pub const NO_DRIVE_SENTENCE: &str = "This device holds no drive yet.";
+/// A domain this device holds that names no drive.
+pub const DOMAIN_NO_DRIVE_SENTENCE: &str = "This domain holds no drive.";
+/// A drive the domain's head names whose rows have not arrived.
+pub const ARRIVING_SENTENCE: &str = "Still arriving from the server.";
+/// A drive without a folder on this device.
+pub const NO_FOLDER_SENTENCE: &str = "No folder on this device.";
+/// A domain listed by discovery whose replica this device does not hold.
+pub const NOT_HELD_SENTENCE: &str = "This device does not hold a copy of this domain yet.";
+/// An open domain.
+pub const OPEN_WRITES_SENTENCE: &str = "Writable: what you change here goes to the server.";
+/// A shadowed domain.
+pub const SHADOW_WRITES_SENTENCE: &str =
+    "Read-only copy of its git repository: change it in the git-synced folder.";
+/// A domain with no files manifest.
+pub const NO_FILES_WRITES_SENTENCE: &str = "This domain has no files.";
+/// A queued put not sent yet.
+pub const QUEUED_WAITING_SENTENCE: &str = "Waiting to be sent.";
+/// A queued put sent whose receipt has not come back.
+pub const QUEUED_SENT_SENTENCE: &str = "Sent; waiting for the server to confirm it.";
+
+/// The domain's link with the server, as the view draws it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub enum SyncLink {
+    Connected,
+    Connecting,
+    Offline,
+    /// Not syncing: no server, not open to this device, removed, or not
+    /// held here. The sentence says which.
+    Stopped,
+}
+
+/// What the shell knows of a domain's link: its state, the status line the
+/// agents server's settings show for it (reused, never reworded), and the
+/// commits waiting in its outbox.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkFacts {
+    pub link: SyncLink,
+    pub sentence: String,
+    pub outbox: u32,
+}
+
+impl LinkFacts {
+    /// A domain discovery lists whose replica this device does not hold.
+    #[must_use]
+    pub fn not_held() -> Self {
+        Self {
+            link: SyncLink::Stopped,
+            sentence: NOT_HELD_SENTENCE.to_owned(),
+            outbox: 0,
+        }
+    }
+}
+
+/// The whole view: the agents server and each held domain.
+#[derive(Debug, Clone, PartialEq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct DrivesSyncVm {
+    /// The server's address, normalised; `None` when none is set.
+    pub server: Option<String>,
+    /// The server's status line, as Settings › Agents words it.
+    pub server_sentence: String,
+    pub domains: Vec<DomainSyncVm>,
+    /// [`NO_DRIVE_SENTENCE`] when no domain shows a drive and none failed to
+    /// open.
+    pub empty: Option<String>,
+}
+
+/// One held domain.
+#[derive(Debug, Clone, PartialEq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct DomainSyncVm {
+    pub domain: String,
+    pub display_name: String,
+    pub writable: bool,
+    pub writes_sentence: String,
+    pub link: SyncLink,
+    pub link_sentence: String,
+    /// Commits written here the server has not acknowledged.
+    pub outbox: u32,
+    pub queue: QueueVm,
+    pub drives: Vec<DriveSyncVm>,
+    /// [`DOMAIN_NO_DRIVE_SENTENCE`] when it opened and names no drive.
+    pub no_drive: Option<String>,
+    /// Why the domain could not be read now; its drives are then unknown.
+    pub error: Option<String>,
+}
+
+/// The puts waiting for their commit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct QueueVm {
+    pub count: u32,
+    #[ts(type = "number")]
+    pub bytes: u64,
+    /// `None` when nothing waits.
+    pub sentence: Option<String>,
+    pub items: Vec<QueuedPutVm>,
+}
+
+/// One waiting put.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct QueuedPutVm {
+    pub request_id: String,
+    pub drive: String,
+    pub name: String,
+    pub size: String,
+    pub refused: bool,
+    pub sentence: String,
+}
+
+/// One drive of a held domain.
+#[derive(Debug, Clone, PartialEq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct DriveSyncVm {
+    pub drive: String,
+    /// The folder as the drive card shows it, or [`NO_FOLDER_SENTENCE`].
+    pub folder_line: String,
+    /// It has a folder here to show in the file manager.
+    pub has_folder: bool,
+    pub holdings_sentence: String,
+    pub release_sentence: String,
+    /// [`ARRIVING_SENTENCE`] while its rows have not arrived.
+    pub arriving: Option<String>,
+    /// The upload write-back has in flight in the folder.
+    pub upload: Option<UploadProgressVm>,
+    /// The card: warnings, errors, write-back's problems and conflict copies.
+    pub card: DriveCardVm,
+}
+
+/// A transfer's progress, as a bar draws it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct UploadProgressVm {
+    pub path: String,
+    #[ts(type = "number")]
+    pub done: u64,
+    #[ts(type = "number")]
+    pub total: u64,
+    /// 0–100.
+    pub percent: u8,
+    pub sentence: String,
+}
+
+/// What *Sync now* did.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct SyncNowVm {
+    pub domain: String,
+    pub sent: u32,
+    pub waiting: u32,
+    pub refused: u32,
+    pub dropped: u32,
+    pub sentence: String,
+}
+
+/// What a flush did, by outcome.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FlushTally {
+    pub sent: u32,
+    pub refused: u32,
+    pub dropped: u32,
+}
+
+/// Count `reports` by outcome: accepted, a conflict copy or a re-created
+/// file is sent; queued or unconfirmed puts stay in the queue and are
+/// counted from it.
+#[must_use]
+pub fn tally(reports: &[PutReport]) -> FlushTally {
+    let mut tally = FlushTally::default();
+    for report in reports {
+        match report.outcome {
+            PutOutcome::Accepted
+            | PutOutcome::ConflictCopy { .. }
+            | PutOutcome::Recreated { .. } => tally.sent += 1,
+            PutOutcome::Refused { .. } => tally.refused += 1,
+            PutOutcome::Dropped(_) => tally.dropped += 1,
+            PutOutcome::Queued | PutOutcome::Sent => {}
+        }
+    }
+    tally
+}
+
+/// Whether the round that follows the success edge ran.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RoundRan {
+    Ran,
+    /// The replica is not connected, or holds changes the server has not
+    /// taken: the round runs once it has.
+    WaitsForServer,
+    Failed(String),
+}
+
+/// *Sync now*'s sentence from what each step did.
+#[must_use]
+pub fn sync_now_sentence(
+    tally: FlushTally,
+    waiting: u32,
+    write_back: bool,
+    round: &RoundRan,
+) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if tally.sent > 0 {
+        parts.push(format!("Sent {}.", files(tally.sent, "waiting file")));
+    }
+    if waiting > 0 {
+        parts.push(format!(
+            "{} still {} for the network.",
+            capitalised(&files(waiting, "file")),
+            if waiting == 1 { "waits" } else { "wait" }
+        ));
+    }
+    if tally.refused > 0 {
+        parts.push(format!(
+            "The server refused {}; {} again with the next sync.",
+            files(tally.refused, "file"),
+            if tally.refused == 1 {
+                "it goes"
+            } else {
+                "they go"
+            }
+        ));
+    }
+    if tally.dropped > 0 {
+        parts.push(format!(
+            "{} no longer sent: the file changed or is gone.",
+            capitalised(&files(tally.dropped, "waiting file")),
+        ));
+    }
+    if parts.is_empty() {
+        parts.push("Nothing was waiting to be sent.".to_owned());
+    }
+    if write_back {
+        parts.push("The drive folders are being checked for changes.".to_owned());
+    }
+    parts.push(match round {
+        RoundRan::Ran => "Pinned files are up to date.".to_owned(),
+        RoundRan::WaitsForServer => {
+            "Pinned files are brought up to date once the server has every change.".to_owned()
+        }
+        RoundRan::Failed(reason) => {
+            format!("Pinned files could not be brought up to date: {reason}")
+        }
+    });
+    parts.join(" ")
+}
+
+impl Files {
+    /// *Sync now* on this domain: commit the waiting puts, and when the
+    /// replica is connected with nothing in its outbox, run what follows
+    /// the success edge ([`Files::on_round`]). `write_back` says whether the
+    /// shell woke write-back's pass; it is only worded here.
+    ///
+    /// # Errors
+    ///
+    /// Any error of the flush (a domain the person left, an unreadable queue).
+    pub fn sync_now(&self, write_back: bool) -> Result<SyncNowVm, FilesError> {
+        let reports = self.flush()?;
+        let tally = tally(&reports);
+        let state = self.source.replica.state();
+        let round = if state.link == LinkState::Connected && state.outbox == 0 {
+            match self.on_round() {
+                Ok(_) => RoundRan::Ran,
+                Err(error) => RoundRan::Failed(error.to_string()),
+            }
+        } else {
+            RoundRan::WaitsForServer
+        };
+        let waiting = count(self.pending()?.len());
+        Ok(SyncNowVm {
+            domain: self.at.domain.clone(),
+            sent: tally.sent,
+            waiting,
+            refused: tally.refused,
+            dropped: tally.dropped,
+            sentence: sync_now_sentence(tally, waiting, write_back, &round),
+        })
+    }
+
+    /// This domain's part of the Sync view. `write_back` reads a drive's
+    /// write-back card (the shell keeps them); `link` is what the shell
+    /// knows of the domain's link.
+    ///
+    /// # Errors
+    ///
+    /// Any error reading the drives, the queue, or a drive's card.
+    pub fn sync_view(
+        &self,
+        display_name: &str,
+        writes: Option<Writes>,
+        link: LinkFacts,
+        write_back: &dyn Fn(&str) -> Option<WriteBackVm>,
+    ) -> Result<DomainSyncVm, FilesError> {
+        let drives = self.drives()?;
+        let arriving = self.drives_pending(&drives)?;
+        let queue = queue_vm(&self.pending()?);
+        let mut out = Vec::with_capacity(drives.len());
+        for drive in &drives {
+            let mut card = self.drive_card(&drive.name)?;
+            card.write_back = write_back(&drive.name);
+            out.push(drive_vm(card, arriving.contains(&drive.name)));
+        }
+        let mut vm = domain_vm(&self.at.domain, display_name, writes, link, None);
+        vm.no_drive = out.is_empty().then(|| DOMAIN_NO_DRIVE_SENTENCE.to_owned());
+        vm.queue = queue;
+        vm.drives = out;
+        Ok(vm)
+    }
+}
+
+/// A held domain that could not be read now: listed with `error`, never
+/// dropped.
+#[must_use]
+pub fn unreadable_domain(
+    domain: &str,
+    display_name: &str,
+    writes: Option<Writes>,
+    link: LinkFacts,
+    error: String,
+) -> DomainSyncVm {
+    domain_vm(domain, display_name, writes, link, Some(error))
+}
+
+/// The view from the server's line and each domain's part.
+#[must_use]
+pub fn overview(
+    server: Option<String>,
+    server_sentence: String,
+    domains: Vec<DomainSyncVm>,
+) -> DrivesSyncVm {
+    let empty = domains
+        .iter()
+        .all(|domain| domain.drives.is_empty() && domain.error.is_none())
+        .then(|| NO_DRIVE_SENTENCE.to_owned());
+    DrivesSyncVm {
+        server,
+        server_sentence,
+        domains,
+        empty,
+    }
+}
+
+fn domain_vm(
+    domain: &str,
+    display_name: &str,
+    writes: Option<Writes>,
+    link: LinkFacts,
+    error: Option<String>,
+) -> DomainSyncVm {
+    let writes_sentence = match writes {
+        Some(Writes::Open) => OPEN_WRITES_SENTENCE,
+        Some(Writes::Shadow) => SHADOW_WRITES_SENTENCE,
+        None => NO_FILES_WRITES_SENTENCE,
+    };
+    DomainSyncVm {
+        domain: domain.to_owned(),
+        display_name: display_name.to_owned(),
+        writable: crate::readonly::write_verdict(writes).writable,
+        writes_sentence: writes_sentence.to_owned(),
+        link: link.link,
+        link_sentence: link.sentence,
+        outbox: link.outbox,
+        queue: queue_vm(&[]),
+        drives: Vec::new(),
+        no_drive: None,
+        error,
+    }
+}
+
+fn queue_vm(pending: &[crate::queue::Pending]) -> QueueVm {
+    let bytes = pending.iter().map(|put| put.size).sum();
+    let waiting = count(pending.len());
+    let sentence = (waiting > 0).then(|| {
+        format!(
+            "{} {} to be sent ({}).",
+            capitalised(&files(waiting, "file")),
+            if waiting == 1 { "waits" } else { "wait" },
+            bytes_text(bytes)
+        )
+    });
+    QueueVm {
+        count: waiting,
+        bytes,
+        sentence,
+        items: pending
+            .iter()
+            .map(|put| {
+                let sentence = match (&put.refused, &put.body) {
+                    (Some(reason), _) => format!(
+                        "The server refused it ({reason}). It stays here and goes again with \
+                         the next sync."
+                    ),
+                    (None, None) => QUEUED_SENT_SENTENCE.to_owned(),
+                    (None, Some(_)) => QUEUED_WAITING_SENTENCE.to_owned(),
+                };
+                QueuedPutVm {
+                    request_id: put.request_id.clone(),
+                    drive: put.drive.clone(),
+                    name: put.place().1.to_owned(),
+                    size: bytes_text(put.size),
+                    refused: put.refused.is_some(),
+                    sentence,
+                }
+            })
+            .collect(),
+    }
+}
+
+fn drive_vm(card: DriveCardVm, arriving: bool) -> DriveSyncVm {
+    use keeper_files_api::local::ReleaseMode;
+
+    let folder_line = card
+        .folder
+        .clone()
+        .unwrap_or_else(|| NO_FOLDER_SENTENCE.to_owned());
+    let holdings_sentence = format!(
+        "{} on this device ({}) · {} pinned",
+        capitalised(&files(card.materialized, "file")),
+        bytes_text(card.materialized_bytes),
+        card.pinned
+    );
+    let release_sentence = match &card.mode {
+        None => "Release: automatic".to_owned(),
+        Some(ReleaseMode::Off) => "Release: off".to_owned(),
+        Some(ReleaseMode::Manual) => "Release: only when you ask".to_owned(),
+        Some(ReleaseMode::Scheduled { slot }) => format!("Release: daily at {slot}"),
+    };
+    let upload = card
+        .write_back
+        .as_ref()
+        .and_then(|wb| wb.uploading.as_ref())
+        .map(|up| UploadProgressVm {
+            path: up.path.clone(),
+            done: up.done,
+            total: up.total,
+            percent: percent(up.done, up.total),
+            sentence: up.sentence.clone(),
+        });
+    DriveSyncVm {
+        drive: card.drive.clone(),
+        folder_line,
+        has_folder: card.folder.is_some(),
+        holdings_sentence,
+        release_sentence,
+        arriving: arriving.then(|| ARRIVING_SENTENCE.to_owned()),
+        upload,
+        card,
+    }
+}
+
+fn percent(done: u64, total: u64) -> u8 {
+    if total == 0 {
+        return 100;
+    }
+    let pct = u128::from(done.min(total)) * 100 / u128::from(total);
+    u8::try_from(pct).unwrap_or(100)
+}
+
+fn count(n: usize) -> u32 {
+    u32::try_from(n).unwrap_or(u32::MAX)
+}
+
+fn files(n: u32, noun: &str) -> String {
+    if n == 1 {
+        format!("1 {noun}")
+    } else {
+        format!("{n} {noun}s")
+    }
+}
+
+fn capitalised(text: &str) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
+
+/// Bytes as a person reads them: `B`, whole `KB`, one decimal of `MB` and
+/// `GB` (1024-based, as keeper's other size lines).
+#[must_use]
+pub fn bytes_text(bytes: u64) -> String {
+    const KB: u64 = 1024;
+    const MB: u64 = KB * 1024;
+    const GB: u64 = MB * 1024;
+    let tenths = |unit: u64| {
+        let t = u128::from(bytes) * 10 / u128::from(unit);
+        format!("{}.{}", t / 10, t % 10)
+    };
+    if bytes >= GB {
+        format!("{} GB", tenths(GB))
+    } else if bytes >= MB {
+        format!("{} MB", tenths(MB))
+    } else if bytes >= KB {
+        format!("{} KB", bytes / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::queue::{Pending, PendingBody, PendingOp};
+    use crate::writeback::UploadingVm;
+
+    fn link(link: SyncLink, outbox: u32) -> LinkFacts {
+        LinkFacts {
+            link,
+            sentence: "Connected.".to_owned(),
+            outbox,
+        }
+    }
+
+    fn pending(name: &str, size: u64, body: Option<PendingBody>, refused: Option<&str>) -> Pending {
+        Pending {
+            request_id: format!("req-{name}"),
+            drive: "notes".to_owned(),
+            op: PendingOp::Create {
+                entry_id: format!("e-{name}"),
+                parent_id: "root".to_owned(),
+                name: name.to_owned(),
+            },
+            content_id: "sha256:00".to_owned(),
+            size,
+            mtime_ms: None,
+            body,
+            conflict_of: None,
+            recreates: false,
+            refused: refused.map(str::to_owned),
+        }
+    }
+
+    fn card(folder: Option<&str>) -> DriveCardVm {
+        DriveCardVm {
+            domain: "tgdrive".to_owned(),
+            drive: "notes".to_owned(),
+            folder: folder.map(str::to_owned),
+            mode: None,
+            mode_sentence: None,
+            materialized: 1,
+            materialized_bytes: 2048,
+            pinned: 3,
+            warning: None,
+            error: None,
+            write_back: None,
+        }
+    }
+
+    #[test]
+    fn bytes_are_worded_in_keepers_units() {
+        assert_eq!(bytes_text(0), "0 B");
+        assert_eq!(bytes_text(1023), "1023 B");
+        assert_eq!(bytes_text(1536), "1 KB");
+        assert_eq!(bytes_text(5 * 1024 * 1024 + 512 * 1024), "5.5 MB");
+        assert_eq!(bytes_text(3 * 1024 * 1024 * 1024), "3.0 GB");
+    }
+
+    #[test]
+    fn the_queue_says_how_many_wait_and_why_each_waits() {
+        let source = Some(PendingBody::Source("/tmp/a".into()));
+        let queue = queue_vm(&[
+            pending("a.txt", 1024, source, None),
+            pending("b.txt", 2048, None, None),
+            pending("c.txt", 0, None, Some("name taken")),
+        ]);
+        assert_eq!(queue.count, 3);
+        assert_eq!(queue.bytes, 3072);
+        assert_eq!(
+            queue.sentence.as_deref(),
+            Some("3 files wait to be sent (3 KB).")
+        );
+        assert_eq!(queue.items[0].sentence, QUEUED_WAITING_SENTENCE);
+        assert_eq!(queue.items[1].sentence, QUEUED_SENT_SENTENCE);
+        assert!(queue.items[2].refused);
+        assert!(queue.items[2].sentence.contains("name taken"));
+        assert_eq!(
+            queue_vm(&[pending("a.txt", 10, None, None)])
+                .sentence
+                .as_deref(),
+            Some("1 file waits to be sent (10 B).")
+        );
+        assert_eq!(queue_vm(&[]).sentence, None);
+    }
+
+    #[test]
+    fn a_drive_without_a_folder_says_so_and_cannot_be_shown() {
+        let vm = drive_vm(card(None), true);
+        assert_eq!(vm.folder_line, NO_FOLDER_SENTENCE);
+        assert!(!vm.has_folder);
+        assert_eq!(vm.arriving.as_deref(), Some(ARRIVING_SENTENCE));
+        assert_eq!(
+            vm.holdings_sentence,
+            "1 file on this device (2 KB) · 3 pinned"
+        );
+        assert_eq!(vm.release_sentence, "Release: automatic");
+        let with = drive_vm(card(Some("/Users/ana/Drive")), false);
+        assert_eq!(with.folder_line, "/Users/ana/Drive");
+        assert!(with.has_folder);
+        assert_eq!(with.arriving, None);
+    }
+
+    #[test]
+    fn an_upload_in_flight_becomes_a_bar_that_never_passes_full() {
+        let mut c = card(Some("/d"));
+        c.write_back = Some(WriteBackVm {
+            domain: "tgdrive".to_owned(),
+            drive: "notes".to_owned(),
+            warning: None,
+            error: None,
+            problems: Vec::new(),
+            settling: Vec::new(),
+            uploading: Some(UploadingVm {
+                path: "big.mov".to_owned(),
+                done: 250,
+                total: 1000,
+                sentence: "Uploading.".to_owned(),
+            }),
+            conflicts: Vec::new(),
+        });
+        let up = drive_vm(c, false).upload.expect("upload");
+        assert_eq!(up.percent, 25);
+        assert_eq!(percent(5, 0), 100);
+        assert_eq!(percent(2000, 1000), 100);
+    }
+
+    #[test]
+    fn an_unreadable_domain_is_listed_with_its_reason_and_the_view_is_not_empty() {
+        let bad = unreadable_domain(
+            "neuradrive",
+            "Neuradrive",
+            Some(Writes::Open),
+            LinkFacts::not_held(),
+            "This device holds no copy of neuradrive.".to_owned(),
+        );
+        assert!(bad.writable);
+        assert_eq!(bad.link, SyncLink::Stopped);
+        assert_eq!(bad.link_sentence, NOT_HELD_SENTENCE);
+        let view = overview(None, "No server is set.".to_owned(), vec![bad]);
+        assert_eq!(view.domains.len(), 1);
+        assert_eq!(view.empty, None);
+        assert_eq!(
+            overview(None, String::new(), Vec::new()).empty.as_deref(),
+            Some(NO_DRIVE_SENTENCE)
+        );
+    }
+
+    #[test]
+    fn a_shadow_domain_is_read_only_and_an_unknown_one_has_no_files() {
+        let shadow = domain_vm(
+            "d",
+            "D",
+            Some(Writes::Shadow),
+            link(SyncLink::Connected, 0),
+            None,
+        );
+        assert!(!shadow.writable);
+        assert_eq!(shadow.writes_sentence, SHADOW_WRITES_SENTENCE);
+        let none = domain_vm("d", "D", None, link(SyncLink::Offline, 2), None);
+        assert!(!none.writable);
+        assert_eq!(none.writes_sentence, NO_FILES_WRITES_SENTENCE);
+        assert_eq!(none.outbox, 2);
+    }
+
+    #[test]
+    fn sync_now_says_what_each_step_did() {
+        assert_eq!(
+            sync_now_sentence(FlushTally::default(), 0, true, &RoundRan::Ran),
+            "Nothing was waiting to be sent. The drive folders are being checked for changes. \
+             Pinned files are up to date."
+        );
+        assert_eq!(
+            sync_now_sentence(
+                FlushTally {
+                    sent: 2,
+                    refused: 1,
+                    dropped: 1
+                },
+                3,
+                false,
+                &RoundRan::WaitsForServer
+            ),
+            "Sent 2 waiting files. 3 files still wait for the network. The server refused 1 \
+             file; it goes again with the next sync. 1 waiting file no longer sent: the file \
+             changed or is gone. Pinned files are brought up to date once the server has every \
+             change."
+        );
+        assert!(sync_now_sentence(
+            FlushTally::default(),
+            1,
+            false,
+            &RoundRan::Failed("disk".into())
+        )
+        .contains("1 file still waits for the network."));
+    }
+
+    #[test]
+    fn a_flush_is_tallied_by_outcome() {
+        let report = |outcome| PutReport {
+            request_id: String::new(),
+            entry_id: String::new(),
+            content_id: String::new(),
+            size: 0,
+            outcome,
+            bytes_sent: 0,
+            parts_sent: 0,
+            parts_skipped: 0,
+        };
+        let t = tally(&[
+            report(PutOutcome::Accepted),
+            report(PutOutcome::Recreated {
+                of: "a".into(),
+                entry_id: "b".into(),
+            }),
+            report(PutOutcome::Queued),
+            report(PutOutcome::Refused {
+                reason: "no".into(),
+            }),
+            report(PutOutcome::Dropped(crate::Dropped::SourceGone)),
+        ]);
+        assert_eq!(
+            t,
+            FlushTally {
+                sent: 2,
+                refused: 1,
+                dropped: 1
+            }
+        );
+    }
+}
