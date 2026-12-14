@@ -61,7 +61,10 @@ export const LINES_SHOWN = 5;
 /** A drive the writes act on, as the listing names it. */
 export type DriveRef = { domain: string; drive: string };
 
-/** Lines a person reads one by one, with the rest folded behind one control. */
+/**
+ * Lines a person reads one by one, with the rest folded behind one control. Each `key` is unique
+ * in `lines`: two picks may share a target (one refused for the other), so callers key by place.
+ */
 function FoldedLines({ label, lines }: { label: string; lines: { key: string; text: string }[] }) {
   const [all, setAll] = useState(false);
   if (lines.length === 0) return null;
@@ -209,9 +212,10 @@ export function UploadPanel({
           <FoldedLines
             label="What did not go as sent"
             lines={state.run.outcomes
-              .filter((outcome) => outcome.kind !== "sent")
-              .map((outcome) => ({
-                key: outcome.target,
+              .map((outcome, at) => ({ outcome, key: `${at}:${outcome.target}` }))
+              .filter(({ outcome }) => outcome.kind !== "sent")
+              .map(({ outcome, key }) => ({
+                key,
                 text: `${outcome.target}: ${outcome.sentence}`,
               }))}
           />
@@ -232,8 +236,9 @@ function PlannedUpload({
   close: ReactNode;
 }) {
   const refused = plan.items
-    .filter((item) => item.refusal !== null)
-    .map((item) => ({ key: item.target, text: `${item.target}: ${item.refusal}` }));
+    .map((item, at) => ({ item, key: `${at}:${item.target}` }))
+    .filter(({ item }) => item.refusal !== null)
+    .map(({ item, key }) => ({ key, text: `${item.target}: ${item.refusal}` }));
   return (
     <>
       <p className="font-medium">{plan.summary}</p>
@@ -330,12 +335,14 @@ export async function pickUploadSources(folders: boolean): Promise<string[] | nu
 
 /**
  * The folder's write controls: upload files (and, on a desktop, a folder) and a new folder.
- * `onUpload` receives the picked paths; `onChanged` asks for the listing again.
+ * `canPick` is Rust's word on whether the system's chooser can feed an upload here (it cannot on
+ * Android); `onUpload` receives the picked paths; `onChanged` asks for the listing again.
  */
 export function DriveWriteBar({
   drive,
   path,
   phone,
+  canPick,
   busy,
   onUpload,
   onChanged,
@@ -344,6 +351,7 @@ export function DriveWriteBar({
   drive: DriveRef;
   path: string;
   phone: boolean;
+  canPick: boolean;
   busy: boolean;
   onUpload: (sources: string[]) => void;
   onChanged: () => void;
@@ -383,19 +391,21 @@ export function DriveWriteBar({
   return (
     <div className="flex flex-col gap-2 px-3">
       <div className="flex flex-wrap gap-2">
-        <Button
-          type="button"
-          variant="outline"
-          size="sm"
-          className="min-h-11"
-          disabled={busy}
-          onClick={() => void pick(false)}
-        >
-          <Upload className="size-4" aria-hidden="true" />
-          {UPLOAD_FILES_LABEL}
-        </Button>
+        {canPick && (
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            className="min-h-11"
+            disabled={busy}
+            onClick={() => void pick(false)}
+          >
+            <Upload className="size-4" aria-hidden="true" />
+            {UPLOAD_FILES_LABEL}
+          </Button>
+        )}
         {/* A phone's picker chooses files only (Tauri's dialog answers file URIs there). */}
-        {!phone && (
+        {canPick && !phone && (
           <Button
             type="button"
             variant="outline"

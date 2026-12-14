@@ -14,7 +14,7 @@
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open as openFolder } from "@tauri-apps/plugin-dialog";
 import { ChevronLeft, FolderOpen, Library, Lock, X } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { DriveRoles } from "@/components/files/drive-roles";
 import { DriveWriteBar, EntryWriteActions, UploadPanel } from "@/components/files/drive-writes";
 import {
@@ -58,6 +58,9 @@ type WriteVerdictLike = {
   writable: boolean;
   reason: string | null;
 };
+
+/** One upload asked for: the paths picked or dropped into the folder listed then. */
+type UploadBatch = { id: number; folder: string; sources: string[] };
 
 /**
  * The "as of" line (UX-DR-E118-1): the time of the git commit the copy holds, said as a commit's
@@ -227,8 +230,16 @@ export function ReadOnlyRootBrowser({
   const closeRef = useRef<HTMLButtonElement | null>(null);
   const rowRefs = useRef(new Map<string, HTMLButtonElement>());
   const sectionRef = useRef<HTMLElement | null>(null);
-  // The paths of an upload under way into the listed folder (picked or dropped).
-  const [upload, setUpload] = useState<{ folder: string; sources: string[] } | null>(null);
+  // The uploads into this drive, the first one under way and any dropped or picked meanwhile
+  // waiting behind it (each planned, and asked, when its turn comes), so none is lost.
+  const [uploads, setUploads] = useState<UploadBatch[]>([]);
+  const uploadSeq = useRef(0);
+  const upload = uploads[0] ?? null;
+  const queueUpload = useCallback((folder: string, sources: string[]) => {
+    uploadSeq.current += 1;
+    const batch = { id: uploadSeq.current, folder, sources };
+    setUploads((queued) => [...queued, batch]);
+  }, []);
   const writable = listing?.write.writable === true && listing.card.error === null;
   const listedFolder = listing?.path ?? path;
 
@@ -308,7 +319,7 @@ export function ReadOnlyRootBrowser({
           event.payload.position.y / scale,
         );
         if (over === null || sectionRef.current?.contains(over) !== true) return;
-        setUpload({ folder: listedFolder, sources: event.payload.paths });
+        queueUpload(listedFolder, event.payload.paths);
       })
       .then((fn) => {
         if (cancelled) {
@@ -322,7 +333,7 @@ export function ReadOnlyRootBrowser({
       cancelled = true;
       unlisten?.();
     };
-  }, [phone, writable, listedFolder]);
+  }, [phone, writable, listedFolder, queueUpload]);
 
   async function handleOpenFile(entry: ReadOnlyEntryVm): Promise<void> {
     const token = ++openTokenRef.current;
@@ -422,19 +433,21 @@ export function ReadOnlyRootBrowser({
               drive={root}
               path={listedFolder}
               phone={phone}
+              canPick={listing?.pickUpload === true}
               busy={busy || upload !== null}
-              onUpload={(sources) => setUpload({ folder: listedFolder, sources })}
+              onUpload={(sources) => queueUpload(listedFolder, sources)}
               onChanged={() => setReload((n) => n + 1)}
               onNotice={setNotice}
             />
           )}
           {upload !== null && (
             <UploadPanel
+              key={upload.id}
               drive={root}
               folder={upload.folder}
               sources={upload.sources}
               onClose={(changed) => {
-                setUpload(null);
+                setUploads((queued) => queued.slice(1));
                 if (changed) setReload((n) => n + 1);
               }}
             />

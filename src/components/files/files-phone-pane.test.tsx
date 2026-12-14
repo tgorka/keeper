@@ -711,6 +711,7 @@ describe("Files on the phone — a fenced drive's read-only root (118.4, AC6)", 
       collection: null,
       editId: null,
       queued: null,
+      pickUpload: false,
       card: {
         domain,
         drive,
@@ -867,6 +868,7 @@ describe("Files on the phone — keeper-files drive and foreground round (119.5)
       collection: null,
       editId: null,
       queued: null,
+      pickUpload: true,
       card: {
         domain,
         drive,

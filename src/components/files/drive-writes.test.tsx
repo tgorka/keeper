@@ -4,11 +4,13 @@ import {
   CLOSE_LABEL,
   DELETE_LABEL,
   MORE_LABEL,
+  NEW_FOLDER_LABEL,
   OPEN_LABEL,
   RENAME_LABEL,
   RENAME_NAME_LABEL,
   SAVE_LABEL,
   UPLOAD_FILES_LABEL,
+  UPLOAD_FOLDER_LABEL,
   UPLOAD_LABEL,
 } from "@/components/files/drive-writes";
 import {
@@ -81,6 +83,7 @@ function listing(path: string, overrides: Partial<ReadOnlyListingVm> = {}): Read
     },
     editId: EDIT_ID,
     queued: null,
+    pickUpload: true,
     ...overrides,
   };
 }
@@ -129,6 +132,7 @@ const RUN: UploadRunVm = {
   ],
   sent: 1,
   waiting: 1,
+  unconfirmed: 0,
   refused: 1,
   skipped: 0,
   cancelled: false,
@@ -337,6 +341,95 @@ describe("an open drive in Files", () => {
     expect(mock.plan).toHaveBeenCalledWith("neuradrive", "Projects", "", PICKS);
   });
 
+  it("keeps a drop made while an upload is open, and plans it when that upload closes", async () => {
+    const later = ["/Users/tgorka/Desktop/later.txt"];
+    mock.plan.mockImplementation(async (_d: string, _r: string, _f: string, sources: string[]) => ({
+      ...PLAN,
+      question: null,
+      choices: [],
+      collisions: 0,
+      summary: sources === later ? "1 file, 12 bytes, into “Projects”." : PLAN.summary,
+    }));
+    render(<ReadOnlyRootBrowser root={ROOT} />);
+    const notes = await rowOf("notes.md");
+    await waitFor(() => expect(mock.drop.handler).not.toBeNull());
+    document.elementFromPoint = () => notes;
+    const drop = (paths: string[]) =>
+      act(() => {
+        mock.drop.handler?.({ payload: { type: "drop", paths, position: { x: 10, y: 10 } } });
+      });
+
+    drop(PICKS);
+    const panel = await screen.findByRole("region", { name: UPLOAD_LABEL });
+    await within(panel).findByText(PLAN.summary);
+    drop(later);
+    // The open upload stays as it was; the later drop waits its turn.
+    expect(within(panel).getByText(PLAN.summary)).toBeTruthy();
+    expect(mock.plan).not.toHaveBeenCalledWith("neuradrive", "Projects", "", later);
+
+    fireEvent.click(within(panel).getByRole("button", { name: "Cancel" }));
+    const next = await screen.findByRole("region", { name: UPLOAD_LABEL });
+    await within(next).findByText("1 file, 12 bytes, into “Projects”.");
+    expect(mock.plan).toHaveBeenLastCalledWith("neuradrive", "Projects", "", later);
+  });
+
+  it("offers no upload from the chooser where Rust says it cannot feed one", async () => {
+    mock.list.mockImplementation(async (_d: string, _r: string, path: string) =>
+      listing(path, { pickUpload: false }),
+    );
+    render(<ReadOnlyRootBrowser root={ROOT} />);
+    await rowOf("notes.md");
+    expect(screen.queryByRole("button", { name: UPLOAD_FILES_LABEL })).toBeNull();
+    expect(screen.queryByRole("button", { name: UPLOAD_FOLDER_LABEL })).toBeNull();
+    expect(screen.getByRole("button", { name: NEW_FOLDER_LABEL })).toBeTruthy();
+  });
+
+  it("sends skip when nothing is taken, so a name taken meanwhile is never replaced unasked", async () => {
+    mock.dialog.mockResolvedValue(PICKS);
+    mock.plan.mockResolvedValue({ ...PLAN, question: null, choices: [], collisions: 0 });
+    mock.run.mockResolvedValue(RUN);
+    render(<ReadOnlyRootBrowser root={ROOT} />);
+    await rowOf("notes.md");
+    fireEvent.click(screen.getByRole("button", { name: UPLOAD_FILES_LABEL }));
+    const panel = await screen.findByRole("region", { name: UPLOAD_LABEL });
+    await act(async () => {
+      fireEvent.click(await within(panel).findByRole("button", { name: UPLOAD_LABEL }));
+    });
+    expect(mock.run.mock.calls[0]?.[4]).toBe("skip");
+  });
+
+  it("lists two refused picks of one name as two lines", async () => {
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    const same = "Another file in this upload has the same name here.";
+    mock.dialog.mockResolvedValue(PICKS);
+    mock.plan.mockResolvedValue({
+      ...PLAN,
+      items: [
+        { target: "a.txt", size: 0, collides: false, refusal: "It is a link." },
+        { target: "a.txt", size: 0, collides: false, refusal: same },
+      ],
+      files: 0,
+      collisions: 0,
+      refused: 2,
+      question: null,
+      choices: [],
+    });
+    render(<ReadOnlyRootBrowser root={ROOT} />);
+    await rowOf("notes.md");
+    fireEvent.click(screen.getByRole("button", { name: UPLOAD_FILES_LABEL }));
+    const lines = await screen.findByRole("list", { name: "Not uploaded" });
+    expect(
+      within(lines)
+        .getAllByRole("listitem")
+        .map((li) => li.textContent),
+    ).toEqual(["a.txt: It is a link.", `a.txt: ${same}`]);
+    const keyWarnings = errors.mock.calls.filter((call) =>
+      call.some((part) => String(part).includes("same key")),
+    );
+    errors.mockRestore();
+    expect(keyWarnings).toEqual([]);
+  });
+
   it("renames an entry in its folder by the name typed", async () => {
     mock.rename.mockResolvedValue("minutes.md");
     render(<ReadOnlyRootBrowser root={ROOT} />);
@@ -356,7 +449,7 @@ describe("an open drive in Files", () => {
     const plan: DeletePlanVm = {
       question: "Delete the folder “Designs” and everything in it?",
       detail:
-        "It and the 1 item in it are deleted from the drive “Projects” on every device that holds it. The drive's history keeps the delete, so it can be reversed from there; this window has no undo for it.",
+        "It and the 1 item in it are deleted from the drive “Projects” on every device that holds it. The drive's history keeps the delete, so it can be reversed; this window has no undo for it.",
       confirm: "Delete",
       refusal: null,
     };

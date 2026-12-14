@@ -120,6 +120,7 @@ function makeListing(domain: string, drive: string, path: string): ReadOnlyListi
     collection: null,
     editId: null,
     queued: null,
+    pickUpload: false,
     card: card(domain, drive),
   };
 }
