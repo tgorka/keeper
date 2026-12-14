@@ -148,16 +148,16 @@ pub struct DriveSyncVm {
     /// [`ARRIVING_SENTENCE`] while its rows have not arrived.
     pub arriving: Option<String>,
     /// The upload write-back has in flight in the folder.
-    pub upload: Option<UploadProgressVm>,
+    pub upload: Option<DriveUploadProgressVm>,
     /// The card: warnings, errors, write-back's problems and conflict copies.
     pub card: DriveCardVm,
 }
 
-/// A transfer's progress, as a bar draws it.
+/// A write-back transfer's progress in a drive's folder, as a bar draws it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
-pub struct UploadProgressVm {
+pub struct DriveUploadProgressVm {
     pub path: String,
     #[ts(type = "number")]
     pub done: u64,
@@ -456,7 +456,7 @@ fn drive_vm(card: DriveCardVm, arriving: bool) -> DriveSyncVm {
         .write_back
         .as_ref()
         .and_then(|wb| wb.uploading.as_ref())
-        .map(|up| UploadProgressVm {
+        .map(|up| DriveUploadProgressVm {
             path: up.path.clone(),
             done: up.done,
             total: up.total,
