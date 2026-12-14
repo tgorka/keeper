@@ -110,6 +110,71 @@ jobs:
       # crate, because it takes under a second.
       - run: cargo nextest run --manifest-path src-tauri/Cargo.toml -p keeper-folder
 
+  # The app shell on Linux (Lane L): the Tauri crate compiled, linted and
+  # tested on x86_64-unknown-linux-gnu with the same system libraries a Linux
+  # build links, so the Linux half of every `cfg` cannot drift unnoticed again
+  # (it had since 2026-08-02, while only the macOS job compiled the shell).
+  rust-linux-shell:
+    name: "Rust (Linux: the app shell)"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: System libraries for Tauri on Linux
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev libgtk-3-dev libsoup-3.0-dev \
+            libayatana-appindicator3-dev librsvg2-dev libdbus-1-dev pkg-config
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+          key: rust-linux-shell
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      - run: cargo clippy -p keeper --all-targets -- -D warnings
+        working-directory: src-tauri
+      - run: cargo nextest run -p keeper --no-tests=pass
+        working-directory: src-tauri
+
+  # The Nix package (flake.nix): the Linux release tarball built from this
+  # commit by scripts/build-linux.sh, installed by `nix build .#keeper-local`,
+  # and the installed app started on a virtual display (scripts/smoke-linux.sh).
+  # This is the only place the flake is built; the owner installs it on nixarchy.
+  nix-linux:
+    name: "Nix package (Linux tarball → flake)"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: System libraries for Tauri on Linux
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev libgtk-3-dev libsoup-3.0-dev \
+            libayatana-appindicator3-dev librsvg2-dev libdbus-1-dev pkg-config xvfb
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+          key: nix-linux
+      - run: bash scripts/build-linux.sh dist-linux
+      - uses: cachix/install-nix-action@v31
+      - name: nix build .#keeper-local
+        run: |
+          set -euo pipefail
+          tarball="$(ls "$PWD"/dist-linux/keeper-*-x86_64-linux.tar.gz)"
+          KEEPER_TARBALL="$tarball" nix build --impure -L .#keeper-local
+          ls -l result/bin result/share/applications
+          grep -q 'x-scheme-handler/keeper' result/share/applications/dev.tgorka.keeper.desktop
+      - name: The installed app starts and loads its webview
+        run: bash scripts/smoke-linux.sh result/bin/keeper
+
   recording:
     name: Recording sidecar (unit tests + gapless-concat gate)
     runs-on: macos-latest

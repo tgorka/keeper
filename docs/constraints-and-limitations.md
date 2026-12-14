@@ -153,19 +153,33 @@ the dependency that owns it, rather than substituting an incompatible transitive
 | RUSTSEC-2026-0370 | `zvariant` | `zbus` / `zbus_macros` / `zbus_names`, through `notify-rust` and `tauri-plugin-opener` | Upgrade those parents to their zbus 6 integration (wire format moved into zbus). |
 | RUSTSEC-2026-0372 | `zvariant_derive` | `zvariant`, through the same zbus 5 parents | Upgrade those parents to their zbus 6 integration (derives moved into zbus). |
 
-## Linux desktop (verified 2026-08-02 on Ubuntu 26.04 + XFCE/ayatana)
+## Linux desktop (verified 2026-08-02 on Ubuntu 26.04 + XFCE/ayatana; Lane L, 2026-12-14)
 
 keeper builds and runs on `x86_64-unknown-linux-gnu` and was exercised end to end against a
-self-hosted Synapse (login, MSC4186 probe, sync supervisor, tray). What is different there,
-and why:
+self-hosted Synapse (login, MSC4186 probe, sync supervisor, tray). Since 2026-12-14 the shell
+crate is compiled, linted and tested on Linux by CI (`rust-linux-shell`) and packaged for Nix
+(`flake.nix`, `docs/linux.md`). What is different there, and why:
 
-- **Secrets live in the kernel session keyring, not a vault.** The Linux build selects
-  keyring's `linux-native` (keyutils) backend: no D-Bus, no Secret Service daemon, so it
-  works headless, in containers and in CI. The cost is scope — keyutils keys belong to the
-  login session, so ending the session or rebooting drops the access token and keeper asks
-  for a fresh login. Moving to `linux-native-sync-persistent` (keyutils backed by a Secret
-  Service) would survive a reboot but requires gnome-keyring/KWallet to be running, which a
-  container does not have.
+- **Secrets live in the Secret Service when one answers, else in the kernel session
+  keyring** (`crates/keeper/src/linux_secrets.rs`). keeper asks the session bus once; with
+  gnome-keyring or KWallet present a sign-in survives a reboot. Without one (a container,
+  CI, a compositor with no keyring daemon) it uses keyring's `linux-native` keyutils backend,
+  whose keys end with the login session. A secret an older build left in keyutils is moved to
+  the Secret Service on first read; a delete removes both copies or fails. The secret crosses
+  the local session bus unencrypted (`dbus-secret-service` without a crypto feature, as
+  libsecret's `plain` session).
+- **Shortcuts are Alt-based** (owner ruling, 2026-12-14): ⌘ → Alt, and the ⌥ of a ⌘⌥ chord →
+  Ctrl; Super is never bound and AltGr never fires one. Decided once in Rust
+  (`keeper_core::platform::desktop`, `PlatformVm.desktop.chord`) and read by `src/lib/chord.ts`.
+- **No native menu bar** (`CapabilitiesVm.native_menu_bar` false): the palette and the cheat
+  sheet carry every item.
+- **Closing the window quits keeper when no tray icon is up**; with the tray it hides as on a
+  Mac. A second launch or a `keeper://` link reaches the running keeper
+  (`tauri-plugin-single-instance`); there is no data-directory lock on Linux otherwise.
+- **No title bar under a tiling compositor** (Hyprland, sway, niri, river), decided from the
+  session's environment (`platform::desktop::Session`).
+- **Updater off in a Nix store install** (`CapabilitiesVm.in_app_updater` false); About runs
+  the read-only release check and says to update through Nix.
 - **The tray glyph is repainted, not templated.** `icon_as_template` is macOS-only, so the
   authored monochrome-black template would be a black-on-black silhouette on the default
   dark panel. Off macOS `tray::tray_glyph` repaints the same shape in the brand tone with a
@@ -176,11 +190,12 @@ and why:
   tray affordance must be present in the first-built menu (AD-61).
 - **No tray click events.** `TrayIconEvent` and `show_menu_on_left_click` are unsupported on
   Linux; every tray affordance must be a menu item.
-- **Global shortcuts are X11-only in practice.** Registration succeeds under X11; Wayland
-  compositors without the global-shortcuts portal refuse it, and keeper logs
-  `hotkey: OS refused to register global shortcut` and carries on without one.
+- **Global shortcuts are X11-only.** Under Wayland an X11 grab through XWayland registers
+  and then never fires, so keeper registers none there and Settings › Shortcuts shows
+  `Session::global_shortcuts`' sentence; reassigning one answers the same refusal.
 - **No recorder sidecar.** `keeper-rec` is Apple-Silicon macOS only, so `externalBin` is
-  emptied by `tauri.linux.conf.json` and `CapabilitiesVm.recording` is false.
+  emptied by `tauri.linux.conf.json` and `CapabilitiesVm.recording` is false. keeper-cli is
+  not a Tauri sidecar here: `scripts/build-linux.sh` packs it beside the app (`bin/keeper-cli`).
 - **No transcription engine.** The engine is FluidAudio through a Swift bridge, macOS only
   (Epic 87, D-29), so `CapabilitiesVm.transcription` is false and the transcription surfaces
   are absent; transcripts, the voices bank and the dictionary still sync as files (DW-335).
