@@ -21,7 +21,8 @@ use crate::protocol::change::{Change, ChangeOp};
 use crate::queue::{Binding, GraphQueue, Intent, Resolution, State};
 use crate::ui::{
     collections, entry_answer, intent_sentence, keep, neighbourhood, node_answer, plan, queue_file,
-    suggest, Graph, Overlay, Planned, Remembered, MAX_CONNECTIONS, REFUSED_DEVICE, SENDING,
+    suggest, waiting, Graph, Overlay, Planned, Remembered, MAX_CONNECTIONS, REFUSED_DEVICE,
+    SENDING,
 };
 
 const DB: &str = "tgdrive";
@@ -315,6 +316,28 @@ async fn kept(
     keep(planned, link, &target(), |op, input| d.call(op, input)).await
 }
 
+fn joined_ids(planned: &Planned) -> Vec<String> {
+    planned
+        .replaces
+        .iter()
+        .map(|joined| joined.request_id.clone())
+        .collect()
+}
+
+/// The queue's open entries, oldest first: `(request id, state, payload)`.
+fn open_entries(state: &Path) -> Vec<(String, State, String)> {
+    queue(state)
+        .intents()
+        .expect("intents")
+        .into_iter()
+        .filter(|i| waiting(i.state))
+        .map(|i| {
+            let payload = i.payload.map(|p| p.to_string()).unwrap_or_default();
+            (i.request_id, i.state, payload)
+        })
+        .collect()
+}
+
 // ── reads ──────────────────────────────────────────────────────────────
 
 #[test]
@@ -446,7 +469,7 @@ async fn an_offline_second_edit_joins_the_waiting_one_on_the_accepted_revision()
         &BTreeMap::new(),
     );
     let b = plan(&graph, &overlay, &set_status("final"), &mut minter()).expect("planned");
-    assert_eq!(b.replaces, vec![a_id.clone()]);
+    assert_eq!(joined_ids(&b), vec![a_id.clone()]);
     assert_eq!(b.change.ops().len(), 2);
     for op in b.change.ops() {
         assert_eq!(expected_of(op), Some("3"), "{op:?}");
@@ -596,7 +619,7 @@ fn a_node_only_a_waiting_edit_creates_is_shown_pending_and_edits_join_it() {
 
     let tagged =
         plan(&graph, &overlay, &add_tag(new_id.clone(), "kpi"), &mut mint).expect("joined");
-    assert_eq!(tagged.replaces, vec![id(901)]);
+    assert_eq!(joined_ids(&tagged), vec![id(901)]);
     assert!(tagged.change.ops().iter().any(|op| matches!(op,
         ChangeOp::AddTag { node_id, expected_revision: None, .. } if *node_id == new_id)));
     let renamed = plan(
@@ -673,6 +696,207 @@ async fn an_edit_while_the_server_refuses_this_device_is_not_kept_and_fences_not
         "the module was never asked"
     );
     assert!(queue(dir.path()).intents().expect("not fenced").is_empty());
+}
+
+// ── N-M-1: the driver takes a joined edit while the joining one is kept ─
+
+/// A is queued, B joins it, and the send driver takes A before B's keep
+/// withdraws it (no lock is held across the driver's sends). B is
+/// withdrawn as well and the person is told A is still being sent: B
+/// never waits behind its own A, and A goes on alone.
+#[tokio::test(flavor = "current_thread")]
+async fn an_edit_joining_one_the_driver_took_meanwhile_is_withdrawn() {
+    let dir = tempdir().expect("dir");
+    let replica = open(dir.path());
+    seeded(&replica);
+    let d = dispatcher(dir.path(), &replica);
+    let graph = Graph::new(replica.as_ref(), DB);
+    let a = plan(
+        &graph,
+        &Overlay::empty(),
+        &add_tag(id(1), "kpi"),
+        &mut minter(),
+    )
+    .expect("a");
+    let a_id = kept(&a, LinkState::Offline, &d)
+        .await
+        .request_id
+        .expect("a kept");
+    let overlay = Overlay::new(
+        &graph,
+        queue(dir.path()).intents().expect("intents"),
+        &BTreeMap::new(),
+    );
+    let b = plan(&graph, &overlay, &set_status("final"), &mut minter()).expect("b");
+    assert_eq!(joined_ids(&b), vec![a_id.clone()]);
+
+    queue(dir.path())
+        .mark(&a_id, State::Queued, State::Submitting, Some("sent"), 11)
+        .expect("the driver sends a");
+    let vm = kept(&b, LinkState::Offline, &d).await;
+    assert!(!vm.kept);
+    assert_eq!(vm.sentence, SENDING);
+    let open: Vec<(String, State)> = open_entries(dir.path())
+        .into_iter()
+        .map(|(rid, state, _)| (rid, state))
+        .collect();
+    assert_eq!(open, vec![(a_id, State::Submitting)]);
+}
+
+/// B joins two waiting edits (it connects two nodes each only a waiting
+/// edit creates); the driver takes the second before B withdraws it. The
+/// first, already withdrawn, is kept again as it was: nothing is lost.
+#[tokio::test(flavor = "current_thread")]
+async fn a_joined_edit_already_withdrawn_is_kept_again_when_another_was_taken() {
+    let dir = tempdir().expect("dir");
+    let replica = open(dir.path());
+    seeded(&replica);
+    let d = dispatcher(dir.path(), &replica);
+    let graph = Graph::new(replica.as_ref(), DB);
+    let mut mint = minter();
+    let mut create = |title: &str, overlay: &Overlay| {
+        plan(
+            &graph,
+            overlay,
+            &GraphEditVm::CreateNode {
+                title: title.to_owned(),
+                node_kind: "Concept".to_owned(),
+            },
+            &mut mint,
+        )
+        .expect("planned")
+    };
+    let p = create("Plan", &Overlay::empty());
+    let q = create("Quote", &Overlay::empty());
+    let p_id = p.created_node.clone().expect("p");
+    let q_id = q.created_node.clone().expect("q");
+    let a1 = kept(&p, LinkState::Offline, &d)
+        .await
+        .request_id
+        .expect("a1");
+    let a2 = kept(&q, LinkState::Offline, &d)
+        .await
+        .request_id
+        .expect("a2");
+    let overlay = Overlay::new(
+        &graph,
+        queue(dir.path()).intents().expect("intents"),
+        &BTreeMap::new(),
+    );
+    let b = plan(
+        &graph,
+        &overlay,
+        &GraphEditVm::Connect {
+            node_id: p_id.clone(),
+            relation: "ex:cites".to_owned(),
+            outgoing: true,
+            target: GraphTargetVm::Existing { id: q_id.clone() },
+        },
+        &mut mint,
+    )
+    .expect("b");
+    assert_eq!(joined_ids(&b), vec![a1.clone(), a2.clone()]);
+
+    queue(dir.path())
+        .mark(&a2, State::Queued, State::Submitting, Some("sent"), 11)
+        .expect("the driver sends a2");
+    let vm = kept(&b, LinkState::Offline, &d).await;
+    assert_eq!(vm.sentence, SENDING);
+    let open = open_entries(dir.path());
+    assert_eq!(open.len(), 2, "{open:?}");
+    assert!(open
+        .iter()
+        .any(|(rid, state, _)| *rid == a2 && *state == State::Submitting));
+    // A1's creation of P waits again, alone (no connection of B with it).
+    let again = open
+        .iter()
+        .find(|(_, state, _)| *state == State::Queued)
+        .expect("a1 kept again");
+    assert_ne!(again.0, a1);
+    assert!(again.2.contains(&p_id) && !again.2.contains(&q_id));
+}
+
+// ── N-M-2: no connection to a node waiting to be archived ───────────────
+
+/// The person archives a node offline, then connects another node to it,
+/// or restores an archived connection to it. Joined, the change would
+/// leave an active edge at an archived node and the server would refuse
+/// it, archive and all: it is refused here instead, and the archive waits.
+#[tokio::test(flavor = "current_thread")]
+async fn a_connection_to_a_node_waiting_to_be_archived_is_refused_and_the_archive_waits() {
+    let dir = tempdir().expect("dir");
+    let replica = open(dir.path());
+    seeded(&replica);
+    let d = dispatcher(dir.path(), &replica);
+    let graph = Graph::new(replica.as_ref(), DB);
+    let mut archived = Vec::new();
+    for n in [2, 3] {
+        let overlay = Overlay::new(
+            &graph,
+            queue(dir.path()).intents().unwrap_or_default(),
+            &BTreeMap::new(),
+        );
+        let archive = plan(
+            &graph,
+            &overlay,
+            &GraphEditVm::ArchiveNode { node_id: id(n) },
+            &mut minter(),
+        )
+        .expect("archive");
+        let rid = kept(&archive, LinkState::Offline, &d)
+            .await
+            .request_id
+            .expect("kept");
+        archived.push((rid, State::Queued));
+    }
+    let overlay = Overlay::new(
+        &graph,
+        queue(dir.path()).intents().expect("intents"),
+        &BTreeMap::new(),
+    );
+    let connect = plan(
+        &graph,
+        &overlay,
+        &GraphEditVm::Connect {
+            node_id: id(6),
+            relation: "ex:about".to_owned(),
+            outgoing: true,
+            target: GraphTargetVm::Existing { id: id(2) },
+        },
+        &mut minter(),
+    )
+    .expect_err("refused");
+    assert!(
+        connect.contains("“Revenue” is waiting to be archived"),
+        "{connect}"
+    );
+    // Edge 12 (node 1 → node 3) is archived; node 3 waits to be archived.
+    let restore = plan(
+        &graph,
+        &overlay,
+        &GraphEditVm::RestoreConnection { edge_id: id(12) },
+        &mut minter(),
+    )
+    .expect_err("refused");
+    assert!(restore.contains("waiting to be archived"), "{restore}");
+    // Another connection is not held up.
+    assert!(plan(
+        &graph,
+        &overlay,
+        &GraphEditVm::Connect {
+            node_id: id(6),
+            relation: "ex:about".to_owned(),
+            outgoing: true,
+            target: GraphTargetVm::Existing { id: id(4) },
+        },
+        &mut minter(),
+    )
+    .is_ok());
+    let open: Vec<(String, State)> = open_entries(dir.path())
+        .into_iter()
+        .map(|(rid, state, _)| (rid, state))
+        .collect();
+    assert_eq!(open, archived);
 }
 
 // ── M-2: a hub is never read whole ──────────────────────────────────────

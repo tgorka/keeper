@@ -836,6 +836,17 @@ impl Overlay {
         out
     }
 
+    /// Whether an edit waiting to sync archives node `id`: no connection
+    /// to it may be made or restored meanwhile (the change joining it would
+    /// leave an active edge at an archived node, which the server refuses).
+    fn archiving(&self, id: &str) -> bool {
+        self.open_changes().any(|change| {
+            change.ops().iter().any(
+                |op| matches!(op, ChangeOp::ArchiveNode { id: archived, .. } if archived == id),
+            )
+        })
+    }
+
     /// Each open edit's ops, with the canonical tag of a tag op.
     fn open_ops(&self) -> Vec<(&ChangeOp, Option<&str>)> {
         self.open_changes()
@@ -1989,7 +2000,16 @@ pub struct Planned {
     pub created_node: Option<String>,
     /// The waiting edits, never sent, this change holds as well: withdrawn
     /// once it is kept ([`keep`]).
-    pub replaces: Vec<String>,
+    pub replaces: Vec<Joined>,
+}
+
+/// A waiting edit a planned change holds as well.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Joined {
+    pub request_id: String,
+    /// Its change, kept again should the joining change be withdrawn after
+    /// this one already was.
+    pub change: Change,
 }
 
 /// The node `id` as an edit must name it: the revision and lifecycle
@@ -2022,6 +2042,19 @@ fn editable(current: &Current) -> Result<(), String> {
         Err("This node was merged into another: edit that node instead.".to_owned())
     } else if current.node.lifecycle != "active" {
         Err("This node is archived: restore it to edit it.".to_owned())
+    } else {
+        Ok(())
+    }
+}
+
+/// A connection to `current` may be made or restored: no edit waiting to
+/// sync archives it.
+fn connectable(overlay: &Overlay, current: &Current) -> Result<(), String> {
+    if overlay.archiving(&current.node.id) {
+        Err(format!(
+            "{} is waiting to be archived: it cannot be connected until that is saved.",
+            quoted(&current.node.title)
+        ))
     } else {
         Ok(())
     }
@@ -2191,11 +2224,13 @@ pub fn plan(
             relation_ok(relation)?;
             let now = current(graph, overlay, node_id)?;
             editable(&now)?;
+            connectable(overlay, &now)?;
             let mut ops = Vec::new();
             let (other_id, other_title, other_lifecycle) = match target {
                 GraphTargetVm::Existing { id } => {
                     let other = current(graph, overlay, id)?;
                     editable(&other)?;
+                    connectable(overlay, &other)?;
                     (id.clone(), other.node.title, Some(other.lifecycle_revision))
                 }
                 GraphTargetVm::New { title, node_kind } => {
@@ -2282,8 +2317,12 @@ pub fn plan(
             let expected_revision = latest(&edge.revision, overlay.accepted(|m| &m.edges, edge_id));
             let from = current(graph, overlay, &edge.from)?;
             let to = current(graph, overlay, &edge.to)?;
-            if !archive && (!from.node.active() || !to.node.active()) {
-                return Err("Restore both of its nodes first.".to_owned());
+            if !archive {
+                if !from.node.active() || !to.node.active() {
+                    return Err("Restore both of its nodes first.".to_owned());
+                }
+                connectable(overlay, &from)?;
+                connectable(overlay, &to)?;
             }
             let summary = format!(
                 "{} {} —{}→ {}",
@@ -2423,7 +2462,15 @@ pub fn plan(
         (
             fold(joined, ops)?,
             summaries.join("; "),
-            under.iter().map(|p| p.intent.request_id.clone()).collect(),
+            under
+                .iter()
+                .filter_map(|p| {
+                    Some(Joined {
+                        request_id: p.intent.request_id.clone(),
+                        change: p.change.clone()?,
+                    })
+                })
+                .collect(),
         )
     };
     let change = Change::new(ops, None, None, normalise).map_err(refused)?;
@@ -2743,10 +2790,15 @@ pub fn kept(reply: &Reply, planned: &Planned) -> GraphEditResultVm {
 /// edit the change holds as well (each input names `target`). Refused
 /// before anything is asked while the server refuses this device (`link`):
 /// the module would take that as a credential fence and lock every edit
-/// waiting here. A waiting edit that could not be withdrawn (it left the
-/// queue's never-sent state meanwhile) is left as it is: the change kept
-/// names the same revisions, so it can only conflict after it, never land
-/// on top of it.
+/// waiting here.
+///
+/// A joined edit that cannot be withdrawn has left the queue's never-sent
+/// state meanwhile (the send driver took it). The change just kept is then
+/// withdrawn too, so it never waits behind its own earlier edit, each
+/// joined edit already withdrawn is kept again as it was, and the person
+/// is told it is [`SENDING`]. Should the kept change itself have been taken
+/// meanwhile, both stay: it names the same revisions as the joined edit, so
+/// at most one of them is accepted.
 pub async fn keep<F, Fut>(
     planned: &Planned,
     link: LinkState,
@@ -2765,19 +2817,46 @@ where
             created_node: None,
         };
     }
-    let mut input = planned.change.payload();
-    if let Value::Object(fields) = &mut input {
-        fields.insert("target".to_owned(), target.clone());
-    }
-    let vm = kept(&call("graph.enqueue", input).await, planned);
-    if vm.kept {
-        for request_id in &planned.replaces {
-            let input = json!({"target": target, "request_id": request_id});
-            if let Err(error) = call("graph.discard", input).await {
-                tracing::warn!(%request_id, reason = %error.reason,
-                    "graph: a joined edit was not withdrawn");
+    let enqueue = |change: &Change| {
+        let mut input = change.payload();
+        if let Value::Object(fields) = &mut input {
+            fields.insert("target".to_owned(), target.clone());
+        }
+        call("graph.enqueue", input)
+    };
+    let discard = |request_id: &str| {
+        call(
+            "graph.discard",
+            json!({"target": target, "request_id": request_id}),
+        )
+    };
+    let vm = kept(&enqueue(&planned.change).await, planned);
+    let Some(own) = vm.request_id.clone().filter(|_| vm.kept) else {
+        return vm;
+    };
+    for (at, joined) in planned.replaces.iter().enumerate() {
+        let Err(error) = discard(&joined.request_id).await else {
+            continue;
+        };
+        tracing::info!(request_id = %joined.request_id, reason = %error.reason,
+            "graph: a joined edit is being sent; the edit joining it is withdrawn");
+        if let Err(error) = discard(&own).await {
+            tracing::warn!(request_id = %own, reason = %error.reason,
+                "graph: the joining edit was taken too; at most one of them is accepted");
+            return vm;
+        }
+        for earlier in &planned.replaces[..at] {
+            if let Err(error) = enqueue(&earlier.change).await {
+                tracing::warn!(request_id = %earlier.request_id, reason = %error.reason,
+                    "graph: a withdrawn joined edit was not kept again");
             }
         }
+        return GraphEditResultVm {
+            kept: false,
+            request_id: None,
+            sentence: SENDING.to_owned(),
+            created_node: None,
+        };
     }
     vm
 }

@@ -76,8 +76,11 @@ mod linked {
     /// Wakes the send driver at once (an edit was kept).
     static WAKE: LazyLock<tokio::sync::Notify> = LazyLock::new(tokio::sync::Notify::new);
 
-    /// Held while an edit is kept and while the driver sends: an edit that
-    /// joins a waiting one withdraws it before the driver can send it.
+    /// Held while an edit is planned and kept (enqueue, then the waiting
+    /// edits it joins withdrawn), and by the send driver only while it
+    /// reads the queues and before each `graph.resume` starts: never across
+    /// a send, so an edit never waits on the network. A joined edit the
+    /// driver takes meanwhile is handled by [`ui::keep`].
     static KEEPING: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(tokio::sync::Mutex::default);
 
     fn internal(message: impl Into<String>) -> IpcError {
@@ -417,8 +420,8 @@ mod linked {
     /// Plan the edit over the replica and the waiting edits, then keep it
     /// through the graph module ([`ui::keep`]: `graph.enqueue`, and the
     /// waiting edits it joins withdrawn); the send driver sends it. Held
-    /// against the driver, so a waiting edit is never sent while it is
-    /// being joined.
+    /// against the driver's restore, so no send pass starts while a waiting
+    /// edit is being joined.
     pub async fn edit(domain: String, edit: GraphEditVm) -> Result<GraphEditResultVm, IpcError> {
         let _keeping = KEEPING.lock().await;
         let planning_domain = domain.clone();
@@ -485,8 +488,8 @@ mod linked {
         let Some(hq) = crate::hq_ipc::service() else {
             return;
         };
-        let _keeping = KEEPING.lock().await;
         let sources = hq.sources();
+        let keeping = KEEPING.lock().await;
         let due = tauri::async_runtime::spawn_blocking(move || {
             sources
                 .into_iter()
@@ -503,6 +506,7 @@ mod linked {
         })
         .await
         .unwrap_or_default();
+        drop(keeping);
         if due.is_empty() {
             return;
         }
@@ -522,6 +526,9 @@ mod linked {
             if source.replica.state().link != LinkState::Connected {
                 continue;
             }
+            // Not while an edit is being kept: its pass would take the
+            // waiting edit the new one joins. Let go before the sends.
+            drop(KEEPING.lock().await);
             let input = json!({"target": {"server": server, "domain": source.database}});
             if let Err(error) = local.call("graph.resume", input).await {
                 tracing::info!(domain = %source.database, reason = %error.reason,
