@@ -143,9 +143,12 @@ git commit -m "pin the v<version> linux tarball" nix/release.json
   or left unanswered for 60 seconds) does not fail the sign-in: the secret is
   kept in the session keyring, with a warning in the log, and moved to the
   Secret Service the next time keeper reads it there. A desktop whose Secret
-  Service has no login keyring yet is asked to create one. If you leave an
-  unlock prompt alone, keeper gives up on it after 60 seconds but the dialog
-  stays on screen until you answer or close it.
+  Service has no login keyring yet is asked to create one — when keeper first
+  stores a secret, or when it first reads one an older build left in the
+  session keyring and moves it over; if you dismiss that dialog, the next
+  such read asks again. If you leave an unlock prompt alone, keeper gives up
+  on it after 60 seconds but the dialog stays on screen until you answer or
+  close it.
 - **Encryption at rest.** `keeper.db` and `archive.db` rely on your disk
   encryption (LUKS), if you set one up; first run and Settings say so. The
   optional passphrase for the Matrix stores, and a recovery key you save, go

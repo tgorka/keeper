@@ -172,17 +172,21 @@ crate is compiled, linted and tested on Linux by CI (`rust-linux-shell`) and pac
   cannot be reached at all (`keyctl` blocked by a container's seccomp profile) holds nothing
   that could win, so it never fails a Secret Service write. A delete removes both copies or
   fails. A Secret Service with no default (login) keyring gets one created, behind the same
-  60 s prompt. The secret crosses the local session bus unencrypted (`dbus-secret-service`
-  without a crypto feature, as libsecret's `plain` session). Two secrets never go to
-  keyutils: the at-rest store passphrase (`store_passphrase/<account>`) and the saved recovery
-  key (`recovery_key/<account>`) (`platform::desktop::LastingSecret`). They are kept in the
-  Secret Service, or the write fails (adding the account, or saving the key, says so). Without
-  a Secret Service they are refused with Rust's sentence, and Settings and the key backup
-  dialog do not offer them (`DesktopVm.passphrase_refusal`, `recovery_key_refusal`), both
-  decided by the same fact. An unlock prompt left alone is given up on after 60 s but not
-  dismissed (`dbus-secret-service` keeps the prompt to itself): the dialog stays until it is
-  answered, and a later call on the still-locked keyring opens another. keeper waits on one
-  at a time.
+  60 s prompt — on a write, or on the first read that moves an older keyutils copy over. The
+  secret crosses the local session bus unencrypted (`dbus-secret-service` without a crypto
+  feature, as libsecret's `plain` session). Two secrets are never kept only in keyutils: the
+  at-rest store passphrase (`store_passphrase/<account>`) and the saved recovery key
+  (`recovery_key/<account>`) (`platform::desktop::LastingSecret`). A write of one goes to the
+  Secret Service, or fails (adding the account, or saving the key, says so); keyutils sees one
+  only when an older copy there will not delete and is given the new value, after the Secret
+  Service took it. Without a Secret Service they are refused with Rust's sentence, and
+  Settings and the key backup dialog do not offer them (`DesktopVm.passphrase_refusal`,
+  `recovery_key_refusal`), both decided by the same fact. An unlock prompt left alone is
+  given up on after 60 s but not dismissed (`dbus-secret-service` keeps the prompt to
+  itself): the dialog stays until it is answered, and a later call on the still-locked
+  keyring opens another. Calls on one key wait for each other (a read's move and a write of
+  the same key never interleave); calls on different keys never wait behind each other's
+  prompt.
 - **Shortcuts are Alt-based** (owner ruling, 2026-12-14): ⌘ → Alt, and the ⌥ of a ⌘⌥ chord →
   Ctrl; Super is never bound and AltGr never fires one. Decided once in Rust
   (`keeper_core::platform::desktop`, `PlatformVm.desktop.chord`) and read by `src/lib/chord.ts`.

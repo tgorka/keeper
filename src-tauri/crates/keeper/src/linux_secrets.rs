@@ -17,11 +17,13 @@
 //! So a keyutils copy beside a Secret Service copy is always the newer one —
 //! every write that reaches the Secret Service clears keyutils — and it wins.
 //!
-//! Two secrets never go to keyutils on a write: the at-rest passphrase and
+//! Two secrets are never kept only in keyutils: the at-rest passphrase and
 //! the saved recovery key (`keeper_core::platform::desktop::LastingSecret`),
-//! whose loss cannot be undone. They are kept in the Secret Service or the
-//! write fails, and without a Secret Service they are refused with Rust's
-//! sentence. [`persistent`] — the one fact Settings and the key backup dialog
+//! whose loss cannot be undone. A write of one goes to the Secret Service or
+//! fails, and without a Secret Service it is refused with Rust's sentence.
+//! (The one keyutils write they see is [`clear_older_copy`] giving an older
+//! copy that will not delete the new value, after the Secret Service took
+//! it.) [`persistent`] — the one fact Settings and the key backup dialog
 //! offer them by — is the same "a Secret Service answered" this file's write
 //! rule refuses them by.
 //!
@@ -29,14 +31,16 @@
 //! [`PROMPT_SECONDS`]; `dbus-secret-service` does not dismiss it then (its
 //! prompt path never reaches the caller), so the desktop's dialog stays until
 //! the person answers or closes it, and a later call on a still-locked keyring
-//! opens another beside it. Every call here holds one process-wide lock (which
-//! also keeps a read's move from keyutils and a write of the same key apart),
-//! so keeper waits on one prompt at a time, never several at once.
+//! opens another beside it. Every call here holds its key's lock
+//! ([`KeyLocks`]): a read's move from keyutils and a write of the same key
+//! cannot interleave, and calls on one key wait on its prompt one at a time.
+//! A call on another key never waits behind that prompt; it may raise its
+//! own.
 //!
 //! The memo in front of this (`ipc::KEYCHAIN_CACHE`) stays the caller's.
 
-use std::collections::HashMap;
-use std::sync::{LazyLock, Mutex, PoisonError};
+use std::collections::{BTreeSet, HashMap};
+use std::sync::{Condvar, LazyLock, Mutex, PoisonError};
 
 use dbus_secret_service::{EncryptionType, SecretService};
 use keeper_core::platform::desktop::LastingSecret;
@@ -251,16 +255,66 @@ static STORES: LazyLock<Stores> = LazyLock::new(|| {
     }
 });
 
-/// One secret operation at a time in this process: a read's move from
-/// keyutils (`get` old → `set` primary → clear) and a write of the same key
-/// cannot interleave and leave the Secret Service with the older value, and
-/// keeper waits on at most one unlock prompt at a time.
-static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
-
-fn one_at_a_time() -> std::sync::MutexGuard<'static, ()> {
-    // A panic under this lock left no state behind it to distrust.
-    ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner)
+/// One lock per secret key. A read's move from keyutils (`get` old → `set`
+/// primary → clear) and a write of the same key cannot interleave and leave
+/// the Secret Service with the older value; calls on different keys never
+/// wait on each other, so one key's unanswered prompt (up to
+/// [`PROMPT_SECONDS`]) holds up only that key. A key is held only while a
+/// call on it runs, so the set stays as small as the calls in flight.
+struct KeyLocks {
+    held: Mutex<BTreeSet<String>>,
+    released: Condvar,
 }
+
+impl KeyLocks {
+    const fn new() -> Self {
+        Self {
+            held: Mutex::new(BTreeSet::new()),
+            released: Condvar::new(),
+        }
+    }
+
+    /// Wait until no other call holds `key`, then hold it until the returned
+    /// guard drops (a panic in the call included).
+    #[must_use = "the key is held only while the guard lives"]
+    fn hold(&self, key: &str) -> KeyHold<'_> {
+        // The set is only ever changed by one insert or remove under this
+        // lock, so a panic elsewhere leaves nothing in it to distrust.
+        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        while held.contains(key) {
+            held = self
+                .released
+                .wait(held)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        held.insert(key.to_owned());
+        KeyHold {
+            locks: self,
+            key: key.to_owned(),
+        }
+    }
+}
+
+/// A key [`KeyLocks::hold`] holds; released on drop.
+struct KeyHold<'a> {
+    locks: &'a KeyLocks,
+    key: String,
+}
+
+impl Drop for KeyHold<'_> {
+    fn drop(&mut self) {
+        let mut held = self
+            .locks
+            .held
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        held.remove(&self.key);
+        drop(held);
+        self.locks.released.notify_all();
+    }
+}
+
+static KEY_LOCKS: KeyLocks = KeyLocks::new();
 
 fn legacy() -> Option<&'static dyn Store> {
     STORES.legacy.as_ref().map(|store| store as &dyn Store)
@@ -275,19 +329,19 @@ pub fn persistent() -> bool {
 
 /// Read a secret, moving one keyutils holds into the Secret Service.
 pub fn get(key: &str) -> Result<Option<String>, String> {
-    let _one = one_at_a_time();
+    let _key = KEY_LOCKS.hold(key);
     read(STORES.primary.as_ref(), legacy(), key)
 }
 
 /// Store a secret.
 pub fn set(key: &str, value: &str) -> Result<(), String> {
-    let _one = one_at_a_time();
+    let _key = KEY_LOCKS.hold(key);
     write(STORES.primary.as_ref(), legacy(), key, value)
 }
 
 /// Delete a secret from both stores.
 pub fn delete(key: &str) -> Result<(), String> {
-    let _one = one_at_a_time();
+    let _key = KEY_LOCKS.hold(key);
     remove(STORES.primary.as_ref(), legacy(), key)
 }
 
@@ -405,7 +459,8 @@ fn remove(primary: &dyn Store, legacy: Option<&dyn Store>, key: &str) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
+    use std::sync::{mpsc, Mutex};
+    use std::time::Duration;
 
     #[derive(Default)]
     struct Fake {
@@ -700,5 +755,103 @@ mod tests {
             });
             assert!(!created.get(), "never over an existing or unreachable one");
         }
+    }
+
+    /// A Secret Service whose write of one key puts up an unlock prompt: it
+    /// says so on `entered`, then waits until the person answers on `answer`.
+    struct Prompting {
+        inner: Fake,
+        on: &'static str,
+        entered: mpsc::SyncSender<()>,
+        answer: Mutex<mpsc::Receiver<()>>,
+    }
+
+    impl Store for Prompting {
+        fn get(&self, key: &str) -> Result<Option<String>, String> {
+            self.inner.get(key)
+        }
+        fn set(&self, key: &str, value: &str) -> Result<(), String> {
+            if key == self.on {
+                let _ = self.entered.send(());
+                let _ = self.answer.lock().expect("lock").recv();
+            }
+            self.inner.set(key, value)
+        }
+        fn delete(&self, key: &str) -> Result<(), String> {
+            self.inner.delete(key)
+        }
+    }
+
+    /// Long enough for any loaded runner to schedule a thread that is free to run.
+    const FREE: Duration = Duration::from_secs(20);
+    /// Long enough to see a thread that should wait has not finished.
+    const HELD: Duration = Duration::from_millis(300);
+
+    #[test]
+    fn a_prompt_on_one_key_holds_up_that_key_and_no_other() {
+        const PROMPTED: &str = "store_passphrase/01A";
+        let locks = KeyLocks::new();
+        let (entered_tx, entered) = mpsc::sync_channel(1);
+        let (answer, answer_rx) = mpsc::channel();
+        let ss = Prompting {
+            inner: Fake::default(),
+            on: PROMPTED,
+            entered: entered_tx,
+            answer: Mutex::new(answer_rx),
+        };
+        let keyutils = Fake::default();
+        let (locks, ss, keyutils) = (&locks, &ss, &keyutils);
+        let (other, same) = std::thread::scope(|scope| {
+            scope.spawn(move || {
+                let _key = locks.hold(PROMPTED);
+                write(ss, Some(keyutils), PROMPTED, "pass")
+            });
+            let prompt_up = entered.recv_timeout(FREE).is_ok();
+
+            let (other_tx, other_rx) = mpsc::channel();
+            scope.spawn(move || {
+                let _key = locks.hold("session/01A");
+                let _ = other_tx.send(write(ss, Some(keyutils), "session/01A", "v"));
+            });
+            let other = other_rx.recv_timeout(FREE);
+
+            let (same_tx, same_rx) = mpsc::channel();
+            scope.spawn(move || {
+                let _key = locks.hold(PROMPTED);
+                let _ = same_tx.send(read(ss, Some(keyutils), PROMPTED));
+            });
+            let same_before = same_rx.recv_timeout(HELD).ok();
+            // The person answers the prompt; the write finishes, then the read.
+            let _ = answer.send(());
+            let same_after = same_rx.recv_timeout(FREE);
+            assert!(prompt_up, "the write raised its prompt");
+            (other, (same_before, same_after))
+        });
+        assert_eq!(
+            other,
+            Ok(Ok(())),
+            "another key is written while the prompt is up"
+        );
+        let (before, after) = same;
+        assert_eq!(before, None, "the same key waits for the prompt's answer");
+        assert_eq!(
+            after,
+            Ok(Ok(Some("pass".to_owned()))),
+            "and then reads what the write stored, never an older value"
+        );
+    }
+
+    #[test]
+    fn a_key_is_free_again_once_its_call_ends_even_by_a_panic() {
+        let locks = KeyLocks::new();
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _key = locks.hold("token");
+            panic!("inside the call");
+        }));
+        assert!(panicked.is_err());
+        assert!(
+            locks.held.lock().expect("lock").is_empty(),
+            "the key was released"
+        );
     }
 }
