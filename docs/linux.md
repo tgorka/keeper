@@ -142,13 +142,19 @@ git commit -m "pin the v<version> linux tarball" nix/release.json
   not store a secret (a locked login keyring whose unlock prompt is dismissed
   or left unanswered for 60 seconds) does not fail the sign-in: the secret is
   kept in the session keyring, with a warning in the log, and moved to the
-  Secret Service the next time keeper reads it there.
+  Secret Service the next time keeper reads it there. A desktop whose Secret
+  Service has no login keyring yet is asked to create one. If you leave an
+  unlock prompt alone, keeper gives up on it after 60 seconds but the dialog
+  stays on screen until you answer or close it.
 - **Encryption at rest.** `keeper.db` and `archive.db` rely on your disk
   encryption (LUKS), if you set one up; first run and Settings say so. The
-  optional passphrase for the Matrix stores is kept in the Secret Service; on
-  a desktop without one keeper refuses that choice, because the session
-  keyring would forget the passphrase at logout and the encrypted stores with
-  it.
+  optional passphrase for the Matrix stores, and a recovery key you save, go
+  only to the Secret Service, never to the session keyring: if the Secret
+  Service will not take one (a locked keyring you do not unlock), adding the
+  account or saving the key fails and says so. On a desktop without a Secret
+  Service keeper does not offer either, because the session keyring would
+  forget them at logout (and the encrypted stores with the passphrase); copy
+  the recovery key somewhere safe instead.
 - **Reveal** is "Show in file manager": the freedesktop `FileManager1`
   `ShowItems` call (Nautilus, Dolphin…), falling back to the OpenURI portal on
   the folder. Open uses the default app through xdg-open / the portal.

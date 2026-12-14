@@ -168,11 +168,21 @@ crate is compiled, linted and tested on Linux by CI (`rust-linux-shell`) and pac
   store: a secret an older build left there, or one the Secret Service would not take (a
   locked keyring whose unlock prompt is dismissed or unanswered for 60 s), is kept there with
   a warning and wins over the Secret Service's copy on read — it is the newer one, since every
-  write that reaches the Secret Service clears keyutils — then is moved over. A delete removes
-  both copies or fails. The secret crosses the local session bus unencrypted
-  (`dbus-secret-service` without a crypto feature, as libsecret's `plain` session). Without a
-  Secret Service the at-rest passphrase choice is refused (`DesktopVm.passphrase_refusal`):
-  the passphrase would end with the session.
+  write that reaches the Secret Service clears keyutils — then is moved over. A keyutils that
+  cannot be reached at all (`keyctl` blocked by a container's seccomp profile) holds nothing
+  that could win, so it never fails a Secret Service write. A delete removes both copies or
+  fails. A Secret Service with no default (login) keyring gets one created, behind the same
+  60 s prompt. The secret crosses the local session bus unencrypted (`dbus-secret-service`
+  without a crypto feature, as libsecret's `plain` session). Two secrets never go to
+  keyutils: the at-rest store passphrase (`store_passphrase/<account>`) and the saved recovery
+  key (`recovery_key/<account>`) (`platform::desktop::LastingSecret`). They are kept in the
+  Secret Service, or the write fails (adding the account, or saving the key, says so). Without
+  a Secret Service they are refused with Rust's sentence, and Settings and the key backup
+  dialog do not offer them (`DesktopVm.passphrase_refusal`, `recovery_key_refusal`), both
+  decided by the same fact. An unlock prompt left alone is given up on after 60 s but not
+  dismissed (`dbus-secret-service` keeps the prompt to itself): the dialog stays until it is
+  answered, and a later call on the still-locked keyring opens another. keeper waits on one
+  at a time.
 - **Shortcuts are Alt-based** (owner ruling, 2026-12-14): ⌘ → Alt, and the ⌥ of a ⌘⌥ chord →
   Ctrl; Super is never bound and AltGr never fires one. Decided once in Rust
   (`keeper_core::platform::desktop`, `PlatformVm.desktop.chord`) and read by `src/lib/chord.ts`.
