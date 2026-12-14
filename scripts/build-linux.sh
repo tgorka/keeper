@@ -51,7 +51,9 @@ echo "==> keeper $VERSION for x86_64 Linux, build ${BUILD_SHA:-unknown}"
 bash scripts/build-keeper-cli.sh
 
 # The frontend and the app, without a bundle: the tarball is the package.
-bun install --frozen-lockfile
+# --ignore-scripts: the only lifecycle script is `prepare` (lefthook), which a
+# build has no use for and which refuses where core.hooksPath is set.
+bun install --frozen-lockfile --ignore-scripts
 bun run tauri build --no-bundle --config "$CONF"
 
 TARGET_DIR="$(cargo metadata --manifest-path src-tauri/Cargo.toml --format-version 1 --no-deps \
