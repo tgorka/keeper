@@ -77,7 +77,7 @@ mod linux_secrets;
 mod macos_open_probe;
 mod macos_version;
 mod media_protocol;
-#[cfg(all(desktop, not(target_os = "linux")))]
+#[cfg(desktop)]
 mod menu;
 // The `keeper-note://` asset scheme (AD-59). Every target since Epic 66: a
 // vault is a synced folder, and the phone has folder sync now (AD-198).
