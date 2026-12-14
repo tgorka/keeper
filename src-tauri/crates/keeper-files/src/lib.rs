@@ -39,6 +39,8 @@
 //! - [`sync_view`]: the Sync view of the drives this device holds (each
 //!   domain's link, its waiting puts, each drive's holdings and write-back),
 //!   and what *Sync now* did.
+//! - [`organise`]: a writable drive from the Files pane: an upload planned
+//!   then run, rename, delete, a new folder, a file brought here to open.
 //! - [`Files`]: one domain of one server, as one device holds it.
 //!
 //! An implementation (DF/AD-2/3): it depends on the files contract, the
@@ -57,6 +59,7 @@ pub mod log;
 /// The module of keeper's runtime (story 123.7), behind the `module` feature.
 #[cfg(feature = "module")]
 pub mod module;
+pub mod organise;
 mod put;
 pub mod queue;
 pub mod readers;

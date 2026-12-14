@@ -1,0 +1,490 @@
+//! The Files pane's writes on an open drive (`keeper_files::organise`):
+//! upload planned then run, rename, delete, a new folder, a file brought into
+//! the drive's folder — under `keeper-testkit`'s files server and store
+//! stand-in, with no live server.
+
+use std::fs;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use keeper_accounts_api::Role;
+use keeper_files::organise::{
+    Collide, OrganiseError, UploadOutcomeKind, UploadProgressVm, NO_FOLDER_SENTENCE,
+};
+use keeper_files::readonly::{Writes, SHADOW_REASON};
+use keeper_files::{Files, Layout};
+use keeper_ports::transfer::ScopedFileTransfer;
+use keeper_ports::{Replica, StoreSlot};
+use keeper_replica::transfer::{announced_store, HttpGrants, StoreTransfer, TransferConfig};
+use keeper_testkit::files::{FilesReplica, FilesServer};
+use keeper_testkit::store::StandIn;
+use sha2::{Digest, Sha256};
+use tempfile::TempDir;
+
+const SERVER_URL: &str = "http://stand-in";
+const DOMAIN: &str = "alpha";
+const DRIVE: &str = "notes";
+const OPEN: Option<Writes> = Some(Writes::Open);
+
+struct World {
+    server: Arc<FilesServer>,
+    store: Arc<StandIn>,
+    docs: String,
+}
+
+impl World {
+    fn new() -> Self {
+        let store = Arc::new(StandIn::start(DOMAIN));
+        let server = FilesServer::new(DOMAIN);
+        let store_check = Arc::clone(&store);
+        server.set_objects(move |cid| store_check.prepare_naming(cid));
+        let root = server.create_drive("owner", DRIVE);
+        let docs = server.mkdir("owner", &root, "Docs");
+        Self {
+            server,
+            store,
+            docs,
+        }
+    }
+}
+
+struct Device {
+    replica: Arc<FilesReplica>,
+    files: Files,
+    /// The device's state; kept alive for the test's length.
+    _state: TempDir,
+    picks: TempDir,
+}
+
+fn device(world: &World) -> Device {
+    let dir = TempDir::new().expect("tempdir");
+    let replica = FilesReplica::new(Arc::clone(&world.server), "ana", "ana.1", Role::Editor);
+    for unit in keeper_files::units(DOMAIN, "ana", "ana.1") {
+        replica.subscribe(unit).expect("subscribe unit");
+    }
+    replica.pull();
+    let slot = StoreSlot::default();
+    slot.set(
+        announced_store(
+            &world.store.server_url(),
+            DOMAIN,
+            world.store.token(),
+            Duration::from_secs(5),
+        )
+        .expect("announced store"),
+    );
+    let grants = Arc::new(
+        HttpGrants::new(
+            &world.store.base_url(),
+            world.store.token(),
+            Duration::from_secs(5),
+        )
+        .expect("http grants"),
+    );
+    let mut config = TransferConfig::contract(dir.path().join("plans"));
+    config.threshold = 65_536;
+    config.part_bytes = 65_536;
+    let transfer: Arc<dyn ScopedFileTransfer> = Arc::new(
+        StoreTransfer::new(grants, &world.store.base_url(), slot, config).expect("store transfer"),
+    );
+    let files = Files::new(
+        SERVER_URL,
+        replica.source(DOMAIN),
+        Some(transfer),
+        &Layout::under(dir.path()),
+    )
+    .expect("open files")
+    .with_receipt_wait(Duration::from_millis(500));
+    files.subscribe_drives().expect("subscribe drives");
+    replica.pull();
+    Device {
+        replica,
+        files,
+        _state: dir,
+        picks: TempDir::new().expect("picks"),
+    }
+}
+
+fn sha(bytes: &[u8]) -> String {
+    format!("sha256:{}", hex::encode(Sha256::digest(bytes)))
+}
+
+fn write(at: &Path, rel: &str, bytes: &[u8]) {
+    let path = at.join(rel);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).expect("parent");
+    }
+    fs::write(path, bytes).expect("write");
+}
+
+fn source(dev: &Device, rel: &str) -> String {
+    dev.picks.path().join(rel).display().to_string()
+}
+
+fn content_at(dev: &Device, path: &str) -> Option<String> {
+    dev.replica.pull();
+    dev.files
+        .resolve_path(DRIVE, path)
+        .ok()
+        .and_then(|entry| entry.content_id)
+}
+
+#[test]
+fn a_picked_folder_arrives_with_its_structure_and_empty_folders_and_no_finder_litter() {
+    let world = World::new();
+    let dev = device(&world);
+    write(dev.picks.path(), "Trip/plan.md", b"# plan");
+    write(dev.picks.path(), "Trip/photos/day1.jpg", &[7_u8; 200_000]);
+    write(dev.picks.path(), "Trip/.DS_Store", b"finder");
+    fs::create_dir_all(dev.picks.path().join("Trip/empty")).expect("empty");
+    write(dev.picks.path(), "loose.txt", b"loose");
+
+    let plan = dev
+        .files
+        .upload_plan(
+            OPEN,
+            DRIVE,
+            "Docs",
+            &[source(&dev, "Trip"), source(&dev, "loose.txt")],
+        )
+        .expect("plan");
+    let targets: Vec<&str> = plan.vm().items.iter().map(|i| i.target.as_str()).collect();
+    assert_eq!(
+        targets,
+        vec![
+            "Docs/Trip/photos/day1.jpg",
+            "Docs/Trip/plan.md",
+            "Docs/loose.txt"
+        ]
+    );
+    assert_eq!(plan.vm().files, 3);
+    assert_eq!(plan.vm().collisions, 0);
+    assert!(plan.vm().question.is_none());
+    assert_eq!(plan.vm().summary, "3 files, 200 KB, into “Docs”.");
+
+    let mut heard: Vec<UploadProgressVm> = Vec::new();
+    let run = dev
+        .files
+        .upload_run(plan, Collide::Skip, &mut |step| heard.push(step), &|| false)
+        .expect("run");
+    assert_eq!((run.sent, run.waiting, run.refused), (3, 0, 0));
+    assert_eq!(run.summary, "3 files sent.");
+
+    assert_eq!(content_at(&dev, "Docs/Trip/plan.md"), Some(sha(b"# plan")));
+    assert_eq!(
+        content_at(&dev, "Docs/Trip/photos/day1.jpg"),
+        Some(sha(&[7_u8; 200_000]))
+    );
+    assert_eq!(content_at(&dev, "Docs/loose.txt"), Some(sha(b"loose")));
+    assert!(
+        dev.files.in_drive(DRIVE, "Docs/Trip/empty").expect("asked"),
+        "an empty folder reaches the manifest"
+    );
+    assert!(!dev
+        .files
+        .in_drive(DRIVE, "Docs/Trip/.DS_Store")
+        .expect("asked"));
+
+    // Progress counts the batch, file by file, and ends at its total.
+    let last = heard.last().expect("progress heard");
+    assert_eq!((last.index, last.files), (3, 3));
+    assert_eq!(last.done, last.total);
+    assert!(heard
+        .iter()
+        .any(|step| step.current == "Docs/Trip/photos/day1.jpg" && step.file_done > 0));
+}
+
+#[test]
+fn a_taken_name_is_asked_once_and_each_answer_does_what_it_says() {
+    let world = World::new();
+    let dev = device(&world);
+    write(dev.picks.path(), "a.txt", b"first");
+    let first = dev
+        .files
+        .upload_plan(OPEN, DRIVE, "Docs", &[source(&dev, "a.txt")])
+        .expect("plan");
+    dev.files
+        .upload_run(first, Collide::Skip, &mut |_| {}, &|| false)
+        .expect("first run");
+    dev.replica.pull();
+    let original = dev.files.resolve_path(DRIVE, "Docs/a.txt").expect("a.txt");
+
+    write(dev.picks.path(), "a.txt", b"second");
+    let plan = |dev: &Device| {
+        dev.files
+            .upload_plan(OPEN, DRIVE, "Docs", &[source(dev, "a.txt")])
+            .expect("plan")
+    };
+    let asked = plan(&dev);
+    assert_eq!(asked.vm().collisions, 1);
+    assert!(asked.vm().items[0].collides);
+    assert!(asked.vm().question.is_some());
+    let labels: Vec<&str> = asked
+        .vm()
+        .choices
+        .iter()
+        .map(|c| c.label.as_str())
+        .collect();
+    assert_eq!(labels, vec!["Replace", "Keep both", "Skip"]);
+
+    let commands = world.server.commands();
+    let skipped = dev
+        .files
+        .upload_run(asked, Collide::Skip, &mut |_| {}, &|| false)
+        .expect("skip");
+    assert_eq!(skipped.outcomes[0].kind, UploadOutcomeKind::Skipped);
+    assert_eq!(world.server.commands(), commands, "a skip sends nothing");
+
+    let kept = dev
+        .files
+        .upload_run(plan(&dev), Collide::KeepBoth, &mut |_| {}, &|| false)
+        .expect("keep both");
+    assert_eq!(kept.outcomes[0].sentence, "Sent as “a (2).txt”.");
+    assert_eq!(content_at(&dev, "Docs/a (2).txt"), Some(sha(b"second")));
+    assert_eq!(content_at(&dev, "Docs/a.txt"), Some(sha(b"first")));
+
+    write(dev.picks.path(), "a.txt", b"third");
+    let replaced = dev
+        .files
+        .upload_run(plan(&dev), Collide::Replace, &mut |_| {}, &|| false)
+        .expect("replace");
+    assert_eq!(replaced.outcomes[0].kind, UploadOutcomeKind::Sent);
+    dev.replica.pull();
+    let now = dev.files.resolve_path(DRIVE, "Docs/a.txt").expect("a.txt");
+    assert_eq!(
+        now.id, original.id,
+        "a replace is a new revision of the same file"
+    );
+    assert_ne!(now.revision, original.revision);
+    assert_eq!(now.content_id, Some(sha(b"third")));
+}
+
+#[test]
+fn a_fenced_drive_refuses_every_write_before_any_request() {
+    let world = World::new();
+    let dev = device(&world);
+    write(dev.picks.path(), "a.txt", b"a");
+    let commands = world.server.commands();
+    let shadow = Some(Writes::Shadow);
+
+    let plan = dev
+        .files
+        .upload_plan(shadow, DRIVE, "Docs", &[source(&dev, "a.txt")])
+        .expect("plan");
+    assert_eq!(plan.vm().refusal.as_deref(), Some(SHADOW_REASON));
+    assert!(plan.vm().items.is_empty());
+    let run = dev
+        .files
+        .upload_run(plan, Collide::Replace, &mut |_| {}, &|| false);
+    assert!(matches!(run, Err(OrganiseError::Refused(why)) if why == SHADOW_REASON));
+
+    let refused = |result: Result<String, OrganiseError>| matches!(result, Err(OrganiseError::Refused(why)) if why == SHADOW_REASON);
+    assert!(refused(dev.files.rename(shadow, DRIVE, "Docs", "Papers")));
+    assert!(refused(dev.files.make_folder(None, DRIVE, "Docs", "New")));
+    assert!(refused(
+        dev.files
+            .bring_here(shadow, DRIVE, "Docs")
+            .map(|path| path.display().to_string())
+    ));
+    let delete = dev.files.delete_plan(shadow, DRIVE, "Docs").expect("plan");
+    assert_eq!(delete.refusal.as_deref(), Some(SHADOW_REASON));
+    assert!(dev.files.delete_entry(shadow, DRIVE, "Docs").is_err());
+    assert_eq!(world.server.commands(), commands);
+}
+
+#[test]
+fn offline_a_file_waits_in_the_queue_and_a_folder_that_cannot_be_made_sends_nothing_inside() {
+    let world = World::new();
+    let dev = device(&world);
+    write(dev.picks.path(), "a.txt", b"a");
+    write(dev.picks.path(), "Box/b.txt", b"b");
+    let plan = dev
+        .files
+        .upload_plan(
+            OPEN,
+            DRIVE,
+            "Docs",
+            &[source(&dev, "a.txt"), source(&dev, "Box")],
+        )
+        .expect("plan");
+    dev.replica.set_online(false);
+    let commands = world.server.commands();
+    let run = dev
+        .files
+        .upload_run(plan, Collide::Skip, &mut |_| {}, &|| false)
+        .expect("run");
+    let kinds: Vec<(&str, UploadOutcomeKind)> = run
+        .outcomes
+        .iter()
+        .map(|o| (o.target.as_str(), o.kind))
+        .collect();
+    assert_eq!(
+        kinds,
+        vec![
+            ("Docs/a.txt", UploadOutcomeKind::Waiting),
+            ("Docs/Box/b.txt", UploadOutcomeKind::Refused),
+        ]
+    );
+    assert!(run.outcomes[1].sentence.contains("could not be made"));
+    assert_eq!(world.server.commands(), commands);
+    assert_eq!(dev.files.pending().expect("pending").len(), 1);
+    let listing = dev
+        .files
+        .read_only_listing(OPEN, DRIVE, "Docs")
+        .expect("listing offline");
+    assert_eq!(
+        listing.queued.as_deref(),
+        Some("Waiting to be sent: “a.txt”. It goes with the next sync."),
+        "a queued upload is visible in its folder"
+    );
+
+    dev.replica.set_online(true);
+    dev.files.flush().expect("flush");
+    assert_eq!(content_at(&dev, "Docs/a.txt"), Some(sha(b"a")));
+}
+
+#[test]
+fn a_cancel_between_files_leaves_the_rest_unsent() {
+    let world = World::new();
+    let dev = device(&world);
+    for name in ["1.txt", "2.txt", "3.txt"] {
+        write(dev.picks.path(), name, name.as_bytes());
+    }
+    let sources: Vec<String> = ["1.txt", "2.txt", "3.txt"]
+        .iter()
+        .map(|name| source(&dev, name))
+        .collect();
+    let plan = dev
+        .files
+        .upload_plan(OPEN, DRIVE, "Docs", &sources)
+        .expect("plan");
+    let asked = std::cell::Cell::new(0);
+    let run = dev
+        .files
+        .upload_run(plan, Collide::Skip, &mut |_| {}, &|| {
+            asked.set(asked.get() + 1);
+            asked.get() > 1
+        })
+        .expect("run");
+    assert!(run.cancelled);
+    assert_eq!((run.sent, run.skipped), (1, 2));
+    assert_eq!(
+        run.summary,
+        "1 file sent, 2 skipped. The upload was cancelled."
+    );
+    assert!(content_at(&dev, "Docs/2.txt").is_none());
+}
+
+#[test]
+fn rename_delete_and_a_new_folder_reach_the_manifest() {
+    let world = World::new();
+    let dev = device(&world);
+    let body = b"memo";
+    let cid = world.store.seed(body);
+    world
+        .server
+        .create_file("owner", &world.docs, "memo.md", &cid, 4);
+    world
+        .server
+        .create_file("owner", &world.docs, "other.md", &cid, 4);
+    dev.replica.pull();
+
+    let taken = dev.files.rename(OPEN, DRIVE, "Docs/memo.md", "OTHER.md");
+    assert!(
+        matches!(taken, Err(OrganiseError::Refused(why)) if why == "“OTHER.md” is already in this folder.")
+    );
+    let renamed = dev
+        .files
+        .rename(OPEN, DRIVE, "Docs/memo.md", "minutes.md")
+        .expect("rename");
+    assert_eq!(renamed, "Docs/minutes.md");
+    assert_eq!(content_at(&dev, "Docs/minutes.md"), Some(cid.clone()));
+    assert!(!dev.files.in_drive(DRIVE, "Docs/memo.md").expect("asked"));
+
+    let made = dev
+        .files
+        .make_folder(OPEN, DRIVE, "Docs", "Archive")
+        .expect("new folder");
+    assert_eq!(made, "Docs/Archive");
+    dev.replica.pull();
+    assert!(dev.files.in_drive(DRIVE, "Docs/Archive").expect("asked"));
+
+    let file = dev
+        .files
+        .delete_plan(OPEN, DRIVE, "Docs/minutes.md")
+        .expect("plan");
+    assert_eq!(file.question, "Delete “minutes.md”?");
+    assert!(file.detail.contains("can be reversed"));
+    assert!(file.refusal.is_none());
+
+    let folder = dev.files.delete_plan(OPEN, DRIVE, "Docs").expect("plan");
+    assert_eq!(
+        folder.question,
+        "Delete the folder “Docs” and everything in it?"
+    );
+    assert!(
+        folder.detail.contains("the 3 items in it"),
+        "{}",
+        folder.detail
+    );
+    dev.files
+        .delete_entry(OPEN, DRIVE, "Docs")
+        .expect("a folder with its contents goes in one change");
+    dev.replica.pull();
+    assert!(!dev.files.in_drive(DRIVE, "Docs").expect("asked"));
+    assert!(!dev.files.in_drive(DRIVE, "Docs/other.md").expect("asked"));
+
+    let root = dev.files.delete_plan(OPEN, DRIVE, "").expect("plan");
+    assert!(
+        root.refusal.is_some(),
+        "a drive's top folder is never deleted here"
+    );
+}
+
+#[test]
+fn a_writable_drive_is_editable_in_app_and_opens_here_only_with_a_folder() {
+    let world = World::new();
+    let dev = device(&world);
+    let cid = world.store.seed(b"note");
+    world
+        .server
+        .create_file("owner", &world.docs, "note.md", &cid, 4);
+    dev.replica.pull();
+
+    let refused = dev.files.bring_here(OPEN, DRIVE, "Docs/note.md");
+    assert!(matches!(refused, Err(OrganiseError::Refused(why)) if why == NO_FOLDER_SENTENCE));
+    let listing = dev
+        .files
+        .read_only_listing(OPEN, DRIVE, "Docs")
+        .expect("listing");
+    assert_eq!(listing.edit_id, None, "no folder here: a preview only");
+    assert_eq!(listing.label, DRIVE);
+
+    let bound = TempDir::new().expect("bound folder");
+    let folder = bound.path().join("drive");
+    dev.files.set_folder(DRIVE, &folder).expect("folder");
+    let here = dev
+        .files
+        .bring_here(OPEN, DRIVE, "Docs/note.md")
+        .expect("brought here");
+    assert_eq!(fs::read(&here).expect("read"), b"note");
+    assert!(here.starts_with(&folder));
+
+    let open = dev
+        .files
+        .read_only_listing(OPEN, DRIVE, "Docs")
+        .expect("listing");
+    let id = open
+        .edit_id
+        .expect("an edit id once the drive has a folder");
+    assert_eq!(id, dev.files.reference(DRIVE).drive_id());
+    let shadow = dev
+        .files
+        .read_only_listing(Some(Writes::Shadow), DRIVE, "Docs")
+        .expect("listing");
+    assert_eq!(
+        shadow.edit_id, None,
+        "a read-only copy is never edited in app"
+    );
+}
