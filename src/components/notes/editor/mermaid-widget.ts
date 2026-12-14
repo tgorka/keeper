@@ -127,6 +127,9 @@ function degraded(source: string, error: unknown): HTMLElement {
   return wrapper;
 }
 
+/** The theme watch of each mounted diagram, so `destroy` can end it. */
+const themeWatches = new WeakMap<HTMLElement, MutationObserver>();
+
 /**
  * The CodeMirror block widget that replaces a mermaid fence.
  *
@@ -149,8 +152,27 @@ export class MermaidWidget extends WidgetType {
     // Fired and forgotten: the widget is in the document immediately, and the
     // render — or its degraded fallback — replaces the placeholder when it
     // resolves. Blocking `toDOM` on an async import would stall the editor.
-    void renderMermaidInto(host, this.source);
+    const root = document.documentElement;
+    let dark = root.classList.contains("dark");
+    void renderMermaidInto(host, this.source, { dark });
+    // mermaid bakes its theme into the SVG, so a diagram drawn before the
+    // system's appearance flipped would stay in the other theme until the note
+    // was reopened. Redrawn when `.dark` on the root (`SystemTheme`) changes,
+    // and only then.
+    const watch = new MutationObserver(() => {
+      if (root.classList.contains("dark") !== dark) {
+        dark = !dark;
+        void renderMermaidInto(host, this.source, { dark });
+      }
+    });
+    watch.observe(root, { attributes: true, attributeFilter: ["class"] });
+    themeWatches.set(host, watch);
     return host;
+  }
+
+  destroy(dom: HTMLElement): void {
+    themeWatches.get(dom)?.disconnect();
+    themeWatches.delete(dom);
   }
 
   /** Let clicks through: selecting the diagram puts the caret in the fence,

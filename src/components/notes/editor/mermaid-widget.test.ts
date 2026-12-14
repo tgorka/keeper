@@ -1,5 +1,14 @@
-import { describe, expect, it } from "vitest";
-import { type MermaidModule, renderMermaidInto } from "./mermaid-widget";
+import { waitFor } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { type MermaidModule, MermaidWidget, renderMermaidInto } from "./mermaid-widget";
+
+// The widget loads the real library through its default loader; the library is
+// not what is under test here, the theme it is asked for is.
+const mermaidInit = vi.hoisted(() => vi.fn());
+const mermaidRender = vi.hoisted(() =>
+  vi.fn(async (_id: string, _source: string) => ({ svg: "<svg><title>diagram</title></svg>" })),
+);
+vi.mock("mermaid", () => ({ default: { initialize: mermaidInit, render: mermaidRender } }));
 
 const BROKEN = "graph TD\n  A --< B";
 
@@ -56,5 +65,38 @@ describe("renderMermaidInto", () => {
 
     expect(host.querySelector("svg title")?.textContent).toBe("ok");
     expect(host.querySelector(".cm-mermaid-error")).toBeNull();
+  });
+});
+
+describe("MermaidWidget", () => {
+  afterEach(() => {
+    document.documentElement.classList.remove("dark");
+    mermaidInit.mockClear();
+    mermaidRender.mockClear();
+  });
+
+  const themes = () => mermaidInit.mock.calls.map(([config]) => config.theme);
+
+  it("redraws a mounted diagram when the system appearance flips, and stops once destroyed", async () => {
+    const widget = new MermaidWidget("graph TD\n  A --> B");
+    const host = widget.toDOM();
+    await waitFor(() => expect(themes()).toEqual(["neutral"]));
+
+    document.documentElement.classList.add("dark");
+    await waitFor(() => expect(themes()).toEqual(["neutral", "dark"]));
+    expect(host.querySelector("svg title")?.textContent).toBe("diagram");
+
+    // A second, live diagram sees the same flip: once it has redrawn, the flip
+    // has been delivered, and the destroyed one (watched first, so it would
+    // have been asked first) must not have redrawn with it.
+    widget.destroy(host);
+    const sentinel = "graph LR\n  C --> D";
+    new MermaidWidget(sentinel).toDOM();
+    const drawn = (source: string) =>
+      mermaidRender.mock.calls.filter(([, drew]) => drew === source).length;
+    await waitFor(() => expect(drawn(sentinel)).toBe(1));
+    document.documentElement.classList.remove("dark");
+    await waitFor(() => expect(drawn(sentinel)).toBe(2));
+    expect(drawn("graph TD\n  A --> B")).toBe(2);
   });
 });
