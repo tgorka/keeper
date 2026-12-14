@@ -38,14 +38,20 @@ pub const NO_FOLDER_SENTENCE: &str = "Choose a folder for this drive to edit its
 /// The most files one upload takes (a folder is walked to at most this).
 pub const UPLOAD_MAX_FILES: usize = 10_000;
 
+/// Whether the system's file chooser answers paths keeper can read here.
+/// Android's answers `content://` URIs (Tauri's dialog), which an upload
+/// cannot read, so a phone there offers no upload; iOS answers `file://`
+/// URIs and a desktop plain paths.
+pub const PICKER_GIVES_PATHS: bool = !cfg!(target_os = "android");
+
 /// Names a person's file manager writes beside their files; never uploaded.
 const SYSTEM_NAMES: [&str; 2] = [".DS_Store", "Thumbs.db"];
 
 /// What the delete confirmation says can be recovered: `files.delete`'s
 /// inverse is a `restore` (`keeper-files-api` rules), reached through the
 /// drive's history (`files.reverse`, 116.3), not through this window.
-const DELETE_KEPT: &str = "The drive's history keeps the delete, so it can be reversed from \
-                           there; this window has no undo for it.";
+const DELETE_KEPT: &str = "The drive's history keeps the delete, so it can be reversed; this \
+                           window has no undo for it.";
 
 /// Why an organise call did nothing, in a sentence the pane shows as is.
 #[derive(Debug, thiserror::Error)]
@@ -204,7 +210,8 @@ pub struct UploadItemVm {
     pub target: String,
     #[ts(type = "number")]
     pub size: u64,
-    /// A file of that name is already there.
+    /// A file of that name is already there, or waits on this device to be
+    /// sent there.
     pub collides: bool,
     /// Why it will not be sent, when it will not.
     pub refusal: Option<String>,
@@ -270,6 +277,9 @@ pub enum UploadOutcomeKind {
     ConflictCopy,
     /// Waits on this device for the network; the next sync sends it.
     Waiting,
+    /// Sent, but the server's answer has not arrived; the next sync asks
+    /// again.
+    Unconfirmed,
     /// Not sent, and why.
     Refused,
     /// Left out on the person's answer, or after a cancel.
@@ -294,6 +304,7 @@ pub struct UploadRunVm {
     pub outcomes: Vec<UploadOutcomeVm>,
     pub sent: u32,
     pub waiting: u32,
+    pub unconfirmed: u32,
     pub refused: u32,
     pub skipped: u32,
     pub cancelled: bool,
@@ -320,6 +331,8 @@ struct Planned {
     target: String,
     size: u64,
     existing: Option<Entry>,
+    /// A put from this device to the same folder and name still waits.
+    waiting: bool,
     refusal: Option<String>,
 }
 
@@ -361,14 +374,19 @@ fn source_path(raw: &str) -> Option<PathBuf> {
     path.is_absolute().then_some(path)
 }
 
-fn collide_choices() -> Vec<CollideChoiceVm> {
+fn collide_choices(waiting: bool) -> Vec<CollideChoiceVm> {
+    let replace = if waiting {
+        "Your file becomes the new version (the earlier version of a file already here stays in \
+         the drive's history); a file of that name still waiting to be sent from this device \
+         gives way to yours."
+    } else {
+        "Your file becomes the new version; the earlier version stays in the drive's history."
+    };
     vec![
         CollideChoiceVm {
             choice: Collide::Replace,
             label: "Replace".to_owned(),
-            sentence: "Your file becomes the new version; the earlier version stays in the \
-                       drive's history."
-                .to_owned(),
+            sentence: replace.to_owned(),
         },
         CollideChoiceVm {
             choice: Collide::KeepBoth,
@@ -404,6 +422,7 @@ impl Walk {
             target,
             size: 0,
             existing: None,
+            waiting: false,
             refusal: Some(why),
         });
     }
@@ -486,6 +505,7 @@ impl Walk {
                 target,
                 size: meta.len(),
                 existing: None,
+                waiting: false,
                 refusal: None,
             });
         } else {
@@ -595,6 +615,9 @@ impl Files {
             folders.push((rel, state));
         }
 
+        // A put from this device that still waits is a name taken here: a
+        // second put to its place would take it out of the queue unasked.
+        let waiting = self.waiting_names(drive)?;
         let mut claimed: HashSet<String> = HashSet::new();
         for item in &mut walk.files {
             if item.refusal.is_some() {
@@ -616,6 +639,10 @@ impl Files {
                         Some(entry) => item.existing = Some(entry),
                         None => {}
                     }
+                    item.waiting = item.refusal.is_none()
+                        && waiting
+                            .get(parent_id.as_str())
+                            .is_some_and(|names| names.contains(&fold));
                 }
                 Some(FolderState::Make) => {}
                 Some(FolderState::Blocked(why)) => item.refusal = Some(why.clone()),
@@ -623,11 +650,13 @@ impl Files {
             }
         }
 
+        let mut waiting_collisions = 0_u32;
         for item in &walk.files {
+            let collides = item.existing.is_some() || item.waiting;
             vm.items.push(UploadItemVm {
                 target: item.target.clone(),
                 size: item.size,
-                collides: item.existing.is_some(),
+                collides,
                 refusal: item.refusal.clone(),
             });
             if item.refusal.is_some() {
@@ -635,8 +664,11 @@ impl Files {
             } else {
                 vm.files += 1;
                 vm.bytes += item.size;
-                if item.existing.is_some() {
+                if collides {
                     vm.collisions += 1;
+                }
+                if item.waiting {
+                    waiting_collisions += 1;
                 }
             }
         }
@@ -650,21 +682,43 @@ impl Files {
             )
         };
         if vm.collisions > 0 {
+            let taken = if waiting_collisions > 0 {
+                "already here or waiting to be sent here"
+            } else {
+                "already here"
+            };
             vm.question = Some(if vm.collisions == 1 {
-                "A file of this name is already here. What should keeper do with it?".to_owned()
+                format!("A file of this name is {taken}. What should keeper do with it?")
             } else {
                 format!(
-                    "{} files of these names are already here. What should keeper do with them?",
+                    "{} files of these names are {taken}. What should keeper do with them?",
                     vm.collisions
                 )
             });
-            vm.choices = collide_choices();
+            vm.choices = collide_choices(waiting_collisions > 0);
         }
         Ok(UploadPlan {
             vm,
             items: walk.files,
             folders,
         })
+    }
+
+    /// The folded names, per folder id, that puts from this device into
+    /// `drive` still wait to send (queued offline, or kept after a refusal).
+    fn waiting_names(&self, drive: &str) -> Result<HashMap<String, HashSet<String>>, FilesError> {
+        let mut names: HashMap<String, HashSet<String>> = HashMap::new();
+        for pending in self.pending()? {
+            if pending.drive != drive {
+                continue;
+            }
+            let (parent, name) = pending.place();
+            names
+                .entry(parent.to_owned())
+                .or_default()
+                .insert(keeper_files_api::names::fold(name));
+        }
+        Ok(names)
     }
 
     /// Make the folders `plan` needs, parents first, one `files.change` per
@@ -771,6 +825,7 @@ impl Files {
             outcomes: Vec::new(),
             sent: 0,
             waiting: 0,
+            unconfirmed: 0,
             refused: 0,
             skipped: 0,
             cancelled: false,
@@ -778,8 +833,19 @@ impl Files {
         };
         let mut done_before = 0_u64;
         let mut index = 0_u32;
+        // A free name beside a taken one avoids the folder's live names, the
+        // names still waiting to be sent there from this device, and the
+        // names this upload puts there itself.
+        let waiting = self.waiting_names(&drive)?;
+        let mut batch: HashMap<&str, HashSet<String>> = HashMap::new();
+        for item in plan.items.iter().filter(|item| item.refusal.is_none()) {
+            batch
+                .entry(item.parent.as_str())
+                .or_default()
+                .insert(keeper_files_api::names::fold(&item.name));
+        }
         let mut taken: HashMap<String, HashSet<String>> = HashMap::new();
-        for item in plan.items {
+        for item in &plan.items {
             let (kind, said) = 'item: {
                 if let Some(why) = &item.refusal {
                     break 'item (UploadOutcomeKind::Refused, why.clone());
@@ -801,28 +867,46 @@ impl Files {
                         )
                     }
                 };
-                let op = match (&item.existing, collide) {
-                    (Some(_), Collide::Skip) => {
+                let op = match (&item.existing, item.waiting, collide) {
+                    (Some(_), _, Collide::Skip) => {
                         break 'item (
                             UploadOutcomeKind::Skipped,
                             "Skipped: a file of this name is already here.".to_owned(),
                         )
                     }
-                    (Some(existing), Collide::Replace) => PendingOp::Replace {
+                    (None, true, Collide::Skip) => {
+                        break 'item (
+                            UploadOutcomeKind::Skipped,
+                            "Skipped: a file of this name is already waiting to be sent here."
+                                .to_owned(),
+                        )
+                    }
+                    (Some(existing), _, Collide::Replace) => PendingOp::Replace {
                         entry_id: existing.id.clone(),
                         expected_revision: existing.revision.clone(),
                         parent_id,
                         name: existing.name.clone(),
                     },
-                    (Some(_), Collide::KeepBoth) => {
+                    (Some(_), _, Collide::KeepBoth) | (None, true, Collide::KeepBoth) => {
                         let folds = match taken.entry(parent_id.clone()) {
                             std::collections::hash_map::Entry::Occupied(folds) => folds.into_mut(),
-                            std::collections::hash_map::Entry::Vacant(slot) => slot.insert(
-                                self.children(&parent_id)?
+                            std::collections::hash_map::Entry::Vacant(slot) => {
+                                let mut folds: HashSet<String> = self
+                                    .children(&parent_id)?
                                     .into_iter()
                                     .map(|child| child.name_fold)
-                                    .collect(),
-                            ),
+                                    .collect();
+                                folds
+                                    .extend(waiting.get(&parent_id).into_iter().flatten().cloned());
+                                folds.extend(
+                                    batch
+                                        .get(item.parent.as_str())
+                                        .into_iter()
+                                        .flatten()
+                                        .cloned(),
+                                );
+                                slot.insert(folds)
+                            }
                         };
                         let Some(name) = free_name(&item.name, folds) else {
                             break 'item (
@@ -837,7 +921,10 @@ impl Files {
                             name,
                         }
                     }
-                    (None, _) => PendingOp::Create {
+                    // Nothing taken, or Replace of a put still waiting here:
+                    // a create at its place takes it out of the queue
+                    // (`put_planned`), so the person's newer file goes.
+                    (None, _, _) => PendingOp::Create {
                         entry_id: ulid::Ulid::new().to_string(),
                         parent_id,
                         name: item.name.clone(),
@@ -880,11 +967,12 @@ impl Files {
             match kind {
                 UploadOutcomeKind::Sent | UploadOutcomeKind::ConflictCopy => run.sent += 1,
                 UploadOutcomeKind::Waiting => run.waiting += 1,
+                UploadOutcomeKind::Unconfirmed => run.unconfirmed += 1,
                 UploadOutcomeKind::Refused => run.refused += 1,
                 UploadOutcomeKind::Skipped => run.skipped += 1,
             }
             run.outcomes.push(UploadOutcomeVm {
-                target: item.target,
+                target: item.target.clone(),
                 kind,
                 sentence: said,
             });
@@ -914,7 +1002,7 @@ fn put_said(outcome: PutOutcome, kept_as: Option<String>) -> (UploadOutcomeKind,
             "Waiting for the network: it is sent with the next sync.".to_owned(),
         ),
         PutOutcome::Sent => (
-            UploadOutcomeKind::Waiting,
+            UploadOutcomeKind::Unconfirmed,
             "Sent; the server's answer has not arrived yet. The next sync asks again.".to_owned(),
         ),
         PutOutcome::Refused { reason } => (
@@ -942,6 +1030,9 @@ fn run_summary(run: &UploadRunVm) -> String {
     }
     if run.waiting > 0 {
         parts.push(format!("{} waiting for the network", run.waiting));
+    }
+    if run.unconfirmed > 0 {
+        parts.push(format!("{} sent with no answer yet", run.unconfirmed));
     }
     if run.refused > 0 {
         parts.push(format!("{} not sent", run.refused));
@@ -1240,7 +1331,29 @@ impl Files {
 mod tests {
     use std::collections::HashSet;
 
-    use super::{free_name, size_text, source_path};
+    use super::{free_name, put_said, run_summary, size_text, source_path, UploadOutcomeKind};
+    use crate::PutOutcome;
+
+    #[test]
+    fn a_put_sent_without_its_answer_is_not_counted_as_waiting_for_the_network() {
+        let (kind, said) = put_said(PutOutcome::Sent, None);
+        assert_eq!(kind, UploadOutcomeKind::Unconfirmed);
+        let run = super::UploadRunVm {
+            outcomes: vec![super::UploadOutcomeVm {
+                target: "a.txt".to_owned(),
+                kind,
+                sentence: said,
+            }],
+            sent: 0,
+            waiting: 0,
+            unconfirmed: 1,
+            refused: 0,
+            skipped: 0,
+            cancelled: false,
+            summary: String::new(),
+        };
+        assert_eq!(run_summary(&run), "1 sent with no answer yet.");
+    }
 
     #[test]
     fn a_free_name_skips_every_taken_fold_and_keeps_the_extension() {

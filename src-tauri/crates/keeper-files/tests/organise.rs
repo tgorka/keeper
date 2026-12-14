@@ -345,6 +345,72 @@ fn offline_a_file_waits_in_the_queue_and_a_folder_that_cannot_be_made_sends_noth
 }
 
 #[test]
+fn an_upload_waiting_here_is_a_taken_name_asked_like_any_other() {
+    let world = World::new();
+    let dev = device(&world);
+    // Neither the server nor the store answers: each file waits with its
+    // bytes still on this device.
+    dev.replica.set_online(false);
+    world.store.set_reachable(false);
+    let upload = |rel: &str, bytes: &[u8], collide: Collide| {
+        write(dev.picks.path(), rel, bytes);
+        let plan = dev
+            .files
+            .upload_plan(OPEN, DRIVE, "Docs", &[source(&dev, rel)])
+            .expect("plan");
+        let asked = (plan.vm().collisions, plan.vm().question.clone());
+        let run = dev
+            .files
+            .upload_run(plan, collide, &mut |_| {}, &|| false)
+            .expect("run");
+        (asked, run)
+    };
+    let waiting = |dev: &Device| {
+        let mut names: Vec<String> = dev
+            .files
+            .pending()
+            .expect("pending")
+            .iter()
+            .map(|pending| pending.place().1.to_owned())
+            .collect();
+        names.sort();
+        names
+    };
+
+    let ((collisions, _), first) = upload("one/a.txt", b"first", Collide::Skip);
+    assert_eq!(collisions, 0);
+    assert_eq!(first.outcomes[0].kind, UploadOutcomeKind::Waiting);
+
+    // The same name again, from another file: asked, never a silent swap.
+    let ((collisions, question), skipped) = upload("two/a.txt", b"second", Collide::Skip);
+    assert_eq!(collisions, 1, "a waiting upload holds its name");
+    assert_eq!(
+        question.as_deref(),
+        Some(
+            "A file of this name is already here or waiting to be sent here. What should keeper \
+             do with it?"
+        )
+    );
+    assert_eq!(skipped.outcomes[0].kind, UploadOutcomeKind::Skipped);
+    assert_eq!(waiting(&dev), vec!["a.txt"]);
+
+    let (_, kept) = upload("two/a.txt", b"second", Collide::KeepBoth);
+    assert_eq!(kept.outcomes[0].kind, UploadOutcomeKind::Waiting);
+    assert_eq!(waiting(&dev), vec!["a (2).txt", "a.txt"]);
+    // A free name avoids the names still waiting too.
+    let (_, third) = upload("three/a.txt", b"third", Collide::KeepBoth);
+    assert_eq!(third.outcomes[0].kind, UploadOutcomeKind::Waiting);
+    assert_eq!(waiting(&dev), vec!["a (2).txt", "a (3).txt", "a.txt"]);
+
+    dev.replica.set_online(true);
+    world.store.set_reachable(true);
+    dev.files.flush().expect("flush");
+    assert_eq!(content_at(&dev, "Docs/a.txt"), Some(sha(b"first")));
+    assert_eq!(content_at(&dev, "Docs/a (2).txt"), Some(sha(b"second")));
+    assert_eq!(content_at(&dev, "Docs/a (3).txt"), Some(sha(b"third")));
+}
+
+#[test]
 fn a_cancel_between_files_leaves_the_rest_unsent() {
     let world = World::new();
     let dev = device(&world);
@@ -460,6 +526,11 @@ fn a_writable_drive_is_editable_in_app_and_opens_here_only_with_a_folder() {
         .expect("listing");
     assert_eq!(listing.edit_id, None, "no folder here: a preview only");
     assert_eq!(listing.label, DRIVE);
+    assert_eq!(
+        listing.pick_upload,
+        cfg!(not(target_os = "android")),
+        "an open drive offers the chooser wherever it answers paths"
+    );
 
     let bound = TempDir::new().expect("bound folder");
     let folder = bound.path().join("drive");
@@ -487,4 +558,5 @@ fn a_writable_drive_is_editable_in_app_and_opens_here_only_with_a_folder() {
         shadow.edit_id, None,
         "a read-only copy is never edited in app"
     );
+    assert!(!shadow.pick_upload, "a read-only copy offers no upload");
 }

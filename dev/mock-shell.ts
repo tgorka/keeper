@@ -10509,6 +10509,7 @@ function mockOpenListing(path: string): ReadOnlyListingVm {
         : queued.length === 1
           ? `Waiting to be sent: “${queued[0]}”. It goes with the next sync.`
           : `Waiting to be sent: ${queued.map((name) => `“${name}”`).join(", ")}. They go with the next sync.`,
+    pickUpload: true,
   };
 }
 
@@ -10723,6 +10724,7 @@ async function mockUploadRun(payload: Record<string, unknown>): Promise<UploadRu
   const parts = [
     count("sent") > 0 ? `${count("sent")} ${count("sent") === 1 ? "file" : "files"} sent` : null,
     count("waiting") > 0 ? `${count("waiting")} waiting for the network` : null,
+    count("unconfirmed") > 0 ? `${count("unconfirmed")} sent with no answer yet` : null,
     count("refused") > 0 ? `${count("refused")} not sent` : null,
     count("skipped") > 0 ? `${count("skipped")} skipped` : null,
   ].filter((part): part is string => part !== null);
@@ -10731,6 +10733,7 @@ async function mockUploadRun(payload: Record<string, unknown>): Promise<UploadRu
     outcomes,
     sent: count("sent"),
     waiting: count("waiting"),
+    unconfirmed: count("unconfirmed"),
     refused: count("refused"),
     skipped: count("skipped"),
     cancelled,
@@ -10781,7 +10784,7 @@ const openDriveHandlers: Record<string, (payload: Record<string, unknown>) => un
     const { entry } = mockOpenEntry(String(payload.path ?? ""));
     const inside = MOCK_OPEN_TREE[entry.path]?.length ?? 0;
     const kept =
-      "The drive's history keeps the delete, so it can be reversed from there; this window has no undo for it.";
+      "The drive's history keeps the delete, so it can be reversed; this window has no undo for it.";
     const where = `from the drive “${MOCK_OPEN.drive}” on every device that holds it`;
     return entry.kind === "folder" && inside > 0
       ? {
@@ -12969,6 +12972,7 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
       // A read-only copy is never edited in the app, and nothing waits to be sent into it.
       editId: null,
       queued: null,
+      pickUpload: false,
     };
   },
   files_readonly_get: (): null => null,

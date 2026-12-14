@@ -56,4 +56,10 @@ editId: string | null,
  * the server (queued offline, or refused and kept), in one sentence;
  * `None` when none waits.
  */
-queued: string | null, };
+queued: string | null, 
+/**
+ * Whether the pane offers to upload from the system's file chooser: the
+ * drive is writable and the chooser here answers paths keeper can read
+ * ([`crate::organise::PICKER_GIVES_PATHS`]; not on Android).
+ */
+pickUpload: boolean, };

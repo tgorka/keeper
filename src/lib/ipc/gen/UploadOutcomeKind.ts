@@ -3,4 +3,4 @@
 /**
  * What became of one file of an upload.
  */
-export type UploadOutcomeKind = "sent" | "conflict_copy" | "waiting" | "refused" | "skipped";
+export type UploadOutcomeKind = "sent" | "conflict_copy" | "waiting" | "unconfirmed" | "refused" | "skipped";

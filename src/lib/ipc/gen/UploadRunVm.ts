@@ -4,7 +4,7 @@ import type { UploadOutcomeVm } from "./UploadOutcomeVm";
 /**
  * What an upload did.
  */
-export type UploadRunVm = { outcomes: Array<UploadOutcomeVm>, sent: number, waiting: number, refused: number, skipped: number, cancelled: boolean, 
+export type UploadRunVm = { outcomes: Array<UploadOutcomeVm>, sent: number, waiting: number, unconfirmed: number, refused: number, skipped: number, cancelled: boolean, 
 /**
  * One line for the whole upload.
  */

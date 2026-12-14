@@ -9,7 +9,8 @@ export type UploadItemVm = {
  */
 target: string, size: number, 
 /**
- * A file of that name is already there.
+ * A file of that name is already there, or waits on this device to be
+ * sent there.
  */
 collides: boolean, 
 /**
