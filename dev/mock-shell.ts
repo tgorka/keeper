@@ -126,7 +126,6 @@ import type {
   JobsVm,
   LabelVm,
   LogUploadVm,
-  MenuSectionVm,
   ModelProviderVm,
   NetworksSnapshot,
   NoteAttachTargetVm,
@@ -137,7 +136,6 @@ import type {
   OrgAccountVm,
   PacedWorkVm,
   PaginationStatusBatch,
-  PaletteResultsVm,
   PanelIntentVm,
   PlatformVm,
   PromoteState,
@@ -1539,42 +1537,6 @@ const ANSWERS: Record<string, unknown> = {
    * "drafts is not iterable" — a harness gap, not an app bug.
    */
   list_pending_drafts: [] satisfies ApprovalDraftVm[],
-  /** An empty palette: the same fall-through crashed `CommandPalette` on `.contacts`. */
-  palette_query: { contacts: [], chats: [], actions: [] } satisfies PaletteResultsVm,
-  /** A short ⌘? reference, so the overlay has rows to draw instead of crashing on `.map`. */
-  cheat_sheet_sections: [
-    {
-      category: "Go",
-      items: [
-        {
-          id: "go-files",
-          title: "Files",
-          shortcut: "⌘4",
-          toggleGroup: null,
-          requiresOpenChat: false,
-        },
-        {
-          id: "palette",
-          title: "Command palette",
-          shortcut: "⌘K",
-          toggleGroup: null,
-          requiresOpenChat: false,
-        },
-      ],
-    },
-    {
-      category: "Chat",
-      items: [
-        {
-          id: "reply",
-          title: "Reply",
-          shortcut: "⌘R",
-          toggleGroup: null,
-          requiresOpenChat: true,
-        },
-      ],
-    },
-  ] satisfies MenuSectionVm[],
   // ---------------------------------------------------------------------------
   // The two answers that decide WHICH screen boots (`src/App.tsx`
   // `renderContent`). Without them every `bun run dev` stopped at the first-run
