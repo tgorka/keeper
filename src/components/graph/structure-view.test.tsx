@@ -76,4 +76,29 @@ describe("the structure view", () => {
     fireEvent.click(screen.getByRole("button", { name: "1 hop" }));
     expect(onDepth).toHaveBeenCalledWith(1);
   });
+
+  // A token's contrast against the ground the picture sits on, in one theme.
+  function strokeOn(element: Element | null, theme: string): number {
+    const token = /(?:^|\s)stroke-([\w-]+)/.exec(element?.getAttribute("class") ?? "")?.[1];
+    const ink = token === undefined ? undefined : THEMES[theme][token];
+    if (ink === undefined) throw new Error(`no stroke token on ${element?.outerHTML}`);
+    return contrast(ink, THEMES[theme].background);
+  }
+
+  it("draws edges and a waiting node's dashes where they can be seen, in both themes", () => {
+    const { container } = render(<StructureView vm={vm()} onFocus={vi.fn()} />);
+    const edges = container.querySelector("line")?.parentElement?.parentElement ?? null;
+    const waiting = screen
+      .getByRole("button", { name: "Node D (Concept)" })
+      .querySelector("circle");
+    const settled = screen
+      .getByRole("button", { name: "Node B (Concept)" })
+      .querySelector("circle");
+    for (const theme of Object.keys(THEMES)) {
+      expect(strokeOn(edges, theme)).toBeGreaterThanOrEqual(INDICATOR_FLOOR);
+      expect(strokeOn(waiting, theme)).toBeGreaterThanOrEqual(INDICATOR_FLOOR);
+    }
+    // A settled node keeps its halo in the ground: only waiting says so.
+    expect(waiting?.getAttribute("class")).not.toBe(settled?.getAttribute("class"));
+  });
 });

@@ -185,7 +185,11 @@ export function StructureView({ vm, onFocus, onDepth, className }: StructureView
         >
           {/* No `img` role: it would hide every node button from assistive tech. */}
           <title>{`The nodes within ${vm.depth} ${vm.depth === 1 ? "hop" : "hops"} of the focus`}</title>
-          <g className="stroke-border">
+          {/* `faint`, not `border`: an edge is the picture's content, and `--border`
+              is 1.4:1 on the ground in both themes — under WCAG's 3:1 for a graphic
+              a reader needs. `--faint` clears 3:1 in both and stays quieter than
+              the nodes. */}
+          <g className="stroke-faint">
             {vm.edges.map((edge) => {
               const a = placed.get(edge.from);
               const b = placed.get(edge.to);
@@ -241,7 +245,15 @@ export function StructureView({ vm, onFocus, onDepth, className }: StructureView
                   r={focus ? 11 : 7}
                   className={cn(
                     KIND_FILLS[kindIndex(node.kind)],
-                    focus ? "stroke-foreground" : "stroke-background",
+                    // The ring is the node's halo against crossing edges, so it is
+                    // drawn in the ground — except when it has something to say:
+                    // the focus, and a node still waiting to sync, whose dashes
+                    // were drawn in the ground too and so never showed.
+                    focus
+                      ? "stroke-foreground"
+                      : node.pending
+                        ? "stroke-muted-foreground"
+                        : "stroke-background",
                   )}
                   strokeWidth={focus ? 2 : 1}
                   strokeDasharray={node.pending ? "3 2" : undefined}
