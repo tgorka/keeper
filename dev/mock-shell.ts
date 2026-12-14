@@ -10243,6 +10243,7 @@ const MOCK_READ_ONLY_WRITE =
           "This drive is a read-only copy of its git repository. Change it in the git-synced folder; the copy follows on its next update.",
       };
 type MockReadOnlyEntry = Omit<ReadOnlyListingVm["entries"][number], "local" | "node" | "tags">;
+const MOCK_Q4_ENTRY = "01JGENTRY0000000000000000Q4";
 const MOCK_READ_ONLY_TREE: Record<string, MockReadOnlyEntry[]> = {
   "": [
     {
@@ -10272,6 +10273,15 @@ const MOCK_READ_ONLY_TREE: Record<string, MockReadOnlyEntry[]> = {
       mediaType: "video/mp4",
       mtimeMs: 1_764_000_000_000,
     },
+    {
+      id: "ro-reports",
+      name: "reports",
+      path: "reports",
+      kind: "folder",
+      size: null,
+      mediaType: null,
+      mtimeMs: null,
+    },
   ],
   Photos: [
     {
@@ -10281,6 +10291,19 @@ const MOCK_READ_ONLY_TREE: Record<string, MockReadOnlyEntry[]> = {
       kind: "image",
       size: 2_100_000,
       mediaType: "image/jpeg",
+      mtimeMs: 1_764_000_000_000,
+    },
+  ],
+  // The graph mock (`mock-graph.ts`) binds its "Q4 report.md" node to this entry, so the node
+  // panel's "Open in Files" lands here.
+  reports: [
+    {
+      id: MOCK_Q4_ENTRY,
+      name: "Q4 report.md",
+      path: "reports/Q4 report.md",
+      kind: "file",
+      size: 18_000,
+      mediaType: "text/markdown",
       mtimeMs: 1_764_000_000_000,
     },
   ],
@@ -10338,7 +10361,15 @@ function mockReadOnlyEntries(path: string): ReadOnlyListingVm["entries"] {
             lifecycle: "active",
             titleGenerated: true,
           }
-        : null,
+        : entry.id === MOCK_Q4_ENTRY
+          ? {
+              id: "n-q4",
+              kind: "Resource",
+              title: "Q4 report.md",
+              lifecycle: "active",
+              titleGenerated: false,
+            }
+          : null,
     tags: entry.id === "ro-plan" ? ["planning", "2026"] : [],
   }));
 }

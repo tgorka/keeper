@@ -41,6 +41,7 @@ import type { GraphNodeAnswerVm } from "./gen/GraphNodeAnswerVm";
 import type { GraphPendingVm } from "./gen/GraphPendingVm";
 import type { GraphSuggestField } from "./gen/GraphSuggestField";
 import type { GraphSuggestionsVm } from "./gen/GraphSuggestionsVm";
+import type { GraphSyncLineVm } from "./gen/GraphSyncLineVm";
 import type { IpcError } from "./gen/IpcError";
 import type { JobsVm } from "./gen/JobsVm";
 import type { LifecyclePhase } from "./gen/LifecyclePhase";
@@ -9518,9 +9519,9 @@ export function graphPending(domain: string): Promise<GraphPendingVm> {
   return invoke("graph_pending", { domain });
 }
 
-/** How many of the domain's graph edits wait to reach the server (Sync). */
-export function graphPendingCount(domain: string): Promise<number> {
-  return invoke("graph_pending_count", { domain });
+/** A domain's graph edits as the Sync pane's domain row says them (count, locked queue). */
+export function graphSyncLine(domain: string): Promise<GraphSyncLineVm> {
+  return invoke("graph_sync_line", { domain });
 }
 
 /** Let go of a resolved edit once its outcome was read. */

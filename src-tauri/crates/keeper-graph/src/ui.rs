@@ -32,8 +32,8 @@ use keeper_graph_api::{
     GraphCollectionItemVm, GraphCollectionsVm, GraphConnectionVm, GraphDomainVm, GraphEditResultVm,
     GraphEditVm, GraphFileVm, GraphIntentVm, GraphNeighbourhoodVm, GraphNodeAnswerVm,
     GraphNodeRefVm, GraphNodeVm, GraphPendingVm, GraphPropertyVm, GraphStructureEdgeVm,
-    GraphStructureNodeVm, GraphSuggestField, GraphSuggestionsVm, GraphTagSuggestionVm, GraphTagVm,
-    GraphTargetVm, GraphValueInput, GraphValueKind,
+    GraphStructureNodeVm, GraphSuggestField, GraphSuggestionsVm, GraphSyncLineVm,
+    GraphTagSuggestionVm, GraphTagVm, GraphTargetVm, GraphValueInput, GraphValueKind,
 };
 use keeper_ports::{LinkState, Replica, ReplicaError, Unit};
 use keeper_runtime_api::Reply;
@@ -1039,6 +1039,21 @@ pub fn pending_vm(domain: &str, overlay: &Overlay) -> GraphPendingVm {
     }
 }
 
+/// A domain's graph edits as the Sync pane says them.
+#[must_use]
+pub fn sync_line(overlay: &Overlay) -> GraphSyncLineVm {
+    let waiting = overlay.waiting();
+    GraphSyncLineVm {
+        waiting: u32::try_from(waiting).unwrap_or(u32::MAX),
+        caption: match waiting {
+            0 => None,
+            1 => Some("1 graph edit waiting to sync".to_owned()),
+            n => Some(format!("{n} graph edits waiting to sync")),
+        },
+        locked: overlay.unreadable.clone(),
+    }
+}
+
 /// Why a domain's queue cannot be read (its error code), worded.
 #[must_use]
 pub fn queue_sentence(code: &str) -> String {
@@ -1432,6 +1447,13 @@ fn node_vm(
                     format!("{drive}/{path}")
                 },
                 entry_id,
+                folder: Some(
+                    std::path::Path::new(&path)
+                        .parent()
+                        .and_then(std::path::Path::to_str)
+                        .unwrap_or_default()
+                        .to_owned(),
+                ),
                 drive: Some(drive),
                 path: Some(path),
             },
@@ -1440,6 +1462,7 @@ fn node_vm(
                 place: "Not in a drive this device holds.".to_owned(),
                 drive: None,
                 path: None,
+                folder: None,
             },
         })
         .collect();

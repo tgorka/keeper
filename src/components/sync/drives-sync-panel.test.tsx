@@ -5,6 +5,7 @@ vi.mock("@/lib/ipc/client", () => ({
   filesSyncOverview: vi.fn(),
   filesSyncNow: vi.fn(),
   filesSyncReveal: vi.fn(),
+  graphSyncLine: vi.fn(),
 }));
 
 import {
@@ -14,7 +15,7 @@ import {
   DrivesSyncPane,
   DrivesSyncSection,
 } from "@/components/sync/drives-sync-panel";
-import { filesSyncNow, filesSyncOverview, filesSyncReveal } from "@/lib/ipc/client";
+import { filesSyncNow, filesSyncOverview, filesSyncReveal, graphSyncLine } from "@/lib/ipc/client";
 import type { DomainSyncVm } from "@/lib/ipc/gen/DomainSyncVm";
 import type { DriveCardVm } from "@/lib/ipc/gen/DriveCardVm";
 import type { DrivesSyncVm } from "@/lib/ipc/gen/DrivesSyncVm";
@@ -23,6 +24,9 @@ import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabiliti
 const overview = vi.mocked(filesSyncOverview);
 const syncNow = vi.mocked(filesSyncNow);
 const reveal = vi.mocked(filesSyncReveal);
+const syncLine = vi.mocked(graphSyncLine);
+const LOCKED =
+  "This domain's graph is locked on this device: its access was withdrawn or refused, so the edits kept here are not sent and none can be made.";
 
 const EMPTY_QUEUE = { count: 0, bytes: 0, sentence: null, items: [] };
 
@@ -170,6 +174,8 @@ beforeEach(() => {
   overview.mockReset();
   syncNow.mockReset();
   reveal.mockReset();
+  syncLine.mockReset();
+  syncLine.mockResolvedValue({ waiting: 0, caption: null, locked: null });
   capabilitiesStore.setState({
     capabilities: { ...DEFAULT_CAPABILITIES, revealInFileManager: true },
     hydrated: true,
@@ -224,6 +230,41 @@ describe("DrivesSyncSection", () => {
     render(<DrivesSyncPane />);
     expect(await screen.findByText("This device holds no drive yet.")).toBeInTheDocument();
     expect(screen.getByRole("heading", { name: "Sync" })).toBeInTheDocument();
+  });
+
+  it("says each domain's graph edits waiting to sync and a locked graph queue, in Rust's words", async () => {
+    overview.mockResolvedValue(view([CONNECTED, OFFLINE, UNREADABLE]));
+    syncLine.mockImplementation(async (domain: string) => {
+      if (domain === "tgdrive") {
+        return { waiting: 2, caption: "2 graph edits waiting to sync", locked: null };
+      }
+      if (domain === "neuradrive") {
+        return { waiting: 1, caption: "1 graph edit waiting to sync", locked: LOCKED };
+      }
+      throw { code: "notFound", message: "archive is not held here" };
+    });
+    render(<DrivesSyncSection />);
+    const tg = await screen.findByRole("article", { name: "Tgdrive" });
+    expect(await within(tg).findByText("2 graph edits waiting to sync")).toBeInTheDocument();
+    expect(within(tg).queryByRole("alert")).toBeNull();
+    const neura = screen.getByRole("article", { name: "Neuradrive" });
+    expect(await within(neura).findByRole("alert")).toHaveTextContent(LOCKED);
+    expect(within(neura).getByText("1 graph edit waiting to sync")).toBeInTheDocument();
+    // A domain that cannot be opened is not asked for its graph.
+    expect(syncLine).not.toHaveBeenCalledWith("archive");
+  });
+
+  it("says nothing of the graph where it is not part of the build", async () => {
+    overview.mockResolvedValue(view([CONNECTED]));
+    syncLine.mockRejectedValue({
+      code: "unsupported",
+      message: "the graph is not part of this build",
+    });
+    render(<DrivesSyncSection />);
+    const tg = await screen.findByRole("article", { name: "Tgdrive" });
+    await waitFor(() => expect(syncLine).toHaveBeenCalledWith("tgdrive"));
+    expect(within(tg).queryByTestId("drives-sync-graph")).toBeNull();
+    expect(within(tg).queryByRole("alert")).toBeNull();
   });
 
   it("runs Sync now on the domain, shows what it did and reads the view again", async () => {

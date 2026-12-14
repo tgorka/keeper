@@ -35,6 +35,7 @@ import type { GraphNodeAnswerVm } from "@/lib/ipc/gen/GraphNodeAnswerVm";
 import type { GraphNodeVm } from "@/lib/ipc/gen/GraphNodeVm";
 import type { GraphPropertyVm } from "@/lib/ipc/gen/GraphPropertyVm";
 import type { GraphValueInput } from "@/lib/ipc/gen/GraphValueInput";
+import { showEntryInFiles } from "@/lib/stores/files-target";
 import { syncErrorMessage } from "@/lib/stores/sync";
 import { cn } from "@/lib/utils";
 import { GraphCombobox } from "./graph-combobox";
@@ -54,13 +55,25 @@ export interface NodePanelProps {
   onFocusNode?: (nodeId: string) => void;
   /** After an edit was kept (the structure view reads again). */
   onChanged?: () => void;
+  /** The host already shows the locked queue's sentence (the Graph view): not said twice. */
+  queueShown?: boolean;
+  /** The panel's host goes away ("Open in Files" took the person elsewhere). */
+  onLeave?: () => void;
   className?: string;
 }
 
 /** One edit's answer as the panel shows it until the next one. */
 type Said = { tone: "kept" | "refused"; sentence: string } | null;
 
-export function NodePanel({ load, loadKey, onFocusNode, onChanged, className }: NodePanelProps) {
+export function NodePanel({
+  load,
+  loadKey,
+  onFocusNode,
+  onChanged,
+  queueShown = false,
+  onLeave,
+  className,
+}: NodePanelProps) {
   const [answer, setAnswer] = useState<GraphNodeAnswerVm | null>(null);
   const [failed, setFailed] = useState<string | null>(null);
   const [said, setSaid] = useState<Said>(null);
@@ -140,7 +153,7 @@ export function NodePanel({ load, loadKey, onFocusNode, onChanged, className }: 
   if (node === null || answer.archivedNode !== null) {
     return (
       <section className={cn("flex flex-col gap-2 p-3 text-sm", className)} aria-label="Node">
-        <QueueSentence sentence={answer.queueSentence} />
+        {queueShown ? null : <QueueSentence sentence={answer.queueSentence} />}
         {answer.sentence ? <p className="text-muted-foreground">{answer.sentence}</p> : null}
         {answer.createForEntry !== null ? (
           <Button
@@ -181,13 +194,13 @@ export function NodePanel({ load, loadKey, onFocusNode, onChanged, className }: 
       aria-label={`Node ${node.title}`}
     >
       <NodeHeader node={node} busy={busy} edit={edit} />
-      <QueueSentence sentence={answer.queueSentence} />
+      {queueShown ? null : <QueueSentence sentence={answer.queueSentence} />}
       <Said said={said} />
       <Intents intents={node.intents} onDismiss={dismiss} onReload={reload} />
       <Properties node={node} busy={busy} edit={edit} />
       <Tags node={node} busy={busy} edit={edit} />
       <Connections node={node} busy={busy} edit={edit} onFocusNode={onFocusNode} />
-      <Files node={node} />
+      <Files domain={answer.domain} node={node} onLeave={onLeave} />
     </section>
   );
 }
@@ -922,15 +935,48 @@ function AddConnection({ node, busy, edit }: { node: GraphNodeVm; busy: boolean;
   );
 }
 
-function Files({ node }: { node: GraphNodeVm }) {
+/** The control that shows a node's bound file in Files, its drive's folder open and it selected. */
+export const OPEN_IN_FILES_LABEL = "Open in Files";
+
+function Files({
+  domain,
+  node,
+  onLeave,
+}: {
+  domain: string;
+  node: GraphNodeVm;
+  onLeave?: () => void;
+}) {
   if (node.files.length === 0) return null;
   return (
     <section aria-label="Files" className="flex flex-col gap-1">
       <SectionTitle>Files</SectionTitle>
       <ul className="flex flex-col gap-0.5">
         {node.files.map((file) => (
-          <li key={file.entryId} className="truncate font-mono text-meta" title={file.place}>
-            {file.place}
+          <li key={file.entryId} className="flex min-w-0 items-center gap-2">
+            <span className="min-w-0 flex-1 truncate font-mono text-meta" title={file.place}>
+              {file.place}
+            </span>
+            {file.drive !== null && file.folder !== null ? (
+              <Button
+                type="button"
+                size="xs"
+                variant="ghost"
+                className="shrink-0"
+                aria-label={`${OPEN_IN_FILES_LABEL}: ${file.place}`}
+                onClick={() => {
+                  showEntryInFiles({
+                    domain,
+                    drive: file.drive ?? "",
+                    folder: file.folder ?? "",
+                    entryId: file.entryId,
+                  });
+                  onLeave?.();
+                }}
+              >
+                {OPEN_IN_FILES_LABEL}
+              </Button>
+            ) : null}
           </li>
         ))}
       </ul>

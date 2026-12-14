@@ -31,7 +31,8 @@ pub use ui_vm::{
     GraphEditResultVm, GraphEditVm, GraphFileVm, GraphIntentVm, GraphNeighbourhoodVm,
     GraphNodeAnswerVm, GraphNodeRefVm, GraphNodeVm, GraphPendingVm, GraphPropertyVm,
     GraphStructureEdgeVm, GraphStructureNodeVm, GraphSuggestField, GraphSuggestionsVm,
-    GraphTagSuggestionVm, GraphTagVm, GraphTargetVm, GraphValueInput, GraphValueKind,
+    GraphSyncLineVm, GraphTagSuggestionVm, GraphTagVm, GraphTargetVm, GraphValueInput,
+    GraphValueKind,
 };
 pub use wire_vm::{
     WireDecisionVm, WireKindCountVm, WireNameVm, WireOperationVm, WireProposalStatus,

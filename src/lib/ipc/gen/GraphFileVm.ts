@@ -15,4 +15,9 @@ drive: string | null,
 /**
  * Its drive-relative path, when the entry is known here.
  */
-path: string | null, };
+path: string | null, 
+/**
+ * The drive-relative folder holding it (`""` at the drive's top), the
+ * folder Files opens to show it, when the entry is known here.
+ */
+folder: string | null, };

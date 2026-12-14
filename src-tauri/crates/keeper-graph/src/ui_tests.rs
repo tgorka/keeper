@@ -379,6 +379,8 @@ fn a_node_reads_its_properties_tags_connections_and_files_from_the_replica() {
     assert!(vm.connections_sentence.is_none());
     assert_eq!(vm.files.len(), 1);
     assert_eq!(vm.files[0].place, "work/q4/report.pdf");
+    // Files opens the folder holding it (Rust's, never composed in the view).
+    assert_eq!(vm.files[0].folder.as_deref(), Some("q4"));
 }
 
 // ── H-1: an accepted edit, then the next one, with no `kg_head` ─────────

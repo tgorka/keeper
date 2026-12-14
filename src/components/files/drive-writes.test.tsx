@@ -173,6 +173,10 @@ vi.mock("@/lib/ipc/client", async (importOriginal) => {
     filesReadonlyGet: async () => {},
     // A writable drive's roles (119.4) are read at its top; none here.
     filesRoles: async () => ({}),
+    // No graph in these tests: the rows carry no node button.
+    graphDomains: async () => {
+      throw { code: "unsupported", message: "no graph in this build" };
+    },
     filesUploadPlan: (d: string, r: string, f: string, s: string[]) => mock.plan(d, r, f, s),
     filesUploadRun: (
       d: string,

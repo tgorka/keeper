@@ -1829,7 +1829,7 @@ pub fn run() {
         graph_ipc::graph_suggest,
         graph_ipc::graph_edit,
         graph_ipc::graph_pending,
-        graph_ipc::graph_pending_count,
+        graph_ipc::graph_sync_line,
         graph_ipc::graph_intent_dismiss,
     );
     // The commands that touch a window or a file manager have `Unsupported`

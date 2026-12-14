@@ -27,12 +27,14 @@ import { Lamp, type LampState } from "@/components/ui/lamp";
 import { Progress } from "@/components/ui/progress";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { logFailure, sayFailure } from "@/lib/failure";
-import { filesSyncNow, filesSyncOverview, filesSyncReveal } from "@/lib/ipc/client";
+import { filesSyncNow, filesSyncOverview, filesSyncReveal, graphSyncLine } from "@/lib/ipc/client";
 import type { DomainSyncVm } from "@/lib/ipc/gen/DomainSyncVm";
 import type { DriveSyncVm } from "@/lib/ipc/gen/DriveSyncVm";
 import type { DrivesSyncVm } from "@/lib/ipc/gen/DrivesSyncVm";
+import type { GraphSyncLineVm } from "@/lib/ipc/gen/GraphSyncLineVm";
 import type { SyncLink } from "@/lib/ipc/gen/SyncLink";
 import type { WriteBackProblemVm } from "@/lib/ipc/gen/WriteBackProblemVm";
+import { isIpcError } from "@/lib/panel-kinds";
 import { useCapabilitiesStore } from "@/lib/stores/capabilities";
 import { syncErrorMessage } from "@/lib/stores/sync";
 
@@ -231,6 +233,7 @@ function DomainSync({ domain, onSynced }: { domain: DomainSyncVm; onSynced: () =
           {domain.error}
         </p>
       )}
+      {domain.error === null && <GraphLine domain={domain} />}
       {domain.queue.sentence !== null && (
         <div className="flex flex-col gap-1">
           <p>{domain.queue.sentence}</p>
@@ -263,6 +266,43 @@ function DomainSync({ domain, onSynced }: { domain: DomainSyncVm; onSynced: () =
         <DriveSync key={drive.drive} domain={domain} drive={drive} />
       ))}
     </article>
+  );
+}
+
+/**
+ * The domain's graph edits waiting to reach the server, and why its graph queue is locked when
+ * it is: Rust's sentences (`graph_sync_line`), read with each overview. Nothing where the graph
+ * is not part of the build or no edit waits.
+ */
+function GraphLine({ domain }: { domain: DomainSyncVm }) {
+  const [line, setLine] = useState<GraphSyncLineVm | null>(null);
+  // A new overview (every poll, and after Sync now) reads the line again.
+  useEffect(() => {
+    let live = true;
+    graphSyncLine(domain.domain).then(
+      (next) => {
+        if (live) setLine(next);
+      },
+      // `unsupported`: the graph is not part of this build, so there is nothing to say.
+      (raw: unknown) => {
+        if (!isIpcError(raw) || raw.code !== "unsupported") logFailure("graph.syncLine")(raw);
+        if (live) setLine(null);
+      },
+    );
+    return () => {
+      live = false;
+    };
+  }, [domain]);
+  if (line === null) return null;
+  return (
+    <>
+      {line.caption !== null && <p data-testid="drives-sync-graph">{line.caption}</p>}
+      {line.locked !== null && (
+        <p role="alert" className="text-destructive">
+          {line.locked}
+        </p>
+      )}
+    </>
   );
 }
 

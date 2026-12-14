@@ -24,6 +24,7 @@ import {
   LocalStateMark,
   PinButton,
 } from "@/components/files/local-state";
+import { EntryNodeButton, useGraphHeld } from "@/components/graph/entry-node-button";
 import { Button } from "@/components/ui/button";
 import { logFailure } from "@/lib/failure";
 import {
@@ -40,6 +41,7 @@ import {
 import type { ReadOnlyEntryVm } from "@/lib/ipc/gen/ReadOnlyEntryVm";
 import type { ReadOnlyListingVm } from "@/lib/ipc/gen/ReadOnlyListingVm";
 import type { ReadOnlyRootVm } from "@/lib/ipc/gen/ReadOnlyRootVm";
+import { filesTargetStore, useFilesTarget } from "@/lib/stores/files-target";
 import { syncErrorMessage } from "@/lib/stores/sync";
 import { cn } from "@/lib/utils";
 import { readOnlyFileUrl, VIEWER_ICON, type ViewerFile, viewerComponentFor } from "@/lib/viewers";
@@ -242,6 +244,14 @@ export function ReadOnlyRootBrowser({
   }, []);
   const writable = listing?.write.writable === true && listing.card.error === null;
   const listedFolder = listing?.path ?? path;
+  const graphHeld = useGraphHeld(root.domain);
+  const target = useFilesTarget(root.domain, root.drive);
+  // The entry "Open in Files" asked for, marked until the folder changes.
+  const [selected, setSelected] = useState<string | null>(null);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: a new folder clears the selection.
+  useEffect(() => {
+    setSelected(null);
+  }, [path]);
 
   useEffect(() => {
     const pending = pendingFocusRef.current;
@@ -276,6 +286,24 @@ export function ReadOnlyRootBrowser({
       listTokenRef.current += 1;
     };
   }, [root.domain, root.drive, path, reload, reloadSignal]);
+
+  // "Open in Files" from a graph node's file: list its folder, then select and focus it once
+  // that folder's listing is on screen, and let the target go.
+  useEffect(() => {
+    if (target === null) return;
+    if (path !== target.folder) {
+      openTokenRef.current += 1;
+      setOpening(null);
+      setOpen(null);
+      setPath(target.folder);
+      return;
+    }
+    if (listing === null || listing.path !== target.folder) return;
+    const entry = listing.entries.find((e) => e.id === target.entryId);
+    setSelected(entry ? entry.id : null);
+    if (entry) pendingFocusRef.current = { to: "row", path: entry.path };
+    filesTargetStore.getState().take(target.seq);
+  }, [target, path, listing]);
 
   async function act(what: string, call: () => Promise<unknown>): Promise<void> {
     setBusy(true);
@@ -490,7 +518,14 @@ export function ReadOnlyRootBrowser({
               {listing.entries.map((entry) => {
                 const Icon = iconForKind(entry.kind);
                 return (
-                  <li key={entry.id} className="flex flex-wrap items-center gap-1 pr-3">
+                  <li
+                    key={entry.id}
+                    aria-current={selected === entry.id ? "true" : undefined}
+                    className={cn(
+                      "flex flex-wrap items-center gap-1 rounded-md pr-3",
+                      selected === entry.id && "bg-accent",
+                    )}
+                  >
                     <button
                       ref={(node) => {
                         if (node === null) rowRefs.current.delete(entry.path);
@@ -498,11 +533,11 @@ export function ReadOnlyRootBrowser({
                       }}
                       type="button"
                       data-testid={`${READ_ONLY_ROW_TESTID}-${entry.id}`}
-                      // A writable row carries one more control; its name keeps 8rem and the
-                      // controls wrap below it rather than squeezing it to a few letters.
+                      // A row with more controls (writes, its node) keeps its name 8rem wide and
+                      // the controls wrap below it rather than squeezing it to a few letters.
                       className={cn(
                         "flex min-h-11 flex-1 items-center gap-2 px-3 py-2 text-sm",
-                        writable ? "min-w-32" : "min-w-0",
+                        writable || graphHeld ? "min-w-32" : "min-w-0",
                       )}
                       onClick={() => {
                         if (entry.kind === "folder") {
@@ -552,6 +587,13 @@ export function ReadOnlyRootBrowser({
                         }
                       />
                     )}
+                    <EntryNodeButton
+                      domain={root.domain}
+                      entryId={entry.id}
+                      node={entry.node}
+                      held={graphHeld}
+                      writable={writable}
+                    />
                     {writable && (
                       <EntryWriteActions
                         drive={root}

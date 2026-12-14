@@ -54,6 +54,9 @@ const PUBLIC_ENTRIES: Readonly<Record<string, string>> = {
   "chat/RoomAvatar": "a room's avatar, shared by every list that names a room",
   "notes/note-editor":
     "the one editor: quick capture mounts it so there are not two (G2 §4.6); its title rule with it",
+  "graph/entry-node-button":
+    "a drive entry's way into its graph node, mounted by every Files listing row",
+  "graph/note-graph-panel": "a note's node on its drive, the Graph tab the note editor mounts",
   "tags/tag-match": "the tag matching rule every tag filter applies",
   "tags/tag-vocabulary-input": "the tag input every tagged surface offers",
   "slash-menu/slash-menu": "the slash menu the composer and the editor share",
@@ -221,7 +224,7 @@ describe("no feature imports another's components (124.3, MA-G12)", () => {
         !existsSync(join(COMPONENTS, `${module}.tsx`)),
     );
     expect(missing).toEqual([]);
-    expect(Object.keys(PUBLIC_ENTRIES)).toHaveLength(24);
+    expect(Object.keys(PUBLIC_ENTRIES)).toHaveLength(26);
   });
 
   it("keeps the allow-list sorted, unique, and free of the edges 124.3 removed", () => {

@@ -281,6 +281,7 @@ export function GraphPane() {
                 loadKey={`${domain}/${focus}`}
                 onFocusNode={setFocus}
                 onChanged={changed}
+                queueShown={Boolean(pending?.sentence)}
                 className="min-h-0 rounded-md border md:overflow-y-auto"
               />
             ) : null}

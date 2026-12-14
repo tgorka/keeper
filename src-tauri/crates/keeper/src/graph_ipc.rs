@@ -19,7 +19,7 @@
 use keeper_core::vm::{IpcError, IpcErrorCode};
 use keeper_graph_api::{
     GraphCollectionsVm, GraphDomainsVm, GraphEditResultVm, GraphEditVm, GraphNeighbourhoodVm,
-    GraphNodeAnswerVm, GraphPendingVm, GraphSuggestField, GraphSuggestionsVm,
+    GraphNodeAnswerVm, GraphPendingVm, GraphSuggestField, GraphSuggestionsVm, GraphSyncLineVm,
 };
 
 fn failure(code: IpcErrorCode, message: impl Into<String>) -> IpcError {
@@ -54,7 +54,7 @@ mod linked {
     use keeper_graph_api::{
         GraphCollectionsVm, GraphDomainVm, GraphDomainsVm, GraphEditResultVm, GraphEditVm,
         GraphNeighbourhoodVm, GraphNodeAnswerVm, GraphPendingVm, GraphSuggestField,
-        GraphSuggestionsVm,
+        GraphSuggestionsVm, GraphSyncLineVm,
     };
     use keeper_ports::server::ServerUrl;
     use keeper_ports::{LinkState, Source};
@@ -538,10 +538,14 @@ mod linked {
         }
     }
 
-    /// The pending count Sync shows for a domain: edits waiting to reach the
-    /// server.
-    pub async fn pending_count(domain: String) -> Result<u32, IpcError> {
-        Ok(pending(domain).await?.waiting)
+    /// A domain's graph edits as the Sync pane's domain row says them.
+    pub async fn sync_line(domain: String) -> Result<GraphSyncLineVm, IpcError> {
+        blocking(move || {
+            let source = source(&domain)?;
+            let graph = Graph::new(source.replica.as_ref(), &domain);
+            Ok(ui::sync_line(&overlay(&graph, &source)))
+        })
+        .await
     }
 }
 
@@ -672,11 +676,12 @@ pub async fn graph_pending(domain: String) -> Result<GraphPendingVm, IpcError> {
     }
 }
 
-/// How many of the domain's graph edits wait to reach the server (Sync).
+/// A domain's graph edits as the Sync pane's domain row says them (how many
+/// wait to reach the server, and why its queue is locked when it is).
 #[tauri::command]
-pub async fn graph_pending_count(domain: String) -> Result<u32, IpcError> {
+pub async fn graph_sync_line(domain: String) -> Result<GraphSyncLineVm, IpcError> {
     #[cfg(target_os = "macos")]
-    return linked::pending_count(domain).await;
+    return linked::sync_line(domain).await;
     #[cfg(not(target_os = "macos"))]
     {
         let _ = domain;

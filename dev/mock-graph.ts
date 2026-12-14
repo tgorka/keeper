@@ -82,6 +82,15 @@ const nodes = new Map<string, MockNode>();
 const edges: MockEdge[] = [];
 const tags = new Map<string, Set<string>>();
 const fileRefs = new Map<string, string>();
+/** Where the Files mock (`mock-shell.ts`, tgdrive's read-only tree) lists each bound entry. */
+const FILE_PLACES: Record<string, { drive: string; path: string; folder: string }> = {
+  "01JGENTRY0000000000000000Q4": {
+    drive: "tgdrive",
+    path: "reports/Q4 report.md",
+    folder: "reports",
+  },
+  "ro-plan": { drive: "tgdrive", path: "plan.pdf", folder: "" },
+};
 const intents: MockIntent[] = [];
 
 function addNode(kind: string, title: string, properties: Record<string, Value> = {}): string {
@@ -112,6 +121,8 @@ const reports = addNode("Collection", "Reports");
 connect(finance, "contains", reports);
 const q4 = addNode("Resource", "Q4 report.md", { "ex:status": "draft", "ex:pages": 12 });
 fileRefs.set("01JGENTRY0000000000000000Q4", q4);
+const plan = addNode("Resource", "plan.pdf");
+fileRefs.set("ro-plan", plan);
 const q4Node = nodes.get(q4);
 if (q4Node) q4Node.description = "The fourth quarter's numbers and what they mean.";
 const q3 = addNode("Resource", "Q3 report.md", { "ex:status": "final" });
@@ -401,12 +412,18 @@ function nodeVm(id: string) {
   }
   const files = [...fileRefs.entries()]
     .filter(([, node]) => node === id)
-    .map(([entryId]) => ({
-      entryId,
-      place: `tgdrive/reports/${base.title}`,
-      drive: "tgdrive",
-      path: `reports/${base.title}`,
-    }));
+    .map(([entryId]) => {
+      const at = FILE_PLACES[entryId];
+      return at
+        ? { entryId, place: `${at.drive}/${at.path}`, ...at }
+        : {
+            entryId,
+            place: "Not in a drive this device holds.",
+            drive: null,
+            path: null,
+            folder: null,
+          };
+    });
   const readOnly = node && node.lifecycle !== "active" ? "Archived: restore it to edit it." : null;
   return {
     domain: DOMAIN,
@@ -777,7 +794,20 @@ export function graphMockHandlers(): Record<string, (payload: Record<string, unk
     graph_suggest: (p) => suggest(p),
     graph_edit: (p) => edit(p),
     graph_pending: () => pendingVm(),
-    graph_pending_count: () => pendingVm().waiting,
+    graph_sync_line: (p) => {
+      if (p.domain !== DOMAIN) return { waiting: 0, caption: null, locked: null };
+      const count = pendingVm().waiting;
+      return {
+        waiting: count,
+        caption:
+          count === 0
+            ? null
+            : count === 1
+              ? "1 graph edit waiting to sync"
+              : `${count} graph edits waiting to sync`,
+        locked: LOCKED ? LOCKED_SENTENCE : null,
+      };
+    },
     graph_intent_dismiss: (p) => {
       const at = intents.findIndex((i) => i.requestId === p.requestId && !waiting(i));
       if (at >= 0) intents.splice(at, 1);

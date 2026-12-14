@@ -337,6 +337,16 @@ describe("the node panel", () => {
     expect(screen.getByRole("region", { name: "Node Q4 report.md" })).toBeInTheDocument();
   });
 
+  it("does not say the locked queue a second time where its host already says it", async () => {
+    const locked = "This domain's graph is locked on this device.";
+    const load = vi
+      .fn<() => Promise<GraphNodeAnswerVm>>()
+      .mockResolvedValue({ ...answer(node()), queueSentence: locked });
+    render(<NodePanel load={load} loadKey="N1" queueShown />);
+    expect(await screen.findByRole("region", { name: "Node Q4 report.md" })).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
   it("says how many connections a hub has beyond the listed page", async () => {
     const more = "3000 outgoing and 0 incoming connections: the first 100 of each are listed.";
     const load = vi

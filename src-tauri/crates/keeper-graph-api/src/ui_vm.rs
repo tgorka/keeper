@@ -95,6 +95,9 @@ pub struct GraphFileVm {
     pub drive: Option<String>,
     /// Its drive-relative path, when the entry is known here.
     pub path: Option<String>,
+    /// The drive-relative folder holding it (`""` at the drive's top), the
+    /// folder Files opens to show it, when the entry is known here.
+    pub folder: Option<String>,
 }
 
 /// One edit of this device, kept in the domain's graph queue until the
@@ -386,6 +389,20 @@ pub struct GraphPendingVm {
     pub intents: Vec<GraphIntentVm>,
     /// Why the queue cannot be read now (the domain's graph is locked).
     pub sentence: Option<String>,
+}
+
+/// A domain's graph edits as the Sync pane's domain row says them.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct GraphSyncLineVm {
+    /// How many graph edits wait to reach the server.
+    pub waiting: u32,
+    /// The count worded for Sync ("2 graph edits waiting to sync"), `None`
+    /// at zero.
+    pub caption: Option<String>,
+    /// Why the domain's graph queue cannot be read (it is locked).
+    pub locked: Option<String>,
 }
 
 /// A domain the Graph view can show.
