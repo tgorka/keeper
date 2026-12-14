@@ -46,6 +46,8 @@ mod hq_blob_protocol;
 // A read-only root's files (118.4): every target, as its drives are.
 mod files_ipc;
 mod files_readonly_ipc;
+// The Sync pane's drives: each held domain's link, queue and drives.
+mod files_sync_ipc;
 // keeper's path readers over a keeper-files drive's folder (119.4).
 mod files_drives;
 // keeper-files on iPhone and Android (119.5): app-container folders and
@@ -1115,6 +1117,10 @@ pub fn run() {
                 files_ipc::files_dehydrate,
                 files_ipc::files_release_now,
                 files_ipc::files_set_release_mode,
+                // The Sync pane's drives: every target, as the pane is.
+                files_sync_ipc::files_sync_overview,
+                files_sync_ipc::files_sync_now,
+                files_sync_ipc::files_sync_reveal,
                 files_phone::files_phone_round,
                 // The jobs of the domains this device holds (122.4).
                 jobs_ipc::jobs_subscribe,

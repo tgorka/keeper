@@ -22,6 +22,7 @@ import type { DictionaryTermVm } from "./gen/DictionaryTermVm";
 import type { DockBadgeMode } from "./gen/DockBadgeMode";
 import type { DocumentVm } from "./gen/DocumentVm";
 import type { DomainsVm } from "./gen/DomainsVm";
+import type { DrivesSyncVm } from "./gen/DrivesSyncVm";
 import type { EgressEndpointVm } from "./gen/EgressEndpointVm";
 import type { ExportReceiptVm } from "./gen/ExportReceiptVm";
 import type { FailureStateVm } from "./gen/FailureStateVm";
@@ -877,6 +878,8 @@ export type { WordBlockStyle } from "./gen/WordBlockStyle";
 export type { WordBlockVm } from "./gen/WordBlockVm";
 export type { WordRunVm } from "./gen/WordRunVm";
 export type { WordsVm } from "./gen/WordsVm";
+// The Sync pane's drives (`keeper_files::sync_view`).
+export type { DrivesSyncVm, SyncNowVm };
 
 import type { AccountSetupVm } from "./gen/AccountSetupVm";
 import type { AccountShareVm } from "./gen/AccountShareVm";
@@ -1038,6 +1041,7 @@ import type { SyncDeviceVm } from "./gen/SyncDeviceVm";
 import type { SyncFootprintVm } from "./gen/SyncFootprintVm";
 import type { SyncGitVm } from "./gen/SyncGitVm";
 import type { SyncListSettingsVm } from "./gen/SyncListSettingsVm";
+import type { SyncNowVm } from "./gen/SyncNowVm";
 import type { SyncOutcomeVm } from "./gen/SyncOutcomeVm";
 import type { SyncPendingVm } from "./gen/SyncPendingVm";
 import type { SyncProblemsVm } from "./gen/SyncProblemsVm";
@@ -4956,6 +4960,31 @@ export async function filesSetReleaseMode(
 /** Run one foreground keeper-files round on a phone; returns any refusal sentences (119.5). */
 export async function filesPhoneRound(): Promise<string[]> {
   return await invoke<string[]>("files_phone_round");
+}
+
+/**
+ * The Sync pane's drives: the agents server's line, and each domain this
+ * device opens with its link, its waiting puts and its drives (what each
+ * holds here, write-back's upload, problems and conflict copies). Rust
+ * (`keeper_files::sync_view`) decides every sentence; a domain that cannot
+ * be read now is listed with its reason.
+ */
+export async function filesSyncOverview(): Promise<DrivesSyncVm> {
+  return await invoke<DrivesSyncVm>("files_sync_overview");
+}
+
+/**
+ * *Sync now* on a domain: send its waiting puts, run the round when the
+ * server has every change, and wake write-back's pass; what it did, in Rust's
+ * words.
+ */
+export async function filesSyncNow(domain: string): Promise<SyncNowVm> {
+  return await invoke<SyncNowVm>("files_sync_now", { domain });
+}
+
+/** Show a drive's folder on this device in the file manager; Rust reads the folder. */
+export async function filesSyncReveal(domain: string, drive: string): Promise<void> {
+  await invoke<null>("files_sync_reveal", { domain, drive });
 }
 
 /**

@@ -298,7 +298,9 @@ fn write_back_domain(
         .ok()
         .and_then(|since| i64::try_from(since.as_millis()).ok())
         .unwrap_or_default();
-    let due = wb.wait(Duration::ZERO)
+    // *Sync now* asked for a pass (`files_sync_ipc`); the ask is spent here.
+    let due = crate::files_sync_ipc::take_wake(domain)
+        || wb.wait(Duration::ZERO)
         || wb.next_settle_ms(now_ms).is_some_and(|at| at <= now_ms)
         || last.is_none_or(|at| at.elapsed() >= WRITE_BACK_SWEEP);
     if !due {
