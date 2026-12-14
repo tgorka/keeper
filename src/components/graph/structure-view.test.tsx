@@ -1,6 +1,7 @@
 import { fireEvent, render, screen, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import type { GraphNeighbourhoodVm } from "@/lib/ipc/gen/GraphNeighbourhoodVm";
+import { contrast, INDICATOR_FLOOR, THEMES } from "@/test/colour";
 import { place, StructureView } from "./structure-view";
 
 function ref(id: string, kind = "Concept") {
