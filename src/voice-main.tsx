@@ -15,9 +15,9 @@
  * grants `core:default` and nothing else, and this file is why that is
  * enough.
  */
-import { ThemeProvider } from "next-themes";
 import { useEffect, useState } from "react";
 import ReactDOM from "react-dom/client";
+import { SystemTheme } from "@/components/system-theme";
 import { VoicePill } from "@/components/voice/voice-pill";
 import { listenVoiceState, type VoiceStateVm } from "@/lib/ipc/client";
 import "./index.css";
@@ -48,9 +48,9 @@ export function VoiceWindow() {
     };
   }, []);
   return (
-    <ThemeProvider attribute="class" defaultTheme="system" enableSystem disableTransitionOnChange>
+    <SystemTheme>
       <VoicePill state={state} />
-    </ThemeProvider>
+    </SystemTheme>
   );
 }
 

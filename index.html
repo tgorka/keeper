@@ -32,6 +32,30 @@
       content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content"
     />
     <title>keeper</title>
+    <!-- The system's appearance, applied before the first paint. `ThemeProvider`
+         (next-themes, src/main.tsx) owns the theme and follows the OS live, but it
+         applies the class from an effect, after React's first frame, and the
+         <script> it renders for that purpose never runs under a client-only
+         `createRoot`. On a dark system the window therefore painted the light
+         background (and before the stylesheet, a white canvas) for the length of
+         the bundle's evaluation. This does what that script would have done, with
+         the provider's own props (attribute "class", storage key "theme", default
+         "system"), so the class next-themes then sets is the one already there.
+         The other documents need none: capture and voice windows are created
+         hidden and shown after they mount; print is paper on purpose. -->
+    <script>
+      (() => {
+        let chosen = "system";
+        try {
+          chosen = localStorage.getItem("theme") || "system";
+        } catch {}
+        if (chosen === "system") {
+          chosen = matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+        }
+        document.documentElement.classList.add(chosen);
+        document.documentElement.style.colorScheme = chosen;
+      })();
+    </script>
   </head>
 
   <body>

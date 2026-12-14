@@ -1,8 +1,8 @@
-import { ThemeProvider } from "next-themes";
 import React from "react";
 import ReactDOM from "react-dom/client";
 import App from "./App";
 import { AppCrashBoundary } from "./components/app-crash-boundary";
+import { SystemTheme } from "./components/system-theme";
 import { installGlobalErrorReporting, reportFrontendError } from "./lib/crash-report";
 import { pinViewport } from "./lib/viewport-pin";
 import "./index.css";
@@ -17,10 +17,10 @@ ReactDOM.createRoot(document.getElementById("root") as HTMLElement, {
   },
 }).render(
   <React.StrictMode>
-    <ThemeProvider attribute="class" defaultTheme="system" enableSystem disableTransitionOnChange>
+    <SystemTheme>
       <AppCrashBoundary>
         <App />
       </AppCrashBoundary>
-    </ThemeProvider>
+    </SystemTheme>
   </React.StrictMode>,
 );

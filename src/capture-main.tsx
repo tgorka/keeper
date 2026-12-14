@@ -46,7 +46,6 @@
  * folder picker, a save button, a discard affordance. Escape files the thought;
  * nothing anywhere on this window discards text.
  */
-import { ThemeProvider } from "next-themes";
 import ReactDOM from "react-dom/client";
 import { CaptureDraftDocument } from "@/components/capture/capture-document";
 import {
@@ -54,6 +53,7 @@ import {
   CaptureWindowChrome,
   useCaptureWindowTitleBar,
 } from "@/components/capture/capture-window";
+import { SystemTheme } from "@/components/system-theme";
 import { captureTargetFromSearch, DRAFT_CAPTURE_KEY } from "@/lib/capture-target";
 import "./index.css";
 
@@ -80,13 +80,13 @@ function CaptureDraftWindow() {
 export function CapturePanel({ search }: { search: string }) {
   const target = captureTargetFromSearch(search);
   return (
-    <ThemeProvider attribute="class" defaultTheme="system" enableSystem disableTransitionOnChange>
+    <SystemTheme>
       {target.kind === "note" ? (
         <CaptureNoteWindow vaultId={target.vaultId} noteId={target.noteId} />
       ) : (
         <CaptureDraftWindow />
       )}
-    </ThemeProvider>
+    </SystemTheme>
   );
 }
 
