@@ -18,12 +18,20 @@
 mod gate;
 mod inputs;
 pub mod schemas;
+mod ui_vm;
 mod wire_vm;
 
 pub use gate::{propose_gate, to_proposal, wire_gate};
 pub use inputs::{
     Acknowledge, Annotate, Direction, Discard, Entity, EventId, Inspect, Neighbours, Outline, Page,
     ProposalRead, Proposals, Query, Reverse, Sync, Target, TargetOnly, Targeted,
+};
+pub use ui_vm::{
+    GraphCollectionItemVm, GraphCollectionsVm, GraphConnectionVm, GraphDomainVm, GraphDomainsVm,
+    GraphEditResultVm, GraphEditVm, GraphFileVm, GraphIntentVm, GraphNeighbourhoodVm,
+    GraphNodeAnswerVm, GraphNodeRefVm, GraphNodeVm, GraphPendingVm, GraphPropertyVm,
+    GraphStructureEdgeVm, GraphStructureNodeVm, GraphSuggestField, GraphSuggestionsVm,
+    GraphTagSuggestionVm, GraphTagVm, GraphTargetVm, GraphValueInput, GraphValueKind,
 };
 pub use wire_vm::{
     WireDecisionVm, WireKindCountVm, WireNameVm, WireOperationVm, WireProposalStatus,

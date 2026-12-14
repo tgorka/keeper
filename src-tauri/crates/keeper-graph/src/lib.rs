@@ -53,6 +53,10 @@ pub mod query;
 pub mod runtime;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod supervisor;
+#[cfg(feature = "module")]
+pub mod ui;
+#[cfg(all(test, feature = "module"))]
+mod ui_tests;
 #[cfg(all(feature = "module", any(target_os = "linux", target_os = "macos")))]
 pub mod wire_host;
 #[cfg(all(feature = "module", any(target_os = "linux", target_os = "macos")))]

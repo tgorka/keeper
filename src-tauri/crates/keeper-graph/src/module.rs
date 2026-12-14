@@ -1501,7 +1501,7 @@ fn lifecycle(args: &Args) -> Result<Arc<Lifecycle>, Value> {
         .flatten()
         .ok_or_else(|| fail("invalid_server", "--url is not an agents server address"))?;
     let queue = GraphQueue::open(
-        &args.state.join(format!("{}.graph-queue", args.database)),
+        &crate::ui::queue_file(&args.state, &args.database),
         Binding {
             server: server.as_str().to_owned(),
             domain: args.database.clone(),

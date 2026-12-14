@@ -93,6 +93,21 @@ fn envelope(domain: &str, entry_id: &str) -> Value {
     })
 }
 
+/// The `create_node` of entry `entry_id`'s `Resource` node `id` in
+/// `domain`, titled `title`: its `internal` `$locator` names the entry.
+#[must_use]
+pub fn resource_node(id: &str, domain: &str, entry_id: &str, title: &str) -> ChangeOp {
+    let mut properties = Map::new();
+    properties.insert(locator::MEMBER.to_owned(), envelope(domain, entry_id));
+    ChangeOp::CreateNode {
+        id: id.to_owned(),
+        kind: RESOURCE.to_owned(),
+        title: title.to_owned(),
+        description: None,
+        properties,
+    }
+}
+
 /// Plan `annotation` over `existing`; `mint` gives each id the change
 /// creates (the node's first, then the note's). Refused `invalid_change`
 /// for an entry id that is no ULID, an empty title, or nothing to write.
@@ -111,18 +126,12 @@ pub fn plan(
                 return Err(Refusal::InvalidChange);
             }
             let id = mint();
-            let mut properties = Map::new();
-            properties.insert(
-                locator::MEMBER.to_owned(),
-                envelope(&annotation.domain, &annotation.entry_id),
-            );
-            ops.push(ChangeOp::CreateNode {
-                id: id.clone(),
-                kind: RESOURCE.to_owned(),
-                title: annotation.title.clone(),
-                description: None,
-                properties,
-            });
+            ops.push(resource_node(
+                &id,
+                &annotation.domain,
+                &annotation.entry_id,
+                &annotation.title,
+            ));
             (id, true, None)
         }
         Existing::Node {

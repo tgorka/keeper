@@ -499,6 +499,23 @@ pub struct Entry {
     pub updated_at_ms: i64,
 }
 
+/// One of this device's person's entries as keeper's own window shows it
+/// ([`GraphQueue::intents`]): its change's payload while the entry holds it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Intent {
+    pub request_id: String,
+    pub state: State,
+    pub last_cause: Option<String>,
+    /// The stable code of a terminal outcome (`revision_conflict`, …).
+    pub outcome_code: Option<String>,
+    /// An accepted outcome's graph position.
+    pub graph_seq: Option<String>,
+    /// The `graph.apply` payload, until a terminal outcome deleted it.
+    pub payload: Option<serde_json::Value>,
+    pub enqueued_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
 /// What a restore found for one open entry.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Restored {
@@ -1226,6 +1243,53 @@ impl GraphQueue {
             });
         }
         Ok(entries)
+    }
+
+    /// This device's person's own entries (no agent context), oldest first,
+    /// for keeper's own window: each with its state, its last cause, the
+    /// stable code of its outcome once it has one, and its change's payload
+    /// while the entry still holds it (an open entry always does; a
+    /// terminal one never once its payload was deleted). Never accepted
+    /// graph data: a caller shows an open intent as pending beside the
+    /// replica's rows. Refused while fenced.
+    pub fn intents(&self) -> Result<Vec<Intent>, QueueError> {
+        self.refuse_fenced()?;
+        let mut statement = self
+            .conn
+            .prepare(
+                "SELECT request_id, state, last_cause, outcome_code, graph_seq, request_jcs, \
+                 enqueued_at, updated_at FROM graph_intents \
+                 WHERE context_id IS NULL AND descriptor = ?1 \
+                 ORDER BY enqueued_at, request_id",
+            )
+            .map_err(storage)?;
+        let rows = statement
+            .query_map([super::protocol::change::DESCRIPTOR], |row| {
+                let jcs: Option<String> = row.get(5)?;
+                Ok((
+                    row.get::<_, String>(1)?,
+                    Intent {
+                        request_id: row.get(0)?,
+                        state: State::Queued,
+                        last_cause: row.get(2)?,
+                        outcome_code: row.get(3)?,
+                        graph_seq: row.get(4)?,
+                        payload: jcs
+                            .and_then(|jcs| serde_json::from_str::<serde_json::Value>(&jcs).ok())
+                            .and_then(|envelope| envelope.get("payload").cloned()),
+                        enqueued_at_ms: row.get(6)?,
+                        updated_at_ms: row.get(7)?,
+                    },
+                ))
+            })
+            .map_err(storage)?;
+        let mut intents = Vec::new();
+        for row in rows {
+            let (state, mut intent) = row.map_err(storage)?;
+            intent.state = State::parse(&state).ok_or(QueueError::Unreadable(state))?;
+            intents.push(intent);
+        }
+        Ok(intents)
     }
 
     /// How many entries are in each state (domain-safe; allowed while
