@@ -121,6 +121,18 @@
       }
     },
     {
+      "id": "graph",
+      "module": "app",
+      "title": "Graph",
+      "icon": "waypoints",
+      "component": "graph",
+      "documentArea": "none",
+      "condition": {
+        "capability": "sync",
+        "tier": null
+      }
+    },
+    {
       "id": "sessions",
       "module": "app",
       "title": "Sessions",
