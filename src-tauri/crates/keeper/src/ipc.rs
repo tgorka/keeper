@@ -525,7 +525,43 @@ static NEXT_SUBSCRIPTION_ID: AtomicU64 = AtomicU64::new(1);
 /// Apple's keychains and the desktop's only: Android keeps its secrets in
 /// `keeper_core::secret_file`, which has no service name.
 #[cfg(any(desktop, target_os = "ios"))]
-const KEYCHAIN_SERVICE: &str = "dev.tgorka.keeper";
+pub(crate) const KEYCHAIN_SERVICE: &str = "dev.tgorka.keeper";
+
+/// The desktop's OS secret store, by key: the Mac's Keychain through keyring.
+/// Linux has its own (`linux_secrets`: Secret Service, keyutils fallback).
+#[cfg(all(desktop, not(target_os = "linux")))]
+mod os_secrets {
+    use super::KEYCHAIN_SERVICE;
+
+    fn entry(key: &str) -> Result<keyring::Entry, String> {
+        keyring::Entry::new(KEYCHAIN_SERVICE, key)
+            .map_err(|e| format!("could not open keychain entry: {e}"))
+    }
+
+    pub fn get(key: &str) -> Result<Option<String>, String> {
+        match entry(key)?.get_password() {
+            Ok(secret) => Ok(Some(secret)),
+            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(e) => Err(format!("could not read secret: {e}")),
+        }
+    }
+
+    pub fn set(key: &str, value: &str) -> Result<(), String> {
+        entry(key)?
+            .set_password(value)
+            .map_err(|e| format!("could not store secret: {e}"))
+    }
+
+    pub fn delete(key: &str) -> Result<(), String> {
+        match entry(key)?.delete_credential() {
+            // Deleting a missing entry is a no-op (rollback safety).
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(e) => Err(format!("could not delete secret: {e}")),
+        }
+    }
+}
+#[cfg(target_os = "linux")]
+use crate::linux_secrets as os_secrets;
 
 /// The Tauri app handle used by the desktop `Platform::notify` port to post native
 /// notifications (Story 10.1). Set exactly once in `lib.rs` `setup()` via
@@ -684,16 +720,14 @@ impl Platform for DesktopPlatform {
     }
 
     fn keychain_set(&self, key: &str, value: &str) -> Result<(), CoreError> {
-        let entry = keyring::Entry::new(KEYCHAIN_SERVICE, key)
-            .map_err(|e| PlatformError::Keychain(format!("could not open keychain entry: {e}")))?;
-        let written = entry.set_password(value);
+        let written = os_secrets::set(key, value);
         // Invalidate after the attempt and regardless of its outcome: a write that
         // failed part-way may still have replaced the stored item, and continuing
         // to hand out the pre-write value would spend a credential the user has
         // already corrected — a failure strictly worse than the prompt the cache
         // removes.
         KEYCHAIN_CACHE.invalidate(key);
-        written.map_err(|e| PlatformError::Keychain(format!("could not store secret: {e}")))?;
+        written.map_err(PlatformError::Keychain)?;
         Ok(())
     }
 
@@ -707,32 +741,17 @@ impl Platform for DesktopPlatform {
     /// credential was read again on every push and every fetch.
     fn keychain_get(&self, key: &str) -> Result<Option<String>, CoreError> {
         KEYCHAIN_CACHE.read_through(key, || {
-            let entry = keyring::Entry::new(KEYCHAIN_SERVICE, key).map_err(|e| {
-                PlatformError::Keychain(format!("could not open keychain entry: {e}"))
-            })?;
-            match entry.get_password() {
-                Ok(secret) => Ok(Some(secret)),
-                Err(keyring::Error::NoEntry) => Ok(None),
-                Err(e) => {
-                    Err(PlatformError::Keychain(format!("could not read secret: {e}")).into())
-                }
-            }
+            os_secrets::get(key).map_err(|e| PlatformError::Keychain(e).into())
         })
     }
 
     fn keychain_delete(&self, key: &str) -> Result<(), CoreError> {
-        let entry = keyring::Entry::new(KEYCHAIN_SERVICE, key)
-            .map_err(|e| PlatformError::Keychain(format!("could not open keychain entry: {e}")))?;
-        let deleted = entry.delete_credential();
+        let deleted = os_secrets::delete(key);
         // Same reasoning as `keychain_set`: drop the memo after the attempt
         // whatever it reported, so a half-failed delete cannot leave this process
         // serving a secret that is no longer there.
         KEYCHAIN_CACHE.invalidate(key);
-        match deleted {
-            // Deleting a missing entry is a no-op (rollback safety).
-            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-            Err(e) => Err(PlatformError::Keychain(format!("could not delete secret: {e}")).into()),
-        }
+        deleted.map_err(|e| PlatformError::Keychain(e).into())
     }
 
     fn open_url(&self, url: &str) -> Result<(), CoreError> {
@@ -1715,9 +1734,19 @@ pub(crate) fn capabilities_of(state: &AppState) -> CapabilitiesVm {
     CapabilitiesVm {
         tray_icon: cfg!(desktop),
         global_hotkey: cfg!(desktop),
-        launch_at_login: cfg!(desktop),
-        in_app_updater: cfg!(desktop),
-        native_menu_bar: cfg!(desktop),
+        // A Nix install leaves launch at login to the NixOS module
+        // (`programs.keeper.autostart`): the plugin would write the unwrapped
+        // store binary of one generation (`DesktopVm.launchAtLogin`).
+        launch_at_login: cfg!(desktop) && crate::desktop_facts::launch_at_login_refusal().is_none(),
+        // Only the Mac's release carries updater artifacts; every Linux copy
+        // (Nix store or tarball) is told how it updates instead
+        // (`DesktopVm.updates`, `release_check`).
+        in_app_updater: cfg!(desktop) && crate::desktop_facts::update_how().is_none(),
+        // Linux gets no menu bar: under a tiling compositor it would be a band
+        // of Mac menus inside every tile, and every item is in the palette and
+        // the cheat sheet already. The Edit menu's clipboard keys are the
+        // webview's own there (Ctrl+C/V/X/Z).
+        native_menu_bar: cfg!(all(desktop, not(target_os = "linux"))),
         bridge_sidecar: cfg!(desktop),
         reveal_in_file_manager: cfg!(desktop),
         // Share-out (Story 66.3, AD-200) is the phone's reveal: a file handed to
@@ -1781,6 +1810,7 @@ pub fn platform_facts() -> keeper_core::vm::PlatformVm {
         url_form: keeper_core::asset_url::UrlForm::HOST,
         tablet: device == Some(keeper_core::disclosure::Device::AndroidTablet),
         disclosure: device.map(keeper_core::disclosure::disclosure),
+        desktop: crate::desktop_facts::facts(),
     }
 }
 
@@ -2659,10 +2689,17 @@ pub fn cancel_beeper(state: State<'_, AppState>, email: String) -> Result<(), Ip
 /// Persist the app-wide at-rest encryption posture (Story 2.6, AD-22). Writes
 /// `on`/`off` to the `settings` table in `keeper.db`. Sync — the value is a
 /// non-secret app-wide flag; the per-account passphrase is generated and stored
-/// (Keychain only) later, inside `add_account`. Failures funnel through
-/// [`to_ipc_error`].
+/// (in the OS secret store only) later, inside `add_account`. Turning it on is
+/// refused where that store forgets secrets at logout (Linux without a Secret
+/// Service, `DesktopVm.passphraseRefusal`): the passphrase would be lost and the
+/// encrypted stores with it. Failures funnel through [`to_ipc_error`].
 #[tauri::command]
 pub fn set_encryption_posture(state: State<'_, AppState>, enabled: bool) -> Result<(), IpcError> {
+    if enabled {
+        if let Some(refusal) = crate::desktop_facts::passphrase_refusal() {
+            return Err(to_ipc_error(CoreError::Unsupported(refusal.to_owned())));
+        }
+    }
     auth::set_encryption_posture(state.platform.as_ref(), enabled).map_err(to_ipc_error)
 }
 
@@ -4075,6 +4112,8 @@ pub fn hotkey_set(
     accelerator: String,
 ) -> Result<HotkeyVm, IpcError> {
     use tauri_plugin_global_shortcut::GlobalShortcutExt;
+    // Under Wayland a grab would register and never fire: refuse with why.
+    crate::hotkey::refuse_in_this_session()?;
     let data_dir = state.platform.data_dir().map_err(to_ipc_error)?;
 
     // Validate before touching registration (malformed → reject, matrix row 8).
@@ -4260,6 +4299,7 @@ pub fn recording_hotkey_set(
     accelerator: String,
 ) -> Result<HotkeyVm, IpcError> {
     use tauri_plugin_global_shortcut::GlobalShortcutExt;
+    crate::hotkey::refuse_in_this_session()?;
     let data_dir = state.platform.data_dir().map_err(to_ipc_error)?;
 
     // Validate before touching registration (empty and malformed → reject).
@@ -5162,7 +5202,7 @@ pub async fn palette_query(
     // The actions modules contribute whose condition holds now (story 124.1),
     // evaluated per query against the facts `capabilities` answers with.
     let extra = crate::shell_registry::present_actions(&capabilities_of(&state));
-    Ok(state
+    let mut results = state
         .accounts
         .palette_query(
             &query,
@@ -5174,7 +5214,10 @@ pub async fn palette_query(
             transcription,
             &extra,
         )
-        .await)
+        .await;
+    // The registry writes chords the Mac's way; this build's spelling here.
+    crate::desktop_facts::relabel_actions(&mut results.actions);
+    Ok(results)
 }
 
 /// Return the category-grouped, toggle-collapsed registry projection (Story 9.3).
@@ -5194,13 +5237,15 @@ pub fn cheat_sheet_sections(state: State<'_, AppState>) -> Result<Vec<MenuSectio
     // four cannot drift (UX-DR42). The voice gate is the tray's (Epic 68,
     // AD-218); the transcription gate is `capabilities`' own probe.
     // The contributed actions whose condition holds, per opening (124.1).
-    Ok(keeper_core::palette::registry_sections(
+    let mut sections = keeper_core::palette::registry_sections(
         crate::macos_version::recording_supported(),
         notes_available(&state),
         crate::voice_ipc::port_present(),
         crate::transcribe_ipc::transcription_supported(),
         &crate::shell_registry::present_actions(&capabilities_of(&state)),
-    ))
+    );
+    crate::desktop_facts::relabel_sections(&mut sections);
+    Ok(sections)
 }
 
 /// Read the resolved Incognito state for `(accountId, roomId)` (Story 8.1). Delegates
@@ -12501,12 +12546,16 @@ pub fn launch_at_login_get() -> Result<bool, IpcError> {
 
 /// Set launch-at-login (Story 10.3, FR-53, AD-25). Enables/disables the LaunchAgent
 /// through the autostart plugin (authoritative — no shadow source of truth). Off by
-/// default; only ever toggled by an explicit user action. Errors funnel through
-/// [`to_ipc_error`].
+/// default; only ever toggled by an explicit user action. Refused on a Nix install,
+/// where the NixOS module's `programs.keeper.autostart` starts keeper through its
+/// wrapper instead. Errors funnel through [`to_ipc_error`].
 #[cfg(desktop)]
 #[tauri::command]
 pub fn launch_at_login_set(app: tauri::AppHandle, enabled: bool) -> Result<(), IpcError> {
     use tauri_plugin_autostart::ManagerExt;
+    if let Some(refusal) = crate::desktop_facts::launch_at_login_refusal() {
+        return Err(to_ipc_error(CoreError::Unsupported(refusal.to_owned())));
+    }
     let manager = app.autolaunch();
     let result = if enabled {
         manager.enable()
@@ -12700,15 +12749,35 @@ pub async fn release_check(
     Ok(keeper_core::release_check::check(http, &installed, device).await)
 }
 
-/// Desktop stub for [`release_check`]: a desktop has the signed in-app
-/// updater, which checks and installs; the release check is the phone tier's.
-/// The `inAppUpdater` capability is `true` there, so nothing calls it.
+/// [`release_check`] on a desktop. Where the signed in-app updater runs it
+/// checks and installs, so this refuses; a build without it (every Linux copy:
+/// the Nix store is read-only and the tarball release carries no updater
+/// artifacts) reads the latest release and says how that copy takes it.
+/// Downloads and installs nothing.
 #[cfg(desktop)]
 #[tauri::command]
-pub fn release_check() -> Result<keeper_core::release_check::ReleaseCheckVm, IpcError> {
-    Err(to_ipc_error(CoreError::Unsupported(
-        "a desktop checks for updates with its in-app updater".to_owned(),
-    )))
+pub async fn release_check(
+    app: tauri::AppHandle,
+) -> Result<keeper_core::release_check::ReleaseCheckVm, IpcError> {
+    let Some(how) = crate::desktop_facts::update_how() else {
+        return Err(to_ipc_error(CoreError::Unsupported(
+            "a desktop checks for updates with its in-app updater".to_owned(),
+        )));
+    };
+    let installed = app.package_info().version.to_string();
+    let http = match crate::account_ipc::http() {
+        Ok(http) => http,
+        Err(error) => {
+            tracing::warn!(%error, "release check: keeper's HTTP client is unavailable");
+            return Ok(keeper_core::release_check::ReleaseCheckVm {
+                outcome: keeper_core::release_check::ReleaseCheckOutcome::Failed,
+                installed,
+                latest: None,
+                sentence: "keeper could not check GitHub for a newer version (its network client did not start). Try again later.".to_owned(),
+            });
+        }
+    };
+    Ok(keeper_core::release_check::check_with(http, &installed, how).await)
 }
 
 /// The tail of the app log, for the in-app diagnostics surface.
@@ -13482,7 +13551,8 @@ pub async fn egress_list(
         &provider_base_urls,
         &agents_servers,
         &crate::hq_ipc::stores(),
-        if cfg!(desktop) {
+        // A build without the in-app updater reads the release tag only.
+        if cfg!(desktop) && crate::desktop_facts::update_how().is_none() {
             EGRESS_UPDATE_ENDPOINT
         } else {
             EGRESS_RELEASE_CHECK_ENDPOINT
@@ -13825,11 +13895,17 @@ mod tests {
             recording_hotkey_conflict("control+alt+space", "Control+Alt+Space"),
             Some("Conflicts with the Summon keeper hotkey.".to_owned())
         );
-        // The curated system-shortcut list still applies (reused `known_conflict`).
+        // The curated system-shortcut list still applies (reused `known_conflict`):
+        // Spotlight's on a Mac, the compositor's Super on Linux.
+        let expected = if cfg!(target_os = "linux") {
+            "Super"
+        } else {
+            "Spotlight"
+        };
         assert!(
             recording_hotkey_conflict("Super+Space", "Control+Alt+Space")
-                .is_some_and(|warning| warning.contains("Spotlight")),
-            "curated Spotlight warning surfaces"
+                .is_some_and(|warning| warning.contains(expected)),
+            "curated system-shortcut warning surfaces"
         );
     }
 

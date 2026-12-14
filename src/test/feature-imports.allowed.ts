@@ -78,6 +78,10 @@ export const ALLOWED: readonly string[] = [
   "layout/sync-pane.tsx -> settings/sync-section",
   "layout/sync-pane.tsx -> sync/add-folder-form",
   "layout/sync-pane.tsx -> sync/browse-repos-sheet",
+  // The git Sync pane (still in layout/) mounts the drives at its top, as it
+  // mounts the sync feature's add form above; #731 moves the Sync view to
+  // `sync/drives-sync-panel`'s own pane and this line goes with sync-pane.tsx.
+  "layout/sync-pane.tsx -> sync/drives-sync-panel",
   "layout/tasks-pane.tsx -> sync/task-form",
   "notes/media-block-panel.tsx -> recordings/remove-recording-dialog",
   "notes/media-block-panel.tsx -> transcription/copy-clip",

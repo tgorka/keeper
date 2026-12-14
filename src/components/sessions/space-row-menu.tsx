@@ -74,6 +74,7 @@ import {
 } from "@/lib/ipc/client";
 import { useCapabilitiesStore } from "@/lib/stores/capabilities";
 import { panelsStore } from "@/lib/stores/panels";
+import { REVEAL_LABEL } from "@/lib/stores/platform";
 import { syncErrorMessage } from "@/lib/stores/sync";
 
 /**
@@ -89,7 +90,7 @@ import { syncErrorMessage } from "@/lib/stores/sync";
 export const SPACE_ROW_OPEN_HERE_LABEL = "Open in this panel";
 export const SPACE_ROW_OPEN_BESIDE_LABEL = "Open in a new panel";
 export const SPACE_ROW_OPEN_LABEL = "Open in the default app";
-export const SPACE_ROW_REVEAL_LABEL = "Reveal in Finder";
+export const SPACE_ROW_REVEAL_LABEL = REVEAL_LABEL;
 export const SPACE_ROW_COPY_PATH_LABEL = "Copy path";
 export const SPACE_ROW_RENAME_LABEL = "Rename";
 export const SPACE_ROW_DELETE_LABEL = "Delete";

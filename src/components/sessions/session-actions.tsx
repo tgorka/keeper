@@ -40,6 +40,7 @@ import {
   sessionsUnarchive,
 } from "@/lib/ipc/client";
 import { useCapabilitiesStore } from "@/lib/stores/capabilities";
+import { REVEAL_LABEL } from "@/lib/stores/platform";
 import { sessionsListStore } from "@/lib/stores/sessions-list";
 import { syncErrorMessage } from "@/lib/stores/sync";
 
@@ -51,7 +52,7 @@ export const SESSION_NEW_LIKE_THIS_LABEL = "New like this";
 export const SESSION_ARCHIVE_LABEL = "Archive…";
 export const SESSION_UNARCHIVE_LABEL = "Unarchive";
 export const SESSION_DELETE_LABEL = "Delete…";
-export const SESSION_REVEAL_LABEL = "Reveal in Finder";
+export const SESSION_REVEAL_LABEL = REVEAL_LABEL;
 
 /** The delete dialog's words: what goes, where it goes, and that it returns. */
 export const SESSION_DELETE_TITLE = "Delete this session?";

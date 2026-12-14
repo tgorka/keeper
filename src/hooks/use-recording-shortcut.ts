@@ -12,14 +12,15 @@
  * `capabilitiesStore` mirror — never from the browser environment or build flags.
  */
 import { useEffect } from "react";
+import { readChord } from "@/lib/chord";
 import { capabilitiesStore } from "@/lib/stores/capabilities";
 import { primaryViewStore } from "@/lib/stores/primary-view";
 
 export function useRecordingShortcut(): void {
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      const mod = event.metaKey || event.ctrlKey;
-      if (!mod || event.key !== "5") {
+      const { mod, option } = readChord(event);
+      if (!mod || option || event.key !== "5") {
         return;
       }
       // No dead ⌘5 where recording is unavailable — read the capability mirror.

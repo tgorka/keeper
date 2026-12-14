@@ -89,6 +89,11 @@ impl World {
     }
 }
 
+/// The open probe's walks on Linux, each with the path it asked about.
+#[cfg(target_os = "linux")]
+pub(crate) type Walks =
+    Arc<std::sync::Mutex<Vec<(PathBuf, keeper_folder::platform::OpenFileReport)>>>;
+
 pub(crate) struct Device {
     pub(crate) replica: Arc<FilesReplica>,
     pub(crate) files: Files,
@@ -96,6 +101,11 @@ pub(crate) struct Device {
     _state: TempDir,
     _folder: TempDir,
     pub(crate) now: Arc<AtomicI64>,
+    /// Every walk this device's open probe made, with the path it asked about:
+    /// what a test reads to tell a host that could not answer (AD-125) from a
+    /// defect.
+    #[cfg(target_os = "linux")]
+    pub(crate) walks: Walks,
 }
 
 impl Device {
@@ -175,12 +185,25 @@ pub(crate) fn device_using(world: &World, client: &str, pins: Option<DeviceUse>)
     let now = Arc::new(AtomicI64::new(T0));
     let clock = Arc::clone(&now);
     // The open probe the shell gives `keeper-files` on this platform
-    // (`files_readonly_ipc::open`): libproc on macOS, the default elsewhere.
+    // (`files_readonly_ipc::open`): libproc on macOS, the default elsewhere —
+    // on Linux the same `/proc` walk, its report kept for the test to read.
+    #[cfg(target_os = "linux")]
+    let walks = Walks::default();
     let probes = Probes {
         clock: Arc::new(move || clock.load(Ordering::SeqCst)),
         space: Arc::new(|_| Ok(u64::MAX)),
         #[cfg(target_os = "macos")]
         open: Arc::new(crate::macos_open_probe::probe_open_file_state),
+        #[cfg(target_os = "linux")]
+        open: {
+            let walks = Arc::clone(&walks);
+            Arc::new(move |path: &Path| {
+                let report = keeper_folder::platform::probe_open_file_report(path);
+                let state = report.state;
+                walks.lock().expect("walks").push((path.to_owned(), report));
+                state
+            })
+        },
         ..Probes::default()
     };
     let files = Files::new(
@@ -212,6 +235,8 @@ pub(crate) fn device_using(world: &World, client: &str, pins: Option<DeviceUse>)
         _state: state,
         _folder: folder,
         now,
+        #[cfg(target_os = "linux")]
+        walks,
     };
     dev.follow();
     dev

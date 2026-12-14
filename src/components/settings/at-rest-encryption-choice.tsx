@@ -12,6 +12,7 @@ import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
 import { logFailure } from "@/lib/failure";
 import { setEncryptionPosture } from "@/lib/ipc/client";
+import { DESKTOP_FACTS } from "@/lib/stores/platform";
 
 /**
  * First-run choice title (Story 2.6, UX-DR17). Voice rules (UX-DR10): sentence
@@ -20,13 +21,22 @@ import { setEncryptionPosture } from "@/lib/ipc/client";
 export const CHOICE_TITLE = "Encrypt your Matrix stores at rest";
 
 /**
- * Explains what the passphrase covers and that it is generated and kept only in
- * the Keychain. Names the consequence plainly; no softening.
+ * Explains what the passphrase covers and where it is kept — this desktop's secret
+ * store, as Rust words it (`DesktopVm.encryptionExplanation`); the Mac's Keychain
+ * text where Rust has not answered. Names the consequence plainly; no softening.
  */
 export const CHOICE_EXPLANATION =
+  DESKTOP_FACTS?.encryptionExplanation ??
   "Your Matrix session and crypto state can be encrypted at rest with a passphrase. Turning " +
-  "this on generates a passphrase kept only in your Keychain; it applies to every Account you " +
-  "add.";
+    "this on generates a passphrase kept only in your Keychain; it applies to every Account you " +
+    "add.";
+
+/**
+ * Why the passphrase cannot be chosen on this desktop (Linux without a keyring that
+ * survives a reboot), as Rust words it; `null` where it can. Rust also refuses the
+ * posture itself (`set_encryption_posture`).
+ */
+export const CHOICE_REFUSAL: string | null = DESKTOP_FACTS?.passphraseRefusal ?? null;
 
 /** The default-off switch label. Glossary noun Matrix stays capitalized. */
 export const CHOICE_SWITCH_LABEL = "Encrypt Matrix stores with a passphrase";
@@ -40,17 +50,21 @@ export const CHOICE_SAVE_ERROR = "Could not save your choice. Try again.";
 /**
  * The shared, honest storage-posture sentences reused by the first-run choice and
  * the Settings dialog (AD-22, UX-DR17). States plainly that `keeper.db` and
- * `archive.db` are not passphrase-encrypted in this version and rely on FileVault.
+ * `archive.db` are not passphrase-encrypted in this version and what protects them
+ * on this desktop (Rust's `DesktopVm.storageHonesty`; the Mac's FileVault text where
+ * Rust has not answered).
  */
 export const STORAGE_HONESTY_SENTENCE =
+  DESKTOP_FACTS?.storageHonesty ??
   "keeper.db and archive.db are not passphrase-encrypted in this version and rely on your Mac's " +
-  "FileVault.";
+    "FileVault.";
 
 /** SDK-store status copy when the account stores are passphrase-encrypted. */
 export const SDK_STORE_ENCRYPTED_STATUS = "Matrix stores are passphrase-encrypted.";
 
-/** SDK-store status copy when the account stores rely on FileVault only. */
-export const SDK_STORE_UNENCRYPTED_STATUS = "Matrix stores are not encrypted — FileVault only.";
+/** SDK-store status copy when the account stores have no passphrase, per desktop. */
+export const SDK_STORE_UNENCRYPTED_STATUS =
+  DESKTOP_FACTS?.storesUnencrypted ?? "Matrix stores are not encrypted — FileVault only.";
 
 /**
  * SDK-store status copy shown while the posture is still loading, so the Settings
@@ -70,8 +84,9 @@ interface AtRestEncryptionChoiceProps {
  * default-off Switch offers passphrase encryption for the per-account Matrix SDK
  * stores; Continue persists the chosen posture (`setEncryptionPosture`) and then
  * calls `onResolved`. Read-only afterwards — the posture is not re-prompted, and
- * the passphrase is generated in Rust and stored only in the Keychain (nothing
- * secret crosses IPC).
+ * the passphrase is generated in Rust and stored only in this desktop's secret store
+ * (nothing secret crosses IPC). Where that store forgets secrets at logout, the
+ * switch stays off and disabled under Rust's sentence (`CHOICE_REFUSAL`).
  */
 export function AtRestEncryptionChoice({ onResolved }: AtRestEncryptionChoiceProps) {
   const [switchOn, setSwitchOn] = useState(false);
@@ -114,9 +129,12 @@ export function AtRestEncryptionChoice({ onResolved }: AtRestEncryptionChoicePro
               id="at-rest-encryption"
               checked={switchOn}
               onCheckedChange={setSwitchOn}
-              disabled={submitting}
+              disabled={submitting || CHOICE_REFUSAL !== null}
             />
           </div>
+          {CHOICE_REFUSAL !== null && (
+            <p className="text-sm text-muted-foreground">{CHOICE_REFUSAL}</p>
+          )}
           <p className="text-sm text-muted-foreground">{STORAGE_HONESTY_SENTENCE}</p>
           {saveFailed && (
             <p role="alert" className="text-destructive text-sm">

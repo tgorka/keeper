@@ -44,6 +44,7 @@ import {
 import { type ReactNode, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { CaptureNoteItem } from "@/components/capture/capture-note-item";
 import { ExportNoteItem } from "@/components/export/export-note-item";
+import { NoteGraphPanel, useNoteGraph } from "@/components/graph/note-graph-panel";
 import { PaneHeader, type PaneHeaderTitleBar } from "@/components/layout/pane-header";
 import { type PriorityAction, PriorityActions } from "@/components/layout/priority-actions";
 import { Button } from "@/components/ui/button";
@@ -496,6 +497,8 @@ export function NoteEditor({
   const subscriptionId = useNoteDocument(vaultId, noteId, (document) => document.subscriptionId);
   const savedAtMs = useNoteDocument(vaultId, noteId, (document) => document.savedAtMs);
   const conflictCopy = useNoteDocument(vaultId, noteId, (document) => document.conflictCopy);
+  // A note on a drive has a node and so a Graph tab; a git vault's note none.
+  const noteGraph = useNoteGraph(vaultId, noteId);
   const error = useNoteDocument(vaultId, noteId, (document) => document.error);
   // Story 45.18: the vault this note is in, for the one question the header
   // asks that the note itself cannot answer — where its file sits inside the
@@ -712,6 +715,7 @@ export function NoteEditor({
         media,
         widgetSlash,
         mediaHints,
+        tokens,
       ] = await Promise.all([
         import("@codemirror/state"),
         import("@codemirror/view"),
@@ -739,6 +743,9 @@ export function NoteEditor({
         import("./editor/widget-slash"),
         // Keys, values and refusals while a media block's source is open.
         import("./editor/media-hints"),
+        // CodeMirror's own chrome (menus, hints, matches) in keeper's tokens,
+        // so it follows the light/dark theme with the rest of the window.
+        import("@/lib/codemirror-tokens"),
       ]);
       if (disposed) {
         return;
@@ -795,6 +802,7 @@ export function NoteEditor({
             // windows its transcript against it, and neither works against a
             // scroller that never scrolls with the note's own box around it.
             view.EditorView.theme({ "&": { height: "100%" } }),
+            tokens.tokenTheme,
             // CodeMirror gives its content `role="textbox"` and no accessible
             // name, so the editable region announced itself as an unlabelled
             // text box on every surface that mounts this editor.
@@ -1732,6 +1740,7 @@ export function NoteEditor({
                 <TabsTrigger value="properties">{PROPERTIES_LABEL}</TabsTrigger>
                 <TabsTrigger value="linked-from">Linked from</TabsTrigger>
                 <TabsTrigger value="linked-to">Linked to</TabsTrigger>
+                {noteGraph ? <TabsTrigger value="graph">Graph</TabsTrigger> : null}
               </TabsList>
               <TabsContent value="properties">
                 <PropertiesPanel
@@ -1759,6 +1768,11 @@ export function NoteEditor({
                   onOpen={(linked) => onOpenNote?.(linked)}
                 />
               </TabsContent>
+              {noteGraph && noteId !== null ? (
+                <TabsContent value="graph">
+                  <NoteGraphPanel vaultId={vaultId} noteId={noteId} />
+                </TabsContent>
+              ) : null}
             </Tabs>
           ) : (
             <PanelUnavailable panel={PROPERTIES_LABEL} mode={mode} onBack={leaveMode} />

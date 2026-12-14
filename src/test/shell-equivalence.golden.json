@@ -312,6 +312,10 @@
             "text": ""
           },
           {
+            "label": "Graph",
+            "text": ""
+          },
+          {
             "label": "Settings",
             "text": ""
           }
@@ -361,6 +365,10 @@
           {
             "label": "Files",
             "text": "Files"
+          },
+          {
+            "label": "Graph",
+            "text": "Graph"
           },
           {
             "label": "Settings",
@@ -424,6 +432,10 @@
             "text": ""
           },
           {
+            "label": "Graph",
+            "text": ""
+          },
+          {
             "label": "Settings",
             "text": ""
           }
@@ -481,6 +493,10 @@
           {
             "label": "Files",
             "text": "Files"
+          },
+          {
+            "label": "Graph",
+            "text": "Graph"
           },
           {
             "label": "Settings",
@@ -748,6 +764,10 @@
             "text": ""
           },
           {
+            "label": "Graph",
+            "text": ""
+          },
+          {
             "label": "Settings",
             "text": ""
           }
@@ -801,6 +821,10 @@
           {
             "label": "Notes",
             "text": "Notes"
+          },
+          {
+            "label": "Graph",
+            "text": "Graph"
           },
           {
             "label": "Settings",
@@ -868,6 +892,10 @@
             "text": ""
           },
           {
+            "label": "Graph",
+            "text": ""
+          },
+          {
             "label": "Settings",
             "text": ""
           }
@@ -929,6 +957,10 @@
           {
             "label": "Notes",
             "text": "Notes"
+          },
+          {
+            "label": "Graph",
+            "text": "Graph"
           },
           {
             "label": "Settings",
@@ -1208,6 +1240,10 @@
             "text": ""
           },
           {
+            "label": "Graph",
+            "text": ""
+          },
+          {
             "label": "Sessions",
             "text": ""
           },
@@ -1265,6 +1301,10 @@
           {
             "label": "Files",
             "text": "Files"
+          },
+          {
+            "label": "Graph",
+            "text": "Graph"
           },
           {
             "label": "Sessions",
@@ -1336,6 +1376,10 @@
             "text": ""
           },
           {
+            "label": "Graph",
+            "text": ""
+          },
+          {
             "label": "Sessions",
             "text": ""
           },
@@ -1401,6 +1445,10 @@
           {
             "label": "Files",
             "text": "Files"
+          },
+          {
+            "label": "Graph",
+            "text": "Graph"
           },
           {
             "label": "Sessions",
@@ -1708,6 +1756,10 @@
             "text": ""
           },
           {
+            "label": "Graph",
+            "text": ""
+          },
+          {
             "label": "Sessions",
             "text": ""
           },
@@ -1769,6 +1821,10 @@
           {
             "label": "Notes",
             "text": "Notes"
+          },
+          {
+            "label": "Graph",
+            "text": "Graph"
           },
           {
             "label": "Sessions",
@@ -1844,6 +1900,10 @@
             "text": ""
           },
           {
+            "label": "Graph",
+            "text": ""
+          },
+          {
             "label": "Sessions",
             "text": ""
           },
@@ -1913,6 +1973,10 @@
           {
             "label": "Notes",
             "text": "Notes"
+          },
+          {
+            "label": "Graph",
+            "text": "Graph"
           },
           {
             "label": "Sessions",

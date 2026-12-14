@@ -145,3 +145,75 @@ describe("KeyBackupDialog — restore", () => {
     expect(screen.queryByText(/didn't match this account/i)).not.toBeInTheDocument();
   });
 });
+
+describe("KeyBackupDialog — Linux", () => {
+  const REFUSAL = "No keyring that survives a reboot answered; copy the key somewhere safe.";
+
+  /** Load the dialog under Linux facts, as the shell writes them before the
+   * bundle runs: the wording is read once at module load. */
+  async function linuxDialog(recoveryKeyRefusal: string | null) {
+    window.__KEEPER_PLATFORM__ = {
+      urlForm: "scheme",
+      tablet: false,
+      disclosure: null,
+      desktop: {
+        chord: "linux",
+        revealLabel: "Show in file manager",
+        closeAndQuit: "",
+        updates: null,
+        shortcutNotRegistered: null,
+        launchAtLogin: null,
+        encryptionExplanation: "",
+        storageHonesty: "",
+        storesUnencrypted: "",
+        passphraseRefusal: recoveryKeyRefusal,
+        storePassphraseNote: "",
+        launchAtLoginNote: "",
+        recoveryKeySave: "Save to keyring",
+        recoveryKeySaved: "Saved to keyring",
+        recoveryKeyNotSaved: "Couldn't save to your keyring.",
+        recoveryKeyRefusal,
+      },
+    };
+    // Dynamic on purpose: the wording is read from Rust's facts once, at module
+    // load (as in the app), so the modules must load again after the facts are
+    // written; a static import would hold the Mac's text.
+    vi.resetModules();
+    const dialog = await import("@/components/settings/key-backup-dialog");
+    const store = await import("@/lib/stores/key-backup");
+    store.keyBackupStore.getState().openEnable("acc-1");
+    render(<dialog.KeyBackupDialog />);
+    await screen.findByLabelText("Recovery key");
+    return store.keyBackupStore;
+  }
+
+  afterEach(() => {
+    window.__KEEPER_PLATFORM__ = undefined;
+    vi.resetModules();
+  });
+
+  it("names the desktop's keyring, not the Mac's Keychain", async () => {
+    backupSaveRecoveryKey.mockRejectedValueOnce(ipcError("backupFailed"));
+    await linuxDialog(null);
+
+    fireEvent.click(screen.getByRole("button", { name: "Save to keyring" }));
+    expect(await screen.findByText("Couldn't save to your keyring.")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Save to keyring" }));
+    expect(await screen.findByRole("button", { name: "Saved to keyring" })).toBeInTheDocument();
+    expect(document.body.textContent).not.toMatch(/Keychain/);
+  });
+
+  it("offers no save where secrets end with the session, and says why", async () => {
+    const store = await linuxDialog(REFUSAL);
+
+    expect(screen.getByText(REFUSAL)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Save to/ })).not.toBeInTheDocument();
+    expect(backupSaveRecoveryKey).not.toHaveBeenCalled();
+    // Copying it and acknowledging still finishes the dialog.
+    fireEvent.click(screen.getByRole("checkbox"));
+    const done = screen.getByRole("button", { name: "Done" });
+    await waitFor(() => expect(done).toBeEnabled());
+    fireEvent.click(done);
+    expect(store.getState().modalOpen).toBe(false);
+  });
+});

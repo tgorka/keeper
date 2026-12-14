@@ -80,6 +80,7 @@ import type {
   AgentToolStepVm,
   AgentTurnFoldVm,
   AgentViewPrefsVm,
+  ApprovalDraftVm,
   AutoUpdateRestartVm,
   AutoUpdateVm,
   BotModelVm,
@@ -99,6 +100,7 @@ import type {
   DocumentVm,
   DomainsVm,
   DriveFolderVm,
+  DrivesSyncVm,
   FailureOperation,
   FailureStateVm,
   FileSizeVm,
@@ -128,6 +130,7 @@ import type {
   NetworksSnapshot,
   NoteAttachTargetVm,
   NoteBodyBatch,
+  NoteCreateVm,
   NoteIntentVm,
   OldAgentRoomsVm,
   OrgAccountVm,
@@ -156,6 +159,7 @@ import type {
   SpacesSnapshot,
   SyncActivityVm,
   SyncFootprintVm,
+  SyncNowVm,
   SyncProblemsVm,
   SyncProfileReq,
   SyncProfileVm,
@@ -183,6 +187,10 @@ import type {
   WireSettingsVm,
 } from "@/lib/ipc/client";
 import { PUSH_OPEN_EVENT, UNIFIEDPUSH_STATUS_EVENT, VOICE_WAKE_EVENT } from "@/lib/ipc/client";
+import type { DeletePlanVm } from "@/lib/ipc/gen/DeletePlanVm";
+import type { UploadPlanVm } from "@/lib/ipc/gen/UploadPlanVm";
+import type { UploadProgressVm } from "@/lib/ipc/gen/UploadProgressVm";
+import type { UploadRunVm } from "@/lib/ipc/gen/UploadRunVm";
 import { DEFAULT_CAPABILITIES } from "@/lib/stores/capabilities";
 import { platformStore } from "@/lib/stores/platform";
 // The registry this build's composition answers (story 124.1): the one
@@ -205,6 +213,14 @@ import {
   markFreshTranscribed,
   mediaBlockMockHandlers,
 } from "./media-block-fixture";
+import {
+  MOCK_ACTIONS,
+  MOCK_LINUX,
+  MOCK_LINUX_FACTS,
+  MOCK_LINUX_UPDATE_HOW,
+  MOCK_NIX,
+} from "./mock-desktop";
+import { graphMockHandlers } from "./mock-graph";
 import { transcriptionMockHandlers } from "./transcription-fixture";
 import UNIFIEDPUSH_FIXTURE from "./unifiedpush-fixture.json";
 
@@ -1431,7 +1447,9 @@ const MOCK_PLATFORM_FACTS: PlatformVm =
             docsLabel: "What's different on iPhone",
           },
         }
-      : { urlForm: "scheme", tablet: false, disclosure: null };
+      : MOCK_LINUX
+        ? MOCK_LINUX_FACTS
+        : { urlForm: "scheme", tablet: false, disclosure: null };
 
 /** What `shell_registry` answers here: the committed snapshot (story 124.1). */
 export const MOCK_SHELL_REGISTRY = SHELL_REGISTRY_SNAPSHOT as ShellRegistryVm;
@@ -1440,6 +1458,31 @@ const ANSWERS: Record<string, unknown> = {
   app_ping: "ok",
   build_commit: "0000000mock",
   shell_registry: MOCK_SHELL_REGISTRY,
+  // A few registry actions for the palette and the ⌘? sheet, their chords
+  // spelled as Rust spells them for this build (`chord_label`: the Mac's
+  // glyphs, or Linux's Alt/Ctrl+Alt). A viewing aid; the Rust tests own it.
+  palette_query: {
+    contacts: [],
+    chats: [],
+    actions: MOCK_ACTIONS.map((action) => ({
+      ...action,
+      category: "Navigation",
+      keywords: [],
+      requiresOpenChat: false,
+      requiresRecording: false,
+      toggleGroup: null,
+    })),
+  },
+  cheat_sheet_sections: [
+    {
+      category: "Navigation",
+      items: MOCK_ACTIONS.map((action) => ({
+        ...action,
+        toggleGroup: null,
+        requiresOpenChat: false,
+      })),
+    },
+  ],
   // The full `CapabilitiesVm`, `satisfies`-checked for this file's own stated
   // reason: it was `{ notes, recording, sync, chat }` — one key that does not
   // exist on the type, and eight that do missing — which typechecked only
@@ -1472,20 +1515,28 @@ const ANSWERS: Record<string, unknown> = {
     : ({
         trayIcon: true,
         globalHotkey: true,
-        launchAtLogin: true,
-        inAppUpdater: true,
-        nativeMenuBar: true,
+        // Linux (Lane L): no menu bar and no updater (the Linux release has no
+        // updater artifacts); a Nix install leaves launch at login to NixOS.
+        launchAtLogin: !MOCK_NIX,
+        inAppUpdater: !MOCK_LINUX,
+        nativeMenuBar: !MOCK_LINUX,
         bridgeSidecar: true,
         revealInFileManager: true,
         // Story 66.3: the phone's reveal, and false on every desktop.
         shareOut: false,
-        recording: true,
-        transcription: true,
+        recording: !MOCK_LINUX,
+        transcription: !MOCK_LINUX,
         sync: true,
         notes: true,
         sessions: true,
-        overlayTitleBar: true,
+        overlayTitleBar: !MOCK_LINUX,
       } satisfies CapabilitiesVm),
+  /**
+   * No agent drafts wait for approval. Without it the Approvals view's
+   * `list_pending_drafts` fell through to `undefined` and the pane crashed on
+   * "drafts is not iterable" — a harness gap, not an app bug.
+   */
+  list_pending_drafts: [] satisfies ApprovalDraftVm[],
   // ---------------------------------------------------------------------------
   // The two answers that decide WHICH screen boots (`src/App.tsx`
   // `renderContent`). Without them every `bun run dev` stopped at the first-run
@@ -9993,6 +10044,236 @@ const instanceHandlers: Record<string, (payload: Record<string, unknown>) => unk
 
 const domainsParam = new URLSearchParams(window.location.search).get("domains") ?? "listed";
 
+// The Sync pane's drives (`keeper_files::sync_view`). Four domains, one per
+// state the pane draws: connected with an upload in flight, offline with
+// three changes in its outbox and a queued put, read-only with write-back
+// problems and a conflict copy, and one this device cannot read now.
+// `?drivesSync=empty`: no domain, the empty state. The sentences are copies
+// of the Rust constants, for viewing only.
+const drivesSyncParam = new URLSearchParams(window.location.search).get("drivesSync") ?? "states";
+const MOCK_DRIVES_SYNC = { uploadDone: 1_610_612_736 };
+function mockDriveCard(domain: string, drive: string, folder: string | null) {
+  return {
+    domain,
+    drive,
+    folder,
+    mode: null,
+    modeSentence: null,
+    materialized: 12,
+    materializedBytes: 3_565_158,
+    pinned: 2,
+    warning: null,
+    error: null,
+    writeBack: null,
+  };
+}
+function mockDrivesSync(): DrivesSyncVm {
+  if (drivesSyncParam === "empty") {
+    return {
+      server: "https://hq.example.org",
+      serverSentence: "Paired with hq.example.org.",
+      domains: [],
+      empty: "This device holds no drive yet.",
+    };
+  }
+  const uploadTotal = 6_442_450_944;
+  // Moves on each read and starts over, so the bar is seen moving.
+  const uploadDone = MOCK_DRIVES_SYNC.uploadDone % uploadTotal;
+  MOCK_DRIVES_SYNC.uploadDone += 268_435_456;
+  const percent = Math.floor((uploadDone * 100) / uploadTotal);
+  const emptyQueue = { count: 0, bytes: 0, sentence: null, items: [] };
+  return {
+    server: "https://hq.example.org",
+    serverSentence: "Paired with hq.example.org.",
+    empty: null,
+    domains: [
+      {
+        domain: "tgdrive",
+        displayName: "Tgdrive",
+        writable: true,
+        writesSentence: "Writable: what you change here goes to the server.",
+        link: "connected",
+        linkSentence: "Connected.",
+        outbox: 0,
+        queue: emptyQueue,
+        noDrive: null,
+        error: null,
+        drives: [
+          {
+            drive: "tgdrive",
+            folderLine: "/Users/ana/Drives/tgdrive",
+            hasFolder: true,
+            holdingsSentence: "12 files on this device (3.4 MB) · 2 pinned",
+            releaseSentence: "Release: automatic",
+            arriving: null,
+            upload: {
+              path: "Video/holiday-2026.mov",
+              done: uploadDone,
+              total: uploadTotal,
+              percent,
+              sentence: "Uploading.",
+            },
+            card: {
+              ...mockDriveCard("tgdrive", "tgdrive", "/Users/ana/Drives/tgdrive"),
+              writeBack: {
+                domain: "tgdrive",
+                drive: "tgdrive",
+                warning: null,
+                error: null,
+                problems: [],
+                settling: ["Notes/today.md"],
+                uploading: {
+                  path: "Video/holiday-2026.mov",
+                  done: uploadDone,
+                  total: uploadTotal,
+                  sentence: "Uploading.",
+                },
+                conflicts: [],
+              },
+            },
+          },
+        ],
+      },
+      {
+        domain: "neuradrive",
+        displayName: "Neuradrive",
+        writable: true,
+        writesSentence: "Writable: what you change here goes to the server.",
+        link: "offline",
+        linkSentence: "Can't reach the server; keeper keeps trying. 3 changes wait on this device.",
+        outbox: 3,
+        queue: {
+          count: 1,
+          bytes: 2_516_582,
+          sentence: "1 file waits to be sent (2.4 MB).",
+          items: [
+            {
+              requestId: "01JQUEUED0000000000000000",
+              drive: "research",
+              name: "scan-0142.pdf",
+              size: "2.4 MB",
+              refused: false,
+              sentence: "Waiting to be sent.",
+            },
+          ],
+        },
+        noDrive: null,
+        error: null,
+        drives: [
+          {
+            drive: "research",
+            folderLine: "No folder on this device.",
+            hasFolder: false,
+            holdingsSentence: "0 files on this device (0 B) · 0 pinned",
+            releaseSentence: "Release: only when you ask",
+            arriving: "Still arriving from the server.",
+            upload: null,
+            card: {
+              ...mockDriveCard("neuradrive", "research", null),
+              materialized: 0,
+              materializedBytes: 0,
+              pinned: 0,
+              mode: { mode: "manual" },
+            },
+          },
+        ],
+      },
+      {
+        domain: "household",
+        displayName: "Household",
+        writable: false,
+        writesSentence: "Read-only copy of its git repository: change it in the git-synced folder.",
+        link: "connected",
+        linkSentence: "Connected.",
+        outbox: 0,
+        queue: emptyQueue,
+        noDrive: null,
+        error: null,
+        drives: [
+          {
+            drive: "papers",
+            folderLine: "/Users/ana/Drives/papers",
+            hasFolder: true,
+            holdingsSentence: "12 files on this device (3.4 MB) · 2 pinned",
+            releaseSentence: "Release: daily at 03:30",
+            arriving: null,
+            upload: null,
+            card: {
+              ...mockDriveCard("household", "papers", "/Users/ana/Drives/papers"),
+              mode: { mode: "scheduled", slot: "03:30" },
+              writeBack: {
+                domain: "household",
+                drive: "papers",
+                warning: null,
+                error: null,
+                problems: [
+                  {
+                    path: "bad\uFFFD.txt",
+                    escaped: "bad\\xff.txt",
+                    problem: "unspellable",
+                    sentence:
+                      "This name is not text, so the drive cannot name it. The file stays here; rename it to send it.",
+                  },
+                  {
+                    path: "Taxes/Notes.txt",
+                    escaped: null,
+                    problem: "caseCollision",
+                    sentence:
+                      "Another name here differs from this one only in capitals, and a Mac keeps only one of them. The file stays here; you must rename one of them.",
+                  },
+                  ...Array.from({ length: 6 }, (_, i) => ({
+                    path: `Scans/page-${i + 1}.tiff`,
+                    escaped: null,
+                    problem: "failed" as const,
+                    sentence: "This file could not be sent. keeper tries again.",
+                  })),
+                ],
+                settling: [],
+                uploading: null,
+                conflicts: ["Taxes/plan.sync-conflict-20261201-091500-mac2.md"],
+              },
+            },
+          },
+        ],
+      },
+      {
+        domain: "archive",
+        displayName: "Archive",
+        writable: false,
+        writesSentence: "This domain has no files.",
+        link: "stopped",
+        linkSentence: "This device does not hold a copy of this domain yet.",
+        outbox: 0,
+        queue: emptyQueue,
+        noDrive: null,
+        error: "This device holds no copy of archive.",
+        drives: [],
+      },
+    ],
+  };
+}
+function mockSyncNow(domain: string): SyncNowVm {
+  if (domain === "neuradrive") {
+    return {
+      domain,
+      sent: 0,
+      waiting: 1,
+      refused: 0,
+      dropped: 0,
+      sentence:
+        "1 file still waits for the network. The drive folders are being checked for changes. Pinned files are brought up to date once the server has every change.",
+    };
+  }
+  return {
+    domain,
+    sent: 0,
+    waiting: 0,
+    refused: 0,
+    dropped: 0,
+    sentence:
+      "Nothing was waiting to be sent. The drive folders are being checked for changes. Pinned files are up to date.",
+  };
+}
 const readOnlyParam = new URLSearchParams(window.location.search).get("readonly") ?? "current";
 const MOCK_READ_ONLY_LABEL = "tgdrive · read-only copy";
 // `?readonly=writable`: a drive this device writes back (119.2), whose
@@ -10006,6 +10287,7 @@ const MOCK_READ_ONLY_WRITE =
           "This drive is a read-only copy of its git repository. Change it in the git-synced folder; the copy follows on its next update.",
       };
 type MockReadOnlyEntry = Omit<ReadOnlyListingVm["entries"][number], "local" | "node" | "tags">;
+const MOCK_Q4_ENTRY = "01JGENTRY0000000000000000Q4";
 const MOCK_READ_ONLY_TREE: Record<string, MockReadOnlyEntry[]> = {
   "": [
     {
@@ -10035,6 +10317,15 @@ const MOCK_READ_ONLY_TREE: Record<string, MockReadOnlyEntry[]> = {
       mediaType: "video/mp4",
       mtimeMs: 1_764_000_000_000,
     },
+    {
+      id: "ro-reports",
+      name: "reports",
+      path: "reports",
+      kind: "folder",
+      size: null,
+      mediaType: null,
+      mtimeMs: null,
+    },
   ],
   Photos: [
     {
@@ -10044,6 +10335,19 @@ const MOCK_READ_ONLY_TREE: Record<string, MockReadOnlyEntry[]> = {
       kind: "image",
       size: 2_100_000,
       mediaType: "image/jpeg",
+      mtimeMs: 1_764_000_000_000,
+    },
+  ],
+  // The graph mock (`mock-graph.ts`) binds its "Q4 report.md" node to this entry, so the node
+  // panel's "Open in Files" lands here.
+  reports: [
+    {
+      id: MOCK_Q4_ENTRY,
+      name: "Q4 report.md",
+      path: "reports/Q4 report.md",
+      kind: "file",
+      size: 18_000,
+      mediaType: "text/markdown",
       mtimeMs: 1_764_000_000_000,
     },
   ],
@@ -10101,7 +10405,15 @@ function mockReadOnlyEntries(path: string): ReadOnlyListingVm["entries"] {
             lifecycle: "active",
             titleGenerated: true,
           }
-        : null,
+        : entry.id === MOCK_Q4_ENTRY
+          ? {
+              id: "n-q4",
+              kind: "Resource",
+              title: "Q4 report.md",
+              lifecycle: "active",
+              titleGenerated: false,
+            }
+          : null,
     tags: entry.id === "ro-plan" ? ["planning", "2026"] : [],
   }));
 }
@@ -10139,6 +10451,470 @@ function mockReadOnlyRoot(): ReadOnlyRootVm {
   };
 }
 
+// An open drive (`files_writes: open`): neuradrive's "Projects", writable, with a folder on this
+// device unless `?openfolder=none`. The tree, the queue and every sentence below are copies of
+// `keeper_files::organise`'s for viewing; Rust decides them in the app. What the picker hands
+// back (`plugin:dialog|open` with `multiple`) is one collision (`notes.md`), one refusal (a link)
+// and one file that waits for the network (`report.pdf`).
+const MOCK_OPEN = { domain: "neuradrive", drive: "Projects" } as const;
+const MOCK_OPEN_FOLDER = {
+  folder:
+    new URLSearchParams(window.location.search).get("openfolder") === "none"
+      ? (null as string | null)
+      : "/Users/tgorka/Projects",
+};
+const MOCK_OPEN_TREE: Record<string, MockReadOnlyEntry[]> = {
+  "": [
+    {
+      id: "op-designs",
+      name: "Designs",
+      path: "Designs",
+      kind: "folder",
+      size: null,
+      mediaType: null,
+      mtimeMs: null,
+    },
+    {
+      id: "op-notes",
+      name: "notes.md",
+      path: "notes.md",
+      kind: "file",
+      size: 2_400,
+      mediaType: "text/markdown",
+      mtimeMs: 1_764_000_000_000,
+    },
+    {
+      id: "op-budget",
+      name: "budget.xlsx",
+      path: "budget.xlsx",
+      kind: "file",
+      size: 48_000,
+      mediaType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+      mtimeMs: 1_764_000_000_000,
+    },
+  ],
+  Designs: [
+    {
+      id: "op-logo",
+      name: "logo.png",
+      path: "Designs/logo.png",
+      kind: "image",
+      size: 310_000,
+      mediaType: "image/png",
+      mtimeMs: 1_764_000_000_000,
+    },
+  ],
+};
+/** Uploads waiting for the network, by folder. */
+const MOCK_OPEN_QUEUED: Record<string, string[]> = {};
+const MOCK_OPEN_PICKS = [
+  "/Users/tgorka/Desktop/report.pdf",
+  "/Users/tgorka/Desktop/notes.md",
+  "/Users/tgorka/Desktop/alias to Photos",
+];
+const MOCK_OPEN_FOLDER_PICK = ["/Users/tgorka/Desktop/Trip"];
+const MOCK_OPEN_CANCELLED = new Set<string>();
+
+function mockOpenRoot(): ReadOnlyRootVm {
+  return {
+    domain: MOCK_OPEN.domain,
+    drive: MOCK_OPEN.drive,
+    label: MOCK_OPEN.drive,
+    rootId: "op-root",
+    write: { writable: true, reason: null },
+    freshness: { asOfMs: null, state: "current", sentence: null },
+  };
+}
+
+function mockJoin(folder: string, name: string): string {
+  return folder === "" ? name : `${folder}/${name}`;
+}
+
+function mockBase(path: string): string {
+  return path.slice(path.lastIndexOf("/") + 1);
+}
+
+function mockKind(name: string): MockReadOnlyEntry["kind"] {
+  if (/\.(png|jpe?g|gif|heic)$/i.test(name)) return "image";
+  if (/\.(mov|mp4)$/i.test(name)) return "video";
+  if (/\.(m4a|mp3|wav)$/i.test(name)) return "audio";
+  return "file";
+}
+
+function mockOpenListing(path: string): ReadOnlyListingVm {
+  const queued = MOCK_OPEN_QUEUED[path] ?? [];
+  return {
+    domain: MOCK_OPEN.domain,
+    drive: MOCK_OPEN.drive,
+    label: MOCK_OPEN.drive,
+    path,
+    entries: (MOCK_OPEN_TREE[path] ?? []).map((entry) => ({
+      ...entry,
+      local: mockLocal(entry),
+      node: null,
+      tags: [],
+    })),
+    write: { writable: true, reason: null },
+    folderLocal: mockLocal({
+      id: `op-folder-${path}`,
+      name: path,
+      path,
+      kind: "folder",
+      size: null,
+      mediaType: null,
+      mtimeMs: null,
+    }),
+    collection: null,
+    card: {
+      domain: MOCK_OPEN.domain,
+      drive: MOCK_OPEN.drive,
+      folder: MOCK_OPEN_FOLDER.folder,
+      mode: null,
+      modeSentence: null,
+      materialized: 0,
+      materializedBytes: 0,
+      pinned: 0,
+      warning: null,
+      error: null,
+      writeBack: null,
+    },
+    editId: MOCK_OPEN_FOLDER.folder === null ? null : "files-6e65757261647269766550726f6a65637473",
+    queued:
+      queued.length === 0
+        ? null
+        : queued.length === 1
+          ? `Waiting to be sent: “${queued[0]}”. It goes with the next sync.`
+          : `Waiting to be sent: ${queued.map((name) => `“${name}”`).join(", ")}. They go with the next sync.`,
+    pickUpload: true,
+  };
+}
+
+type MockUploadItem = {
+  target: string;
+  folder: string;
+  name: string;
+  size: number;
+  collides: boolean;
+  refusal: string | null;
+};
+
+function mockUploadItems(folder: string, sources: string[]): MockUploadItem[] {
+  const items: MockUploadItem[] = [];
+  for (const source of sources) {
+    const name = mockBase(source);
+    if (name.startsWith("alias")) {
+      items.push({
+        target: mockJoin(folder, name),
+        folder,
+        name,
+        size: 0,
+        collides: false,
+        refusal: "It is a link; pick the file it points to instead.",
+      });
+    } else if (name === "Trip") {
+      const trip = mockJoin(folder, "Trip");
+      items.push({
+        target: `${trip}/plan.md`,
+        folder: trip,
+        name: "plan.md",
+        size: 1_200,
+        collides: false,
+        refusal: null,
+      });
+      items.push({
+        target: `${trip}/day1.jpg`,
+        folder: trip,
+        name: "day1.jpg",
+        size: 2_400_000,
+        collides: false,
+        refusal: null,
+      });
+    } else {
+      const collides = (MOCK_OPEN_TREE[folder] ?? []).some(
+        (entry) => entry.name.toLowerCase() === name.toLowerCase(),
+      );
+      items.push({
+        target: mockJoin(folder, name),
+        folder,
+        name,
+        size: name.endsWith(".pdf") ? 3_400_000 : 2_400,
+        collides,
+        refusal: null,
+      });
+    }
+  }
+  return items;
+}
+
+function mockUploadPlan(folder: string, sources: string[]): UploadPlanVm {
+  const items = mockUploadItems(folder, sources);
+  const sent = items.filter((item) => item.refusal === null);
+  const collisions = sent.filter((item) => item.collides).length;
+  const bytes = sent.reduce((sum, item) => sum + item.size, 0);
+  const shown = folder === "" ? MOCK_OPEN.drive : mockBase(folder);
+  return {
+    domain: MOCK_OPEN.domain,
+    drive: MOCK_OPEN.drive,
+    folder,
+    items: items.map(({ target, size, collides, refusal }) => ({
+      target,
+      size,
+      collides,
+      refusal,
+    })),
+    files: sent.length,
+    bytes,
+    collisions,
+    refused: items.length - sent.length,
+    refusal: null,
+    summary: `${sent.length} ${sent.length === 1 ? "file" : "files"}, ${(bytes / 1_000_000).toFixed(1)} MB, into “${shown}”.`,
+    question:
+      collisions === 0
+        ? null
+        : collisions === 1
+          ? "A file of this name is already here. What should keeper do with it?"
+          : `${collisions} files of these names are already here. What should keeper do with them?`,
+    choices:
+      collisions === 0
+        ? []
+        : [
+            {
+              choice: "replace",
+              label: "Replace",
+              sentence:
+                "Your file becomes the new version; the earlier version stays in the drive's history.",
+            },
+            {
+              choice: "keep_both",
+              label: "Keep both",
+              sentence: "Your file is added beside it under a free name, such as “name (2)”.",
+            },
+            {
+              choice: "skip",
+              label: "Skip",
+              sentence: "Those files are not sent; the ones already here stay as they are.",
+            },
+          ],
+  };
+}
+
+async function mockUploadRun(payload: Record<string, unknown>): Promise<UploadRunVm> {
+  const folder = String(payload.folder ?? "");
+  const collide = String(payload.collide ?? "skip");
+  const runId = String(payload.runId ?? "");
+  const channel = payload.onProgress as MockChannel<UploadProgressVm> | undefined;
+  const items = mockUploadItems(folder, (payload.sources ?? []) as string[]);
+  const sending = items.filter((item) => item.refusal === null);
+  const total = sending.reduce((sum, item) => sum + item.size, 0);
+  const outcomes: UploadRunVm["outcomes"] = [];
+  let done = 0;
+  let index = 0;
+  let cancelled = false;
+  for (const item of items) {
+    if (item.refusal !== null) {
+      outcomes.push({ target: item.target, kind: "refused", sentence: item.refusal });
+      continue;
+    }
+    if (cancelled || MOCK_OPEN_CANCELLED.has(runId)) {
+      cancelled = true;
+      outcomes.push({
+        target: item.target,
+        kind: "skipped",
+        sentence: "Not sent: the upload was cancelled.",
+      });
+      continue;
+    }
+    if (item.collides && collide === "skip") {
+      outcomes.push({
+        target: item.target,
+        kind: "skipped",
+        sentence: "Skipped: a file of this name is already here.",
+      });
+      continue;
+    }
+    index += 1;
+    for (const fraction of [0, 0.5, 1]) {
+      channel?.onmessage?.({
+        index,
+        files: sending.length,
+        current: item.target,
+        fileDone: Math.round(item.size * fraction),
+        fileTotal: item.size,
+        done: done + Math.round(item.size * fraction),
+        total,
+        sentence: `Sending ${index} of ${sending.length}: ${item.target}`,
+      });
+      await new Promise((resolve) => setTimeout(resolve, 400));
+    }
+    done += item.size;
+    let name = item.name;
+    if (item.collides && collide === "keep_both") {
+      const dot = name.lastIndexOf(".");
+      name = dot > 0 ? `${name.slice(0, dot)} (2)${name.slice(dot)}` : `${name} (2)`;
+    }
+    if (item.name === "report.pdf") {
+      MOCK_OPEN_QUEUED[item.folder] = [...(MOCK_OPEN_QUEUED[item.folder] ?? []), name];
+      outcomes.push({
+        target: item.target,
+        kind: "waiting",
+        sentence: "Waiting for the network: it is sent with the next sync.",
+      });
+      continue;
+    }
+    MOCK_OPEN_TREE[item.folder] ??= [];
+    const list = MOCK_OPEN_TREE[item.folder] ?? [];
+    if (
+      item.folder !== folder &&
+      !(MOCK_OPEN_TREE[folder] ?? []).some((entry) => entry.path === item.folder)
+    ) {
+      MOCK_OPEN_TREE[folder] ??= [];
+      MOCK_OPEN_TREE[folder]?.push({
+        id: `op-${item.folder}`,
+        name: mockBase(item.folder),
+        path: item.folder,
+        kind: "folder",
+        size: null,
+        mediaType: null,
+        mtimeMs: null,
+      });
+    }
+    if (!(item.collides && collide === "replace")) {
+      list.push({
+        id: `op-${mockJoin(item.folder, name)}`,
+        name,
+        path: mockJoin(item.folder, name),
+        kind: mockKind(name),
+        size: item.size,
+        mediaType: null,
+        mtimeMs: Date.now(),
+      });
+    }
+    outcomes.push({
+      target: item.target,
+      kind: "sent",
+      sentence: name === item.name ? "Sent." : `Sent as “${name}”.`,
+    });
+  }
+  MOCK_OPEN_CANCELLED.delete(runId);
+  const count = (kind: string) => outcomes.filter((outcome) => outcome.kind === kind).length;
+  const parts = [
+    count("sent") > 0 ? `${count("sent")} ${count("sent") === 1 ? "file" : "files"} sent` : null,
+    count("waiting") > 0 ? `${count("waiting")} waiting for the network` : null,
+    count("unconfirmed") > 0 ? `${count("unconfirmed")} sent with no answer yet` : null,
+    count("refused") > 0 ? `${count("refused")} not sent` : null,
+    count("skipped") > 0 ? `${count("skipped")} skipped` : null,
+  ].filter((part): part is string => part !== null);
+  const line = parts.length === 0 ? "Nothing was uploaded." : `${parts.join(", ")}.`;
+  return {
+    outcomes,
+    sent: count("sent"),
+    waiting: count("waiting"),
+    unconfirmed: count("unconfirmed"),
+    refused: count("refused"),
+    skipped: count("skipped"),
+    cancelled,
+    summary: `${line.charAt(0).toUpperCase()}${line.slice(1)}${cancelled ? " The upload was cancelled." : ""}`,
+  };
+}
+
+const NO_FOLDER_MOCK = "Choose a folder for this drive to edit its files.";
+
+/** A refusal as the shell rejects one (`IpcError`), so the pane shows its sentence. */
+function filesRefusal(message: string): never {
+  throw { code: "internal", message, accountId: null, retriable: false };
+}
+
+function mockOpenEntry(path: string): { list: MockReadOnlyEntry[]; entry: MockReadOnlyEntry } {
+  const folder = path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : "";
+  const list = MOCK_OPEN_TREE[folder] ?? [];
+  const entry = list.find((each) => each.path === path);
+  if (entry === undefined) filesRefusal("It is no longer in this drive.");
+  return { list, entry };
+}
+
+/** `files_*` writes of the open drive (`keeper_files::organise`, viewing copies). */
+const openDriveHandlers: Record<string, (payload: Record<string, unknown>) => unknown> = {
+  files_upload_plan: (payload): UploadPlanVm =>
+    mockUploadPlan(String(payload.folder ?? ""), (payload.sources ?? []) as string[]),
+  files_upload_run: (payload) => mockUploadRun(payload),
+  files_upload_cancel: (payload): null => {
+    MOCK_OPEN_CANCELLED.add(String(payload.runId ?? ""));
+    return null;
+  },
+  files_rename: (payload): string => {
+    const path = String(payload.path ?? "");
+    const name = String(payload.name ?? "");
+    const { list, entry } = mockOpenEntry(path);
+    if (list.some((each) => each !== entry && each.name.toLowerCase() === name.toLowerCase())) {
+      filesRefusal(`“${name}” is already in this folder.`);
+    }
+    if (name.includes("/") || name === "" || name === "." || name === "..") {
+      filesRefusal(`“${name}” is not a name a drive allows.`);
+    }
+    const folder = path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : "";
+    entry.name = name;
+    entry.path = mockJoin(folder, name);
+    return entry.path;
+  },
+  files_delete_plan: (payload): DeletePlanVm => {
+    const { entry } = mockOpenEntry(String(payload.path ?? ""));
+    const inside = MOCK_OPEN_TREE[entry.path]?.length ?? 0;
+    const kept =
+      "The drive's history keeps the delete, so it can be reversed; this window has no undo for it.";
+    const where = `from the drive “${MOCK_OPEN.drive}” on every device that holds it`;
+    return entry.kind === "folder" && inside > 0
+      ? {
+          question: `Delete the folder “${entry.name}” and everything in it?`,
+          detail: `It and the ${inside === 1 ? "1 item" : `${inside} items`} in it are deleted ${where}. ${kept}`,
+          confirm: "Delete",
+          refusal: null,
+        }
+      : {
+          question:
+            entry.kind === "folder"
+              ? `Delete the folder “${entry.name}”?`
+              : `Delete “${entry.name}”?`,
+          detail: `It is deleted ${where}. ${kept}`,
+          confirm: "Delete",
+          refusal: null,
+        };
+  },
+  files_delete: (payload): null => {
+    const { list, entry } = mockOpenEntry(String(payload.path ?? ""));
+    list.splice(list.indexOf(entry), 1);
+    return null;
+  },
+  files_make_folder: (payload): string => {
+    const parent = String(payload.parent ?? "");
+    const name = String(payload.name ?? "");
+    MOCK_OPEN_TREE[parent] ??= [];
+    const list = MOCK_OPEN_TREE[parent] ?? [];
+    if (list.some((each) => each.name.toLowerCase() === name.toLowerCase())) {
+      filesRefusal(`“${name}” is already in this folder.`);
+    }
+    const path = mockJoin(parent, name);
+    list.push({
+      id: `op-${path}`,
+      name,
+      path,
+      kind: "folder",
+      size: null,
+      mediaType: null,
+      mtimeMs: null,
+    });
+    MOCK_OPEN_TREE[path] = [];
+    return path;
+  },
+  files_open_here: (): null => {
+    if (MOCK_OPEN_FOLDER.folder === null) filesRefusal(NO_FOLDER_MOCK);
+    return null;
+  },
+  files_reveal_here: (): null => {
+    if (MOCK_OPEN_FOLDER.folder === null) filesRefusal(NO_FOLDER_MOCK);
+    return null;
+  },
+};
+
 /** The person's domains as `?domains=` asks (114.5); see `hq_domains_subscribe`. */
 function hqDomainsFixture(): DomainsVm {
   const me = { actorId: "tgorka", name: "Tomasz", me: true };
@@ -10155,7 +10931,13 @@ function hqDomainsFixture(): DomainsVm {
         filesWrites: "shadow",
         members: [me],
       },
-      { name: "neuradrive", displayName: "Neuradrive", kind: "group", members: [me, marta] },
+      {
+        name: "neuradrive",
+        displayName: "Neuradrive",
+        kind: "group",
+        filesWrites: "open",
+        members: [me, marta],
+      },
       { name: "makidrive", displayName: "Makidrive", kind: "general", members: [marta, me] },
       { name: "scratch-crew", displayName: "Scratch crew", kind: "group", members: null },
     ],
@@ -10702,6 +11484,7 @@ let mockGitRetirementNotice: GitRetirementNoticeVm | null = {
 const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = {
   ...hqHandlers,
   ...wireHandlers,
+  ...graphMockHandlers(),
   ...sessionHandlers,
   ...peopleHandlers,
   ...instanceHandlers,
@@ -10841,9 +11624,18 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
   },
   ...transcriptionMockHandlers(() => ANSWERS.sync_profiles as SyncProfileVm[]),
   ...mediaBlockMockHandlers(),
+  ...openDriveHandlers,
   "plugin:dialog|open": (payload) => {
     const options = payload.options;
-    return options && typeof options === "object" && "directory" in options && options.directory
+    const asked = (options && typeof options === "object" ? options : {}) as Record<
+      string,
+      unknown
+    >;
+    // The Files pane's upload pickers ask for several paths with no filter or title.
+    if (asked.multiple === true && asked.filters === undefined && asked.title === undefined) {
+      return asked.directory === true ? MOCK_OPEN_FOLDER_PICK : MOCK_OPEN_PICKS;
+    }
+    return asked.directory
       ? "/Users/tgorka/Documents"
       : attachmentsScenario === "chips"
         ? "/fixtures/agent-photo.png"
@@ -12132,6 +12924,12 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
     } satisfies NoteBodyBatch);
     return `sub-mock-note-${String(payload.noteId)}`;
   },
+  // The page the prewarmed quick-capture window holds. Without it `capture.html`
+  // crashed on `resolved.note` and drew nothing, so the window could not be seen.
+  notes_capture_draft: (): NoteCreateVm => ({
+    note: { vaultId: "v1", id: "capture-draft", path: "00-inbox/capture.md", title: "capture" },
+    notices: [],
+  }),
   // A save answers what Rust would: the new revision and the block it kept.
   // Without it every autosave threw on `write.frontmatter`, and so did the save
   // a New recording widget makes when Start names its session.
@@ -12175,15 +12973,17 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
   // down the pane. `state`, `detail` and `write` are the listing's own fields
   // and not the entries' — the folder that cannot be written into is a
   // different fact from the file that cannot be.
-  // A fenced drive's read-only root (story 118.4): tgdrive is `shadow` in
-  // the domains fixture, so it has one — unless `?domains=` empties the list
+  // A drive root of every held domain (story 118.4): tgdrive is `shadow` in
+  // the domains fixture, so it is a read-only copy; neuradrive is `open`, so
+  // its "Projects" drive is writable — unless `?domains=` empties the list
   // (a person in no domain sees no root, AC9). `?readonly=stale|failed|never`
   // shows Rust's other freshness states. The sentences are copies of
   // `keeper_files::readonly`'s, for viewing only.
   files_readonly_roots: (): ReadOnlyRootVm[] =>
-    domainsParam !== "listed" ? [] : [mockReadOnlyRoot()],
+    domainsParam !== "listed" ? [] : [mockReadOnlyRoot(), mockOpenRoot()],
   files_readonly_list: (payload): ReadOnlyListingVm => {
     const path = String(payload.path ?? "");
+    if (payload.domain === MOCK_OPEN.domain) return mockOpenListing(path);
     return {
       domain: "tgdrive",
       drive: "tgdrive",
@@ -12252,10 +13052,18 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
           conflicts: ["plan.sync-conflict-20261201-091500-mac2.md"],
         },
       },
+      // A read-only copy is never edited in the app, and nothing waits to be sent into it.
+      editId: null,
+      queued: null,
+      pickUpload: false,
     };
   },
   files_readonly_get: (): null => null,
   files_set_folder: (payload): null => {
+    if (payload.domain === MOCK_OPEN.domain) {
+      MOCK_OPEN_FOLDER.folder = String(payload.folder ?? "");
+      return null;
+    }
     MOCK_FILES_LOCAL.folder = String(payload.folder ?? "");
     return null;
   },
@@ -12291,6 +13099,10 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
   },
   files_set_release_mode: (): null => null,
   files_phone_round: (): string[] => [],
+  // The Sync pane's drives; see `mockDrivesSync`.
+  files_sync_overview: (): DrivesSyncVm => mockDrivesSync(),
+  files_sync_now: (payload): SyncNowVm => mockSyncNow(String(payload.domain ?? "")),
+  files_sync_reveal: (): null => null,
   sync_browse: (payload): FilesListingVm => {
     const subpath = String(payload.subpath ?? "");
     return {
@@ -12404,11 +13216,12 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
       setupId.includes("denied") ? "denied" : setupId.includes("forge") ? "forgeFailed" : "done",
     );
   },
-  // The phone tier's Check for updates (102.9, R464), as
-  // `keeper_core::release_check` words each answer: `?release=current` or
-  // `?release=failed`, else a newer release. A desktop has the updater.
+  // The phone tier's and every Linux copy's Check for updates (102.9, R464;
+  // Lane L), as `keeper_core::release_check` words each answer:
+  // `?release=current` or `?release=failed`, else a newer release. A Mac has
+  // the updater.
   release_check: (): Promise<ReleaseCheckVm> => {
-    if (!MOCK_REDUCED) {
+    if (!MOCK_REDUCED && !MOCK_LINUX) {
       return Promise.reject({
         code: "unsupported",
         message: "a desktop checks for updates with its in-app updater",
@@ -12416,7 +13229,9 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
         retriable: false,
       });
     }
-    const install = MOCK_PLATFORM === "tablet" ? "bun run install:android" : "bun run install:ios";
+    const install = MOCK_LINUX
+      ? MOCK_LINUX_UPDATE_HOW
+      : `install it from your Mac with \`${MOCK_PLATFORM === "tablet" ? "bun run install:android" : "bun run install:ios"}\``;
     const param = new URLSearchParams(window.location.search).get("release");
     const answer: ReleaseCheckVm =
       param === "current"
@@ -12438,7 +13253,7 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
               outcome: "newer",
               installed: "0.10.5",
               latest: "0.11.0",
-              sentence: `keeper 0.11.0 is available — install it from your Mac with \`${install}\`.`,
+              sentence: `keeper 0.11.0 is available — ${install}.`,
             };
     return later(900, () => answer);
   },

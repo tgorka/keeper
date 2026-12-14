@@ -247,7 +247,7 @@ fn hex_value(byte: u8) -> Option<u8> {
     }
 }
 
-fn percent_decode(input: &str) -> Option<String> {
+pub(crate) fn percent_decode(input: &str) -> Option<String> {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -440,6 +440,19 @@ pub struct ReadOnlyListingVm {
     pub collection: Option<String>,
     /// The drive's card on this device: its folder, mode and holdings.
     pub card: crate::local::DriveCardVm,
+    /// The id the in-app viewers read and save this drive's files by
+    /// (`files-<hex>`): set only when the drive is writable and has a folder
+    /// on this device, where a save lands and write-back sends it. `None`
+    /// keeps the viewer a read-only preview from the cache.
+    pub edit_id: Option<String>,
+    /// The files put into this folder from this device that still wait for
+    /// the server (queued offline, or refused and kept), in one sentence;
+    /// `None` when none waits.
+    pub queued: Option<String>,
+    /// Whether the pane offers to upload from the system's file chooser: the
+    /// drive is writable and the chooser here answers paths keeper can read
+    /// ([`crate::organise::PICKER_GIVES_PATHS`]; not on Android).
+    pub pick_upload: bool,
 }
 
 impl Files {
@@ -571,17 +584,64 @@ impl Files {
                 }
             })
             .collect();
+        let folder_id = listing.folder.entry.id.clone();
+        let waiting: Vec<String> = self
+            .pending()?
+            .into_iter()
+            .filter(|pending| pending.drive == drive)
+            .filter_map(|pending| {
+                let (parent, name) = crate::put::place(&pending.op);
+                (parent == folder_id).then(|| name.to_owned())
+            })
+            .collect();
+        let open = writes == Some(Writes::Open);
+        let folder_bound = self
+            .local_store()
+            .drive(drive)?
+            .is_some_and(|row| row.folder.is_some());
         Ok(ReadOnlyListingVm {
             domain: self.at().domain.clone(),
             drive: drive.to_owned(),
-            label: root_label(drive),
+            label: if open {
+                drive.to_owned()
+            } else {
+                root_label(drive)
+            },
             path: listing.folder.path,
             entries,
             write: write_verdict(writes),
             folder_local: listing.folder.local,
             collection: listing.collection,
             card: self.drive_card(drive)?,
+            edit_id: (open && folder_bound).then(|| self.reference(drive).drive_id()),
+            queued: queued_sentence(&waiting),
+            pick_upload: open && crate::organise::PICKER_GIVES_PATHS,
         })
+    }
+}
+
+/// The files of a folder still waiting for the server, said once.
+fn queued_sentence(waiting: &[String]) -> Option<String> {
+    const SHOWN: usize = 5;
+    let (first, rest) = waiting.split_at(waiting.len().min(SHOWN));
+    let names = first
+        .iter()
+        .map(|name| format!("“{name}”"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let more = if rest.is_empty() {
+        String::new()
+    } else {
+        format!(" and {} more", rest.len())
+    };
+    match waiting.len() {
+        0 => None,
+        1 => Some(format!(
+            "Waiting to be sent: {names}. It goes with the next sync."
+        )),
+        _ => Some(format!(
+            "Waiting to be sent: {names}{more}. They go with the next sync."
+        )),
     }
 }
 

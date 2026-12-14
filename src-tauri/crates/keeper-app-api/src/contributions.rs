@@ -32,6 +32,8 @@ pub enum PrimaryView {
     Files,
     /// Notes view.
     Notes,
+    /// Knowledge graph view: nodes, their connections and structure.
+    Graph,
     /// Agent sessions view.
     Sessions,
     /// Scheduled tasks view.
@@ -42,7 +44,7 @@ pub enum PrimaryView {
 
 impl PrimaryView {
     /// All primary views in declaration order.
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 14] = [
         Self::Inbox,
         Self::Archive,
         Self::Agents,
@@ -53,6 +55,7 @@ impl PrimaryView {
         Self::Sync,
         Self::Files,
         Self::Notes,
+        Self::Graph,
         Self::Sessions,
         Self::Tasks,
         Self::Settings,
@@ -72,6 +75,7 @@ impl PrimaryView {
             Self::Sync => "sync",
             Self::Files => "files",
             Self::Notes => "notes",
+            Self::Graph => "graph",
             Self::Sessions => "sessions",
             Self::Tasks => "tasks",
             Self::Settings => "settings",
@@ -344,6 +348,7 @@ pub static CONTRIBUTIONS: Contributions = Contributions {
         PrimaryView::Sync.id(),
         PrimaryView::Files.id(),
         PrimaryView::Notes.id(),
+        PrimaryView::Graph.id(),
         PrimaryView::Sessions.id(),
         PrimaryView::Tasks.id(),
         PrimaryView::Settings.id(),
@@ -440,6 +445,14 @@ pub static CONTRIBUTIONS: Contributions = Contributions {
             component: Some(PrimaryView::Notes.id()),
             document_area: DocumentArea::None,
             condition: Condition::on(CapabilityFlag::Notes),
+        },
+        ViewContribution {
+            id: PrimaryView::Graph.id(),
+            title: "Graph",
+            icon: "waypoints",
+            component: Some(PrimaryView::Graph.id()),
+            document_area: DocumentArea::None,
+            condition: Condition::on(CapabilityFlag::Sync),
         },
         ViewContribution {
             id: PrimaryView::Sessions.id(),
@@ -843,9 +856,9 @@ mod tests {
 
     #[test]
     fn contribution_counts_match_expected_totals() {
-        assert_eq!(PrimaryView::ALL.len(), 13);
-        assert_eq!(CONTRIBUTIONS.view_order.len(), 13);
-        assert_eq!(CONTRIBUTIONS.views.len(), 13);
+        assert_eq!(PrimaryView::ALL.len(), 14);
+        assert_eq!(CONTRIBUTIONS.view_order.len(), 14);
+        assert_eq!(CONTRIBUTIONS.views.len(), 14);
         assert_eq!(SettingsCategoryId::ALL.len(), 10);
         assert_eq!(CONTRIBUTIONS.category_order.len(), 10);
         assert_eq!(CONTRIBUTIONS.categories.len(), 10);

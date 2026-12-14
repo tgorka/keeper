@@ -22,6 +22,10 @@
 //! frontend `use-menu-actions` hook resolves the open-chat context + toggle
 //! direction and routes it through the existing `dispatchPaletteAction` map — no
 //! second dispatch table.
+//!
+//! Linux installs no menu bar (`CapabilitiesVm.native_menu_bar`); there only
+//! [`handle_menu_event`] is used, by the tray's Start Recording item.
+#![cfg_attr(target_os = "linux", allow(dead_code))]
 
 use keeper_core::palette::registry_sections;
 use keeper_core::vm::{MenuItemVm, PaletteActionVm};

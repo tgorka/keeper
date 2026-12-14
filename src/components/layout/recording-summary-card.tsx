@@ -55,12 +55,13 @@ import {
 } from "@/lib/ipc/client";
 import { formatSize } from "@/lib/recording-format";
 import { useCapabilitiesStore } from "@/lib/stores/capabilities";
+import { REVEAL_LABEL } from "@/lib/stores/platform";
 import type { RecordingMetaFields } from "@/lib/stores/recording-meta";
 import { syncErrorMessage } from "@/lib/stores/sync";
 import { cn } from "@/lib/utils";
 
 /** The Reveal-in-Finder control's label (recording voice, matches export). */
-export const REVEAL_IN_FINDER_LABEL = "Reveal in Finder";
+export const REVEAL_IN_FINDER_LABEL = REVEAL_LABEL;
 
 /** The recovery card's Dismiss control label (latches the one-time notice). */
 export const RECOVERY_DISMISS_LABEL = "Dismiss";

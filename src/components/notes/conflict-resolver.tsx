@@ -17,8 +17,15 @@
  */
 import { useState } from "react";
 import { Button } from "@/components/ui/button";
+import { linuxChords, type ModifierKeys, readChord } from "@/lib/chord";
 import { logFailure } from "@/lib/failure";
 import { notesResolveConflict } from "@/lib/ipc/client";
+
+/** The resolver's primary chord: ⌘ alone on a Mac (it never took Ctrl), the
+ *  app modifier (Alt) on Linux. */
+function primary(event: ModifierKeys): boolean {
+  return linuxChords() ? readChord(event).mod : event.metaKey;
+}
 
 /** Above this, the pairwise alignment is not worth its quadratic cost and the
  *  whole document is offered as one choice. */
@@ -189,19 +196,19 @@ export function ConflictResolver({
         if (event.key === "Escape") {
           event.preventDefault();
           onAbandon();
-        } else if (event.key === "Enter" && event.metaKey) {
+        } else if (event.key === "Enter" && primary(event)) {
           event.preventDefault();
           choose(focused, "mine");
-        } else if (event.key === "Backspace" && event.metaKey) {
+        } else if (event.key === "Backspace" && primary(event)) {
           event.preventDefault();
           choose(focused, "theirs");
-        } else if (event.key === "b" && !event.metaKey && !event.ctrlKey) {
+        } else if (event.key === "b" && !event.metaKey && !event.ctrlKey && !event.altKey) {
           event.preventDefault();
           choose(focused, "both");
-        } else if (event.key === "ArrowDown" && event.metaKey && event.altKey) {
+        } else if (event.key === "ArrowDown" && primary(event) && readChord(event).option) {
           event.preventDefault();
           setFocused((at) => Math.min(at + 1, differingCount - 1));
-        } else if (event.key === "ArrowUp" && event.metaKey && event.altKey) {
+        } else if (event.key === "ArrowUp" && primary(event) && readChord(event).option) {
           event.preventDefault();
           setFocused((at) => Math.max(at - 1, 0));
         }

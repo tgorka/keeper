@@ -388,12 +388,13 @@ export async function mountTextEditor(options: TextEditorMountOptions): Promise<
   // opens a file should not download, and quick capture (NFR-27, 300 ms) must
   // not pay for them at all. A static import here would pull the whole editor
   // into any chunk that can render a file row.
-  const [state, view, commands, language, indent, writing] = await Promise.all([
+  const [state, view, commands, language, indent, tokens, writing] = await Promise.all([
     import("@codemirror/state"),
     import("@codemirror/view"),
     import("@codemirror/commands"),
     import("@codemirror/language"),
     import("../notes/editor/indent-keymap"),
+    import("@/lib/codemirror-tokens"),
     // In the same wave rather than after it, so the tools cost a chunk fetch
     // and never a second round trip — and `null` when they were not asked for,
     // so a `.rs` file does not download the emoji table to not use it.
@@ -425,8 +426,11 @@ export async function mountTextEditor(options: TextEditorMountOptions): Promise<
         language.indentOnInput(),
         language.bracketMatching(),
         // `fallback: true` so plain text and stream modes still get the theme's
-        // colours rather than nothing at all.
-        language.syntaxHighlighting(language.defaultHighlightStyle, { fallback: true }),
+        // colours rather than nothing at all. The inks and the gutter are
+        // keeper's tokens, not CodeMirror's light defaults, so a config file
+        // reads in a dark window too.
+        language.syntaxHighlighting(tokens.tokenHighlightStyle, { fallback: true }),
+        tokens.tokenTheme,
         view.keymap.of([
           ...commands.defaultKeymap,
           ...commands.historyKeymap,

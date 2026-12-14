@@ -65,6 +65,7 @@ import { formatDraftAge } from "@/lib/format-time";
 import type { SessionEntryVm } from "@/lib/ipc/client";
 import { revealPath, sessionsFileDelete, syncOpenEntry } from "@/lib/ipc/client";
 import { useCapabilitiesStore } from "@/lib/stores/capabilities";
+import { REVEAL_LABEL } from "@/lib/stores/platform";
 import { syncErrorMessage } from "@/lib/stores/sync";
 import { extensionOf, resolveViewer, VIEWER_ICON } from "@/lib/viewers";
 
@@ -85,7 +86,7 @@ export const SESSION_TREE_TRUNCATED =
 /** Row verbs, in the order they matter. */
 export const SESSION_TREE_OPEN_LABEL = "Open in the panel";
 export const SESSION_TREE_OPEN_EXTERNAL_LABEL = "Open in the default app";
-export const SESSION_TREE_REVEAL_LABEL = "Reveal in Finder";
+export const SESSION_TREE_REVEAL_LABEL = REVEAL_LABEL;
 export const SESSION_TREE_DELETE_LABEL = "Delete";
 
 /** The confirmation, and what it promises. */

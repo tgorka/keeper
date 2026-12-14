@@ -529,8 +529,12 @@ pub fn session_keychain_key(account_id: &str) -> String {
 /// `Some(passphrase)` exactly when this key exists. Namespaced by account id so
 /// sign-out / rollback delete exactly one account's passphrase.
 pub fn store_passphrase_keychain_key(account_id: &str) -> String {
-    format!("store_passphrase/{account_id}")
+    format!("{STORE_PASSPHRASE_KEY_PREFIX}{account_id}")
 }
+
+/// The prefix of every [`store_passphrase_keychain_key`]: a secret whose loss
+/// cannot be undone (`platform::desktop::LastingSecret`).
+pub(crate) const STORE_PASSPHRASE_KEY_PREFIX: &str = "store_passphrase/";
 
 /// Settings key holding the app-wide at-rest-encryption posture (`"on"`/`"off"`).
 const SDK_ENCRYPTION_SETTING: &str = "sdk_encryption";

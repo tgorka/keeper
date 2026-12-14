@@ -25,13 +25,14 @@ import type { EditorView } from "@codemirror/view";
 import { logFailure, sayFailure } from "@/lib/failure";
 import { type LineEditVm, mediaBlockForEmbed, revealPath } from "@/lib/ipc/client";
 import { capabilitiesStore } from "@/lib/stores/capabilities";
+import { REVEAL_LABEL } from "@/lib/stores/platform";
 import { fileNameOf } from "./media-element";
 
 /** The chip's primary action. */
 export const PLAY_IN_PLAYER_LABEL = "Play in a player";
 
 /** The repo's one wording for revealing a file (`NOTE_REVEAL_LABEL`, …). */
-export const MEDIA_CHIP_REVEAL_LABEL = "Reveal in Finder";
+export const MEDIA_CHIP_REVEAL_LABEL = REVEAL_LABEL;
 
 /** The Copy path action's label, same one wording. */
 export const MEDIA_CHIP_COPY_PATH_LABEL = "Copy path";

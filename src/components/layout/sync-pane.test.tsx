@@ -51,6 +51,15 @@ vi.mock("@/lib/ipc/client", () => ({
   syncSetCredential: vi.fn(),
   syncGetCredential: vi.fn(),
   syncClearCredential: vi.fn(),
+  // The drives section at the top of the pane (drives-sync-panel.tsx).
+  filesSyncOverview: vi.fn(async () => ({
+    server: null,
+    serverSentence: "No server is set.",
+    domains: [],
+    empty: "This device holds no drive yet.",
+  })),
+  filesSyncNow: vi.fn(),
+  filesSyncReveal: vi.fn(),
 }));
 
 // The shared add-folder form opens the native directory picker; mock it so

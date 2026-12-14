@@ -20,6 +20,8 @@
  * is not a key says where it is kept, because no registry can.
  */
 
+import { DESKTOP_FACTS } from "@/lib/stores/platform";
+
 /** Where a note's subject lives. */
 export type DeviceNoteKind = "account" | "device";
 
@@ -77,7 +79,9 @@ export const STORE_POSTURE_NOTE: DeviceNote = {
 };
 
 export const STORE_PASSPHRASE_NOTE: DeviceNote = {
-  text: "The passphrase this device's Matrix stores are encrypted with: it is in this machine's Keychain.",
+  text:
+    DESKTOP_FACTS?.storePassphraseNote ??
+    "The passphrase this device's Matrix stores are encrypted with: it is in this machine's Keychain.",
   kept: "device",
 };
 
@@ -92,7 +96,9 @@ export const ENDPOINT_KEY_NOTE: DeviceNote = {
 };
 
 export const LAUNCH_AT_LOGIN_NOTE: DeviceNote = {
-  text: "Launch at login: it is a login item macOS keeps for this Mac, not a keeper setting.",
+  text:
+    DESKTOP_FACTS?.launchAtLoginNote ??
+    "Launch at login: it is a login item macOS keeps for this Mac, not a keeper setting.",
   kept: "device",
 };
 

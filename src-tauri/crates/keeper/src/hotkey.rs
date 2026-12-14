@@ -38,11 +38,48 @@ pub fn parse(accelerator: &str) -> Option<Shortcut> {
     accelerator.parse::<Shortcut>().ok()
 }
 
+/// The soft warning Settings shows beside a global shortcut, for this build.
+/// On Linux it is first the session's refusal (a Wayland session, where an
+/// X11 grab would register and never fire), then Super's owner; on a Mac the
+/// curated macOS system shortcuts ([`mac_conflict`]).
+pub fn known_conflict(accelerator: &str) -> Option<String> {
+    if cfg!(target_os = "linux") {
+        session_refusal()
+            .or_else(|| keeper_core::platform::desktop::linux_hotkey_conflict(accelerator))
+    } else {
+        mac_conflict(accelerator)
+    }
+}
+
+/// Why this session cannot hold an OS-global shortcut, or `None` when it can.
+/// Every install and every reassignment asks first, so no binding is
+/// registered where it would silently never fire.
+pub fn session_refusal() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        crate::desktop_facts::session().global_shortcuts().err()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// [`session_refusal`] as the IPC refusal a reassignment answers with.
+pub fn refuse_in_this_session() -> Result<(), keeper_core::vm::IpcError> {
+    match session_refusal() {
+        None => Ok(()),
+        Some(sentence) => Err(crate::ipc::to_ipc_error(
+            keeper_core::error::CoreError::Unsupported(sentence),
+        )),
+    }
+}
+
 /// Return a soft conflict warning when `accelerator` matches a curated common macOS
 /// system shortcut, else `None` (Story 9.4). This is a *soft* signal only — assignment
 /// still proceeds; the hard signal is an actual OS `register` failure. Pure and
 /// case-insensitive over the normalized accelerator string.
-pub fn known_conflict(accelerator: &str) -> Option<String> {
+fn mac_conflict(accelerator: &str) -> Option<String> {
     // Normalize so `control+alt+space` and `Control+Alt+Space` compare equal.
     let key = accelerator.to_ascii_lowercase();
     let message = match key.as_str() {
@@ -122,6 +159,10 @@ pub(crate) fn recording_shortcut(accelerator: &str) -> Option<Shortcut> {
 /// `tracing` and leaves the app running without a recording hotkey
 /// (`recording_hotkey_get().active` then reports `false`). Never panics.
 pub fn install_recording<R: Runtime>(app: &AppHandle<R>) {
+    if let Some(reason) = session_refusal() {
+        tracing::info!(%reason, "hotkey: recording shortcut not registered in this session");
+        return;
+    }
     let data_dir = match app.state::<crate::ipc::AppState>().platform.data_dir() {
         Ok(dir) => dir,
         Err(error) => {
@@ -220,6 +261,10 @@ pub(crate) fn capture_shortcut(accelerator: &str) -> Option<Shortcut> {
 /// Capture item and the in-app `⌘⌥K` both still work, which is why the phase's
 /// headline affordance never rests on a single global shortcut (UX-DR43).
 pub fn install_capture<R: Runtime>(app: &AppHandle<R>) {
+    if let Some(reason) = session_refusal() {
+        tracing::info!(%reason, "hotkey: capture shortcut not registered in this session");
+        return;
+    }
     let data_dir = match app.state::<crate::ipc::AppState>().platform.data_dir() {
         Ok(dir) => dir,
         Err(error) => {
@@ -307,6 +352,10 @@ pub(crate) fn voice_shortcut(accelerator: &str) -> Option<Shortcut> {
 /// control AD-27 forbids — and the Settings row that could have set it is
 /// absent there too. Best-effort exactly like the other three installs.
 pub fn install_voice<R: Runtime>(app: &AppHandle<R>) {
+    if let Some(reason) = session_refusal() {
+        tracing::info!(%reason, "hotkey: voice shortcut not registered in this session");
+        return;
+    }
     if !crate::voice_reach::present() {
         tracing::debug!("hotkey: voice unsupported in this build; voice hotkey absent");
         return;
@@ -360,6 +409,10 @@ pub fn install_voice<R: Runtime>(app: &AppHandle<R>) {
 /// without a global hotkey (the Settings section then reports `active = false`). Never
 /// panics — startup must proceed regardless.
 pub fn install<R: Runtime>(app: &AppHandle<R>) {
+    if let Some(reason) = session_refusal() {
+        tracing::info!(%reason, "hotkey: summon shortcut not registered in this session");
+        return;
+    }
     let data_dir = match app.state::<crate::ipc::AppState>().platform.data_dir() {
         Ok(dir) => dir,
         Err(error) => {
@@ -457,14 +510,14 @@ mod tests {
 
     #[test]
     fn known_conflict_warns_on_curated_system_shortcuts() {
-        assert!(known_conflict("Meta+Space").is_some(), "Spotlight");
-        assert!(known_conflict("Meta+Tab").is_some(), "app switcher");
-        assert!(known_conflict("Meta+Q").is_some(), "quit");
-        assert!(known_conflict("Control+Up").is_some(), "mission control");
-        assert!(known_conflict("Control+Left").is_some(), "spaces left");
-        assert!(known_conflict("Control+Space").is_some(), "input source");
+        assert!(mac_conflict("Meta+Space").is_some(), "Spotlight");
+        assert!(mac_conflict("Meta+Tab").is_some(), "app switcher");
+        assert!(mac_conflict("Meta+Q").is_some(), "quit");
+        assert!(mac_conflict("Control+Up").is_some(), "mission control");
+        assert!(mac_conflict("Control+Left").is_some(), "spaces left");
+        assert!(mac_conflict("Control+Space").is_some(), "input source");
         // Case-insensitive: a differently-cased spelling still warns.
-        assert!(known_conflict("meta+space").is_some());
+        assert!(mac_conflict("meta+space").is_some());
     }
 
     #[test]
@@ -515,10 +568,10 @@ mod tests {
     #[test]
     fn known_conflict_none_for_novel_combos() {
         assert!(
-            known_conflict(DEFAULT_HOTKEY).is_none(),
+            mac_conflict(DEFAULT_HOTKEY).is_none(),
             "the default is not a conflict"
         );
-        assert!(known_conflict("Control+Shift+K").is_none());
-        assert!(known_conflict("Alt+F4").is_none());
+        assert!(mac_conflict("Control+Shift+K").is_none());
+        assert!(mac_conflict("Alt+F4").is_none());
     }
 }

@@ -5575,9 +5575,13 @@ pub(crate) fn undo_room_of(
 /// (Story 3.3, FR-14) — the user's opt-in save after enabling key backup.
 /// Namespaced by account id so it is scoped exactly to one account. The stored
 /// value is the human-facing recovery key, never any other secret.
-fn recovery_key_keychain_key(account_id: &str) -> String {
-    format!("recovery_key/{account_id}")
+pub(crate) fn recovery_key_keychain_key(account_id: &str) -> String {
+    format!("{RECOVERY_KEY_KEY_PREFIX}{account_id}")
 }
+
+/// The prefix of every [`recovery_key_keychain_key`]: a secret whose loss
+/// cannot be undone (`platform::desktop::LastingSecret`).
+pub(crate) const RECOVERY_KEY_KEY_PREFIX: &str = "recovery_key/";
 
 /// Lazily rebuild the `Client` from the persisted session and start a
 /// `SyncService`. Also the Story 1.8 cold-start restore path.

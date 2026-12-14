@@ -19,6 +19,7 @@
  * hook owns the binding, as every chip in that registry is display-only.
  */
 import { useEffect } from "react";
+import { readChord } from "@/lib/chord";
 import { capabilitiesStore, isReducedCapabilityPlatform } from "@/lib/stores/capabilities";
 import { primaryViewStore } from "@/lib/stores/primary-view";
 
@@ -44,13 +45,13 @@ export function useTasksShortcut(): void {
       if (event.isComposing) {
         return;
       }
-      const mod = event.metaKey || event.ctrlKey;
+      const { mod, option } = readChord(event);
       if (!mod) {
         return;
       }
       // The Alt-bearing chords in this range belong to other verbs, and a bare
       // ⌘8 must not answer for ⌘⌥8.
-      if (event.altKey) {
+      if (option) {
         return;
       }
       if (event.key !== "8") {

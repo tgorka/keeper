@@ -23,6 +23,7 @@ import {
   Settings,
   Square,
   Stamp,
+  Waypoints,
 } from "lucide-react";
 import { logFailure } from "@/lib/failure";
 
@@ -55,6 +56,7 @@ export const ICONS: Readonly<Record<string, LucideIcon>> = {
   "folder-sync": FolderSync,
   "folder-tree": FolderTree,
   "notebook-pen": NotebookPen,
+  waypoints: Waypoints,
   "flask-conical": FlaskConical,
   "calendar-clock": CalendarClock,
   settings: Settings,

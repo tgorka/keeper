@@ -20,7 +20,8 @@
  * `cheatSheetStore` with nothing mounted to observe it, leaving stale open state.
  */
 import { useEffect } from "react";
-import { capabilitiesStore } from "@/lib/stores/capabilities";
+import { readChord } from "@/lib/chord";
+import { capabilitiesStore, isReducedCapabilityPlatform } from "@/lib/stores/capabilities";
 import { cheatSheetStore } from "@/lib/stores/cheat-sheet";
 
 export function useCheatSheetShortcut(): void {
@@ -31,14 +32,16 @@ export function useCheatSheetShortcut(): void {
       if (event.isComposing) {
         return;
       }
-      const mod = event.metaKey || event.ctrlKey;
-      if (!mod || event.key !== "?") {
+      const { mod, option } = readChord(event);
+      if (!mod || option || event.key !== "?") {
         return;
       }
-      // No native menu bar ⇒ no cheat-sheet overlay is mounted; make ⌘? an honest
-      // no-op instead of mutating a store nothing observes (read at event time so a
-      // late hydration is always respected).
-      if (!capabilitiesStore.getState().capabilities.nativeMenuBar) {
+      // No cheat-sheet overlay is mounted on the phone tier or before the
+      // capabilities answered; make ⌘? an honest no-op instead of mutating a
+      // store nothing observes (read at event time so a late hydration is always
+      // respected). Linux has no native menu bar but has the sheet.
+      const state = capabilitiesStore.getState();
+      if (!state.hydrated || isReducedCapabilityPlatform(state)) {
         return;
       }
       event.preventDefault();

@@ -8,6 +8,7 @@
  * an accelerator string the Rust `hotkey_set` command accepts. Both are pure — no IPC,
  * no registration, no ordering logic.
  */
+import { linuxChords } from "@/lib/chord";
 
 /**
  * The shipped default summon accelerator, mirroring the authoritative Rust constant
@@ -33,13 +34,17 @@ const MODIFIER_GLYPH: Record<string, string> = {
 /** The canonical macOS render order for modifier glyphs (⌃⌥⇧⌘). */
 const GLYPH_ORDER = ["⌃", "⌥", "⇧", "⌘"];
 
+/** Each glyph spelled out the way a Linux desktop writes it (`Ctrl+Alt+Space`). */
+const GLYPH_WORD: Record<string, string> = { "⌃": "Ctrl", "⌥": "Alt", "⇧": "Shift", "⌘": "Super" };
+
 /**
- * Render an accelerator string as macOS key glyphs (Story 9.4). Modifiers become
- * `⌃⌥⇧⌘` in canonical order; the final non-modifier token is title-cased for a
+ * Render an accelerator string for Settings (Story 9.4). On a Mac modifiers become
+ * `⌃⌥⇧⌘` in canonical order; on Linux (`@/lib/chord`) they are spelled out in the
+ * same order and joined with `+`. The final non-modifier token is title-cased for a
  * single-letter key or shown verbatim otherwise (`"Space"`, `"F4"`). Unknown/empty
  * input renders as-is (best-effort display, never throws).
  *
- * `formatAccelerator("Control+Alt+Space")` → `"⌃⌥Space"`.
+ * `formatAccelerator("Control+Alt+Space")` → `"⌃⌥Space"` (Linux: `"Ctrl+Alt+Space"`).
  */
 export function formatAccelerator(accelerator: string): string {
   const tokens = accelerator.split("+").filter((t) => t.length > 0);
@@ -60,6 +65,9 @@ export function formatAccelerator(accelerator: string): string {
     }
   }
   glyphs.sort((a, b) => GLYPH_ORDER.indexOf(a) - GLYPH_ORDER.indexOf(b));
+  if (linuxChords()) {
+    return [...glyphs.map((glyph) => GLYPH_WORD[glyph] ?? glyph), key].join("+");
+  }
   return `${glyphs.join("")}${key}`;
 }
 

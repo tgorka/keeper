@@ -252,6 +252,72 @@ pub struct PlatformVm {
     pub tablet: bool,
     /// The reduced build's "On this …" disclosure; `None` on a desktop.
     pub disclosure: Option<PlatformDisclosureVm>,
+    /// How this desktop names and binds things (`platform::desktop_facts`):
+    /// the app-shortcut modifier, the file manager's name, what closing and
+    /// quitting do, and who updates keeper. Absent on a phone; a front that
+    /// has no answer yet behaves as the Mac does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub desktop: Option<DesktopVm>,
+}
+
+/// Which modifier keeper's own shortcuts use (`platform::desktop_facts`).
+/// Text editing inside fields keeps the platform's conventions either way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub enum ChordStyle {
+    /// ⌘ is the app modifier, ⌥ the second; shown as glyphs (`⌘⌥N`).
+    Apple,
+    /// Alt is the app modifier and Ctrl takes ⌥'s place beside it, because
+    /// ⌥ *is* Alt there; Super is never bound (a tiling compositor owns it).
+    /// Shown spelled out (`Ctrl+Alt+N`).
+    Linux,
+}
+
+/// What a desktop build tells the front about itself (Lane L, Linux).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct DesktopVm {
+    /// The app-shortcut modifier and how a chord is written.
+    pub chord: ChordStyle,
+    /// The label of every "show this file in the file manager" control.
+    pub reveal_label: String,
+    /// What closing the window and quitting do, worded for this desktop.
+    pub close_and_quit: String,
+    /// Why keeper does not update itself here and how it is updated
+    /// instead; `None` where the signed in-app updater runs.
+    pub updates: Option<String>,
+    /// What Settings › Shortcuts says under a global shortcut the OS did not
+    /// register; `None` where the front's own macOS sentences apply.
+    pub shortcut_not_registered: Option<String>,
+    /// Why Settings has no launch-at-login switch here and what starts keeper
+    /// at login instead; `None` where the switch works.
+    pub launch_at_login: Option<String>,
+    /// The first-run explanation of the at-rest passphrase: where it is kept.
+    pub encryption_explanation: String,
+    /// What protects `keeper.db` and `archive.db`, which no passphrase covers.
+    pub storage_honesty: String,
+    /// Settings' status line for Matrix stores without a passphrase.
+    pub stores_unencrypted: String,
+    /// Why the at-rest passphrase cannot be chosen on this desktop (its
+    /// secrets end with the session); `None` where it can.
+    pub passphrase_refusal: Option<String>,
+    /// Settings' device note on where the at-rest passphrase is kept.
+    pub store_passphrase_note: String,
+    /// Settings' device note on what keeps launch at login.
+    pub launch_at_login_note: String,
+    /// The key backup dialog's control that saves the recovery key in this
+    /// desktop's secret store.
+    pub recovery_key_save: String,
+    /// The same control once the recovery key is saved.
+    pub recovery_key_saved: String,
+    /// What the key backup dialog says when saving the recovery key failed.
+    pub recovery_key_not_saved: String,
+    /// Why the recovery key cannot be saved on this desktop (its secrets end
+    /// with the session); `None` where it can.
+    pub recovery_key_refusal: Option<String>,
 }
 
 /// A phone's or tablet's list of what it does differently

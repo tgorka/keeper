@@ -46,6 +46,7 @@
 import { type KeyboardEvent, useCallback, useEffect, useRef, useState } from "react";
 import { NoteRow, type NoteRowVerb } from "@/components/notes/note-row";
 import { useWindowedRows } from "@/components/ui/window-list";
+import { readChord } from "@/lib/chord";
 import type { NoteRowVm, NoteTagTerm } from "@/lib/ipc/client";
 import { useCapabilitiesStore } from "@/lib/stores/capabilities";
 import type { TagChip } from "@/lib/stores/notes-filters";
@@ -184,7 +185,7 @@ export function NoteList({
     // ⌘⇧R is the one chord the list owns, because it acts on the row under the
     // cursor and nothing outside this component knows where that is. Every row
     // in every lens can reveal its real path (UX-DR38).
-    if ((event.metaKey || event.ctrlKey) && event.shiftKey && event.key.toLowerCase() === "r") {
+    if (readChord(event).mod && event.shiftKey && event.key.toLowerCase() === "r") {
       if (focused !== undefined) {
         event.preventDefault();
         onVerb(focused, "r");

@@ -35,9 +35,10 @@ import type { ExportOutcome } from "@/lib/export/export-target";
 import { sayFailure } from "@/lib/failure";
 import { revealPath } from "@/lib/ipc/client";
 import { capabilitiesStore } from "@/lib/stores/capabilities";
+import { REVEAL_LABEL } from "@/lib/stores/platform";
 
 /** The success toast's action, worded as every other Reveal in keeper. */
-export const EXPORT_REVEAL_LABEL = "Reveal in Finder";
+export const EXPORT_REVEAL_LABEL = REVEAL_LABEL;
 
 /** Turn one export outcome into what the person sees. */
 export function announceExport(outcome: ExportOutcome): void {

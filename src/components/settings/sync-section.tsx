@@ -71,6 +71,7 @@ import {
 } from "@/lib/ipc/client";
 import { useAccountStore } from "@/lib/stores/account";
 import { useCapabilitiesStore } from "@/lib/stores/capabilities";
+import { REVEAL_LABEL } from "@/lib/stores/platform";
 import {
   ensureSyncHydrated,
   isSyncStatusActive,
@@ -107,7 +108,7 @@ export const SYNC_REMOVE_LABEL = "Remove";
  * recording completion card word theirs: keeper has one way of saying "show me
  * this in the file manager" and this is it.
  */
-export const SYNC_OPEN_PATH_LABEL = "Reveal in Finder";
+export const SYNC_OPEN_PATH_LABEL = REVEAL_LABEL;
 
 /** Every folder card's action: re-check the folder's contents. On the card's own
  *  action row since story 56.14, not inside the needs-attention alert — the

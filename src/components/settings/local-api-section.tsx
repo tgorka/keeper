@@ -183,7 +183,7 @@ function OperationItem({ operation }: { operation: WireOperationVm }) {
         </ul>
       ) : null}
       {operation.changedSinceProposed ? (
-        <p className="text-xs text-amber-700 dark:text-amber-400">
+        <p className="text-xs text-held">
           {operation.values.some((value) => value.field === "revision")
             ? WIRE_CHANGED_SINCE_PROPOSED
             : WIRE_NO_PROPOSED_REVISION}
@@ -249,9 +249,7 @@ function ProposalCard({ proposal }: { proposal: WireProposalVm }) {
           states the time {new Date(proposal.eventTimeMs).toLocaleString()}
         </p>
       ) : null}
-      {proposal.gated ? (
-        <p className="text-xs text-amber-700 dark:text-amber-400">{WIRE_GATED}</p>
-      ) : null}
+      {proposal.gated ? <p className="text-xs text-held">{WIRE_GATED}</p> : null}
       {proposal.counts.length > 0 ? (
         <ul className="flex flex-wrap gap-2 text-xs text-muted-foreground">
           {proposal.counts.map((entry) => (

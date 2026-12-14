@@ -16,12 +16,15 @@ import type { AgentSettingsPick } from "./gen/AgentSettingsPick";
 import type { AutoUpdateRestartVm } from "./gen/AutoUpdateRestartVm";
 import type { AutoUpdateVm } from "./gen/AutoUpdateVm";
 import type { ChatNotifyMode } from "./gen/ChatNotifyMode";
+import type { Collide } from "./gen/Collide";
 import type { CorrectionResultVm } from "./gen/CorrectionResultVm";
 import type { DefaultAgentVm } from "./gen/DefaultAgentVm";
+import type { DeletePlanVm } from "./gen/DeletePlanVm";
 import type { DictionaryTermVm } from "./gen/DictionaryTermVm";
 import type { DockBadgeMode } from "./gen/DockBadgeMode";
 import type { DocumentVm } from "./gen/DocumentVm";
 import type { DomainsVm } from "./gen/DomainsVm";
+import type { DrivesSyncVm } from "./gen/DrivesSyncVm";
 import type { EgressEndpointVm } from "./gen/EgressEndpointVm";
 import type { ExportReceiptVm } from "./gen/ExportReceiptVm";
 import type { FailureStateVm } from "./gen/FailureStateVm";
@@ -29,6 +32,16 @@ import type { FilesDeletePlanVm } from "./gen/FilesDeletePlanVm";
 import type { FilesDeleteReceiptVm } from "./gen/FilesDeleteReceiptVm";
 import type { FilesListingVm } from "./gen/FilesListingVm";
 import type { GitRetirementNoticeVm } from "./gen/GitRetirementNoticeVm";
+import type { GraphCollectionsVm } from "./gen/GraphCollectionsVm";
+import type { GraphDomainsVm } from "./gen/GraphDomainsVm";
+import type { GraphEditResultVm } from "./gen/GraphEditResultVm";
+import type { GraphEditVm } from "./gen/GraphEditVm";
+import type { GraphNeighbourhoodVm } from "./gen/GraphNeighbourhoodVm";
+import type { GraphNodeAnswerVm } from "./gen/GraphNodeAnswerVm";
+import type { GraphPendingVm } from "./gen/GraphPendingVm";
+import type { GraphSuggestField } from "./gen/GraphSuggestField";
+import type { GraphSuggestionsVm } from "./gen/GraphSuggestionsVm";
+import type { GraphSyncLineVm } from "./gen/GraphSyncLineVm";
 import type { IpcError } from "./gen/IpcError";
 import type { JobsVm } from "./gen/JobsVm";
 import type { LifecyclePhase } from "./gen/LifecyclePhase";
@@ -70,6 +83,9 @@ import type { TranscriptMediaVm } from "./gen/TranscriptMediaVm";
 import type { TranscriptVm } from "./gen/TranscriptVm";
 import type { TranscriptWrittenVm } from "./gen/TranscriptWrittenVm";
 import type { UnifiedPushVm } from "./gen/UnifiedPushVm";
+import type { UploadPlanVm } from "./gen/UploadPlanVm";
+import type { UploadProgressVm } from "./gen/UploadProgressVm";
+import type { UploadRunVm } from "./gen/UploadRunVm";
 
 export type {
   CorrectionResultVm,
@@ -487,6 +503,7 @@ export type { ChatInlinePreviewVm } from "./gen/ChatInlinePreviewVm";
 export type { ChatInlineRowVm } from "./gen/ChatInlineRowVm";
 export type { ChatNotifyMode } from "./gen/ChatNotifyMode";
 export type { ChoiceVm } from "./gen/ChoiceVm";
+export type { ChordStyle } from "./gen/ChordStyle";
 export type { ConfigFaultVm } from "./gen/ConfigFaultVm";
 export type { ConfigLayersVm } from "./gen/ConfigLayersVm";
 export type { ConfigOverrideVm } from "./gen/ConfigOverrideVm";
@@ -506,6 +523,7 @@ export type { DefaultAgentChoiceVm } from "./gen/DefaultAgentChoiceVm";
 export type { DefaultAgentVm } from "./gen/DefaultAgentVm";
 export type { DemoBatch } from "./gen/DemoBatch";
 export type { DemoItem } from "./gen/DemoItem";
+export type { DesktopVm } from "./gen/DesktopVm";
 export type { DestinationVm } from "./gen/DestinationVm";
 export type { DeviceClassVm } from "./gen/DeviceClassVm";
 export type { DeviceCodeVm } from "./gen/DeviceCodeVm";
@@ -877,6 +895,8 @@ export type { WordBlockStyle } from "./gen/WordBlockStyle";
 export type { WordBlockVm } from "./gen/WordBlockVm";
 export type { WordRunVm } from "./gen/WordRunVm";
 export type { WordsVm } from "./gen/WordsVm";
+// The Sync pane's drives (`keeper_files::sync_view`).
+export type { DrivesSyncVm, SyncNowVm };
 
 import type { AccountSetupVm } from "./gen/AccountSetupVm";
 import type { AccountShareVm } from "./gen/AccountShareVm";
@@ -1038,6 +1058,7 @@ import type { SyncDeviceVm } from "./gen/SyncDeviceVm";
 import type { SyncFootprintVm } from "./gen/SyncFootprintVm";
 import type { SyncGitVm } from "./gen/SyncGitVm";
 import type { SyncListSettingsVm } from "./gen/SyncListSettingsVm";
+import type { SyncNowVm } from "./gen/SyncNowVm";
 import type { SyncOutcomeVm } from "./gen/SyncOutcomeVm";
 import type { SyncPendingVm } from "./gen/SyncPendingVm";
 import type { SyncProblemsVm } from "./gen/SyncProblemsVm";
@@ -4956,6 +4977,121 @@ export async function filesSetReleaseMode(
 /** Run one foreground keeper-files round on a phone; returns any refusal sentences (119.5). */
 export async function filesPhoneRound(): Promise<string[]> {
   return await invoke<string[]>("files_phone_round");
+}
+
+/**
+ * The Sync pane's drives: the agents server's line, and each domain this
+ * device opens with its link, its waiting puts and its drives (what each
+ * holds here, write-back's upload, problems and conflict copies). Rust
+ * (`keeper_files::sync_view`) decides every sentence; a domain that cannot
+ * be read now is listed with its reason.
+ */
+export async function filesSyncOverview(): Promise<DrivesSyncVm> {
+  return await invoke<DrivesSyncVm>("files_sync_overview");
+}
+
+/**
+ * *Sync now* on a domain: send its waiting puts, run the round when the
+ * server has every change, and wake write-back's pass; what it did, in Rust's
+ * words.
+ */
+export async function filesSyncNow(domain: string): Promise<SyncNowVm> {
+  return await invoke<SyncNowVm>("files_sync_now", { domain });
+}
+
+/** Show a drive's folder on this device in the file manager; Rust reads the folder. */
+export async function filesSyncReveal(domain: string, drive: string): Promise<void> {
+  await invoke<null>("files_sync_reveal", { domain, drive });
+}
+
+/**
+ * Plan an upload into `folder` of an open drive: `sources` are the paths the person picked
+ * or dropped (a phone picker's `file://` URIs too). Rust words the summary, the collision
+ * question and every refusal; nothing is sent.
+ */
+export async function filesUploadPlan(
+  domain: string,
+  drive: string,
+  folder: string,
+  sources: string[],
+): Promise<UploadPlanVm> {
+  return await invoke<UploadPlanVm>("files_upload_plan", { domain, drive, folder, sources });
+}
+
+/**
+ * Run an upload: Rust plans it again, makes the folders it needs, then sends each file,
+ * answering `collide` for a taken name. `onProgress` hears each file's bytes; `runId` names
+ * the run for {@link filesUploadCancel}.
+ */
+export function filesUploadRun(
+  domain: string,
+  drive: string,
+  folder: string,
+  sources: string[],
+  collide: Collide,
+  runId: string,
+  onProgress: (progress: UploadProgressVm) => void,
+): Promise<UploadRunVm> {
+  const channel = new Channel<UploadProgressVm>();
+  channel.onmessage = onProgress;
+  return invoke<UploadRunVm>("files_upload_run", {
+    domain,
+    drive,
+    folder,
+    sources,
+    collide,
+    runId,
+    onProgress: channel,
+  });
+}
+
+/** Stop an upload before its next file; the file being sent finishes. */
+export async function filesUploadCancel(runId: string): Promise<void> {
+  await invoke<null>("files_upload_cancel", { runId });
+}
+
+/** Rename an entry of an open drive in its folder; its new drive-relative path. */
+export async function filesRename(
+  domain: string,
+  drive: string,
+  path: string,
+  name: string,
+): Promise<string> {
+  return await invoke<string>("files_rename", { domain, drive, path, name });
+}
+
+/** What deleting an entry would do, in Rust's words, before it is done. */
+export async function filesDeletePlan(
+  domain: string,
+  drive: string,
+  path: string,
+): Promise<DeletePlanVm> {
+  return await invoke<DeletePlanVm>("files_delete_plan", { domain, drive, path });
+}
+
+/** Delete an entry of an open drive, and everything in it when it is a folder. */
+export async function filesDelete(domain: string, drive: string, path: string): Promise<void> {
+  await invoke<null>("files_delete", { domain, drive, path });
+}
+
+/** Make an empty folder `name` in `parent` of an open drive; its drive-relative path. */
+export async function filesMakeFolder(
+  domain: string,
+  drive: string,
+  parent: string,
+  name: string,
+): Promise<string> {
+  return await invoke<string>("files_make_folder", { domain, drive, parent, name });
+}
+
+/** Open a drive's file in its default application, brought into the drive's folder first. */
+export async function filesOpenHere(domain: string, drive: string, path: string): Promise<void> {
+  await invoke<null>("files_open_here", { domain, drive, path });
+}
+
+/** Show a drive's file in the file manager, brought into the drive's folder first. */
+export async function filesRevealHere(domain: string, drive: string, path: string): Promise<void> {
+  await invoke<null>("files_reveal_here", { domain, drive, path });
 }
 
 /**
@@ -9313,4 +9449,84 @@ export async function listenRecordingRemoved(
 /** The note body `text` without the widgets naming `sessionId`; `null` when none does. */
 export function mediaBlockWithoutSession(text: string, sessionId: string): Promise<string | null> {
   return invoke("media_block_without_session", { text, sessionId });
+}
+
+// ── The graph (Graph view, node panels, structure view) ─────────────────
+//
+// Every read is the domain's local replica; an edit is kept in the domain's
+// graph queue and sent once the link is up. Each rejects `unsupported` where
+// the graph client is not linked (every target but macOS); the surfaces then
+// render their sentence.
+
+/** The domains this device holds, for the Graph view's picker. */
+export function graphDomains(): Promise<GraphDomainsVm> {
+  return invoke("graph_domains");
+}
+
+/** Node `nodeId` of `domain`, with this device's waiting edits beside it. */
+export function graphNode(domain: string, nodeId: string): Promise<GraphNodeAnswerVm> {
+  return invoke("graph_node", { domain, nodeId });
+}
+
+/** The node of a drive entry (file or folder), or that one can be made. */
+export function graphNodeOfEntry(domain: string, entryId: string): Promise<GraphNodeAnswerVm> {
+  return invoke("graph_node_of_entry", { domain, entryId });
+}
+
+/** A note's node; `null` for a note that is not on a drive (no Graph panel). */
+export function graphNodeOfNote(
+  vaultId: string,
+  noteId: string,
+): Promise<GraphNodeAnswerVm | null> {
+  return invoke("graph_node_of_note", { vaultId, noteId });
+}
+
+/** The structure view around `nodeId`, `depth` 1 or 2 hops, at most `limit` nodes. */
+export function graphNeighbourhood(
+  domain: string,
+  nodeId: string,
+  depth: number,
+  limit: number,
+): Promise<GraphNeighbourhoodVm> {
+  return invoke("graph_neighbourhood", { domain, nodeId, depth, limit });
+}
+
+/** One level of the `contains` hierarchy; `parent` `null` is the top. */
+export function graphCollections(
+  domain: string,
+  parent: string | null,
+  limit: number,
+): Promise<GraphCollectionsVm> {
+  return invoke("graph_collections", { domain, parent, limit });
+}
+
+/** What a field offers for the typed text (`kinds` narrows node results). */
+export function graphSuggest(
+  domain: string,
+  field: GraphSuggestField,
+  text: string,
+  kinds: string[] = [],
+  limit = 12,
+): Promise<GraphSuggestionsVm> {
+  return invoke("graph_suggest", { domain, field, text, kinds, limit });
+}
+
+/** Keep one edit in the domain's graph queue; Rust names every precondition. */
+export function graphEdit(domain: string, edit: GraphEditVm): Promise<GraphEditResultVm> {
+  return invoke("graph_edit", { domain, edit });
+}
+
+/** The domain's graph edits waiting to sync and the resolved ones not dismissed. */
+export function graphPending(domain: string): Promise<GraphPendingVm> {
+  return invoke("graph_pending", { domain });
+}
+
+/** A domain's graph edits as the Sync pane's domain row says them (count, locked queue). */
+export function graphSyncLine(domain: string): Promise<GraphSyncLineVm> {
+  return invoke("graph_sync_line", { domain });
+}
+
+/** Let go of a resolved edit once its outcome was read. */
+export function graphIntentDismiss(domain: string, requestId: string): Promise<GraphPendingVm> {
+  return invoke("graph_intent_dismiss", { domain, requestId });
 }

@@ -30,6 +30,8 @@ describe("phone surfaces (Story 66.1, AD-197, AD-27)", () => {
       // Story 66.3: Files rides `sync`. Not yet on the phone: 66.4 adds notes.
       files: "files",
       notes: null,
+      // The Graph view is desktop-first: no phone surface.
+      graph: null,
       recording: null,
       recordings: null,
       sessions: null,

@@ -557,7 +557,7 @@ mod tests {
         // `graph` adds nothing (F15): the registry is `app`'s alone.
         let registry = runtime.shell_registry();
         assert!(registry.views.iter().all(|view| view.module == "app"));
-        assert_eq!(registry.views.len(), 13);
+        assert_eq!(registry.views.len(), 14);
     }
 
     /// A module that fills a slot its required host does not declare.

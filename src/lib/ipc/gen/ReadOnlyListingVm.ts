@@ -43,4 +43,23 @@ collection: string | null,
 /**
  * The drive's card on this device: its folder, mode and holdings.
  */
-card: DriveCardVm, };
+card: DriveCardVm, 
+/**
+ * The id the in-app viewers read and save this drive's files by
+ * (`files-<hex>`): set only when the drive is writable and has a folder
+ * on this device, where a save lands and write-back sends it. `None`
+ * keeps the viewer a read-only preview from the cache.
+ */
+editId: string | null, 
+/**
+ * The files put into this folder from this device that still wait for
+ * the server (queued offline, or refused and kept), in one sentence;
+ * `None` when none waits.
+ */
+queued: string | null, 
+/**
+ * Whether the pane offers to upload from the system's file chooser: the
+ * drive is writable and the chooser here answers paths keeper can read
+ * ([`crate::organise::PICKER_GIVES_PATHS`]; not on Android).
+ */
+pickUpload: boolean, };

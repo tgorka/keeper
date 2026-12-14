@@ -27,6 +27,7 @@ import {
   CommandList,
 } from "@/components/ui/command";
 import { useTelemetryOpening } from "@/hooks/use-telemetry";
+import { readChord } from "@/lib/chord";
 import { logFailure } from "@/lib/failure";
 import type { PaletteChatVm, PaletteMode, PaletteResultsVm } from "@/lib/ipc/client";
 import { paletteQuery } from "@/lib/ipc/client";
@@ -161,7 +162,7 @@ export function CommandPalette() {
           // an action when a non-chat row is highlighted — a surprising "peek". Only
           // chat/contact rows peek (scoped by kind: actions are not in this set); an
           // action or anything else is a deliberate no-op.
-          if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
+          if (readChord(event).mod && event.key === "Enter") {
             event.preventDefault();
             event.stopPropagation();
             const id = selectedValue.current;

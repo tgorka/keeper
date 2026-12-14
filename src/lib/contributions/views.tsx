@@ -16,6 +16,7 @@
 import { type ComponentType, useEffect } from "react";
 import { AgentsWindow } from "@/components/agents/agents-window";
 import { ApprovalPane } from "@/components/approval/approval-pane";
+import { GraphPane } from "@/components/graph/graph-pane";
 import { BridgesPane } from "@/components/layout/bridges-pane";
 import { FilesPane } from "@/components/layout/files-pane";
 import { RecordingPane } from "@/components/layout/recording-pane";
@@ -37,6 +38,7 @@ export const VIEWS: Readonly<Record<string, ComponentType>> = {
   sync: SyncPane,
   files: FilesPane,
   notes: NotesPane,
+  graph: GraphPane,
   sessions: SessionsPane,
   tasks: TasksPane,
   settings: SettingsPane,

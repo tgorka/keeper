@@ -28,6 +28,9 @@ mod build_identity;
 // Epic 66 (AD-198); its three commands sit in the shared handler list.
 mod copy_ipc;
 mod debug_log;
+// How this desktop names and binds things, and the Linux session's answers
+// (Lane L): every target, `None`/no-op off the desktop.
+mod desktop_facts;
 mod failure_notice;
 #[cfg(desktop)]
 #[cfg(target_os = "macos")]
@@ -46,6 +49,14 @@ mod hq_blob_protocol;
 // A read-only root's files (118.4): every target, as its drives are.
 mod files_ipc;
 mod files_readonly_ipc;
+// The Sync pane's drives: each held domain's link, queue and drives.
+mod files_sync_ipc;
+// An open drive's writes from the Files pane: upload, rename, delete, a new
+// folder, a file opened or shown from its folder. Every target.
+mod files_organise_ipc;
+// The viewers' entry commands for a keeper-files drive (`files-<hex>`),
+// branched to from `sync_ipc`'s commands of the same names.
+mod files_edit_ipc;
 // keeper's path readers over a keeper-files drive's folder (119.4).
 mod files_drives;
 // keeper-files on iPhone and Android (119.5): app-container folders and
@@ -59,6 +70,9 @@ mod hq_ipc;
 mod ipc;
 mod jobs_ipc;
 mod lifecycle;
+// The Linux credential store: Secret Service with a keyutils fallback.
+#[cfg(target_os = "linux")]
+mod linux_secrets;
 #[cfg(target_os = "macos")]
 mod macos_open_probe;
 mod macos_version;
@@ -201,6 +215,9 @@ mod module_ports;
 // Settings › Local socket (story 123.4): on every desktop, `unsupported` off macOS.
 #[cfg(desktop)]
 mod wire_ipc;
+// The Graph view and node panels: on every desktop, `unsupported` off macOS.
+#[cfg(desktop)]
+mod graph_ipc;
 
 #[cfg(desktop)]
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -379,7 +396,29 @@ pub fn run() {
     if let Err(error) = shell_registry::start() {
         panic!("keeper's modules failed their start check: {error}");
     }
-    let builder = tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    // One keeper per Linux session (Lane L). Linux has no data-directory lock
+    // (the socket's is macOS-only) and no Dock: launching keeper again from a
+    // launcher or a Hyprland binding, or opening a `keeper://` link (which
+    // Linux delivers as a new process's argument), reaches the running keeper
+    // instead — the link through the deep-link plugin's `on_open_url`, the
+    // launch by bringing the window forward. Registered first, as the plugin
+    // requires — and only where the session-bus address parses: the plugin
+    // `unwrap()`s zbus's parse of it at setup, so an address zbus cannot read
+    // (`DBUS_SESSION_BUS_ADDRESS=disabled:` in some containers) would panic
+    // keeper's start. An address that parses but has no bus behind it is the
+    // plugin's own no-op.
+    #[cfg(target_os = "linux")]
+    let builder = match zbus::Address::session() {
+        Ok(_) => builder.plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
+            tray::show_main_window(app);
+        })),
+        Err(error) => {
+            tracing::warn!(%error, "desktop: no usable session-bus address; a second launch starts a second keeper");
+            builder
+        }
+    };
+    let builder = builder
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_deep_link::init())
         // Native file-picker for the composer attach button (Story 3.7). Returns
@@ -510,6 +549,10 @@ pub fn run() {
             // moves or deletes there reaches the drive (119.2).
             #[cfg(desktop)]
             files_ipc::spawn_write_back_driver();
+            // The graph edits kept on this device: sent whenever a domain's
+            // link is up.
+            #[cfg(desktop)]
+            graph_ipc::spawn_send_driver();
             // The Android voice port's plugin calls and its event channel
             // (98.4), before `voice_ipc::boot` hands the port its language.
             #[cfg(target_os = "android")]
@@ -655,7 +698,9 @@ pub fn run() {
             // `registry_sections()` the ⌘? cheat sheet renders. No accelerators are
             // bound (the JS hooks own every binding); the shortcut is display-only
             // label text. A menu click routes through `on_menu_event` below.
-            #[cfg(desktop)]
+            // Not on Linux (`CapabilitiesVm.native_menu_bar`): there the palette
+            // and the cheat sheet are the registry's surfaces.
+            #[cfg(all(desktop, not(target_os = "linux")))]
             {
                 let native_menu = menu::build_menu(app.handle())?;
                 app.set_menu(native_menu)?;
@@ -663,6 +708,11 @@ pub fn run() {
                     menu::handle_menu_event(app, event.id().as_ref());
                 });
             }
+
+            // The Linux session's window (Lane L): no toolkit title bar under a
+            // tiling compositor (Hyprland, sway, niri, river).
+            #[cfg(target_os = "linux")]
+            desktop_facts::adapt_main_window(app.handle());
 
             // Register the OS-global summon/hide hotkey (Story 9.4): the persisted-or-
             // default accelerator, whose press handler toggles the main window on focus
@@ -1115,6 +1165,19 @@ pub fn run() {
                 files_ipc::files_dehydrate,
                 files_ipc::files_release_now,
                 files_ipc::files_set_release_mode,
+                // The Sync pane's drives: every target, as the pane is.
+                files_sync_ipc::files_sync_overview,
+                files_sync_ipc::files_sync_now,
+                files_sync_ipc::files_sync_reveal,
+                files_organise_ipc::files_upload_plan,
+                files_organise_ipc::files_upload_run,
+                files_organise_ipc::files_upload_cancel,
+                files_organise_ipc::files_rename,
+                files_organise_ipc::files_delete_plan,
+                files_organise_ipc::files_delete,
+                files_organise_ipc::files_make_folder,
+                files_organise_ipc::files_open_here,
+                files_organise_ipc::files_reveal_here,
                 files_phone::files_phone_round,
                 // The jobs of the domains this device holds (122.4).
                 jobs_ipc::jobs_subscribe,
@@ -1791,6 +1854,18 @@ pub fn run() {
         wire_ipc::wire_proposals_subscribe,
         wire_ipc::wire_proposals_unsubscribe,
         wire_ipc::wire_proposal_decide,
+        // The Graph view and node panels: desktop only, absent on a phone.
+        graph_ipc::graph_domains,
+        graph_ipc::graph_node,
+        graph_ipc::graph_node_of_entry,
+        graph_ipc::graph_node_of_note,
+        graph_ipc::graph_neighbourhood,
+        graph_ipc::graph_collections,
+        graph_ipc::graph_suggest,
+        graph_ipc::graph_edit,
+        graph_ipc::graph_pending,
+        graph_ipc::graph_sync_line,
+        graph_ipc::graph_intent_dismiss,
     );
     // The commands that touch a window or a file manager have `Unsupported`
     // twins so the handler list is identical on every target and
@@ -1826,15 +1901,24 @@ pub fn run() {
                 }
                 WindowEvent::CloseRequested { api, .. } => {
                     api.prevent_close();
-                    if let Err(error) = window.hide() {
-                        tracing::warn!(%error, "could not hide main window on close");
-                    }
                     // The window going away is the strongest available signal that
                     // the other machine wants these bytes, so it force-flushes every
                     // notes vault (FR-115, AD-62). A commit needs no network; a push
                     // that cannot complete is a journal row (AD-49), so nothing here
                     // can block the close.
                     notes_vault::flush();
+                    // On Linux a hidden keeper with no tray icon could not be
+                    // quit, so there closing quits (`platform::desktop::close_hides`)
+                    // through the same `ExitRequested` path as the tray's Quit.
+                    let desktop = desktop_facts::desktop()
+                        .unwrap_or(keeper_core::platform::desktop::Desktop::Mac);
+                    if !keeper_core::platform::desktop::close_hides(desktop, tray::present()) {
+                        window.app_handle().exit(0);
+                        return;
+                    }
+                    if let Err(error) = window.hide() {
+                        tracing::warn!(%error, "could not hide main window on close");
+                    }
                 }
                 // Losing focus is the weaker version of the same signal, and it is
                 // the one that fires when the user switches app without hiding

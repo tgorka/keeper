@@ -14,6 +14,7 @@
  * modal overlay that closes anything below it (modal depth ≤ 1).
  */
 import { useEffect } from "react";
+import { readChord } from "@/lib/chord";
 import { commandPaletteStore } from "@/lib/stores/command-palette";
 
 export function useCommandPaletteShortcut(): void {
@@ -24,8 +25,9 @@ export function useCommandPaletteShortcut(): void {
       if (event.isComposing) {
         return;
       }
-      const mod = event.metaKey || event.ctrlKey;
-      if (!mod || event.key.toLowerCase() !== "k") {
+      // ⌘⌥K is Quick Capture, not the palette (`@/lib/chord`).
+      const { mod, option } = readChord(event);
+      if (!mod || option || event.key.toLowerCase() !== "k") {
         return;
       }
       event.preventDefault();

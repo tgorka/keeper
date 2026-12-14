@@ -420,7 +420,7 @@ fn the_app_module_starts_and_declares_todays_interface() {
         Runtime::build(info(&["open-inbox"]), vec![app_module()]).expect("app module should start");
 
     let registry = runtime.shell_registry();
-    assert_eq!(registry.views.len(), 13);
+    assert_eq!(registry.views.len(), 14);
     let first_three: Vec<&str> = registry
         .views
         .iter()

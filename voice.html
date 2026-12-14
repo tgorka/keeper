@@ -6,8 +6,22 @@
          the window is 220×40, undecorated, click-through and never focused, so
          there is nothing to lay out but one line and one bar, and nothing here
          is ever typed into. Created hidden at boot by voice_window.rs, only on a
-         desktop whose port can listen. -->
+         desktop whose port can listen. The appearance script is index.html's,
+         verbatim, so every window starts in the system's appearance alike. -->
     <title>keeper — voice</title>
+    <script>
+      (() => {
+        let chosen = "system";
+        try {
+          chosen = localStorage.getItem("theme") || "system";
+        } catch {}
+        if (chosen === "system") {
+          chosen = matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+        }
+        document.documentElement.classList.add(chosen);
+        document.documentElement.style.colorScheme = chosen;
+      })();
+    </script>
   </head>
 
   <body>

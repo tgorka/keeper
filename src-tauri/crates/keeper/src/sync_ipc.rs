@@ -4270,6 +4270,10 @@ pub async fn sync_open_entry(
     }
     #[cfg(desktop)]
     {
+        // A `keeper-files` drive (`files-<hex>`): its folder, not a profile.
+        if is_files_root(&id) {
+            return crate::files_edit_ipc::open_entry(id, subpath).await;
+        }
         let engine = engine_of(&state)?;
         let profiles = engine.list_profiles().map_err(|e| sync_ipc_error(&e))?;
         let profile = find_profile(&profiles, &id)?;
@@ -4549,6 +4553,10 @@ pub async fn sync_read_text(
     id: String,
     subpath: String,
 ) -> Result<keeper_core::text_file::TextFileVm, IpcError> {
+    // A `keeper-files` drive (`files-<hex>`): its folder, not a profile.
+    if is_files_root(&id) {
+        return crate::files_edit_ipc::read_text(id, subpath).await;
+    }
     let engine = engine_of(&state)?;
     let profiles = engine.list_profiles().map_err(|e| sync_ipc_error(&e))?;
     let profile = find_profile(&profiles, &id)?;
@@ -4750,6 +4758,10 @@ pub async fn sync_read_document(
     id: String,
     subpath: String,
 ) -> Result<keeper_core::document::DocumentVm, IpcError> {
+    // A `keeper-files` drive (`files-<hex>`): its folder, not a profile.
+    if is_files_root(&id) {
+        return crate::files_edit_ipc::read_document(id, subpath).await;
+    }
     let engine = engine_of(&state)?;
     let profiles = engine.list_profiles().map_err(|e| sync_ipc_error(&e))?;
     let profile = find_profile(&profiles, &id)?;
@@ -5138,6 +5150,11 @@ pub async fn sync_write_entry(
     subpath: String,
     content: String,
 ) -> Result<(), IpcError> {
+    // A `keeper-files` drive (`files-<hex>`): saved into its folder, sent by
+    // write-back.
+    if is_files_root(&id) {
+        return crate::files_edit_ipc::write_entry(id, subpath, content).await;
+    }
     let profile = routable_profile(&state, &id)?;
     let (vault, scope) = vault_and_scope(&profile);
     let route = scope
@@ -5271,6 +5288,10 @@ pub async fn sync_read_frontmatter(
     id: String,
     subpath: String,
 ) -> Result<String, IpcError> {
+    // A `keeper-files` drive (`files-<hex>`): its folder, not a profile.
+    if is_files_root(&id) {
+        return crate::files_edit_ipc::read_frontmatter(id, subpath).await;
+    }
     let profile = routable_profile(&state, &id)?;
     let (vault, scope) = vault_and_scope(&profile);
     scope
@@ -5336,6 +5357,11 @@ pub async fn sync_write_frontmatter(
     // module deliberately spells every other `tauri::` name in full.
     use tauri::Emitter as _;
 
+    // A `keeper-files` drive (`files-<hex>`): its folder, not a profile.
+    if is_files_root(&id) {
+        return crate::files_edit_ipc::write_frontmatter(app, id, subpath, expect, frontmatter)
+            .await;
+    }
     let profile = routable_profile(&state, &id)?;
     let (vault, scope) = vault_and_scope(&profile);
     let route = scope

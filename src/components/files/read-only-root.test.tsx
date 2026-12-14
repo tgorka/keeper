@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DOWNLOAD_LABEL, LOCAL_VIRTUAL_TEXT, PIN_LABEL } from "@/components/files/local-state";
 import {
@@ -13,7 +13,9 @@ import {
 } from "@/components/files/read-only-root";
 import type { ReadOnlyEntryVm, ReadOnlyListingVm, ReadOnlyRootVm } from "@/lib/ipc/client";
 import type { DriveCardVm } from "@/lib/ipc/gen/DriveCardVm";
+import type { GraphDomainsVm } from "@/lib/ipc/gen/GraphDomainsVm";
 import type { LocalState } from "@/lib/ipc/gen/LocalState";
+import { filesTargetStore } from "@/lib/stores/files-target";
 
 const REASON =
   "This drive is a read-only copy of its git repository. " +
@@ -118,6 +120,9 @@ function makeListing(domain: string, drive: string, path: string): ReadOnlyListi
     },
     folderLocal: VIRTUAL_LOCAL,
     collection: null,
+    editId: null,
+    queued: null,
+    pickUpload: false,
     card: card(domain, drive),
   };
 }
@@ -130,6 +135,7 @@ const filesReadonlyList = vi.fn(
 const filesReadonlyGet = vi.fn(async (_domain: string, _entryId: string): Promise<void> => {});
 const filesPin = vi.fn(async (_domain: string, _drive: string, _path: string): Promise<void> => {});
 
+const graphDomains = vi.fn(async (): Promise<GraphDomainsVm> => ({ domains: [], sentence: null }));
 vi.mock("@/lib/ipc/client", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/ipc/client")>();
   return {
@@ -138,6 +144,7 @@ vi.mock("@/lib/ipc/client", async (importOriginal) => {
     filesReadonlyList: (d: string, r: string, p: string) => filesReadonlyList(d, r, p),
     filesReadonlyGet: (d: string, e: string) => filesReadonlyGet(d, e),
     filesPin: (d: string, r: string, p: string) => filesPin(d, r, p),
+    graphDomains: () => graphDomains(),
   };
 });
 
@@ -168,6 +175,8 @@ describe("118.4 — the read-only root (AC5, AC3)", () => {
     );
     filesReadonlyGet.mockReset();
     filesReadonlyGet.mockImplementation(async (_domain: string, _entryId: string) => {});
+    graphDomains.mockReset();
+    graphDomains.mockRejectedValue({ code: "unsupported", message: "no graph in this build" });
   });
 
   afterEach(() => {
@@ -382,5 +391,110 @@ describe("118.4 — the read-only root (AC5, AC3)", () => {
     expect(container.firstChild).toBeNull();
     expect(container.innerHTML).toBe("");
     expect(filesReadonlyList).not.toHaveBeenCalled();
+  });
+});
+
+describe("the graph in Files: a row's node, and Open in Files", () => {
+  const HELD: GraphDomainsVm = {
+    domains: [{ domain: "tgdrive", ready: true, nodes: 3, link: "Connected", sentence: null }],
+    sentence: null,
+  };
+  const MARKED: ReadOnlyEntryVm = {
+    ...(TREE[""]?.[1] as ReadOnlyEntryVm),
+    node: {
+      id: "N1",
+      kind: "Resource",
+      title: "Notes",
+      lifecycle: "active",
+      titleGenerated: false,
+    },
+  };
+
+  beforeEach(() => {
+    filesReadonlyList.mockReset();
+    filesReadonlyList.mockImplementation(async (domain: string, drive: string, path: string) => {
+      const listing = makeListing(domain, drive, path);
+      return path === ""
+        ? { ...listing, entries: listing.entries.map((e) => (e.id === MARKED.id ? MARKED : e)) }
+        : listing;
+    });
+    filesTargetStore.setState({ target: null });
+    graphDomains.mockReset();
+    graphDomains.mockRejectedValue({ code: "unsupported", message: "no graph in this build" });
+  });
+
+  afterEach(() => {
+    cleanup();
+  });
+
+  it("puts the node button on an entry with a node where this device holds the graph", async () => {
+    graphDomains.mockResolvedValueOnce(HELD);
+    render(
+      <ReadOnlyRootBrowser root={root({ asOfMs: AS_OF_MS, state: "current", sentence: null })} />,
+    );
+    expect(await screen.findByRole("button", { name: "Node Notes" })).toBeInTheDocument();
+    // A read-only drive's entry without a node is offered none.
+    expect(screen.queryByRole("button", { name: "Create node" })).toBeNull();
+  });
+
+  it("offers no node button where the graph is not held here", async () => {
+    render(
+      <ReadOnlyRootBrowser root={root({ asOfMs: AS_OF_MS, state: "current", sentence: null })} />,
+    );
+    await screen.findByTestId(`${READ_ONLY_ROW_TESTID}-e-notes`);
+    await waitFor(() => expect(graphDomains).toHaveBeenCalled());
+    expect(screen.queryByRole("button", { name: /Node/ })).toBeNull();
+  });
+
+  it("lists the folder Open in Files names and selects its entry, for its own drive only", async () => {
+    render(
+      <ReadOnlyRootBrowser root={root({ asOfMs: AS_OF_MS, state: "current", sentence: null })} />,
+    );
+    await screen.findByTestId(`${READ_ONLY_ROW_TESTID}-e-notes`);
+    act(() => {
+      filesTargetStore
+        .getState()
+        .show({ domain: "neuradrive", drive: "tgdrive", folder: "Photos", entryId: "e-beach" });
+    });
+    expect(filesReadonlyList).not.toHaveBeenCalledWith("tgdrive", "tgdrive", "Photos");
+    act(() => {
+      filesTargetStore
+        .getState()
+        .show({ domain: "tgdrive", drive: "tgdrive", folder: "Photos", entryId: "e-beach" });
+    });
+    const row = await screen.findByTestId(`${READ_ONLY_ROW_TESTID}-e-beach`);
+    await waitFor(() => expect(row.closest("li")).toHaveAttribute("aria-current", "true"));
+    expect(document.activeElement).toBe(row);
+    expect(filesReadonlyList).toHaveBeenCalledWith("tgdrive", "tgdrive", "Photos");
+    expect(filesTargetStore.getState().target).toBeNull();
+  });
+
+  it("lets a target go at once, so a folder that no longer lists never holds the browser", async () => {
+    filesReadonlyList.mockImplementation(async (domain: string, drive: string, path: string) => {
+      if (path === "Moved")
+        throw { code: "not_found", message: "This folder is not in the drive." };
+      return makeListing(domain, drive, path);
+    });
+    render(
+      <ReadOnlyRootBrowser root={root({ asOfMs: AS_OF_MS, state: "current", sentence: null })} />,
+    );
+    const photos = await screen.findByTestId(`${READ_ONLY_ROW_TESTID}-e-photos`);
+    act(() => {
+      filesTargetStore
+        .getState()
+        .show({ domain: "tgdrive", drive: "tgdrive", folder: "Moved", entryId: "e-gone" });
+    });
+    await waitFor(() =>
+      expect(filesReadonlyList).toHaveBeenCalledWith("tgdrive", "tgdrive", "Moved"),
+    );
+    expect(filesTargetStore.getState().target).toBeNull();
+    // The folder the person picks next is listed and stays listed.
+    fireEvent.click(photos);
+    expect(await screen.findByTestId(`${READ_ONLY_ROW_TESTID}-e-beach`)).toBeInTheDocument();
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(screen.getByTestId(`${READ_ONLY_ROW_TESTID}-e-beach`)).toBeInTheDocument();
+    expect(filesReadonlyList).toHaveBeenLastCalledWith("tgdrive", "tgdrive", "Photos");
   });
 });

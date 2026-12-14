@@ -111,6 +111,7 @@ import {
 } from "@/lib/ipc/client";
 import { useCapabilitiesStore } from "@/lib/stores/capabilities";
 import { useNotesVaultsStore } from "@/lib/stores/notes-vaults";
+import { REVEAL_LABEL } from "@/lib/stores/platform";
 import { primaryViewStore } from "@/lib/stores/primary-view";
 import { recordingMetaStore } from "@/lib/stores/recording-meta";
 import { truncateGraphemes } from "@/lib/truncate";
@@ -1785,7 +1786,7 @@ export const NOTE_PATH_ACTIONS_LABEL = "Actions for";
  * recordings browser) and `REVEAL_IN_FINDER_LABEL` (the recording completion
  * card): one affordance, one wording, wherever it appears.
  */
-export const NOTE_REVEAL_LABEL = "Reveal in Finder";
+export const NOTE_REVEAL_LABEL = REVEAL_LABEL;
 
 /** The Preview item's label — it hands the file to the system handler and stops caring. */
 export const NOTE_PREVIEW_LABEL = "Preview";

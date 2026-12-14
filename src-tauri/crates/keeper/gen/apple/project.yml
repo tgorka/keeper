@@ -56,7 +56,7 @@ targets:
       properties:
         LSRequiresIPhoneOS: true
         # Launch theming (Story 15.1, FR-59): the LaunchScreen background is the
-        # `LaunchBackground` asset-catalog color (light #FFFFFF / dark #0A0A0A) so the
+        # `LaunchBackground` asset-catalog color (light #F4F2EC / dark #0D1210) so the
         # native launch matches the app's `--background` in both appearances with no flash.
         # UIUserInterfaceStyle is intentionally OMITTED (stays Automatic) so the launch
         # screen follows the system appearance, matching next-themes' defaultTheme="system".

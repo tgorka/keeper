@@ -962,3 +962,41 @@ fn a_resume_sends_only_what_nothing_is_known_of() {
         );
     }
 }
+
+/// keeper's own window reads a person's waiting edit with its change, across
+/// a restart; once resolved it keeps only the outcome (its graph position),
+/// never the payload.
+#[test]
+fn a_person_s_intents_carry_their_change_until_resolved() {
+    let dir = tempfile::tempdir().expect("dir");
+    let (_, prepared) = queued(dir.path());
+    let id = prepared.request().request_id.clone();
+    let mut queue = reopen(dir.path());
+    let intents = queue.intents().expect("intents");
+    assert_eq!(intents.len(), 1);
+    assert_eq!(intents[0].state, State::Queued);
+    assert_eq!(
+        intents[0].payload.as_ref(),
+        Some(&prepared.request().payload)
+    );
+    queue
+        .mark(&id, State::Queued, State::Submitting, Some("sent"), 11)
+        .expect("sent");
+    queue
+        .resolve(
+            &id,
+            State::Submitting,
+            State::Accepted,
+            &Resolution {
+                event_id: Some("E1".to_owned()),
+                graph_seq: Some("42".to_owned()),
+                code: None,
+            },
+            12,
+        )
+        .expect("resolved");
+    let intents = reopen(dir.path()).intents().expect("intents");
+    assert_eq!(intents[0].state, State::Accepted);
+    assert_eq!(intents[0].graph_seq.as_deref(), Some("42"));
+    assert!(intents[0].payload.is_none());
+}

@@ -9,6 +9,7 @@
  */
 import { useEffect } from "react";
 import { SESSION_RECORD_NAME } from "@/components/sessions/session-detail";
+import { readChord } from "@/lib/chord";
 import { sessionsLogToday } from "@/lib/ipc/client";
 import { phoneSurfaceFor } from "@/lib/phone-surfaces";
 import { capabilitiesStore, isReducedCapabilityPlatform } from "@/lib/stores/capabilities";
@@ -60,7 +61,7 @@ export async function logTodayInCurrentSession(): Promise<void> {
 export function useSessionsShortcut(): void {
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      const mod = event.metaKey || event.ctrlKey;
+      const { mod, option } = readChord(event);
       if (!mod) {
         return;
       }
@@ -75,7 +76,7 @@ export function useSessionsShortcut(): void {
       if (isTypingTarget(event.target)) {
         return;
       }
-      if (!event.altKey) {
+      if (!option) {
         // ⌘7 — the board. Ctrl+7 is the non-mac twin, matching ⌘1–⌘6.
         if (event.key === "7") {
           if (phone && phoneSurfaceFor("sessions", state.capabilities) === null) {

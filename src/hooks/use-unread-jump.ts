@@ -14,6 +14,7 @@
  * IME-guarded and `preventDefault`s.
  */
 import { useEffect } from "react";
+import { readChord } from "@/lib/chord";
 import { renderedWindowRooms } from "@/lib/rendered-window";
 import { accountsStore } from "@/lib/stores/accounts";
 import { archiveRoomsStore } from "@/lib/stores/archive-rooms";
@@ -27,10 +28,11 @@ export function useUnreadJump(): void {
       if (event.isComposing) {
         return;
       }
-      // `⌥⌘↓` / `⌥⌘↑` (⌥⌃ for non-mac parity). Alt must be held together with ⌘ or
-      // ⌃; a bare ↑/↓ carries no modifier and falls through to list/timeline nav.
-      const mod = event.metaKey || event.ctrlKey;
-      if (!event.altKey || !mod || (event.key !== "ArrowDown" && event.key !== "ArrowUp")) {
+      // `⌥⌘↓` / `⌥⌘↑` (⌥⌃ for non-mac parity; Ctrl+Alt on Linux, `@/lib/chord`).
+      // Both modifiers must be held; a bare ↑/↓ carries no modifier and falls
+      // through to list/timeline nav.
+      const { mod, option } = readChord(event);
+      if (!option || !mod || (event.key !== "ArrowDown" && event.key !== "ArrowUp")) {
         return;
       }
       const rooms = renderedWindowRooms(
