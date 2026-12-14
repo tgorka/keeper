@@ -209,6 +209,9 @@ mod module_ports;
 // Settings › Local socket (story 123.4): on every desktop, `unsupported` off macOS.
 #[cfg(desktop)]
 mod wire_ipc;
+// The Graph view and node panels: on every desktop, `unsupported` off macOS.
+#[cfg(desktop)]
+mod graph_ipc;
 
 #[cfg(desktop)]
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -518,6 +521,10 @@ pub fn run() {
             // moves or deletes there reaches the drive (119.2).
             #[cfg(desktop)]
             files_ipc::spawn_write_back_driver();
+            // The graph edits kept on this device: sent whenever a domain's
+            // link is up.
+            #[cfg(desktop)]
+            graph_ipc::spawn_send_driver();
             // The Android voice port's plugin calls and its event channel
             // (98.4), before `voice_ipc::boot` hands the port its language.
             #[cfg(target_os = "android")]
@@ -1812,6 +1819,18 @@ pub fn run() {
         wire_ipc::wire_proposals_subscribe,
         wire_ipc::wire_proposals_unsubscribe,
         wire_ipc::wire_proposal_decide,
+        // The Graph view and node panels: desktop only, absent on a phone.
+        graph_ipc::graph_domains,
+        graph_ipc::graph_node,
+        graph_ipc::graph_node_of_entry,
+        graph_ipc::graph_node_of_note,
+        graph_ipc::graph_neighbourhood,
+        graph_ipc::graph_collections,
+        graph_ipc::graph_suggest,
+        graph_ipc::graph_edit,
+        graph_ipc::graph_pending,
+        graph_ipc::graph_pending_count,
+        graph_ipc::graph_intent_dismiss,
     );
     // The commands that touch a window or a file manager have `Unsupported`
     // twins so the handler list is identical on every target and

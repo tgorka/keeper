@@ -32,6 +32,15 @@ import type { FilesDeletePlanVm } from "./gen/FilesDeletePlanVm";
 import type { FilesDeleteReceiptVm } from "./gen/FilesDeleteReceiptVm";
 import type { FilesListingVm } from "./gen/FilesListingVm";
 import type { GitRetirementNoticeVm } from "./gen/GitRetirementNoticeVm";
+import type { GraphCollectionsVm } from "./gen/GraphCollectionsVm";
+import type { GraphDomainsVm } from "./gen/GraphDomainsVm";
+import type { GraphEditResultVm } from "./gen/GraphEditResultVm";
+import type { GraphEditVm } from "./gen/GraphEditVm";
+import type { GraphNeighbourhoodVm } from "./gen/GraphNeighbourhoodVm";
+import type { GraphNodeAnswerVm } from "./gen/GraphNodeAnswerVm";
+import type { GraphPendingVm } from "./gen/GraphPendingVm";
+import type { GraphSuggestField } from "./gen/GraphSuggestField";
+import type { GraphSuggestionsVm } from "./gen/GraphSuggestionsVm";
 import type { IpcError } from "./gen/IpcError";
 import type { JobsVm } from "./gen/JobsVm";
 import type { LifecyclePhase } from "./gen/LifecyclePhase";
@@ -9437,4 +9446,84 @@ export async function listenRecordingRemoved(
 /** The note body `text` without the widgets naming `sessionId`; `null` when none does. */
 export function mediaBlockWithoutSession(text: string, sessionId: string): Promise<string | null> {
   return invoke("media_block_without_session", { text, sessionId });
+}
+
+// ── The graph (Graph view, node panels, structure view) ─────────────────
+//
+// Every read is the domain's local replica; an edit is kept in the domain's
+// graph queue and sent once the link is up. Each rejects `unsupported` where
+// the graph client is not linked (every target but macOS); the surfaces then
+// render their sentence.
+
+/** The domains this device holds, for the Graph view's picker. */
+export function graphDomains(): Promise<GraphDomainsVm> {
+  return invoke("graph_domains");
+}
+
+/** Node `nodeId` of `domain`, with this device's waiting edits beside it. */
+export function graphNode(domain: string, nodeId: string): Promise<GraphNodeAnswerVm> {
+  return invoke("graph_node", { domain, nodeId });
+}
+
+/** The node of a drive entry (file or folder), or that one can be made. */
+export function graphNodeOfEntry(domain: string, entryId: string): Promise<GraphNodeAnswerVm> {
+  return invoke("graph_node_of_entry", { domain, entryId });
+}
+
+/** A note's node; `null` for a note that is not on a drive (no Graph panel). */
+export function graphNodeOfNote(
+  vaultId: string,
+  noteId: string,
+): Promise<GraphNodeAnswerVm | null> {
+  return invoke("graph_node_of_note", { vaultId, noteId });
+}
+
+/** The structure view around `nodeId`, `depth` 1 or 2 hops, at most `limit` nodes. */
+export function graphNeighbourhood(
+  domain: string,
+  nodeId: string,
+  depth: number,
+  limit: number,
+): Promise<GraphNeighbourhoodVm> {
+  return invoke("graph_neighbourhood", { domain, nodeId, depth, limit });
+}
+
+/** One level of the `contains` hierarchy; `parent` `null` is the top. */
+export function graphCollections(
+  domain: string,
+  parent: string | null,
+  limit: number,
+): Promise<GraphCollectionsVm> {
+  return invoke("graph_collections", { domain, parent, limit });
+}
+
+/** What a field offers for the typed text (`kinds` narrows node results). */
+export function graphSuggest(
+  domain: string,
+  field: GraphSuggestField,
+  text: string,
+  kinds: string[] = [],
+  limit = 12,
+): Promise<GraphSuggestionsVm> {
+  return invoke("graph_suggest", { domain, field, text, kinds, limit });
+}
+
+/** Keep one edit in the domain's graph queue; Rust names every precondition. */
+export function graphEdit(domain: string, edit: GraphEditVm): Promise<GraphEditResultVm> {
+  return invoke("graph_edit", { domain, edit });
+}
+
+/** The domain's graph edits waiting to sync and the resolved ones not dismissed. */
+export function graphPending(domain: string): Promise<GraphPendingVm> {
+  return invoke("graph_pending", { domain });
+}
+
+/** How many of the domain's graph edits wait to reach the server (Sync). */
+export function graphPendingCount(domain: string): Promise<number> {
+  return invoke("graph_pending_count", { domain });
+}
+
+/** Let go of a resolved edit once its outcome was read. */
+export function graphIntentDismiss(domain: string, requestId: string): Promise<GraphPendingVm> {
+  return invoke("graph_intent_dismiss", { domain, requestId });
 }

@@ -148,7 +148,7 @@ fn policy(data_dir: &Path) -> WirePolicy {
 
 /// The agents server this device is paired with, and where its graph state
 /// lives.
-fn server_and_state(data_dir: &Path) -> (String, PathBuf) {
+pub(crate) fn server_and_state(data_dir: &Path) -> (String, PathBuf) {
     let server = keeper_core::registry::get_agents_server_url(data_dir)
         .ok()
         .flatten()

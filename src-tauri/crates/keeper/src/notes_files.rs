@@ -92,7 +92,7 @@ pub(crate) fn register_drive(held: &HeldDrive) -> Option<Vault> {
 }
 
 /// A note's path in its drive.
-fn drive_rel(vault: &Vault, rel: &str) -> String {
+pub(crate) fn drive_rel(vault: &Vault, rel: &str) -> String {
     if vault.config.subfolder.is_empty() {
         rel.to_owned()
     } else {
