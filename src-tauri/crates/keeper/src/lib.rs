@@ -403,11 +403,21 @@ pub fn run() {
     // Linux delivers as a new process's argument), reaches the running keeper
     // instead — the link through the deep-link plugin's `on_open_url`, the
     // launch by bringing the window forward. Registered first, as the plugin
-    // requires.
+    // requires — and only where the session-bus address parses: the plugin
+    // `unwrap()`s zbus's parse of it at setup, so an address zbus cannot read
+    // (`DBUS_SESSION_BUS_ADDRESS=disabled:` in some containers) would panic
+    // keeper's start. An address that parses but has no bus behind it is the
+    // plugin's own no-op.
     #[cfg(target_os = "linux")]
-    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
-        tray::show_main_window(app);
-    }));
+    let builder = match zbus::Address::session() {
+        Ok(_) => builder.plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
+            tray::show_main_window(app);
+        })),
+        Err(error) => {
+            tracing::warn!(%error, "desktop: no usable session-bus address; a second launch starts a second keeper");
+            builder
+        }
+    };
     let builder = builder
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_deep_link::init())
