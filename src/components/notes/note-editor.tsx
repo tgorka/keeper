@@ -715,6 +715,7 @@ export function NoteEditor({
         media,
         widgetSlash,
         mediaHints,
+        tokens,
       ] = await Promise.all([
         import("@codemirror/state"),
         import("@codemirror/view"),
@@ -742,6 +743,9 @@ export function NoteEditor({
         import("./editor/widget-slash"),
         // Keys, values and refusals while a media block's source is open.
         import("./editor/media-hints"),
+        // CodeMirror's own chrome (menus, hints, matches) in keeper's tokens,
+        // so it follows the light/dark theme with the rest of the window.
+        import("@/lib/codemirror-tokens"),
       ]);
       if (disposed) {
         return;
@@ -798,6 +802,7 @@ export function NoteEditor({
             // windows its transcript against it, and neither works against a
             // scroller that never scrolls with the note's own box around it.
             view.EditorView.theme({ "&": { height: "100%" } }),
+            tokens.tokenTheme,
             // CodeMirror gives its content `role="textbox"` and no accessible
             // name, so the editable region announced itself as an unlabelled
             // text box on every surface that mounts this editor.
