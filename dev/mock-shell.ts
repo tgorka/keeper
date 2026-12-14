@@ -211,6 +211,7 @@ import {
   markFreshTranscribed,
   mediaBlockMockHandlers,
 } from "./media-block-fixture";
+import { graphMockHandlers } from "./mock-graph";
 import { transcriptionMockHandlers } from "./transcription-fixture";
 import UNIFIEDPUSH_FIXTURE from "./unifiedpush-fixture.json";
 
@@ -11408,6 +11409,7 @@ let mockGitRetirementNotice: GitRetirementNoticeVm | null = {
 const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = {
   ...hqHandlers,
   ...wireHandlers,
+  ...graphMockHandlers(),
   ...sessionHandlers,
   ...peopleHandlers,
   ...instanceHandlers,
