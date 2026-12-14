@@ -39,6 +39,7 @@ done
 
 OUT_DIR="$(mkdir -p "${1:-dist-linux}" && cd "${1:-dist-linux}" && pwd)"
 CONF="src-tauri/crates/keeper/tauri.conf.json"
+LINUX_CONF="src-tauri/crates/keeper/tauri.linux.conf.json"
 VERSION="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$CONF")"
 NAME="keeper-$VERSION"
 
@@ -54,7 +55,11 @@ bash scripts/build-keeper-cli.sh
 # --ignore-scripts: the only lifecycle script is `prepare` (lefthook), which a
 # build has no use for and which refuses where core.hooksPath is set.
 bun install --frozen-lockfile --ignore-scripts
-bun run tauri build --no-bundle --config "$CONF"
+# The Linux file merged LAST: the CLI already merges tauri.linux.conf.json into
+# the default file, but an explicit `--config tauri.conf.json` (what the
+# package.json scripts pass) would be merged over it again and bring back the
+# macOS sidecar list.
+bun run tauri build --no-bundle --config "$CONF" --config "$LINUX_CONF"
 
 TARGET_DIR="$(cargo metadata --manifest-path src-tauri/Cargo.toml --format-version 1 --no-deps \
   | python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')"
