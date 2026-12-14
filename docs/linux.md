@@ -170,3 +170,23 @@ git commit -m "pin the v<version> linux tarball" nix/release.json
 - **One keeper per session** needs a session bus. Where the session-bus
   address cannot be read (for example `DBUS_SESSION_BUS_ADDRESS=disabled:` in
   a container) keeper starts without that check and logs a warning.
+- **A file another device deleted or a release frees** leaves this disk only
+  when keeper can see that no program has it open: it reads every process's
+  `/proc/<pid>/fd`. A process of yours whose descriptors the kernel will not
+  show keeper (one running with a capability keeper lacks, or under another
+  primary group) makes keeper answer "cannot tell", and the file stays, listed
+  in Sync under its drive with "keeper cannot tell on this system whether
+  another program has it open" — nothing is lost, but deletes from other
+  devices are not applied while it runs. On NixOS this is likely
+  `gnome-keyring-daemon`, which the `services.gnome.gnome-keyring` module starts
+  through a capability wrapper (`cap_ipc_lock`); check with
+  `grep -E 'Name|CapEff' /proc/$(pgrep -f gnome-keyring-daemon)/status`. If its
+  `CapEff` is not all zeros and Sync lists such files, use gnome-keyring built
+  with `useWrappedDaemon = false` (an overlay:
+  `gnome-keyring = prev.gnome-keyring.override { useWrappedDaemon = false; }`),
+  at the cost of its secrets not being locked in memory. keeper does not skip
+  such processes itself: telling a daemon from an editor with an extra
+  capability is not something it can do safely.
+- **Light and dark** follow the desktop through the portal's Settings
+  interface, which `xdg-desktop-portal-gtk` provides (the Hyprland portal alone
+  does not).
