@@ -85,6 +85,7 @@ import { formatDraftAge } from "@/lib/format-time";
 import type { NoteOrder, NoteRowVm, NoteTagTerm } from "@/lib/ipc/client";
 import { markRuns } from "@/lib/mark-runs";
 import type { TagChip } from "@/lib/stores/notes-filters";
+import { REVEAL_LABEL } from "@/lib/stores/platform";
 import { cn } from "@/lib/utils";
 
 /** How many tag chips a row shows before it collapses the rest into `+n`. */
@@ -182,7 +183,7 @@ export const NOTE_ROW_UNARCHIVE_LABEL = "Unarchive";
  * disabled — where the platform has no user-visible file manager, which is the
  * rule the Files tree, the recordings browser and the completion card all
  * follow: a control that fails on activation is worse than no control. */
-export const NOTE_ROW_REVEAL_LABEL = "Reveal in Finder";
+export const NOTE_ROW_REVEAL_LABEL = REVEAL_LABEL;
 
 /** The row verbs the list binds to keys and the menu offers by name. */
 export type NoteRowVerb = "e" | "p" | "u" | "r" | "d";

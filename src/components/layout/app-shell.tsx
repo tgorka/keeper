@@ -39,7 +39,7 @@ import { useUnreadJump } from "@/hooks/use-unread-jump";
 import { useVerification } from "@/hooks/use-verification";
 import { useViewShortcuts } from "@/hooks/use-view-shortcuts";
 import { UnboundView, VIEW_PANEL_EMPTY_SENTENCES, VIEWS } from "@/lib/contributions/views";
-import { useCapabilitiesStore } from "@/lib/stores/capabilities";
+import { isReducedCapabilityPlatform, useCapabilitiesStore } from "@/lib/stores/capabilities";
 import { hydrateColumnFold } from "@/lib/stores/column-fold";
 import { useDetailStore } from "@/lib/stores/detail-ui";
 import { hydrateFilesTree } from "@/lib/stores/files-tree";
@@ -217,12 +217,12 @@ export function AppShell() {
   const storeCloseDetail = useDetailStore((s) => s.closeDetail);
   const toggleDetail = useDetailStore((s) => s.toggleDetail);
   const toggleRef = useRef<HTMLButtonElement>(null);
-  // The ⌘? cheat-sheet overlay and the native menu bar are the two projections of
-  // the same action registry (Story 9.3), so `nativeMenuBar` is the honest flag:
-  // where there's no native menu bar (the phone tier) the cheat sheet is unmounted.
-  // The `useCheatSheetShortcut()` hook stays wired above (rules-of-hooks); only the
-  // overlay is gated, so an unmounted overlay simply cannot render.
-  const nativeMenuBar = useCapabilitiesStore((s) => s.capabilities.nativeMenuBar);
+  // The ⌘? cheat sheet is the registry's reference on every desktop (Story 9.3):
+  // beside the native menu bar on a Mac, in place of one on Linux, which has none.
+  // The phone tier has neither, so there the overlay is unmounted. The
+  // `useCheatSheetShortcut()` hook stays wired above (rules-of-hooks) and makes
+  // the same test; only the overlay is gated, so an unmounted overlay cannot render.
+  const cheatSheet = useCapabilitiesStore((s) => s.hydrated && !isReducedCapabilityPlatform(s));
   // Where the platform floats the window controls over the webview (desktop macOS,
   // via the macOS-only `titleBarStyle`/`hiddenTitle` keys) the app owes the window
   // its own drag region; under a real title bar the same band would be empty space
@@ -392,7 +392,7 @@ export function AppShell() {
       <NewChatDialog />
       <TranscribeAFileHost />
       <CommandPalette />
-      {nativeMenuBar && <CheatSheetOverlay />}
+      {cheatSheet && <CheatSheetOverlay />}
 
       {detailFloating && !phone && (
         <Sheet open={detailOpen} onOpenChange={handleSheetOpenChange}>

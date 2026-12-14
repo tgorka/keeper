@@ -63,6 +63,7 @@ import {
   useNotesActions,
 } from "@/hooks/use-notes-actions";
 import { useNotesChanges } from "@/hooks/use-notes-changes";
+import { readChord } from "@/lib/chord";
 import { countLabel, NOTES } from "@/lib/count-label";
 import { logFailure } from "@/lib/failure";
 import type { NoteRailVaultVm, NoteRowVm, NoteSpaceVm } from "@/lib/ipc/client";
@@ -321,8 +322,8 @@ export function NotesPane() {
   // mounts this listener, so neither can fire from another surface.
   useEffect(() => {
     const onKeyDown = (event: globalThis.KeyboardEvent) => {
-      const mod = event.metaKey || event.ctrlKey;
-      if (!mod || event.altKey) {
+      const { mod, option } = readChord(event);
+      if (!mod || option) {
         return;
       }
       // Something closer to the keystroke already answered it — an open editor

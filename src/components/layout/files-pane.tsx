@@ -184,6 +184,7 @@ import {
   useFilesTree,
 } from "@/lib/stores/files-tree";
 import { panelsStore } from "@/lib/stores/panels";
+import { REVEAL_LABEL } from "@/lib/stores/platform";
 import {
   startTranscription,
   transcriptionRunning,
@@ -283,7 +284,7 @@ export const FILES_NO_PROFILES_SENTENCE =
 export const FILES_ALL_PAUSED_SENTENCE = "Every folder is paused. Resume one in Sync to browse it.";
 
 /** The row action labels. Each one reads a file or leaves keeper entirely. */
-export const FILES_REVEAL_LABEL = "Reveal in Finder";
+export const FILES_REVEAL_LABEL = REVEAL_LABEL;
 export const FILES_COPY_PATH_LABEL = "Copy path";
 export const FILES_COPIED_LABEL = "Copied";
 

@@ -14,10 +14,15 @@
  * Without the script (the test runner, a page the shell did not load) the
  * store starts at the Apple spelling, no tablet and no disclosure; the dev mock
  * shell applies its own facts before the app mounts.
+ *
+ * A desktop build also says how it names and binds things (`desktop`, Lane L):
+ * the app-shortcut modifier (⌘ on a Mac, Alt on Linux — `@/lib/chord`), the
+ * file manager's reveal label, what closing and quitting do, and who updates
+ * keeper. Without an answer the front behaves as the Mac does.
  */
 import { useStore } from "zustand";
 import { createStore } from "zustand/vanilla";
-import type { PlatformDisclosureVm, PlatformVm, UrlForm } from "@/lib/ipc/client";
+import type { DesktopVm, PlatformDisclosureVm, PlatformVm, UrlForm } from "@/lib/ipc/client";
 
 declare global {
   interface Window {
@@ -33,24 +38,44 @@ export interface PlatformState {
   tablet: boolean;
   /** The reduced build's disclosure; `null` on a desktop. */
   disclosure: PlatformDisclosureVm | null;
+  /** How this desktop names and binds things; `null` on a phone or before Rust answered. */
+  desktop: DesktopVm | null;
   /** Replace the mirror from a {@link PlatformVm}. */
   applySnapshot: (vm: PlatformVm) => void;
 }
 
 const BEFORE_RUST: PlatformVm = { urlForm: "scheme", tablet: false, disclosure: null };
 
-export const platformStore = createStore<PlatformState>()((set) => {
-  // The facts Rust wrote into this webview, read once as the store is created.
-  const { urlForm, tablet, disclosure } =
-    (typeof window !== "undefined" && window.__KEEPER_PLATFORM__) || BEFORE_RUST;
-  return {
-    urlForm,
-    tablet,
-    disclosure,
-    applySnapshot: (vm) =>
-      set({ urlForm: vm.urlForm, tablet: vm.tablet, disclosure: vm.disclosure }),
-  };
-});
+/** The facts Rust wrote into this webview, read once as the module loads. */
+const initial: PlatformVm =
+  (typeof window !== "undefined" && window.__KEEPER_PLATFORM__) || BEFORE_RUST;
+
+export const platformStore = createStore<PlatformState>()((set) => ({
+  urlForm: initial.urlForm,
+  tablet: initial.tablet,
+  disclosure: initial.disclosure,
+  desktop: initial.desktop ?? null,
+  applySnapshot: (vm) =>
+    set({
+      urlForm: vm.urlForm,
+      tablet: vm.tablet,
+      disclosure: vm.disclosure,
+      desktop: vm.desktop ?? null,
+    }),
+}));
+/**
+ * This desktop's facts as Rust wrote them before the bundle ran; `null` on a
+ * phone, in tests and before any shell. Fixed for the process, so module-level
+ * constants may read it.
+ */
+export const DESKTOP_FACTS: DesktopVm | null = initial.desktop ?? null;
+
+/**
+ * The label of every "show this file in the file manager" control, as this
+ * build's Rust words it ("Reveal in Finder" on a Mac, "Show in file manager"
+ * on Linux). The one place every Reveal label reads.
+ */
+export const REVEAL_LABEL: string = DESKTOP_FACTS?.revealLabel ?? "Reveal in Finder";
 
 /** React selector hook over {@link platformStore}. */
 export function usePlatformStore<T>(selector: (state: PlatformState) => T): T {

@@ -75,6 +75,7 @@ import { useCapabilitiesStore, useIsReducedCapabilityPlatform } from "@/lib/stor
 import { useEncryptionStatus } from "@/lib/stores/encryption-status";
 import { incognitoStore } from "@/lib/stores/incognito";
 import { keyBackupStore, useKeyBackupStatus } from "@/lib/stores/key-backup";
+import { DESKTOP_FACTS } from "@/lib/stores/platform";
 import { ensureRecordingSettingsHydrated } from "@/lib/stores/recording-settings";
 import { presentSections, useShellRegistry } from "@/lib/stores/shell-registry";
 import { verificationStore } from "@/lib/stores/verification";
@@ -617,9 +618,11 @@ export function NotificationsSection({ open }: { open: boolean }) {
   );
 }
 
-/** Honest disclosure of what ⌘W (background) and ⌘Q (quit) do (Story 10.3, UX-DR17).
+/** Honest disclosure of what closing the window and quitting do (Story 10.3, UX-DR17),
+ * as this desktop's Rust words it; the Mac's text where Rust has not answered.
  * Sentence case, no exclamation marks; never promises push or notifications while quit. */
 const BACKGROUND_QUIT_SENTENCE =
+  DESKTOP_FACTS?.closeAndQuit ??
   "Closing the window with ⌘W keeps keeper running in the background: it stays signed in, keeps syncing, and still shows notifications. Quitting with ⌘Q stops syncing and notifications until you open keeper again. keeper never runs a background push service, so it cannot notify you while it is quit.";
 
 /** The dock-badge mode options and their honest labels (Story 10.3). */
@@ -1010,6 +1013,7 @@ export function SetupSection({ onOpenChange }: { onOpenChange: (open: boolean) =
  * `RegisterEventHotKey` does not require a specific permission API, so the copy points
  * at the general place to check rather than over-claiming a single toggle. */
 const HOTKEY_PERMISSION_SENTENCE =
+  DESKTOP_FACTS?.shortcutNotRegistered ??
   "The summon hotkey isn't registered with macOS right now. Another app may already own this shortcut, or keeper may need permission — check System Settings → Privacy & Security (Accessibility) and Keyboard shortcuts, then reassign it below.";
 
 /**
@@ -1179,10 +1183,12 @@ export function ShortcutsSection({ open }: { open: boolean }) {
  * OS (`active === false` while a chord is set) — Story 20.4, FR-50. Never shown
  * for the unset default (nothing is supposed to be registered then). */
 const RECORDING_HOTKEY_PERMISSION_SENTENCE =
+  DESKTOP_FACTS?.shortcutNotRegistered ??
   "The recording hotkey isn't registered with macOS right now. Another app may already own this shortcut, or keeper may need permission — check System Settings → Privacy & Security (Accessibility) and Keyboard shortcuts, then reassign it below.";
 
 /** The same honest copy for the voice chord (Story 63.5). */
 const VOICE_HOTKEY_PERMISSION_SENTENCE =
+  DESKTOP_FACTS?.shortcutNotRegistered ??
   "The voice hotkey isn't registered with macOS right now. Another app may already own this shortcut, or keeper may need permission — check System Settings → Privacy & Security (Accessibility) and Keyboard shortcuts, then reassign it below.";
 
 /** The voice row's label. */

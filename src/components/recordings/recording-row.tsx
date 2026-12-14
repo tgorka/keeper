@@ -78,13 +78,14 @@ import { formatElapsed } from "@/hooks/use-recording-session";
 import { sayFailure } from "@/lib/failure";
 import type { RecordingHitVm, TranscriptionProgressVm } from "@/lib/ipc/client";
 import { formatSize } from "@/lib/recording-format";
+import { REVEAL_LABEL } from "@/lib/stores/platform";
 
 /**
  * The Reveal control's label. Worded identically to `REVEAL_IN_FINDER_LABEL`
  * (the recording completion card) and `SYNC_OPEN_PATH_LABEL` (the sync folder
  * line): one affordance, one wording, wherever it appears.
  */
-export const RECORDINGS_REVEAL_LABEL = "Reveal in Finder";
+export const RECORDINGS_REVEAL_LABEL = REVEAL_LABEL;
 
 /** The Play control's label — it hands the file to the system handler and stops caring. */
 export const RECORDINGS_PLAY_LABEL = "Play";

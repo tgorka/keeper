@@ -25,7 +25,11 @@ const mockShell = {
           {
             tag: "script",
             attrs: { type: "module" },
-            children: 'import { installMockShell } from "/dev/mock-shell.ts"; installMockShell();',
+            // `mock-desktop` first: it writes the Linux facts (`?platform=linux`)
+            // where the real shell's initialization script would, before any
+            // app module reads them.
+            children:
+              'import "/dev/mock-desktop.ts"; import { installMockShell } from "/dev/mock-shell.ts"; installMockShell();',
             injectTo: "head" as const,
           },
         ],

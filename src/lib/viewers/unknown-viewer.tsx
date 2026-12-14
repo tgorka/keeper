@@ -32,6 +32,7 @@ import { Button } from "@/components/ui/button";
 import { sayFailure } from "@/lib/failure";
 import { revealPath } from "@/lib/ipc/client";
 import { useCapabilitiesStore } from "@/lib/stores/capabilities";
+import { REVEAL_LABEL } from "@/lib/stores/platform";
 import { extensionOf } from "./registry";
 import type { ViewerEntry, ViewerProps } from "./types";
 
@@ -77,7 +78,7 @@ export const UNKNOWN_VIEWER_SIZE_UNKNOWN = "Unknown";
  * chooser. A button labelled "Open With…" that never asks which is a button
  * that lies the first time somebody wants the other application.
  */
-export const UNKNOWN_VIEWER_REVEAL_LABEL = "Reveal in Finder";
+export const UNKNOWN_VIEWER_REVEAL_LABEL = REVEAL_LABEL;
 export const UNKNOWN_VIEWER_OPEN_LABEL = "Open in default app";
 
 /**

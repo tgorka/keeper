@@ -42,6 +42,7 @@ import { logFailure, sayFailure } from "@/lib/failure";
 import type { ExportRequestVm, ExportScopeKind, IpcError } from "@/lib/ipc/client";
 import { cancelExport, revealPath, startExport } from "@/lib/ipc/client";
 import { exportStore, useExportStore } from "@/lib/stores/export";
+import { REVEAL_LABEL } from "@/lib/stores/platform";
 
 /** Structural guard for the IpcError envelope surfaced on a start rejection. */
 function isIpcError(value: unknown): value is IpcError {
@@ -97,7 +98,7 @@ function ExportJobWatcher() {
       action:
         firstPath !== undefined
           ? {
-              label: "Reveal in Finder",
+              label: REVEAL_LABEL,
               onClick: () => {
                 revealPath(firstPath).catch(
                   sayFailure("export.reveal", "keeper couldn't reveal the export."),
@@ -356,7 +357,7 @@ function ExportDialogInner() {
                   }
                 }}
               >
-                Reveal in Finder
+                {REVEAL_LABEL}
               </Button>
             )}
           </div>

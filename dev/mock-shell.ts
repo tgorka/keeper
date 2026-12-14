@@ -211,6 +211,7 @@ import {
   markFreshTranscribed,
   mediaBlockMockHandlers,
 } from "./media-block-fixture";
+import { MOCK_ACTIONS, MOCK_LINUX, MOCK_LINUX_FACTS, MOCK_NIX } from "./mock-desktop";
 import { graphMockHandlers } from "./mock-graph";
 import { transcriptionMockHandlers } from "./transcription-fixture";
 import UNIFIEDPUSH_FIXTURE from "./unifiedpush-fixture.json";
@@ -1438,7 +1439,9 @@ const MOCK_PLATFORM_FACTS: PlatformVm =
             docsLabel: "What's different on iPhone",
           },
         }
-      : { urlForm: "scheme", tablet: false, disclosure: null };
+      : MOCK_LINUX
+        ? MOCK_LINUX_FACTS
+        : { urlForm: "scheme", tablet: false, disclosure: null };
 
 /** What `shell_registry` answers here: the committed snapshot (story 124.1). */
 export const MOCK_SHELL_REGISTRY = SHELL_REGISTRY_SNAPSHOT as ShellRegistryVm;
@@ -1447,6 +1450,31 @@ const ANSWERS: Record<string, unknown> = {
   app_ping: "ok",
   build_commit: "0000000mock",
   shell_registry: MOCK_SHELL_REGISTRY,
+  // A few registry actions for the palette and the ⌘? sheet, their chords
+  // spelled as Rust spells them for this build (`chord_label`: the Mac's
+  // glyphs, or Linux's Alt/Ctrl+Alt). A viewing aid; the Rust tests own it.
+  palette_query: {
+    contacts: [],
+    chats: [],
+    actions: MOCK_ACTIONS.map((action) => ({
+      ...action,
+      category: "Navigation",
+      keywords: [],
+      requiresOpenChat: false,
+      requiresRecording: false,
+      toggleGroup: null,
+    })),
+  },
+  cheat_sheet_sections: [
+    {
+      category: "Navigation",
+      items: MOCK_ACTIONS.map((action) => ({
+        ...action,
+        toggleGroup: null,
+        requiresOpenChat: false,
+      })),
+    },
+  ],
   // The full `CapabilitiesVm`, `satisfies`-checked for this file's own stated
   // reason: it was `{ notes, recording, sync, chat }` — one key that does not
   // exist on the type, and eight that do missing — which typechecked only
@@ -1480,18 +1508,19 @@ const ANSWERS: Record<string, unknown> = {
         trayIcon: true,
         globalHotkey: true,
         launchAtLogin: true,
-        inAppUpdater: true,
-        nativeMenuBar: true,
+        // Linux (Lane L): no menu bar, and no updater in a Nix store install.
+        inAppUpdater: !MOCK_NIX,
+        nativeMenuBar: !MOCK_LINUX,
         bridgeSidecar: true,
         revealInFileManager: true,
         // Story 66.3: the phone's reveal, and false on every desktop.
         shareOut: false,
-        recording: true,
-        transcription: true,
+        recording: !MOCK_LINUX,
+        transcription: !MOCK_LINUX,
         sync: true,
         notes: true,
         sessions: true,
-        overlayTitleBar: true,
+        overlayTitleBar: !MOCK_LINUX,
       } satisfies CapabilitiesVm),
   // ---------------------------------------------------------------------------
   // The two answers that decide WHICH screen boots (`src/App.tsx`

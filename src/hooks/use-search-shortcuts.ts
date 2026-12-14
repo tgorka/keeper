@@ -18,6 +18,7 @@
  * reached, because whoever did act called `preventDefault` before this ran.
  */
 import { useEffect } from "react";
+import { readChord } from "@/lib/chord";
 import { primaryViewStore } from "@/lib/stores/primary-view";
 import { roomsStore } from "@/lib/stores/rooms";
 import { type SearchSource, searchStore } from "@/lib/stores/search";
@@ -43,8 +44,8 @@ function sourceForView(): SearchSource {
 export function useSearchShortcuts(): void {
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      const mod = event.metaKey || event.ctrlKey;
-      if (!mod || event.key.toLowerCase() !== "f") {
+      const { mod, option } = readChord(event);
+      if (!mod || option || event.key.toLowerCase() !== "f") {
         return;
       }
       // Already answered by something closer to the keystroke — the open

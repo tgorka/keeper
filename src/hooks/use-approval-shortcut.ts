@@ -7,13 +7,14 @@
  * registry). `preventDefault` keeps the webview from acting on the chord.
  */
 import { useEffect } from "react";
+import { readChord } from "@/lib/chord";
 import { primaryViewStore } from "@/lib/stores/primary-view";
 
 export function useApprovalShortcut(): void {
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      const mod = event.metaKey || event.ctrlKey;
-      if (!mod || event.key !== "3") {
+      const { mod, option } = readChord(event);
+      if (!mod || option || event.key !== "3") {
         return;
       }
       // Don't hijack the chord while the user is typing in a field — swallowing it

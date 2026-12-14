@@ -24,6 +24,7 @@
  */
 import { useEffect } from "react";
 import { createNote, openJournalToday, showCapture } from "@/hooks/use-notes-actions";
+import { readChord } from "@/lib/chord";
 import { capabilitiesStore } from "@/lib/stores/capabilities";
 import { notesVaultsStore } from "@/lib/stores/notes-vaults";
 import { primaryViewStore } from "@/lib/stores/primary-view";
@@ -45,7 +46,7 @@ function isTypingTarget(target: EventTarget | null): boolean {
 export function useNotesShortcut(): void {
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      const mod = event.metaKey || event.ctrlKey;
+      const { mod, option } = readChord(event);
       if (!mod) {
         return;
       }
@@ -57,7 +58,7 @@ export function useNotesShortcut(): void {
       if (isTypingTarget(event.target)) {
         return;
       }
-      if (!event.altKey) {
+      if (!option) {
         // ⌘6 — the view. Ctrl+6 is the non-mac twin, matching ⌘1–⌘5.
         if (event.key === "6") {
           event.preventDefault();

@@ -8,13 +8,16 @@
  * the browser's native "new window" is never triggered.
  */
 import { useEffect } from "react";
+import { readChord } from "@/lib/chord";
 import { newChatStore } from "@/lib/stores/new-chat";
 
 export function useNewChatShortcut(): void {
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      const mod = event.metaKey || event.ctrlKey;
-      if (!mod || event.key.toLowerCase() !== "n") {
+      // `option` set is another verb's chord (⌘⌥N is New Note; on Linux the
+      // key still reads "n" under Ctrl+Alt, where a Mac's ⌥ would change it).
+      const { mod, option } = readChord(event);
+      if (!mod || option || event.key.toLowerCase() !== "n") {
         return;
       }
       // Don't hijack the chord while the user is typing in a field — swallowing it

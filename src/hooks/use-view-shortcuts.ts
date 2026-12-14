@@ -11,6 +11,7 @@
  * webview from acting on the chord.
  */
 import { useEffect } from "react";
+import { readChord } from "@/lib/chord";
 import { primaryViewStore } from "@/lib/stores/primary-view";
 
 export function useViewShortcuts(): void {
@@ -20,8 +21,8 @@ export function useViewShortcuts(): void {
       if (event.isComposing) {
         return;
       }
-      const mod = event.metaKey || event.ctrlKey;
-      if (!mod) {
+      const { mod, option } = readChord(event);
+      if (!mod || option) {
         return;
       }
       if (event.key !== "1" && event.key !== "2") {

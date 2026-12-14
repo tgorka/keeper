@@ -139,9 +139,10 @@ describe("CheatSheetOverlay", () => {
   });
 });
 
-// The cheat-sheet overlay is mounted by AppShell gated on the `nativeMenuBar`
-// capability (Story 13.7). These tests assert the mount/unmount at that gate: an
-// unmounted overlay simply cannot render, even when the store is opened.
+// The cheat-sheet overlay is mounted by AppShell on the desktop tier (Story 13.7),
+// with or without a native menu bar (Linux has none). These tests assert the
+// mount/unmount at that gate: an unmounted overlay simply cannot render, even
+// when the store is opened.
 describe("CheatSheetOverlay capability gating in AppShell", () => {
   it("desktop: mounts the overlay so opening the store renders it", async () => {
     capabilitiesStore.getState().applySnapshot(DESKTOP_CAPABILITIES);
@@ -150,6 +151,15 @@ describe("CheatSheetOverlay capability gating in AppShell", () => {
       cheatSheetStore.setState({ isOpen: true });
     });
     // The mounted overlay resolves its sections and renders its search box.
+    expect(await screen.findByPlaceholderText("Search shortcuts…")).toBeInTheDocument();
+  });
+
+  it("Linux: no menu bar, and the cheat sheet still mounts", async () => {
+    capabilitiesStore.getState().applySnapshot({ ...DESKTOP_CAPABILITIES, nativeMenuBar: false });
+    render(<AppShell />);
+    act(() => {
+      cheatSheetStore.setState({ isOpen: true });
+    });
     expect(await screen.findByPlaceholderText("Search shortcuts…")).toBeInTheDocument();
   });
 

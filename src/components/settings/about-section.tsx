@@ -179,6 +179,9 @@ export function AboutSection({ open }: { open: boolean }) {
   // this is (`keeper_core::disclosure`, story 98.3 #4) and mirrored into its
   // doc there; written into the webview before the bundle runs, `null` on a desktop.
   const disclosure = usePlatformStore((s) => s.disclosure);
+  // A desktop that cannot update itself (a Nix store install) says how it is
+  // updated instead, and gets the phone's read-only release check.
+  const updatesThrough = usePlatformStore((s) => s.desktop?.updates ?? null);
   // The desktop tier is the mirror hydrated and not reduced; `reducedPlatform`
   // is false before hydration too, so the Mac block needs the `hydrated` term
   // for the same reason the iPhone one does — never a flash on the wrong tier.
@@ -660,7 +663,7 @@ export function AboutSection({ open }: { open: boolean }) {
         </div>
       )}
 
-      {hydrated && reducedPlatform && !inAppUpdater && (
+      {hydrated && (reducedPlatform || updatesThrough !== null) && !inAppUpdater && (
         <div className="mt-1 flex flex-col gap-1.5">
           <div className="flex items-center justify-between gap-2">
             <span>Software updates</span>
@@ -691,7 +694,9 @@ export function AboutSection({ open }: { open: boolean }) {
               {releaseError}
             </p>
           )}
-          <p className="text-muted-foreground text-xs">{RELEASE_CHECK_HONESTY_SENTENCE}</p>
+          <p className="text-muted-foreground text-xs">
+            {updatesThrough ?? RELEASE_CHECK_HONESTY_SENTENCE}
+          </p>
         </div>
       )}
 

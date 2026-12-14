@@ -31,6 +31,7 @@ import { useReducedMotion } from "@/hooks/use-reduced-motion";
 import { useShellLayout } from "@/hooks/use-shell-layout";
 import { useSwipeActions } from "@/hooks/use-swipe-actions";
 import { accountHueVar } from "@/lib/account-hue";
+import { readChord } from "@/lib/chord";
 import { logFailure, sayFailure } from "@/lib/failure";
 import { formatDraftAge } from "@/lib/format-time";
 import {
@@ -421,7 +422,7 @@ function ApprovalRow({
       if (event.target !== event.currentTarget) {
         return;
       }
-      const mod = event.metaKey || event.ctrlKey;
+      const { mod } = readChord(event);
       if (mod && event.key === "Enter") {
         event.preventDefault();
         onApprove();

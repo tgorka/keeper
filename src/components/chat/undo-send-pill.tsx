@@ -20,6 +20,7 @@
  * disappears from this list when the scheduler dispatches it or the user undoes it.
  */
 import { type RefObject, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { readChord } from "@/lib/chord";
 import type { HeldSendVm } from "@/lib/ipc/client";
 import { useConversationStores } from "@/lib/stores/conversation-stores";
 import { undoHeldSend, useHeldSends } from "@/lib/stores/outbox";
@@ -72,7 +73,7 @@ export function UndoSendPill({ accountId, roomId, scope }: UndoSendPillProps) {
   heldRef.current = held;
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      const mod = e.metaKey || e.ctrlKey;
+      const { mod } = readChord(e);
       if (!mod || !e.shiftKey || (e.key !== "z" && e.key !== "Z") || e.defaultPrevented) {
         return;
       }

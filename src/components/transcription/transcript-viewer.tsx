@@ -50,6 +50,7 @@ import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { TextFileViewer } from "@/components/viewers/text-file-viewer";
 import { TextEditorSurface } from "@/components/viewers/text-viewer";
+import { readChord } from "@/lib/chord";
 import { logFailure } from "@/lib/failure";
 import {
   dictionaryAcceptSuggestion,
@@ -688,11 +689,7 @@ export function TranscriptViewer({
       aria-label="Transcript viewer"
       className={cn("flex min-w-0 flex-col gap-3 text-sm", !embedded && "min-h-0 flex-1")}
       onKeyDown={(event) => {
-        if (
-          tab === "transcript" &&
-          (event.metaKey || event.ctrlKey) &&
-          event.key.toLowerCase() === "f"
-        ) {
+        if (tab === "transcript" && readChord(event).mod && event.key.toLowerCase() === "f") {
           event.preventDefault();
           search.current?.focus();
           search.current?.select();
