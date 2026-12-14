@@ -1,0 +1,126 @@
+# keeper on Linux (x86_64; nixarchy / Omarchy on NixOS, Hyprland)
+
+keeper builds for `x86_64-unknown-linux-gnu` from the same project as the Mac
+app. This page is how to build it, how to install it with Nix (the one Linux
+package keeper ships), and what is different there. The per-feature list of
+differences lives in `docs/constraints-and-limitations.md` § Linux desktop.
+
+## Install on NixOS (nixarchy)
+
+keeper's repository is a flake. In the NixOS flake that builds the machine:
+
+```nix
+{
+  inputs.keeper = {
+    url = "github:tgorka/keeper";
+    inputs.nixpkgs.follows = "nixpkgs";
+  };
+
+  outputs = { nixpkgs, keeper, ... }: {
+    nixosConfigurations.<host> = nixpkgs.lib.nixosSystem {
+      modules = [
+        keeper.nixosModules.default
+        { programs.keeper.enable = true; }
+      ];
+    };
+  };
+}
+```
+
+then `nh os switch` (or `sudo nixos-rebuild switch --flake .#<host>`).
+`programs.keeper.enable` installs the package, registers `keeper://` links
+through its desktop entry, and keeps gnome-keyring on as the Secret Service
+(`programs.keeper.secretService`, default `true`; nixarchy enables
+gnome-keyring itself, so this changes nothing there).
+
+Without the module: `environment.systemPackages = [ keeper.packages.x86_64-linux.default ];`
+(or `home.packages` under home-manager), or the overlay
+`nixpkgs.overlays = [ keeper.overlays.default ];` and `pkgs.keeper`.
+
+**Updating** is Nix's: `nix flake update keeper`, then rebuild. The store is
+read-only, so keeper's in-app updater is off in a Nix install; Settings ›
+About says so and *Check for updates* tells you when a newer release is out.
+
+### Before the first Linux release is published
+
+`nix/release.json` pins the published tarball. Until a release has carried a
+Linux tarball its `hash` is `null` and `.#keeper` refuses with a sentence that
+points here. Build a tarball from a checkout and install that instead:
+
+```sh
+scripts/build-linux.sh                         # → dist-linux/keeper-<v>-x86_64-linux.tar.gz
+KEEPER_TARBALL=$PWD/dist-linux/keeper-<v>-x86_64-linux.tar.gz \
+  nix build --impure .#keeper-local            # → ./result/bin/keeper
+nix profile install --impure .#keeper-local    # or install it into your profile
+```
+
+## Build
+
+`scripts/build-linux.sh [out-dir]` on an x86_64 Linux host with Rust (the
+version `rust-toolchain.toml` names), bun, and the development files of
+WebKitGTK 4.1, GTK 3, libsoup 3 and D-Bus (Debian/Ubuntu:
+`libwebkit2gtk-4.1-dev libgtk-3-dev libsoup-3.0-dev libayatana-appindicator3-dev librsvg2-dev libdbus-1-dev pkg-config`).
+It builds keeper-cli, the frontend and the app (`tauri build --no-bundle`), and
+packs a deterministic tarball (`bin/keeper`, `bin/keeper-cli`, the desktop
+entry, icons, NOTICE/LICENSE and `build-sha.txt`) with its `.sha256` and the
+SRI hash Nix pins. `CARGO_BUILD_JOBS=2` keeps it inside a small machine.
+
+`scripts/smoke-linux.sh <keeper>` starts a build on a virtual display with a
+fresh home and its own session bus and fails on an early exit or a panic.
+
+The Nix package (`nix/package.nix`) is a binary package over that tarball:
+`autoPatchelfHook` points the executables at nixpkgs' GTK/WebKitGTK/libsoup,
+`wrapGAppsHook3` supplies GIO modules (TLS through glib-networking), GStreamer
+plugins and schemas, and the tray's dlopened `libayatana-appindicator` is put
+on the RPATH. A source build inside Nix is not offered: the frontend's bun
+dependencies would need a fixed-output derivation of `node_modules` that
+changes with every lockfile bump, and the Rust build pulls a vendored Swift
+bridge path that only matters on macOS — the cost buys nothing the tarball's
+reproducible inputs (commit, `bun.lock`, `Cargo.lock`, toolchain) do not.
+
+## Releasing
+
+The release workflow's `linux-app` job builds the tarball on the tag and
+attaches it with its `.sha256` to the hand-made draft, like keeper-cli and
+keeper-syncd. A tag cannot carry its own artifact's hash, so after the upload:
+
+```sh
+scripts/pin-linux-release.sh v<version>        # writes nix/release.json
+git commit -m "pin the v<version> linux tarball" nix/release.json
+```
+
+## What is different on Linux
+
+- **Shortcuts use Alt where the Mac uses ⌘** (owner ruling, 2026-12-14):
+  `Alt+K` palette, `Alt+1`…`Alt+8` views, `Alt+Shift+F` search, `Alt+?` the
+  cheat sheet. A Mac chord with ⌘⌥ becomes `Ctrl+Alt+…` (`Ctrl+Alt+N` new
+  note), because ⌥ *is* Alt and `Alt+N` is already New Chat. Super is never
+  bound (Hyprland owns it); AltGr never fires a shortcut, so Polish letters
+  type. Text editing keeps Linux's Ctrl conventions (Ctrl+C/V/X/Z/A,
+  Ctrl+arrows, Ctrl+S in the editors, Ctrl-click to add to a selection). The
+  modifier is decided once: Rust's `PlatformVm.desktop.chord`, read by
+  `src/lib/chord.ts`; every label comes from Rust (`chord_label`).
+- **No menu bar.** Every menu item is in the palette (`Alt+K`) and the cheat
+  sheet (`Alt+?`).
+- **Window.** Under a tiling compositor (Hyprland, sway, niri, river) keeper
+  draws no title bar; elsewhere the window keeps its normal decorations. The
+  minimum width stays 960 px — the layout's floor — so on a 1920-wide screen a
+  half-screen tile with gaps is a few pixels short and Hyprland clips the
+  window's right edge; give keeper a wider tile or float it.
+- **Closing the window** hides keeper while its tray icon is on (Quit is in
+  the tray menu) and quits it when the tray icon is off. Launching keeper
+  again (from the launcher or a key you bind to `keeper`) brings the running
+  window forward; `keeper://` links reach the running keeper the same way.
+- **Global shortcuts** work on X11 only. Under Wayland keeper registers none
+  and Settings › Shortcuts says why; bind a key that runs `keeper` in your
+  Hyprland config instead (a second launch brings the window forward).
+- **Secrets** live in the Secret Service (gnome-keyring, KWallet) and survive
+  a reboot; where none answers, in the kernel session keyring, which forgets
+  them at logout. A secret an older build left in the session keyring is moved
+  to the Secret Service on first use.
+- **Reveal** is "Show in file manager": the freedesktop `FileManager1`
+  `ShowItems` call (Nautilus, Dolphin…), falling back to the OpenURI portal on
+  the folder. Open uses the default app through xdg-open / the portal.
+- **No screen recording, no transcription, no graph worker** (macOS-only
+  engines; the graph worker runs only inside keeper-hq's agent image).
+- **Updater**: off in a Nix install (above).

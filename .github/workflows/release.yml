@@ -387,3 +387,51 @@ jobs:
         run: |
           bash ../scripts/attach-release-companion.sh "$REF" \
             "keeper-cli-x86_64-unknown-linux-gnu" "keeper-cli-x86_64-unknown-linux-gnu.sha256"
+
+  # -------------------------------------------------------------------------
+  # The Linux app (Lane L): the x86_64 tarball the Nix package installs
+  # (scripts/build-linux.sh, flake.nix), with a .sha256, attached to the
+  # hand-created draft like the two companions above. nix/release.json pins
+  # the tarball's hash; it is written after the upload by
+  # `scripts/pin-linux-release.sh <tag>`, because a tag cannot hold its own
+  # artifact's hash (docs/linux.md § Releasing).
+  # -------------------------------------------------------------------------
+  linux-app:
+    name: keeper app (x86_64 Linux tarball)
+    if: ${{ github.event_name == 'push' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tag must match the app version
+        env:
+          REF: ${{ github.ref_name }}
+        run: bash scripts/check-release-tag-version.sh "$REF"
+      - name: System libraries for Tauri on Linux
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev libgtk-3-dev libsoup-3.0-dev \
+            libayatana-appindicator3-dev librsvg2-dev libdbus-1-dev pkg-config
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-app
+          workspaces: src-tauri
+      - run: bash scripts/build-linux.sh dist-linux
+      - name: Check the packaged executables for privileged credentials
+        run: |
+          set -euo pipefail
+          dir="$(mktemp -d)"
+          tar -xzf dist-linux/keeper-*-x86_64-linux.tar.gz -C "$dir"
+          for bin in "$dir"/keeper-*/bin/*; do bun scripts/check-client-secrets.ts "$bin"; done
+      - name: Attach to the draft release
+        working-directory: dist-linux
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REF: ${{ github.ref_name }}
+        run: |
+          tarball="$(ls keeper-*-x86_64-linux.tar.gz)"
+          bash ../scripts/attach-release-companion.sh "$REF" "$tarball" "$tarball.sha256"
