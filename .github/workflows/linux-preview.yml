@@ -1,0 +1,52 @@
+# A Linux preview build for the owner's nixarchy machine, outside the release flow: the
+# release workflow builds only from a tag that equals the app version, and a preview is not
+# a release. Lives only on preview/linux-* branches; never merged.
+name: Linux preview
+
+on:
+  push:
+    branches:
+      - "preview/linux-*"
+
+permissions:
+  contents: read
+
+jobs:
+  linux-app:
+    name: keeper app (x86_64 Linux tarball, preview)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: System libraries for Tauri on Linux
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev libgtk-3-dev libsoup-3.0-dev \
+            libayatana-appindicator3-dev librsvg2-dev libdbus-1-dev pkg-config
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-app
+          workspaces: src-tauri
+      - run: bash scripts/build-linux.sh dist-linux
+        env:
+          # Public client values, as the CI build job passes them.
+          KEEPER_POSTHOG_HOST: ${{ vars.KEEPER_POSTHOG_HOST }}
+          KEEPER_POSTHOG_PROJECT_TOKEN: ${{ vars.KEEPER_POSTHOG_PROJECT_TOKEN }}
+      - name: Check the packaged executables for privileged credentials
+        run: |
+          set -euo pipefail
+          dir="$(mktemp -d)"
+          tar -xzf dist-linux/keeper-*-x86_64-linux.tar.gz -C "$dir"
+          for bin in "$dir"/keeper-*/bin/*; do bun scripts/check-client-secrets.ts "$bin"; done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: keeper-linux-preview
+          path: dist-linux/keeper-*-x86_64-linux.tar.gz*
+          if-no-files-found: error
+          retention-days: 30
