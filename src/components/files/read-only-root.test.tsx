@@ -468,4 +468,33 @@ describe("the graph in Files: a row's node, and Open in Files", () => {
     expect(filesReadonlyList).toHaveBeenCalledWith("tgdrive", "tgdrive", "Photos");
     expect(filesTargetStore.getState().target).toBeNull();
   });
+
+  it("lets a target go at once, so a folder that no longer lists never holds the browser", async () => {
+    filesReadonlyList.mockImplementation(async (domain: string, drive: string, path: string) => {
+      if (path === "Moved")
+        throw { code: "not_found", message: "This folder is not in the drive." };
+      return makeListing(domain, drive, path);
+    });
+    render(
+      <ReadOnlyRootBrowser root={root({ asOfMs: AS_OF_MS, state: "current", sentence: null })} />,
+    );
+    const photos = await screen.findByTestId(`${READ_ONLY_ROW_TESTID}-e-photos`);
+    act(() => {
+      filesTargetStore
+        .getState()
+        .show({ domain: "tgdrive", drive: "tgdrive", folder: "Moved", entryId: "e-gone" });
+    });
+    await waitFor(() =>
+      expect(filesReadonlyList).toHaveBeenCalledWith("tgdrive", "tgdrive", "Moved"),
+    );
+    expect(filesTargetStore.getState().target).toBeNull();
+    // The folder the person picks next is listed and stays listed.
+    fireEvent.click(photos);
+    expect(await screen.findByTestId(`${READ_ONLY_ROW_TESTID}-e-beach`)).toBeInTheDocument();
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(screen.getByTestId(`${READ_ONLY_ROW_TESTID}-e-beach`)).toBeInTheDocument();
+    expect(filesReadonlyList).toHaveBeenLastCalledWith("tgdrive", "tgdrive", "Photos");
+  });
 });

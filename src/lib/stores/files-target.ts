@@ -4,8 +4,10 @@
  *
  * Every part is Rust's: the domain and drive name as `ReadOnlyRootVm` names a drive, the
  * folder and entry as `GraphFileVm` carries them. Nothing here composes a path. The drive's
- * browser in Files ({@link useFilesTarget}) takes the target that names it, lists the folder,
- * selects the entry and lets the target go ({@link filesTargetStore}'s `take`).
+ * browser in Files ({@link useFilesTarget}) takes the target that names it as soon as it goes
+ * there ({@link filesTargetStore}'s `take`), then selects the entry if that folder lists: a
+ * folder that is gone or fails to list never holds the browser. A target no browser took is
+ * let go when the person leaves Files, so it never moves a browser on a later visit.
  */
 import { useStore } from "zustand";
 import { createStore } from "zustand/vanilla";
@@ -27,7 +29,7 @@ export interface FilesTarget {
 interface FilesTargetState {
   target: FilesTarget | null;
   show: (target: Omit<FilesTarget, "seq">) => void;
-  /** Let go of the target once its browser has shown it (a later one stays). */
+  /** Let go of the target once its browser has gone there (a later one stays). */
   take: (seq: number) => void;
 }
 
@@ -44,10 +46,17 @@ export const filesTargetStore = createStore<FilesTargetState>()((set, get) => ({
   },
 }));
 
+// Leaving Files lets go of a target no drive's browser took (its drive was not on screen).
+primaryViewStore.subscribe((state) => {
+  if (state.view !== "files" && filesTargetStore.getState().target !== null) {
+    filesTargetStore.setState({ target: null });
+  }
+});
+
 /** Show `target` in the Files view: switch to it and ask the drive's browser to go there. */
 export function showEntryInFiles(target: Omit<FilesTarget, "seq">): void {
-  filesTargetStore.getState().show(target);
   primaryViewStore.getState().setView("files");
+  filesTargetStore.getState().show(target);
 }
 
 /** The target naming this drive, while one waits. */

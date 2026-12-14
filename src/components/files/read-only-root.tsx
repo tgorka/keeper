@@ -248,6 +248,8 @@ export function ReadOnlyRootBrowser({
   const target = useFilesTarget(root.domain, root.drive);
   // The entry "Open in Files" asked for, marked until the folder changes.
   const [selected, setSelected] = useState<string | null>(null);
+  // The entry still to select once its folder lists; dropped when the person goes elsewhere.
+  const [seeking, setSeeking] = useState<{ folder: string; entryId: string } | null>(null);
   // biome-ignore lint/correctness/useExhaustiveDependencies: a new folder clears the selection.
   useEffect(() => {
     setSelected(null);
@@ -287,23 +289,31 @@ export function ReadOnlyRootBrowser({
     };
   }, [root.domain, root.drive, path, reload, reloadSignal]);
 
-  // "Open in Files" from a graph node's file: list its folder, then select and focus it once
-  // that folder's listing is on screen, and let the target go.
+  // "Open in Files" from a graph node's file: go to its folder and let the target go at once,
+  // so a folder that is gone or fails to list never holds this browser; the entry is selected
+  // and focused once that folder's listing is on screen.
   useEffect(() => {
     if (target === null) return;
-    if (path !== target.folder) {
-      openTokenRef.current += 1;
-      setOpening(null);
-      setOpen(null);
-      setPath(target.folder);
+    openTokenRef.current += 1;
+    setOpening(null);
+    setOpen(null);
+    setPath(target.folder);
+    setSeeking({ folder: target.folder, entryId: target.entryId });
+    filesTargetStore.getState().take(target.seq);
+  }, [target]);
+
+  useEffect(() => {
+    if (seeking === null) return;
+    if (path !== seeking.folder) {
+      setSeeking(null);
       return;
     }
-    if (listing === null || listing.path !== target.folder) return;
-    const entry = listing.entries.find((e) => e.id === target.entryId);
+    if (listing === null || listing.path !== seeking.folder) return;
+    const entry = listing.entries.find((e) => e.id === seeking.entryId);
     setSelected(entry ? entry.id : null);
     if (entry) pendingFocusRef.current = { to: "row", path: entry.path };
-    filesTargetStore.getState().take(target.seq);
-  }, [target, path, listing]);
+    setSeeking(null);
+  }, [seeking, path, listing]);
 
   async function act(what: string, call: () => Promise<unknown>): Promise<void> {
     setBusy(true);
