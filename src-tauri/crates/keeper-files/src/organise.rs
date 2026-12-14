@@ -377,8 +377,9 @@ fn source_path(raw: &str) -> Option<PathBuf> {
 fn collide_choices(waiting: bool) -> Vec<CollideChoiceVm> {
     let replace = if waiting {
         "Your file becomes the new version (the earlier version of a file already here stays in \
-         the drive's history); a file of that name still waiting to be sent from this device \
-         gives way to yours."
+         the drive's history). A file of that name still waiting to be sent from this device is \
+         replaced by yours if it has not started sending; if it has, both arrive and yours is \
+         kept beside it as a conflict copy."
     } else {
         "Your file becomes the new version; the earlier version stays in the drive's history."
     };
