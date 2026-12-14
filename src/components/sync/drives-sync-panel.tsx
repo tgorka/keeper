@@ -36,12 +36,13 @@ import type { SyncLink } from "@/lib/ipc/gen/SyncLink";
 import type { WriteBackProblemVm } from "@/lib/ipc/gen/WriteBackProblemVm";
 import { isIpcError } from "@/lib/panel-kinds";
 import { useCapabilitiesStore } from "@/lib/stores/capabilities";
+import { REVEAL_LABEL } from "@/lib/stores/platform";
 import { syncErrorMessage } from "@/lib/stores/sync";
 
 export const DRIVES_SYNC_TITLE = "Drives";
 export const DRIVES_SYNC_PANE_TITLE = "Sync";
 export const DRIVES_SYNC_NOW_LABEL = "Sync now";
-export const DRIVES_SYNC_REVEAL_LABEL = "Reveal in Finder";
+export const DRIVES_SYNC_REVEAL_LABEL = REVEAL_LABEL;
 export const DRIVES_SYNC_LOADING_SENTENCE = "Reading the drives on this device…";
 export const DRIVES_SYNC_READ_FAILED = "The drives on this device could not be read.";
 export const DRIVES_SYNC_NOW_FAILED = "Sync now did not run.";

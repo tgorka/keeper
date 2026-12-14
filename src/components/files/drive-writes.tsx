@@ -1,7 +1,7 @@
 /**
  * The Files pane's writes on a drive whose domain is open (`files_writes: open`): upload (picked
- * or dropped files and folders), a new folder, and per entry Open, Show in Finder, Rename and
- * Delete.
+ * or dropped files and folders), a new folder, and per entry Open, Reveal (in Finder or the file
+ * manager), Rename and Delete.
  *
  * Rust (`keeper_files::organise`) plans and words everything: the upload's summary, the one
  * collision question and its answers, every refusal and outcome, the delete confirmation and
@@ -34,6 +34,7 @@ import type { ReadOnlyEntryVm } from "@/lib/ipc/gen/ReadOnlyEntryVm";
 import type { UploadPlanVm } from "@/lib/ipc/gen/UploadPlanVm";
 import type { UploadProgressVm } from "@/lib/ipc/gen/UploadProgressVm";
 import type { UploadRunVm } from "@/lib/ipc/gen/UploadRunVm";
+import { REVEAL_LABEL as PLATFORM_REVEAL_LABEL } from "@/lib/stores/platform";
 import { syncErrorMessage } from "@/lib/stores/sync";
 
 export const UPLOAD_FILES_LABEL = "Upload files…";
@@ -49,7 +50,8 @@ export const UPLOAD_PANEL_LABEL = "Upload";
 export const UPLOAD_PROGRESS_LABEL = "Upload progress";
 export const UPLOAD_PLANNING_SENTENCE = "Looking at what you picked…";
 export const OPEN_LABEL = "Open";
-export const REVEAL_LABEL = "Show in Finder";
+/** Rust's word for the file manager's reveal ("Reveal in Finder" / "Show in file manager"). */
+export const REVEAL_LABEL = PLATFORM_REVEAL_LABEL;
 export const RENAME_LABEL = "Rename";
 export const RENAME_NAME_LABEL = "New name";
 export const SAVE_LABEL = "Save";
@@ -473,7 +475,7 @@ type RowMode =
 
 /**
  * One entry's writes, behind a "More" disclosure so a narrow row keeps its name readable:
- * Open and Show in Finder (a desktop's file), Rename, Delete. Each refusal is Rust's sentence,
+ * Open and Reveal (a desktop's file), Rename, Delete. Each refusal is Rust's sentence,
  * handed to `onNotice`.
  */
 export function EntryWriteActions({
