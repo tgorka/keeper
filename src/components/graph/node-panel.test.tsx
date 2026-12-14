@@ -63,6 +63,7 @@ function node(overrides: Partial<GraphNodeVm> = {}): GraphNodeVm {
         pending: null,
       },
     ],
+    connectionsSentence: null,
     files: [],
     intents: [],
     editable: true,
@@ -79,6 +80,7 @@ function answer(vm: GraphNodeVm | null): GraphNodeAnswerVm {
     createForEntry: vm ? null : "ENTRY1",
     createTitle: vm ? null : "plan.md",
     archivedNode: null,
+    queueSentence: null,
   };
 }
 
@@ -321,5 +323,28 @@ describe("the node panel", () => {
         title: "plan.md",
       }),
     );
+  });
+
+  it("keeps the locked queue's reason in view instead of an empty panel", async () => {
+    const locked =
+      "This domain's graph is locked on this device: its access was withdrawn or refused.";
+    const load = vi
+      .fn<() => Promise<GraphNodeAnswerVm>>()
+      .mockResolvedValue({ ...answer(node()), queueSentence: locked });
+    render(<NodePanel load={load} loadKey="N1" />);
+    expect(await screen.findByRole("alert")).toHaveTextContent(locked);
+    // The accepted node is still shown beside the reason.
+    expect(screen.getByRole("region", { name: "Node Q4 report.md" })).toBeInTheDocument();
+  });
+
+  it("says how many connections a hub has beyond the listed page", async () => {
+    const more = "3000 outgoing and 0 incoming connections: the first 100 of each are listed.";
+    const load = vi
+      .fn<() => Promise<GraphNodeAnswerVm>>()
+      .mockResolvedValue(answer(node({ connectionsSentence: more })));
+    render(<NodePanel load={load} loadKey="N1" />);
+    expect(
+      await within(await screen.findByRole("region", { name: "Connections" })).findByText(more),
+    ).toBeInTheDocument();
   });
 });

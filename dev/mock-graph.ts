@@ -5,11 +5,17 @@
  *
  * One domain (`tgdrive`) holds ~30 nodes of several kinds: collections, notes'
  * resources bound to files, people, concepts, tags and an archived edge. A
- * second (`neuradrive`) has no graph rows yet. An edit waits ~1.2 s, then
- * resolves: on "Old budget" it is a conflict, on a Guidance node it is sent
- * for review, a tag `forbidden` is refused, everything else is accepted and
- * applied. `?graph=offline` keeps every edit waiting (the queue's pending
- * state); `?graphNotes=git` makes every note a git vault's (no Graph tab).
+ * second (`neuradrive`) has no graph rows yet.
+ *
+ * An edit goes the way the queue takes it: waiting (~0.8 s), then sending
+ * (~0.8 s), then its outcome: on "Old budget" a conflict, on a Guidance node
+ * sent for review, a tag `forbidden` refused, everything else saved. A saved
+ * edit's rows arrive a moment later (the replica's next pull), and only then
+ * does the node show it and its "Saved." entry go. A second edit of a node
+ * whose edit still waits joins it (one change); while that one is being sent,
+ * the second is refused with Rust's sentence. `?graph=offline` keeps every
+ * edit waiting; `?graph=locked` shows the locked queue's reason;
+ * `?graphNotes=git` makes every note a git vault's (no Graph tab).
  */
 
 type Value = string | number | boolean | null | Record<string, unknown> | unknown[];
@@ -34,22 +40,40 @@ interface MockEdge {
 
 type Edit = { kind: string } & Record<string, unknown>;
 
+/** One edit of an intent, and the node it creates. */
+interface Part {
+  edit: Edit;
+  createdNode: string | null;
+}
+
 interface MockIntent {
   requestId: string;
   summary: string;
   state: string;
-  edit: Edit;
+  parts: Part[];
   nodes: string[];
+  sendAt: number;
   resolveAt: number;
-  createdNode: string | null;
+  arriveAt: number;
+}
+
+/** One part with its intent's state: what the views read. */
+interface Flat extends Part {
+  requestId: string;
+  state: string;
 }
 
 const params = new URLSearchParams(window.location.search);
 const OFFLINE = params.get("graph") === "offline";
+const LOCKED = params.get("graph") === "locked";
 const GIT_NOTES = params.get("graphNotes") === "git";
 const DOMAIN = "tgdrive";
 const NOT_HERE =
   "This domain's graph is not on this device yet. It arrives with the domain's next sync; until then there is nothing to show or edit.";
+const SENDING =
+  "The previous change of this node is still being sent: make this edit once it is saved.";
+const LOCKED_SENTENCE =
+  "This domain's graph is locked on this device: its access was withdrawn or refused, so the edits kept here are not sent and none can be made. It unlocks only once the server grants this device the domain's graph again; the app cannot do that yet.";
 
 let counter = 100;
 const mint = () => `01JGMOCK${String(++counter).padStart(18, "0")}`;
@@ -130,22 +154,27 @@ tag(budget, "finance", "planning");
 tag(ana, "team");
 tag(tom, "team");
 
-const waiting = (intent: MockIntent) =>
+const waiting = (intent: { state: string }) =>
   ["queued", "submitting", "pending_visibility", "unresolved"].includes(intent.state);
+
+/** Every part of the intents in `list`, with its intent's state. */
+const flat = (list: MockIntent[]): Flat[] =>
+  list.flatMap((i) => i.parts.map((p) => ({ ...p, requestId: i.requestId, state: i.state })));
 
 const SENTENCES: Record<string, [string, string]> = {
   queued: [
     "waiting",
     "Waiting to sync: kept on this device and sent once the server can be reached.",
   ],
+  submitting: ["waiting", "Sending to the server."],
   accepted: ["saved", "Saved."],
   proposed: ["proposed", "Sent for review: it lands once a reviewer approves it."],
   conflict: ["conflict", "Changed elsewhere before this edit arrived: reload and make it again."],
   rejected: ["refused", "Refused by the server: you may not change this domain's graph."],
 };
 
-function apply(intent: MockIntent) {
-  const e = intent.edit;
+function apply(part: Part) {
+  const e = part.edit;
   const node = nodes.get(String(e.node_id ?? ""));
   switch (e.kind) {
     case "set_title":
@@ -172,7 +201,7 @@ function apply(intent: MockIntent) {
       break;
     case "connect": {
       const target = e.target as { kind: string; id?: string; title?: string; node_kind?: string };
-      const other = target.kind === "existing" ? String(target.id) : (intent.createdNode as string);
+      const other = target.kind === "existing" ? String(target.id) : (part.createdNode as string);
       if (target.kind === "new") {
         nodes.set(other, {
           id: other,
@@ -196,7 +225,7 @@ function apply(intent: MockIntent) {
     }
     case "create_node":
     case "create_entry_node": {
-      const id = intent.createdNode as string;
+      const id = part.createdNode as string;
       nodes.set(id, {
         id,
         kind: e.kind === "create_node" ? String(e.node_kind) : "Resource",
@@ -217,19 +246,28 @@ function apply(intent: MockIntent) {
   if (node) node.revision += 1;
 }
 
-/** Resolve the intents whose time has come (never offline). */
+/** Move the intents whose time has come (never offline or locked). */
 function settle() {
-  if (OFFLINE) return;
+  if (OFFLINE || LOCKED) return;
   const now = Date.now();
-  for (const intent of intents) {
-    if (!waiting(intent) || intent.resolveAt > now) continue;
-    const node = nodes.get(String(intent.edit.node_id ?? ""));
-    if (node?.title === "Old budget") intent.state = "conflict";
-    else if (node?.kind === "Guidance") intent.state = "proposed";
-    else if (String(intent.edit.tag ?? "") === "forbidden") intent.state = "rejected";
-    else {
-      intent.state = "accepted";
-      apply(intent);
+  for (const intent of [...intents]) {
+    if (intent.state === "queued" && intent.sendAt <= now) intent.state = "submitting";
+    if (intent.state === "submitting" && intent.resolveAt <= now) {
+      const outcome = (part: Part) => {
+        const node = nodes.get(String(part.edit.node_id ?? ""));
+        if (node?.title === "Old budget") return "conflict";
+        if (node?.kind === "Guidance") return "proposed";
+        if (String(part.edit.tag ?? "") === "forbidden") return "rejected";
+        return "accepted";
+      };
+      const outcomes = intent.parts.map(outcome);
+      intent.state = outcomes.find((o) => o !== "accepted") ?? "accepted";
+    }
+    // A saved edit's rows arrive with the replica's next pull; then its
+    // record goes (the driver acknowledges it).
+    if (intent.state === "accepted" && intent.arriveAt <= now) {
+      for (const part of intent.parts) apply(part);
+      intents.splice(intents.indexOf(intent), 1);
     }
   }
 }
@@ -248,8 +286,8 @@ function ref(id: string) {
   if (node) {
     return { id, kind: node.kind, title: node.title, lifecycle: node.lifecycle, pending: false };
   }
-  const intent = intents.find((i) => i.createdNode === id && waiting(i));
-  const e = intent?.edit;
+  const part = flat(intents.filter(waiting)).find((p) => p.createdNode === id);
+  const e = part?.edit;
   const target = (e?.target ?? {}) as { title?: string; node_kind?: string };
   return {
     id,
@@ -282,15 +320,15 @@ function display(value: Value): [string, string] {
 
 function nodeVm(id: string) {
   const node = nodes.get(id);
-  const open = intents.filter(waiting);
-  const created = open.find((i) => i.createdNode === id);
+  const open = flat(intents.filter(waiting));
+  const created = open.find((p) => p.createdNode === id);
   if (!node && !created) return null;
   const base = ref(id);
   const props = node ? Object.entries(node.properties) : [];
   const settingKeys = new Map<string, Value>();
-  for (const i of open) {
-    if (i.edit.kind === "set_property" && i.edit.node_id === id) {
-      settingKeys.set(String(i.edit.key), (i.edit.value as { value: Value }).value);
+  for (const p of open) {
+    if (p.edit.kind === "set_property" && p.edit.node_id === id) {
+      settingKeys.set(String(p.edit.key), (p.edit.value as { value: Value }).value);
     }
   }
   const properties = props.map(([key, value]) => {
@@ -323,14 +361,14 @@ function nodeVm(id: string) {
     text,
     label: null,
     pending: open.some(
-      (i) => i.edit.kind === "remove_tag" && i.edit.node_id === id && i.edit.tag === text,
+      (p) => p.edit.kind === "remove_tag" && p.edit.node_id === id && p.edit.tag === text,
     )
       ? "removing"
       : null,
   }));
-  for (const i of open) {
-    if (i.edit.kind === "add_tag" && i.edit.node_id === id) {
-      tagVms.push({ text: normalise(String(i.edit.tag)), label: null, pending: "adding" });
+  for (const p of open) {
+    if (p.edit.kind === "add_tag" && p.edit.node_id === id) {
+      tagVms.push({ text: normalise(String(p.edit.tag)), label: null, pending: "adding" });
     }
   }
   const connections = edges
@@ -341,20 +379,20 @@ function nodeVm(id: string) {
       direction: e.from === id ? "out" : "in",
       other: ref(e.from === id ? e.to : e.from),
       lifecycle: e.lifecycle,
-      pending: open.some((i) => i.edit.edge_id === e.id)
+      pending: open.some((p) => p.edit.edge_id === e.id)
         ? e.lifecycle === "active"
           ? "archiving"
           : "restoring"
         : null,
     }));
-  for (const i of open) {
-    if (i.edit.kind === "connect" && i.edit.node_id === id) {
-      const target = i.edit.target as { kind: string; id?: string };
-      const other = target.kind === "existing" ? String(target.id) : String(i.createdNode);
+  for (const p of open) {
+    if (p.edit.kind === "connect" && p.edit.node_id === id) {
+      const target = p.edit.target as { kind: string; id?: string };
+      const other = target.kind === "existing" ? String(target.id) : String(p.createdNode);
       connections.push({
-        edgeId: `pending-${i.requestId}`,
-        relation: String(i.edit.relation),
-        direction: i.edit.outgoing ? "out" : "in",
+        edgeId: `pending-${p.requestId}-${other}`,
+        relation: String(p.edit.relation),
+        direction: p.edit.outgoing ? "out" : "in",
         other: ref(other),
         lifecycle: "active",
         pending: "adding",
@@ -385,6 +423,7 @@ function nodeVm(id: string) {
     properties,
     tags: tagVms,
     connections,
+    connectionsSentence: null,
     files,
     intents: intents.filter((i) => i.nodes.includes(id)).map(intentVm),
     editable: readOnly === null,
@@ -401,25 +440,26 @@ function answer(id: string | null, extra: Record<string, unknown> = {}) {
     createForEntry: null,
     createTitle: null,
     archivedNode: null,
+    queueSentence: LOCKED ? LOCKED_SENTENCE : null,
     ...extra,
   };
 }
 
 /** The edges waiting edits make, dashed in the structure view. */
 function waitingEdges(): (MockEdge & { pending: boolean })[] {
-  return intents
-    .filter((i) => waiting(i) && i.edit.kind === "connect")
-    .map((i) => {
-      const target = i.edit.target as { kind: string; id?: string };
-      const other = target.kind === "existing" ? String(target.id) : String(i.createdNode);
-      const [from, to] = i.edit.outgoing
-        ? [String(i.edit.node_id), other]
-        : [other, String(i.edit.node_id)];
+  return flat(intents.filter(waiting))
+    .filter((p) => p.edit.kind === "connect")
+    .map((p) => {
+      const target = p.edit.target as { kind: string; id?: string };
+      const other = target.kind === "existing" ? String(target.id) : String(p.createdNode);
+      const [from, to] = p.edit.outgoing
+        ? [String(p.edit.node_id), other]
+        : [other, String(p.edit.node_id)];
       return {
-        id: `pending-${i.requestId}`,
+        id: `pending-${p.requestId}-${other}`,
         from,
         to,
-        relation: String(i.edit.relation),
+        relation: String(p.edit.relation),
         lifecycle: "active",
         pending: true,
       };
@@ -485,7 +525,7 @@ function pendingVm() {
           ? "1 edit waiting to sync"
           : `${count} edits waiting to sync`,
     intents: intents.map(intentVm),
-    sentence: null,
+    sentence: LOCKED ? LOCKED_SENTENCE : null,
   };
 }
 
@@ -511,12 +551,11 @@ function summary(e: Edit): string {
 }
 
 function refuse(e: Edit): string | null {
+  if (LOCKED) return LOCKED_SENTENCE;
   if (e.kind === "connect") {
     const relation = String(e.relation ?? "");
-    if (
-      !["contains", "guidance_scope", "sources"].includes(relation) &&
-      !/^[^:]+:[^:]+/.test(relation)
-    ) {
+    if (relation === "sources") return "Sources are written with a model's description, not here.";
+    if (!["contains", "guidance_scope"].includes(relation) && !/^[^:]+:[^:]+/.test(relation)) {
       return "A relation of your own is written as namespace:name, for example my:cites.";
     }
   }
@@ -528,10 +567,36 @@ function refuse(e: Edit): string | null {
   return null;
 }
 
+/** The nodes whose revision an edit names (what it would stack on). */
+function moved(e: Edit): string[] {
+  if (e.kind === "create_node" || e.kind === "create_entry_node") return [];
+  if (e.kind === "connect") return [];
+  if (e.kind === "archive_connection" || e.kind === "restore_connection") {
+    return [`edge:${String(e.edge_id)}`];
+  }
+  return [String(e.node_id ?? "")];
+}
+
 function edit(payload: Record<string, unknown>) {
+  settle();
   const e = payload.edit as Edit;
   const why = refuse(e);
   if (why) return { kept: false, requestId: null, sentence: why, createdNode: null };
+  // What a waiting edit of the same node does to this one: joined while it
+  // waits, refused while it is being sent.
+  const names = moved(e);
+  const under = intents.filter(
+    (i) =>
+      waiting(i) &&
+      i.parts.some((p) =>
+        [...moved(p.edit), ...(p.createdNode ? [p.createdNode] : [])].some((n) =>
+          names.includes(n),
+        ),
+      ),
+  );
+  if (under.some((i) => i.state !== "queued")) {
+    return { kept: false, requestId: null, sentence: SENDING, createdNode: null };
+  }
   const created =
     e.kind === "create_node" ||
     e.kind === "create_entry_node" ||
@@ -545,20 +610,23 @@ function edit(payload: Record<string, unknown>) {
   if (e.kind === "connect" && (e.target as { kind: string; id?: string }).kind === "existing") {
     named.push(String((e.target as { id: string }).id));
   }
+  for (const joined of under) intents.splice(intents.indexOf(joined), 1);
+  const now = Date.now();
   const intent: MockIntent = {
     requestId: mint(),
-    summary: summary(e),
+    summary: [...under.map((i) => i.summary), summary(e)].join("; "),
     state: "queued",
-    edit: e,
-    nodes: named,
-    resolveAt: Date.now() + 1200,
-    createdNode: created,
+    parts: [...under.flatMap((i) => i.parts), { edit: e, createdNode: created }],
+    nodes: [...new Set([...under.flatMap((i) => i.nodes), ...named])],
+    sendAt: now + 800,
+    resolveAt: now + 1600,
+    arriveAt: now + 2400,
   };
   intents.push(intent);
   return {
     kept: true,
     requestId: intent.requestId,
-    sentence: `${intent.summary}: kept on this device and sent to the server as soon as it can be reached.`,
+    sentence: `${summary(e)}: kept on this device and sent to the server as soon as it can be reached.`,
     createdNode: created,
   };
 }
@@ -606,12 +674,7 @@ function suggest(payload: Record<string, unknown>) {
       };
     }
     case "relations": {
-      const inUse = [
-        ...new Set(edges.map((e) => e.relation)),
-        "contains",
-        "guidance_scope",
-        "sources",
-      ];
+      const inUse = [...new Set(edges.map((e) => e.relation)), "contains", "guidance_scope"];
       const found = [...new Set(inUse)].filter((r) => r.toLowerCase().includes(lower));
       const ok = /^[^:]+:[^:]+/.test(text);
       return {
@@ -692,7 +755,7 @@ export function graphMockHandlers(): Record<string, (payload: Record<string, unk
       settle();
       const id =
         fileRefs.get(String(p.entryId)) ??
-        intents.find((i) => i.edit.entry_id === p.entryId && waiting(i))?.createdNode;
+        flat(intents.filter(waiting)).find((part) => part.edit.entry_id === p.entryId)?.createdNode;
       return id
         ? answer(id)
         : answer(null, {

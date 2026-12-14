@@ -140,6 +140,7 @@ export function NodePanel({ load, loadKey, onFocusNode, onChanged, className }: 
   if (node === null || answer.archivedNode !== null) {
     return (
       <section className={cn("flex flex-col gap-2 p-3 text-sm", className)} aria-label="Node">
+        <QueueSentence sentence={answer.queueSentence} />
         {answer.sentence ? <p className="text-muted-foreground">{answer.sentence}</p> : null}
         {answer.createForEntry !== null ? (
           <Button
@@ -180,6 +181,7 @@ export function NodePanel({ load, loadKey, onFocusNode, onChanged, className }: 
       aria-label={`Node ${node.title}`}
     >
       <NodeHeader node={node} busy={busy} edit={edit} />
+      <QueueSentence sentence={answer.queueSentence} />
       <Said said={said} />
       <Intents intents={node.intents} onDismiss={dismiss} onReload={reload} />
       <Properties node={node} busy={busy} edit={edit} />
@@ -203,6 +205,16 @@ function Said({ said }: { said: Said }) {
       )}
     >
       {said.sentence}
+    </p>
+  );
+}
+
+/** Why this device's edits of the domain cannot be read: never an empty view. */
+function QueueSentence({ sentence }: { sentence: string | null }) {
+  if (sentence === null) return null;
+  return (
+    <p role="alert" className="rounded-md border border-destructive px-2 py-1 text-meta">
+      {sentence}
     </p>
   );
 }
@@ -766,6 +778,9 @@ function Connections({
           </ul>
         </div>
       ))}
+      {node.connectionsSentence ? (
+        <p className="text-meta text-muted-foreground">{node.connectionsSentence}</p>
+      ) : null}
       {node.editable ? <AddConnection node={node} busy={busy} edit={edit} /> : null}
       <Confirm
         open={archiving !== null}

@@ -180,6 +180,11 @@ export function GraphPane() {
         </p>
       ) : (
         <div className="flex min-h-0 flex-1 flex-col gap-2 p-3">
+          {pending?.sentence ? (
+            <p role="alert" className="rounded-md border border-destructive px-2 py-1 text-meta">
+              {pending.sentence}
+            </p>
+          ) : null}
           <div className="flex flex-wrap items-start gap-2">
             <GraphCombobox
               domain={domain}

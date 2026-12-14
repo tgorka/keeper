@@ -20,6 +20,7 @@ beforeEach(() => {
     createForEntry: "E1",
     createTitle: "plan.md",
     archivedNode: null,
+    queueSentence: null,
   });
 });
 

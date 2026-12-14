@@ -38,6 +38,7 @@ const onDrive: GraphNodeAnswerVm = {
     properties: [],
     tags: [{ text: "review", label: null, pending: null }],
     connections: [],
+    connectionsSentence: null,
     files: [],
     intents: [],
     editable: true,
@@ -47,6 +48,7 @@ const onDrive: GraphNodeAnswerVm = {
   createForEntry: null,
   createTitle: null,
   archivedNode: null,
+  queueSentence: null,
 };
 
 beforeEach(() => {
