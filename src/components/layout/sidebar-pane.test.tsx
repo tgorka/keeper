@@ -678,7 +678,7 @@ describe("SidebarPane fold (Story 45.20, FR-198, UX-DR81)", () => {
     const list = document.getElementById("sidebar-views");
     expect(list).toBeInTheDocument();
     const buttons = [...(list?.querySelectorAll("button") ?? [])];
-    expect(buttons.length).toBe(11);
+    expect(buttons.length).toBe(12);
     for (const button of buttons) {
       expect(button).toHaveAccessibleName();
     }
@@ -693,6 +693,7 @@ describe("SidebarPane fold (Story 45.20, FR-198, UX-DR81)", () => {
       "Sync",
       "Files",
       "Notes",
+      "Graph",
       "Settings",
     ]) {
       expect(screen.getByRole("button", { name }), name).toBeInTheDocument();
