@@ -41,8 +41,9 @@
          the bundle's evaluation. This does what that script would have done, with
          the provider's own props (attribute "class", storage key "theme", default
          "system"), so the class next-themes then sets is the one already there.
-         The other documents need none: capture and voice windows are created
-         hidden and shown after they mount; print is paper on purpose. -->
+         capture.html and voice.html carry the same script (a capture window
+         opened on a note is shown before its bundle runs); print is paper on
+         purpose. Keep the three copies identical. -->
     <script>
       (() => {
         let chosen = "system";

@@ -37,6 +37,9 @@ const TOOLTIP_BORDER = "1px solid var(--border)";
  * as data so a test can measure every text/fill pair it declares.
  */
 export const TOKEN_THEME_RULES: Record<string, Record<string, string>> = {
+  // CodeMirror's light base theme sets `caretColor: black` on the content and
+  // neither editor draws its own cursor, so in dark the caret was 1.11:1.
+  ".cm-content": { caretColor: "var(--foreground)" },
   ".cm-tooltip": {
     backgroundColor: "var(--popover)",
     color: "var(--popover-foreground)",

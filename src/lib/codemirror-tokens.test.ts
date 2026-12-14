@@ -55,5 +55,18 @@ describe("the editor's own chrome, in keeper's tokens", () => {
         }
       }
     });
+
+    it(`shows the typing caret on every surface in ${theme}`, () => {
+      const caret = token(TOKEN_THEME_RULES[".cm-content"]?.caretColor);
+      expect(caret).not.toBeNull();
+      for (const surface of SURFACES) {
+        // A caret is a UI mark, not text: the 3:1 non-text floor (WCAG 1.4.11).
+        const ratio = contrast(hex(theme, caret as string), hex(theme, surface));
+        expect({ surface, ratio: Number(ratio.toFixed(2)) }).toEqual({
+          surface,
+          ratio: expect.toSatisfy((r: number) => r >= 3),
+        });
+      }
+    });
   }
 });
