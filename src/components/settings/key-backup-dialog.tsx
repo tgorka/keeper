@@ -43,6 +43,19 @@ import {
   backupSaveRecoveryKey,
 } from "@/lib/ipc/client";
 import { keyBackupStore, useKeyBackupModalOpen } from "@/lib/stores/key-backup";
+import { DESKTOP_FACTS } from "@/lib/stores/platform";
+
+/** The recovery key's save control, its done state and its failure, as this
+ * desktop's Rust words them (`DesktopVm`); the Mac's text before any shell
+ * and on a phone. */
+const SAVE_LABEL = DESKTOP_FACTS?.recoveryKeySave ?? "Save to Keychain";
+const SAVED_LABEL = DESKTOP_FACTS?.recoveryKeySaved ?? "Saved to Keychain";
+const NOT_SAVED =
+  DESKTOP_FACTS?.recoveryKeyNotSaved ??
+  "Couldn't save to Keychain. Copy the key and store it somewhere safe.";
+/** Why this desktop keeps no recovery key (its secrets end with the session):
+ * Rust refuses the save, so the control is not offered and this is said. */
+const SAVE_REFUSAL = DESKTOP_FACTS?.recoveryKeyRefusal ?? null;
 
 /** Narrow an unknown rejection to its named {@link IpcErrorCode}, defaulting to
  * the generic backup failure code. */
@@ -175,32 +188,31 @@ function EnableBody() {
           >
             {copied ? "Copied" : "Copy"}
           </Button>
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            disabled={saved || accountId === null}
-            onClick={() => {
-              if (accountId === null) {
-                return;
-              }
-              setSaveError(false);
-              void backupSaveRecoveryKey(accountId, recoveryKey)
-                .then(() => setSaved(true))
-                .catch((raw: unknown) => {
-                  logFailure("keyBackup.saveRecoveryKey")(raw);
-                  setSaveError(true);
-                });
-            }}
-          >
-            {saved ? "Saved to Keychain" : "Save to Keychain"}
-          </Button>
+          {SAVE_REFUSAL === null ? (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={saved || accountId === null}
+              onClick={() => {
+                if (accountId === null) {
+                  return;
+                }
+                setSaveError(false);
+                void backupSaveRecoveryKey(accountId, recoveryKey)
+                  .then(() => setSaved(true))
+                  .catch((raw: unknown) => {
+                    logFailure("keyBackup.saveRecoveryKey")(raw);
+                    setSaveError(true);
+                  });
+              }}
+            >
+              {saved ? SAVED_LABEL : SAVE_LABEL}
+            </Button>
+          ) : null}
         </div>
-        {saveError ? (
-          <p className="text-xs text-held">
-            Couldn't save to Keychain. Copy the key and store it somewhere safe.
-          </p>
-        ) : null}
+        {SAVE_REFUSAL !== null ? <p className="text-xs text-held">{SAVE_REFUSAL}</p> : null}
+        {saveError ? <p className="text-xs text-held">{NOT_SAVED}</p> : null}
         <Label className="flex items-center gap-2 text-xs">
           <Checkbox
             checked={acknowledged}

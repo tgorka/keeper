@@ -48,4 +48,30 @@ storesUnencrypted: string,
  * Why the at-rest passphrase cannot be chosen on this desktop (its
  * secrets end with the session); `None` where it can.
  */
-passphraseRefusal: string | null, };
+passphraseRefusal: string | null, 
+/**
+ * Settings' device note on where the at-rest passphrase is kept.
+ */
+storePassphraseNote: string, 
+/**
+ * Settings' device note on what keeps launch at login.
+ */
+launchAtLoginNote: string, 
+/**
+ * The key backup dialog's control that saves the recovery key in this
+ * desktop's secret store.
+ */
+recoveryKeySave: string, 
+/**
+ * The same control once the recovery key is saved.
+ */
+recoveryKeySaved: string, 
+/**
+ * What the key backup dialog says when saving the recovery key failed.
+ */
+recoveryKeyNotSaved: string, 
+/**
+ * Why the recovery key cannot be saved on this desktop (its secrets end
+ * with the session); `None` where it can.
+ */
+recoveryKeyRefusal: string | null, };

@@ -156,6 +156,55 @@ pub fn launch_at_login_refusal(desktop: Desktop, nix: bool) -> Option<&'static s
     (desktop == Desktop::Linux && nix).then_some(NIX_LAUNCH_AT_LOGIN)
 }
 
+/// A secret whose loss cannot be undone, so it is kept only where it
+/// survives a reboot. Every other secret (a session, a token, a pairing) is
+/// got back by signing in or pairing again, and may stay in the kernel
+/// session keyring while no Secret Service takes it; these two may not:
+///
+/// - the at-rest passphrase (`store_passphrase/<account>`), the only key to
+///   an account's encrypted Matrix stores;
+/// - the saved recovery key (`recovery_key/<account>`), which the person
+///   ticks "I've saved my recovery key" against.
+///
+/// The one decision both the secret store's write and the affordances that
+/// offer these secrets read: a store that keeps secrets only until logout
+/// refuses them with [`LastingSecret::refusal`], and Settings and the key
+/// backup dialog offer them only where it does not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LastingSecret {
+    /// `store_passphrase/<account>`.
+    StorePassphrase,
+    /// `recovery_key/<account>`.
+    RecoveryKey,
+}
+
+impl LastingSecret {
+    /// Which lasting secret a keychain key holds, if any.
+    pub fn of_key(key: &str) -> Option<Self> {
+        if key.starts_with(crate::auth::STORE_PASSPHRASE_KEY_PREFIX) {
+            Some(Self::StorePassphrase)
+        } else if key.starts_with(crate::account::RECOVERY_KEY_KEY_PREFIX) {
+            Some(Self::RecoveryKey)
+        } else {
+            None
+        }
+    }
+
+    /// Why this secret is not kept where secrets last only until logout.
+    pub fn refusal(self) -> &'static str {
+        match self {
+            Self::StorePassphrase => PASSPHRASE_NEEDS_A_LASTING_KEYRING,
+            Self::RecoveryKey => RECOVERY_KEY_NEEDS_A_LASTING_KEYRING,
+        }
+    }
+
+    /// The refusal where `lasting_secrets` is false (the store forgets at
+    /// logout); `None` where the secret may be kept.
+    pub fn refusal_where(self, lasting_secrets: bool) -> Option<&'static str> {
+        (!lasting_secrets).then_some(self.refusal())
+    }
+}
+
 /// Why the at-rest passphrase cannot be chosen where secrets last only until
 /// logout: the passphrase is the only key to the encrypted Matrix stores, and
 /// the kernel session keyring (the fallback without a Secret Service) forgets
@@ -165,11 +214,18 @@ const PASSPHRASE_NEEDS_A_LASTING_KEYRING: &str = "No keyring that survives a reb
      passphrase kept there would be lost at logout, and the encrypted Matrix stores with it, so \
      this choice is off here. Run gnome-keyring or KWallet and restart keeper to have it.";
 
+/// Why the recovery key is not saved where secrets last only until logout:
+/// a copy that dies at logout is not a saved recovery key.
+const RECOVERY_KEY_NEEDS_A_LASTING_KEYRING: &str = "No keyring that survives a reboot answered \
+     on this desktop (no Secret Service), so keeper keeps its secrets only until you log out, \
+     and a recovery key kept there would be lost. Copy the key and store it somewhere safe. Run \
+     gnome-keyring or KWallet and restart keeper to save it here.";
+
 /// Whether the at-rest passphrase may be chosen; `Some` carries the reason
 /// it may not. `lasting_secrets` is whether this process's secret store keeps
 /// a secret across a reboot (the Mac's Keychain always does).
 pub fn passphrase_refusal(lasting_secrets: bool) -> Option<&'static str> {
-    (!lasting_secrets).then_some(PASSPHRASE_NEEDS_A_LASTING_KEYRING)
+    LastingSecret::StorePassphrase.refusal_where(lasting_secrets)
 }
 
 /// The first-run explanation of the at-rest passphrase, per desktop.
@@ -207,6 +263,31 @@ const LINUX_CLOSE_AND_QUIT: &str = "With the tray icon on, closing the window ke
      the window quits keeper. Launching keeper again brings an open window forward. keeper \
      never runs a background push service, so it cannot notify you while it is quit.";
 
+/// Where Settings says the at-rest passphrase is kept (the device notes).
+const MAC_STORE_PASSPHRASE_NOTE: &str =
+    "The passphrase this device's Matrix stores are encrypted with: it is in this machine's Keychain.";
+const LINUX_STORE_PASSPHRASE_NOTE: &str = "The passphrase this device's Matrix stores are \
+     encrypted with: it is in this machine's keyring (the Secret Service).";
+
+/// What keeps launch at login (the device notes). On Linux the autostart
+/// plugin writes an XDG autostart entry in the person's own config; a Nix
+/// install has no switch at all, so this note is not shown there.
+const MAC_LAUNCH_AT_LOGIN_NOTE: &str =
+    "Launch at login: it is a login item macOS keeps for this Mac, not a keeper setting.";
+const LINUX_LAUNCH_AT_LOGIN_NOTE: &str = "Launch at login: it is an autostart entry in this \
+     machine's desktop settings, not a keeper setting.";
+
+/// The key backup dialog's save control for the recovery key, its done
+/// state and its failure, per desktop.
+const MAC_RECOVERY_KEY_SAVE: &str = "Save to Keychain";
+const MAC_RECOVERY_KEY_SAVED: &str = "Saved to Keychain";
+const MAC_RECOVERY_KEY_NOT_SAVED: &str =
+    "Couldn't save to Keychain. Copy the key and store it somewhere safe.";
+const LINUX_RECOVERY_KEY_SAVE: &str = "Save to keyring";
+const LINUX_RECOVERY_KEY_SAVED: &str = "Saved to keyring";
+const LINUX_RECOVERY_KEY_NOT_SAVED: &str =
+    "Couldn't save to your keyring. Copy the key and store it somewhere safe.";
+
 /// Whether closing the main window hides it (keeper keeps running) or quits.
 /// A Mac always hides: the Dock icon and ⌘Q remain. Linux hides only while
 /// the tray icon is present, since nothing else could quit a hidden keeper.
@@ -222,6 +303,9 @@ pub fn close_hides(desktop: Desktop, tray_present: bool) -> bool {
 pub fn desktop_facts(desktop: Desktop, nix: bool, lasting_secrets: bool) -> DesktopVm {
     let launch_at_login = launch_at_login_refusal(desktop, nix).map(str::to_owned);
     let passphrase_refusal = passphrase_refusal(lasting_secrets).map(str::to_owned);
+    let recovery_key_refusal = LastingSecret::RecoveryKey
+        .refusal_where(lasting_secrets)
+        .map(str::to_owned);
     match desktop {
         Desktop::Mac => DesktopVm {
             chord: ChordStyle::Apple,
@@ -234,6 +318,12 @@ pub fn desktop_facts(desktop: Desktop, nix: bool, lasting_secrets: bool) -> Desk
             storage_honesty: MAC_STORAGE_HONESTY.to_owned(),
             stores_unencrypted: MAC_STORES_UNENCRYPTED.to_owned(),
             passphrase_refusal,
+            store_passphrase_note: MAC_STORE_PASSPHRASE_NOTE.to_owned(),
+            launch_at_login_note: MAC_LAUNCH_AT_LOGIN_NOTE.to_owned(),
+            recovery_key_save: MAC_RECOVERY_KEY_SAVE.to_owned(),
+            recovery_key_saved: MAC_RECOVERY_KEY_SAVED.to_owned(),
+            recovery_key_not_saved: MAC_RECOVERY_KEY_NOT_SAVED.to_owned(),
+            recovery_key_refusal,
         },
         Desktop::Linux => DesktopVm {
             chord: ChordStyle::Linux,
@@ -246,6 +336,12 @@ pub fn desktop_facts(desktop: Desktop, nix: bool, lasting_secrets: bool) -> Desk
             storage_honesty: LINUX_STORAGE_HONESTY.to_owned(),
             stores_unencrypted: LINUX_STORES_UNENCRYPTED.to_owned(),
             passphrase_refusal,
+            store_passphrase_note: LINUX_STORE_PASSPHRASE_NOTE.to_owned(),
+            launch_at_login_note: LINUX_LAUNCH_AT_LOGIN_NOTE.to_owned(),
+            recovery_key_save: LINUX_RECOVERY_KEY_SAVE.to_owned(),
+            recovery_key_saved: LINUX_RECOVERY_KEY_SAVED.to_owned(),
+            recovery_key_not_saved: LINUX_RECOVERY_KEY_NOT_SAVED.to_owned(),
+            recovery_key_refusal,
         },
     }
 }
@@ -442,15 +538,66 @@ mod tests {
             &linux.encryption_explanation,
             &linux.storage_honesty,
             &linux.stores_unencrypted,
+            &linux.store_passphrase_note,
+            &linux.launch_at_login_note,
+            &linux.recovery_key_save,
+            &linux.recovery_key_saved,
+            &linux.recovery_key_not_saved,
         ] {
             assert!(
-                !line.contains("Keychain") && !line.contains("FileVault") && !line.contains("Mac"),
+                !line.contains("Keychain")
+                    && !line.contains("FileVault")
+                    && !line.contains("Mac")
+                    && !line.contains("macOS"),
                 "{line}"
             );
         }
         let mac = desktop_facts(Desktop::Mac, false, true);
         assert!(mac.storage_honesty.contains("FileVault"));
         assert!(mac.encryption_explanation.contains("Keychain"));
+        assert_eq!(mac.recovery_key_save, "Save to Keychain");
+        assert_eq!(mac.recovery_key_saved, "Saved to Keychain");
+    }
+
+    #[test]
+    fn only_the_passphrase_and_the_recovery_key_must_outlive_the_session() {
+        use crate::account::recovery_key_keychain_key;
+        use crate::auth::{session_keychain_key, store_passphrase_keychain_key};
+        assert_eq!(
+            LastingSecret::of_key(&store_passphrase_keychain_key("01A")),
+            Some(LastingSecret::StorePassphrase)
+        );
+        assert_eq!(
+            LastingSecret::of_key(&recovery_key_keychain_key("01A")),
+            Some(LastingSecret::RecoveryKey)
+        );
+        // Got back by signing in or pairing again: may wait in the session
+        // keyring for a Secret Service.
+        for key in [
+            session_keychain_key("01A"),
+            "agents-server/https://hq.example".to_owned(),
+            "sync/p1/credential".to_owned(),
+        ] {
+            assert_eq!(LastingSecret::of_key(&key), None, "{key}");
+        }
+    }
+
+    #[test]
+    fn the_recovery_key_is_not_offered_where_secrets_end_with_the_session() {
+        assert_eq!(
+            desktop_facts(Desktop::Linux, false, true).recovery_key_refusal,
+            None
+        );
+        let refused = desktop_facts(Desktop::Linux, false, false).recovery_key_refusal;
+        assert_eq!(
+            refused.as_deref(),
+            LastingSecret::RecoveryKey.refusal_where(false)
+        );
+        assert!(refused.is_some_and(|line| line.contains("somewhere safe")));
+        assert_eq!(
+            desktop_facts(Desktop::Mac, false, true).recovery_key_refusal,
+            None
+        );
     }
 
     #[test]

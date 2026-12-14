@@ -65,6 +65,16 @@ export const MOCK_LINUX_FACTS: PlatformVm = {
     passphraseRefusal: MOCK_SESSION_KEYRING
       ? "No keyring that survives a reboot answered on this desktop (no Secret Service), so keeper keeps its secrets only until you log out. A passphrase kept there would be lost at logout, and the encrypted Matrix stores with it, so this choice is off here. Run gnome-keyring or KWallet and restart keeper to have it."
       : null,
+    storePassphraseNote:
+      "The passphrase this device's Matrix stores are encrypted with: it is in this machine's keyring (the Secret Service).",
+    launchAtLoginNote:
+      "Launch at login: it is an autostart entry in this machine's desktop settings, not a keeper setting.",
+    recoveryKeySave: "Save to keyring",
+    recoveryKeySaved: "Saved to keyring",
+    recoveryKeyNotSaved: "Couldn't save to your keyring. Copy the key and store it somewhere safe.",
+    recoveryKeyRefusal: MOCK_SESSION_KEYRING
+      ? "No keyring that survives a reboot answered on this desktop (no Secret Service), so keeper keeps its secrets only until you log out, and a recovery key kept there would be lost. Copy the key and store it somewhere safe. Run gnome-keyring or KWallet and restart keeper to save it here."
+      : null,
   },
 };
 

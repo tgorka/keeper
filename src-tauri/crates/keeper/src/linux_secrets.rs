@@ -17,12 +17,29 @@
 //! So a keyutils copy beside a Secret Service copy is always the newer one —
 //! every write that reaches the Secret Service clears keyutils — and it wins.
 //!
+//! Two secrets never go to keyutils on a write: the at-rest passphrase and
+//! the saved recovery key (`keeper_core::platform::desktop::LastingSecret`),
+//! whose loss cannot be undone. They are kept in the Secret Service or the
+//! write fails, and without a Secret Service they are refused with Rust's
+//! sentence. [`persistent`] — the one fact Settings and the key backup dialog
+//! offer them by — is the same "a Secret Service answered" this file's write
+//! rule refuses them by.
+//!
+//! An unlock prompt the person leaves alone is given up on after
+//! [`PROMPT_SECONDS`]; `dbus-secret-service` does not dismiss it then (its
+//! prompt path never reaches the caller), so the desktop's dialog stays until
+//! the person answers or closes it, and a later call on a still-locked keyring
+//! opens another beside it. Every call here holds one process-wide lock (which
+//! also keeps a read's move from keyutils and a write of the same key apart),
+//! so keeper waits on one prompt at a time, never several at once.
+//!
 //! The memo in front of this (`ipc::KEYCHAIN_CACHE`) stays the caller's.
 
 use std::collections::HashMap;
-use std::sync::LazyLock;
+use std::sync::{LazyLock, Mutex, PoisonError};
 
 use dbus_secret_service::{EncryptionType, SecretService};
+use keeper_core::platform::desktop::LastingSecret;
 use keyring::keyutils::KeyutilsCredential;
 use keyring::{Entry, Error};
 
@@ -97,7 +114,10 @@ impl Store for SecretServiceStore {
                 .set_secret(value.as_bytes(), "text/plain")
                 .map_err(worded);
         }
-        let collection = ss.get_default_collection().map_err(worded)?;
+        let collection = default_or_created(ss.get_default_collection(), || {
+            ss.create_collection(LOGIN_COLLECTION_LABEL, "default")
+        })
+        .map_err(worded)?;
         collection.ensure_unlocked().map_err(worded)?;
         collection
             .create_item(
@@ -120,6 +140,29 @@ impl Store for SecretServiceStore {
             item.delete().map_err(worded)?;
         }
         Ok(())
+    }
+}
+
+/// The label a login keyring keeper creates carries, as gnome-keyring's own.
+const LOGIN_COLLECTION_LABEL: &str = "Login";
+
+/// The `default` collection, created when the Secret Service has none yet (a
+/// gnome-keyring with no login keyring, a KeePassXC group not exposed): its
+/// `ReadAlias("default")` answers `/`, which the library reports as
+/// `NoResult`. Creating one asks the desktop for the new keyring's password
+/// through the same prompt [`PROMPT_SECONDS`] bounds, as libsecret does.
+/// Any other failure is the answer: no collection is created over a D-Bus
+/// error or a locked service.
+fn default_or_created<T>(
+    found: Result<T, dbus_secret_service::Error>,
+    create: impl FnOnce() -> Result<T, dbus_secret_service::Error>,
+) -> Result<T, dbus_secret_service::Error> {
+    match found {
+        Err(dbus_secret_service::Error::NoResult) => {
+            tracing::info!("secrets: the Secret Service has no default keyring; creating one");
+            create()
+        }
+        other => other,
     }
 }
 
@@ -183,10 +226,9 @@ fn secret_service_answers(store: &SecretServiceStore) -> bool {
 struct Stores {
     primary: Box<dyn Store + Send + Sync>,
     /// keyutils beside a Secret Service primary: an older keeper's secrets,
-    /// and the ones the Secret Service would not take.
+    /// and the ones the Secret Service would not take. `None` exactly when
+    /// the primary is keyutils itself, i.e. secrets end with the session.
     legacy: Option<KeyutilsStore>,
-    /// Whether the primary keeps a secret across a reboot.
-    persistent: bool,
 }
 
 static STORES: LazyLock<Stores> = LazyLock::new(|| {
@@ -197,7 +239,6 @@ static STORES: LazyLock<Stores> = LazyLock::new(|| {
         Stores {
             primary: Box::new(secret_service),
             legacy: Some(KeyutilsStore { service }),
-            persistent: true,
         }
     } else {
         tracing::warn!(
@@ -206,33 +247,47 @@ static STORES: LazyLock<Stores> = LazyLock::new(|| {
         Stores {
             primary: Box::new(KeyutilsStore { service }),
             legacy: None,
-            persistent: false,
         }
     }
 });
+
+/// One secret operation at a time in this process: a read's move from
+/// keyutils (`get` old → `set` primary → clear) and a write of the same key
+/// cannot interleave and leave the Secret Service with the older value, and
+/// keeper waits on at most one unlock prompt at a time.
+static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+
+fn one_at_a_time() -> std::sync::MutexGuard<'static, ()> {
+    // A panic under this lock left no state behind it to distrust.
+    ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 fn legacy() -> Option<&'static dyn Store> {
     STORES.legacy.as_ref().map(|store| store as &dyn Store)
 }
 
 /// Whether this process keeps secrets across a reboot (a Secret Service
-/// answered), or only until logout (the session keyring alone).
+/// answered), or only until logout (the session keyring alone). The same
+/// fact [`write`] refuses a [`LastingSecret`] by: there is no second check.
 pub fn persistent() -> bool {
-    STORES.persistent
+    STORES.legacy.is_some()
 }
 
 /// Read a secret, moving one keyutils holds into the Secret Service.
 pub fn get(key: &str) -> Result<Option<String>, String> {
+    let _one = one_at_a_time();
     read(STORES.primary.as_ref(), legacy(), key)
 }
 
 /// Store a secret.
 pub fn set(key: &str, value: &str) -> Result<(), String> {
+    let _one = one_at_a_time();
     write(STORES.primary.as_ref(), legacy(), key, value)
 }
 
 /// Delete a secret from both stores.
 pub fn delete(key: &str) -> Result<(), String> {
+    let _one = one_at_a_time();
     remove(STORES.primary.as_ref(), legacy(), key)
 }
 
@@ -276,41 +331,75 @@ fn read(
 }
 
 /// The write rule. The primary, then no older keyutils copy left to win over
-/// it on the next read: cleared, or — if keyutils will not delete — given the
-/// same value. A Secret Service that will not store it (locked, prompt
-/// dismissed or unanswered) is not a failed sign-in: keyutils keeps it, with a
-/// warning, until a later read moves it.
+/// it on the next read ([`clear_older_copy`]). A Secret Service that will not
+/// store it (locked, prompt dismissed or unanswered) is not a failed sign-in:
+/// keyutils keeps it, with a warning, until a later read moves it.
+///
+/// Except a [`LastingSecret`]: it is never written to keyutils. Without a
+/// Secret Service (no `legacy`: the primary is keyutils) it is refused with
+/// Rust's sentence; with one, the Secret Service's refusal is the answer.
 fn write(
     primary: &dyn Store,
     legacy: Option<&dyn Store>,
     key: &str,
     value: &str,
 ) -> Result<(), String> {
+    let lasting = LastingSecret::of_key(key);
     let Some(legacy) = legacy else {
+        if let Some(secret) = lasting {
+            return Err(secret.refusal().to_owned());
+        }
         return primary.set(key, value);
     };
     if let Err(error) = primary.set(key, value) {
+        if lasting.is_some() {
+            return Err(error);
+        }
         legacy.set(key, value).map_err(|_| error.clone())?;
         tracing::warn!(%error, "secrets: the Secret Service did not take a secret; kept in the session keyring until it does");
         return Ok(());
     }
-    if let Err(error) = legacy.delete(key) {
-        tracing::warn!(%error, "secrets: an older copy could not be cleared from the session keyring; overwriting it");
-        legacy.set(key, value).map_err(|_| {
-            format!("could not store secret: an older copy stays in the session keyring ({error})")
-        })?;
+    clear_older_copy(legacy, key, Some(value))
+}
+
+/// After the Secret Service took a write (`value`) or a delete (`None`):
+/// leave no keyutils copy that would win the next read. Cleared, or — if
+/// keyutils will not delete it — given the new value, or an error if that
+/// fails too (or on a delete, where there is no value to give it).
+///
+/// A keyutils that cannot be reached at all (no session keyring, or `keyctl`
+/// blocked, as Docker's default seccomp profile does) holds nothing that
+/// could win a read — [`read`] falls through to the primary when keyutils
+/// errs — so its outage is not this write's failure.
+fn clear_older_copy(legacy: &dyn Store, key: &str, value: Option<&str>) -> Result<(), String> {
+    let Err(error) = legacy.delete(key) else {
+        return Ok(());
+    };
+    match legacy.get(key) {
+        Ok(Some(_)) => {}
+        Ok(None) => return Ok(()),
+        Err(unreadable) => {
+            tracing::debug!(%error, %unreadable, "secrets: the session keyring cannot be reached; nothing there can win a read");
+            return Ok(());
+        }
     }
-    Ok(())
+    let Some(value) = value else {
+        return Err(error);
+    };
+    tracing::warn!(%error, "secrets: an older copy could not be cleared from the session keyring; overwriting it");
+    legacy.set(key, value).map_err(|_| {
+        format!("could not store secret: an older copy stays in the session keyring ({error})")
+    })
 }
 
 /// The delete rule: both stores, or an error — a legacy copy that survives a
 /// delete would come back on the next read.
 fn remove(primary: &dyn Store, legacy: Option<&dyn Store>, key: &str) -> Result<(), String> {
     primary.delete(key)?;
-    if let Some(legacy) = legacy {
-        legacy.delete(key)?;
+    match legacy {
+        Some(legacy) => clear_older_copy(legacy, key, None),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -513,5 +602,103 @@ mod tests {
         assert_eq!(read(&keyutils, None, "token"), Ok(Some("v".to_owned())));
         remove(&keyutils, None, "token").expect("delete");
         assert_eq!(read(&keyutils, None, "token"), Ok(None));
+    }
+
+    /// Both families `LastingSecret` names, as keeper-core spells the keys.
+    fn lasting_keys() -> [String; 2] {
+        [
+            keeper_core::auth::store_passphrase_keychain_key("01A"),
+            "recovery_key/01A".to_owned(),
+        ]
+    }
+
+    #[test]
+    fn a_lasting_secret_the_secret_service_refuses_is_an_error_not_a_session_copy() {
+        for key in lasting_keys() {
+            let ss = Fake {
+                refuse_writes: true,
+                ..Fake::default()
+            };
+            let keyutils = Fake::default();
+            assert_eq!(
+                write(&ss, Some(&keyutils), &key, "pass"),
+                Err("refused".to_owned()),
+                "{key}"
+            );
+            assert!(!keyutils.has(&key), "{key} never reaches keyutils");
+        }
+    }
+
+    #[test]
+    fn a_lasting_secret_is_refused_where_secrets_end_with_the_session() {
+        for key in lasting_keys() {
+            let keyutils = Fake::default();
+            let refused = write(&keyutils, None, &key, "pass").expect_err("refused");
+            assert_eq!(
+                Some(refused.as_str()),
+                LastingSecret::of_key(&key).map(LastingSecret::refusal),
+                "{key}: Rust's sentence, the one Settings and the dialog show"
+            );
+            assert!(!keyutils.has(&key), "{key} not kept");
+        }
+        // Everything else still lives in the session keyring there.
+        let keyutils = Fake::default();
+        write(&keyutils, None, "session/01A", "v").expect("a session may");
+    }
+
+    #[test]
+    fn a_lasting_secret_goes_to_a_willing_secret_service() {
+        for key in lasting_keys() {
+            let ss = Fake::default();
+            let keyutils = Fake::holding(&key, "older");
+            write(&ss, Some(&keyutils), &key, "pass").expect("stored");
+            assert_eq!(ss.value(&key).as_deref(), Some("pass"));
+            assert!(!keyutils.has(&key), "the older copy cannot win");
+        }
+    }
+
+    #[test]
+    fn an_unreachable_session_keyring_does_not_fail_a_secret_service_write() {
+        // keyctl blocked (a container's seccomp profile): every keyutils call errs.
+        let keyutils = Fake {
+            refuse_reads: true,
+            refuse_writes: true,
+            refuse_deletes: true,
+            ..Fake::default()
+        };
+        let ss = Fake::default();
+        write(&ss, Some(&keyutils), "token", "v").expect("the Secret Service has it");
+        assert_eq!(
+            read(&ss, Some(&keyutils), "token"),
+            Ok(Some("v".to_owned()))
+        );
+        remove(&ss, Some(&keyutils), "token").expect("deleted");
+        assert_eq!(read(&ss, Some(&keyutils), "token"), Ok(None));
+    }
+
+    #[test]
+    fn only_a_missing_default_keyring_is_created() {
+        let created = std::cell::Cell::new(false);
+        let create = || {
+            created.set(true);
+            Ok("login")
+        };
+        assert_eq!(
+            default_or_created(Err(dbus_secret_service::Error::NoResult), create).ok(),
+            Some("login")
+        );
+        assert!(created.take(), "no default collection: one is created");
+
+        for found in [
+            Ok("default"),
+            Err(dbus_secret_service::Error::Locked),
+            Err(dbus_secret_service::Error::Unavailable),
+        ] {
+            let _ = default_or_created(found, || {
+                created.set(true);
+                Ok("login")
+            });
+            assert!(!created.get(), "never over an existing or unreachable one");
+        }
     }
 }

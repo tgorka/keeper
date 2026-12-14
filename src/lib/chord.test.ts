@@ -14,6 +14,12 @@ const LINUX: DesktopVm = {
   storageHonesty: "",
   storesUnencrypted: "",
   passphraseRefusal: null,
+  storePassphraseNote: "",
+  launchAtLoginNote: "",
+  recoveryKeySave: "",
+  recoveryKeySaved: "",
+  recoveryKeyNotSaved: "",
+  recoveryKeyRefusal: null,
 };
 
 function desktop(vm: DesktopVm | undefined) {

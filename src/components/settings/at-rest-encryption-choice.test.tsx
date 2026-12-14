@@ -107,6 +107,12 @@ describe("AtRestEncryptionChoice on a Linux desktop without a lasting keyring", 
         storageHonesty: HONESTY,
         storesUnencrypted: "",
         passphraseRefusal: REFUSAL,
+        storePassphraseNote: "",
+        launchAtLoginNote: "",
+        recoveryKeySave: "",
+        recoveryKeySaved: "",
+        recoveryKeyNotSaved: "",
+        recoveryKeyRefusal: REFUSAL,
       },
     };
     // Dynamic on purpose: the copy is read from Rust's facts once, at module load

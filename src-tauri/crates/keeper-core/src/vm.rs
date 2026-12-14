@@ -304,6 +304,20 @@ pub struct DesktopVm {
     /// Why the at-rest passphrase cannot be chosen on this desktop (its
     /// secrets end with the session); `None` where it can.
     pub passphrase_refusal: Option<String>,
+    /// Settings' device note on where the at-rest passphrase is kept.
+    pub store_passphrase_note: String,
+    /// Settings' device note on what keeps launch at login.
+    pub launch_at_login_note: String,
+    /// The key backup dialog's control that saves the recovery key in this
+    /// desktop's secret store.
+    pub recovery_key_save: String,
+    /// The same control once the recovery key is saved.
+    pub recovery_key_saved: String,
+    /// What the key backup dialog says when saving the recovery key failed.
+    pub recovery_key_not_saved: String,
+    /// Why the recovery key cannot be saved on this desktop (its secrets end
+    /// with the session); `None` where it can.
+    pub recovery_key_refusal: Option<String>,
 }
 
 /// A phone's or tablet's list of what it does differently
