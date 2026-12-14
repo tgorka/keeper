@@ -185,6 +185,10 @@ import type {
   WireSettingsVm,
 } from "@/lib/ipc/client";
 import { PUSH_OPEN_EVENT, UNIFIEDPUSH_STATUS_EVENT, VOICE_WAKE_EVENT } from "@/lib/ipc/client";
+import type { DeletePlanVm } from "@/lib/ipc/gen/DeletePlanVm";
+import type { UploadPlanVm } from "@/lib/ipc/gen/UploadPlanVm";
+import type { UploadProgressVm } from "@/lib/ipc/gen/UploadProgressVm";
+import type { UploadRunVm } from "@/lib/ipc/gen/UploadRunVm";
 import { DEFAULT_CAPABILITIES } from "@/lib/stores/capabilities";
 import { platformStore } from "@/lib/stores/platform";
 // The registry this build's composition answers (story 124.1): the one
@@ -10371,6 +10375,467 @@ function mockReadOnlyRoot(): ReadOnlyRootVm {
   };
 }
 
+// An open drive (`files_writes: open`): neuradrive's "Projects", writable, with a folder on this
+// device unless `?openfolder=none`. The tree, the queue and every sentence below are copies of
+// `keeper_files::organise`'s for viewing; Rust decides them in the app. What the picker hands
+// back (`plugin:dialog|open` with `multiple`) is one collision (`notes.md`), one refusal (a link)
+// and one file that waits for the network (`report.pdf`).
+const MOCK_OPEN = { domain: "neuradrive", drive: "Projects" } as const;
+const MOCK_OPEN_FOLDER = {
+  folder:
+    new URLSearchParams(window.location.search).get("openfolder") === "none"
+      ? (null as string | null)
+      : "/Users/tgorka/Projects",
+};
+const MOCK_OPEN_TREE: Record<string, MockReadOnlyEntry[]> = {
+  "": [
+    {
+      id: "op-designs",
+      name: "Designs",
+      path: "Designs",
+      kind: "folder",
+      size: null,
+      mediaType: null,
+      mtimeMs: null,
+    },
+    {
+      id: "op-notes",
+      name: "notes.md",
+      path: "notes.md",
+      kind: "file",
+      size: 2_400,
+      mediaType: "text/markdown",
+      mtimeMs: 1_764_000_000_000,
+    },
+    {
+      id: "op-budget",
+      name: "budget.xlsx",
+      path: "budget.xlsx",
+      kind: "file",
+      size: 48_000,
+      mediaType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+      mtimeMs: 1_764_000_000_000,
+    },
+  ],
+  Designs: [
+    {
+      id: "op-logo",
+      name: "logo.png",
+      path: "Designs/logo.png",
+      kind: "image",
+      size: 310_000,
+      mediaType: "image/png",
+      mtimeMs: 1_764_000_000_000,
+    },
+  ],
+};
+/** Uploads waiting for the network, by folder. */
+const MOCK_OPEN_QUEUED: Record<string, string[]> = {};
+const MOCK_OPEN_PICKS = [
+  "/Users/tgorka/Desktop/report.pdf",
+  "/Users/tgorka/Desktop/notes.md",
+  "/Users/tgorka/Desktop/alias to Photos",
+];
+const MOCK_OPEN_FOLDER_PICK = ["/Users/tgorka/Desktop/Trip"];
+const MOCK_OPEN_CANCELLED = new Set<string>();
+
+function mockOpenRoot(): ReadOnlyRootVm {
+  return {
+    domain: MOCK_OPEN.domain,
+    drive: MOCK_OPEN.drive,
+    label: MOCK_OPEN.drive,
+    rootId: "op-root",
+    write: { writable: true, reason: null },
+    freshness: { asOfMs: null, state: "current", sentence: null },
+  };
+}
+
+function mockJoin(folder: string, name: string): string {
+  return folder === "" ? name : `${folder}/${name}`;
+}
+
+function mockBase(path: string): string {
+  return path.slice(path.lastIndexOf("/") + 1);
+}
+
+function mockKind(name: string): MockReadOnlyEntry["kind"] {
+  if (/\.(png|jpe?g|gif|heic)$/i.test(name)) return "image";
+  if (/\.(mov|mp4)$/i.test(name)) return "video";
+  if (/\.(m4a|mp3|wav)$/i.test(name)) return "audio";
+  return "file";
+}
+
+function mockOpenListing(path: string): ReadOnlyListingVm {
+  const queued = MOCK_OPEN_QUEUED[path] ?? [];
+  return {
+    domain: MOCK_OPEN.domain,
+    drive: MOCK_OPEN.drive,
+    label: MOCK_OPEN.drive,
+    path,
+    entries: (MOCK_OPEN_TREE[path] ?? []).map((entry) => ({
+      ...entry,
+      local: mockLocal(entry),
+      node: null,
+      tags: [],
+    })),
+    write: { writable: true, reason: null },
+    folderLocal: mockLocal({
+      id: `op-folder-${path}`,
+      name: path,
+      path,
+      kind: "folder",
+      size: null,
+      mediaType: null,
+      mtimeMs: null,
+    }),
+    collection: null,
+    card: {
+      domain: MOCK_OPEN.domain,
+      drive: MOCK_OPEN.drive,
+      folder: MOCK_OPEN_FOLDER.folder,
+      mode: null,
+      modeSentence: null,
+      materialized: 0,
+      materializedBytes: 0,
+      pinned: 0,
+      warning: null,
+      error: null,
+      writeBack: null,
+    },
+    editId: MOCK_OPEN_FOLDER.folder === null ? null : "files-6e65757261647269766550726f6a65637473",
+    queued:
+      queued.length === 0
+        ? null
+        : queued.length === 1
+          ? `Waiting to be sent: “${queued[0]}”. It goes with the next sync.`
+          : `Waiting to be sent: ${queued.map((name) => `“${name}”`).join(", ")}. They go with the next sync.`,
+  };
+}
+
+type MockUploadItem = {
+  target: string;
+  folder: string;
+  name: string;
+  size: number;
+  collides: boolean;
+  refusal: string | null;
+};
+
+function mockUploadItems(folder: string, sources: string[]): MockUploadItem[] {
+  const items: MockUploadItem[] = [];
+  for (const source of sources) {
+    const name = mockBase(source);
+    if (name.startsWith("alias")) {
+      items.push({
+        target: mockJoin(folder, name),
+        folder,
+        name,
+        size: 0,
+        collides: false,
+        refusal: "It is a link; pick the file it points to instead.",
+      });
+    } else if (name === "Trip") {
+      const trip = mockJoin(folder, "Trip");
+      items.push({
+        target: `${trip}/plan.md`,
+        folder: trip,
+        name: "plan.md",
+        size: 1_200,
+        collides: false,
+        refusal: null,
+      });
+      items.push({
+        target: `${trip}/day1.jpg`,
+        folder: trip,
+        name: "day1.jpg",
+        size: 2_400_000,
+        collides: false,
+        refusal: null,
+      });
+    } else {
+      const collides = (MOCK_OPEN_TREE[folder] ?? []).some(
+        (entry) => entry.name.toLowerCase() === name.toLowerCase(),
+      );
+      items.push({
+        target: mockJoin(folder, name),
+        folder,
+        name,
+        size: name.endsWith(".pdf") ? 3_400_000 : 2_400,
+        collides,
+        refusal: null,
+      });
+    }
+  }
+  return items;
+}
+
+function mockUploadPlan(folder: string, sources: string[]): UploadPlanVm {
+  const items = mockUploadItems(folder, sources);
+  const sent = items.filter((item) => item.refusal === null);
+  const collisions = sent.filter((item) => item.collides).length;
+  const bytes = sent.reduce((sum, item) => sum + item.size, 0);
+  const shown = folder === "" ? MOCK_OPEN.drive : mockBase(folder);
+  return {
+    domain: MOCK_OPEN.domain,
+    drive: MOCK_OPEN.drive,
+    folder,
+    items: items.map(({ target, size, collides, refusal }) => ({
+      target,
+      size,
+      collides,
+      refusal,
+    })),
+    files: sent.length,
+    bytes,
+    collisions,
+    refused: items.length - sent.length,
+    refusal: null,
+    summary: `${sent.length} ${sent.length === 1 ? "file" : "files"}, ${(bytes / 1_000_000).toFixed(1)} MB, into “${shown}”.`,
+    question:
+      collisions === 0
+        ? null
+        : collisions === 1
+          ? "A file of this name is already here. What should keeper do with it?"
+          : `${collisions} files of these names are already here. What should keeper do with them?`,
+    choices:
+      collisions === 0
+        ? []
+        : [
+            {
+              choice: "replace",
+              label: "Replace",
+              sentence:
+                "Your file becomes the new version; the earlier version stays in the drive's history.",
+            },
+            {
+              choice: "keep_both",
+              label: "Keep both",
+              sentence: "Your file is added beside it under a free name, such as “name (2)”.",
+            },
+            {
+              choice: "skip",
+              label: "Skip",
+              sentence: "Those files are not sent; the ones already here stay as they are.",
+            },
+          ],
+  };
+}
+
+async function mockUploadRun(payload: Record<string, unknown>): Promise<UploadRunVm> {
+  const folder = String(payload.folder ?? "");
+  const collide = String(payload.collide ?? "skip");
+  const runId = String(payload.runId ?? "");
+  const channel = payload.onProgress as MockChannel<UploadProgressVm> | undefined;
+  const items = mockUploadItems(folder, (payload.sources ?? []) as string[]);
+  const sending = items.filter((item) => item.refusal === null);
+  const total = sending.reduce((sum, item) => sum + item.size, 0);
+  const outcomes: UploadRunVm["outcomes"] = [];
+  let done = 0;
+  let index = 0;
+  let cancelled = false;
+  for (const item of items) {
+    if (item.refusal !== null) {
+      outcomes.push({ target: item.target, kind: "refused", sentence: item.refusal });
+      continue;
+    }
+    if (cancelled || MOCK_OPEN_CANCELLED.has(runId)) {
+      cancelled = true;
+      outcomes.push({
+        target: item.target,
+        kind: "skipped",
+        sentence: "Not sent: the upload was cancelled.",
+      });
+      continue;
+    }
+    if (item.collides && collide === "skip") {
+      outcomes.push({
+        target: item.target,
+        kind: "skipped",
+        sentence: "Skipped: a file of this name is already here.",
+      });
+      continue;
+    }
+    index += 1;
+    for (const fraction of [0, 0.5, 1]) {
+      channel?.onmessage?.({
+        index,
+        files: sending.length,
+        current: item.target,
+        fileDone: Math.round(item.size * fraction),
+        fileTotal: item.size,
+        done: done + Math.round(item.size * fraction),
+        total,
+        sentence: `Sending ${index} of ${sending.length}: ${item.target}`,
+      });
+      await new Promise((resolve) => setTimeout(resolve, 400));
+    }
+    done += item.size;
+    let name = item.name;
+    if (item.collides && collide === "keep_both") {
+      const dot = name.lastIndexOf(".");
+      name = dot > 0 ? `${name.slice(0, dot)} (2)${name.slice(dot)}` : `${name} (2)`;
+    }
+    if (item.name === "report.pdf") {
+      MOCK_OPEN_QUEUED[item.folder] = [...(MOCK_OPEN_QUEUED[item.folder] ?? []), name];
+      outcomes.push({
+        target: item.target,
+        kind: "waiting",
+        sentence: "Waiting for the network: it is sent with the next sync.",
+      });
+      continue;
+    }
+    MOCK_OPEN_TREE[item.folder] ??= [];
+    const list = MOCK_OPEN_TREE[item.folder] ?? [];
+    if (
+      item.folder !== folder &&
+      !(MOCK_OPEN_TREE[folder] ?? []).some((entry) => entry.path === item.folder)
+    ) {
+      MOCK_OPEN_TREE[folder] ??= [];
+      MOCK_OPEN_TREE[folder]?.push({
+        id: `op-${item.folder}`,
+        name: mockBase(item.folder),
+        path: item.folder,
+        kind: "folder",
+        size: null,
+        mediaType: null,
+        mtimeMs: null,
+      });
+    }
+    if (!(item.collides && collide === "replace")) {
+      list.push({
+        id: `op-${mockJoin(item.folder, name)}`,
+        name,
+        path: mockJoin(item.folder, name),
+        kind: mockKind(name),
+        size: item.size,
+        mediaType: null,
+        mtimeMs: Date.now(),
+      });
+    }
+    outcomes.push({
+      target: item.target,
+      kind: "sent",
+      sentence: name === item.name ? "Sent." : `Sent as “${name}”.`,
+    });
+  }
+  MOCK_OPEN_CANCELLED.delete(runId);
+  const count = (kind: string) => outcomes.filter((outcome) => outcome.kind === kind).length;
+  const parts = [
+    count("sent") > 0 ? `${count("sent")} ${count("sent") === 1 ? "file" : "files"} sent` : null,
+    count("waiting") > 0 ? `${count("waiting")} waiting for the network` : null,
+    count("refused") > 0 ? `${count("refused")} not sent` : null,
+    count("skipped") > 0 ? `${count("skipped")} skipped` : null,
+  ].filter((part): part is string => part !== null);
+  const line = parts.length === 0 ? "Nothing was uploaded." : `${parts.join(", ")}.`;
+  return {
+    outcomes,
+    sent: count("sent"),
+    waiting: count("waiting"),
+    refused: count("refused"),
+    skipped: count("skipped"),
+    cancelled,
+    summary: `${line.charAt(0).toUpperCase()}${line.slice(1)}${cancelled ? " The upload was cancelled." : ""}`,
+  };
+}
+
+const NO_FOLDER_MOCK = "Choose a folder for this drive to edit its files.";
+
+/** A refusal as the shell rejects one (`IpcError`), so the pane shows its sentence. */
+function filesRefusal(message: string): never {
+  throw { code: "internal", message, accountId: null, retriable: false };
+}
+
+function mockOpenEntry(path: string): { list: MockReadOnlyEntry[]; entry: MockReadOnlyEntry } {
+  const folder = path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : "";
+  const list = MOCK_OPEN_TREE[folder] ?? [];
+  const entry = list.find((each) => each.path === path);
+  if (entry === undefined) filesRefusal("It is no longer in this drive.");
+  return { list, entry };
+}
+
+/** `files_*` writes of the open drive (`keeper_files::organise`, viewing copies). */
+const openDriveHandlers: Record<string, (payload: Record<string, unknown>) => unknown> = {
+  files_upload_plan: (payload): UploadPlanVm =>
+    mockUploadPlan(String(payload.folder ?? ""), (payload.sources ?? []) as string[]),
+  files_upload_run: (payload) => mockUploadRun(payload),
+  files_upload_cancel: (payload): null => {
+    MOCK_OPEN_CANCELLED.add(String(payload.runId ?? ""));
+    return null;
+  },
+  files_rename: (payload): string => {
+    const path = String(payload.path ?? "");
+    const name = String(payload.name ?? "");
+    const { list, entry } = mockOpenEntry(path);
+    if (list.some((each) => each !== entry && each.name.toLowerCase() === name.toLowerCase())) {
+      filesRefusal(`“${name}” is already in this folder.`);
+    }
+    if (name.includes("/") || name === "" || name === "." || name === "..") {
+      filesRefusal(`“${name}” is not a name a drive allows.`);
+    }
+    const folder = path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : "";
+    entry.name = name;
+    entry.path = mockJoin(folder, name);
+    return entry.path;
+  },
+  files_delete_plan: (payload): DeletePlanVm => {
+    const { entry } = mockOpenEntry(String(payload.path ?? ""));
+    const inside = MOCK_OPEN_TREE[entry.path]?.length ?? 0;
+    const kept =
+      "The drive's history keeps the delete, so it can be reversed from there; this window has no undo for it.";
+    const where = `from the drive “${MOCK_OPEN.drive}” on every device that holds it`;
+    return entry.kind === "folder" && inside > 0
+      ? {
+          question: `Delete the folder “${entry.name}” and everything in it?`,
+          detail: `It and the ${inside === 1 ? "1 item" : `${inside} items`} in it are deleted ${where}. ${kept}`,
+          confirm: "Delete",
+          refusal: null,
+        }
+      : {
+          question:
+            entry.kind === "folder"
+              ? `Delete the folder “${entry.name}”?`
+              : `Delete “${entry.name}”?`,
+          detail: `It is deleted ${where}. ${kept}`,
+          confirm: "Delete",
+          refusal: null,
+        };
+  },
+  files_delete: (payload): null => {
+    const { list, entry } = mockOpenEntry(String(payload.path ?? ""));
+    list.splice(list.indexOf(entry), 1);
+    return null;
+  },
+  files_make_folder: (payload): string => {
+    const parent = String(payload.parent ?? "");
+    const name = String(payload.name ?? "");
+    MOCK_OPEN_TREE[parent] ??= [];
+    const list = MOCK_OPEN_TREE[parent] ?? [];
+    if (list.some((each) => each.name.toLowerCase() === name.toLowerCase())) {
+      filesRefusal(`“${name}” is already in this folder.`);
+    }
+    const path = mockJoin(parent, name);
+    list.push({
+      id: `op-${path}`,
+      name,
+      path,
+      kind: "folder",
+      size: null,
+      mediaType: null,
+      mtimeMs: null,
+    });
+    MOCK_OPEN_TREE[path] = [];
+    return path;
+  },
+  files_open_here: (): null => {
+    if (MOCK_OPEN_FOLDER.folder === null) filesRefusal(NO_FOLDER_MOCK);
+    return null;
+  },
+  files_reveal_here: (): null => {
+    if (MOCK_OPEN_FOLDER.folder === null) filesRefusal(NO_FOLDER_MOCK);
+    return null;
+  },
+};
+
 /** The person's domains as `?domains=` asks (114.5); see `hq_domains_subscribe`. */
 function hqDomainsFixture(): DomainsVm {
   const me = { actorId: "tgorka", name: "Tomasz", me: true };
@@ -10387,7 +10852,13 @@ function hqDomainsFixture(): DomainsVm {
         filesWrites: "shadow",
         members: [me],
       },
-      { name: "neuradrive", displayName: "Neuradrive", kind: "group", members: [me, marta] },
+      {
+        name: "neuradrive",
+        displayName: "Neuradrive",
+        kind: "group",
+        filesWrites: "open",
+        members: [me, marta],
+      },
       { name: "makidrive", displayName: "Makidrive", kind: "general", members: [marta, me] },
       { name: "scratch-crew", displayName: "Scratch crew", kind: "group", members: null },
     ],
@@ -11073,9 +11544,18 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
   },
   ...transcriptionMockHandlers(() => ANSWERS.sync_profiles as SyncProfileVm[]),
   ...mediaBlockMockHandlers(),
+  ...openDriveHandlers,
   "plugin:dialog|open": (payload) => {
     const options = payload.options;
-    return options && typeof options === "object" && "directory" in options && options.directory
+    const asked = (options && typeof options === "object" ? options : {}) as Record<
+      string,
+      unknown
+    >;
+    // The Files pane's upload pickers ask for several paths with no filter or title.
+    if (asked.multiple === true && asked.filters === undefined && asked.title === undefined) {
+      return asked.directory === true ? MOCK_OPEN_FOLDER_PICK : MOCK_OPEN_PICKS;
+    }
+    return asked.directory
       ? "/Users/tgorka/Documents"
       : attachmentsScenario === "chips"
         ? "/fixtures/agent-photo.png"
@@ -12407,15 +12887,17 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
   // down the pane. `state`, `detail` and `write` are the listing's own fields
   // and not the entries' — the folder that cannot be written into is a
   // different fact from the file that cannot be.
-  // A fenced drive's read-only root (story 118.4): tgdrive is `shadow` in
-  // the domains fixture, so it has one — unless `?domains=` empties the list
+  // A drive root of every held domain (story 118.4): tgdrive is `shadow` in
+  // the domains fixture, so it is a read-only copy; neuradrive is `open`, so
+  // its "Projects" drive is writable — unless `?domains=` empties the list
   // (a person in no domain sees no root, AC9). `?readonly=stale|failed|never`
   // shows Rust's other freshness states. The sentences are copies of
   // `keeper_files::readonly`'s, for viewing only.
   files_readonly_roots: (): ReadOnlyRootVm[] =>
-    domainsParam !== "listed" ? [] : [mockReadOnlyRoot()],
+    domainsParam !== "listed" ? [] : [mockReadOnlyRoot(), mockOpenRoot()],
   files_readonly_list: (payload): ReadOnlyListingVm => {
     const path = String(payload.path ?? "");
+    if (payload.domain === MOCK_OPEN.domain) return mockOpenListing(path);
     return {
       domain: "tgdrive",
       drive: "tgdrive",
@@ -12484,10 +12966,17 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
           conflicts: ["plan.sync-conflict-20261201-091500-mac2.md"],
         },
       },
+      // A read-only copy is never edited in the app, and nothing waits to be sent into it.
+      editId: null,
+      queued: null,
     };
   },
   files_readonly_get: (): null => null,
   files_set_folder: (payload): null => {
+    if (payload.domain === MOCK_OPEN.domain) {
+      MOCK_OPEN_FOLDER.folder = String(payload.folder ?? "");
+      return null;
+    }
     MOCK_FILES_LOCAL.folder = String(payload.folder ?? "");
     return null;
   },

@@ -118,6 +118,8 @@ function makeListing(domain: string, drive: string, path: string): ReadOnlyListi
     },
     folderLocal: VIRTUAL_LOCAL,
     collection: null,
+    editId: null,
+    queued: null,
     card: card(domain, drive),
   };
 }

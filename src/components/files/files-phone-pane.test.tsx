@@ -709,6 +709,8 @@ describe("Files on the phone — a fenced drive's read-only root (118.4, AC6)", 
       write: WRITE,
       folderLocal: TREE[""][0].local,
       collection: null,
+      editId: null,
+      queued: null,
       card: {
         domain,
         drive,
@@ -863,6 +865,8 @@ describe("Files on the phone — keeper-files drive and foreground round (119.5)
       write: WRITABLE_WRITE,
       folderLocal: LOCAL_PINNED,
       collection: null,
+      editId: null,
+      queued: null,
       card: {
         domain,
         drive,

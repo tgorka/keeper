@@ -1,16 +1,22 @@
 /**
- * Story 118.4: read-only root UI for a drive whose domain is shadowed (`files_writes: shadow`).
+ * Story 118.4: the root of a drive of a held domain — a read-only copy while its domain is
+ * shadowed (`files_writes: shadow`), writable once it is open.
  *
  * Rust decides every label, write verdict, reason, and freshness sentence; this module renders
- * them verbatim and composes nothing beyond the local "As of" timestamp. No write control exists
- * anywhere in this tree. Files open through `keeper-hq-file://` URLs served from the device cache
- * after `filesReadonlyGet` brings the bytes down.
+ * them verbatim and composes nothing beyond the local "As of" timestamp. A read-only copy has
+ * no write control; an open drive's writes (upload, new folder, rename, delete, open here) are
+ * `drive-writes.tsx`'s, shown only when the listing's verdict is writable. Files open through
+ * `keeper-hq-file://` URLs served from the device cache after `filesReadonlyGet` brings the
+ * bytes down; a writable drive with a folder here hands its viewers the drive's id
+ * (`listing.editId`) so they read and save it in that folder.
  */
 
+import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open as openFolder } from "@tauri-apps/plugin-dialog";
 import { ChevronLeft, FolderOpen, Library, Lock, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { DriveRoles } from "@/components/files/drive-roles";
+import { DriveWriteBar, EntryWriteActions, UploadPanel } from "@/components/files/drive-writes";
 import {
   DriveCard,
   EntryTags,
@@ -35,6 +41,7 @@ import type { ReadOnlyEntryVm } from "@/lib/ipc/gen/ReadOnlyEntryVm";
 import type { ReadOnlyListingVm } from "@/lib/ipc/gen/ReadOnlyListingVm";
 import type { ReadOnlyRootVm } from "@/lib/ipc/gen/ReadOnlyRootVm";
 import { syncErrorMessage } from "@/lib/stores/sync";
+import { cn } from "@/lib/utils";
 import { readOnlyFileUrl, VIEWER_ICON, type ViewerFile, viewerComponentFor } from "@/lib/viewers";
 
 export const READ_ONLY_BADGE = "Read-only";
@@ -69,12 +76,15 @@ export function readOnlyViewerFile(
   root: ReadOnlyRootVm,
   entry: ReadOnlyEntryVm,
   write: WriteVerdictLike,
+  editId: string | null = null,
 ): ViewerFile {
   return {
     name: entry.name,
     kind: entry.kind,
     relativePath: entry.path,
-    profileId: null,
+    // Rust's id for a writable drive with a folder here (`files-<hex>`): the viewers read and
+    // save the file in that folder. `null` keeps a read-only preview from the cache.
+    profileId: editId,
     absolutePath: null,
     sizeLabel: null,
     openWith: null,
@@ -143,10 +153,12 @@ export function ReadOnlyRootSummary({
     <div data-testid="files-read-only-summary" className="flex flex-col gap-1 px-3 py-2">
       <div className="flex flex-wrap items-center gap-2">
         {titled && <span className="text-sm font-medium">{root.label}</span>}
-        <span className="inline-flex items-center gap-1 text-xs text-muted-foreground">
-          <Lock className="size-3" aria-hidden="true" />
-          {READ_ONLY_BADGE}
-        </span>
+        {!root.write.writable && (
+          <span className="inline-flex items-center gap-1 text-xs text-muted-foreground">
+            <Lock className="size-3" aria-hidden="true" />
+            {READ_ONLY_BADGE}
+          </span>
+        )}
       </div>
       {asOf !== null && <p className="text-xs text-muted-foreground">{asOf}</p>}
       {root.freshness.sentence !== null && (
@@ -165,12 +177,14 @@ function ReadOnlyViewer({
   root,
   entry,
   write,
+  editId,
 }: {
   root: ReadOnlyRootVm;
   entry: ReadOnlyEntryVm;
   write: WriteVerdictLike;
+  editId: string | null;
 }) {
-  const file = readOnlyViewerFile(root, entry, write);
+  const file = readOnlyViewerFile(root, entry, write, editId);
   const { Component, entry: viewerEntry } = viewerComponentFor(file);
   return (
     <div data-testid="files-read-only-viewer" className="flex min-h-0 flex-1 flex-col">
@@ -212,6 +226,11 @@ export function ReadOnlyRootBrowser({
   const upRef = useRef<HTMLButtonElement | null>(null);
   const closeRef = useRef<HTMLButtonElement | null>(null);
   const rowRefs = useRef(new Map<string, HTMLButtonElement>());
+  const sectionRef = useRef<HTMLElement | null>(null);
+  // The paths of an upload under way into the listed folder (picked or dropped).
+  const [upload, setUpload] = useState<{ folder: string; sources: string[] } | null>(null);
+  const writable = listing?.write.writable === true && listing.card.error === null;
+  const listedFolder = listing?.path ?? path;
 
   useEffect(() => {
     const pending = pendingFocusRef.current;
@@ -273,6 +292,38 @@ export function ReadOnlyRootBrowser({
     };
   }, []);
 
+  // Files and folders dropped from Finder onto this drive while it is writable (desktop): the
+  // webview's drop hands absolute paths, and only a drop over this drive's own section is
+  // taken, so two drives on one screen never both upload it.
+  useEffect(() => {
+    if (phone || !writable) return;
+    let unlisten: (() => void) | null = null;
+    let cancelled = false;
+    getCurrentWebview()
+      .onDragDropEvent((event) => {
+        if (event.payload.type !== "drop" || event.payload.paths.length === 0) return;
+        const scale = window.devicePixelRatio || 1;
+        const over = document.elementFromPoint(
+          event.payload.position.x / scale,
+          event.payload.position.y / scale,
+        );
+        if (over === null || sectionRef.current?.contains(over) !== true) return;
+        setUpload({ folder: listedFolder, sources: event.payload.paths });
+      })
+      .then((fn) => {
+        if (cancelled) {
+          fn();
+          return;
+        }
+        unlisten = fn;
+      })
+      .catch(logFailure("files.listenDragDrop"));
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, [phone, writable, listedFolder]);
+
   async function handleOpenFile(entry: ReadOnlyEntryVm): Promise<void> {
     const token = ++openTokenRef.current;
     setNotice(null);
@@ -294,7 +345,11 @@ export function ReadOnlyRootBrowser({
   }
 
   return (
-    <section aria-label={root.label} className="flex min-h-0 flex-1 flex-col gap-2">
+    <section
+      ref={sectionRef}
+      aria-label={root.label}
+      className="flex min-h-0 flex-1 flex-col gap-2"
+    >
       <ReadOnlyRootSummary root={root} titled={titled} />
       {listing !== null && (
         <DriveCard
@@ -353,10 +408,42 @@ export function ReadOnlyRootBrowser({
               {READ_ONLY_CLOSE_LABEL}
             </Button>
           </div>
-          <ReadOnlyViewer root={root} entry={open} write={listing?.write ?? root.write} />
+          <ReadOnlyViewer
+            root={root}
+            entry={open}
+            write={listing?.write ?? root.write}
+            editId={listing?.editId ?? null}
+          />
         </div>
       ) : (
         <div className="flex flex-col gap-1">
+          {writable && (
+            <DriveWriteBar
+              drive={root}
+              path={listedFolder}
+              phone={phone}
+              busy={busy || upload !== null}
+              onUpload={(sources) => setUpload({ folder: listedFolder, sources })}
+              onChanged={() => setReload((n) => n + 1)}
+              onNotice={setNotice}
+            />
+          )}
+          {upload !== null && (
+            <UploadPanel
+              drive={root}
+              folder={upload.folder}
+              sources={upload.sources}
+              onClose={(changed) => {
+                setUpload(null);
+                if (changed) setReload((n) => n + 1);
+              }}
+            />
+          )}
+          {listing?.queued != null && (
+            <p role="status" className="px-3 text-sm text-muted-foreground">
+              {listing.queued}
+            </p>
+          )}
           {path !== "" && (
             <div className="px-3">
               <Button
@@ -398,7 +485,12 @@ export function ReadOnlyRootBrowser({
                       }}
                       type="button"
                       data-testid={`${READ_ONLY_ROW_TESTID}-${entry.id}`}
-                      className="flex min-h-11 min-w-0 flex-1 items-center gap-2 px-3 py-2 text-sm"
+                      // A writable row carries one more control; its name keeps 8rem and the
+                      // controls wrap below it rather than squeezing it to a few letters.
+                      className={cn(
+                        "flex min-h-11 flex-1 items-center gap-2 px-3 py-2 text-sm",
+                        writable ? "min-w-32" : "min-w-0",
+                      )}
                       onClick={() => {
                         if (entry.kind === "folder") {
                           openTokenRef.current += 1;
@@ -445,6 +537,16 @@ export function ReadOnlyRootBrowser({
                             filesDehydrate(root.domain, root.drive, entry.path),
                           )
                         }
+                      />
+                    )}
+                    {writable && (
+                      <EntryWriteActions
+                        drive={root}
+                        entry={entry}
+                        phone={phone}
+                        busy={busy}
+                        onChanged={() => setReload((n) => n + 1)}
+                        onNotice={setNotice}
                       />
                     )}
                   </li>

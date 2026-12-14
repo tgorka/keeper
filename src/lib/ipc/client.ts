@@ -16,8 +16,10 @@ import type { AgentSettingsPick } from "./gen/AgentSettingsPick";
 import type { AutoUpdateRestartVm } from "./gen/AutoUpdateRestartVm";
 import type { AutoUpdateVm } from "./gen/AutoUpdateVm";
 import type { ChatNotifyMode } from "./gen/ChatNotifyMode";
+import type { Collide } from "./gen/Collide";
 import type { CorrectionResultVm } from "./gen/CorrectionResultVm";
 import type { DefaultAgentVm } from "./gen/DefaultAgentVm";
+import type { DeletePlanVm } from "./gen/DeletePlanVm";
 import type { DictionaryTermVm } from "./gen/DictionaryTermVm";
 import type { DockBadgeMode } from "./gen/DockBadgeMode";
 import type { DocumentVm } from "./gen/DocumentVm";
@@ -71,6 +73,9 @@ import type { TranscriptMediaVm } from "./gen/TranscriptMediaVm";
 import type { TranscriptVm } from "./gen/TranscriptVm";
 import type { TranscriptWrittenVm } from "./gen/TranscriptWrittenVm";
 import type { UnifiedPushVm } from "./gen/UnifiedPushVm";
+import type { UploadPlanVm } from "./gen/UploadPlanVm";
+import type { UploadProgressVm } from "./gen/UploadProgressVm";
+import type { UploadRunVm } from "./gen/UploadRunVm";
 
 export type {
   CorrectionResultVm,
@@ -4985,6 +4990,96 @@ export async function filesSyncNow(domain: string): Promise<SyncNowVm> {
 /** Show a drive's folder on this device in the file manager; Rust reads the folder. */
 export async function filesSyncReveal(domain: string, drive: string): Promise<void> {
   await invoke<null>("files_sync_reveal", { domain, drive });
+}
+
+/**
+ * Plan an upload into `folder` of an open drive: `sources` are the paths the person picked
+ * or dropped (a phone picker's `file://` URIs too). Rust words the summary, the collision
+ * question and every refusal; nothing is sent.
+ */
+export async function filesUploadPlan(
+  domain: string,
+  drive: string,
+  folder: string,
+  sources: string[],
+): Promise<UploadPlanVm> {
+  return await invoke<UploadPlanVm>("files_upload_plan", { domain, drive, folder, sources });
+}
+
+/**
+ * Run an upload: Rust plans it again, makes the folders it needs, then sends each file,
+ * answering `collide` for a taken name. `onProgress` hears each file's bytes; `runId` names
+ * the run for {@link filesUploadCancel}.
+ */
+export function filesUploadRun(
+  domain: string,
+  drive: string,
+  folder: string,
+  sources: string[],
+  collide: Collide,
+  runId: string,
+  onProgress: (progress: UploadProgressVm) => void,
+): Promise<UploadRunVm> {
+  const channel = new Channel<UploadProgressVm>();
+  channel.onmessage = onProgress;
+  return invoke<UploadRunVm>("files_upload_run", {
+    domain,
+    drive,
+    folder,
+    sources,
+    collide,
+    runId,
+    onProgress: channel,
+  });
+}
+
+/** Stop an upload before its next file; the file being sent finishes. */
+export async function filesUploadCancel(runId: string): Promise<void> {
+  await invoke<null>("files_upload_cancel", { runId });
+}
+
+/** Rename an entry of an open drive in its folder; its new drive-relative path. */
+export async function filesRename(
+  domain: string,
+  drive: string,
+  path: string,
+  name: string,
+): Promise<string> {
+  return await invoke<string>("files_rename", { domain, drive, path, name });
+}
+
+/** What deleting an entry would do, in Rust's words, before it is done. */
+export async function filesDeletePlan(
+  domain: string,
+  drive: string,
+  path: string,
+): Promise<DeletePlanVm> {
+  return await invoke<DeletePlanVm>("files_delete_plan", { domain, drive, path });
+}
+
+/** Delete an entry of an open drive, and everything in it when it is a folder. */
+export async function filesDelete(domain: string, drive: string, path: string): Promise<void> {
+  await invoke<null>("files_delete", { domain, drive, path });
+}
+
+/** Make an empty folder `name` in `parent` of an open drive; its drive-relative path. */
+export async function filesMakeFolder(
+  domain: string,
+  drive: string,
+  parent: string,
+  name: string,
+): Promise<string> {
+  return await invoke<string>("files_make_folder", { domain, drive, parent, name });
+}
+
+/** Open a drive's file in its default application, brought into the drive's folder first. */
+export async function filesOpenHere(domain: string, drive: string, path: string): Promise<void> {
+  await invoke<null>("files_open_here", { domain, drive, path });
+}
+
+/** Show a drive's file in the file manager, brought into the drive's folder first. */
+export async function filesRevealHere(domain: string, drive: string, path: string): Promise<void> {
+  await invoke<null>("files_reveal_here", { domain, drive, path });
 }
 
 /**
