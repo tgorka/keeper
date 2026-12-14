@@ -170,18 +170,20 @@ keyring = { workspace = true }
 # turns on `apple-native` only, so on a Linux target keyring would resolve to
 # its MOCK store — an in-memory map that accepts every write and loses it
 # (observed on the agent-desktop XFCE container, 2026-08-02). Two backends:
-# `sync-secret-service` (the freedesktop Secret Service over D-Bus —
-# gnome-keyring or KWallet — so a login survives a reboot; `dbus-secret-service`
-# over the `dbus`/`libdbus-sys` crates already in the lock, MIT/Apache) is
-# used whenever a Secret Service answers, and `linux-native` (the kernel
-# keyutils session keyring, pure Rust) is the fallback where none does
-# (containers, CI, a bare compositor without a keyring daemon); keyutils keys
-# end with the login session. No crypto feature: the secret crosses the local
-# session bus in the clear, as libsecret's own `plain` session does.
+# the freedesktop Secret Service over D-Bus (gnome-keyring or KWallet, so a
+# login survives a reboot) through `dbus-secret-service` directly, whose
+# unlock prompts keeper can bound, used whenever a Secret Service answers; and
+# keyring's `linux-native` (the kernel keyutils session keyring, pure Rust) as
+# the fallback where none does (containers, CI, a bare compositor without a
+# keyring daemon) and for the secrets a locked Secret Service would not take.
+# keyutils keys end with the login session.
 [target.'cfg(target_os = "linux")'.dependencies]
-keyring = { workspace = true, features = ["linux-native", "sync-secret-service"] }
-# One keeper per session; see the workspace entry.
+keyring = { workspace = true, features = ["linux-native"] }
+dbus-secret-service = { workspace = true }
+# One keeper per session; see the workspace entry. `zbus` is the address
+# check in front of it (`lib.rs`).
 tauri-plugin-single-instance = { workspace = true }
+zbus = { workspace = true }
 
 # iOS-only keychain fallback (Story 12.3, AD-29). Spike verdict: keyring's `apple-native`
 # iOS backend calls `set_generic_password` with no options and exposes no accessibility

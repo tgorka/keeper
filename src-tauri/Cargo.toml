@@ -53,6 +53,10 @@ tauri-plugin-process = "2"
 # One keeper per Linux session (Lane L): a second launch or a `keeper://` link
 # (a new process's argument on Linux) reaches the running app. MIT/Apache.
 tauri-plugin-single-instance = { version = "2", features = ["deep-link"] }
+# The session-bus address parser the single-instance plugin `unwrap()`s at
+# setup: keeper asks it first and skips the plugin where it would panic. The
+# version the plugin already resolves (5.x, MIT); only the edge is new.
+zbus = "5.9"
 # RFC 8785 JSON canonicalization for the knowledge graph's digests
 # (`keeper-graph-protocol`): request, event-delta and vector digests are
 # SHA-256 over these bytes, and keeper-hq's server computes the same bytes in
@@ -133,6 +137,12 @@ fs4 = { version = "0.13", default-features = false, features = ["sync"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 # Keychain (macOS Keychain via the OS-native backend) — shell-only, the only genuinely new crate.
 keyring = { version = "3", features = ["apple-native"] }
+# The freedesktop Secret Service for keeper's Linux secrets (Lane L,
+# `crates/keeper/src/linux_secrets.rs`), used directly rather than through
+# keyring so an unlock prompt is bounded (keyring's calls wait up to a year).
+# 4.1.0 was already in the lock through keyring; no crypto feature (the plain
+# session libsecret also uses on the local bus). MIT/Apache.
+dbus-secret-service = "4.1"
 # iOS keychain fallback (Story 12.3, AD-29). Catalog entry only — 3.7.0 is already
 # resolved in the lock via keyring, so no new crate version is pulled; the only Cargo.lock
 # change is the dependency edge recorded on the `keeper` crate, and the desktop dep tree /
