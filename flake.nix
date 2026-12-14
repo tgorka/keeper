@@ -11,11 +11,32 @@
       system = "x86_64-linux";
       pkgs = nixpkgs.legacyPackages.${system};
       keeperFor = pkgs': pkgs'.callPackage ./nix/package.nix { };
+      release = pkgs.lib.importJSON ./nix/release.json;
+
+      # A package that cannot be built yet says why when it is built, not when
+      # it is evaluated, so `nix flake check` and `nix flake show` still pass
+      # over the whole flake.
+      refusal =
+        name: message:
+        pkgs.runCommand name { } ''
+          echo ${pkgs.lib.escapeShellArg message} >&2
+          exit 1
+        '';
     in
     {
       packages.${system} = {
-        # The published release tarball pinned in nix/release.json.
-        keeper = keeperFor pkgs;
+        # The published release tarball pinned in nix/release.json; until a
+        # release carries one (`hash` is null) it refuses with how to build
+        # one locally.
+        keeper =
+          if release.hash == null then
+            refusal "keeper-not-pinned-yet" ''
+              keeper: no Linux release tarball is pinned in nix/release.json yet.
+              Build one with scripts/build-linux.sh and install it with
+                KEEPER_TARBALL=$PWD/dist-linux/keeper-<version>-x86_64-linux.tar.gz nix build --impure .#keeper-local
+              (docs/linux.md).''
+          else
+            keeperFor pkgs;
         default = self.packages.${system}.keeper;
 
         # A tarball built here by scripts/build-linux.sh, for testing before a
@@ -27,12 +48,7 @@
             tarball = builtins.getEnv "KEEPER_TARBALL";
           in
           if tarball == "" then
-            # Refuse at build time, not evaluation, so `nix flake show` and
-            # `nix flake check` still list the flake.
-            pkgs.runCommand "keeper-local-needs-a-tarball" { } ''
-              echo "keeper-local: set KEEPER_TARBALL to a tarball from scripts/build-linux.sh and pass --impure" >&2
-              exit 1
-            ''
+            refusal "keeper-local-needs-a-tarball" "keeper-local: set KEEPER_TARBALL to a tarball from scripts/build-linux.sh and pass --impure"
           else
             pkgs.callPackage ./nix/package.nix {
               localTarball = builtins.path {

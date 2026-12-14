@@ -72,10 +72,17 @@ stdenv.mkDerivation {
     dbus
     openssl
     zlib
-    stdenv.cc.cc.lib
     gst_all_1.gstreamer
+    # The webview's media: base/good cover Ogg/Opus (Matrix voice); the
+    # recordings and media a Mac syncs (.mp4/.m4a, H.264/AAC) need libav's
+    # decoders and bad's demuxers/parsers; ugly carries the rest of the
+    # common formats WebKitGTK reaches for.
     gst_all_1.gst-plugins-base
     gst_all_1.gst-plugins-good
+    gst_all_1.gst-plugins-bad
+    gst_all_1.gst-plugins-ugly
+    gst_all_1.gst-libav
+    stdenv.cc.cc.lib
   ];
 
   # The tray backend dlopens libayatana-appindicator3 at run time; listing it
