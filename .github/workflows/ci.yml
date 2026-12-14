@@ -87,6 +87,15 @@ jobs:
         working-directory: src-tauri
       - run: cargo nextest run --no-tests=pass
         working-directory: src-tauri
+      # The workspace test run is the ts-rs export (`TS_RS_EXPORT_DIR`,
+      # `.cargo/config.toml`): a committed binding that differs from what the
+      # Rust says — a hand edit, or a Rust change committed without its
+      # regenerated binding — fails here, not on the next person's machine.
+      - name: Generated IPC bindings match the Rust
+        run: |
+          git diff --exit-code -- src/lib/ipc/gen
+          untracked="$(git ls-files --others --exclude-standard -- src/lib/ipc/gen)"
+          if [ -n "$untracked" ]; then echo "uncommitted bindings: $untracked"; exit 1; fi
 
   rust-linux:
     name: "Rust (Linux: runtime, wire, graph, cli)"
@@ -109,6 +118,12 @@ jobs:
       # `cfg(target_os = "linux")`, so the macOS job never runs them. The whole
       # crate, because it takes under a second.
       - run: cargo nextest run --manifest-path src-tauri/Cargo.toml -p keeper-folder
+      # The tests above export the ts-rs bindings of these crates' VMs.
+      - name: Generated IPC bindings match the Rust
+        run: |
+          git diff --exit-code -- src/lib/ipc/gen
+          untracked="$(git ls-files --others --exclude-standard -- src/lib/ipc/gen)"
+          if [ -n "$untracked" ]; then echo "uncommitted bindings: $untracked"; exit 1; fi
 
   # The app shell on Linux (Lane L): the Tauri crate compiled, linted and
   # tested on x86_64-unknown-linux-gnu with the same system libraries a Linux
@@ -139,6 +154,13 @@ jobs:
         working-directory: src-tauri
       - run: cargo nextest run -p keeper --no-tests=pass
         working-directory: src-tauri
+      # The test run rewrites the ts-rs bindings of every type it exports; a
+      # committed binding that differs from what the Rust says fails here.
+      - name: Generated IPC bindings match the Rust
+        run: |
+          git diff --exit-code -- src/lib/ipc/gen
+          untracked="$(git ls-files --others --exclude-standard -- src/lib/ipc/gen)"
+          if [ -n "$untracked" ]; then echo "uncommitted bindings: $untracked"; exit 1; fi
 
   # The Nix package (flake.nix): the Linux release tarball built from this
   # commit by scripts/build-linux.sh, installed by `nix build .#keeper-local`,

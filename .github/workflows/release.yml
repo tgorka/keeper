@@ -401,7 +401,11 @@ jobs:
     if: ${{ github.event_name == 'push' }}
     runs-on: ubuntu-latest
     steps:
+      # Nothing here pushes: the attach step passes GH_TOKEN itself, so the
+      # token is not left in .git/config while bun and the build scripts run.
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Tag must match the app version
         env:
           REF: ${{ github.ref_name }}
