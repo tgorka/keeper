@@ -1,35 +1,44 @@
 //! The Graph view's reads and edits over a real on-disk replica seeded as a
-//! sync would leave it (no server), with this device's waiting edits as
-//! the graph queue keeps them.
+//! sync leaves it on a device (no server): only the `kg_graph` unit's
+//! tables hold rows (never `kg_head`, which is the ledger's and is not
+//! subscribed here), with this device's edits as the graph queue keeps
+//! them, kept through the real graph module where the queue matters.
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 
 use keeper_graph_api::{GraphEditVm, GraphSuggestField, GraphTargetVm, GraphValueInput};
-use keeper_ports::{Replica, ReplicaSpec, RowOp};
+use keeper_ports::server::ServerUrl;
+use keeper_ports::{LinkState, Replica, ReplicaSpec, RowOp, Source};
 use keeper_replica::SyncularReplica;
 use serde_json::{json, Map, Value};
 use tempfile::tempdir;
 
-use crate::protocol::change::ChangeOp;
-use crate::queue::{Intent, State};
+use crate::module::{DomainBinding, GraphConfig, GraphModule};
+use crate::protocol::change::{Change, ChangeOp};
+use crate::queue::{Binding, GraphQueue, Intent, Resolution, State};
 use crate::ui::{
-    collections, entry_answer, intent_sentence, neighbourhood, node_answer, plan, suggest, Graph,
-    Overlay, Remembered, Touch,
+    collections, entry_answer, intent_sentence, keep, neighbourhood, node_answer, plan, queue_file,
+    suggest, Graph, Overlay, Planned, Remembered, MAX_CONNECTIONS, REFUSED_DEVICE, SENDING,
 };
 
 const DB: &str = "tgdrive";
+const SERVER: &str = "https://hq.example";
 
-fn open(dir: &Path) -> SyncularReplica {
-    SyncularReplica::open(ReplicaSpec {
-        database: DB.to_owned(),
-        path: dir.join("graph.sqlite"),
-        client_id: Some("dev1".to_owned()),
-        link: None,
-        units: Vec::new(),
-        watch_presence: None,
-    })
-    .expect("opens")
+fn open(dir: &Path) -> Arc<SyncularReplica> {
+    Arc::new(
+        SyncularReplica::open(ReplicaSpec {
+            database: DB.to_owned(),
+            path: dir.join("graph.sqlite"),
+            client_id: Some("dev1".to_owned()),
+            link: None,
+            units: Vec::new(),
+            watch_presence: None,
+        })
+        .expect("opens"),
+    )
 }
 
 fn id(n: u32) -> String {
@@ -132,24 +141,14 @@ fn tag_rows(n: u32, node: u32, text: &str) -> Vec<RowOp> {
     ]
 }
 
-fn head(seq: &str) -> RowOp {
-    upsert(
-        "kg_head",
-        with(
-            stamp(),
-            json!({"id": DB, "graph_seq": seq, "event_id": "e"}),
-        ),
-    )
-}
-
-fn queued(n: u32, change: &crate::protocol::change::Change) -> Intent {
+fn intent(n: u32, state: State, change: Option<&Change>) -> Intent {
     Intent {
         request_id: id(900 + n),
-        state: State::Queued,
+        state,
         last_cause: None,
         outcome_code: None,
-        graph_seq: None,
-        payload: Some(change.payload()),
+        graph_seq: (state == State::Accepted).then(|| "10".to_owned()),
+        payload: change.map(Change::payload),
         enqueued_at_ms: i64::from(n),
         updated_at_ms: i64::from(n),
     }
@@ -168,7 +167,8 @@ fn minter() -> impl FnMut() -> String {
 }
 
 /// A small graph: a collection holding two notes, a person, tags, a
-/// file-bound resource, an archived edge and an archived node.
+/// file-bound resource, an archived edge and an archived node. No
+/// `kg_head` row: a device holds the `kg_graph` unit only.
 fn seeded(replica: &SyncularReplica) {
     let mut ops = vec![
         node_row(&Node {
@@ -197,22 +197,136 @@ fn seeded(replica: &SyncularReplica) {
             "kg_file_refs",
             json!({"entry_id": id(70), "graph": DB, "node_id": id(1), "node_kind": "Resource"}),
         ),
-        head("7"),
     ];
     ops.extend(tag_rows(20, 1, "finance/q4"));
     ops.extend(tag_rows(22, 2, "finance"));
     replica.mutate(ops).expect("seeded");
 }
 
+/// Node 1's accepted revision, as a sync from the server sets it.
+fn node_one_at(replica: &SyncularReplica, revision: &str) {
+    replica
+        .mutate(vec![node_row(&Node {
+            revision,
+            ..node(1, "Resource", "Quarterly report")
+        })])
+        .expect("pulled");
+}
+
+fn expected_of(op: &ChangeOp) -> Option<&str> {
+    match op {
+        ChangeOp::UpdateNode {
+            expected_revision, ..
+        }
+        | ChangeOp::ArchiveNode {
+            expected_revision, ..
+        } => Some(expected_revision),
+        ChangeOp::AddTag {
+            expected_revision, ..
+        }
+        | ChangeOp::RemoveTag {
+            expected_revision, ..
+        } => expected_revision.as_deref(),
+        _ => None,
+    }
+}
+
+fn set_status(value: &str) -> GraphEditVm {
+    GraphEditVm::SetProperty {
+        node_id: id(1),
+        key: "ex:status".to_owned(),
+        value: GraphValueInput::Text(value.to_owned()),
+    }
+}
+
+fn add_tag(node: String, tag: &str) -> GraphEditVm {
+    GraphEditVm::AddTag {
+        node_id: node,
+        tag: tag.to_owned(),
+    }
+}
+
+// ── the real graph module and queue ────────────────────────────────────
+
+fn source(replica: &Arc<SyncularReplica>) -> Source {
+    Source {
+        database: DB.to_owned(),
+        replica: Arc::clone(replica) as Arc<dyn Replica>,
+        actor: "ana".to_owned(),
+        client: "dev1".to_owned(),
+    }
+}
+
+/// The graph module over `replica`, behind the runtime's in-process
+/// dispatcher, its queues under `state`: what the shell's edits call.
+fn dispatcher(state: &Path, replica: &Arc<SyncularReplica>) -> keeper_runtime::LocalDispatcher {
+    let module = GraphModule::new(
+        GraphConfig {
+            state: state.to_path_buf(),
+            worker: None,
+            macos_evidence: false,
+            worker_sha256: None,
+            ledger: None,
+        },
+        vec![DomainBinding {
+            server: SERVER.to_owned(),
+            database: DB.to_owned(),
+            actor: "ana".to_owned(),
+            client: "dev1".to_owned(),
+            source: Ok(source(replica)),
+        }],
+    );
+    let info = keeper_runtime::AppInfo {
+        version: "test".into(),
+        build: "test".into(),
+        snapshot_digest: String::new(),
+        domains: Vec::new(),
+        reserved_actions: Vec::new(),
+    };
+    let (_, dispatcher) =
+        keeper_runtime::Runtime::build(info, vec![Arc::new(module)]).expect("starts");
+    dispatcher
+}
+
+fn target() -> Value {
+    json!({"server": SERVER, "domain": DB})
+}
+
+/// The domain's queue file, as the module opens it.
+fn queue(state: &Path) -> GraphQueue {
+    let server = ServerUrl::parse(SERVER).expect("url").expect("url");
+    GraphQueue::open(
+        &queue_file(state, DB),
+        Binding {
+            server: server.as_str().to_owned(),
+            domain: DB.to_owned(),
+            actor: "ana".to_owned(),
+            client: "dev1".to_owned(),
+        },
+    )
+    .expect("queue")
+}
+
+async fn kept(
+    planned: &Planned,
+    link: LinkState,
+    d: &keeper_runtime::LocalDispatcher,
+) -> keeper_graph_api::GraphEditResultVm {
+    keep(planned, link, &target(), |op, input| d.call(op, input)).await
+}
+
+// ── reads ──────────────────────────────────────────────────────────────
+
 #[test]
 fn a_node_reads_its_properties_tags_connections_and_files_from_the_replica() {
     let dir = tempdir().expect("dir");
     let replica = open(dir.path());
     seeded(&replica);
-    let graph = Graph::new(&replica, DB);
+    let graph = Graph::new(replica.as_ref(), DB);
     let files =
         |entry: &str| (entry == id(70)).then(|| ("work".to_owned(), "q4/report.pdf".to_owned()));
     let answer = node_answer(&graph, &Overlay::empty(), &id(1), &files);
+    assert!(answer.queue_sentence.is_none());
     let vm = answer.node.expect("the node");
     assert_eq!(vm.revision.as_deref(), Some("3"));
     assert!(vm.editable);
@@ -239,124 +353,212 @@ fn a_node_reads_its_properties_tags_connections_and_files_from_the_replica() {
     assert_eq!(by_edge(11).direction, "in");
     assert_eq!(by_edge(12).lifecycle, "archived");
     assert_eq!(by_edge(13).direction, "in");
+    assert!(vm.connections_sentence.is_none());
     assert_eq!(vm.files.len(), 1);
     assert_eq!(vm.files[0].place, "work/q4/report.pdf");
 }
 
+// ── H-1: an accepted edit, then the next one, with no `kg_head` ─────────
+
+/// The owner's flow: add a tag, it is accepted, then set a property of the
+/// same node. The next edit names the revision the server accepted: the
+/// one the tag edit left while its rows have not arrived, the replica's
+/// once they have; and the accepted edit settles (its record goes) once
+/// the replica holds it. The replica holds no `kg_head`.
 #[test]
-fn an_offline_edit_names_the_revision_the_edits_waiting_ahead_of_it_leave() {
+fn an_accepted_edit_names_the_revision_it_left_until_its_rows_arrive() {
     let dir = tempdir().expect("dir");
     let replica = open(dir.path());
     seeded(&replica);
-    let graph = Graph::new(&replica, DB);
-    let mut mint = minter();
+    let graph = Graph::new(replica.as_ref(), DB);
+    let heads = replica
+        .query("SELECT COUNT(*) AS n FROM kg_head", &[])
+        .ok()
+        .and_then(|rows| {
+            rows.first()
+                .and_then(|row| row.get("n"))
+                .and_then(Value::as_u64)
+        })
+        .unwrap_or(0);
+    assert_eq!(heads, 0, "a device holds no ledger head");
 
-    // First edit, nothing waiting: the replica's revision.
-    let first = plan(
+    let tag = plan(
         &graph,
         &Overlay::empty(),
-        &GraphEditVm::AddTag {
-            node_id: id(1),
-            tag: "  #Board Pack ".to_owned(),
-        },
-        &mut mint,
+        &add_tag(id(1), "board pack"),
+        &mut minter(),
     )
     .expect("planned");
-    assert!(matches!(
-        &first.change.ops()[0],
-        ChangeOp::AddTag { tag, expected_revision: Some(r), .. } if tag == "board-pack" && r == "3"
-    ));
+    assert_eq!(tag.moves.nodes.get(&id(1)).map(String::as_str), Some("4"));
+    let remembered = BTreeMap::from([(
+        id(901),
+        Remembered {
+            summary: tag.summary.clone(),
+            moves: tag.moves.clone(),
+        },
+    )]);
+    let accepted = || Overlay::new(&graph, vec![intent(1, State::Accepted, None)], &remembered);
+    let next = |overlay: &Overlay| {
+        let planned = plan(&graph, overlay, &set_status("final"), &mut minter()).expect("planned");
+        assert!(planned.replaces.is_empty());
+        expected_of(&planned.change.ops()[0]).map(str::to_owned)
+    };
 
-    // A second edit while the first waits: one revision on.
-    let overlay = Overlay::new(&graph, vec![queued(1, &first.change)], &BTreeMap::new());
-    let second = plan(
+    // Accepted, its rows not here yet: the server is at 4.
+    assert_eq!(next(&accepted()).as_deref(), Some("4"));
+    assert!(accepted().settled(&graph).is_empty());
+    // Its rows arrive: the replica says 4, and the record may go.
+    node_one_at(&replica, "4");
+    assert_eq!(next(&accepted()).as_deref(), Some("4"));
+    assert_eq!(accepted().settled(&graph), vec![id(901)]);
+    // Another writer moved it on since: the replica's revision wins.
+    node_one_at(&replica, "6");
+    assert_eq!(next(&accepted()).as_deref(), Some("6"));
+}
+
+// ── H-2: never planned on a revision the server has not accepted ────────
+
+/// Offline, A then B of the same node: B joins A in one change planned on
+/// the accepted revision, kept through the real module; A is withdrawn and
+/// never shown again. One change waits.
+#[tokio::test(flavor = "current_thread")]
+async fn an_offline_second_edit_joins_the_waiting_one_on_the_accepted_revision() {
+    let dir = tempdir().expect("dir");
+    let replica = open(dir.path());
+    seeded(&replica);
+    let d = dispatcher(dir.path(), &replica);
+    let graph = Graph::new(replica.as_ref(), DB);
+
+    let a = plan(
         &graph,
-        &overlay,
-        &GraphEditVm::SetTitle {
-            node_id: id(1),
-            title: "Q4 report".to_owned(),
-        },
-        &mut mint,
+        &Overlay::empty(),
+        &add_tag(id(1), "  #Board Pack "),
+        &mut minter(),
     )
     .expect("planned");
-    assert!(matches!(
-        &second.change.ops()[0],
-        ChangeOp::UpdateNode { expected_revision, .. } if expected_revision == "4"
-    ));
+    let a_kept = kept(&a, LinkState::Offline, &d).await;
+    assert!(a_kept.kept, "{}", a_kept.sentence);
+    let a_id = a_kept.request_id.expect("a request");
 
-    // The waiting tag shows as adding, never as the node's own.
+    let overlay = Overlay::new(
+        &graph,
+        queue(dir.path()).intents().expect("intents"),
+        &BTreeMap::new(),
+    );
+    let b = plan(&graph, &overlay, &set_status("final"), &mut minter()).expect("planned");
+    assert_eq!(b.replaces, vec![a_id.clone()]);
+    assert_eq!(b.change.ops().len(), 2);
+    for op in b.change.ops() {
+        assert_eq!(expected_of(op), Some("3"), "{op:?}");
+    }
+    let b_kept = kept(&b, LinkState::Offline, &d).await;
+    assert!(b_kept.kept, "{}", b_kept.sentence);
+
+    let intents = queue(dir.path()).intents().expect("intents");
+    let state = |rid: &str| {
+        intents
+            .iter()
+            .find(|i| i.request_id == rid)
+            .map(|i| i.state)
+    };
+    assert_eq!(state(&a_id), Some(State::Withdrawn));
+    assert_eq!(
+        state(b_kept.request_id.as_deref().expect("b")),
+        Some(State::Queued)
+    );
+    let overlay = Overlay::new(&graph, intents, &BTreeMap::new());
+    assert_eq!(overlay.waiting(), 1);
+    // The person sees one edit, both changes in it, never "discarded".
+    assert_eq!(overlay.intents().len(), 1);
+    assert_eq!(overlay.settled(&graph), vec![a_id]);
     let vm = node_answer(&graph, &overlay, &id(1), &no_files)
         .node
         .expect("node");
-    let pending = vm
+    assert!(vm
         .tags
         .iter()
-        .find(|t| t.text == "board-pack")
-        .expect("tag");
-    assert_eq!(pending.pending.as_deref(), Some("adding"));
-    assert_eq!(vm.intents.len(), 1);
-    assert_eq!(vm.intents[0].tone, "waiting");
-    assert_eq!(overlay.waiting(), 1);
+        .any(|t| t.text == "board-pack" && t.pending.as_deref() == Some("adding")));
+    assert!(vm
+        .properties
+        .iter()
+        .any(|p| p.key == "ex:status" && p.pending.as_deref() == Some("setting")));
 }
 
-#[test]
-fn an_accepted_edit_counts_until_the_replica_holds_its_event() {
+/// A in flight: B of the same node is refused with Rust's sentence and
+/// nothing of it is kept. A conflicts: B, made after, is planned on the
+/// replica's revision alone, never on what A would have left.
+#[tokio::test(flavor = "current_thread")]
+async fn an_edit_waits_for_one_in_flight_and_never_goes_out_on_a_failed_one() {
     let dir = tempdir().expect("dir");
     let replica = open(dir.path());
     seeded(&replica);
-    let graph = Graph::new(&replica, DB);
-    let accepted = |seq: &str| Intent {
-        request_id: id(990),
-        state: State::Accepted,
-        last_cause: None,
-        outcome_code: Some("accepted".to_owned()),
-        graph_seq: Some(seq.to_owned()),
-        payload: None,
-        enqueued_at_ms: 1,
-        updated_at_ms: 2,
-    };
-    let mut remembered = BTreeMap::new();
-    let mut touch = Touch::default();
-    touch.nodes.insert(id(1));
-    touch.named.insert(id(1));
-    remembered.insert(
-        id(990),
-        Remembered {
-            summary: "Rename".to_owned(),
-            touch,
+    let d = dispatcher(dir.path(), &replica);
+    let graph = Graph::new(replica.as_ref(), DB);
+    let a = plan(
+        &graph,
+        &Overlay::empty(),
+        &set_status("final"),
+        &mut minter(),
+    )
+    .expect("a");
+    let a_id = kept(&a, LinkState::Offline, &d)
+        .await
+        .request_id
+        .expect("a kept");
+
+    let mut q = queue(dir.path());
+    q.mark(&a_id, State::Queued, State::Submitting, Some("sent"), 11)
+        .expect("sent");
+    for in_flight in [
+        State::Submitting,
+        State::PendingVisibility,
+        State::Unresolved,
+    ] {
+        let overlay = Overlay::new(
+            &graph,
+            vec![intent(1, in_flight, Some(&a.change))],
+            &BTreeMap::new(),
+        );
+        let refused = plan(&graph, &overlay, &add_tag(id(1), "kpi"), &mut minter())
+            .expect_err("waits for the one in flight");
+        assert_eq!(refused, SENDING, "{in_flight:?}");
+    }
+    // Another node is not held up.
+    let overlay = Overlay::new(&graph, q.intents().expect("intents"), &BTreeMap::new());
+    assert!(plan(&graph, &overlay, &add_tag(id(2), "kpi"), &mut minter()).is_ok());
+
+    q.resolve(
+        &a_id,
+        State::Submitting,
+        State::Conflict,
+        &Resolution {
+            code: Some("revision_conflict".to_owned()),
+            ..Resolution::default()
         },
+        12,
+    )
+    .expect("conflict");
+    let intents = q.intents().expect("intents");
+    assert_eq!(
+        intents.len(),
+        1,
+        "nothing of B was kept while A was in flight"
     );
-    let edit = GraphEditVm::SetProperty {
-        node_id: id(1),
-        key: "ex:status".to_owned(),
-        value: GraphValueInput::Text("final".to_owned()),
-    };
-    let expected = |overlay: &Overlay| match &plan(&graph, overlay, &edit, &mut minter())
-        .expect("planned")
-        .change
-        .ops()[0]
-    {
-        ChangeOp::UpdateNode {
-            expected_revision, ..
-        } => expected_revision.clone(),
-        other => panic!("{other:?}"),
-    };
-    // The head (7) has not reached the event (seq 10): its revision is ahead.
-    let ahead = Overlay::new(&graph, vec![accepted("10")], &remembered);
-    assert_eq!(expected(&ahead), "4");
-    assert!(ahead.arrived().is_empty());
-    // It arrived (seq 7, numerically, not as text): the replica speaks.
-    let arrived = Overlay::new(&graph, vec![accepted("07")], &remembered);
-    assert_eq!(expected(&arrived), "3");
-    assert_eq!(arrived.arrived(), vec![id(990)]);
+    let overlay = Overlay::new(&graph, intents, &BTreeMap::new());
+    let b = plan(&graph, &overlay, &add_tag(id(1), "kpi"), &mut minter()).expect("b");
+    assert!(b.replaces.is_empty());
+    assert_eq!(expected_of(&b.change.ops()[0]), Some("3"));
 }
 
+/// A node only a waiting edit creates: an edit of it joins its creation
+/// (a tag naming it `null`, created earlier in the change), never names
+/// the revision its creation would leave.
 #[test]
-fn a_node_only_a_waiting_edit_creates_is_shown_pending_and_editable() {
+fn a_node_only_a_waiting_edit_creates_is_shown_pending_and_edits_join_it() {
     let dir = tempdir().expect("dir");
     let replica = open(dir.path());
     seeded(&replica);
-    let graph = Graph::new(&replica, DB);
+    let graph = Graph::new(replica.as_ref(), DB);
     let mut mint = minter();
     let made = plan(
         &graph,
@@ -374,36 +576,61 @@ fn a_node_only_a_waiting_edit_creates_is_shown_pending_and_editable() {
     )
     .expect("planned");
     let new_id = made.created_node.clone().expect("a new node");
-    // The new endpoint is created in the same change: no lifecycle
-    // precondition for it, the existing one's for the other end.
     assert!(matches!(
         &made.change.ops()[1],
         ChangeOp::CreateEdge { from_lifecycle_revision: Some(f), to_lifecycle_revision: None, .. }
             if f == "1"
     ));
 
-    let overlay = Overlay::new(&graph, vec![queued(1, &made.change)], &BTreeMap::new());
+    let overlay = Overlay::new(
+        &graph,
+        vec![intent(1, State::Queued, Some(&made.change))],
+        &BTreeMap::new(),
+    );
     let vm = node_answer(&graph, &overlay, &new_id, &no_files)
         .node
         .expect("pending node");
     assert!(vm.pending && vm.revision.is_none());
     assert_eq!(vm.connections.len(), 1);
     assert_eq!(vm.connections[0].pending.as_deref(), Some("adding"));
-    // An edit of it names the revision its creation leaves.
-    let tagged = plan(
+
+    let tagged =
+        plan(&graph, &overlay, &add_tag(new_id.clone(), "kpi"), &mut mint).expect("joined");
+    assert_eq!(tagged.replaces, vec![id(901)]);
+    assert!(tagged.change.ops().iter().any(|op| matches!(op,
+        ChangeOp::AddTag { node_id, expected_revision: None, .. } if *node_id == new_id)));
+    let renamed = plan(
         &graph,
         &overlay,
-        &GraphEditVm::AddTag {
+        &GraphEditVm::SetTitle {
             node_id: new_id.clone(),
-            tag: "kpi".to_owned(),
+            title: "Margin".to_owned(),
         },
         &mut mint,
     )
-    .expect("planned");
-    assert!(matches!(
-        &tagged.change.ops()[0],
-        ChangeOp::AddTag { expected_revision: Some(r), .. } if r == "1"
-    ));
+    .expect("joined");
+    assert!(renamed
+        .change
+        .ops()
+        .iter()
+        .any(|op| matches!(op, ChangeOp::CreateNode { title, .. } if title == "Margin")));
+    assert!(!renamed
+        .change
+        .ops()
+        .iter()
+        .any(|op| matches!(op, ChangeOp::UpdateNode { .. })));
+    // Adding again what already waits is refused (one intent, not two).
+    let twice = Overlay::new(
+        &graph,
+        vec![intent(1, State::Queued, Some(&tagged.change))],
+        &BTreeMap::new(),
+    );
+    assert!(
+        plan(&graph, &twice, &add_tag(new_id.clone(), "KPI"), &mut mint)
+            .expect_err("already waits")
+            .contains("already waiting")
+    );
+
     // The structure view draws it beside the accepted graph.
     let around = neighbourhood(&graph, &overlay, &id(2), 1, 50);
     assert!(around
@@ -413,39 +640,279 @@ fn a_node_only_a_waiting_edit_creates_is_shown_pending_and_editable() {
     assert!(around.edges.iter().any(|e| e.pending && e.to == new_id));
 }
 
+// ── M-1: no fence from an edit ──────────────────────────────────────────
+
+/// While the server refuses this device, an edit is refused before the
+/// module is asked: keeping it would fence the domain, locking every edit
+/// waiting here with nothing in the app to lift it.
+#[tokio::test(flavor = "current_thread")]
+async fn an_edit_while_the_server_refuses_this_device_is_not_kept_and_fences_nothing() {
+    let dir = tempdir().expect("dir");
+    let replica = open(dir.path());
+    seeded(&replica);
+    let d = dispatcher(dir.path(), &replica);
+    let graph = Graph::new(replica.as_ref(), DB);
+    let planned = plan(
+        &graph,
+        &Overlay::empty(),
+        &set_status("final"),
+        &mut minter(),
+    )
+    .expect("p");
+    let calls = AtomicUsize::new(0);
+    let vm = keep(&planned, LinkState::Refused, &target(), |op, input| {
+        calls.fetch_add(1, Ordering::SeqCst);
+        d.call(op, input)
+    })
+    .await;
+    assert!(!vm.kept);
+    assert_eq!(vm.sentence, REFUSED_DEVICE);
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "the module was never asked"
+    );
+    assert!(queue(dir.path()).intents().expect("not fenced").is_empty());
+}
+
+// ── M-2: a hub is never read whole ──────────────────────────────────────
+
+/// Counts the rows every read of the replica returns: what a view costs,
+/// independent of the host's speed.
+struct Counting {
+    inner: Arc<SyncularReplica>,
+    rows: AtomicUsize,
+}
+
+impl Replica for Counting {
+    fn mutate(&self, ops: Vec<RowOp>) -> Result<String, keeper_ports::ReplicaError> {
+        self.inner.mutate(ops)
+    }
+    fn query(
+        &self,
+        sql: &str,
+        params: &[Value],
+    ) -> Result<Vec<Map<String, Value>>, keeper_ports::ReplicaError> {
+        let rows = self.inner.query(sql, params)?;
+        self.rows.fetch_add(rows.len(), Ordering::SeqCst);
+        Ok(rows)
+    }
+    fn query_covered(
+        &self,
+        sql: &str,
+        params: &[Value],
+        base: &keeper_ports::WindowBase,
+        units: &[String],
+    ) -> Result<keeper_ports::Covered, keeper_ports::ReplicaError> {
+        self.inner.query_covered(sql, params, base, units)
+    }
+    fn subscribe(&self, s: keeper_ports::Unit) -> Result<(), keeper_ports::ReplicaError> {
+        self.inner.subscribe(s)
+    }
+    fn set_window(
+        &self,
+        base: &keeper_ports::WindowBase,
+        units: &[String],
+    ) -> Result<(), keeper_ports::ReplicaError> {
+        self.inner.set_window(base, units)
+    }
+    fn window_state(
+        &self,
+        base: &keeper_ports::WindowBase,
+    ) -> Result<keeper_ports::WindowState, keeper_ports::ReplicaError> {
+        self.inner.window_state(base)
+    }
+    fn set_presence(
+        &self,
+        key: &str,
+        doc: Option<Value>,
+    ) -> Result<(), keeper_ports::ReplicaError> {
+        self.inner.set_presence(key, doc)
+    }
+    fn presence(&self, key: &str) -> Result<Vec<keeper_ports::Peer>, keeper_ports::ReplicaError> {
+        self.inner.presence(key)
+    }
+    fn commit_with_blobs(
+        &self,
+        b: Vec<keeper_ports::BlobBody>,
+        ops: Vec<RowOp>,
+    ) -> Result<String, keeper_ports::ReplicaError> {
+        self.inner.commit_with_blobs(b, ops)
+    }
+    fn fetch_blob(&self, b: &str) -> Result<Vec<u8>, keeper_ports::ReplicaError> {
+        self.inner.fetch_blob(b)
+    }
+    fn cached_blob(&self, b: &str) -> Result<Vec<u8>, keeper_ports::ReplicaError> {
+        self.inner.cached_blob(b)
+    }
+    fn delivery(&self, commit: &str) -> Result<keeper_ports::Delivery, keeper_ports::ReplicaError> {
+        self.inner.delivery(commit)
+    }
+    fn row_writes(
+        &self,
+        table: &str,
+        row_id: &str,
+        field: Option<&str>,
+    ) -> Result<keeper_ports::RowWrites, keeper_ports::ReplicaError> {
+        self.inner.row_writes(table, row_id, field)
+    }
+    fn refused_commits(
+        &self,
+        table: &str,
+    ) -> Result<Vec<keeper_ports::RefusedCommit>, keeper_ports::ReplicaError> {
+        self.inner.refused_commits(table)
+    }
+    fn granted(
+        &self,
+        table: &str,
+        variable: &str,
+    ) -> Result<Vec<String>, keeper_ports::ReplicaError> {
+        self.inner.granted(table, variable)
+    }
+    fn revoked_units(
+        &self,
+        base: &keeper_ports::WindowBase,
+    ) -> Result<Vec<String>, keeper_ports::ReplicaError> {
+        self.inner.revoked_units(base)
+    }
+    fn upload_refusals(&self) -> Vec<keeper_ports::UploadRefusal> {
+        self.inner.upload_refusals()
+    }
+    fn blob_cache_bytes(&self) -> Result<u64, keeper_ports::ReplicaError> {
+        self.inner.blob_cache_bytes()
+    }
+    fn mutate_superseding(
+        &self,
+        ops: Vec<RowOp>,
+        earlier: Vec<String>,
+    ) -> Result<String, keeper_ports::ReplicaError> {
+        self.inner.mutate_superseding(ops, earlier)
+    }
+    fn remote_query(
+        &self,
+        id: &str,
+        params: Value,
+    ) -> Result<Vec<Map<String, Value>>, keeper_ports::ReplicaError> {
+        self.inner.remote_query(id, params)
+    }
+    fn remote_command(
+        &self,
+        id: &str,
+        request: &str,
+        params: Value,
+    ) -> Result<keeper_ports::CommandResult, keeper_ports::ReplicaError> {
+        self.inner.remote_command(id, request, params)
+    }
+    fn sync_now(&self) {
+        self.inner.sync_now();
+    }
+    fn state(&self) -> keeper_ports::ReplicaState {
+        self.inner.state()
+    }
+    fn watch(&self) -> tokio::sync::watch::Receiver<keeper_ports::ReplicaState> {
+        self.inner.watch()
+    }
+    fn close(&self) {
+        self.inner.close();
+    }
+    fn join(&self) -> bool {
+        self.inner.join()
+    }
+}
+
+const MEMBERS: u32 = 3000;
+
+/// A collection standing for a folder of a few thousand files: its node
+/// panel lists a page of connections and says how many there are; its
+/// neighbourhood stops at the view's limit. Neither reads the hub whole.
+#[test]
+fn a_hub_of_thousands_is_read_a_page_at_a_time() {
+    let dir = tempdir().expect("dir");
+    let inner = open(dir.path());
+    let mut ops = vec![node_row(&node(1, "Collection", "Scans"))];
+    for n in 0..MEMBERS {
+        ops.push(node_row(&node(10_000 + n, "Resource", "scan.pdf")));
+        ops.push(edge_row(20_000 + n, "contains", 1, 10_000 + n, "active"));
+    }
+    inner.mutate(ops).expect("seeded");
+    let counting = Counting {
+        inner,
+        rows: AtomicUsize::new(0),
+    };
+    let graph = Graph::new(&counting, DB);
+    let read = || counting.rows.swap(0, Ordering::SeqCst);
+    read();
+
+    let vm = node_answer(&graph, &Overlay::empty(), &id(1), &no_files)
+        .node
+        .expect("node");
+    assert_eq!(vm.connections.len(), MAX_CONNECTIONS);
+    assert!(vm
+        .connections_sentence
+        .as_deref()
+        .expect("says how many")
+        .contains(&format!("{MEMBERS} outgoing")));
+    let panel = read();
+    assert!(
+        panel < 3 * MAX_CONNECTIONS,
+        "the node panel read {panel} rows"
+    );
+
+    let around = neighbourhood(&graph, &Overlay::empty(), &id(1), 2, 200);
+    assert!(around.truncated && around.sentence.is_some());
+    assert_eq!(around.nodes.len(), 200);
+    let structure = read();
+    assert!(
+        structure < usize::try_from(MEMBERS).expect("fits"),
+        "the structure view read {structure} rows"
+    );
+}
+
+// ── M-3: an unreadable queue is said, and no edit is planned over it ───
+
+#[test]
+fn an_unreadable_queue_is_said_and_nothing_is_planned_over_it() {
+    let dir = tempdir().expect("dir");
+    let replica = open(dir.path());
+    seeded(&replica);
+    let graph = Graph::new(replica.as_ref(), DB);
+    let locked = Overlay::unreadable(crate::ui::queue_sentence("forbidden"));
+    let answer = node_answer(&graph, &locked, &id(1), &no_files);
+    let said = answer.queue_sentence.expect("the reason is shown");
+    assert!(said.contains("locked"));
+    assert!(answer.node.is_some(), "the accepted node is still shown");
+    assert_eq!(
+        plan(&graph, &locked, &set_status("final"), &mut minter()).expect_err("refused"),
+        said
+    );
+    assert_eq!(
+        crate::ui::pending_vm(DB, &locked).sentence.as_deref(),
+        Some(said.as_str())
+    );
+}
+
+// ── rules, structure, collections, autocomplete ────────────────────────
+
 #[test]
 fn edits_outside_the_rules_are_refused_with_a_sentence_before_anything_is_kept() {
     let dir = tempdir().expect("dir");
     let replica = open(dir.path());
     seeded(&replica);
-    let graph = Graph::new(&replica, DB);
+    let graph = Graph::new(replica.as_ref(), DB);
     let refuse = |edit: GraphEditVm| {
         plan(&graph, &Overlay::empty(), &edit, &mut minter()).expect_err("refused")
     };
-    assert!(refuse(GraphEditVm::Connect {
+    let connect = |relation: &str, to: u32| GraphEditVm::Connect {
         node_id: id(1),
-        relation: "cites".to_owned(),
+        relation: relation.to_owned(),
         outgoing: true,
-        target: GraphTargetVm::Existing { id: id(6) },
-    })
-    .contains("namespace:name"));
-    assert!(refuse(GraphEditVm::Connect {
-        node_id: id(1),
-        relation: "ex:cites".to_owned(),
-        outgoing: true,
-        target: GraphTargetVm::Existing { id: id(2) },
-    })
-    .contains("already connected"));
-    assert!(refuse(GraphEditVm::AddTag {
-        node_id: id(1),
-        tag: "Finance/Q4".to_owned(),
-    })
-    .contains("already has"));
-    assert!(refuse(GraphEditVm::AddTag {
-        node_id: id(1),
-        tag: "#---".to_owned(),
-    })
-    .contains("Not a tag"));
+        target: GraphTargetVm::Existing { id: id(to) },
+    };
+    assert!(refuse(connect("cites", 6)).contains("namespace:name"));
+    assert!(refuse(connect("ex:cites", 2)).contains("already connected"));
+    assert!(refuse(connect("sources", 6)).contains("model's description"));
+    assert!(refuse(add_tag(id(1), "Finance/Q4")).contains("already has"));
+    assert!(refuse(add_tag(id(1), "#---")).contains("Not a tag"));
     assert!(refuse(GraphEditVm::SetProperty {
         node_id: id(1),
         key: "okf:model".to_owned(),
@@ -474,11 +941,13 @@ fn edits_outside_the_rules_are_refused_with_a_sentence_before_anything_is_kept()
         title: "report.pdf".to_owned(),
     })
     .contains("already has a node"));
-    assert!(refuse(GraphEditVm::CreateNode {
-        title: "X".to_owned(),
-        node_kind: "Tag".to_owned(),
-    })
-    .contains("namespace:Name"));
+    for kind in ["Tag", "Vocabulary"] {
+        assert!(refuse(GraphEditVm::CreateNode {
+            title: "X".to_owned(),
+            node_kind: kind.to_owned(),
+        })
+        .contains("namespace:Name"));
+    }
 }
 
 #[test]
@@ -486,7 +955,7 @@ fn archiving_a_connection_names_the_edge_and_both_endpoints_revisions() {
     let dir = tempdir().expect("dir");
     let replica = open(dir.path());
     seeded(&replica);
-    let graph = Graph::new(&replica, DB);
+    let graph = Graph::new(replica.as_ref(), DB);
     let planned = plan(
         &graph,
         &Overlay::empty(),
@@ -499,7 +968,7 @@ fn archiving_a_connection_names_the_edge_and_both_endpoints_revisions() {
         ChangeOp::ArchiveEdge { expected_revision, from_lifecycle_revision, to_lifecycle_revision, .. }
             if expected_revision == "1" && from_lifecycle_revision == "1" && to_lifecycle_revision == "1"
     ));
-    assert!(planned.touch.named.contains(&id(1)) && planned.touch.named.contains(&id(2)));
+    assert!(planned.moves.named.contains(&id(1)) && planned.moves.named.contains(&id(2)));
     assert!(plan(
         &graph,
         &Overlay::empty(),
@@ -514,7 +983,7 @@ fn an_entry_without_a_node_offers_one_titled_by_its_name() {
     let dir = tempdir().expect("dir");
     let replica = open(dir.path());
     seeded(&replica);
-    let graph = Graph::new(&replica, DB);
+    let graph = Graph::new(replica.as_ref(), DB);
     let bound = entry_answer(
         &graph,
         &Overlay::empty(),
@@ -546,7 +1015,11 @@ fn an_entry_without_a_node_offers_one_titled_by_its_name() {
         &mut minter(),
     )
     .expect("planned");
-    let overlay = Overlay::new(&graph, vec![queued(1, &made.change)], &BTreeMap::new());
+    let overlay = Overlay::new(
+        &graph,
+        vec![intent(1, State::Queued, Some(&made.change))],
+        &BTreeMap::new(),
+    );
     let waiting = entry_answer(&graph, &overlay, &id(71), Some("plan.md"), &no_files);
     let node = waiting.node.expect("waiting node");
     assert!(node.pending);
@@ -557,7 +1030,7 @@ fn an_entry_without_a_node_offers_one_titled_by_its_name() {
 fn a_domain_without_graph_rows_says_so() {
     let dir = tempdir().expect("dir");
     let replica = open(dir.path());
-    let graph = Graph::new(&replica, DB);
+    let graph = Graph::new(replica.as_ref(), DB);
     let answer = entry_answer(&graph, &Overlay::empty(), &id(70), None, &no_files);
     assert_eq!(answer.sentence.as_deref(), Some(crate::ui::NOT_HERE));
     assert!(answer.create_for_entry.is_none());
@@ -568,12 +1041,13 @@ fn the_structure_view_walks_active_edges_and_stops_at_its_limit() {
     let dir = tempdir().expect("dir");
     let replica = open(dir.path());
     seeded(&replica);
-    let graph = Graph::new(&replica, DB);
+    let graph = Graph::new(replica.as_ref(), DB);
     let one = neighbourhood(&graph, &Overlay::empty(), &id(1), 1, 50);
     let ids: Vec<&str> = one.nodes.iter().map(|n| n.node.id.as_str()).collect();
     // Revenue, Ana, Finance; never the archived edge's node.
     assert_eq!(ids.len(), 4);
     assert!(!ids.contains(&id(3).as_str()));
+    assert!(!one.truncated);
     let two = neighbourhood(&graph, &Overlay::empty(), &id(1), 2, 50);
     // The archived node behind Revenue is not drawn.
     assert!(!two.nodes.iter().any(|n| n.node.id == id(5)));
@@ -588,7 +1062,7 @@ fn collections_list_the_top_level_and_their_members() {
     let dir = tempdir().expect("dir");
     let replica = open(dir.path());
     seeded(&replica);
-    let graph = Graph::new(&replica, DB);
+    let graph = Graph::new(replica.as_ref(), DB);
     let top = collections(&graph, None, 50);
     assert_eq!(top.items.len(), 1);
     assert_eq!(top.items[0].node.title, "Finance");
@@ -603,7 +1077,7 @@ fn autocomplete_ranks_prefix_first_and_reads_typed_text_literally() {
     let dir = tempdir().expect("dir");
     let replica = open(dir.path());
     seeded(&replica);
-    let graph = Graph::new(&replica, DB);
+    let graph = Graph::new(replica.as_ref(), DB);
     let titles = |typed: &str, kinds: &[String]| -> Vec<String> {
         suggest(
             &graph,
@@ -656,7 +1130,10 @@ fn autocomplete_ranks_prefix_first_and_reads_typed_text_literally() {
         10,
     );
     assert!(reserved.relations.iter().any(|r| r == "contains"));
-    assert!(!reserved.relations.iter().any(|r| r == "HAS_TAG"));
+    assert!(!reserved
+        .relations
+        .iter()
+        .any(|r| r == "HAS_TAG" || r == "sources"));
 
     let keys = suggest(
         &graph,

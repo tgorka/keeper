@@ -23,4 +23,10 @@ createTitle: string | null,
 /**
  * For an entry whose node is archived: that node, to restore.
  */
-archivedNode: GraphNodeRefVm | null, };
+archivedNode: GraphNodeRefVm | null, 
+/**
+ * Why this device's edits of the domain cannot be read now (the
+ * domain's graph locked, the queue unreadable): none is shown as
+ * waiting and none can be made until then.
+ */
+queueSentence: string | null, };

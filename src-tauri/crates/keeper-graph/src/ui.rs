@@ -7,18 +7,26 @@
 //! asks the server. An edit becomes a [`Change`] here and is kept by the
 //! caller in the domain's durable intent queue (`graph.enqueue` through the
 //! graph module, so the module's fences apply), and sent by `graph.resume`
-//! once the link is up. Its preconditions are the replica's revisions,
-//! moved on by the edits of this device still waiting ahead of it
-//! ([`Overlay`]): a change moves each node or edge it touches by exactly
-//! one revision (the protocol's candidate rule), so an edit made offline
-//! after another of the same node names the revision the first leaves.
+//! once the link is up.
+//!
+//! **Only accepted revisions are named.** An edit's preconditions are the
+//! revisions the server accepted: the replica's, or, while an edit this
+//! device made is accepted and its rows have not arrived yet, the revision
+//! that edit left (a change moves each node or edge it touches by exactly
+//! one revision, the protocol's candidate rule: [`Moves`]). Never a
+//! revision an edit still waiting would leave: a second edit of something a
+//! waiting edit changes is folded into it while that one was never sent
+//! (one change, the waiting one withdrawn), and refused while it is being
+//! sent ([`SENDING`]), so no change ever goes out on top of another that
+//! may still fail.
 //!
 //! **Pending is never accepted.** An intent waiting in the queue is shown
 //! beside the replica's rows (`pending`), never merged into them; once the
 //! server resolves it, its outcome is worded here ([`intent_sentence`]) and
 //! the replica's rows take over.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::future::Future;
 
 use keeper_graph_api::{
     GraphCollectionItemVm, GraphCollectionsVm, GraphConnectionVm, GraphDomainVm, GraphEditResultVm,
@@ -47,8 +55,13 @@ use crate::queue::{Intent, State};
 
 /// The most nodes the structure view draws; beyond it the view says so.
 pub const MAX_STRUCTURE_NODES: usize = 300;
+/// The most edges the structure view reads per hop: a hub (a big folder's
+/// collection) is never read whole.
+const MAX_STRUCTURE_EDGES: usize = 4 * MAX_STRUCTURE_NODES;
 /// The most items one answer lists (search, collections, suggestions).
 pub const MAX_LIST: usize = 200;
+/// The most connections the node panel lists in each direction.
+pub const MAX_CONNECTIONS: usize = 100;
 /// Ids bound per SQL `IN (…)`.
 const CHUNK: usize = 400;
 /// How many nodes' properties are read for the keys in use.
@@ -59,6 +72,14 @@ pub const NOT_HERE: &str = "This domain's graph is not on this device yet. It ar
      domain's next sync; until then there is nothing to show or edit.";
 /// Said when a node is neither accepted here nor made by an edit waiting.
 pub const NO_NODE: &str = "This node is not in the graph on this device.";
+/// Said of an edit of something an earlier edit of this device is being
+/// sent for: it would be planned on a revision the server has not accepted.
+pub const SENDING: &str = "The previous change of this node is still being sent: make this \
+     edit once it is saved.";
+/// Said of an edit made while the server refuses this device: keeping it
+/// would lock the domain's graph on this device (a credential fence).
+pub const REFUSED_DEVICE: &str = "The server refused this device: the edit was not kept. \
+     Edits are kept again once the server accepts this device.";
 
 /// The unit holding a domain's graph rows: the one `keeper-files` holds for
 /// every domain it opens (a listing's node marks). Holding it again changes
@@ -205,10 +226,26 @@ fn plus(revision: &str, by: usize) -> Option<String> {
     Some((base + u128::try_from(by).ok()?).to_string())
 }
 
-/// Whether decimal position `at` is at or past `seq`.
-fn reached(at: &str, seq: &str) -> bool {
-    let (at, seq) = (at.trim_start_matches('0'), seq.trim_start_matches('0'));
-    (at.len(), at) >= (seq.len(), seq)
+/// Whether decimal revision `at` is at or past `revision`.
+fn at_least(at: &str, revision: &str) -> bool {
+    let (at, revision) = (at.trim_start_matches('0'), revision.trim_start_matches('0'));
+    (at.len(), at) >= (revision.len(), revision)
+}
+
+/// The later of decimal revisions `a` and `b`.
+fn later<'r>(a: &'r str, b: &'r str) -> &'r str {
+    if at_least(a, b) {
+        a
+    } else {
+        b
+    }
+}
+
+/// The later of the replica's revision and one an accepted edit left.
+fn latest(replica: &str, accepted: Option<&str>) -> String {
+    accepted
+        .map_or(replica, |accepted| later(replica, accepted))
+        .to_owned()
 }
 
 fn quoted(text: &str) -> String {
@@ -239,6 +276,10 @@ impl ReadError {
 
 type Rows = Vec<Map<String, Value>>;
 
+/// A page of a node's edges, and its outgoing and incoming counts when
+/// either direction has more than the page.
+type Page = (Vec<EdgeRow>, Option<(u32, u32)>);
+
 impl<'a> Graph<'a> {
     #[must_use]
     pub fn new(replica: &'a dyn Replica, domain: &'a str) -> Self {
@@ -267,19 +308,6 @@ impl<'a> Graph<'a> {
                     &[json!(self.domain)],
                 )
                 .is_ok_and(|rows| !rows.is_empty())
-    }
-
-    /// The accepted position the replica holds (`kg_head`), if any.
-    #[must_use]
-    pub fn head(&self) -> Option<String> {
-        self.query(
-            "SELECT graph_seq FROM kg_head WHERE graph = ?1",
-            &[json!(self.domain)],
-        )
-        .ok()?
-        .first()
-        .and_then(|row| row.get("graph_seq"))
-        .and_then(revision_text)
     }
 
     const NODE_COLUMNS: &'static str = "id, kind, title, description, description_source_id, \
@@ -326,25 +354,23 @@ impl<'a> Graph<'a> {
             .and_then(EdgeRow::of))
     }
 
-    /// The edges touching any of `ids`, active only unless `archived`.
-    fn edges_of(&self, ids: &[String], archived: bool) -> Result<Vec<EdgeRow>, ReadError> {
+    /// The active edges touching any of `ids`, at most `limit`; `true`
+    /// when more are there (a hub is never read whole).
+    fn edges_of(&self, ids: &[String], limit: usize) -> Result<(Vec<EdgeRow>, bool), ReadError> {
         let mut out = Vec::new();
-        let mut seen = BTreeSet::new();
+        let mut seen = HashSet::new();
         for chunk in ids.chunks(CHUNK / 2) {
             let list = placeholders(chunk.len());
-            let lifecycle = if archived {
-                ""
-            } else {
-                " AND lifecycle = 'active'"
-            };
             let sql = format!(
                 "SELECT id, from_id, to_id, type, lifecycle, revision FROM kg_edges \
-                 WHERE graph = ? AND (from_id IN ({list}) OR to_id IN ({list})){lifecycle} \
-                 ORDER BY type, id"
+                 WHERE graph = ? AND (from_id IN ({list}) OR to_id IN ({list})) \
+                 AND lifecycle = 'active' ORDER BY type, id LIMIT ?"
             );
+            let room = limit + 1 - out.len();
             let mut params = vec![json!(self.domain)];
             params.extend(chunk.iter().map(|id| json!(id)));
             params.extend(chunk.iter().map(|id| json!(id)));
+            params.push(json!(i64::try_from(room).unwrap_or(i64::MAX)));
             for row in self.query(&sql, &params)? {
                 if let Some(edge) = EdgeRow::of(&row) {
                     if seen.insert(edge.id.clone()) {
@@ -352,8 +378,63 @@ impl<'a> Graph<'a> {
                     }
                 }
             }
+            if out.len() > limit {
+                out.truncate(limit);
+                return Ok((out, true));
+            }
         }
-        Ok(out)
+        Ok((out, false))
+    }
+
+    /// Whether an active `relation` edge from `from` to `to` is accepted.
+    fn edge_between(&self, from: &str, to: &str, relation: &str) -> Result<bool, ReadError> {
+        Ok(!self
+            .query(
+                "SELECT 1 AS one FROM kg_edges WHERE graph = ?1 AND from_id = ?2 AND to_id = ?3 \
+                 AND type = ?4 AND lifecycle = 'active' LIMIT 1",
+                &[json!(self.domain), json!(from), json!(to), json!(relation)],
+            )?
+            .is_empty())
+    }
+
+    /// `id`'s edges, archived ones too: at most `limit` in each direction,
+    /// active ones first, and how many there are in each when either has
+    /// more.
+    fn connections(&self, id: &str, limit: usize) -> Result<Page, ReadError> {
+        let fetch = i64::try_from(limit + 1).unwrap_or(i64::MAX);
+        let mut out = Vec::new();
+        let mut more = false;
+        for column in ["from_id", "to_id"] {
+            let sql = format!(
+                "SELECT id, from_id, to_id, type, lifecycle, revision FROM kg_edges \
+                 WHERE graph = ?1 AND {column} = ?2 \
+                 ORDER BY CASE WHEN lifecycle = 'active' THEN 0 ELSE 1 END, type, id LIMIT ?3"
+            );
+            let mut rows: Vec<EdgeRow> = self
+                .query(&sql, &[json!(self.domain), json!(id), json!(fetch)])?
+                .iter()
+                .filter_map(EdgeRow::of)
+                .collect();
+            if rows.len() > limit {
+                rows.truncate(limit);
+                more = true;
+            }
+            // A loop is both outgoing and incoming: listed once.
+            rows.retain(|edge| !out.iter().any(|e: &EdgeRow| e.id == edge.id));
+            out.extend(rows);
+        }
+        if !more {
+            return Ok((out, None));
+        }
+        let count = |column: &str| -> Result<u32, ReadError> {
+            let sql =
+                format!("SELECT COUNT(*) AS n FROM kg_edges WHERE graph = ?1 AND {column} = ?2");
+            Ok(self
+                .query(&sql, &[json!(self.domain), json!(id)])?
+                .first()
+                .map_or(0, |row| number(row, "n")))
+        };
+        Ok((out, Some((count("from_id")?, count("to_id")?))))
     }
 
     /// The canonical texts and labels of `id`'s tags.
@@ -370,13 +451,13 @@ impl<'a> Graph<'a> {
             .collect())
     }
 
-    /// The entries `id` stands for.
+    /// The entries `id` stands for (a page of them).
     fn entries_of(&self, id: &str) -> Result<Vec<String>, ReadError> {
         Ok(self
             .query(
                 "SELECT entry_id FROM kg_file_refs WHERE graph = ?1 AND node_id = ?2 \
-                 ORDER BY entry_id",
-                &[json!(self.domain), json!(id)],
+                 ORDER BY entry_id LIMIT ?3",
+                &[json!(self.domain), json!(id), json!(MAX_LIST)],
             )?
             .iter()
             .filter_map(|row| text(row, "entry_id"))
@@ -397,49 +478,127 @@ impl<'a> Graph<'a> {
 
 // ── this device's edits waiting to sync ────────────────────────────────
 
-/// What a change moves: the nodes whose revision it moves, those whose
-/// lifecycle it moves, the edges whose revision it moves, and every node it
-/// names (created ones and an edge's endpoints included).
+/// What a change moves, by the protocol's candidate rule (a change moves
+/// each node or edge it touches by exactly one revision; an archive or
+/// unarchive moves the node's lifecycle revision too; a created node or
+/// edge starts at 1; an edge operation never moves its ends).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Touch {
-    pub nodes: BTreeSet<String>,
-    pub lifecycles: BTreeSet<String>,
-    pub edges: BTreeSet<String>,
+pub struct Moves {
+    /// Each node whose revision it moves, with the revision it leaves.
+    pub nodes: BTreeMap<String, String>,
+    /// Each node whose lifecycle revision it moves, with the one it leaves.
+    pub lifecycles: BTreeMap<String, String>,
+    /// Each edge it moves or creates, with the revision it leaves.
+    pub edges: BTreeMap<String, String>,
+    /// The nodes whose lifecycle revision it names (an edge's ends).
+    pub ends: BTreeSet<String>,
+    /// Every node it names.
     pub named: BTreeSet<String>,
 }
 
-/// What [`Touch`]es `change` makes, an existing edge's endpoints read from
-/// `graph`.
+impl Moves {
+    /// Whether `later`, sent after this change, names a revision this one
+    /// moves: it would be right only if this one is accepted.
+    #[must_use]
+    pub fn under(&self, later: &Moves) -> bool {
+        later.nodes.keys().any(|id| self.nodes.contains_key(id))
+            || later.ends.iter().any(|id| self.lifecycles.contains_key(id))
+            || later.edges.keys().any(|id| self.edges.contains_key(id))
+    }
+}
+
+fn moved_node(moves: &mut Moves, id: &str, expected: &str) {
+    moves.named.insert(id.to_owned());
+    if let Some(after) = plus(expected, 1) {
+        moves.nodes.entry(id.to_owned()).or_insert(after);
+    }
+}
+
+/// What `ops` move; an archived or restored node's lifecycle revision is
+/// `lifecycle`'s (the one accepted), an existing edge's ends `graph`'s.
 #[must_use]
-pub fn touch(graph: &Graph<'_>, change: &Change) -> Touch {
-    let mut touch = Touch::default();
-    for op in change.ops() {
+pub fn moves(
+    graph: &Graph<'_>,
+    ops: &[ChangeOp],
+    lifecycle: &dyn Fn(&str) -> Option<String>,
+) -> Moves {
+    let mut moves = Moves::default();
+    for op in ops {
         match op {
             ChangeOp::CreateNode { id, .. } => {
-                touch.named.insert(id.clone());
+                moves.nodes.insert(id.clone(), "1".to_owned());
+                moves.lifecycles.insert(id.clone(), "1".to_owned());
+                moves.named.insert(id.clone());
             }
-            ChangeOp::UpdateNode { id, .. } => {
-                touch.nodes.insert(id.clone());
-                touch.named.insert(id.clone());
+            ChangeOp::UpdateNode {
+                id,
+                expected_revision,
+                ..
             }
-            ChangeOp::ArchiveNode { id, .. } | ChangeOp::UnarchiveNode { id, .. } => {
-                touch.nodes.insert(id.clone());
-                touch.lifecycles.insert(id.clone());
-                touch.named.insert(id.clone());
+            | ChangeOp::VerifyAssertion {
+                id,
+                expected_revision,
+                ..
+            } => moved_node(&mut moves, id, expected_revision),
+            ChangeOp::ArchiveNode {
+                id,
+                expected_revision,
             }
-            ChangeOp::CreateEdge { from_id, to_id, .. } => {
-                touch.named.insert(from_id.clone());
-                touch.named.insert(to_id.clone());
-            }
-            ChangeOp::UpdateEdge { id, .. }
-            | ChangeOp::ArchiveEdge { id, .. }
-            | ChangeOp::UnarchiveEdge { id, .. } => {
-                touch.edges.insert(id.clone());
-                if let Ok(Some(edge)) = graph.edge(id) {
-                    touch.named.insert(edge.from);
-                    touch.named.insert(edge.to);
+            | ChangeOp::UnarchiveNode {
+                id,
+                expected_revision,
+            } => {
+                moved_node(&mut moves, id, expected_revision);
+                if let Some(after) = lifecycle(id).and_then(|l| plus(&l, 1)) {
+                    moves.lifecycles.insert(id.clone(), after);
                 }
             }
+            ChangeOp::CreateEdge {
+                id,
+                from_id,
+                to_id,
+                from_lifecycle_revision,
+                to_lifecycle_revision,
+                ..
+            } => {
+                moves.edges.insert(id.clone(), "1".to_owned());
+                for (end, named) in [
+                    (from_id, from_lifecycle_revision),
+                    (to_id, to_lifecycle_revision),
+                ] {
+                    moves.named.insert(end.clone());
+                    if named.is_some() {
+                        moves.ends.insert(end.clone());
+                    }
+                }
+            }
+            ChangeOp::UpdateEdge {
+                id,
+                expected_revision,
+                ..
+            }
+            | ChangeOp::ArchiveEdge {
+                id,
+                expected_revision,
+                ..
+            }
+            | ChangeOp::UnarchiveEdge {
+                id,
+                expected_revision,
+                ..
+            } => {
+                if let Some(after) = plus(expected_revision, 1) {
+                    moves.edges.insert(id.clone(), after);
+                }
+                if let Ok(Some(edge)) = graph.edge(id) {
+                    moves.ends.insert(edge.from.clone());
+                    moves.ends.insert(edge.to.clone());
+                    moves.named.insert(edge.from);
+                    moves.named.insert(edge.to);
+                }
+            }
+            // A tag operation moves its node (once a change), named by the
+            // revision it names, or created earlier in the change.
             ChangeOp::AddTag {
                 node_id,
                 expected_revision,
@@ -449,55 +608,56 @@ pub fn touch(graph: &Graph<'_>, change: &Change) -> Touch {
                 node_id,
                 expected_revision,
                 ..
-            } => {
-                if expected_revision.is_some() {
-                    touch.nodes.insert(node_id.clone());
+            } => match expected_revision {
+                Some(expected) => moved_node(&mut moves, node_id, expected),
+                None => {
+                    moves.named.insert(node_id.clone());
                 }
-                touch.named.insert(node_id.clone());
-            }
+            },
             ChangeOp::CreateContent { owner_node_id, .. }
             | ChangeOp::UpdateContent { owner_node_id, .. } => {
-                touch.named.insert(owner_node_id.clone());
+                moves.named.insert(owner_node_id.clone());
             }
             ChangeOp::MergeNodes {
                 target_id,
+                target_revision,
                 absorbed,
-                ..
+                edges,
             } => {
-                touch.nodes.insert(target_id.clone());
-                touch.named.insert(target_id.clone());
-                for node in absorbed {
-                    touch.nodes.insert(node.id.clone());
-                    touch.lifecycles.insert(node.id.clone());
-                    touch.named.insert(node.id.clone());
+                moved_node(&mut moves, target_id, target_revision);
+                for absorbed in absorbed {
+                    moved_node(&mut moves, &absorbed.id, &absorbed.expected_revision);
+                    if let Some(after) = lifecycle(&absorbed.id).and_then(|l| plus(&l, 1)) {
+                        moves.lifecycles.insert(absorbed.id.clone(), after);
+                    }
                 }
-            }
-            ChangeOp::VerifyAssertion { id, .. } => {
-                touch.nodes.insert(id.clone());
-                touch.named.insert(id.clone());
+                for edge in edges {
+                    if let Some(after) = plus(&edge.expected_revision, 1) {
+                        moves.edges.insert(edge.id.clone(), after);
+                    }
+                }
             }
         }
     }
-    touch
+    moves
 }
 
-/// What this device remembers of an edit it kept in this run: its summary
-/// and touches, for after the queue deleted its payload (a resolved edit
-/// keeps only its outcome there).
+/// What this run keeps of an edit after the queue deleted its payload (a
+/// resolved edit keeps only its outcome there): its summary and what it
+/// moves, which name the revisions the server holds once it is accepted.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Remembered {
     pub summary: String,
-    pub touch: Touch,
+    pub moves: Moves,
 }
 
 struct Pending {
     intent: Intent,
     change: Option<Change>,
-    touch: Touch,
+    moves: Moves,
     summary: Option<String>,
-    /// Its revisions are not in the replica yet: open, or accepted and not
-    /// arrived.
-    ahead: bool,
+    /// This run remembers it already.
+    remembered: bool,
 }
 
 /// Whether the queue still has to send or resolve an entry in `state`.
@@ -516,6 +676,9 @@ pub fn waiting(state: State) -> bool {
 /// This device's edits of one domain, beside the replica's rows.
 pub struct Overlay {
     pending: Vec<Pending>,
+    /// Why the queue could not be read: nothing is shown as waiting, and
+    /// nothing is planned over it.
+    pub unreadable: Option<String>,
 }
 
 impl Overlay {
@@ -524,6 +687,16 @@ impl Overlay {
     pub fn empty() -> Self {
         Self {
             pending: Vec::new(),
+            unreadable: None,
+        }
+    }
+
+    /// The queue could not be read, for the reason `sentence` says.
+    #[must_use]
+    pub fn unreadable(sentence: String) -> Self {
+        Self {
+            pending: Vec::new(),
+            unreadable: Some(sentence),
         }
     }
 
@@ -535,41 +708,48 @@ impl Overlay {
         intents: Vec<Intent>,
         remembered: &BTreeMap<String, Remembered>,
     ) -> Self {
-        let head = graph.head();
+        // The lifecycle revision an archive waiting to sync names: the
+        // replica's, or one an accepted edit of this run left.
+        let lifecycle = |id: &str| -> Option<String> {
+            let replica = graph.node(id).ok().flatten()?.lifecycle_revision;
+            let accepted = intents
+                .iter()
+                .filter(|i| i.state == State::Accepted)
+                .filter_map(|i| remembered.get(&i.request_id)?.moves.lifecycles.get(id))
+                .fold(None, |best: Option<&str>, r| {
+                    Some(best.map_or(r.as_str(), |b| later(b, r)))
+                });
+            Some(latest(&replica, accepted))
+        };
         let pending = intents
-            .into_iter()
+            .iter()
             .map(|intent| {
                 let change = intent
                     .payload
                     .as_ref()
                     .and_then(|payload| crate::protocol::change::parse(payload, normalise).ok());
                 let kept = remembered.get(&intent.request_id);
-                let touch = match (&change, kept) {
-                    (_, Some(kept)) => kept.touch.clone(),
-                    (Some(change), None) => touch(graph, change),
-                    (None, None) => Touch::default(),
+                let (moves, summary) = match (&change, kept) {
+                    (_, Some(kept)) => (kept.moves.clone(), Some(kept.summary.clone())),
+                    (Some(change), None) => (
+                        moves(graph, change.ops(), &lifecycle),
+                        Some(describe(graph, change)),
+                    ),
+                    (None, None) => (Moves::default(), None),
                 };
-                let summary = match (&change, kept) {
-                    (_, Some(kept)) => Some(kept.summary.clone()),
-                    (Some(change), None) => Some(describe(graph, change)),
-                    (None, None) => None,
-                };
-                let arrived = match (&intent.graph_seq, &head) {
-                    (Some(seq), Some(head)) => reached(head, seq),
-                    _ => false,
-                };
-                let ahead = (waiting(intent.state) && change.is_some())
-                    || (intent.state == State::Accepted && !arrived);
                 Pending {
-                    intent,
+                    intent: intent.clone(),
                     change,
-                    touch,
+                    moves,
                     summary,
-                    ahead,
+                    remembered: kept.is_some(),
                 }
             })
             .collect();
-        Self { pending }
+        Self {
+            pending,
+            unreadable: None,
+        }
     }
 
     fn open_changes(&self) -> impl Iterator<Item = &Change> {
@@ -579,25 +759,17 @@ impl Overlay {
             .filter_map(|p| p.change.as_ref())
     }
 
-    fn node_bumps(&self, id: &str) -> usize {
+    /// The latest revision of `id` (in `of`'s map) an accepted edit of
+    /// this device left: the server holds it even while the replica's
+    /// rows have not arrived. Never one an edit still waiting would leave.
+    fn accepted(&self, of: impl Fn(&Moves) -> &BTreeMap<String, String>, id: &str) -> Option<&str> {
         self.pending
             .iter()
-            .filter(|p| p.ahead && p.touch.nodes.contains(id))
-            .count()
-    }
-
-    fn lifecycle_bumps(&self, id: &str) -> usize {
-        self.pending
-            .iter()
-            .filter(|p| p.ahead && p.touch.lifecycles.contains(id))
-            .count()
-    }
-
-    fn edge_bumps(&self, id: &str) -> usize {
-        self.pending
-            .iter()
-            .filter(|p| p.ahead && p.touch.edges.contains(id))
-            .count()
+            .filter(|p| p.intent.state == State::Accepted)
+            .filter_map(|p| of(&p.moves).get(id))
+            .fold(None, |best: Option<&str>, r| {
+                Some(best.map_or(r.as_str(), |b| later(b, r)))
+            })
     }
 
     /// The nodes only an edit waiting to sync creates.
@@ -677,19 +849,26 @@ impl Overlay {
             .collect()
     }
 
-    /// The intents naming node `id`, oldest first.
-    fn intents_of(&self, id: &str) -> Vec<GraphIntentVm> {
+    /// The intents a person sees: every one but a withdrawn one (an edit
+    /// another kept change holds, [`keep`]), oldest first.
+    fn shown(&self) -> impl Iterator<Item = &Pending> {
         self.pending
             .iter()
-            .filter(|p| p.touch.named.contains(id))
+            .filter(|p| p.intent.state != State::Withdrawn)
+    }
+
+    /// The intents naming node `id`, oldest first.
+    fn intents_of(&self, id: &str) -> Vec<GraphIntentVm> {
+        self.shown()
+            .filter(|p| p.moves.named.contains(id))
             .map(intent_vm)
             .collect()
     }
 
-    /// Every intent, oldest first.
+    /// Every intent shown, oldest first.
     #[must_use]
     pub fn intents(&self) -> Vec<GraphIntentVm> {
-        self.pending.iter().map(intent_vm).collect()
+        self.shown().map(intent_vm).collect()
     }
 
     /// How many edits still wait to reach the server.
@@ -701,14 +880,50 @@ impl Overlay {
             .count()
     }
 
-    /// The accepted intents whose event the replica now holds: their record
-    /// may be acknowledged (the replica's rows have taken over).
+    /// The entries whose record may be acknowledged: the accepted edits
+    /// whose rows `graph` now holds (every node and edge they moved at or
+    /// past the revision they left; one whose moves this run never learned,
+    /// too: the replica's rows have taken over), and the withdrawn ones
+    /// (held by another change kept since).
     #[must_use]
-    pub fn arrived(&self) -> Vec<String> {
+    pub fn settled(&self, graph: &Graph<'_>) -> Vec<String> {
+        let holds = |moves: &Moves| {
+            moves.nodes.iter().all(|(id, revision)| {
+                matches!(graph.node(id), Ok(Some(n)) if at_least(&n.revision, revision))
+            }) && moves.lifecycles.iter().all(|(id, revision)| {
+                matches!(graph.node(id), Ok(Some(n)) if at_least(&n.lifecycle_revision, revision))
+            }) && moves.edges.iter().all(|(id, revision)| {
+                matches!(graph.edge(id), Ok(Some(e)) if at_least(&e.revision, revision))
+            })
+        };
         self.pending
             .iter()
-            .filter(|p| p.intent.state == State::Accepted && !p.ahead)
+            .filter(|p| match p.intent.state {
+                State::Accepted => holds(&p.moves),
+                State::Withdrawn => true,
+                _ => false,
+            })
             .map(|p| p.intent.request_id.clone())
+            .collect()
+    }
+
+    /// The waiting edits this run does not remember yet (kept before a
+    /// restart, or over the socket), with what they move: remembered, their
+    /// accepted revisions outlive the payload the queue deletes.
+    #[must_use]
+    pub fn learned(&self) -> Vec<(String, Remembered)> {
+        self.pending
+            .iter()
+            .filter(|p| !p.remembered && waiting(p.intent.state))
+            .filter_map(|p| {
+                Some((
+                    p.intent.request_id.clone(),
+                    Remembered {
+                        summary: p.summary.clone()?,
+                        moves: p.moves.clone(),
+                    },
+                ))
+            })
             .collect()
     }
 }
@@ -723,7 +938,7 @@ fn intent_vm(pending: &Pending) -> GraphIntentVm {
         resolved: !waiting(pending.intent.state),
         tone: tone.to_owned(),
         sentence,
-        nodes: pending.touch.named.iter().cloned().collect(),
+        nodes: pending.moves.named.iter().cloned().collect(),
     }
 }
 
@@ -795,10 +1010,10 @@ fn reason(code: Option<&str>) -> String {
     }
 }
 
-/// A domain's queue as the pending list shows it; `fenced` is why the
-/// queue could not be read.
+/// A domain's queue as the pending list shows it, with why it could not
+/// be read.
 #[must_use]
-pub fn pending_vm(domain: &str, overlay: &Overlay, fenced: Option<String>) -> GraphPendingVm {
+pub fn pending_vm(domain: &str, overlay: &Overlay) -> GraphPendingVm {
     let waiting = overlay.waiting();
     GraphPendingVm {
         domain: domain.to_owned(),
@@ -809,7 +1024,7 @@ pub fn pending_vm(domain: &str, overlay: &Overlay, fenced: Option<String>) -> Gr
             n => Some(format!("{n} edits waiting to sync")),
         },
         intents: overlay.intents(),
-        sentence: fenced,
+        sentence: overlay.unreadable.clone(),
     }
 }
 
@@ -818,10 +1033,13 @@ pub fn pending_vm(domain: &str, overlay: &Overlay, fenced: Option<String>) -> Gr
 pub fn queue_sentence(code: &str) -> String {
     match code {
         "forbidden" => "This domain's graph is locked on this device: its access was \
-             withdrawn or refused. Edits are kept but not sent."
+             withdrawn or refused, so the edits kept here are not sent and none can be made. \
+             It unlocks only once the server grants this device the domain's graph again; \
+             the app cannot do that yet."
             .to_owned(),
         _ => format!(
-            "This device's graph edits could not be read: {}.",
+            "This device's graph edits could not be read: {}. They are kept; none can be \
+             made until they can be read.",
             code.replace('_', " ")
         ),
     }
@@ -948,6 +1166,7 @@ pub fn node_answer(
         create_for_entry: None,
         create_title: None,
         archived_node: None,
+        queue_sentence: overlay.unreadable.clone(),
     };
     match node_vm(graph, overlay, id, files) {
         Ok(Some(node)) => answer.node = Some(node),
@@ -975,6 +1194,7 @@ pub fn entry_answer(
         create_for_entry: None,
         create_title: None,
         archived_node: None,
+        queue_sentence: overlay.unreadable.clone(),
     };
     if !graph.ready() {
         answer.sentence = Some(NOT_HERE.to_owned());
@@ -1120,12 +1340,19 @@ fn node_vm(
         }
     }
 
-    // Connections: every edge, archived ones too, and the waiting ones.
-    let mut edges = if node.pending {
-        Vec::new()
+    // Connections: archived ones too, at most a page in each direction (a
+    // big folder's collection is never read whole), and the waiting ones.
+    let (mut edges, counts) = if node.pending {
+        (Vec::new(), None)
     } else {
-        graph.edges_of(&[id.to_owned()], true)?
+        graph.connections(id, MAX_CONNECTIONS)?
     };
+    let connections_sentence = counts.map(|(outgoing, incoming)| {
+        format!(
+            "{outgoing} outgoing and {incoming} incoming connections: the first \
+             {MAX_CONNECTIONS} of each are listed. Find a node to reach the others."
+        )
+    });
     edges.extend(
         overlay
             .created_edges()
@@ -1246,6 +1473,7 @@ fn node_vm(
         properties,
         tags,
         connections,
+        connections_sentence,
         files,
         intents: overlay.intents_of(id),
         editable: read_only_reason.is_none(),
@@ -1302,52 +1530,55 @@ fn walk(
     };
     let created = overlay.created_nodes();
     let created_edges = overlay.created_edges();
-    let mut seen: BTreeMap<String, u32> = BTreeMap::new();
+    let mut seen: HashMap<String, u32> = HashMap::new();
     let mut order: Vec<(NodeRow, u32)> = vec![(root.clone(), 0)];
     seen.insert(root.id.clone(), 0);
     let mut edges: BTreeMap<String, EdgeRow> = BTreeMap::new();
     let mut frontier = vec![root.id];
-    for hop in 1..=depth {
-        let mut found = graph.edges_of(&frontier, false)?;
+    'hops: for hop in 1..=depth {
+        let (mut found, cut) = graph.edges_of(&frontier, MAX_STRUCTURE_EDGES)?;
+        vm.truncated |= cut;
+        let at: HashSet<&str> = frontier.iter().map(String::as_str).collect();
         found.extend(
             created_edges
                 .iter()
-                .filter(|e| frontier.contains(&e.from) || frontier.contains(&e.to))
+                .filter(|e| at.contains(e.from.as_str()) || at.contains(e.to.as_str()))
                 .cloned(),
         );
         let mut next: Vec<String> = Vec::new();
+        let mut queued: HashSet<String> = HashSet::new();
         for edge in found {
             for end in [&edge.from, &edge.to] {
-                if !seen.contains_key(end) && !next.contains(end) {
+                if !seen.contains_key(end) && queued.insert(end.clone()) {
                     next.push(end.clone());
                 }
             }
             edges.insert(edge.id.clone(), edge);
         }
-        let mut rows = graph.nodes(&next)?;
-        for node in &created {
-            if next.contains(&node.id) {
-                rows.entry(node.id.clone()).or_insert_with(|| node.clone());
-            }
-        }
+        // Node rows are read a chunk at a time, only until the view is full.
         let mut admitted = Vec::new();
-        for id in next {
-            let Some(node) = rows.remove(&id) else {
-                continue;
-            };
-            if !node.active() {
-                continue;
+        for chunk in next.chunks(CHUNK) {
+            let mut rows = graph.nodes(chunk)?;
+            for node in &created {
+                if !rows.contains_key(&node.id) && chunk.contains(&node.id) {
+                    rows.insert(node.id.clone(), node.clone());
+                }
             }
-            if order.len() >= limit {
-                vm.truncated = true;
-                break;
+            for id in chunk {
+                let Some(node) = rows.remove(id) else {
+                    continue;
+                };
+                if !node.active() {
+                    continue;
+                }
+                if order.len() >= limit {
+                    vm.truncated = true;
+                    break 'hops;
+                }
+                seen.insert(id.clone(), hop);
+                order.push((node, hop));
+                admitted.push(id.clone());
             }
-            seen.insert(id.clone(), hop);
-            order.push((node, hop));
-            admitted.push(id);
-        }
-        if vm.truncated {
-            break;
         }
         frontier = admitted;
     }
@@ -1428,9 +1659,11 @@ fn level(
             vm.parent = graph.node(parent)?.map(|n| n.reference());
             graph.query(
                 &format!(
-                    "SELECT {columns} FROM kg_edges e JOIN kg_nodes n ON n.id = e.to_id \
+                    "SELECT {columns} FROM kg_edges e JOIN kg_nodes n \
+                       ON n.graph = e.graph AND n.id = e.to_id \
                      WHERE e.graph = ?1 AND e.from_id = ?2 AND e.type = 'contains' \
                      AND e.lifecycle = 'active' AND n.lifecycle = 'active' \
+                     AND n.merged_into_id IS NULL \
                      ORDER BY CASE WHEN n.kind = 'Collection' THEN 0 ELSE 1 END, n.title, n.id \
                      LIMIT ?3"
                 ),
@@ -1633,9 +1866,13 @@ fn suggest_tags(
         .collect())
 }
 
-/// The reserved relation types a person may make (`HAS_TAG` is a tag).
+/// The reserved relation types a person may make here: not `HAS_TAG` (a
+/// tag) nor `sources` (a model's description writes them, with typed
+/// references).
 fn reserved_relations() -> impl Iterator<Item = &'static str> {
-    RESERVED_RELATIONS.into_iter().filter(|r| *r != "HAS_TAG")
+    RESERVED_RELATIONS
+        .into_iter()
+        .filter(|r| !matches!(*r, "HAS_TAG" | "sources"))
 }
 
 fn suggest_relations(
@@ -1708,6 +1945,9 @@ fn relation_ok(relation: &str) -> Result<(), String> {
     if relation == "HAS_TAG" {
         return Err("A tag is added as a tag, not as a connection.".to_owned());
     }
+    if relation == "sources" {
+        return Err("Sources are written with a model's description, not here.".to_owned());
+    }
     stored_edge_type(relation).map_err(|_| {
         "A relation of your own is written as namespace:name, for example my:cites.".to_owned()
     })
@@ -1729,11 +1969,12 @@ fn key_ok(key: &str) -> Result<(), String> {
 }
 
 fn kind_ok(kind: &str) -> Result<(), String> {
-    stored_node_kind(kind).map_err(|_| {
-        "A kind is Concept, Collection, Resource or Guidance, or one of your own written as \
-         namespace:Name."
-            .to_owned()
-    })
+    const SAID: &str = "A kind is Concept, Collection, Resource or Guidance, or one of your own \
+         written as namespace:Name.";
+    if kind == "Vocabulary" {
+        return Err(SAID.to_owned());
+    }
+    stored_node_kind(kind).map_err(|_| SAID.to_owned())
 }
 
 // ── edits ──────────────────────────────────────────────────────────────
@@ -1743,13 +1984,17 @@ fn kind_ok(kind: &str) -> Result<(), String> {
 pub struct Planned {
     pub change: Change,
     pub summary: String,
-    pub touch: Touch,
+    pub moves: Moves,
     /// The node the edit creates, when it makes one.
     pub created_node: Option<String>,
+    /// The waiting edits, never sent, this change holds as well: withdrawn
+    /// once it is kept ([`keep`]).
+    pub replaces: Vec<String>,
 }
 
-/// The node `id` as an edit must name it: its revision and lifecycle
-/// revision moved on by this device's edits still ahead of it.
+/// The node `id` as an edit must name it: the revision and lifecycle
+/// revision the server accepted last (the replica's, or one this device's
+/// accepted edit left before its rows arrived).
 struct Current {
     node: NodeRow,
     revision: String,
@@ -1760,10 +2005,11 @@ fn current(graph: &Graph<'_>, overlay: &Overlay, id: &str) -> Result<Current, St
     let node = find(graph, overlay, id)
         .map_err(|e| e.sentence())?
         .ok_or_else(|| NO_NODE.to_owned())?;
-    let revision = plus(&node.revision, overlay.node_bumps(id))
-        .ok_or_else(|| "This node's revision is not one keeper reads.".to_owned())?;
-    let lifecycle_revision = plus(&node.lifecycle_revision, overlay.lifecycle_bumps(id))
-        .ok_or_else(|| "This node's revision is not one keeper reads.".to_owned())?;
+    let revision = latest(&node.revision, overlay.accepted(|m| &m.nodes, id));
+    let lifecycle_revision = latest(
+        &node.lifecycle_revision,
+        overlay.accepted(|m| &m.lifecycles, id),
+    );
     Ok(Current {
         node,
         revision,
@@ -1800,6 +2046,9 @@ pub fn plan(
     edit: &GraphEditVm,
     mint: &mut dyn FnMut() -> String,
 ) -> Result<Planned, String> {
+    if let Some(sentence) = &overlay.unreadable {
+        return Err(sentence.clone());
+    }
     let mut created_node = None;
     let (ops, summary) = match edit {
         GraphEditVm::SetTitle { node_id, title } => {
@@ -1973,17 +2222,15 @@ pub fn plan(
                 (other_id.clone(), node_id.clone())
             };
             if created_node.is_none() {
-                let mut existing = if now.node.pending {
-                    Vec::new()
-                } else {
-                    graph
-                        .edges_of(std::slice::from_ref(node_id), false)
-                        .map_err(|e| e.sentence())?
-                };
-                existing.extend(overlay.created_edges());
-                if existing
-                    .iter()
-                    .any(|e| e.from == from && e.to == to && e.relation == relation)
+                let held = !now.node.pending
+                    && graph
+                        .edge_between(&from, &to, relation)
+                        .map_err(|e| e.sentence())?;
+                if held
+                    || overlay
+                        .created_edges()
+                        .iter()
+                        .any(|e| e.from == from && e.to == to && e.relation == relation)
                 {
                     return Err("They are already connected this way.".to_owned());
                 }
@@ -2032,8 +2279,7 @@ pub fn plan(
                     "This connection is not archived.".to_owned()
                 });
             }
-            let expected_revision = plus(&edge.revision, overlay.edge_bumps(edge_id))
-                .ok_or_else(|| "This connection's revision is not one keeper reads.".to_owned())?;
+            let expected_revision = latest(&edge.revision, overlay.accepted(|m| &m.edges, edge_id));
             let from = current(graph, overlay, &edge.from)?;
             let to = current(graph, overlay, &edge.to)?;
             if !archive && (!from.node.active() || !to.node.active()) {
@@ -2145,19 +2391,307 @@ pub fn plan(
             )
         }
     };
+    let lifecycle = |id: &str| {
+        current(graph, overlay, id)
+            .ok()
+            .map(|c| c.lifecycle_revision)
+    };
+    let moved = moves(graph, &ops, &lifecycle);
+    // An edit of something a waiting edit changes is never planned on the
+    // revision that one would leave: it joins it while it was never sent,
+    // and waits for it while it is being sent.
+    let under: Vec<&Pending> = overlay
+        .pending
+        .iter()
+        .filter(|p| waiting(p.intent.state) && p.change.is_some() && p.moves.under(&moved))
+        .collect();
+    if under.iter().any(|p| !p.intent.state.never_sent()) {
+        return Err(SENDING.to_owned());
+    }
+    let (ops, summary, replaces) = if under.is_empty() {
+        (ops, summary, Vec::new())
+    } else {
+        let mut joined: Vec<ChangeOp> = Vec::new();
+        let mut summaries = Vec::new();
+        for pending in &under {
+            if let Some(change) = &pending.change {
+                joined = fold(joined, change.ops().to_vec())?;
+            }
+            summaries.extend(pending.summary.clone());
+        }
+        summaries.push(summary);
+        (
+            fold(joined, ops)?,
+            summaries.join("; "),
+            under.iter().map(|p| p.intent.request_id.clone()).collect(),
+        )
+    };
     let change = Change::new(ops, None, None, normalise).map_err(refused)?;
-    let mut touched = touch(graph, &change);
-    // The new node of a connection is named too (the touch already holds
-    // it); an edge archived or restored names both its nodes.
+    let mut moved = moves(graph, change.ops(), &lifecycle);
+    // The new node of a connection is named too; an edge archived or
+    // restored names both its nodes.
     if let Some(id) = &created_node {
-        touched.named.insert(id.clone());
+        moved.named.insert(id.clone());
     }
     Ok(Planned {
         change,
         summary,
-        touch: touched,
+        moves: moved,
         created_node,
+        replaces,
     })
+}
+
+/// Said of an edit that cannot be one change with the waiting edit of the
+/// same node it would join.
+const NOT_JOINED: &str = "This edit cannot join the edit of this node still waiting to sync: \
+     make it once that one is saved.";
+
+/// `later` joined to `ops` (one change sent instead of two, as if made at
+/// once): an update of a node `ops` creates goes into its creation, one of
+/// a node `ops` updates into that update, a tag or archive `later` undoes
+/// drops both, and every precondition `later` names for what `ops` names
+/// is the one `ops` named (a node created there is named `null`). `Err`:
+/// they cannot be one change, or `later` asks again for what waits.
+fn fold(mut ops: Vec<ChangeOp>, later: Vec<ChangeOp>) -> Result<Vec<ChangeOp>, String> {
+    for op in later {
+        let created = |ops: &[ChangeOp], id: &str| {
+            ops.iter()
+                .any(|o| matches!(o, ChangeOp::CreateNode { id: made, .. } if made == id))
+        };
+        let named = |ops: &[ChangeOp], id: &str| -> Option<String> {
+            ops.iter().find_map(|o| match o {
+                ChangeOp::UpdateNode {
+                    id: n,
+                    expected_revision,
+                    ..
+                }
+                | ChangeOp::ArchiveNode {
+                    id: n,
+                    expected_revision,
+                }
+                | ChangeOp::UnarchiveNode {
+                    id: n,
+                    expected_revision,
+                } if n == id => Some(expected_revision.clone()),
+                ChangeOp::AddTag {
+                    node_id,
+                    expected_revision: Some(r),
+                    ..
+                }
+                | ChangeOp::RemoveTag {
+                    node_id,
+                    expected_revision: Some(r),
+                    ..
+                } if node_id == id => Some(r.clone()),
+                _ => None,
+            })
+        };
+        let explicit = |ops: &[ChangeOp], id: &str| {
+            ops.iter().position(|o| match o {
+                ChangeOp::CreateNode { id: n, .. }
+                | ChangeOp::UpdateNode { id: n, .. }
+                | ChangeOp::ArchiveNode { id: n, .. }
+                | ChangeOp::UnarchiveNode { id: n, .. } => n == id,
+                _ => false,
+            })
+        };
+        let archive_node = matches!(op, ChangeOp::ArchiveNode { .. });
+        match op {
+            ChangeOp::UpdateNode {
+                id,
+                expected_revision,
+                set,
+                set_properties,
+                remove_properties,
+            } => match explicit(&ops, &id).map(|at| &mut ops[at]) {
+                Some(ChangeOp::CreateNode {
+                    title,
+                    description,
+                    properties,
+                    ..
+                }) => {
+                    if let Some(new) = set.title {
+                        *title = new;
+                    }
+                    if let Some(new) = set.description {
+                        *description = new;
+                    }
+                    properties.extend(set_properties);
+                    for key in &remove_properties {
+                        properties.remove(key);
+                    }
+                }
+                Some(ChangeOp::UpdateNode {
+                    set: was,
+                    set_properties: setting,
+                    remove_properties: removing,
+                    ..
+                }) => {
+                    was.title = set.title.or(was.title.take());
+                    if set.description.is_some() {
+                        was.description = set.description;
+                        was.description_source = set.description_source;
+                    }
+                    for (key, value) in set_properties {
+                        removing.retain(|k| *k != key);
+                        setting.insert(key, value);
+                    }
+                    for key in remove_properties {
+                        setting.remove(&key);
+                        if !removing.contains(&key) {
+                            removing.push(key);
+                        }
+                    }
+                }
+                Some(_) => return Err(NOT_JOINED.to_owned()),
+                None => ops.push(ChangeOp::UpdateNode {
+                    expected_revision: named(&ops, &id).unwrap_or(expected_revision),
+                    id,
+                    set,
+                    set_properties,
+                    remove_properties,
+                }),
+            },
+            ChangeOp::ArchiveNode {
+                id,
+                expected_revision,
+            }
+            | ChangeOp::UnarchiveNode {
+                id,
+                expected_revision,
+            } => {
+                let archive = archive_node;
+                match explicit(&ops, &id) {
+                    Some(at) => match &ops[at] {
+                        ChangeOp::ArchiveNode { .. } if !archive => {
+                            ops.remove(at);
+                        }
+                        ChangeOp::UnarchiveNode { .. } if archive => {
+                            ops.remove(at);
+                        }
+                        _ => return Err(NOT_JOINED.to_owned()),
+                    },
+                    None => {
+                        let expected_revision = named(&ops, &id).unwrap_or(expected_revision);
+                        ops.push(if archive {
+                            ChangeOp::ArchiveNode {
+                                id,
+                                expected_revision,
+                            }
+                        } else {
+                            ChangeOp::UnarchiveNode {
+                                id,
+                                expected_revision,
+                            }
+                        });
+                    }
+                }
+            }
+            ChangeOp::AddTag {
+                ref node_id,
+                ref tag,
+                ..
+            }
+            | ChangeOp::RemoveTag {
+                ref node_id,
+                ref tag,
+                ..
+            } => {
+                let add = matches!(op, ChangeOp::AddTag { .. });
+                let canonical = normalise(tag);
+                let same = ops.iter().position(|o| match o {
+                    ChangeOp::AddTag {
+                        node_id: n, tag: t, ..
+                    }
+                    | ChangeOp::RemoveTag {
+                        node_id: n, tag: t, ..
+                    } => n == node_id && normalise(t) == canonical,
+                    _ => false,
+                });
+                if let Some(at) = same {
+                    if matches!(ops[at], ChangeOp::AddTag { .. }) == add {
+                        return Err("That is already waiting to sync.".to_owned());
+                    }
+                    ops.remove(at);
+                    continue;
+                }
+                let expected = if created(&ops, node_id) {
+                    None
+                } else {
+                    named(&ops, node_id).or_else(|| match &op {
+                        ChangeOp::AddTag {
+                            expected_revision, ..
+                        }
+                        | ChangeOp::RemoveTag {
+                            expected_revision, ..
+                        } => expected_revision.clone(),
+                        _ => None,
+                    })
+                };
+                let (node_id, tag) = (node_id.clone(), tag.clone());
+                ops.push(if add {
+                    ChangeOp::AddTag {
+                        node_id,
+                        tag,
+                        expected_revision: expected,
+                    }
+                } else {
+                    ChangeOp::RemoveTag {
+                        node_id,
+                        tag,
+                        expected_revision: expected,
+                    }
+                });
+            }
+            ChangeOp::CreateEdge {
+                id,
+                from_id,
+                to_id,
+                edge_type,
+                properties,
+                from_lifecycle_revision,
+                to_lifecycle_revision,
+            } => {
+                let end = |node: &str, named: Option<String>| {
+                    if created(&ops, node) {
+                        None
+                    } else {
+                        named
+                    }
+                };
+                let from_lifecycle_revision = end(&from_id, from_lifecycle_revision);
+                let to_lifecycle_revision = end(&to_id, to_lifecycle_revision);
+                ops.push(ChangeOp::CreateEdge {
+                    id,
+                    from_id,
+                    to_id,
+                    edge_type,
+                    properties,
+                    from_lifecycle_revision,
+                    to_lifecycle_revision,
+                });
+            }
+            ChangeOp::ArchiveEdge { ref id, .. } | ChangeOp::UnarchiveEdge { ref id, .. } => {
+                let archive = matches!(op, ChangeOp::ArchiveEdge { .. });
+                let same = ops.iter().position(|o| {
+                    matches!(o, ChangeOp::ArchiveEdge { id: e, .. }
+                        | ChangeOp::UnarchiveEdge { id: e, .. } if e == id)
+                });
+                match same {
+                    Some(at) if matches!(ops[at], ChangeOp::ArchiveEdge { .. }) == archive => {
+                        return Err("That is already waiting to sync.".to_owned());
+                    }
+                    Some(at) => {
+                        ops.remove(at);
+                    }
+                    None => ops.push(op),
+                }
+            }
+            other => ops.push(other),
+        }
+    }
+    Ok(ops)
 }
 
 fn refused(refusal: Refusal) -> String {
@@ -2202,6 +2736,50 @@ pub fn kept(reply: &Reply, planned: &Planned) -> GraphEditResultVm {
             created_node: None,
         },
     }
+}
+
+/// Keep `planned` in the domain's graph queue through the graph module:
+/// `call` dispatches `graph.enqueue`, then `graph.discard` for each waiting
+/// edit the change holds as well (each input names `target`). Refused
+/// before anything is asked while the server refuses this device (`link`):
+/// the module would take that as a credential fence and lock every edit
+/// waiting here. A waiting edit that could not be withdrawn (it left the
+/// queue's never-sent state meanwhile) is left as it is: the change kept
+/// names the same revisions, so it can only conflict after it, never land
+/// on top of it.
+pub async fn keep<F, Fut>(
+    planned: &Planned,
+    link: LinkState,
+    target: &Value,
+    call: F,
+) -> GraphEditResultVm
+where
+    F: Fn(&'static str, Value) -> Fut,
+    Fut: Future<Output = Reply>,
+{
+    if link == LinkState::Refused {
+        return GraphEditResultVm {
+            kept: false,
+            request_id: None,
+            sentence: REFUSED_DEVICE.to_owned(),
+            created_node: None,
+        };
+    }
+    let mut input = planned.change.payload();
+    if let Value::Object(fields) = &mut input {
+        fields.insert("target".to_owned(), target.clone());
+    }
+    let vm = kept(&call("graph.enqueue", input).await, planned);
+    if vm.kept {
+        for request_id in &planned.replaces {
+            let input = json!({"target": target, "request_id": request_id});
+            if let Err(error) = call("graph.discard", input).await {
+                tracing::warn!(%request_id, reason = %error.reason,
+                    "graph: a joined edit was not withdrawn");
+            }
+        }
+    }
+    vm
 }
 
 /// One change's operations, worded (for an edit whose summary this run

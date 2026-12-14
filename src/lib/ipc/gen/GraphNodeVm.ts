@@ -30,7 +30,11 @@ revision: string | null,
 /**
  * Created by an edit of this device that waits to sync.
  */
-pending: boolean, properties: Array<GraphPropertyVm>, tags: Array<GraphTagVm>, connections: Array<GraphConnectionVm>, files: Array<GraphFileVm>, 
+pending: boolean, properties: Array<GraphPropertyVm>, tags: Array<GraphTagVm>, connections: Array<GraphConnectionVm>, 
+/**
+ * When the node has more connections than are listed: how many, worded.
+ */
+connectionsSentence: string | null, files: Array<GraphFileVm>, 
 /**
  * This device's edits of it that wait to sync, or resolved and not
  * yet dismissed.

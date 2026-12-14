@@ -144,6 +144,8 @@ pub struct GraphNodeVm {
     pub properties: Vec<GraphPropertyVm>,
     pub tags: Vec<GraphTagVm>,
     pub connections: Vec<GraphConnectionVm>,
+    /// When the node has more connections than are listed: how many, worded.
+    pub connections_sentence: Option<String>,
     pub files: Vec<GraphFileVm>,
     /// This device's edits of it that wait to sync, or resolved and not
     /// yet dismissed.
@@ -171,6 +173,10 @@ pub struct GraphNodeAnswerVm {
     pub create_title: Option<String>,
     /// For an entry whose node is archived: that node, to restore.
     pub archived_node: Option<GraphNodeRefVm>,
+    /// Why this device's edits of the domain cannot be read now (the
+    /// domain's graph locked, the queue unreadable): none is shown as
+    /// waiting and none can be made until then.
+    pub queue_sentence: Option<String>,
 }
 
 /// One edge of the structure view.
