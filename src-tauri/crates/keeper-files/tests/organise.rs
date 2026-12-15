@@ -501,11 +501,11 @@ fn rename_delete_and_a_new_folder_reach_the_manifest() {
     assert!(!dev.files.in_drive(DRIVE, "Docs").expect("asked"));
     assert!(!dev.files.in_drive(DRIVE, "Docs/other.md").expect("asked"));
 
+    // With `Docs` gone the drive is empty, so its own delete is offered
+    // (refused while it held anything: see the drive-delete test).
     let root = dev.files.delete_plan(OPEN, DRIVE, "").expect("plan");
-    assert!(
-        root.refusal.is_some(),
-        "a drive's top folder is never deleted here"
-    );
+    assert_eq!(root.question, "Delete the drive “notes”?");
+    assert_eq!(root.refusal, None);
 }
 
 #[test]
@@ -525,7 +525,7 @@ fn a_writable_drive_is_editable_in_app_and_opens_here_only_with_a_folder() {
         .read_only_listing(OPEN, DRIVE, "Docs")
         .expect("listing");
     assert_eq!(listing.edit_id, None, "no folder here: a preview only");
-    assert_eq!(listing.label, DRIVE);
+    assert_eq!(listing.label, format!("{DOMAIN} · {DRIVE}"));
     assert_eq!(
         listing.pick_upload,
         cfg!(not(target_os = "android")),
@@ -559,4 +559,85 @@ fn a_writable_drive_is_editable_in_app_and_opens_here_only_with_a_folder() {
         "a read-only copy is never edited in app"
     );
     assert!(!shadow.pick_upload, "a read-only copy offers no upload");
+}
+
+#[test]
+fn an_empty_drive_is_deleted_by_its_top_folder_and_a_drive_with_anything_in_it_is_refused_unsent() {
+    let world = World::new();
+    let maki = world.server.create_drive("owner", "maki");
+    let dev = device(&world);
+    let commands = world.server.commands();
+
+    // `notes` holds `Docs`: no delete is offered, and one asked anyway is
+    // refused here, before any request.
+    let full = dev
+        .files
+        .read_only_listing(OPEN, DRIVE, "")
+        .expect("listing");
+    assert!(!full.delete_drive);
+    assert_eq!(full.empty, None);
+    let plan = dev.files.delete_plan(OPEN, DRIVE, "").expect("plan");
+    assert_eq!(
+        plan.refusal.as_deref(),
+        Some("The drive “notes” is not empty. Only an empty drive is deleted here.")
+    );
+    assert!(matches!(
+        dev.files.delete_entry(OPEN, DRIVE, ""),
+        Err(OrganiseError::Refused(_))
+    ));
+    // A read-only copy's empty drive is refused for what it is.
+    let shadow = dev
+        .files
+        .delete_plan(Some(Writes::Shadow), "maki", "")
+        .expect("plan");
+    assert_eq!(shadow.refusal.as_deref(), Some(SHADOW_REASON));
+    assert!(
+        !dev.files
+            .read_only_listing(Some(Writes::Shadow), "maki", "")
+            .expect("listing")
+            .delete_drive
+    );
+    assert_eq!(world.server.commands(), commands, "nothing was sent");
+
+    // `maki` is empty: offered, confirmed in words, and deleted by one
+    // `files.delete` of its top folder at the replica's revision.
+    let empty = dev
+        .files
+        .read_only_listing(OPEN, "maki", "")
+        .expect("listing");
+    assert!(empty.delete_drive);
+    assert!(empty
+        .empty
+        .as_deref()
+        .is_some_and(|said| said.starts_with("This drive is empty.")));
+    let plan = dev.files.delete_plan(OPEN, "maki", "").expect("plan");
+    assert_eq!(plan.question, "Delete the drive “maki”?");
+    assert_eq!(
+        plan.detail,
+        "The drive “maki” is empty. Deleting it removes it from Files on every device; the \
+         domain's history keeps the delete."
+    );
+    assert_eq!(plan.confirm, "Delete this drive");
+    assert_eq!(plan.refusal, None);
+    let revision = world.server.entry(&maki).expect("root").revision;
+    dev.files
+        .delete_entry(OPEN, "maki", "")
+        .expect("an empty drive is deleted");
+    assert_eq!(world.server.commands(), commands + 1, "one request");
+    let (event, ops) = world.server.events().pop().expect("an event");
+    assert_eq!(event.descriptor, "files.delete");
+    assert_eq!(ops.len(), 1);
+    assert_eq!(ops[0].entity_id, maki);
+    assert_eq!(ops[0].operation, keeper_files_api::rows::Operation::Delete);
+    assert_eq!(ops[0].before_revision.as_deref(), Some(revision.as_str()));
+
+    dev.replica.pull();
+    let drives: Vec<String> = dev
+        .files
+        .drives()
+        .expect("drives")
+        .into_iter()
+        .map(|drive| drive.name)
+        .collect();
+    assert_eq!(drives, vec![DRIVE.to_owned()], "the drive left Files");
 }

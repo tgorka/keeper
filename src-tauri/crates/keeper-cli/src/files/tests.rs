@@ -820,7 +820,7 @@ fn batch_acknowledge_records_three_reviews_in_one_event() {
 /// domain's has none (AC9).
 #[test]
 fn ls_without_a_drive_lists_the_read_only_roots_and_none_outside_the_domain() {
-    use keeper_files::readonly::{root_label, FreshnessState, SHADOW_REASON};
+    use keeper_files::readonly::{drive_label, FreshnessState, Writes, SHADOW_REASON};
     let world = World::new();
     world.server.set_freshness(json!({
         "last_commit_time_ms": 1_700_000_000_000_i64,
@@ -832,7 +832,10 @@ fn ls_without_a_drive_lists_the_read_only_roots_and_none_outside_the_domain() {
     let roots = answer["read_only_roots"].as_array().expect("roots");
     assert_eq!(roots.len(), 1);
     assert_eq!(roots[0]["drive"], DRIVE);
-    assert_eq!(roots[0]["label"], root_label(DRIVE));
+    assert_eq!(
+        roots[0]["label"],
+        drive_label(DOMAIN, DRIVE, Some(Writes::Shadow))
+    );
     assert_eq!(roots[0]["write"]["writable"], false);
     assert_eq!(roots[0]["write"]["reason"], SHADOW_REASON);
     assert_eq!(roots[0]["freshness"]["asOfMs"], 1_700_000_000_000_i64);

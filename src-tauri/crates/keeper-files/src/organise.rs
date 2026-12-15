@@ -44,6 +44,11 @@ pub const UPLOAD_MAX_FILES: usize = 10_000;
 /// URIs and a desktop plain paths.
 pub const PICKER_GIVES_PATHS: bool = !cfg!(target_os = "android");
 
+/// Whether files dropped from the system's file manager reach keeper as
+/// paths it can read: a desktop's webview hands them (Tauri's drag-drop
+/// event); a phone has no such drop.
+pub const DROP_GIVES_PATHS: bool = !cfg!(any(target_os = "android", target_os = "ios"));
+
 /// Names a person's file manager writes beside their files; never uploaded.
 const SYSTEM_NAMES: [&str; 2] = [".DS_Store", "Thumbs.db"];
 
@@ -1143,6 +1148,8 @@ impl Files {
     }
 
     /// What deleting `path` of `drive` would do, in words, before it is done.
+    /// `""` is the drive itself, deleted only while it is empty and its
+    /// domain open.
     ///
     /// # Errors
     ///
@@ -1155,9 +1162,11 @@ impl Files {
     ) -> Result<DeletePlanVm, OrganiseError> {
         self.guard_left()?;
         let entry = self.resolve_path(drive, path)?;
+        if entry.is_root() {
+            return self.drive_delete_plan(writes, entry);
+        }
         let name = entry.name.clone();
         let folder = entry.kind == Kind::Dir;
-        let root = entry.is_root();
         let entries = self.subtree(entry)?;
         let over = entries.len() > CHANGE_LIMIT;
         let inside = entries.len().saturating_sub(1);
@@ -1185,8 +1194,6 @@ impl Files {
         };
         let refusal = if let Err(OrganiseError::Refused(why)) = writable(writes) {
             Some(why)
-        } else if root {
-            Some("A drive's top folder cannot be deleted here.".to_owned())
         } else if over {
             Some(format!(
                 "“{name}” holds more than {} items, and one delete takes at most {CHANGE_LIMIT}. \
@@ -1204,10 +1211,47 @@ impl Files {
         })
     }
 
+    /// What deleting the drive whose top folder is `root` would do: the
+    /// drive leaves Files on every device (`files.delete` of its top folder,
+    /// at the replica's revision). Only an empty drive of an open domain is
+    /// deleted here; a drive that holds anything is refused before any
+    /// request, and whether this person may delete a drive is the server's.
+    fn drive_delete_plan(
+        &self,
+        writes: Option<Writes>,
+        root: Entry,
+    ) -> Result<DeletePlanVm, OrganiseError> {
+        let name = root.name.clone();
+        let empty = self.children(&root.id)?.is_empty();
+        let refusal = if let Err(OrganiseError::Refused(why)) = writable(writes) {
+            Some(why)
+        } else if !empty {
+            Some(format!(
+                "The drive “{name}” is not empty. Only an empty drive is deleted here."
+            ))
+        } else {
+            None
+        };
+        Ok(DeletePlanVm {
+            question: format!("Delete the drive “{name}”?"),
+            detail: if empty {
+                format!(
+                    "The drive “{name}” is empty. Deleting it removes it from Files on every \
+                     device; the domain's history keeps the delete."
+                )
+            } else {
+                format!("The drive “{name}” holds files or folders.")
+            },
+            confirm: "Delete this drive".to_owned(),
+            refusal,
+        })
+    }
+
     /// Delete `path` of `drive`, and everything in it when it is a folder,
     /// in one change (`files.delete` for one entry, `files.change` for a
-    /// folder with its contents). Planned again here, so what
-    /// [`Files::delete_plan`] refuses is refused.
+    /// folder with its contents); `""`, an empty drive, by `files.delete` of
+    /// its top folder. Planned again here, so what [`Files::delete_plan`]
+    /// refuses is refused.
     ///
     /// # Errors
     ///

@@ -62,4 +62,22 @@ queued: string | null,
  * drive is writable and the chooser here answers paths keeper can read
  * ([`crate::organise::PICKER_GIVES_PATHS`]; not on Android).
  */
-pickUpload: boolean, };
+pickUpload: boolean, 
+/**
+ * Whether files dropped from the system's file manager upload into this
+ * folder, or into a folder row they are dropped on: the drive is
+ * writable and this device's webview hands dropped paths
+ * ([`crate::organise::DROP_GIVES_PATHS`]; a desktop).
+ */
+dropUpload: boolean, 
+/**
+ * What the folder says when it holds nothing, `None` while it holds
+ * something ([`empty_sentence`]).
+ */
+empty: string | null, 
+/**
+ * Whether the drive itself may be deleted from here: it is writable and
+ * its top folder holds no live entry (the listed folder is that top
+ * folder, empty). Its confirmation is [`Files::delete_plan`] of `""`.
+ */
+deleteDrive: boolean, };
