@@ -44,6 +44,11 @@ pub const UPLOAD_MAX_FILES: usize = 10_000;
 /// URIs and a desktop plain paths.
 pub const PICKER_GIVES_PATHS: bool = !cfg!(target_os = "android");
 
+/// Whether files dropped from the system's file manager reach keeper as
+/// paths it can read: a desktop's webview hands them (Tauri's drag-drop
+/// event); a phone has no such drop.
+pub const DROP_GIVES_PATHS: bool = !cfg!(any(target_os = "android", target_os = "ios"));
+
 /// Names a person's file manager writes beside their files; never uploaded.
 const SYSTEM_NAMES: [&str; 2] = [".DS_Store", "Thumbs.db"];
 
@@ -122,6 +127,30 @@ fn join(parent: &str, name: &str) -> Result<String, FilesError> {
 /// A drive-relative path's folder and leaf.
 fn split_path(path: &str) -> (&str, &str) {
     path.rsplit_once('/').unwrap_or(("", path))
+}
+
+/// Where a new folder goes ([`Files::folder_place`]).
+enum Place {
+    /// Nothing holds the name: the folder's id, its drive-relative path and
+    /// the `create` that makes it.
+    Free {
+        id: String,
+        path: String,
+        op: WireOp,
+    },
+    /// The live entry already holding the name.
+    Taken(Entry),
+}
+
+/// What [`Files::make_folder_at`] came to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FolderMade {
+    /// The folder's entry id.
+    pub id: String,
+    /// Its drive-relative path.
+    pub path: String,
+    /// `false` when the folder was already there and nothing was sent.
+    pub created: bool,
 }
 
 /// A byte count as the pane shows it (decimal units, as Finder does).
@@ -1143,6 +1172,8 @@ impl Files {
     }
 
     /// What deleting `path` of `drive` would do, in words, before it is done.
+    /// `""` is the drive itself, deleted only while it is empty and its
+    /// domain open.
     ///
     /// # Errors
     ///
@@ -1155,9 +1186,11 @@ impl Files {
     ) -> Result<DeletePlanVm, OrganiseError> {
         self.guard_left()?;
         let entry = self.resolve_path(drive, path)?;
+        if entry.is_root() {
+            return self.drive_delete_plan(writes, drive, entry);
+        }
         let name = entry.name.clone();
         let folder = entry.kind == Kind::Dir;
-        let root = entry.is_root();
         let entries = self.subtree(entry)?;
         let over = entries.len() > CHANGE_LIMIT;
         let inside = entries.len().saturating_sub(1);
@@ -1185,8 +1218,6 @@ impl Files {
         };
         let refusal = if let Err(OrganiseError::Refused(why)) = writable(writes) {
             Some(why)
-        } else if root {
-            Some("A drive's top folder cannot be deleted here.".to_owned())
         } else if over {
             Some(format!(
                 "“{name}” holds more than {} items, and one delete takes at most {CHANGE_LIMIT}. \
@@ -1204,10 +1235,87 @@ impl Files {
         })
     }
 
+    /// What deleting the drive whose top folder is `root` would do: the
+    /// drive leaves Files on every device (`files.delete` of its top folder,
+    /// at the replica's revision). Only an empty drive of an open domain is
+    /// deleted here, and only while no put from this device waits to be sent
+    /// into it; a drive that holds anything is refused before any request,
+    /// and whether this person may delete a drive is the server's. A folder
+    /// this device binds to the drive is said to stay as it is.
+    fn drive_delete_plan(
+        &self,
+        writes: Option<Writes>,
+        drive: &str,
+        root: Entry,
+    ) -> Result<DeletePlanVm, OrganiseError> {
+        let name = root.name.clone();
+        let empty = self.children(&root.id)?.is_empty();
+        let waiting: Vec<String> = self
+            .pending()?
+            .into_iter()
+            .filter(|pending| pending.drive == drive)
+            .map(|pending| pending.place().1.to_owned())
+            .collect();
+        let refusal = if let Err(OrganiseError::Refused(why)) = writable(writes) {
+            Some(why)
+        } else if !empty {
+            Some(format!(
+                "The drive “{name}” is not empty. Only an empty drive is deleted here."
+            ))
+        } else {
+            waiting.first().map(|first| match waiting.len() {
+                1 => format!(
+                    "“{first}” is still waiting to be sent into the drive “{name}” from this \
+                     device. Only an empty drive is deleted here: send or remove it first."
+                ),
+                n => format!(
+                    "“{first}” and {} are still waiting to be sent into the drive “{name}” \
+                     from this device. Only an empty drive is deleted here: send or remove \
+                     them first.",
+                    count_text(n - 1, "more file", "more files")
+                ),
+            })
+        };
+        let detail = if !empty {
+            format!("The drive “{name}” holds files or folders.")
+        } else if !waiting.is_empty() {
+            format!("Files from this device are still waiting to be sent into the drive “{name}”.")
+        } else {
+            let folder = self
+                .local_store()
+                .drive(drive)?
+                .and_then(|row| row.folder)
+                .map(|folder| {
+                    format!(
+                        " Its folder on this device, “{}”, stays on disk untouched with \
+                         everything in it, and stops syncing.",
+                        folder.display()
+                    )
+                })
+                .unwrap_or_default();
+            format!(
+                "The drive “{name}” is empty. Deleting it removes it from Files on every \
+                 device; the domain's history keeps the delete.{folder}"
+            )
+        };
+        Ok(DeletePlanVm {
+            question: format!("Delete the drive “{name}”?"),
+            detail,
+            confirm: "Delete this drive".to_owned(),
+            refusal,
+        })
+    }
+
     /// Delete `path` of `drive`, and everything in it when it is a folder,
     /// in one change (`files.delete` for one entry, `files.change` for a
     /// folder with its contents). Planned again here, so what
     /// [`Files::delete_plan`] refuses is refused.
+    ///
+    /// `""`, an empty drive, is always exactly one `files.delete` of its top
+    /// folder and never its subtree: should the replica learn of a child
+    /// after the plan, the server's `not_empty` refuses the delete rather
+    /// than a change take the child with it. Once the server accepts it, a
+    /// folder this device bound to the drive is unbound; its files stay.
     ///
     /// # Errors
     ///
@@ -1222,7 +1330,12 @@ impl Files {
             return Err(OrganiseError::Refused(why));
         }
         let entry = self.resolve_path(drive, path)?;
-        let entries = self.subtree(entry.clone())?;
+        let root = entry.is_root();
+        let entries = if root {
+            vec![entry.clone()]
+        } else {
+            self.subtree(entry.clone())?
+        };
         if entries.len() == 1 {
             self.change_now(
                 &Change::Delete {
@@ -1230,6 +1343,13 @@ impl Files {
                 },
                 None,
             )?;
+            // The drive is gone either way: a binding left behind binds a
+            // folder to no drive, which write-back skips (`tree` not found).
+            if root {
+                if let Err(error) = self.local_store().unbind_folder(drive) {
+                    tracing::warn!(%error, "files: a deleted drive's folder was not unbound");
+                }
+            }
             return Ok(());
         }
         let operations: Vec<WireOp> = entries
@@ -1246,6 +1366,31 @@ impl Files {
             json!({ "operations": operations }),
         )?;
         Ok(())
+    }
+
+    /// Where the folder `name` of `parent` in `drive` goes: the name
+    /// admitted by the contract, `parent` a live folder, and whatever
+    /// already holds the name there (under the fold). The step the pane's
+    /// New folder and `keeper-cli files mkdir` both take.
+    fn folder_place(&self, drive: &str, parent: &str, name: &str) -> Result<Place, FilesError> {
+        if keeper_files_api::names::admit_name(name).is_err() {
+            return Err(FilesError::NameRefused(name.to_owned()));
+        }
+        let folder = self.resolve_path(drive, parent)?;
+        if folder.kind != Kind::Dir {
+            return Err(FilesError::NotAFolder(folder.id));
+        }
+        let fold = keeper_files_api::names::fold(name);
+        if let Some(taken) = self.child_by_fold(&folder.id, &fold)? {
+            return Ok(Place::Taken(taken));
+        }
+        let (_, at) = self.path_of(&folder)?;
+        let id = ulid::Ulid::new().to_string();
+        Ok(Place::Free {
+            path: join(&at, name)?,
+            op: dir_create(&id, &folder.id, name),
+            id,
+        })
     }
 
     /// Make an empty folder `name` in `parent` of `drive` (`files.change`
@@ -1265,25 +1410,21 @@ impl Files {
     ) -> Result<String, OrganiseError> {
         self.guard_left()?;
         writable(writes)?;
-        if keeper_files_api::names::admit_name(name).is_err() {
-            return Err(OrganiseError::Refused(format!(
-                "“{name}” is not a name a drive allows."
-            )));
-        }
-        let folder = self.resolve_path(drive, parent)?;
-        if folder.kind != Kind::Dir {
-            return Err(FilesError::NotAFolder(folder.id).into());
-        }
-        let fold = keeper_files_api::names::fold(name);
-        if self.child_by_fold(&folder.id, &fold)?.is_some() {
-            return Err(OrganiseError::Refused(format!(
-                "“{name}” is already in this folder."
-            )));
-        }
-        let (_, at) = self.path_of(&folder)?;
-        let path = join(&at, name)?;
-        let id = ulid::Ulid::new().to_string();
-        match self.send_change(vec![dir_create(&id, &folder.id, name)])? {
+        let (path, op) = match self.folder_place(drive, parent, name) {
+            Ok(Place::Free { path, op, .. }) => (path, op),
+            Ok(Place::Taken(_)) => {
+                return Err(OrganiseError::Refused(format!(
+                    "“{name}” is already in this folder."
+                )))
+            }
+            Err(FilesError::NameRefused(_)) => {
+                return Err(OrganiseError::Refused(format!(
+                    "“{name}” is not a name a drive allows."
+                )))
+            }
+            Err(error) => return Err(error.into()),
+        };
+        match self.send_change(vec![op])? {
             ChangeSent::Accepted => Ok(path),
             ChangeSent::Waiting => Err(OrganiseError::Refused(
                 "The server was not reached, so the folder was not made.".to_owned(),
@@ -1291,6 +1432,51 @@ impl Files {
             ChangeSent::Failed(reason) => Err(OrganiseError::Refused(format!(
                 "The server did not make the folder ({reason})."
             ))),
+        }
+    }
+
+    /// Make one empty folder at the drive-relative `path` of `drive`, as
+    /// [`Files::make_folder`] does (`keeper-cli files mkdir`): its parent
+    /// must already be a folder. A folder already there of that name (under
+    /// the fold) is the answer, made by no request; a file there is
+    /// refused. Whether this person may write the drive is the server's, as
+    /// for the module's other writes.
+    ///
+    /// # Errors
+    ///
+    /// `path` refused by `keeper-paths` or naming the drive itself; a name
+    /// the contract refuses; the parent missing or a file; a file holding
+    /// the name ([`FilesError::NotAFolder`]); the server not reached or its
+    /// refusal.
+    pub fn make_folder_at(&self, drive: &str, path: &str) -> Result<FolderMade, FilesError> {
+        self.guard_left()?;
+        let segments = keeper_paths::plain_segments(path)
+            .map_err(|refusal| FilesError::PathRefused(format!("{refusal:?}")))?;
+        if segments.is_empty() {
+            return Err(FilesError::PathRefused(
+                "the drive itself is no folder to make".to_owned(),
+            ));
+        }
+        let (parent, name) = split_path(path);
+        match self.folder_place(drive, parent, name)? {
+            Place::Taken(entry) if entry.kind == Kind::Dir => Ok(FolderMade {
+                path: self.path_of(&entry)?.1,
+                id: entry.id,
+                created: false,
+            }),
+            Place::Taken(entry) => Err(FilesError::NotAFolder(entry.id)),
+            Place::Free { id, path, op } => {
+                self.expect_committed(
+                    "files.change",
+                    ulid::Ulid::new().to_string(),
+                    json!({ "operations": [op] }),
+                )?;
+                Ok(FolderMade {
+                    id,
+                    path,
+                    created: true,
+                })
+            }
         }
     }
 

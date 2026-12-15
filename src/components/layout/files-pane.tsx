@@ -1159,7 +1159,8 @@ function rowTarget(node: TreeNodeRow): Extract<PanelTargetVm, { kind: "file" }> 
 export function FilesPane() {
   // The read-only roots of fenced drives (story 118.4): beside the folders
   // keeper syncs, never inside their tree, and with no write control.
-  const readOnlyRoots = useReadOnlyRoots();
+  const [rootsReload, setRootsReload] = useState(0);
+  const readOnlyRoots = useReadOnlyRoots(rootsReload);
   // A platform with no user-visible file manager gets no Reveal affordance —
   // the row shows its path as inert text instead, the idiom `SyncFolderPath` and
   // the recordings row already use. A control that fails on activation is worse
@@ -3410,7 +3411,10 @@ export function FilesPane() {
           </div>
           {readOnlyRoots !== null && readOnlyRoots.length > 0 && (
             <div className="px-4 pb-3">
-              <ReadOnlyRootsSection roots={readOnlyRoots} />
+              <ReadOnlyRootsSection
+                roots={readOnlyRoots}
+                onDriveDeleted={() => setRootsReload((n) => n + 1)}
+              />
             </div>
           )}
         </div>

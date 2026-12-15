@@ -781,6 +781,40 @@ impl LocalStore {
         tx.commit().map_err(db_err)
     }
 
+    /// In one transaction, `drive` has no folder on this device any more:
+    /// its recorded folder, the generation and marker it was bound at, its
+    /// volume, its `seen` baseline and its `materialized` rows go. Nothing on
+    /// disk is touched; the folder keeps every file in it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilesError::Storage`] if the transaction fails.
+    pub fn unbind_folder(&self, drive: &str) -> Result<(), FilesError> {
+        let mut conn = self.conn();
+        let tx = conn.transaction().map_err(db_err)?;
+        for table in ["seen", "materialized"] {
+            tx.execute(
+                &format!("DELETE FROM {table} WHERE server = ?1 AND domain = ?2 AND drive = ?3"),
+                params![&self.server, &self.domain, drive],
+            )
+            .map_err(db_err)?;
+        }
+        for key in [
+            self.volume_key(drive),
+            self.generation_key(drive),
+            self.marker_key(drive),
+        ] {
+            tx.execute("DELETE FROM meta WHERE key = ?1", params![key])
+                .map_err(db_err)?;
+        }
+        tx.execute(
+            "UPDATE drives SET folder = NULL WHERE server = ?1 AND domain = ?2 AND drive = ?3",
+            params![&self.server, &self.domain, drive],
+        )
+        .map_err(db_err)?;
+        tx.commit().map_err(db_err)
+    }
+
     /// Move `drive`'s recorded folder from `from` to `to` and nothing else,
     /// only while its binding is still `from` at `generation` carried by the
     /// marker file `marker` names: its baseline, its materialized rows and

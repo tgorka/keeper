@@ -366,6 +366,7 @@ mod tests {
                 ("files.get", Effect::Read, ProposalForm::None, &["/out"][..]),
                 ("files.history", Effect::Read, ProposalForm::None, none),
                 ("files.ls", Effect::Read, ProposalForm::None, none),
+                ("files.mkdir", Effect::Write, ProposalForm::None, none),
                 (
                     "files.move",
                     Effect::Write,
@@ -407,7 +408,7 @@ mod tests {
                 ("/expires_at_ms", Fixed::ExpiresIn(604_800_000)),
             ]
         );
-        assert_eq!(ids.len(), 46);
+        assert_eq!(ids.len(), 47);
         for spec in &catalogue {
             assert!(!spec.summary.is_empty(), "{}: summary", spec.id);
             assert!(

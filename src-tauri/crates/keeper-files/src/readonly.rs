@@ -323,10 +323,34 @@ pub fn parse_file_url(raw: &str) -> Option<(String, String)> {
     Some((domain, entry_id))
 }
 
-/// Formats the sidebar display label for a read-only drive root.
+/// The label a drive root shows: its domain and its name, so two domains'
+/// drives of one name (`main`) are told apart, and a read-only copy says so
+/// (`tgdrive · main · read-only copy`; an open drive `makidrive · maki`).
 #[must_use]
-pub fn root_label(drive: &str) -> String {
-    format!("{drive} · read-only copy")
+pub fn drive_label(domain: &str, drive: &str, writes: Option<Writes>) -> String {
+    if writes == Some(Writes::Open) {
+        format!("{domain} · {drive}")
+    } else {
+        format!("{domain} · {drive} · read-only copy")
+    }
+}
+
+/// What an empty folder of a drive says: a writable one also says how files
+/// get in, as far as this device offers it (the chooser, and a drop on a
+/// desktop); a read-only one only that it is empty.
+#[must_use]
+pub fn empty_sentence(root: bool, writes: Option<Writes>) -> String {
+    let what = if root { "drive" } else { "folder" };
+    let invite = match (
+        writes == Some(Writes::Open),
+        crate::organise::PICKER_GIVES_PATHS,
+        crate::organise::DROP_GIVES_PATHS,
+    ) {
+        (true, true, true) => " Upload files or drop them here.",
+        (true, true, false) => " Upload files here.",
+        _ => "",
+    };
+    format!("This {what} is empty.{invite}")
 }
 
 /// High-level entry kind shown in the read-only file browser.
@@ -453,6 +477,19 @@ pub struct ReadOnlyListingVm {
     /// drive is writable and the chooser here answers paths keeper can read
     /// ([`crate::organise::PICKER_GIVES_PATHS`]; not on Android).
     pub pick_upload: bool,
+    /// Whether files dropped from the system's file manager upload into this
+    /// folder, or into a folder row they are dropped on: the drive is
+    /// writable and this device's webview hands dropped paths
+    /// ([`crate::organise::DROP_GIVES_PATHS`]; a desktop).
+    pub drop_upload: bool,
+    /// What the folder says when it holds nothing, `None` while it holds
+    /// something ([`empty_sentence`]).
+    pub empty: Option<String>,
+    /// Whether the drive itself may be deleted from here: it is writable,
+    /// its top folder holds no live entry (the listed folder is that top
+    /// folder, empty) and no put from this device waits to be sent into it.
+    /// Its confirmation is [`Files::delete_plan`] of `""`.
+    pub delete_drive: bool,
 }
 
 impl Files {
@@ -482,7 +519,7 @@ impl Files {
         Ok(drives
             .into_iter()
             .map(|drive| {
-                let label = root_label(&drive.name);
+                let label = drive_label(domain, &drive.name, writes);
                 ReadOnlyRootVm {
                     domain: domain.clone(),
                     drive: drive.name,
@@ -531,11 +568,7 @@ impl Files {
         Ok(drives
             .into_iter()
             .map(|drive| {
-                let label = if writes == Some(Writes::Open) {
-                    drive.name.clone()
-                } else {
-                    root_label(&drive.name)
-                };
+                let label = drive_label(domain, &drive.name, writes);
                 ReadOnlyRootVm {
                     domain: domain.clone(),
                     drive: drive.name,
@@ -564,7 +597,7 @@ impl Files {
             path: path.to_owned(),
         };
         let listing = self.list(&target)?;
-        let entries = listing
+        let entries: Vec<ReadOnlyEntryVm> = listing
             .entries
             .into_iter()
             .map(|listed| {
@@ -585,12 +618,15 @@ impl Files {
             })
             .collect();
         let folder_id = listing.folder.entry.id.clone();
-        let waiting: Vec<String> = self
+        let into_drive: Vec<crate::queue::Pending> = self
             .pending()?
             .into_iter()
             .filter(|pending| pending.drive == drive)
+            .collect();
+        let waiting: Vec<String> = into_drive
+            .iter()
             .filter_map(|pending| {
-                let (parent, name) = crate::put::place(&pending.op);
+                let (parent, name) = pending.place();
                 (parent == folder_id).then(|| name.to_owned())
             })
             .collect();
@@ -599,14 +635,12 @@ impl Files {
             .local_store()
             .drive(drive)?
             .is_some_and(|row| row.folder.is_some());
+        let empty = entries.is_empty();
+        let root = listing.folder.path.is_empty();
         Ok(ReadOnlyListingVm {
             domain: self.at().domain.clone(),
             drive: drive.to_owned(),
-            label: if open {
-                drive.to_owned()
-            } else {
-                root_label(drive)
-            },
+            label: drive_label(&self.at().domain, drive, writes),
             path: listing.folder.path,
             entries,
             write: write_verdict(writes),
@@ -616,6 +650,9 @@ impl Files {
             edit_id: (open && folder_bound).then(|| self.reference(drive).drive_id()),
             queued: queued_sentence(&waiting),
             pick_upload: open && crate::organise::PICKER_GIVES_PATHS,
+            drop_upload: open && crate::organise::DROP_GIVES_PATHS,
+            empty: empty.then(|| empty_sentence(root, writes)),
+            delete_drive: open && root && empty && into_drive.is_empty(),
         })
     }
 }
@@ -957,7 +994,7 @@ mod tests {
         assert_eq!(open_roots.len(), 1);
         assert_eq!(open_roots[0].domain, domain);
         assert_eq!(open_roots[0].drive, "notes");
-        assert_eq!(open_roots[0].label, "notes");
+        assert_eq!(open_roots[0].label, "alpha · notes");
         assert_eq!(open_roots[0].root_id, root_id);
         assert!(open_roots[0].write.writable);
         assert_eq!(open_roots[0].write.reason, None);
@@ -967,7 +1004,7 @@ mod tests {
             .drive_root_vms(Some(Writes::Shadow), NOW_MS)
             .expect("offline shadow domain lists drives");
         assert_eq!(shadow_roots.len(), 1);
-        assert_eq!(shadow_roots[0].label, super::root_label("notes"));
+        assert_eq!(shadow_roots[0].label, "alpha · notes · read-only copy");
         assert!(!shadow_roots[0].write.writable);
         assert_eq!(shadow_roots[0].write.reason, Some(SHADOW_REASON.to_owned()));
 
@@ -1091,7 +1128,47 @@ mod url_tests {
     }
 
     #[test]
-    fn formats_root_label() {
-        assert_eq!(root_label("tgdrive"), "tgdrive · read-only copy");
+    fn a_drive_label_names_its_domain_so_two_mains_are_told_apart() {
+        assert_eq!(
+            drive_label("makidrive", "maki", Some(Writes::Open)),
+            "makidrive · maki"
+        );
+        assert_eq!(
+            drive_label("tgdrive", "main", Some(Writes::Shadow)),
+            "tgdrive · main · read-only copy"
+        );
+        assert_eq!(
+            drive_label("tgdrive", "main", None),
+            "tgdrive · main · read-only copy",
+            "an unknown writes value is closed, and says so"
+        );
+        assert_ne!(
+            drive_label("tgdrive", "main", Some(Writes::Open)),
+            drive_label("neuradrive", "main", Some(Writes::Open))
+        );
+    }
+
+    #[test]
+    fn an_empty_folder_invites_files_only_where_the_drive_takes_them() {
+        let invite = if cfg!(target_os = "ios") {
+            " Upload files here."
+        } else if cfg!(target_os = "android") {
+            ""
+        } else {
+            " Upload files or drop them here."
+        };
+        assert_eq!(
+            empty_sentence(false, Some(Writes::Open)),
+            format!("This folder is empty.{invite}")
+        );
+        assert_eq!(
+            empty_sentence(true, Some(Writes::Open)),
+            format!("This drive is empty.{invite}")
+        );
+        assert_eq!(
+            empty_sentence(false, Some(Writes::Shadow)),
+            "This folder is empty."
+        );
+        assert_eq!(empty_sentence(true, None), "This drive is empty.");
     }
 }

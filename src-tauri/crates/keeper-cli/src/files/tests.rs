@@ -407,6 +407,60 @@ fn move_and_delete_verbs_propose_with_propose_and_apply_without() {
     assert!(live(&world, "m2.txt").is_none() && live(&world, "d2.txt").is_none());
 }
 
+#[test]
+fn mkdir_makes_one_empty_folder_and_answers_the_same_folder_when_it_is_there() {
+    let world = World::new();
+    let ed = person(&world, "ed", "ed.1", Role::Editor);
+
+    let made = run_ok(&ed.files, &["mkdir", "--drive", DRIVE, "A/Reports"]);
+    assert_eq!(made["outcome"], "created", "{made}");
+    assert_eq!(made["path"], "A/Reports");
+    let id = made["id"].as_str().expect("the new entry's id").to_owned();
+    let folder = live(&world, "Reports").expect("made on the server");
+    assert_eq!(folder.id, id);
+    assert_eq!(folder.kind, keeper_files_api::rows::Kind::Dir);
+    assert_eq!(folder.parent_id, world.folder_a);
+
+    // Again, under another case and through `--input`: the same folder,
+    // exit 0, and nothing sent.
+    ed.replica.pull();
+    let commands = world.server.commands();
+    let again = run_ok(
+        &ed.files,
+        &[
+            "mkdir",
+            "--input",
+            r#"{"drive":"notes","path":"A/reports"}"#,
+        ],
+    );
+    assert_eq!(again["outcome"], "already_exists", "{again}");
+    assert_eq!(again["id"], id.as_str());
+    assert_eq!(again["path"], "A/Reports");
+    assert_eq!(world.server.commands(), commands, "nothing was sent");
+
+    // A file holding the name is refused, as is a parent that is not there.
+    let f = write_local(ed.dir.path(), "m.txt", b"m");
+    let put = run_ok(
+        &ed.files,
+        &[
+            "put",
+            "--file",
+            f.to_str().expect("utf8"),
+            "--drive",
+            DRIVE,
+            "A/m.txt",
+        ],
+    );
+    assert_eq!(put["outcome"], "accepted", "{put}");
+    ed.replica.pull();
+    let file = run_err(&ed.files, &["mkdir", "--drive", DRIVE, "A/m.txt"]);
+    assert_eq!(file["code"], "not_a_folder", "{file}");
+    let orphan = run_err(&ed.files, &["mkdir", "--drive", DRIVE, "Nope/X"]);
+    assert_eq!(orphan["code"], "not_found", "{orphan}");
+    let named = run_err(&ed.files, &["mkdir", "--drive", DRIVE, "A/../X"]);
+    assert_eq!(named["code"], "path_refused", "{named}");
+}
+
 /// Sends revision 2 of `proposal_id` on `base` (revision 1) from `device`,
 /// the way a proposer revises a proposal the reviewer already opened.
 fn revise(device: &Device, base: &Value) {
@@ -820,7 +874,7 @@ fn batch_acknowledge_records_three_reviews_in_one_event() {
 /// domain's has none (AC9).
 #[test]
 fn ls_without_a_drive_lists_the_read_only_roots_and_none_outside_the_domain() {
-    use keeper_files::readonly::{root_label, FreshnessState, SHADOW_REASON};
+    use keeper_files::readonly::{drive_label, FreshnessState, Writes, SHADOW_REASON};
     let world = World::new();
     world.server.set_freshness(json!({
         "last_commit_time_ms": 1_700_000_000_000_i64,
@@ -832,7 +886,10 @@ fn ls_without_a_drive_lists_the_read_only_roots_and_none_outside_the_domain() {
     let roots = answer["read_only_roots"].as_array().expect("roots");
     assert_eq!(roots.len(), 1);
     assert_eq!(roots[0]["drive"], DRIVE);
-    assert_eq!(roots[0]["label"], root_label(DRIVE));
+    assert_eq!(
+        roots[0]["label"],
+        drive_label(DOMAIN, DRIVE, Some(Writes::Shadow))
+    );
     assert_eq!(roots[0]["write"]["writable"], false);
     assert_eq!(roots[0]["write"]["reason"], SHADOW_REASON);
     assert_eq!(roots[0]["freshness"]["asOfMs"], 1_700_000_000_000_i64);
@@ -1300,7 +1357,7 @@ fn mirrors<T: serde::de::DeserializeOwned + serde::Serialize>(value: &Value) {
 #[test]
 fn the_answer_schemas_are_the_module_s_answers() {
     use keeper_files_api::catalogue::{
-        DecideAnswer, DrivesAnswer, EventsAnswer, GetAnswer, LsAnswer, ProposalAnswer,
+        DecideAnswer, DrivesAnswer, EventsAnswer, GetAnswer, LsAnswer, MkdirAnswer, ProposalAnswer,
         ProposalsAnswer, ProposedAnswer, PutOrProposedAnswer,
     };
 
@@ -1326,6 +1383,9 @@ fn the_answer_schemas_are_the_module_s_answers() {
     let folder = called(&ed.files, &["ls", "--drive", DRIVE, "A"]);
     assert!(folder["entries"].is_array(), "{folder}");
     mirrors::<LsAnswer>(&folder);
+    let made = called(&ed.files, &["mkdir", "--drive", DRIVE, "A/Made"]);
+    assert_eq!(made["outcome"], "created", "{made}");
+    mirrors::<MkdirAnswer>(&made);
     let roots = called(&ed.files, &["ls"]);
     assert!(roots["read_only_roots"].is_array(), "{roots}");
     mirrors::<LsAnswer>(&roots);

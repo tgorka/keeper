@@ -18,8 +18,8 @@ use std::sync::Arc;
 use keeper_app_api::{ATTACH_TO_NOTE_FILL, FILES_SELECTION_ACTIONS_SLOT};
 use keeper_files_api::catalogue::{
     drive_root_refused, AcknowledgeInput, DecideInput, DeleteInput, DomainTarget, DrivesInput,
-    EventInput, FilesWritesInput, GetInput, HistoryInput, LsInput, MoveInput, ProposalInput,
-    ProposalsInput, ProposeInput, PutInput, UnreviewedInput, MODULE, OPERATIONS,
+    EventInput, FilesWritesInput, GetInput, HistoryInput, LsInput, MkdirInput, MoveInput,
+    ProposalInput, ProposalsInput, ProposeInput, PutInput, UnreviewedInput, MODULE, OPERATIONS,
     PUT_INLINE_MAX_BYTES, WIRE_PROPOSAL_INLINE_MAX_BYTES,
 };
 use keeper_files_api::wire::{ReviewerRole, Reviewers, RoleReviewers};
@@ -488,6 +488,24 @@ pub fn put(files: &Files, input: &PutInput) -> Result<Value, OpError> {
     Ok(put_answer(&report))
 }
 
+/// `files.mkdir`: one empty folder at a drive-relative path
+/// ([`Files::make_folder_at`], the pane's New folder's own step); a folder
+/// already there is the answer, `already_exists`.
+///
+/// # Errors
+/// The path or name refused, the parent missing or a file, a file holding
+/// the name, the server not reached or its refusal.
+pub fn mkdir(files: &Files, input: &MkdirInput) -> Result<Value, OpError> {
+    let made = files
+        .make_folder_at(&input.drive, &input.path)
+        .map_err(|e| op_error(&e))?;
+    Ok(json!({
+        "outcome": if made.created { "created" } else { "already_exists" },
+        "id": made.id,
+        "path": made.path,
+    }))
+}
+
 /// One operation's own answer, by id, over an opened [`Files`].
 ///
 /// # Errors
@@ -505,6 +523,7 @@ pub fn answer(files: &Files, id: &str, input: Value) -> Result<Value, OpError> {
         "files.propose" => review::propose(files, &read(input)?),
         "files.move" => review::move_entry(files, &read(input)?),
         "files.delete" => review::delete_entry(files, &read(input)?),
+        "files.mkdir" => mkdir(files, &read(input)?),
         "files.history" => review::history(files, &read(input)?),
         "files.proposals" => review::proposals(files, &read(input)?),
         "files.proposal" => review::proposal(files, &read(input)?),
@@ -647,6 +666,7 @@ impl Module for FilesModule {
             review::preview_reversal
         );
         bind!(write, Write, "files.put", PutInput, put);
+        bind!(write, Write, "files.mkdir", MkdirInput, mkdir);
         // A wire caller never moves or deletes a drive's root: named by
         // path it is refused before the write mode (`wire_refuse`); named
         // by its entry id, here, where the replica is read.
