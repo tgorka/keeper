@@ -10275,7 +10275,7 @@ function mockSyncNow(domain: string): SyncNowVm {
   };
 }
 const readOnlyParam = new URLSearchParams(window.location.search).get("readonly") ?? "current";
-const MOCK_READ_ONLY_LABEL = "tgdrive · read-only copy";
+const MOCK_READ_ONLY_LABEL = "tgdrive · tgdrive · read-only copy";
 // `?readonly=writable`: a drive this device writes back (119.2), whose
 // roles can be set (119.4).
 const MOCK_READ_ONLY_WRITE =
@@ -10519,7 +10519,7 @@ function mockOpenRoot(): ReadOnlyRootVm {
   return {
     domain: MOCK_OPEN.domain,
     drive: MOCK_OPEN.drive,
-    label: MOCK_OPEN.drive,
+    label: `${MOCK_OPEN.domain} · ${MOCK_OPEN.drive}`,
     rootId: "op-root",
     write: { writable: true, reason: null },
     freshness: { asOfMs: null, state: "current", sentence: null },
@@ -10541,12 +10541,19 @@ function mockKind(name: string): MockReadOnlyEntry["kind"] {
   return "file";
 }
 
+/** `keeper_files::readonly::empty_sentence` on a desktop, for viewing. */
+function mockEmptySentence(path: string, writable: boolean): string {
+  const what = path === "" ? "drive" : "folder";
+  return `This ${what} is empty.${writable ? " Upload files or drop them here." : ""}`;
+}
+
 function mockOpenListing(path: string): ReadOnlyListingVm {
   const queued = MOCK_OPEN_QUEUED[path] ?? [];
+  const entries = MOCK_OPEN_TREE[path] ?? [];
   return {
     domain: MOCK_OPEN.domain,
     drive: MOCK_OPEN.drive,
-    label: MOCK_OPEN.drive,
+    label: `${MOCK_OPEN.domain} · ${MOCK_OPEN.drive}`,
     path,
     entries: (MOCK_OPEN_TREE[path] ?? []).map((entry) => ({
       ...entry,
@@ -10586,6 +10593,67 @@ function mockOpenListing(path: string): ReadOnlyListingVm {
           ? `Waiting to be sent: “${queued[0]}”. It goes with the next sync.`
           : `Waiting to be sent: ${queued.map((name) => `“${name}”`).join(", ")}. They go with the next sync.`,
     pickUpload: true,
+    dropUpload: true,
+    empty: entries.length === 0 ? mockEmptySentence(path, true) : null,
+    deleteDrive: false,
+  };
+}
+
+// An empty drive of an open domain (the owner's `maki` in `makidrive`, 2026-12-15): Rust offers
+// "Delete this drive" at its top, and deleting it takes it out of the roots.
+const MOCK_EMPTY = { domain: "makidrive", drive: "maki" } as const;
+const MOCK_EMPTY_HELD = { held: true };
+
+function mockEmptyRoot(): ReadOnlyRootVm {
+  return {
+    domain: MOCK_EMPTY.domain,
+    drive: MOCK_EMPTY.drive,
+    label: `${MOCK_EMPTY.domain} · ${MOCK_EMPTY.drive}`,
+    rootId: "mk-root",
+    write: { writable: true, reason: null },
+    freshness: { asOfMs: null, state: "current", sentence: null },
+  };
+}
+
+function mockEmptyListing(path: string): ReadOnlyListingVm {
+  return {
+    ...mockOpenListing("\u0000none"),
+    domain: MOCK_EMPTY.domain,
+    drive: MOCK_EMPTY.drive,
+    label: `${MOCK_EMPTY.domain} · ${MOCK_EMPTY.drive}`,
+    path,
+    entries: [],
+    card: {
+      domain: MOCK_EMPTY.domain,
+      drive: MOCK_EMPTY.drive,
+      folder: null,
+      mode: null,
+      modeSentence: null,
+      materialized: 0,
+      materializedBytes: 0,
+      pinned: 0,
+      warning: null,
+      error: null,
+      writeBack: null,
+    },
+    editId: null,
+    queued: null,
+    empty: mockEmptySentence(path, true),
+    deleteDrive: path === "",
+  };
+}
+
+/** A drive's own delete (`delete_plan` of `""`), as `keeper_files::organise` words it. */
+function mockDriveDeletePlan(drive: string, empty: boolean): DeletePlanVm {
+  return {
+    question: `Delete the drive “${drive}”?`,
+    detail: empty
+      ? `The drive “${drive}” is empty. Deleting it removes it from Files on every device; the domain's history keeps the delete.`
+      : `The drive “${drive}” holds files or folders.`,
+    confirm: "Delete this drive",
+    refusal: empty
+      ? null
+      : `The drive “${drive}” is not empty. Only an empty drive is deleted here.`,
   };
 }
 
@@ -10857,6 +10925,11 @@ const openDriveHandlers: Record<string, (payload: Record<string, unknown>) => un
     return entry.path;
   },
   files_delete_plan: (payload): DeletePlanVm => {
+    if (payload.path === "") {
+      return payload.domain === MOCK_EMPTY.domain
+        ? mockDriveDeletePlan(MOCK_EMPTY.drive, true)
+        : mockDriveDeletePlan(MOCK_OPEN.drive, (MOCK_OPEN_TREE[""] ?? []).length === 0);
+    }
     const { entry } = mockOpenEntry(String(payload.path ?? ""));
     const inside = MOCK_OPEN_TREE[entry.path]?.length ?? 0;
     const kept =
@@ -10880,6 +10953,15 @@ const openDriveHandlers: Record<string, (payload: Record<string, unknown>) => un
         };
   },
   files_delete: (payload): null => {
+    if (payload.path === "") {
+      if (payload.domain !== MOCK_EMPTY.domain) {
+        filesRefusal(
+          `The drive “${MOCK_OPEN.drive}” is not empty. Only an empty drive is deleted here.`,
+        );
+      }
+      MOCK_EMPTY_HELD.held = false;
+      return null;
+    }
     const { list, entry } = mockOpenEntry(String(payload.path ?? ""));
     list.splice(list.indexOf(entry), 1);
     return null;
@@ -12980,16 +13062,20 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
   // shows Rust's other freshness states. The sentences are copies of
   // `keeper_files::readonly`'s, for viewing only.
   files_readonly_roots: (): ReadOnlyRootVm[] =>
-    domainsParam !== "listed" ? [] : [mockReadOnlyRoot(), mockOpenRoot()],
+    domainsParam !== "listed"
+      ? []
+      : [mockReadOnlyRoot(), mockOpenRoot(), ...(MOCK_EMPTY_HELD.held ? [mockEmptyRoot()] : [])],
   files_readonly_list: (payload): ReadOnlyListingVm => {
     const path = String(payload.path ?? "");
     if (payload.domain === MOCK_OPEN.domain) return mockOpenListing(path);
+    if (payload.domain === MOCK_EMPTY.domain) return mockEmptyListing(path);
+    const entries = mockReadOnlyEntries(path);
     return {
       domain: "tgdrive",
       drive: "tgdrive",
       label: MOCK_READ_ONLY_LABEL,
       path,
-      entries: mockReadOnlyEntries(path),
+      entries,
       write: MOCK_READ_ONLY_WRITE,
       folderLocal: mockLocal({
         id: `ro-folder-${path}`,
@@ -13056,6 +13142,9 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
       editId: null,
       queued: null,
       pickUpload: false,
+      dropUpload: false,
+      empty: entries.length === 0 ? mockEmptySentence(path, MOCK_READ_ONLY_WRITE.writable) : null,
+      deleteDrive: false,
     };
   },
   files_readonly_get: (): null => null,
@@ -13783,5 +13872,18 @@ export function installMockShell(): void {
   (
     window as unknown as { __keeperMockLateApproval: typeof lateApproval }
   ).__keeperMockLateApproval = lateApproval;
+  // A Finder drag over the window (Tauri's webview drag-drop events): `window.__keeperMockDrag(
+  // "over" | "drop" | "leave", x, y, paths?)` takes CSS pixels and sends the PHYSICAL position
+  // the shell sends, so the pane's own division by `devicePixelRatio` is what is exercised.
+  const drag = (kind: "enter" | "over" | "drop" | "leave", x = 0, y = 0, paths?: string[]) => {
+    const scale = window.devicePixelRatio || 1;
+    const position = { x: x * scale, y: y * scale };
+    const dropped = paths ?? ["/Users/tgorka/Desktop/report.pdf"];
+    void emit(
+      `tauri://drag-${kind}`,
+      kind === "leave" ? null : kind === "over" ? { position } : { paths: dropped, position },
+    );
+  };
+  (window as unknown as { __keeperMockDrag: typeof drag }).__keeperMockDrag = drag;
   document.documentElement.dataset.mockShell = "on";
 }
