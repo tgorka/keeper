@@ -15,7 +15,11 @@ use keeper_files::organise::{
 use keeper_files::readonly::{Writes, SHADOW_REASON};
 use keeper_files::{Files, Layout};
 use keeper_ports::transfer::ScopedFileTransfer;
-use keeper_ports::{Replica, StoreSlot};
+use keeper_ports::{
+    BlobBody, CommandResult, Covered, Delivery, Peer, RefusedCommit, Replica, ReplicaError,
+    ReplicaState, RowOp, RowWrites, Source, StoreSlot, Unit, UploadRefusal, WindowBase,
+    WindowState,
+};
 use keeper_replica::transfer::{announced_store, HttpGrants, StoreTransfer, TransferConfig};
 use keeper_testkit::files::{FilesReplica, FilesServer};
 use keeper_testkit::store::StandIn;
@@ -58,6 +62,11 @@ struct Device {
 }
 
 fn device(world: &World) -> Device {
+    device_over(world, |replica| replica.source(DOMAIN))
+}
+
+/// [`device`], its `Files` reading the replica through what `source` builds.
+fn device_over(world: &World, source: impl FnOnce(&Arc<FilesReplica>) -> Source) -> Device {
     let dir = TempDir::new().expect("tempdir");
     let replica = FilesReplica::new(Arc::clone(&world.server), "ana", "ana.1", Role::Editor);
     for unit in keeper_files::units(DOMAIN, "ana", "ana.1") {
@@ -90,7 +99,7 @@ fn device(world: &World) -> Device {
     );
     let files = Files::new(
         SERVER_URL,
-        replica.source(DOMAIN),
+        source(&replica),
         Some(transfer),
         &Layout::under(dir.path()),
     )
@@ -640,4 +649,289 @@ fn an_empty_drive_is_deleted_by_its_top_folder_and_a_drive_with_anything_in_it_i
         .map(|drive| drive.name)
         .collect();
     assert_eq!(drives, vec![DRIVE.to_owned()], "the drive left Files");
+}
+
+#[test]
+fn a_drive_with_a_put_waiting_to_be_sent_into_it_is_not_offered_for_delete_and_nothing_is_sent() {
+    let world = World::new();
+    world.server.create_drive("owner", "maki");
+    let dev = device(&world);
+    write(dev.picks.path(), "a.pdf", b"a");
+    let plan = dev
+        .files
+        .upload_plan(OPEN, "maki", "", &[source(&dev, "a.pdf")])
+        .expect("plan");
+    dev.replica.set_online(false);
+    let run = dev
+        .files
+        .upload_run(plan, Collide::Skip, &mut |_| {}, &|| false)
+        .expect("run");
+    assert_eq!(run.outcomes[0].kind, UploadOutcomeKind::Waiting);
+
+    // The replica still holds no entry in `maki`, but `a.pdf` waits to go
+    // into it: no delete is offered, and one asked anyway is refused here,
+    // offline or back online, before any request.
+    let listing = dev
+        .files
+        .read_only_listing(OPEN, "maki", "")
+        .expect("listing");
+    assert!(listing.entries.is_empty());
+    assert!(
+        !listing.delete_drive,
+        "a drive still being sent into is not empty"
+    );
+    let refused = "“a.pdf” is still waiting to be sent into the drive “maki” from this device. \
+                   Only an empty drive is deleted here: send or remove it first.";
+    let plan = dev.files.delete_plan(OPEN, "maki", "").expect("plan");
+    assert_eq!(plan.refusal.as_deref(), Some(refused));
+    dev.replica.set_online(true);
+    let requests = dev.replica.requests();
+    match dev.files.delete_entry(OPEN, "maki", "") {
+        Err(OrganiseError::Refused(why)) => assert_eq!(why, refused),
+        other => panic!("refused before any request, got {other:?}"),
+    }
+    assert_eq!(dev.replica.requests(), requests, "nothing was sent");
+
+    dev.files.flush().expect("flush");
+    dev.replica.pull();
+    assert!(
+        dev.files.resolve_path("maki", "a.pdf").is_ok(),
+        "the put landed"
+    );
+}
+
+/// A replica that, the first time this device reads the live children of
+/// the folder `watched`, lets `then` run once the read is answered — a pull
+/// landing between two reads — and records each command it is asked to send.
+struct Racing {
+    inner: Arc<FilesReplica>,
+    watched: String,
+    then: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    sent: std::sync::Mutex<Vec<String>>,
+}
+
+impl Replica for Racing {
+    fn mutate(&self, ops: Vec<RowOp>) -> Result<String, ReplicaError> {
+        self.inner.mutate(ops)
+    }
+    fn query(
+        &self,
+        sql: &str,
+        params: &[serde_json::Value],
+    ) -> Result<Vec<serde_json::Map<String, serde_json::Value>>, ReplicaError> {
+        let rows = self.inner.query(sql, params)?;
+        let children = sql.contains("lifecycle = 'live' ORDER BY name_fold, id")
+            && params.first().and_then(serde_json::Value::as_str) == Some(self.watched.as_str());
+        if children {
+            let then = self
+                .then
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            if let Some(then) = then {
+                then();
+            }
+        }
+        Ok(rows)
+    }
+    fn query_covered(
+        &self,
+        sql: &str,
+        params: &[serde_json::Value],
+        base: &WindowBase,
+        units: &[String],
+    ) -> Result<Covered, ReplicaError> {
+        self.inner.query_covered(sql, params, base, units)
+    }
+    fn subscribe(&self, unit: Unit) -> Result<(), ReplicaError> {
+        self.inner.subscribe(unit)
+    }
+    fn set_window(&self, base: &WindowBase, units: &[String]) -> Result<(), ReplicaError> {
+        self.inner.set_window(base, units)
+    }
+    fn window_state(&self, base: &WindowBase) -> Result<WindowState, ReplicaError> {
+        self.inner.window_state(base)
+    }
+    fn set_presence(
+        &self,
+        scope_key: &str,
+        doc: Option<serde_json::Value>,
+    ) -> Result<(), ReplicaError> {
+        self.inner.set_presence(scope_key, doc)
+    }
+    fn presence(&self, scope_key: &str) -> Result<Vec<Peer>, ReplicaError> {
+        self.inner.presence(scope_key)
+    }
+    fn commit_with_blobs(
+        &self,
+        blobs: Vec<BlobBody>,
+        ops: Vec<RowOp>,
+    ) -> Result<String, ReplicaError> {
+        self.inner.commit_with_blobs(blobs, ops)
+    }
+    fn fetch_blob(&self, blob: &str) -> Result<Vec<u8>, ReplicaError> {
+        self.inner.fetch_blob(blob)
+    }
+    fn cached_blob(&self, blob: &str) -> Result<Vec<u8>, ReplicaError> {
+        self.inner.cached_blob(blob)
+    }
+    fn delivery(&self, commit_id: &str) -> Result<Delivery, ReplicaError> {
+        self.inner.delivery(commit_id)
+    }
+    fn row_writes(
+        &self,
+        table: &str,
+        row_id: &str,
+        field: Option<&str>,
+    ) -> Result<RowWrites, ReplicaError> {
+        self.inner.row_writes(table, row_id, field)
+    }
+    fn refused_commits(&self, table: &str) -> Result<Vec<RefusedCommit>, ReplicaError> {
+        self.inner.refused_commits(table)
+    }
+    fn granted(&self, table: &str, variable: &str) -> Result<Vec<String>, ReplicaError> {
+        self.inner.granted(table, variable)
+    }
+    fn revoked_units(&self, base: &WindowBase) -> Result<Vec<String>, ReplicaError> {
+        self.inner.revoked_units(base)
+    }
+    fn upload_refusals(&self) -> Vec<UploadRefusal> {
+        self.inner.upload_refusals()
+    }
+    fn blob_cache_bytes(&self) -> Result<u64, ReplicaError> {
+        self.inner.blob_cache_bytes()
+    }
+    fn mutate_superseding(
+        &self,
+        ops: Vec<RowOp>,
+        earlier: Vec<String>,
+    ) -> Result<String, ReplicaError> {
+        self.inner.mutate_superseding(ops, earlier)
+    }
+    fn remote_query(
+        &self,
+        operation_id: &str,
+        params: serde_json::Value,
+    ) -> Result<Vec<serde_json::Map<String, serde_json::Value>>, ReplicaError> {
+        self.inner.remote_query(operation_id, params)
+    }
+    fn remote_command(
+        &self,
+        operation_id: &str,
+        request_id: &str,
+        params: serde_json::Value,
+    ) -> Result<CommandResult, ReplicaError> {
+        self.sent
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(operation_id.to_owned());
+        self.inner.remote_command(operation_id, request_id, params)
+    }
+    fn sync_now(&self) {
+        self.inner.sync_now();
+    }
+    fn state(&self) -> ReplicaState {
+        self.inner.state()
+    }
+    fn watch(&self) -> tokio::sync::watch::Receiver<ReplicaState> {
+        self.inner.watch()
+    }
+    fn close(&self) {
+        self.inner.close();
+    }
+    fn join(&self) -> bool {
+        self.inner.join()
+    }
+}
+
+#[test]
+fn a_drive_delete_sends_one_delete_of_its_top_folder_so_a_child_arriving_meanwhile_stops_it() {
+    let world = World::new();
+    let maki = world.server.create_drive("owner", "maki");
+    let racing: std::sync::Mutex<Option<Arc<Racing>>> = std::sync::Mutex::new(None);
+    let dev = device_over(&world, |replica| {
+        let server = Arc::clone(&world.server);
+        let pulled = Arc::clone(replica);
+        let root = maki.clone();
+        let then: Box<dyn FnOnce() + Send> = Box::new(move || {
+            // Another device's folder lands in `maki` after the plan read
+            // it empty, before anything is sent.
+            server.mkdir("owner", &root, "Late");
+            pulled.pull();
+        });
+        let wrapped = Arc::new(Racing {
+            inner: Arc::clone(replica),
+            watched: maki.clone(),
+            then: std::sync::Mutex::new(Some(then)),
+            sent: std::sync::Mutex::new(Vec::new()),
+        });
+        *racing.lock().expect("racing") = Some(Arc::clone(&wrapped));
+        Source {
+            database: DOMAIN.to_owned(),
+            replica: wrapped,
+            actor: "ana".to_owned(),
+            client: "ana.1".to_owned(),
+        }
+    });
+    let racing = racing.lock().expect("racing").take().expect("wrapped");
+
+    let deleted = dev.files.delete_entry(OPEN, "maki", "");
+    assert!(
+        deleted.is_err(),
+        "the server refuses the drive's delete: it is not empty"
+    );
+    assert_eq!(
+        *racing.sent.lock().expect("sent"),
+        vec!["files.delete".to_owned()],
+        "exactly one delete of the top folder, never its subtree"
+    );
+    let live = |id: &str| {
+        world
+            .server
+            .entry(id)
+            .is_some_and(|entry| entry.lifecycle == keeper_files_api::rows::Lifecycle::Live)
+    };
+    assert!(live(&maki), "the drive stays");
+    dev.replica.pull();
+    let late = dev.files.resolve_path("maki", "Late").expect("Late");
+    assert!(live(&late.id), "the folder that arrived stays");
+}
+
+#[test]
+fn a_deleted_drive_unbinds_its_folder_here_and_leaves_every_file_in_it_on_disk() {
+    let world = World::new();
+    world.server.create_drive("owner", "maki");
+    let dev = device(&world);
+    let folder = dev.picks.path().join("maki");
+    dev.files.set_folder("maki", &folder).expect("bind");
+    // A file the binding never sent: the drive is still empty.
+    write(&folder, "unsent.txt", b"mine");
+
+    let plan = dev.files.delete_plan(OPEN, "maki", "").expect("plan");
+    assert_eq!(plan.refusal, None);
+    assert_eq!(
+        plan.detail,
+        format!(
+            "The drive “maki” is empty. Deleting it removes it from Files on every device; the \
+             domain's history keeps the delete. Its folder on this device, “{}”, stays on disk \
+             untouched with everything in it, and stops syncing.",
+            folder.display()
+        )
+    );
+    dev.files
+        .delete_entry(OPEN, "maki", "")
+        .expect("an empty drive is deleted");
+
+    let store = dev.files.local_store();
+    assert_eq!(
+        store.drive("maki").expect("row").and_then(|row| row.folder),
+        None,
+        "the folder is no longer bound to the deleted drive"
+    );
+    let binding = store.folder_binding("maki").expect("binding");
+    assert_eq!((binding.generation, binding.marker), (None, None));
+    assert_eq!(
+        fs::read(folder.join("unsent.txt")).expect("still there"),
+        b"mine"
+    );
 }

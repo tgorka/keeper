@@ -1163,7 +1163,7 @@ impl Files {
         self.guard_left()?;
         let entry = self.resolve_path(drive, path)?;
         if entry.is_root() {
-            return self.drive_delete_plan(writes, entry);
+            return self.drive_delete_plan(writes, drive, entry);
         }
         let name = entry.name.clone();
         let folder = entry.kind == Kind::Dir;
@@ -1214,15 +1214,24 @@ impl Files {
     /// What deleting the drive whose top folder is `root` would do: the
     /// drive leaves Files on every device (`files.delete` of its top folder,
     /// at the replica's revision). Only an empty drive of an open domain is
-    /// deleted here; a drive that holds anything is refused before any
-    /// request, and whether this person may delete a drive is the server's.
+    /// deleted here, and only while no put from this device waits to be sent
+    /// into it; a drive that holds anything is refused before any request,
+    /// and whether this person may delete a drive is the server's. A folder
+    /// this device binds to the drive is said to stay as it is.
     fn drive_delete_plan(
         &self,
         writes: Option<Writes>,
+        drive: &str,
         root: Entry,
     ) -> Result<DeletePlanVm, OrganiseError> {
         let name = root.name.clone();
         let empty = self.children(&root.id)?.is_empty();
+        let waiting: Vec<String> = self
+            .pending()?
+            .into_iter()
+            .filter(|pending| pending.drive == drive)
+            .map(|pending| pending.place().1.to_owned())
+            .collect();
         let refusal = if let Err(OrganiseError::Refused(why)) = writable(writes) {
             Some(why)
         } else if !empty {
@@ -1230,18 +1239,44 @@ impl Files {
                 "The drive “{name}” is not empty. Only an empty drive is deleted here."
             ))
         } else {
-            None
+            waiting.first().map(|first| match waiting.len() {
+                1 => format!(
+                    "“{first}” is still waiting to be sent into the drive “{name}” from this \
+                     device. Only an empty drive is deleted here: send or remove it first."
+                ),
+                n => format!(
+                    "“{first}” and {} are still waiting to be sent into the drive “{name}” \
+                     from this device. Only an empty drive is deleted here: send or remove \
+                     them first.",
+                    count_text(n - 1, "more file", "more files")
+                ),
+            })
+        };
+        let detail = if !empty {
+            format!("The drive “{name}” holds files or folders.")
+        } else if !waiting.is_empty() {
+            format!("Files from this device are still waiting to be sent into the drive “{name}”.")
+        } else {
+            let folder = self
+                .local_store()
+                .drive(drive)?
+                .and_then(|row| row.folder)
+                .map(|folder| {
+                    format!(
+                        " Its folder on this device, “{}”, stays on disk untouched with \
+                         everything in it, and stops syncing.",
+                        folder.display()
+                    )
+                })
+                .unwrap_or_default();
+            format!(
+                "The drive “{name}” is empty. Deleting it removes it from Files on every \
+                 device; the domain's history keeps the delete.{folder}"
+            )
         };
         Ok(DeletePlanVm {
             question: format!("Delete the drive “{name}”?"),
-            detail: if empty {
-                format!(
-                    "The drive “{name}” is empty. Deleting it removes it from Files on every \
-                     device; the domain's history keeps the delete."
-                )
-            } else {
-                format!("The drive “{name}” holds files or folders.")
-            },
+            detail,
             confirm: "Delete this drive".to_owned(),
             refusal,
         })
@@ -1249,9 +1284,14 @@ impl Files {
 
     /// Delete `path` of `drive`, and everything in it when it is a folder,
     /// in one change (`files.delete` for one entry, `files.change` for a
-    /// folder with its contents); `""`, an empty drive, by `files.delete` of
-    /// its top folder. Planned again here, so what [`Files::delete_plan`]
-    /// refuses is refused.
+    /// folder with its contents). Planned again here, so what
+    /// [`Files::delete_plan`] refuses is refused.
+    ///
+    /// `""`, an empty drive, is always exactly one `files.delete` of its top
+    /// folder and never its subtree: should the replica learn of a child
+    /// after the plan, the server's `not_empty` refuses the delete rather
+    /// than a change take the child with it. Once the server accepts it, a
+    /// folder this device bound to the drive is unbound; its files stay.
     ///
     /// # Errors
     ///
@@ -1266,7 +1306,12 @@ impl Files {
             return Err(OrganiseError::Refused(why));
         }
         let entry = self.resolve_path(drive, path)?;
-        let entries = self.subtree(entry.clone())?;
+        let root = entry.is_root();
+        let entries = if root {
+            vec![entry.clone()]
+        } else {
+            self.subtree(entry.clone())?
+        };
         if entries.len() == 1 {
             self.change_now(
                 &Change::Delete {
@@ -1274,6 +1319,13 @@ impl Files {
                 },
                 None,
             )?;
+            // The drive is gone either way: a binding left behind binds a
+            // folder to no drive, which write-back skips (`tree` not found).
+            if root {
+                if let Err(error) = self.local_store().unbind_folder(drive) {
+                    tracing::warn!(%error, "files: a deleted drive's folder was not unbound");
+                }
+            }
             return Ok(());
         }
         let operations: Vec<WireOp> = entries

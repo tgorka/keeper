@@ -485,9 +485,10 @@ pub struct ReadOnlyListingVm {
     /// What the folder says when it holds nothing, `None` while it holds
     /// something ([`empty_sentence`]).
     pub empty: Option<String>,
-    /// Whether the drive itself may be deleted from here: it is writable and
+    /// Whether the drive itself may be deleted from here: it is writable,
     /// its top folder holds no live entry (the listed folder is that top
-    /// folder, empty). Its confirmation is [`Files::delete_plan`] of `""`.
+    /// folder, empty) and no put from this device waits to be sent into it.
+    /// Its confirmation is [`Files::delete_plan`] of `""`.
     pub delete_drive: bool,
 }
 
@@ -617,12 +618,15 @@ impl Files {
             })
             .collect();
         let folder_id = listing.folder.entry.id.clone();
-        let waiting: Vec<String> = self
+        let into_drive: Vec<crate::queue::Pending> = self
             .pending()?
             .into_iter()
             .filter(|pending| pending.drive == drive)
+            .collect();
+        let waiting: Vec<String> = into_drive
+            .iter()
             .filter_map(|pending| {
-                let (parent, name) = crate::put::place(&pending.op);
+                let (parent, name) = pending.place();
                 (parent == folder_id).then(|| name.to_owned())
             })
             .collect();
@@ -648,7 +652,7 @@ impl Files {
             pick_upload: open && crate::organise::PICKER_GIVES_PATHS,
             drop_upload: open && crate::organise::DROP_GIVES_PATHS,
             empty: empty.then(|| empty_sentence(root, writes)),
-            delete_drive: open && root && empty,
+            delete_drive: open && root && empty && into_drive.is_empty(),
         })
     }
 }
