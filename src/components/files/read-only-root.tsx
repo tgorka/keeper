@@ -444,9 +444,11 @@ export function ReadOnlyRootBrowser({
     >
       <ReadOnlyRootSummary root={root} titled={titled}>
         {listing?.deleteDrive === true && listing.card.error === null && (
+          // Not while an upload into the drive is planned, asked or sent: the drive is
+          // not empty for long, and Rust re-plans the delete when it is confirmed.
           <DriveDelete
             drive={root}
-            busy={busy}
+            busy={busy || upload !== null}
             onDeleted={() => onDriveDeleted?.()}
             onNotice={setNotice}
           />

@@ -619,6 +619,34 @@ describe("a folder row's and a file row's own actions", () => {
     expect(mock.remove).not.toHaveBeenCalled();
   });
 
+  it("never asks for a delete when Delete or Backspace is typed in a rename or new-folder name", async () => {
+    render(<ReadOnlyRootBrowser root={ROOT} />);
+    const typeKeys = (field: HTMLElement) => {
+      field.focus();
+      for (const key of ["Backspace", "Delete"]) {
+        fireEvent.keyDown(field, { key });
+        fireEvent.keyDown(field, { key, metaKey: true });
+      }
+    };
+
+    const file = await rowOf("notes.md");
+    fireEvent.click(within(file).getByRole("button", { name: MORE_LABEL("notes.md") }));
+    fireEvent.click(within(file).getByRole("button", { name: RENAME_LABEL }));
+    typeKeys(within(file).getByRole("textbox", { name: RENAME_NAME_LABEL }));
+
+    const folder = await rowOf("Designs");
+    fireEvent.click(within(folder).getByRole("button", { name: MORE_LABEL("Designs") }));
+    fireEvent.click(within(folder).getByRole("button", { name: NEW_FOLDER_INSIDE_LABEL }));
+    typeKeys(
+      within(folder).getByRole("textbox", { name: NEW_FOLDER_INSIDE_NAME_LABEL("Designs") }),
+    );
+
+    await act(async () => {});
+    expect(mock.deletePlan).not.toHaveBeenCalled();
+    expect(screen.queryByRole("group", { name: FILE_PLAN.question })).toBeNull();
+    expect(mock.remove).not.toHaveBeenCalled();
+  });
+
   it("offers no writes, no menu and no key delete on a read-only copy", async () => {
     mock.list.mockImplementation(async (_d: string, _r: string, path: string) =>
       listing(path, {
@@ -762,5 +790,22 @@ describe("an empty drive", () => {
     render(<ReadOnlyRootBrowser root={ROOT} />);
     await rowOf("notes.md");
     expect(screen.queryByRole("button", { name: DELETE_DRIVE_LABEL })).toBeNull();
+  });
+
+  it("holds the drive's delete while an upload into it is under way", async () => {
+    emptyDrive();
+    // The plan stays unanswered: the upload is still being planned.
+    mock.plan.mockReturnValue(new Promise(() => {}));
+    render(<ReadOnlyRootBrowser root={ROOT} />);
+    const remove = await screen.findByRole("button", { name: DELETE_DRIVE_LABEL });
+    expect(remove).toBeEnabled();
+    await waitFor(() => expect(mock.drop.handler).not.toBeNull());
+    document.elementFromPoint = () => remove;
+    act(() => {
+      mock.drop.handler?.({ payload: { type: "drop", paths: PICKS, position: { x: 10, y: 10 } } });
+    });
+    await screen.findByRole("region", { name: UPLOAD_LABEL });
+    expect(screen.getByRole("button", { name: DELETE_DRIVE_LABEL })).toBeDisabled();
+    expect(mock.deletePlan).not.toHaveBeenCalled();
   });
 });
