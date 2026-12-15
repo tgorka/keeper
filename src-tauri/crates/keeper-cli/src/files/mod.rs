@@ -1,18 +1,20 @@
 //! `keeper-cli files`: a domain's drives from a shell.
-//! `drives`, `ls`, `get`, `put`, `move`, `delete`, `propose`, `proposals`,
+//! `drives`, `ls`, `get`, `put`, `mkdir`, `move`, `delete`, `propose`, `proposals`,
 //! `proposal`, `decide`, `unreviewed`, `acknowledge`, `preview-reversal`,
 //! `reverse` and `history` act on one `(server, domain)` through
 //! `keeper-files`: a listing reads the replica alone, offline as online;
 //! `get` fetches into the device's cache only what is not cached already;
 //! `put` uploads, then commits, and waits in the queue when the server
-//! cannot be reached; `--propose` and the review verbs drive proposals,
+//! cannot be reached; `mkdir` makes one empty folder (a folder already
+//! there is the answer, `already_exists`, exit 0); `--propose` and the
+//! review verbs drive proposals,
 //! decisions, acknowledgements, reversals and history. Every verb first
 //! commits what waits in the queue; a queued put whose source is gone or
 //! changed is dropped and named in `flushed`, and a flush that fails is
 //! reported as `flush_error` without failing the verb.
 //!
 //! Since story 123.7 the verbs on the files module's catalogue (`drives`,
-//! `ls`, `get`, `put`, `move`, `delete`, `propose`, `history`, `proposals`,
+//! `ls`, `get`, `put`, `mkdir`, `move`, `delete`, `propose`, `history`, `proposals`,
 //! `proposal`, `unreviewed`, `preview-reversal`, `decide`, `acknowledge`,
 //! `reverse`) are generated from it ([`crate::grammar`]) with 116.4's and
 //! 116.6's names and arguments: `--state --url --database --actor --client

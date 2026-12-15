@@ -9,7 +9,9 @@
 //! a proposal through `files.propose`. `files.move` and `files.delete`
 //! (owner, 2026-12-01: 116.6's last hand-written change verbs) are writes
 //! like `files.put`: the contract's one-operation commands, or, proposed,
-//! one `files.propose` of that operation.
+//! one `files.propose` of that operation. `files.mkdir` (owner, 2026-12-15)
+//! makes one empty folder, as the pane's New folder does; it has no proposal
+//! form, so a wire caller under `propose` is refused it.
 //!
 //! Behind the `catalogue` feature, off by default: keeper-hq pins this crate
 //! and builds none of it (`scripts/check-catalogue-coverage.py`).
@@ -386,6 +388,18 @@ pub struct DeleteInput {
     pub change_set: Option<String>,
 }
 
+/// `files.mkdir`' input: one empty folder at a drive-relative path whose
+/// parent is already a folder.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MkdirInput {
+    pub target: DomainTarget,
+    /// The drive's name.
+    pub drive: String,
+    /// The new folder's drive-relative path.
+    pub path: String,
+}
+
 fn first_page() -> String {
     "0".to_owned()
 }
@@ -559,6 +573,17 @@ answer!(
         request_id: Value,
         event_id: Value,
         seq: Value,
+    }
+);
+
+answer!(
+    /// `files.mkdir`' answer: the folder's entry id and drive-relative path;
+    /// `outcome` is `created`, or `already_exists` when a folder of that name
+    /// was there and nothing was sent.
+    MkdirAnswer {
+        outcome: String,
+        id: String,
+        path: String,
     }
 );
 
@@ -933,6 +958,18 @@ pub static OPERATIONS: &[OperationSpec] = &[
             WIRE_CHANGE_FORBID,
         )
     },
+    op(
+        "files.mkdir",
+        (Kind::Command, Effect::Write),
+        "make one empty folder at a drive-relative path whose parent is a folder; a folder \
+         already there of that name is the answer, a file there is refused",
+        (schema::<MkdirInput>, schema::<MkdirAnswer>),
+        CliHint {
+            words: &["files", "mkdir"],
+            positional: &["/path"],
+        },
+        &[],
+    ),
     OperationSpec {
         page: EVENTS,
         ..op(

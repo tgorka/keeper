@@ -80,6 +80,13 @@ reason = "read: a folder's entries of a held domain from its replica, or with no
 sha256 = "2bb132ee7ed5bf564de1dfde0e356cd95c1a2ce3c7320cd90043ea5c74dc2641"
 
 [[classified]]
+id = "files.mkdir"
+change = "added"
+reviewer = "lane-u fix round r1 (owner 2026-12-15, through the coordinator), Opus 5.5 implementer; the audit lane's review against the built code is owed (DR-9 a)"
+reason = "write: makes one empty folder (one files.change create of a dir, as the pane's New folder does) at a drive-relative path read through keeper-paths, its parent an existing folder, as the device's actor in the domain at /target; the server judges the grant; a folder already there of that name is answered with no request, a file there is refused; no bytes and no device path are read; proposal \"none\", so a wire caller under propose is refused it, wire_forbid []"
+sha256 = "abfd49bcaf6a928e093dfc3f5c66b74b70d0c11dd2f9c089892392f3514f786e"
+
+[[classified]]
 id = "files.move"
 change = "added"
 reviewer = "w3-filesmv rung (owner 2026-12-01 \"3. yes\") and its fix rounds 1-2, Opus 5.5 implementer; the audit lane's review against the built code is owed (DR-9 a)"
