@@ -76,8 +76,9 @@ dropUpload: boolean,
  */
 empty: string | null, 
 /**
- * Whether the drive itself may be deleted from here: it is writable and
+ * Whether the drive itself may be deleted from here: it is writable,
  * its top folder holds no live entry (the listed folder is that top
- * folder, empty). Its confirmation is [`Files::delete_plan`] of `""`.
+ * folder, empty) and no put from this device waits to be sent into it.
+ * Its confirmation is [`Files::delete_plan`] of `""`.
  */
 deleteDrive: boolean, };
