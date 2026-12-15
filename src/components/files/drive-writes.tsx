@@ -1,7 +1,8 @@
 /**
  * The Files pane's writes on a drive whose domain is open (`files_writes: open`): upload (picked
- * or dropped files and folders), a new folder, and per entry Open, Reveal (in Finder or the file
- * manager), Rename and Delete.
+ * or dropped files and folders, onto the open folder or a folder row), a new folder, per entry
+ * Open, Reveal (in Finder or the file manager), New folder inside (a folder), Rename and Delete
+ * — from "More" and, on a desktop, the row's context menu — and an empty drive's own delete.
  *
  * Rust (`keeper_files::organise`) plans and words everything: the upload's summary, the one
  * collision question and its answers, every refusal and outcome, the delete confirmation and
@@ -11,9 +12,16 @@
  */
 
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
-import { FolderPlus, MoreHorizontal, Upload } from "lucide-react";
-import { type FormEvent, type ReactNode, useEffect, useRef, useState } from "react";
+import { FolderPlus, MoreHorizontal, Trash2, Upload } from "lucide-react";
+import { type FormEvent, Fragment, type ReactNode, useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
+import {
+  ContextMenu,
+  ContextMenuContent,
+  ContextMenuItem,
+  ContextMenuSeparator,
+  ContextMenuTrigger,
+} from "@/components/ui/context-menu";
 import { Input } from "@/components/ui/input";
 import { Progress } from "@/components/ui/progress";
 import { logFailure } from "@/lib/failure";
@@ -56,6 +64,10 @@ export const RENAME_LABEL = "Rename";
 export const RENAME_NAME_LABEL = "New name";
 export const SAVE_LABEL = "Save";
 export const DELETE_LABEL = "Delete";
+/** A folder row's action: a new folder made inside it, without opening it. */
+export const NEW_FOLDER_INSIDE_LABEL = "New folder inside";
+export const NEW_FOLDER_INSIDE_NAME_LABEL = (name: string) => `Name of the new folder in ${name}`;
+export const DELETE_DRIVE_LABEL = "Delete this drive";
 export const MORE_LABEL = (name: string) => `More for ${name}`;
 /** How many refused or outcome lines show before the rest fold away. */
 export const LINES_SHOWN = 5;
@@ -471,20 +483,108 @@ type RowMode =
   | { mode: "closed" }
   | { mode: "menu" }
   | { mode: "rename" }
+  | { mode: "newFolder" }
   | { mode: "delete"; plan: DeletePlanVm | null };
 
+/** One thing a person may do to an entry: the same list feeds "More" and the context menu. */
+export type EntryAction = {
+  key: "open" | "reveal" | "newFolder" | "rename" | "delete";
+  label: string;
+  run: () => void;
+};
+
+/** An entry's writes as one row uses them (see {@link useEntryWrites}). */
+export type EntryWrites = {
+  /** Open and Reveal (a desktop's file), New folder inside (a folder), Rename, Delete. */
+  actions: EntryAction[];
+  /** True while a write is under way or the pane is busy: every action waits. */
+  disabled: boolean;
+  /** Ask Rust what deleting the entry would do and show its confirmation (never deletes). */
+  askDelete: () => void;
+  /** The "More" disclosure's button. */
+  more: ReactNode;
+  /** What opens below the row: the action list, a name form, or the delete confirmation. */
+  panel: ReactNode;
+  /** Focus the open name form's field, if one is open (a menu closing hands focus here). */
+  focusPanel: () => void;
+};
+
 /**
- * One entry's writes, behind a "More" disclosure so a narrow row keeps its name readable:
- * Open and Reveal (a desktop's file), Rename, Delete. Each refusal is Rust's sentence,
- * handed to `onNotice`.
+ * Rust's delete confirmation: its question, what happens and what can be recovered, and its
+ * refusal (then no confirming button). Cancel takes focus when it appears, so a key that asked
+ * for the confirmation can never also confirm it.
  */
-export function EntryWriteActions({
+function DeleteConfirm({
+  plan,
+  label,
+  disabled,
+  className,
+  onConfirm,
+  onCancel,
+}: {
+  plan: DeletePlanVm | null;
+  label: string;
+  disabled: boolean;
+  className: string;
+  onConfirm: () => void;
+  onCancel: () => void;
+}) {
+  return (
+    <fieldset aria-label={plan?.question ?? label} className={className}>
+      {plan !== null && (
+        <>
+          <p className="font-medium">{plan.question}</p>
+          <p className="text-muted-foreground">{plan.detail}</p>
+          {plan.refusal !== null && (
+            <p role="alert" className="text-destructive">
+              {plan.refusal}
+            </p>
+          )}
+          <div className="flex flex-wrap gap-2">
+            {plan.refusal === null && (
+              <Button
+                type="button"
+                variant="destructive"
+                size="sm"
+                className="min-h-11"
+                disabled={disabled}
+                onClick={onConfirm}
+              >
+                {plan.confirm}
+              </Button>
+            )}
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              className="min-h-11"
+              autoFocus
+              onClick={onCancel}
+            >
+              {CANCEL_LABEL}
+            </Button>
+          </div>
+        </>
+      )}
+    </fieldset>
+  );
+}
+
+/**
+ * One entry's writes, worded and refused by Rust: a file's Open and Reveal (desktop), a folder's
+ * New folder inside (made in that folder without opening it), Rename and Delete. The row shows
+ * `more` (a "More" disclosure, so a narrow row keeps its name readable) and `panel`, and a
+ * desktop row hands `actions` to {@link EntryContextMenu}; `askDelete` is what the row's
+ * Delete/Backspace key asks for. `onDismiss` hands focus back to the row when a form closes.
+ */
+export function useEntryWrites({
   drive,
   entry,
   phone,
   busy,
   onChanged,
   onNotice,
+  onDismiss,
 }: {
   drive: DriveRef;
   entry: ReadOnlyEntryVm;
@@ -492,10 +592,17 @@ export function EntryWriteActions({
   busy: boolean;
   onChanged: () => void;
   onNotice: (message: string | null) => void;
-}) {
+  onDismiss?: () => void;
+}): EntryWrites {
   const [state, setState] = useState<RowMode>({ mode: "closed" });
   const [name, setName] = useState(entry.name);
   const [working, setWorking] = useState(false);
+  const fieldRef = useRef<HTMLInputElement | null>(null);
+
+  function dismiss(): void {
+    setState({ mode: "closed" });
+    onDismiss?.();
+  }
 
   async function attempt(what: string, call: () => Promise<unknown>, changes: boolean) {
     setWorking(true);
@@ -517,7 +624,7 @@ export function EntryWriteActions({
     onNotice(null);
     try {
       const plan = await filesDeletePlan(drive.domain, drive.drive, entry.path);
-      setState({ mode: "delete", plan });
+      setState((was) => (was.mode === "delete" ? { mode: "delete", plan } : was));
     } catch (raw: unknown) {
       logFailure("files.deletePlan")(raw);
       setState({ mode: "closed" });
@@ -527,169 +634,266 @@ export function EntryWriteActions({
 
   const disabled = busy || working;
   const file = entry.kind !== "folder";
-  return (
-    <>
-      <Button
-        type="button"
-        variant="ghost"
-        size="sm"
-        className="min-h-11 min-w-11"
-        aria-label={MORE_LABEL(entry.name)}
-        aria-expanded={state.mode !== "closed"}
-        onClick={() =>
-          setState((was) => (was.mode === "closed" ? { mode: "menu" } : { mode: "closed" }))
-        }
-      >
-        <MoreHorizontal className="size-4" aria-hidden="true" />
+  const actions: EntryAction[] = [];
+  if (file && !phone) {
+    actions.push(
+      {
+        key: "open",
+        label: OPEN_LABEL,
+        run: () =>
+          void attempt(
+            "files.openHere",
+            () => filesOpenHere(drive.domain, drive.drive, entry.path),
+            true,
+          ),
+      },
+      {
+        key: "reveal",
+        label: REVEAL_LABEL,
+        run: () =>
+          void attempt(
+            "files.revealHere",
+            () => filesRevealHere(drive.domain, drive.drive, entry.path),
+            true,
+          ),
+      },
+    );
+  }
+  if (!file) {
+    actions.push({
+      key: "newFolder",
+      label: NEW_FOLDER_INSIDE_LABEL,
+      run: () => {
+        setName("");
+        setState({ mode: "newFolder" });
+      },
+    });
+  }
+  actions.push(
+    {
+      key: "rename",
+      label: RENAME_LABEL,
+      run: () => {
+        setName(entry.name);
+        setState({ mode: "rename" });
+      },
+    },
+    { key: "delete", label: DELETE_LABEL, run: () => void askDelete() },
+  );
+
+  const more = (
+    <Button
+      type="button"
+      variant="ghost"
+      size="sm"
+      className="min-h-11 min-w-11"
+      aria-label={MORE_LABEL(entry.name)}
+      aria-expanded={state.mode !== "closed"}
+      onClick={() =>
+        setState((was) => (was.mode === "closed" ? { mode: "menu" } : { mode: "closed" }))
+      }
+    >
+      <MoreHorizontal className="size-4" aria-hidden="true" />
+    </Button>
+  );
+
+  const nameForm = (
+    label: string,
+    submit: string,
+    what: string,
+    call: () => Promise<unknown>,
+  ): ReactNode => (
+    <form
+      className="flex basis-full flex-wrap items-center gap-2 pb-2 pl-9"
+      onSubmit={(event) => {
+        event.preventDefault();
+        void attempt(what, call, true);
+      }}
+    >
+      <Input
+        ref={fieldRef}
+        aria-label={label}
+        className="min-h-11 w-auto min-w-0 flex-1"
+        value={name}
+        autoFocus
+        onChange={(event) => setName(event.target.value)}
+      />
+      <Button type="submit" size="sm" className="min-h-11" disabled={disabled || name.length === 0}>
+        {submit}
       </Button>
+      <Button type="button" variant="ghost" size="sm" className="min-h-11" onClick={dismiss}>
+        {CANCEL_LABEL}
+      </Button>
+    </form>
+  );
+
+  const panel = (
+    <>
       {state.mode === "menu" && (
         <div className="flex basis-full flex-wrap gap-2 pb-2 pl-9">
-          {file && !phone && (
-            <>
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                className="min-h-11"
-                disabled={disabled}
-                onClick={() =>
-                  void attempt(
-                    "files.openHere",
-                    () => filesOpenHere(drive.domain, drive.drive, entry.path),
-                    true,
-                  )
-                }
-              >
-                {OPEN_LABEL}
-              </Button>
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                className="min-h-11"
-                disabled={disabled}
-                onClick={() =>
-                  void attempt(
-                    "files.revealHere",
-                    () => filesRevealHere(drive.domain, drive.drive, entry.path),
-                    true,
-                  )
-                }
-              >
-                {REVEAL_LABEL}
-              </Button>
-            </>
-          )}
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            className="min-h-11"
-            disabled={disabled}
-            onClick={() => {
-              setName(entry.name);
-              setState({ mode: "rename" });
-            }}
-          >
-            {RENAME_LABEL}
-          </Button>
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            className="min-h-11"
-            disabled={disabled}
-            onClick={() => void askDelete()}
-          >
-            {DELETE_LABEL}
-          </Button>
+          {actions.map((action) => (
+            <Button
+              key={action.key}
+              type="button"
+              variant="outline"
+              size="sm"
+              className="min-h-11"
+              disabled={disabled}
+              onClick={action.run}
+            >
+              {action.label}
+            </Button>
+          ))}
         </div>
       )}
-      {state.mode === "rename" && (
-        <form
-          className="flex basis-full flex-wrap items-center gap-2 pb-2 pl-9"
-          onSubmit={(event) => {
-            event.preventDefault();
-            void attempt(
-              "files.rename",
-              () => filesRename(drive.domain, drive.drive, entry.path, name),
-              true,
-            );
-          }}
-        >
-          <Input
-            aria-label={RENAME_NAME_LABEL}
-            className="min-h-11 w-auto min-w-0 flex-1"
-            value={name}
-            autoFocus
-            onChange={(event) => setName(event.target.value)}
-          />
-          <Button
-            type="submit"
-            size="sm"
-            className="min-h-11"
-            disabled={disabled || name.length === 0}
-          >
-            {SAVE_LABEL}
-          </Button>
-          <Button
-            type="button"
-            variant="ghost"
-            size="sm"
-            className="min-h-11"
-            onClick={() => setState({ mode: "closed" })}
-          >
-            {CANCEL_LABEL}
-          </Button>
-        </form>
-      )}
+      {state.mode === "rename" &&
+        nameForm(RENAME_NAME_LABEL, SAVE_LABEL, "files.rename", () =>
+          filesRename(drive.domain, drive.drive, entry.path, name),
+        )}
+      {state.mode === "newFolder" &&
+        nameForm(NEW_FOLDER_INSIDE_NAME_LABEL(entry.name), CREATE_LABEL, "files.makeFolder", () =>
+          filesMakeFolder(drive.domain, drive.drive, entry.path, name),
+        )}
       {state.mode === "delete" && (
-        <fieldset
-          aria-label={state.plan?.question ?? DELETE_LABEL}
+        <DeleteConfirm
+          plan={state.plan}
+          label={DELETE_LABEL}
+          disabled={disabled}
           className="flex basis-full flex-col gap-2 pb-2 pl-9 text-sm"
-        >
-          {state.plan !== null && (
-            <>
-              <p className="font-medium">{state.plan.question}</p>
-              <p className="text-muted-foreground">{state.plan.detail}</p>
-              {state.plan.refusal !== null && (
-                <p role="alert" className="text-destructive">
-                  {state.plan.refusal}
-                </p>
-              )}
-              <div className="flex flex-wrap gap-2">
-                {state.plan.refusal === null && (
-                  <Button
-                    type="button"
-                    variant="destructive"
-                    size="sm"
-                    className="min-h-11"
-                    disabled={disabled}
-                    onClick={() =>
-                      void attempt(
-                        "files.delete",
-                        () => filesDelete(drive.domain, drive.drive, entry.path),
-                        true,
-                      )
-                    }
-                  >
-                    {state.plan.confirm}
-                  </Button>
-                )}
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="sm"
-                  className="min-h-11"
-                  onClick={() => setState({ mode: "closed" })}
-                >
-                  {CANCEL_LABEL}
-                </Button>
-              </div>
-            </>
-          )}
-        </fieldset>
+          onConfirm={() =>
+            void attempt(
+              "files.delete",
+              () => filesDelete(drive.domain, drive.drive, entry.path),
+              true,
+            )
+          }
+          onCancel={dismiss}
+        />
       )}
     </>
+  );
+
+  return {
+    actions,
+    disabled,
+    askDelete: () => void askDelete(),
+    more,
+    panel,
+    focusPanel: () => fieldRef.current?.focus(),
+  };
+}
+
+/**
+ * A desktop row's right-click menu: the entry's actions, item for item the "More" list, with
+ * Delete last behind a rule so the item under the pointer when it opens never removes anything.
+ */
+export function EntryContextMenu({
+  writes,
+  children,
+}: {
+  writes: EntryWrites;
+  children: ReactNode;
+}) {
+  return (
+    <ContextMenu>
+      <ContextMenuTrigger asChild>{children}</ContextMenuTrigger>
+      {/* The chosen action's form takes focus; the menu must not hand it back to the row. */}
+      <ContextMenuContent
+        onCloseAutoFocus={(event) => {
+          event.preventDefault();
+          writes.focusPanel();
+        }}
+      >
+        {writes.actions.map((action) => (
+          <Fragment key={action.key}>
+            {action.key === "delete" && <ContextMenuSeparator />}
+            <ContextMenuItem
+              disabled={writes.disabled}
+              variant={action.key === "delete" ? "destructive" : "default"}
+              onSelect={action.run}
+            >
+              {action.label}
+            </ContextMenuItem>
+          </Fragment>
+        ))}
+      </ContextMenuContent>
+    </ContextMenu>
+  );
+}
+
+/**
+ * "Delete this drive", offered only where Rust's listing says the drive is writable and empty
+ * (`deleteDrive`). Its confirmation is Rust's plan for the drive's top folder (`""`); the
+ * server decides whether this person may, and its refusal is shown as it is said.
+ */
+export function DriveDelete({
+  drive,
+  busy,
+  onDeleted,
+  onNotice,
+}: {
+  drive: DriveRef;
+  busy: boolean;
+  onDeleted: () => void;
+  onNotice: (message: string | null) => void;
+}) {
+  const [asked, setAsked] = useState<{ plan: DeletePlanVm | null } | null>(null);
+  const [working, setWorking] = useState(false);
+
+  async function ask(): Promise<void> {
+    setAsked({ plan: null });
+    onNotice(null);
+    try {
+      const plan = await filesDeletePlan(drive.domain, drive.drive, "");
+      setAsked((was) => (was === null ? was : { plan }));
+    } catch (raw: unknown) {
+      logFailure("files.deleteDrivePlan")(raw);
+      setAsked(null);
+      onNotice(syncErrorMessage(raw));
+    }
+  }
+
+  async function confirm(): Promise<void> {
+    setWorking(true);
+    onNotice(null);
+    try {
+      await filesDelete(drive.domain, drive.drive, "");
+      setAsked(null);
+      onDeleted();
+    } catch (raw: unknown) {
+      logFailure("files.deleteDrive")(raw);
+      onNotice(syncErrorMessage(raw));
+    } finally {
+      setWorking(false);
+    }
+  }
+
+  return (
+    <div className="flex flex-col gap-2 px-3">
+      {asked === null ? (
+        <div>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            className="min-h-11"
+            disabled={busy}
+            onClick={() => void ask()}
+          >
+            <Trash2 className="size-4" aria-hidden="true" />
+            {DELETE_DRIVE_LABEL}
+          </Button>
+        </div>
+      ) : (
+        <DeleteConfirm
+          plan={asked.plan}
+          label={DELETE_DRIVE_LABEL}
+          disabled={busy || working}
+          className="flex flex-col gap-2 rounded-md border p-3 text-sm"
+          onConfirm={() => void confirm()}
+          onCancel={() => setAsked(null)}
+        />
+      )}
+    </div>
   );
 }

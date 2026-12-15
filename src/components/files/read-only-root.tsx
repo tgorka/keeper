@@ -4,8 +4,9 @@
  *
  * Rust decides every label, write verdict, reason, and freshness sentence; this module renders
  * them verbatim and composes nothing beyond the local "As of" timestamp. A read-only copy has
- * no write control; an open drive's writes (upload, new folder, rename, delete, open here) are
- * `drive-writes.tsx`'s, shown only when the listing's verdict is writable. Files open through
+ * no write control; an open drive's writes (upload — picked, or dropped on the folder or a folder
+ * row — new folder, per-row actions, an empty drive's delete) are `drive-writes.tsx`'s, shown only
+ * when the listing's verdict is writable. Files open through
  * `keeper-hq-file://` URLs served from the device cache after `filesReadonlyGet` brings the
  * bytes down; a writable drive with a folder here hands its viewers the drive's id
  * (`listing.editId`) so they read and save it in that folder.
@@ -14,9 +15,15 @@
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open as openFolder } from "@tauri-apps/plugin-dialog";
 import { ChevronLeft, FolderOpen, Library, Lock, X } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { type ReactNode, useCallback, useEffect, useRef, useState } from "react";
 import { DriveRoles } from "@/components/files/drive-roles";
-import { DriveWriteBar, EntryWriteActions, UploadPanel } from "@/components/files/drive-writes";
+import {
+  DriveDelete,
+  DriveWriteBar,
+  EntryContextMenu,
+  UploadPanel,
+  useEntryWrites,
+} from "@/components/files/drive-writes";
 import {
   DriveCard,
   EntryTags,
@@ -54,7 +61,6 @@ export const READ_ONLY_CLOSE_LABEL = "Close file";
 /** Choose where a drive's pinned and downloaded files live on this device (119.1). */
 export const CHOOSE_FOLDER_LABEL = "Choose a folder on this device";
 export const READ_ONLY_OPENING_SENTENCE = "Bringing the file to this device…";
-export const READ_ONLY_EMPTY_SENTENCE = "This folder is empty.";
 
 type WriteVerdictLike = {
   writable: boolean;
@@ -147,10 +153,13 @@ function iconForKind(kind: ReadOnlyEntryVm["kind"]) {
 export function ReadOnlyRootSummary({
   root,
   titled = true,
+  children,
 }: {
   root: ReadOnlyRootVm;
   /** False where the surrounding header already names the root (the phone's level title). */
   titled?: boolean;
+  /** The drive's own controls, below its name (an empty drive's delete). */
+  children?: ReactNode;
 }) {
   const asOf = readOnlyAsOfText(root.freshness.asOfMs);
 
@@ -174,6 +183,7 @@ export function ReadOnlyRootSummary({
       {root.write.reason !== null && (
         <p className="text-sm text-muted-foreground">{root.write.reason}</p>
       )}
+      {children}
     </div>
   );
 }
@@ -205,6 +215,7 @@ export function ReadOnlyRootBrowser({
   titled = true,
   phone = false,
   reloadSignal = 0,
+  onDriveDeleted,
 }: {
   root: ReadOnlyRootVm;
   /** False where the surrounding header already names the root (the phone's level title). */
@@ -213,6 +224,8 @@ export function ReadOnlyRootBrowser({
   phone?: boolean;
   /** Incremented by the host pane after a foreground sync round to re-list the current folder. */
   reloadSignal?: number;
+  /** The drive was deleted from here (it was empty): the host reads its roots again. */
+  onDriveDeleted?: () => void;
 }) {
   const [path, setPath] = useState("");
   const [listing, setListing] = useState<ReadOnlyListingVm | null>(null);
@@ -244,6 +257,14 @@ export function ReadOnlyRootBrowser({
   }, []);
   const writable = listing?.write.writable === true && listing.card.error === null;
   const listedFolder = listing?.path ?? path;
+  // What a drop lands in is read when it lands, from the listing on screen then.
+  const listingRef = useRef(listing);
+  listingRef.current = listing;
+  const listedFolderRef = useRef(listedFolder);
+  listedFolderRef.current = listedFolder;
+  // The folder row a Finder drag is over (its entry id), lit while it is.
+  const [dropOver, setDropOver] = useState<string | null>(null);
+  const dropUpload = writable && listing?.dropUpload === true;
   const graphHeld = useGraphHeld(root.domain);
   const target = useFilesTarget(root.domain, root.drive);
   // The entry "Open in Files" asked for, marked until the folder changes.
@@ -341,23 +362,44 @@ export function ReadOnlyRootBrowser({
     };
   }, []);
 
-  // Files and folders dropped from Finder onto this drive while it is writable (desktop): the
-  // webview's drop hands absolute paths, and only a drop over this drive's own section is
-  // taken, so two drives on one screen never both upload it.
+  // Files and folders dropped from Finder onto this drive while Rust says a drop uploads here
+  // (writable, a desktop): the webview's drag hands absolute paths and a position in PHYSICAL
+  // pixels. Only a drag over this drive's own section is taken, so two drives on one screen never
+  // both upload it; over a folder row it goes into that folder (the row's path as Rust listed
+  // it), anywhere else in the section into the folder listed.
   useEffect(() => {
-    if (phone || !writable) return;
+    if (phone || !dropUpload) return;
     let unlisten: (() => void) | null = null;
     let cancelled = false;
     getCurrentWebview()
       .onDragDropEvent((event) => {
-        if (event.payload.type !== "drop" || event.payload.paths.length === 0) return;
+        const payload = event.payload;
+        if (payload.type === "leave") {
+          setDropOver(null);
+          return;
+        }
         const scale = window.devicePixelRatio || 1;
         const over = document.elementFromPoint(
-          event.payload.position.x / scale,
-          event.payload.position.y / scale,
+          payload.position.x / scale,
+          payload.position.y / scale,
         );
-        if (over === null || sectionRef.current?.contains(over) !== true) return;
-        queueUpload(listedFolder, event.payload.paths);
+        const inside = over !== null && sectionRef.current?.contains(over) === true;
+        const rowId = inside
+          ? (over.closest("[data-drop-folder]")?.getAttribute("data-drop-folder") ?? null)
+          : null;
+        const folder =
+          rowId === null
+            ? null
+            : (listingRef.current?.entries.find(
+                (entry) => entry.id === rowId && entry.kind === "folder",
+              ) ?? null);
+        if (payload.type !== "drop") {
+          setDropOver(folder?.id ?? null);
+          return;
+        }
+        setDropOver(null);
+        if (!inside || payload.paths.length === 0) return;
+        queueUpload(folder?.path ?? listedFolderRef.current, payload.paths);
       })
       .then((fn) => {
         if (cancelled) {
@@ -370,8 +412,9 @@ export function ReadOnlyRootBrowser({
     return () => {
       cancelled = true;
       unlisten?.();
+      setDropOver(null);
     };
-  }, [phone, writable, listedFolder, queueUpload]);
+  }, [phone, dropUpload, queueUpload]);
 
   async function handleOpenFile(entry: ReadOnlyEntryVm): Promise<void> {
     const token = ++openTokenRef.current;
@@ -399,7 +442,16 @@ export function ReadOnlyRootBrowser({
       aria-label={root.label}
       className="flex min-h-0 flex-1 flex-col gap-2"
     >
-      <ReadOnlyRootSummary root={root} titled={titled} />
+      <ReadOnlyRootSummary root={root} titled={titled}>
+        {listing?.deleteDrive === true && listing.card.error === null && (
+          <DriveDelete
+            drive={root}
+            busy={busy}
+            onDeleted={() => onDriveDeleted?.()}
+            onNotice={setNotice}
+          />
+        )}
+      </ReadOnlyRootSummary>
       {listing !== null && (
         <DriveCard
           card={listing.card}
@@ -520,103 +572,41 @@ export function ReadOnlyRootBrowser({
               {READ_ONLY_OPENING_SENTENCE}
             </p>
           )}
-          {listing !== null && listing.entries.length === 0 && (
-            <p className="px-3 py-2 text-sm text-muted-foreground">{READ_ONLY_EMPTY_SENTENCE}</p>
+          {listing?.empty != null && (
+            <p className="px-3 py-2 text-sm text-muted-foreground">{listing.empty}</p>
           )}
           {listing !== null && listing.entries.length > 0 && (
             <ul className="flex flex-col">
-              {listing.entries.map((entry) => {
-                const Icon = iconForKind(entry.kind);
-                return (
-                  <li
-                    key={entry.id}
-                    aria-current={selected === entry.id ? "true" : undefined}
-                    className={cn(
-                      "flex flex-wrap items-center gap-1 rounded-md pr-3",
-                      selected === entry.id && "bg-accent",
-                    )}
-                  >
-                    <button
-                      ref={(node) => {
-                        if (node === null) rowRefs.current.delete(entry.path);
-                        else rowRefs.current.set(entry.path, node);
-                      }}
-                      type="button"
-                      data-testid={`${READ_ONLY_ROW_TESTID}-${entry.id}`}
-                      // A row with more controls (writes, its node) keeps its name 8rem wide and
-                      // the controls wrap below it rather than squeezing it to a few letters.
-                      className={cn(
-                        "flex min-h-11 flex-1 items-center gap-2 px-3 py-2 text-sm",
-                        writable || graphHeld ? "min-w-32" : "min-w-0",
-                      )}
-                      onClick={() => {
-                        if (entry.kind === "folder") {
-                          openTokenRef.current += 1;
-                          setOpening(null);
-                          pendingFocusRef.current = { to: "up" };
-                          setPath(entry.path);
-                        } else {
-                          void handleOpenFile(entry);
-                        }
-                      }}
-                    >
-                      <Icon className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
-                      <span className="truncate">{entry.name}</span>
-                    </button>
-                    {/* A folder holds no bytes: only its pin and what is still arriving show. */}
-                    {(entry.kind !== "folder" || entry.local.pinned !== "none") && (
-                      <LocalStateMark local={entry.local} folder={entry.kind === "folder"} />
-                    )}
-                    <EntryTags node={entry.node} tags={entry.tags} />
-                    {entry.kind === "folder" ? (
-                      <PinButton
-                        pinned={entry.local.pinned}
-                        busy={busy}
-                        onPin={() =>
-                          void act("files.pin", () => filesPin(root.domain, root.drive, entry.path))
-                        }
-                        onUnpin={() =>
-                          void act("files.unpin", () =>
-                            filesUnpin(root.domain, root.drive, entry.path),
-                          )
-                        }
-                      />
-                    ) : (
-                      <FileActions
-                        local={entry.local}
-                        busy={busy}
-                        onDownload={() =>
-                          void act("files.materialize", () =>
-                            filesMaterialize(root.domain, root.drive, entry.path),
-                          )
-                        }
-                        onRelease={() =>
-                          void act("files.dehydrate", () =>
-                            filesDehydrate(root.domain, root.drive, entry.path),
-                          )
-                        }
-                      />
-                    )}
-                    <EntryNodeButton
-                      domain={root.domain}
-                      entryId={entry.id}
-                      node={entry.node}
-                      held={graphHeld}
-                      writable={writable}
-                    />
-                    {writable && (
-                      <EntryWriteActions
-                        drive={root}
-                        entry={entry}
-                        phone={phone}
-                        busy={busy}
-                        onChanged={() => setReload((n) => n + 1)}
-                        onNotice={setNotice}
-                      />
-                    )}
-                  </li>
-                );
-              })}
+              {listing.entries.map((entry) => (
+                <DriveEntryRow
+                  key={entry.id}
+                  root={root}
+                  entry={entry}
+                  phone={phone}
+                  writable={writable}
+                  graphHeld={graphHeld}
+                  busy={busy}
+                  selected={selected === entry.id}
+                  dropOver={dropOver === entry.id}
+                  registerRow={(node) => {
+                    if (node === null) rowRefs.current.delete(entry.path);
+                    else rowRefs.current.set(entry.path, node);
+                  }}
+                  onOpen={() => {
+                    if (entry.kind === "folder") {
+                      openTokenRef.current += 1;
+                      setOpening(null);
+                      pendingFocusRef.current = { to: "up" };
+                      setPath(entry.path);
+                    } else {
+                      void handleOpenFile(entry);
+                    }
+                  }}
+                  act={act}
+                  onChanged={() => setReload((n) => n + 1)}
+                  onNotice={setNotice}
+                />
+              ))}
             </ul>
           )}
         </div>
@@ -625,12 +615,155 @@ export function ReadOnlyRootBrowser({
   );
 }
 
-export function ReadOnlyRootsSection({ roots }: { roots: ReadOnlyRootVm[] }) {
+/**
+ * One entry of a listed folder: its row button (a folder opens, a file opens in its viewer), its
+ * state on this device, its node and, on a writable drive, its writes — the "More" list, the same
+ * list as a desktop's right-click menu, and Delete/Backspace on the focused row asking the same
+ * confirmation. A folder row is a drop target while a drop uploads here (`dropOver` lights it).
+ */
+function DriveEntryRow({
+  root,
+  entry,
+  phone,
+  writable,
+  graphHeld,
+  busy,
+  selected,
+  dropOver,
+  registerRow,
+  onOpen,
+  act,
+  onChanged,
+  onNotice,
+}: {
+  root: ReadOnlyRootVm;
+  entry: ReadOnlyEntryVm;
+  phone: boolean;
+  writable: boolean;
+  graphHeld: boolean;
+  busy: boolean;
+  selected: boolean;
+  dropOver: boolean;
+  registerRow: (node: HTMLButtonElement | null) => void;
+  onOpen: () => void;
+  act: (what: string, call: () => Promise<unknown>) => Promise<void>;
+  onChanged: () => void;
+  onNotice: (message: string | null) => void;
+}) {
+  const buttonRef = useRef<HTMLButtonElement | null>(null);
+  const writes = useEntryWrites({
+    drive: root,
+    entry,
+    phone,
+    busy,
+    onChanged,
+    onNotice,
+    onDismiss: () => buttonRef.current?.focus(),
+  });
+  const Icon = iconForKind(entry.kind);
+  const folder = entry.kind === "folder";
+  const row = (
+    <li
+      aria-current={selected ? "true" : undefined}
+      data-drop-folder={writable && folder ? entry.id : undefined}
+      data-drop-over={dropOver ? "" : undefined}
+      className={cn(
+        "flex flex-wrap items-center gap-1 rounded-md pr-3",
+        selected && "bg-accent",
+        "data-[state=open]:bg-accent",
+        dropOver && "bg-accent ring-2 ring-ring ring-inset",
+      )}
+    >
+      <button
+        ref={(node) => {
+          buttonRef.current = node;
+          registerRow(node);
+        }}
+        type="button"
+        data-testid={`${READ_ONLY_ROW_TESTID}-${entry.id}`}
+        // A row with more controls (writes, its node) keeps its name 8rem wide and
+        // the controls wrap below it rather than squeezing it to a few letters.
+        className={cn(
+          "flex min-h-11 flex-1 items-center gap-2 px-3 py-2 text-sm",
+          writable || graphHeld ? "min-w-32" : "min-w-0",
+        )}
+        onClick={onOpen}
+        onKeyDown={(event) => {
+          // Finder's keys for a delete (⌫, ⌘⌫, Delete): the confirmation, never the delete.
+          if (
+            writable &&
+            (event.key === "Delete" || event.key === "Backspace") &&
+            !event.altKey &&
+            !event.ctrlKey &&
+            !event.shiftKey
+          ) {
+            event.preventDefault();
+            writes.askDelete();
+          }
+        }}
+      >
+        <Icon className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+        <span className="truncate">{entry.name}</span>
+      </button>
+      {/* A folder holds no bytes: only its pin and what is still arriving show. */}
+      {(!folder || entry.local.pinned !== "none") && (
+        <LocalStateMark local={entry.local} folder={folder} />
+      )}
+      <EntryTags node={entry.node} tags={entry.tags} />
+      {folder ? (
+        <PinButton
+          pinned={entry.local.pinned}
+          busy={busy}
+          onPin={() => void act("files.pin", () => filesPin(root.domain, root.drive, entry.path))}
+          onUnpin={() =>
+            void act("files.unpin", () => filesUnpin(root.domain, root.drive, entry.path))
+          }
+        />
+      ) : (
+        <FileActions
+          local={entry.local}
+          busy={busy}
+          onDownload={() =>
+            void act("files.materialize", () =>
+              filesMaterialize(root.domain, root.drive, entry.path),
+            )
+          }
+          onRelease={() =>
+            void act("files.dehydrate", () => filesDehydrate(root.domain, root.drive, entry.path))
+          }
+        />
+      )}
+      <EntryNodeButton
+        domain={root.domain}
+        entryId={entry.id}
+        node={entry.node}
+        held={graphHeld}
+        writable={writable}
+      />
+      {writable && writes.more}
+      {writable && writes.panel}
+    </li>
+  );
+  return writable && !phone ? <EntryContextMenu writes={writes}>{row}</EntryContextMenu> : row;
+}
+
+export function ReadOnlyRootsSection({
+  roots,
+  onDriveDeleted,
+}: {
+  roots: ReadOnlyRootVm[];
+  /** A drive was deleted from here: the host reads the roots again. */
+  onDriveDeleted?: () => void;
+}) {
   if (roots.length === 0) return null;
   return (
     <div data-slot={READ_ONLY_ROOTS_SLOT} className="flex flex-col gap-4">
       {roots.map((root) => (
-        <ReadOnlyRootBrowser key={`${root.domain}/${root.drive}`} root={root} />
+        <ReadOnlyRootBrowser
+          key={`${root.domain}/${root.drive}`}
+          root={root}
+          onDriveDeleted={onDriveDeleted}
+        />
       ))}
     </div>
   );

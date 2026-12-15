@@ -1,9 +1,23 @@
-import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  createEvent,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  CANCEL_LABEL,
   CLOSE_LABEL,
+  CREATE_LABEL,
+  DELETE_DRIVE_LABEL,
   DELETE_LABEL,
   MORE_LABEL,
+  NEW_FOLDER_INSIDE_LABEL,
+  NEW_FOLDER_INSIDE_NAME_LABEL,
   NEW_FOLDER_LABEL,
   OPEN_LABEL,
   RENAME_LABEL,
@@ -37,7 +51,7 @@ const NO_FOLDER = "Choose a folder for this drive to edit its files.";
 const ROOT: ReadOnlyRootVm = {
   domain: "neuradrive",
   drive: "Projects",
-  label: "Projects",
+  label: "neuradrive · Projects",
   rootId: "op-root",
   write: { writable: true, reason: null },
   freshness: { asOfMs: null, state: "current", sentence: null },
@@ -62,7 +76,7 @@ function listing(path: string, overrides: Partial<ReadOnlyListingVm> = {}): Read
   return {
     domain: ROOT.domain,
     drive: ROOT.drive,
-    label: ROOT.drive,
+    label: ROOT.label,
     path,
     entries: path === "" ? [entry("Designs", "folder"), entry("notes.md", "file")] : [],
     write: { writable: true, reason: null },
@@ -84,6 +98,9 @@ function listing(path: string, overrides: Partial<ReadOnlyListingVm> = {}): Read
     editId: EDIT_ID,
     queued: null,
     pickUpload: true,
+    dropUpload: true,
+    empty: null,
+    deleteDrive: false,
     ...overrides,
   };
 }
@@ -148,6 +165,7 @@ const mock = vi.hoisted(() => ({
   rename: vi.fn(),
   deletePlan: vi.fn(),
   remove: vi.fn(),
+  makeFolder: vi.fn(),
   openHere: vi.fn(),
   readText: vi.fn(),
   dialog: vi.fn(),
@@ -191,12 +209,21 @@ vi.mock("@/lib/ipc/client", async (importOriginal) => {
     filesDeletePlan: (d: string, r: string, p: string) => mock.deletePlan(d, r, p),
     filesDelete: (d: string, r: string, p: string) => mock.remove(d, r, p),
     filesOpenHere: (d: string, r: string, p: string) => mock.openHere(d, r, p),
+    filesMakeFolder: (d: string, r: string, p: string, n: string) => mock.makeFolder(d, r, p, n),
     syncReadText: (id: string, subpath: string) => mock.readText(id, subpath),
   };
 });
 
 beforeEach(() => {
-  for (const fn of [mock.list, mock.plan, mock.run, mock.rename, mock.deletePlan, mock.remove]) {
+  for (const fn of [
+    mock.list,
+    mock.plan,
+    mock.run,
+    mock.rename,
+    mock.deletePlan,
+    mock.remove,
+    mock.makeFolder,
+  ]) {
     fn.mockReset();
   }
   mock.list.mockImplementation(async (_d: string, _r: string, path: string) => listing(path));
@@ -495,5 +522,245 @@ describe("an open drive in Files", () => {
       fireEvent.click(within(row).getByRole("button", { name: OPEN_LABEL }));
     });
     expect(await screen.findByRole("alert")).toHaveTextContent(NO_FOLDER);
+  });
+});
+
+const FILE_PLAN: DeletePlanVm = {
+  question: "Delete “notes.md”?",
+  detail:
+    "It is deleted from the drive “Projects” on every device that holds it. The drive's history keeps the delete, so it can be reversed; this window has no undo for it.",
+  confirm: "Delete",
+  refusal: null,
+};
+
+/** Right-click `target`; answers whether the WebView's own menu was cancelled. */
+async function rightClick(target: HTMLElement): Promise<boolean> {
+  const event = createEvent.contextMenu(target, { clientX: 12, clientY: 8 });
+  fireEvent(target, event);
+  await screen.findByRole("menu");
+  return event.defaultPrevented;
+}
+
+function menuItems(): string[] {
+  return within(screen.getByRole("menu"))
+    .getAllByRole("menuitem")
+    .map((item) => item.textContent ?? "");
+}
+
+describe("a folder row's and a file row's own actions", () => {
+  it("makes a folder inside a folder row without opening it", async () => {
+    mock.makeFolder.mockResolvedValue("Designs/Q4");
+    render(<ReadOnlyRootBrowser root={ROOT} />);
+    const row = await rowOf("Designs");
+    fireEvent.click(within(row).getByRole("button", { name: MORE_LABEL("Designs") }));
+    expect(
+      within(row)
+        .getAllByRole("button")
+        .map((button) => button.textContent),
+    ).toEqual(expect.arrayContaining([NEW_FOLDER_INSIDE_LABEL, RENAME_LABEL, DELETE_LABEL]));
+    expect(within(row).queryByRole("button", { name: OPEN_LABEL })).toBeNull();
+    fireEvent.click(within(row).getByRole("button", { name: NEW_FOLDER_INSIDE_LABEL }));
+    fireEvent.change(
+      within(row).getByRole("textbox", { name: NEW_FOLDER_INSIDE_NAME_LABEL("Designs") }),
+      { target: { value: "Q4" } },
+    );
+    await act(async () => {
+      fireEvent.click(within(row).getByRole("button", { name: CREATE_LABEL }));
+    });
+    expect(mock.makeFolder).toHaveBeenCalledWith("neuradrive", "Projects", "Designs", "Q4");
+    // Still the drive's top folder: the row was not opened.
+    expect(mock.list.mock.calls.every((call) => call[2] === "")).toBe(true);
+  });
+
+  it("gives a right-click the row's actions, not the WebView's menu, and its Delete confirms", async () => {
+    mock.deletePlan.mockResolvedValue(FILE_PLAN);
+    render(<ReadOnlyRootBrowser root={ROOT} />);
+    const folder = await rowOf("Designs");
+    expect(await rightClick(folder)).toBe(true);
+    expect(menuItems()).toEqual([NEW_FOLDER_INSIDE_LABEL, RENAME_LABEL, DELETE_LABEL]);
+    fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+
+    const file = await rowOf("notes.md");
+    await rightClick(file);
+    const items = menuItems();
+    expect(items[0]).toBe(OPEN_LABEL);
+    expect(items.slice(-2)).toEqual([RENAME_LABEL, DELETE_LABEL]);
+    fireEvent.click(screen.getByRole("menuitem", { name: DELETE_LABEL }));
+    const confirm = await within(file).findByRole("group", { name: FILE_PLAN.question });
+    expect(mock.deletePlan).toHaveBeenCalledWith("neuradrive", "Projects", "notes.md");
+    expect(mock.remove).not.toHaveBeenCalled();
+    await act(async () => {
+      fireEvent.click(within(confirm).getByRole("button", { name: "Delete" }));
+    });
+    expect(mock.remove).toHaveBeenCalledWith("neuradrive", "Projects", "notes.md");
+  });
+
+  it("asks the same confirmation on Delete or Backspace of a focused row, and never deletes on the key", async () => {
+    mock.deletePlan.mockResolvedValue(FILE_PLAN);
+    render(<ReadOnlyRootBrowser root={ROOT} />);
+    const row = await rowOf("notes.md");
+    const button = screen.getByTestId(`${READ_ONLY_ROW_TESTID}-e-notes.md`);
+    button.focus();
+    fireEvent.keyDown(button, { key: "Backspace" });
+    const confirm = await within(row).findByRole("group", { name: FILE_PLAN.question });
+    // Cancel holds focus, so a second press of the key cannot confirm.
+    await waitFor(() =>
+      expect(within(confirm).getByRole("button", { name: CANCEL_LABEL })).toHaveFocus(),
+    );
+    fireEvent.keyDown(document.activeElement as Element, { key: "Backspace" });
+    expect(mock.remove).not.toHaveBeenCalled();
+    fireEvent.click(within(confirm).getByRole("button", { name: CANCEL_LABEL }));
+    await waitFor(() => expect(button).toHaveFocus());
+
+    fireEvent.keyDown(button, { key: "Delete" });
+    await within(row).findByRole("group", { name: FILE_PLAN.question });
+    expect(mock.deletePlan).toHaveBeenCalledTimes(2);
+    expect(mock.remove).not.toHaveBeenCalled();
+  });
+
+  it("offers no writes, no menu and no key delete on a read-only copy", async () => {
+    mock.list.mockImplementation(async (_d: string, _r: string, path: string) =>
+      listing(path, {
+        write: { writable: false, reason: "read-only copy" },
+        dropUpload: false,
+        pickUpload: false,
+      }),
+    );
+    render(<ReadOnlyRootBrowser root={ROOT} />);
+    const row = await rowOf("notes.md");
+    expect(within(row).queryByRole("button", { name: MORE_LABEL("notes.md") })).toBeNull();
+    fireEvent.keyDown(screen.getByTestId(`${READ_ONLY_ROW_TESTID}-e-notes.md`), {
+      key: "Delete",
+    });
+    fireEvent.contextMenu(row);
+    expect(screen.queryByRole("menu")).toBeNull();
+    expect(mock.deletePlan).not.toHaveBeenCalled();
+    expect(mock.drop.handler).toBeNull();
+  });
+});
+
+describe("a drop onto a folder row", () => {
+  it("lights the folder row it is over and uploads into that folder", async () => {
+    mock.plan.mockResolvedValue({ ...PLAN, question: null, choices: [], collisions: 0 });
+    render(<ReadOnlyRootBrowser root={ROOT} />);
+    const designs = await rowOf("Designs");
+    const notes = await rowOf("notes.md");
+    await waitFor(() => expect(mock.drop.handler).not.toBeNull());
+    const send = (payload: unknown, over: Element) => {
+      document.elementFromPoint = () => over;
+      act(() => {
+        mock.drop.handler?.({ payload });
+      });
+    };
+    const at = { x: 20, y: 20 };
+
+    send({ type: "enter", paths: PICKS, position: at }, within(designs).getByText("Designs"));
+    expect(designs).toHaveAttribute("data-drop-over");
+    send({ type: "over", position: at }, notes);
+    // A file row is no folder: the drop would go into the folder listed, and nothing is lit.
+    expect(designs).not.toHaveAttribute("data-drop-over");
+    expect(notes).not.toHaveAttribute("data-drop-over");
+    send({ type: "over", position: at }, designs);
+    expect(designs).toHaveAttribute("data-drop-over");
+    send({ type: "leave" }, designs);
+    expect(designs).not.toHaveAttribute("data-drop-over");
+
+    send({ type: "drop", paths: PICKS, position: at }, within(designs).getByText("Designs"));
+    await screen.findByRole("region", { name: UPLOAD_LABEL });
+    expect(mock.plan).toHaveBeenCalledWith("neuradrive", "Projects", "Designs", PICKS);
+    expect(designs).not.toHaveAttribute("data-drop-over");
+  });
+
+  it("divides the webview's physical position by the device pixel ratio", async () => {
+    mock.plan.mockResolvedValue({ ...PLAN, question: null, choices: [], collisions: 0 });
+    const ratio = window.devicePixelRatio;
+    Object.defineProperty(window, "devicePixelRatio", { value: 2, configurable: true });
+    try {
+      render(<ReadOnlyRootBrowser root={ROOT} />);
+      const designs = await rowOf("Designs");
+      await waitFor(() => expect(mock.drop.handler).not.toBeNull());
+      const asked: [number, number][] = [];
+      document.elementFromPoint = (x: number, y: number) => {
+        asked.push([x, y]);
+        return designs;
+      };
+      act(() => {
+        mock.drop.handler?.({ payload: { type: "over", position: { x: 300, y: 120 } } });
+      });
+      expect(asked).toEqual([[150, 60]]);
+    } finally {
+      Object.defineProperty(window, "devicePixelRatio", { value: ratio, configurable: true });
+    }
+  });
+
+  it("takes no drop where Rust says a drop does not upload here", async () => {
+    mock.list.mockImplementation(async (_d: string, _r: string, path: string) =>
+      listing(path, { dropUpload: false }),
+    );
+    render(<ReadOnlyRootBrowser root={ROOT} />);
+    await rowOf("Designs");
+    await act(async () => {});
+    expect(mock.drop.handler).toBeNull();
+  });
+});
+
+describe("an empty drive", () => {
+  const EMPTY = "This drive is empty. Upload files or drop them here.";
+  const DRIVE_PLAN: DeletePlanVm = {
+    question: "Delete the drive “Projects”?",
+    detail:
+      "The drive “Projects” is empty. Deleting it removes it from Files on every device; the domain's history keeps the delete.",
+    confirm: "Delete this drive",
+    refusal: null,
+  };
+  const emptyDrive = () =>
+    mock.list.mockImplementation(async (_d: string, _r: string, path: string) =>
+      listing(path, { entries: [], empty: EMPTY, deleteDrive: path === "" }),
+    );
+
+  it("says Rust's empty sentence and deletes itself only after Rust's confirmation", async () => {
+    emptyDrive();
+    mock.deletePlan.mockResolvedValue(DRIVE_PLAN);
+    mock.remove.mockResolvedValue(undefined);
+    const onDriveDeleted = vi.fn();
+    render(<ReadOnlyRootBrowser root={ROOT} onDriveDeleted={onDriveDeleted} />);
+    expect(await screen.findByText(EMPTY)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: DELETE_DRIVE_LABEL }));
+    const confirm = await screen.findByRole("group", { name: DRIVE_PLAN.question });
+    expect(mock.deletePlan).toHaveBeenCalledWith("neuradrive", "Projects", "");
+    expect(within(confirm).getByText(DRIVE_PLAN.detail)).toBeTruthy();
+    expect(mock.remove).not.toHaveBeenCalled();
+    await act(async () => {
+      fireEvent.click(within(confirm).getByRole("button", { name: DRIVE_PLAN.confirm }));
+    });
+    expect(mock.remove).toHaveBeenCalledWith("neuradrive", "Projects", "");
+    expect(onDriveDeleted).toHaveBeenCalledTimes(1);
+  });
+
+  it("shows the server's refusal as it is said, and the drive stays", async () => {
+    emptyDrive();
+    mock.deletePlan.mockResolvedValue(DRIVE_PLAN);
+    mock.remove.mockRejectedValue({
+      code: "internal",
+      message: "You may not change this drive.",
+      accountId: null,
+      retriable: false,
+    });
+    const onDriveDeleted = vi.fn();
+    render(<ReadOnlyRootBrowser root={ROOT} onDriveDeleted={onDriveDeleted} />);
+    fireEvent.click(await screen.findByRole("button", { name: DELETE_DRIVE_LABEL }));
+    const confirm = await screen.findByRole("group", { name: DRIVE_PLAN.question });
+    await act(async () => {
+      fireEvent.click(within(confirm).getByRole("button", { name: DRIVE_PLAN.confirm }));
+    });
+    expect(await screen.findByRole("alert")).toHaveTextContent("You may not change this drive.");
+    expect(onDriveDeleted).not.toHaveBeenCalled();
+  });
+
+  it("offers no delete for a drive that holds anything", async () => {
+    render(<ReadOnlyRootBrowser root={ROOT} />);
+    await rowOf("notes.md");
+    expect(screen.queryByRole("button", { name: DELETE_DRIVE_LABEL })).toBeNull();
   });
 });

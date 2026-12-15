@@ -97,7 +97,7 @@ function root(freshness: ReadOnlyRootVm["freshness"]): ReadOnlyRootVm {
   return {
     domain: "tgdrive",
     drive: "tgdrive",
-    label: "tgdrive · read-only copy",
+    label: "tgdrive · tgdrive · read-only copy",
     rootId: "root-tgdrive",
     write: {
       writable: false,
@@ -111,7 +111,7 @@ function makeListing(domain: string, drive: string, path: string): ReadOnlyListi
   return {
     domain,
     drive,
-    label: `${drive} · read-only copy`,
+    label: `${domain} · ${drive} · read-only copy`,
     path,
     entries: TREE[path] ?? [],
     write: {
@@ -123,6 +123,9 @@ function makeListing(domain: string, drive: string, path: string): ReadOnlyListi
     editId: null,
     queued: null,
     pickUpload: false,
+    dropUpload: false,
+    empty: (TREE[path] ?? []).length === 0 ? "This folder is empty." : null,
+    deleteDrive: false,
     card: card(domain, drive),
   };
 }
@@ -196,7 +199,7 @@ describe("118.4 — the read-only root (AC5, AC3)", () => {
     );
 
     const summary = screen.getByTestId("files-read-only-summary");
-    expect(screen.getByText("tgdrive · read-only copy")).toBeTruthy();
+    expect(screen.getByText("tgdrive · tgdrive · read-only copy")).toBeTruthy();
     expect(screen.getByText(READ_ONLY_BADGE)).toBeTruthy();
     if (expectedAsOf !== null) {
       expect(screen.getByText(expectedAsOf)).toBeTruthy();

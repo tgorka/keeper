@@ -561,7 +561,16 @@ export function FilesPhonePane() {
           </div>
         )}
         <div ref={scrollRef} className="flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto">
-          <ReadOnlyRootBrowser root={readOnly} titled={false} phone reloadSignal={rootsReload} />
+          <ReadOnlyRootBrowser
+            root={readOnly}
+            titled={false}
+            phone
+            reloadSignal={rootsReload}
+            onDriveDeleted={() => {
+              setReadOnly(null);
+              setRootsReload((n) => n + 1);
+            }}
+          />
         </div>
       </div>
     );
