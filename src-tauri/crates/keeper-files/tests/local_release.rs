@@ -1111,6 +1111,60 @@ fn the_release_budget_stops_a_pass_and_the_next_one_continues() {
     assert!(walk(dev.folder.path()).is_empty());
 }
 
+/// A file the ledger records as larger than the whole `RELEASE_BUDGET_BYTES`
+/// is attempted rather than stopping every pass in front of it: the first
+/// pass releases it and stops there, and the next pass goes on to the file
+/// behind it.
+#[test]
+fn a_file_larger_than_the_byte_budget_is_released_and_the_next_pass_continues() {
+    let world = World::new();
+    let (one, _) = world.file(&world.docs, "one.bin", &pattern(32, 1));
+    let (two, _) = world.file(&world.docs, "two.bin", &pattern(32, 2));
+    // Passes walk the ledger in entry-id order: the large file is the first.
+    let ((big, big_name), (_, small_name)) = if one < two {
+        ((one, "one.bin"), (two, "two.bin"))
+    } else {
+        ((two, "two.bin"), (one, "one.bin"))
+    };
+    let dev = device(&world);
+    for name in ["one.bin", "two.bin"] {
+        dev.files
+            .materialize(&at(&format!("Docs/{name}")), &mut |_| {})
+            .expect("materialize");
+    }
+    // The ledger's size is what the budget is spent against; the bytes on
+    // disk can stay small.
+    let over = keeper_folder::release::RELEASE_BUDGET_BYTES + 1;
+    let db = rusqlite::Connection::open(dev.state.path().join("files.sqlite")).expect("db");
+    let changed = db
+        .execute(
+            "UPDATE materialized SET size_bytes = ?1 WHERE entry_id = ?2",
+            rusqlite::params![i64::try_from(over).expect("size fits in i64"), big],
+        )
+        .expect("record a large size");
+    assert_eq!(changed, 1);
+
+    dev.knobs.set_now(T0 + 2 * ttl_ms());
+    let first = dev.files.release(Trigger::Edge).expect("first pass");
+    let first = first
+        .iter()
+        .find(|r| r.drive == DRIVE)
+        .expect("drive report");
+    assert_eq!(first.released, [format!("Docs/{big_name}")]);
+    assert!(first.budget_stopped);
+    assert!(!dev.path(&format!("Docs/{big_name}")).exists());
+    assert!(dev.path(&format!("Docs/{small_name}")).is_file());
+
+    let second = dev.files.release(Trigger::Edge).expect("second pass");
+    let second = second
+        .iter()
+        .find(|r| r.drive == DRIVE)
+        .expect("drive report");
+    assert_eq!(second.released, [format!("Docs/{small_name}")]);
+    assert!(!second.budget_stopped);
+    assert!(walk(dev.folder.path()).is_empty());
+}
+
 fn edit_queued_offline(dev: &Device) -> (PathBuf, Vec<u8>) {
     let path = dev.path("Docs/a.md");
     let edited = pattern(300, 99);

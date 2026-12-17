@@ -1566,9 +1566,13 @@ impl Files {
     }
 
     /// A release pass over every drive with a folder, asked by `trigger`:
-    /// each drive's mode first, then the files whose clock is due, at most
-    /// `RELEASE_BUDGET_OBJECTS` attempts and `RELEASE_BUDGET_BYTES` bytes, from
-    /// where the last pass stopped.
+    /// each drive's mode first, then the files whose clock is due, from where
+    /// the last pass stopped, within `RELEASE_BUDGET_OBJECTS` attempts and
+    /// `RELEASE_BUDGET_BYTES` bytes. As in keeper-sync's pass, both are
+    /// checked *before* an attempt and the bytes are counted *after* it, so
+    /// the file that crosses the byte ceiling has its attempt and the pass
+    /// stops at the next one: a file larger than the whole budget is released
+    /// rather than stopping every pass in front of it.
     pub fn release(&self, trigger: Trigger) -> Result<Vec<DriveRelease>, FilesError> {
         self.guard_left()?;
         let mut reports = Vec::new();
@@ -1654,15 +1658,12 @@ impl Files {
             if due > now {
                 continue;
             }
-            let size = row.size_bytes.unwrap_or_default();
-            if attempts >= RELEASE_BUDGET_OBJECTS
-                || bytes.saturating_add(size) > RELEASE_BUDGET_BYTES
-            {
+            if attempts >= RELEASE_BUDGET_OBJECTS || bytes >= RELEASE_BUDGET_BYTES {
                 report.budget_stopped = true;
                 break;
             }
             attempts += 1;
-            bytes += size;
+            bytes = bytes.saturating_add(row.size_bytes.unwrap_or_default());
             cursor = Some(row.entry_id.clone());
             let open_probe = if let Some(make_pass) = self.probes.open_pass.as_ref() {
                 pass_open.get_or_insert_with(|| make_pass())
