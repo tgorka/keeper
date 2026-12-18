@@ -130,7 +130,7 @@ function OperationValue({ value }: { value: WireValueVm }) {
     <li className="flex flex-wrap items-baseline gap-x-1.5 gap-y-1">
       <span className="text-muted-foreground">{value.field}:</span>
       {value.generated && !isGeneratedSummary ? (
-        <span className="rounded bg-muted px-1 text-[10px] text-muted-foreground">generated</span>
+        <span className="rounded bg-muted px-1 text-meta text-muted-foreground">generated</span>
       ) : null}
       {value.old !== null ? (
         <>
@@ -429,7 +429,7 @@ export function LocalApiSection({ open }: { open: boolean }) {
 
   return (
     <section aria-labelledby={headingId} className="space-y-4">
-      <h3 id={headingId} className="text-base font-semibold">
+      <h3 id={headingId} className="text-sm font-semibold">
         {WIRE_TITLE}
       </h3>
       {error !== null ? (

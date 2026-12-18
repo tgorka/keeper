@@ -131,7 +131,7 @@ export function EntryTags({ node, tags }: { node: NodeMark | null; tags: string[
           <Tag className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
           <span className="sr-only">{nodeLinkText(node)}</span>
           {node.titleGenerated ? (
-            <span aria-hidden="true" className="rounded bg-muted px-1 text-[10px]">
+            <span aria-hidden="true" className="rounded bg-muted px-1 text-meta">
               generated
             </span>
           ) : null}
