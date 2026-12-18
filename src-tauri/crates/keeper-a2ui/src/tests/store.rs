@@ -19,7 +19,6 @@ use keeper_a2ui_api::{
 use loro::LoroDoc;
 use rusqlite::Connection;
 use serde_json::{json, Value};
-use tokio::sync::mpsc::UnboundedReceiver;
 use tracing::field::{Field, Visit};
 use tracing::span::{Attributes, Id, Record};
 use tracing::{Event, Subscriber};
@@ -28,7 +27,7 @@ use tracing_subscriber::registry::LookupSpan;
 use tracing_subscriber::Layer;
 
 use super::{object, open, upsert, ManualClock, T0};
-use crate::{A2uiError, Caller, Code, Store};
+use crate::{A2uiError, Caller, Code, Store, Watch, WATCH_CAPACITY};
 
 fn db(dir: &Path) -> Connection {
     Connection::open(dir.join("a2ui/a2ui.db")).expect("a2ui.db")
@@ -94,7 +93,7 @@ fn reason_of<T: std::fmt::Debug>(outcome: Result<T, A2uiError>) -> Option<&'stat
 }
 
 /// Every batch received so far.
-fn drain(rx: &mut UnboundedReceiver<A2uiBatchVm>) -> Vec<A2uiBatchVm> {
+fn drain(rx: &mut Watch) -> Vec<A2uiBatchVm> {
     let mut out = Vec::new();
     while let Ok(batch) = rx.try_recv() {
         out.push(batch);
@@ -1172,13 +1171,17 @@ fn a_watch_misses_and_repeats_no_revision() {
         .watch(Caller::Person, StateWatchInput::default())
         .expect("watch");
     let at = revision("alpha").max(revision("beta"));
+    // Read while the writer runs, as a renderer does: the queue is bounded
+    // (WATCH_CAPACITY) and a subscriber that stops reading is cut off.
+    let mut batches = Vec::new();
     while revision("alpha") < at + AFTER || revision("beta") < at + AFTER {
+        batches.extend(drain(&mut rx));
         thread::yield_now();
     }
     stop.store(true, Ordering::SeqCst);
     writer.join().expect("the writer");
-
-    let batches = drain(&mut rx);
+    batches.extend(drain(&mut rx));
+    assert!(!rx.lagged(), "a reading subscriber keeps up");
     let mut first: BTreeMap<String, u64> = BTreeMap::new();
     let mut last: BTreeMap<String, u64> = BTreeMap::new();
     let mut later: BTreeMap<String, usize> = BTreeMap::new();
@@ -1424,7 +1427,7 @@ fn a_patch_emits_resolved_values() {
         .watch(Caller::Person, StateWatchInput::default())
         .expect("watch");
     drain(&mut rx);
-    let messages = |rx: &mut UnboundedReceiver<A2uiBatchVm>| {
+    let messages = |rx: &mut Watch| {
         let batches = drain(rx);
         assert_eq!(batches.len(), 1);
         batches
@@ -1601,4 +1604,229 @@ fn a_failed_eviction_changes_nothing() {
         .surface_upsert(Caller::Person, upsert("one_more"))
         .expect("the eviction succeeds");
     assert!(store.state_get(Caller::Person, get("s00", None)).is_err());
+}
+
+/// Review 2, finding 5: the stateless checks run before the surface is
+/// looked up, so an invalid definition is refused with its reason whether
+/// or not the id is held, and whatever token comes with it. The answer
+/// depends on the input alone and says nothing about the surface.
+#[test]
+fn an_invalid_definition_is_refused_before_the_surface_is_reached() {
+    let dir = tempfile::tempdir().expect("dir");
+    let store = open(dir.path(), &ManualClock::at(T0));
+    let token = store
+        .surface_upsert(Caller::Agent, upsert("board"))
+        .expect("create")
+        .owner_token
+        .expect("a token");
+    let invalid = |id: &str, token: Option<&str>| {
+        let mut input = upsert(id);
+        input.owner_token = token.map(str::to_owned);
+        input.components[1] = object(json!({"id": "heading", "component": "Image", "url": "x"}));
+        input
+    };
+    for (id, token) in [
+        ("board", None),
+        ("board", Some("not-the-token")),
+        ("board", Some(token.as_str())),
+        ("nowhere", None),
+    ] {
+        assert_eq!(
+            reason_of(store.surface_upsert(Caller::Agent, invalid(id, token))),
+            Some(reason::NOT_IN_CATALOG),
+            "{id} {token:?}"
+        );
+    }
+    let mut send = upsert("board");
+    send.send_data_model = Some(true);
+    assert_eq!(
+        reason_of(store.surface_upsert(Caller::Agent, send)),
+        Some(reason::SEND_DATA_MODEL)
+    );
+    // A valid definition still needs the token.
+    assert_eq!(
+        store
+            .surface_upsert(Caller::Agent, upsert("board"))
+            .expect_err("no token"),
+        A2uiError::unknown_surface()
+    );
+}
+
+/// `n` surface rows written straight to `a2ui.db`, each last active at `at`.
+fn seed_surfaces(dir: &Path, ids: &[String], at: u64) {
+    use keeper_a2ui_api::{Change, StateBackend, SurfaceRow};
+    let backend = crate::LocalSqliteBackend::open(dir).expect("the backend");
+    let definition = json!({
+        "catalog_id": keeper_a2ui_api::CATALOG_ID,
+        "components": upsert("x").components,
+    })
+    .to_string();
+    let changes: Vec<Change> = ids
+        .iter()
+        .map(|id| {
+            Change::PutSurface(SurfaceRow {
+                surface_id: id.clone(),
+                title: None,
+                definition_rev: 1,
+                definition: Some(definition.clone()),
+                revision: 1,
+                owner_token_sha256: None,
+                last_active_ms: at,
+                action_seq: 0,
+            })
+        })
+        .collect();
+    backend.commit(&changes).expect("seeded");
+}
+
+/// Review 2, m4: a store holding more than `a2uiMaxSurfaces` (a database
+/// written under a larger bound) evicts idle surfaces until a create fits,
+/// or refuses it and evicts none.
+#[test]
+fn a_store_over_its_bound_evicts_until_a_create_fits() {
+    let max = usize::try_from(LIMITS.max_surfaces).expect("n");
+    let ids: Vec<String> = (0..max + 2).map(|i| format!("s{i:02}")).collect();
+    let dir = tempfile::tempdir().expect("dir");
+    seed_surfaces(dir.path(), &ids[..2], T0 + 1);
+    seed_surfaces(dir.path(), &ids[2..], T0 + LIMITS.surface_idle_ttl_ms);
+    let clock = ManualClock::at(T0 + LIMITS.surface_idle_ttl_ms + 1);
+    let store = open(dir.path(), &clock);
+    let count = || -> usize {
+        let rows: i64 = db(dir.path())
+            .query_row("SELECT COUNT(*) FROM surface", [], |r| r.get(0))
+            .expect("count");
+        usize::try_from(rows).expect("n")
+    };
+    assert_eq!(
+        reason_of(store.surface_upsert(Caller::Person, upsert("one_more"))),
+        Some(reason::SURFACE_LIMIT),
+        "two idle surfaces cannot make room for a third over the bound"
+    );
+    assert_eq!(count(), max + 2, "a refused create evicts none");
+
+    clock.advance(LIMITS.surface_idle_ttl_ms);
+    let mut rx = store
+        .watch(Caller::Person, StateWatchInput::default())
+        .expect("watch");
+    drain(&mut rx);
+    store
+        .surface_upsert(Caller::Person, upsert("one_more"))
+        .expect("evicts three");
+    assert_eq!(count(), max);
+    let deleted: Vec<String> = drain(&mut rx)
+        .into_iter()
+        .filter_map(|batch| match batch.messages.as_slice() {
+            [A2uiMessage::DeleteSurface { delete_surface, .. }] => {
+                Some(delete_surface.surface_id.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        deleted,
+        ["s00", "s01", "s02"],
+        "least recently active first"
+    );
+}
+
+/// Review 2, m6: a delete's input takes `a2uiBatchMaxBytes`, as every other
+/// command's does, before its token is hashed.
+#[test]
+fn a_delete_takes_the_batch_bound() {
+    let dir = tempfile::tempdir().expect("dir");
+    let store = open(dir.path(), &ManualClock::at(T0));
+    store
+        .surface_upsert(Caller::Agent, upsert("board"))
+        .expect("create");
+    let huge = "t".repeat(usize::try_from(LIMITS.batch_max_bytes).expect("n"));
+    for caller in [Caller::Agent, Caller::Person] {
+        assert_eq!(
+            reason_of(store.surface_delete(caller, surface("board", Some(&huge)))),
+            Some(reason::BATCH_BYTES),
+            "{caller:?}"
+        );
+    }
+    assert!(store.state_get(Caller::Person, get("board", None)).is_ok());
+}
+
+/// Review 2, m6: a poll limit of 0 reads one action, as keeper's other
+/// listings clamp a zero page up to one, never to none: a pager that asked
+/// for nothing would never move its cursor.
+#[test]
+fn a_poll_limit_of_zero_reads_one() {
+    let dir = tempfile::tempdir().expect("dir");
+    let store = open(dir.path(), &ManualClock::at(T0));
+    store
+        .surface_upsert(Caller::Person, upsert("orders"))
+        .expect("create");
+    for n in 1..=2 {
+        store.action_emit(emit("orders", &ulid(n))).expect("emit");
+    }
+    let page = store
+        .action_poll(
+            Caller::Person,
+            ActionPollInput {
+                limit: Some(0),
+                ..poll("orders", None)
+            },
+        )
+        .expect("poll");
+    assert_eq!(page.actions.len(), 1);
+    assert_eq!(page.next.as_deref(), Some("1"));
+}
+
+/// Review 2, finding 4: a subscriber that stops reading is cut off once
+/// `WATCH_CAPACITY` batches wait for it: the store never blocks on it and
+/// holds no more than that for it, its stream ends after what was queued,
+/// and it reads `lagged`; a subscriber that reads keeps every revision.
+#[test]
+fn a_slow_subscriber_is_cut_off_without_holding_the_store() {
+    let dir = tempfile::tempdir().expect("dir");
+    let store = open(dir.path(), &ManualClock::at(T0));
+    store
+        .surface_upsert(Caller::Person, upsert("orders"))
+        .expect("create");
+    let mut slow = store
+        .watch(Caller::Person, StateWatchInput::default())
+        .expect("watch");
+    let mut fast = store
+        .watch(Caller::Person, StateWatchInput::default())
+        .expect("watch");
+    assert_eq!(store.subscriber_count(), 2);
+    let patches = WATCH_CAPACITY + 10;
+    let mut seen = drain(&mut fast);
+    for i in 0..patches {
+        store
+            .state_patch(
+                Caller::Person,
+                patch("orders", None, &[("/state/n", json!(i))]),
+            )
+            .expect("a patch never waits for a reader");
+        seen.extend(drain(&mut fast));
+    }
+    assert_eq!(store.subscriber_count(), 1, "the slow one was dropped");
+    assert!(!fast.lagged());
+    assert_eq!(seen.len(), patches + 1, "the opening and every patch");
+    assert!(seen.windows(2).all(|w| w[1].revision == w[0].revision + 1));
+
+    assert!(slow.lagged());
+    let queued = drain(&mut slow);
+    assert_eq!(queued.len(), WATCH_CAPACITY, "the queue, never more");
+    assert!(queued
+        .windows(2)
+        .all(|w| w[1].revision == w[0].revision + 1));
+    assert!(
+        matches!(
+            slow.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)
+        ),
+        "the stream ends after what was queued"
+    );
+    // It resyncs: a new watch opens with the surface whole, at its revision.
+    let mut again = store
+        .watch(Caller::Person, StateWatchInput::default())
+        .expect("watch");
+    let opening = drain(&mut again);
+    assert_eq!(opening.len(), 1);
+    assert_eq!(opening[0].revision, seen[seen.len() - 1].revision);
 }

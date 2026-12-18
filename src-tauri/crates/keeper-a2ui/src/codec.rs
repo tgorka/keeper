@@ -282,6 +282,12 @@ impl StateCodec for LoroCodec {
         Ok(fork)
     }
 
+    /// A refused set writes nothing: every refusal of [`Self::set_inner`]
+    /// comes before its first write (a missing map is created only on a
+    /// path that then cannot fail). Loro has no rollback, so committing only
+    /// on `Ok` would not undo a write either: an uncommitted op is committed
+    /// by the next export. The store applies every call to a fork it drops
+    /// on any refusal.
     fn set(&self, doc: &mut LoroDoc, pointer: &str, value: &Value) -> Result<(), PortError> {
         let outcome = Self::set_inner(doc, pointer, value);
         doc.commit();
@@ -434,9 +440,15 @@ mod tests {
             ("/draft/x", json!(1)),
             ("", json!({})),
         ] {
+            let before = LoroCodec.version(&d).expect("version");
             assert!(
                 matches!(set(&mut d, pointer, value), Err(PortError::Codec(_))),
                 "{pointer}"
+            );
+            assert_eq!(
+                LoroCodec.version(&d).expect("version"),
+                before,
+                "{pointer} wrote nothing"
             );
         }
         assert_eq!(state(&d), json!({"n": 1, "l": [1]}));

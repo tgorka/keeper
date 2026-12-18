@@ -6,7 +6,7 @@
 //! bytes (A2UI/AD-4).
 
 use keeper_a2ui_api::op::{StateGetInput, StatePatch, StatePatchInput, SurfaceInput};
-use keeper_a2ui_api::CODEC_HEADER;
+use keeper_a2ui_api::{CODEC_HEADER, LIMITS};
 use rusqlite::Connection;
 use serde_json::{json, Value};
 
@@ -207,4 +207,120 @@ fn concurrent_edits_converge_on_both_stores() {
         }
     }
     assert!(checked_headers);
+}
+
+/// Review 2, finding 7: compaction (`a2uiCompactAfterDeltas`) crossed with
+/// deltas that arrive out of order and more than once, and with reopens of
+/// the receiving store mid-stream: after everything is delivered the two
+/// stores hold one deep value, before and after a final reopen, and each
+/// holds no more deltas than the bound past its snapshot.
+#[test]
+fn compaction_holds_under_shuffled_duplicate_deltas_and_reopens() {
+    const ROUNDS: u64 = 4;
+    let base_seed = std::env::var("A2UI_FUZZ_SEED")
+        .ok()
+        .and_then(|s| u64::from_str_radix(s.trim_start_matches("0x"), 16).ok())
+        .unwrap_or(0xC0_4BAC_7E01);
+    let edits = usize::try_from(LIMITS.compact_after_deltas).expect("n") * 2 + 8;
+    let clock = ManualClock::at(T0);
+    let reopen = |side: &mut Side| {
+        let fresh = open(side.dir.path(), &clock);
+        drop(std::mem::replace(&mut side.store, fresh));
+    };
+    for round in 0..ROUNDS {
+        let seed = base_seed.wrapping_add(round);
+        let mut rng = Rng(seed);
+        let id = format!("cz{round}");
+        let mut a = side();
+        let mut b = side();
+        for side in [&mut a, &mut b] {
+            side.token = side
+                .store
+                .surface_upsert(Caller::Agent, upsert(&id))
+                .unwrap_or_else(|e| panic!("seed {seed:#x}: create: {e:?}"))
+                .owner_token
+                .expect("a token");
+        }
+        let mut to_a: Vec<Vec<u8>> = Vec::new();
+        let mut to_b: Vec<Vec<u8>> = Vec::new();
+        for _ in 0..edits {
+            // Mostly a's edits, so b compacts on imports as well as on its
+            // own patches.
+            let on_a = rng.below(4) != 0;
+            let (from, queue) = if on_a {
+                (&a, &mut to_b)
+            } else {
+                (&b, &mut to_a)
+            };
+            let before = from.store.state_version(&id).expect("version");
+            let key = rng.below(12);
+            let applied = from.store.state_patch(
+                Caller::Agent,
+                StatePatchInput {
+                    surface_id: id.clone(),
+                    owner_token: Some(from.token.clone()),
+                    patches: vec![StatePatch {
+                        path: format!("/state/k{key}"),
+                        value: value(&mut rng),
+                    }],
+                },
+            );
+            if applied.is_ok() {
+                queue.push(
+                    from.store
+                        .export_state(&id, Some(&before))
+                        .expect("export")
+                        .blob,
+                );
+            }
+            for (queue, to) in [(&mut to_a, &a), (&mut to_b, &b)] {
+                if !queue.is_empty() && rng.below(3) == 0 {
+                    let at = rng.below(queue.len());
+                    // A quarter of the deliveries repeat a blob that stays
+                    // queued, to arrive again later.
+                    let blob = if rng.below(4) == 0 {
+                        queue[at].clone()
+                    } else {
+                        queue.swap_remove(at)
+                    };
+                    to.store
+                        .import_state(&id, &blob)
+                        .unwrap_or_else(|e| panic!("seed {seed:#x}: an import failed: {e:?}"));
+                }
+            }
+            if rng.below(40) == 0 {
+                reopen(&mut b);
+            }
+        }
+        reopen(&mut b);
+        while !to_a.is_empty() || !to_b.is_empty() {
+            deliver(&mut rng, &mut to_a, &a, &id, seed);
+            deliver(&mut rng, &mut to_b, &b, &id, seed);
+        }
+        assert_eq!(
+            whole(&a, &id),
+            whole(&b, &id),
+            "seed {seed:#x} (A2UI_FUZZ_SEED={base_seed:x}, round {round}): the deltas diverge"
+        );
+        let expected = whole(&a, &id);
+        reopen(&mut a);
+        reopen(&mut b);
+        assert_eq!(whole(&a, &id), expected, "seed {seed:#x}: a after a reopen");
+        assert_eq!(whole(&b, &id), expected, "seed {seed:#x}: b after a reopen");
+        for side in [&a, &b] {
+            let conn = Connection::open(side.dir.path().join("a2ui/a2ui.db")).expect("db");
+            let held: i64 = conn
+                .query_row("SELECT COUNT(*) FROM delta", [], |r| r.get(0))
+                .expect("count");
+            let snapshots: i64 = conn
+                .query_row("SELECT COUNT(*) FROM snapshot", [], |r| r.get(0))
+                .expect("count");
+            assert!(
+                u64::try_from(held).expect("n") <= LIMITS.compact_after_deltas + 1,
+                "seed {seed:#x}: {held} deltas held"
+            );
+            assert_eq!(snapshots, 1, "seed {seed:#x}: one snapshot");
+            assert!(all_blobs_headed(side));
+        }
+    }
 }

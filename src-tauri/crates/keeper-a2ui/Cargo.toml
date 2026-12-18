@@ -28,9 +28,13 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 hex = { workspace = true }
+# Owner-token digests compared in constant time. BSD-3-Clause; already in
+# the lock.
+subtle = "2"
 thiserror = { workspace = true }
 tracing = { workspace = true }
-# `sync::mpsc` only: state_watch's receivers. The store is synchronous.
+# `sync::mpsc` only: state_watch's bounded channels. The store is
+# synchronous.
 tokio = { workspace = true }
 # UAX #31 component ids. Already in the lock.
 unicode-ident = "1"

@@ -244,14 +244,20 @@ fn longest_array(value: &Value) -> u64 {
     }
 }
 
-/// Every `@call` under `value` names a catalog function.
+/// Every `@call` under `value` names a catalog function, and a call that
+/// names its catalog (`catalogId`, which the catalog's `FunctionCommon`
+/// admits as any string, or `@catalogId`) names `keeper:a2ui/v1`.
 fn calls_in_catalog(catalog: &Catalog, value: &Value) -> Result<(), A2uiError> {
     match value {
         Value::Array(items) => items.iter().try_for_each(|v| calls_in_catalog(catalog, v)),
         Value::Object(map) => {
             if let Some(call) = map.get("@call") {
                 let known = call.as_str().is_some_and(|name| catalog.has_function(name));
-                if !known {
+                let elsewhere = ["catalogId", "@catalogId"]
+                    .iter()
+                    .filter_map(|key| map.get(*key))
+                    .any(|id| id.as_str() != Some(CATALOG_ID));
+                if !known || elsewhere {
                     return Err(refuse(
                         reason::NOT_IN_CATALOG,
                         "a function outside keeper:a2ui/v1",
@@ -262,6 +268,28 @@ fn calls_in_catalog(catalog: &Catalog, value: &Value) -> Result<(), A2uiError> {
         }
         _ => Ok(()),
     }
+}
+
+/// An input's binding: `/draft/` and at least one RFC 6901 segment
+/// (`INPUT_UNDER_STATE` anywhere else, `PATH` for an empty segment or a bad
+/// `~` escape).
+fn draft_binding(name: &str, property: &str, path: &Value) -> Result<(), A2uiError> {
+    let Some(pointer) = path.as_str().filter(|p| p.starts_with(DRAFT_PREFIX)) else {
+        return Err(refuse(
+            reason::INPUT_UNDER_STATE,
+            format!("{name}.{property} binds under /draft/"),
+        ));
+    };
+    segments(pointer).map(|_| ()).map_err(|e| {
+        refuse(
+            reason::PATH,
+            match e {
+                PointerError::EmptySegment => "an input binding with an empty segment",
+                PointerError::BadEscape => "an input binding with a bad ~ escape",
+                PointerError::NoSlash => "an input binding that does not start with /",
+            },
+        )
+    })
 }
 
 impl Validator {
@@ -341,12 +369,7 @@ impl Validator {
         if let Some(property) = self.catalog.input_binding(name) {
             if let Some(Value::Object(binding)) = component.get(property) {
                 if let Some(path) = binding.get("@path") {
-                    if !path.as_str().is_some_and(|p| p.starts_with(DRAFT_PREFIX)) {
-                        return Err(refuse(
-                            reason::INPUT_UNDER_STATE,
-                            format!("{name}.{property} binds under /draft/"),
-                        ));
-                    }
+                    draft_binding(name, property, path)?;
                 }
             }
         }
@@ -606,6 +629,62 @@ mod tests {
             ),
             Ok(())
         );
+        assert_eq!(
+            definition(
+                json!([{"id": "root", "component": "TextField", "label": "n", "value": {"@path": "/draft/a~1b/c~0d/0"}}])
+            ),
+            Ok(())
+        );
+    }
+
+    /// A function call may name its catalog (`catalogId`, which the
+    /// catalog's `FunctionCommon` admits as any string): only
+    /// `keeper:a2ui/v1` (Review 2, finding 2).
+    #[test]
+    fn a_function_call_draws_from_this_catalog_only() {
+        let call = |extra: Value| {
+            let mut call = json!({"@call": "formatString", "args": {"value": "x"}});
+            if let (Value::Object(call), Value::Object(extra)) = (&mut call, extra) {
+                call.extend(extra);
+            }
+            json!([{"id": "root", "component": "Text", "text": call}])
+        };
+        assert_eq!(definition(call(json!({}))), Ok(()));
+        assert_eq!(definition(call(json!({"catalogId": CATALOG_ID}))), Ok(()));
+        for extra in [
+            json!({"catalogId": "other"}),
+            json!({"catalogId": ""}),
+            json!({"catalogId": 3}),
+            json!({"@catalogId": "other"}),
+        ] {
+            assert_eq!(
+                reason_of(definition(call(extra.clone()))),
+                Some(reason::NOT_IN_CATALOG),
+                "{extra}"
+            );
+        }
+    }
+
+    /// An input binds a place under `/draft`: at least one segment, each
+    /// RFC 6901 (Review 2, m2).
+    #[test]
+    fn an_input_binds_a_place_under_draft() {
+        for (path, expected) in [
+            ("/draft/", reason::PATH),
+            ("/draft//x", reason::PATH),
+            ("/draft/x/", reason::PATH),
+            ("/draft/a~2", reason::PATH),
+            ("/draft/a~", reason::PATH),
+            ("/draft", reason::INPUT_UNDER_STATE),
+        ] {
+            assert_eq!(
+                reason_of(definition(
+                    json!([{"id": "root", "component": "TextField", "label": "n", "value": {"@path": path}}])
+                )),
+                Some(expected),
+                "{path}"
+            );
+        }
         assert_eq!(
             reason_of(validator().expect("v").definition("other", &[])),
             Some(reason::NOT_IN_CATALOG)

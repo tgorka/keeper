@@ -13,15 +13,9 @@
 //!
 //! The store is wired into no composition here: E02's `module.rs` binds the
 //! operations (its mutators take the `Present` witness there), E03 streams
-//! the batches to the webview, E04 adds the Syncular backend.
-
-#![cfg_attr(
-    not(test),
-    allow(
-        dead_code,
-        reason = "the store's mutators are crate-private until E02's module.rs binds them"
-    )
-)]
+//! the batches to the webview, E04 adds the Syncular backend. Until then the
+//! crate-private entry points carry their own `allow(dead_code)`, each
+//! naming who binds it.
 
 mod clock;
 mod codec;
@@ -37,4 +31,4 @@ pub use clock::{Clock, SystemClock};
 pub use codec::LoroCodec;
 pub use error::{A2uiError, Code};
 pub use sqlite::LocalSqliteBackend;
-pub use store::{Caller, Store};
+pub use store::{Caller, Store, Watch, WATCH_CAPACITY};
