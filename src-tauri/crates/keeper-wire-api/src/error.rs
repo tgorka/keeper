@@ -18,6 +18,9 @@ fn specific(code: Code, kind: &str) -> Option<&'static str> {
     Some(match (code, kind) {
         (Code::Refused, "writes_refused") => "this device's wire does not accept changes",
         (Code::Refused, "no_proposal_form") => "this change cannot be made as a proposal",
+        (Code::Refused, "surfaces_refused") => {
+            "this device does not let programs draw surfaces in keeper"
+        }
         (Code::Refused, "serve_no_proposals") => {
             "keeper-cli serve makes no proposals: they are made where keeper itself listens."
         }
@@ -34,6 +37,9 @@ fn specific(code: Code, kind: &str) -> Option<&'static str> {
             "too many open proposals: until you decide a proposal or one expires"
         }
         (Code::ResourceExhausted, "burst") => "too many changes this minute; try again shortly",
+        (Code::ResourceExhausted, "present_rate") => {
+            "too many surface changes this minute; try again shortly"
+        }
         (Code::ResourceExhausted, "too_large") => "the answer is too large; ask for a page",
         (Code::ResourceExhausted, "fell_behind") => "you fell behind; open the stream again",
         (Code::ResourceExhausted, "line_too_long") => "the line is longer than the limit",

@@ -461,6 +461,12 @@
       "family": false,
       "key": "wire.vaults",
       "settable": "never"
+    },
+    {
+      "class": "never",
+      "family": false,
+      "key": "wire.surfaces",
+      "settable": "never"
     }
   ]
 }

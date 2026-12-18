@@ -1,0 +1,300 @@
+//! The a2ui module of keeper's runtime (A2UI/AD-8, AD-9; feature `module`):
+//! `keeper-a2ui-api`'s eight operations bound to one shell-created
+//! [`Store`] (A2UI/AD-12).
+//!
+//! - `surface_upsert`, `surface_delete` and `state_patch` are `present`
+//!   handlers. Their facade functions below take the [`Present`] witness, so
+//!   only a `present` handler reaches the store's crate-private mutators;
+//!   whether a door may call one at all is the dispatcher's rule
+//!   (`wire.surfaces`), never this module's.
+//! - `action_emit` is `decide`: its facade takes [`Decide`], which only a
+//!   local caller is ever given.
+//! - `state_get`, `state_snapshot` and `action_poll` are reads, and
+//!   `state_watch` a read stream.
+//!
+//! The person (`Caller::Local`) is the store's [`Caller::Person`]; a door
+//! (`Caller::Wire`) is an [`Caller::Agent`], which reaches an existing
+//! surface only with its owner token. Every store call that may write runs
+//! on `spawn_blocking` (A2UI/AD-3). The module checks no payload: the store
+//! is the one validator (A2UI/AD-6).
+
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
+
+use keeper_a2ui_api::catalogue::{MODULE, OPERATIONS};
+use keeper_a2ui_api::op::{
+    ActionEmitInput, ActionPollInput, StateGetInput, StatePatchInput, StateWatchInput,
+    SurfaceInput, SurfaceUpsertInput,
+};
+use keeper_a2ui_api::A2uiBatchVm;
+use keeper_runtime_api::{
+    stream_error, Bindings, BoxStream, CallContext, Caller as RuntimeCaller, Contributions, Decide,
+    ErrorCode, Manifest, Module, OpError, Present, Read, Reply,
+};
+
+use crate::error::{A2uiError, Code};
+use crate::store::{Caller, Store, Watch};
+
+/// The reason of a store failure that carries none (storage or codec).
+const INTERNAL_REASON: &str = "a2ui_internal";
+
+/// The a2ui module, over the one store the composition root opened.
+pub struct A2uiModule {
+    store: Arc<Store>,
+}
+
+impl A2uiModule {
+    /// The module over `store`: the same `Arc` for every composition that
+    /// lists it, so a wire toggle never opens a second store (A2UI/AD-12).
+    #[must_use]
+    pub fn new(store: Arc<Store>) -> Self {
+        Self { store }
+    }
+
+    /// The store the module serves.
+    #[must_use]
+    pub fn store(&self) -> &Arc<Store> {
+        &self.store
+    }
+}
+
+/// The store's caller for the runtime's: the person needs no token.
+fn caller(of: &RuntimeCaller) -> Caller {
+    match of {
+        RuntimeCaller::Local(_) => Caller::Person,
+        RuntimeCaller::Wire { .. } => Caller::Agent,
+    }
+}
+
+/// A store refusal or failure, as the runtime answers it.
+fn op_error(error: &A2uiError) -> OpError {
+    let code = match error.code() {
+        Code::NotFound => ErrorCode::NotFound,
+        Code::InvalidArgument => ErrorCode::InvalidArgument,
+        Code::ResourceExhausted => ErrorCode::ResourceExhausted,
+        Code::Internal => ErrorCode::Internal,
+    };
+    OpError::new(
+        code,
+        error.reason().unwrap_or(INTERNAL_REASON),
+        error.message(),
+    )
+}
+
+/// Run a store call off the async runtime (A2UI/AD-3).
+async fn blocking<T, F>(call: F) -> Result<T, OpError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, A2uiError> + Send + 'static,
+{
+    match tokio::task::spawn_blocking(call).await {
+        Ok(answer) => answer.map_err(|error| op_error(&error)),
+        // A panic's text can quote what the store held; the detail is
+        // logged, so it says only that the call did not finish (audit C1).
+        Err(_) => Err(OpError::new(
+            ErrorCode::Internal,
+            INTERNAL_REASON,
+            "the store call did not finish",
+        )),
+    }
+}
+
+// The facade: each mutating function asks for its class witness, so a
+// handler of another class holds nothing to call it with (A2UI/AD-8).
+
+fn surface_upsert(
+    store: &Store,
+    _: &Present,
+    caller: Caller,
+    input: SurfaceUpsertInput,
+) -> Result<keeper_a2ui_api::op::SurfaceUpsertOutput, A2uiError> {
+    store.surface_upsert(caller, input)
+}
+
+fn surface_delete(
+    store: &Store,
+    _: &Present,
+    caller: Caller,
+    input: SurfaceInput,
+) -> Result<keeper_a2ui_api::op::SurfaceDeleteOutput, A2uiError> {
+    store.surface_delete(caller, input)
+}
+
+fn state_patch(
+    store: &Store,
+    _: &Present,
+    caller: Caller,
+    input: StatePatchInput,
+) -> Result<keeper_a2ui_api::op::StatePatchOutput, A2uiError> {
+    store.state_patch(caller, input)
+}
+
+fn action_emit(
+    store: &Store,
+    _: &Decide,
+    input: ActionEmitInput,
+) -> Result<keeper_a2ui_api::op::ActionEmitOutput, A2uiError> {
+    store.action_emit(input)
+}
+
+/// The reason a follower the store cut off for falling behind ends with:
+/// keeper-wire-api's fixed sentence asks it to open the stream again, whose
+/// opening batches carry every surface whole (A2UI/AD-12).
+const FELL_BEHIND: &str = "fell_behind";
+
+/// The next batch of a [`Watch`], with the watch handed back.
+type Next = Pin<Box<dyn Future<Output = (Watch, Option<A2uiBatchVm>)> + Send>>;
+
+fn next(mut watch: Watch) -> Next {
+    Box::pin(async move {
+        let batch = watch.recv().await;
+        (watch, batch)
+    })
+}
+
+/// `state_watch`'s batches, each as JSON, for as long as the store keeps
+/// the subscription. A subscriber the store cut off for lagging ends with
+/// `RESOURCE_EXHAUSTED` `fell_behind` instead of a silent end, so the
+/// follower knows it missed revisions and resyncs.
+struct Batches(Option<Next>);
+
+impl futures_core::Stream for Batches {
+    type Item = Reply;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Reply>> {
+        let Some(pending) = self.0.as_mut() else {
+            return Poll::Ready(None);
+        };
+        let (watch, batch) = match pending.as_mut().poll(cx) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(done) => done,
+        };
+        match batch {
+            Some(batch) => {
+                self.0 = Some(next(watch));
+                Poll::Ready(Some(serde_json::to_value(batch).map_err(|e| {
+                    OpError::new(ErrorCode::Internal, INTERNAL_REASON, e.to_string())
+                })))
+            }
+            None => {
+                self.0 = None;
+                if watch.lagged() {
+                    Poll::Ready(Some(Err(OpError::new(
+                        ErrorCode::ResourceExhausted,
+                        FELL_BEHIND,
+                        "the subscriber fell behind; open the stream again",
+                    ))))
+                } else {
+                    Poll::Ready(None)
+                }
+            }
+        }
+    }
+}
+
+impl Module for A2uiModule {
+    fn manifest(&self) -> Manifest {
+        Manifest {
+            id: MODULE,
+            requires: &[],
+            operations: OPERATIONS,
+            contributions: &Contributions::NONE,
+        }
+    }
+
+    fn bind(&self, bindings: &mut Bindings) {
+        let store = Arc::clone(&self.store);
+        bindings.present(
+            "a2ui.surface_upsert",
+            move |context: CallContext<Present>, input: SurfaceUpsertInput| {
+                let store = Arc::clone(&store);
+                async move {
+                    blocking(move || {
+                        let who = caller(context.caller());
+                        surface_upsert(&store, context.witness(), who, input)
+                    })
+                    .await
+                }
+            },
+        );
+        let store = Arc::clone(&self.store);
+        bindings.present(
+            "a2ui.surface_delete",
+            move |context: CallContext<Present>, input: SurfaceInput| {
+                let store = Arc::clone(&store);
+                async move {
+                    blocking(move || {
+                        let who = caller(context.caller());
+                        surface_delete(&store, context.witness(), who, input)
+                    })
+                    .await
+                }
+            },
+        );
+        let store = Arc::clone(&self.store);
+        bindings.present(
+            "a2ui.state_patch",
+            move |context: CallContext<Present>, input: StatePatchInput| {
+                let store = Arc::clone(&store);
+                async move {
+                    blocking(move || {
+                        let who = caller(context.caller());
+                        state_patch(&store, context.witness(), who, input)
+                    })
+                    .await
+                }
+            },
+        );
+        let store = Arc::clone(&self.store);
+        bindings.read(
+            "a2ui.state_get",
+            move |context: CallContext<Read>, input: StateGetInput| {
+                let store = Arc::clone(&store);
+                let who = caller(context.caller());
+                async move { blocking(move || store.state_get(who, input)).await }
+            },
+        );
+        let store = Arc::clone(&self.store);
+        bindings.read(
+            "a2ui.state_snapshot",
+            move |context: CallContext<Read>, input: SurfaceInput| {
+                let store = Arc::clone(&store);
+                let who = caller(context.caller());
+                async move { blocking(move || store.state_snapshot(who, input)).await }
+            },
+        );
+        let store = Arc::clone(&self.store);
+        bindings.read(
+            "a2ui.action_poll",
+            move |context: CallContext<Read>, input: ActionPollInput| {
+                let store = Arc::clone(&store);
+                let who = caller(context.caller());
+                async move { blocking(move || store.action_poll(who, input)).await }
+            },
+        );
+        let store = Arc::clone(&self.store);
+        bindings.stream(
+            "a2ui.state_watch",
+            move |context: CallContext<Read>,
+                  input: StateWatchInput|
+                  -> BoxStream<'static, Reply> {
+                // Memory only, under the store's read lock: the full batches
+                // are queued before any later change commits (A2UI/AD-12).
+                match store.watch(caller(context.caller()), input) {
+                    Ok(watch) => Box::pin(Batches(Some(next(watch)))),
+                    Err(error) => stream_error(op_error(&error)),
+                }
+            },
+        );
+        let store = Arc::clone(&self.store);
+        bindings.decide(
+            "a2ui.action_emit",
+            move |context: CallContext<Decide>, input: ActionEmitInput| {
+                let store = Arc::clone(&store);
+                async move { blocking(move || action_emit(&store, context.witness(), input)).await }
+            },
+        );
+    }
+}

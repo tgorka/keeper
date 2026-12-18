@@ -9,7 +9,7 @@
 //!
 //! **The class witness** (DR-9 b; MA-G14). A handler is called with a
 //! [`CallContext`] carrying a witness of its operation's declared class
-//! ([`Read`], [`Write`], [`Decide`], [`Secret`]). A module's facade asks
+//! ([`Read`], [`Present`], [`Write`], [`Decide`], [`Secret`]). A module's facade asks
 //! for the witness its methods need, so a `read` handler holds nothing with
 //! which to call a mutating method. Only `keeper-runtime` mints witnesses,
 //! [`CallContext`]s and [`Caller::Local`]: their fields are private, and the
@@ -27,7 +27,7 @@ mod module;
 mod schema;
 mod spec;
 
-pub use call::{CallContext, Caller, Decide, Door, Local, Read, Secret, Witness, Write};
+pub use call::{CallContext, Caller, Decide, Door, Local, Present, Read, Secret, Witness, Write};
 pub use contribution::{
     ActionContribution, CapabilityFlag, Condition, Contributions, Desktop, DocumentArea,
     PanelKindDecl, RegistryCategoryVm, RegistryFillVm, RegistryPanelKindVm, RegistrySectionVm,

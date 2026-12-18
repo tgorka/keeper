@@ -23,8 +23,14 @@ pub use error::StartError;
 pub use wire::{
     parse_policy, parse_vaults, reason, system_now_ms, ClosedHost, WireDispatcher, BURST_LIMIT,
     BURST_WINDOW_MS, IDEMPOTENCY_ENTRIES, IDEMPOTENCY_MS, MAX_OPEN_PROPOSALS,
-    MAX_OPEN_PROPOSAL_BYTES, STREAM_RECHECK_MS,
+    MAX_OPEN_PROPOSAL_BYTES, PRESENT_LIMIT, STREAM_RECHECK_MS,
 };
+
+/// The one module that may declare a `present` operation (A2UI/AD-8): the
+/// start check refuses one on any other. `keeper-a2ui-api`'s `MODULE`,
+/// written here because the runtime, which every target links, depends on
+/// no A2UI crate (A2UI/AD-1); `keeper-a2ui`'s module test holds them equal.
+pub const PRESENT_MODULE: &str = "a2ui";
 
 /// Static information about the running binary, answered by `app.version`
 /// and `app.domains`.
@@ -190,6 +196,15 @@ impl LocalDispatcher {
         match &entry.handler {
             Handler::Read(handler) => {
                 handler(runtime_only::context(caller, runtime_only::read()), input).await
+            }
+            // The person draws with no switch: `wire.surfaces` governs the
+            // doors, not the person (A2UI/AD-8, AD-10).
+            Handler::Present(handler) => {
+                handler(
+                    runtime_only::context(caller, runtime_only::present()),
+                    input,
+                )
+                .await
             }
             Handler::Write(handler) => {
                 handler(runtime_only::context(caller, runtime_only::write()), input).await

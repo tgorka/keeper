@@ -24,6 +24,9 @@ pub struct WireSettingsChange {
     pub domains: Option<Vec<WirePair>>,
     /// The ticked notes vaults, by id (`wire.vaults`, story 123.8).
     pub vaults: Option<Vec<String>>,
+    /// Whether agents may draw surfaces in keeper (`wire.surfaces`,
+    /// A2UI/AD-8): written `on` or `off`.
+    pub surfaces: Option<bool>,
 }
 
 /// A `(server, domain)` pair as the section sends it.
@@ -113,6 +116,7 @@ mod linked {
             domains,
             lock_holder: crate::wire::lock_holder(),
             vaults: vaults(&data_dir),
+            surfaces: policy.surfaces,
         })
     }
 
@@ -190,6 +194,11 @@ mod linked {
             }
             let json = serde_json::to_string(&vaults).map_err(|e| internal(e.to_string()))?;
             keeper_core::registry::set_setting(&data_dir, "wire.vaults", &json)
+                .map_err(|e| internal(e.to_string()))?;
+        }
+        if let Some(surfaces) = change.surfaces {
+            let value = if surfaces { "on" } else { "off" };
+            keeper_core::registry::set_setting(&data_dir, "wire.surfaces", value)
                 .map_err(|e| internal(e.to_string()))?;
         }
         if let Some(enabled) = change.enabled {

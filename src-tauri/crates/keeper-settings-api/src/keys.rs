@@ -1366,6 +1366,21 @@ pub const KEYS: &[KeySpec] = &[
         summary: "The notes vaults keeper's local socket may search and read on this device, by vault id (`[\"…\"]`). Empty: it reads none. A vault is reached only by this tick, never by what its folder says; anyone who can push to a vault's sync remote can change what it holds.",
         example: "",
     },
+    // A2UI/AD-8: the person's switch for agent surfaces; read by
+    // `keeper_runtime::parse_policy` only when it is exactly `on`.
+    KeySpec {
+        key: "wire.surfaces",
+        family: false,
+        scope: Scope::SessionState,
+        travel: TravelClass::Never,
+        settable: Settable::Never(
+            "whether agents draw panels in keeper is chosen on this device, by you; no file can switch it on",
+        ),
+        shape: Shape::Choice(&["off", "on"]),
+        default: "off",
+        summary: "Whether agents on this computer may draw their own panels (A2UI surfaces) in keeper through the local socket: `on` lets them, at once and with no proposal; `off` refuses every such call. Read only from this device's settings; no wire operation reads or changes it.",
+        example: "",
+    },
 ];
 
 /// Shared reason for the three OS-global accelerators.

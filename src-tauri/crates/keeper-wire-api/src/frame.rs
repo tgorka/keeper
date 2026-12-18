@@ -261,7 +261,7 @@ pub struct OperationEntry {
     pub id: String,
     /// `query`, `command` or `stream`.
     pub kind: String,
-    /// `read` or `write`.
+    /// `read`, `present` or `write`.
     pub effect: String,
     pub summary: String,
     /// JSON Schema 2020-12; present with detail `full` only.
@@ -269,7 +269,8 @@ pub struct OperationEntry {
     pub input_schema: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_schema: Option<Value>,
-    /// `proposal`, `change` or `refused`, for a write.
+    /// `proposal`, `change` or `refused`, for a write; `change` or
+    /// `refused` for a present.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub write_as: Option<String>,
     /// How a listing pages, for an operation that pages (any detail).

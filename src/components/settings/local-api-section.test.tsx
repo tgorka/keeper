@@ -12,6 +12,8 @@ import {
   WIRE_PROPOSALS_EMPTY,
   WIRE_PROPOSALS_TITLE,
   WIRE_REACH_EMPTY,
+  WIRE_SURFACES_SENTENCE,
+  WIRE_SURFACES_SWITCH,
   WIRE_SWITCH,
   WIRE_UNRESOLVED,
   WIRE_VAULT_NO_REMOTE,
@@ -84,6 +86,7 @@ function makeSettings(overrides: Partial<WireSettingsVm> = {}): WireSettingsVm {
     domains: [],
     lockHolder: null,
     vaults: [],
+    surfaces: false,
     ...overrides,
   };
 }
@@ -173,6 +176,57 @@ describe("LocalApiSection", () => {
     const toggle = await screen.findByRole("switch", { name: WIRE_SWITCH });
     expect(isChecked(toggle)).toBe(false);
     expect(screen.queryByText(WIRE_PROPOSALS_TITLE)).toBeNull();
+  });
+
+  it("renders the surfaces switch off under the socket switch with its sentence (E02)", async () => {
+    mockWireSettingsGet.mockResolvedValue(makeSettings({ enabled: false, surfaces: false }));
+    render(<LocalApiSection open />);
+
+    const surfaces = await screen.findByRole("switch", { name: WIRE_SURFACES_SWITCH });
+    expect(isChecked(surfaces)).toBe(false);
+    expect(isDisabled(surfaces)).toBe(false);
+    const sentence = screen.getByText(WIRE_SURFACES_SENTENCE);
+    expect(surfaces.getAttribute("aria-describedby")).toBe(sentence.id);
+    const socket = screen.getByRole("switch", { name: WIRE_SWITCH });
+    expect(
+      socket.compareDocumentPosition(surfaces) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+  });
+
+  it("switches surfaces on and off, sending only that field (E02)", async () => {
+    mockWireSettingsGet.mockResolvedValue(makeSettings({ surfaces: false }));
+    mockWireSettingsSet.mockResolvedValueOnce(makeSettings({ surfaces: true }));
+    render(<LocalApiSection open />);
+
+    fireEvent.click(await screen.findByRole("switch", { name: WIRE_SURFACES_SWITCH }));
+    await waitFor(() => {
+      expect(mockWireSettingsSet).toHaveBeenCalledTimes(1);
+    });
+    expect(mockWireSettingsSet.mock.calls[0]?.[0]).toEqual({ surfaces: true });
+    await waitFor(() => {
+      expect(isChecked(screen.getByRole("switch", { name: WIRE_SURFACES_SWITCH }))).toBe(true);
+    });
+
+    mockWireSettingsSet.mockResolvedValueOnce(makeSettings({ surfaces: false }));
+    fireEvent.click(screen.getByRole("switch", { name: WIRE_SURFACES_SWITCH }));
+    await waitFor(() => {
+      expect(mockWireSettingsSet).toHaveBeenCalledTimes(2);
+    });
+    expect(mockWireSettingsSet.mock.calls[1]?.[0]).toEqual({ surfaces: false });
+    await waitFor(() => {
+      expect(isChecked(screen.getByRole("switch", { name: WIRE_SURFACES_SWITCH }))).toBe(false);
+    });
+  });
+
+  it("shows the section's error when the surfaces switch fails to save (E02)", async () => {
+    mockWireSettingsGet.mockResolvedValue(makeSettings({ surfaces: false }));
+    mockWireSettingsSet.mockRejectedValueOnce({ code: "internal", message: "could not save" });
+    render(<LocalApiSection open />);
+
+    fireEvent.click(await screen.findByRole("switch", { name: WIRE_SURFACES_SWITCH }));
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("could not save");
+    expect(isChecked(screen.getByRole("switch", { name: WIRE_SURFACES_SWITCH }))).toBe(false);
   });
 
   it("shows empty reach copy when enabled with no domains", async () => {

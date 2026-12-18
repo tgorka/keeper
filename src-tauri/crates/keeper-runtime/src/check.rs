@@ -138,6 +138,21 @@ pub(crate) fn validate(
             }
         }
 
+        // A2UI/AD-8: only module `a2ui` may declare a `present` operation,
+        // whatever it binds; checked before its handlers are.
+        if mod_id != crate::PRESENT_MODULE {
+            if let Some(spec) = manifest
+                .operations
+                .iter()
+                .find(|spec| spec.effect == Effect::Present)
+            {
+                return Err(StartError::PresentOutsideA2ui {
+                    module: mod_id.to_string(),
+                    id: spec.id.to_string(),
+                });
+            }
+        }
+
         let mut bindings = Bindings::new();
         module.bind(&mut bindings);
         let mut bound_for_module: HashMap<&'static str, Handler> = HashMap::new();

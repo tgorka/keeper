@@ -19,7 +19,7 @@ struct Case {
     default: &'static str,
 }
 
-const CASES: [Case; 3] = [
+const CASES: [Case; 4] = [
     Case {
         key: "wire.domains",
         toml_value: r#"'[{"server":"https://hq.example","domain":"tgdrive"}]'"#,
@@ -41,6 +41,15 @@ const CASES: [Case; 3] = [
         local_value: r#"["notes-main"]"#,
         why: "which notes keeper's local socket reads is chosen on this device, by you; no file can widen it",
         default: "[]",
+    },
+    // E02-REQ-13, E02-REQ-14 (A2UI/AD-8): the surfaces switch never travels
+    // and no file sets it.
+    Case {
+        key: "wire.surfaces",
+        toml_value: "\"on\"",
+        local_value: "on",
+        why: "whether agents draw panels in keeper is chosen on this device, by you; no file can switch it on",
+        default: "off",
     },
 ];
 

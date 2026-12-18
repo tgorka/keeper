@@ -143,7 +143,16 @@ fn policy(data_dir: &Path) -> WirePolicy {
     let writes = keeper_core::registry::get_setting(data_dir, "wire.writes")
         .ok()
         .flatten();
-    parse_policy(Listener::App, domains.as_deref(), writes.as_deref())
+    // A2UI/AD-8: whether a door may draw surfaces; only exactly `on` is on.
+    let surfaces = keeper_core::registry::get_setting(data_dir, "wire.surfaces")
+        .ok()
+        .flatten();
+    parse_policy(
+        Listener::App,
+        domains.as_deref(),
+        writes.as_deref(),
+        surfaces.as_deref(),
+    )
 }
 
 /// The agents server this device is paired with, and where its graph state
@@ -285,6 +294,11 @@ pub(crate) fn compose_runtime(data_dir: &Path) -> Result<Composed, String> {
             server.clone(),
         )));
     }
+    // E02 (A2UI/AD-12): the `a2ui` module over the one store `start` opened
+    // under the data directory's lock; none when it did not open.
+    if let Some(store) = crate::a2ui_store::get() {
+        modules.push(Arc::new(keeper_a2ui::A2uiModule::new(store)));
+    }
     let (runtime, local) = Runtime::build(info, modules).map_err(|error| error.to_string())?;
     Ok(Composed {
         runtime,
@@ -394,6 +408,10 @@ pub(crate) fn start(data_dir: PathBuf) {
     let Some(lock) = LOCK.get().cloned() else {
         return;
     };
+    // The data directory's one A2UI store (A2UI/AD-12): opened only by the
+    // process holding the directory's lock, before the wire composes its
+    // first runtime; every later composition reuses it.
+    crate::a2ui_store::open(&data_dir);
     // The app never quits the switch: the process's end stops it, and the
     // kernel releases the lock with it.
     let (quit, watching) = tokio::sync::watch::channel(false);
@@ -409,4 +427,23 @@ pub(crate) fn start(data_dir: PathBuf) {
         )
         .await;
     });
+}
+
+#[cfg(test)]
+mod surfaces_tests {
+    use super::policy;
+
+    /// E02-REQ-03, E02-REQ-13: the shell's policy reads `wire.surfaces` as
+    /// the Settings switch writes it (`on` / `off`); absent, `off` and any
+    /// other spelling are off.
+    #[test]
+    fn the_policy_reads_surfaces_as_the_switch_writes_it() {
+        let dir = tempfile::tempdir().expect("dir");
+        assert!(!policy(dir.path()).surfaces, "absent");
+        for (value, on) in [("on", true), ("off", false), ("ON", false), (" on", false)] {
+            keeper_core::registry::set_setting(dir.path(), "wire.surfaces", value)
+                .expect("set the setting");
+            assert_eq!(policy(dir.path()).surfaces, on, "{value:?}");
+        }
+    }
 }

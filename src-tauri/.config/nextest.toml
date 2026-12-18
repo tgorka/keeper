@@ -37,3 +37,10 @@ slow-timeout = { period = "60s", terminate-after = 4 }
 [[profile.default.overrides]]
 filter = 'package(keeper-a2ui) & test(=tests::bench::bench_state_patch_p95_within_okr_1)'
 threads-required = "num-test-threads"
+
+# keeper-cli's MCP benchmark (E02-REQ-25, OKR-1) asserts a wall-clock p95 of
+# 150 ms over 200 round trips through a spawned `keeper-cli mcp`; it runs
+# alone for the same reason.
+[[profile.default.overrides]]
+filter = 'package(keeper-cli) & test(=bench_state_patch_through_the_mcp_door)'
+threads-required = "num-test-threads"

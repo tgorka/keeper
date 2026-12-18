@@ -329,6 +329,7 @@ impl TestHost {
                 listener,
                 domains: vec![on(LISTED), on(INELIGIBLE), on(UNHELD)],
                 writes,
+                surfaces: false,
             }),
             held: vec![
                 on(LISTED),

@@ -7,7 +7,7 @@ mod sealed {
     pub trait Sealed {}
 }
 
-/// A witness of an operation's declared class. Implemented by the four
+/// A witness of an operation's declared class. Implemented by the five
 /// witnesses below and nothing else.
 pub trait Witness: sealed::Sealed + Send + Sync + 'static {
     const EFFECT: Effect;
@@ -16,6 +16,12 @@ pub trait Witness: sealed::Sealed + Send + Sync + 'static {
 /// The `read` witness: a read facade's methods may take it; nothing mutates with it.
 #[derive(Debug)]
 pub struct Read(());
+/// The `present` witness (A2UI/AD-8): it changes only what an
+/// agent-authored surface shows on this device. Minted for the wire and the
+/// local caller alike; only `keeper-a2ui`'s store facade takes it, and the
+/// start check refuses a `present` operation on any module but `a2ui`.
+#[derive(Debug)]
+pub struct Present(());
 /// The `write` witness: a module's mutating facade methods take `&Write`.
 #[derive(Debug)]
 pub struct Write(());
@@ -27,11 +33,15 @@ pub struct Decide(());
 pub struct Secret(());
 
 impl sealed::Sealed for Read {}
+impl sealed::Sealed for Present {}
 impl sealed::Sealed for Write {}
 impl sealed::Sealed for Decide {}
 impl sealed::Sealed for Secret {}
 impl Witness for Read {
     const EFFECT: Effect = Effect::Read;
+}
+impl Witness for Present {
+    const EFFECT: Effect = Effect::Present;
 }
 impl Witness for Write {
     const EFFECT: Effect = Effect::Write;
@@ -96,7 +106,7 @@ impl<W: Witness> CallContext<W> {
 #[cfg(feature = "runtime")]
 pub(crate) mod mint {
     //! The only way to make a caller, a witness or a call context.
-    use super::{CallContext, Caller, Decide, Local, Read, Secret, Witness, Write};
+    use super::{CallContext, Caller, Decide, Local, Present, Read, Secret, Witness, Write};
 
     #[must_use]
     pub fn local() -> Local {
@@ -105,6 +115,13 @@ pub(crate) mod mint {
     #[must_use]
     pub fn read() -> Read {
         Read(())
+    }
+    /// The `present` witness, for a wire or a local caller alike: the
+    /// dispatcher admits a wire caller's `present` call only under
+    /// `wire.surfaces` before it mints one (A2UI/AD-8).
+    #[must_use]
+    pub fn present() -> Present {
+        Present(())
     }
     #[must_use]
     pub fn write() -> Write {

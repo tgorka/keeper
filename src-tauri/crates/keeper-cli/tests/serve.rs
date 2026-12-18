@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use keeper_runtime_api::Effect;
 use keeper_wire_api::client::Client;
-use keeper_wire_api::{Code, Describe};
+use keeper_wire_api::{Code, Describe, Door};
 use serde_json::{json, Value};
 
 mod reaped;
@@ -372,7 +372,9 @@ async fn ac6_serve_follows_the_wire_rule() {
             .call(spec.id, target.clone(), Default::default())
             .await;
         match spec.effect {
-            // `present` is reachable through no handler until E02 (A2UI/AD-8).
+            // None of these modules declares a `present` operation (only
+            // `a2ui` may, and `serve` composes no `a2ui` module): the arm
+            // keeps the match whole.
             Effect::Present | Effect::Decide | Effect::Secret => {
                 let err = answer.expect_err("present, decide and secret do not exist");
                 assert_eq!(err, unknown_err, "{} differs from an unknown id", spec.id);
@@ -389,6 +391,23 @@ async fn ac6_serve_follows_the_wire_rule() {
                 assert_eq!(err.message, "this device's wire does not accept changes");
             }
         }
+    }
+    // E02-REQ-05: `serve` composes no `a2ui` module, so an `a2ui.*` present
+    // id is the bytes of an unknown id, through either door.
+    for door in [Door::Cli, Door::Mcp] {
+        let options = keeper_wire_api::client::CallOptions {
+            door: Some(door),
+            ..Default::default()
+        };
+        let present = client
+            .call(
+                "a2ui.state_patch",
+                json!({"surface_id": "orders", "patches": [{"path": "/state/x", "value": 1}]}),
+                options,
+            )
+            .await
+            .expect_err("serve lists no a2ui module");
+        assert_eq!(present, unknown_err, "{door:?}");
     }
     reachable.sort();
 

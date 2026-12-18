@@ -70,16 +70,23 @@ pub struct WirePolicy {
     /// The reach list: the pairs the person listed.
     pub domains: Vec<DomainRef>,
     pub writes: WriteMode,
+    /// `wire.surfaces` (A2UI/AD-8): whether a `present` call through a door
+    /// may draw, change or remove an agent surface on this device. Read as
+    /// `true` only from exactly `on`, and only on [`Listener::App`]: nothing
+    /// renders a surface where `keeper-cli serve` listens. It never makes a
+    /// proposal and never reads `writes`.
+    pub surfaces: bool,
 }
 
 impl WirePolicy {
-    /// Nothing listed, every write refused.
+    /// Nothing listed, every write refused, no surface drawn.
     #[must_use]
     pub fn closed(listener: Listener) -> Self {
         Self {
             listener,
             domains: Vec::new(),
             writes: WriteMode::Refuse,
+            surfaces: false,
         }
     }
 }

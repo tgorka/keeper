@@ -163,6 +163,9 @@ pub struct WireSettingsVm {
     pub lock_holder: Option<String>,
     /// Every notes vault this device holds, ticked or not (story 123.8).
     pub vaults: Vec<WireVaultVm>,
+    /// `wire.surfaces`: agents may draw surfaces in keeper on this device
+    /// (A2UI/AD-8).
+    pub surfaces: bool,
 }
 
 /// What a decision in the list came to.
