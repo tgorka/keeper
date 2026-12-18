@@ -295,8 +295,12 @@ every peer's kernel credentials for the same uid before reading a byte. Three ca
   while the person switched "Let agents on this computer draw panels in keeper" on and keeper's own
   app listens; otherwise `REFUSED` (`surfaces_refused`). `keeper-cli serve` lists no `a2ui`
   module. They count against `a2uiPresentMaxPerMinute` (`syncular/limits.json`) per device, both
-  doors together, a refused or failed call included, never against the write burst or the
-  proposal caps; past it `RESOURCE_EXHAUSTED` (`present_rate`). A panel changes only what keeper
+  doors together, never against the write burst or the proposal caps; past it
+  `RESOURCE_EXHAUSTED` (`present_rate`). A call the dispatcher refuses before it reserves the slot
+  (step 8: an unknown id, a forbidden field, `surfaces_refused`) spends none; one the module
+  refuses or fails after it (a wrong owner token, a payload outside the catalog, an input that
+  does not decode) spends one, so guessing tokens costs the same rate as drawing. An idempotent
+  replay spends none. A panel changes only what keeper
   shows; a person's click reaches the agent as untrusted data (`a2ui.action_poll`), never as an
   approval, and a panel never renders inside keeper's approval UI (A2UI/AD-11). Agents on one
   device share one rate: one looping agent can hold the others back for a minute.

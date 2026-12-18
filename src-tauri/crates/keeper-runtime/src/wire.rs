@@ -32,7 +32,9 @@
 //!    call is refused or fails. A `present` call counts against its own rate
 //!    only, never the burst or the proposal caps;
 //! 9. the idempotency table of commands (a replay takes no slot), then the
-//!    handler;
+//!    handler; every call (and every stream opened) first makes the table
+//!    forget what is past [`IDEMPOTENCY_MS`], and an insert keeps it within
+//!    [`IDEMPOTENCY_ENTRIES`];
 //! 10. a stream ([`WireDispatcher::watch`]) is reached again at each of its
 //!     events and every [`STREAM_RECHECK_MS`]: once its domain or vault left
 //!     the reach it ends `NOT_FOUND` (123.8);
@@ -270,13 +272,15 @@ struct Table {
 }
 
 impl Table {
-    fn prune(&mut self, now_ms: u64) {
+    /// Forget every command older than [`IDEMPOTENCY_MS`], then the oldest
+    /// until at most `keep` remain.
+    fn prune(&mut self, now_ms: u64, keep: usize) {
         while let Some(key) = self.order.front() {
             let stale = self
                 .entries
                 .get(key)
                 .is_none_or(|e| now_ms.saturating_sub(e.at_ms) > IDEMPOTENCY_MS);
-            if !stale && self.order.len() <= IDEMPOTENCY_ENTRIES {
+            if !stale && self.order.len() <= keep {
                 break;
             }
             if let Some(key) = self.order.pop_front() {
@@ -454,6 +458,30 @@ impl WireDispatcher {
         &self.host
     }
 
+    /// Every call's first step: the idempotency table forgets what is past
+    /// [`IDEMPOTENCY_MS`] whatever is called, so a remembered input (a
+    /// presented owner token among them) stays no longer than that while
+    /// the wire is in use.
+    fn forget_stale(&self) {
+        let now_ms = self.host.now_ms();
+        self.table
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .prune(now_ms, IDEMPOTENCY_ENTRIES);
+    }
+
+    /// How many commands the idempotency table remembers now: at most
+    /// [`IDEMPOTENCY_ENTRIES`], none older than [`IDEMPOTENCY_MS`] after
+    /// any call.
+    #[must_use]
+    pub fn remembered_commands(&self) -> usize {
+        self.table
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entries
+            .len()
+    }
+
     /// `id`'s declaration when a wire caller may reach it, else `None`:
     /// every `read`, `present` and `write`; never a `decide` or a `secret`
     /// (step 2). A `present` operation is reachable whatever the switch, so
@@ -536,6 +564,7 @@ impl WireDispatcher {
     /// Dispatch `id` for a wire caller through `door`; `call_id` keys a
     /// command's idempotency.
     pub async fn call(&self, door: Door, call_id: &str, id: &str, input: Value) -> Reply {
+        self.forget_stale();
         let class = self
             .reachable(id)
             .map_or("none", |spec| spec.effect.as_str());
@@ -692,12 +721,15 @@ impl WireDispatcher {
         let key: Key = (door, spec.id.to_owned(), call_id.to_owned());
         let lookup = {
             let mut table = self.table.lock().unwrap_or_else(PoisonError::into_inner);
-            table.prune(now_ms);
+            table.prune(now_ms, IDEMPOTENCY_ENTRIES);
             match table.entries.get(&key) {
                 Some(first) if first.input != input => Ok(Lookup::Conflict),
                 Some(first) => Ok(Lookup::Wait(first.outcome.clone())),
                 None => match self.reserve_limits(now_ms, proposal, change_bytes, write, present) {
                     Ok(guard) => {
+                        // Room for this one: the table never holds more
+                        // than its bound, even right after an insert.
+                        table.prune(now_ms, IDEMPOTENCY_ENTRIES - 1);
                         let (tx, rx) = watch::channel(None);
                         table.entries.insert(
                             key.clone(),
@@ -970,6 +1002,7 @@ impl WireDispatcher {
     /// 6, then 10 for as long as it runs). Every refusal is the stream's one
     /// answer.
     pub fn watch(&self, door: Door, id: &str, input: Value) -> BoxStream<'static, Reply> {
+        self.forget_stale();
         let policy = self.host.policy();
         let spec = match self.reachable(id) {
             Some(spec) if spec.kind == Kind::Stream => spec,

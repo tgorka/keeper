@@ -1775,6 +1775,33 @@ fn a_poll_limit_of_zero_reads_one() {
     assert_eq!(page.next.as_deref(), Some("1"));
 }
 
+/// Audit C3: watches opened and dropped with no write in between leave no
+/// subscriber behind; each opening prunes the closed ones, so a caller that
+/// loops `state_watch` cannot grow the store's list.
+#[test]
+fn dropped_watches_do_not_pile_up_without_writes() {
+    let dir = tempfile::tempdir().expect("dir");
+    let store = open(dir.path(), &ManualClock::at(T0));
+    store
+        .surface_upsert(Caller::Person, upsert("orders"))
+        .expect("create");
+    for _ in 0..1_000 {
+        let watch = store
+            .watch(Caller::Person, StateWatchInput::default())
+            .expect("watch");
+        drop(watch);
+    }
+    assert!(
+        store.subscriber_count() <= 1,
+        "{}",
+        store.subscriber_count()
+    );
+    let _kept = store
+        .watch(Caller::Person, StateWatchInput::default())
+        .expect("watch");
+    assert_eq!(store.subscriber_count(), 1, "a live one stays");
+}
+
 /// Review 2, finding 4: a subscriber that stops reading is cut off once
 /// `WATCH_CAPACITY` batches wait for it: the store never blocks on it and
 /// holds no more than that for it, its stream ends after what was queued,

@@ -10,7 +10,9 @@ use std::sync::Arc;
 
 use keeper_a2ui_api::catalogue::{MODULE, OPERATIONS};
 use keeper_a2ui_api::LIMITS;
-use keeper_runtime::{app_module, AppInfo, LocalDispatcher, Runtime, WireDispatcher};
+use keeper_runtime::{
+    app_module, AppInfo, LocalDispatcher, Runtime, WireDispatcher, PRESENT_LIMIT,
+};
 use keeper_runtime_api::{
     BoxStream, DomainRef, Door, EdgeFacts, Effect, ErrorCode, Facts, Listener, Module, OpError,
     OpenProposals, ProposalMade, Reply, WireHost, WirePolicy, WriteMode,
@@ -243,6 +245,59 @@ async fn the_stores_refusals_keep_their_code_and_reason_on_the_wire() {
         .expect_err("over the batch bound");
     assert_eq!(over.code, ErrorCode::ResourceExhausted);
     assert_eq!(over.reason, keeper_a2ui_api::reason::BATCH_MESSAGES);
+}
+
+/// Review 2, minor 5: a `present` call the store refuses (a wrong owner
+/// token, a component outside the catalog) passed the dispatcher, so it
+/// spent a slot of the present rate (`docs/local-api.md`); the host's clock
+/// stands still, so the window never slides here.
+#[tokio::test]
+async fn a_store_refused_present_call_spends_a_slot() {
+    let dir = tempfile::tempdir().expect("dir");
+    let (_, _, wire) = compose(&store(dir.path()), true);
+    let created = wire
+        .call(Door::Mcp, "c0", "a2ui.surface_upsert", upsert("orders"))
+        .await
+        .expect("created");
+    let token = created["owner_token"]
+        .as_str()
+        .expect("its token")
+        .to_owned();
+    let mut outside = upsert("drawn");
+    outside["components"][1]["component"] = Value::from("Marquee");
+    for n in 1..PRESENT_LIMIT {
+        let (operation, input, reason) = if n % 2 == 0 {
+            (
+                "a2ui.state_patch",
+                json!({"surface_id": "orders", "owner_token": "0".repeat(64),
+                       "patches": [{"path": "/state/title", "value": n}]}),
+                keeper_a2ui_api::reason::UNKNOWN_SURFACE,
+            )
+        } else {
+            (
+                "a2ui.surface_upsert",
+                outside.clone(),
+                keeper_a2ui_api::reason::NOT_IN_CATALOG,
+            )
+        };
+        let refused = wire
+            .call(Door::Mcp, &format!("r{n}"), operation, input)
+            .await
+            .expect_err("the store refuses it");
+        assert_eq!(refused.reason, reason, "{n}");
+    }
+    let past = wire
+        .call(
+            Door::Cli,
+            "good",
+            "a2ui.state_patch",
+            json!({"surface_id": "orders", "owner_token": token,
+                   "patches": [{"path": "/state/title", "value": "x"}]}),
+        )
+        .await
+        .expect_err("the refused calls spent the rate");
+    assert_eq!(past.code, ErrorCode::ResourceExhausted);
+    assert_eq!(past.reason, keeper_runtime::reason::PRESENT_RATE);
 }
 
 /// `state_watch` as the person: the whole surface first, then each change.

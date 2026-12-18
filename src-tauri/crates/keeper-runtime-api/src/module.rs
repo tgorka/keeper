@@ -136,12 +136,35 @@ pub struct Bindings {
     entries: Vec<(&'static str, Handler)>,
 }
 
+/// serde's error kinds, by the words its messages begin with, and what the
+/// detail says of each.
+const DECODE_KINDS: &[(&str, &str)] = &[
+    ("invalid type", "a value of the wrong type"),
+    ("invalid value", "a value the field does not take"),
+    ("invalid length", "a list or map of the wrong length"),
+    ("unknown variant", "a value outside the field's choices"),
+    ("unknown field", "a field the operation does not take"),
+    ("missing field", "a required field is missing"),
+    ("duplicate field", "a field given twice"),
+];
+
 /// Decode `input` as `I` (a type that denies unknown fields refuses them
-/// here), naming the field that fails.
+/// here), naming the field that fails and the kind of failure.
+///
+/// Never serde's own text: it quotes the value (`invalid type: string
+/// "…"`, `unknown variant `…``), and the detail is logged (keeper-wire's
+/// error line), so a token or a payload sent in the wrong place would reach
+/// the log (audit C1). This holds for every module's typed handler.
 fn decode<I: DeserializeOwned>(input: Value) -> Result<I, OpError> {
     serde_path_to_error::deserialize(input).map_err(|error| {
         let path = error.path().to_string();
-        OpError::invalid_argument(path, error.into_inner().to_string())
+        let message = error.into_inner().to_string();
+        let kind = DECODE_KINDS
+            .iter()
+            .find(|(begins, _)| message.starts_with(begins))
+            .map_or("a value that does not decode", |(_, kind)| kind);
+        let detail = format!("{path}: {kind}");
+        OpError::invalid_argument(path, detail)
     })
 }
 
@@ -250,5 +273,104 @@ impl Bindings {
     #[must_use]
     pub fn into_entries(self) -> Vec<(&'static str, Handler)> {
         self.entries
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use serde::Deserialize;
+    use serde_json::json;
+
+    use super::decode;
+
+    const MARK: &str = "LEAKMARK01J0000000000000000A";
+
+    #[derive(Debug, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    #[allow(dead_code)]
+    struct Input {
+        surface_id: String,
+        revision: u64,
+        #[serde(default)]
+        small: Option<u8>,
+        #[serde(default)]
+        mode: Option<Mode>,
+        #[serde(default)]
+        pair: Option<(u8, u8)>,
+        #[serde(default)]
+        inner: Option<Inner>,
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    enum Mode {
+        On,
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    #[allow(dead_code)]
+    struct Inner {
+        token: String,
+    }
+
+    /// Audit C1: a decode failure names where and what kind, never the
+    /// value. The runtime logs the detail (keeper-wire's error line), so a
+    /// token or a payload sent in the wrong place never reaches a log.
+    #[test]
+    fn a_decode_error_names_the_field_and_kind_never_the_value() {
+        for (input, field, kind) in [
+            (
+                json!({"surface_id": "s", "revision": MARK}),
+                "revision",
+                "a value of the wrong type",
+            ),
+            (
+                json!({"surface_id": "s", "revision": 1, "small": 4_000_000_001_u64}),
+                "small",
+                "a value the field does not take",
+            ),
+            (
+                json!({"surface_id": "s", "revision": 1, "mode": MARK}),
+                "mode",
+                "a value outside the field's choices",
+            ),
+            (
+                json!({"surface_id": "s", "revision": 1, "pair": [1, 2, 3]}),
+                "pair",
+                "a list or map of the wrong length",
+            ),
+            (
+                json!({"surface_id": "s", "revision": 1, "inner": {"token": 7, "x": MARK}}),
+                "inner.token",
+                "a value of the wrong type",
+            ),
+            (
+                // The path names the unknown key (the caller's own name for
+                // it), never its value.
+                json!({"surface_id": "s", "revision": 1, "owner_token": MARK}),
+                "owner_token",
+                "a field the operation does not take",
+            ),
+            (
+                json!({"surface_id": "s"}),
+                ".",
+                "a required field is missing",
+            ),
+        ] {
+            let error = decode::<Input>(input.clone()).expect_err("refused");
+            assert_eq!(error.reason, field, "{input}");
+            assert!(
+                error.detail.contains(kind),
+                "{input}: {} lacks {kind}",
+                error.detail
+            );
+            assert!(
+                !error.detail.contains("LEAKMARK") && !error.detail.contains("4000000001"),
+                "{input}: {}",
+                error.detail
+            );
+        }
     }
 }

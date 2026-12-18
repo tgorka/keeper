@@ -49,6 +49,7 @@ const PRESENT_SENTENCE: &str = "A present operation changes only an agent surfac
 on this device: it runs at once, never as a proposal, while the person lets agents draw surfaces \
 (write_as change), and is refused otherwise (write_as refused); what the person does on a surface \
 reaches you as data, never as an approval.";
+const PRESENT_NOTE: &str = "present: draws an agent surface; needs wire.surfaces on";
 const SURFACES_REFUSED: &str = "this device does not let programs draw surfaces in keeper";
 const NOT_RUNNING: &str = "keeper is not running with its wire on";
 
@@ -469,7 +470,8 @@ async fn the_mcp_door_says_what_present_does() {
     let listening = Listening::start(dir.path(), &store, false);
     let door = McpDoor::start(dir.path()).await;
 
-    // REQ-17: the instructions and every present line carry the sentence.
+    // REQ-17: the instructions carry the sentence; every present line
+    // points at it (audit C2: the whole sentence stays in describe).
     assert!(
         door.instructions().ends_with(PRESENT_SENTENCE),
         "{}",
@@ -498,7 +500,7 @@ async fn the_mcp_door_says_what_present_does() {
     assert!(!ids.contains(&"a2ui.action_emit"), "no decide: {ids:?}");
     for line in &lines {
         if line["effect"] == "present" {
-            assert_eq!(line["note"], PRESENT_SENTENCE, "{line}");
+            assert_eq!(line["note"], PRESENT_NOTE, "{line}");
             assert_eq!(line["write_as"], "refused", "{line}");
         } else {
             assert!(line.get("note").is_none(), "{line}");
@@ -802,6 +804,176 @@ async fn the_thin_client_draws_and_follows() {
 
 /// E02-REQ-14: the catalogue snapshot names no operation reading or changing
 /// `wire.surfaces`.
+/// MA/AD-8's B2 ceiling (bytes of a search page's text block), as
+/// `tests/mcp.rs` holds it for keeper-cli's own compositions.
+const B2: usize = 2_400;
+
+/// MA/AD-8's B3 ceiling (bytes of a `describe_operation` text block) for an
+/// operation that carries no graph change schema.
+const B3: usize = 6_000;
+
+/// Audit C2 (B2): a default `search_operations` page with the `a2ui` module
+/// composed, ten lines, the three present operations among them (`a2ui.*`
+/// sort first), stays within B2.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn b2_a_search_page_with_a2ui_composed() {
+    let dir = private_dir();
+    let store = open_store(dir.path());
+    let listening = Listening::start(dir.path(), &store, true);
+    let door = McpDoor::start(dir.path()).await;
+    let found = door.call("search_operations", json!({"query": ""})).await;
+    assert!(!is_error(&found), "{}", text(&found));
+    let lines = structured(&found)["operations"].as_array().unwrap().clone();
+    assert_eq!(lines.len(), 10);
+    let ids: Vec<&str> = lines.iter().map(|l| l["id"].as_str().unwrap()).collect();
+    assert_eq!(
+        lines.iter().filter(|l| l["effect"] == "present").count(),
+        3,
+        "{ids:?}"
+    );
+    assert!(ids.iter().any(|id| !id.starts_with("a2ui.")), "{ids:?}");
+    let bytes = text(&found).len();
+    println!("B2 search page with a2ui: {bytes} bytes");
+    assert!(bytes <= B2, "B2: {bytes} > {B2}");
+    door.close().await;
+    listening.stop().await;
+}
+
+/// Audit C2 (B3): `describe_operation` of every operation the door lists
+/// with the `a2ui` module composed stays within B3; a present entry keeps
+/// the whole present sentence there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn b3_describe_every_operation_with_a2ui_composed() {
+    let dir = private_dir();
+    let store = open_store(dir.path());
+    let listening = Listening::start(dir.path(), &store, true);
+    let door = McpDoor::start(dir.path()).await;
+    let found = door
+        .call("search_operations", json!({"query": "", "limit": 20}))
+        .await;
+    let ids: Vec<String> = structured(&found)["operations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| l["id"].as_str().unwrap().to_owned())
+        .collect();
+    assert!(structured(&found).get("next_cursor").is_none(), "{ids:?}");
+    assert_eq!(ids.iter().filter(|id| id.starts_with("a2ui.")).count(), 6);
+    for id in &ids {
+        let described = door
+            .call("describe_operation", json!({"operation": id}))
+            .await;
+        assert!(!is_error(&described), "{id}: {}", text(&described));
+        let bytes = text(&described).len();
+        println!("B3 describe {id}: {bytes} bytes");
+        assert!(bytes <= B3, "B3: {id} {bytes} > {B3}");
+        if structured(&described)["effect"] == "present" {
+            assert_eq!(structured(&described)["note"], PRESENT_SENTENCE, "{id}");
+        }
+    }
+    door.close().await;
+    listening.stop().await;
+}
+
+/// A `tracing` writer into a shared buffer.
+#[derive(Clone, Default)]
+struct Captured(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Captured {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().write(bytes)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Captured {
+    type Writer = Self;
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+/// Audit C1: `a2ui.*` calls the store's schema or the handler's decoding
+/// refuse leave no component payload and no misplaced token in the log.
+/// keeper-wire logs every module error's detail at INFO; the listener,
+/// runtime and store are real, and every line any of them writes is
+/// captured (a process-wide subscriber: the server's tasks and the store's
+/// blocking calls run on other threads).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn refused_a2ui_calls_log_no_payload_and_no_token() {
+    const MARK: &str = "LEAKMARK01JFZ000000000000A";
+    let captured = Captured::default();
+    tracing::subscriber::set_global_default(
+        tracing_subscriber::fmt()
+            .with_writer(captured.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::TRACE)
+            .finish(),
+    )
+    .expect("the one subscriber of this test");
+    let dir = private_dir();
+    let store = open_store(dir.path());
+    let listening = Listening::start(dir.path(), &store, true);
+    let client = client(dir.path()).await;
+    let token = create(&client, "orders").await;
+
+    // The schema refuses a component property it does not know, a
+    // component name outside the catalog and a component id given twice.
+    let mut unknown_property = upsert("drawn");
+    unknown_property["components"][1]["colour"] = Value::from(MARK);
+    let mut unknown_name = upsert("drawn");
+    unknown_name["components"][1]["component"] = Value::from(MARK);
+    let mut twice = upsert("drawn");
+    twice["components"][0]["id"] = Value::from(MARK);
+    twice["components"][1]["id"] = Value::from(MARK);
+    // Decoding refuses a token sent where another type belongs.
+    let misplaced = [
+        (
+            "a2ui.state_patch",
+            json!({"surface_id": "orders", "owner_token": token, "patches": token}),
+        ),
+        (
+            "a2ui.state_patch",
+            json!({"surface_id": "orders", "owner_token": token,
+                   "patches": [{"path": "/state/title", "value": 1, "op": token}]}),
+        ),
+        (
+            "a2ui.state_get",
+            json!({"surface_id": "orders", "owner_token": [token]}),
+        ),
+    ];
+    let mut calls: Vec<(&str, Value)> = vec![
+        ("a2ui.surface_upsert", unknown_property),
+        ("a2ui.surface_upsert", unknown_name),
+        ("a2ui.surface_upsert", twice),
+    ];
+    calls.extend(misplaced);
+    for (n, (operation, input)) in calls.into_iter().enumerate() {
+        let refused = client
+            .call(operation, input, through(Door::Mcp, &format!("leak-{n}")))
+            .await
+            .expect_err("refused");
+        assert_eq!(refused.code, Code::InvalidArgument, "{operation} #{n}");
+    }
+    client.close().await;
+    listening.stop().await;
+
+    let text = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+    let errors = text
+        .lines()
+        .filter(|l| l.contains("a wire call answered an error"))
+        .count();
+    assert_eq!(errors, 6, "every refusal was logged: {text}");
+    assert!(text.contains("a2ui_not_in_catalog"), "{text}");
+    assert!(
+        !text.contains("LEAKMARK"),
+        "a payload reached the log: {text}"
+    );
+    assert!(!text.contains(&token), "a token reached the log: {text}");
+}
+
 #[test]
 fn no_operation_names_the_surfaces_switch() {
     let snapshot = include_str!("../../../../catalogue/snapshot.json");

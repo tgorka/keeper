@@ -46,6 +46,16 @@ pub(crate) fn validator() -> Result<&'static Validator, A2uiError> {
         .map_err(|e| A2uiError::internal(format!("the a2ui catalog does not load: {e}")))
 }
 
+/// Where in a component the schema failed: its JSON pointer, `/` for the
+/// component itself.
+fn instance_pointer(pointer: &str) -> &str {
+    if pointer.is_empty() {
+        "/"
+    } else {
+        pointer
+    }
+}
+
 fn refuse(reason: &'static str, message: impl Into<String>) -> A2uiError {
     A2uiError::refuse(reason, message)
 }
@@ -333,7 +343,16 @@ impl Validator {
         let schema = self.compiled(slot, pointer)?;
         match schema.iter_errors(instance).next() {
             None => Ok(()),
-            Some(error) => Err(refuse(reason::NOT_IN_CATALOG, error.to_string())),
+            // The schema's own text embeds the instance verbatim; the
+            // message is logged as the error's detail, so it names only
+            // where in the component the schema failed (audit C1).
+            Some(error) => Err(refuse(
+                reason::NOT_IN_CATALOG,
+                format!(
+                    "a component outside keeper:a2ui/v1 at {}",
+                    instance_pointer(&error.instance_path.to_string())
+                ),
+            )),
         }
     }
 
@@ -347,7 +366,7 @@ impl Validator {
         if !self.catalog.has_component(name) {
             return Err(refuse(
                 reason::NOT_IN_CATALOG,
-                format!("{name} is not in keeper:a2ui/v1"),
+                "a component name outside keeper:a2ui/v1",
             ));
         }
         // The label ban runs before the schema, which refuses both forms too,
@@ -408,10 +427,7 @@ impl Validator {
                     )
                 })?;
             if !seen.insert(id) {
-                return Err(refuse(
-                    reason::DEFINITION,
-                    format!("the component id {id} twice"),
-                ));
+                return Err(refuse(reason::DEFINITION, "a component id given twice"));
             }
             self.component(component)?;
         }
@@ -446,6 +462,38 @@ mod tests {
 
     fn reason_of(outcome: Result<(), A2uiError>) -> Option<&'static str> {
         outcome.err().and_then(|e| e.reason())
+    }
+
+    /// A refusal's message names where, never what (audit C1): the
+    /// runtime logs it as the error's detail, so a component's payload, a
+    /// caller's unknown component name or component id never reaches it.
+    #[test]
+    fn a_refusal_message_carries_no_payload() {
+        const MARK: &str = "LEAKMARK01J0000000000000000A";
+        for value in [
+            // The schema's own error embeds the instance verbatim.
+            json!([{"id": "root", "component": "Text", "text": "x", "colour": MARK}]),
+            json!([{"id": "root", "component": "Text", "text": 3, "x": MARK}]),
+            json!([{"id": "root", "component": MARK, "text": "x"}]),
+            json!([{"id": MARK, "component": "Text", "text": "x"},
+                   {"id": MARK, "component": "Divider"}]),
+        ] {
+            let error = definition(value.clone()).expect_err("refused");
+            assert!(
+                !error.message().contains("LEAKMARK"),
+                "{value}: {}",
+                error.message()
+            );
+        }
+        let error = definition(json!([{"id": "root", "component": "Text", "text": 3}]))
+            .expect_err("refused");
+        assert!(
+            error
+                .message()
+                .starts_with("a component outside keeper:a2ui/v1 at "),
+            "{}",
+            error.message()
+        );
     }
 
     #[test]

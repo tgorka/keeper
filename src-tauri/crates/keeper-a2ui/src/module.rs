@@ -91,10 +91,12 @@ where
 {
     match tokio::task::spawn_blocking(call).await {
         Ok(answer) => answer.map_err(|error| op_error(&error)),
-        Err(error) => Err(OpError::new(
+        // A panic's text can quote what the store held; the detail is
+        // logged, so it says only that the call did not finish (audit C1).
+        Err(_) => Err(OpError::new(
             ErrorCode::Internal,
             INTERNAL_REASON,
-            error.to_string(),
+            "the store call did not finish",
         )),
     }
 }

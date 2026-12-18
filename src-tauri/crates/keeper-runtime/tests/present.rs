@@ -8,7 +8,8 @@ use std::sync::{Arc, Mutex};
 
 use keeper_runtime::{
     app_module, parse_policy, reason, AppInfo, Runtime, StartError, WireDispatcher, BURST_LIMIT,
-    BURST_WINDOW_MS, IDEMPOTENCY_MS, MAX_OPEN_PROPOSALS, PRESENT_LIMIT, PRESENT_MODULE,
+    BURST_WINDOW_MS, IDEMPOTENCY_ENTRIES, IDEMPOTENCY_MS, MAX_OPEN_PROPOSALS, PRESENT_LIMIT,
+    PRESENT_MODULE,
 };
 use keeper_runtime_api::{
     Bindings, CallContext, CliHint, Contributions, Decide, DomainRef, Door, EdgeFacts, Effect,
@@ -593,6 +594,97 @@ async fn a_create_is_idempotent_by_call_id() {
         .expect("runs again");
     assert_ne!(later["owner_token"], first["owner_token"]);
     assert_eq!(fixture.counters.present.load(Ordering::SeqCst), 2);
+}
+
+/// Review 2, minor 4: the table forgets a command [`IDEMPOTENCY_MS`] after
+/// it on any later call, a read included, not only on a later command: a
+/// remembered input (a presented token among them) stays no longer.
+#[tokio::test]
+async fn the_idempotency_table_forgets_on_any_call() {
+    let fixture = fixture();
+    let host = Host::new(Listener::App, WriteMode::Refuse, true);
+    let wire = wire(&fixture, &host);
+    wire.call(Door::Mcp, "c1", "a2ui.surface_upsert", surface("orders"))
+        .await
+        .expect("created");
+    assert_eq!(wire.remembered_commands(), 1);
+    host.advance(IDEMPOTENCY_MS + 1);
+    wire.call(Door::Cli, "g1", "a2ui.state_get", surface("orders"))
+        .await
+        .expect("a read");
+    assert_eq!(wire.remembered_commands(), 0, "a read forgets it too");
+    wire.call(Door::Cli, "u1", "nope.unknown", json!({}))
+        .await
+        .expect_err("unknown");
+    assert_eq!(wire.remembered_commands(), 0);
+}
+
+/// Review 2, minor 4: the table never holds more than
+/// [`IDEMPOTENCY_ENTRIES`] commands, even right after an insert.
+#[tokio::test]
+async fn the_idempotency_table_holds_at_most_its_bound() {
+    let fixture = fixture();
+    let host = Host::new(Listener::App, WriteMode::Refuse, true);
+    let wire = wire(&fixture, &host);
+    for n in 0..=IDEMPOTENCY_ENTRIES {
+        if n > 0 && n % PRESENT_LIMIT == 0 {
+            // The present rate's window, well inside the table's age.
+            host.advance(BURST_WINDOW_MS);
+        }
+        wire.call(
+            Door::Mcp,
+            &format!("c{n}"),
+            "a2ui.state_patch",
+            surface("orders"),
+        )
+        .await
+        .expect("within the rate");
+        assert!(
+            wire.remembered_commands() <= IDEMPOTENCY_ENTRIES,
+            "{n}: {}",
+            wire.remembered_commands()
+        );
+    }
+    assert_eq!(wire.remembered_commands(), IDEMPOTENCY_ENTRIES);
+}
+
+/// Review 2, minor 5: a `present` call the handler refuses (its input does
+/// not decode) passed the dispatcher, so it took a slot of the present rate;
+/// one the dispatcher refuses before step 8 takes none.
+#[tokio::test]
+async fn a_handler_refused_present_call_takes_a_slot() {
+    let fixture = fixture();
+    let host = Host::new(Listener::App, WriteMode::Refuse, false);
+    let wire = wire(&fixture, &host);
+    for n in 0..PRESENT_LIMIT {
+        wire.call(
+            Door::Mcp,
+            &format!("off{n}"),
+            "a2ui.state_patch",
+            surface("orders"),
+        )
+        .await
+        .expect_err("surfaces_refused");
+    }
+    host.set_surfaces(true);
+    for n in 0..PRESENT_LIMIT {
+        let refused = wire
+            .call(
+                Door::Mcp,
+                &format!("bad{n}"),
+                "a2ui.state_patch",
+                json!({"surface_id": "orders", "unknown": true}),
+            )
+            .await
+            .expect_err("the handler refuses it");
+        assert_eq!(refused.code, ErrorCode::InvalidArgument);
+    }
+    assert_eq!(fixture.counters.present.load(Ordering::SeqCst), 0);
+    let past = wire
+        .call(Door::Cli, "good", "a2ui.state_patch", surface("orders"))
+        .await
+        .expect_err("the refused calls spent the rate");
+    assert_eq!(past.reason, reason::PRESENT_RATE);
 }
 
 /// A `tracing` writer into a shared buffer.

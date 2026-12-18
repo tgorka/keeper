@@ -1262,15 +1262,18 @@ impl Store {
                 .map_err(|_| A2uiError::internal("a state_watch opening did not fit its queue"))?;
         }
         let lagged = Arc::new(AtomicBool::new(false));
-        self.subscribers
-            .lock()
-            .map_err(|_| poisoned())?
-            .push(Subscriber {
-                surface: input.surface_id,
-                caller,
-                tx,
-                lagged: Arc::clone(&lagged),
-            });
+        let mut subscribers = self.subscribers.lock().map_err(|_| poisoned())?;
+        // A dropped watch is pruned here as well as on the next batch, so
+        // opening and dropping watches with no write between cannot grow
+        // the list (audit C3): it holds the live watches and those dropped
+        // since the last opening or batch.
+        subscribers.retain(|subscriber| !subscriber.tx.is_closed());
+        subscribers.push(Subscriber {
+            surface: input.surface_id,
+            caller,
+            tx,
+            lagged: Arc::clone(&lagged),
+        });
         Ok(Watch { rx, lagged })
     }
 

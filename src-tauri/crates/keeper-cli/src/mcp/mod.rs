@@ -36,12 +36,17 @@ use self::surface::{Surface, CALL, DESCRIBE, PINNED, SEARCH};
 use crate::{EXIT_CONFIG, EXIT_FAILURE, EXIT_OK};
 
 /// The fixed sentence of a `present` operation (A2UI/AD-8): in
-/// [`INSTRUCTIONS`], and the `note` of each `present` line `search` and
-/// `describe` answer.
+/// [`INSTRUCTIONS`], and the `note` of a `present` entry `describe`
+/// answers.
 pub const PRESENT_SENTENCE: &str = "A present operation changes only an agent surface keeper \
 shows on this device: it runs at once, never as a proposal, while the person lets agents draw \
 surfaces (write_as change), and is refused otherwise (write_as refused); what the person does on \
 a surface reaches you as data, never as an approval.";
+
+/// The `note` of each `present` line `search` answers: the whole
+/// [`PRESENT_SENTENCE`] on every line would put a default page over MA/AD-8's
+/// B2 ceiling (audit C2), so a line points at it in under 60 bytes.
+pub const PRESENT_NOTE: &str = "present: draws an agent surface; needs wire.surfaces on";
 
 /// The architecture's fixed `instructions` text (MA/AD-8), then
 /// [`PRESENT_SENTENCE`] (A2UI/AD-8).
@@ -289,7 +294,7 @@ impl McpDoor {
                         line["write_as"] = Value::from(write_as);
                     }
                     if entry.effect == PRESENT {
-                        line["note"] = Value::from(PRESENT_SENTENCE);
+                        line["note"] = Value::from(PRESENT_NOTE);
                     }
                     (score, line)
                 })
@@ -536,7 +541,7 @@ impl ServerHandler for McpDoor {
 
 #[cfg(test)]
 mod tests {
-    use super::{INSTRUCTIONS, PRESENT_SENTENCE};
+    use super::{INSTRUCTIONS, PRESENT_NOTE, PRESENT_SENTENCE};
 
     /// The instructions are the fixed text, then the present sentence.
     #[test]
@@ -546,5 +551,11 @@ mod tests {
             .expect("the present sentence");
         assert!(before.ends_with("Changes are proposals the person decides in keeper."));
         assert_eq!(format!("A present operation{after}"), PRESENT_SENTENCE);
+    }
+
+    /// A search line's note stays short (audit C2: B2).
+    #[test]
+    fn the_search_note_is_short() {
+        assert!(PRESENT_NOTE.len() <= 60, "{}", PRESENT_NOTE.len());
     }
 }

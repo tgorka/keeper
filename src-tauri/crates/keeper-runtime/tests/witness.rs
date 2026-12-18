@@ -1,8 +1,9 @@
 //! The class witness and the local caller as compile-fail tests (123.2
 //! AC11; DR-9 b, MA-G9, MA-G14): code outside keeper-runtime cannot make a
-//! `Caller::Local` or a `decide` witness, and a `read` handler cannot call
-//! the graph facade's write method. Each pins the compiler's error code,
-//! never its text; a clean control per setup proves the harness compiles.
+//! `Caller::Local`, a `decide` or a `present` witness (A2UI/AD-8), and a
+//! `read` handler cannot call the graph facade's write method. Each pins
+//! the compiler's error code, never its text; a clean control per setup
+//! proves the harness compiles.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -194,6 +195,48 @@ fn cannot_call_runtime_only_decide_without_feature() {
         r#"
 pub fn forge(local: &keeper_runtime_api::Local) -> keeper_runtime_api::Decide {
     keeper_runtime_api::runtime_only::decide(local)
+}
+"#,
+    );
+    assert!(
+        !out.success && out.codes.iter().any(|c| c == "E0433"),
+        "expected E0433; success={} codes={:?}\nrendered:\n{}\nstderr:\n{}",
+        out.success,
+        out.codes,
+        out.rendered,
+        out.stderr
+    );
+}
+
+#[test]
+fn cannot_construct_present_outside_runtime() {
+    let out = run_probe(
+        "cannot-construct-present-outside-runtime",
+        &runtime_api_deps(),
+        r#"
+pub fn forge() -> keeper_runtime_api::Present {
+    keeper_runtime_api::Present(())
+}
+"#,
+    );
+    assert!(
+        !out.success && out.codes.iter().any(|c| c == "E0423"),
+        "expected E0423; success={} codes={:?}\nrendered:\n{}\nstderr:\n{}",
+        out.success,
+        out.codes,
+        out.rendered,
+        out.stderr
+    );
+}
+
+#[test]
+fn cannot_call_runtime_only_present_without_feature() {
+    let out = run_probe(
+        "cannot-call-runtime-only-present-without-feature",
+        &runtime_api_deps(),
+        r#"
+pub fn forge() -> keeper_runtime_api::Present {
+    keeper_runtime_api::runtime_only::present()
 }
 "#,
     );
