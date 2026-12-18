@@ -23,7 +23,11 @@ function makeRepo(): TestRepo {
         cwd: dir,
         encoding: "utf8",
         env: {
-          ...process.env,
+          // A hook (pre-push runs this suite) exports GIT_DIR and friends; left in,
+          // they point `git` at the real repository and the fixture commits land there.
+          ...Object.fromEntries(
+            Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_")),
+          ),
           GIT_AUTHOR_NAME: name,
           GIT_AUTHOR_EMAIL: email,
           GIT_COMMITTER_NAME: name,

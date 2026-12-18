@@ -60,12 +60,24 @@ export function unsignedCommits(commits: readonly Commit[]): Commit[] {
   });
 }
 
+/** `env` without the variables that pin git to one repository. */
+function withoutGitLocation(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  return Object.fromEntries(Object.entries(env).filter(([key]) => !key.startsWith("GIT_")));
+}
+
 /** Non-merge commits reachable from `head` and not from `base`, oldest first. */
 export function readCommits(base: string, head: string, cwd?: string): Commit[] {
   const out = execFileSync(
     "git",
     ["log", "--reverse", "--no-merges", "--format=%H%x00%an%x00%ae%x00%B%x1e", `${base}..${head}`],
-    { cwd, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 },
+    {
+      cwd,
+      encoding: "utf8",
+      maxBuffer: 64 * 1024 * 1024,
+      // Asked about another repository (`cwd`), git must find it there, not in the
+      // GIT_DIR a hook exported for the repository the hook runs in.
+      env: cwd === undefined ? process.env : withoutGitLocation(process.env),
+    },
   );
   return out
     .split("\x1e")
