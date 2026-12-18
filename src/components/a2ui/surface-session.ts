@@ -1,0 +1,206 @@
+/**
+ * One rendered surface's processor, fed from the webview's mirror (A2UI/AD-12, INV-4, INV-5).
+ *
+ * The mirror holds what Rust sent; this hook turns it into the `SurfaceModel` `<A2uiSurface>` draws.
+ * All processor work lives in one effect, so `<StrictMode>`'s mount, unmount and remount leave
+ * exactly one live processor and a click becomes exactly one action (I3). The processor validates
+ * the surface against the closed catalog a second time: what it refuses is shown as refused and
+ * recorded, never drawn (INV-1).
+ *
+ * What a person types lives under `/draft`, in the mirror's memory: every change is remembered
+ * there, and a remount draws it again. A batch from Rust reaches only `/state`.
+ */
+import type { ReactCatalogComponent } from "@a2ui/react";
+import {
+  MessageProcessor,
+  type ProcessableMessage,
+  STRICT_VALIDATION,
+  type SurfaceModel,
+} from "@a2ui/web_core";
+import { useEffect, useState } from "react";
+import { keeperA2uiCatalog } from "@/components/a2ui/catalog";
+import type { A2uiMessage } from "@/lib/ipc/gen/A2uiMessage";
+import type { A2uiListenMeta, A2uiMirror } from "@/lib/stores/a2ui-mirror";
+
+/** The messages a keeper surface may carry; `callRendererFunction` is not one. */
+const ALLOWED_MESSAGES = ["createSurface", "updateComponents", "updateDataModel", "deleteSurface"];
+
+export interface SurfaceRefusal {
+  code: "CATALOG_REFUSED";
+  message: string;
+}
+
+export interface SurfaceSession {
+  surface: SurfaceModel<ReactCatalogComponent> | null;
+  refused: SurfaceRefusal | null;
+  /** The last batch drawn, for the paint log; `null` until one arrives. */
+  painted: A2uiListenMeta | null;
+}
+
+const EMPTY: SurfaceSession = { surface: null, refused: null, painted: null };
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function toProcessable(messages: readonly A2uiMessage[]): ProcessableMessage[] {
+  return messages as unknown as ProcessableMessage[];
+}
+
+export function useSurfaceSession(mirror: A2uiMirror, surfaceId: string): SurfaceSession {
+  const [session, setSession] = useState<SurfaceSession>(EMPTY);
+
+  useEffect(() => {
+    // A retarget to another surface starts from nothing: no model, refusal or paint of the last.
+    setSession(EMPTY);
+    let disposed = false;
+    let collecting: string[] | null = null;
+    let refused: SurfaceRefusal | null = null;
+    let draftSubscription: { unsubscribe: () => void } | null = null;
+
+    const refuse = (message: string) => {
+      refused = { code: "CATALOG_REFUSED", message };
+      mirror.recordError(surfaceId, "CATALOG_REFUSED", message);
+    };
+
+    const processor = new MessageProcessor<ReactCatalogComponent>([keeperA2uiCatalog], undefined, {
+      version: "v1.0",
+      validationConfig: {
+        ...STRICT_VALIDATION,
+        targetVersion: "v1.0",
+        allowedMessages: ALLOWED_MESSAGES,
+      },
+      reportErrorsOnly: true,
+      unifiedOutbound: true,
+      outboundListener: (message: unknown) => {
+        if (disposed || !isRecord(message)) {
+          return;
+        }
+        const action = message.action;
+        if (
+          isRecord(action) &&
+          action.surfaceId === surfaceId &&
+          typeof action.name === "string" &&
+          typeof action.sourceComponentId === "string"
+        ) {
+          mirror.emitAction(surfaceId, {
+            event: action.name,
+            sourceComponentId: action.sourceComponentId,
+            context: action.context,
+          });
+          return;
+        }
+        const error = message.error;
+        if (isRecord(error)) {
+          const code = typeof error.code === "string" ? error.code : "A2UI_ERROR";
+          const text = typeof error.message === "string" ? error.message : "refused";
+          if (collecting !== null) {
+            collecting.push(`${code}: ${text}`);
+          } else {
+            refuse(`${code}: ${text}`);
+            publish(null);
+          }
+        }
+      },
+    });
+
+    /** Processes messages; answers the refusals they raised. */
+    const process = (messages: readonly A2uiMessage[]): string[] => {
+      const errors: string[] = [];
+      collecting = errors;
+      try {
+        processor.processMessages(toProcessable(messages));
+      } finally {
+        collecting = null;
+      }
+      return errors;
+    };
+
+    const detachDraft = () => {
+      draftSubscription?.unsubscribe();
+      draftSubscription = null;
+    };
+
+    const attachDraft = () => {
+      detachDraft();
+      const surface = processor.getSurface(surfaceId);
+      if (surface !== undefined) {
+        draftSubscription = surface.dataModel.subscribe("/draft", (value) => {
+          if (!disposed) {
+            mirror.rememberDraft(surfaceId, value);
+          }
+        });
+      }
+    };
+
+    /** Draws the surface as the mirror holds it, then the person's draft over it. */
+    const build = (): string[] => {
+      detachDraft();
+      if (processor.getSurface(surfaceId) !== undefined) {
+        process([{ version: "1.0", deleteSurface: { surfaceId } }]);
+      }
+      const errors = process(mirror.replay(surfaceId));
+      const draft = mirror.draft(surfaceId);
+      if (draft !== undefined && processor.getSurface(surfaceId) !== undefined) {
+        errors.push(
+          ...process([
+            { version: "1.0", updateDataModel: { surfaceId, path: "/draft", value: draft } },
+          ]),
+        );
+      }
+      attachDraft();
+      return errors;
+    };
+
+    const settle = (errors: readonly string[], definition: boolean) => {
+      const first = errors[0];
+      if (first !== undefined) {
+        refuse(first);
+      } else if (definition) {
+        refused = null;
+      }
+    };
+
+    const publish = (painted: A2uiListenMeta | null) => {
+      if (disposed) {
+        return;
+      }
+      const surface = processor.getSurface(surfaceId) ?? null;
+      const current = refused;
+      setSession((previous) => ({
+        surface,
+        refused: current,
+        painted: painted ?? previous.painted,
+      }));
+    };
+
+    settle(build(), true);
+    publish(null);
+
+    const unlisten = mirror.listen(surfaceId, (messages, meta) => {
+      if (disposed) {
+        return;
+      }
+      // A definition is replaced whole (A2UI/AD-2), while the processor upserts components by id:
+      // a new definition that drops a component would leave it orphaned, which strict validation
+      // refuses. So any definition redraws the surface from the mirror, draft included.
+      const definition = messages.some(
+        (message) => "createSurface" in message || "updateComponents" in message,
+      );
+      settle(definition ? build() : process(messages), definition);
+      if (messages.some((message) => "deleteSurface" in message)) {
+        attachDraft();
+      }
+      publish(meta);
+    });
+
+    return () => {
+      disposed = true;
+      unlisten();
+      detachDraft();
+      processor.dispose();
+    };
+  }, [mirror, surfaceId]);
+
+  return session;
+}

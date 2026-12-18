@@ -1,0 +1,391 @@
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { StrictMode } from "react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  HOSTILE_BARE_LABEL_SPOOF_COMPONENTS,
+  HOSTILE_IMAGE_COMPONENTS,
+  HOSTILE_LABEL_SPOOF_COMPONENTS,
+  HOSTILE_OPEN_URL_COMPONENTS,
+  TRIAGE_COMPONENTS,
+  TRIAGE_STATE,
+  TRIAGE_SURFACE_ID,
+} from "@/components/a2ui/fixtures";
+import { A2uiLazySurface } from "@/components/a2ui/lazy-surface";
+import A2uiSurfaceView, {
+  A2UI_CATALOG_UNKNOWN_SENTENCE,
+  A2UI_SURFACE_GONE_SENTENCE,
+} from "@/components/a2ui/surface-view";
+import { PANEL_REASON_TESTID } from "@/lib/panel-kinds";
+import { createMemoryA2uiTransport } from "@/lib/stores/a2ui-memory-transport";
+import { type A2uiMirror, createA2uiMirror } from "@/lib/stores/a2ui-mirror";
+
+/** A value `asText` throws on, so a test can make one component fail in render (C1). */
+const THROW_IN_RENDER = "__a2ui_test_throw__";
+
+vi.mock("@/components/a2ui/coerce", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/components/a2ui/coerce")>();
+  return {
+    ...actual,
+    asText: (value: unknown) => {
+      if (value === THROW_IN_RENDER) {
+        throw new Error("component failed in render");
+      }
+      return actual.asText(value);
+    },
+  };
+});
+
+const ULID = /^[0-9A-HJKMNP-TV-Z]{26}$/;
+
+function harness(options: { holdActions?: boolean } = {}) {
+  const fake = createMemoryA2uiTransport(options);
+  const report = vi.fn();
+  const onPaint = vi.fn();
+  const mirror = createA2uiMirror(fake.transport, { report, onPaint });
+  return { fake, mirror, report, onPaint };
+}
+
+function startTriage(options: { holdActions?: boolean } = {}) {
+  const h = harness(options);
+  h.fake.agent.upsert(TRIAGE_SURFACE_ID, { components: TRIAGE_COMPONENTS, state: TRIAGE_STATE });
+  h.mirror.start();
+  return h;
+}
+
+function view(mirror: A2uiMirror, surfaceId = TRIAGE_SURFACE_ID) {
+  return <A2uiSurfaceView mirror={mirror} surfaceId={surfaceId} />;
+}
+
+async function type(label: string, value: string) {
+  const input = (await screen.findByLabelText(label)) as HTMLInputElement;
+  await act(async () => {
+    fireEvent.change(input, { target: { value } });
+  });
+  return input;
+}
+
+const codes = (mirror: A2uiMirror) => mirror.store.getState().errors.map((error) => error.code);
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+
+describe("a rendered A2UI surface over the mirror", () => {
+  it("C1 REQ-14 blanks only the surface that throws, with RENDER_FAILED, recorded once", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const { fake, mirror, report } = harness();
+    fake.agent.upsert("calm_surface", {
+      components: [{ id: "root", component: "Text", text: { "@path": "/state/text" } }],
+      state: { text: "Still standing" },
+    });
+    fake.agent.upsert("broken_surface", {
+      components: [{ id: "root", component: "Text", text: { "@path": "/state/text" } }],
+      state: { text: THROW_IN_RENDER },
+    });
+    mirror.start();
+    await act(async () => {
+      render(
+        <>
+          <section aria-label="calm">{view(mirror, "calm_surface")}</section>
+          <section aria-label="broken">{view(mirror, "broken_surface")}</section>
+        </>,
+      );
+    });
+    const broken = within(screen.getByRole("region", { name: "broken" }));
+    const alert = await broken.findByRole("alert");
+    expect(alert).toHaveTextContent("RENDER_FAILED");
+    expect(alert).toHaveTextContent("broken_surface");
+    expect(
+      within(screen.getByRole("region", { name: "calm" })).getByText("Still standing"),
+    ).toBeInTheDocument();
+    expect(codes(mirror)).toEqual(["RENDER_FAILED"]);
+    expect(report).toHaveBeenCalledTimes(1);
+    expect(report).toHaveBeenCalledWith("a2ui.render_failed", expect.any(Error));
+
+    // A newer revision tries again: the agent's corrected value draws.
+    await act(async () => {
+      fake.agent.patch("broken_surface", [{ path: "/state/text", value: "Recovered" }]);
+    });
+    expect(await broken.findByText("Recovered")).toBeInTheDocument();
+    expect(broken.queryByRole("alert")).toBeNull();
+    expect(codes(mirror)).toEqual(["RENDER_FAILED"]);
+  });
+
+  it("I2 REQ-15 repaints a /state batch and keeps what the person typed", async () => {
+    const { fake, mirror } = startTriage();
+    await act(async () => {
+      render(view(mirror));
+    });
+    const input = await type("Triage note", "Local unsaved draft");
+    await act(async () => {
+      fake.agent.patch(TRIAGE_SURFACE_ID, [{ path: "/state/status", value: "Agent update" }]);
+    });
+    expect(await screen.findByText("Agent update")).toBeInTheDocument();
+    expect(input.value).toBe("Local unsaved draft");
+    expect(mirror.draft(TRIAGE_SURFACE_ID)).toMatchObject({ note: "Local unsaved draft" });
+  });
+
+  it("REQ-16 resyncs a lost revision through a2ui.state_get and keeps the draft", async () => {
+    const { fake, mirror } = startTriage();
+    await act(async () => {
+      render(view(mirror));
+    });
+    const input = await type("Triage note", "Typed before the gap");
+    await act(async () => {
+      fake.dropNextBatch();
+      fake.agent.patch(TRIAGE_SURFACE_ID, [{ path: "/state/status", value: "Lost" }]);
+      fake.agent.patch(TRIAGE_SURFACE_ID, [{ path: "/state/domain", value: "neuradrive" }]);
+    });
+    expect(await screen.findByText("neuradrive")).toBeInTheDocument();
+    expect(screen.getByText("Lost")).toBeInTheDocument();
+    expect(fake.calls.filter((call) => call.operation === "a2ui.state_get")).toEqual([
+      { operation: "a2ui.state_get", input: { surface_id: TRIAGE_SURFACE_ID } },
+    ]);
+    expect(input.value).toBe("Typed before the gap");
+    await act(async () => {
+      fake.agent.patch(TRIAGE_SURFACE_ID, [{ path: "/state/status", value: "Resumed" }]);
+    });
+    expect(await screen.findByText("Resumed")).toBeInTheDocument();
+    expect(mirror.store.getState().surfaces[TRIAGE_SURFACE_ID]?.revision).toBe(4);
+  });
+
+  it("I4 I5 REQ-18 REQ-19 emits one action for a double click and disables buttons until the answer", async () => {
+    const { fake, mirror } = startTriage({ holdActions: true });
+    await act(async () => {
+      render(view(mirror));
+    });
+    // The agent's @checks hold the action back until the note is long enough.
+    const early = await screen.findByRole("button", { name: "Send triage note" });
+    expect(early).toBeDisabled();
+    await act(async () => {
+      fireEvent.click(early);
+    });
+    expect(fake.calls.filter((call) => call.operation === "a2ui.action_emit")).toHaveLength(0);
+    await type("Triage note", "Tag for Q1");
+    const submit = screen.getByRole("button", { name: "Send triage note" });
+    const defer = screen.getByRole("button", { name: "Defer" });
+    await waitFor(() => expect(submit).toBeEnabled());
+    await act(async () => {
+      fireEvent.click(submit);
+      fireEvent.click(submit);
+    });
+    const emits = fake.calls.filter((call) => call.operation === "a2ui.action_emit");
+    expect(emits).toHaveLength(1);
+    expect(emits[0]?.input).toEqual({
+      surface_id: TRIAGE_SURFACE_ID,
+      action_id: expect.stringMatching(ULID),
+      source_component_id: "submit_btn",
+      event: "submit_triage_note",
+      context: { itemId: "triage_402", note: "Tag for Q1" },
+    });
+    expect(submit).toBeDisabled();
+    expect(defer).toBeDisabled();
+    expect(submit).toHaveAttribute("aria-busy", "true");
+    await act(async () => {
+      fireEvent.click(defer);
+    });
+    expect(fake.calls.filter((call) => call.operation === "a2ui.action_emit")).toHaveLength(1);
+
+    await act(async () => {
+      fake.releaseActions();
+    });
+    await waitFor(() => expect(defer).toBeEnabled());
+    expect(submit).toBeEnabled();
+  });
+
+  it("I3 REQ-20 emits exactly one action for one click under StrictMode", async () => {
+    const { fake, mirror } = startTriage();
+    await act(async () => {
+      render(<StrictMode>{view(mirror)}</StrictMode>);
+    });
+    const defer = await screen.findByRole("button", { name: "Defer" });
+    await act(async () => {
+      fireEvent.click(defer);
+    });
+    const emits = fake.calls.filter((call) => call.operation === "a2ui.action_emit");
+    expect(emits).toHaveLength(1);
+    expect(emits[0]?.input).toMatchObject({
+      event: "defer_triage_item",
+      context: { itemId: "triage_402" },
+    });
+  });
+
+  it("REQ-21 says keeper needs an update for a newer catalog and draws nothing of it", async () => {
+    const { fake, mirror } = harness();
+    fake.agent.upsert("newer_surface", {
+      catalogId: "keeper:a2ui/v2",
+      components: [
+        { id: "root", component: "Button", label: "Go", action: { event: { name: "go" } } },
+      ],
+    });
+    mirror.start();
+    await act(async () => {
+      render(view(mirror, "newer_surface"));
+    });
+    expect(await screen.findByTestId(PANEL_REASON_TESTID)).toHaveTextContent(
+      A2UI_CATALOG_UNKNOWN_SENTENCE,
+    );
+    expect(screen.queryByRole("button")).toBeNull();
+    expect(codes(mirror)).toEqual(["CATALOG_UNKNOWN"]);
+  });
+
+  it.each([
+    ["an Image component", HOSTILE_IMAGE_COMPONENTS],
+    ["an openUrl call", HOSTILE_OPEN_URL_COMPONENTS],
+    [
+      "a property outside the closed catalog",
+      [{ id: "root", component: "Text", text: "Hi", color: "red" }],
+    ],
+  ])("INV-1 refuses %s: a refusal alert, nothing of it drawn, CATALOG_REFUSED recorded", async (_, components) => {
+    const { fake, mirror } = harness();
+    fake.agent.upsert("hostile_surface", { components });
+    mirror.start();
+    let container: HTMLElement = document.body;
+    await act(async () => {
+      ({ container } = render(view(mirror, "hostile_surface")));
+    });
+    expect(await screen.findByRole("alert")).toHaveTextContent("CATALOG_REFUSED");
+    expect(container.querySelector("img")).toBeNull();
+    expect(screen.queryByRole("button")).toBeNull();
+    expect(codes(mirror)).toContain("CATALOG_REFUSED");
+  });
+
+  it("INV-1 keeps a refusal through a /state batch and clears it on a clean definition", async () => {
+    const { fake, mirror } = harness();
+    fake.agent.upsert(TRIAGE_SURFACE_ID, { components: HOSTILE_IMAGE_COMPONENTS });
+    mirror.start();
+    await act(async () => {
+      render(view(mirror));
+    });
+    expect(await screen.findByRole("alert")).toHaveTextContent("CATALOG_REFUSED");
+    await act(async () => {
+      fake.agent.patch(TRIAGE_SURFACE_ID, [{ path: "/state/status", value: "Later" }]);
+    });
+    expect(screen.getByRole("alert")).toHaveTextContent("CATALOG_REFUSED");
+    await act(async () => {
+      fake.agent.upsert(TRIAGE_SURFACE_ID, { components: TRIAGE_COMPONENTS, state: TRIAGE_STATE });
+    });
+    expect(await screen.findByLabelText("Triage note")).toBeInTheDocument();
+    expect(screen.queryByText(/CATALOG_REFUSED/)).toBeNull();
+  });
+
+  it.each([
+    ["@accessibility.label", HOSTILE_LABEL_SPOOF_COMPONENTS],
+    ["the bare legacy accessibility.label, bound", HOSTILE_BARE_LABEL_SPOOF_COMPONENTS],
+  ])("C2 never draws a button whose %s overrides its visible name", async (_, components) => {
+    const { fake, mirror } = harness();
+    fake.agent.upsert("spoof_surface", { components });
+    mirror.start();
+    await act(async () => {
+      render(view(mirror, "spoof_surface"));
+    });
+    expect(await screen.findByTestId(PANEL_REASON_TESTID)).toHaveTextContent(
+      A2UI_SURFACE_GONE_SENTENCE,
+    );
+    expect(screen.queryByRole("button")).toBeNull();
+    expect(codes(mirror)).toEqual(["A11Y_LABEL_REFUSED"]);
+  });
+
+  it("redraws a new definition that drops a component, keeping the draft and refusing nothing", async () => {
+    const { fake, mirror } = startTriage();
+    await act(async () => {
+      render(view(mirror));
+    });
+    await type("Triage note", "Still mine");
+    await act(async () => {
+      fake.agent.upsert(TRIAGE_SURFACE_ID, {
+        components: [
+          { id: "root", component: "Column", children: ["status", "note_field"] },
+          { id: "status", component: "Text", text: { "@path": "/state/status" } },
+          {
+            id: "note_field",
+            component: "TextField",
+            label: "Triage note",
+            value: { "@path": "/draft/note" },
+          },
+        ],
+        state: { status: "Smaller surface" },
+      });
+    });
+    expect(await screen.findByText("Smaller surface")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Defer" })).toBeNull();
+    expect(((await screen.findByLabelText("Triage note")) as HTMLInputElement).value).toBe(
+      "Still mine",
+    );
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(codes(mirror)).toEqual([]);
+  });
+
+  it("draws the new surface when the view is retargeted", async () => {
+    const { fake, mirror } = startTriage();
+    fake.agent.upsert("other_surface", {
+      components: [{ id: "root", component: "Text", text: "The other one" }],
+    });
+    let rerender: (ui: React.ReactNode) => void = () => {};
+    await act(async () => {
+      ({ rerender } = render(view(mirror)));
+    });
+    await screen.findByLabelText("Triage note");
+    await act(async () => {
+      rerender(view(mirror, "other_surface"));
+    });
+    expect(await screen.findByText("The other one")).toBeInTheDocument();
+    expect(screen.queryByLabelText("Triage note")).toBeNull();
+  });
+
+  it("says the surface is gone when the mirror holds none", async () => {
+    const { fake, mirror } = startTriage();
+    await act(async () => {
+      render(view(mirror));
+    });
+    await screen.findByLabelText("Triage note");
+    await act(async () => {
+      fake.agent.remove(TRIAGE_SURFACE_ID);
+    });
+    expect(await screen.findByTestId(PANEL_REASON_TESTID)).toHaveTextContent(
+      A2UI_SURFACE_GONE_SENTENCE,
+    );
+  });
+
+  it("INV-5 keeps the draft across an unmount and a remount", async () => {
+    const { mirror } = startTriage();
+    let unmount = () => {};
+    await act(async () => {
+      ({ unmount } = render(view(mirror)));
+    });
+    await type("Triage note", "Kept in memory");
+    unmount();
+    await act(async () => {
+      render(view(mirror));
+    });
+    const input = (await screen.findByLabelText("Triage note")) as HTMLInputElement;
+    expect(input.value).toBe("Kept in memory");
+  });
+
+  it("REQ-09 the lazy wrapper draws the view once its chunk resolves", async () => {
+    const { mirror } = startTriage();
+    await act(async () => {
+      render(<A2uiLazySurface mirror={mirror} surfaceId={TRIAGE_SURFACE_ID} />);
+    });
+    expect(await screen.findByLabelText("Triage note")).toBeInTheDocument();
+  });
+
+  it("REQ-23 records one paint per painted revision", async () => {
+    const { fake, mirror, onPaint } = startTriage();
+    await act(async () => {
+      render(view(mirror));
+    });
+    await screen.findByLabelText("Triage note");
+    expect(onPaint).not.toHaveBeenCalled();
+    await act(async () => {
+      fake.agent.patch(TRIAGE_SURFACE_ID, [{ path: "/state/status", value: "Painted" }]);
+    });
+    await waitFor(() => expect(onPaint).toHaveBeenCalledTimes(1));
+    expect(onPaint).toHaveBeenCalledWith({
+      surfaceId: TRIAGE_SURFACE_ID,
+      revision: 2,
+      ms: expect.any(Number),
+      paintedAtMs: expect.any(Number),
+    });
+  });
+});

@@ -1,0 +1,287 @@
+/**
+ * An in-memory stand-in for `keeper-a2ui` behind the {@link A2uiTransport} seam, for tests and the
+ * dev probe only. It is not the store: it keeps per-surface revisions, `/state` and components the
+ * way the store's batches present them, so the mirror and the renderer can be driven end to end
+ * without Rust.
+ */
+import type { A2uiBatchVm } from "@/lib/ipc/gen/A2uiBatchVm";
+import type { A2uiMessage } from "@/lib/ipc/gen/A2uiMessage";
+import { newActionId } from "@/lib/stores/a2ui-mirror";
+import { getAt, parsePointer, setAt } from "@/lib/stores/a2ui-pointer";
+import {
+  A2UI_CATALOG_ID,
+  A2UI_CHROME_SOURCE,
+  A2UI_DISMISSED_EVENT,
+  type A2uiActionEmitInput,
+  type A2uiActionEmitOutput,
+  type A2uiCalls,
+  type A2uiTransport,
+} from "@/lib/stores/a2ui-transport";
+
+interface MemorySurface {
+  revision: number;
+  catalogId: string;
+  title?: string;
+  components: Record<string, unknown>[];
+  state: unknown;
+}
+
+/** One action the fake store appended, as `a2ui.action_poll` would answer it. */
+export interface MemoryA2uiAction extends A2uiActionEmitInput {
+  at_ms: number;
+}
+
+export interface MemoryA2uiCall {
+  operation: keyof A2uiCalls;
+  input: unknown;
+}
+
+export interface MemoryA2uiAgent {
+  /** Creates the surface or replaces its definition (and `/state`, when given). */
+  upsert(
+    surfaceId: string,
+    definition: {
+      components: Record<string, unknown>[];
+      state?: unknown;
+      catalogId?: string;
+      title?: string;
+    },
+  ): void;
+  /** Writes each `{path, value}` under `/state`, in one batch. */
+  patch(surfaceId: string, patches: readonly { path: string; value: unknown }[]): void;
+  remove(surfaceId: string): void;
+  /** The fake store's current revision and `/state`, or `null`. */
+  peek(surfaceId: string): { revision: number; state: unknown } | null;
+}
+
+export interface MemoryA2uiTransport {
+  transport: A2uiTransport;
+  agent: MemoryA2uiAgent;
+  /** Every call made through the transport, in order. */
+  calls: MemoryA2uiCall[];
+  /** Every action appended, oldest first. */
+  actions: MemoryA2uiAction[];
+  /** Answers every held `a2ui.action_emit`. */
+  releaseActions(): void;
+  /** Rejects every held `a2ui.action_emit` with `reason`. */
+  failActions(reason: string): void;
+  /** How many `a2ui.action_emit` calls are held. */
+  heldActions(): number;
+  /** Whether `a2ui.action_emit` answers are held until released. */
+  setHoldActions(hold: boolean): void;
+  /** The next batch the fake store produces never reaches a subscriber: a lost revision. */
+  dropNextBatch(): void;
+  /** Hands a batch to every subscriber as it is, for hostile cases. */
+  deliver(batch: A2uiBatchVm): void;
+}
+
+interface Held {
+  answer: A2uiActionEmitOutput;
+  resolve: (output: A2uiActionEmitOutput) => void;
+  reject: (error: Error) => void;
+}
+
+export function createMemoryA2uiTransport(
+  options: { holdActions?: boolean } = {},
+): MemoryA2uiTransport {
+  const surfaces = new Map<string, MemorySurface>();
+  const subscribers = new Set<(batch: A2uiBatchVm) => void>();
+  const calls: MemoryA2uiCall[] = [];
+  const actions: MemoryA2uiAction[] = [];
+  const answered = new Map<string, A2uiActionEmitOutput>();
+  let held: Held[] = [];
+  let holdActions = options.holdActions ?? false;
+  let dropNext = false;
+
+  const deliver = (batch: A2uiBatchVm) => {
+    for (const subscriber of [...subscribers]) {
+      subscriber(batch);
+    }
+  };
+
+  const produce = (batch: A2uiBatchVm) => {
+    if (dropNext) {
+      dropNext = false;
+      return;
+    }
+    deliver(batch);
+  };
+
+  const fullBatch = (surfaceId: string, surface: MemorySurface): A2uiBatchVm => ({
+    surfaceId,
+    revision: surface.revision,
+    ...(surface.title === undefined ? {} : { title: surface.title }),
+    messages: [
+      { version: "1.0", createSurface: { surfaceId, catalogId: surface.catalogId } },
+      { version: "1.0", updateComponents: { surfaceId, components: surface.components } },
+      { version: "1.0", updateDataModel: { surfaceId, path: "/state", value: surface.state } },
+    ],
+  });
+
+  const statePointer = (path: string): string[] => {
+    const segments = parsePointer(path);
+    if (segments === null || segments[0] !== "state") {
+      throw new Error(`${path} is not under /state`);
+    }
+    return segments.slice(1);
+  };
+
+  const agent: MemoryA2uiAgent = {
+    upsert(surfaceId, definition) {
+      const existing = surfaces.get(surfaceId);
+      const surface: MemorySurface = {
+        revision: (existing?.revision ?? 0) + 1,
+        catalogId: definition.catalogId ?? existing?.catalogId ?? A2UI_CATALOG_ID,
+        title: definition.title ?? existing?.title,
+        components: definition.components,
+        state: definition.state ?? existing?.state ?? {},
+      };
+      surfaces.set(surfaceId, surface);
+      const messages: A2uiMessage[] = [];
+      if (existing === undefined || existing.catalogId !== surface.catalogId) {
+        messages.push({
+          version: "1.0",
+          createSurface: { surfaceId, catalogId: surface.catalogId },
+        });
+      }
+      messages.push(
+        { version: "1.0", updateComponents: { surfaceId, components: surface.components } },
+        { version: "1.0", updateDataModel: { surfaceId, path: "/state", value: surface.state } },
+      );
+      produce({
+        surfaceId,
+        revision: surface.revision,
+        ...(definition.title === undefined ? {} : { title: definition.title }),
+        messages,
+      });
+    },
+    patch(surfaceId, patches) {
+      const surface = surfaces.get(surfaceId);
+      if (surface === undefined) {
+        throw new Error(`no surface ${surfaceId}`);
+      }
+      for (const { path, value } of patches) {
+        surface.state = setAt(surface.state, statePointer(path), value);
+      }
+      surface.revision += 1;
+      produce({
+        surfaceId,
+        revision: surface.revision,
+        messages: patches.map(({ path, value }) => ({
+          version: "1.0",
+          updateDataModel: { surfaceId, path, value },
+        })),
+      });
+    },
+    remove(surfaceId) {
+      const surface = surfaces.get(surfaceId);
+      if (surface === undefined) {
+        return;
+      }
+      surfaces.delete(surfaceId);
+      produce({
+        surfaceId,
+        revision: surface.revision + 1,
+        messages: [{ version: "1.0", deleteSurface: { surfaceId } }],
+      });
+    },
+    peek(surfaceId) {
+      const surface = surfaces.get(surfaceId);
+      return surface === undefined ? null : { revision: surface.revision, state: surface.state };
+    },
+  };
+
+  const handlers: {
+    [K in keyof A2uiCalls]: (input: A2uiCalls[K]["input"]) => Promise<A2uiCalls[K]["output"]>;
+  } = {
+    "a2ui.state_get": async (input) => {
+      const surface = surfaces.get(input.surface_id);
+      if (surface === undefined) {
+        throw new Error("NOT_FOUND");
+      }
+      const value =
+        input.path === undefined ? surface.state : getAt(surface.state, statePointer(input.path));
+      return { surface_id: input.surface_id, revision: surface.revision, value: value ?? null };
+    },
+    "a2ui.action_emit": (input) => {
+      const replay = answered.get(input.action_id);
+      if (replay !== undefined) {
+        return Promise.resolve(replay);
+      }
+      if (!surfaces.has(input.surface_id)) {
+        return Promise.reject(new Error("NOT_FOUND"));
+      }
+      const at_ms = Date.now();
+      const answer = { action_id: input.action_id, at_ms };
+      answered.set(input.action_id, answer);
+      actions.push({ ...input, at_ms });
+      if (!holdActions) {
+        return Promise.resolve(answer);
+      }
+      return new Promise((resolve, reject) => {
+        held.push({ answer, resolve, reject });
+      });
+    },
+    "a2ui.surface_delete": async (input) => {
+      const surface = surfaces.get(input.surface_id);
+      if (surface === undefined) {
+        throw new Error("NOT_FOUND");
+      }
+      agent.remove(input.surface_id);
+      actions.push({
+        surface_id: input.surface_id,
+        action_id: newActionId(),
+        source_component_id: A2UI_CHROME_SOURCE,
+        event: A2UI_DISMISSED_EVENT,
+        context: {},
+        at_ms: Date.now(),
+      });
+      return { surface_id: input.surface_id };
+    },
+  };
+
+  const transport: A2uiTransport = {
+    call(operation, input) {
+      calls.push({ operation, input });
+      return handlers[operation](input);
+    },
+    subscribe(onBatch) {
+      for (const [surfaceId, surface] of surfaces) {
+        onBatch(fullBatch(surfaceId, surface));
+      }
+      subscribers.add(onBatch);
+      return () => {
+        subscribers.delete(onBatch);
+      };
+    },
+  };
+
+  return {
+    transport,
+    agent,
+    calls,
+    actions,
+    releaseActions() {
+      const pending = held;
+      held = [];
+      for (const item of pending) {
+        item.resolve(item.answer);
+      }
+    },
+    failActions(reason) {
+      const pending = held;
+      held = [];
+      for (const item of pending) {
+        item.reject(new Error(reason));
+      }
+    },
+    heldActions: () => held.length,
+    setHoldActions(hold) {
+      holdActions = hold;
+    },
+    dropNextBatch() {
+      dropNext = true;
+    },
+    deliver,
+  };
+}
