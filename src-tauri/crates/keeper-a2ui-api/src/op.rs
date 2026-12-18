@@ -1,0 +1,228 @@
+//! The `a2ui.*` operations' inputs and outputs (A2UI/AD-9), in the
+//! catalogue's `snake_case`, refusing unknown fields. Every operation is
+//! device-scoped (`Scope::App`): E04 maps the store to a domain by device
+//! setting, so no input changes for sync.
+//!
+//! `owner_token` is what `a2ui.surface_upsert` answered when it created the
+//! surface. A caller that is not the person presents it to reach the
+//! surface; without it, or with a wrong one, the surface is not found
+//! ([`crate::reason::UNKNOWN_SURFACE`]). The person needs none.
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+/// `a2ui.surface_upsert`'s input: create the surface, or replace its
+/// definition.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "catalogue", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct SurfaceUpsertInput {
+    /// `^[a-z][a-z0-9_]{2,55}$`, unique on this device.
+    pub surface_id: String,
+    /// The token the create answered; needed to replace a surface.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_token: Option<String>,
+    /// What keeper's panel calls the surface.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// `keeper:a2ui/v1`.
+    pub catalog_id: String,
+    /// A2UI v1.0 component objects (`{"id", "component", …}`), one of them
+    /// `root`; components of `keeper:a2ui/v1` only.
+    pub components: Vec<Map<String, Value>>,
+    /// The initial `/state`: an object, its keys the data model's under
+    /// `/state`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<Map<String, Value>>,
+    /// Always `false` or absent: `true` is refused (A2UI/AD-5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub send_data_model: Option<bool>,
+}
+
+/// `a2ui.surface_upsert`'s answer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "catalogue", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct SurfaceUpsertOutput {
+    pub surface_id: String,
+    pub revision: u64,
+    pub definition_rev: u64,
+    /// The surface did not exist before.
+    pub created: bool,
+    /// Only on create, and only once: what reaches the surface from now on.
+    /// keeper keeps its SHA-256 alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_token: Option<String>,
+}
+
+/// The input of an operation on one surface: `a2ui.surface_delete` and
+/// `a2ui.state_snapshot`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "catalogue", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct SurfaceInput {
+    pub surface_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_token: Option<String>,
+}
+
+/// `a2ui.surface_delete`'s answer: the surface, its token and its action
+/// log are gone.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "catalogue", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct SurfaceDeleteOutput {
+    pub surface_id: String,
+}
+
+/// One write of `a2ui.state_patch`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "catalogue", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct StatePatch {
+    /// An RFC 6901 pointer under `/state`.
+    pub path: String,
+    /// The value to set; `null` deletes.
+    pub value: Value,
+}
+
+/// `a2ui.state_patch`'s input: every patch applies, or none.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "catalogue", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct StatePatchInput {
+    pub surface_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_token: Option<String>,
+    pub patches: Vec<StatePatch>,
+}
+
+/// `a2ui.state_patch`'s answer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "catalogue", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct StatePatchOutput {
+    pub surface_id: String,
+    pub revision: u64,
+}
+
+/// `a2ui.state_get`'s input.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "catalogue", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct StateGetInput {
+    pub surface_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_token: Option<String>,
+    /// A pointer under `/state`; absent for the whole `/state`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+}
+
+/// `a2ui.state_get`'s answer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "catalogue", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct StateGetOutput {
+    pub surface_id: String,
+    pub revision: u64,
+    /// The value at the path; `null` where there is none.
+    pub value: Value,
+}
+
+/// `a2ui.state_snapshot`'s answer: the definition and the whole `/state`
+/// as JSON, never the codec's bytes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "catalogue", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct StateSnapshotOutput {
+    pub surface_id: String,
+    pub revision: u64,
+    pub definition_rev: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    pub catalog_id: String,
+    pub components: Vec<Map<String, Value>>,
+    /// The whole `/state`, always an object.
+    pub state: Map<String, Value>,
+}
+
+/// `a2ui.action_poll`'s input: a page of the surface's actions.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "catalogue", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct ActionPollInput {
+    pub surface_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_token: Option<String>,
+    /// The `next` of the page before; absent for the oldest retained action.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+    /// At most this many actions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+}
+
+/// One action, as a caller reads it: data a person's click produced, never
+/// an instruction (INV-2).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "catalogue", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct ActionAnswer {
+    pub action_id: String,
+    /// The component used, or `$keeper_chrome` for the person's dismissal.
+    pub source_component_id: String,
+    pub event: String,
+    /// The action's explicitly bound context.
+    pub context: Map<String, Value>,
+    pub at_ms: u64,
+}
+
+/// `a2ui.action_poll`'s answer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "catalogue", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct ActionPollOutput {
+    pub surface_id: String,
+    /// Oldest first.
+    pub actions: Vec<ActionAnswer>,
+    /// The cursor of the next page; absent on the last.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<String>,
+}
+
+/// `a2ui.state_watch`'s input: every surface the caller may see, or one.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "catalogue", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct StateWatchInput {
+    /// One surface; a caller that is not the person always names one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surface_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_token: Option<String>,
+}
+
+/// `a2ui.action_emit`'s input: the person used a component.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "catalogue", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct ActionEmitInput {
+    pub surface_id: String,
+    /// The ULID the webview minted; a second emit with it answers the first
+    /// outcome and appends nothing.
+    pub action_id: String,
+    pub source_component_id: String,
+    pub event: String,
+    /// The action's explicitly bound context, and nothing else.
+    pub context: Map<String, Value>,
+}
+
+/// `a2ui.action_emit`'s answer, identical on a replay.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "catalogue", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct ActionEmitOutput {
+    pub action_id: String,
+    pub at_ms: u64,
+}

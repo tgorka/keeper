@@ -372,8 +372,9 @@ async fn ac6_serve_follows_the_wire_rule() {
             .call(spec.id, target.clone(), Default::default())
             .await;
         match spec.effect {
-            Effect::Decide | Effect::Secret => {
-                let err = answer.expect_err("decide and secret do not exist");
+            // `present` is reachable through no handler until E02 (A2UI/AD-8).
+            Effect::Present | Effect::Decide | Effect::Secret => {
+                let err = answer.expect_err("present, decide and secret do not exist");
                 assert_eq!(err, unknown_err, "{} differs from an unknown id", spec.id);
             }
             Effect::Read => {

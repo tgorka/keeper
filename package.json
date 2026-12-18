@@ -33,6 +33,9 @@
     "check:syncd-lean": "tree=$(cargo tree --manifest-path src-tauri/Cargo.toml -p keeper-syncd -e normal,build --prefix none) && ! printf '%s' \"$tree\" | grep -qE '(^|[[:space:]])(tauri(-[a-z]+)*|matrix-sdk(-[a-z]+)*|syncular-[a-z0-9-]+|keeper-core) v'",
     "check:graph-protocol-lean": "tree=$(cargo tree --manifest-path src-tauri/Cargo.toml -p keeper-graph-protocol -e normal,build --target all --prefix none) && ! printf '%s' \"$tree\" | grep -qE '(^|[[:space:]])(keeper|keeper-(core|sync|syncd|agent|llm|ported|nse|graph-query|cli)|matrix-sdk(-[a-z]+)*|rusqlite|libsqlite3-sys|syncular-[a-z0-9-]+|tauri(-[a-z]+)*|reqwest|hyper|ureq|tokio|gix(-[a-z-]+)*|cc|bindgen) v'",
     "check:jobs-api-lean": "tree=$(cargo tree --manifest-path src-tauri/Cargo.toml -p keeper-jobs-api -e normal,build --target all --prefix none) && ! printf '%s' \"$tree\" | grep -qE '(^|[[:space:]])(keeper|keeper-(core|sync|syncd|agent|llm|ported|nse|graph|graph-query|graph-protocol|cli|replica|ports|testkit|accounts)|matrix-sdk(-[a-z]+)*|rusqlite|libsqlite3-sys|syncular-[a-z0-9-]+|tauri(-[a-z]+)*|reqwest|hyper|ureq|tokio|async-std|smol|futures(-[a-z]+)*|gix(-[a-z-]+)*) v'",
+    "check:a2ui-api-lean": "python3 scripts/check-a2ui-api-lean.py && python3 scripts/check-a2ui-api-lean-test.py",
+    "gen:a2ui-catalog": "bun run scripts/gen-a2ui-catalog.ts",
+    "check:a2ui-catalog": "bun run scripts/gen-a2ui-catalog.ts --check",
     "check:licenses": "bun run scripts/check-js-licenses.ts",
     "check:syncular": "syncular generate --manifest-dir syncular --check && syncular fmt --manifest-dir syncular --check",
     "check:syncular:live": "bun run scripts/check-syncular-live.ts",
@@ -49,7 +52,7 @@
     "check:one-listener": "python3 scripts/check-one-listener.py && python3 scripts/check-one-listener-test.py",
     "gen:emoji": "bun run src/lib/emoji/generate.ts",
     "verify:ios-ipa": "bun run scripts/verify-ios-ipa.ts",
-    "check": "bun run lint && bun run typecheck && bun run test && bun run check:syncular && bun run check:core-frozen && bun run check:module-edges && bun run check:catalogue && bun run check:core-tauri-free && bun run check:core-sync-free && bun run check:syncd-lean && bun run check:paths-pure && bun run check:ported-pure && bun run check:llm-lean && bun run check:agent-tauri-free && bun run check:nse-lean && bun run check:graph-protocol-lean && bun run check:jobs-api-lean && bun run check:android-graph && bun run check:one-sqlite && bun run check:graph-boundary && bun run check:locator-parsers && bun run check:ios-graph && bun run check:app-mcp-free && bun run check:one-listener && bun run check:facts-overlay",
+    "check": "bun run lint && bun run typecheck && bun run test && bun run check:syncular && bun run check:core-frozen && bun run check:module-edges && bun run check:catalogue && bun run check:core-tauri-free && bun run check:core-sync-free && bun run check:syncd-lean && bun run check:paths-pure && bun run check:ported-pure && bun run check:llm-lean && bun run check:agent-tauri-free && bun run check:nse-lean && bun run check:graph-protocol-lean && bun run check:jobs-api-lean && bun run check:a2ui-api-lean && bun run check:a2ui-catalog && bun run check:android-graph && bun run check:one-sqlite && bun run check:graph-boundary && bun run check:locator-parsers && bun run check:ios-graph && bun run check:app-mcp-free && bun run check:one-listener && bun run check:facts-overlay",
     "check:rust": "cargo fmt --manifest-path src-tauri/Cargo.toml --all --check && cargo clippy --manifest-path src-tauri/Cargo.toml --workspace --all-targets -- -D warnings",
     "check:rust:macos": "bash scripts/check-macos.sh",
     "install:macos": "bash scripts/install-macos.sh",
@@ -63,6 +66,8 @@
     "check:facts-overlay": "python3 scripts/check-facts-overlay.py"
   },
   "dependencies": {
+    "@a2ui/react": "0.17.1",
+    "@a2ui/web_core": "0.18.0",
     "@codemirror/autocomplete": "^6.18.4",
     "@codemirror/commands": "^6.8.1",
     "@codemirror/lang-markdown": "^6.3.2",
@@ -97,6 +102,7 @@
     "tailwind-merge": "^3.6.0",
     "tailwindcss": "^4.3.2",
     "tw-animate-css": "^1.4.0",
+    "zod": "3.25.76",
     "zustand": "^5.0.14",
     "zxing-wasm": "3.1.4"
   },

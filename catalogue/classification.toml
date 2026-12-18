@@ -3,6 +3,62 @@
 # snapshot entry; the check prints the expected digest for every unclassified change.
 
 [[classified]]
+id = "a2ui.action_emit"
+change = "added"
+reviewer = "E01 story 1 (keeper-a2ui-api), Opus 5.5 implementer; the review lane's check against the built code is owed (R-HQ-18)"
+reason = "decide: the person's use of a surface's component, appended to that surface's action log once per action id; a2ui is composed nowhere before E02, and decide is never reachable from the wire (A2UI/AD-9); proposal \"none\", no wire rule"
+sha256 = "7e244139a4301ecd451a65ed5e0b2309a77f6e65247b09b783f035ad94a1a7f7"
+
+[[classified]]
+id = "a2ui.action_poll"
+change = "added"
+reviewer = "E01 story 1 (keeper-a2ui-api), Opus 5.5 implementer; the review lane's check against the built code is owed (R-HQ-18)"
+reason = "read: a page of one surface's action log, data a click produced and framed untrusted (INV-2); a caller that is not the person needs the surface's owner token, a missing or wrong one is NOT_FOUND like an unknown surface; device-scoped (Scope::App); proposal \"none\", no wire rule"
+sha256 = "93ad41fb5014ecc9432d660cf61073eedfa68fd263fbab3224dbc9c4ca2646fe"
+
+[[classified]]
+id = "a2ui.state_get"
+change = "added"
+reviewer = "E01 story 1 (keeper-a2ui-api), Opus 5.5 implementer; the review lane's check against the built code is owed (R-HQ-18)"
+reason = "read: one surface's /state or one value under it as JSON, never codec bytes; owner token as action_poll; device-scoped; proposal \"none\", no wire rule"
+sha256 = "93ad41fb5014ecc9432d660cf61073eedfa68fd263fbab3224dbc9c4ca2646fe"
+
+[[classified]]
+id = "a2ui.state_patch"
+change = "added"
+reviewer = "E01 story 1 (keeper-a2ui-api), Opus 5.5 implementer; the review lane's check against the built code is owed (R-HQ-18)"
+reason = "present (A2UI/AD-8): sets values under one surface's /state on this device, all or none; touches no file, note, graph, approval or setting; reachable through no handler until E02 gives present its witness and wire.surfaces gates it; proposal \"none\", no wire rule"
+sha256 = "f657683b577bd6f6cea23ee64f758d025b0858753dc5e4398fff7d9f85afa539"
+
+[[classified]]
+id = "a2ui.state_snapshot"
+change = "added"
+reviewer = "E01 story 1 (keeper-a2ui-api), Opus 5.5 implementer; the review lane's check against the built code is owed (R-HQ-18)"
+reason = "read: one surface's definition and whole /state as JSON, never codec bytes; owner token as action_poll; device-scoped; proposal \"none\", no wire rule"
+sha256 = "93ad41fb5014ecc9432d660cf61073eedfa68fd263fbab3224dbc9c4ca2646fe"
+
+[[classified]]
+id = "a2ui.state_watch"
+change = "added"
+reviewer = "E01 story 1 (keeper-a2ui-api), Opus 5.5 implementer; the review lane's check against the built code is owed (R-HQ-18)"
+reason = "read stream: each visible surface's A2UI v1.0 messages, whole state first, in revision order; a wire caller follows one surface with its token; MCP exposes no stream (MA/AD-8); proposal \"none\", no wire rule"
+sha256 = "93ad41fb5014ecc9432d660cf61073eedfa68fd263fbab3224dbc9c4ca2646fe"
+
+[[classified]]
+id = "a2ui.surface_delete"
+change = "added"
+reviewer = "E01 story 1 (keeper-a2ui-api), Opus 5.5 implementer; the review lane's check against the built code is owed (R-HQ-18)"
+reason = "present (A2UI/AD-8): removes one agent surface with its state, owner token hash and action log on this device; reachable through no handler until E02; proposal \"none\", no wire rule"
+sha256 = "f657683b577bd6f6cea23ee64f758d025b0858753dc5e4398fff7d9f85afa539"
+
+[[classified]]
+id = "a2ui.surface_upsert"
+change = "added"
+reviewer = "E01 story 1 (keeper-a2ui-api), Opus 5.5 implementer; the review lane's check against the built code is owed (R-HQ-18)"
+reason = "present (A2UI/AD-8): draws or replaces one agent surface on this device from keeper:a2ui/v1 components (INV-1); a create answers its owner token once and keeper keeps only its SHA-256; reachable through no handler until E02; proposal \"none\", no wire rule"
+sha256 = "f657683b577bd6f6cea23ee64f758d025b0858753dc5e4398fff7d9f85afa539"
+
+[[classified]]
 id = "accounts.domains"
 change = "added"
 reviewer = "123.7 accounts rung, Opus 5.5 implementer; the audit lane's review against the built code is owed (DR-9 a)"

@@ -16,7 +16,12 @@ SNAPSHOT = ROOT / "catalogue/snapshot.json"
 BREAKING = ROOT / "catalogue/breaking.toml"
 CLASSIFICATION = ROOT / "catalogue/classification.toml"
 
-EFFECT_RANK = {"read": 0, "write": 1, "decide": 2, "secret": 3}
+# A2UI/AD-8: `present` (a surface's display on this device) ranks between
+# `read` and `write`, so a `write` that becomes `present` is less strict and
+# fails unless catalogue/breaking.toml excuses it.
+EFFECT_RANK = {"read": 0, "present": 1, "write": 2, "decide": 3, "secret": 4}
+# An added operation of these classes needs a reviewed classification line.
+CLASSIFIED_ON_ADD = ("read", "present", "write")
 WIRE_RULE_KEYS = ("wire_forbid", "wire_fix", "wire_gate", "to_proposal", "wire_refuse")
 ADDED_PART_KEYS = (
     "effect",
@@ -334,7 +339,7 @@ def main():
     for op_id in sorted(cur_ops):
         cur_op = cur_ops[op_id]
         if op_id not in class_base:
-            if cur_op.get("effect") in ("read", "write"):
+            if cur_op.get("effect") in CLASSIFIED_ON_ADD:
                 require_classification(op_id, "added", {k: cur_op.get(k) for k in ADDED_PART_KEYS})
         else:
             base_op = class_base[op_id]

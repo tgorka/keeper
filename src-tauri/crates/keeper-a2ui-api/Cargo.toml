@@ -1,0 +1,33 @@
+[package]
+name = "keeper-a2ui-api"
+description = "The A2UI surfaces contract: the state ports, the surface records, the batch view model, the keeper:a2ui/v1 catalog, the a2ui bounds and the a2ui.* operations"
+version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+edition.workspace = true
+
+[lints]
+workspace = true
+
+# A contract (A2UI/AD-1, INV-8): types, ports and data only. No async
+# runtime, storage, CRDT, Syncular or Tauri crate; `bun run
+# check:a2ui-api-lean` and `bun run check:module-edges` hold it there.
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+ts-rs = { workspace = true }
+# The catalogue (MA/AD-10, DR-14): only the `catalogue` feature, off by
+# default, links these, so a build that reads the types builds none of it.
+keeper-runtime-api = { path = "../keeper-runtime-api", optional = true }
+schemars = { workspace = true, optional = true }
+
+# The vectors test validates every case's components against the catalog's
+# closed schema with the validator `keeper-a2ui` uses (A2UI/AD-6). Dev-only:
+# the contract itself links no validator.
+[dev-dependencies]
+jsonschema = { version = "0.33", default-features = false }
+
+[features]
+# The a2ui module's eight operations and their schemas (A2UI/AD-9).
+catalogue = ["dep:keeper-runtime-api", "dep:schemars"]

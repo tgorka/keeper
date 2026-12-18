@@ -17,5 +17,17 @@
   "jobOpenMaxPerDomain": 10000,
   "jobAttemptsMax": 10,
   "jobLeaseMinMs": 10000,
-  "jobLeaseMaxMs": 600000
+  "jobLeaseMaxMs": 600000,
+  "a2uiMaxSurfaces": 16,
+  "a2uiBatchMaxBytes": 65536,
+  "a2uiBatchMaxMessages": 16,
+  "a2uiMaxComponents": 128,
+  "a2uiStringMaxBytes": 8192,
+  "a2uiTemplateMaxItems": 500,
+  "a2uiStateMaxBytes": 1048576,
+  "a2uiMaxRetainedActions": 100,
+  "a2uiCompactAfterDeltas": 64,
+  "a2uiSurfaceIdleTtlMs": 3600000,
+  "a2uiPresentMaxPerMinute": 600,
+  "a2uiCoalesceWindowMs": 250
 }

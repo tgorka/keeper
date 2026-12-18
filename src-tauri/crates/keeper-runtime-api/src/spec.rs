@@ -21,6 +21,12 @@ pub enum Kind {
 pub enum Effect {
     /// Changes nothing outside keeper's own local caches.
     Read,
+    /// Changes only what an agent-authored surface shows on this device
+    /// (A2UI/AD-8). Contract data only until E02: no handler class carries
+    /// it, so the start check refuses an operation that declares it and no
+    /// caller reaches one. Ranked between `read` and `write`, so a `write`
+    /// that becomes `present` is a less strict effect (`check:catalogue`).
+    Present,
     /// Changes the person's data in a way the person could make, review or reverse.
     Write,
     /// A person's judgement on a change or a request. Never reachable from the wire.
@@ -183,9 +189,32 @@ impl Effect {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Read => "read",
+            Self::Present => "present",
             Self::Write => "write",
             Self::Decide => "decide",
             Self::Secret => "secret",
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Effect;
+
+    /// E01-REQ-04: `present` is its own class, serialized `present`, ranked
+    /// between `read` and `write` as `check:catalogue`'s `EFFECT_RANK` is.
+    #[test]
+    fn present_is_a_class_between_read_and_write() {
+        assert_eq!(Effect::Present.as_str(), "present");
+        let mut all = [
+            Effect::Secret,
+            Effect::Write,
+            Effect::Decide,
+            Effect::Present,
+            Effect::Read,
+        ];
+        all.sort();
+        let names: Vec<&str> = all.iter().map(|e| e.as_str()).collect();
+        assert_eq!(names, ["read", "present", "write", "decide", "secret"]);
     }
 }
