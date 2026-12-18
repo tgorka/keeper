@@ -1,0 +1,46 @@
+[package]
+name = "keeper-a2ui"
+description = "The A2UI surfaces store: the Loro state codec, the local a2ui.db backend, the one validator of keeper:a2ui/v1 payloads, owner tokens, the action log and state_watch"
+version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+edition.workspace = true
+
+[lints]
+workspace = true
+
+# An implementation (A2UI/AD-1, INV-8): the a2ui contract and third-party
+# crates only (`bun run check:module-edges`). No keeper-core, keeper-agent,
+# keeper-replica, other implementation crate, Tauri or socket. The ports
+# edge (E04's SyncularBackend) and the runtime contract (E02's module) come
+# with their stories. No component name or bound is written here: both are
+# read from the contract's catalog and LIMITS.
+[dependencies]
+keeper-a2ui-api = { path = "../keeper-a2ui-api" }
+# The CRDT of a surface's /state (A2UI/AD-4): pinned exactly; a move is its
+# own commit and re-runs the merge fuzz and `cargo deny check`. MIT.
+loro = "=1.21.1"
+rusqlite = { workspace = true }
+# The catalog's JSON Schema, as keeper-cli and keeper-graph-api take it.
+jsonschema = { version = "0.33", default-features = false }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+hex = { workspace = true }
+# Owner-token digests compared in constant time. BSD-3-Clause; already in
+# the lock.
+subtle = "2"
+thiserror = { workspace = true }
+tracing = { workspace = true }
+# `sync::mpsc` only: state_watch's bounded channels. The store is
+# synchronous.
+tokio = { workspace = true }
+# UAX #31 component ids. Already in the lock.
+unicode-ident = "1"
+# The peer id, owner tokens and system action ids. Already in the lock.
+getrandom = "0.2"
+
+[dev-dependencies]
+tempfile = { workspace = true }
+tracing-subscriber = { workspace = true }

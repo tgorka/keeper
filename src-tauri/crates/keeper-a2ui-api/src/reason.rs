@@ -45,6 +45,19 @@ pub const STATE_BYTES: &str = "a2ui_state_bytes";
 /// surface to evict.
 pub const SURFACE_LIMIT: &str = "a2ui_surface_limit";
 
+/// `INVALID_ARGUMENT`: a pointer that is not RFC 6901, does not address a
+/// settable place under `/state`, or a `/state` value that is not an object.
+pub const PATH: &str = "a2ui_path";
+/// `INVALID_ARGUMENT`: a definition with a duplicate component id or no
+/// `root` component.
+pub const DEFINITION: &str = "a2ui_definition";
+/// `INVALID_ARGUMENT`: an action whose id is no ULID, whose source component
+/// the live definition lacks, or whose event is empty.
+pub const ACTION: &str = "a2ui_action";
+/// `INVALID_ARGUMENT`: an `a2ui.action_poll` cursor that is no decimal
+/// sequence number.
+pub const CURSOR: &str = "a2ui_cursor";
+
 /// `NOT_FOUND`, as `keeper_runtime_api::ErrorCode::as_str` spells it.
 pub const NOT_FOUND: &str = "NOT_FOUND";
 /// `INVALID_ARGUMENT`.
@@ -70,6 +83,10 @@ pub const ALL: &[(&str, &str)] = &[
     (TEMPLATE_ITEMS, RESOURCE_EXHAUSTED),
     (STATE_BYTES, RESOURCE_EXHAUSTED),
     (SURFACE_LIMIT, RESOURCE_EXHAUSTED),
+    (PATH, INVALID_ARGUMENT),
+    (DEFINITION, INVALID_ARGUMENT),
+    (ACTION, INVALID_ARGUMENT),
+    (CURSOR, INVALID_ARGUMENT),
 ];
 
 /// The code `reason` is refused with, when it is one of the module's.

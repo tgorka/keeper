@@ -29,3 +29,11 @@
 # that reason and must not be second-guessed here — while still turning a hang
 # into a verdict inside four minutes instead of ninety-six.
 slow-timeout = { period = "60s", terminate-after = 4 }
+
+# keeper-a2ui's store benchmark (E01-REQ-39, OKR-1) asserts a wall-clock p95
+# of 30 ms. Run beside the merge fuzz and the rest of the workspace it
+# measures the machine's load rather than the store, so it runs alone: it
+# takes every test thread, and no other test starts until it ends.
+[[profile.default.overrides]]
+filter = 'package(keeper-a2ui) & test(=tests::bench::bench_state_patch_p95_within_okr_1)'
+threads-required = "num-test-threads"
