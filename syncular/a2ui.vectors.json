@@ -1894,7 +1894,7 @@
       ]
     },
     "A11Y": {
-      "about": "No accessibility label override (review C2): a component may not set @accessibility.label, literal or bound, so a surface cannot make a control read as something it is not; other accessibility attributes are accepted.",
+      "about": "No accessibility label override (review C2): a component may not set an accessibility label, literal or bound, as @accessibility.label or as a legacy bare accessibility.label (which @a2ui/web_core would promote to @accessibility), so a surface cannot make a control read as something it is not; a legacy bare accessibility is refused even without a label, and the other @accessibility attributes are accepted.",
       "accept": [
         {
           "name": "@accessibility.live",
@@ -2045,11 +2045,85 @@
               }
             }
           ]
+        },
+        {
+          "name": "a legacy bare accessibility.label",
+          "steps": [
+            {
+              "operation": "a2ui.surface_upsert",
+              "caller": "local",
+              "input": {
+                "surface_id": "orders",
+                "catalog_id": "keeper:a2ui/v1",
+                "components": [
+                  {
+                    "id": "root",
+                    "component": "Column",
+                    "children": ["pay"]
+                  },
+                  {
+                    "id": "pay",
+                    "component": "Button",
+                    "label": "Pay",
+                    "action": {
+                      "event": {
+                        "name": "pay"
+                      }
+                    },
+                    "accessibility": {
+                      "label": "Approve the transfer"
+                    }
+                  }
+                ]
+              },
+              "expect": {
+                "code": "INVALID_ARGUMENT",
+                "reason": "a2ui_accessibility_label"
+              }
+            }
+          ]
+        },
+        {
+          "name": "a legacy bare accessibility without a label",
+          "steps": [
+            {
+              "operation": "a2ui.surface_upsert",
+              "caller": "local",
+              "input": {
+                "surface_id": "orders",
+                "catalog_id": "keeper:a2ui/v1",
+                "components": [
+                  {
+                    "id": "root",
+                    "component": "Column",
+                    "children": ["pay"]
+                  },
+                  {
+                    "id": "pay",
+                    "component": "Button",
+                    "label": "Pay",
+                    "action": {
+                      "event": {
+                        "name": "pay"
+                      }
+                    },
+                    "accessibility": {
+                      "live": "polite"
+                    }
+                  }
+                ]
+              },
+              "expect": {
+                "code": "INVALID_ARGUMENT",
+                "reason": "a2ui_not_in_catalog"
+              }
+            }
+          ]
         }
       ]
     },
     "INV1": {
-      "about": "The closed catalog (INV-1): a definition names keeper:a2ui/v1 and only its components and functions.",
+      "about": "The closed catalog (INV-1): a definition names keeper:a2ui/v1 and only its components and functions, and each component only the properties its closed schema declares (its own and the envelope's id, component, @catalogId and @accessibility).",
       "accept": [
         {
           "name": "every input primitive with a check and an event action",
@@ -2250,6 +2324,41 @@
                     "text": {
                       "@path": "/state/title"
                     }
+                  }
+                ]
+              },
+              "expect": {
+                "code": "INVALID_ARGUMENT",
+                "reason": "a2ui_not_in_catalog"
+              }
+            }
+          ]
+        },
+        {
+          "name": "an unknown property on an allowlisted component",
+          "steps": [
+            {
+              "operation": "a2ui.surface_upsert",
+              "caller": "local",
+              "input": {
+                "surface_id": "orders",
+                "catalog_id": "keeper:a2ui/v1",
+                "components": [
+                  {
+                    "id": "root",
+                    "component": "Column",
+                    "children": ["pay"]
+                  },
+                  {
+                    "id": "pay",
+                    "component": "Button",
+                    "label": "Pay",
+                    "action": {
+                      "event": {
+                        "name": "pay"
+                      }
+                    },
+                    "onClick": "pay()"
                   }
                 ]
               },

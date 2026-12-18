@@ -7,6 +7,7 @@ import {
   CATALOG_PATH,
   type CatalogDocument,
   check,
+  closeSchema,
   render,
   scan,
 } from "./gen-a2ui-catalog";
@@ -26,6 +27,34 @@ function schemaComponents(document: CatalogDocument): Record<string, unknown> {
 
 function schemaFunctions(document: CatalogDocument): Record<string, unknown> {
   return (document.validationSchema as { functions: Record<string, unknown> }).functions;
+}
+
+type SchemaObject = Record<string, unknown> & {
+  properties: Record<string, unknown>;
+  required?: string[];
+};
+
+function schemaDefs(document: CatalogDocument): Record<string, SchemaObject> {
+  return (document.validationSchema as { $defs: Record<string, SchemaObject> }).$defs;
+}
+
+function component(document: CatalogDocument, name: string): SchemaObject {
+  return schemaComponents(document)[name] as SchemaObject;
+}
+
+function inlineCatalog(document: CatalogDocument): {
+  components: Record<string, unknown>;
+  functions: Record<string, unknown>;
+} {
+  return (
+    document.capabilities as {
+      inlineCatalogs: { components: Record<string, unknown>; functions: Record<string, unknown> }[];
+    }
+  ).inlineCatalogs[0];
+}
+
+function problemsOf(mutate: (document: CatalogDocument) => void): string {
+  return check(fixture(mutate), expected).join("\n");
 }
 
 describe("the keeper:a2ui/v1 catalog file", () => {
@@ -127,6 +156,185 @@ describe("the keeper:a2ui/v1 catalog file", () => {
         }),
       ),
     );
-    expect(problems).toContain("component List is missing from /components");
+    expect(problems).toContain("entry List is missing from /components");
+  });
+
+  describe("closes every component over the envelope (A2UI/AD-6, C2)", () => {
+    it("composes $defs/ComponentCommon under unevaluatedProperties false", () => {
+      const document = JSON.parse(committed) as CatalogDocument;
+      for (const name of ALLOWED_COMPONENTS) {
+        const schema = component(document, name);
+        expect(schema.allOf, name).toEqual([{ $ref: "#/$defs/ComponentCommon" }]);
+        expect(schema.unevaluatedProperties, name).toBe(false);
+        for (const key of ["accessibility", "catalogId", "checks", "metadata"]) {
+          expect(Object.keys(schema.properties), name).not.toContain(key);
+        }
+      }
+      const defs = schemaDefs(document);
+      expect(Object.keys(defs.ComponentCommon.properties).sort()).toEqual([
+        "@accessibility",
+        "@catalogId",
+        "component",
+        "id",
+      ]);
+      expect(defs.ComponentCommon.properties["@catalogId"]).toEqual({ const: "keeper:a2ui/v1" });
+      expect(defs.AccessibilityAttributes.additionalProperties).toBe(false);
+      expect(Object.keys(defs.AccessibilityAttributes.properties).sort()).toEqual([
+        "description",
+        "hidden",
+        "live",
+      ]);
+    });
+
+    it("fails on a component left open", () => {
+      expect(
+        problemsOf((document) => {
+          delete component(document, "Button").unevaluatedProperties;
+        }),
+      ).toContain("/validationSchema/components/Button is not closed");
+      expect(
+        problemsOf((document) => {
+          delete component(document, "Text").allOf;
+        }),
+      ).toContain("/validationSchema/components/Text is not closed");
+    });
+
+    it("fails on an accessibility label let back in", () => {
+      expect(
+        problemsOf((document) => {
+          schemaDefs(document).AccessibilityAttributes.properties.label = {
+            $ref: "#/$defs/DynamicString",
+          };
+        }),
+      ).toContain("$defs/AccessibilityAttributes is not closed");
+      expect(
+        problemsOf((document) => {
+          delete schemaDefs(document).AccessibilityAttributes.additionalProperties;
+        }),
+      ).toContain("$defs/AccessibilityAttributes is not closed");
+    });
+
+    it("fails on a component declaring a legacy bare accessibility", () => {
+      expect(
+        problemsOf((document) => {
+          component(document, "Button").properties.accessibility = { type: "object" };
+        }),
+      ).toContain("/validationSchema/components/Button declares the envelope key accessibility");
+    });
+
+    it("fails on an envelope that grows a key", () => {
+      expect(
+        problemsOf((document) => {
+          schemaDefs(document).ComponentCommon.properties["@metadata"] = { type: "object" };
+        }),
+      ).toContain("$defs/ComponentCommon declares");
+    });
+
+    it("refuses to close a schema whose component declares an envelope key", () => {
+      const open = JSON.parse(JSON.stringify(buildDocument().validationSchema)) as {
+        components: Record<string, SchemaObject>;
+        $defs: Record<string, unknown>;
+      };
+      delete open.$defs.ComponentCommon;
+      delete open.$defs.AccessibilityAttributes;
+      open.components.Button.properties.accessibility = { type: "object" };
+      expect(() => closeSchema(open as never)).toThrow(
+        "component Button declares the envelope key accessibility",
+      );
+    });
+  });
+
+  describe("pins the input bindings (A2UI/AD-5)", () => {
+    for (const name of ["TextField", "CheckBox", "ChoicePicker"]) {
+      it(`fails when ${name}'s binding is dropped`, () => {
+        expect(
+          problemsOf((document) => {
+            delete document.inputBindings[name];
+          }),
+        ).toContain("/inputBindings is not exactly");
+      });
+    }
+
+    it("fails on a binding added beyond the pinned ones", () => {
+      expect(
+        problemsOf((document) => {
+          document.inputBindings.Button = "label";
+        }),
+      ).toContain("/inputBindings is not exactly");
+    });
+
+    it("fails when a bound property is no longer required", () => {
+      expect(
+        problemsOf((document) => {
+          const schema = component(document, "TextField");
+          schema.required = (schema.required ?? []).filter((key) => key !== "value");
+        }),
+      ).toContain("input binding TextField.value is not required by TextField");
+    });
+  });
+
+  describe("lists exactly the allowlists: a deletion fails", () => {
+    it("in /functions", () => {
+      expect(
+        problemsOf((document) => {
+          document.functions = document.functions.filter((name) => name !== "required");
+        }),
+      ).toContain("entry required is missing from /functions");
+    });
+
+    it("in /validationSchema/functions", () => {
+      expect(
+        problemsOf((document) => {
+          delete schemaFunctions(document).regex;
+        }),
+      ).toContain("entry regex is missing from /validationSchema/functions");
+    });
+
+    it("in /validationSchema/components", () => {
+      expect(
+        problemsOf((document) => {
+          delete schemaComponents(document).Alert;
+        }),
+      ).toContain("entry Alert is missing from /validationSchema/components");
+    });
+
+    it("in the inline catalog the capabilities carry", () => {
+      const problems = problemsOf((document) => {
+        delete inlineCatalog(document).components.Card;
+        delete inlineCatalog(document).functions.email;
+      });
+      expect(problems).toContain(
+        "entry Card is missing from /capabilities/inlineCatalogs/0/components",
+      );
+      expect(problems).toContain(
+        "entry email is missing from /capabilities/inlineCatalogs/0/functions",
+      );
+    });
+
+    it("of the system function @index", () => {
+      expect(
+        problemsOf((document) => {
+          delete schemaDefs(document).IndexSystemFunction;
+        }),
+      ).toContain("system function @index has no $defs/IndexSystemFunction");
+    });
+  });
+
+  describe("finds a banned name inside a $ref or a path", () => {
+    it("in a $ref", () => {
+      expect(
+        problemsOf((document) => {
+          const anyComponent = schemaDefs(document).anyComponent as { oneOf: { $ref: string }[] };
+          anyComponent.oneOf.push({ $ref: "#/components/Image" });
+        }),
+      ).toContain(
+        "banned entry Image in #/components/Image at /validationSchema/$defs/anyComponent",
+      );
+    });
+
+    it("in a path", () => {
+      const problems = scan({ ...JSON.parse(expected), extra: { path: "/catalog/openUrl/args" } });
+      expect(problems).toContain("banned entry openUrl in /catalog/openUrl/args at /extra/path");
+    });
   });
 });

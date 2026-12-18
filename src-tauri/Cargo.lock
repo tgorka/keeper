@@ -4868,6 +4868,7 @@ dependencies = [
 name = "keeper-a2ui-api"
 version = "0.13.1"
 dependencies = [
+ "jsonschema",
  "keeper-runtime-api",
  "schemars 1.2.1",
  "serde",

@@ -28,7 +28,11 @@ pub struct Catalog {
     pub input_bindings: BTreeMap<String, String>,
     /// What `@a2ui/web_core` reports as the renderer's v1.0 capabilities.
     pub capabilities: Value,
-    /// The catalog's self-contained JSON Schema (2020-12).
+    /// The catalog's self-contained JSON Schema (2020-12), closed: every
+    /// component composes `$defs/ComponentCommon` (`id`, `component`,
+    /// `@catalogId`, `@accessibility` without `label`) under
+    /// `unevaluatedProperties: false`. A validator roots it at
+    /// `$defs/anyComponent` (or `components/<Name>`) to check one component.
     pub validation_schema: Value,
 }
 

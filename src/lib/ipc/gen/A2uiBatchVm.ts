@@ -7,6 +7,13 @@ import type { A2uiMessage } from "./A2uiMessage";
  */
 export type A2uiBatchVm = { surfaceId: string, 
 /**
+ * What the `a2ui` panel's chrome calls the surface. Present on a batch
+ * that creates the surface or changes its definition (the full batch a
+ * subscription opens with included), omitted on a `/state`-only one: a
+ * renderer keeps the title it last saw.
+ */
+title?: string, 
+/**
  * The surface's revision after these messages; strictly increasing per
  * surface. A renderer drops a batch whose revision it has seen.
  */

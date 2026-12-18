@@ -3,7 +3,11 @@
 //! code and an `a2ui_` reason this crate declares, with that reason's code;
 //! every step names one of the eight operations; every generated value
 //! expands over [`LIMITS`]; and the C4 cases sit at their bound and one past
-//! it. The cases themselves run against the store in `keeper-a2ui`.
+//! it. Every component of every definition is put to the catalog's closed
+//! schema with `jsonschema` 0.33, the validator `keeper-a2ui` uses: an
+//! accepted definition passes it, and one refused as outside the catalog or
+//! as an accessibility label override fails it. The cases themselves run
+//! against the store in `keeper-a2ui`.
 
 use std::collections::BTreeSet;
 
@@ -391,6 +395,122 @@ fn the_reviews_refusals_are_covered() {
             "no case refuses with {expected}"
         );
     }
+}
+
+/// The catalog's closed schema, rooted at `$defs/anyComponent`: one
+/// component object, as `keeper-a2ui` validates it (A2UI/AD-6).
+fn component_validator() -> jsonschema::Validator {
+    let catalog = keeper_a2ui_api::Catalog::v1().expect("the catalog file");
+    let mut root = catalog.validation_schema;
+    root.as_object_mut()
+        .expect("the schema is an object")
+        .insert("$ref".to_owned(), Value::from("#/$defs/anyComponent"));
+    jsonschema::draft202012::new(&root).expect("the closed schema compiles")
+}
+
+/// The components of a `surface_upsert` step, expanded, and whether the step
+/// expects a refusal with a reason the schema answers for.
+fn definitions() -> Vec<(String, String, Vec<Value>, Option<String>)> {
+    let mut out = Vec::new();
+    for (group, _, case) in cases() {
+        let name = case["name"].as_str().expect("a name").to_owned();
+        for step in case["steps"].as_array().expect("steps") {
+            let step = object(step);
+            if step["operation"] != "a2ui.surface_upsert" {
+                continue;
+            }
+            let reason = refusal(step);
+            let times = step.get("times").map_or(1, amount);
+            for i in 0..times {
+                let input = expand(&step["input"], step.get("times").map(|_| i));
+                if input["catalog_id"] != CATALOG_ID {
+                    continue;
+                }
+                let components = input["components"].as_array().expect("components").clone();
+                out.push((group.clone(), name.clone(), components, reason.clone()));
+            }
+        }
+    }
+    out
+}
+
+/// The closed schema accepts every component of every accepted definition,
+/// and refuses one of every definition refused for a schema reason: an
+/// unknown property, a legacy bare `accessibility`, an accessibility label, a
+/// component or function outside the catalog (A2UI/AD-6, C2, INV-1).
+#[test]
+fn the_closed_schema_answers_the_definitions() {
+    let validator = component_validator();
+    let schema_reasons = [reason::NOT_IN_CATALOG, reason::ACCESSIBILITY_LABEL];
+    let mut refused_by_schema = 0;
+    for (group, name, components, reason) in definitions() {
+        let refused: Vec<&Value> = components
+            .iter()
+            .filter(|c| !validator.is_valid(c))
+            .collect();
+        match reason.as_deref() {
+            None => assert!(
+                refused.is_empty(),
+                "{group}: {name}: the schema refuses {refused:?}"
+            ),
+            Some(r) if schema_reasons.contains(&r) => {
+                assert!(
+                    !refused.is_empty(),
+                    "{group}: {name}: the schema accepts a definition refused with {r}"
+                );
+                refused_by_schema += 1;
+            }
+            Some(_) => {}
+        }
+    }
+    assert!(refused_by_schema > 0);
+}
+
+/// The review's closing cases are there, with their reasons: a legacy bare
+/// `accessibility` is refused with or without a label, and an unknown
+/// property on an allowlisted component is outside the catalog.
+#[test]
+fn the_closing_cases_are_named() {
+    let v = vectors();
+    let reason_of = |group: &str, name: &str| -> String {
+        let case = v["groups"][group]["refuse"]
+            .as_array()
+            .expect("cases")
+            .iter()
+            .find(|case| case["name"] == name)
+            .unwrap_or_else(|| panic!("{group}: no case {name}"));
+        let steps = case["steps"].as_array().expect("steps");
+        let last = object(steps.last().expect("a step"));
+        refusal(last).unwrap_or_else(|| panic!("{group}: {name} refuses nothing"))
+    };
+    assert_eq!(
+        reason_of("A11Y", "a legacy bare accessibility.label"),
+        reason::ACCESSIBILITY_LABEL
+    );
+    assert_eq!(
+        reason_of("A11Y", "a legacy bare accessibility without a label"),
+        reason::NOT_IN_CATALOG
+    );
+    assert_eq!(
+        reason_of("INV1", "an unknown property on an allowlisted component"),
+        reason::NOT_IN_CATALOG
+    );
+    let validator = component_validator();
+    for bare in [
+        serde_json::json!({"label": "Approve"}),
+        serde_json::json!({"live": "polite"}),
+    ] {
+        let button = serde_json::json!({
+            "id": "pay", "component": "Button", "label": "Pay",
+            "action": {"event": {"name": "pay"}}, "accessibility": bare,
+        });
+        assert!(!validator.is_valid(&button), "{button}");
+    }
+    let labelled = serde_json::json!({
+        "id": "pay", "component": "Button", "label": "Pay",
+        "action": {"event": {"name": "pay"}}, "@accessibility": {"label": "Approve"},
+    });
+    assert!(!validator.is_valid(&labelled));
 }
 
 /// Under the catalogue, the steps' operations are the catalogue's own.

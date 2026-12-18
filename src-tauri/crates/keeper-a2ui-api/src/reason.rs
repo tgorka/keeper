@@ -16,13 +16,18 @@ pub const FORBIDDEN_SEGMENT: &str = "a2ui_forbidden_segment";
 /// `INVALID_ARGUMENT`: a data-model write or import outside `/state`.
 pub const OUTSIDE_STATE: &str = "a2ui_outside_state";
 /// `INVALID_ARGUMENT`: a component, a function or a catalog id outside
-/// `keeper:a2ui/v1`, or a definition its schema refuses.
+/// `keeper:a2ui/v1`, or a definition its closed schema refuses: a property
+/// neither the component nor the envelope declares, a legacy bare
+/// `accessibility`, `metadata`, `catalogId` or `checks` among them.
 pub const NOT_IN_CATALOG: &str = "a2ui_not_in_catalog";
 /// `INVALID_ARGUMENT`: an input component bound to a path under `/state`.
 pub const INPUT_UNDER_STATE: &str = "a2ui_input_under_state";
 /// `INVALID_ARGUMENT`: `send_data_model: true` (A2UI/AD-5, I4).
 pub const SEND_DATA_MODEL: &str = "a2ui_send_data_model";
-/// `INVALID_ARGUMENT`: an `@accessibility.label` override (C2).
+/// `INVALID_ARGUMENT`: an accessibility label override (C2): an
+/// `@accessibility.label`, or a legacy bare `accessibility` carrying a
+/// `label`, which `@a2ui/web_core` would promote to `@accessibility`. It is
+/// checked before the schema, which refuses both too.
 pub const ACCESSIBILITY_LABEL: &str = "a2ui_accessibility_label";
 /// `RESOURCE_EXHAUSTED`: a batch over `a2uiBatchMaxBytes`.
 pub const BATCH_BYTES: &str = "a2ui_batch_bytes";

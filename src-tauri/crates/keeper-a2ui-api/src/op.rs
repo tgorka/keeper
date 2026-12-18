@@ -30,9 +30,10 @@ pub struct SurfaceUpsertInput {
     /// A2UI v1.0 component objects (`{"id", "component", …}`), one of them
     /// `root`; components of `keeper:a2ui/v1` only.
     pub components: Vec<Map<String, Value>>,
-    /// The initial data model under `/state`.
+    /// The initial `/state`: an object, its keys the data model's under
+    /// `/state`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub state: Option<Value>,
+    pub state: Option<Map<String, Value>>,
     /// Always `false` or absent: `true` is refused (A2UI/AD-5).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub send_data_model: Option<bool>,
@@ -142,7 +143,8 @@ pub struct StateSnapshotOutput {
     pub title: Option<String>,
     pub catalog_id: String,
     pub components: Vec<Map<String, Value>>,
-    pub state: Value,
+    /// The whole `/state`, always an object.
+    pub state: Map<String, Value>,
 }
 
 /// `a2ui.action_poll`'s input: a page of the surface's actions.

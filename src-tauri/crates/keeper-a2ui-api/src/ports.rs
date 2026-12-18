@@ -209,6 +209,15 @@ pub trait StateCodec: Send + Sync {
     /// [`PortError::Codec`].
     fn empty(&self, peer: PeerId) -> Result<Self::Doc, PortError>;
 
+    /// A copy of `doc`, of the same peer, to apply a multi-patch batch or a
+    /// remote import on: the store commits it (replacing `doc`) when every
+    /// step succeeds and drops it otherwise, so a batch applies all or
+    /// nothing and a failed import leaves `doc` as it was (I1).
+    ///
+    /// # Errors
+    /// [`PortError::Codec`].
+    fn fork(&self, doc: &Self::Doc) -> Result<Self::Doc, PortError>;
+
     /// Set the value at the JSON pointer `pointer`; `null` deletes it.
     ///
     /// # Errors

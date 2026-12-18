@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """A2UI/AD-1, INV-8 (E01-REQ-02): keeper-a2ui-api's default build is a lean contract.
 
-Its default features resolve no async runtime, storage, CRDT, Syncular, Tauri, network or
+Its default features resolve no async runtime (tokio, async-std, smol, futures), storage, CRDT,
+Syncular, Tauri, network or
 legacy crate, and none of the catalogue's crates (keeper-runtime-api, schemars), which only its
 `catalogue` feature links. The check reads `cargo tree -p keeper-a2ui-api -e normal,build
 --target all --prefix none` and names every offending crate.
@@ -15,10 +16,14 @@ import re
 import subprocess
 
 ROOT = Path(__file__).resolve().parents[1]
+# A family is its name and every `-` or `_` suffix of lowercase letters and
+# digits (`tokio_util2`, `tauri-plugin-fs`); a look-alike (`tokioish`,
+# `smol_str`) is another crate.
+SUFFIX = r"([_-][a-z0-9]+)*"
 BANNED = re.compile(
-    r"futures(-[a-z]+)*|tokio(-[a-z]+)*|rusqlite|libsqlite3-sys|loro(-[a-z0-9]+)*"
-    r"|syncular-[a-z0-9-]+|tauri(-[a-z]+)*|keeper-runtime-api|schemars(_derive)?"
-    r"|reqwest|hyper(-[a-z]+)*|ureq|gix(-[a-z0-9-]+)*|matrix-sdk(-[a-z]+)*"
+    rf"futures{SUFFIX}|tokio{SUFFIX}|async-std{SUFFIX}|smol|rusqlite|libsqlite3-sys"
+    rf"|loro{SUFFIX}|syncular{SUFFIX}|tauri{SUFFIX}|keeper-runtime-api|schemars{SUFFIX}"
+    rf"|reqwest|hyper{SUFFIX}|ureq|gix{SUFFIX}|matrix-sdk{SUFFIX}"
     r"|keeper-core|keeper-sync|keeper-agent"
 )
 

@@ -450,7 +450,11 @@
             "minimum": 0,
             "type": "integer"
           },
-          "state": true,
+          "state": {
+            "additionalProperties": true,
+            "description": "The whole `/state`, always an object.",
+            "type": "object"
+          },
           "surface_id": {
             "type": "string"
           },
@@ -634,13 +638,11 @@
             "type": "object"
           },
           "A2uiUpdateDataModel": {
-            "description": "`updateDataModel`: the value at `path` (under `/state`), or the whole\ndata model without one. `value` is always present: `null` deletes.",
+            "description": "`updateDataModel`: the value at `path`, which is `/state` or under it.\n`value` is always present: `null` deletes. The whole state is replaced at\n`\"/state\"` (with an object), never at the data-model root: a root\nreplacement would wipe the person's `/draft` (A2UI/AD-5, INV-5), so the\npath is never omitted.",
             "properties": {
               "path": {
-                "type": [
-                  "string",
-                  "null"
-                ]
+                "description": "An RFC 6901 pointer: `/state` or under it.",
+                "type": "string"
               },
               "surfaceId": {
                 "type": "string"
@@ -649,6 +651,7 @@
             },
             "required": [
               "surfaceId",
+              "path",
               "value"
             ],
             "type": "object"
@@ -678,6 +681,13 @@
           },
           "surfaceId": {
             "type": "string"
+          },
+          "title": {
+            "description": "What the `a2ui` panel's chrome calls the surface. Present on a batch\nthat creates the surface or changes its definition (the full batch a\nsubscription opens with included), omitted on a `/state`-only one: a\nrenderer keeps the title it last saw.",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -806,7 +816,12 @@
             ]
           },
           "state": {
-            "description": "The initial data model under `/state`."
+            "additionalProperties": true,
+            "description": "The initial `/state`: an object, its keys the data model's under\n`/state`.",
+            "type": [
+              "object",
+              "null"
+            ]
           },
           "surface_id": {
             "description": "`^[a-z][a-z0-9_]{2,55}$`, unique on this device.",

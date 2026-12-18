@@ -7,13 +7,16 @@
  *
  * The document holds the component and function names, `inputBindings`, the renderer capabilities
  * `@a2ui/web_core` emits for v1.0 (verbatim) and the catalog's self-contained validation schema,
- * which needs no second file.
+ * which needs no second file. The schema is closed: every component composes the envelope
+ * `$defs/ComponentCommon` (no `@accessibility.label`, no legacy bare `accessibility`) under
+ * `unevaluatedProperties: false` (`closeSchema`).
  *
  * `--check` (`bun run check:a2ui-catalog`) writes nothing. It fails when the committed file differs
- * from this build by a byte, and when the file names a component or a function outside the
- * allowlist pinned below, `Image`, `Video`, `AudioPlayer` and `openUrl` above all (INV-1). The
- * allowlist is pinned here, apart from `catalog-api.ts`, so that adding an entry there and
- * regenerating does not pass on its own: it is two edits a reviewer sees.
+ * from this build by a byte; when the file names a component or a function outside the allowlist
+ * pinned below, `Image`, `Video`, `AudioPlayer` and `openUrl` above all (INV-1), or leaves one of
+ * the allowlist out; when its input bindings are not the pinned ones; and when a component schema
+ * is not closed. The allowlists are pinned here, apart from `catalog-api.ts`, so that changing an
+ * entry there and regenerating does not pass on its own: it is two edits a reviewer sees.
  *
  * Run: bun run gen:a2ui-catalog
  */
@@ -64,8 +67,77 @@ export const ALLOWED_FUNCTIONS: readonly string[] = [
   "required",
 ];
 
+/**
+ * The functions the schema declares apart from `/validationSchema/functions`: `@index` is a system
+ * function, in `$defs/IndexSystemFunction`.
+ */
+export const SYSTEM_FUNCTIONS: Readonly<Record<string, string>> = {
+  "@index": "IndexSystemFunction",
+};
+
+/**
+ * Which property of each input component binds the person's value (A2UI/AD-5). Pinned here, apart
+ * from `catalog-api.ts`, like the allowlists: dropping, retargeting or adding a binding is two edits.
+ */
+export const REQUIRED_INPUT_BINDINGS: Readonly<Record<string, string>> = {
+  CheckBox: "value",
+  ChoicePicker: "value",
+  TextField: "value",
+};
+
 /** Never in the catalog, whatever the allowlist says. */
 export const BANNED: readonly string[] = ["AudioPlayer", "Image", "Video", "openUrl"];
+
+/**
+ * The envelope keys `@a2ui/web_core` reads off a v1.0 component besides `id` and `component`. Its
+ * `splitComponentEnvelope` promotes a legacy bare key (`accessibility`, …) to its `@` form, so a
+ * bare key would reach the renderer past a check that names only `@accessibility.label` (C2). No
+ * component may declare one, and the closed schema refuses every one.
+ */
+export const BARE_MIXIN_KEYS: readonly string[] = [
+  "accessibility",
+  "catalogId",
+  "checks",
+  "metadata",
+];
+
+/** The keys of the closed component envelope, `$defs/ComponentCommon`. */
+export const ENVELOPE_KEYS: readonly string[] = ["id", "component", "@catalogId", "@accessibility"];
+
+/** The accessibility attributes a component may set: never `label` (C2). */
+export const ACCESSIBILITY_KEYS: readonly string[] = ["description", "live", "hidden"];
+
+/** The envelope every component composes (A2UI/AD-6, C2). */
+const COMPONENT_COMMON = {
+  type: "object",
+  description:
+    "The keeper:a2ui/v1 component envelope: `id`, `component`, `@catalogId` naming this catalog " +
+    "and `@accessibility` without `label` (review C2). Every component composes it under " +
+    "`unevaluatedProperties: false`, so a key neither declares is refused: an unknown property, " +
+    "`@metadata`, and a legacy bare `accessibility`, `metadata`, `catalogId` or `checks`, which " +
+    "@a2ui/web_core would otherwise promote to its `@` form.",
+  properties: {
+    id: { $ref: "#/$defs/ComponentId" },
+    component: { type: "string" },
+    "@catalogId": { const: KEEPER_A2UI_CATALOG_ID },
+    "@accessibility": { $ref: "#/$defs/AccessibilityAttributes" },
+  },
+  required: ["id", "component"],
+};
+
+/** `@accessibility`, closed and without `label`: a surface cannot make a control read as another. */
+const ACCESSIBILITY_ATTRIBUTES = {
+  type: "object",
+  description:
+    "Accessibility attributes of a keeper:a2ui/v1 component. No `label`: a control reads as what " +
+    "it shows (review C2).",
+  properties: {
+    description: { $ref: "#/$defs/DynamicString" },
+    live: { type: "string", enum: ["off", "polite", "assertive"] },
+    hidden: { $ref: "#/$defs/DynamicBoolean" },
+  },
+  additionalProperties: false,
+};
 
 type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
 
@@ -86,7 +158,8 @@ const ABOUT =
   "src/components/a2ui/catalog-api.ts; never edited by hand. Regenerate with " +
   "`bun run gen:a2ui-catalog`; `bun run check:a2ui-catalog` fails on drift and on any entry " +
   "outside the allowlist. `capabilities` is what @a2ui/web_core's getRendererCapabilities emits " +
-  "for v1.0; `validationSchema` is the catalog's self-contained JSON Schema; `inputBindings` " +
+  "for v1.0; `validationSchema` is the catalog's self-contained, closed JSON Schema (each " +
+  "component composes $defs/ComponentCommon under unevaluatedProperties false); `inputBindings` " +
   "names the property of each input component that binds the person's value (under /draft, " +
   "never /state). Within v1 the catalog changes only by addition.";
 
@@ -112,7 +185,52 @@ export function buildDocument(): CatalogDocument {
       Object.entries(KEEPER_A2UI_INPUT_BINDINGS).sort(([a], [b]) => (a < b ? -1 : 1)),
     ),
     capabilities: toJson(capabilities["v1.0"]),
-    validationSchema: toJson(catalog.validationSchema),
+    validationSchema: closeSchema(toJson(catalog.validationSchema)),
+  };
+}
+
+/**
+ * `schema` (the catalog's schema as `@a2ui/web_core` emits it, which leaves components open) with
+ * every component closed: each composes `$defs/ComponentCommon` and refuses any property neither
+ * declares (`unevaluatedProperties: false`). One closed file serves `keeper-a2ui`'s `jsonschema`
+ * and keeper-hq's server alike.
+ *
+ * @throws when a component declares an envelope key itself, or when `@a2ui/web_core` starts
+ *   emitting `$defs/ComponentCommon` or `$defs/AccessibilityAttributes`: either is a change a
+ *   reviewer decides, not one the generator absorbs.
+ */
+export function closeSchema(schema: Json): Json {
+  if (!isObject(schema) || !isObject(schema.components) || !isObject(schema.$defs)) {
+    throw new Error("the catalog's validation schema has no components or $defs");
+  }
+  const defs = schema.$defs as Record<string, Json>;
+  for (const name of ["ComponentCommon", "AccessibilityAttributes"]) {
+    if (name in defs) throw new Error(`@a2ui/web_core now emits $defs/${name}; review closeSchema`);
+  }
+  const components: Record<string, Json> = {};
+  for (const [name, component] of Object.entries(schema.components as Record<string, Json>)) {
+    if (!isObject(component) || !isObject(component.properties)) {
+      throw new Error(`component ${name} has no properties`);
+    }
+    for (const key of Object.keys(component.properties)) {
+      if (BARE_MIXIN_KEYS.includes(key) || (key.startsWith("@") && key !== "@checks")) {
+        throw new Error(`component ${name} declares the envelope key ${key}`);
+      }
+    }
+    components[name] = {
+      ...component,
+      allOf: [{ $ref: "#/$defs/ComponentCommon" }],
+      unevaluatedProperties: false,
+    };
+  }
+  return {
+    ...schema,
+    components,
+    $defs: {
+      ...defs,
+      ComponentCommon: COMPONENT_COMMON,
+      AccessibilityAttributes: ACCESSIBILITY_ATTRIBUTES,
+    },
   };
 }
 
@@ -139,16 +257,32 @@ function names(section: unknown): string[] {
   return isObject(section) ? Object.keys(section) : [];
 }
 
+/** Whether `actual` holds exactly the names of `expected`, in any order. */
+function sameNames(actual: readonly string[], expected: readonly string[]): boolean {
+  const a = [...actual].sort();
+  const b = [...expected].sort();
+  return a.length === b.length && a.every((name, i) => name === b[i]);
+}
+
 /**
- * What is wrong with the file's entries: a banned name anywhere as a key or a value, and a
- * component or function outside the allowlist in any section that lists them.
+ * What is wrong with the file's entries: a banned name anywhere as a key, a value or a segment of a
+ * `$ref` or path string; a section that lists components or functions other than exactly the
+ * allowlist; input bindings other than the pinned ones; and a component schema that is not closed
+ * over the envelope.
  */
 export function scan(document: unknown): string[] {
   const problems = new Set<string>();
   const banned = new Set(BANNED);
   const walk = (node: unknown, at: string) => {
     if (typeof node === "string") {
-      if (banned.has(node)) problems.add(`banned entry ${node} at ${at || "/"}`);
+      if (banned.has(node)) {
+        problems.add(`banned entry ${node} at ${at || "/"}`);
+      } else {
+        for (const segment of node.split(/[/#]/)) {
+          if (banned.has(segment))
+            problems.add(`banned entry ${segment} in ${node} at ${at || "/"}`);
+        }
+      }
     } else if (Array.isArray(node)) {
       node.forEach((child, i) => {
         walk(child, `${at}/${i}`);
@@ -165,17 +299,18 @@ export function scan(document: unknown): string[] {
     problems.add("the catalog file is not a JSON object");
     return [...problems];
   }
-  const components = new Set(ALLOWED_COMPONENTS);
-  const functions = new Set(ALLOWED_FUNCTIONS);
-  const sections: [string, unknown, Set<string>][] = [
-    ["/components", document.components, components],
-    ["/functions", document.functions, functions],
-    ["/inputBindings", document.inputBindings, components],
+  const schemaFunctions = ALLOWED_FUNCTIONS.filter((name) => !(name in SYSTEM_FUNCTIONS));
+  // Each section lists exactly its allowlist: an entry outside it fails, and so does a deletion.
+  const sections: [string, unknown, readonly string[]][] = [
+    ["/components", document.components, ALLOWED_COMPONENTS],
+    ["/functions", document.functions, ALLOWED_FUNCTIONS],
   ];
   const schema = document.validationSchema;
   if (isObject(schema)) {
-    sections.push(["/validationSchema/components", schema.components, components]);
-    sections.push(["/validationSchema/functions", schema.functions, functions]);
+    sections.push(["/validationSchema/components", schema.components, ALLOWED_COMPONENTS]);
+    sections.push(["/validationSchema/functions", schema.functions, schemaFunctions]);
+  } else {
+    problems.add("/validationSchema is not an object");
   }
   const capabilities = document.capabilities;
   const inline = isObject(capabilities) ? capabilities.inlineCatalogs : undefined;
@@ -183,32 +318,98 @@ export function scan(document: unknown): string[] {
     inline.forEach((catalog, i) => {
       if (!isObject(catalog)) return;
       const at = `/capabilities/inlineCatalogs/${i}`;
-      sections.push([`${at}/components`, catalog.components, components]);
-      sections.push([`${at}/functions`, catalog.functions, functions]);
+      sections.push([`${at}/components`, catalog.components, ALLOWED_COMPONENTS]);
+      sections.push([`${at}/functions`, catalog.functions, schemaFunctions]);
     });
   }
   for (const [at, section, allowed] of sections) {
-    for (const name of names(section)) {
-      if (!allowed.has(name)) problems.add(`entry ${name} at ${at} is outside the allowlist`);
+    const listed = names(section);
+    for (const name of listed) {
+      if (!allowed.includes(name)) problems.add(`entry ${name} at ${at} is outside the allowlist`);
+    }
+    for (const name of allowed) {
+      if (!listed.includes(name)) problems.add(`entry ${name} is missing from ${at}`);
     }
   }
-  const schemaComponents = isObject(schema) ? schema.components : undefined;
+  const defs = isObject(schema) && isObject(schema.$defs) ? schema.$defs : {};
+  for (const [name, def] of Object.entries(SYSTEM_FUNCTIONS)) {
+    if (!isObject(defs[def])) problems.add(`system function ${name} has no $defs/${def}`);
+  }
+
+  const schemaComponents = isObject(schema) && isObject(schema.components) ? schema.components : {};
   const bindings = isObject(document.inputBindings) ? document.inputBindings : {};
+  if (
+    !sameNames(Object.keys(bindings), Object.keys(REQUIRED_INPUT_BINDINGS)) ||
+    Object.entries(REQUIRED_INPUT_BINDINGS).some(([c, p]) => bindings[c] !== p)
+  ) {
+    problems.add(
+      `/inputBindings is not exactly ${JSON.stringify(REQUIRED_INPUT_BINDINGS)}: ${JSON.stringify(bindings)}`,
+    );
+  }
   for (const [component, property] of Object.entries(bindings)) {
-    const definition = isObject(schemaComponents) ? schemaComponents[component] : undefined;
+    const definition = schemaComponents[component];
     const properties = isObject(definition) ? definition.properties : undefined;
+    const required = isObject(definition) ? definition.required : undefined;
     if (typeof property !== "string" || !isObject(properties) || !(property in properties)) {
       problems.add(
         `input binding ${component}.${String(property)} names no property of ${component} in /validationSchema/components`,
       );
+    } else if (!Array.isArray(required) || !required.includes(property)) {
+      problems.add(
+        `input binding ${component}.${property} is not required by ${component} in /validationSchema/components`,
+      );
     }
   }
-  for (const name of ALLOWED_COMPONENTS) {
-    if (!names(document.components).includes(name)) {
-      problems.add(`component ${name} is missing from /components`);
-    }
-  }
+
+  for (const problem of envelopeProblems(defs, schemaComponents)) problems.add(problem);
   return [...problems];
+}
+
+/** What keeps a component schema from being closed over the envelope (A2UI/AD-6, C2). */
+function envelopeProblems(
+  defs: Record<string, unknown>,
+  components: Record<string, unknown>,
+): string[] {
+  const problems: string[] = [];
+  const common = defs.ComponentCommon;
+  const commonProperties = isObject(common) && isObject(common.properties) ? common.properties : {};
+  if (!sameNames(Object.keys(commonProperties), ENVELOPE_KEYS)) {
+    problems.push(
+      `$defs/ComponentCommon declares ${JSON.stringify(Object.keys(commonProperties))}, not exactly ${JSON.stringify(ENVELOPE_KEYS)}`,
+    );
+  }
+  const accessibility = defs.AccessibilityAttributes;
+  const accessibilityProperties =
+    isObject(accessibility) && isObject(accessibility.properties) ? accessibility.properties : {};
+  if (
+    !isObject(accessibility) ||
+    accessibility.additionalProperties !== false ||
+    !sameNames(Object.keys(accessibilityProperties), ACCESSIBILITY_KEYS)
+  ) {
+    problems.push(
+      `$defs/AccessibilityAttributes is not closed over exactly ${JSON.stringify(ACCESSIBILITY_KEYS)} (no label, C2)`,
+    );
+  }
+  for (const [name, component] of Object.entries(components)) {
+    const at = `/validationSchema/components/${name}`;
+    if (!isObject(component)) continue;
+    const allOf = component.allOf;
+    const composes =
+      Array.isArray(allOf) &&
+      allOf.some((part) => isObject(part) && part.$ref === "#/$defs/ComponentCommon");
+    if (!composes || component.unevaluatedProperties !== false) {
+      problems.push(
+        `${at} is not closed: it needs allOf $defs/ComponentCommon and unevaluatedProperties false`,
+      );
+    }
+    const properties = isObject(component.properties) ? Object.keys(component.properties) : [];
+    for (const key of properties) {
+      if (BARE_MIXIN_KEYS.includes(key) || (key.startsWith("@") && key !== "@checks")) {
+        problems.push(`${at} declares the envelope key ${key}`);
+      }
+    }
+  }
+  return problems;
 }
 
 /** Every problem of the committed `text` against the build's `expected` bytes. */

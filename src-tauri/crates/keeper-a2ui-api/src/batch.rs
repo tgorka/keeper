@@ -19,6 +19,13 @@ use ts_rs::TS;
 #[ts(export)]
 pub struct A2uiBatchVm {
     pub surface_id: String,
+    /// What the `a2ui` panel's chrome calls the surface. Present on a batch
+    /// that creates the surface or changes its definition (the full batch a
+    /// subscription opens with included), omitted on a `/state`-only one: a
+    /// renderer keeps the title it last saw.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub title: Option<String>,
     /// The surface's revision after these messages; strictly increasing per
     /// surface. A renderer drops a batch whose revision it has seen.
     #[ts(type = "number")]
@@ -90,17 +97,19 @@ pub struct A2uiUpdateComponents {
     pub components: Vec<serde_json::Map<String, Value>>,
 }
 
-/// `updateDataModel`: the value at `path` (under `/state`), or the whole
-/// data model without one. `value` is always present: `null` deletes.
+/// `updateDataModel`: the value at `path`, which is `/state` or under it.
+/// `value` is always present: `null` deletes. The whole state is replaced at
+/// `"/state"` (with an object), never at the data-model root: a root
+/// replacement would wipe the person's `/draft` (A2UI/AD-5, INV-5), so the
+/// path is never omitted.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[cfg_attr(feature = "catalogue", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct A2uiUpdateDataModel {
     pub surface_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub path: Option<String>,
+    /// An RFC 6901 pointer: `/state` or under it.
+    pub path: String,
     #[ts(type = "unknown")]
     pub value: Value,
 }
@@ -142,14 +151,15 @@ impl A2uiMessage {
         }
     }
 
-    /// `updateDataModel` of `surface_id`: `value` at `path`; `null` deletes.
+    /// `updateDataModel` of `surface_id`: `value` at `path`, which is
+    /// `/state` (the whole state, an object) or under it; `null` deletes.
     #[must_use]
-    pub fn update_data_model(surface_id: &str, path: Option<&str>, value: Value) -> Self {
+    pub fn update_data_model(surface_id: &str, path: &str, value: Value) -> Self {
         Self::UpdateDataModel {
             version: A2uiVersion::V1_0,
             update_data_model: A2uiUpdateDataModel {
                 surface_id: surface_id.to_owned(),
-                path: path.map(str::to_owned),
+                path: path.to_owned(),
                 value,
             },
         }
@@ -176,6 +186,7 @@ mod tests {
     fn a_batch_is_a2ui_v1_0_messages_in_camel_case() {
         let batch = A2uiBatchVm {
             surface_id: "orders".to_owned(),
+            title: Some("Orders".to_owned()),
             revision: 3,
             messages: vec![
                 A2uiMessage::create_surface("orders", crate::CATALOG_ID),
@@ -186,8 +197,8 @@ mod tests {
                         .cloned()
                         .expect("an object")],
                 ),
-                A2uiMessage::update_data_model("orders", Some("/state/total"), Value::Null),
-                A2uiMessage::update_data_model("orders", None, json!({"state": {}})),
+                A2uiMessage::update_data_model("orders", "/state/total", Value::Null),
+                A2uiMessage::update_data_model("orders", "/state", json!({"total": 1})),
                 A2uiMessage::delete_surface("orders"),
             ],
         };
@@ -196,6 +207,7 @@ mod tests {
             wire,
             json!({
                 "surfaceId": "orders",
+                "title": "Orders",
                 "revision": 3,
                 "messages": [
                     {"version": "1.0", "createSurface": {"surfaceId": "orders", "catalogId": "keeper:a2ui/v1"}},
@@ -203,7 +215,7 @@ mod tests {
                         {"id": "root", "component": "Text", "text": "hi"}
                     ]}},
                     {"version": "1.0", "updateDataModel": {"surfaceId": "orders", "path": "/state/total", "value": null}},
-                    {"version": "1.0", "updateDataModel": {"surfaceId": "orders", "value": {"state": {}}}},
+                    {"version": "1.0", "updateDataModel": {"surfaceId": "orders", "path": "/state", "value": {"total": 1}}},
                     {"version": "1.0", "deleteSurface": {"surfaceId": "orders"}},
                 ],
             })
@@ -213,5 +225,30 @@ mod tests {
         assert!(!serde_json::to_string(&batch)
             .expect("json")
             .contains("sendDataModel"));
+    }
+
+    /// A `/state`-only batch carries no title, and an `updateDataModel`
+    /// without a path is no message of ours: the root is never replaced.
+    #[test]
+    fn a_state_batch_has_no_title_and_every_data_write_a_path() {
+        let batch = A2uiBatchVm {
+            surface_id: "orders".to_owned(),
+            title: None,
+            revision: 4,
+            messages: vec![A2uiMessage::update_data_model(
+                "orders",
+                "/state/total",
+                json!(2),
+            )],
+        };
+        let wire = serde_json::to_value(&batch).expect("json");
+        assert!(wire.get("title").is_none());
+        assert_eq!(
+            serde_json::from_value::<A2uiBatchVm>(wire).expect("round trip"),
+            batch
+        );
+        let rootless =
+            json!({"version": "1.0", "updateDataModel": {"surfaceId": "orders", "value": {}}});
+        assert!(serde_json::from_value::<A2uiMessage>(rootless).is_err());
     }
 }

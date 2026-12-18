@@ -22,6 +22,12 @@ ts-rs = { workspace = true }
 keeper-runtime-api = { path = "../keeper-runtime-api", optional = true }
 schemars = { workspace = true, optional = true }
 
+# The vectors test validates every case's components against the catalog's
+# closed schema with the validator `keeper-a2ui` uses (A2UI/AD-6). Dev-only:
+# the contract itself links no validator.
+[dev-dependencies]
+jsonschema = { version = "0.33", default-features = false }
+
 [features]
 # The a2ui module's eight operations and their schemas (A2UI/AD-9).
 catalogue = ["dep:keeper-runtime-api", "dep:schemars"]

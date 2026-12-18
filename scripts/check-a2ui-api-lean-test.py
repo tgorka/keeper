@@ -43,6 +43,19 @@ BANNED = [
     "keeper-core v0.13.1 (/repo/src-tauri/crates/keeper-core)",
     "keeper-sync v0.13.1 (/repo/src-tauri/crates/keeper-sync)",
     "keeper-agent v0.13.1 (/repo/src-tauri/crates/keeper-agent)",
+    "async-std v1.13.0",
+    "smol v2.0.2",
+    # Underscore and digit suffixes are of the family too.
+    "tokio_util2 v0.1.0",
+    "futures_lite v2.6.0",
+    "loro_internal v1.21.1",
+    "syncular_client v0.97.0",
+    "tauri-plugin-fs2 v2.0.0",
+    "hyper_util v0.1.17",
+    "gix_hash2 v0.20.0",
+    "matrix-sdk-crypto2 v0.19.0",
+    "schemars-derive2 v1.2.1",
+    "async-std_macros v1.0.0",
 ]
 
 
@@ -71,7 +84,11 @@ def main():
     both = run(LEAN + BANNED[1] + "\n" + BANNED[11] + "\n")
     assert "resolves schemars, tokio (" in both.stdout, both.stdout
     # Look-alikes of a banned family pass: only whole crate names are matched.
-    alike = run(LEAN + "tokioish v0.1.0\nkeeper-core-adapter v0.13.1\nhyperlocal v0.9.0\n")
+    alike = run(
+        LEAN
+        + "tokioish v0.1.0\nkeeper-core-adapter v0.13.1\nhyperlocal v0.9.0\n"
+        + "smol_str v0.3.2\nasync-trait v0.1.89\nfutures2 v0.1.0\n"
+    )
     assert alike.returncode == 0, alike.stdout
     # A tree without the crate is a broken run, never a pass.
     empty = run("serde v1.0.228\n")
