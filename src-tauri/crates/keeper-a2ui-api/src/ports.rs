@@ -86,7 +86,10 @@ pub struct SurfaceRow {
     /// definition replaced over the same document keeps it. A new epoch is a
     /// counter in the high bits with 20 random low bits, so two writers'
     /// documents of one surface differ even from the same last epoch; it
-    /// never passes 2^53 - 1. Carried in every replicated row.
+    /// never passes 2^53 - 1, and a store takes no remote one past
+    /// 2^52 - 1, so every surface keeps 2^32 documents of headroom. Each
+    /// surface counts its own: no surface's epoch raises another's.
+    /// Carried in every replicated row.
     pub epoch: u64,
     /// Sticky: an agent upserted or patched the surface. Local only, never
     /// replicated: a replicating backend sends such a surface only to a
@@ -167,24 +170,55 @@ pub enum Change {
     },
 }
 
-/// The highest epoch of every surface a store ever deleted or evicted, and
-/// the highest revision their removal batches carried (the removed row's
-/// revision + 1): a re-created surface starts above both, so no replica mistakes
-/// its new document for the old one and no renderer drops its batches as
-/// seen.
+/// What one surface id's removed documents leave behind: the highest epoch
+/// a removed row of it had, and the highest revision its removal batches
+/// carried (the removed row's revision + 1). A re-created surface of that
+/// id starts above both, so no replica mistakes its new document for the
+/// old one and no renderer drops its batches as seen. Floors are per
+/// surface id: no row of one surface raises another's (Review 2 (Neon)).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Floors {
+pub struct Floor {
     pub epoch: u64,
     pub revision: u64,
+    /// Set when the surface was deleted (not evicted) and its last row was
+    /// the tombstone `(epoch, tombstone_rev)` (no definition, no title):
+    /// a replicating store takes no definition of this id ordered at or
+    /// below that tombstone. An eviction clears it: an evicted surface may
+    /// be adopted again.
+    pub tombstone_rev: Option<u64>,
 }
+
+impl Floor {
+    /// The floor after `row` is removed: deleted (`Change::DeleteSurface`)
+    /// or evicted (`Change::EvictSurface`).
+    #[must_use]
+    pub fn raised(self, row: &SurfaceRow, deleted: bool) -> Self {
+        let tombstone_rev = if deleted && row.definition.is_none() && row.epoch >= self.epoch {
+            Some(row.definition_rev)
+        } else if row.epoch >= self.epoch {
+            None
+        } else {
+            self.tombstone_rev
+        };
+        Self {
+            epoch: self.epoch.max(row.epoch),
+            revision: self.revision.max(row.revision.saturating_add(1)),
+            tombstone_rev,
+        }
+    }
+}
+
+/// Every surface id's [`Floor`].
+pub type Floors = std::collections::BTreeMap<String, Floor>;
 
 /// What a replica holds of a surface, as a backend reports it: opaque to
 /// the backend, decoded and validated only by the store (INV-4).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Remote {
     /// A definition row. `definition` is its JSON text (catalog id,
-    /// components); `None` (with `title`) once the surface was dismissed or
-    /// deleted on the device that wrote it.
+    /// components); `None` once the surface was dismissed or deleted on the
+    /// device that wrote it, and then `title` is `None` too (a store refuses
+    /// a tombstone that keeps a title).
     Surface {
         epoch: u64,
         definition_rev: u64,
@@ -243,8 +277,8 @@ pub trait StateBackend: Send + Sync {
     /// [`PortError::Storage`].
     fn surface(&self, surface_id: &str) -> Result<Option<StoredSurface>, PortError>;
 
-    /// The floors of every surface deleted or evicted, persisted with the
-    /// surfaces.
+    /// The [`Floor`] of every surface id deleted or evicted, persisted with
+    /// the surfaces.
     ///
     /// # Errors
     /// [`PortError::Storage`].
@@ -252,8 +286,7 @@ pub trait StateBackend: Send + Sync {
 
     /// Apply `changes` all or none, durably, before returning.
     /// [`Change::DeleteSurface`] and [`Change::EvictSurface`] raise the
-    /// [`Floors`] to the removed row's epoch and its removal batch's revision
-    /// (the row's revision + 1) in the same transaction.
+    /// removed id's [`Floor`] ([`Floor::raised`]) in the same transaction.
     ///
     /// # Errors
     /// [`PortError::Storage`]: nothing of `changes` was applied.

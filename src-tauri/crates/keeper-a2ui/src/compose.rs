@@ -59,8 +59,9 @@ impl SyncTarget {
 /// The device's two A2UI settings, parsed.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SyncSettings {
-    /// `a2ui.sync_target`: `{"server": …, "domain": …}`, both non-empty;
-    /// anything else (absent, empty, unparsable) is no target: local only.
+    /// `a2ui.sync_target`: `{"server": …, "domain": …}`, both non-empty
+    /// once trimmed (and kept trimmed); anything else (absent, empty,
+    /// unparsable) is no target: local only.
     pub target: Option<SyncTarget>,
     /// `a2ui.sync_actions`: only `"1"` turns it on.
     pub sync_actions: bool,
@@ -74,7 +75,11 @@ impl SyncSettings {
             .map(str::trim)
             .filter(|raw| !raw.is_empty())
             .and_then(|raw| serde_json::from_str::<SyncTarget>(raw).ok())
-            .filter(|target| !target.server.trim().is_empty() && !target.domain.trim().is_empty());
+            .map(|target| SyncTarget {
+                server: target.server.trim().to_owned(),
+                domain: target.domain.trim().to_owned(),
+            })
+            .filter(|target| !target.server.is_empty() && !target.domain.is_empty());
         Self {
             target,
             sync_actions: actions_on(actions),
@@ -235,6 +240,31 @@ mod tests {
                 wire_reach: true
             }
         );
+    }
+
+    /// Review 2 (Neon), finding 11: a target's server and domain are read
+    /// trimmed, so a stored value with surrounding spaces still links to its
+    /// server and is matched against the reach list.
+    #[test]
+    fn a_target_is_read_trimmed() {
+        let settings = SyncSettings::parse(
+            Some(r#"{"server": " https://hq.example ", "domain": " tgdrive\n"}"#),
+            None,
+        );
+        assert_eq!(
+            settings.target,
+            Some(SyncTarget {
+                server: SERVER.to_owned(),
+                domain: "tgdrive".to_owned(),
+            })
+        );
+        let link = settings
+            .link(SERVER, source(), || PolicyInputs {
+                sync_actions: None,
+                reach: vec![pair(SERVER, "tgdrive")],
+            })
+            .expect("a link");
+        assert!((link.policy)().wire_reach);
     }
 
     /// E04-REQ-03: a target is a `(server, domain)` pair, both non-empty;

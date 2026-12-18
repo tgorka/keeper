@@ -36,7 +36,7 @@ pub use batch::{
 };
 pub use catalog::{Catalog, CATALOG_JSON};
 pub use ports::{
-    strip_header, ActionRecord, Arrival, Change, Floors, PeerId, PortError, Receipt, Remote,
+    strip_header, ActionRecord, Arrival, Change, Floor, Floors, PeerId, PortError, Receipt, Remote,
     RemoteCallback, SnapshotRow, StateBackend, StateCodec, StoredSurface, SurfaceRow, CODEC,
     CODEC_HEADER, CODEC_VERSION,
 };

@@ -399,14 +399,47 @@ fn a_window_coalesces_a_surface_into_one_write() {
     assert!(a.rows("a2ui_actions").is_empty());
 }
 
-/// A replica that refuses writes while `fail` is set; otherwise the hub's.
+/// A replica that refuses writes while `fail` is set, answers `Closed` while
+/// `closed` is, and, while `hold` is, makes a write wait (as the real
+/// replica's owner thread does through a sync round) until the test
+/// releases it; otherwise the hub's.
 struct Flaky {
     inner: Arc<HubReplica>,
     fail: AtomicBool,
+    closed: AtomicBool,
+    hold: AtomicBool,
+    /// Told when a held write starts waiting.
+    entered: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    /// What a held write waits for.
+    release: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+}
+
+impl Flaky {
+    fn over(inner: Arc<HubReplica>) -> Self {
+        Self {
+            inner,
+            fail: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
+            hold: AtomicBool::new(false),
+            entered: Mutex::new(None),
+            release: Mutex::new(None),
+        }
+    }
 }
 
 impl Replica for Flaky {
     fn mutate(&self, ops: Vec<RowOp>) -> Result<String, ReplicaError> {
+        if self.hold.load(Ordering::SeqCst) {
+            if let Some(entered) = self.entered.lock().expect("entered").as_ref() {
+                let _ = entered.send(());
+            }
+            if let Some(release) = self.release.lock().expect("release").as_ref() {
+                let _ = release.recv();
+            }
+        }
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(ReplicaError::Closed);
+        }
         if self.fail.load(Ordering::SeqCst) {
             return Err(ReplicaError::Client("refused for the test".to_owned()));
         }
@@ -525,10 +558,8 @@ fn a_failed_write_keeps_its_rows() {
     let hub = Hub::new();
     let inner = hub.replica("dev-a");
     inner.set_online(false);
-    let flaky = Arc::new(Flaky {
-        inner: inner.clone(),
-        fail: AtomicBool::new(true),
-    });
+    let flaky = Arc::new(Flaky::over(inner.clone()));
+    flaky.fail.store(true, Ordering::SeqCst);
     let dir = tempfile::tempdir().expect("dir");
     let (store, sync) = composed(
         dir.path(),
@@ -1307,9 +1338,12 @@ fn definition_text(components: &[Map<String, Value>]) -> String {
     json!({"catalog_id": keeper_a2ui_api::CATALOG_ID, "components": components}).to_string()
 }
 
-/// Review 2: an epoch or a `definition_rev` past 2^53 − 1 is refused (no
-/// later epoch could pass it), for a held surface and a new one, a
-/// definition or a state blob; 2^53 − 1 itself is taken.
+/// Review 2: a remote epoch or `definition_rev` past 2^52 − 1 is refused
+/// (so a surface keeps 2^32 documents and 2^52 revisions of headroom above
+/// any it took), for a held surface and a new one, a definition or a state
+/// blob; 2^52 − 1 itself is taken, and the surface it was taken for still
+/// takes a local replace, a dismissal and a redraw, every answer within
+/// 2^53 − 1 (Review 2 (Neon), finding 1).
 #[test]
 fn numbers_past_the_safe_range_are_refused() {
     let clock = ManualClock::at(T0);
@@ -1325,6 +1359,7 @@ fn numbers_past_the_safe_range_are_refused() {
         .expect("state")
         .revision;
     let safe = (1_u64 << 53) - 1;
+    let top = (1_u64 << 52) - 1;
     let definition = definition_text(&upsert("x").components);
     let surface = |epoch: u64, definition_rev: u64| Remote::Surface {
         epoch,
@@ -1334,10 +1369,17 @@ fn numbers_past_the_safe_range_are_refused() {
     };
     for remote in [
         surface(safe + 1, 1),
-        surface(safe, safe + 1),
+        surface(safe, 1),
+        surface(top + 1, 1),
+        surface(1 << 20, safe),
+        surface(1 << 20, top + 1),
         surface(u64::MAX, 1),
         Remote::State {
             epoch: safe + 1,
+            bytes: CODEC_HEADER.to_vec(),
+        },
+        Remote::State {
+            epoch: top + 1,
             bytes: CODEC_HEADER.to_vec(),
         },
     ] {
@@ -1363,11 +1405,86 @@ fn numbers_past_the_safe_range_are_refused() {
     assert_eq!(
         store.arrive(Arrival {
             surface_id: "fresh".to_owned(),
-            remote: surface(safe, safe),
+            remote: surface(top, top),
         }),
         Receipt::Applied
     );
     assert!(store.state_get(Caller::Person, get("fresh")).is_ok());
+    let replaced = store
+        .surface_upsert(Caller::Person, redrawn("fresh"))
+        .expect("a replace over the top definition_rev");
+    assert!(replaced.definition_rev <= safe);
+    store
+        .surface_delete(Caller::Person, input("fresh", None))
+        .expect("a dismissal over the top epoch");
+    store
+        .surface_upsert(Caller::Person, upsert("fresh"))
+        .expect("a redraw over the top epoch");
+}
+
+/// Review 2 (Neon), finding 1: one hostile row at the top of the epoch range
+/// exhausts no surface but its own, and that one not either: every other
+/// surface (and a new one) still takes a new document, across a reopen and
+/// after the hostile surface is deleted; a row past the range is refused.
+#[test]
+fn a_hostile_epoch_exhausts_no_surface() {
+    let clock = ManualClock::at(T0);
+    let hub = Hub::new();
+    let mut b = device(&hub, "dev-b", &clock, false, false);
+    b.store
+        .surface_upsert(Caller::Person, upsert("orders"))
+        .expect("create");
+    let definition = definition_text(&upsert("x").components);
+    let hostile = |id: &str, epoch: u64| {
+        object(json!({
+            "id": format!("{OWNER}:{id}"),
+            "owner_actor": OWNER,
+            "surface_id": id,
+            "epoch": epoch,
+            "definition_rev": 1,
+            "title": null,
+            "definition": definition,
+            "updated_at_ms": T0,
+            "author_actor": OWNER,
+            "author_client": "dev-c",
+        }))
+    };
+    hub.put("a2ui_surfaces", hostile("evil", (1_u64 << 53) - 1));
+    hub.put("a2ui_surfaces", hostile("edge", (1_u64 << 52) - 1));
+    b.replica.sync_now();
+    b.sync.pull().expect("pull");
+    assert!(
+        b.store.state_get(Caller::Person, get("evil")).is_err(),
+        "past the range: refused"
+    );
+    assert!(
+        b.store.state_get(Caller::Person, get("edge")).is_ok(),
+        "the top of the range: taken"
+    );
+    for reopen in [false, true] {
+        if reopen {
+            b.reopen(&clock);
+        }
+        b.store
+            .surface_delete(Caller::Person, input("orders", None))
+            .expect("a dismissal");
+        b.store
+            .surface_upsert(Caller::Person, upsert("orders"))
+            .expect("a redraw");
+        b.store
+            .surface_upsert(Caller::Person, upsert(&format!("new{reopen}")))
+            .expect("a create");
+        // Floors are per surface: the hostile one raised no other's.
+        for id in ["orders".to_owned(), format!("new{reopen}")] {
+            assert!(stored_epoch(&b, &id) >> 20 < 16, "{id}");
+        }
+    }
+    b.store
+        .surface_delete(Caller::Person, input("edge", None))
+        .expect("the hostile surface's own dismissal");
+    b.store
+        .surface_upsert(Caller::Person, upsert("edge"))
+        .expect("its redraw");
 }
 
 /// Review 3: a tombstone of a surface this store never held is taken (there
@@ -1588,6 +1705,8 @@ fn a_persons_surface_an_agent_patches_is_withdrawn_once() {
 
 /// Review 13: `run` writes every row still waiting as it ends, whatever
 /// its window: the clock never moves, so only that last write sends them.
+/// (Review 2, finding 5: no sleep; `run` ends whether or not it was
+/// following the replica when it closed.)
 #[test]
 fn the_run_loop_writes_what_waits_as_it_ends() {
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -1603,7 +1722,6 @@ fn the_run_loop_writes_what_waits_as_it_ends() {
     a.store
         .surface_upsert(Caller::Person, upsert("orders"))
         .expect("create");
-    std::thread::sleep(std::time::Duration::from_millis(50));
     assert_eq!(a.replica.outbox_len(), 0, "the window is still open");
     a.replica.close();
     runtime
@@ -1821,4 +1939,651 @@ fn the_replicated_action_log_is_trimmed() {
         .collect();
     assert!(!kept.contains(&ulid(0)), "the oldest went");
     assert!(kept.contains(&ulid(max + 14)), "the newest stayed");
+}
+
+// ---- Review 2 (Neon) ------------------------------------------------------
+
+const PATIENCE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// A store over a [`Flaky`] replica of the hub, with `policy`.
+fn flaky_store(
+    hub: &Hub,
+    client: &str,
+    clock: &Arc<ManualClock>,
+) -> (
+    tempfile::TempDir,
+    Arc<HubReplica>,
+    Arc<Flaky>,
+    Arc<Store>,
+    SyncularBackend,
+) {
+    let inner = hub.replica(client);
+    let flaky = Arc::new(Flaky::over(inner.clone()));
+    let dir = tempfile::tempdir().expect("dir");
+    let (store, sync) = composed(
+        dir.path(),
+        clock,
+        SyncLink {
+            source: source(client, flaky.clone()),
+            policy: fixed(false, false),
+        },
+    );
+    (dir, inner, flaky, store, sync)
+}
+
+/// Make the next write wait: answers what tells that it waits and what
+/// releases it.
+fn hold(flaky: &Flaky) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    *flaky.entered.lock().expect("entered") = Some(entered_tx);
+    *flaky.release.lock().expect("release") = Some(release_rx);
+    flaky.hold.store(true, Ordering::SeqCst);
+    (entered_rx, release_tx)
+}
+
+/// Run `write` on its own thread: whether it answered within
+/// [`PATIENCE`], and with success.
+fn answers_in_time(write: impl FnOnce() -> bool + Send + 'static) -> Option<bool> {
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = done_tx.send(write());
+    });
+    done_rx.recv_timeout(PATIENCE).ok()
+}
+
+/// Review 2 (Neon), finding 2: a write the replica keeps waiting (its owner
+/// thread busy with a sync round) holds no store write up; when the held
+/// write fails, its rows come back only where nothing newer replaced them,
+/// so the next window writes the newer definition and the old snapshot.
+#[test]
+fn a_store_write_completes_while_a_flush_is_blocked() {
+    let clock = ManualClock::at(T0);
+    let hub = Hub::new();
+    let (_dir, inner, flaky, store, sync) = flaky_store(&hub, "dev-a", &clock);
+    let mut created = upsert("orders");
+    created.state = Some(object(json!({"title": "one"})));
+    store
+        .surface_upsert(Caller::Person, created)
+        .expect("create");
+    clock.advance(LIMITS.coalesce_window_ms);
+    let (entered, release) = hold(&flaky);
+    flaky.fail.store(true, Ordering::SeqCst);
+    let flushing = {
+        let sync = sync.clone();
+        let now = clock.now_ms();
+        std::thread::spawn(move || sync.flush(now))
+    };
+    entered.recv_timeout(PATIENCE).expect("the write waits");
+    let answered = {
+        let store = Arc::clone(&store);
+        answers_in_time(move || {
+            store
+                .surface_upsert(Caller::Person, redrawn("orders"))
+                .is_ok()
+        })
+    };
+    release.send(()).expect("release");
+    assert_eq!(answered, Some(true), "a store write waited for the replica");
+    assert!(
+        flushing.join().expect("the flush thread").is_err(),
+        "the held write failed"
+    );
+    flaky.hold.store(false, Ordering::SeqCst);
+    flaky.fail.store(false, Ordering::SeqCst);
+    clock.advance(LIMITS.coalesce_window_ms);
+    assert_eq!(sync.flush(clock.now_ms()).expect("flush"), 1);
+    inner.sync_now();
+    assert_eq!(definition_row(&hub, "orders")["title"], json!("Redrawn"));
+    assert_eq!(surface_rows(&hub, "a2ui_snapshots", "orders"), 1);
+}
+
+/// Review 2 (Neon), finding 2: what a commit deletes while a write of the
+/// same rows is held is deleted once that write lands: a dismissal during
+/// the create's write leaves no state row of the old document behind.
+#[test]
+fn rows_in_flight_are_deleted_by_what_follows() {
+    let clock = ManualClock::at(T0);
+    let hub = Hub::new();
+    let (_dir, inner, flaky, store, sync) = flaky_store(&hub, "dev-a", &clock);
+    let mut created = upsert("orders");
+    created.state = Some(object(json!({"title": "one"})));
+    store
+        .surface_upsert(Caller::Person, created)
+        .expect("create");
+    store
+        .state_patch(Caller::Person, patch("orders", None, "/state/n", json!(1)))
+        .expect("patch");
+    clock.advance(LIMITS.coalesce_window_ms);
+    let (entered, release) = hold(&flaky);
+    let flushing = {
+        let sync = sync.clone();
+        let now = clock.now_ms();
+        std::thread::spawn(move || sync.flush(now))
+    };
+    entered.recv_timeout(PATIENCE).expect("the write waits");
+    let answered = {
+        let store = Arc::clone(&store);
+        answers_in_time(move || {
+            store
+                .surface_delete(Caller::Person, input("orders", None))
+                .is_ok()
+        })
+    };
+    release.send(()).expect("release");
+    assert_eq!(answered, Some(true), "a dismissal waited for the replica");
+    assert_eq!(
+        flushing.join().expect("the flush thread").expect("flush"),
+        1
+    );
+    flaky.hold.store(false, Ordering::SeqCst);
+    clock.advance(LIMITS.coalesce_window_ms);
+    sync.flush(clock.now_ms()).expect("flush");
+    inner.sync_now();
+    assert!(definition_row(&hub, "orders")["definition"].is_null());
+    assert_eq!(surface_rows(&hub, "a2ui_snapshots", "orders"), 0);
+    assert_eq!(surface_rows(&hub, "a2ui_deltas", "orders"), 0);
+}
+
+fn by_client(hub: &Hub, table: &str, client: &str) -> usize {
+    hub.rows(table)
+        .iter()
+        .filter(|row| row["author_client"] == json!(client))
+        .count()
+}
+
+/// Review 2 (Neon), finding 3: a restart uploads nothing that arrived from
+/// another device, its deltas the writer compacted away included.
+#[test]
+fn a_restart_never_uploads_what_arrived() {
+    let clock = ManualClock::at(T0);
+    let hub = Hub::new();
+    let a = device(&hub, "dev-a", &clock, false, false);
+    let mut b = device(&hub, "dev-b", &clock, false, false);
+    adopted(&clock, &a, &b, "orders", json!({"title": "one"}));
+    for i in 0..5 {
+        a.store
+            .state_patch(Caller::Person, patch("orders", None, "/state/n", json!(i)))
+            .expect("patch");
+    }
+    settle(&clock, &[&a, &b]);
+    // A compacts: its snapshot replaces its deltas, which it deletes.
+    for i in 0..LIMITS.compact_after_deltas {
+        a.store
+            .state_patch(Caller::Person, patch("orders", None, "/state/m", json!(i)))
+            .expect("patch");
+    }
+    settle(&clock, &[&a, &b]);
+    assert_eq!(b.state("orders"), a.state("orders"));
+    b.reopen(&clock);
+    settle(&clock, &[&a, &b]);
+    assert_eq!(
+        (
+            by_client(&hub, "a2ui_snapshots", "dev-b"),
+            by_client(&hub, "a2ui_deltas", "dev-b")
+        ),
+        (0, 0),
+        "B wrote nothing of its own"
+    );
+    assert_eq!(b.state("orders"), a.state("orders"));
+}
+
+/// Review 2 (Neon), finding 3: a restart under a newer tombstone the replica
+/// already holds writes nothing of the old document.
+#[test]
+fn a_restart_uploads_nothing_under_a_newer_tombstone() {
+    let clock = ManualClock::at(T0);
+    let hub = Hub::new();
+    let a = device(&hub, "dev-a", &clock, false, false);
+    let mut b = device(&hub, "dev-b", &clock, false, false);
+    adopted(&clock, &a, &b, "orders", json!({"title": "one"}));
+    b.replica.set_online(false);
+    b.store
+        .state_patch(Caller::Person, patch("orders", None, "/state/b", json!(1)))
+        .expect("patch on B");
+    a.store
+        .surface_delete(Caller::Person, input("orders", None))
+        .expect("dismiss on A");
+    settle(&clock, &[&a]);
+    b.replica.set_online(true);
+    b.replica.sync_now();
+    // B's queue is lost; a2ui.db holds its patch.
+    b.reopen(&clock);
+    clock.advance(LIMITS.coalesce_window_ms);
+    assert_eq!(b.flush(&clock), 0, "nothing of the old document is written");
+    settle(&clock, &[&a, &b]);
+    assert!(b.store.state_get(Caller::Person, get("orders")).is_err());
+}
+
+/// The deltas `a2ui.db` holds for `id`.
+fn stored_deltas(device: &Device, id: &str) -> usize {
+    let n: i64 = Connection::open(device.dir.path().join("a2ui/a2ui.db"))
+        .expect("db")
+        .query_row(
+            "SELECT COUNT(*) FROM delta WHERE surface_id = ?1",
+            [id],
+            |r| r.get(0),
+        )
+        .expect("count");
+    usize::try_from(n).expect("n")
+}
+
+/// Review 2 (Neon), finding 12: a compaction whose rows were lost (the
+/// process ended inside the window) is repaired at the next start: the own
+/// snapshot is written and the own deltas it covers are deleted.
+#[test]
+fn a_restart_after_a_lost_compaction_deletes_the_covered_deltas() {
+    let clock = ManualClock::at(T0);
+    let hub = Hub::new();
+    let mut a = device(&hub, "dev-a", &clock, false, false);
+    a.store
+        .surface_upsert(Caller::Person, upsert("orders"))
+        .expect("create");
+    settle(&clock, &[&a]);
+    for i in 0..3 {
+        a.store
+            .state_patch(Caller::Person, patch("orders", None, "/state/n", json!(i)))
+            .expect("patch");
+    }
+    settle(&clock, &[&a]);
+    assert_eq!(surface_rows(&hub, "a2ui_deltas", "orders"), 3);
+    a.replica.set_online(false);
+    for i in 0..LIMITS.compact_after_deltas {
+        a.store
+            .state_patch(Caller::Person, patch("orders", None, "/state/m", json!(i)))
+            .expect("patch");
+    }
+    a.reopen(&clock);
+    a.replica.set_online(true);
+    settle(&clock, &[&a]);
+    assert_eq!(
+        surface_rows(&hub, "a2ui_deltas", "orders"),
+        stored_deltas(&a, "orders"),
+        "the replica holds the deltas a2ui.db holds, no covered one"
+    );
+}
+
+fn surface_row(id: &str, epoch: u64, title: Value, definition: Value) -> Map<String, Value> {
+    object(json!({
+        "id": format!("{OWNER}:{id}"),
+        "owner_actor": OWNER,
+        "surface_id": id,
+        "epoch": epoch,
+        "definition_rev": 1,
+        "title": title,
+        "definition": definition,
+        "updated_at_ms": T0,
+        "author_actor": OWNER,
+        "author_client": "dev-c",
+    }))
+}
+
+/// Review 2 (Neon), finding 4: a tombstone that keeps a title is refused
+/// (a definition row's title goes with its definition), as is a definition
+/// past `a2uiBatchMaxBytes`; neither changes what the store holds.
+#[test]
+fn a_tombstone_with_a_title_is_refused() {
+    let clock = ManualClock::at(T0);
+    let hub = Hub::new();
+    let a = device(&hub, "dev-a", &clock, false, false);
+    let b = device(&hub, "dev-b", &clock, false, false);
+    adopted(&clock, &a, &b, "orders", json!({"n": 1}));
+    let epoch = definition_row(&hub, "orders")["epoch"]
+        .as_u64()
+        .expect("epoch");
+    hub.put(
+        "a2ui_surfaces",
+        surface_row("orders", epoch + (1 << 20), json!("still"), Value::Null),
+    );
+    let text = "a".repeat(usize::try_from(LIMITS.batch_max_bytes).expect("n"));
+    hub.put(
+        "a2ui_surfaces",
+        surface_row(
+            "big",
+            1 << 20,
+            Value::Null,
+            json!(json!({
+                "catalog_id": keeper_a2ui_api::CATALOG_ID,
+                "components": [{"id": "root", "component": "Text", "text": text}],
+            })
+            .to_string()),
+        ),
+    );
+    b.replica.sync_now();
+    let revision = b.revision("orders");
+    b.sync.pull().expect("pull");
+    b.sync.pull().expect("again");
+    assert_eq!(b.state("orders"), json!({"n": 1}));
+    assert_eq!(b.revision("orders"), revision);
+    assert!(b.store.state_get(Caller::Person, get("big")).is_err());
+}
+
+/// Review 2 (Neon), finding 8: a definition row whose id is not its
+/// surface's, and any row another actor wrote, are refused.
+#[test]
+fn rows_another_actor_or_id_wrote_are_refused() {
+    let clock = ManualClock::at(T0);
+    let hub = Hub::new();
+    let a = device(&hub, "dev-a", &clock, false, false);
+    let b = device(&hub, "dev-b", &clock, false, false);
+    adopted(&clock, &a, &b, "orders", json!({"n": 1}));
+    let definition = json!(definition_text(&upsert("x").components));
+    let mut mismatched = surface_row("mismatched", 1 << 20, Value::Null, definition.clone());
+    mismatched.insert("id".to_owned(), json!(format!("{OWNER}:elsewhere")));
+    let mut forged = surface_row("forged", 1 << 20, Value::Null, definition);
+    forged.insert("author_actor".to_owned(), json!("eve"));
+    hub.put("a2ui_surfaces", mismatched);
+    hub.put("a2ui_surfaces", forged);
+    let epoch = definition_row(&hub, "orders")["epoch"]
+        .as_u64()
+        .expect("epoch");
+    let doc = LoroDoc::new();
+    doc.get_map("state").insert("m", 2).expect("insert");
+    let bytes = [
+        CODEC_HEADER,
+        &doc.export(loro::ExportMode::Snapshot).expect("export"),
+    ]
+    .concat();
+    let mut delta = state_row("ana:orders:forged", epoch, &bytes);
+    delta.insert("author_actor".to_owned(), json!("eve"));
+    hub.put("a2ui_deltas", delta);
+    b.replica.sync_now();
+    b.sync.pull().expect("pull");
+    for id in ["mismatched", "elsewhere", "forged"] {
+        assert!(b.store.state_get(Caller::Person, get(id)).is_err(), "{id}");
+    }
+    assert_eq!(b.state("orders"), json!({"n": 1}));
+}
+
+/// Review 2 (Neon), finding 5: `run` ends at once on a replica closed
+/// before it began to follow it, and writes what waits as it ends.
+#[test]
+fn run_ends_when_the_replica_closed_before_it_started() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let clock = ManualClock::at(T0);
+    let hub = Hub::new();
+    let a = device(&hub, "dev-a", &clock, false, false);
+    a.replica.set_online(false);
+    a.store
+        .surface_upsert(Caller::Person, upsert("orders"))
+        .expect("create");
+    a.replica.close();
+    let ended =
+        runtime.block_on(async { tokio::time::timeout(PATIENCE, a.sync.clone().run()).await });
+    assert!(ended.is_ok(), "run followed a closed replica forever");
+    assert_eq!(a.replica.outbox_len(), 1);
+}
+
+/// Review 2 (Neon), finding 5: a closed replica refuses `run`'s last write
+/// (the real one stops taking writes when it closes): `run` still ends, and
+/// the rows wait, for the next start's catch-up.
+#[test]
+fn the_last_write_keeps_its_rows_when_the_replica_is_closed() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let clock = ManualClock::at(T0);
+    let hub = Hub::new();
+    let (_dir, inner, flaky, store, sync) = flaky_store(&hub, "dev-a", &clock);
+    store
+        .surface_upsert(Caller::Person, upsert("orders"))
+        .expect("create");
+    flaky.closed.store(true, Ordering::SeqCst);
+    inner.close();
+    let ended =
+        runtime.block_on(async { tokio::time::timeout(PATIENCE, sync.clone().run()).await });
+    assert!(ended.is_ok(), "run ends");
+    assert_eq!(inner.outbox_len(), 0);
+    assert!(sync.next_flush_ms().is_some(), "the rows wait");
+}
+
+/// Review 2 (Neon), finding 6: a dismissal or a delete elsewhere drops a
+/// surface this device only adopted (it holds no token of it), instead of
+/// keeping a dismissed copy that fills its store; the writer keeps its own
+/// dismissed surface (its token and action log).
+#[test]
+fn a_remote_delete_drops_an_adopted_copy() {
+    let clock = ManualClock::at(T0);
+    let hub = Hub::new();
+    let a = device(&hub, "dev-a", &clock, false, true);
+    let b = device(&hub, "dev-b", &clock, false, false);
+    adopted(&clock, &a, &b, "orders", json!({"title": "x"}));
+    let token = a
+        .store
+        .surface_upsert(Caller::Agent, upsert("agents"))
+        .expect("agent create")
+        .owner_token
+        .expect("token");
+    settle(&clock, &[&a, &b]);
+    assert_eq!(stored_count(&b), 2);
+    a.store
+        .surface_delete(Caller::Person, input("orders", None))
+        .expect("dismiss");
+    a.store
+        .surface_delete(Caller::Agent, input("agents", Some(&token)))
+        .expect("delete");
+    settle(&clock, &[&a, &b]);
+    assert_eq!(stored_count(&b), 0, "B keeps nothing of either");
+    assert_eq!(stored_count(&a), 1, "A keeps its dismissed surface");
+}
+
+/// Review 2 (Neon), finding 6: a store full of idle dismissed surfaces makes
+/// room for an arrival by evicting the oldest of them.
+#[test]
+fn an_arrival_evicts_an_idle_dismissed_surface() {
+    let clock = ManualClock::at(T0);
+    let hub = Hub::new();
+    let a = device(&hub, "dev-a", &clock, false, false);
+    let b = device(&hub, "dev-b", &clock, false, false);
+    for i in 0..LIMITS.max_surfaces {
+        let id = format!("b{i:02}");
+        b.store
+            .surface_upsert(Caller::Person, upsert(&id))
+            .expect("create");
+        b.store
+            .surface_delete(Caller::Person, input(&id, None))
+            .expect("dismiss");
+    }
+    settle(&clock, &[&a, &b]);
+    assert_eq!(stored_count(&b), LIMITS.max_surfaces);
+    clock.advance(LIMITS.surface_idle_ttl_ms);
+    let mut created = upsert("fresh");
+    created.state = Some(object(json!({"title": "from a"})));
+    a.store
+        .surface_upsert(Caller::Person, created)
+        .expect("create");
+    settle(&clock, &[&a, &b]);
+    assert_eq!(b.state("fresh"), json!({"title": "from a"}));
+    assert_eq!(stored_count(&b), LIMITS.max_surfaces);
+}
+
+/// Review 2 (Neon), finding 7: a newer definition taken from the replica
+/// drops this device's own older one still waiting for its window, so the
+/// window does not write it over the newer.
+#[test]
+fn an_arrival_drops_a_stale_queued_definition() {
+    let clock = ManualClock::at(T0);
+    let hub = Hub::new();
+    let a = device(&hub, "dev-a", &clock, false, false);
+    let b = device(&hub, "dev-b", &clock, false, false);
+    adopted(&clock, &a, &b, "orders", json!({"title": "x"}));
+    a.replica.set_online(false);
+    a.store
+        .surface_upsert(Caller::Person, redrawn("orders"))
+        .expect("replace on A");
+    b.store
+        .surface_delete(Caller::Person, input("orders", None))
+        .expect("dismiss on B");
+    b.store
+        .surface_upsert(Caller::Person, upsert("orders"))
+        .expect("redraw on B");
+    settle(&clock, &[&b]);
+    let newer = definition_row(&hub, "orders")["epoch"].clone();
+    a.replica.set_online(true);
+    a.replica.sync_now();
+    a.sync.pull().expect("pull");
+    clock.advance(LIMITS.coalesce_window_ms);
+    a.flush(&clock);
+    a.replica.sync_now();
+    assert_eq!(definition_row(&hub, "orders")["epoch"], newer);
+    settle(&clock, &[&a, &b]);
+    assert_eq!(a.stored_definition("orders"), b.stored_definition("orders"));
+}
+
+/// Review 2 (Neon), finding 9: an agent's delete outlives a replace another
+/// device made offline over the old document: neither device brings the
+/// surface back, and the domain ends on the tombstone.
+#[test]
+fn an_agent_delete_outlives_a_stale_offline_replace() {
+    let clock = ManualClock::at(T0);
+    let hub = Hub::new();
+    let a = device(&hub, "dev-a", &clock, false, true);
+    let b = device(&hub, "dev-b", &clock, false, false);
+    let token = a
+        .store
+        .surface_upsert(Caller::Agent, upsert("agents"))
+        .expect("agent create")
+        .owner_token
+        .expect("token");
+    settle(&clock, &[&a, &b]);
+    assert!(b.store.state_get(Caller::Person, get("agents")).is_ok());
+    b.replica.set_online(false);
+    b.store
+        .surface_upsert(Caller::Person, redrawn("agents"))
+        .expect("replace on B");
+    let mut again = redrawn("agents");
+    again.title = Some("Again".to_owned());
+    b.store
+        .surface_upsert(Caller::Person, again)
+        .expect("replace on B again");
+    a.store
+        .surface_delete(Caller::Agent, input("agents", Some(&token)))
+        .expect("agent delete on A");
+    settle(&clock, &[&a]);
+    b.replica.set_online(true);
+    settle(&clock, &[&a, &b]);
+    settle(&clock, &[&a, &b]);
+    for device in [&a, &b] {
+        assert!(
+            device
+                .store
+                .state_get(Caller::Person, get("agents"))
+                .is_err(),
+            "{} brought it back",
+            device.client
+        );
+    }
+    assert!(definition_row(&hub, "agents")["definition"].is_null());
+}
+
+/// Review 2 (Neon), finding 10: the policy (the device's settings) is never
+/// read inside a store write; a flush or a pull reads it.
+#[test]
+fn the_policy_is_read_outside_the_store_writes() {
+    let clock = ManualClock::at(T0);
+    let hub = Hub::new();
+    let reads = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let policy: PolicyFn = {
+        let reads = Arc::clone(&reads);
+        Arc::new(move || {
+            reads.fetch_add(1, Ordering::SeqCst);
+            SyncPolicy::default()
+        })
+    };
+    let a = device_with(&hub, "dev-a", &clock, policy);
+    let before = reads.load(Ordering::SeqCst);
+    a.store
+        .surface_upsert(Caller::Person, upsert("orders"))
+        .expect("create");
+    for i in 0..10 {
+        a.store
+            .state_patch(Caller::Person, patch("orders", None, "/state/n", json!(i)))
+            .expect("patch");
+    }
+    assert_eq!(
+        reads.load(Ordering::SeqCst),
+        before,
+        "a store write read the settings"
+    );
+    settle(&clock, &[&a]);
+    assert!(reads.load(Ordering::SeqCst) > before);
+    assert_eq!(surface_rows(&hub, "a2ui_surfaces", "orders"), 1);
+}
+
+/// Review 2 (Neon), finding 6: a copy dropped under a tombstone of its own
+/// document (a withdrawal's) takes this device's state rows of it out of
+/// the domain too.
+#[test]
+fn a_dropped_copy_leaves_no_rows_of_its_own() {
+    let clock = ManualClock::at(T0);
+    let hub = Hub::new();
+    let reach = Arc::new(AtomicBool::new(true));
+    let a = device_with(&hub, "dev-a", &clock, flipping(&reach));
+    let b = device(&hub, "dev-b", &clock, false, false);
+    let token = a
+        .store
+        .surface_upsert(Caller::Agent, upsert("agents"))
+        .expect("agent create")
+        .owner_token
+        .expect("token");
+    settle(&clock, &[&a, &b]);
+    b.store
+        .state_patch(Caller::Person, patch("agents", None, "/state/b", json!(1)))
+        .expect("patch on B");
+    settle(&clock, &[&a, &b]);
+    assert_eq!(by_client(&hub, "a2ui_deltas", "dev-b"), 1);
+    reach.store(false, Ordering::SeqCst);
+    a.store
+        .state_patch(
+            Caller::Agent,
+            patch("agents", Some(&token), "/state/a", json!(2)),
+        )
+        .expect("patch on A");
+    settle(&clock, &[&a, &b]);
+    assert!(b.store.state_get(Caller::Person, get("agents")).is_err());
+    assert_eq!(stored_count(&b), 0);
+    assert_eq!(surface_rows(&hub, "a2ui_deltas", "agents"), 0);
+}
+
+/// Review 2 (Neon), finding 9: an agent's delete whose tombstone was lost
+/// (the process ended inside the window) is not undone by the replica's
+/// older definition at the next start: the floor it left answers it with
+/// the tombstone, and the other device drops its copy.
+#[test]
+fn a_lost_delete_tombstone_is_written_at_the_next_start() {
+    let clock = ManualClock::at(T0);
+    let hub = Hub::new();
+    let mut a = device(&hub, "dev-a", &clock, false, true);
+    let b = device(&hub, "dev-b", &clock, false, false);
+    let token = a
+        .store
+        .surface_upsert(Caller::Agent, upsert("agents"))
+        .expect("agent create")
+        .owner_token
+        .expect("token");
+    settle(&clock, &[&a, &b]);
+    a.replica.set_online(false);
+    a.store
+        .surface_delete(Caller::Agent, input("agents", Some(&token)))
+        .expect("agent delete");
+    a.reopen(&clock);
+    a.replica.set_online(true);
+    settle(&clock, &[&a, &b]);
+    for device in [&a, &b] {
+        assert!(
+            device
+                .store
+                .state_get(Caller::Person, get("agents"))
+                .is_err(),
+            "{} holds it",
+            device.client
+        );
+    }
+    assert!(definition_row(&hub, "agents")["definition"].is_null());
 }

@@ -21,9 +21,9 @@ use keeper_a2ui_api::op::{
     StateWatchInput, SurfaceDeleteOutput, SurfaceInput, SurfaceUpsertInput, SurfaceUpsertOutput,
 };
 use keeper_a2ui_api::{
-    reason, A2uiBatchVm, A2uiMessage, ActionRecord, Arrival, Change, PeerId, PortError, Receipt,
-    Remote, SnapshotRow, StateBackend, StateCodec, SurfaceRow, CATALOG_ID, CHROME_SOURCE,
-    DISMISSED_EVENT, LIMITS,
+    reason, A2uiBatchVm, A2uiMessage, ActionRecord, Arrival, Change, Floor, Floors, PeerId,
+    PortError, Receipt, Remote, SnapshotRow, StateBackend, StateCodec, SurfaceRow, CATALOG_ID,
+    CHROME_SOURCE, DISMISSED_EVENT, LIMITS,
 };
 use loro::{ContainerID, ContainerType, LoroDoc, VersionVector, ID};
 use serde::{Deserialize, Serialize};
@@ -80,22 +80,39 @@ impl Live {
 
 struct Inner {
     surfaces: BTreeMap<String, Live>,
-    /// The highest epoch a document of this store had, a removed surface's
-    /// included: every new document takes one above it ([`next_epoch`]).
-    last_epoch: u64,
-    /// The highest revision a removed surface's batches carried (its
-    /// removal batch's): a surface created where none is starts above it.
-    revision_floor: u64,
+    /// Per surface id, what its removed documents left ([`Floor`]): the
+    /// backend's, kept equal to it. No surface's row raises another's.
+    floors: Floors,
 }
 
 impl Inner {
-    fn raise_epoch(&mut self, epoch: u64) {
-        self.last_epoch = self.last_epoch.max(epoch);
+    fn floor(&self, id: &str) -> Floor {
+        self.floors.get(id).copied().unwrap_or_default()
     }
 
-    /// A removed surface's last batch carried `revision`.
-    fn raise_revision(&mut self, revision: u64) {
-        self.revision_floor = self.revision_floor.max(revision);
+    /// The epoch of a new document of `id`: above every one it had, the
+    /// held row's and every removed one's ([`next_epoch`]).
+    fn next_epoch(&self, id: &str) -> Result<u64, A2uiError> {
+        let held = self.surfaces.get(id).map_or(0, |live| live.row.epoch);
+        next_epoch(self.floor(id).epoch.max(held))
+    }
+
+    /// The first revision of a surface `id` created where none is.
+    fn first_revision(&self, id: &str) -> u64 {
+        self.floor(id).revision + 1
+    }
+
+    /// `row` was removed (as the backend's [`Floor::raised`] records it).
+    fn removed(&mut self, row: &SurfaceRow, deleted: bool) {
+        let raised = self.floor(&row.surface_id).raised(row, deleted);
+        self.floors.insert(row.surface_id.clone(), raised);
+    }
+
+    /// The key of the tombstone `id` was deleted under, if it was.
+    fn tombstone_key(&self, id: &str) -> Option<DefinitionKey> {
+        let floor = self.floors.get(id)?;
+        let rev = floor.tombstone_rev?;
+        Some(definition_key_of(floor.epoch, rev, None, None))
     }
 }
 
@@ -328,6 +345,11 @@ fn new_token() -> Result<String, A2uiError> {
 /// The largest integer a replica's JSON carries exactly: 2^53 − 1.
 pub(crate) const MAX_SAFE: u64 = (1 << 53) - 1;
 
+/// The largest epoch or `definition_rev` a store takes from a replica:
+/// 2^52 − 1, half the safe range, so a surface that took the largest still
+/// has 2^32 documents and 2^52 definition revisions of its own above it.
+pub(crate) const REMOTE_MAX: u64 = MAX_SAFE >> 1;
+
 /// How many low bits of an epoch are random.
 const EPOCH_RANDOM_BITS: u32 = 20;
 
@@ -394,16 +416,45 @@ fn codec_error(error: PortError) -> A2uiError {
     }
 }
 
-/// A remote row's epoch and `definition_rev` stay within [`MAX_SAFE`], so
-/// no later epoch or revision of the surface passes it.
-fn safe_numbers(numbers: &[u64]) -> Result<(), A2uiError> {
-    if numbers.iter().any(|n| *n > MAX_SAFE) {
+/// A remote row's epoch and `definition_rev` stay within [`REMOTE_MAX`], so
+/// the surface keeps room for its own later documents and revisions.
+fn remote_numbers(numbers: &[u64]) -> Result<(), A2uiError> {
+    if numbers.iter().any(|n| *n > REMOTE_MAX) {
         return Err(A2uiError::refuse(
             reason::DEFINITION,
-            "an epoch or definition_rev past 2^53 - 1",
+            "an epoch or definition_rev past 2^52 - 1",
         ));
     }
     Ok(())
+}
+
+/// The `definition_rev` after `rev`, within [`MAX_SAFE`].
+fn next_definition_rev(rev: u64) -> Result<u64, A2uiError> {
+    rev.checked_add(1)
+        .filter(|next| *next <= MAX_SAFE)
+        .ok_or_else(|| A2uiError::internal("the surface's definition revisions are exhausted"))
+}
+
+/// A remote definition, validated exactly as an upsert's definition and
+/// title, before any lock: everything but its fit with the held `/state`.
+fn remote_definition(text: &str, title: Option<&str>) -> Result<Definition, A2uiError> {
+    batch_bytes(text.len())?;
+    let definition: Definition = serde_json::from_str(text)
+        .map_err(|_| A2uiError::refuse(reason::DEFINITION, "a remote definition does not parse"))?;
+    if definition.catalog_id != CATALOG_ID {
+        return Err(A2uiError::refuse(
+            reason::NOT_IN_CATALOG,
+            "a definition draws from keeper:a2ui/v1",
+        ));
+    }
+    for component in &definition.components {
+        validate::scan_map(component, true)?;
+    }
+    if let Some(title) = title {
+        validate::scan(&Value::String(title.to_owned()), false)?;
+    }
+    validator()?.definition(&definition.catalog_id, &definition.components)?;
+    Ok(definition)
 }
 
 /// A blob past `a2uiBlobMaxBytes`, refused before it is decoded.
@@ -564,10 +615,8 @@ impl Store {
         let codec = LoroCodec;
         let peer = backend.peer_id()?;
         let floors = backend.floors()?;
-        let mut last_epoch = floors.epoch;
         let mut surfaces = BTreeMap::new();
         for stored in backend.load()? {
-            last_epoch = last_epoch.max(stored.row.epoch);
             let mut doc = codec.empty(peer)?;
             if let Some(snapshot) = &stored.snapshot {
                 codec.import(&mut doc, &snapshot.bytes)?;
@@ -597,11 +646,7 @@ impl Store {
             codec,
             clock,
             peer,
-            inner: RwLock::new(Inner {
-                surfaces,
-                last_epoch,
-                revision_floor: floors.revision,
-            }),
+            inner: RwLock::new(Inner { surfaces, floors }),
             subscribers: Mutex::new(Vec::new()),
         })
     }
@@ -775,6 +820,37 @@ impl Store {
             .collect())
     }
 
+    /// Drop the evicted surface `victim` from memory, as its commit dropped
+    /// it from the backend: its floor rises, and its watchers get one
+    /// `deleteSurface` (E01-REQ-34, a dismissed one's included).
+    fn evicted(&self, inner: &mut Inner, victim: &str) {
+        if let Some(gone) = inner.surfaces.remove(victim) {
+            inner.removed(&gone.row, false);
+            self.emit(&delete_batch(victim, gone.row.revision + 1), true);
+        }
+    }
+
+    /// The idle dismissed surface an arrival of a new one may evict when
+    /// the store is full: the least recently active, if any has been idle
+    /// for `a2uiSurfaceIdleTtlMs`. A live surface is never evicted for an
+    /// arrival.
+    fn evictable_for_arrival(inner: &Inner, now: u64) -> Option<String> {
+        inner
+            .surfaces
+            .values()
+            .filter(|live| {
+                !live.is_live()
+                    && now.saturating_sub(live.row.last_active_ms) >= LIMITS.surface_idle_ttl_ms
+            })
+            .min_by(|a, b| {
+                a.row
+                    .last_active_ms
+                    .cmp(&b.row.last_active_ms)
+                    .then_with(|| a.row.surface_id.cmp(&b.row.surface_id))
+            })
+            .map(|live| live.row.surface_id.clone())
+    }
+
     /// `a2ui.surface_upsert`: create a surface (answering its owner token
     /// once) or replace its definition, and its whole `/state` when
     /// `state` is given. A dismissed surface is drawn again.
@@ -871,7 +947,7 @@ impl Store {
         // document's.
         let epoch = match previous {
             Some(live) if !redraw => live.row.epoch,
-            _ => next_epoch(inner.last_epoch)?,
+            _ => inner.next_epoch(id)?,
         };
 
         // Every create answers a token once (E01-REQ-29), the person's too:
@@ -890,9 +966,12 @@ impl Store {
         let row = SurfaceRow {
             surface_id: id.to_owned(),
             title: input.title.clone(),
-            definition_rev: previous.map_or(0, |live| live.row.definition_rev) + 1,
+            definition_rev: next_definition_rev(
+                previous.map_or(0, |live| live.row.definition_rev),
+            )?,
             definition: Some(definition_text),
-            revision: previous.map_or(inner.revision_floor, |live| live.row.revision) + 1,
+            revision: previous
+                .map_or_else(|| inner.first_revision(id), |live| live.row.revision + 1),
             owner_token_sha256: match previous {
                 Some(live) => live.row.owner_token_sha256.clone(),
                 None => token.as_deref().map(sha256_hex),
@@ -928,15 +1007,8 @@ impl Store {
 
         self.backend.commit(&changes)?;
 
-        inner.raise_epoch(epoch);
         for victim in evicted {
-            // E01-REQ-34: one `deleteSurface` per evicted surface, a
-            // dismissed one's included.
-            if let Some(gone) = inner.surfaces.remove(&victim) {
-                let revision = gone.row.revision + 1;
-                inner.raise_revision(revision);
-                self.emit(&delete_batch(&victim, revision), true);
-            }
+            self.evicted(&mut inner, &victim);
         }
         let live = Live {
             row,
@@ -1129,11 +1201,26 @@ impl Store {
                 let live = Self::reach(&inner, key, id, true)?;
                 let was_live = live.is_live();
                 let revision = live.row.revision + 1;
-                self.backend.commit(&[Change::DeleteSurface {
-                    surface_id: id.to_owned(),
-                }])?;
+                // The last row is a tombstone over a new document (as a
+                // dismissal is): every device orders it above whatever any
+                // of them wrote of the old one, offline or not, and the
+                // floor it leaves outlives the surface (Review 2 (Neon),
+                // finding 9).
+                let tombstone = SurfaceRow {
+                    title: None,
+                    definition: None,
+                    definition_rev: next_definition_rev(live.row.definition_rev)?,
+                    epoch: inner.next_epoch(id)?,
+                    ..live.row.clone()
+                };
+                self.backend.commit(&[
+                    Change::PutSurface(tombstone.clone()),
+                    Change::DeleteSurface {
+                        surface_id: id.to_owned(),
+                    },
+                ])?;
                 inner.surfaces.remove(id);
-                inner.raise_revision(revision);
+                inner.removed(&tombstone, true);
                 if was_live {
                     self.emit(&delete_batch(id, revision), true);
                 }
@@ -1152,7 +1239,7 @@ impl Store {
                 };
                 // The emptied document is a new one (A2UI/AD-4): its epoch
                 // is a new one, so no replica merges it with the old.
-                let epoch = next_epoch(inner.last_epoch)?;
+                let epoch = inner.next_epoch(id)?;
                 let row = SurfaceRow {
                     title: None,
                     definition: None,
@@ -1182,7 +1269,6 @@ impl Store {
                 self.backend.commit(&changes)?;
 
                 let revision = row.revision;
-                inner.raise_epoch(epoch);
                 if let Some(live) = inner.surfaces.get_mut(id) {
                     live.row = row;
                     live.definition = None;
@@ -1647,87 +1733,61 @@ impl Store {
         title: Option<String>,
         definition: Option<String>,
     ) -> Result<Receipt, A2uiError> {
-        safe_numbers(&[epoch, definition_rev])?;
-        let mut inner = self.write()?;
+        // Everything that reads the row alone runs before the write lock:
+        // the numbers' range, the tombstone's shape, the definition's
+        // validation (as an upsert's) and its key (Review 2 (Neon), 4).
+        remote_numbers(&[epoch, definition_rev])?;
+        if definition.is_none() && title.is_some() {
+            return Err(A2uiError::refuse(
+                reason::DEFINITION,
+                "a tombstone keeps no title",
+            ));
+        }
+        let parsed = definition
+            .as_deref()
+            .map(|text| remote_definition(text, title.as_deref()))
+            .transpose()?;
         let remote = definition_key_of(
             epoch,
             definition_rev,
             definition.as_deref(),
             title.as_deref(),
         );
+
+        let mut inner = self.write()?;
+        let now = self.clock.now_ms();
         let local = inner.surfaces.get(id);
         if local.is_some_and(|live| remote <= definition_key(&live.row)) {
             return Ok(Receipt::Applied);
         }
-        if local.is_none() && definition.is_none() {
-            // Gone where it was written, and never here: nothing to do,
-            // however full the store is.
-            return Ok(Receipt::Applied);
-        }
-        if local.is_none()
-            && u64::try_from(inner.surfaces.len()).unwrap_or(u64::MAX) >= LIMITS.max_surfaces
-        {
-            // An arrival never evicts: it waits for a free place.
-            return Ok(Receipt::Deferred);
-        }
-        let now = self.clock.now_ms();
-        let Some(text) = definition else {
-            // Dismissed or deleted where it was written: not live here.
-            let Some(live) = local else {
+        let mut evict = None;
+        if local.is_none() {
+            if inner
+                .tombstone_key(id)
+                .is_some_and(|deleted| remote <= deleted)
+            {
+                // Deleted here, under a tombstone this row does not pass.
                 return Ok(Receipt::Applied);
-            };
-            let was_live = live.is_live();
-            let row = SurfaceRow {
-                title: None,
-                definition: None,
-                definition_rev,
-                epoch,
-                revision: live.row.revision + 1,
-                last_active_ms: now,
-                ..live.row.clone()
-            };
-            let changes = [
-                Change::PutSurface(row.clone()),
-                Change::ReplaceState {
-                    surface_id: id.to_owned(),
-                    snapshot: None,
-                    covered: live.deltas_held,
-                },
-            ];
-            let doc = self.codec.empty(self.peer)?;
-            self.backend.commit_arrival(&changes)?;
-            let revision = row.revision;
-            inner.raise_epoch(epoch);
-            if let Some(live) = inner.surfaces.get_mut(id) {
-                live.row = row;
-                live.definition = None;
-                live.doc = doc;
-                live.deltas_held = 0;
             }
-            if was_live {
-                self.emit(&delete_batch(id, revision), true);
+            if definition.is_none() {
+                // Gone where it was written, and never here: nothing to do,
+                // however full the store is.
+                return Ok(Receipt::Applied);
             }
-            return Ok(Receipt::Applied);
+            if u64::try_from(inner.surfaces.len()).unwrap_or(u64::MAX) >= LIMITS.max_surfaces {
+                // An arrival evicts only an idle dismissed surface; else it
+                // waits for a free place.
+                evict = Self::evictable_for_arrival(&inner, now);
+                if evict.is_none() {
+                    return Ok(Receipt::Deferred);
+                }
+            }
+        }
+        let (Some(parsed), Some(text)) = (parsed, definition) else {
+            return self.arrive_tombstone(&mut inner, id, epoch, definition_rev, now);
         };
 
-        // Validated exactly as an upsert's definition and title.
-        batch_bytes(text.len())?;
-        let definition: Definition = serde_json::from_str(&text).map_err(|_| {
-            A2uiError::refuse(reason::DEFINITION, "a remote definition does not parse")
-        })?;
-        if definition.catalog_id != CATALOG_ID {
-            return Err(A2uiError::refuse(
-                reason::NOT_IN_CATALOG,
-                "a definition draws from keeper:a2ui/v1",
-            ));
-        }
-        for component in &definition.components {
-            validate::scan_map(component, true)?;
-        }
-        if let Some(title) = &title {
-            validate::scan(&Value::String(title.clone()), false)?;
-        }
-        validator()?.definition(&definition.catalog_id, &definition.components)?;
+        let local = inner.surfaces.get(id);
         let same_doc = local.is_some_and(|live| live.row.epoch == epoch);
         let doc = match local {
             Some(_) if same_doc => None,
@@ -1737,14 +1797,14 @@ impl Store {
             (None, Some(live)) => LoroCodec::state(&live.doc),
             _ => Map::new(),
         };
-        validate::post_state(&state, &definition.components)?;
+        validate::post_state(&state, &parsed.components)?;
 
         let row = SurfaceRow {
             surface_id: id.to_owned(),
             title,
             definition_rev,
             definition: Some(text),
-            revision: local.map_or(inner.revision_floor, |live| live.row.revision) + 1,
+            revision: local.map_or_else(|| inner.first_revision(id), |live| live.row.revision + 1),
             owner_token_sha256: local.and_then(|live| live.row.owner_token_sha256.clone()),
             last_active_ms: now,
             action_seq: local.map_or(0, |live| live.row.action_seq),
@@ -1752,7 +1812,13 @@ impl Store {
             wire_authored: local.is_some_and(|live| live.row.wire_authored),
         };
         let was_live = local.is_some_and(Live::is_live);
-        let mut changes = vec![Change::PutSurface(row.clone())];
+        let mut changes: Vec<Change> = evict
+            .iter()
+            .map(|victim| Change::EvictSurface {
+                surface_id: victim.clone(),
+            })
+            .collect();
+        changes.push(Change::PutSurface(row.clone()));
         if let (Some(live), Some(_)) = (local, &doc) {
             changes.push(Change::ReplaceState {
                 surface_id: id.to_owned(),
@@ -1762,11 +1828,13 @@ impl Store {
         }
         self.backend.commit_arrival(&changes)?;
 
-        inner.raise_epoch(epoch);
+        if let Some(victim) = evict {
+            self.evicted(&mut inner, &victim);
+        }
         let live = match inner.surfaces.remove(id) {
             Some(mut live) => {
                 live.row = row;
-                live.definition = Some(definition);
+                live.definition = Some(parsed);
                 if let Some(doc) = doc {
                     live.doc = doc;
                     live.deltas_held = 0;
@@ -1775,7 +1843,7 @@ impl Store {
             }
             None => Live {
                 row,
-                definition: Some(definition),
+                definition: Some(parsed),
                 doc: match doc {
                     Some(doc) => doc,
                     None => self.codec.empty(self.peer)?,
@@ -1802,8 +1870,76 @@ impl Store {
         Ok(Receipt::Applied)
     }
 
+    /// A tombstone ordered above the held row of `id`: the surface was
+    /// dismissed or deleted where it was written. A surface this device
+    /// holds a token of (it created it here, an agent here may still poll
+    /// its actions) is kept dismissed; one it only adopted is dropped, its
+    /// floor raised to the tombstone, so no dismissed copy fills the store
+    /// (Review 2 (Neon), finding 6).
+    fn arrive_tombstone(
+        &self,
+        inner: &mut Inner,
+        id: &str,
+        epoch: u64,
+        definition_rev: u64,
+        now: u64,
+    ) -> Result<Receipt, A2uiError> {
+        let Some(live) = inner.surfaces.get(id) else {
+            return Ok(Receipt::Applied);
+        };
+        let was_live = live.is_live();
+        let revision = live.row.revision + 1;
+        let row = SurfaceRow {
+            title: None,
+            definition: None,
+            definition_rev,
+            epoch,
+            revision,
+            last_active_ms: now,
+            ..live.row.clone()
+        };
+        if live.row.owner_token_sha256.is_none() {
+            let tombstone = SurfaceRow {
+                revision: live.row.revision,
+                ..row
+            };
+            self.backend.commit_arrival(&[
+                Change::PutSurface(tombstone.clone()),
+                Change::DeleteSurface {
+                    surface_id: id.to_owned(),
+                },
+            ])?;
+            inner.surfaces.remove(id);
+            inner.removed(&tombstone, true);
+            if was_live {
+                self.emit(&delete_batch(id, revision), true);
+            }
+            return Ok(Receipt::Applied);
+        }
+        let changes = [
+            Change::PutSurface(row.clone()),
+            Change::ReplaceState {
+                surface_id: id.to_owned(),
+                snapshot: None,
+                covered: live.deltas_held,
+            },
+        ];
+        let doc = self.codec.empty(self.peer)?;
+        self.backend.commit_arrival(&changes)?;
+        if let Some(live) = inner.surfaces.get_mut(id) {
+            live.row = row;
+            live.definition = None;
+            live.doc = doc;
+            live.deltas_held = 0;
+        }
+        if was_live {
+            self.emit(&delete_batch(id, revision), true);
+        }
+        Ok(Receipt::Applied)
+    }
+
     fn arrive_state(&self, id: &str, epoch: u64, bytes: &[u8]) -> Result<Receipt, A2uiError> {
-        safe_numbers(&[epoch])?;
+        remote_numbers(&[epoch])?;
         blob_bytes(bytes.len())?;
         let mut inner = self.write()?;
         let Some(live) = inner.surfaces.get(id) else {

@@ -9,11 +9,13 @@
 //!
 //! A surface an agent wrote (`wire_authored`) replicates only when the sync
 //! target is also on the wire's reach list; action rows only when the
-//! device's `a2ui.sync_actions` is on. Both are read again at every
-//! decision ([`PolicyFn`]): a surface that stops being replicable (an
-//! agent's write to a person's surface, or the target leaving the reach
-//! list) is withdrawn from the domain once, by a tombstone over its
-//! definition row and the deletion of this device's state and action rows.
+//! device's `a2ui.sync_actions` is on. Both are read again ([`PolicyFn`])
+//! before every pull and every write, never inside a store write (a
+//! commit's decisions take the last answer): a surface that stops being
+//! replicable (an agent's write to a person's surface, or the target
+//! leaving the reach list) is withdrawn from the domain once, by a
+//! tombstone over its definition row and the deletion of this device's
+//! state and action rows.
 //! A draft is never a row (INV-5): only definitions and state blobs travel.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -30,7 +32,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::Notify;
 
 use crate::clock::Clock;
-use crate::sqlite::LocalSqliteBackend;
+use crate::sqlite::{LocalSqliteBackend, Origins};
 use crate::store::{definition_key, definition_key_of, DefinitionKey};
 
 /// The scope variable of the four tables, valued by the owner's actor id.
@@ -85,32 +87,36 @@ fn replicable(row: &SurfaceRow, policy: SyncPolicy) -> bool {
     !row.wire_authored || policy.wire_reach
 }
 
+/// One row's last write, by table and id: `None` deletes it.
+type Rows = BTreeMap<(Table, String), Option<Map<String, Value>>>;
+
+/// A replica row as the backend settles it: its table, id and version.
+type RowKey = (Table, String, Option<i64>);
+
 /// One surface's rows waiting for its window: per row, the last write
 /// (`None` deletes it).
 #[derive(Debug, Default)]
 struct Pending {
     first_ms: u64,
-    rows: BTreeMap<(Table, String), Option<Map<String, Value>>>,
+    rows: Rows,
 }
 
-impl Pending {
-    fn ops(&self) -> Vec<RowOp> {
-        self.rows
-            .iter()
-            .map(|((table, id), values)| match values {
-                Some(values) => RowOp::Upsert {
-                    table: table.name().to_owned(),
-                    values: values.clone(),
-                    base_version: None,
-                },
-                None => RowOp::Delete {
-                    table: table.name().to_owned(),
-                    row_id: id.clone(),
-                    base_version: None,
-                },
-            })
-            .collect()
-    }
+/// The replica's operations for `rows`.
+fn ops(rows: &Rows) -> Vec<RowOp> {
+    rows.iter()
+        .map(|((table, id), values)| match values {
+            Some(values) => RowOp::Upsert {
+                table: table.name().to_owned(),
+                values: values.clone(),
+                base_version: None,
+            },
+            None => RowOp::Delete {
+                table: table.name().to_owned(),
+                row_id: id.clone(),
+                base_version: None,
+            },
+        })
+        .collect()
 }
 
 /// Where a commit came from.
@@ -125,11 +131,23 @@ enum Origin {
 /// One row a replica holds, as the backend reads it: its table, id and
 /// server version (what settles it), and what the store is handed.
 struct Held {
-    key: (Table, String, Option<i64>),
+    key: RowKey,
     surface_id: String,
     remote: Remote,
+    /// A definition row's [`DefinitionKey`], computed with no lock held.
+    order: Option<DefinitionKey>,
     /// This device wrote it.
     own: bool,
+}
+
+/// What a read of the replica found that the store has not settled: rows
+/// to deliver, rows refused by their shape (with the reason to log), and
+/// every row's key, settled or not.
+#[derive(Default)]
+struct Found {
+    held: Vec<Held>,
+    refused: Vec<(RowKey, String, &'static str)>,
+    seen: BTreeSet<RowKey>,
 }
 
 #[derive(Default)]
@@ -142,20 +160,33 @@ struct State {
     queue: BTreeMap<String, Pending>,
     /// Replica rows the store took or refused, at the version it saw:
     /// never delivered again until the row changes.
-    settled: BTreeSet<(Table, String, Option<i64>)>,
+    settled: BTreeSet<RowKey>,
     /// The live surfaces whose definition row this device put in the
     /// replica or adopted from it: the ones it withdraws once they stop
     /// being replicable.
     replicated: BTreeSet<String>,
+    /// The rows a flush is writing now, per surface, taken out of `queue`
+    /// while the replica takes them (the state lock is not held across a
+    /// write): a commit that deletes one of them queues its delete, and a
+    /// failed write gives back only the rows nothing newer replaced.
+    in_flight: BTreeMap<String, Rows>,
+    /// The surfaces deleted here, under their tombstone `(epoch,
+    /// definition_rev)`: a replica row ordered below it is answered with
+    /// the tombstone again (Review 2 (Neon), finding 9).
+    deleted: BTreeMap<String, (u64, u64)>,
 }
 
 struct Inner {
     local: LocalSqliteBackend,
     source: Source,
     policy: PolicyFn,
+    /// The policy's last answer: what a commit's decisions read, so no
+    /// store write reads the device's settings ([`SyncularBackend::refresh`]).
+    policy_now: Mutex<SyncPolicy>,
     clock: Arc<dyn Clock>,
-    /// Held for a whole [`SyncularBackend::flush`], so a commit's rows are
-    /// queued either before a write takes them or after it.
+    /// Held for a whole flush, so two flushes never write one surface's
+    /// rows at once; the state lock is not held across a write.
+    flush_lock: Mutex<()>,
     state: Mutex<State>,
     callback: Mutex<Option<RemoteCallback>>,
     /// Wakes [`SyncularBackend::run`] when a commit queued rows.
@@ -223,6 +254,11 @@ fn too_large(bytes: &[u8]) -> bool {
     u64::try_from(bytes.len()).unwrap_or(u64::MAX) > LIMITS.blob_max_bytes
 }
 
+/// Text longer than `max` bytes.
+fn too_long(text: &str, max: u64) -> bool {
+    u64::try_from(text.len()).unwrap_or(u64::MAX) > max
+}
+
 impl SyncularBackend {
     /// The backend over `local`, replicating into `source`'s domain:
     /// subscribes the owner's `a2ui_owner` unit, so the replica pulls the
@@ -240,12 +276,15 @@ impl SyncularBackend {
             .replica
             .subscribe(Unit::of(OWNER_SCOPE, &source.actor))
             .map_err(|e| replica_error(&e))?;
+        let policy_now = Mutex::new(policy());
         Ok(Self {
             inner: Arc::new(Inner {
                 local,
                 source,
                 policy,
+                policy_now,
                 clock,
+                flush_lock: Mutex::new(()),
                 state: Mutex::new(State::default()),
                 callback: Mutex::new(None),
                 wake: Notify::new(),
@@ -260,9 +299,25 @@ impl SyncularBackend {
             .map_err(|_| PortError::Storage("the a2ui sync state is poisoned".to_owned()))
     }
 
-    /// The policy as the device's settings stand now.
+    /// The policy as the device's settings stood at the last
+    /// [`Self::refresh`].
     fn policy(&self) -> SyncPolicy {
-        (self.inner.policy)()
+        self.inner
+            .policy_now
+            .lock()
+            .map_or_else(|poisoned| *poisoned.into_inner(), |policy| *policy)
+    }
+
+    /// Read the device's settings again: before a pull and a write, with
+    /// no lock of the store and not this backend's state lock held (Review
+    /// 2 (Neon), finding 10).
+    fn refresh(&self) -> SyncPolicy {
+        let now = (self.inner.policy)();
+        match self.inner.policy_now.lock() {
+            Ok(mut policy) => *policy = now,
+            Err(poisoned) => *poisoned.into_inner() = now,
+        }
+        now
     }
 
     fn owner(&self) -> &str {
@@ -298,6 +353,23 @@ impl SyncularBackend {
         values.insert("epoch".to_owned(), json!(epoch));
         values.insert("author_actor".to_owned(), json!(source.actor));
         values.insert("author_client".to_owned(), json!(source.client));
+        values
+    }
+
+    /// A tombstone's definition row: no definition, no title.
+    fn tombstone_values(
+        &self,
+        surface_id: &str,
+        epoch: u64,
+        rev: u64,
+        now: u64,
+    ) -> Map<String, Value> {
+        let mut values = self.base(surface_id, epoch);
+        values.insert("id".to_owned(), json!(self.surface_row_id(surface_id)));
+        values.insert("definition_rev".to_owned(), json!(rev));
+        values.insert("title".to_owned(), Value::Null);
+        values.insert("definition".to_owned(), Value::Null);
+        values.insert("updated_at_ms".to_owned(), json!(now));
         values
     }
 
@@ -410,8 +482,14 @@ impl SyncularBackend {
     }
 
     /// Delete a row: a queued write that never reached the replica is
-    /// forgotten; a row the replica holds is deleted.
+    /// forgotten; a row the replica holds, or a flush is writing now, is
+    /// deleted.
     fn remove(state: &mut State, now: u64, surface_id: &str, table: Table, id: String, held: bool) {
+        let held = held
+            || state
+                .in_flight
+                .get(surface_id)
+                .is_some_and(|rows| matches!(rows.get(&(table, id.clone())), Some(Some(_))));
         let pending = state.queue.entry(surface_id.to_owned()).or_default();
         if held {
             if pending.rows.is_empty() {
@@ -424,7 +502,8 @@ impl SyncularBackend {
     }
 
     /// Delete this client's rows of `table` for `surface_id` that `drop`
-    /// picks by epoch, and forget queued writes of that table it picks.
+    /// picks by epoch, the ones a flush is writing now included, and forget
+    /// queued writes of that table it picks.
     fn remove_own(
         &self,
         state: &mut State,
@@ -437,6 +516,23 @@ impl SyncularBackend {
             if drop(epoch) {
                 Self::remove(state, now, surface_id, table, id, true);
             }
+        }
+        let flying: Vec<String> = state
+            .in_flight
+            .get(surface_id)
+            .into_iter()
+            .flatten()
+            .filter(|((queued, _), values)| {
+                *queued == table
+                    && values
+                        .as_ref()
+                        .and_then(|values| number(values, "epoch"))
+                        .is_some_and(&drop)
+            })
+            .map(|((_, id), _)| id.clone())
+            .collect();
+        for id in flying {
+            Self::remove(state, now, surface_id, table, id, true);
         }
         if let Some(pending) = state.queue.get_mut(surface_id) {
             pending.rows.retain(|(queued, _), values| {
@@ -460,7 +556,8 @@ impl SyncularBackend {
         };
         for surface_id in revive {
             if let Some(stored) = self.inner.local.surface(&surface_id)? {
-                self.catch_up(std::slice::from_ref(&stored), Some(&surface_id))?;
+                let origins = self.inner.local.origins(&surface_id)?;
+                self.catch_up(&[(stored, origins)], Some(&surface_id))?;
             }
         }
         Ok(())
@@ -481,6 +578,7 @@ impl SyncularBackend {
             match change {
                 Change::PutSurface(row) => {
                     let id = row.surface_id.as_str();
+                    state.deleted.remove(id);
                     let before = state.known.insert(id.to_owned(), row.clone());
                     let moved = before.as_ref().is_some_and(|b| b.epoch < row.epoch);
                     match origin {
@@ -491,6 +589,19 @@ impl SyncularBackend {
                                 state.replicated.insert(id.to_owned());
                             } else {
                                 state.replicated.remove(id);
+                            }
+                            let key_moved = before
+                                .as_ref()
+                                .is_none_or(|b| definition_key(b) != definition_key(row));
+                            if key_moved {
+                                // A replica's greater definition replaced
+                                // ours: our own still waiting is older and
+                                // must not be written over it (Review 2
+                                // (Neon), finding 7).
+                                let row_id = self.surface_row_id(id);
+                                if let Some(pending) = state.queue.get_mut(id) {
+                                    pending.rows.remove(&(Table::Surfaces, row_id));
+                                }
                             }
                             if moved {
                                 // A replica's newer document replaced ours:
@@ -646,28 +757,47 @@ impl SyncularBackend {
                     let row = state.known.remove(surface_id);
                     state.actions.remove(surface_id);
                     let replicated = state.replicated.remove(surface_id);
+                    if let Some(row) = row.as_ref().filter(|row| row.definition.is_none()) {
+                        // Its last row is a tombstone: one ordered below it
+                        // is answered with it again.
+                        state
+                            .deleted
+                            .insert(surface_id.clone(), (row.epoch, row.definition_rev));
+                    }
                     if origin == Origin::Arrival {
+                        // Dropped under a replica's tombstone (of its
+                        // document or, a withdrawal's, of the same one):
+                        // nothing of ours stays with it.
+                        for table in [Table::Snapshots, Table::Deltas, Table::Actions] {
+                            self.remove_own(state, now, surface_id, table, |_| true)?;
+                        }
                         continue;
                     }
                     match row {
                         Some(row) if replicated || replicable(&row, policy) => {
-                            // A tombstone over the same document: every
-                            // device takes it as greater than the definition.
+                            // A tombstone (the store wrote it over a new
+                            // document): every device takes it as greater
+                            // than any definition of the old one.
                             self.tombstone(state, now, &row);
                             for table in [Table::Snapshots, Table::Deltas, Table::Actions] {
                                 self.remove_own(state, now, surface_id, table, |_| true)?;
                             }
                         }
                         _ => {
+                            // It never left this device.
                             state.queue.remove(surface_id);
+                            state.in_flight.remove(surface_id);
+                            state.deleted.remove(surface_id);
                         }
                     }
                 }
                 Change::EvictSurface { surface_id } => {
-                    // From this device only: the replica keeps it.
+                    // From this device only: the replica keeps it, and a
+                    // write of it that fails is not given back.
                     state.known.remove(surface_id);
                     state.actions.remove(surface_id);
                     state.queue.remove(surface_id);
+                    state.in_flight.remove(surface_id);
                     state.replicated.remove(surface_id);
                 }
             }
@@ -677,11 +807,16 @@ impl SyncularBackend {
         Ok(revive)
     }
 
-    /// Queue a tombstone over `row`'s definition row: the same document,
-    /// `definition_rev + 1`, no definition and no title.
+    /// Queue a tombstone over `row`'s definition row: `row` itself when it
+    /// is one (a deletion's), else the same document at `definition_rev +
+    /// 1`, no definition and no title (a withdrawal's).
     fn tombstone(&self, state: &mut State, now: u64, row: &SurfaceRow) {
         let tombstone = SurfaceRow {
-            definition_rev: row.definition_rev + 1,
+            definition_rev: if row.definition.is_none() {
+                row.definition_rev
+            } else {
+                row.definition_rev.saturating_add(1)
+            },
             definition: None,
             title: None,
             ..row.clone()
@@ -712,9 +847,15 @@ impl SyncularBackend {
             let id = row.surface_id.as_str();
             state.replicated.remove(id);
             state.queue.remove(id);
-            let held = !self
-                .rows(Table::Surfaces, "id, owner_actor, surface_id", Some(id))?
-                .is_empty();
+            let row_id = self.surface_row_id(id);
+            let flying = state
+                .in_flight
+                .get(id)
+                .is_some_and(|rows| matches!(rows.get(&(Table::Surfaces, row_id)), Some(Some(_))));
+            let held = flying
+                || !self
+                    .rows(Table::Surfaces, "id, owner_actor, surface_id", Some(id))?
+                    .is_empty();
             if held {
                 self.tombstone(state, now, &row);
             }
@@ -729,11 +870,19 @@ impl SyncularBackend {
     /// Queue what the replica lacks of what `stored` holds, as a restart
     /// finds it (rows queued before it were not kept), or as a surface that
     /// just became replicable finds it (`surface` names it): a definition
-    /// it holds a lower key of or none, this device's snapshot when it holds
-    /// another or none, the deltas it does not hold, and the deletion of
-    /// this device's rows of an older document. A surface that is not
-    /// replicable but whose live document the replica holds is withdrawn.
-    fn catch_up(&self, stored: &[StoredSurface], surface: Option<&str>) -> Result<(), PortError> {
+    /// it holds a lower key of or none; then, unless it holds a greater one
+    /// (the next pull takes that, and this document goes), this device's
+    /// own snapshot when it holds another or none, this device's own deltas
+    /// it does not hold, and the deletion of this device's rows of an older
+    /// document and of its deltas the own snapshot covers. Nothing that
+    /// arrived from a replica is ever written as this device's (Review 2
+    /// (Neon), findings 3 and 12). A surface that is not replicable but
+    /// whose live document the replica holds is withdrawn.
+    fn catch_up(
+        &self,
+        stored: &[(StoredSurface, Origins)],
+        surface: Option<&str>,
+    ) -> Result<(), PortError> {
         let policy = self.policy();
         let surfaces = self.rows(
             Table::Surfaces,
@@ -793,7 +942,7 @@ impl SyncularBackend {
         let now = self.inner.clock.now_ms();
         let mut state = self.state()?;
         let state = &mut *state;
-        for surface in stored {
+        for (surface, origins) in stored {
             let row = &surface.row;
             let id = row.surface_id.as_str();
             state.known.insert(id.to_owned(), row.clone());
@@ -815,10 +964,9 @@ impl SyncularBackend {
             if !replicable(row, policy) {
                 continue;
             }
-            if replica_keys
-                .get(id)
-                .is_none_or(|replica| *replica < definition_key(row))
-            {
+            let local_key = definition_key(row);
+            let replica_key = replica_keys.get(id);
+            if replica_key.is_none_or(|replica| *replica < local_key) {
                 let values = self.surface_values(row, now);
                 Self::put(
                     state,
@@ -829,30 +977,53 @@ impl SyncularBackend {
                     values,
                 );
             }
+            if replica_key.is_some_and(|replica| *replica > local_key) {
+                // A greater definition (or a tombstone) waits in the
+                // replica: the next pull takes it, and this document goes.
+                continue;
+            }
+            // Only this device's own snapshot and deltas are its to write.
+            let own_snapshot = surface
+                .snapshot
+                .as_ref()
+                .filter(|snapshot| !origins.snapshot_arrived && !too_large(&snapshot.bytes));
             let snapshot_id = self.snapshot_row_id(id);
-            match (&surface.snapshot, snapshots.get(&snapshot_id)) {
+            match (own_snapshot, snapshots.get(&snapshot_id)) {
                 (Some(snapshot), held) if held != Some(&Some(snapshot.bytes.clone())) => {
-                    if !too_large(&snapshot.bytes) {
-                        let values = self.snapshot_values(id, row.epoch, &snapshot.bytes, now);
-                        Self::put(state, now, id, Table::Snapshots, snapshot_id, values);
-                    }
+                    let values = self.snapshot_values(id, row.epoch, &snapshot.bytes, now);
+                    Self::put(state, now, id, Table::Snapshots, snapshot_id, values);
                 }
-                (None, Some(_)) => {
-                    Self::remove(state, now, id, Table::Snapshots, snapshot_id, true)
+                (None, Some(_)) if surface.snapshot.is_none() => {
+                    Self::remove(state, now, id, Table::Snapshots, snapshot_id, true);
                 }
                 _ => {}
             }
+            let local_deltas: BTreeSet<String> = surface
+                .deltas
+                .iter()
+                .map(|delta| self.delta_row_id(id, row.epoch, delta))
+                .collect();
             for held in &delta_rows {
-                if own(held)
-                    && held.get("surface_id").and_then(Value::as_str) == Some(id)
-                    && number(held, "epoch").unwrap_or(0) < row.epoch
-                {
-                    if let Some(row_id) = text(held, "id") {
-                        Self::remove(state, now, id, Table::Deltas, row_id, true);
-                    }
+                if !own(held) || held.get("surface_id").and_then(Value::as_str) != Some(id) {
+                    continue;
+                }
+                let Some(row_id) = text(held, "id") else {
+                    continue;
+                };
+                let epoch = number(held, "epoch").unwrap_or(0);
+                // An older document's, or one the own snapshot covers (a
+                // compaction whose deletes were lost).
+                let covered =
+                    own_snapshot.is_some() && epoch == row.epoch && !local_deltas.contains(&row_id);
+                if epoch < row.epoch || covered {
+                    Self::remove(state, now, id, Table::Deltas, row_id, true);
                 }
             }
-            for delta in &surface.deltas {
+            for (i, delta) in surface.deltas.iter().enumerate() {
+                // An unknown origin is taken as a replica's: never written.
+                if origins.deltas_arrived.get(i).copied().unwrap_or(true) {
+                    continue;
+                }
                 let row_id = self.delta_row_id(id, row.epoch, delta);
                 if !deltas.contains(&row_id) && !too_large(delta) {
                     let values = self.delta_values(id, row.epoch, delta, now);
@@ -880,13 +1051,15 @@ impl SyncularBackend {
     /// Write every surface whose window closed by `now_ms` into the replica,
     /// one `Replica::mutate` per surface, then ask for a round. A failed
     /// write keeps its rows for the next window. Answers the writes made.
-    /// The state lock is held throughout, so no commit's rows are queued
-    /// while a write has taken that surface's.
+    /// The state lock is not held while the replica takes a write (a real
+    /// replica's owner thread may be in a sync round): a commit meanwhile
+    /// queues its rows and sees the ones being written ([`State::in_flight`]).
     ///
     /// # Errors
     /// [`PortError::Storage`]: a write failed (the others were made).
     pub fn flush(&self, now_ms: u64) -> Result<usize, PortError> {
         self.flush_where(now_ms, false)
+            .map_err(|error| replica_error(&error))
     }
 
     /// Write every surface's waiting rows now, whatever its window: what
@@ -898,43 +1071,77 @@ impl SyncularBackend {
     /// [`PortError::Storage`]: a write failed (the others were made).
     pub fn flush_all(&self) -> Result<usize, PortError> {
         self.flush_where(self.inner.clock.now_ms(), true)
+            .map_err(|error| replica_error(&error))
     }
 
-    fn flush_where(&self, now_ms: u64, all: bool) -> Result<usize, PortError> {
-        let mut written = 0;
-        let mut failed = None;
-        {
-            let mut state = self.state()?;
-            let due: Vec<String> = state
+    /// [`Self::flush`]; a failure answers the replica's (last) error.
+    fn flush_where(&self, now_ms: u64, all: bool) -> Result<usize, ReplicaError> {
+        let storage = |error: PortError| ReplicaError::Client(error.to_string());
+        let _flushing =
+            self.inner.flush_lock.lock().map_err(|_| {
+                storage(PortError::Storage("the a2ui flush lock is poisoned".into()))
+            })?;
+        let policy = self.refresh();
+        let due: Vec<(String, Vec<RowOp>)> = {
+            let mut state = self.state().map_err(storage)?;
+            let state = &mut *state;
+            // What the settings no longer let travel goes before anything
+            // of it is written.
+            self.sweep(state, now_ms, policy).map_err(storage)?;
+            state.queue.retain(|_, pending| !pending.rows.is_empty());
+            let ids: Vec<String> = state
                 .queue
                 .iter()
                 .filter(|(_, pending)| {
-                    !pending.rows.is_empty()
-                        && (all
-                            || now_ms.saturating_sub(pending.first_ms) >= LIMITS.coalesce_window_ms)
+                    all || now_ms.saturating_sub(pending.first_ms) >= LIMITS.coalesce_window_ms
                 })
                 .map(|(id, _)| id.clone())
                 .collect();
-            for surface_id in due {
-                let Some(pending) = state.queue.remove(&surface_id) else {
-                    continue;
-                };
-                match self.inner.source.replica.mutate(pending.ops()) {
-                    Ok(_) => written += 1,
-                    Err(error) => {
-                        tracing::warn!(surface = %surface_id, %error, "a2ui: rows wait for the next window");
-                        failed = Some(replica_error(&error));
-                        // Nothing was queued meanwhile: the lock is held.
-                        state.queue.insert(
-                            surface_id,
-                            Pending {
-                                first_ms: now_ms,
-                                rows: pending.rows,
-                            },
-                        );
-                    }
+            let mut due = Vec::new();
+            for id in ids {
+                if let Some(pending) = state.queue.remove(&id) {
+                    due.push((id.clone(), ops(&pending.rows)));
+                    state.in_flight.insert(id, pending.rows);
                 }
             }
+            due
+        };
+
+        let mut written = 0;
+        let mut outcomes = Vec::with_capacity(due.len());
+        for (surface_id, ops) in due {
+            let outcome = self.inner.source.replica.mutate(ops);
+            if outcome.is_ok() {
+                written += 1;
+            }
+            outcomes.push((surface_id, outcome));
+        }
+
+        let mut failed = None;
+        {
+            let mut state = self.state().map_err(storage)?;
+            for (surface_id, outcome) in outcomes {
+                // Gone when the surface was evicted or never left this
+                // device meanwhile: nothing to give back.
+                let flown = state.in_flight.remove(&surface_id);
+                let Err(error) = outcome else {
+                    continue;
+                };
+                tracing::warn!(surface = %surface_id, %error, "a2ui: rows wait for the next window");
+                failed = Some(error);
+                let Some(flown) = flown else {
+                    continue;
+                };
+                let pending = state.queue.entry(surface_id).or_default();
+                if pending.rows.is_empty() {
+                    pending.first_ms = now_ms;
+                }
+                for (key, values) in flown {
+                    // A newer write (or delete) of the row stands.
+                    pending.rows.entry(key).or_insert(values);
+                }
+            }
+            state.queue.retain(|_, pending| !pending.rows.is_empty());
         }
         if written > 0 {
             self.inner.source.replica.sync_now();
@@ -946,57 +1153,87 @@ impl SyncularBackend {
     }
 
     /// Every row other than this device's state rows the replica holds and
-    /// the store has not settled; `seen` gains every such row's key,
-    /// settled or not.
-    fn held(
-        &self,
-        state: &mut State,
-        seen: &mut BTreeSet<(Table, String, Option<i64>)>,
-    ) -> Result<Vec<Held>, PortError> {
+    /// `settled` does not name, read with no lock held: a row whose shape
+    /// is not the owner's (a definition row whose id is not its surface's,
+    /// any row another actor wrote, a tombstone that keeps a title, a
+    /// definition past `a2uiBatchMaxBytes` or a title past
+    /// `a2uiStringMaxBytes`, a blob whose hex alone passes
+    /// `a2uiBlobMaxBytes`) is refused before anything of it is parsed,
+    /// hashed or decoded (Review 2 (Neon), findings 4 and 8).
+    fn found(&self, settled: &BTreeSet<RowKey>) -> Result<Found, PortError> {
+        let owner = self.owner();
         let client = self.inner.source.client.as_str();
         let version = |row: &Map<String, Value>| row.get("sync_version").and_then(Value::as_i64);
-        let mut held = Vec::new();
+        let by_owner = |row: &Map<String, Value>| {
+            row.get("author_actor").and_then(Value::as_str) == Some(owner)
+        };
+        let mut found = Found::default();
         for row in self.rows(
             Table::Surfaces,
-            "id, owner_actor, surface_id, epoch, definition_rev, title, definition, author_client",
+            "id, owner_actor, surface_id, epoch, definition_rev, title, definition, \
+             author_actor, author_client",
             None,
         )? {
             let (Some(id), Some(surface_id)) = (text(&row, "id"), text(&row, "surface_id")) else {
                 continue;
             };
             let key = (Table::Surfaces, id, version(&row));
-            seen.insert(key.clone());
-            if state.settled.contains(&key) {
+            found.seen.insert(key.clone());
+            if settled.contains(&key) {
                 continue;
             }
-            let (Some(epoch), Some(definition_rev)) =
-                (number(&row, "epoch"), number(&row, "definition_rev"))
-            else {
-                tracing::warn!(
-                    surface = %surface_id,
-                    reason = reason::DEFINITION,
-                    "a2ui: a remote row was refused"
-                );
-                state.settled.insert(key);
-                continue;
+            let title = text(&row, "title");
+            let definition = json_text(&row, "definition");
+            let shape = if key.1 != self.surface_row_id(&surface_id) || !by_owner(&row) {
+                Err(reason::DEFINITION)
+            } else if definition
+                .as_ref()
+                .is_some_and(|text| too_long(text, LIMITS.batch_max_bytes))
+            {
+                Err(reason::BATCH_BYTES)
+            } else if title
+                .as_ref()
+                .is_some_and(|text| too_long(text, LIMITS.string_max_bytes))
+            {
+                Err(reason::STRING_LENGTH)
+            } else if definition.is_none() && title.is_some() {
+                Err(reason::DEFINITION)
+            } else {
+                match (number(&row, "epoch"), number(&row, "definition_rev")) {
+                    (Some(epoch), Some(definition_rev)) => Ok((epoch, definition_rev)),
+                    _ => Err(reason::DEFINITION),
+                }
             };
-            let remote = Remote::Surface {
+            let (epoch, definition_rev) = match shape {
+                Ok(numbers) => numbers,
+                Err(why) => {
+                    found.refused.push((key, surface_id, why));
+                    continue;
+                }
+            };
+            let order = definition_key_of(
                 epoch,
                 definition_rev,
-                title: text(&row, "title"),
-                definition: json_text(&row, "definition"),
-            };
-            held.push(Held {
+                definition.as_deref(),
+                title.as_deref(),
+            );
+            found.held.push(Held {
                 key,
                 surface_id,
-                remote,
+                remote: Remote::Surface {
+                    epoch,
+                    definition_rev,
+                    title,
+                    definition,
+                },
+                order: Some(order),
                 own: row.get("author_client").and_then(Value::as_str) == Some(client),
             });
         }
         for table in [Table::Snapshots, Table::Deltas] {
             for row in self.rows(
                 table,
-                "id, owner_actor, surface_id, epoch, bytes, author_client",
+                "id, owner_actor, surface_id, epoch, bytes, author_actor, author_client",
                 None,
             )? {
                 if row.get("author_client").and_then(Value::as_str) == Some(client) {
@@ -1007,49 +1244,46 @@ impl SyncularBackend {
                     continue;
                 };
                 let key = (table, id, version(&row));
-                seen.insert(key.clone());
-                if state.settled.contains(&key) {
+                found.seen.insert(key.clone());
+                if settled.contains(&key) {
+                    continue;
+                }
+                if !by_owner(&row) {
+                    found.refused.push((key, surface_id, reason::DEFINITION));
                     continue;
                 }
                 if hex_of(&row).is_some_and(hex_too_large) {
                     // Refused undecoded: its hex alone passes the bound.
-                    tracing::warn!(
-                        surface = %surface_id,
-                        reason = reason::BLOB_BYTES,
-                        "a2ui: a remote row was refused"
-                    );
-                    state.settled.insert(key);
+                    found.refused.push((key, surface_id, reason::BLOB_BYTES));
                     continue;
                 }
                 let (Some(epoch), Some(bytes)) = (number(&row, "epoch"), bytes_of(&row)) else {
-                    tracing::warn!(
-                        surface = %surface_id,
-                        reason = reason::CODEC,
-                        "a2ui: a remote row was refused"
-                    );
-                    state.settled.insert(key);
+                    found.refused.push((key, surface_id, reason::CODEC));
                     continue;
                 };
-                held.push(Held {
+                found.held.push(Held {
                     key,
                     surface_id,
                     remote: Remote::State { epoch, bytes },
+                    order: None,
                     own: false,
                 });
             }
         }
-        Ok(held)
+        Ok(found)
     }
 
     /// Hand the store what the replica holds that it has not taken:
     /// definitions greater than this device's first, then other devices'
     /// snapshots and deltas, the ones that wait for a dependency again for
     /// as long as a pass takes one. A definition the replica holds lower
-    /// than this device's replicable one is written again; one this device
-    /// wrote is never taken back over a surface it holds (its own
+    /// than this device's replicable one is written again, as is the
+    /// tombstone of a surface deleted here over a lower one; one this
+    /// device wrote is never taken back over a surface it holds (its own
     /// tombstone of a withdrawn surface above all). A surface that stopped
-    /// being replicable is withdrawn first. The callback runs with no lock
-    /// of this backend held.
+    /// being replicable is withdrawn first. The device's settings are read
+    /// first; the replica is read and its rows checked with no lock held,
+    /// and the callback runs with no lock of this backend held.
     ///
     /// # Errors
     /// [`PortError::Storage`]: the replica could not be read.
@@ -1065,56 +1299,82 @@ impl SyncularBackend {
         let Some(callback) = callback else {
             return Ok(());
         };
+        let policy = self.refresh();
+        let settled = self.state()?.settled.clone();
+        let found = self.found(&settled)?;
         let now = self.inner.clock.now_ms();
-        let policy = self.policy();
         let (surfaces, mut states) = {
             let mut state = self.state()?;
             let state = &mut *state;
             self.sweep(state, now, policy)?;
+            for (key, surface_id, why) in found.refused {
+                if state.settled.insert(key) {
+                    tracing::warn!(
+                        surface = %surface_id,
+                        reason = why,
+                        "a2ui: a remote row was refused"
+                    );
+                }
+            }
             let mut surfaces = Vec::new();
             let mut states = Vec::new();
-            let mut seen = BTreeSet::new();
-            for held in self.held(state, &mut seen)? {
-                match &held.remote {
-                    Remote::Surface {
-                        epoch,
-                        definition_rev,
-                        title,
-                        definition,
-                    } => {
-                        let remote = definition_key_of(
-                            *epoch,
-                            *definition_rev,
-                            definition.as_deref(),
-                            title.as_deref(),
-                        );
-                        match state.known.get(&held.surface_id).cloned() {
-                            Some(local) if remote <= definition_key(&local) => {
-                                if remote < definition_key(&local) && replicable(&local, policy) {
-                                    let values = self.surface_values(&local, now);
-                                    let row_id = self.surface_row_id(&local.surface_id);
-                                    Self::put(
-                                        state,
-                                        now,
-                                        &local.surface_id,
-                                        Table::Surfaces,
-                                        row_id,
-                                        values,
-                                    );
-                                }
-                                state.settled.insert(held.key);
-                            }
-                            Some(_) if held.own => {
-                                state.settled.insert(held.key);
-                            }
-                            _ => surfaces.push(held),
+            for held in found.held {
+                if state.settled.contains(&held.key) {
+                    continue;
+                }
+                let Some(remote) = held.order else {
+                    states.push(held);
+                    continue;
+                };
+                let deleted = state
+                    .deleted
+                    .get(&held.surface_id)
+                    .map(|&(epoch, rev)| (epoch, rev, definition_key_of(epoch, rev, None, None)));
+                match state.known.get(&held.surface_id).cloned() {
+                    Some(local) if remote <= definition_key(&local) => {
+                        if remote < definition_key(&local) && replicable(&local, policy) {
+                            let values = self.surface_values(&local, now);
+                            let row_id = self.surface_row_id(&local.surface_id);
+                            Self::put(
+                                state,
+                                now,
+                                &local.surface_id,
+                                Table::Surfaces,
+                                row_id,
+                                values,
+                            );
                         }
+                        state.settled.insert(held.key);
                     }
-                    Remote::State { .. } => states.push(held),
+                    Some(_) if held.own => {
+                        state.settled.insert(held.key);
+                    }
+                    None if deleted.is_some_and(|(_, _, tombstone)| remote <= tombstone) => {
+                        if let Some((epoch, rev, tombstone)) = deleted {
+                            if remote < tombstone {
+                                // Deleted here: the domain takes the
+                                // tombstone again over what was written of
+                                // the old document.
+                                let values =
+                                    self.tombstone_values(&held.surface_id, epoch, rev, now);
+                                let row_id = self.surface_row_id(&held.surface_id);
+                                Self::put(
+                                    state,
+                                    now,
+                                    &held.surface_id,
+                                    Table::Surfaces,
+                                    row_id,
+                                    values,
+                                );
+                            }
+                        }
+                        state.settled.insert(held.key);
+                    }
+                    _ => surfaces.push(held),
                 }
             }
             // Settled rows the replica no longer holds at that version.
-            state.settled.retain(|key| seen.contains(key));
+            state.settled.retain(|key| found.seen.contains(key));
             (surfaces, states)
         };
 
@@ -1160,13 +1420,20 @@ impl SyncularBackend {
     /// and, as it ends, every row still waiting
     /// ([`SyncularBackend::flush_all`]). The composition root spawns it; at
     /// shutdown it calls `flush_all` before it closes the replica (a closed
-    /// replica may take no more writes), then lets this end.
+    /// replica takes no more writes: what it refuses waits for the next
+    /// start's catch-up), then lets this end.
     pub async fn run(self) {
         self.follow().await;
         let flushed = self.clone();
         let ended = tokio::task::spawn_blocking(move || {
-            if let Err(error) = flushed.flush_all() {
-                tracing::warn!(%error, "a2ui: rows were not written as the sync ended");
+            match flushed.flush_where(flushed.inner.clock.now_ms(), true) {
+                Ok(_) => {}
+                Err(ReplicaError::Closed) => {
+                    tracing::info!("a2ui: the replica closed first; rows wait for the next start");
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "a2ui: rows were not written as the sync ended");
+                }
             }
         })
         .await;
@@ -1176,9 +1443,16 @@ impl SyncularBackend {
     }
 
     /// [`SyncularBackend::run`]'s loop, until the replica's stream ends or
-    /// the replica says it is closed.
+    /// the replica says it is closed, whether it closed before the loop
+    /// began to follow it or after (Review 2 (Neon), finding 5).
     async fn follow(&self) {
         let mut moves = self.inner.source.replica.watch();
+        let closed = |moves: &mut tokio::sync::watch::Receiver<keeper_ports::ReplicaState>| {
+            moves.borrow_and_update().link == LinkState::Closed
+        };
+        if closed(&mut moves) {
+            return;
+        }
         let pulled = self.clone();
         if tokio::task::spawn_blocking(move || pulled.pull_logged())
             .await
@@ -1187,6 +1461,9 @@ impl SyncularBackend {
             return;
         }
         loop {
+            if closed(&mut moves) {
+                break;
+            }
             let wait = self
                 .next_flush_ms()
                 .map(|at| Duration::from_millis(at.saturating_sub(self.inner.clock.now_ms())));
@@ -1239,10 +1516,29 @@ impl StateBackend for SyncularBackend {
     }
 
     /// Every surface `a2ui.db` holds; what the replica lacks of them is
-    /// queued.
+    /// queued, and the tombstones of the surfaces deleted here are known
+    /// again.
     fn load(&self) -> Result<Vec<StoredSurface>, PortError> {
         let stored = self.inner.local.load()?;
-        self.catch_up(&stored, None)?;
+        let with_origins = stored
+            .iter()
+            .map(|surface| {
+                self.inner
+                    .local
+                    .origins(&surface.row.surface_id)
+                    .map(|origins| (surface.clone(), origins))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        {
+            let held: BTreeSet<&str> = stored.iter().map(|s| s.row.surface_id.as_str()).collect();
+            let mut state = self.state()?;
+            for (id, floor) in self.inner.local.floors()? {
+                if let Some(rev) = floor.tombstone_rev.filter(|_| !held.contains(id.as_str())) {
+                    state.deleted.insert(id, (floor.epoch, rev));
+                }
+            }
+        }
+        self.catch_up(&with_origins, None)?;
         self.inner.wake.notify_one();
         Ok(stored)
     }
@@ -1262,10 +1558,10 @@ impl StateBackend for SyncularBackend {
         Ok(())
     }
 
-    /// `a2ui.db` first; only deletions of this device's rows of an older
-    /// document are queued.
+    /// `a2ui.db` first, its blobs marked as a replica's; only deletions of
+    /// this device's rows of an older document are queued.
     fn commit_arrival(&self, changes: &[Change]) -> Result<(), PortError> {
-        self.inner.local.commit(changes)?;
+        self.inner.local.commit_arrival(changes)?;
         self.queue_logged(changes, Origin::Arrival);
         Ok(())
     }

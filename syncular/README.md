@@ -2307,8 +2307,9 @@ decodes their state; a server checks them without decoding it.
 land before the definition they belong to):
 
 - `a2ui_surfaces`: `id` (`<owner_actor>:<surface_id>`), `owner_actor`, `surface_id`, `epoch`,
-  `definition_rev`, `title`, `definition` (JSON `{"catalog_id", "components"}`; null, with
-  `title`, once the surface was dismissed or deleted), `updated_at_ms`, authorship.
+  `definition_rev`, `title`, `definition` (JSON `{"catalog_id", "components"}`; null once the
+  surface was dismissed or deleted, and then `title` is null too: a tombstone), `updated_at_ms`,
+  authorship.
 - `a2ui_snapshots`: `id` (`<owner_actor>:<surface_id>:<client>`, one per writing device),
   `owner_actor`, `surface_id`, `epoch`, `bytes`, `updated_at_ms`, authorship.
 - `a2ui_deltas`: `id` (`<owner_actor>:<surface_id>:<epoch>:<sha256 hex of bytes>`), `owner_actor`,
@@ -2334,11 +2335,43 @@ re-create starts a new document at a higher `epoch`, so rows of a lower `epoch` 
 own are ignored and two documents are never merged. A new `epoch` is a counter in the high bits
 with 20 random low bits, so two devices that start a document of one surface from the same epoch
 (both offline) still write two different epochs, and the higher one wins whole; an `epoch` or a
-`definition_rev` past 2^53 - 1 is refused. No draft (`/draft`) is ever a column, a key or
-a value of these tables (A2UI/AD-5).
+`definition_rev` past 2^52 - 1 is refused (so a surface keeps 2^32 documents of its own above any
+it took); each surface counts its own epochs, so no row of one surface moves another's. No draft
+(`/draft`) is ever a column, a key or a value of these tables (A2UI/AD-5).
 
 **Definitions.** A definition draws only from `a2ui-catalog-v1.json` within `limits.json`'s
 `a2ui*` bounds, and a receiving device validates it as its own store validates an upsert. Devices
 order a surface's definitions by `(epoch, definition_rev, sha256(definition ‖ 0x00 ‖ title))`,
 compared in that order, with the definition's canonical JSON (keys sorted) and an absent
-definition or title read as empty: the greater wins on every device.
+definition or title read as empty: the greater wins on every device. A deletion (an agent's, or a
+person's dismissal) writes a tombstone over a new `epoch`, so it outlives anything any device wrote
+of the old document offline; a device that deleted a surface keeps its tombstone's key, takes no
+definition ordered at or below it, and writes the tombstone again over one the domain holds lower.
+A device that only adopted a surface drops it under a tombstone; the device that created it keeps it
+dismissed (its owner token and action log) until it is evicted.
+
+**What a writer guarantees.** keeper refuses, and never takes again until the row changes, a row
+another actor wrote, an `a2ui_surfaces` row that breaks its id, tombstone or size rule, and a blob
+whose hex passes `a2uiBlobMaxBytes`; E04 story 2's server may refuse any row that breaks one:
+
+- Ids: `a2ui_surfaces.id` is exactly `<owner_actor>:<surface_id>`, `a2ui_snapshots.id`
+  `<owner_actor>:<surface_id>:<author_client>`, `a2ui_deltas.id`
+  `<owner_actor>:<surface_id>:<epoch>:<lowercase sha256 hex of bytes>`, `a2ui_actions.id`
+  `<owner_actor>:<surface_id>:<action_id>`; `surface_id` matches `^[a-z][a-z0-9_]{2,55}$`.
+- Authorship: `author_actor` = `owner_actor` = the writing identity's actor (a person writes only
+  their own surfaces), and `author_client` = the writing device's client id.
+- A tombstone has `definition` and `title` both null; a `definition` is at most
+  `a2uiBatchMaxBytes` and a `title` at most `a2uiStringMaxBytes` bytes, checked before either is
+  parsed; `epoch` and `definition_rev` are integers within 2^53-1, and a device takes none past
+  2^52-1.
+
+**Commits.** A device writes each surface's rows of one coalescing window
+(`a2uiCoalesceWindowMs`) as one commit: its `a2ui_surfaces` row (when it changed) with the
+snapshots, deltas and actions written with it. A server that refuses the surfaces row refuses that
+whole commit, so it
+refuses one only for a rule above (or the catalog's, the scope's, the header's or a size bound).
+Ordering is the devices' (the key above): a device may write a surfaces row whose key is lower
+than the one the server holds (it was offline), and the next pull settles it, so the server need
+not, and should not, refuse a row for its key. If it does, it compares `(epoch, definition_rev)`
+only, never the hash, and knows that the commit's state rows belong to that same older document,
+which every device ignores once the greater one arrives.
