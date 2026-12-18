@@ -1,0 +1,34 @@
+-- Reads over a person's own A2UI rows (`a2ui_owner:<actor_id>`, A2UI/AD-14; the README's
+-- *A2UI*): the surfaces' definitions, and one surface's snapshots, deltas and actions. The
+-- `bytes` are codec blobs a reader hands to keeper-a2ui undecoded; an action row is untrusted
+-- data, never a decision.
+sync query a2uiSurfaces(ownerActor: string) {
+  select id, owner_actor, surface_id, epoch, definition_rev, title, definition, updated_at_ms, author_actor, author_client
+  from a2ui_surfaces
+  where a2ui_surfaces.owner_actor = :ownerActor
+  order by id;
+}
+
+sync query a2uiSnapshots(ownerActor: string, surfaceId: string) {
+  select id, owner_actor, surface_id, epoch, bytes, updated_at_ms, author_actor, author_client
+  from a2ui_snapshots
+  where a2ui_snapshots.owner_actor = :ownerActor
+    and a2ui_snapshots.surface_id = :surfaceId
+  order by id;
+}
+
+sync query a2uiDeltas(ownerActor: string, surfaceId: string) {
+  select id, owner_actor, surface_id, epoch, bytes, created_at_ms, author_actor, author_client
+  from a2ui_deltas
+  where a2ui_deltas.owner_actor = :ownerActor
+    and a2ui_deltas.surface_id = :surfaceId
+  order by id;
+}
+
+sync query a2uiActions(ownerActor: string, surfaceId: string) {
+  select id, owner_actor, surface_id, epoch, action_id, source_component_id, event, context, at_ms, author_actor, author_client
+  from a2ui_actions
+  where a2ui_actions.owner_actor = :ownerActor
+    and a2ui_actions.surface_id = :surfaceId
+  order by at_ms, id;
+}

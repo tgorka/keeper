@@ -252,4 +252,23 @@ mod tests {
             assert!(has_pointer(&(watch.output)(), pointer), "{pointer}");
         }
     }
+
+    /// E04-REQ-04: where surfaces replicate is the device's setting alone:
+    /// no operation's id, input or output names a sync target, a server,
+    /// a domain or a backend.
+    #[test]
+    fn no_operation_names_a_sync_target() {
+        for spec in OPERATIONS {
+            let text = format!(
+                "{} {} {}",
+                spec.id,
+                (spec.input)().as_value(),
+                (spec.output)().as_value()
+            )
+            .to_lowercase();
+            for word in ["sync", "target", "server", "domain", "backend", "replica"] {
+                assert!(!text.contains(word), "{} names {word}", spec.id);
+            }
+        }
+    }
 }

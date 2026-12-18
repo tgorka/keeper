@@ -1005,7 +1005,7 @@ mod fresh_state_standin {
                     };
                     domain.sync_requests += 1;
 
-                    let mut schema_version = 18i32;
+                    let mut schema_version = 19i32;
                     let mut pull_cursor = -1i64;
                     let mut progress_ids = Vec::new();
                     for frame in &req.frames {

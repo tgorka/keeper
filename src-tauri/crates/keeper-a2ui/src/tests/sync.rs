@@ -1,0 +1,1824 @@
+//! E04 story 1's I/O matrix: devices whose stores run on a
+//! [`SyncularBackend`] over in-memory replicas of one domain
+//! (`keeper-testkit`'s hub, the server between them), with real `a2ui.db`
+//! files and real state documents: the contract, composition, coalescing,
+//! remote deltas, refused rows, the actions flag, the wire's reach, the
+//! offline merge, and epochs.
+
+use std::collections::BTreeSet;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use keeper_a2ui_api::op::{
+    ActionEmitInput, StateGetInput, StatePatch, StatePatchInput, StateWatchInput, SurfaceInput,
+    SurfaceUpsertInput,
+};
+use keeper_a2ui_api::{
+    reason, A2uiBatchVm, A2uiMessage, Arrival, Receipt, Remote, CODEC_HEADER, LIMITS,
+};
+use keeper_ports::{
+    BlobBody, CommandResult, Covered, Delivery, Peer, RefusedCommit, Replica, ReplicaError,
+    ReplicaState, RowOp, RowWrites, Source, Unit, UploadRefusal, WindowBase, WindowState,
+};
+use keeper_testkit::hub::{Hub, HubReplica};
+use loro::LoroDoc;
+use rusqlite::Connection;
+use serde_json::{json, Map, Value};
+
+use tracing::field::{Field, Visit};
+use tracing::{Event, Subscriber};
+use tracing_subscriber::layer::{Context, SubscriberExt};
+use tracing_subscriber::Layer;
+
+use super::{object, upsert, ManualClock, T0};
+use crate::{
+    compose, Caller, Clock, Composed, PolicyFn, Store, SyncLink, SyncPolicy, SyncularBackend,
+};
+
+const OWNER: &str = "ana";
+const DATABASE: &str = "personal";
+
+/// One device: its data directory, its replica of the domain, its store.
+struct Device {
+    dir: tempfile::TempDir,
+    client: String,
+    replica: Arc<HubReplica>,
+    store: Arc<Store>,
+    sync: SyncularBackend,
+    policy: PolicyFn,
+}
+
+fn source(client: &str, replica: Arc<dyn Replica>) -> Source {
+    Source {
+        database: DATABASE.to_owned(),
+        replica,
+        actor: OWNER.to_owned(),
+        client: client.to_owned(),
+    }
+}
+
+fn composed(dir: &Path, clock: &Arc<ManualClock>, link: SyncLink) -> (Arc<Store>, SyncularBackend) {
+    let clock: Arc<dyn Clock> = clock.clone();
+    let Composed { store, sync } = compose(dir, clock, Some(link)).expect("composes");
+    (store, sync.expect("a sync backend"))
+}
+
+fn fixed(sync_actions: bool, wire_reach: bool) -> PolicyFn {
+    SyncPolicy {
+        sync_actions,
+        wire_reach,
+    }
+    .fixed()
+}
+
+fn device(hub: &Hub, client: &str, clock: &Arc<ManualClock>, actions: bool, reach: bool) -> Device {
+    device_with(hub, client, clock, fixed(actions, reach))
+}
+
+fn device_with(hub: &Hub, client: &str, clock: &Arc<ManualClock>, policy: PolicyFn) -> Device {
+    let dir = tempfile::tempdir().expect("dir");
+    let replica = hub.replica(client);
+    let (store, sync) = composed(
+        dir.path(),
+        clock,
+        SyncLink {
+            source: source(client, replica.clone()),
+            policy: Arc::clone(&policy),
+        },
+    );
+    Device {
+        dir,
+        client: client.to_owned(),
+        replica,
+        store,
+        sync,
+        policy,
+    }
+}
+
+impl Device {
+    /// Drop the store and its backend and compose them again over the same
+    /// directory and replica.
+    fn reopen(&mut self, clock: &Arc<ManualClock>) {
+        let (store, sync) = composed(
+            self.dir.path(),
+            clock,
+            SyncLink {
+                source: source(&self.client, self.replica.clone()),
+                policy: Arc::clone(&self.policy),
+            },
+        );
+        self.store = store;
+        self.sync = sync;
+    }
+
+    fn flush(&self, clock: &ManualClock) -> usize {
+        self.sync.flush(clock.now_ms()).expect("flush")
+    }
+
+    fn state(&self, id: &str) -> Value {
+        self.store
+            .state_get(Caller::Person, get(id))
+            .expect("state_get")
+            .value
+    }
+
+    fn revision(&self, id: &str) -> u64 {
+        self.store
+            .state_get(Caller::Person, get(id))
+            .expect("state_get")
+            .revision
+    }
+
+    fn rows(&self, table: &str) -> Vec<Map<String, Value>> {
+        self.replica
+            .query(&format!("SELECT * FROM {table}"), &[])
+            .expect("query")
+    }
+
+    /// The definition text `a2ui.db` holds for `id`.
+    fn stored_definition(&self, id: &str) -> Option<String> {
+        Connection::open(self.dir.path().join("a2ui/a2ui.db"))
+            .expect("db")
+            .query_row(
+                "SELECT definition FROM surface WHERE surface_id = ?1",
+                [id],
+                |r| r.get(0),
+            )
+            .expect("row")
+    }
+
+    fn watch(&self) -> crate::Watch {
+        self.store
+            .watch(
+                Caller::Person,
+                StateWatchInput {
+                    surface_id: None,
+                    owner_token: None,
+                },
+            )
+            .expect("watch")
+    }
+}
+
+/// Close every window, write, sync and pull on every device, until the
+/// domain is quiet.
+fn settle(clock: &ManualClock, devices: &[&Device]) {
+    for _ in 0..4 {
+        clock.advance(LIMITS.coalesce_window_ms);
+        for device in devices {
+            device.flush(clock);
+        }
+        for device in devices {
+            device.replica.sync_now();
+        }
+        for device in devices {
+            device.sync.pull().expect("pull");
+        }
+    }
+}
+
+fn get(id: &str) -> StateGetInput {
+    StateGetInput {
+        surface_id: id.to_owned(),
+        owner_token: None,
+        path: None,
+    }
+}
+
+fn patch(id: &str, token: Option<&str>, path: &str, value: Value) -> StatePatchInput {
+    StatePatchInput {
+        surface_id: id.to_owned(),
+        owner_token: token.map(str::to_owned),
+        patches: vec![StatePatch {
+            path: path.to_owned(),
+            value,
+        }],
+    }
+}
+
+fn drain(rx: &mut crate::Watch) -> Vec<A2uiBatchVm> {
+    let mut out = Vec::new();
+    while let Ok(batch) = rx.try_recv() {
+        out.push(batch);
+    }
+    out
+}
+
+fn ulid(n: u32) -> String {
+    format!("01J{n:023}")
+}
+
+fn hex_bytes(row: &Map<String, Value>) -> Vec<u8> {
+    hex::decode(
+        row["bytes"]["$bytes"]
+            .as_str()
+            .expect("a {\"$bytes\": hex} value"),
+    )
+    .expect("hex")
+}
+
+/// A different definition: one `Text` reading `/state/note`.
+fn redrawn(id: &str) -> SurfaceUpsertInput {
+    SurfaceUpsertInput {
+        title: Some("Redrawn".to_owned()),
+        components: vec![
+            object(json!({"id": "root", "component": "Column", "children": ["note"]})),
+            object(json!({"id": "note", "component": "Text", "text": {"@path": "/state/note"}})),
+        ],
+        ..upsert(id)
+    }
+}
+
+/// E04-REQ-01, E04-REQ-02: schema 19 holds the four tables under
+/// `a2ui_owner` on `owner_actor`, `a2uiOwn` subscribes it, and no column
+/// holds a draft.
+#[test]
+fn the_contract_holds_the_four_tables_and_no_draft() {
+    let ir: Value = serde_json::from_str(
+        &std::fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../syncular/syncular.ir.json"),
+        )
+        .expect("the IR"),
+    )
+    .expect("JSON");
+    assert_eq!(ir["schemaVersion"], 19);
+    let tables = ir["tables"].as_array().expect("tables");
+    for table in tables {
+        for column in table["columns"].as_array().expect("columns") {
+            let name = column["name"].as_str().expect("name");
+            assert!(!name.contains("draft"), "{}.{name}", table["name"]);
+        }
+    }
+    let mut found = BTreeSet::new();
+    for table in tables {
+        let name = table["name"].as_str().expect("name");
+        if !name.starts_with("a2ui") {
+            continue;
+        }
+        found.insert(name.to_owned());
+        assert_eq!(
+            table["scopes"],
+            json!([{
+                "pattern": "a2ui_owner:{a2ui_owner}",
+                "column": "owner_actor",
+                "variable": "a2ui_owner",
+            }]),
+            "{name}"
+        );
+        let columns: Vec<&str> = table["columns"]
+            .as_array()
+            .expect("columns")
+            .iter()
+            .filter_map(|c| c["name"].as_str())
+            .collect();
+        for column in [
+            "id",
+            "owner_actor",
+            "surface_id",
+            "epoch",
+            "author_actor",
+            "author_client",
+        ] {
+            assert!(columns.contains(&column), "{name}.{column}");
+        }
+    }
+    assert_eq!(
+        found,
+        BTreeSet::from(
+            [
+                "a2ui_actions",
+                "a2ui_deltas",
+                "a2ui_snapshots",
+                "a2ui_surfaces"
+            ]
+            .map(String::from)
+        )
+    );
+    let own = ir["subscriptions"]
+        .as_array()
+        .expect("subscriptions")
+        .iter()
+        .find(|s| s["name"] == "a2uiOwn")
+        .expect("a2uiOwn");
+    assert_eq!(
+        own["scopes"],
+        json!([{"variable": "a2ui_owner", "value": {"kind": "parameter", "name": "actorId"}}])
+    );
+}
+
+/// INV-4: the backend moves state bytes as they are: its source calls no
+/// codec.
+#[test]
+fn the_backend_never_decodes_state() {
+    let source = include_str!("../syncular.rs").to_lowercase();
+    for word in ["loro", "strip_header", "statecodec"] {
+        assert!(!source.contains(word), "syncular.rs names {word}");
+    }
+}
+
+/// E04-REQ-03, E04-REQ-04, E04-REQ-05: with no link the store runs on its
+/// own `a2ui.db` and nothing reaches any replica; with one, a create
+/// reaches the replica's outbox.
+#[test]
+fn the_composition_picks_the_backend() {
+    let clock = ManualClock::at(T0);
+    let hub = Hub::new();
+    let bystander = hub.replica("dev-a");
+    let dir = tempfile::tempdir().expect("dir");
+    let dyn_clock: Arc<dyn Clock> = clock.clone();
+    let local = compose(dir.path(), dyn_clock, None).expect("local");
+    assert!(local.sync.is_none());
+    local
+        .store
+        .surface_upsert(Caller::Person, upsert("orders"))
+        .expect("create");
+    clock.advance(LIMITS.coalesce_window_ms);
+    bystander.sync_now();
+    assert_eq!(bystander.outbox_len(), 0);
+    assert!(hub.rows("a2ui_surfaces").is_empty());
+
+    let synced = device(&hub, "dev-b", &clock, false, false);
+    synced.replica.set_online(false);
+    synced
+        .store
+        .surface_upsert(Caller::Person, upsert("orders"))
+        .expect("create");
+    clock.advance(LIMITS.coalesce_window_ms);
+    assert_eq!(synced.flush(&clock), 1);
+    assert_eq!(synced.replica.outbox_len(), 1);
+    assert_eq!(synced.rows("a2ui_surfaces").len(), 1);
+}
+
+/// E04-REQ-06, E04-REQ-07: a create and 50 patches inside one window are one
+/// `mutate`, written only when the window closes: one definition row
+/// holding the store's definition, a snapshot and the deltas, every blob
+/// headed by the codec line.
+#[test]
+fn a_window_coalesces_a_surface_into_one_write() {
+    let clock = ManualClock::at(T0);
+    let hub = Hub::new();
+    let a = device(&hub, "dev-a", &clock, false, false);
+    a.replica.set_online(false);
+    a.store
+        .surface_upsert(Caller::Person, upsert("orders"))
+        .expect("create");
+    for i in 0..50 {
+        clock.advance(1);
+        a.store
+            .state_patch(Caller::Person, patch("orders", None, "/state/n", json!(i)))
+            .expect("patch");
+    }
+    let at = |ms: u64| ManualClock::at(T0 + ms);
+    assert_eq!(a.flush(&at(100)), 0);
+    assert_eq!(a.replica.outbox_len(), 0);
+    assert_eq!(a.flush(&at(250)), 1);
+    assert_eq!(a.replica.outbox_len(), 1);
+    assert_eq!(a.flush(&at(600)), 0, "nothing more to write");
+
+    let surfaces = a.rows("a2ui_surfaces");
+    assert_eq!(surfaces.len(), 1);
+    let row = &surfaces[0];
+    assert_eq!(row["id"], json!("ana:orders"));
+    assert_eq!(row["owner_actor"], json!(OWNER));
+    assert_eq!(row["author_client"], json!("dev-a"));
+    assert_eq!(
+        row["definition"].as_str(),
+        a.stored_definition("orders").as_deref()
+    );
+    let snapshots = a.rows("a2ui_snapshots");
+    let deltas = a.rows("a2ui_deltas");
+    assert_eq!(snapshots.len(), 1);
+    assert_eq!(snapshots[0]["id"], json!("ana:orders:dev-a"));
+    assert_eq!(deltas.len(), 50);
+    for row in snapshots.iter().chain(&deltas) {
+        assert!(hex_bytes(row).starts_with(CODEC_HEADER));
+        assert!(row["epoch"].as_u64().is_some());
+    }
+    assert!(a.rows("a2ui_actions").is_empty());
+}
+
+/// A replica that refuses writes while `fail` is set; otherwise the hub's.
+struct Flaky {
+    inner: Arc<HubReplica>,
+    fail: AtomicBool,
+}
+
+impl Replica for Flaky {
+    fn mutate(&self, ops: Vec<RowOp>) -> Result<String, ReplicaError> {
+        if self.fail.load(Ordering::SeqCst) {
+            return Err(ReplicaError::Client("refused for the test".to_owned()));
+        }
+        self.inner.mutate(ops)
+    }
+    fn query(&self, sql: &str, params: &[Value]) -> Result<Vec<Map<String, Value>>, ReplicaError> {
+        self.inner.query(sql, params)
+    }
+    fn query_covered(
+        &self,
+        sql: &str,
+        params: &[Value],
+        base: &WindowBase,
+        units: &[String],
+    ) -> Result<Covered, ReplicaError> {
+        self.inner.query_covered(sql, params, base, units)
+    }
+    fn subscribe(&self, unit: Unit) -> Result<(), ReplicaError> {
+        self.inner.subscribe(unit)
+    }
+    fn set_window(&self, base: &WindowBase, units: &[String]) -> Result<(), ReplicaError> {
+        self.inner.set_window(base, units)
+    }
+    fn window_state(&self, base: &WindowBase) -> Result<WindowState, ReplicaError> {
+        self.inner.window_state(base)
+    }
+    fn set_presence(&self, scope_key: &str, doc: Option<Value>) -> Result<(), ReplicaError> {
+        self.inner.set_presence(scope_key, doc)
+    }
+    fn presence(&self, scope_key: &str) -> Result<Vec<Peer>, ReplicaError> {
+        self.inner.presence(scope_key)
+    }
+    fn commit_with_blobs(
+        &self,
+        blobs: Vec<BlobBody>,
+        ops: Vec<RowOp>,
+    ) -> Result<String, ReplicaError> {
+        self.inner.commit_with_blobs(blobs, ops)
+    }
+    fn fetch_blob(&self, blob: &str) -> Result<Vec<u8>, ReplicaError> {
+        self.inner.fetch_blob(blob)
+    }
+    fn cached_blob(&self, blob: &str) -> Result<Vec<u8>, ReplicaError> {
+        self.inner.cached_blob(blob)
+    }
+    fn delivery(&self, commit_id: &str) -> Result<Delivery, ReplicaError> {
+        self.inner.delivery(commit_id)
+    }
+    fn row_writes(
+        &self,
+        table: &str,
+        row_id: &str,
+        field: Option<&str>,
+    ) -> Result<RowWrites, ReplicaError> {
+        self.inner.row_writes(table, row_id, field)
+    }
+    fn refused_commits(&self, table: &str) -> Result<Vec<RefusedCommit>, ReplicaError> {
+        self.inner.refused_commits(table)
+    }
+    fn granted(&self, table: &str, variable: &str) -> Result<Vec<String>, ReplicaError> {
+        self.inner.granted(table, variable)
+    }
+    fn revoked_units(&self, base: &WindowBase) -> Result<Vec<String>, ReplicaError> {
+        self.inner.revoked_units(base)
+    }
+    fn upload_refusals(&self) -> Vec<UploadRefusal> {
+        self.inner.upload_refusals()
+    }
+    fn blob_cache_bytes(&self) -> Result<u64, ReplicaError> {
+        self.inner.blob_cache_bytes()
+    }
+    fn mutate_superseding(
+        &self,
+        ops: Vec<RowOp>,
+        earlier: Vec<String>,
+    ) -> Result<String, ReplicaError> {
+        self.inner.mutate_superseding(ops, earlier)
+    }
+    fn remote_query(
+        &self,
+        operation_id: &str,
+        params: Value,
+    ) -> Result<Vec<Map<String, Value>>, ReplicaError> {
+        self.inner.remote_query(operation_id, params)
+    }
+    fn remote_command(
+        &self,
+        operation_id: &str,
+        request_id: &str,
+        params: Value,
+    ) -> Result<CommandResult, ReplicaError> {
+        self.inner.remote_command(operation_id, request_id, params)
+    }
+    fn sync_now(&self) {
+        self.inner.sync_now();
+    }
+    fn state(&self) -> ReplicaState {
+        self.inner.state()
+    }
+    fn watch(&self) -> tokio::sync::watch::Receiver<ReplicaState> {
+        self.inner.watch()
+    }
+    fn close(&self) {
+        self.inner.close();
+    }
+    fn join(&self) -> bool {
+        self.inner.join()
+    }
+}
+
+/// E04-REQ-07: a failed `mutate` keeps its rows, and the next window writes
+/// them, with what was queued meanwhile, in one write.
+#[test]
+fn a_failed_write_keeps_its_rows() {
+    let clock = ManualClock::at(T0);
+    let hub = Hub::new();
+    let inner = hub.replica("dev-a");
+    inner.set_online(false);
+    let flaky = Arc::new(Flaky {
+        inner: inner.clone(),
+        fail: AtomicBool::new(true),
+    });
+    let dir = tempfile::tempdir().expect("dir");
+    let (store, sync) = composed(
+        dir.path(),
+        &clock,
+        SyncLink {
+            source: source("dev-a", flaky.clone()),
+            policy: fixed(false, false),
+        },
+    );
+    store
+        .surface_upsert(Caller::Person, upsert("orders"))
+        .expect("create");
+    clock.advance(LIMITS.coalesce_window_ms);
+    assert!(sync.flush(clock.now_ms()).is_err());
+    assert_eq!(inner.outbox_len(), 0);
+    store
+        .state_patch(Caller::Person, patch("orders", None, "/state/n", json!(1)))
+        .expect("patch");
+    flaky.fail.store(false, Ordering::SeqCst);
+    assert_eq!(
+        sync.flush(clock.now_ms()).expect("not yet"),
+        0,
+        "a new window"
+    );
+    clock.advance(LIMITS.coalesce_window_ms);
+    assert_eq!(sync.flush(clock.now_ms()).expect("flush"), 1);
+    assert_eq!(inner.outbox_len(), 1);
+    let rows = |table: &str| {
+        inner
+            .query(&format!("SELECT * FROM {table}"), &[])
+            .expect("query")
+            .len()
+    };
+    assert_eq!(
+        (
+            rows("a2ui_surfaces"),
+            rows("a2ui_snapshots"),
+            rows("a2ui_deltas")
+        ),
+        (1, 1, 1)
+    );
+}
+
+/// A surface created on A, written, synced, and adopted by B.
+fn adopted(clock: &ManualClock, a: &Device, b: &Device, id: &str, state: Value) {
+    let mut input = upsert(id);
+    input.state = Some(object(state.clone()));
+    a.store
+        .surface_upsert(Caller::Person, input)
+        .expect("create");
+    settle(clock, &[a, b]);
+    assert_eq!(b.state(id), state, "B adopted {id}");
+}
+
+/// E04-REQ-08: A's patch reaches B, whose watcher gets exactly one batch:
+/// `/state` at the next revision.
+#[test]
+fn a_remote_delta_reaches_the_other_store() {
+    let clock = ManualClock::at(T0);
+    let hub = Hub::new();
+    let a = device(&hub, "dev-a", &clock, false, false);
+    let b = device(&hub, "dev-b", &clock, false, false);
+    adopted(&clock, &a, &b, "orders", json!({"title": "one"}));
+    assert_eq!(b.stored_definition("orders"), a.stored_definition("orders"));
+    let before = b.revision("orders");
+    let mut rx = b.watch();
+    assert_eq!(drain(&mut rx).len(), 1, "the full batch");
+
+    a.store
+        .state_patch(
+            Caller::Person,
+            patch("orders", None, "/state/title", json!("two")),
+        )
+        .expect("patch");
+    clock.advance(LIMITS.coalesce_window_ms);
+    assert_eq!(a.flush(&clock), 1);
+    b.replica.sync_now();
+    b.sync.pull().expect("pull");
+
+    assert_eq!(b.state("orders"), json!({"title": "two"}));
+    let batches = drain(&mut rx);
+    assert_eq!(batches.len(), 1, "{batches:?}");
+    assert_eq!(batches[0].revision, before + 1);
+    assert!(matches!(
+        batches[0].messages.as_slice(),
+        [A2uiMessage::UpdateDataModel { update_data_model, .. }]
+            if update_data_model.path == "/state"
+                && update_data_model.value == json!({"title": "two"})
+    ));
+    b.sync.pull().expect("again");
+    assert!(drain(&mut rx).is_empty(), "nothing is delivered twice");
+}
+
+/// Every `reason` field and message the `a2ui` warnings carry.
+#[derive(Clone, Default)]
+struct Warnings(Arc<Mutex<Vec<String>>>);
+
+struct Fields(String);
+
+impl Visit for Fields {
+    fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+        self.0.push_str(&format!("{}={value:?};", field.name()));
+    }
+}
+
+impl<S: Subscriber> Layer<S> for Warnings {
+    fn on_event(&self, event: &Event<'_>, _: Context<'_, S>) {
+        let mut fields = Fields(String::new());
+        event.record(&mut fields);
+        if let Ok(mut all) = self.0.lock() {
+            all.push(fields.0);
+        }
+    }
+}
+
+impl Warnings {
+    fn take(&self) -> Vec<String> {
+        self.0
+            .lock()
+            .map(|mut all| std::mem::take(&mut *all))
+            .unwrap_or_default()
+    }
+}
+
+fn state_row(id: &str, epoch: u64, bytes: &[u8]) -> Map<String, Value> {
+    object(json!({
+        "id": id,
+        "owner_actor": OWNER,
+        "surface_id": "orders",
+        "epoch": epoch,
+        "bytes": {"$bytes": hex::encode(bytes)},
+        "updated_at_ms": T0,
+        "created_at_ms": T0,
+        "author_actor": OWNER,
+        "author_client": "dev-c",
+    }))
+}
+
+/// E04-REQ-11: a definition off the catalog, a delta writing a root other
+/// than `state`, bytes the codec cannot read and bytes past
+/// `a2uiBlobMaxBytes` are each refused with their reason, logged with no
+/// payload, change nothing and emit nothing, and are not delivered again
+/// until their row changes.
+#[test]
+fn bad_remote_rows_are_refused_once() {
+    let clock = ManualClock::at(T0);
+    let hub = Hub::new();
+    let a = device(&hub, "dev-a", &clock, false, false);
+    let b = device(&hub, "dev-b", &clock, false, false);
+    adopted(&clock, &a, &b, "orders", json!({"n": 1}));
+    let epoch = b.rows("a2ui_surfaces")[0]["epoch"].as_u64().expect("epoch");
+    let mut rx = b.watch();
+    drain(&mut rx);
+    let revision = b.revision("orders");
+
+    hub.put(
+        "a2ui_surfaces",
+        object(json!({
+            "id": "ana:pictures",
+            "owner_actor": OWNER,
+            "surface_id": "pictures",
+            "epoch": 1,
+            "definition_rev": 1,
+            "title": "Pictures",
+            "definition": json!({
+                "catalog_id": keeper_a2ui_api::CATALOG_ID,
+                "components": [{"id": "root", "component": "Image", "url": "https://x.example/p.png"}],
+            }).to_string(),
+            "updated_at_ms": T0,
+            "author_actor": OWNER,
+            "author_client": "dev-c",
+        })),
+    );
+    let outsider = LoroDoc::new();
+    outsider
+        .get_map("draft")
+        .insert("secret", "typed")
+        .expect("insert");
+    let outside = [
+        CODEC_HEADER,
+        &outsider.export(loro::ExportMode::Snapshot).expect("export"),
+    ]
+    .concat();
+    let garbage = [CODEC_HEADER, b"\x00\x01not a document"].concat();
+    let huge = [
+        CODEC_HEADER.to_vec(),
+        vec![7_u8; usize::try_from(LIMITS.blob_max_bytes).expect("n")],
+    ]
+    .concat();
+    for (table, id, bytes) in [
+        ("a2ui_deltas", "ana:orders:outside", &outside),
+        ("a2ui_deltas", "ana:orders:garbage", &garbage),
+        ("a2ui_snapshots", "ana:orders:dev-c", &huge),
+    ] {
+        hub.put(table, state_row(id, epoch, bytes));
+    }
+    b.replica.sync_now();
+
+    let warnings = Warnings::default();
+    let subscriber = tracing_subscriber::registry().with(warnings.clone());
+    tracing::subscriber::with_default(subscriber, || {
+        b.sync.pull().expect("pull");
+        let logged = warnings.take();
+        let reasons: BTreeSet<&str> = [
+            reason::NOT_IN_CATALOG,
+            reason::OUTSIDE_STATE,
+            reason::CODEC,
+            reason::BLOB_BYTES,
+        ]
+        .into_iter()
+        .filter(|reason| logged.iter().any(|line| line.contains(reason)))
+        .collect();
+        assert_eq!(reasons.len(), 4, "{logged:?}");
+        let all = logged.join("\n");
+        for payload in ["Image", "x.example", "secret", "typed", "0001"] {
+            assert!(!all.contains(payload), "a payload in the log: {payload}");
+        }
+        b.sync.pull().expect("again");
+        assert!(
+            warnings.take().is_empty(),
+            "a refused row is not delivered again"
+        );
+    });
+
+    assert_eq!(b.state("orders"), json!({"n": 1}));
+    assert_eq!(b.revision("orders"), revision);
+    assert_eq!(
+        b.store
+            .state_get(Caller::Person, get("pictures"))
+            .expect_err("never drawn")
+            .reason(),
+        Some(reason::UNKNOWN_SURFACE)
+    );
+    assert!(drain(&mut rx).is_empty(), "no batch");
+
+    // The row changes: it is delivered again (and taken, now valid).
+    let fine = LoroDoc::new();
+    fine.get_map("state").insert("m", 2).expect("insert");
+    let fine = [
+        CODEC_HEADER,
+        &fine.export(loro::ExportMode::Snapshot).expect("export"),
+    ]
+    .concat();
+    hub.put("a2ui_deltas", state_row("ana:orders:garbage", epoch, &fine));
+    b.replica.sync_now();
+    b.sync.pull().expect("pull");
+    assert_eq!(b.state("orders"), json!({"n": 1, "m": 2}));
+}
+
+fn emit(id: &str, action_id: &str) -> ActionEmitInput {
+    ActionEmitInput {
+        surface_id: id.to_owned(),
+        action_id: action_id.to_owned(),
+        source_component_id: "send".to_owned(),
+        event: "send".to_owned(),
+        context: object(json!({"name": "Ada"})),
+    }
+}
+
+/// E04-REQ-09: action rows travel only behind `a2ui.sync_actions`: one row
+/// per action, a dismissal's system action included.
+#[test]
+fn actions_replicate_only_behind_the_flag() {
+    for flag in [false, true] {
+        let clock = ManualClock::at(T0);
+        let hub = Hub::new();
+        let a = device(&hub, "dev-a", &clock, flag, false);
+        a.replica.set_online(false);
+        a.store
+            .surface_upsert(Caller::Person, upsert("orders"))
+            .expect("create");
+        a.store.action_emit(emit("orders", &ulid(1))).expect("emit");
+        a.store.action_emit(emit("orders", &ulid(2))).expect("emit");
+        a.store
+            .surface_delete(
+                Caller::Person,
+                SurfaceInput {
+                    surface_id: "orders".to_owned(),
+                    owner_token: None,
+                },
+            )
+            .expect("dismiss");
+        clock.advance(LIMITS.coalesce_window_ms);
+        assert_eq!(a.flush(&clock), 1);
+        let actions = a.rows("a2ui_actions");
+        if flag {
+            let events: BTreeSet<String> = actions
+                .iter()
+                .map(|row| row["event"].as_str().expect("event").to_owned())
+                .collect();
+            assert_eq!(actions.len(), 3, "{actions:?}");
+            assert_eq!(
+                events,
+                BTreeSet::from([
+                    "send".to_owned(),
+                    keeper_a2ui_api::DISMISSED_EVENT.to_owned()
+                ])
+            );
+            assert!(actions
+                .iter()
+                .any(|row| row["id"] == json!(format!("ana:orders:{}", ulid(1)))));
+        } else {
+            assert!(actions.is_empty(), "{actions:?}");
+        }
+        // The dismissal is a definition row with no definition.
+        let surfaces = a.rows("a2ui_surfaces");
+        assert_eq!(surfaces.len(), 1);
+        assert!(surfaces[0]["definition"].is_null());
+    }
+}
+
+/// E04-REQ-10: with the target off the wire's reach, neither a surface an
+/// agent created nor a person's surface an agent later patched leaves the
+/// device; a surface only the person touched still does.
+#[test]
+fn an_agents_surface_stays_unless_the_wire_reaches_the_target() {
+    for reach in [false, true] {
+        let clock = ManualClock::at(T0);
+        let hub = Hub::new();
+        let a = device(&hub, "dev-a", &clock, false, reach);
+        a.replica.set_online(false);
+        a.store
+            .surface_upsert(Caller::Agent, upsert("agents_own"))
+            .expect("agent create");
+        let token = a
+            .store
+            .surface_upsert(Caller::Person, upsert("touched"))
+            .expect("person create")
+            .owner_token
+            .expect("a token");
+        a.store
+            .state_patch(
+                Caller::Agent,
+                patch("touched", Some(&token), "/state/x", json!(1)),
+            )
+            .expect("agent patch");
+        a.store
+            .surface_upsert(Caller::Person, upsert("persons"))
+            .expect("person create");
+        clock.advance(LIMITS.coalesce_window_ms);
+        a.flush(&clock);
+        let ids = |table: &str| -> BTreeSet<String> {
+            a.rows(table)
+                .iter()
+                .map(|row| row["surface_id"].as_str().expect("id").to_owned())
+                .collect()
+        };
+        let expected: BTreeSet<String> = if reach {
+            ["agents_own", "persons", "touched"]
+                .map(String::from)
+                .into()
+        } else {
+            ["persons".to_owned()].into()
+        };
+        assert_eq!(ids("a2ui_surfaces"), expected, "reach {reach}");
+        assert_eq!(ids("a2ui_snapshots"), expected, "reach {reach}");
+        if !reach {
+            assert!(ids("a2ui_deltas").is_empty());
+            // Sticky: a later person's patch does not send it either.
+            a.store
+                .state_patch(Caller::Person, patch("touched", None, "/state/y", json!(2)))
+                .expect("person patch");
+            clock.advance(LIMITS.coalesce_window_ms);
+            a.flush(&clock);
+            assert_eq!(ids("a2ui_surfaces"), expected);
+            assert!(ids("a2ui_deltas").is_empty());
+        }
+    }
+}
+
+/// splitmix64.
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    fn below(&mut self, n: u64) -> u64 {
+        self.next() % n
+    }
+}
+
+/// E04-REQ-12, OKR-2: two devices edit one adopted surface while both are
+/// offline, on keys of their own and keys they share; once they reconnect,
+/// write, sync and pull, both hold the same `/state`, and every key one side
+/// alone wrote holds that side's last write.
+#[test]
+fn offline_edits_merge_on_reconnect() {
+    let base = std::env::var("A2UI_SYNC_SEED")
+        .ok()
+        .and_then(|s| u64::from_str_radix(s.trim_start_matches("0x"), 16).ok())
+        .unwrap_or(0xE04_0012);
+    for round in 0..50 {
+        let seed = base.wrapping_add(round);
+        let mut rng = Rng(seed);
+        let clock = ManualClock::at(T0);
+        let hub = Hub::new();
+        let a = device(&hub, "dev-a", &clock, false, false);
+        let b = device(&hub, "dev-b", &clock, false, false);
+        adopted(&clock, &a, &b, "orders", json!({}));
+        a.replica.set_online(false);
+        b.replica.set_online(false);
+
+        let mut last_a = std::collections::BTreeMap::new();
+        let mut last_b = std::collections::BTreeMap::new();
+        // Every eighth round writes past a2uiCompactAfterDeltas on a side,
+        // so snapshots replace deltas in flight too.
+        let patches = if round % 8 == 0 {
+            2 * LIMITS.compact_after_deltas + rng.below(20)
+        } else {
+            5 + rng.below(40)
+        };
+        for i in 0..patches {
+            let on_a = rng.below(2) == 0;
+            let (side, own, prefix) = if on_a {
+                (&a, &mut last_a, "a")
+            } else {
+                (&b, &mut last_b, "b")
+            };
+            let key = if rng.below(3) == 0 {
+                format!("shared{}", rng.below(3))
+            } else {
+                format!("{prefix}{}", rng.below(4))
+            };
+            let value = json!(format!("{prefix}{i}"));
+            side.store
+                .state_patch(
+                    Caller::Person,
+                    patch("orders", None, &format!("/state/{key}"), value.clone()),
+                )
+                .unwrap_or_else(|e| panic!("seed {seed:#x}: patch: {e:?}"));
+            own.insert(key, value);
+            clock.advance(rng.below(LIMITS.coalesce_window_ms));
+            if rng.below(4) == 0 {
+                side.flush(&clock);
+            }
+        }
+        a.replica.set_online(true);
+        b.replica.set_online(true);
+        settle(&clock, &[&a, &b]);
+
+        let (left, right) = (a.state("orders"), b.state("orders"));
+        assert_eq!(
+            left, right,
+            "seed {seed:#x} (A2UI_SYNC_SEED={base:x}): the devices diverge"
+        );
+        for (own, other) in [(&last_a, &last_b), (&last_b, &last_a)] {
+            for (key, value) in own {
+                if !other.contains_key(key) {
+                    assert_eq!(
+                        &left[key], value,
+                        "seed {seed:#x}: {key} lost its last write"
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            a.replica.outbox_len() + b.replica.outbox_len(),
+            0,
+            "seed {seed:#x}"
+        );
+    }
+}
+
+/// E01.2 defer (A): offline, A dismisses and redraws (and, on a second
+/// surface, an agent deletes and re-creates) a surface B holds; B ends with
+/// A's new definition and exactly A's new `/state`, never a merge with the
+/// old document; rows of an older epoch change nothing; a re-created
+/// surface's epoch and revision exceed every earlier one, across a reopen.
+#[test]
+fn a_new_document_replaces_the_old_everywhere() {
+    let clock = ManualClock::at(T0);
+    let hub = Hub::new();
+    let mut a = device(&hub, "dev-a", &clock, false, true);
+    let b = device(&hub, "dev-b", &clock, false, true);
+    adopted(&clock, &a, &b, "orders", json!({"old": 1}));
+    let token = a
+        .store
+        .surface_upsert(Caller::Agent, upsert("agents"))
+        .expect("agent create")
+        .owner_token
+        .expect("token");
+    a.store
+        .state_patch(
+            Caller::Agent,
+            patch("agents", Some(&token), "/state/old", json!(1)),
+        )
+        .expect("patch");
+    settle(&clock, &[&a, &b]);
+    assert_eq!(b.state("agents"), json!({"old": 1}));
+    // B's own write to the old documents.
+    for id in ["orders", "agents"] {
+        b.store
+            .state_patch(Caller::Person, patch(id, None, "/state/b_old", json!(true)))
+            .expect("patch");
+    }
+    let old_epoch = |device: &Device, id: &str| {
+        device
+            .rows("a2ui_surfaces")
+            .iter()
+            .find(|row| row["surface_id"] == json!(id))
+            .and_then(|row| row["epoch"].as_u64())
+            .expect("epoch")
+    };
+    let (orders_epoch, agents_epoch) = (old_epoch(&a, "orders"), old_epoch(&a, "agents"));
+    let agents_revision = a.revision("agents");
+
+    a.replica.set_online(false);
+    a.store
+        .surface_delete(
+            Caller::Person,
+            SurfaceInput {
+                surface_id: "orders".to_owned(),
+                owner_token: None,
+            },
+        )
+        .expect("dismiss");
+    let mut input = redrawn("orders");
+    input.state = Some(object(json!({"note": "new"})));
+    a.store
+        .surface_upsert(Caller::Person, input)
+        .expect("redraw");
+    a.store
+        .surface_delete(
+            Caller::Agent,
+            SurfaceInput {
+                surface_id: "agents".to_owned(),
+                owner_token: Some(token),
+            },
+        )
+        .expect("agent delete");
+    // Across a reopen, the floors hold.
+    a.reopen(&clock);
+    let mut input = redrawn("agents");
+    input.state = Some(object(json!({"note": "again"})));
+    let created = a
+        .store
+        .surface_upsert(Caller::Agent, input)
+        .expect("re-create");
+    assert!(created.created);
+    assert!(
+        created.revision > agents_revision,
+        "the revision exceeds the old"
+    );
+
+    // B wrote to the old documents meanwhile and syncs first.
+    settle(&clock, &[&b]);
+    assert!(
+        hub.rows("a2ui_deltas")
+            .iter()
+            .any(|row| row["author_client"] == json!("dev-b")),
+        "B's writes to the old documents reached the domain"
+    );
+    a.replica.set_online(true);
+    settle(&clock, &[&a, &b]);
+
+    for device in [&a, &b] {
+        assert_eq!(device.state("orders"), json!({"note": "new"}));
+        assert_eq!(device.state("agents"), json!({"note": "again"}));
+        let snapshot = device
+            .store
+            .state_snapshot(
+                Caller::Person,
+                SurfaceInput {
+                    surface_id: "orders".to_owned(),
+                    owner_token: None,
+                },
+            )
+            .expect("snapshot");
+        assert_eq!(snapshot.title.as_deref(), Some("Redrawn"));
+        assert_eq!(snapshot.components.len(), 2);
+    }
+    assert_eq!(b.stored_definition("orders"), a.stored_definition("orders"));
+    assert!(old_epoch(&a, "orders") > orders_epoch);
+    assert!(old_epoch(&a, "agents") > agents_epoch);
+    // Nothing of an older epoch is left in the domain.
+    assert_eq!(hub.rows("a2ui_snapshots").len(), 2, "A's snapshot of each");
+    for table in ["a2ui_snapshots", "a2ui_deltas"] {
+        for row in hub.rows(table) {
+            let id = row["surface_id"].as_str().expect("id");
+            assert_eq!(
+                row["epoch"].as_u64(),
+                Some(old_epoch(&a, id)),
+                "{table}: {row:?}"
+            );
+        }
+    }
+
+    // A row of an older epoch arriving late changes nothing.
+    let stale = LoroDoc::new();
+    stale.get_map("state").insert("stale", 1).expect("insert");
+    let bytes = [
+        CODEC_HEADER,
+        &stale.export(loro::ExportMode::Snapshot).expect("export"),
+    ]
+    .concat();
+    hub.put(
+        "a2ui_deltas",
+        state_row("ana:orders:stale", orders_epoch, &bytes),
+    );
+    settle(&clock, &[&a, &b]);
+    assert_eq!(b.state("orders"), json!({"note": "new"}));
+    assert_eq!(a.state("orders"), json!({"note": "new"}));
+}
+
+/// The composition's `run` loop: two devices on the system clock follow
+/// their replicas on their own; a create on one reaches the other.
+#[test]
+fn the_run_loop_writes_and_pulls_by_itself() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let hub = Hub::new();
+    let clock: Arc<dyn Clock> = Arc::new(crate::SystemClock);
+    let mut devices = Vec::new();
+    for client in ["dev-a", "dev-b"] {
+        let dir = tempfile::tempdir().expect("dir");
+        let replica = hub.replica(client);
+        let composed = compose(
+            dir.path(),
+            Arc::clone(&clock),
+            Some(SyncLink {
+                source: source(client, replica.clone()),
+                policy: fixed(false, false),
+            }),
+        )
+        .expect("composes");
+        let sync = composed.sync.clone().expect("sync");
+        runtime.spawn(sync.run());
+        devices.push((dir, replica, composed.store));
+    }
+    let mut input = upsert("orders");
+    input.state = Some(object(json!({"title": "by itself"})));
+    devices[0]
+        .2
+        .surface_upsert(Caller::Person, input)
+        .expect("create");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        // The hub has no clock of its own: B's replica asks for a round.
+        devices[1].1.sync_now();
+        if devices[1]
+            .2
+            .state_get(Caller::Person, get("orders"))
+            .is_ok()
+        {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "B never received the surface"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    loop {
+        devices[1].1.sync_now();
+        let value = devices[1]
+            .2
+            .state_get(Caller::Person, get("orders"))
+            .expect("state")
+            .value;
+        if value == json!({"title": "by itself"}) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "B never received the state"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    for (_, replica, _) in &devices {
+        replica.close();
+    }
+    runtime.shutdown_timeout(std::time::Duration::from_secs(2));
+}
+
+/// E04-REQ-01: the contract names the four `a2ui*` queries.
+#[test]
+fn the_contract_names_the_four_queries() {
+    let ir: Value = serde_json::from_str(
+        &std::fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../../syncular/syncular.queries.ir.json"),
+        )
+        .expect("the query IR"),
+    )
+    .expect("JSON");
+    let names: BTreeSet<&str> = ir["queries"]
+        .as_array()
+        .expect("queries")
+        .iter()
+        .filter_map(|query| query["name"].as_str())
+        .collect();
+    for name in ["a2uiSurfaces", "a2uiSnapshots", "a2uiDeltas", "a2uiActions"] {
+        assert!(names.contains(name), "{name} in {names:?}");
+    }
+}
+
+/// The epoch `a2ui.db` holds for `id`.
+fn stored_epoch(device: &Device, id: &str) -> u64 {
+    Connection::open(device.dir.path().join("a2ui/a2ui.db"))
+        .expect("db")
+        .query_row(
+            "SELECT epoch FROM surface WHERE surface_id = ?1",
+            [id],
+            |r| r.get::<_, i64>(0),
+        )
+        .map(|epoch| u64::try_from(epoch).expect("an epoch"))
+        .expect("row")
+}
+
+fn input(id: &str, caller: Option<&str>) -> SurfaceInput {
+    SurfaceInput {
+        surface_id: id.to_owned(),
+        owner_token: caller.map(str::to_owned),
+    }
+}
+
+fn is_delete(batch: &A2uiBatchVm, id: &str) -> bool {
+    matches!(
+        batch.messages.as_slice(),
+        [A2uiMessage::DeleteSurface { delete_surface, .. }] if delete_surface.surface_id == id
+    )
+}
+
+/// Review 1: two devices that create one id offline, from the same last
+/// epoch, write two different epochs; once they reconnect both hold the
+/// winner's (the higher key's) definition and exactly its `/state`, never a
+/// merge of the two documents.
+#[test]
+fn two_offline_creates_of_one_id_keep_the_winner_whole() {
+    let clock = ManualClock::at(T0);
+    let hub = Hub::new();
+    let a = device(&hub, "dev-a", &clock, false, false);
+    let b = device(&hub, "dev-b", &clock, false, false);
+    a.replica.set_online(false);
+    b.replica.set_online(false);
+    let mut on_a = upsert("orders");
+    on_a.state = Some(object(json!({"title": "from a", "a_only": 1})));
+    a.store
+        .surface_upsert(Caller::Person, on_a)
+        .expect("create on A");
+    let mut on_b = redrawn("orders");
+    on_b.state = Some(object(json!({"note": "from b", "b_only": 2})));
+    b.store
+        .surface_upsert(Caller::Person, on_b)
+        .expect("create on B");
+    let (epoch_a, epoch_b) = (stored_epoch(&a, "orders"), stored_epoch(&b, "orders"));
+    assert_ne!(epoch_a, epoch_b, "two writers' documents differ");
+    let winner = if epoch_a > epoch_b { &a } else { &b };
+    let (state, definition) = (winner.state("orders"), winner.stored_definition("orders"));
+
+    a.replica.set_online(true);
+    b.replica.set_online(true);
+    settle(&clock, &[&a, &b]);
+    for device in [&a, &b] {
+        assert_eq!(
+            device.stored_definition("orders"),
+            definition,
+            "{}",
+            device.client
+        );
+        assert_eq!(device.state("orders"), state, "{}", device.client);
+        assert_eq!(stored_epoch(device, "orders"), epoch_a.max(epoch_b));
+    }
+}
+
+fn definition_text(components: &[Map<String, Value>]) -> String {
+    json!({"catalog_id": keeper_a2ui_api::CATALOG_ID, "components": components}).to_string()
+}
+
+/// Review 2: an epoch or a `definition_rev` past 2^53 − 1 is refused (no
+/// later epoch could pass it), for a held surface and a new one, a
+/// definition or a state blob; 2^53 − 1 itself is taken.
+#[test]
+fn numbers_past_the_safe_range_are_refused() {
+    let clock = ManualClock::at(T0);
+    let dir = tempfile::tempdir().expect("dir");
+    let store = super::open(dir.path(), &clock);
+    let mut created = upsert("orders");
+    created.state = Some(object(json!({"title": "kept"})));
+    store
+        .surface_upsert(Caller::Person, created)
+        .expect("create");
+    let revision = store
+        .state_get(Caller::Person, get("orders"))
+        .expect("state")
+        .revision;
+    let safe = (1_u64 << 53) - 1;
+    let definition = definition_text(&upsert("x").components);
+    let surface = |epoch: u64, definition_rev: u64| Remote::Surface {
+        epoch,
+        definition_rev,
+        title: None,
+        definition: Some(definition.clone()),
+    };
+    for remote in [
+        surface(safe + 1, 1),
+        surface(safe, safe + 1),
+        surface(u64::MAX, 1),
+        Remote::State {
+            epoch: safe + 1,
+            bytes: CODEC_HEADER.to_vec(),
+        },
+    ] {
+        for id in ["orders", "fresh"] {
+            assert_eq!(
+                store.arrive(Arrival {
+                    surface_id: id.to_owned(),
+                    remote: remote.clone(),
+                }),
+                Receipt::Refused,
+                "{id}: {remote:?}"
+            );
+        }
+    }
+    let held = store
+        .state_get(Caller::Person, get("orders"))
+        .expect("state");
+    assert_eq!(
+        (held.value, held.revision),
+        (json!({"title": "kept"}), revision)
+    );
+    assert!(store.state_get(Caller::Person, get("fresh")).is_err());
+    assert_eq!(
+        store.arrive(Arrival {
+            surface_id: "fresh".to_owned(),
+            remote: surface(safe, safe),
+        }),
+        Receipt::Applied
+    );
+    assert!(store.state_get(Caller::Person, get("fresh")).is_ok());
+}
+
+/// Review 3: a tombstone of a surface this store never held is taken (there
+/// is nothing to do) even when the store is full; a live definition of a
+/// new one waits for a free place.
+#[test]
+fn a_tombstone_of_an_unknown_surface_is_taken_by_a_full_store() {
+    let clock = ManualClock::at(T0);
+    let dir = tempfile::tempdir().expect("dir");
+    let store = super::open(dir.path(), &clock);
+    for i in 0..LIMITS.max_surfaces {
+        store
+            .surface_upsert(Caller::Person, upsert(&format!("s{i:02}")))
+            .expect("create");
+    }
+    assert_eq!(
+        store.arrive(Arrival {
+            surface_id: "elsewhere".to_owned(),
+            remote: Remote::Surface {
+                epoch: 5,
+                definition_rev: 2,
+                title: None,
+                definition: None,
+            },
+        }),
+        Receipt::Applied
+    );
+    assert_eq!(
+        store.arrive(Arrival {
+            surface_id: "elsewhere".to_owned(),
+            remote: Remote::Surface {
+                epoch: 5,
+                definition_rev: 3,
+                title: None,
+                definition: Some(definition_text(&upsert("x").components)),
+            },
+        }),
+        Receipt::Deferred
+    );
+}
+
+/// Review 5: a replica that hands a JSON column already parsed (an object,
+/// not its text) still delivers a live definition.
+#[test]
+fn a_definition_parsed_by_the_replica_is_adopted_live() {
+    let clock = ManualClock::at(T0);
+    let hub = Hub::new();
+    let b = device(&hub, "dev-b", &clock, false, false);
+    let components = upsert("x").components;
+    hub.put(
+        "a2ui_surfaces",
+        object(json!({
+            "id": "ana:parsed",
+            "owner_actor": OWNER,
+            "surface_id": "parsed",
+            "epoch": 1 << 20,
+            "definition_rev": 1,
+            "title": "Parsed",
+            "definition": {"catalog_id": keeper_a2ui_api::CATALOG_ID, "components": components},
+            "updated_at_ms": T0,
+            "author_actor": OWNER,
+            "author_client": "dev-c",
+        })),
+    );
+    b.replica.sync_now();
+    b.sync.pull().expect("pull");
+    let snapshot = b
+        .store
+        .state_snapshot(Caller::Person, input("parsed", None))
+        .expect("adopted live");
+    assert_eq!(snapshot.components, components);
+    assert_eq!(snapshot.title.as_deref(), Some("Parsed"));
+}
+
+/// A policy whose wire reach a test flips.
+fn flipping(reach: &Arc<AtomicBool>) -> PolicyFn {
+    let reach = Arc::clone(reach);
+    Arc::new(move || SyncPolicy {
+        sync_actions: false,
+        wire_reach: reach.load(Ordering::SeqCst),
+    })
+}
+
+/// The replica's definition row of `id`.
+fn definition_row(hub: &Hub, id: &str) -> Map<String, Value> {
+    hub.rows("a2ui_surfaces")
+        .into_iter()
+        .find(|row| row["surface_id"] == json!(id))
+        .expect("a definition row")
+}
+
+fn surface_rows(hub: &Hub, table: &str, id: &str) -> usize {
+    hub.rows(table)
+        .iter()
+        .filter(|row| row["surface_id"] == json!(id))
+        .count()
+}
+
+/// Review 12: the policy is read at every decision. An agent's surface
+/// replicates while the wire reaches the target; once it does not, the next
+/// write withdraws it: the replica's definition row becomes a tombstone,
+/// this device's state rows go, and no new delta appears. The device keeps
+/// its own copy; the other device's goes.
+#[test]
+fn an_agents_surface_is_withdrawn_when_the_wire_stops_reaching() {
+    let clock = ManualClock::at(T0);
+    let hub = Hub::new();
+    let reach = Arc::new(AtomicBool::new(true));
+    let a = device_with(&hub, "dev-a", &clock, flipping(&reach));
+    let b = device(&hub, "dev-b", &clock, false, false);
+    let token = a
+        .store
+        .surface_upsert(Caller::Agent, upsert("agents"))
+        .expect("agent create")
+        .owner_token
+        .expect("token");
+    a.store
+        .state_patch(
+            Caller::Agent,
+            patch("agents", Some(&token), "/state/title", json!("one")),
+        )
+        .expect("patch");
+    settle(&clock, &[&a, &b]);
+    assert_eq!(b.state("agents"), json!({"title": "one"}));
+    assert!(!definition_row(&hub, "agents")["definition"].is_null());
+
+    reach.store(false, Ordering::SeqCst);
+    a.store
+        .state_patch(
+            Caller::Agent,
+            patch("agents", Some(&token), "/state/title", json!("two")),
+        )
+        .expect("patch");
+    settle(&clock, &[&a, &b]);
+    let tombstone = definition_row(&hub, "agents");
+    assert!(tombstone["definition"].is_null(), "{tombstone:?}");
+    assert!(tombstone["title"].is_null());
+    assert_eq!(surface_rows(&hub, "a2ui_deltas", "agents"), 0);
+    assert_eq!(surface_rows(&hub, "a2ui_snapshots", "agents"), 0);
+    assert_eq!(
+        a.state("agents"),
+        json!({"title": "two"}),
+        "A keeps its own"
+    );
+    assert_eq!(
+        b.store
+            .state_get(Caller::Person, get("agents"))
+            .expect_err("withdrawn")
+            .reason(),
+        Some(reason::UNKNOWN_SURFACE)
+    );
+
+    // Once: later writes send nothing of it.
+    let version = tombstone["_sync_version"].clone();
+    a.store
+        .state_patch(
+            Caller::Agent,
+            patch("agents", Some(&token), "/state/title", json!("three")),
+        )
+        .expect("patch");
+    settle(&clock, &[&a, &b]);
+    assert_eq!(definition_row(&hub, "agents")["_sync_version"], version);
+    assert_eq!(surface_rows(&hub, "a2ui_deltas", "agents"), 0);
+    assert_eq!(a.state("agents"), json!({"title": "three"}));
+}
+
+/// Review 12: a person's surface that replicated, then is patched by an
+/// agent while the wire does not reach the target, is tombstoned once; the
+/// other device's copy goes, this device keeps its own.
+#[test]
+fn a_persons_surface_an_agent_patches_is_withdrawn_once() {
+    let clock = ManualClock::at(T0);
+    let hub = Hub::new();
+    let a = device(&hub, "dev-a", &clock, false, false);
+    let b = device(&hub, "dev-b", &clock, false, false);
+    let mut created = upsert("touched");
+    created.state = Some(object(json!({"title": "person"})));
+    let token = a
+        .store
+        .surface_upsert(Caller::Person, created)
+        .expect("create")
+        .owner_token
+        .expect("token");
+    settle(&clock, &[&a, &b]);
+    assert_eq!(b.state("touched"), json!({"title": "person"}));
+
+    a.store
+        .state_patch(
+            Caller::Agent,
+            patch("touched", Some(&token), "/state/title", json!("agent")),
+        )
+        .expect("agent patch");
+    settle(&clock, &[&a, &b]);
+    let tombstone = definition_row(&hub, "touched");
+    assert!(tombstone["definition"].is_null(), "{tombstone:?}");
+    assert_eq!(surface_rows(&hub, "a2ui_snapshots", "touched"), 0);
+    assert_eq!(surface_rows(&hub, "a2ui_deltas", "touched"), 0);
+    assert!(b.store.state_get(Caller::Person, get("touched")).is_err());
+    assert_eq!(a.state("touched"), json!({"title": "agent"}));
+
+    let version = tombstone["_sync_version"].clone();
+    for value in ["again", "and again"] {
+        a.store
+            .state_patch(
+                Caller::Person,
+                patch("touched", None, "/state/title", json!(value)),
+            )
+            .expect("patch");
+        settle(&clock, &[&a, &b]);
+    }
+    assert_eq!(
+        definition_row(&hub, "touched")["_sync_version"],
+        version,
+        "withdrawn once"
+    );
+    assert_eq!(surface_rows(&hub, "a2ui_deltas", "touched"), 0);
+}
+
+/// Review 13: `run` writes every row still waiting as it ends, whatever
+/// its window: the clock never moves, so only that last write sends them.
+#[test]
+fn the_run_loop_writes_what_waits_as_it_ends() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let clock = ManualClock::at(T0);
+    let hub = Hub::new();
+    let a = device(&hub, "dev-a", &clock, false, false);
+    a.replica.set_online(false);
+    let task = runtime.spawn(a.sync.clone().run());
+    a.store
+        .surface_upsert(Caller::Person, upsert("orders"))
+        .expect("create");
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    assert_eq!(a.replica.outbox_len(), 0, "the window is still open");
+    a.replica.close();
+    runtime
+        .block_on(async { tokio::time::timeout(std::time::Duration::from_secs(10), task).await })
+        .expect("run ends")
+        .expect("run");
+    assert_eq!(a.replica.outbox_len(), 1);
+    assert_eq!(a.rows("a2ui_surfaces").len(), 1);
+}
+
+/// Review 14a: a dismissal on A, and an agent's delete on A, reach B's live
+/// copy: it answers unknown, and B's watcher gets exactly one
+/// `deleteSurface` at the next revision.
+#[test]
+fn a_remote_dismissal_or_delete_reaches_a_live_copy() {
+    let clock = ManualClock::at(T0);
+    let hub = Hub::new();
+    let a = device(&hub, "dev-a", &clock, false, true);
+    let b = device(&hub, "dev-b", &clock, false, false);
+    adopted(&clock, &a, &b, "orders", json!({"title": "x"}));
+    let token = a
+        .store
+        .surface_upsert(Caller::Agent, upsert("agents"))
+        .expect("agent create")
+        .owner_token
+        .expect("token");
+    settle(&clock, &[&a, &b]);
+    assert!(b.store.state_get(Caller::Person, get("agents")).is_ok());
+
+    for (id, caller, token) in [
+        ("orders", Caller::Person, None),
+        ("agents", Caller::Agent, Some(token.as_str())),
+    ] {
+        let revision = b.revision(id);
+        let mut rx = b.watch();
+        drain(&mut rx);
+        a.store
+            .surface_delete(caller, input(id, token))
+            .expect("delete");
+        settle(&clock, &[&a, &b]);
+        assert_eq!(
+            b.store
+                .state_get(Caller::Person, get(id))
+                .expect_err("gone")
+                .reason(),
+            Some(reason::UNKNOWN_SURFACE),
+            "{id}"
+        );
+        let batches = drain(&mut rx);
+        assert_eq!(batches.len(), 1, "{id}: {batches:?}");
+        assert!(is_delete(&batches[0], id), "{batches:?}");
+        assert_eq!(batches[0].revision, revision + 1);
+    }
+}
+
+/// Review 14b: a definition replaced over the same document on A reaches B
+/// as one batch of new components; B's `/state` (both devices' writes) is
+/// untouched and no batch replaces it whole.
+#[test]
+fn a_remote_definition_replace_keeps_the_state() {
+    let clock = ManualClock::at(T0);
+    let hub = Hub::new();
+    let a = device(&hub, "dev-a", &clock, false, false);
+    let b = device(&hub, "dev-b", &clock, false, false);
+    adopted(&clock, &a, &b, "orders", json!({"title": "x"}));
+    a.store
+        .state_patch(Caller::Person, patch("orders", None, "/state/a", json!(1)))
+        .expect("patch on A");
+    b.store
+        .state_patch(Caller::Person, patch("orders", None, "/state/b", json!(2)))
+        .expect("patch on B");
+    settle(&clock, &[&a, &b]);
+    let state = b.state("orders");
+    assert_eq!(state, json!({"title": "x", "a": 1, "b": 2}));
+    assert_eq!(a.state("orders"), state);
+    let epoch = stored_epoch(&b, "orders");
+    let mut rx = b.watch();
+    drain(&mut rx);
+
+    let replaced = redrawn("orders");
+    let components = replaced.components.clone();
+    let out = a
+        .store
+        .surface_upsert(Caller::Person, replaced)
+        .expect("replace");
+    assert!(!out.created);
+    settle(&clock, &[&a, &b]);
+
+    let snapshot = b
+        .store
+        .state_snapshot(Caller::Person, input("orders", None))
+        .expect("snapshot");
+    assert_eq!(snapshot.components, components);
+    assert_eq!(snapshot.title.as_deref(), Some("Redrawn"));
+    assert_eq!(b.state("orders"), state);
+    assert_eq!(stored_epoch(&b, "orders"), epoch, "the same document");
+    let batches = drain(&mut rx);
+    assert_eq!(batches.len(), 1, "{batches:?}");
+    assert!(batches[0]
+        .messages
+        .iter()
+        .any(|m| matches!(m, A2uiMessage::UpdateComponents { .. })));
+    assert!(!batches[0].messages.iter().any(|m| matches!(
+        m,
+        A2uiMessage::UpdateDataModel { update_data_model, .. } if update_data_model.path == "/state"
+    )));
+}
+
+/// Review 14d: an eviction is this device's alone: A evicts a surface B
+/// holds to make room, and B keeps it live, as the replica keeps its
+/// definition.
+#[test]
+fn an_eviction_is_not_replicated() {
+    let clock = ManualClock::at(T0);
+    let hub = Hub::new();
+    let a = device(&hub, "dev-a", &clock, false, false);
+    let b = device(&hub, "dev-b", &clock, false, false);
+    adopted(&clock, &a, &b, "victim", json!({"title": "kept"}));
+    for i in 1..LIMITS.max_surfaces {
+        clock.advance(1);
+        a.store
+            .surface_upsert(Caller::Person, upsert(&format!("s{i:02}")))
+            .expect("create");
+    }
+    settle(&clock, &[&a, &b]);
+    clock.advance(LIMITS.surface_idle_ttl_ms);
+    a.store
+        .surface_upsert(Caller::Person, upsert("one_more"))
+        .expect("evicts the oldest idle");
+    assert!(a.store.state_get(Caller::Person, get("victim")).is_err());
+    settle(&clock, &[&a, &b]);
+    assert_eq!(b.state("victim"), json!({"title": "kept"}));
+    assert!(!definition_row(&hub, "victim")["definition"].is_null());
+}
+
+/// The rows `a2ui.db` holds in `surface`.
+fn stored_count(device: &Device) -> u64 {
+    let n: i64 = Connection::open(device.dir.path().join("a2ui/a2ui.db"))
+        .expect("db")
+        .query_row("SELECT COUNT(*) FROM surface", [], |r| r.get(0))
+        .expect("count");
+    u64::try_from(n).expect("n")
+}
+
+/// Review 14e: an arrival never evicts: B at `a2uiMaxSurfaces` takes A's
+/// new surface only once it has room.
+#[test]
+fn an_arrival_waits_for_room_in_a_full_store() {
+    let clock = ManualClock::at(T0);
+    let hub = Hub::new();
+    let a = device(&hub, "dev-a", &clock, false, false);
+    let b = device(&hub, "dev-b", &clock, false, false);
+    // B's own surfaces, an agent's on a target the wire does not reach:
+    // they stay on B.
+    let mut tokens = Vec::new();
+    for i in 0..LIMITS.max_surfaces {
+        tokens.push(
+            b.store
+                .surface_upsert(Caller::Agent, upsert(&format!("b{i:02}")))
+                .expect("create")
+                .owner_token
+                .expect("token"),
+        );
+    }
+    clock.advance(LIMITS.surface_idle_ttl_ms);
+    let mut created = upsert("fresh");
+    created.state = Some(object(json!({"title": "from a"})));
+    a.store
+        .surface_upsert(Caller::Person, created)
+        .expect("create");
+    settle(&clock, &[&a, &b]);
+    assert_eq!(stored_count(&b), LIMITS.max_surfaces);
+    assert!(b.store.state_get(Caller::Person, get("fresh")).is_err());
+    for i in 0..LIMITS.max_surfaces {
+        let id = format!("b{i:02}");
+        assert!(b.store.state_get(Caller::Person, get(&id)).is_ok(), "{id}");
+    }
+
+    b.store
+        .surface_delete(Caller::Agent, input("b00", Some(&tokens[0])))
+        .expect("delete");
+    settle(&clock, &[&a, &b]);
+    assert_eq!(b.state("fresh"), json!({"title": "from a"}));
+    assert_eq!(stored_count(&b), LIMITS.max_surfaces);
+}
+
+/// Review 14f: the replicated action log keeps `a2uiMaxRetainedActions`
+/// rows of a surface, as the store's own log does.
+#[test]
+fn the_replicated_action_log_is_trimmed() {
+    let clock = ManualClock::at(T0);
+    let hub = Hub::new();
+    let a = device(&hub, "dev-a", &clock, true, false);
+    a.store
+        .surface_upsert(Caller::Person, upsert("orders"))
+        .expect("create");
+    let max = u32::try_from(LIMITS.max_retained_actions).expect("max");
+    for i in 0..max - 10 {
+        a.store.action_emit(emit("orders", &ulid(i))).expect("emit");
+    }
+    settle(&clock, &[&a]);
+    for i in max - 10..max + 15 {
+        a.store.action_emit(emit("orders", &ulid(i))).expect("emit");
+    }
+    settle(&clock, &[&a]);
+    let rows = hub.rows("a2ui_actions");
+    assert_eq!(
+        u64::try_from(rows.len()).expect("n"),
+        LIMITS.max_retained_actions
+    );
+    assert!(rows.iter().all(|row| row["surface_id"] == json!("orders")));
+    let kept: BTreeSet<String> = rows
+        .iter()
+        .map(|row| row["action_id"].as_str().expect("id").to_owned())
+        .collect();
+    assert!(!kept.contains(&ulid(0)), "the oldest went");
+    assert!(kept.contains(&ulid(max + 14)), "the newest stayed");
+}

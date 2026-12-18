@@ -34,11 +34,17 @@ fn id_of<'a>(table: &str, values: &'a Map<String, Value>) -> Option<&'a str> {
 
 /// The tables a unit scopes, as `(table, variable, column)`: keeper's
 /// `syncular/syncular.json` serves `settings_values` and `settings_devices`
-/// only to a replica holding the `settings_owner` unit of the row's owner, as
-/// syncular's pull does. Every other table reaches every replica.
+/// only to a replica holding the `settings_owner` unit of the row's owner,
+/// and the four A2UI tables (schema 19) only to one holding its
+/// `a2ui_owner` unit, as syncular's pull does. Every other table reaches
+/// every replica.
 const SCOPED: &[(&str, &str, &str)] = &[
     ("settings_values", "settings_owner", "owner_actor"),
     ("settings_devices", "settings_owner", "owner_actor"),
+    ("a2ui_surfaces", "a2ui_owner", "owner_actor"),
+    ("a2ui_snapshots", "a2ui_owner", "owner_actor"),
+    ("a2ui_deltas", "a2ui_owner", "owner_actor"),
+    ("a2ui_actions", "a2ui_owner", "owner_actor"),
 ];
 
 fn scope_of(table: &str) -> Option<(&'static str, &'static str)> {
@@ -1014,6 +1020,21 @@ mod tests {
         assert!(must(b.query("SELECT * FROM settings_values", &[])).is_empty());
         assert!(must(c.query("SELECT * FROM settings_values", &[])).is_empty());
         assert_eq!(must(b.query("SELECT * FROM notes", &[])).len(), 1);
+
+        must(b.subscribe(Unit::of("a2ui_owner", "ana")));
+        must(a.mutate(vec![RowOp::Upsert {
+            table: "a2ui_surfaces".to_owned(),
+            values: Map::from_iter([
+                ("id".to_owned(), json!("ana:orders")),
+                ("owner_actor".to_owned(), json!("ana")),
+            ]),
+            base_version: None,
+        }]));
+        a.sync_now();
+        b.sync_now();
+        c.sync_now();
+        assert_eq!(must(b.query("SELECT * FROM a2ui_surfaces", &[])).len(), 1);
+        assert!(must(c.query("SELECT * FROM a2ui_surfaces", &[])).is_empty());
 
         assert_eq!(
             must(a.granted("settings_values", "settings_owner")),

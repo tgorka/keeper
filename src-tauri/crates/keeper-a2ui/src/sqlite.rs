@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
 use keeper_a2ui_api::{
-    ActionRecord, Change, PeerId, PortError, RemoteCallback, SnapshotRow, StateBackend,
+    ActionRecord, Change, Floors, PeerId, PortError, RemoteCallback, SnapshotRow, StateBackend,
     StoredSurface, SurfaceRow,
 };
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
@@ -55,10 +55,18 @@ const MIGRATIONS: &[&str] = &[
         at_ms INTEGER NOT NULL,
         PRIMARY KEY (surface_id, seq)
     ) STRICT;",
+    // v2 (E04 story 1): the generation of a surface's state document, the
+    // sticky mark of an agent's write; `meta` gains `epoch_floor` and
+    // `revision_floor` (absent = 0) as surfaces are deleted or evicted.
+    "ALTER TABLE surface ADD COLUMN epoch INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE surface ADD COLUMN wire_authored INTEGER NOT NULL DEFAULT 0;",
 ];
 
 /// The key of the database's peer id in `meta`.
 const PEER_KEY: &str = "peer_id";
+/// The keys of the [`Floors`] in `meta`.
+const EPOCH_FLOOR_KEY: &str = "epoch_floor";
+const REVISION_FLOOR_KEY: &str = "revision_floor";
 
 fn storage(error: impl std::fmt::Display) -> PortError {
     PortError::Storage(error.to_string())
@@ -179,7 +187,7 @@ fn migrate(conn: &mut Connection) -> Result<(), PortError> {
 }
 
 const SURFACE_COLUMNS: &str = "surface_id, title, definition_rev, definition, revision, \
-     owner_token_sha256, last_active_ms, action_seq";
+     owner_token_sha256, last_active_ms, action_seq, epoch, wire_authored";
 
 fn surface_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SurfaceRow> {
     Ok(SurfaceRow {
@@ -191,6 +199,8 @@ fn surface_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SurfaceRow> {
         owner_token_sha256: row.get(5)?,
         last_active_ms: from_sql(row.get(6)?),
         action_seq: from_sql(row.get(7)?),
+        epoch: from_sql(row.get(8)?),
+        wire_authored: row.get::<_, i64>(9)? != 0,
     })
 }
 
@@ -273,15 +283,57 @@ fn held_deltas(tx: &Transaction<'_>, surface_id: &str) -> Result<usize, PortErro
     usize::try_from(held).map_err(storage)
 }
 
+/// A floor in `meta`, absent = 0.
+fn floor(conn: &Connection, key: &str) -> Result<u64, PortError> {
+    conn.query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| {
+        r.get::<_, i64>(0)
+    })
+    .optional()
+    .map(|value| value.map_or(0, from_sql))
+    .map_err(storage)
+}
+
+/// Raise the floors to the epoch of the row about to go and to the revision
+/// of its removal batch (the row's revision + 1): what the store's own
+/// in-memory floor holds, so a surface re-created after a reopen starts
+/// above the batch that removed the old one.
+fn raise_floors(tx: &Transaction<'_>, surface_id: &str) -> Result<(), PortError> {
+    let gone = tx
+        .query_row(
+            "SELECT epoch, revision FROM surface WHERE surface_id = ?1",
+            [surface_id],
+            |r| Ok((from_sql(r.get(0)?), from_sql(r.get(1)?))),
+        )
+        .optional()
+        .map_err(storage)?;
+    let Some((epoch, revision)) = gone else {
+        return Ok(());
+    };
+    let removal = revision.saturating_add(1);
+    for (key, value) in [(EPOCH_FLOOR_KEY, epoch), (REVISION_FLOOR_KEY, removal)] {
+        if value > floor(tx, key)? {
+            tx.execute(
+                "INSERT INTO meta (key, value) VALUES (?1, ?2) \
+                 ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+                params![key, to_sql(value)],
+            )
+            .map_err(storage)?;
+        }
+    }
+    Ok(())
+}
+
 fn apply(tx: &Transaction<'_>, change: &Change) -> Result<(), PortError> {
     match change {
         Change::PutSurface(row) => {
             tx.prepare_cached(&format!(
-                "INSERT INTO surface ({SURFACE_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) \
+                "INSERT INTO surface ({SURFACE_COLUMNS}) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) \
                  ON CONFLICT (surface_id) DO UPDATE SET title = excluded.title, \
                  definition_rev = excluded.definition_rev, definition = excluded.definition, \
                  revision = excluded.revision, owner_token_sha256 = excluded.owner_token_sha256, \
-                 last_active_ms = excluded.last_active_ms, action_seq = excluded.action_seq"
+                 last_active_ms = excluded.last_active_ms, action_seq = excluded.action_seq, \
+                 epoch = excluded.epoch, wire_authored = excluded.wire_authored"
             ))
             .and_then(|mut stmt| {
                 stmt.execute(params![
@@ -293,11 +345,14 @@ fn apply(tx: &Transaction<'_>, change: &Change) -> Result<(), PortError> {
                     row.owner_token_sha256,
                     to_sql(row.last_active_ms),
                     to_sql(row.action_seq),
+                    to_sql(row.epoch),
+                    i64::from(row.wire_authored),
                 ])
             })
             .map_err(storage)?;
         }
-        Change::DeleteSurface { surface_id } => {
+        Change::DeleteSurface { surface_id } | Change::EvictSurface { surface_id } => {
+            raise_floors(tx, surface_id)?;
             tx.execute("DELETE FROM surface WHERE surface_id = ?1", [surface_id])
                 .map_err(storage)?;
         }
@@ -402,6 +457,14 @@ impl StateBackend for LocalSqliteBackend {
         rows.into_iter().map(|row| stored(&conn, row)).collect()
     }
 
+    fn floors(&self) -> Result<Floors, PortError> {
+        let conn = self.conn()?;
+        Ok(Floors {
+            epoch: floor(&conn, EPOCH_FLOOR_KEY)?,
+            revision: floor(&conn, REVISION_FLOOR_KEY)?,
+        })
+    }
+
     fn surface(&self, surface_id: &str) -> Result<Option<StoredSurface>, PortError> {
         let conn = self.conn()?;
         let row = conn
@@ -446,6 +509,8 @@ mod tests {
             owner_token_sha256: None,
             last_active_ms: u64::MAX - 1,
             action_seq: 0,
+            epoch: 3,
+            wire_authored: true,
         }
     }
 
@@ -481,6 +546,94 @@ mod tests {
             LocalSqliteBackend::open(dir.path()),
             Err(PortError::Storage(_))
         ));
+    }
+
+    /// A v1 file gains the v2 columns (epoch 0, no agent's write) and keeps
+    /// its rows; a removal raises the floors to the removed row's epoch and
+    /// its removal batch's revision (the row's + 1), never lowers them, and
+    /// survives a reopen.
+    #[test]
+    fn a_v1_file_migrates_and_removals_raise_the_floors() {
+        let dir = tempfile::tempdir().expect("dir");
+        std::fs::create_dir_all(dir.path().join(DIR)).expect("dir");
+        let conn = Connection::open(dir.path().join(DIR).join(FILE)).expect("conn");
+        conn.execute_batch(MIGRATIONS[0]).expect("v1");
+        conn.execute("INSERT INTO meta (key, value) VALUES ('peer_id', 7)", [])
+            .expect("peer");
+        conn.execute(
+            "INSERT INTO surface (surface_id, title, definition_rev, definition, revision, \
+             owner_token_sha256, last_active_ms, action_seq) \
+             VALUES ('old', NULL, 1, '{}', 4, NULL, 5, 0)",
+            [],
+        )
+        .expect("row");
+        conn.pragma_update(None, "user_version", 1).expect("v1");
+        drop(conn);
+
+        let backend = LocalSqliteBackend::open(dir.path()).expect("open");
+        assert_eq!(backend.peer_id().expect("peer"), PeerId(7));
+        let old = backend.surface("old").expect("read").expect("held").row;
+        assert_eq!((old.epoch, old.wire_authored, old.revision), (0, false, 4));
+        assert_eq!(backend.floors().expect("floors"), Floors::default());
+
+        let mut high = row("high");
+        high.epoch = 9;
+        high.revision = 2;
+        backend
+            .commit(&[Change::PutSurface(row("orders")), Change::PutSurface(high)])
+            .expect("put");
+        assert!(
+            backend
+                .surface("orders")
+                .expect("read")
+                .expect("held")
+                .row
+                .wire_authored
+        );
+        backend
+            .commit(&[Change::DeleteSurface {
+                surface_id: "old".to_owned(),
+            }])
+            .expect("delete");
+        assert_eq!(
+            backend.floors().expect("floors"),
+            Floors {
+                epoch: 0,
+                revision: 5
+            }
+        );
+        backend
+            .commit(&[Change::EvictSurface {
+                surface_id: "high".to_owned(),
+            }])
+            .expect("evict");
+        assert_eq!(
+            backend.floors().expect("floors"),
+            Floors {
+                epoch: 9,
+                revision: 5
+            }
+        );
+        backend
+            .commit(&[
+                Change::DeleteSurface {
+                    surface_id: "orders".to_owned(),
+                },
+                Change::DeleteSurface {
+                    surface_id: "never".to_owned(),
+                },
+            ])
+            .expect("delete");
+        assert_eq!(backend.surface("high").expect("read"), None);
+        drop(backend);
+        let again = LocalSqliteBackend::open(dir.path()).expect("reopen");
+        assert_eq!(
+            again.floors().expect("floors"),
+            Floors {
+                epoch: 9,
+                revision: 5
+            }
+        );
     }
 
     #[test]

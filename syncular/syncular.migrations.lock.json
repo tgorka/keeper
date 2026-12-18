@@ -90,10 +90,224 @@
       "name": "0018_knowledge_graph_generated",
       "sha256": "a07c0c0ca0baf49b8a4796b3eb234b5cc080f43958fcb8296b7d25e49737d28a",
       "schemaVersion": 18
+    },
+    {
+      "name": "0019_a2ui",
+      "sha256": "6646a59484fe3f665e8d24e708d44324c1ca76edf8b5013720814db17c4527c4",
+      "schemaVersion": 19
     }
   ],
   "head": {
     "tables": [
+      {
+        "name": "a2ui_actions",
+        "primaryKey": "id",
+        "columns": [
+          {
+            "name": "id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "owner_actor",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "surface_id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "epoch",
+            "type": "integer",
+            "nullable": false
+          },
+          {
+            "name": "action_id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "source_component_id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "event",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "context",
+            "type": "json",
+            "nullable": false
+          },
+          {
+            "name": "at_ms",
+            "type": "integer",
+            "nullable": false
+          },
+          {
+            "name": "author_actor",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "author_client",
+            "type": "string",
+            "nullable": false
+          }
+        ]
+      },
+      {
+        "name": "a2ui_deltas",
+        "primaryKey": "id",
+        "columns": [
+          {
+            "name": "id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "owner_actor",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "surface_id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "epoch",
+            "type": "integer",
+            "nullable": false
+          },
+          {
+            "name": "bytes",
+            "type": "bytes",
+            "nullable": false
+          },
+          {
+            "name": "created_at_ms",
+            "type": "integer",
+            "nullable": false
+          },
+          {
+            "name": "author_actor",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "author_client",
+            "type": "string",
+            "nullable": false
+          }
+        ]
+      },
+      {
+        "name": "a2ui_snapshots",
+        "primaryKey": "id",
+        "columns": [
+          {
+            "name": "id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "owner_actor",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "surface_id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "epoch",
+            "type": "integer",
+            "nullable": false
+          },
+          {
+            "name": "bytes",
+            "type": "bytes",
+            "nullable": false
+          },
+          {
+            "name": "updated_at_ms",
+            "type": "integer",
+            "nullable": false
+          },
+          {
+            "name": "author_actor",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "author_client",
+            "type": "string",
+            "nullable": false
+          }
+        ]
+      },
+      {
+        "name": "a2ui_surfaces",
+        "primaryKey": "id",
+        "columns": [
+          {
+            "name": "id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "owner_actor",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "surface_id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "epoch",
+            "type": "integer",
+            "nullable": false
+          },
+          {
+            "name": "definition_rev",
+            "type": "integer",
+            "nullable": false
+          },
+          {
+            "name": "title",
+            "type": "string",
+            "nullable": true
+          },
+          {
+            "name": "definition",
+            "type": "json",
+            "nullable": true
+          },
+          {
+            "name": "updated_at_ms",
+            "type": "integer",
+            "nullable": false
+          },
+          {
+            "name": "author_actor",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "author_client",
+            "type": "string",
+            "nullable": false
+          }
+        ]
+      },
       {
         "name": "actors",
         "primaryKey": "id",

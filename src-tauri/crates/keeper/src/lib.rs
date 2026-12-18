@@ -205,6 +205,9 @@ mod zero_egress;
 mod web_auth;
 #[cfg(target_os = "ios")]
 mod web_auth_apple;
+// The A2UI store's sync target (E04 story 1): desktop only (A2UI/AD-1).
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+mod a2ui_sync;
 // keeper's local socket and the data directory's lock (story 123.3).
 #[cfg(target_os = "macos")]
 mod wire;

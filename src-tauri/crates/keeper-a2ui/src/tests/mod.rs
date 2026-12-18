@@ -7,6 +7,7 @@ mod fuzz;
 #[cfg(feature = "module")]
 mod module;
 mod store;
+mod sync;
 mod vectors;
 
 use std::path::Path;

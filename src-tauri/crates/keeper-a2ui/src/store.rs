@@ -21,8 +21,9 @@ use keeper_a2ui_api::op::{
     StateWatchInput, SurfaceDeleteOutput, SurfaceInput, SurfaceUpsertInput, SurfaceUpsertOutput,
 };
 use keeper_a2ui_api::{
-    reason, A2uiBatchVm, A2uiMessage, ActionRecord, Change, PeerId, PortError, SnapshotRow,
-    StateBackend, StateCodec, SurfaceRow, CHROME_SOURCE, DISMISSED_EVENT, LIMITS,
+    reason, A2uiBatchVm, A2uiMessage, ActionRecord, Arrival, Change, PeerId, PortError, Receipt,
+    Remote, SnapshotRow, StateBackend, StateCodec, SurfaceRow, CATALOG_ID, CHROME_SOURCE,
+    DISMISSED_EVENT, LIMITS,
 };
 use loro::{ContainerID, ContainerType, LoroDoc, VersionVector, ID};
 use serde::{Deserialize, Serialize};
@@ -35,7 +36,7 @@ use tracing::field::Empty;
 
 use crate::clock::Clock;
 use crate::codec::{lookup, LoroCodec, STATE_ROOT};
-use crate::error::A2uiError;
+use crate::error::{A2uiError, Code};
 use crate::sqlite::LocalSqliteBackend;
 use crate::validate::{self, validator};
 
@@ -49,8 +50,10 @@ pub enum Caller {
     Agent,
 }
 
-/// A surface's definition, as its row keeps it (JSON text).
+/// A surface's definition, as its row keeps it (JSON text). A remote
+/// definition with any other field is refused.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Definition {
     catalog_id: String,
     components: Vec<Map<String, Value>>,
@@ -77,6 +80,23 @@ impl Live {
 
 struct Inner {
     surfaces: BTreeMap<String, Live>,
+    /// The highest epoch a document of this store had, a removed surface's
+    /// included: every new document takes one above it ([`next_epoch`]).
+    last_epoch: u64,
+    /// The highest revision a removed surface's batches carried (its
+    /// removal batch's): a surface created where none is starts above it.
+    revision_floor: u64,
+}
+
+impl Inner {
+    fn raise_epoch(&mut self, epoch: u64) {
+        self.last_epoch = self.last_epoch.max(epoch);
+    }
+
+    /// A removed surface's last batch carried `revision`.
+    fn raise_revision(&mut self, revision: u64) {
+        self.revision_floor = self.revision_floor.max(revision);
+    }
 }
 
 /// How many batches a `state_watch` subscriber may hold unread. A
@@ -173,13 +193,95 @@ fn token_matches(held: Option<&str>, presented: Option<&[u8; 32]>) -> bool {
     decoded.ct_eq(presented).into()
 }
 
+/// What [`Store::import_state`] made of a blob.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Imported {
+    /// Merged: the surface is at this revision.
+    Applied(u64),
+    /// Nothing new.
+    Unchanged,
+    /// It waits for a dependency: nothing was merged or persisted.
+    Deferred,
+}
+
+/// The order of a surface's definitions across devices:
+/// `(epoch, definition_rev, sha256(canonical definition ‖ 0x00 ‖ title))`,
+/// compared lexicographically; an absent definition or title reads as
+/// empty. The greater wins on every device.
+pub(crate) type DefinitionKey = (u64, u64, [u8; 32]);
+
+/// `value` as JSON with every object's keys sorted: what a definition's
+/// key hashes, so a replica that re-serializes a JSON column changes no
+/// key.
+fn canonical_json(value: &Value, out: &mut String) {
+    match value {
+        Value::Object(map) => {
+            out.push('{');
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            for (i, key) in keys.into_iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str(&Value::String(key.clone()).to_string());
+                out.push(':');
+                if let Some(item) = map.get(key) {
+                    canonical_json(item, out);
+                }
+            }
+            out.push('}');
+        }
+        Value::Array(items) => {
+            out.push('[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                canonical_json(item, out);
+            }
+            out.push(']');
+        }
+        scalar => out.push_str(&scalar.to_string()),
+    }
+}
+
+/// The key of a definition's parts (see [`DefinitionKey`]).
+pub(crate) fn definition_key_of(
+    epoch: u64,
+    definition_rev: u64,
+    definition: Option<&str>,
+    title: Option<&str>,
+) -> DefinitionKey {
+    let text = definition.unwrap_or("");
+    let canonical = match serde_json::from_str::<Value>(text) {
+        Ok(value) => {
+            let mut out = String::with_capacity(text.len());
+            canonical_json(&value, &mut out);
+            out
+        }
+        Err(_) => text.to_owned(),
+    };
+    let mut hasher = Sha256::new();
+    hasher.update(canonical.as_bytes());
+    hasher.update([0_u8]);
+    hasher.update(title.unwrap_or("").as_bytes());
+    (epoch, definition_rev, hasher.finalize().into())
+}
+
+/// The key of a surface row's definition.
+pub(crate) fn definition_key(row: &SurfaceRow) -> DefinitionKey {
+    definition_key_of(
+        row.epoch,
+        row.definition_rev,
+        row.definition.as_deref(),
+        row.title.as_deref(),
+    )
+}
+
 /// What [`Store::export_state`] answers: a headed blob and the version the
 /// document is at.
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    allow(dead_code, reason = "E04's Syncular replication reads it")
-)]
+#[cfg(test)]
 pub(crate) struct StateExport {
     pub(crate) blob: Vec<u8>,
     pub(crate) version: Vec<u8>,
@@ -223,6 +325,31 @@ fn new_token() -> Result<String, A2uiError> {
     Ok(hex::encode(bytes))
 }
 
+/// The largest integer a replica's JSON carries exactly: 2^53 − 1.
+pub(crate) const MAX_SAFE: u64 = (1 << 53) - 1;
+
+/// How many low bits of an epoch are random.
+const EPOCH_RANDOM_BITS: u32 = 20;
+
+/// The epoch of a new document after `last`: a counter in the high bits,
+/// one above `last`'s, and 20 random low bits, so two devices that start a
+/// document of one surface from the same `last` (both offline) write two
+/// different epochs, and the higher wins whole instead of a merge of two
+/// documents under one epoch.
+///
+/// # Errors
+/// `INTERNAL`: the counter would pass [`MAX_SAFE`], or no randomness.
+pub(crate) fn next_epoch(last: u64) -> Result<u64, A2uiError> {
+    let counter = (last >> EPOCH_RANDOM_BITS) + 1;
+    if counter > MAX_SAFE >> EPOCH_RANDOM_BITS {
+        return Err(A2uiError::internal("the surface epochs are exhausted"));
+    }
+    let mut bytes = [0_u8; 4];
+    random(&mut bytes)?;
+    let low = u64::from(u32::from_le_bytes(bytes)) & ((1 << EPOCH_RANDOM_BITS) - 1);
+    Ok((counter << EPOCH_RANDOM_BITS) | low)
+}
+
 /// A ULID of `now_ms` and 80 random bits, for a system action.
 fn new_ulid(now_ms: u64) -> Result<String, A2uiError> {
     const ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
@@ -252,6 +379,39 @@ fn batch_bytes(bytes: usize) -> Result<(), A2uiError> {
         return Err(A2uiError::refuse(
             reason::BATCH_BYTES,
             "a batch larger than a2uiBatchMaxBytes",
+        ));
+    }
+    Ok(())
+}
+
+/// A codec failure of an import: bytes the codec cannot read.
+fn codec_error(error: PortError) -> A2uiError {
+    match error {
+        PortError::Header | PortError::Codec(_) => {
+            A2uiError::refuse(reason::CODEC, "a state blob the codec cannot read")
+        }
+        other => A2uiError::from(other),
+    }
+}
+
+/// A remote row's epoch and `definition_rev` stay within [`MAX_SAFE`], so
+/// no later epoch or revision of the surface passes it.
+fn safe_numbers(numbers: &[u64]) -> Result<(), A2uiError> {
+    if numbers.iter().any(|n| *n > MAX_SAFE) {
+        return Err(A2uiError::refuse(
+            reason::DEFINITION,
+            "an epoch or definition_rev past 2^53 - 1",
+        ));
+    }
+    Ok(())
+}
+
+/// A blob past `a2uiBlobMaxBytes`, refused before it is decoded.
+fn blob_bytes(bytes: usize) -> Result<(), A2uiError> {
+    if u64::try_from(bytes).unwrap_or(u64::MAX) > LIMITS.blob_max_bytes {
+        return Err(A2uiError::refuse(
+            reason::BLOB_BYTES,
+            "a state blob larger than a2uiBlobMaxBytes",
         ));
     }
     Ok(())
@@ -403,8 +563,11 @@ impl Store {
     pub fn open(backend: Box<dyn StateBackend>, clock: Arc<dyn Clock>) -> Result<Self, A2uiError> {
         let codec = LoroCodec;
         let peer = backend.peer_id()?;
+        let floors = backend.floors()?;
+        let mut last_epoch = floors.epoch;
         let mut surfaces = BTreeMap::new();
         for stored in backend.load()? {
+            last_epoch = last_epoch.max(stored.row.epoch);
             let mut doc = codec.empty(peer)?;
             if let Some(snapshot) = &stored.snapshot {
                 codec.import(&mut doc, &snapshot.bytes)?;
@@ -434,7 +597,11 @@ impl Store {
             codec,
             clock,
             peer,
-            inner: RwLock::new(Inner { surfaces }),
+            inner: RwLock::new(Inner {
+                surfaces,
+                last_epoch,
+                revision_floor: floors.revision,
+            }),
             subscribers: Mutex::new(Vec::new()),
         })
     }
@@ -695,9 +862,17 @@ impl Store {
             None => Self::evictable(&inner, now)?,
             Some(_) => Vec::new(),
         };
-        changes.extend(evicted.iter().map(|victim| Change::DeleteSurface {
+        // From this device only: a replica keeps the surface.
+        changes.extend(evicted.iter().map(|victim| Change::EvictSurface {
             surface_id: victim.clone(),
         }));
+        // A new document (a create or a redraw) takes a new epoch above
+        // every one this store had; a replaced definition keeps its
+        // document's.
+        let epoch = match previous {
+            Some(live) if !redraw => live.row.epoch,
+            _ => next_epoch(inner.last_epoch)?,
+        };
 
         // Every create answers a token once (E01-REQ-29), the person's too:
         // whoever holds it is the only caller besides the person that reaches
@@ -717,13 +892,16 @@ impl Store {
             title: input.title.clone(),
             definition_rev: previous.map_or(0, |live| live.row.definition_rev) + 1,
             definition: Some(definition_text),
-            revision: previous.map_or(0, |live| live.row.revision) + 1,
+            revision: previous.map_or(inner.revision_floor, |live| live.row.revision) + 1,
             owner_token_sha256: match previous {
                 Some(live) => live.row.owner_token_sha256.clone(),
                 None => token.as_deref().map(sha256_hex),
             },
             last_active_ms: now,
             action_seq: previous.map_or(0, |live| live.row.action_seq),
+            epoch,
+            wire_authored: caller == Caller::Agent
+                || previous.is_some_and(|live| live.row.wire_authored),
         };
         changes.push(Change::PutSurface(row.clone()));
         let held = previous.map_or(0, |live| live.deltas_held);
@@ -750,11 +928,14 @@ impl Store {
 
         self.backend.commit(&changes)?;
 
+        inner.raise_epoch(epoch);
         for victim in evicted {
             // E01-REQ-34: one `deleteSurface` per evicted surface, a
             // dismissed one's included.
             if let Some(gone) = inner.surfaces.remove(&victim) {
-                self.emit(&delete_batch(&victim, gone.row.revision + 1), true);
+                let revision = gone.row.revision + 1;
+                inner.raise_revision(revision);
+                self.emit(&delete_batch(&victim, revision), true);
             }
         }
         let live = Live {
@@ -868,6 +1049,7 @@ impl Store {
         let mut row = live.row.clone();
         row.revision += 1;
         row.last_active_ms = self.clock.now_ms();
+        row.wire_authored |= caller == Caller::Agent;
         let mut changes = vec![Change::PutSurface(row.clone())];
         let (state_changes, held) = self.state_changes(id, &doc, &since, live.deltas_held, None)?;
         changes.extend(state_changes);
@@ -951,6 +1133,7 @@ impl Store {
                     surface_id: id.to_owned(),
                 }])?;
                 inner.surfaces.remove(id);
+                inner.raise_revision(revision);
                 if was_live {
                     self.emit(&delete_batch(id, revision), true);
                 }
@@ -967,12 +1150,16 @@ impl Store {
                     context: Map::new(),
                     at_ms: now,
                 };
+                // The emptied document is a new one (A2UI/AD-4): its epoch
+                // is a new one, so no replica merges it with the old.
+                let epoch = next_epoch(inner.last_epoch)?;
                 let row = SurfaceRow {
                     title: None,
                     definition: None,
                     revision: live.row.revision + 1,
                     last_active_ms: now,
                     action_seq: action.seq,
+                    epoch,
                     ..live.row.clone()
                 };
                 let mut changes = vec![
@@ -995,6 +1182,7 @@ impl Store {
                 self.backend.commit(&changes)?;
 
                 let revision = row.revision;
+                inner.raise_epoch(epoch);
                 if let Some(live) = inner.surfaces.get_mut(id) {
                     live.row = row;
                     live.definition = None;
@@ -1278,11 +1466,9 @@ impl Store {
     }
 
     /// The surface's state as a headed blob: a snapshot, or the changes
-    /// since the version `since` (E04's replication and the merge fuzz).
-    #[cfg_attr(
-        not(test),
-        allow(dead_code, reason = "E04's Syncular replication calls it")
-    )]
+    /// since the version `since` (the merge fuzz; replication sends the
+    /// backend's own changes).
+    #[cfg(test)]
     pub(crate) fn export_state(
         &self,
         surface_id: &str,
@@ -1302,10 +1488,7 @@ impl Store {
 
     /// The surface's state version, opaque: what [`Store::export_state`]
     /// takes as `since`.
-    #[cfg_attr(
-        not(test),
-        allow(dead_code, reason = "E04's Syncular replication calls it")
-    )]
+    #[cfg(test)]
     pub(crate) fn state_version(&self, surface_id: &str) -> Result<Vec<u8>, A2uiError> {
         let inner = self.read()?;
         let live = Self::reach(&inner, Key::Person, surface_id, false)?;
@@ -1313,29 +1496,45 @@ impl Store {
     }
 
     /// Merge a remote snapshot or delta into the surface, checked as a
-    /// patch is: only `/state` may change, within its bounds. Answers the
-    /// revision; an import that changes nothing commits nothing.
-    #[cfg_attr(
-        not(test),
-        allow(dead_code, reason = "E04's Syncular replication calls it")
-    )]
-    pub(crate) fn import_state(&self, surface_id: &str, blob: &[u8]) -> Result<u64, A2uiError> {
+    /// patch is: only `/state` may change, within its bounds. A blob past
+    /// `a2uiBlobMaxBytes` is refused before it is decoded, one the codec
+    /// cannot read is `a2ui_codec`, and one that waits for a dependency is
+    /// deferred: nothing of it is merged or persisted, so the live document
+    /// and `a2ui.db` never hold history that was not validated whole.
+    #[cfg(test)]
+    pub(crate) fn import_state(
+        &self,
+        surface_id: &str,
+        blob: &[u8],
+    ) -> Result<Imported, A2uiError> {
         traced(surface_id, blob.len(), || {
-            let revision = self.import(surface_id, blob)?;
-            Ok((revision, revision))
+            validate::surface_id(surface_id)?;
+            blob_bytes(blob.len())?;
+            let mut inner = self.write()?;
+            self.import_in(&mut inner, surface_id, blob)
         })
     }
 
-    fn import(&self, surface_id: &str, blob: &[u8]) -> Result<u64, A2uiError> {
-        validate::surface_id(surface_id)?;
-        let mut inner = self.write()?;
-        let live = Self::reach(&inner, Key::Person, surface_id, false)?;
+    /// [`Store::import_state`] under the write lock: the outcome and the
+    /// surface's revision after it.
+    fn import_in(
+        &self,
+        inner: &mut Inner,
+        surface_id: &str,
+        blob: &[u8],
+    ) -> Result<(Imported, u64), A2uiError> {
+        blob_bytes(blob.len())?;
+        let live = Self::reach(inner, Key::Person, surface_id, false)?;
         let doc = self.codec.fork(&live.doc)?;
         let since = self.codec.version(&doc)?;
         let before = doc.oplog_vv();
-        let imported = LoroCodec::import_status(&doc, blob)?;
-        if !imported.applied && !imported.pending {
-            return Ok(live.row.revision);
+        let imported = LoroCodec::import_status(&doc, blob).map_err(codec_error)?;
+        if imported.pending {
+            // The fork is dropped: whatever applied waits with the rest.
+            return Ok((Imported::Deferred, live.row.revision));
+        }
+        if !imported.applied {
+            return Ok((Imported::Unchanged, live.row.revision));
         }
         only_state_containers(&doc, &before)?;
         let whole = self.codec.value(&doc)?;
@@ -1353,10 +1552,8 @@ impl Store {
         validate::post_state(&state, components_of(live))?;
 
         let mut row = live.row.clone();
-        if imported.applied {
-            row.revision += 1;
-            row.last_active_ms = self.clock.now_ms();
-        }
+        row.revision += 1;
+        row.last_active_ms = self.clock.now_ms();
         let mut changes = vec![Change::PutSurface(row.clone())];
         let (state_changes, held) = self.state_changes(
             surface_id,
@@ -1367,7 +1564,7 @@ impl Store {
         )?;
         changes.extend(state_changes);
 
-        self.backend.commit(&changes)?;
+        self.backend.commit_arrival(&changes)?;
 
         let revision = row.revision;
         if let Some(live) = inner.surfaces.get_mut(surface_id) {
@@ -1375,22 +1572,253 @@ impl Store {
             live.doc = doc;
             live.deltas_held = held;
         }
-        if imported.applied {
-            self.emit(
-                &A2uiBatchVm {
-                    surface_id: surface_id.to_owned(),
-                    revision,
-                    title: None,
-                    messages: vec![A2uiMessage::update_data_model(
-                        surface_id,
-                        "/state",
-                        Value::Object(state),
-                    )],
-                },
-                false,
+        self.emit(
+            &A2uiBatchVm {
+                surface_id: surface_id.to_owned(),
+                revision,
+                title: None,
+                messages: vec![A2uiMessage::update_data_model(
+                    surface_id,
+                    "/state",
+                    Value::Object(state),
+                )],
+            },
+            false,
+        );
+        Ok((Imported::Applied(revision), revision))
+    }
+
+    /// Take what a replica holds of a surface (E04): a definition is
+    /// validated as an upsert's and ordered by [`DefinitionKey`]; a state
+    /// blob is imported only into the document of its own epoch. Nothing of
+    /// a refused arrival changes, and none is retried until its row changes.
+    #[must_use]
+    pub fn arrive(&self, arrival: Arrival) -> Receipt {
+        let id = arrival.surface_id;
+        if validate::surface_id(&id).is_err() {
+            tracing::warn!(
+                reason = reason::SURFACE_ID,
+                "a2ui: a remote row was refused"
             );
+            return Receipt::Refused;
         }
-        Ok(revision)
+        let outcome = match arrival.remote {
+            Remote::Surface {
+                epoch,
+                definition_rev,
+                title,
+                definition,
+            } => self.arrive_surface(&id, epoch, definition_rev, title, definition),
+            Remote::State { epoch, bytes } => self.arrive_state(&id, epoch, &bytes),
+        };
+        match outcome {
+            Ok(receipt) => receipt,
+            Err(error) if error.code() == Code::Internal => {
+                tracing::warn!(surface = %id, error = %error, "a2ui: a remote row waits");
+                Receipt::Deferred
+            }
+            Err(error) => {
+                tracing::warn!(
+                    surface = %id,
+                    reason = error.reason().unwrap_or_default(),
+                    "a2ui: a remote row was refused"
+                );
+                Receipt::Refused
+            }
+        }
+    }
+
+    /// Hand the backend a callback into [`Store::arrive`]. It holds the
+    /// store weakly: once the store is dropped every arrival waits.
+    pub fn listen(self: &Arc<Self>) {
+        let store = Arc::downgrade(self);
+        self.backend
+            .on_remote(Arc::new(move |arrival| match store.upgrade() {
+                Some(store) => store.arrive(arrival),
+                None => Receipt::Deferred,
+            }));
+    }
+
+    fn arrive_surface(
+        &self,
+        id: &str,
+        epoch: u64,
+        definition_rev: u64,
+        title: Option<String>,
+        definition: Option<String>,
+    ) -> Result<Receipt, A2uiError> {
+        safe_numbers(&[epoch, definition_rev])?;
+        let mut inner = self.write()?;
+        let remote = definition_key_of(
+            epoch,
+            definition_rev,
+            definition.as_deref(),
+            title.as_deref(),
+        );
+        let local = inner.surfaces.get(id);
+        if local.is_some_and(|live| remote <= definition_key(&live.row)) {
+            return Ok(Receipt::Applied);
+        }
+        if local.is_none() && definition.is_none() {
+            // Gone where it was written, and never here: nothing to do,
+            // however full the store is.
+            return Ok(Receipt::Applied);
+        }
+        if local.is_none()
+            && u64::try_from(inner.surfaces.len()).unwrap_or(u64::MAX) >= LIMITS.max_surfaces
+        {
+            // An arrival never evicts: it waits for a free place.
+            return Ok(Receipt::Deferred);
+        }
+        let now = self.clock.now_ms();
+        let Some(text) = definition else {
+            // Dismissed or deleted where it was written: not live here.
+            let Some(live) = local else {
+                return Ok(Receipt::Applied);
+            };
+            let was_live = live.is_live();
+            let row = SurfaceRow {
+                title: None,
+                definition: None,
+                definition_rev,
+                epoch,
+                revision: live.row.revision + 1,
+                last_active_ms: now,
+                ..live.row.clone()
+            };
+            let changes = [
+                Change::PutSurface(row.clone()),
+                Change::ReplaceState {
+                    surface_id: id.to_owned(),
+                    snapshot: None,
+                    covered: live.deltas_held,
+                },
+            ];
+            let doc = self.codec.empty(self.peer)?;
+            self.backend.commit_arrival(&changes)?;
+            let revision = row.revision;
+            inner.raise_epoch(epoch);
+            if let Some(live) = inner.surfaces.get_mut(id) {
+                live.row = row;
+                live.definition = None;
+                live.doc = doc;
+                live.deltas_held = 0;
+            }
+            if was_live {
+                self.emit(&delete_batch(id, revision), true);
+            }
+            return Ok(Receipt::Applied);
+        };
+
+        // Validated exactly as an upsert's definition and title.
+        batch_bytes(text.len())?;
+        let definition: Definition = serde_json::from_str(&text).map_err(|_| {
+            A2uiError::refuse(reason::DEFINITION, "a remote definition does not parse")
+        })?;
+        if definition.catalog_id != CATALOG_ID {
+            return Err(A2uiError::refuse(
+                reason::NOT_IN_CATALOG,
+                "a definition draws from keeper:a2ui/v1",
+            ));
+        }
+        for component in &definition.components {
+            validate::scan_map(component, true)?;
+        }
+        if let Some(title) = &title {
+            validate::scan(&Value::String(title.clone()), false)?;
+        }
+        validator()?.definition(&definition.catalog_id, &definition.components)?;
+        let same_doc = local.is_some_and(|live| live.row.epoch == epoch);
+        let doc = match local {
+            Some(_) if same_doc => None,
+            _ => Some(self.codec.empty(self.peer)?),
+        };
+        let state = match (&doc, local) {
+            (None, Some(live)) => LoroCodec::state(&live.doc),
+            _ => Map::new(),
+        };
+        validate::post_state(&state, &definition.components)?;
+
+        let row = SurfaceRow {
+            surface_id: id.to_owned(),
+            title,
+            definition_rev,
+            definition: Some(text),
+            revision: local.map_or(inner.revision_floor, |live| live.row.revision) + 1,
+            owner_token_sha256: local.and_then(|live| live.row.owner_token_sha256.clone()),
+            last_active_ms: now,
+            action_seq: local.map_or(0, |live| live.row.action_seq),
+            epoch,
+            wire_authored: local.is_some_and(|live| live.row.wire_authored),
+        };
+        let was_live = local.is_some_and(Live::is_live);
+        let mut changes = vec![Change::PutSurface(row.clone())];
+        if let (Some(live), Some(_)) = (local, &doc) {
+            changes.push(Change::ReplaceState {
+                surface_id: id.to_owned(),
+                snapshot: None,
+                covered: live.deltas_held,
+            });
+        }
+        self.backend.commit_arrival(&changes)?;
+
+        inner.raise_epoch(epoch);
+        let live = match inner.surfaces.remove(id) {
+            Some(mut live) => {
+                live.row = row;
+                live.definition = Some(definition);
+                if let Some(doc) = doc {
+                    live.doc = doc;
+                    live.deltas_held = 0;
+                }
+                live
+            }
+            None => Live {
+                row,
+                definition: Some(definition),
+                doc: match doc {
+                    Some(doc) => doc,
+                    None => self.codec.empty(self.peer)?,
+                },
+                deltas_held: 0,
+                actions: Vec::new(),
+            },
+        };
+        let batch = if was_live && same_doc {
+            A2uiBatchVm {
+                surface_id: id.to_owned(),
+                revision: live.row.revision,
+                title: live.row.title.clone(),
+                messages: vec![A2uiMessage::update_components(
+                    id,
+                    components_of(&live).to_vec(),
+                )],
+            }
+        } else {
+            full_batch(&live, state)
+        };
+        inner.surfaces.insert(id.to_owned(), live);
+        self.emit(&batch, false);
+        Ok(Receipt::Applied)
+    }
+
+    fn arrive_state(&self, id: &str, epoch: u64, bytes: &[u8]) -> Result<Receipt, A2uiError> {
+        safe_numbers(&[epoch])?;
+        blob_bytes(bytes.len())?;
+        let mut inner = self.write()?;
+        let Some(live) = inner.surfaces.get(id) else {
+            return Ok(Receipt::Deferred);
+        };
+        if epoch < live.row.epoch || (epoch == live.row.epoch && !live.is_live()) {
+            return Ok(Receipt::Applied);
+        }
+        if epoch > live.row.epoch {
+            return Ok(Receipt::Deferred);
+        }
+        Ok(match self.import_in(&mut inner, id, bytes)?.0 {
+            Imported::Deferred => Receipt::Deferred,
+            Imported::Applied(_) | Imported::Unchanged => Receipt::Applied,
+        })
     }
 
     /// How many `state_watch` subscribers the store holds.
@@ -1416,6 +1844,48 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Review 1: a new epoch's counter is one above `last`'s, its low 20
+    /// bits random, and it never passes 2^53 − 1.
+    #[test]
+    fn epochs_count_in_the_high_bits_with_random_low_bits() {
+        let first = next_epoch(0).expect("epoch");
+        assert_eq!(first >> EPOCH_RANDOM_BITS, 1);
+        let next = next_epoch(first).expect("epoch");
+        assert_eq!(next >> EPOCH_RANDOM_BITS, 2);
+        assert!(next > first);
+        // A v1 row's epoch (a small counter) is passed too.
+        assert!(next_epoch(7).expect("epoch") > 7);
+        let lows: std::collections::BTreeSet<u64> = (0..16)
+            .map(|_| next_epoch(0).expect("epoch") & ((1 << EPOCH_RANDOM_BITS) - 1))
+            .collect();
+        assert!(lows.len() > 1, "the low bits are random");
+        let top = next_epoch(MAX_SAFE - (1 << EPOCH_RANDOM_BITS)).expect("the last counter");
+        assert!(top <= MAX_SAFE);
+        assert!(next_epoch(MAX_SAFE).is_err());
+        assert!(next_epoch(top).is_err());
+    }
+
+    /// Review 14c: a definition's key reads its canonical JSON: the same
+    /// definition with its object keys reordered has the same key.
+    #[test]
+    fn a_definition_key_ignores_key_order() {
+        let one = r#"{"catalog_id":"keeper:a2ui/v1","components":[{"id":"root","component":"Text","text":"hi"}]}"#;
+        let other = r#"{ "components": [ {"text": "hi", "component": "Text", "id": "root"} ], "catalog_id": "keeper:a2ui/v1" }"#;
+        assert_eq!(
+            definition_key_of(3, 2, Some(one), Some("T")),
+            definition_key_of(3, 2, Some(other), Some("T"))
+        );
+        assert_ne!(
+            definition_key_of(3, 2, Some(one), Some("T")),
+            definition_key_of(3, 2, Some(one), Some("U"))
+        );
+        let reordered = r#"{"catalog_id":"keeper:a2ui/v1","components":[{"id":"root","component":"Text","text":"ho"}]}"#;
+        assert_ne!(
+            definition_key_of(3, 2, Some(one), Some("T")),
+            definition_key_of(3, 2, Some(reordered), Some("T"))
+        );
+    }
 
     #[test]
     fn system_action_ids_are_ulids() {

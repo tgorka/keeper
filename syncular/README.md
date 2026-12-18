@@ -18,7 +18,7 @@ keeper ships no server URL).
 | `syncular.ir.json` | the neutral schema IR a native client loads at runtime (generated) |
 | `syncular.generated.ts` | `schema`, a `ServerSchema`, and the row types (generated) |
 | `syncular.queries.ir.json`, `syncular.queries.ts` | the analysed queries and their descriptors, with the relation plans a server registers (generated) |
-| `limits.json` | the bounds both sides read: `attachmentMaxBytes` (26,214,400), the most bytes one attachment's blob may have; `filePartThresholdBytes` (67,108,864), the largest file that goes in one presigned `PUT`; `filePartBytes` (67,108,864), the size of every part but the last, grown to `ceil(size / 10000)` rounded up to a MiB when needed (no file size bound); `graphMaxEvents` (100,000), the longest accepted graph prefix one generation may hold; `graphMaxEntities` (1,000,000), the most graph entities one generation may hold; `graphExportMaxBytes` (1,073,741,824), the most bytes one graph export may have; `settingValueMaxBytes` (16,384), the longest `value` a `settings_values` or `config_values` row holds before it must be a blob (*Settings*); `modelFileMaxBytes` (5,368,709,120), the most bytes one file of a published model set may have, sent in one presigned `PUT` on the admin path (*Model sets*); and the generic job bounds (*Jobs*): `jobRowMaxBytes` (65,536), the most bytes an encoded `jobs.*` command, and so a row it writes, may have; `jobInlineMaxBytes` (16,384), the most canonical bytes of an inline `input` or `result`; `jobNoteMaxBytes` (1,024), the most bytes of a progress note or a failure's sentence; `jobRefsMax` (64), the most references one job's input may name; `jobEffectsMax` (256), the most effects one completion or failure may report; `jobPlanMaxBytes` (1,048,576), the most bytes of a plan blob; `jobOpenMaxPerDomain` (10,000), the most jobs not yet ended one domain may hold; `jobAttemptsMax` (10), the highest `max_attempts`; `jobLeaseMinMs` (10,000) and `jobLeaseMaxMs` (600,000), the shortest and longest lease a claim may ask for; and the A2UI bounds (keeper's `keeper-a2ui-api` reads them as `LIMITS`; E01 story 2 may retune them): `a2uiMaxSurfaces` (16), the most surfaces one device's store holds; `a2uiBatchMaxBytes` (65,536), the most bytes of one batch's JSON (an upsert's or a patch's input); `a2uiBatchMaxMessages` (16), the most messages one batch may carry; `a2uiMaxComponents` (128), the most components one surface's definition may have; `a2uiStringMaxBytes` (8,192), the most bytes of one string in a definition or in state; `a2uiTemplateMaxItems` (500), the most items one `List` template may render; `a2uiStateMaxBytes` (1,048,576), the most bytes of one surface's `/state` as JSON; `a2uiMaxRetainedActions` (100), the most actions one surface's log keeps; `a2uiCompactAfterDeltas` (64), the deltas after which a surface's state is compacted into a new snapshot; `a2uiSurfaceIdleTtlMs` (3,600,000), how long a surface with no upsert, patch, action or dismissal stays before a create may evict it; `a2uiPresentMaxPerMinute` (600), the most `present` calls one device takes in a minute; `a2uiCoalesceWindowMs` (250), the window within which a replica coalesces one surface's deltas before it writes; hand-written, never generated |
+| `limits.json` | the bounds both sides read: `attachmentMaxBytes` (26,214,400), the most bytes one attachment's blob may have; `filePartThresholdBytes` (67,108,864), the largest file that goes in one presigned `PUT`; `filePartBytes` (67,108,864), the size of every part but the last, grown to `ceil(size / 10000)` rounded up to a MiB when needed (no file size bound); `graphMaxEvents` (100,000), the longest accepted graph prefix one generation may hold; `graphMaxEntities` (1,000,000), the most graph entities one generation may hold; `graphExportMaxBytes` (1,073,741,824), the most bytes one graph export may have; `settingValueMaxBytes` (16,384), the longest `value` a `settings_values` or `config_values` row holds before it must be a blob (*Settings*); `modelFileMaxBytes` (5,368,709,120), the most bytes one file of a published model set may have, sent in one presigned `PUT` on the admin path (*Model sets*); and the generic job bounds (*Jobs*): `jobRowMaxBytes` (65,536), the most bytes an encoded `jobs.*` command, and so a row it writes, may have; `jobInlineMaxBytes` (16,384), the most canonical bytes of an inline `input` or `result`; `jobNoteMaxBytes` (1,024), the most bytes of a progress note or a failure's sentence; `jobRefsMax` (64), the most references one job's input may name; `jobEffectsMax` (256), the most effects one completion or failure may report; `jobPlanMaxBytes` (1,048,576), the most bytes of a plan blob; `jobOpenMaxPerDomain` (10,000), the most jobs not yet ended one domain may hold; `jobAttemptsMax` (10), the highest `max_attempts`; `jobLeaseMinMs` (10,000) and `jobLeaseMaxMs` (600,000), the shortest and longest lease a claim may ask for; and the A2UI bounds (keeper's `keeper-a2ui-api` reads them as `LIMITS`; E01 story 2 may retune them): `a2uiMaxSurfaces` (16), the most surfaces one device's store holds; `a2uiBatchMaxBytes` (65,536), the most bytes of one batch's JSON (an upsert's or a patch's input); `a2uiBatchMaxMessages` (16), the most messages one batch may carry; `a2uiMaxComponents` (128), the most components one surface's definition may have; `a2uiStringMaxBytes` (8,192), the most bytes of one string in a definition or in state; `a2uiTemplateMaxItems` (500), the most items one `List` template may render; `a2uiStateMaxBytes` (1,048,576), the most bytes of one surface's `/state` as JSON; `a2uiMaxRetainedActions` (100), the most actions one surface's log keeps; `a2uiCompactAfterDeltas` (64), the deltas after which a surface's state is compacted into a new snapshot; `a2uiSurfaceIdleTtlMs` (3,600,000), how long a surface with no upsert, patch, action or dismissal stays before a create may evict it; `a2uiPresentMaxPerMinute` (600), the most `present` calls one device takes in a minute; `a2uiCoalesceWindowMs` (250), the window within which a replica coalesces one surface's deltas before it writes; `a2uiBlobMaxBytes` (4,194,304), the most bytes of one surface's snapshot or delta blob, header included (*A2UI*): a store refuses a larger one before decoding it and never writes one to a replica; hand-written, never generated |
 | `a2ui-catalog-v1.json` | the `keeper:a2ui/v1` catalog (A2UI/AD-7): its twelve components and the functions a surface may call, `inputBindings` (the property of each input component that binds the person's value, under `/draft`, never `/state`), the renderer capabilities `@a2ui/web_core` emits for v1.0 and the catalog's self-contained validation schema; generated from keeper's `src/components/a2ui/catalog-api.ts` by `bun run gen:a2ui-catalog`, never edited by hand, and checked by `bun run check:a2ui-catalog` (drift, and no `Image`, `Video`, `AudioPlayer`, `openUrl` or other entry outside the allowlist); within v1 it changes only by addition |
 | `a2ui.vectors.json` | the A2UI surfaces' shared vectors: operation steps accepted or refused with a code and an `a2ui_` reason, in groups C3 (ids, path segments, owner tokens), C4 (bounds at and past `limits.json`), I1 (atomic batches), I4 (`send_data_model`), A11Y (`@accessibility.label`), INV1 (the closed catalog) and I2 (`/state` and `/draft`); bounds are written as `{"limit", "plus"}` over `limits.json` keys, never as numbers, except the C4 batch-bytes and state-bytes cases, whose string counts, padding and number of patches are numbers (sizes derived from several bounds at once) that `keeper-a2ui-api`'s vectors test re-derives from `limits.json`; hand-written, never generated, and reproduced by every implementation (keeper's in `keeper-a2ui`, E01 story 2) |
 | `vocabulary.json` | the closed word sets both sides read: `efforts` (the reasoning efforts a session may name), `grantTiers` (the tiers a standing grant may cover), `roles` (the four roles a membership of a domain may carry, *Domains and the map*), `handle` (the word lists a session's handle is made of, with examples) and `personAgentKey` (examples of the person-agent key); hand-written, never generated |
@@ -209,6 +209,15 @@ Schema 18 (`0018_knowledge_graph_generated`, story 117.3) appends one nullable c
 earlier schemas beside 18 with the column omitted. A keeper build before this contract refuses a
 walk page whose row carries `generated` (the walk row stays strict), so no describe proposal is
 approved on a domain until every installed client carries this contract.
+
+### Schema 19 release prerequisite
+
+Schema 19 (`0019_a2ui`, E04 story 1) adds `a2ui_surfaces`, `a2ui_snapshots`, `a2ui_deltas` and
+`a2ui_actions` under a new variable, `a2ui_owner` (column `owner_actor`), and the subscription
+`a2uiOwn`; it changes nothing else: migrations `0001` through `0018` are unchanged. The server
+serves earlier schemas beside 19 with the four tables omitted, grants `a2ui_owner` (*A2UI*) before
+a schema-19 keeper writes a row, and refuses every write of the four tables until it enforces
+*A2UI*'s checks (keeper-hq's validator, E04 story 2).
 
 ## Settings
 
@@ -442,6 +451,7 @@ request a single variable alone, so a wildcard would be a public read of every t
 | `files_reviewer` | a reviewer's actor id | itself | never (no value) | `files_proposal_reviewers` (schema 14) |
 | `jobs_page` | `<domain>/open` or `<domain>/<yyyy-mm>` (*Jobs*) | as the domain's job-read policy grants (membership of the domain) | when the instance serves the domain | `jobs`, `job_claims` (schema 12) |
 | `jobs_nodes` | the domain's name | as `jobs_page` | as `jobs_page` | `job_capabilities` (schema 12) |
+| `a2ui_owner` | an actor id | itself | never (no value) | `a2ui_surfaces`, `a2ui_snapshots`, `a2ui_deltas`, `a2ui_actions` (schema 19) |
 
 A member who is not a reader receives a session's messages and its streamed text, and never its
 reasoning, tool calls (with their arguments and results) or approvals: those live only under
@@ -2284,3 +2294,51 @@ bound of `limits.json`. The stable codes: `invalid_request`, `unsupported_versio
 `too_many_open`, `job_exists`, `unknown_job`, `terminal`, `conflict`, `not_due`,
 `attempts_exhausted`, `stale_attempt`, `plan_exists`, `input_moved`, `invalid_effect`,
 `cancel_requested`.
+
+## A2UI
+
+A person's agent surfaces (A2UI/AD-2, AD-14; E04 story 1) live in each device's own store
+(`<data dir>/a2ui/a2ui.db`); a device whose person chose a sync target on it
+(`a2ui.sync_target`, a device-local setting no file and no agent sets) replicates them into that
+one domain as rows of four tables. `keeper-a2ui` is keeper's writer and the one reader that
+decodes their state; a server checks them without decoding it.
+
+**Tables** (`migrations/0019_a2ui/up.sql`; no declared reference, since one commit's rows may
+land before the definition they belong to):
+
+- `a2ui_surfaces`: `id` (`<owner_actor>:<surface_id>`), `owner_actor`, `surface_id`, `epoch`,
+  `definition_rev`, `title`, `definition` (JSON `{"catalog_id", "components"}`; null, with
+  `title`, once the surface was dismissed or deleted), `updated_at_ms`, authorship.
+- `a2ui_snapshots`: `id` (`<owner_actor>:<surface_id>:<client>`, one per writing device),
+  `owner_actor`, `surface_id`, `epoch`, `bytes`, `updated_at_ms`, authorship.
+- `a2ui_deltas`: `id` (`<owner_actor>:<surface_id>:<epoch>:<sha256 hex of bytes>`), `owner_actor`,
+  `surface_id`, `epoch`, `bytes`, `created_at_ms`, authorship. A writer deletes its own deltas once
+  a snapshot of its own covers them.
+- `a2ui_actions`: `id` (`<owner_actor>:<surface_id>:<action_id>`), `owner_actor`, `surface_id`,
+  `epoch`, `action_id`, `source_component_id`, `event`, `context` (JSON), `at_ms`, authorship.
+  Written only by a device whose `a2ui.sync_actions` is on; never read back by keeper, and to
+  every other reader untrusted data, never a decision (A2UI/AD-11).
+
+**Scope.** All four are under `a2ui_owner:{a2ui_owner}` on `owner_actor`. The server resolves
+`a2ui_owner` to `[self]` for a person and to nothing for an agent instance or a tool; a device
+subscribes with `a2uiOwn`. Rows are plaintext in the person's own domain (AD-421).
+
+**Queries** (`queries/a2ui.syql`): `a2uiSurfaces(ownerActor)` reads a person's definitions by
+`id`; `a2uiSnapshots`, `a2uiDeltas` (by `id`) and `a2uiActions` (by `at_ms, id`) read one
+surface's rows, each `(ownerActor, surfaceId)`.
+
+**State.** A surface's `/state` is one CRDT document per `epoch`. Every `bytes` starts with the
+codec header line `{"codec":"loro","codec_version":1}\n` and is at most `a2uiBlobMaxBytes`; a
+server checks the header and the size and never decodes the rest. A redraw, a dismissal or a
+re-create starts a new document at a higher `epoch`, so rows of a lower `epoch` than a device's
+own are ignored and two documents are never merged. A new `epoch` is a counter in the high bits
+with 20 random low bits, so two devices that start a document of one surface from the same epoch
+(both offline) still write two different epochs, and the higher one wins whole; an `epoch` or a
+`definition_rev` past 2^53 - 1 is refused. No draft (`/draft`) is ever a column, a key or
+a value of these tables (A2UI/AD-5).
+
+**Definitions.** A definition draws only from `a2ui-catalog-v1.json` within `limits.json`'s
+`a2ui*` bounds, and a receiving device validates it as its own store validates an upsert. Devices
+order a surface's definitions by `(epoch, definition_rev, sha256(definition ‖ 0x00 ‖ title))`,
+compared in that order, with the definition's canonical JSON (keys sorted) and an absent
+definition or title read as empty: the greater wins on every device.

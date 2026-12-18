@@ -432,6 +432,33 @@ pub const KEYS: &[KeySpec] = &[
         summary: "Whether the Favorites section of the room list starts collapsed.",
         example: "true",
     },
+    // ---- a2ui ------------------------------------------------------------
+    KeySpec {
+        key: "a2ui.sync_target",
+        family: false,
+        scope: Scope::SessionState,
+        travel: TravelClass::Never,
+        settable: Settable::Never(
+            "where this device's agent surfaces replicate is chosen on this device, by you; no file can choose it",
+        ),
+        shape: Shape::Json,
+        default: "",
+        summary: "The one `(server, domain)` this device's agent surfaces replicate into (`{\"server\": …, \"domain\": …}`), never a bare name. Empty or unreadable: they stay on this device. An agent's surface travels only when the domain is also on the local socket's reach list.",
+        example: "",
+    },
+    KeySpec {
+        key: "a2ui.sync_actions",
+        family: false,
+        scope: Scope::SessionState,
+        travel: TravelClass::Never,
+        settable: Settable::Never(
+            "whether your clicks on agent surfaces leave this device is chosen on this device, by you; no file can switch it on",
+        ),
+        shape: Shape::Flag01,
+        default: "0",
+        summary: "Whether the actions you take on agent surfaces (a click's bound context, a dismissal) replicate with them to the sync target. Off: they stay on this device.",
+        example: "",
+    },
     // ---- account ---------------------------------------------------------
     KeySpec {
         key: "account.",
@@ -1648,6 +1675,22 @@ is worth a sentence back.
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// E04-REQ-03: the A2UI sync target and the actions flag are chosen on
+    /// this device, by the person: never travel, never set by a file.
+    #[test]
+    fn the_a2ui_sync_keys_stay_on_this_device() {
+        for key in ["a2ui.sync_target", "a2ui.sync_actions"] {
+            let spec = spec(key).expect(key);
+            assert_eq!(spec.scope, Scope::SessionState, "{key}");
+            assert_eq!(spec.travel, TravelClass::Never, "{key}");
+            assert!(matches!(spec.settable, Settable::Never(_)), "{key}");
+            assert!(layer_may_set(key, true).is_err(), "{key}");
+            assert!(spec.example.is_empty(), "{key}");
+        }
+        assert_eq!(spec("a2ui.sync_target").expect("key").shape, Shape::Json);
+        assert_eq!(spec("a2ui.sync_actions").expect("key").default, "0");
+    }
 
     #[test]
     fn no_key_is_listed_twice_and_families_end_in_a_dot() {
