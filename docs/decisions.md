@@ -2402,8 +2402,6 @@ own container rather than a separate phone sync protocol.
 
 ## D-45 — The drives are rows and bytes the person runs, and git keeps their history
 
-Number provisional until the coordinator allocates it at landing.
-
 The owner noted that "obezne drivy ktore sa w git ciagle sie zacinaja i nie synchronizuja dobrze"
 and "przelaczenie danych z drive na rustfs to jest bardzo istnotne" (OI §4). This entry records that
 tgdrive and neuradrive move from git to synced manifest rows and object-store bytes served by the
