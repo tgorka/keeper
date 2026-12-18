@@ -20,6 +20,7 @@
       "!syncular/syncular.ir.json",
       "!syncular/syncular.queries.ir.json",
       "!syncular/syncular.migrations.lock.json",
+      "!syncular/a2ui-catalog-v1.json",
       "!_bmad",
       "!_bmad-output",
       "!.agents/skills",

@@ -182,6 +182,87 @@ def main():
         write_state(ops, classification=cls)
         run_check(root, base_path, True, "passed (3 operations)", "added read op classified GREEN")
 
+        # 7b. A2UI/AD-8: a write that becomes `present` is a less strict
+        # effect; it fails unless breaking.toml excuses it, and the excused
+        # change still needs its `class` classification.
+        ops = copy.deepcopy(base_ops)
+        ops[1]["effect"] = "present"
+        write_state(ops)
+        run_check(
+            root, base_path, False, "graph.apply: effect became less strict write -> present",
+            "write downgraded to present RED",
+        )
+        excuse = (
+            '[[breaking]]\n'
+            'id = "graph.apply"\n'
+            'change = "effect"\n'
+            'reason = "surface display only, ruled in fixture"\n'
+        )
+        write_state(ops, breaking=excuse)
+        out = run_check(
+            root, base_path, False, "graph.apply: missing classification for change='class'",
+            "write downgraded to present excused, unclassified RED",
+        )
+        assert "effect became less strict" not in out, out
+        cls = (
+            '[[classified]]\n'
+            'id = "graph.apply"\n'
+            'change = "class"\n'
+            'reviewer = "alice"\n'
+            'reason = "surface display only"\n'
+            f'sha256 = "{part_sha256("present")}"\n'
+        )
+        write_state(ops, breaking=excuse, classification=cls)
+        run_check(root, base_path, True, "passed (2 operations)", "write downgraded to present excused GREEN")
+
+        # 7c. `present` ranks below `write` and above `read`: a read that
+        # becomes present is stricter and needs only its classification.
+        ops = copy.deepcopy(base_ops)
+        ops[0]["effect"] = "present"
+        cls = (
+            '[[classified]]\n'
+            'id = "app.alpha"\n'
+            'change = "class"\n'
+            'reviewer = "alice"\n'
+            'reason = "now draws a surface"\n'
+            f'sha256 = "{part_sha256("present")}"\n'
+        )
+        write_state(ops, classification=cls)
+        run_check(root, base_path, True, "passed (2 operations)", "read raised to present GREEN")
+
+        # 7d. An added `present` operation needs its classification line, as
+        # an added read or write does; an added `decide` one does not.
+        added = make_op("a2ui.state_patch", effect="present")
+        ops = copy.deepcopy(base_ops) + [added]
+        write_state(ops)
+        run_check(root, base_path, False, "a2ui.state_patch: missing classification for change='added'",
+                  "added present op unclassified RED")
+        added_part = {k: added[k] for k in ADDED_PART_KEYS}
+        cls = (
+            '[[classified]]\n'
+            'id = "a2ui.state_patch"\n'
+            'change = "added"\n'
+            'reviewer = "alice"\n'
+            'reason = "surface display"\n'
+            f'sha256 = "{part_sha256(added_part)}"\n'
+        )
+        write_state(ops, classification=cls)
+        run_check(root, base_path, True, "passed (3 operations)", "added present op classified GREEN")
+        ops = copy.deepcopy(base_ops) + [make_op("a2ui.action_emit", effect="decide")]
+        write_state(ops)
+        run_check(root, base_path, True, "passed (3 operations)", "added decide op GREEN")
+
+        # 7e. A `present` operation that becomes `read` is less strict too.
+        present_base = Path(temporary) / "present-base.json"
+        present_ops = copy.deepcopy(base_ops)
+        present_ops[0]["effect"] = "present"
+        present_base.write_text(json.dumps({"operations": present_ops}), encoding="utf-8")
+        write_state(copy.deepcopy(base_ops))
+        run_check(
+            root, present_base, False, "app.alpha: effect became less strict present -> read",
+            "present lowered to read RED",
+        )
+
         # 8. Changing wire_forbid without a classification line fails.
         ops = copy.deepcopy(base_ops)
         ops[1]["wire_forbid"] = ["/secret"]

@@ -92,6 +92,9 @@ futures-util = { workspace = true }
 # real `Hq` behind a real socket. keeper-cli itself never links it (SR-3).
 keeper-sessions-api = { path = "../keeper-sessions-api", features = ["catalogue"] }
 keeper-notes-api = { path = "../keeper-notes-api", features = ["catalogue"] }
+# A2UI/AD-1 (E01): the a2ui catalogue enters the snapshot from its contract
+# crate; keeper-cli links no A2UI crate and composes no a2ui module.
+keeper-a2ui-api = { path = "../keeper-a2ui-api", features = ["catalogue"] }
 keeper-core-adapter = { path = "../keeper-core-adapter" }
 keeper-core = { path = "../keeper-core" }
 keeper-ports = { path = "../keeper-ports" }

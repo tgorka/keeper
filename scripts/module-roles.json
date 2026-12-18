@@ -1,5 +1,6 @@
 {
   "keeper": "composition-root",
+  "keeper-a2ui-api": "contract",
   "keeper-accounts": "implementation",
   "keeper-accounts-api": "contract",
   "keeper-app-api": "contract",

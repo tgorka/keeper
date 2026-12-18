@@ -40,6 +40,9 @@ pub enum Handler {
 }
 
 impl Handler {
+    /// The class of the witness this handler is given. No handler carries
+    /// [`Effect::Present`] until E02 adds its witness (A2UI/AD-8), so an
+    /// operation declaring it fails the start check whatever it is bound to.
     #[must_use]
     pub fn effect(&self) -> Effect {
         match self {

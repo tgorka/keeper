@@ -1,0 +1,217 @@
+//! What the shell streams to the webview (A2UI/AD-12): per surface, its
+//! monotonic `revision` and the standard A2UI v1.0 agent-to-renderer
+//! messages that bring the renderer to it. The webview feeds them to
+//! `@a2ui/web_core`'s `MessageProcessor` as they are.
+//!
+//! The messages are A2UI's own, in its `camelCase`: `{"version": "1.0",
+//! "createSurface": {…}}`. `createSurface` carries no `sendDataModel`: an
+//! action sends only its bound context (A2UI/AD-5, I4).
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use ts_rs::TS;
+
+/// One surface's step: the messages that take a renderer from the
+/// revision before to `revision`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[cfg_attr(feature = "catalogue", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct A2uiBatchVm {
+    pub surface_id: String,
+    /// The surface's revision after these messages; strictly increasing per
+    /// surface. A renderer drops a batch whose revision it has seen.
+    #[ts(type = "number")]
+    pub revision: u64,
+    pub messages: Vec<A2uiMessage>,
+}
+
+/// The A2UI protocol version every message names.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[cfg_attr(feature = "catalogue", derive(schemars::JsonSchema))]
+#[ts(export)]
+pub enum A2uiVersion {
+    #[default]
+    #[serde(rename = "1.0")]
+    V1_0,
+}
+
+/// One A2UI v1.0 message from the store to the renderer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[cfg_attr(feature = "catalogue", derive(schemars::JsonSchema))]
+#[serde(untagged)]
+#[ts(export)]
+pub enum A2uiMessage {
+    CreateSurface {
+        version: A2uiVersion,
+        #[serde(rename = "createSurface")]
+        #[ts(rename = "createSurface")]
+        create_surface: A2uiCreateSurface,
+    },
+    UpdateComponents {
+        version: A2uiVersion,
+        #[serde(rename = "updateComponents")]
+        #[ts(rename = "updateComponents")]
+        update_components: A2uiUpdateComponents,
+    },
+    UpdateDataModel {
+        version: A2uiVersion,
+        #[serde(rename = "updateDataModel")]
+        #[ts(rename = "updateDataModel")]
+        update_data_model: A2uiUpdateDataModel,
+    },
+    DeleteSurface {
+        version: A2uiVersion,
+        #[serde(rename = "deleteSurface")]
+        #[ts(rename = "deleteSurface")]
+        delete_surface: A2uiDeleteSurface,
+    },
+}
+
+/// `createSurface`: the surface exists, drawn from `catalogId`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[cfg_attr(feature = "catalogue", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct A2uiCreateSurface {
+    pub surface_id: String,
+    pub catalog_id: String,
+}
+
+/// `updateComponents`: the surface's components, each an A2UI component
+/// object (`{"id", "component", …}`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[cfg_attr(feature = "catalogue", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct A2uiUpdateComponents {
+    pub surface_id: String,
+    #[ts(type = "Array<Record<string, unknown>>")]
+    pub components: Vec<serde_json::Map<String, Value>>,
+}
+
+/// `updateDataModel`: the value at `path` (under `/state`), or the whole
+/// data model without one. `value` is always present: `null` deletes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[cfg_attr(feature = "catalogue", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct A2uiUpdateDataModel {
+    pub surface_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub path: Option<String>,
+    #[ts(type = "unknown")]
+    pub value: Value,
+}
+
+/// `deleteSurface`: the surface is gone.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[cfg_attr(feature = "catalogue", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct A2uiDeleteSurface {
+    pub surface_id: String,
+}
+
+impl A2uiMessage {
+    /// `createSurface` of `surface_id` from `catalog_id`.
+    #[must_use]
+    pub fn create_surface(surface_id: &str, catalog_id: &str) -> Self {
+        Self::CreateSurface {
+            version: A2uiVersion::V1_0,
+            create_surface: A2uiCreateSurface {
+                surface_id: surface_id.to_owned(),
+                catalog_id: catalog_id.to_owned(),
+            },
+        }
+    }
+
+    /// `updateComponents` of `surface_id`.
+    #[must_use]
+    pub fn update_components(
+        surface_id: &str,
+        components: Vec<serde_json::Map<String, Value>>,
+    ) -> Self {
+        Self::UpdateComponents {
+            version: A2uiVersion::V1_0,
+            update_components: A2uiUpdateComponents {
+                surface_id: surface_id.to_owned(),
+                components,
+            },
+        }
+    }
+
+    /// `updateDataModel` of `surface_id`: `value` at `path`; `null` deletes.
+    #[must_use]
+    pub fn update_data_model(surface_id: &str, path: Option<&str>, value: Value) -> Self {
+        Self::UpdateDataModel {
+            version: A2uiVersion::V1_0,
+            update_data_model: A2uiUpdateDataModel {
+                surface_id: surface_id.to_owned(),
+                path: path.map(str::to_owned),
+                value,
+            },
+        }
+    }
+
+    /// `deleteSurface` of `surface_id`.
+    #[must_use]
+    pub fn delete_surface(surface_id: &str) -> Self {
+        Self::DeleteSurface {
+            version: A2uiVersion::V1_0,
+            delete_surface: A2uiDeleteSurface {
+                surface_id: surface_id.to_owned(),
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_batch_is_a2ui_v1_0_messages_in_camel_case() {
+        let batch = A2uiBatchVm {
+            surface_id: "orders".to_owned(),
+            revision: 3,
+            messages: vec![
+                A2uiMessage::create_surface("orders", crate::CATALOG_ID),
+                A2uiMessage::update_components(
+                    "orders",
+                    vec![json!({"id": "root", "component": "Text", "text": "hi"})
+                        .as_object()
+                        .cloned()
+                        .expect("an object")],
+                ),
+                A2uiMessage::update_data_model("orders", Some("/state/total"), Value::Null),
+                A2uiMessage::update_data_model("orders", None, json!({"state": {}})),
+                A2uiMessage::delete_surface("orders"),
+            ],
+        };
+        let wire = serde_json::to_value(&batch).expect("json");
+        assert_eq!(
+            wire,
+            json!({
+                "surfaceId": "orders",
+                "revision": 3,
+                "messages": [
+                    {"version": "1.0", "createSurface": {"surfaceId": "orders", "catalogId": "keeper:a2ui/v1"}},
+                    {"version": "1.0", "updateComponents": {"surfaceId": "orders", "components": [
+                        {"id": "root", "component": "Text", "text": "hi"}
+                    ]}},
+                    {"version": "1.0", "updateDataModel": {"surfaceId": "orders", "path": "/state/total", "value": null}},
+                    {"version": "1.0", "updateDataModel": {"surfaceId": "orders", "value": {"state": {}}}},
+                    {"version": "1.0", "deleteSurface": {"surfaceId": "orders"}},
+                ],
+            })
+        );
+        let back: A2uiBatchVm = serde_json::from_value(wire).expect("round trip");
+        assert_eq!(back, batch);
+        assert!(!serde_json::to_string(&batch)
+            .expect("json")
+            .contains("sendDataModel"));
+    }
+}

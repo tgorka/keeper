@@ -4865,6 +4865,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "keeper-a2ui-api"
+version = "0.13.1"
+dependencies = [
+ "keeper-runtime-api",
+ "schemars 1.2.1",
+ "serde",
+ "serde_json",
+ "ts-rs",
+]
+
+[[package]]
 name = "keeper-accounts"
 version = "0.13.1"
 dependencies = [
@@ -4931,6 +4942,7 @@ dependencies = [
  "futures-core",
  "futures-util",
  "jsonschema",
+ "keeper-a2ui-api",
  "keeper-accounts",
  "keeper-accounts-api",
  "keeper-app-api",

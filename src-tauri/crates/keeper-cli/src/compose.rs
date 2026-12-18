@@ -165,6 +165,7 @@ mod tests {
     /// The snapshot, as the catalogue of this build writes it (CR-5, CR-6),
     /// with the app's adapter modules keeper-cli does not link (SR-3; story
     /// 123.8): their contract crates' catalogues, read as dev-dependencies.
+    /// The a2ui module's too (A2UI/AD-1): no composition lists it before E02.
     fn snapshot(runtime: &Runtime) -> String {
         let root = repo_root();
         let digest = |path: &str| {
@@ -178,6 +179,7 @@ mod tests {
         specs.extend(keeper_sessions_api::catalogue::HQ_OPERATIONS);
         specs.extend(keeper_notes_api::catalogue::OPERATIONS);
         specs.extend(keeper_notes_api::catalogue::SYNC_OPERATIONS);
+        specs.extend(keeper_a2ui_api::catalogue::OPERATIONS);
         specs.sort_by_key(|spec| spec.id);
         let operations: Vec<Value> = specs
             .into_iter()

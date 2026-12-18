@@ -1,0 +1,107 @@
+//! The a2ui module's refusal reasons (`OpError::reason`), each `a2ui_`
+//! prefixed, with the code it is refused with. `keeper-a2ui` refuses with
+//! these and `syncular/a2ui.vectors.json` names only these.
+
+/// `NOT_FOUND`: no such surface, or a caller that is not the person named
+/// it with a missing or wrong owner token; the two answer the same bytes
+/// (A2UI/AD-9).
+pub const UNKNOWN_SURFACE: &str = "a2ui_unknown_surface";
+/// `INVALID_ARGUMENT`: a surface id outside `^[a-z][a-z0-9_]{2,55}$`.
+pub const SURFACE_ID: &str = "a2ui_surface_id";
+/// `INVALID_ARGUMENT`: a component id that is no UAX #31 identifier.
+pub const COMPONENT_ID: &str = "a2ui_component_id";
+/// `INVALID_ARGUMENT`: a `__proto__`, `constructor` or `prototype` key or
+/// path segment.
+pub const FORBIDDEN_SEGMENT: &str = "a2ui_forbidden_segment";
+/// `INVALID_ARGUMENT`: a data-model write or import outside `/state`.
+pub const OUTSIDE_STATE: &str = "a2ui_outside_state";
+/// `INVALID_ARGUMENT`: a component, a function or a catalog id outside
+/// `keeper:a2ui/v1`, or a definition its schema refuses.
+pub const NOT_IN_CATALOG: &str = "a2ui_not_in_catalog";
+/// `INVALID_ARGUMENT`: an input component bound to a path under `/state`.
+pub const INPUT_UNDER_STATE: &str = "a2ui_input_under_state";
+/// `INVALID_ARGUMENT`: `send_data_model: true` (A2UI/AD-5, I4).
+pub const SEND_DATA_MODEL: &str = "a2ui_send_data_model";
+/// `INVALID_ARGUMENT`: an `@accessibility.label` override (C2).
+pub const ACCESSIBILITY_LABEL: &str = "a2ui_accessibility_label";
+/// `RESOURCE_EXHAUSTED`: a batch over `a2uiBatchMaxBytes`.
+pub const BATCH_BYTES: &str = "a2ui_batch_bytes";
+/// `RESOURCE_EXHAUSTED`: a batch over `a2uiBatchMaxMessages`.
+pub const BATCH_MESSAGES: &str = "a2ui_batch_messages";
+/// `RESOURCE_EXHAUSTED`: a definition over `a2uiMaxComponents`.
+pub const COMPONENTS: &str = "a2ui_components";
+/// `RESOURCE_EXHAUSTED`: a string over `a2uiStringMaxBytes`.
+pub const STRING_LENGTH: &str = "a2ui_string_length";
+/// `RESOURCE_EXHAUSTED`: a template over `a2uiTemplateMaxItems`.
+pub const TEMPLATE_ITEMS: &str = "a2ui_template_items";
+/// `RESOURCE_EXHAUSTED`: a `/state` over `a2uiStateMaxBytes`.
+pub const STATE_BYTES: &str = "a2ui_state_bytes";
+/// `RESOURCE_EXHAUSTED`: a create past `a2uiMaxSurfaces` with no idle
+/// surface to evict.
+pub const SURFACE_LIMIT: &str = "a2ui_surface_limit";
+
+/// `NOT_FOUND`, as `keeper_runtime_api::ErrorCode::as_str` spells it.
+pub const NOT_FOUND: &str = "NOT_FOUND";
+/// `INVALID_ARGUMENT`.
+pub const INVALID_ARGUMENT: &str = "INVALID_ARGUMENT";
+/// `RESOURCE_EXHAUSTED`.
+pub const RESOURCE_EXHAUSTED: &str = "RESOURCE_EXHAUSTED";
+
+/// Every reason with the code it is refused with.
+pub const ALL: &[(&str, &str)] = &[
+    (UNKNOWN_SURFACE, NOT_FOUND),
+    (SURFACE_ID, INVALID_ARGUMENT),
+    (COMPONENT_ID, INVALID_ARGUMENT),
+    (FORBIDDEN_SEGMENT, INVALID_ARGUMENT),
+    (OUTSIDE_STATE, INVALID_ARGUMENT),
+    (NOT_IN_CATALOG, INVALID_ARGUMENT),
+    (INPUT_UNDER_STATE, INVALID_ARGUMENT),
+    (SEND_DATA_MODEL, INVALID_ARGUMENT),
+    (ACCESSIBILITY_LABEL, INVALID_ARGUMENT),
+    (BATCH_BYTES, RESOURCE_EXHAUSTED),
+    (BATCH_MESSAGES, RESOURCE_EXHAUSTED),
+    (COMPONENTS, RESOURCE_EXHAUSTED),
+    (STRING_LENGTH, RESOURCE_EXHAUSTED),
+    (TEMPLATE_ITEMS, RESOURCE_EXHAUSTED),
+    (STATE_BYTES, RESOURCE_EXHAUSTED),
+    (SURFACE_LIMIT, RESOURCE_EXHAUSTED),
+];
+
+/// The code `reason` is refused with, when it is one of the module's.
+#[must_use]
+pub fn code_of(reason: &str) -> Option<&'static str> {
+    ALL.iter()
+        .find_map(|(name, code)| (*name == reason).then_some(*code))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_reason_is_prefixed_snake_case_and_unique() {
+        let mut seen = std::collections::BTreeSet::new();
+        for (reason, code) in ALL {
+            assert!(reason.starts_with("a2ui_"), "{reason}");
+            assert!(
+                reason
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'),
+                "{reason}"
+            );
+            assert!(seen.insert(*reason), "{reason} twice");
+            assert_eq!(code_of(reason), Some(*code));
+        }
+        assert_eq!(code_of("a2ui_nope"), None);
+    }
+
+    /// The codes are the runtime's spellings.
+    #[cfg(feature = "catalogue")]
+    #[test]
+    fn the_codes_are_the_runtimes() {
+        use keeper_runtime_api::ErrorCode;
+        assert_eq!(NOT_FOUND, ErrorCode::NotFound.as_str());
+        assert_eq!(INVALID_ARGUMENT, ErrorCode::InvalidArgument.as_str());
+        assert_eq!(RESOURCE_EXHAUSTED, ErrorCode::ResourceExhausted.as_str());
+    }
+}

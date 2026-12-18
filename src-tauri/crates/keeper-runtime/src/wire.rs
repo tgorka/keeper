@@ -368,6 +368,10 @@ impl WireDispatcher {
 
     /// `id`'s declaration when a wire caller may reach it, else `None`:
     /// every `read` and `write`; never a `decide` or a `secret` (step 2).
+    /// No `present` operation is reachable today: the start check refuses
+    /// one, and an id that names one answers here like an unknown id. E02
+    /// adds the `present` handler class and admits `Effect::Present` here
+    /// with it (A2UI/AD-8).
     #[must_use]
     pub fn reachable(&self, id: &str) -> Option<&'static OperationSpec> {
         let entry = self.runtime.inner.operations.get(id)?;
