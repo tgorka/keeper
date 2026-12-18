@@ -4,6 +4,10 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { logFailure } from "@/lib/failure";
 import {
+  filesReadonlyRoots,
+  notesVaults,
+  type ReadOnlyRootVm,
+  recordingDestinationProfiles,
   type SyncProfileVm,
   syncProfiles,
   syncTasks,
@@ -14,10 +18,40 @@ import {
 } from "@/lib/ipc/client";
 import { syncErrorMessage } from "@/lib/stores/sync";
 
+/**
+ * The prefix of a held `keeper-files` drive's id where keeper carries a profile id
+ * (`keeper_files_api::roles::DRIVE_ID_PREFIX`): `sync_tasks_ledger_set` stores such an id as
+ * the drive's `files:` reference (119.4-AC12).
+ */
+const FILES_DRIVE_ID_PREFIX = "files-";
+
+type LedgerDrive = { id: string; name: string };
+
+/**
+ * The held Files drives, as the surfaces that already list them by id answer: the recording
+ * destinations (a drive with a `recordings` role) and the notes vaults (a drive with a `notes`
+ * role). Those name a drive by its bare name (`main`); the Files pane's root label
+ * (`tgdrive · main`) names its domain too, and is taken where exactly one root has that drive
+ * name — two domains' `main` cannot be told apart by name, so they keep the bare one.
+ */
+function heldDrives(
+  lists: ReadonlyArray<ReadonlyArray<LedgerDrive>>,
+  roots: ReadonlyArray<ReadOnlyRootVm>,
+): LedgerDrive[] {
+  const drives = new Map<string, LedgerDrive>();
+  for (const row of lists.flat()) {
+    if (!row.id.startsWith(FILES_DRIVE_ID_PREFIX) || drives.has(row.id)) continue;
+    const named = roots.filter((root) => root.drive === row.name);
+    drives.set(row.id, { id: row.id, name: named.length === 1 ? named[0].label : row.name });
+  }
+  return [...drives.values()];
+}
+
 export function TasksSection({ open }: { open: boolean }) {
   const id = useId();
   const [ledger, setLedger] = useState<TasksLedgerVm | null>(null);
   const [profiles, setProfiles] = useState<SyncProfileVm[]>([]);
+  const [drives, setDrives] = useState<LedgerDrive[]>([]);
   const [tasks, setTasks] = useState<TaskVm[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -28,12 +62,24 @@ export function TasksSection({ open }: { open: boolean }) {
     if (!open) return;
     setBusy(true);
     setError(null);
-    void Promise.all([syncTasksLedger(), syncProfiles(), syncTasks()])
-      .then(([next, folders, listing]) => {
+    void Promise.all([
+      syncTasksLedger(),
+      syncProfiles(),
+      syncTasks(),
+      recordingDestinationProfiles(),
+      notesVaults(),
+      // Labels only: a drive whose roots cannot be read is still offered, by its bare name.
+      filesReadonlyRoots().catch((cause: unknown) => {
+        logFailure("tasks.ledgerDriveLabels")(cause);
+        return [];
+      }),
+    ])
+      .then(([next, folders, listing, destinations, vaults, roots]) => {
         if (mine !== generation.current) return;
         setLedger(next);
         setSubfolder(next.subfolder);
         setProfiles(folders);
+        setDrives(heldDrives([destinations, vaults], roots));
         setTasks(listing.tasks.filter((task) => task.kind === "copy"));
       })
       .catch((cause: unknown) => {
@@ -57,7 +103,10 @@ export function TasksSection({ open }: { open: boolean }) {
     setBusy(true);
     setError(null);
     try {
-      const next = await syncTasksLedgerSet(profileId || null, profileId ? folder : null);
+      // A Files drive has no task subfolder: the command stores the drive's reference and
+      // writes no folder file, so no subfolder is sent for it.
+      const takesSubfolder = profileId !== "" && !profileId.startsWith(FILES_DRIVE_ID_PREFIX);
+      const next = await syncTasksLedgerSet(profileId || null, takesSubfolder ? folder : null);
       const listing = await syncTasks();
       if (mine !== generation.current) return;
       setLedger(next);
@@ -70,6 +119,13 @@ export function TasksSection({ open }: { open: boolean }) {
       if (mine === generation.current) setBusy(false);
     }
   };
+
+  const chosenDrive = ledger?.chosenProfileId?.startsWith(FILES_DRIVE_ID_PREFIX)
+    ? (drives.find((drive) => drive.id === ledger.chosenProfileId) ?? {
+        id: ledger.chosenProfileId,
+        name: ledger.chosenProfileId,
+      })
+    : null;
 
   return (
     <section
@@ -94,7 +150,8 @@ export function TasksSection({ open }: { open: boolean }) {
       >
         <option value="">Keeper decides</option>
         {ledger?.chosenProfileId &&
-          !profiles.some((profile) => profile.id === ledger.chosenProfileId) && (
+          !profiles.some((profile) => profile.id === ledger.chosenProfileId) &&
+          !drives.some((drive) => drive.id === ledger.chosenProfileId) && (
             <option value={ledger.chosenProfileId}>{ledger.chosenProfileId} — unavailable</option>
           )}
         {profiles.map((profile) => (
@@ -102,23 +159,41 @@ export function TasksSection({ open }: { open: boolean }) {
             {profile.name}
           </option>
         ))}
+        {drives.length > 0 && (
+          <optgroup label="Files drives">
+            {drives.map((drive) => (
+              <option key={drive.id} value={drive.id}>
+                {drive.name}
+              </option>
+            ))}
+          </optgroup>
+        )}
       </select>
-      <Label htmlFor={`${id}-subfolder`}>Task subfolder</Label>
-      <div className="flex min-w-0 gap-2">
-        <Input
-          id={`${id}-subfolder`}
-          value={subfolder}
-          disabled={busy || ledger === null}
-          onChange={(event) => setSubfolder(event.target.value)}
-        />
-        <Button
-          variant="outline"
-          disabled={busy || !ledger?.chosenProfileId}
-          onClick={() => void choose(ledger?.chosenProfileId ?? "")}
-        >
-          Save subfolder
-        </Button>
-      </div>
+      {chosenDrive ? (
+        <p className="text-muted-foreground text-xs">
+          A Files drive has no task subfolder. Copy tasks write their ledgers in a git sync folder
+          only, so runs keep using the engine's folder shown below.
+        </p>
+      ) : (
+        <>
+          <Label htmlFor={`${id}-subfolder`}>Task subfolder</Label>
+          <div className="flex min-w-0 gap-2">
+            <Input
+              id={`${id}-subfolder`}
+              value={subfolder}
+              disabled={busy || ledger === null}
+              onChange={(event) => setSubfolder(event.target.value)}
+            />
+            <Button
+              variant="outline"
+              disabled={busy || !ledger?.chosenProfileId}
+              onClick={() => void choose(ledger?.chosenProfileId ?? "")}
+            >
+              Save subfolder
+            </Button>
+          </div>
+        </>
+      )}
       {busy && (
         <p role="status" className="text-xs">
           Reading task ledger settings…
@@ -163,13 +238,24 @@ export function TasksSection({ open }: { open: boolean }) {
                 machine.
               </p>
             )}
-            {ledger.chosenProfileId !== null &&
+            {chosenDrive ? (
+              <p role="status" className="text-xs">
+                {chosenDrive.name} is this machine's ledger choice. Copy tasks write their ledgers
+                in a git sync folder only, so the engine keeps the folder shown above
+                {ledger.resolvedProfileName === null
+                  ? ", and with none, runs record no ledger"
+                  : ""}
+                .
+              </p>
+            ) : (
+              ledger.chosenProfileId !== null &&
               ledger.chosenProfileId !== ledger.resolvedProfileId && (
                 <p role="status" className="text-xs">
                   The chosen folder could not be honoured. The engine is using the resolved folder
                   shown above.
                 </p>
-              )}
+              )
+            )}
           </div>
           {tasks.length === 0 && (
             <p className="text-muted-foreground text-xs">No copy tasks configured.</p>

@@ -2470,6 +2470,13 @@ does not remove the drive's flag or any log. The folder form also offers the
 tasks role; Files marks its configured folder, never a folder merely named
 `tasks`.
 
+The picker also lists each held Files drive with a notes or recordings role,
+by its Files label (`tgdrive · main`). Choosing one stores the drive's id,
+which travels as its `files:` reference (119.4-AC12); it has no task subfolder
+and writes no folder file. Run ledgers still resolve through git sync folders
+only, so Settings keeps showing the engine's folder and says the drive is the
+choice, not where runs write.
+
 The daemon honours the same database choice and reports `subfolderSource` in
 its JSON. It does not read or write folder files; custom folder-file subfolders
 still require the app's folder tier (DW-279).
