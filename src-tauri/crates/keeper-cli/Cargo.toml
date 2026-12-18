@@ -95,6 +95,10 @@ keeper-notes-api = { path = "../keeper-notes-api", features = ["catalogue"] }
 # A2UI/AD-1 (E01): the a2ui catalogue enters the snapshot from its contract
 # crate; keeper-cli links no A2UI crate and composes no a2ui module.
 keeper-a2ui-api = { path = "../keeper-a2ui-api", features = ["catalogue"] }
+# E02 (A2UI/AD-12): the process tests list the real a2ui module over one real
+# store behind a real socket, as the shell does. Dev-only: keeper-cli's
+# normal tree holds no A2UI crate (`bun run check:cli-a2ui-free`).
+keeper-a2ui = { path = "../keeper-a2ui", features = ["module"] }
 keeper-core-adapter = { path = "../keeper-core-adapter" }
 keeper-core = { path = "../keeper-core" }
 keeper-ports = { path = "../keeper-ports" }

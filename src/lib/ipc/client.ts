@@ -4585,9 +4585,9 @@ export async function wireSettingsGet(): Promise<WireSettingsVm> {
 }
 
 /**
- * Change the wire's settings on this device: `wire.enabled`, `wire.writes` and the reach list as
- * `(server, domain)` pairs. Rust refuses a domain that may not be listed; resolves with the
- * settings after.
+ * Change the wire's settings on this device: `wire.enabled`, `wire.writes`, the reach list as
+ * `(server, domain)` pairs, the ticked vaults and `wire.surfaces`. Rust refuses a domain that may
+ * not be listed; resolves with the settings after.
  */
 export async function wireSettingsSet(change: {
   enabled?: boolean;
@@ -4595,6 +4595,8 @@ export async function wireSettingsSet(change: {
   domains?: Array<{ server: string; domain: string }>;
   /** The ticked notes vaults, by id (`wire.vaults`, story 123.8). */
   vaults?: string[];
+  /** Whether agents may draw panels in keeper (`wire.surfaces`, A2UI/AD-8). */
+  surfaces?: boolean;
 }): Promise<WireSettingsVm> {
   return await invoke<WireSettingsVm>("wire_settings_set", { change });
 }

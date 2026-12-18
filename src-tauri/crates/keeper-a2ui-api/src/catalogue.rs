@@ -3,15 +3,17 @@
 //!
 //! - `surface_upsert`, `surface_delete` and `state_patch` are `present`:
 //!   they change only what an agent-authored surface shows on this device
-//!   (A2UI/AD-8). Until E02 gives the class its witness, no handler carries
-//!   it, so none of them is reachable.
+//!   (A2UI/AD-8). A door reaches them only while the person lets agents draw
+//!   surfaces (`wire.surfaces`); they run at once, never as a proposal.
 //! - `state_get`, `state_snapshot` and `action_poll` are reads, and
 //!   `state_watch` is a read stream (the shell and `keeper-cli --follow`; MCP
 //!   exposes no stream).
 //! - `action_emit` is `decide`: a person's click, never on the wire.
 //!
-//! Behind the `catalogue` feature, off by default. keeper-cli's snapshot test
-//! reads it as a dev-dependency; no composition lists the module until E02.
+//! Behind the `catalogue` feature, off by default. `keeper-a2ui`'s `module`
+//! feature binds it (`A2uiModule`), which only the shell composes; keeper-cli
+//! reads it as a dev-dependency (its snapshot test) and lists no `a2ui`
+//! module in its own compositions (A2UI/AD-1).
 
 use keeper_runtime_api::{
     CliHint, Effect, Kind, OperationSpec, PageSpec, ProposalForm, Schema, Scope,
@@ -195,6 +197,24 @@ mod tests {
                 assert!(has_pointer(&input, pointer), "{} {pointer}", spec.id);
             }
         }
+    }
+
+    /// E02-REQ-12: exactly the three mutators are `present`.
+    #[test]
+    fn exactly_three_operations_are_present() {
+        let present: Vec<&str> = OPERATIONS
+            .iter()
+            .filter(|spec| spec.effect == Effect::Present)
+            .map(|spec| spec.id)
+            .collect();
+        assert_eq!(
+            present,
+            [
+                "a2ui.surface_upsert",
+                "a2ui.surface_delete",
+                "a2ui.state_patch"
+            ]
+        );
     }
 
     /// Inputs refuse unknown fields; `action_poll` pages through its input

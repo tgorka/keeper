@@ -9,8 +9,8 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::{
-    CallContext, Contributions, Decide, Effect, ErrorCode, OpError, OperationSpec, Read, Secret,
-    Witness, Write,
+    CallContext, Contributions, Decide, Effect, ErrorCode, OpError, OperationSpec, Present, Read,
+    Secret, Witness, Write,
 };
 
 /// A boxed `std` future, as every handler returns.
@@ -32,6 +32,8 @@ pub type StreamFn =
 #[derive(Clone)]
 pub enum Handler {
     Read(HandlerFn<Read>),
+    /// A `present` command (A2UI/AD-8): only module `a2ui` may declare one.
+    Present(HandlerFn<Present>),
     Write(HandlerFn<Write>),
     Decide(HandlerFn<Decide>),
     Secret(HandlerFn<Secret>),
@@ -40,13 +42,12 @@ pub enum Handler {
 }
 
 impl Handler {
-    /// The class of the witness this handler is given. No handler carries
-    /// [`Effect::Present`] until E02 adds its witness (A2UI/AD-8), so an
-    /// operation declaring it fails the start check whatever it is bound to.
+    /// The class of the witness this handler is given.
     #[must_use]
     pub fn effect(&self) -> Effect {
         match self {
             Self::Read(_) | Self::Stream(_) => Effect::Read,
+            Self::Present(_) => Effect::Present,
             Self::Write(_) => Effect::Write,
             Self::Decide(_) => Effect::Decide,
             Self::Secret(_) => Effect::Secret,
@@ -185,6 +186,18 @@ impl Bindings {
         Fut: Future<Output = Result<O, OpError>> + Send + 'static,
     {
         self.bind(id, Handler::Read(typed(f)));
+    }
+
+    /// Bind a `present` handler (A2UI/AD-8): its input is decoded as `I`
+    /// before it runs. The start check refuses it on any module but `a2ui`.
+    pub fn present<I, O, F, Fut>(&mut self, id: &'static str, f: F)
+    where
+        I: DeserializeOwned + Send + 'static,
+        O: Serialize + 'static,
+        F: Fn(CallContext<Present>, I) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<O, OpError>> + Send + 'static,
+    {
+        self.bind(id, Handler::Present(typed(f)));
     }
 
     /// Bind a `write` handler.

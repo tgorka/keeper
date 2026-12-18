@@ -287,7 +287,19 @@ every peer's kernel credentials for the same uid before reading a byte. Three ca
   it was REFUSED. W12's Mac leg and W11 (what another program reads of a person's credential and
   data on Linux and Mac) are owed and have not been measured yet.
 - **Callers beyond the boundary (not defended).** Settings notes: "The MCP door never applies a
-  change; an agent that can also run commands uses keeper-cli and gets what this device allows."
+  change to your data; with panels allowed, an agent draws its own panels at once. An agent that
+  can also run commands uses keeper-cli and gets what this device allows." Panels are A2UI
+  surfaces: `present` operations, admitted only while `wire.surfaces` is `on` (A2UI/AD-8).
+- **Agent panels (`present`, A2UI/AD-8).** `a2ui.surface_upsert`, `a2ui.surface_delete` and
+  `a2ui.state_patch` run at once, never as a proposal and whatever `wire.writes` says, but only
+  while the person switched "Let agents on this computer draw panels in keeper" on and keeper's own
+  app listens; otherwise `REFUSED` (`surfaces_refused`). `keeper-cli serve` lists no `a2ui`
+  module. They count against `a2uiPresentMaxPerMinute` (`syncular/limits.json`) per device, both
+  doors together, a refused or failed call included, never against the write burst or the
+  proposal caps; past it `RESOURCE_EXHAUSTED` (`present_rate`). A panel changes only what keeper
+  shows; a person's click reaches the agent as untrusted data (`a2ui.action_poll`), never as an
+  approval, and a panel never renders inside keeper's approval UI (A2UI/AD-11). Agents on one
+  device share one rate: one looping agent can hold the others back for a minute.
   Callers that relay the socket across hosts or drive keeper's UI are outside the boundary and are
   listed under Not defended below.
 

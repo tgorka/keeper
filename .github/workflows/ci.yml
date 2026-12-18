@@ -112,6 +112,9 @@ jobs:
           tool: cargo-nextest
       - run: cargo nextest run --manifest-path src-tauri/Cargo.toml -p keeper-runtime -p keeper-runtime-api -p keeper-app-api -p keeper-wire -p keeper-wire-api -p keeper-graph-api -p keeper-cli
       - run: cargo nextest run --manifest-path src-tauri/Cargo.toml -p keeper-graph --features module
+      # The a2ui module's tests (E02): `cfg(feature = "module")`, so a default
+      # build of keeper-a2ui skips them.
+      - run: cargo nextest run --manifest-path src-tauri/Cargo.toml -p keeper-a2ui --features module
       # keeper-cli's files engine (119.6: a server keeps a folder on Linux).
       - run: cargo nextest run --manifest-path src-tauri/Cargo.toml -p keeper-files -p keeper-replica -p keeper-ports
       # keeper-folder's Linux open-file probe (119.1): its fixture /proc tests are

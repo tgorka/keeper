@@ -286,7 +286,7 @@
         "description": "One operation as `describe` lists it to this caller and door.",
         "properties": {
           "effect": {
-            "description": "`read` or `write`.",
+            "description": "`read`, `present` or `write`.",
             "type": "string"
           },
           "id": {
@@ -315,7 +315,7 @@
             "type": "string"
           },
           "write_as": {
-            "description": "`proposal`, `change` or `refused`, for a write.",
+            "description": "`proposal`, `change` or `refused`, for a write; `change` or\n`refused` for a present.",
             "type": [
               "string",
               "null"

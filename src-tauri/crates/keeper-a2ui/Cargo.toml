@@ -13,8 +13,8 @@ workspace = true
 # An implementation (A2UI/AD-1, INV-8): the a2ui contract and third-party
 # crates only (`bun run check:module-edges`). No keeper-core, keeper-agent,
 # keeper-replica, other implementation crate, Tauri or socket. The ports
-# edge (E04's SyncularBackend) and the runtime contract (E02's module) come
-# with their stories. No component name or bound is written here: both are
+# edge (E04's SyncularBackend) comes with its story; the runtime contract
+# only with the `module` feature. No component name or bound is written here: both are
 # read from the contract's catalog and LIMITS.
 [dependencies]
 keeper-a2ui-api = { path = "../keeper-a2ui-api" }
@@ -40,7 +40,20 @@ tokio = { workspace = true }
 unicode-ident = "1"
 # The peer id, owner tokens and system action ids. Already in the lock.
 getrandom = "0.2"
+# The module's handlers (A2UI/AD-8, AD-9): only the `module` feature, which
+# turns the contract's catalogue on, links keeper's runtime contract and the
+# stream trait state_watch answers with.
+keeper-runtime-api = { path = "../keeper-runtime-api", optional = true }
+futures-core = { workspace = true, optional = true }
+
+[features]
+# The a2ui module of keeper's runtime: the eight `a2ui.*` operations bound to
+# one store. Off by default; only the shell turns it on (keeper-cli links no
+# A2UI crate but as a dev-dependency, A2UI/AD-1).
+module = ["keeper-a2ui-api/catalogue", "dep:keeper-runtime-api", "dep:futures-core"]
 
 [dev-dependencies]
 tempfile = { workspace = true }
 tracing-subscriber = { workspace = true }
+# The module's tests start it in a real runtime and call it as the person.
+keeper-runtime = { path = "../keeper-runtime" }

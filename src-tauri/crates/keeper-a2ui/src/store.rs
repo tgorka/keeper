@@ -5,8 +5,9 @@
 //! refusal or a storage failure changes nothing (I1).
 //!
 //! The store is synchronous; an async caller runs it on `spawn_blocking`
-//! (A2UI/AD-3). The mutating operations are crate-private until E02's
-//! module gives them their `Present` witness.
+//! (A2UI/AD-3). The mutating operations are crate-private: only the
+//! module's facade (feature `module`) reaches them, behind the `Present`
+//! (or, for `action_emit`, `Decide`) witness.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -610,7 +611,10 @@ impl Store {
     /// `a2ui.surface_upsert`: create a surface (answering its owner token
     /// once) or replace its definition, and its whole `/state` when
     /// `state` is given. A dismissed surface is drawn again.
-    #[cfg_attr(not(test), allow(dead_code, reason = "bound by E02 module.rs"))]
+    #[cfg_attr(
+        not(any(test, feature = "module")),
+        allow(dead_code, reason = "bound by module.rs under the `module` feature")
+    )]
     pub(crate) fn surface_upsert(
         &self,
         caller: Caller,
@@ -792,7 +796,10 @@ impl Store {
 
     /// `a2ui.state_patch`: set values under the surface's `/state`, every
     /// patch or none.
-    #[cfg_attr(not(test), allow(dead_code, reason = "bound by E02 module.rs"))]
+    #[cfg_attr(
+        not(any(test, feature = "module")),
+        allow(dead_code, reason = "bound by module.rs under the `module` feature")
+    )]
     pub(crate) fn state_patch(
         &self,
         caller: Caller,
@@ -908,7 +915,10 @@ impl Store {
     /// state go, the token hash and the action log stay (until eviction),
     /// and the log gains one `surface_dismissed` action from keeper's
     /// chrome. An agent deletes: row, state, token hash and actions.
-    #[cfg_attr(not(test), allow(dead_code, reason = "bound by E02 module.rs"))]
+    #[cfg_attr(
+        not(any(test, feature = "module")),
+        allow(dead_code, reason = "bound by module.rs under the `module` feature")
+    )]
     pub(crate) fn surface_delete(
         &self,
         caller: Caller,
@@ -1012,7 +1022,10 @@ impl Store {
 
     /// `a2ui.action_emit`: the person used a component. A second emit of
     /// one action id answers the first and appends nothing (I5).
-    #[cfg_attr(not(test), allow(dead_code, reason = "bound by E02 module.rs"))]
+    #[cfg_attr(
+        not(any(test, feature = "module")),
+        allow(dead_code, reason = "bound by module.rs under the `module` feature")
+    )]
     pub(crate) fn action_emit(
         &self,
         input: ActionEmitInput,

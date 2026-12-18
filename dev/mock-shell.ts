@@ -11357,6 +11357,8 @@ const wireSettings: WireSettingsVm = {
     { id: "notes-main", name: "Notes", remote: "git@github.com:ana/notes.git", ticked: false },
     { id: "notes-local", name: "Scratch", remote: null, ticked: false },
   ],
+  // E02 (A2UI/AD-8): the surfaces switch, off by default.
+  surfaces: false,
 };
 const wireOp = (kind: string, title: string | null, id: string): WireOperationVm => ({
   kind,
@@ -11546,8 +11548,10 @@ const wireHandlers: Record<string, (payload: Record<string, unknown>) => unknown
       writes?: string;
       domains?: Array<{ server: string; domain: string }>;
       vaults?: string[];
+      surfaces?: boolean;
     };
     if (change.enabled !== undefined) wireSettings.enabled = change.enabled;
+    if (change.surfaces !== undefined) wireSettings.surfaces = change.surfaces;
     if (change.vaults !== undefined) {
       const ticked = change.vaults;
       wireSettings.vaults = wireSettings.vaults.map((v) => ({

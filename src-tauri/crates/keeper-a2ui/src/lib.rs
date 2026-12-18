@@ -11,15 +11,17 @@
 //!   document, persists it, swaps the fork in and only then emits
 //!   `A2uiBatchVm`s to `state_watch` subscribers (I1).
 //!
-//! The store is wired into no composition here: E02's `module.rs` binds the
-//! operations (its mutators take the `Present` witness there), E03 streams
-//! the batches to the webview, E04 adds the Syncular backend. Until then the
-//! crate-private entry points carry their own `allow(dead_code)`, each
-//! naming who binds it.
+//! Behind the `module` feature, [`A2uiModule`] binds the eight `a2ui.*`
+//! operations to one store; its facade takes the `Present` witness for the
+//! mutators (A2UI/AD-8). E03 streams the batches to the webview, E04 adds
+//! the Syncular backend; the entry points only E04 calls carry their own
+//! `allow(dead_code)`.
 
 mod clock;
 mod codec;
 mod error;
+#[cfg(feature = "module")]
+mod module;
 mod sqlite;
 mod store;
 mod validate;
@@ -30,5 +32,7 @@ mod tests;
 pub use clock::{Clock, SystemClock};
 pub use codec::LoroCodec;
 pub use error::{A2uiError, Code};
+#[cfg(feature = "module")]
+pub use module::A2uiModule;
 pub use sqlite::LocalSqliteBackend;
 pub use store::{Caller, Store, Watch, WATCH_CAPACITY};

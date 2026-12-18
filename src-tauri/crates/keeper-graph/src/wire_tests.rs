@@ -213,6 +213,7 @@ fn host_with(
             listener: Listener::App,
             domains: listed.clone(),
             writes: WriteMode::Propose,
+            surfaces: false,
         },
         domains,
         listable,

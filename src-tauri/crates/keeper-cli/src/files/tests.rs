@@ -1558,6 +1558,7 @@ impl Socket {
                 listener: Listener::App,
                 domains: vec![DomainRef::new(SERVER_URL, DOMAIN)],
                 writes: *mode.lock().expect("mode"),
+                surfaces: false,
             }
         };
         let host = Arc::new(GraphWireHost::new(

@@ -40,6 +40,12 @@ pub enum StartError {
         declared: Effect,
         bound: Effect,
     },
+    /// A module other than `a2ui` declares a `present` operation
+    /// (A2UI/AD-8): checked before its handlers are bound.
+    PresentOutsideA2ui {
+        module: String,
+        id: String,
+    },
     /// A stream operation without a stream handler, or the reverse (123.8).
     StreamMismatch {
         module: String,
@@ -130,6 +136,7 @@ impl StartError {
             Self::UnknownBinding { .. } => "unknown_binding",
             Self::DuplicateBinding { .. } => "duplicate_binding",
             Self::ClassMismatch { .. } => "class_mismatch",
+            Self::PresentOutsideA2ui { .. } => "present_outside_a2ui",
             Self::StreamMismatch { .. } => "stream_mismatch",
             Self::BadProposalForm { .. } => "bad_proposal_form",
             Self::BadWireRule { .. } => "bad_wire_rule",
@@ -181,6 +188,11 @@ impl fmt::Display for StartError {
                 "module '{module}' operation '{id}' declares effect '{}' but bound handler is '{}'",
                 declared.as_str(),
                 bound.as_str()
+            ),
+            Self::PresentOutsideA2ui { module, id } => write!(
+                f,
+                "module '{module}' declares present operation '{id}'; only module '{}' may",
+                crate::PRESENT_MODULE
             ),
             Self::StreamMismatch { module, id } => write!(
                 f,

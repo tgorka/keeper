@@ -203,6 +203,10 @@ zbus = { workspace = true }
 # output a person comparing the two files would accept — see `pdf_export.rs`.
 # Both crates are already in the tree through wry; only the edge is new.
 [target.'cfg(target_os = "macos")'.dependencies]
+# A2UI/AD-1, AD-12 (E02): the agent surfaces store and its module, composed
+# into the wire's runtime over one store per data directory. macOS only, where
+# the wire exists; iOS and Android link no A2UI crate.
+keeper-a2ui = { path = "../keeper-a2ui", features = ["module"] }
 objc2 = { workspace = true }
 objc2-foundation = { workspace = true }
 objc2-web-kit = { workspace = true }

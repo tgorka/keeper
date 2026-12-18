@@ -26,4 +26,9 @@ lockHolder: string | null,
 /**
  * Every notes vault this device holds, ticked or not (story 123.8).
  */
-vaults: Array<WireVaultVm>, };
+vaults: Array<WireVaultVm>, 
+/**
+ * `wire.surfaces`: agents may draw surfaces in keeper on this device
+ * (A2UI/AD-8).
+ */
+surfaces: boolean, };

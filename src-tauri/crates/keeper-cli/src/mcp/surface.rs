@@ -47,9 +47,9 @@ fn reads() -> ToolAnnotations {
 fn search_operations() -> Tool {
     Tool::new(
         SEARCH,
-        "Find keeper operations by words. One line each: id, summary, effect (read or write), \
-         kind, and for a write what it becomes here (proposal, change or refused). Then \
-         describe_operation for its schemas and call_operation to run it.",
+        "Find keeper operations by words. One line each: id, summary, effect (read, present or \
+         write), kind, and for a write or present what it becomes here (proposal, change or \
+         refused). Then describe_operation for its schemas and call_operation to run it.",
         object(json!({
             "type": "object",
             "properties": {
@@ -73,7 +73,8 @@ fn search_operations() -> Tool {
                         "summary": {"type": "string"},
                         "effect": {"type": "string"},
                         "kind": {"type": "string"},
-                        "write_as": {"type": "string"}
+                        "write_as": {"type": "string"},
+                        "note": {"type": "string"}
                     },
                     "required": ["id", "summary", "effect", "kind"]
                 }
@@ -104,6 +105,7 @@ fn describe_operation() -> Tool {
             "effect": {"type": "string"},
             "kind": {"type": "string"},
             "write_as": {"type": "string"},
+            "note": {"type": "string"},
             "input_schema": {"type": "object"},
             "output_schema": {"type": "object"}
         },

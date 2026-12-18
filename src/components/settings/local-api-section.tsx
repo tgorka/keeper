@@ -27,6 +27,9 @@ import { useIsReducedCapabilityPlatform } from "@/lib/stores/capabilities";
 
 export const WIRE_TITLE = "Local socket";
 export const WIRE_SWITCH = "Let programs on this computer use keeper";
+export const WIRE_SURFACES_SWITCH = "Let agents on this computer draw panels in keeper";
+export const WIRE_SURFACES_SENTENCE =
+  "While the socket is on, an agent may show, change and remove its own panels here at once, with no proposal. It changes nothing else, and what you do on a panel reaches it as data, never as an approval. Switching this off refuses its next change; panels already drawn stay until you dismiss them. This device only.";
 export const WIRE_REACH_TITLE = "Domains it reaches";
 export const WIRE_REACH_EMPTY = "No domain of yours alone is held on this device yet.";
 export const WIRE_VAULTS_TITLE = "Notes it reads";
@@ -58,7 +61,7 @@ export const WIRE_EGRESS =
 export const WIRE_LIMITS = [
   "keeper cannot tell your shell from your agent: any program running as you on this computer can reach the socket.",
   "A program kept in a sandbox may reach keeper through the socket, and through keeper whatever you list.",
-  "The MCP door never applies a change; an agent that can also run commands uses keeper-cli and gets what this device allows.",
+  "The MCP door never applies a change to your data; with panels allowed, an agent draws its own panels at once. An agent that can also run commands uses keeper-cli and gets what this device allows.",
 ] as const;
 export const WIRE_LOCK_HELD = (holder: string): string =>
   `Another keeper holds this data directory (${holder}); the socket stays off here.`;
@@ -304,6 +307,7 @@ export function LocalApiSection({ open }: { open: boolean }) {
   const isReduced = useIsReducedCapabilityPlatform();
   const headingId = useId();
   const writesHeadingId = useId();
+  const surfacesSentenceId = useId();
   const [settings, setSettings] = useState<WireSettingsVm | null>(null);
   const [unsupported, setUnsupported] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -388,6 +392,7 @@ export function LocalApiSection({ open }: { open: boolean }) {
     writes?: string;
     domains?: Array<{ server: string; domain: string }>;
     vaults?: string[];
+    surfaces?: boolean;
   }) {
     setSaving(true);
     setError(null);
@@ -456,6 +461,26 @@ export function LocalApiSection({ open }: { open: boolean }) {
             {settings.lockHolder !== null ? (
               <p className="text-xs text-muted-foreground">{WIRE_LOCK_HELD(settings.lockHolder)}</p>
             ) : null}
+          </div>
+
+          <div className="space-y-1">
+            <label className="flex items-center gap-2 text-sm">
+              <input
+                type="checkbox"
+                role="switch"
+                checked={settings.surfaces}
+                aria-checked={settings.surfaces}
+                aria-describedby={surfacesSentenceId}
+                disabled={saving}
+                onChange={(event) => {
+                  void applySettings({ surfaces: event.target.checked });
+                }}
+              />
+              <span>{WIRE_SURFACES_SWITCH}</span>
+            </label>
+            <p id={surfacesSentenceId} className="pl-6 text-xs text-muted-foreground">
+              {WIRE_SURFACES_SENTENCE}
+            </p>
           </div>
 
           <div className="space-y-2">

@@ -1,13 +1,19 @@
 //! The dispatcher a wire transport is handed (story 123.4; MA/AD-5): it
 //! calls as `Caller::Wire { door }` and applies the wire's rule to every
-//! request, whatever the transport, in the architecture's order:
+//! request, whatever the transport, in the architecture's order. The steps
+//! are fixed: no module adds one or runs code before its handler
+//! (A2UI/AD-10).
 //!
 //! 1. the policy is read from the [`WireHost`] at every call;
 //! 2. a `decide` or `secret` operation does not exist: `NOT_FOUND`, the
 //!    bytes of an unknown id;
 //! 3. (123.3's allow-list is replaced by this rule;)
 //! 4. a `write` follows the write mode, the MCP door capped at `propose`
-//!    (at `refuse` on a listener with no `propose` mode);
+//!    (at `refuse` on a listener with no `propose` mode); a `present` call
+//!    (A2UI/AD-8) is refused unless the person lets agents draw surfaces
+//!    (`wire.surfaces` on keeper's own listener), and otherwise runs as sent,
+//!    through either door, never as a proposal and whatever `wire.writes`
+//!    says;
 //! 5. the entry's `wire_forbid` pointers are `INVALID_ARGUMENT`, and so is
 //!    an input its `wire_refuse` refuses — both checked before the write
 //!    mode, so they are refused the same way in every mode (123.4-AC4);
@@ -17,19 +23,27 @@
 //!    identical bytes;
 //! 7. the entry's `wire_gate`; `to_proposal` and `wire_fix` where the call
 //!    is a proposal;
-//! 8. the open-proposal caps and the burst limit, on the host's clock: the
-//!    slot (open count, open bytes, burst) is checked and reserved under one
-//!    lock before the handler runs, so concurrent callers cannot all pass
-//!    the same check; a proposal's slot becomes the host's record under that
-//!    lock, or is released when the call is refused or fails;
-//! 9. the idempotency table of commands, then the handler;
+//! 8. the open-proposal caps, the write burst limit and the `present` rate
+//!    ([`PRESENT_LIMIT`] per [`BURST_WINDOW_MS`], both doors together), on
+//!    the host's clock: the slot (open count, open bytes, burst, present) is
+//!    checked and reserved under one lock before the handler runs, so
+//!    concurrent callers cannot all pass the same check; a proposal's slot
+//!    becomes the host's record under that lock, or is released when the
+//!    call is refused or fails. A `present` call counts against its own rate
+//!    only, never the burst or the proposal caps;
+//! 9. the idempotency table of commands (a replay takes no slot), then the
+//!    handler;
 //! 10. a stream ([`WireDispatcher::watch`]) is reached again at each of its
 //!     events and every [`STREAM_RECHECK_MS`]: once its domain or vault left
 //!     the reach it ends `NOT_FOUND` (123.8);
-//! 11. one log line: operation, class, door, outcome code.
+//! 11. one log line: operation, class, door, outcome code; for an `a2ui.*`
+//!     call also the `surface` and `revision` its answer names (empty when
+//!     it names none), never the input.
 //!
 //! No handler enforces authority: every rule a wire caller cannot escape is
-//! data in the catalogue this dispatcher applies (DR-6).
+//! data in the catalogue this dispatcher applies (DR-6). The dispatcher
+//! checks no A2UI payload: `keeper-a2ui` is the one place that does
+//! (A2UI/AD-6).
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::Ordering;
@@ -60,6 +74,51 @@ pub const IDEMPOTENCY_ENTRIES: usize = 1_000;
 pub const IDEMPOTENCY_MS: u64 = 10 * 60_000;
 /// How often an open stream is reached again with no event (step 10).
 pub const STREAM_RECHECK_MS: u64 = 250;
+/// `present` calls that reach a handler per [`BURST_WINDOW_MS`], per device,
+/// both doors together (A2UI/AD-8): `a2uiPresentMaxPerMinute` of the
+/// contract's `syncular/limits.json`, read here because the runtime depends
+/// on no A2UI crate (A2UI/AD-1).
+pub const PRESENT_LIMIT: usize = contract_number(LIMITS_JSON, b"\"a2uiPresentMaxPerMinute\"");
+
+// A zero bound would refuse every `present` call: refuse to build instead.
+const _: () = assert!(
+    PRESENT_LIMIT > 0,
+    "a2uiPresentMaxPerMinute must be positive"
+);
+
+/// The contract's bounds, compiled in.
+const LIMITS_JSON: &str = include_str!("../../../../syncular/limits.json");
+
+/// The whole number `key` (with its quotes) names in the JSON `text`.
+/// `keeper-jobs-api`'s reader, repeated: the runtime shares no helper with
+/// a contract it does not depend on.
+const fn contract_number(text: &str, key: &[u8]) -> usize {
+    let text = text.as_bytes();
+    let mut at = 0;
+    while at + key.len() <= text.len() {
+        let mut matched = 0;
+        while matched < key.len() && text[at + matched] == key[matched] {
+            matched += 1;
+        }
+        if matched == key.len() {
+            let mut i = at + matched;
+            while i < text.len() && matches!(text[i], b' ' | b'\t' | b'\r' | b'\n' | b':') {
+                i += 1;
+            }
+            let mut value: usize = 0;
+            let mut digits = 0;
+            while i < text.len() && text[i].is_ascii_digit() {
+                value = value * 10 + (text[i] - b'0') as usize;
+                i += 1;
+                digits += 1;
+            }
+            assert!(digits > 0, "syncular/limits.json: the key holds no number");
+            return value;
+        }
+        at += 1;
+    }
+    panic!("syncular/limits.json does not name the key")
+}
 
 /// The reasons a wire caller is refused; keeper-wire-api's fixed sentences
 /// are keyed by them.
@@ -78,16 +137,28 @@ pub mod reason {
     pub const UNKNOWN_DOMAIN: &str = "unknown_domain";
     /// An operation a wire caller cannot reach (step 2).
     pub const UNKNOWN_OPERATION: &str = "unknown_operation";
+    /// A `present` call while this device does not let agents draw
+    /// surfaces, or on `keeper-cli serve` (A2UI/AD-8).
+    pub const SURFACES_REFUSED: &str = "surfaces_refused";
+    /// Too many `present` calls in a minute (A2UI/AD-8).
+    pub const PRESENT_RATE: &str = "present_rate";
 }
 
 /// `app.domains`: the one operation whose answer lists domains.
 const APP_DOMAINS: &str = "app.domains";
 
-/// Parse the two settings strings into a policy (step 1): the one parser
-/// the shell and the test composition share. A value that does not parse
-/// is the closed default — nothing listed, writes refused — never a guess.
+/// Parse the settings strings into a policy (step 1): the one parser the
+/// shell and the test composition share. A value that does not parse is the
+/// closed default — nothing listed, writes refused, no surface drawn — never
+/// a guess. `wire.surfaces` reads `true` only when it is exactly `on` (no
+/// trimming, no case folding) and only on [`Listener::App`] (A2UI/AD-8).
 #[must_use]
-pub fn parse_policy(listener: Listener, domains: Option<&str>, writes: Option<&str>) -> WirePolicy {
+pub fn parse_policy(
+    listener: Listener,
+    domains: Option<&str>,
+    writes: Option<&str>,
+    surfaces: Option<&str>,
+) -> WirePolicy {
     let domains = domains
         .map(str::trim)
         .filter(|raw| !raw.is_empty())
@@ -110,7 +181,14 @@ pub fn parse_policy(listener: Listener, domains: Option<&str>, writes: Option<&s
         listener,
         domains,
         writes,
+        surfaces: listener == Listener::App && surfaces == Some("on"),
     }
+}
+
+/// Whether a `present` call through a door is admitted under `policy`
+/// (A2UI/AD-8): the switch is on and keeper itself listens.
+fn surfaces(policy: &WirePolicy) -> bool {
+    policy.surfaces && policy.listener == Listener::App
 }
 
 /// Parse `wire.vaults` (story 123.8): the ticked vault ids, a JSON list of
@@ -218,23 +296,33 @@ enum Lookup {
     Run(watch::Sender<Option<Reply>>, Option<ProposalGuard>),
 }
 
-/// In-flight proposal reservations and the sliding write burst window.
+/// In-flight proposal reservations, the sliding write burst window and the
+/// sliding `present` window.
 #[derive(Default)]
 struct Limits {
     in_flight_proposals: usize,
     in_flight_proposal_bytes: u64,
     burst: VecDeque<u64>,
+    present: VecDeque<u64>,
+}
+
+/// Drop the times of `window` that are a whole window old at `now_ms`.
+fn prune_window(window: &mut VecDeque<u64>, now_ms: u64) {
+    while window
+        .front()
+        .is_some_and(|at| now_ms.saturating_sub(*at) >= BURST_WINDOW_MS)
+    {
+        window.pop_front();
+    }
 }
 
 impl Limits {
     fn prune_burst(&mut self, now_ms: u64) {
-        while self
-            .burst
-            .front()
-            .is_some_and(|at| now_ms.saturating_sub(*at) >= BURST_WINDOW_MS)
-        {
-            self.burst.pop_front();
-        }
+        prune_window(&mut self.burst, now_ms);
+    }
+
+    fn prune_present(&mut self, now_ms: u64) {
+        prune_window(&mut self.present, now_ms);
     }
 
     fn release_proposal(&mut self, bytes: u64) {
@@ -367,21 +455,20 @@ impl WireDispatcher {
     }
 
     /// `id`'s declaration when a wire caller may reach it, else `None`:
-    /// every `read` and `write`; never a `decide` or a `secret` (step 2).
-    /// No `present` operation is reachable today: the start check refuses
-    /// one, and an id that names one answers here like an unknown id. E02
-    /// adds the `present` handler class and admits `Effect::Present` here
-    /// with it (A2UI/AD-8).
+    /// every `read`, `present` and `write`; never a `decide` or a `secret`
+    /// (step 2). A `present` operation is reachable whatever the switch, so
+    /// `describe` lists it and says how it lands (`write_as`); step 4
+    /// refuses the call while the switch is off (A2UI/AD-8).
     #[must_use]
     pub fn reachable(&self, id: &str) -> Option<&'static OperationSpec> {
         let entry = self.runtime.inner.operations.get(id)?;
         let spec = entry.spec;
-        (matches!(spec.effect, Effect::Read | Effect::Write)
-            && matches!(
-                (&entry.handler, spec.effect),
-                (Handler::Read(_) | Handler::Stream(_), Effect::Read)
-                    | (Handler::Write(_), Effect::Write)
-            ))
+        matches!(
+            (&entry.handler, spec.effect),
+            (Handler::Read(_) | Handler::Stream(_), Effect::Read)
+                | (Handler::Present(_), Effect::Present)
+                | (Handler::Write(_), Effect::Write)
+        )
         .then_some(spec)
     }
 
@@ -407,9 +494,15 @@ impl WireDispatcher {
     }
 
     /// How `describe` says a write through `door` would land now:
-    /// `refused`, `proposal` or `change`; `None` for a read (SR-18).
+    /// `refused`, `proposal` or `change`; for a `present` operation `change`
+    /// while the switch admits it and `refused` otherwise, through either
+    /// door (A2UI/AD-8); `None` for a read (SR-18).
     #[must_use]
     pub fn write_as(&self, door: Door, spec: &OperationSpec) -> Option<&'static str> {
+        if spec.effect == Effect::Present {
+            let admitted = surfaces(&self.host.policy());
+            return Some(if admitted { "change" } else { "refused" });
+        }
         if spec.effect != Effect::Write {
             return None;
         }
@@ -447,15 +540,45 @@ impl WireDispatcher {
             .reachable(id)
             .map_or("none", |spec| spec.effect.as_str());
         let answer = self.dispatch(door, call_id, id, input).await;
-        // Step 11: one line; no input, no output.
-        tracing::info!(
-            target: "keeper::wire",
-            operation = id,
-            class,
-            door = ?door,
-            outcome = answer.as_ref().map_or_else(|e| e.code.as_str(), |_| "OK"),
-            "wire call"
-        );
+        let outcome = answer.as_ref().map_or_else(|e| e.code.as_str(), |_| "OK");
+        // Step 11: one line; no input, no output. An `a2ui.*` line names the
+        // surface and revision its answer gives — values the store
+        // validated — and never reads the input (A2UI/AD-10).
+        let module = id.split_once('.').map_or(id, |(module, _)| module);
+        if module == crate::PRESENT_MODULE {
+            let field = |name: &str| {
+                answer
+                    .as_ref()
+                    .ok()
+                    .and_then(|value| value.get(name))
+                    .map_or_else(String::new, |value| match value {
+                        Value::String(text) => text.clone(),
+                        Value::Number(number) => number.to_string(),
+                        _ => String::new(),
+                    })
+            };
+            let surface = field("surface_id");
+            let revision = field("revision");
+            tracing::info!(
+                target: "keeper::wire",
+                operation = id,
+                class,
+                door = ?door,
+                outcome,
+                surface = surface.as_str(),
+                revision = revision.as_str(),
+                "wire call"
+            );
+        } else {
+            tracing::info!(
+                target: "keeper::wire",
+                operation = id,
+                class,
+                door = ?door,
+                outcome,
+                "wire call"
+            );
+        }
         answer
     }
 
@@ -476,6 +599,13 @@ impl WireDispatcher {
         // What a wire caller may not ask for, in every mode.
         if let Some(refuse) = spec.wire_refuse {
             refuse(&input)?;
+        }
+        // 4. A `present` call runs as sent only while the person lets agents
+        // draw surfaces on keeper's own listener; it never becomes a
+        // proposal and never reads the write mode (A2UI/AD-8).
+        let present = spec.effect == Effect::Present;
+        if present && !surfaces(&policy) {
+            return Err(refused(reason::SURFACES_REFUSED));
         }
         // 4. The write mode.
         let mut plan = Plan::Run;
@@ -508,6 +638,10 @@ impl WireDispatcher {
             match verdict {
                 Gate::Pass => {}
                 Gate::Refuse(reason) => return Err(refused(&reason)),
+                // A `present` call is never a proposal (A2UI/AD-8).
+                Gate::ProposeOnly(_) if present => {
+                    return Err(refused(reason::NO_PROPOSAL_FORM));
+                }
                 Gate::ProposeOnly(_) => {
                     if plan == Plan::Run {
                         plan = Plan::Propose;
@@ -552,7 +686,7 @@ impl WireDispatcher {
         // Lock order is always `table` -> `limits` so replays of an in-flight
         // or completed `call_id` never consume or stall on a second slot.
         if spec.kind != Kind::Command {
-            let guard = self.reserve_limits(now_ms, proposal, change_bytes, write)?;
+            let guard = self.reserve_limits(now_ms, proposal, change_bytes, write, present)?;
             return self.run(target, sent, &made, &policy, guard).await;
         }
         let key: Key = (door, spec.id.to_owned(), call_id.to_owned());
@@ -562,7 +696,7 @@ impl WireDispatcher {
             match table.entries.get(&key) {
                 Some(first) if first.input != input => Ok(Lookup::Conflict),
                 Some(first) => Ok(Lookup::Wait(first.outcome.clone())),
-                None => match self.reserve_limits(now_ms, proposal, change_bytes, write) {
+                None => match self.reserve_limits(now_ms, proposal, change_bytes, write, present) {
                     Ok(guard) => {
                         let (tx, rx) = watch::channel(None);
                         table.entries.insert(
@@ -672,7 +806,18 @@ impl WireDispatcher {
         proposal: bool,
         change_bytes: u64,
         write: bool,
+        present: bool,
     ) -> Result<Option<ProposalGuard>, OpError> {
+        if present {
+            // Its own window only: never the burst, never the proposal caps.
+            let mut limits = self.limits.lock().unwrap_or_else(PoisonError::into_inner);
+            limits.prune_present(now_ms);
+            if limits.present.len() >= PRESENT_LIMIT {
+                return Err(exhausted(reason::PRESENT_RATE));
+            }
+            limits.present.push_back(now_ms);
+            return Ok(None);
+        }
         if !proposal && !write {
             return Ok(None);
         }
@@ -730,6 +875,14 @@ impl WireDispatcher {
         let answer = match &entry.handler {
             Handler::Read(handler) => {
                 handler(runtime_only::context(caller, runtime_only::read()), input).await
+            }
+            // Admitted by step 4 only under `wire.surfaces` (A2UI/AD-8).
+            Handler::Present(handler) => {
+                handler(
+                    runtime_only::context(caller, runtime_only::present()),
+                    input,
+                )
+                .await
             }
             Handler::Write(handler) => {
                 handler(runtime_only::context(caller, runtime_only::write()), input).await

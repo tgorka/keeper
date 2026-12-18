@@ -4,6 +4,8 @@
 
 mod bench;
 mod fuzz;
+#[cfg(feature = "module")]
+mod module;
 mod store;
 mod vectors;
 

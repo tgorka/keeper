@@ -22,10 +22,14 @@ pub enum Effect {
     /// Changes nothing outside keeper's own local caches.
     Read,
     /// Changes only what an agent-authored surface shows on this device
-    /// (A2UI/AD-8). Contract data only until E02: no handler class carries
-    /// it, so the start check refuses an operation that declares it and no
-    /// caller reaches one. Ranked between `read` and `write`, so a `write`
-    /// that becomes `present` is a less strict effect (`check:catalogue`).
+    /// (A2UI/AD-8). Only module `a2ui` may declare it (the start check), and
+    /// only `keeper-a2ui`'s store facade takes its witness. A door reaches
+    /// it only while the person lets agents draw surfaces (`wire.surfaces`
+    /// on keeper's own listener): it runs at once, never as a proposal,
+    /// ignores `wire.writes` and counts against its own per-device rate
+    /// (`a2uiPresentMaxPerMinute`), never the write burst. Ranked between
+    /// `read` and `write`, so a `write` that becomes `present` is a less
+    /// strict effect (`check:catalogue`).
     Present,
     /// Changes the person's data in a way the person could make, review or reverse.
     Write,

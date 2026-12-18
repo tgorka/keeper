@@ -208,6 +208,10 @@ mod web_auth_apple;
 // keeper's local socket and the data directory's lock (story 123.3).
 #[cfg(target_os = "macos")]
 mod wire;
+// The one A2UI surfaces store of the data directory (A2UI/AD-12), which every
+// composition of the wire lists through the `a2ui` module (E02).
+#[cfg(target_os = "macos")]
+mod a2ui_store;
 // The ports keeper-core's adapter reads through (story 123.8): beside the
 // socket that serves it.
 #[cfg(target_os = "macos")]
