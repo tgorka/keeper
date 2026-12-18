@@ -1,0 +1,332 @@
+/**
+ * Two walls around the A2UI renderer (A2UI/AD-11, A2UI/AD-13; E03-REQ-11, E03-REQ-22).
+ *
+ * - **The import boundary.** Only `src/components/a2ui/**` imports `@a2ui/*`, `lit`, `lit-html`,
+ *   `lit-element`, `@lit/*` or `zod`. Everywhere else in `src/` and `dev/` — tests included — an
+ *   import of one fails here, so the renderer stays one lazy chunk and keeper's initial chunks
+ *   carry none of it (OKR-3; the build half is `bun run check:a2ui-chunks`).
+ * - **The approval wall** (INV-3, C2). An agent-authored surface never reaches a parked approval:
+ *   no file under `src/components/a2ui/**`, `src/lib/stores/a2ui*` or `src/lib/stores/a2ui/**`
+ *   (tests aside) imports a
+ *   module whose path, or a binding whose name, says "approv", nor names the approval commands
+ *   `agent_session_approval_decide` and `agent_approval_always_allow` in a string. A click's one
+ *   path is `a2ui.action_emit`.
+ *
+ * Read from the TypeScript syntax tree, as `feature-imports.test.ts` does, so formatting cannot
+ * hide an edge: `import`/`import type`, `export … from`, `import("…")` and ``import(`…`)`` calls,
+ * `import("…")` types, and every string literal. The walk is repeated rather than shared: that guard is story 124.3's, with its
+ * own mutation tests.
+ */
+import { readdirSync, readFileSync, statSync } from "node:fs";
+import { dirname, join, relative, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import ts from "typescript";
+import { describe, expect, it } from "vitest";
+
+const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
+
+const RENDERER = /^src\/components\/a2ui\//;
+const RENDERER_ONLY = /^(@a2ui\/|lit(-html|-element)?($|\/)|@lit\/|zod($|\/))/;
+const APPROVAL = /approv/i;
+const APPROVAL_COMMANDS: ReadonlySet<string> = new Set([
+  "agent_session_approval_decide",
+  "agent_approval_always_allow",
+]);
+
+function walk(dir: string): string[] {
+  return readdirSync(dir).flatMap((name) => {
+    const path = join(dir, name);
+    if (name === "node_modules") {
+      return [];
+    }
+    return statSync(path).isDirectory() ? walk(path) : [path];
+  });
+}
+
+let cached: ReadonlyMap<string, string> | null = null;
+
+/** Every `.ts`/`.tsx` under `src/` and `dev/`, relative to the repository, with its text. */
+function tree(): Map<string, string> {
+  if (cached === null) {
+    const files = new Map<string, string>();
+    for (const top of ["src", "dev"]) {
+      for (const path of walk(join(ROOT, top))) {
+        const rel = relative(ROOT, path).split("\\").join("/");
+        if (/\.(ts|tsx)$/.test(rel)) {
+          files.set(rel, readFileSync(path, "utf8"));
+        }
+      }
+    }
+    cached = files;
+  }
+  return new Map(cached);
+}
+
+interface Found {
+  line: number;
+  specifier?: string;
+  names: string[];
+  literal?: string;
+}
+
+const scans = new Map<string, Found[]>();
+
+/** {@link parse}, once per file text: the mutation cases change one file of the tree. */
+function scan(file: string, text: string): Found[] {
+  const key = `${file}\u0000${text}`;
+  let found = scans.get(key);
+  if (found === undefined) {
+    found = parse(file, text);
+    scans.set(key, found);
+  }
+  return found;
+}
+
+/** The module edges (with their imported names) and string literals of one file. */
+function parse(file: string, text: string): Found[] {
+  const source = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true);
+  const found: Found[] = [];
+  const lineOf = (node: ts.Node) =>
+    source.getLineAndCharacterOfPosition(node.getStart(source)).line + 1;
+  const namesOf = (node: ts.ImportDeclaration | ts.ExportDeclaration): string[] => {
+    const names: string[] = [];
+    if (ts.isImportDeclaration(node)) {
+      const clause = node.importClause;
+      if (clause?.name) {
+        names.push(clause.name.text);
+      }
+      const bindings = clause?.namedBindings;
+      if (bindings && ts.isNamespaceImport(bindings)) {
+        names.push(bindings.name.text);
+      } else if (bindings) {
+        for (const element of bindings.elements) {
+          names.push(element.name.text, element.propertyName?.getText(source) ?? "");
+        }
+      }
+    } else if (node.exportClause && ts.isNamedExports(node.exportClause)) {
+      for (const element of node.exportClause.elements) {
+        names.push(element.name.text, element.propertyName?.getText(source) ?? "");
+      }
+    }
+    return names.filter((name) => name !== "");
+  };
+  const visit = (node: ts.Node) => {
+    if (
+      (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) &&
+      node.moduleSpecifier !== undefined &&
+      ts.isStringLiteral(node.moduleSpecifier)
+    ) {
+      found.push({
+        line: lineOf(node),
+        specifier: node.moduleSpecifier.text,
+        names: namesOf(node),
+      });
+    } else if (
+      ts.isCallExpression(node) &&
+      node.expression.kind === ts.SyntaxKind.ImportKeyword &&
+      node.arguments[0] !== undefined &&
+      ts.isStringLiteralLike(node.arguments[0])
+    ) {
+      found.push({ line: lineOf(node), specifier: node.arguments[0].text, names: [] });
+    } else if (
+      ts.isImportTypeNode(node) &&
+      ts.isLiteralTypeNode(node.argument) &&
+      ts.isStringLiteral(node.argument.literal)
+    ) {
+      found.push({ line: lineOf(node), specifier: node.argument.literal.text, names: [] });
+    } else if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) {
+      found.push({ line: lineOf(node), names: [], literal: node.text });
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(source);
+  return found;
+}
+
+/** Files outside the renderer that import a renderer-only package. */
+function boundaryViolations(files: ReadonlyMap<string, string>): string[] {
+  return [...files]
+    .filter(([file]) => !RENDERER.test(file))
+    .flatMap(([file, text]) =>
+      scan(file, text)
+        .filter((edge) => edge.specifier !== undefined && RENDERER_ONLY.test(edge.specifier))
+        .map(
+          (edge) =>
+            `${file}:${edge.line} imports ${edge.specifier}: only src/components/a2ui/** may (A2UI/AD-13)`,
+        ),
+    );
+}
+
+/** The files the approval wall guards. */
+function walled(file: string): boolean {
+  return (
+    (RENDERER.test(file) || /^src\/lib\/stores\/a2ui([^/]*$|\/)/.test(file)) &&
+    !/\.test\.(ts|tsx)$/.test(file)
+  );
+}
+
+function approvalViolations(files: ReadonlyMap<string, string>): string[] {
+  return [...files]
+    .filter(([file]) => walled(file))
+    .flatMap(([file, text]) =>
+      scan(file, text).flatMap((found) => {
+        const at = `${file}:${found.line}`;
+        if (found.specifier !== undefined && APPROVAL.test(found.specifier)) {
+          return [`${at} imports ${found.specifier}: an A2UI surface never reaches approvals`];
+        }
+        const name = found.names.find((candidate) => APPROVAL.test(candidate));
+        if (name !== undefined) {
+          return [`${at} imports ${name}: an A2UI surface never reaches approvals`];
+        }
+        if (found.literal !== undefined && APPROVAL_COMMANDS.has(found.literal)) {
+          return [`${at} names ${found.literal}: an A2UI surface never invokes approvals`];
+        }
+        return [];
+      }),
+    );
+}
+
+/** The real tree with one more file, in memory only. */
+function withFile(file: string, text: string): Map<string, string> {
+  const files = tree();
+  files.set(file, text);
+  return files;
+}
+
+/** The real tree with one file's text changed in memory: a mutation the disk never sees. */
+function mutated(file: string, line: string): Map<string, string> {
+  const files = tree();
+  const text = files.get(file);
+  if (text === undefined) {
+    throw new Error(`${file} is not in the scanned tree`);
+  }
+  files.set(file, `${line}\n${text}`);
+  return files;
+}
+
+const CATALOG = "src/components/a2ui/catalog.tsx";
+const MIRROR = "src/lib/stores/a2ui-mirror.ts";
+
+describe("E03-REQ-11: only src/components/a2ui/** imports @a2ui, lit and zod", () => {
+  it("passes on the tree", () => {
+    expect(boundaryViolations(tree())).toEqual([]);
+  }, 60_000);
+
+  it("sees the tree (a guard against a vacuous pass)", () => {
+    const files = tree();
+    expect(files.size).toBeGreaterThan(500);
+    expect([...files.keys()].filter((file) => !RENDERER.test(file)).length).toBeGreaterThan(500);
+    const catalogEdges = scan(CATALOG, files.get(CATALOG) ?? "").map((edge) => edge.specifier);
+    expect(catalogEdges).toContain("@a2ui/react");
+    expect(files.has("dev/probe/a2ui.tsx")).toBe(true);
+  });
+
+  it.each([
+    ["src/main.tsx", 'import "@a2ui/react";', "@a2ui/react"],
+    ["src/main.tsx", 'import { html } from "lit";', "lit"],
+    ["src/main.tsx", 'import { z } from "zod";', "zod"],
+    [MIRROR, 'import type { SurfaceModel } from "@a2ui/web_core";', "@a2ui/web_core"],
+    [
+      MIRROR,
+      'export { LitElement } from "lit-element/lit-element.js";',
+      "lit-element/lit-element.js",
+    ],
+    [MIRROR, 'const ctx = () => import("@lit/context");', "@lit/context"],
+    ["dev/probe/a2ui.tsx", 'import { html } from "lit-html";', "lit-html"],
+    ["dev/probe/a2ui.tsx", 'import type { ZodType } from "zod/v4";', "zod/v4"],
+  ])("fails when %s gains %s, naming file and line", (file, line, specifier) => {
+    expect(boundaryViolations(mutated(file, line))).toEqual([
+      `${file}:1 imports ${specifier}: only src/components/a2ui/** may (A2UI/AD-13)`,
+    ]);
+  });
+
+  it("fails on a dynamic import written as a template literal", () => {
+    expect(boundaryViolations(mutated(MIRROR, "const r = () => import(`@a2ui/react`);"))).toEqual([
+      `${MIRROR}:1 imports @a2ui/react: only src/components/a2ui/** may (A2UI/AD-13)`,
+    ]);
+  });
+
+  it("does not read a module named like lit but not lit as one", () => {
+    expect(boundaryViolations(mutated(MIRROR, 'import "literal-thing";'))).toEqual([]);
+  });
+});
+
+describe("E03-REQ-22: the A2UI renderer never reaches approvals (INV-3, C2)", () => {
+  it("passes on the tree", () => {
+    expect(approvalViolations(tree())).toEqual([]);
+  });
+
+  it("sees the renderer and the mirror (a guard against a vacuous pass)", () => {
+    const seen = [...tree().keys()].filter(walled);
+    expect(seen).toContain(CATALOG);
+    expect(seen).toContain(MIRROR);
+    expect(seen).toContain("src/components/a2ui/surface-session.ts");
+    expect(seen.some((file) => file.endsWith(".test.tsx") || file.endsWith(".test.ts"))).toBe(
+      false,
+    );
+  });
+
+  it.each([
+    [
+      CATALOG,
+      'import { ApprovalCard } from "@/components/agents/approval-card";',
+      "imports @/components/agents/approval-card",
+    ],
+    [
+      CATALOG,
+      'import type { ApprovalCardProps } from "@/components/agents/approval-card";',
+      "imports @/components/agents/approval-card",
+    ],
+    [
+      MIRROR,
+      'import { agentSessionApprovalDecide } from "@/lib/ipc/client";',
+      "imports agentSessionApprovalDecide",
+    ],
+    [
+      MIRROR,
+      'import { agentSessionApprovalDecide as decide } from "@/lib/ipc/client";',
+      "imports agentSessionApprovalDecide",
+    ],
+    [
+      MIRROR,
+      'export { agentSessionApprovalDecide } from "@/lib/ipc/client";',
+      "imports agentSessionApprovalDecide",
+    ],
+    [
+      MIRROR,
+      'const decide = () => import("@/lib/stores/agent-approvals");',
+      "imports @/lib/stores/agent-approvals",
+    ],
+    [
+      MIRROR,
+      'void invoke("agent_session_approval_decide", {});',
+      "names agent_session_approval_decide",
+    ],
+    [
+      CATALOG,
+      "const command = `agent_approval_always_allow`;",
+      "names agent_approval_always_allow",
+    ],
+    [
+      MIRROR,
+      "const decide = () => import(`@/lib/stores/agent-approvals`);",
+      "imports @/lib/stores/agent-approvals",
+    ],
+  ])("fails when %s gains %s", (file, line, what) => {
+    const violations = approvalViolations(mutated(file, line));
+    expect(violations).toHaveLength(1);
+    expect(violations[0]).toContain(`${file}:1 ${what}`);
+  });
+
+  it("guards a module under src/lib/stores/a2ui/, and still not its tests", () => {
+    const nested = "src/lib/stores/a2ui/actions.ts";
+    expect(walled(nested)).toBe(true);
+    expect(walled("src/lib/stores/a2ui/actions.test.ts")).toBe(false);
+    const violations = approvalViolations(
+      withFile(nested, 'import { ApprovalCard } from "@/components/agents/approval-card";\n'),
+    );
+    expect(violations).toEqual([
+      `${nested}:1 imports @/components/agents/approval-card: an A2UI surface never reaches approvals`,
+    ]);
+  });
+});

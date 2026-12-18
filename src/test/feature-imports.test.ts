@@ -49,6 +49,8 @@ const PUBLIC_ENTRIES: Readonly<Record<string, string>> = {
     "the one fold for a list that can outgrow its card, under the global folded/unfolded sizes",
   "layout/sync-status-mark": "the one mark for a file's sync state, wherever a file is listed",
   "sync/conflict-copies": "the sync feature's published wording and constants for conflict copies",
+  "agents/agent-answer":
+    "the one renderer for agent-authored Markdown: no HTML, no image, no clickable link",
   "chat/composer": "the one composer: agents reuse the whole of it on purpose",
   "chat/bubble": "a chat message's bubble, shared by every timeline",
   "chat/RoomAvatar": "a room's avatar, shared by every list that names a room",
@@ -224,7 +226,7 @@ describe("no feature imports another's components (124.3, MA-G12)", () => {
         !existsSync(join(COMPONENTS, `${module}.tsx`)),
     );
     expect(missing).toEqual([]);
-    expect(Object.keys(PUBLIC_ENTRIES)).toHaveLength(26);
+    expect(Object.keys(PUBLIC_ENTRIES)).toHaveLength(27);
   });
 
   it("keeps the allow-list sorted, unique, and free of the edges 124.3 removed", () => {

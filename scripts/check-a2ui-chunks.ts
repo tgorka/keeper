@@ -1,0 +1,307 @@
+#!/usr/bin/env bun
+/**
+ * The A2UI chunk guard (A2UI/AD-13, OKR-3, NFR-27; E03-REQ-10, E03-REQ-25).
+ *
+ * keeper's initial chunks — `main`, `capture`, `voice` — carry no byte of the A2UI renderer: no
+ * module of `@a2ui/*`, `lit`, `lit-html`, `lit-element` or `@lit/*` may sit in the static import
+ * graph of their entry chunks. The renderer loads with the first surface a person opens, through
+ * `src/components/a2ui/lazy-surface.tsx`'s `React.lazy` of `surface-view.tsx`.
+ *
+ * It runs a production build in memory (`write: false`) with one extra input, the lazy wrapper,
+ * because nothing binds the wrapper until the `a2ui` panel kind does (story 3.1b); the input adds
+ * no module to `main`'s graph, and its own static graph is checked like an entry's. It then:
+ *
+ * - fails when a named entry's static graph holds an A2UI module (`entry › chunk › module`), when a
+ *   named entry is missing, when the module graph holds no facade of one (a blind pass), or when
+ *   the lazy set holds no A2UI module at all (a vacuous pass);
+ * - reports the lazy set's gzip size against the 120 KB budget. Over budget prints `OVER` and
+ *   still exits 0: the spine says the guard *reports* the size.
+ *
+ * An entry's static graph is read twice: the chunks it loads statically (what ships), and the module
+ * graph from its facade over static imports (what it asks for). The second catches what the first
+ * cannot: a bare `import "@a2ui/react"` that tree-shaking drops from every chunk because the package
+ * declares no side effects still names the renderer in `main`'s graph, and the next binding used
+ * through it would ship.
+ *
+ * The lazy set is the static closure of the chunk(s) whose facade is `surface-view.tsx`, minus every
+ * chunk an entry already loads statically.
+ *
+ * Run: bun run check:a2ui-chunks
+ */
+import { gzipSync } from "node:zlib";
+
+/** What the guard reads of one Rollup output chunk. */
+export interface ChunkFacts {
+  fileName: string;
+  name: string;
+  isEntry: boolean;
+  isDynamicEntry: boolean;
+  facadeModuleId: string | null;
+  imports: readonly string[];
+  dynamicImports: readonly string[];
+  moduleIds: readonly string[];
+  code: string;
+}
+
+export interface A2uiChunkOptions {
+  /** The entry chunks that must stay free of the renderer. */
+  entries: readonly string[];
+  /** The module whose dynamic chunk is the renderer. */
+  lazyFacade: RegExp;
+  /** The lazy set's gzip budget, in KB. */
+  budgetKb: number;
+}
+
+export interface A2uiChunkReport {
+  ok: boolean;
+  violations: string[];
+  /** Named entries the build did not produce. */
+  missing: string[];
+  /** Per named entry, how many A2UI modules its static graph holds. */
+  perEntry: Record<string, number>;
+  lazyChunks: string[];
+  lazyA2uiModules: number;
+  lazyGzipBytes: number;
+  overBudget: boolean;
+  summary: string;
+}
+
+export const DEFAULT_OPTIONS: A2uiChunkOptions = {
+  entries: ["main", "capture", "voice"],
+  lazyFacade: /src\/components\/a2ui\/surface-view\.tsx$/,
+  budgetKb: 120,
+};
+
+/** A module of the renderer's packages. */
+export const A2UI_MODULE = /node_modules\/(@a2ui\/|lit\/|lit-html\/|lit-element\/|@lit\/)/;
+
+/** The chunks a chunk loads statically, itself included. */
+function staticClosure(start: ChunkFacts, byFile: ReadonlyMap<string, ChunkFacts>): ChunkFacts[] {
+  const seen = new Map<string, ChunkFacts>();
+  const stack = [start];
+  while (stack.length > 0) {
+    const chunk = stack.pop();
+    if (chunk === undefined || seen.has(chunk.fileName)) {
+      continue;
+    }
+    seen.set(chunk.fileName, chunk);
+    for (const imported of chunk.imports) {
+      const next = byFile.get(imported);
+      if (next !== undefined) {
+        stack.push(next);
+      }
+    }
+  }
+  return [...seen.values()];
+}
+
+const kb = (bytes: number) => (bytes / 1024).toFixed(1);
+
+/** Module id → the ids it imports statically, as Rollup's module graph has it. */
+export type ModuleGraph = ReadonlyMap<string, readonly string[]>;
+
+/**
+ * The named entries whose facade the module graph does not hold: the graph half would see nothing
+ * of them, so a tree-shaken bare import there would pass. The guard refuses to run blind.
+ */
+export function blindEntries(
+  chunks: readonly ChunkFacts[],
+  entries: readonly string[],
+  graph: ModuleGraph,
+): string[] {
+  return entries.filter((entry) => {
+    const chunk = chunks.find((candidate) => candidate.isEntry && candidate.name === entry);
+    return (
+      chunk !== undefined && (chunk.facadeModuleId === null || !graph.has(chunk.facadeModuleId))
+    );
+  });
+}
+
+/** The lazy wrapper's own input: its static graph must stay free of the renderer too. */
+export const WRAPPER_ENTRY = "a2uiLazyProbe";
+
+/** The modules a module imports statically, transitively, itself included. */
+function moduleClosure(start: string, graph: ModuleGraph): string[] {
+  const seen = new Set<string>();
+  const stack = [start];
+  while (stack.length > 0) {
+    const id = stack.pop();
+    if (id === undefined || seen.has(id)) {
+      continue;
+    }
+    seen.add(id);
+    stack.push(...(graph.get(id) ?? []));
+  }
+  return [...seen];
+}
+
+export function analyseA2uiChunks(
+  chunks: readonly ChunkFacts[],
+  options: A2uiChunkOptions = DEFAULT_OPTIONS,
+  graph: ModuleGraph = new Map(),
+): A2uiChunkReport {
+  const byFile = new Map(chunks.map((chunk) => [chunk.fileName, chunk]));
+  const violations: string[] = [];
+  const missing: string[] = [];
+  const perEntry: Record<string, number> = {};
+
+  for (const entry of options.entries) {
+    const chunk = chunks.find((candidate) => candidate.isEntry && candidate.name === entry);
+    if (chunk === undefined) {
+      missing.push(entry);
+      continue;
+    }
+    const found = new Map<string, string>();
+    for (const member of staticClosure(chunk, byFile)) {
+      for (const id of member.moduleIds) {
+        if (A2UI_MODULE.test(id)) {
+          found.set(id, member.fileName);
+        }
+      }
+    }
+    if (chunk.facadeModuleId !== null) {
+      for (const id of moduleClosure(chunk.facadeModuleId, graph)) {
+        if (A2UI_MODULE.test(id) && !found.has(id)) {
+          found.set(id, chunk.fileName);
+        }
+      }
+    }
+    for (const [id, fileName] of found) {
+      violations.push(`${entry} › ${fileName} › ${id}`);
+    }
+    perEntry[entry] = found.size;
+  }
+
+  const eager = new Set(
+    chunks
+      .filter((chunk) => chunk.isEntry)
+      .flatMap((chunk) => staticClosure(chunk, byFile).map((member) => member.fileName)),
+  );
+  const lazy = new Map<string, ChunkFacts>();
+  for (const chunk of chunks) {
+    if (chunk.facadeModuleId !== null && options.lazyFacade.test(chunk.facadeModuleId)) {
+      for (const member of staticClosure(chunk, byFile)) {
+        if (!eager.has(member.fileName)) {
+          lazy.set(member.fileName, member);
+        }
+      }
+    }
+  }
+  const lazyChunks = [...lazy.keys()].sort();
+  const lazyA2uiModules = [...lazy.values()].reduce(
+    (sum, chunk) => sum + chunk.moduleIds.filter((id) => A2UI_MODULE.test(id)).length,
+    0,
+  );
+  const lazyGzipBytes = [...lazy.values()].reduce(
+    (sum, chunk) => sum + gzipSync(chunk.code).length,
+    0,
+  );
+  const overBudget = lazyGzipBytes > options.budgetKb * 1024;
+  const vacuous = lazyA2uiModules === 0;
+  const ok = violations.length === 0 && missing.length === 0 && !vacuous;
+
+  const named = options.entries.join(", ");
+  const total = Object.values(perEntry).reduce((sum, count) => sum + count, 0);
+  const verdict = vacuous
+    ? "NO A2UI MODULE (vacuous)"
+    : overBudget
+      ? `${kb(lazyGzipBytes)} KB gzip / ${options.budgetKb} KB (OVER)`
+      : `${kb(lazyGzipBytes)} KB gzip / ${options.budgetKb} KB (OK)`;
+  const summary =
+    `check:a2ui-chunks — ${named}: ${total} A2UI module${total === 1 ? "" : "s"}` +
+    `${missing.length > 0 ? ` (missing: ${missing.join(", ")})` : ""}; A2UI lazy chunk ${verdict}`;
+
+  return {
+    ok,
+    violations,
+    missing,
+    perEntry,
+    lazyChunks,
+    lazyA2uiModules,
+    lazyGzipBytes,
+    overBudget,
+    summary,
+  };
+}
+
+/** Builds the app in memory and answers its chunks and its module graph. */
+async function buildChunks(): Promise<{ chunks: ChunkFacts[]; graph: ModuleGraph }> {
+  const { build } = await import("vite");
+  const graph = new Map<string, readonly string[]>();
+  const output = await build({
+    configFile: "vite.config.ts",
+    logLevel: "warn",
+    plugins: [
+      {
+        name: "keeper-a2ui-chunk-guard",
+        generateBundle() {
+          for (const id of this.getModuleIds()) {
+            const info = this.getModuleInfo(id);
+            if (info !== null) {
+              graph.set(id, info.importedIds);
+            }
+          }
+        },
+      },
+    ],
+    build: {
+      write: false,
+      rollupOptions: {
+        input: { [WRAPPER_ENTRY]: "src/components/a2ui/lazy-surface.tsx" },
+      },
+    },
+  });
+  const outputs = Array.isArray(output) ? output : [output];
+  const chunks: ChunkFacts[] = [];
+  for (const result of outputs) {
+    if (!("output" in result)) {
+      throw new Error("check:a2ui-chunks: the build answered a watcher, not its output");
+    }
+    for (const item of result.output) {
+      if (item.type === "chunk") {
+        chunks.push({
+          fileName: item.fileName,
+          name: item.name,
+          isEntry: item.isEntry,
+          isDynamicEntry: item.isDynamicEntry,
+          facadeModuleId: item.facadeModuleId,
+          imports: item.imports,
+          dynamicImports: item.dynamicImports,
+          moduleIds: item.moduleIds,
+          code: item.code,
+        });
+      }
+    }
+  }
+  return { chunks, graph };
+}
+
+async function main(): Promise<number> {
+  const { chunks, graph } = await buildChunks();
+  // The wrapper is checked like an entry: a static renderer import there is the regression the
+  // guard exists for, and nothing binds the wrapper into `main` until story 3.1b.
+  const entries = [...DEFAULT_OPTIONS.entries, WRAPPER_ENTRY];
+  const blind = blindEntries(chunks, entries, graph);
+  for (const entry of blind) {
+    console.error(`check:a2ui-chunks: the module graph holds no facade of entry ${entry}`);
+  }
+  const report = analyseA2uiChunks(chunks, { ...DEFAULT_OPTIONS, entries }, graph);
+  for (const [entry, count] of Object.entries(report.perEntry)) {
+    console.log(
+      `${entry}: ${count === 0 ? "free of" : `${count} module(s) of`} @a2ui/, lit, lit-html, lit-element, @lit/`,
+    );
+  }
+  for (const violation of report.violations) {
+    console.error(`A2UI module in an initial chunk: ${violation.replace(`${process.cwd()}/`, "")}`);
+  }
+  for (const entry of report.missing) {
+    console.error(`entry chunk ${entry} is missing from the build`);
+  }
+  console.log(`lazy chunks: ${report.lazyChunks.join(", ") || "none"}`);
+  console.log(report.summary);
+  return report.ok && blind.length === 0 ? 0 : 1;
+}
+
+if (import.meta.main) {
+  process.exit(await main());
+}
