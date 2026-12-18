@@ -10,6 +10,8 @@
  * - Markdown `Text` goes through `AgentAnswer`, the one renderer for agent-authored Markdown: no
  *   HTML, no image, no clickable link.
  * - A button is disabled while its surface's action awaits Rust's answer (I5).
+ * - A container draws at most `a2uiTemplateMaxItems` children: `@a2ui/web_core` materialises a
+ *   template bound to a long list up to 10,000 of them.
  */
 import { createComponentImplementation, type ReactCatalogComponent } from "@a2ui/react";
 import { Catalog, type ResolvedChildRef } from "@a2ui/web_core";
@@ -43,9 +45,23 @@ import { Lamp, type LampState } from "@/components/ui/lamp";
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 import { Separator } from "@/components/ui/separator";
 import { cn } from "@/lib/utils";
+import A2UI_LIMITS from "../../../syncular/limits.json";
 
 /** Whether the enclosing surface has an action awaiting its answer: buttons stay disabled (I5). */
 export const A2uiActionPendingContext = createContext<boolean>(false);
+
+/**
+ * The children a container draws: at most `a2uiTemplateMaxItems` (`syncular/limits.json`), the
+ * bound on a template's items, where `@a2ui/web_core` stops only at 10,000.
+ */
+export function boundedChildren<Child>(children: readonly Child[] | undefined): readonly Child[] {
+  if (children === undefined) {
+    return [];
+  }
+  return children.length > A2UI_LIMITS.a2uiTemplateMaxItems
+    ? children.slice(0, A2UI_LIMITS.a2uiTemplateMaxItems)
+    : children;
+}
 
 function renderChildRef(
   child: string | ResolvedChildRef,
@@ -98,7 +114,7 @@ const KeeperColumn = createComponentImplementation(ColumnApi, ({ props, buildChi
       ALIGN_CLASS[props.align ?? "stretch"],
     )}
   >
-    {props.children?.map((child) => renderChildRef(child, buildChild))}
+    {boundedChildren(props.children).map((child) => renderChildRef(child, buildChild))}
   </div>
 ));
 
@@ -112,7 +128,7 @@ const KeeperRow = createComponentImplementation(RowApi, ({ props, buildChild }) 
       props.wrap === false ? "flex-nowrap" : "flex-wrap",
     )}
   >
-    {props.children?.map((child) => renderChildRef(child, buildChild))}
+    {boundedChildren(props.children).map((child) => renderChildRef(child, buildChild))}
   </div>
 ));
 
@@ -128,7 +144,7 @@ const KeeperCard = createComponentImplementation(CardApi, ({ props, buildChild }
         </CardHeader>
       )}
       <CardContent className="flex flex-col gap-3">
-        {props.children?.map((child) => renderChildRef(child, buildChild))}
+        {boundedChildren(props.children).map((child) => renderChildRef(child, buildChild))}
       </CardContent>
     </Card>
   );
@@ -146,6 +162,8 @@ const KeeperDivider = createComponentImplementation(DividerApi, ({ props }) => {
 
 const KeeperList = createComponentImplementation(ListApi, ({ props, buildChild }) => (
   <ul
+    // biome-ignore lint/a11y/noRedundantRoles: WebKit drops a list's role once its markers are styled away (list-none)
+    role="list"
     className={cn(
       "m-0 flex list-none p-0",
       props.direction === "horizontal" ? "flex-row flex-wrap" : "flex-col",
@@ -153,8 +171,12 @@ const KeeperList = createComponentImplementation(ListApi, ({ props, buildChild }
       ALIGN_CLASS[props.align ?? "stretch"],
     )}
   >
-    {props.children?.map((child) => (
-      <li key={typeof child === "string" ? child : `${child.id}:${child.basePath}`}>
+    {boundedChildren(props.children).map((child) => (
+      <li
+        // biome-ignore lint/a11y/noRedundantRoles: the items of a list-none list lose their role in WebKit too
+        role="listitem"
+        key={typeof child === "string" ? child : `${child.id}:${child.basePath}`}
+      >
         {renderChildRef(child, buildChild)}
       </li>
     ))}
@@ -194,20 +216,26 @@ const KeeperBadge = createComponentImplementation(BadgeApi, ({ props }) => (
   <Badge variant={props.tone ?? "secondary"}>{asText(props.label)}</Badge>
 ));
 
+type AlertTone = "info" | "success" | "warning" | "destructive";
+
 /** Each tone's lamp: the shape carries the state, never colour alone (DESIGN.md). */
-const ALERT_TONE: Record<
-  "info" | "success" | "warning" | "destructive",
-  { lamp: LampState; word: string }
-> = {
+const ALERT_TONE: Record<AlertTone, { lamp: LampState; word: string }> = {
   info: { lamp: "idle", word: "Info" },
   success: { lamp: "live", word: "Success" },
   warning: { lamp: "working", word: "Warning" },
   destructive: { lamp: "fault", word: "Error" },
 };
 
+/** A tone's lamp and word; a tone the table lacks reads as `info`, never as a crash. */
+export function alertTone(tone: string | undefined): { lamp: LampState; word: string } {
+  return tone !== undefined && Object.keys(ALERT_TONE).includes(tone)
+    ? ALERT_TONE[tone as AlertTone]
+    : ALERT_TONE.info;
+}
+
 const KeeperAlert = createComponentImplementation(AlertApi, ({ props }) => {
   const tone = props.tone ?? "info";
-  const { lamp, word } = ALERT_TONE[tone];
+  const { lamp, word } = alertTone(tone);
   const title = asText(props.title);
   const destructive = tone === "destructive";
   return (

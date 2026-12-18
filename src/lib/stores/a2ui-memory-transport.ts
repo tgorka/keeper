@@ -4,6 +4,7 @@
  * way the store's batches present them, so the mirror and the renderer can be driven end to end
  * without Rust.
  */
+import { logFailure } from "@/lib/failure";
 import type { A2uiBatchVm } from "@/lib/ipc/gen/A2uiBatchVm";
 import type { A2uiMessage } from "@/lib/ipc/gen/A2uiMessage";
 import { newActionId } from "@/lib/stores/a2ui-mirror";
@@ -73,6 +74,8 @@ export interface MemoryA2uiTransport {
   dropNextBatch(): void;
   /** Hands a batch to every subscriber as it is, for hostile cases. */
   deliver(batch: A2uiBatchVm): void;
+  /** In `startAsync` mode, the next subscription's start fails with `reason`. */
+  failNextStart(reason: string): void;
 }
 
 interface Held {
@@ -82,7 +85,14 @@ interface Held {
 }
 
 export function createMemoryA2uiTransport(
-  options: { holdActions?: boolean } = {},
+  options: {
+    holdActions?: boolean;
+    /**
+     * Opens each subscription a microtask later, as the shell's `invoke` does: the seam's
+     * asynchronous start, its failure logged through `logFailure`, nothing after the unsubscribe.
+     */
+    startAsync?: boolean;
+  } = {},
 ): MemoryA2uiTransport {
   const surfaces = new Map<string, MemorySurface>();
   const subscribers = new Set<(batch: A2uiBatchVm) => void>();
@@ -92,6 +102,7 @@ export function createMemoryA2uiTransport(
   let held: Held[] = [];
   let holdActions = options.holdActions ?? false;
   let dropNext = false;
+  let failStart: string | null = null;
 
   const deliver = (batch: A2uiBatchVm) => {
     for (const subscriber of [...subscribers]) {
@@ -246,12 +257,40 @@ export function createMemoryA2uiTransport(
       return handlers[operation](input);
     },
     subscribe(onBatch) {
-      for (const [surfaceId, surface] of surfaces) {
-        onBatch(fullBatch(surfaceId, surface));
+      if (options.startAsync !== true) {
+        for (const [surfaceId, surface] of surfaces) {
+          onBatch(fullBatch(surfaceId, surface));
+        }
+        subscribers.add(onBatch);
+        return () => {
+          subscribers.delete(onBatch);
+        };
       }
-      subscribers.add(onBatch);
+      let live = true;
+      const gated = (batch: A2uiBatchVm) => {
+        if (live) {
+          onBatch(batch);
+        }
+      };
+      const failure = failStart;
+      failStart = null;
+      void Promise.resolve()
+        .then(() => {
+          if (failure !== null) {
+            throw new Error(failure);
+          }
+          if (!live) {
+            return;
+          }
+          for (const [surfaceId, surface] of surfaces) {
+            gated(fullBatch(surfaceId, surface));
+          }
+          subscribers.add(gated);
+        })
+        .catch(logFailure("a2ui.subscribe"));
       return () => {
-        subscribers.delete(onBatch);
+        live = false;
+        subscribers.delete(gated);
       };
     },
   };
@@ -283,5 +322,8 @@ export function createMemoryA2uiTransport(
       dropNext = true;
     },
     deliver,
+    failNextStart(reason) {
+      failStart = reason;
+    },
   };
 }

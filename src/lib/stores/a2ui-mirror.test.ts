@@ -1,4 +1,13 @@
 import { describe, expect, it, vi } from "vitest";
+
+const logged = vi.hoisted(() => [] as { source: string; raw: unknown }[]);
+
+vi.mock("@/lib/failure", () => ({
+  logFailure: (source: string) => (raw: unknown) => {
+    logged.push({ source, raw });
+  },
+}));
+
 import { KEEPER_A2UI_CATALOG_ID } from "@/components/a2ui/catalog-api";
 import type { A2uiBatchVm } from "@/lib/ipc/gen/A2uiBatchVm";
 import type { A2uiMessage } from "@/lib/ipc/gen/A2uiMessage";
@@ -6,7 +15,14 @@ import CATALOG from "../../../syncular/a2ui-catalog-v1.json";
 import A2UI_LIMITS from "../../../syncular/limits.json";
 import { createMemoryA2uiTransport } from "./a2ui-memory-transport";
 import { type A2uiListener, type A2uiMirror, createA2uiMirror, newActionId } from "./a2ui-mirror";
-import { getAt, hasForbiddenSegment, PointerWriteError, parsePointer, setAt } from "./a2ui-pointer";
+import {
+  formatPointer,
+  getAt,
+  hasForbiddenSegment,
+  PointerWriteError,
+  parsePointer,
+  setAt,
+} from "./a2ui-pointer";
 import {
   A2UI_CATALOG_ID,
   A2UI_CHROME_SOURCE,
@@ -126,11 +142,20 @@ describe("RFC 6901 pointers", () => {
     expect(setAt(undefined, ["x", "y"], 1)).toEqual({ x: { y: 1 } });
   });
 
-  it("deletes an object key or an array item with null, and appends with -", () => {
+  it("deletes an object key or an array item with null, and appends at the length", () => {
     expect(setAt({ a: 1, b: 2 }, ["a"], null)).toEqual({ b: 2 });
     expect(setAt({ l: [1, 2, 3] }, ["l", "1"], null)).toEqual({ l: [1, 3] });
-    expect(setAt({ l: [1] }, ["l", "-"], 2)).toEqual({ l: [1, 2] });
     expect(setAt({ l: [1] }, ["l", "1"], 2)).toEqual({ l: [1, 2] });
+  });
+
+  it("refuses - as @a2ui/web_core's DataModel does, at the end or inside the path", () => {
+    expect(() => setAt({ l: [1] }, ["l", "-"], 2)).toThrow(PointerWriteError);
+    expect(() => setAt({ l: [1] }, ["l", "-", "x"], 2)).toThrow(PointerWriteError);
+  });
+
+  it("formats a pointer, escaping ~ and /", () => {
+    expect(formatPointer(["state", "a/b", "c~d", "0"])).toBe("/state/a~1b/c~0d/0");
+    expect(parsePointer(formatPointer(["state", "a/b", "c~d"]))).toEqual(["state", "a/b", "c~d"]);
   });
 
   it("refuses a write through a primitive, at a non-index, or past an array's length", () => {
@@ -309,6 +334,107 @@ describe("the A2UI mirror applies Rust's batches (INV-4)", () => {
     expect(codes(mirror)).toEqual(["RESYNC_FAILED"]);
   });
 
+  it("REQ-16 replays a buffered re-creation through the normal path when state_get rejects after a deletion", async () => {
+    const { mirror, fail } = setup();
+    mirror.receive(create(ID, 1));
+    mirror.receive(patch(ID, 3, "/state/status", "three"));
+    mirror.receive({
+      surfaceId: ID,
+      revision: 4,
+      messages: [{ version: "1.0", deleteSurface: { surfaceId: ID } }],
+    });
+    mirror.receive(create(ID, 5, { state: { status: "fresh" } }));
+    mirror.receive(patch(ID, 6, "/state/extra", "six"));
+    fail("NOT_FOUND");
+    await flush();
+    expect(entryOf(mirror)).toMatchObject({
+      revision: 6,
+      resyncing: false,
+      state: { status: "fresh", extra: "six" },
+      components: COMPONENTS,
+    });
+    expect(codes(mirror)).toEqual(["RESYNC_FAILED"]);
+  });
+
+  it("REQ-16 never draws a buffered definition over the old state when state_get rejects, and keeps it for the retry", async () => {
+    const { mirror, calls, fail, answer } = setup();
+    mirror.receive(create(ID, 1));
+    const listener = vi.fn<A2uiListener>();
+    mirror.listen(ID, listener);
+    const divider = [{ id: "root", component: "Divider" }];
+    mirror.receive({
+      surfaceId: ID,
+      revision: 3,
+      messages: [
+        { version: "1.0", updateComponents: { surfaceId: ID, components: divider } },
+        { version: "1.0", updateDataModel: { surfaceId: ID, path: "/state", value: { s: 3 } } },
+      ],
+    });
+    mirror.receive(patch(ID, 4, "/state/s", 4));
+    fail("NOT_RUNNING");
+    await flush();
+    expect(entryOf(mirror)).toMatchObject({
+      revision: 1,
+      resyncing: false,
+      definitionRev: 1,
+      components: COMPONENTS,
+      state: { status: "open" },
+    });
+    expect(listener).not.toHaveBeenCalled();
+
+    mirror.receive(patch(ID, 6, "/state/s", 6));
+    expect(calls.map((call) => call.operation)).toEqual(["a2ui.state_get", "a2ui.state_get"]);
+    answer({ surface_id: ID, revision: 6, value: { s: 6 } });
+    await flush();
+    expect(entryOf(mirror)).toMatchObject({
+      revision: 6,
+      resyncing: false,
+      definitionRev: 2,
+      components: divider,
+      state: { s: 6 },
+    });
+    expect(listener).toHaveBeenCalledTimes(1);
+    expect(listener.mock.calls[0]?.[0]).toEqual([
+      { version: "1.0", createSurface: { surfaceId: ID, catalogId: A2UI_CATALOG_ID } },
+      { version: "1.0", updateComponents: { surfaceId: ID, components: divider } },
+      { version: "1.0", updateDataModel: { surfaceId: ID, path: "/state", value: { s: 6 } } },
+    ]);
+  });
+
+  it("REQ-16 takes the answer as the re-created surface's state when a deletion is among the covered batches", async () => {
+    const { mirror, answer } = setup();
+    mirror.receive(create(ID, 1));
+    mirror.receive({
+      surfaceId: ID,
+      revision: 3,
+      messages: [{ version: "1.0", deleteSurface: { surfaceId: ID } }],
+    });
+    mirror.receive(create(ID, 4, { state: { status: "stale" } }));
+    answer({ surface_id: ID, revision: 4, value: { status: "fresh" } });
+    await flush();
+    expect(entryOf(mirror)).toMatchObject({
+      revision: 4,
+      resyncing: false,
+      components: COMPONENTS,
+      state: { status: "fresh" },
+    });
+    expect(codes(mirror)).toEqual([]);
+  });
+
+  it("REQ-16 stops waiting when state_get throws before it starts", () => {
+    const call = vi.fn(() => {
+      throw new Error("no channel");
+    });
+    const throwing = createA2uiMirror(
+      { call: call as unknown as A2uiTransport["call"], subscribe: () => () => undefined },
+      { report: vi.fn(), onPaint: vi.fn() },
+    );
+    throwing.receive(create(ID, 1));
+    expect(() => throwing.receive(patch(ID, 3, "/state/status", "three"))).not.toThrow();
+    expect(entryOf(throwing)).toMatchObject({ revision: 1, resyncing: false });
+    expect(codes(throwing)).toEqual(["RESYNC_FAILED"]);
+  });
+
   it.each([
     ["an older revision", { surface_id: ID, revision: 1, value: { status: "old" } }],
     ["another surface", { surface_id: "other_surface", revision: 3, value: { status: "x" } }],
@@ -359,6 +485,67 @@ describe("the A2UI mirror applies Rust's batches (INV-4)", () => {
     mirror.receive(create(ID, 3));
     expect(entryOf(mirror)?.revision).toBe(3);
     expect(listener).toHaveBeenCalledTimes(3);
+  });
+
+  it("hands listeners the whole array when an array item is deleted, as the store splices it", () => {
+    const { mirror } = setup();
+    mirror.receive(create(ID, 1, { state: { items: ["a", "b", "c"] } }));
+    const listener = vi.fn<A2uiListener>();
+    mirror.listen(ID, listener);
+    mirror.receive(patch(ID, 2, "/state/items/1", null));
+    expect(entryOf(mirror)?.state).toEqual({ items: ["a", "c"] });
+    expect(listener.mock.calls[0]?.[0]).toEqual([
+      {
+        version: "1.0",
+        updateDataModel: { surfaceId: ID, path: "/state/items", value: ["a", "c"] },
+      },
+    ]);
+    mirror.receive(patch(ID, 3, "/state/items/0/x", null));
+    expect(codes(mirror)).toEqual(["OUTSIDE_STATE"]);
+  });
+
+  it("refuses an append with - (OUTSIDE_STATE), as the renderer's DataModel would", () => {
+    const { mirror } = setup();
+    mirror.receive(create(ID, 1, { state: { items: ["a"] } }));
+    mirror.receive(patch(ID, 2, "/state/items/-", "b"));
+    expect(codes(mirror)).toEqual(["OUTSIDE_STATE"]);
+    expect(entryOf(mirror)).toMatchObject({ revision: 1, state: { items: ["a"] } });
+  });
+
+  it("C4 walks a 150,000-item list without overflowing the argument limit", () => {
+    const { mirror } = setup();
+    const items = new Array<number>(150_000).fill(0);
+    expect(() => mirror.receive(create(ID, 1, { state: { items } }))).not.toThrow();
+    expect(codes(mirror)).toEqual([]);
+    expect((entryOf(mirror)?.state as { items: number[] }).items).toHaveLength(150_000);
+  });
+
+  it("refuses a batch whose application throws unexpectedly, and never lets it escape (BATCH_REFUSED)", () => {
+    const { mirror } = setup();
+    mirror.receive(create(ID, 1));
+    const hostileValue = {
+      get boom(): string {
+        throw new Error("getter failed");
+      },
+    };
+    expect(() => mirror.receive(patch(ID, 2, "/state/status", hostileValue))).not.toThrow();
+    const hostileMessage = {
+      get version(): string {
+        throw new Error("getter failed");
+      },
+      updateDataModel: { surfaceId: ID, path: "/state/status", value: "x" },
+    };
+    expect(() =>
+      mirror.receive({
+        surfaceId: ID,
+        revision: 2,
+        messages: [hostileMessage as unknown as A2uiMessage],
+      }),
+    ).not.toThrow();
+    expect(codes(mirror)).toEqual(["BATCH_REFUSED", "BATCH_REFUSED"]);
+    expect(entryOf(mirror)).toMatchObject({ revision: 1, state: { status: "open" } });
+    mirror.receive(patch(ID, 2, "/state/status", "two"));
+    expect(entryOf(mirror)).toMatchObject({ revision: 2, state: { status: "two" } });
   });
 
   it("refuses a batch for a surface it does not hold unless it creates one", () => {
@@ -616,6 +803,47 @@ describe("a click becomes one a2ui.action_emit (I4, I5)", () => {
     expect(report).toHaveBeenCalledWith("a2ui.action_failed", expect.any(Error));
   });
 
+  it("refuses a context JSON cannot carry before locking anything (ACTION_FAILED)", () => {
+    const { mirror, calls } = setup();
+    mirror.receive(create(ID, 1));
+    const context: Record<string, unknown> = {};
+    context.self = context;
+    expect(mirror.emitAction(ID, { event: "submit", sourceComponentId: "b", context })).toBe(false);
+    expect(calls).toEqual([]);
+    expect(entryOf(mirror)?.pendingActionId).toBeNull();
+    expect(codes(mirror)).toEqual(["ACTION_FAILED"]);
+  });
+
+  it("releases the lock when the call throws before it starts (ACTION_FAILED)", () => {
+    const report = vi.fn();
+    const mirror = createA2uiMirror(
+      {
+        call: (() => {
+          throw new Error("no channel");
+        }) as A2uiTransport["call"],
+        subscribe: () => () => undefined,
+      },
+      { report, onPaint: vi.fn() },
+    );
+    mirror.receive(create(ID, 1));
+    expect(mirror.emitAction(ID, { event: "submit", sourceComponentId: "b", context: {} })).toBe(
+      false,
+    );
+    expect(entryOf(mirror)?.pendingActionId).toBeNull();
+    expect(codes(mirror)).toEqual(["ACTION_FAILED"]);
+  });
+
+  it("records nothing when the answer comes after dispose", async () => {
+    const { mirror, fail, report } = setup();
+    mirror.receive(create(ID, 1));
+    mirror.emitAction(ID, { event: "submit", sourceComponentId: "b", context: {} });
+    mirror.dispose();
+    fail("LATE");
+    await flush();
+    expect(report).not.toHaveBeenCalled();
+    expect(codes(mirror)).toEqual([]);
+  });
+
   it("emits nothing for a surface it does not hold", () => {
     const { mirror, calls } = setup();
     expect(mirror.emitAction(ID, { event: "x", sourceComponentId: "y", context: {} })).toBe(false);
@@ -649,6 +877,54 @@ describe("the paint log (REQ-23)", () => {
       ms: 12.5,
       paintedAtMs: expect.any(Number),
     });
+  });
+});
+
+describe("the transport seam starts asynchronously (A2uiTransport.subscribe)", () => {
+  it("ignores a batch a transport delivers after the mirror stopped", () => {
+    let deliverLate: ((batch: A2uiBatchVm) => void) | null = null;
+    const mirror = createA2uiMirror(
+      {
+        call: manualTransport().transport.call,
+        subscribe(onBatch) {
+          deliverLate = onBatch;
+          return () => undefined; // a transport that forgets to stop delivering
+        },
+      },
+      { report: vi.fn(), onPaint: vi.fn() },
+    );
+    const stop = mirror.start();
+    stop();
+    (deliverLate as ((batch: A2uiBatchVm) => void) | null)?.(create(ID, 1));
+    expect(entryOf(mirror)).toBeUndefined();
+  });
+
+  it("delivers once the fake's channel opens, never after an early unsubscribe, and logs a failed start", async () => {
+    const fake = createMemoryA2uiTransport({ startAsync: true });
+    fake.agent.upsert(ID, { components: COMPONENTS, state: { status: "open" } });
+    const mirror = createA2uiMirror(fake.transport, { report: vi.fn(), onPaint: vi.fn() });
+    const stop = mirror.start();
+    expect(entryOf(mirror)).toBeUndefined();
+    await flush();
+    expect(entryOf(mirror)).toMatchObject({ revision: 1 });
+    stop();
+    fake.agent.patch(ID, [{ path: "/state/status", value: "after stop" }]);
+    expect(entryOf(mirror)?.state).toEqual({ status: "open" });
+
+    const early = createA2uiMirror(fake.transport, { report: vi.fn(), onPaint: vi.fn() });
+    early.start()();
+    await flush();
+    fake.agent.patch(ID, [{ path: "/state/status", value: "unseen" }]);
+    expect(entryOf(early)).toBeUndefined();
+
+    logged.length = 0;
+    fake.failNextStart("NOT_RUNNING");
+    const failing = createA2uiMirror(fake.transport, { report: vi.fn(), onPaint: vi.fn() });
+    failing.start();
+    await flush();
+    expect(entryOf(failing)).toBeUndefined();
+    expect(logged).toEqual([{ source: "a2ui.subscribe", raw: expect.any(Error) }]);
+    expect((logged[0]?.raw as Error).message).toBe("NOT_RUNNING");
   });
 });
 

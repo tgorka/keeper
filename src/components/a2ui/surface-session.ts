@@ -47,12 +47,17 @@ function toProcessable(messages: readonly A2uiMessage[]): ProcessableMessage[] {
   return messages as unknown as ProcessableMessage[];
 }
 
+/** A session with the mirror and surface it was drawn for. */
+interface HeldSession {
+  mirror: A2uiMirror;
+  surfaceId: string;
+  session: SurfaceSession;
+}
+
 export function useSurfaceSession(mirror: A2uiMirror, surfaceId: string): SurfaceSession {
-  const [session, setSession] = useState<SurfaceSession>(EMPTY);
+  const [held, setHeld] = useState<HeldSession>(() => ({ mirror, surfaceId, session: EMPTY }));
 
   useEffect(() => {
-    // A retarget to another surface starts from nothing: no model, refusal or paint of the last.
-    setSession(EMPTY);
     let disposed = false;
     let collecting: string[] | null = null;
     let refused: SurfaceRefusal | null = null;
@@ -167,10 +172,18 @@ export function useSurfaceSession(mirror: A2uiMirror, surfaceId: string): Surfac
       }
       const surface = processor.getSurface(surfaceId) ?? null;
       const current = refused;
-      setSession((previous) => ({
-        surface,
-        refused: current,
-        painted: painted ?? previous.painted,
+      setHeld((previous) => ({
+        mirror,
+        surfaceId,
+        session: {
+          surface,
+          refused: current,
+          painted:
+            painted ??
+            (previous.mirror === mirror && previous.surfaceId === surfaceId
+              ? previous.session.painted
+              : null),
+        },
       }));
     };
 
@@ -187,6 +200,12 @@ export function useSurfaceSession(mirror: A2uiMirror, surfaceId: string): Surfac
       const definition = messages.some(
         (message) => "createSurface" in message || "updateComponents" in message,
       );
+      if (!definition && processor.getSurface(surfaceId) === undefined) {
+        // Nothing is drawn (a catalog this keeper does not know, or a deleted surface): a /state
+        // batch has nothing to reach, and handing it over would only be refused.
+        publish(meta);
+        return;
+      }
       settle(definition ? build() : process(messages), definition);
       if (messages.some((message) => "deleteSurface" in message)) {
         attachDraft();
@@ -202,5 +221,6 @@ export function useSurfaceSession(mirror: A2uiMirror, surfaceId: string): Surfac
     };
   }, [mirror, surfaceId]);
 
-  return session;
+  // Retargeted and not yet redrawn: nothing of the last surface, not even for one render.
+  return held.mirror === mirror && held.surfaceId === surfaceId ? held.session : EMPTY;
 }

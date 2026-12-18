@@ -78,6 +78,17 @@ export interface A2uiTransport {
     operation: K,
     input: A2uiCalls[K]["input"],
   ): Promise<A2uiCalls[K]["output"]>;
-  /** Delivers one full batch per live surface first, then every later batch; returns the unsubscribe. */
+  /**
+   * Delivers one full batch per live surface first, then every later batch; returns the
+   * unsubscribe.
+   *
+   * The signature is synchronous while the shell's `invoke` is not, so an implementation may start
+   * asynchronously: it returns the unsubscribe at once and delivers once its channel is open. It
+   * then owes three things the caller cannot see: a start that fails is reported by the
+   * implementation itself through `logFailure("a2ui.subscribe")` (nobody awaits it); an
+   * unsubscribe before the start completes closes the channel once it opens; and no batch reaches
+   * `onBatch` after the unsubscribe, however late it arrives. The mirror ignores such a batch too
+   * (`createA2uiMirror`'s `start`), and the in-memory fake's `startAsync` mode behaves this way.
+   */
   subscribe(onBatch: (batch: A2uiBatchVm) => void): () => void;
 }

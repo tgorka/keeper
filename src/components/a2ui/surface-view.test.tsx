@@ -11,6 +11,7 @@ import {
   TRIAGE_SURFACE_ID,
 } from "@/components/a2ui/fixtures";
 import { A2uiLazySurface } from "@/components/a2ui/lazy-surface";
+import { useSurfaceSession } from "@/components/a2ui/surface-session";
 import A2uiSurfaceView, {
   A2UI_CATALOG_UNKNOWN_SENTENCE,
   A2UI_SURFACE_GONE_SENTENCE,
@@ -227,6 +228,13 @@ describe("a rendered A2UI surface over the mirror", () => {
     );
     expect(screen.queryByRole("button")).toBeNull();
     expect(codes(mirror)).toEqual(["CATALOG_UNKNOWN"]);
+
+    // Its /state batches reach nothing drawn, so nothing refuses them.
+    await act(async () => {
+      fake.agent.patch("newer_surface", [{ path: "/state/status", value: "later" }]);
+      fake.agent.patch("newer_surface", [{ path: "/state/status", value: "later still" }]);
+    });
+    expect(codes(mirror)).toEqual(["CATALOG_UNKNOWN"]);
   });
 
   it.each([
@@ -333,6 +341,33 @@ describe("a rendered A2UI surface over the mirror", () => {
     expect(screen.queryByLabelText("Triage note")).toBeNull();
   });
 
+  it("never hands the last surface's session to a retargeted view, not even for one render", async () => {
+    const { fake, mirror } = startTriage();
+    fake.agent.upsert("other_surface", {
+      components: [{ id: "root", component: "Text", text: "The other one" }],
+    });
+    const seen: { asked: string; drawn: string | null }[] = [];
+    function Probe({ surfaceId }: { surfaceId: string }) {
+      const { surface } = useSurfaceSession(mirror, surfaceId);
+      seen.push({ asked: surfaceId, drawn: surface?.id ?? null });
+      return null;
+    }
+    let rerender: (ui: React.ReactNode) => void = () => {};
+    await act(async () => {
+      ({ rerender } = render(<Probe surfaceId={TRIAGE_SURFACE_ID} />));
+    });
+    expect(seen[seen.length - 1]).toEqual({ asked: TRIAGE_SURFACE_ID, drawn: TRIAGE_SURFACE_ID });
+    await act(async () => {
+      rerender(<Probe surfaceId="other_surface" />);
+    });
+    const retargeted = seen.filter((render) => render.asked === "other_surface");
+    expect(retargeted[retargeted.length - 1]).toEqual({
+      asked: "other_surface",
+      drawn: "other_surface",
+    });
+    expect(retargeted.filter((render) => render.drawn === TRIAGE_SURFACE_ID)).toEqual([]);
+  });
+
   it("says the surface is gone when the mirror holds none", async () => {
     const { fake, mirror } = startTriage();
     await act(async () => {
@@ -368,6 +403,25 @@ describe("a rendered A2UI surface over the mirror", () => {
       render(<A2uiLazySurface mirror={mirror} surfaceId={TRIAGE_SURFACE_ID} />);
     });
     expect(await screen.findByLabelText("Triage note")).toBeInTheDocument();
+  });
+
+  it("INV-6 the lazy wrapper's boundary catches a failing session and tries again on a newer revision", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const { fake, mirror } = startTriage();
+    // Only the first draw throws: outside the view's own boundary, inside the wrapper's.
+    vi.spyOn(mirror, "replay").mockImplementationOnce(() => {
+      throw new Error("session failed");
+    });
+    await act(async () => {
+      render(<A2uiLazySurface mirror={mirror} surfaceId={TRIAGE_SURFACE_ID} />);
+    });
+    expect(await screen.findByRole("alert")).toHaveTextContent("RENDER_FAILED");
+    expect(codes(mirror)).toEqual(["RENDER_FAILED"]);
+    await act(async () => {
+      fake.agent.patch(TRIAGE_SURFACE_ID, [{ path: "/state/status", value: "Recovered" }]);
+    });
+    expect(await screen.findByText("Recovered")).toBeInTheDocument();
+    expect(screen.queryByText(/RENDER_FAILED/)).toBeNull();
   });
 
   it("REQ-23 records one paint per painted revision", async () => {

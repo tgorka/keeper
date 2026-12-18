@@ -19,6 +19,8 @@ import { reportFrontendError } from "@/lib/crash-report";
 import type { A2uiBatchVm } from "@/lib/ipc/gen/A2uiBatchVm";
 import type { A2uiMessage } from "@/lib/ipc/gen/A2uiMessage";
 import {
+  formatPointer,
+  getAt,
   hasForbiddenSegment,
   PointerWriteError,
   parsePointer,
@@ -171,7 +173,11 @@ function overlongString(value: unknown, maxBytes: number): string | null {
         return item;
       }
     } else if (Array.isArray(item)) {
-      stack.push(...item);
+      // One push per item: spreading a large array into `push` overflows the engine's argument
+      // limit (JSC caps it near 65,536) with a RangeError.
+      for (let index = 0; index < item.length; index += 1) {
+        stack.push(item[index]);
+      }
     } else if (isRecord(item)) {
       for (const [key, child] of Object.entries(item)) {
         stack.push(key, child);
@@ -187,6 +193,35 @@ function overridesLabel(component: Record<string, unknown>): boolean {
     const a11y = component[key];
     return isRecord(a11y) && Object.getOwnPropertyDescriptor(a11y, "label") !== undefined;
   });
+}
+
+/** A thrown value's message. */
+function messageOf(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+/** Why an unexpected throw refused a batch, for the log. */
+function unexpected(error: unknown): string {
+  return `applying it failed unexpectedly: ${messageOf(error)}`;
+}
+
+/** Whether a batch carries what `a2ui.state_get` cannot answer: a definition. */
+function definesSurface(batch: A2uiBatchVm): boolean {
+  return (batch.messages as unknown[]).some(
+    (message) => isRecord(message) && ("createSurface" in message || "updateComponents" in message),
+  );
+}
+
+/** The index of the batch's last `deleteSurface` message, or `-1`. */
+function lastDeletion(batch: A2uiBatchVm): number {
+  const messages = batch.messages as unknown[];
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const message = messages[index];
+    if (isRecord(message) && "deleteSurface" in message) {
+      return index;
+    }
+  }
+  return -1;
 }
 
 /** The one op of a message, checked against the batch's surface. */
@@ -403,6 +438,22 @@ export function createA2uiMirror(
           throw error;
         }
         entry = { ...entry, state };
+        const parent = segments.slice(0, -1);
+        const parentValue = segments.length > 0 ? getAt(state, parent) : undefined;
+        if (value === null && Array.isArray(parentValue)) {
+          // The store splices a deleted array item out; `@a2ui/web_core`'s `DataModel` would
+          // leave an `undefined` hole at that index instead. The renderer gets the whole array, so
+          // both hold the same list.
+          applied.push({
+            version: "1.0",
+            updateDataModel: {
+              surfaceId: batch.surfaceId,
+              path: formatPointer(["state", ...parent]),
+              value: jsonClone(parentValue),
+            },
+          } as A2uiMessage);
+          continue;
+        }
       } else {
         entry = null;
       }
@@ -421,11 +472,13 @@ export function createA2uiMirror(
     try {
       result = applyMessages(batch, current, definitionsOnly);
     } catch (error) {
+      // Anything else that throws refuses this batch too: it never escapes into the channel.
       if (error instanceof Refusal) {
         recordError(batch.surfaceId, error.code, error.message);
-        return;
+      } else {
+        recordError(batch.surfaceId, "BATCH_REFUSED", unexpected(error));
       }
-      throw error;
+      return;
     }
     const revision = definitionsOnly ? (current?.revision ?? batch.revision) : batch.revision;
     if (result.entry === null) {
@@ -448,9 +501,12 @@ export function createA2uiMirror(
   };
 
   /**
-   * The resync's failure: the entry stops waiting, and the batches it buffered still apply what
-   * `a2ui.state_get` would not have answered — a definition, a deletion — so a surface deleted
-   * meanwhile does not stay on screen. The next batch finds the gap again and retries.
+   * The resync's failure: the entry stops waiting. A buffered deletion still applies, so a surface
+   * deleted meanwhile does not stay on screen, and every batch after it goes through
+   * {@link receive} as the new surface's. Without one, nothing buffered is applied — a definition
+   * drawn over a `/state` from before the gap would pair the two wrongly — and the definitions stay
+   * buffered for the next gap's `a2ui.state_get`, whose answer covers every `/state` batch received
+   * before it was asked.
    */
   const resyncFailed = (surfaceId: string, message: string) => {
     const buffered = buffers.get(surfaceId) ?? [];
@@ -460,12 +516,33 @@ export function createA2uiMirror(
       setEntry(surfaceId, { ...entry, resyncing: false });
     }
     recordError(surfaceId, "RESYNC_FAILED", message);
-    const receivedAt = now();
-    for (const batch of buffered) {
-      commit(batch, receivedAt, true);
+    let deleted = -1;
+    for (let index = buffered.length - 1; index >= 0 && deleted < 0; index -= 1) {
+      const batch = buffered[index];
+      if (batch !== undefined && lastDeletion(batch) >= 0) {
+        deleted = index;
+      }
+    }
+    if (deleted < 0) {
+      const kept = buffered.filter(definesSurface);
+      if (kept.length > 0 && entry !== undefined) {
+        buffers.set(surfaceId, kept);
+      }
+      return;
+    }
+    const deletion = buffered[deleted] as A2uiBatchVm;
+    commit({ ...deletion, messages: deletion.messages.slice(lastDeletion(deletion)) }, now());
+    for (const batch of buffered.slice(deleted + 1)) {
+      receive(batch);
     }
   };
 
+  /**
+   * The resync's answer: `/state` at revision R. The buffered batches it covers bring only their
+   * definitions, applied before the answer's state so a new definition is never drawn over the old
+   * state; a deletion among them means the answer is the re-created surface's. The rest go through
+   * {@link receive}. Nothing changes until all of it has been computed.
+   */
   const resynced = (surfaceId: string, answer: A2uiStateGetOutput) => {
     const entry = store.getState().surfaces[surfaceId];
     if (entry === undefined) {
@@ -484,28 +561,83 @@ export function createA2uiMirror(
       resyncFailed(surfaceId, "a2ui.state_get answered a state this webview refuses.");
       return;
     }
+    const covered = answer.revision;
     const buffered = buffers.get(surfaceId) ?? [];
-    buffers.delete(surfaceId);
-    const receivedAt = now();
-    const state = jsonClone(answer.value);
-    setEntry(surfaceId, { ...entry, state, revision: answer.revision, resyncing: false });
-    notify(
-      surfaceId,
-      [{ version: "1.0", updateDataModel: { surfaceId, path: "/state", value: state } }],
-      { revision: answer.revision, receivedAt },
-    );
-    for (const batch of buffered) {
-      if (batch.revision <= answer.revision) {
-        commit(batch, receivedAt, true);
-      } else {
-        receive(batch);
+    const refusals: Refusal[] = [];
+    let next: A2uiSurfaceEntry | null = entry;
+    let defined = false;
+    let catalogUnknown = false;
+    for (const batch of buffered.filter((candidate) => candidate.revision <= covered)) {
+      try {
+        const result = applyMessages(batch, next, true);
+        next = result.entry;
+        defined = defined || result.applied.length > 0;
+        catalogUnknown = catalogUnknown || result.catalogUnknown;
+      } catch (error) {
+        if (!(error instanceof Refusal)) {
+          throw error;
+        }
+        refusals.push(error);
       }
+    }
+    buffers.delete(surfaceId);
+    for (const refusal of refusals) {
+      recordError(surfaceId, refusal.code, refusal.message);
+    }
+    const receivedAt = now();
+    const meta = { revision: covered, receivedAt };
+    if (next === null) {
+      drafts.delete(surfaceId);
+      setEntry(surfaceId, null);
+      notify(surfaceId, [{ version: "1.0", deleteSurface: { surfaceId } }], meta);
+    } else {
+      const state = jsonClone(answer.value);
+      next = { ...next, state, revision: covered, resyncing: false };
+      setEntry(surfaceId, next);
+      if (catalogUnknown && !next.catalogKnown) {
+        recordError(
+          surfaceId,
+          "CATALOG_UNKNOWN",
+          `The surface is drawn from ${next.catalogId}; this keeper draws ${A2UI_CATALOG_ID}.`,
+        );
+      }
+      const stateMessage: A2uiMessage = {
+        version: "1.0",
+        updateDataModel: { surfaceId, path: "/state", value: state },
+      };
+      notify(
+        surfaceId,
+        defined
+          ? [
+              { version: "1.0", createSurface: { surfaceId, catalogId: next.catalogId } },
+              {
+                version: "1.0",
+                updateComponents: {
+                  surfaceId,
+                  components: jsonClone(next.components) as Record<string, unknown>[],
+                },
+              },
+              stateMessage,
+            ]
+          : [stateMessage],
+        meta,
+      );
+    }
+    for (const batch of buffered.filter((candidate) => candidate.revision > covered)) {
+      receive(batch);
     }
   };
 
   const resync = (surfaceId: string) => {
-    transport
-      .call("a2ui.state_get", { surface_id: surfaceId })
+    let call: Promise<A2uiStateGetOutput>;
+    try {
+      call = transport.call("a2ui.state_get", { surface_id: surfaceId });
+    } catch (error) {
+      // A call that throws before it starts must not leave the entry waiting forever.
+      resyncFailed(surfaceId, `a2ui.state_get failed: ${messageOf(error)}`);
+      return;
+    }
+    call
       .then(
         (answer) => {
           if (!disposed) {
@@ -532,6 +664,21 @@ export function createA2uiMirror(
     if (disposed) {
       return;
     }
+    try {
+      receiveChecked(batch);
+    } catch (error) {
+      // Whatever throws refuses this batch for this surface: it never escapes into the channel's
+      // callback, which would stop every later batch.
+      const surfaceId: unknown = isRecord(batch) ? batch.surfaceId : undefined;
+      recordError(
+        typeof surfaceId === "string" && A2UI_SURFACE_ID_PATTERN.test(surfaceId) ? surfaceId : null,
+        "BATCH_REFUSED",
+        unexpected(error),
+      );
+    }
+  };
+
+  const receiveChecked = (batch: A2uiBatchVm) => {
     const receivedAt = now();
     const surfaceId: unknown = batch.surfaceId;
     if (typeof surfaceId !== "string" || !A2UI_SURFACE_ID_PATTERN.test(surfaceId)) {
@@ -585,19 +732,13 @@ export function createA2uiMirror(
     if (batch.revision <= entry.revision) {
       return;
     }
-    if (entry.resyncing) {
-      const buffer = buffers.get(surfaceId);
-      if (buffer === undefined) {
-        buffers.set(surfaceId, [batch]);
-      } else {
-        buffer.push(batch);
+    if (entry.resyncing || batch.revision > entry.revision + 1) {
+      // Behind any definitions a failed resync kept for this one.
+      buffers.set(surfaceId, [...(buffers.get(surfaceId) ?? []), batch]);
+      if (!entry.resyncing) {
+        setEntry(surfaceId, { ...entry, resyncing: true });
+        resync(surfaceId);
       }
-      return;
-    }
-    if (batch.revision > entry.revision + 1) {
-      buffers.set(surfaceId, [batch]);
-      setEntry(surfaceId, { ...entry, resyncing: true });
-      resync(surfaceId);
       return;
     }
     commit(batch, receivedAt);
@@ -607,7 +748,18 @@ export function createA2uiMirror(
     store,
     start() {
       if (stop === null && !disposed) {
-        stop = transport.subscribe(receive);
+        // A transport may start asynchronously and deliver late; a batch after the stop is ignored
+        // here as well as there.
+        let live = true;
+        const unsubscribe = transport.subscribe((batch) => {
+          if (live) {
+            receive(batch);
+          }
+        });
+        stop = () => {
+          live = false;
+          unsubscribe();
+        };
       }
       return () => {
         stop?.();
@@ -655,28 +807,47 @@ export function createA2uiMirror(
       if (disposed || entry === undefined || entry.pendingActionId !== null) {
         return false;
       }
+      // Cloned before the lock: a context JSON cannot carry refuses the click and locks nothing.
+      let cloned: unknown;
+      try {
+        cloned = jsonClone(request.context);
+      } catch (error) {
+        recordError(
+          surfaceId,
+          "ACTION_FAILED",
+          `The action's context is not JSON: ${messageOf(error)}`,
+        );
+        return false;
+      }
       const actionId = newActionId();
       setEntry(surfaceId, { ...entry, pendingActionId: actionId });
-      const cloned = jsonClone(request.context);
       const release = () => {
         const latest = store.getState().surfaces[surfaceId];
-        if (latest !== undefined && latest.pendingActionId === actionId) {
+        if (!disposed && latest !== undefined && latest.pendingActionId === actionId) {
           setEntry(surfaceId, { ...latest, pendingActionId: null });
         }
       };
-      transport
-        .call("a2ui.action_emit", {
+      const failed = (error: unknown) => {
+        release();
+        if (!disposed) {
+          const message = error instanceof Error ? error.message : String(error);
+          recordError(surfaceId, "ACTION_FAILED", `a2ui.action_emit failed: ${message}`);
+        }
+      };
+      let call: Promise<unknown>;
+      try {
+        call = transport.call("a2ui.action_emit", {
           surface_id: surfaceId,
           action_id: actionId,
           source_component_id: request.sourceComponentId,
           event: request.event,
           context: isRecord(cloned) ? cloned : {},
-        })
-        .then(release, (error: unknown) => {
-          release();
-          const message = error instanceof Error ? error.message : String(error);
-          recordError(surfaceId, "ACTION_FAILED", `a2ui.action_emit failed: ${message}`);
         });
+      } catch (error) {
+        failed(error);
+        return false;
+      }
+      call.then(release, failed);
       return true;
     },
     rememberDraft(surfaceId, value) {

@@ -1,6 +1,11 @@
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
-import { KEEPER_A2UI_COMPONENTS, keeperA2uiCatalog } from "@/components/a2ui/catalog";
+import {
+  alertTone,
+  boundedChildren,
+  KEEPER_A2UI_COMPONENTS,
+  keeperA2uiCatalog,
+} from "@/components/a2ui/catalog";
 import { KEEPER_A2UI_COMPONENT_APIS, KEEPER_A2UI_FUNCTIONS } from "@/components/a2ui/catalog-api";
 import { asBool, asStringList, asText } from "@/components/a2ui/coerce";
 import { TRIAGE_COMPONENTS, TRIAGE_STATE, TRIAGE_SURFACE_ID } from "@/components/a2ui/fixtures";
@@ -8,6 +13,7 @@ import A2uiSurfaceView from "@/components/a2ui/surface-view";
 import { createMemoryA2uiTransport } from "@/lib/stores/a2ui-memory-transport";
 import { createA2uiMirror } from "@/lib/stores/a2ui-mirror";
 import CATALOG from "../../../syncular/a2ui-catalog-v1.json";
+import A2UI_LIMITS from "../../../syncular/limits.json";
 
 async function drawSurface(surfaceId: string, components: Record<string, unknown>[], state = {}) {
   const fake = createMemoryA2uiTransport();
@@ -99,6 +105,72 @@ describe("the keeper:a2ui/v1 renderer catalog (INV-1)", () => {
     expect(screen.queryByRole("alert")).toBeNull();
     expect(report).not.toHaveBeenCalled();
     expect(mirror.store.getState().errors).toEqual([]);
+  });
+
+  it("C4 draws at most a2uiTemplateMaxItems children of a template, in a list with its roles", async () => {
+    const max = A2UI_LIMITS.a2uiTemplateMaxItems;
+    const items = Array.from({ length: max + 100 }, (_, index) => ({ title: `Item ${index}` }));
+    await drawSurface(
+      "long_list",
+      [
+        { id: "root", component: "List", children: { componentId: "row", path: "/state/items" } },
+        { id: "row", component: "Text", text: { "@path": "title" } },
+      ],
+      { items },
+    );
+    const list = await screen.findByRole("list");
+    expect(list).toHaveAttribute("role", "list");
+    const rows = list.querySelectorAll(":scope > li");
+    expect(rows).toHaveLength(max);
+    expect(rows[0]).toHaveAttribute("role", "listitem");
+    expect(screen.getByText(`Item ${max - 1}`)).toBeInTheDocument();
+    expect(screen.queryByText(`Item ${max}`)).toBeNull();
+    expect(boundedChildren(undefined)).toEqual([]);
+    expect(boundedChildren(["a"])).toEqual(["a"]);
+  });
+
+  it("reads a tone outside the table as info, never as a crash", () => {
+    expect(alertTone("warning")).toEqual({ lamp: "working", word: "Warning" });
+    expect(alertTone("bogus")).toEqual({ lamp: "idle", word: "Info" });
+    expect(alertTone("toString")).toEqual({ lamp: "idle", word: "Info" });
+    expect(alertTone(undefined)).toEqual({ lamp: "idle", word: "Info" });
+  });
+
+  it("marks a multiple-choice ChoicePicker invalid through accessibilityRef while its check fails", async () => {
+    const checks = [
+      {
+        condition: { "@call": "required", args: { value: { "@path": "/draft/picked" } } },
+        message: "Pick one.",
+      },
+    ];
+    const options = [
+      { label: "Alpha", value: "alpha" },
+      { label: "Beta", value: "beta" },
+    ];
+    const { container } = await drawSurface("invalid_choices", [
+      { id: "root", component: "Column", children: ["many", "one"] },
+      {
+        id: "many",
+        component: "ChoicePicker",
+        label: "Many",
+        variant: "multipleSelection",
+        options,
+        value: { "@path": "/draft/picked" },
+        "@checks": checks,
+      },
+      {
+        id: "one",
+        component: "ChoicePicker",
+        label: "One",
+        variant: "mutuallyExclusive",
+        options,
+        value: { "@path": "/draft/picked" },
+        "@checks": checks,
+      },
+    ]);
+    await screen.findAllByText("Pick one.");
+    expect(screen.getByRole("radiogroup")).toHaveAttribute("aria-invalid", "true");
+    expect(container.querySelector("fieldset")).toHaveAttribute("aria-invalid", "true");
   });
 
   it("ChoicePicker writes a string list to /draft, one value when exclusive", async () => {

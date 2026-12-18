@@ -67,9 +67,11 @@ export class PointerWriteError extends Error {}
 
 /**
  * `root` with `value` at `segments`, copying each container on the path and sharing the rest.
- * `null` deletes an object key or an array item. A missing container on the path becomes an
- * object. `-` appends to an array, as does the index equal to its length. A path through a
- * primitive, an array segment that is not an index, or an index past the array's length throws
+ * `null` deletes an object key or an array item (the item is spliced out, as RFC 6902's `remove`;
+ * the mirror hands the renderer the whole array then, see `a2ui-mirror.ts`). A missing container on
+ * the path becomes an object. The index equal to an array's length appends. A path through a
+ * primitive, an array segment that is not an index (`-` included: `@a2ui/web_core`'s `DataModel`
+ * refuses it, so the mirror must too), or an index past the array's length throws
  * {@link PointerWriteError} (RFC 6902 bounds an index by the length), so a write is never
  * silently skipped and never grows a sparse array. The caller has already refused forbidden
  * segments.
@@ -81,14 +83,6 @@ export function setAt(root: unknown, segments: readonly string[], value: unknown
   const [head, ...rest] = segments as [string, ...string[]];
   if (Array.isArray(root)) {
     const copy = [...root];
-    if (head === "-") {
-      if (rest.length === 0 && value !== null) {
-        copy.push(value);
-      } else if (rest.length > 0) {
-        copy.push(setAt(undefined, rest, value));
-      }
-      return copy;
-    }
     const index = arrayIndex(head);
     if (index === null || index > copy.length) {
       throw new PointerWriteError(`'${head}' is no index within an array of ${copy.length}.`);
@@ -112,4 +106,9 @@ export function setAt(root: unknown, segments: readonly string[], value: unknown
   }
   copy[head] = setAt(hasOwn(copy, head) ? copy[head] : undefined, rest, value);
   return copy;
+}
+
+/** The RFC 6901 pointer of `segments`, escaping `~` and `/`. */
+export function formatPointer(segments: readonly string[]): string {
+  return segments.map((segment) => `/${segment.replace(/~/g, "~0").replace(/\//g, "~1")}`).join("");
 }
