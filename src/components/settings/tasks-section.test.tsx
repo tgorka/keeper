@@ -1,15 +1,36 @@
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { TasksSection } from "@/components/settings/tasks-section";
-import type { IpcError, SyncProfileVm, TasksLedgerVm, TaskVm } from "@/lib/ipc/client";
-import { syncProfiles, syncTasks, syncTasksLedger, syncTasksLedgerSet } from "@/lib/ipc/client";
+import type {
+  IpcError,
+  NoteVaultVm,
+  ReadOnlyRootVm,
+  SyncProfileVm,
+  TasksLedgerVm,
+  TaskVm,
+} from "@/lib/ipc/client";
+import {
+  filesReadonlyRoots,
+  notesVaults,
+  recordingDestinationProfiles,
+  syncProfiles,
+  syncTasks,
+  syncTasksLedger,
+  syncTasksLedgerSet,
+} from "@/lib/ipc/client";
 
 vi.mock("@/lib/ipc/client", () => ({
+  filesReadonlyRoots: vi.fn(),
+  notesVaults: vi.fn(),
+  recordingDestinationProfiles: vi.fn(),
   syncProfiles: vi.fn(),
   syncTasks: vi.fn(),
   syncTasksLedger: vi.fn(),
   syncTasksLedgerSet: vi.fn(),
 }));
+
+/** A held `keeper-files` drive's id, as Rust keys it beside profile ids. */
+const DRIVE_ID = "files-0123456789abcdef0123456789abcdef";
 
 const LEDGER_NOTICE = "Permission denied writing .keeper/keeper.toml";
 const ledger: TasksLedgerVm = {
@@ -42,6 +63,9 @@ beforeEach(() => {
     ],
   });
   vi.mocked(syncTasksLedgerSet).mockResolvedValue(ledger);
+  vi.mocked(recordingDestinationProfiles).mockResolvedValue([]);
+  vi.mocked(notesVaults).mockResolvedValue([]);
+  vi.mocked(filesReadonlyRoots).mockResolvedValue([]);
 });
 
 describe("Tasks settings", () => {
@@ -134,5 +158,52 @@ describe("Tasks settings", () => {
     expect(screen.getByText(/Subfolder source: folder-file/)).toHaveTextContent(
       "Folder file writable: yes",
     );
+  });
+
+  describe("a held Files drive", () => {
+    beforeEach(() => {
+      // The drive answers as both a recordings destination and a notes vault (one row), and a
+      // git vault beside it is no drive.
+      vi.mocked(recordingDestinationProfiles).mockResolvedValue([
+        { id: DRIVE_ID, name: "main", recordingsRoot: "/tg/recordings", subfolder: "recordings" },
+      ]);
+      vi.mocked(notesVaults).mockResolvedValue([
+        { id: DRIVE_ID, name: "main" },
+        { id: "archive-notes", name: "Archive notes" },
+      ] as NoteVaultVm[]);
+      vi.mocked(filesReadonlyRoots).mockResolvedValue([
+        { domain: "tgdrive", drive: "main", label: "tgdrive · main" },
+        { domain: "makidrive", drive: "maki", label: "makidrive · maki" },
+      ] as ReadOnlyRootVm[]);
+    });
+
+    it("is offered by its domain and name, and choosing it stores its id without a subfolder", async () => {
+      render(<TasksSection open />);
+      await screen.findByText("/archive/tasks");
+      const offered = screen.getByRole("option", { name: "tgdrive · main" });
+      expect(offered).toHaveValue(DRIVE_ID);
+      expect(screen.queryByRole("option", { name: "Archive notes" })).toBeNull();
+      vi.mocked(syncTasksLedgerSet).mockResolvedValue({ ...ledger, chosenProfileId: DRIVE_ID });
+      await act(async () =>
+        fireEvent.change(screen.getByRole("combobox"), { target: { value: DRIVE_ID } }),
+      );
+      expect(syncTasksLedgerSet).toHaveBeenCalledWith(DRIVE_ID, null);
+      expect(screen.getByRole("combobox")).toHaveValue(DRIVE_ID);
+      expect(screen.queryByLabelText("Task subfolder")).toBeNull();
+      expect(screen.getByText(/A Files drive has no task subfolder/)).toBeInTheDocument();
+      expect(
+        screen.getByText(/tgdrive · main is this machine's ledger choice/),
+      ).toBeInTheDocument();
+      expect(screen.queryByText(/chosen folder could not be honoured/)).toBeNull();
+    });
+
+    it("stays chosen, never unavailable, when the stored choice names it", async () => {
+      vi.mocked(syncTasksLedger).mockResolvedValue({ ...ledger, chosenProfileId: DRIVE_ID });
+      render(<TasksSection open />);
+      await screen.findByText("/archive/tasks");
+      expect(screen.getByRole("combobox")).toHaveValue(DRIVE_ID);
+      expect(screen.queryByText(/— unavailable/)).toBeNull();
+      expect(screen.getByRole("option", { name: "tgdrive · main" })).toBeInTheDocument();
+    });
   });
 });

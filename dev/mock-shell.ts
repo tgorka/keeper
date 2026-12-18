@@ -144,6 +144,7 @@ import type {
   ReadOnlyListingVm,
   ReadOnlyRootVm,
   RecordingCaptureSourcesVm,
+  RecordingProfileVm,
   RecordingRemovalPreviewVm,
   RecordingRemovedVm,
   RecordingSearchVm,
@@ -172,6 +173,7 @@ import type {
   TaskRunVm,
   TaskSaveReq,
   TaskSchedulePreviewVm,
+  TasksLedgerVm,
   TaskVm,
   TextFileVm,
   TimelineBatch,
@@ -3821,6 +3823,47 @@ const TASK_LISTING: TaskListingVm = {
     ? ["Morning digest", "Weekly review"]
     : [],
 };
+
+/**
+ * This machine's ledger choice (`tasks.ledger_vault`, Story 78.5). `sync_tasks_ledger_set`
+ * stores a held Files drive's `files-<hex>` id as its reference (119.4-AC12), and the engine
+ * keeps resolving the run ledger through its git profiles only (`sync_ipc.rs`'s `ledger_vm`):
+ * a drive's choice leaves the resolved folder at the first flagged profile, as here.
+ */
+const MOCK_TASKS_LEDGER = { chosen: null as string | null, subfolder: "tasks" };
+
+function mockTasksLedger(): TasksLedgerVm {
+  const chosen = MOCK_TASKS_LEDGER.chosen;
+  const profiles = ANSWERS.sync_profiles as SyncProfileVm[];
+  const profile =
+    profiles.find((candidate) => candidate.id === chosen) ??
+    profiles.find((candidate) => candidate.tasks);
+  if (profile === undefined) {
+    return {
+      chosenProfileId: chosen,
+      resolvedProfileId: null,
+      resolvedProfileName: null,
+      root: null,
+      subfolder: "tasks",
+      subfolderSource: "none",
+      writable: false,
+      exists: false,
+      notice: null,
+    };
+  }
+  const subfolder = profile.id === chosen ? MOCK_TASKS_LEDGER.subfolder : profile.tasksSubfolder;
+  return {
+    chosenProfileId: chosen,
+    resolvedProfileId: profile.id,
+    resolvedProfileName: profile.name,
+    root: `${profile.localPath}/${subfolder}`,
+    subfolder,
+    subfolderSource: "default",
+    writable: true,
+    exists: true,
+    notice: null,
+  };
+}
 
 /**
  * The sentences `keeper_core::tasks` composes for the paced class (Story 58.7),
@@ -10463,6 +10506,8 @@ const MOCK_OPEN_FOLDER = {
       ? (null as string | null)
       : "/Users/tgorka/Projects",
 };
+/** The open drive's id where keeper carries a profile id (`FilesRef::drive_id`, `files-<hex>`). */
+const MOCK_OPEN_DRIVE_ID = "files-6e65757261647269766550726f6a65637473";
 const MOCK_OPEN_TREE: Record<string, MockReadOnlyEntry[]> = {
   "": [
     {
@@ -10585,7 +10630,7 @@ function mockOpenListing(path: string): ReadOnlyListingVm {
       error: null,
       writeBack: null,
     },
-    editId: MOCK_OPEN_FOLDER.folder === null ? null : "files-6e65757261647269766550726f6a65637473",
+    editId: MOCK_OPEN_FOLDER.folder === null ? null : MOCK_OPEN_DRIVE_ID,
     queued:
       queued.length === 0
         ? null
@@ -12215,6 +12260,34 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
     TASK_LISTING.retired = [];
     return null;
   },
+  sync_tasks_ledger: () => mockTasksLedger(),
+  sync_tasks_ledger_set: (payload) => {
+    MOCK_TASKS_LEDGER.chosen = typeof payload.profileId === "string" ? payload.profileId : null;
+    if (typeof payload.subfolder === "string") MOCK_TASKS_LEDGER.subfolder = payload.subfolder;
+    return mockTasksLedger();
+  },
+  // The picker's rows (`destination_profile_vms`): a profile with recordings on, and a held
+  // Files drive with a `recordings` role (119.4), keyed by its `files-<hex>` id.
+  recording_destination_profiles: (): RecordingProfileVm[] => [
+    ...(ANSWERS.sync_profiles as SyncProfileVm[])
+      .filter((profile) => profile.enabled && profile.recordings)
+      .map((profile) => ({
+        id: profile.id,
+        name: profile.name,
+        recordingsRoot: `${profile.localPath}/${profile.recordingsSubfolder}`,
+        subfolder: profile.recordingsSubfolder,
+      })),
+    ...(MOCK_OPEN_FOLDER.folder === null
+      ? []
+      : [
+          {
+            id: MOCK_OPEN_DRIVE_ID,
+            name: MOCK_OPEN.drive,
+            recordingsRoot: `${MOCK_OPEN_FOLDER.folder}/recordings`,
+            subfolder: "recordings",
+          },
+        ]),
+  ],
   // Not a task, and answered beside the tasks because the pane reads both in one
   // pass. A static answer: nothing about it depends on the payload, and nothing
   // in the app can change it — the class is read-only by construction.

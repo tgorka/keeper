@@ -257,6 +257,7 @@ vi.mock("@/lib/ipc/client", () => ({
     subfolder: "tasks",
   })),
   syncTasksLedgerSet: vi.fn(async () => undefined),
+  filesReadonlyRoots: vi.fn(() => Promise.resolve([])),
   syncStatuses: vi.fn(() => Promise.resolve([])),
   syncProfileSave: vi.fn(),
   syncProfileRemove: vi.fn(),
