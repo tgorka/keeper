@@ -1,8 +1,9 @@
 # BMAD fixtures and the goldens BMAD printed
 
 Provenance and licences are in `src/bmad/UPSTREAM.md` (§ Fixtures). In short: the skill
-directories are verbatim BMAD v6.12.0 (MIT, Copyright (c) 2025 BMad Code, LLC); `_bmad/config.toml`
-and `_bmad/config.user.toml` are this repository's installer-written layers; `_bmad/custom/config.toml`
+directories are verbatim BMAD v6.12.0 (MIT, Copyright (c) 2025 BMad Code, LLC); `_bmad/config.toml`,
+`_bmad/config.user.toml` and `_bmad/_config/bmad-help.csv` are this repository's v6.12.0
+installer-written files, kept here since the repository moved to BMAD v7; `_bmad/custom/config.toml`
 and `_bmad/custom/bmad-architecture.toml` are **makistack's** fleet overlay (what tgdrive links as
 `_bmad/custom/`), not BMAD's; `render/_bmad/` is this repository's two layers with `[modules.gds]`'s
 duplicated `planning_artifacts`, `implementation_artifacts` and `project_knowledge` removed;

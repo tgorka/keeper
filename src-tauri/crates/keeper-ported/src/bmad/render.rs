@@ -844,8 +844,9 @@ pub fn verify_existing(
 #[cfg(test)]
 mod tests {
     //! Goldens `render_skill.py` printed in process (fixture README), the
-    //! refusals it raised, then keeper's session root and this repo's own
-    //! `_bmad/config.toml`, whose duplicated module keys BMAD refuses.
+    //! refusals it raised, then keeper's session root and the fixture copy of
+    //! this repo's v6 `_bmad/config.toml`, whose duplicated module keys BMAD
+    //! refuses.
     use std::path::{Path, PathBuf};
 
     use super::*;
@@ -1153,66 +1154,61 @@ mod tests {
         }
     }
 
-    fn this_repos_bmad() -> Table {
-        central_at(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.."))
-    }
-
-    /// This repo's installer-written `_bmad/config.toml` carries three keys in
-    /// both `[modules.bmm]` and `[modules.gds]`; BMAD refuses each short token
-    /// with these sentences (the epic's in-process run), and so does the port,
-    /// for the real file and for the fixture copy of the same layers.
+    /// This repo's v6 installer-written `_bmad/config.toml` (its fixture copy,
+    /// since the repo moved to BMAD v7) carries three keys in both
+    /// `[modules.bmm]` and `[modules.gds]`; BMAD refuses each short token with
+    /// these sentences (the epic's in-process run), and so does the port.
     #[test]
     fn duplicate_module_keys_are_refused_as_render_skill_refuses() {
         let root = ProjectRoot::Absolute(ROOT.to_owned());
-        for central in [this_repos_bmad(), central_at(&fixtures())] {
-            for key in [
-                "implementation_artifacts",
-                "planning_artifacts",
-                "project_knowledge",
-            ] {
-                assert_eq!(
-                    resolve_short(&central, key, &root),
-                    Err(RenderError::Ambiguous {
-                        key: key.to_owned(),
-                        paths: vec![format!("modules.bmm.{key}"), format!("modules.gds.{key}")],
-                    })
-                );
-            }
-            let error =
-                resolve_short(&central, "implementation_artifacts", &root).expect_err("refused");
+        let central = central_at(&fixtures());
+        for key in [
+            "implementation_artifacts",
+            "planning_artifacts",
+            "project_knowledge",
+        ] {
             assert_eq!(
-                error.to_string(),
-                "ambiguous config value `implementation_artifacts` found at: \
-                 modules.bmm.implementation_artifacts, modules.gds.implementation_artifacts"
+                resolve_short(&central, key, &root),
+                Err(RenderError::Ambiguous {
+                    key: key.to_owned(),
+                    paths: vec![format!("modules.bmm.{key}"), format!("modules.gds.{key}")],
+                })
             );
-
-            let dir = fixtures().join("bmad-build");
-            let defaults = load_toml(&dir.join("customize.toml"), true).expect("defaults");
-            let mut written = false;
-            let refused = render(
-                "bmad-build",
-                &sources_of(&dir),
-                &central,
-                Some(Customization {
-                    defaults: &defaults,
-                    merged: &defaults,
-                }),
-                &root,
-                renderer_sha256(),
-                |_| {
-                    written = true;
-                    String::new()
-                },
-            )
-            .expect_err("bmad-build is refused");
-            assert_eq!(refused.to_string(), error.to_string());
-            assert!(!written, "refused before a generation is named");
         }
+        let error =
+            resolve_short(&central, "implementation_artifacts", &root).expect_err("refused");
+        assert_eq!(
+            error.to_string(),
+            "ambiguous config value `implementation_artifacts` found at: \
+             modules.bmm.implementation_artifacts, modules.gds.implementation_artifacts"
+        );
+
+        let dir = fixtures().join("bmad-build");
+        let defaults = load_toml(&dir.join("customize.toml"), true).expect("defaults");
+        let mut written = false;
+        let refused = render(
+            "bmad-build",
+            &sources_of(&dir),
+            &central,
+            Some(Customization {
+                defaults: &defaults,
+                merged: &defaults,
+            }),
+            &root,
+            renderer_sha256(),
+            |_| {
+                written = true;
+                String::new()
+            },
+        )
+        .expect_err("bmad-build is refused");
+        assert_eq!(refused.to_string(), error.to_string());
+        assert!(!written, "refused before a generation is named");
     }
 
     #[test]
     fn module_scoped_paths_still_resolve() {
-        let central = this_repos_bmad();
+        let central = central_at(&fixtures());
         let sources = Sources::new(
             "s",
             [(

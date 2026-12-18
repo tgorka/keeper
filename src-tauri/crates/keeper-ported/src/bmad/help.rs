@@ -268,11 +268,12 @@ impl Help {
 mod tests {
     use super::*;
 
-    /// This repository's own install, as the installer wrote it.
+    /// This repository's own v6.12.0 install, as the installer wrote it (the
+    /// fixture copy kept since the repository moved to BMAD v7).
     fn installed() -> Help {
         let path = concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../../../_bmad/_config/bmad-help.csv"
+            "/tests/fixtures/bmad/_bmad/_config/bmad-help.csv"
         );
         parse(&std::fs::read_to_string(path).expect("bmad-help.csv")).expect("it reads")
     }

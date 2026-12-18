@@ -135,7 +135,7 @@ Keeper is an open-source, Beeper-style Matrix messenger client (Apache-2.0). It 
 - Commit subjects: conventional-ish imperative mood ("add room list stream", "fix timeline pagination"), lowercase, no trailing period.
 - **Never commit secrets.** Dev credentials live in 1Password, referenced via `op://` URIs in `.env.1p`; run with `op run --env-file=.env.1p -- <command>`. See `docs/credentials.md`. The pre-commit hook scans for private keys and Matrix access tokens (`syt_...`) — real values must never appear in the repo.
 - Package management with bun only: `bun install`, `bun add`, `bun run <script>`.
-- BMAD artifacts: planning documents go in `_bmad-output/planning-artifacts/`; implementation artifacts (stories, `sprint-status.yaml`) in `_bmad-output/implementation-artifacts/`; durable project docs in `docs/`.
+- BMAD (v7 since 2026-12-17): new planning for keeper lives in the keeper-hq BMAD workspace (a checkout points at it with `git config bmad.workspace <path>`, never committed) as `program-*`/`initiative-*`/`epic-*` folders with `tickets/tickets.toml` (`bmad-agent-po`), built with `bmad-build`. The skills are committed in `.agents/skills/` (`.claude/skills/` links to them), pinned by `skills-lock.json` and changed only through `npx bmad-method update` and `bmad setup`; config is `_bmad/config.toml` plus the team layer `_bmad/custom/`. This repository's `_bmad-output/` is the frozen v6 record: cite it, never edit or move it. Durable project docs go in `docs/`.
 
 ### Critical Don't-Miss Rules (anti-patterns)
 

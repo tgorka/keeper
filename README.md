@@ -85,7 +85,8 @@ See [docs/credentials.md](docs/credentials.md).
 
 The project is planned and driven with [BMAD](https://github.com/bmad-code-org/BMAD-METHOD):
 research → product brief → PRD → UX → architecture → epics/stories → dev loop.
-Artifacts live in `_bmad-output/`.
+The v6 artifacts live in `_bmad-output/` (a frozen record, see its README); new planning
+lives in the keeper-hq BMAD workspace.
 
 ## License
 
