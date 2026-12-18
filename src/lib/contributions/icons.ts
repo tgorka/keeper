@@ -12,6 +12,7 @@ import {
   Cable,
   Film,
   FlaskConical,
+  FolderSync,
   FolderTree,
   Hexagon,
   type LucideIcon,
@@ -51,6 +52,7 @@ export const ICONS: Readonly<Record<string, LucideIcon>> = {
   // against the strip the captures end up on.
   "monitor-dot": MonitorDot,
   film: Film,
+  "folder-sync": FolderSync,
   "folder-tree": FolderTree,
   "notebook-pen": NotebookPen,
   waypoints: Waypoints,

@@ -450,8 +450,8 @@ describe("SidebarPane as the phone drawer (Story 66.1, AD-197, AD-27)", () => {
       .getAllByRole("button")
       .map((button) => button.textContent)
       .filter((label) => sidebarViews(PHONE_WITH_FOLDER).some((entry) => entry.label === label));
-    // Files rides the same `sync` flag on the desktop and, since Story 66.3,
-    // lands on the phone too; Notes waits for its surface (66.4) and is absent
+    // Sync and Files are on every tier since git folder sync ended (121.4) and
+    // land on the phone; Notes waits for its surface (66.4) and is absent
     // rather than dead until then.
     expect(labels).toEqual([
       "Chats",
@@ -459,6 +459,7 @@ describe("SidebarPane as the phone drawer (Story 66.1, AD-197, AD-27)", () => {
       "Agents",
       "Approvals",
       "Bridges",
+      "Sync",
       "Files",
       "Settings",
     ]);
@@ -615,7 +616,7 @@ describe("SidebarPane fold (Story 45.20, FR-198, UX-DR81)", () => {
     const list = document.getElementById("sidebar-views");
     expect(list).toBeInTheDocument();
     const buttons = [...(list?.querySelectorAll("button") ?? [])];
-    expect(buttons.length).toBe(11);
+    expect(buttons.length).toBe(12);
     for (const button of buttons) {
       expect(button).toHaveAccessibleName();
     }

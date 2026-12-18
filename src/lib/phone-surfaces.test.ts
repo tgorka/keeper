@@ -19,13 +19,16 @@ function capabilityShapes(): CapabilitiesVm[] {
 describe("phone surfaces (Story 66.1, AD-197, AD-27)", () => {
   it("routes the three chat windows and every surface it names, and nothing else", () => {
     const phone: CapabilitiesVm = { ...DEFAULT_CAPABILITIES };
-    const routed: Partial<Record<PrimaryView, PhoneSurface | "level-0" | null>> = {
+    const routed: Record<PrimaryView, PhoneSurface | "level-0" | null> = {
       inbox: "level-0",
       archive: "level-0",
       agents: "level-0",
       approval: "approval",
       bridges: "bridges",
       settings: "settings",
+      // The drives' Sync view and Files are on every tier since 121.4.
+      sync: "sync",
+      files: "files",
       notes: null,
       // The Graph view is desktop-first: no phone surface.
       graph: null,
@@ -60,7 +63,14 @@ describe("phone surfaces (Story 66.1, AD-197, AD-27)", () => {
     // is reachable from a row under the capabilities that gate it.
     const allOn = capabilityShapes()[1];
     const rows = sidebarViews(allOn).map((entry) => entry.view);
-    const surfaces: PhoneSurface[] = ["approval", "bridges", "settings", "files", "sessions"];
+    const surfaces: PhoneSurface[] = [
+      "approval",
+      "bridges",
+      "settings",
+      "sync",
+      "files",
+      "sessions",
+    ];
     for (const view of surfaces) {
       expect(phoneSurfaceFor(view, allOn), view).toBe(view);
       expect(rows, view).toContain(view);

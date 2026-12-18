@@ -51,6 +51,7 @@ export const ALLOWED: readonly string[] = [
   "layout/phone-shell.tsx -> sessions/sessions-pane",
   "layout/phone-shell.tsx -> sessions/sessions-phone-pane",
   "layout/phone-shell.tsx -> settings/settings-categories",
+  "layout/phone-shell.tsx -> sync/drives-sync-panel",
   "layout/proxy-dock-sheet.tsx -> notes/notes-agent-dock",
   "layout/recording-pane.tsx -> recording/active-recording-banner",
   "layout/recording-pane.tsx -> recording/recording-advanced-controls",

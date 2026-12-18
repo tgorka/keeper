@@ -2484,18 +2484,17 @@ device carry out an agent's write.
 
 ## D-46 — keeper without keeper-sync: git folder sync ends (121.4)
 
-Number provisional: the coordinator allocates the next free D number at landing.
-
 Owner decision DF/OQ-10: `keeper-sync` leaves after the last drive's cutover. Remaining git drives
 are not migrated, their folders on disk are not removed, and each device is told explicitly rather
 than left to discover it.
 
 - **What ends:** crates `keeper-sync` and the Linux daemon `keeper-syncd` are deleted; git sync
-  profiles, Settings › Sync folder list, the Tasks view (D-3 tasks), copy jobs (D-22),
+  profiles, Settings › Sync folder list, the Tasks view (D-3 tasks) with its ledger picker, copy jobs (D-22),
   forges/repository sources (D-28), the phone's git push (D-16 `push_http`), keeper as a git-lfs
   filter, and the folder tier all end.
 - **What stays:** `keeper-files` drives (a person's domain drives, 119.x/120.x) for notes,
-  recordings, transcription, sessions, and viewers.
+  recordings, transcription, sessions, and viewers; the Sync view, which shows those drives' sync
+  with the server (desktop and phone); Files and Graph, on every tier.
 - **Retirement record, acknowledgement, and notice:** on first launch each device shows a one-time
   notice in Settings listing the git drives keeper no longer syncs, backed by the retirement record
   `drives.retired` and per-device acknowledgement `drives.retired.ack`. Folders stay on disk with

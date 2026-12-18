@@ -85,6 +85,18 @@
       }
     },
     {
+      "id": "sync",
+      "module": "app",
+      "title": "Sync",
+      "icon": "folder-sync",
+      "component": "sync",
+      "documentArea": "none",
+      "condition": {
+        "capability": null,
+        "tier": null
+      }
+    },
+    {
       "id": "files",
       "module": "app",
       "title": "Files",
@@ -116,7 +128,7 @@
       "component": "graph",
       "documentArea": "none",
       "condition": {
-        "capability": "sync",
+        "capability": null,
         "tier": null
       }
     },

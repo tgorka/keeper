@@ -95,6 +95,7 @@ describe("the shell reads the registry once (124.2-AC4)", () => {
       "Agents",
       "Approvals",
       "Bridges",
+      "Sync",
       "Files",
       "Graph",
       "Sessions",
