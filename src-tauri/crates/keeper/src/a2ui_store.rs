@@ -1,12 +1,12 @@
 //! The data directory's one A2UI surfaces store (A2UI/AD-12; E02, E03,
 //! E04 story 1), opened once per process and kept for it, so every
-//! composition that lists the `a2ui` module is handed the same store: the
-//! registry composition (built in `run()` before any window, with
-//! `A2uiModule::opening` over [`slot`], so the `a2ui` panel kind is listed
-//! and the shell's `a2ui_call` / `a2ui_subscribe` reach the store once it
-//! opens) and every composition of the wire (each toggle recomposes it,
-//! with `A2uiModule::new` over [`get`]). The desktop only: iOS and Android
-//! link no A2UI crate.
+//! composition of the app's core (`keeper_daemon::Core`, KD/AD-1) that lists
+//! the `a2ui` module reaches the same store through [`slot`]
+//! (`A2uiModule::opening`): the start's (in `run()` before any window, so
+//! the `a2ui` panel kind is listed and the shell's `a2ui_call` /
+//! `a2ui_subscribe` reach the store once it opens), each switch-on's (the
+//! socket's and, from then on, the shell's), and Settings' transient ones.
+//! The desktop only: iOS and Android link no A2UI crate.
 //!
 //! Who opens it, and when ([`will_open`]): only the process holding the
 //! data directory's lock, at the top of the holder's task

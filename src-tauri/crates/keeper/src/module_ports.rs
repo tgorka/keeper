@@ -149,16 +149,3 @@ impl NotesVaults for ShellVaults {
         notes_vault::rename_note(&held, from, to).map_err(|e| VaultError::Refused(e.to_string()))
     }
 }
-
-/// The vaults a wire caller reaches now: the ticked ones (`wire.vaults`)
-/// this device holds, in the tick's order.
-pub(crate) fn reached_vaults(data_dir: &std::path::Path) -> Vec<String> {
-    let ticked = keeper_runtime::parse_vaults(
-        keeper_core::registry::get_setting(data_dir, "wire.vaults")
-            .ok()
-            .flatten()
-            .as_deref(),
-    );
-    let held = ShellVaults.vaults();
-    ticked.into_iter().filter(|id| held.contains(id)).collect()
-}
