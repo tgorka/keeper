@@ -1094,9 +1094,11 @@ mod tests {
                 "query",
                 "resume",
                 "reverse",
+                "river",
                 "status",
                 "sync",
-                "unreviewed"
+                "unreviewed",
+                "view-node"
             ]
         );
         let cases: Vec<(Vec<&str>, Value)> = vec![
@@ -1142,6 +1144,30 @@ mod tests {
                 vec!["reverse", "ev", "--approval-id", "a"],
                 json!({"event_id": "ev", "approval_id": "a"}),
             ),
+            // The river journey's reads (RJ/AD-3): flags from the schema,
+            // `--unfold` repeated, the node of `view-node` positional.
+            (
+                vec![
+                    "river",
+                    "--focus",
+                    "f",
+                    "--layout",
+                    "chart",
+                    "--budget",
+                    "16",
+                    "--unfold",
+                    "a",
+                    "--unfold",
+                    "b",
+                    "--min-priority",
+                    "low",
+                    "--rows-per-stone",
+                    "3",
+                ],
+                json!({"focus": "f", "layout": "chart", "budget": 16, "unfold": ["a", "b"],
+                       "min_priority": "low", "rows_per_stone": 3}),
+            ),
+            (vec!["view-node", "n1"], json!({"node": "n1"})),
         ];
         for (args, expected) in cases {
             let mut argv = vec!["keeper-cli", "graph"];

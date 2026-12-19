@@ -6,6 +6,8 @@
   "graphMaxEntities": 1000000,
   "graphExportMaxBytes": 1073741824,
   "graphWalkPageMaxBytes": 1048576,
+  "graphRiverMaxStones": 16,
+  "graphRiverMaxRows": 8,
   "settingValueMaxBytes": 16384,
   "modelFileMaxBytes": 5368709120,
   "jobRowMaxBytes": 65536,

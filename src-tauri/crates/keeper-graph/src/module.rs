@@ -1,7 +1,9 @@
 //! The graph as a module of keeper's runtime (story 123.2; feature
-//! `module`): the twenty verbs of `keeper-cli graph` (113.5's seventeen,
-//! 116.5's `annotate`, 117.5's `outline` and `neighbours`), moved here from
-//! the command line, bound by id to `keeper-graph-api`'s operations.
+//! `module`): the verbs of `keeper-cli graph` (113.5's seventeen, 116.5's
+//! `annotate`, 117.5's `outline` and `neighbours`), moved here from the
+//! command line, and the river journey's `river` and `view_node` reads
+//! (RJ/AD-3, [`crate::river`]), bound by id to `keeper-graph-api`'s
+//! operations.
 //!
 //! **A module opens nothing it is not given** (SR-5): the composition root
 //! opens one replica per domain and hands it in as a [`DomainBinding`]
@@ -235,6 +237,8 @@ impl Module for GraphModule {
         bind!(b, f, read, "graph.preview_reversal", preview_reversal);
         bind!(b, f, decide, "graph.reverse", reverse);
         bind!(b, f, read, "graph.status", status);
+        bind!(b, f, read, "graph.river", river);
+        bind!(b, f, read, "graph.view_node", view_node);
     }
 
     fn unavailable(&self, id: &str) -> Option<String> {
@@ -257,6 +261,27 @@ impl Module for GraphModule {
             ledger: config.ledger,
         };
         runtime(&args).err().map(|e| e.to_string())
+    }
+}
+
+/// A domain not bound here, or a node not here: the wire's `NOT_FOUND`
+/// bytes for a domain out of reach (E01-REQ-13).
+fn unknown_domain() -> OpError {
+    OpError::new(ErrorCode::NotFound, "unknown_domain", "unknown_domain")
+}
+
+/// A journey read's refusal as the catalogue answers it.
+fn river_error(error: crate::river::RiverError) -> OpError {
+    match error {
+        crate::river::RiverError::Unknown => unknown_domain(),
+        crate::river::RiverError::NotHere => OpError::new(
+            ErrorCode::Unavailable,
+            "graph_unavailable",
+            crate::ui::NOT_HERE,
+        ),
+        crate::river::RiverError::Replica(detail) => {
+            OpError::new(ErrorCode::Unavailable, "storage_unavailable", detail)
+        }
     }
 }
 
@@ -785,6 +810,78 @@ impl GraphFacade {
             })
             .await,
         )
+    }
+
+    /// The binding of `target`'s domain and its replica, nothing beside
+    /// them: the journey's reads open no fence and wait for no link
+    /// (INV-18); only `graph.view_node` reads this device's queue, and only
+    /// when its file exists. A domain not bound here is not found, in the
+    /// wire's own words.
+    fn bound(&self, target: &api::Target) -> Result<(&DomainBinding, Source), OpError> {
+        let binding = self
+            .inner
+            .domains
+            .iter()
+            .find(|d| d.database == target.domain && d.server == target.server)
+            .ok_or_else(unknown_domain)?;
+        let source = binding.source.clone()?;
+        Ok((binding, source))
+    }
+
+    /// `graph.river` (RJ/AD-3): one frame of the river map from the
+    /// domain's replica, offline too.
+    pub async fn river(&self, _: &Read, input: api::River) -> Reply {
+        let (_, source) = self.bound(&input.target)?;
+        let limits = api::RIVER_LIMITS;
+        if input
+            .sort
+            .as_deref()
+            .is_some_and(|s| !crate::river::sort_ok(s))
+        {
+            return Err(OpError::invalid_argument(
+                "/sort",
+                "order, title, date or a property key",
+            ));
+        }
+        if !(1..=limits.max_stones).contains(&input.budget) {
+            return Err(OpError::invalid_argument(
+                "/budget",
+                format!("1 to {}", limits.max_stones),
+            ));
+        }
+        if input
+            .rows_per_stone
+            .is_some_and(|rows| !(1..=limits.max_rows).contains(&rows))
+        {
+            return Err(OpError::invalid_argument(
+                "/rows_per_stone",
+                format!("1 to {}", limits.max_rows),
+            ));
+        }
+        let frame = tokio::task::spawn_blocking(move || crate::river::frame(&source, &input))
+            .await
+            .map_err(|e| {
+                OpError::new(ErrorCode::Unavailable, "storage_unavailable", e.to_string())
+            })?
+            .map_err(river_error)?;
+        serde_json::to_value(frame)
+            .map_err(|e| OpError::new(ErrorCode::Internal, "internal", e.to_string()))
+    }
+
+    /// `graph.view_node` (RJ/AD-3): the inspector's model of one node from
+    /// the domain's replica, with this device's edits waiting to sync.
+    pub async fn view_node(&self, _: &Read, input: api::ViewNode) -> Reply {
+        let (binding, source) = self.bound(&input.target)?;
+        let state = self.inner.config.state.clone();
+        let server = binding.server.clone();
+        let node = tokio::task::spawn_blocking(move || {
+            crate::river::view_node(&source, &state, &server, &input.node)
+        })
+        .await
+        .map_err(|e| OpError::new(ErrorCode::Unavailable, "storage_unavailable", e.to_string()))?
+        .map_err(river_error)?;
+        serde_json::to_value(node)
+            .map_err(|e| OpError::new(ErrorCode::Internal, "internal", e.to_string()))
     }
 
     pub async fn status(&self, _: &Read, input: api::TargetOnly) -> Reply {

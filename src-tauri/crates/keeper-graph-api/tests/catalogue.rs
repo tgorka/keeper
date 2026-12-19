@@ -7,7 +7,9 @@ use std::path::{Path, PathBuf};
 use keeper_graph_api::{propose_gate, to_proposal, wire_gate, OPERATIONS};
 use keeper_graph_protocol::tag::normalise;
 use keeper_graph_protocol::{change, proposal, value};
-use keeper_runtime_api::{has_pointer, EdgeFacts, Effect, Facts, Gate, OperationSpec};
+use keeper_runtime_api::{
+    has_pointer, EdgeFacts, Effect, Facts, Gate, Kind, OperationSpec, ProposalForm,
+};
 use serde_json::{json, Map, Value};
 
 fn root() -> PathBuf {
@@ -165,7 +167,7 @@ fn the_propose_schema_accepts_what_the_parser_accepts() {
 /// four decide operations of class decide.
 #[test]
 fn every_operation_is_well_formed() {
-    assert_eq!(OPERATIONS.len(), 21);
+    assert_eq!(OPERATIONS.len(), 23);
     for spec in OPERATIONS {
         assert!(spec.id.starts_with("graph."), "{}", spec.id);
         let input = (spec.input)();
@@ -196,6 +198,31 @@ fn every_operation_is_well_formed() {
             "graph.reverse"
         ]
     );
+}
+
+/// INV-3, E01-REQ-12: the river journey's two reads are queries of effect
+/// `read` (never `decide` or `secret`), addressed at `/target`, and need
+/// no proposal and no wire rule.
+#[test]
+fn the_river_reads_are_plain_reads() {
+    for id in ["graph.river", "graph.view_node"] {
+        let spec = OPERATIONS
+            .iter()
+            .find(|s| s.id == id)
+            .unwrap_or_else(|| panic!("{id} listed"));
+        assert_eq!(spec.kind, Kind::Query, "{id}");
+        assert_eq!(spec.effect, Effect::Read, "{id}");
+        assert_eq!(spec.proposal, ProposalForm::None, "{id}");
+        assert!(
+            spec.wire_forbid.is_empty() && spec.wire_fix.is_empty(),
+            "{id}"
+        );
+        assert!(
+            spec.wire_gate.is_none() && spec.to_proposal.is_none(),
+            "{id}"
+        );
+        assert!(spec.page.is_none(), "{id}");
+    }
 }
 
 /// The replica's facts as a vectors case gives them.

@@ -55,3 +55,5 @@ syncular-client = { workspace = true }
 # The privacy lifecycle tests observe real localhost connection/cancellation.
 tokio = { workspace = true, features = ["net", "test-util"] }
 tempfile = { workspace = true }
+# The river journey's frame span (OKR-5) is read by a test layer.
+tracing-subscriber = { workspace = true }

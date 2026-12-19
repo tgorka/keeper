@@ -3,6 +3,7 @@
 //! the webview renders and the edits it asks for. Every decision and every
 //! sentence is `keeper-graph`'s (`ui`); these are data only.
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
@@ -23,7 +24,7 @@ pub struct GraphNodeRefVm {
 }
 
 /// How a property's value is shown and edited.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "snake_case")]
 #[ts(export)]
 pub enum GraphValueKind {
