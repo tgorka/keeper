@@ -1668,8 +1668,7 @@ async fn ac6_holds_no_credential() {
     let door = McpDoor::start_with(cmd, Mode::Discover).await;
     let _ = door.tools().await;
     let pid = door.child.id().unwrap();
-    let environ = fs::read(format!("/proc/{pid}/environ")).unwrap();
-    let environ = String::from_utf8_lossy(&environ);
+    let environ = environment_of(pid);
     for secret in [
         "t-secret",
         "k-secret",
@@ -1698,6 +1697,9 @@ async fn ac6_holds_no_credential() {
         "LC_NUMERIC",
         "LC_TIME",
     ];
+    // Only `/proc` separates entries unambiguously; `ps -wwE` joins them with
+    // spaces, so on macOS the substring checks around this one carry AC6.
+    #[cfg(target_os = "linux")]
     for entry in environ.split('\0').filter(|e| !e.is_empty()) {
         let name = entry.split('=').next().unwrap();
         assert!(
@@ -1705,9 +1707,30 @@ async fn ac6_holds_no_credential() {
             "{name} is outside the environment the program keeps"
         );
     }
+    #[cfg(not(target_os = "linux"))]
+    let _ = kept;
     assert!(environ.contains("LC_TIME=C"), "a locale category stays");
     assert!(environ.contains("PATH="), "what the program keeps stays");
     door.close().await;
+}
+
+/// The program's environment as the OS reports it. Linux: `/proc/<pid>/environ`,
+/// NUL-separated. macOS has no `/proc`; `ps -wwE` prints the command line and
+/// then the environment, which the caller's `LC_TIME=C` check proves was read.
+#[cfg(target_os = "linux")]
+fn environment_of(pid: u32) -> String {
+    let environ = fs::read(format!("/proc/{pid}/environ")).unwrap();
+    String::from_utf8_lossy(&environ).into_owned()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn environment_of(pid: u32) -> String {
+    let out = std::process::Command::new("ps")
+        .args(["-wwE", "-o", "command=", "-p", &pid.to_string()])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "ps read the program");
+    String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
 // ----------------------------------------------------------------------- AC7
