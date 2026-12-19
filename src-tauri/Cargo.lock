@@ -3995,6 +3995,7 @@ dependencies = [
  "keeper-app-api",
  "keeper-core",
  "keeper-core-adapter",
+ "keeper-daemon",
  "keeper-files",
  "keeper-files-api",
  "keeper-folder",
@@ -4011,7 +4012,6 @@ dependencies = [
  "keeper-settings",
  "keeper-settings-api",
  "keeper-testkit",
- "keeper-wire",
  "keeper-wire-api",
  "keyring",
  "libc",
@@ -4282,6 +4282,32 @@ dependencies = [
  "rustix",
  "serde",
  "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "keeper-daemon"
+version = "0.13.1"
+dependencies = [
+ "keeper-a2ui",
+ "keeper-accounts",
+ "keeper-app-api",
+ "keeper-core",
+ "keeper-core-adapter",
+ "keeper-files",
+ "keeper-graph",
+ "keeper-jobs",
+ "keeper-notes-api",
+ "keeper-ports",
+ "keeper-replica",
+ "keeper-runtime",
+ "keeper-runtime-api",
+ "keeper-wire",
+ "keeper-wire-api",
+ "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "tokio",
  "tracing",

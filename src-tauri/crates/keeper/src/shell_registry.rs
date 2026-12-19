@@ -7,22 +7,24 @@
 //! same runtime calls (the start check, `shell_registry()`, the committed
 //! snapshot).
 //!
-//! The app composes its runtime once, in `run()`, before any window exists,
-//! on every target that has a webview: the `app` module, whose contributions
-//! are today's views, settings and panel kinds, and the `files` module,
-//! which hosts Files' header slot (story 123.7; no domain is bound here).
-//! On macOS and Linux, when this process opens the data directory's one
-//! A2UI store (`crate::a2ui_store::will_open`, A2UI/AD-12), the `a2ui`
-//! module too, over the store's slot (`A2uiModule::opening`): the store
-//! opens after this composition, in the lock holder's wire task (possibly
-//! waiting for the sync target's link, E04 story 1), and the module reaches
-//! it once it does. It
-//! contributes the `a2ui` panel kind (A2UI/AD-13), and this composition's
+//! The app starts its one runtime (`keeper_daemon::Core`, KD/AD-1) in
+//! `run()`, before any window exists, on every target that has a webview:
+//! the `app` module, whose contributions are today's views, settings and
+//! panel kinds, and the `files` module, which hosts Files' header slot
+//! (story 123.7; no domain is bound at start). On macOS and Linux, when this
+//! process opens the data directory's one A2UI store
+//! (`crate::a2ui_store::will_open`, A2UI/AD-12), the `a2ui` module too, over
+//! the store's slot (`A2uiModule::opening`): the store opens after the
+//! start, in the lock holder's wire task (possibly waiting for the sync
+//! target's link, E04 story 1), and the module reaches it once it does. It
+//! contributes the `a2ui` panel kind (A2UI/AD-13), and the live runtime's
 //! [`LocalDispatcher`] ([`local`]) serves the shell's `a2ui_call` and
-//! `a2ui_subscribe` as the person. `graph` is hosted on the desktop by the
-//! local socket's own composition (story 123.3) and adds nothing to the
-//! interface (F15). So the registry is the desktop's on macOS and Linux —
-//! `catalogue/shell-registry.json` — and a phone's lacks the `a2ui` kind
+//! `a2ui_subscribe` as the person. At each switch-on the socket's task
+//! recomposes the same list with the domains' modules (`graph` among them)
+//! and that runtime becomes the live one for the shell and the socket alike;
+//! those modules add nothing to the interface (F15). So the registry is the
+//! desktop's on macOS and Linux — `catalogue/shell-registry.json` — and a
+//! phone's lacks the `a2ui` kind
 //! (iOS and Android link no A2UI crate). The start check refuses a
 //! contributed action that takes one of `palette_actions()`' ids; a refusal
 //! stops keeper.
@@ -31,84 +33,59 @@ use std::sync::{Arc, OnceLock};
 
 use keeper_core::palette::palette_actions;
 use keeper_core::vm::{CapabilitiesVm, IpcError, IpcErrorCode, PaletteActionVm};
-use keeper_runtime::{AppInfo, LocalDispatcher, Runtime, StartError};
-use keeper_runtime_api::{ActionContribution, CapabilityFlag, Module, ShellRegistryVm};
-use sha2::{Digest as _, Sha256};
+use keeper_daemon::{Core, Start};
+use keeper_runtime::{LocalDispatcher, StartError};
+use keeper_runtime_api::{ActionContribution, CapabilityFlag, ShellRegistryVm};
 
-/// The one committed catalogue snapshot (SR-20), as keeper-cli embeds it.
-const SNAPSHOT: &[u8] = include_bytes!("../../../../catalogue/snapshot.json");
+/// The one live runtime of the data directory (KD/AD-1): composed at start,
+/// recomposed by the socket's task at each switch-on (`crate::wire`).
+static CORE: OnceLock<Arc<Core>> = OnceLock::new();
 
-/// The runtime composed at start.
-static RUNTIME: OnceLock<Runtime> = OnceLock::new();
-
-/// That runtime's local dispatcher: the person's calls, `a2ui_call` and
-/// `a2ui_subscribe`'s (A2UI/AD-12).
-static LOCAL: OnceLock<LocalDispatcher> = OnceLock::new();
-
-/// The modules the app lists for its interface, in order: `a2ui` is the
-/// `a2ui` module over the process's one store, when this process opens it
-/// (macOS and Linux; a phone links no A2UI crate and passes `None`).
-fn modules(a2ui: Option<Arc<dyn Module>>) -> Vec<Arc<dyn Module>> {
-    let mut modules: Vec<Arc<dyn Module>> = vec![
-        keeper_runtime::app_module(),
-        Arc::new(keeper_files::module::FilesModule::new(Vec::new())),
-    ];
-    modules.extend(a2ui);
-    modules
-}
-
-/// The `a2ui` module over the store this process opens after the start,
-/// if it opens one: it answers `UNAVAILABLE` until the store is open.
-fn a2ui_module() -> Option<Arc<dyn Module>> {
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    {
-        crate::a2ui_store::will_open().then(|| {
-            Arc::new(keeper_a2ui::A2uiModule::opening(crate::a2ui_store::slot())) as Arc<dyn Module>
-        })
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    {
-        None
-    }
-}
-
-/// Build the app's runtime: the start check over every listed module's
-/// operations and contributions, with keeper's own action ids reserved.
-fn compose(a2ui: Option<Arc<dyn Module>>) -> Result<(Runtime, LocalDispatcher), StartError> {
-    let info = AppInfo {
-        version: env!("CARGO_PKG_VERSION").to_owned(),
+/// What the app hands its core: this build's id as `build.rs` stamped it
+/// (`app.version`'s `build`), keeper's own action ids reserved, and on
+/// macOS and Linux the A2UI store's slot when this process opens the store
+/// (the `a2ui` module answers `UNAVAILABLE` until it is open; a phone links
+/// no A2UI crate).
+fn start_with() -> Start {
+    Start {
         build: option_env!("KEEPER_BUILD_SHA").unwrap_or("dev").to_owned(),
-        snapshot_digest: format!("{:x}", Sha256::digest(SNAPSHOT)),
-        domains: Vec::new(),
         reserved_actions: palette_actions()
             .into_iter()
             .map(|action| action.id)
             .collect(),
-    };
-    Runtime::build(info, modules(a2ui))
-}
-
-/// Compose the runtime once, at start, before the A2UI store opens (its
-/// module reaches it through the store's slot). `Err`: a module's
-/// declaration is malformed, and keeper must not open.
-pub(crate) fn start() -> Result<(), StartError> {
-    let (runtime, local) = compose(a2ui_module())?;
-    // A second call keeps the first runtime: the composition is fixed per
-    // binary.
-    if RUNTIME.set(runtime).is_ok() {
-        let _ = LOCAL.set(local);
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        a2ui: crate::a2ui_store::will_open().then(crate::a2ui_store::slot),
     }
-    Ok(())
 }
 
-/// The registry composition's local dispatcher, once [`start`] has run: the
+/// The app's core, started when absent: the start check over every listed
+/// module's operations and contributions. `Err`: a module's declaration is
+/// malformed, and keeper must not open.
+pub(crate) fn core() -> Result<Arc<Core>, StartError> {
+    if let Some(core) = CORE.get() {
+        return Ok(Arc::clone(core));
+    }
+    let started = Arc::new(Core::start(start_with())?);
+    // A second start keeps the first core: the composition is fixed per
+    // process.
+    Ok(Arc::clone(CORE.get_or_init(|| started)))
+}
+
+/// Start the app's core once, in `run()` before any window and before the
+/// A2UI store opens (its module reaches it through the store's slot).
+/// `Err`: a module's declaration is malformed, and keeper must not open.
+pub(crate) fn start() -> Result<(), StartError> {
+    core().map(|_| ())
+}
+
+/// The live runtime's local dispatcher, once [`start`] has run: the
 /// person's door to the modules it lists (the shell's `a2ui_*` commands).
 #[cfg_attr(
     not(any(target_os = "macos", target_os = "linux")),
     allow(dead_code, reason = "only the macOS and Linux a2ui commands call it")
 )]
 pub(crate) fn local() -> Option<LocalDispatcher> {
-    LOCAL.get().cloned()
+    CORE.get().map(|core| core.local())
 }
 
 /// The registry view model of the app's own composition: what the present
@@ -116,9 +93,8 @@ pub(crate) fn local() -> Option<LocalDispatcher> {
 /// frontend to evaluate against the live capability mirror.
 #[tauri::command]
 pub fn shell_registry() -> Result<ShellRegistryVm, IpcError> {
-    RUNTIME
-        .get()
-        .map(Runtime::shell_registry)
+    CORE.get()
+        .map(|core| core.runtime().shell_registry())
         .ok_or_else(|| IpcError {
             code: IpcErrorCode::Internal,
             message: "keeper's modules have not started".to_owned(),
@@ -133,8 +109,8 @@ pub fn shell_registry() -> Result<ShellRegistryVm, IpcError> {
 /// query, the cheat sheet per opening, the menu when it is built. The tray
 /// takes none (A-15).
 pub(crate) fn present_actions(capabilities: &CapabilitiesVm) -> Vec<PaletteActionVm> {
-    RUNTIME.get().map_or_else(Vec::new, |runtime| {
-        present(runtime.actions(), capabilities, cfg!(desktop))
+    CORE.get().map_or_else(Vec::new, |core| {
+        present(core.runtime().actions(), capabilities, cfg!(desktop))
     })
 }
 
@@ -197,13 +173,13 @@ mod tests {
     /// the desktop app's interface (E03-REQ-04).
     #[test]
     fn the_shell_answers_the_committed_registry_snapshot() {
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
-        let a2ui: Option<Arc<dyn Module>> = Some(Arc::new(keeper_a2ui::A2uiModule::opening(
-            crate::a2ui_store::slot(),
-        )));
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-        let a2ui = None;
-        let (runtime, _) = compose(a2ui).expect("the app's own list starts");
+        let core = Core::start(Start {
+            build: start_with().build,
+            reserved_actions: start_with().reserved_actions,
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            a2ui: Some(crate::a2ui_store::slot()),
+        })
+        .expect("the app's own list starts");
         #[cfg_attr(
             any(target_os = "macos", target_os = "linux"),
             allow(unused_mut, reason = "only a phone drops the a2ui kind")
@@ -215,7 +191,21 @@ mod tests {
         // the a2ui module's kind (review (Neon) minor 5).
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         committed.panel_kinds.retain(|kind| kind.module != "a2ui");
-        assert_eq!(runtime.shell_registry(), committed);
+        assert_eq!(core.runtime().shell_registry(), committed);
+    }
+
+    /// E01-REQ-02: `app.version` answers the build id the shell's `build.rs`
+    /// stamped, as the two runtimes did before keeper-daemon composed them
+    /// (the stamp reaches only this crate).
+    #[test]
+    fn app_version_answers_the_shells_build_stamp() {
+        let core = Core::start(start_with()).expect("the app's own list starts");
+        let version = tauri::async_runtime::block_on(
+            core.local()
+                .call("app.version", serde_json::Value::Object(Default::default())),
+        )
+        .expect("app.version");
+        assert_eq!(version["build"], env!("KEEPER_BUILD_SHA"));
     }
 
     const FIXTURE: ActionContribution = ActionContribution {
