@@ -42,9 +42,7 @@ use serde_json::{json, Map, Value};
 use crate::annotation::resource_node;
 use crate::protocol::change::{Change, ChangeOp, NodeFields};
 use crate::protocol::file_ref::{self, EntryKind, SUMMARY};
-use crate::protocol::generated::{
-    read_node, revision_text, GENERATED_TITLE, GENERATOR_NAME, MODEL_NAME, SOURCE_NAME,
-};
+use crate::protocol::generated::{read_node, revision_text, GENERATED_TITLE};
 use crate::protocol::scope::GRAPH_VARIABLE;
 use crate::protocol::tag::normalise;
 use crate::protocol::value::{property_key, RESERVED_MEMBERS};
@@ -297,7 +295,7 @@ impl<'a> Graph<'a> {
         Self { replica, domain }
     }
 
-    fn query(&self, sql: &str, params: &[Value]) -> Result<Rows, ReadError> {
+    pub(crate) fn query(&self, sql: &str, params: &[Value]) -> Result<Rows, ReadError> {
         match self.replica.query(sql, params) {
             Ok(rows) => Ok(rows),
             Err(error) if absent_table(&error) => Err(ReadError::NotHere),
@@ -1134,16 +1132,22 @@ fn find(graph: &Graph<'_>, overlay: &Overlay, id: &str) -> Result<Option<NodeRow
     }
 }
 
-const GENERATED_KEYS: [&str; 5] = [
-    GENERATOR_NAME,
-    GENERATED_TITLE,
-    MODEL_NAME,
-    SOURCE_NAME,
-    SUMMARY,
-];
+/// Whether `key` is model text (`okf-profile.json`'s `modelText`): the
+/// summary, the generated title and their provenance, from the protocol's
+/// own lists, never a copy of them.
+pub(crate) fn generated_key(key: &str) -> bool {
+    key == SUMMARY || key == GENERATED_TITLE || file_ref::PROVENANCE.contains(&key)
+}
+
+/// `okf:profile_nodes`, beside `okf:profile_version` on the domain's root.
+pub(crate) const PROFILE_NODES: &str = "okf:profile_nodes";
+
+/// The properties only the domain's profile tool writes (`okf-profile.json`:
+/// "written only by the profile tool"; keeper-hq refuses any other writer).
+pub(crate) const PROFILE_MARKERS: [&str; 2] = [file_ref::PROFILE_VERSION, PROFILE_NODES];
 
 /// Why property `key` is not a person's to change here, if it is not.
-fn kept_key(key: &str) -> Option<&'static str> {
+pub(crate) fn kept_key(key: &str) -> Option<&'static str> {
     if key == crate::protocol::locator::MEMBER {
         Some("Names the file this node stands for.")
     } else if key == file_ref::DIRECTORY {
@@ -1154,7 +1158,9 @@ fn kept_key(key: &str) -> Option<&'static str> {
         Some("A vocabulary definition.")
     } else if RESERVED_MEMBERS.contains(&key) || key.starts_with('$') {
         Some("Kept by keeper.")
-    } else if GENERATED_KEYS.contains(&key) {
+    } else if PROFILE_MARKERS.contains(&key) {
+        Some("Set by the domain's profile tool.")
+    } else if generated_key(key) {
         Some("Written with a model's description of this node; it changes with it.")
     } else {
         None
@@ -1286,7 +1292,7 @@ impl NodeRow {
     }
 }
 
-fn node_vm(
+pub(crate) fn node_vm(
     graph: &Graph<'_>,
     overlay: &Overlay,
     id: &str,

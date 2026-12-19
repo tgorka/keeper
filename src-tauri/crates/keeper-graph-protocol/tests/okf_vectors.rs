@@ -203,6 +203,26 @@ fn importance_is_an_integer_from_0_to_100() {
     }
 }
 
+/// RJ/AD-5's assumption, E01-REQ-04: `okf:extra` admits a nested
+/// `keeper.view` object on a `Collection`, so a stone's view is a node
+/// property every device reads, not a device-local setting.
+#[test]
+fn okf_extra_admits_a_stones_view() {
+    let v = vectors();
+    let admitted = v["extra"]["admitted"].as_array().expect("admitted");
+    assert!(!admitted.is_empty());
+    let mut views = 0;
+    for entry in admitted {
+        let properties = &entry["properties"];
+        check_node_properties(Some(text(&entry["kind"])), properties)
+            .unwrap_or_else(|refusal| panic!("{}: {refusal:?}", entry["why"]));
+        if properties["okf:extra"]["keeper"]["view"].is_object() {
+            views += 1;
+        }
+    }
+    assert!(views >= 1, "no vector carries okf:extra.keeper.view");
+}
+
 #[test]
 fn order_keys_and_the_key_between_two_neighbours() {
     let v = vectors();

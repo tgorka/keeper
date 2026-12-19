@@ -409,6 +409,32 @@ async fn ac6_serve_follows_the_wire_rule() {
             .expect_err("serve lists no a2ui module");
         assert_eq!(present, unknown_err, "{door:?}");
     }
+    // Journey E01-REQ-13: the river journey's reads of an opened but unlisted
+    // domain, through the MCP door too, are the bytes of an unknown id —
+    // with or without a node named.
+    for door in [Door::Cli, Door::Mcp] {
+        let options = keeper_wire_api::client::CallOptions {
+            door: Some(door),
+            ..Default::default()
+        };
+        for (id, input) in [
+            ("graph.river", target.clone()),
+            (
+                "graph.river",
+                json!({"target": {"server": URL, "domain": "d1"}, "focus": "01JF0000000000000000000001"}),
+            ),
+            (
+                "graph.view_node",
+                json!({"target": {"server": URL, "domain": "d1"}, "node": "01JF0000000000000000000001"}),
+            ),
+        ] {
+            let err = client
+                .call(id, input, options.clone())
+                .await
+                .expect_err("an unlisted domain is not found");
+            assert_eq!(err, unknown_err, "{id} over {door:?}");
+        }
+    }
     reachable.sort();
 
     let described = client

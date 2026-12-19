@@ -49,6 +49,14 @@ pub mod module;
 pub mod projection;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod query;
+#[cfg(feature = "module")]
+pub mod river;
+#[cfg(all(
+    test,
+    feature = "module",
+    any(target_os = "linux", target_os = "macos")
+))]
+mod river_tests;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod runtime;
 #[cfg(any(target_os = "linux", target_os = "macos"))]

@@ -1,0 +1,1539 @@
+//! The river journey's two reads (RJ/AD-3; feature `module`): one frame of
+//! the river map (`graph.river`) and the inspector's model of one node
+//! (`graph.view_node`).
+//!
+//! **The replica only** (INV-18). Both read the domain's local replica
+//! (`kg_*` rows, [`Graph`]): no `remote_*` call, no wait for the link, no
+//! fence. The order is SQLite's (`json_extract` over the node's
+//! properties), so a page of a 97-entry collection is never read whole.
+//!
+//! **Priority** (RJ/AD-4) is a band of `okf:importance`, an integer 0–100:
+//! high at [`HIGH_AT`] or more, low at [`LOW_AT`] or less, normal otherwise,
+//! absent or not a valid importance. A bank's stones and a stone's rows are
+//! ordered by band, then the owner stone's sort, then title, then id;
+//! anything below the frame's `min_priority`, or beyond the budget, is
+//! counted, never dropped silently.
+//!
+//! **A stone's view** (RJ/AD-5) is its `okf:extra.keeper.view`: `mode`
+//! (`title`, `names`, `records`), `rows` (clamped to 1..=`graphRiverMaxRows`)
+//! and `sort` (`order`, `title`, `date` or a property key); each field absent
+//! or not valid reads as the layout's default (Journey `names` with 2 rows,
+//! Chart `title`; sort `order`, the drive's own order).
+//!
+//! **Unknown is unknown** (E01-REQ-13): a focus, selected or inspected node
+//! that is not here answers [`RiverError::Unknown`], which the module words
+//! exactly as the wire words a domain out of reach.
+
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::path::Path;
+use std::time::Instant;
+
+use keeper_graph_api::{
+    GraphInspectorPropertyVm, GraphLocatorVm, GraphLock, GraphPropertyVm, GraphRiverBankVm,
+    GraphRiverEdgeVm, GraphRiverFrameVm, GraphRiverLayout, GraphRiverLinkVm, GraphRiverNodeVm,
+    GraphRiverPriority, GraphRiverRole, GraphRiverRowVm, GraphRiverStoneVm, GraphStoneMode,
+    GraphStoneViewVm, GraphValueKind, GraphViewNodeVm, River, RIVER_LIMITS,
+};
+use keeper_ports::server::ServerUrl;
+use keeper_ports::Source;
+use serde_json::{json, Map, Value};
+use tracing::field::Empty;
+
+use crate::protocol::file_ref::{self, PROFILE_VERSION};
+use crate::protocol::locator;
+use crate::protocol::value::property_key;
+use crate::queue::{Binding, GraphQueue};
+use crate::ui::{self, Graph, Overlay, ReadError, NOT_HERE};
+
+/// The relation a document's link is (`okf-profile.json`).
+pub const LINKS_TO: &str = "okf:links_to";
+/// The most child stones Journey draws on one page of its bank.
+pub const JOURNEY_PAGE: usize = 4;
+/// The most source stones drawn for the selected row's incoming links.
+pub const MAX_SOURCES: usize = 3;
+/// The most incoming links `graph.view_node` lists.
+pub const MAX_LINKS: usize = 100;
+/// `okf:importance` at or above this is high priority.
+pub const HIGH_AT: u8 = 67;
+/// `okf:importance` at or below this is low priority.
+pub const LOW_AT: u8 = 33;
+/// The rows a stone without a stored `rows` lists.
+const DEFAULT_ROWS: u32 = 2;
+/// The most member collections one bank considers (a hub is never read
+/// whole).
+const MAX_MEMBERS: usize = 500;
+/// The most incoming links of the selected row read for its sources.
+const MAX_INCOMING: usize = 200;
+/// The most `okf:links_to` edges one frame draws.
+const MAX_EDGES: usize = 256;
+/// The deepest path from the root read.
+const MAX_DEPTH: usize = 64;
+/// Ids bound per SQL `IN (…)` while walking up.
+const CHUNK: usize = 200;
+
+/// Why a journey read has no answer.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum RiverError {
+    /// The node named is not here (or not active), or the domain has no
+    /// root: answered exactly as a domain out of reach.
+    #[error("unknown_domain")]
+    Unknown,
+    /// The domain's graph rows are not on this device.
+    #[error("{NOT_HERE}")]
+    NotHere,
+    #[error("this domain's graph could not be read here: {0}")]
+    Replica(String),
+}
+
+impl From<ReadError> for RiverError {
+    fn from(error: ReadError) -> Self {
+        match error {
+            ReadError::NotHere => Self::NotHere,
+            ReadError::Replica(detail) => Self::Replica(detail),
+        }
+    }
+}
+
+type Rows = Vec<Map<String, Value>>;
+/// An edge as `(id, from, to)`.
+type Ends = (String, String, String);
+
+// ── SQL ────────────────────────────────────────────────────────────────
+
+/// A node's columns as the river reads them (`n`): its importance only
+/// when it is an integer, its date only when it is text or a number, its
+/// view only when it is an object.
+const NODE: &str = "n.id AS id, n.kind AS kind, n.title AS title, \
+     CASE WHEN json_type(n.properties, '$.\"okf:importance\"') = 'integer' \
+       THEN json_extract(n.properties, '$.\"okf:importance\"') END AS importance, \
+     CASE WHEN json_type(n.properties, '$.\"okf:extra\".date') IN ('text', 'integer', 'real') \
+       THEN CAST(json_extract(n.properties, '$.\"okf:extra\".date') AS TEXT) END AS date, \
+     CASE WHEN json_type(n.properties, '$.\"okf:extra\".keeper.view') = 'object' \
+       THEN json_extract(n.properties, '$.\"okf:extra\".keeper.view') END AS view";
+
+/// Node `n` is active and not merged away.
+const ACTIVE: &str = "n.lifecycle = 'active' AND n.merged_into_id IS NULL";
+
+/// The band of node `n` as a rank: 0 high, 1 normal, 2 low — [`priority`]'s
+/// rule in SQL, over the same [`HIGH_AT`] and [`LOW_AT`]: the one band rule
+/// a journey read orders and filters by (story 1.2's search reuses it).
+pub(crate) fn band_sql() -> String {
+    format!(
+        "(CASE WHEN json_type(n.properties, '$.\"okf:importance\"') = 'integer' \
+           AND json_extract(n.properties, '$.\"okf:importance\"') BETWEEN {HIGH_AT} AND 100 \
+           THEN 0 \
+         WHEN json_type(n.properties, '$.\"okf:importance\"') = 'integer' \
+           AND json_extract(n.properties, '$.\"okf:importance\"') BETWEEN 0 AND {LOW_AT} \
+           THEN 2 \
+         ELSE 1 END)"
+    )
+}
+
+fn placeholders(count: usize) -> String {
+    vec!["?"; count].join(", ")
+}
+
+fn ids(values: &[String]) -> impl Iterator<Item = Value> + '_ {
+    values.iter().map(|id| json!(id))
+}
+
+fn text(row: &Map<String, Value>, key: &str) -> Option<String> {
+    row.get(key).and_then(Value::as_str).map(str::to_owned)
+}
+
+fn count(row: &Map<String, Value>, key: &str) -> u32 {
+    row.get(key)
+        .and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok())
+        .unwrap_or(0)
+}
+
+fn len(n: usize) -> u32 {
+    u32::try_from(n).unwrap_or(u32::MAX)
+}
+
+fn limit(n: usize) -> Value {
+    json!(i64::try_from(n).unwrap_or(i64::MAX))
+}
+
+// ── priority, views, sorts ─────────────────────────────────────────────
+
+/// The band of an importance (RJ/AD-4 as amended): high at [`HIGH_AT`] or
+/// more, low at [`LOW_AT`] or less, normal from 34 to 66, when absent and
+/// when no importance (past 100). The one band rule; [`band_sql`] is its SQL
+/// form.
+#[must_use]
+pub fn priority(importance: Option<u8>) -> GraphRiverPriority {
+    match importance {
+        Some(i) if i > 100 => GraphRiverPriority::Normal,
+        Some(i) if i >= HIGH_AT => GraphRiverPriority::High,
+        Some(i) if i <= LOW_AT => GraphRiverPriority::Low,
+        _ => GraphRiverPriority::Normal,
+    }
+}
+
+/// A band's rank in the SQL order (high first).
+fn rank(priority: GraphRiverPriority) -> i64 {
+    match priority {
+        GraphRiverPriority::High => 0,
+        GraphRiverPriority::Normal => 1,
+        GraphRiverPriority::Low => 2,
+    }
+}
+
+/// Every band shown.
+const ALL: i64 = 2;
+
+/// A valid importance: an integer 0 to 100.
+fn importance(value: &Value) -> Option<u8> {
+    value
+        .as_u64()
+        .and_then(|i| u8::try_from(i).ok())
+        .filter(|i| *i <= 100)
+}
+
+/// How a stone orders its rows and its bank (design note of story 1.1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Sort {
+    /// The `contains` edge's `order_key`: the drive's own order.
+    Order,
+    Title,
+    /// `okf:extra.date`, newest first.
+    Date,
+    /// A property's value, ascending.
+    Property(String),
+}
+
+impl Sort {
+    fn parse(text: &str) -> Option<Self> {
+        match text {
+            "order" => Some(Self::Order),
+            "title" => Some(Self::Title),
+            "date" => Some(Self::Date),
+            key if property_key(key) && !key.contains(['"', '\\']) => {
+                Some(Self::Property(key.to_owned()))
+            }
+            _ => None,
+        }
+    }
+
+    fn name(&self) -> String {
+        match self {
+            Self::Order => "order".to_owned(),
+            Self::Title => "title".to_owned(),
+            Self::Date => "date".to_owned(),
+            Self::Property(key) => key.clone(),
+        }
+    }
+
+    /// The sort key over `n` (node) and `e` (its `contains` edge), its
+    /// direction, and the JSON path it binds as `?6`, if any.
+    fn sql(&self) -> (&'static str, &'static str, Option<String>) {
+        match self {
+            Self::Order => ("json_extract(e.properties, '$.order_key')", "ASC", None),
+            Self::Title => ("n.title", "ASC", None),
+            Self::Date => (
+                "CASE WHEN json_type(n.properties, '$.\"okf:extra\".date') \
+                   IN ('text', 'integer', 'real') \
+                 THEN json_extract(n.properties, '$.\"okf:extra\".date') END",
+                "DESC",
+                None,
+            ),
+            Self::Property(key) => (
+                "json_extract(n.properties, ?6)",
+                "ASC",
+                Some(format!("$.\"{key}\"")),
+            ),
+        }
+    }
+}
+
+/// Whether `text` names a sort a frame may ask for: `order`, `title`,
+/// `date` or a property key.
+#[must_use]
+pub fn sort_ok(text: &str) -> bool {
+    Sort::parse(text).is_some()
+}
+
+/// A stone's view: its stored `okf:extra.keeper.view` field by field over
+/// the layout's defaults, then the frame's overrides.
+fn view_of(
+    stored: Option<&Value>,
+    layout: GraphRiverLayout,
+    rows_over: Option<u32>,
+    sort_over: Option<&str>,
+) -> (GraphStoneViewVm, Sort) {
+    let mut mode = match layout {
+        GraphRiverLayout::Journey => GraphStoneMode::Names,
+        GraphRiverLayout::Chart => GraphStoneMode::Title,
+    };
+    let mut rows = DEFAULT_ROWS;
+    let mut sort = Sort::Order;
+    let stored = stored.and_then(Value::as_object);
+    if let Some(view) = stored {
+        match view.get("mode").and_then(Value::as_str) {
+            Some("title") => mode = GraphStoneMode::Title,
+            Some("names") => mode = GraphStoneMode::Names,
+            Some("records") => mode = GraphStoneMode::Records,
+            _ => {}
+        }
+        if let Some(n) = view.get("rows").and_then(Value::as_u64) {
+            rows = u32::try_from(n).unwrap_or(u32::MAX);
+        }
+        if let Some(chosen) = view
+            .get("sort")
+            .and_then(Value::as_str)
+            .and_then(Sort::parse)
+        {
+            sort = chosen;
+        }
+    }
+    if let Some(n) = rows_over {
+        rows = n;
+    }
+    if let Some(chosen) = sort_over.and_then(Sort::parse) {
+        sort = chosen;
+    }
+    let view = GraphStoneViewVm {
+        mode,
+        rows: rows.clamp(1, RIVER_LIMITS.max_rows),
+        sort: sort.name(),
+        stored: stored.is_some(),
+    };
+    (view, sort)
+}
+
+/// Why property `key` is locked in the inspector.
+fn lock(key: &str) -> GraphLock {
+    if key == locator::MEMBER || key == file_ref::DIRECTORY {
+        GraphLock::Source
+    } else if ui::generated_key(key) {
+        GraphLock::Derived
+    } else if ui::kept_key(key).is_some() {
+        GraphLock::Server
+    } else {
+        GraphLock::None
+    }
+}
+
+// ── rows read ──────────────────────────────────────────────────────────
+
+/// A node as the river reads it, with its stored view and, when read as a
+/// member, the `contains` edge it was reached by.
+#[derive(Clone, Debug)]
+struct Item {
+    node: GraphRiverNodeVm,
+    view: Option<Value>,
+}
+
+impl Item {
+    fn of(row: &Map<String, Value>, domain: &str) -> Option<Self> {
+        let id = text(row, "id")?;
+        let importance = row.get("importance").and_then(importance);
+        Some(Self {
+            node: GraphRiverNodeVm {
+                link: keeper_graph_api::node_link(domain, &id),
+                kind: text(row, "kind")?,
+                title: text(row, "title").unwrap_or_default(),
+                priority: priority(importance),
+                importance,
+                date: text(row, "date"),
+                id,
+            },
+            view: text(row, "view").and_then(|raw| serde_json::from_str(&raw).ok()),
+        })
+    }
+
+    fn id(&self) -> &str {
+        &self.node.id
+    }
+
+    fn collection(&self) -> bool {
+        self.node.kind == "Collection"
+    }
+
+    fn below(&self, threshold: i64) -> bool {
+        rank(self.node.priority) > threshold
+    }
+}
+
+/// Which members a read takes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Which {
+    Collections,
+    Entries,
+    Any,
+}
+
+impl Which {
+    fn filter(self) -> &'static str {
+        match self {
+            Self::Collections => " AND n.kind = 'Collection'",
+            Self::Entries => " AND n.kind <> 'Collection'",
+            Self::Any => "",
+        }
+    }
+}
+
+/// A collection's members by kind, and how many of each are below the
+/// frame's priority.
+#[derive(Clone, Copy, Debug, Default)]
+struct Counts {
+    collections: u32,
+    entries: u32,
+    collections_below: u32,
+    entries_below: u32,
+}
+
+/// One domain's rows, read for the river.
+struct Reader<'a> {
+    graph: &'a Graph<'a>,
+    domain: &'a str,
+}
+
+impl Reader<'_> {
+    fn query(&self, sql: &str, params: &[Value]) -> Result<Rows, ReadError> {
+        self.graph.query(sql, params)
+    }
+
+    fn items(&self, rows: &Rows) -> Vec<Item> {
+        rows.iter()
+            .filter_map(|row| Item::of(row, self.domain))
+            .collect()
+    }
+
+    /// Node `id`, when it is here and active.
+    fn node(&self, id: &str) -> Result<Option<Item>, ReadError> {
+        let sql =
+            format!("SELECT {NODE} FROM kg_nodes n WHERE n.graph = ?1 AND n.id = ?2 AND {ACTIVE}");
+        Ok(self
+            .query(&sql, &[json!(self.domain), json!(id)])?
+            .first()
+            .and_then(|row| Item::of(row, self.domain)))
+    }
+
+    /// The domain's root `Collection`: the one carrying
+    /// `okf:profile_version`, else the first collection nothing contains.
+    fn root(&self) -> Result<Option<Item>, ReadError> {
+        let profiled = format!(
+            "SELECT {NODE} FROM kg_nodes n WHERE n.graph = ?1 AND n.kind = 'Collection' \
+             AND {ACTIVE} AND json_type(n.properties, '$.\"{PROFILE_VERSION}\"') IS NOT NULL \
+             ORDER BY n.title, n.id LIMIT 1"
+        );
+        if let Some(root) = self
+            .items(&self.query(&profiled, &[json!(self.domain)])?)
+            .pop()
+        {
+            return Ok(Some(root));
+        }
+        let top = format!(
+            "SELECT {NODE} FROM kg_nodes n WHERE n.graph = ?1 AND n.kind = 'Collection' \
+             AND {ACTIVE} AND NOT EXISTS (SELECT 1 FROM kg_edges e WHERE e.graph = n.graph \
+               AND e.to_id = n.id AND e.type = 'contains' AND e.lifecycle = 'active') \
+             ORDER BY n.title, n.id LIMIT 1"
+        );
+        Ok(self.items(&self.query(&top, &[json!(self.domain)])?).pop())
+    }
+
+    /// The active collections holding each of `children`, as
+    /// `(child, collection)`, each child's by the collection's title, id.
+    fn parents(&self, children: &[String]) -> Result<Vec<(String, Item)>, ReadError> {
+        let mut out = Vec::new();
+        for chunk in children.chunks(CHUNK) {
+            let sql = format!(
+                "SELECT e.to_id AS child, {NODE} FROM kg_edges e JOIN kg_nodes n \
+                   ON n.graph = e.graph AND n.id = e.from_id \
+                 WHERE e.graph = ? AND e.type = 'contains' AND e.lifecycle = 'active' \
+                 AND n.kind = 'Collection' AND {ACTIVE} AND e.to_id IN ({}) \
+                 ORDER BY e.to_id, n.title, n.id",
+                placeholders(chunk.len())
+            );
+            let mut params = vec![json!(self.domain)];
+            params.extend(ids(chunk));
+            for row in self.query(&sql, &params)? {
+                if let (Some(child), Some(item)) =
+                    (text(&row, "child"), Item::of(&row, self.domain))
+                {
+                    out.push((child, item));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Each of `children`'s first collection.
+    fn holders(&self, children: &[String]) -> Result<HashMap<String, Item>, ReadError> {
+        let mut out = HashMap::new();
+        for (child, parent) in self.parents(children)? {
+            out.entry(child).or_insert(parent);
+        }
+        Ok(out)
+    }
+
+    /// From `root` to `focus` by `contains` edges, the shortest way; a focus
+    /// not under the root has the chain of its first collections.
+    fn path(&self, root: Option<&Item>, focus: &Item) -> Result<Vec<Item>, ReadError> {
+        if let Some(root) = root {
+            if root.id() == focus.id() {
+                return Ok(vec![focus.clone()]);
+            }
+            // Each collection reached, with the member it was reached from.
+            let mut toward: HashMap<String, (Item, String)> = HashMap::new();
+            let mut seen: HashSet<String> = HashSet::from([focus.node.id.clone()]);
+            let mut frontier = vec![focus.node.id.clone()];
+            for _ in 0..MAX_DEPTH {
+                if frontier.is_empty() {
+                    break;
+                }
+                let mut next = Vec::new();
+                for (child, parent) in self.parents(&frontier)? {
+                    let id = parent.node.id.clone();
+                    if !seen.insert(id.clone()) {
+                        continue;
+                    }
+                    toward.insert(id.clone(), (parent, child));
+                    if id == root.node.id {
+                        let mut out = Vec::new();
+                        let mut at = id;
+                        while let Some((item, child)) = toward.get(&at) {
+                            out.push(item.clone());
+                            if child == &focus.node.id {
+                                break;
+                            }
+                            at = child.clone();
+                        }
+                        out.push(focus.clone());
+                        return Ok(out);
+                    }
+                    next.push(id);
+                }
+                next.truncate(MAX_MEMBERS);
+                frontier = next;
+            }
+        }
+        let mut chain = vec![focus.clone()];
+        let mut seen: HashSet<String> = HashSet::from([focus.node.id.clone()]);
+        let mut at = focus.node.id.clone();
+        for _ in 0..MAX_DEPTH {
+            let Some((_, parent)) = self.parents(std::slice::from_ref(&at))?.into_iter().next()
+            else {
+                break;
+            };
+            if !seen.insert(parent.node.id.clone()) {
+                break;
+            }
+            at = parent.node.id.clone();
+            chain.push(parent);
+        }
+        chain.reverse();
+        Ok(chain)
+    }
+
+    /// `owner`'s active members of `which` kind at or above `threshold`,
+    /// each once however many `contains` edges hold it (the earliest order
+    /// key of them), in the owner's order: band, `sort`, title, id.
+    fn members(
+        &self,
+        owner: &str,
+        which: Which,
+        sort: &Sort,
+        threshold: i64,
+        count: usize,
+        offset: usize,
+    ) -> Result<Vec<Item>, ReadError> {
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let band = band_sql();
+        let (key, direction, path) = sort.sql();
+        let sql = format!(
+            "SELECT {NODE}, {band} AS band, MIN({key}) AS sort_key FROM kg_edges e \
+               JOIN kg_nodes n ON n.graph = e.graph AND n.id = e.to_id \
+             WHERE e.graph = ?1 AND e.from_id = ?2 AND e.type = 'contains' \
+             AND e.lifecycle = 'active' AND {ACTIVE}{} AND {band} <= ?3 \
+             GROUP BY n.id \
+             ORDER BY band, sort_key IS NULL, sort_key {direction}, n.title, n.id \
+             LIMIT ?4 OFFSET ?5",
+            which.filter()
+        );
+        let mut params = vec![
+            json!(self.domain),
+            json!(owner),
+            json!(threshold),
+            limit(count),
+            limit(offset),
+        ];
+        params.extend(path.map(Value::String));
+        Ok(self.items(&self.query(&sql, &params)?))
+    }
+
+    /// Whether `member` is an active member of `owner`.
+    fn contains(&self, owner: &str, member: &str) -> Result<bool, ReadError> {
+        Ok(!self
+            .query(
+                "SELECT 1 AS one FROM kg_edges WHERE graph = ?1 AND from_id = ?2 AND to_id = ?3 \
+                 AND type = 'contains' AND lifecycle = 'active' LIMIT 1",
+                &[json!(self.domain), json!(owner), json!(member)],
+            )?
+            .is_empty())
+    }
+
+    /// Each of `owners`' members by kind, each node once, and how many are
+    /// below `threshold`.
+    fn counts(
+        &self,
+        owners: &[String],
+        threshold: i64,
+    ) -> Result<HashMap<String, Counts>, ReadError> {
+        let band = band_sql();
+        let mut out = HashMap::new();
+        for chunk in owners.chunks(CHUNK) {
+            let sql = format!(
+                "SELECT e.from_id AS owner, \
+                   COUNT(DISTINCT CASE WHEN n.kind = 'Collection' THEN n.id END) \
+                     AS collections, \
+                   COUNT(DISTINCT CASE WHEN n.kind <> 'Collection' THEN n.id END) AS entries, \
+                   COUNT(DISTINCT CASE WHEN n.kind = 'Collection' AND {band} > ? THEN n.id END) \
+                     AS collections_below, \
+                   COUNT(DISTINCT CASE WHEN n.kind <> 'Collection' AND {band} > ? THEN n.id END) \
+                     AS entries_below \
+                 FROM kg_edges e JOIN kg_nodes n ON n.graph = e.graph AND n.id = e.to_id \
+                 WHERE e.graph = ? AND e.type = 'contains' AND e.lifecycle = 'active' \
+                 AND {ACTIVE} AND e.from_id IN ({}) GROUP BY e.from_id",
+                placeholders(chunk.len())
+            );
+            let mut params = vec![json!(threshold), json!(threshold), json!(self.domain)];
+            params.extend(ids(chunk));
+            for row in self.query(&sql, &params)? {
+                if let Some(owner) = text(&row, "owner") {
+                    out.insert(
+                        owner,
+                        Counts {
+                            collections: count(&row, "collections"),
+                            entries: count(&row, "entries"),
+                            collections_below: count(&row, "collections_below"),
+                            entries_below: count(&row, "entries_below"),
+                        },
+                    );
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// The active edges ending on `id` from active nodes — of `relation`, or
+    /// of every type but `contains` — at most `most`, with their sources.
+    fn incoming(
+        &self,
+        id: &str,
+        relation: Option<&str>,
+        most: usize,
+    ) -> Result<Vec<(String, String, Item)>, ReadError> {
+        let band = band_sql();
+        let only = if relation.is_some() {
+            "e.type = ?4"
+        } else {
+            "e.type <> 'contains'"
+        };
+        let sql = format!(
+            "SELECT e.id AS edge_id, e.type AS relation, {NODE} FROM kg_edges e JOIN kg_nodes n \
+               ON n.graph = e.graph AND n.id = e.from_id \
+             WHERE e.graph = ?1 AND e.to_id = ?2 AND {only} AND e.lifecycle = 'active' \
+             AND {ACTIVE} ORDER BY e.type, {band}, n.title, n.id LIMIT ?3"
+        );
+        let mut params = vec![json!(self.domain), json!(id), limit(most)];
+        params.extend(relation.map(|r| json!(r)));
+        Ok(self
+            .query(&sql, &params)?
+            .iter()
+            .filter_map(|row| {
+                Some((
+                    text(row, "edge_id")?,
+                    text(row, "relation")?,
+                    Item::of(row, self.domain)?,
+                ))
+            })
+            .collect())
+    }
+
+    /// How many active edges of every type but `contains` end on `id`
+    /// from active nodes.
+    fn incoming_total(&self, id: &str) -> Result<u32, ReadError> {
+        let sql = format!(
+            "SELECT COUNT(*) AS n FROM kg_edges e JOIN kg_nodes n \
+               ON n.graph = e.graph AND n.id = e.from_id \
+             WHERE e.graph = ?1 AND e.to_id = ?2 AND e.type <> 'contains' \
+             AND e.lifecycle = 'active' AND {ACTIVE}"
+        );
+        Ok(self
+            .query(&sql, &[json!(self.domain), json!(id)])?
+            .first()
+            .map_or(0, |row| count(row, "n")))
+    }
+
+    /// How many active `okf:links_to` edges from active nodes end on each
+    /// of `targets`.
+    fn links_in(&self, targets: &[String]) -> Result<HashMap<String, u32>, ReadError> {
+        let mut out = HashMap::new();
+        for chunk in targets.chunks(CHUNK) {
+            let sql = format!(
+                "SELECT e.to_id AS to_id, COUNT(*) AS n FROM kg_edges e JOIN kg_nodes n \
+                   ON n.graph = e.graph AND n.id = e.from_id \
+                 WHERE e.graph = ? AND e.type = ? AND e.lifecycle = 'active' AND {ACTIVE} \
+                 AND e.to_id IN ({}) GROUP BY e.to_id",
+                placeholders(chunk.len())
+            );
+            let mut params = vec![json!(self.domain), json!(LINKS_TO)];
+            params.extend(ids(chunk));
+            for row in self.query(&sql, &params)? {
+                if let Some(id) = text(&row, "to_id") {
+                    out.insert(id, count(&row, "n"));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// The active edges of `relation` between `from` and `to` ids, at most
+    /// `most`, and whether there are more.
+    fn between(
+        &self,
+        relation: &str,
+        from: &[String],
+        to: &[String],
+        most: usize,
+    ) -> Result<(Vec<Ends>, bool), ReadError> {
+        if from.is_empty() || to.is_empty() {
+            return Ok((Vec::new(), false));
+        }
+        let sql = format!(
+            "SELECT id, from_id, to_id FROM kg_edges WHERE graph = ? AND type = ? \
+             AND lifecycle = 'active' AND from_id IN ({}) AND to_id IN ({}) ORDER BY id LIMIT ?",
+            placeholders(from.len()),
+            placeholders(to.len())
+        );
+        let mut params = vec![json!(self.domain), json!(relation)];
+        params.extend(ids(from));
+        params.extend(ids(to));
+        params.push(limit(most + 1));
+        let mut edges: Vec<Ends> = self
+            .query(&sql, &params)?
+            .iter()
+            .filter_map(|row| Some((text(row, "id")?, text(row, "from_id")?, text(row, "to_id")?)))
+            .collect();
+        let more = edges.len() > most;
+        edges.truncate(most);
+        Ok((edges, more))
+    }
+
+    /// How many active edges of `relation` run between `ids` (both ends
+    /// among them).
+    fn between_total(&self, relation: &str, nodes: &[String]) -> Result<u32, ReadError> {
+        let sql = format!(
+            "SELECT COUNT(*) AS n FROM kg_edges WHERE graph = ? AND type = ? \
+             AND lifecycle = 'active' AND from_id IN ({}) AND to_id IN ({})",
+            placeholders(nodes.len()),
+            placeholders(nodes.len())
+        );
+        let mut params = vec![json!(self.domain), json!(relation)];
+        params.extend(ids(nodes));
+        params.extend(ids(nodes));
+        Ok(self
+            .query(&sql, &params)?
+            .first()
+            .map_or(0, |row| count(row, "n")))
+    }
+
+    /// For each of `shown`, the active `okf:links_to` edges on it whose
+    /// other end, an active node, is not among `shown`.
+    fn links_out_of(&self, shown: &[String]) -> Result<HashMap<String, u32>, ReadError> {
+        if shown.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let list = placeholders(shown.len());
+        let sql = format!(
+            "SELECT node, COUNT(*) AS n FROM ( \
+               SELECT e.from_id AS node FROM kg_edges e JOIN kg_nodes n \
+                 ON n.graph = e.graph AND n.id = e.to_id \
+               WHERE e.graph = ? AND e.type = ? AND e.lifecycle = 'active' AND {ACTIVE} \
+               AND e.from_id IN ({list}) AND e.to_id NOT IN ({list}) \
+               UNION ALL \
+               SELECT e.to_id AS node FROM kg_edges e JOIN kg_nodes n \
+                 ON n.graph = e.graph AND n.id = e.from_id \
+               WHERE e.graph = ? AND e.type = ? AND e.lifecycle = 'active' AND {ACTIVE} \
+               AND e.to_id IN ({list}) AND e.from_id NOT IN ({list}) \
+             ) GROUP BY node"
+        );
+        let mut params = Vec::new();
+        for _ in 0..2 {
+            params.push(json!(self.domain));
+            params.push(json!(LINKS_TO));
+            params.extend(ids(shown));
+            params.extend(ids(shown));
+        }
+        let mut out = HashMap::new();
+        for row in self.query(&sql, &params)? {
+            if let Some(node) = text(&row, "node") {
+                out.insert(node, count(&row, "n"));
+            }
+        }
+        Ok(out)
+    }
+
+    /// The active `okf:links_to` edges ending on `owner`'s member
+    /// collections that are not among `drawn`.
+    fn bank_links(&self, owner: &str, drawn: &[String]) -> Result<u32, ReadError> {
+        let sql = format!(
+            "SELECT COUNT(DISTINCT l.id) AS n FROM kg_edges c JOIN kg_nodes n \
+               ON n.graph = c.graph AND n.id = c.to_id \
+             JOIN kg_edges l ON l.graph = c.graph AND l.to_id = c.to_id AND l.type = ? \
+               AND l.lifecycle = 'active' \
+             JOIN kg_nodes s ON s.graph = l.graph AND s.id = l.from_id \
+               AND s.lifecycle = 'active' AND s.merged_into_id IS NULL \
+             WHERE c.graph = ? AND c.from_id = ? AND c.type = 'contains' \
+             AND c.lifecycle = 'active' AND n.kind = 'Collection' AND {ACTIVE} \
+             AND c.to_id NOT IN ({})",
+            placeholders(drawn.len())
+        );
+        let mut params = vec![json!(LINKS_TO), json!(self.domain), json!(owner)];
+        params.extend(ids(drawn));
+        Ok(self
+            .query(&sql, &params)?
+            .first()
+            .map_or(0, |row| count(row, "n")))
+    }
+}
+
+// ── graph.river ────────────────────────────────────────────────────────
+
+/// A stone being placed: its node, role, bank and rows.
+struct Placed {
+    item: Item,
+    role: GraphRiverRole,
+    bank: Option<String>,
+    view: GraphStoneViewVm,
+    sort: Sort,
+    rows: Vec<Item>,
+    unfolded: bool,
+}
+
+/// A bank being placed.
+struct Bank {
+    owner: String,
+    stones: Vec<String>,
+    first: u32,
+}
+
+/// One frame of the river map for `input` over `source`'s replica, with
+/// the span `graph.river` (OKR-5: stones, rows, hidden counts and elapsed
+/// microseconds).
+pub fn frame(source: &Source, input: &River) -> Result<GraphRiverFrameVm, RiverError> {
+    let started = Instant::now();
+    let span = tracing::info_span!(
+        "graph.river",
+        domain = %source.database,
+        stones = Empty,
+        rows = Empty,
+        hidden_nodes = Empty,
+        hidden_edges = Empty,
+        elapsed_us = Empty,
+    );
+    let _entered = span.enter();
+    let graph = Graph::new(source.replica.as_ref(), &source.database);
+    let reader = Reader {
+        graph: &graph,
+        domain: &source.database,
+    };
+    let revision = source.replica.state().rows.to_string();
+    let frame = compute(&reader, input, revision);
+    let elapsed = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+    span.record("elapsed_us", elapsed);
+    if let Ok(frame) = &frame {
+        let rows: usize = frame.stones.iter().map(|s| s.rows.len()).sum();
+        span.record("stones", frame.stones.len());
+        span.record("rows", rows);
+        span.record("hidden_nodes", frame.hidden_nodes);
+        span.record("hidden_edges", frame.hidden_edges);
+    }
+    frame
+}
+
+/// The root, or why there is none.
+fn root_of(reader: &Reader<'_>, root: Option<Item>) -> Result<Item, RiverError> {
+    match root {
+        Some(root) => Ok(root),
+        None if !reader.graph.ready() => Err(RiverError::NotHere),
+        None => Err(RiverError::Unknown),
+    }
+}
+
+/// A named node, or [`RiverError::Unknown`] (a graph not here holds none).
+fn named(reader: &Reader<'_>, id: &str) -> Result<Item, RiverError> {
+    match reader.node(id) {
+        Ok(Some(item)) => Ok(item),
+        Ok(None) | Err(ReadError::NotHere) => Err(RiverError::Unknown),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Where a frame stands: its current stone, the selected node, the path
+/// from the root and the parent.
+struct Located {
+    focus: Item,
+    selected: Option<Item>,
+    path: Vec<Item>,
+    parent: Option<Item>,
+}
+
+/// The input's focus and selected node, resolved: named nodes first (one
+/// not here is unknown, whatever else is), a leaf framed in its collection
+/// with it selected (INV-13), the root when nothing is named.
+fn locate(reader: &Reader<'_>, input: &River) -> Result<Located, RiverError> {
+    let mut selected = match &input.selected {
+        Some(id) => Some(named(reader, id)?),
+        None => None,
+    };
+    let named_focus = match &input.focus {
+        Some(id) => Some(named(reader, id)?),
+        None => None,
+    };
+    let root = reader.root()?;
+    let focus = match named_focus {
+        Some(item) if item.collection() => item,
+        Some(item) => {
+            let holder = reader
+                .holders(std::slice::from_ref(&item.node.id))?
+                .remove(&item.node.id);
+            if selected.is_none() {
+                selected = Some(item);
+            }
+            match holder {
+                Some(holder) => holder,
+                None => root_of(reader, root.clone())?,
+            }
+        }
+        None => root_of(reader, root.clone())?,
+    };
+    let path = reader.path(root.as_ref(), &focus)?;
+    let parent = path.len().checked_sub(2).and_then(|i| path.get(i)).cloned();
+    Ok(Located {
+        focus,
+        selected,
+        path,
+        parent,
+    })
+}
+
+/// The selected node's incoming `okf:links_to` sources by collection, in
+/// their sources' order — only for a selected node the frame draws (the
+/// current stone or one of its rows).
+fn sources(reader: &Reader<'_>, at: &Located) -> Result<Vec<(Item, Vec<Item>)>, RiverError> {
+    let Some(selected) = &at.selected else {
+        return Ok(Vec::new());
+    };
+    if selected.id() != at.focus.id() && !reader.contains(at.focus.id(), selected.id())? {
+        return Ok(Vec::new());
+    }
+    let incoming = reader.incoming(selected.id(), Some(LINKS_TO), MAX_INCOMING)?;
+    let ids: Vec<String> = incoming.iter().map(|(_, _, s)| s.node.id.clone()).collect();
+    let holders = reader.holders(&ids)?;
+    let mut out: Vec<(Item, Vec<Item>)> = Vec::new();
+    for (_, _, source) in incoming {
+        let Some(holder) = holders.get(source.id()) else {
+            continue;
+        };
+        match out.iter_mut().find(|(c, _)| c.id() == holder.id()) {
+            Some((_, sources)) => {
+                if !sources.iter().any(|s| s.id() == source.id()) {
+                    sources.push(source);
+                }
+            }
+            None => out.push((holder.clone(), vec![source])),
+        }
+    }
+    Ok(out)
+}
+
+/// One frame being built.
+struct Builder<'r, 'a> {
+    reader: &'r Reader<'a>,
+    layout: GraphRiverLayout,
+    threshold: i64,
+    rows_over: Option<u32>,
+    sort_over: Option<String>,
+    placed: Vec<Placed>,
+    drawn: HashSet<String>,
+    banks: Vec<Bank>,
+}
+
+impl Builder<'_, '_> {
+    fn view(&self, item: &Item) -> (GraphStoneViewVm, Sort) {
+        view_of(
+            item.view.as_ref(),
+            self.layout,
+            self.rows_over,
+            self.sort_over.as_deref(),
+        )
+    }
+
+    /// Place `item` as a stone, once: `false` when it is drawn already
+    /// (parallel `contains` edges, a node reached twice).
+    fn place(
+        &mut self,
+        item: Item,
+        role: GraphRiverRole,
+        bank: Option<&str>,
+        unfolded: bool,
+    ) -> bool {
+        if !self.drawn.insert(item.node.id.clone()) {
+            return false;
+        }
+        let (view, sort) = self.view(&item);
+        self.placed.push(Placed {
+            item,
+            role,
+            bank: bank.map(str::to_owned),
+            view,
+            sort,
+            rows: Vec::new(),
+            unfolded,
+        });
+        true
+    }
+
+    /// Journey: one page of the current stone's member collections.
+    fn journey(&mut self, focus: &Item, room: usize, page: u32) -> Result<(), ReadError> {
+        let per_page = JOURNEY_PAGE.min(room);
+        let offset = usize::try_from(page)
+            .unwrap_or(usize::MAX)
+            .saturating_mul(per_page);
+        let (_, sort) = self.view(focus);
+        let children = self.reader.members(
+            focus.id(),
+            Which::Collections,
+            &sort,
+            self.threshold,
+            per_page,
+            offset,
+        )?;
+        let mut bank = Bank {
+            owner: focus.node.id.clone(),
+            stones: Vec::new(),
+            first: len(offset),
+        };
+        for child in children {
+            let id = child.node.id.clone();
+            if self.place(child, GraphRiverRole::Child, Some(focus.id()), false) {
+                bank.stones.push(id);
+            }
+        }
+        self.banks.push(bank);
+        Ok(())
+    }
+
+    /// Chart: the unfolded member collections first (they stay shown), then
+    /// `room` filled round-robin over the children bank and each unfolded
+    /// stone's bank, in that order.
+    fn chart(&mut self, focus: &Item, mut room: usize, unfold: &[String]) -> Result<(), ReadError> {
+        let (_, sort) = self.view(focus);
+        // Every member collection, in order: the unfolded ones keep their
+        // place among the others.
+        let all =
+            self.reader
+                .members(focus.id(), Which::Collections, &sort, ALL, MAX_MEMBERS, 0)?;
+        let mut unfolded: Vec<Item> = Vec::new();
+        for id in unfold {
+            if unfolded.len() >= room {
+                break;
+            }
+            let Some(child) = all.iter().find(|c| &c.node.id == id) else {
+                continue;
+            };
+            if !unfolded.iter().any(|u| u.id() == child.id()) && !self.drawn.contains(child.id()) {
+                unfolded.push(child.clone());
+            }
+        }
+        room -= unfolded.len();
+        let unfolded_ids: HashSet<String> = unfolded.iter().map(|u| u.node.id.clone()).collect();
+        let mut taken = unfolded_ids.clone();
+        taken.extend(self.drawn.iter().cloned());
+        let mut queues: Vec<VecDeque<Item>> = vec![all
+            .iter()
+            .filter(|c| !c.below(self.threshold) && !unfolded_ids.contains(c.id()))
+            .cloned()
+            .collect()];
+        for u in &unfolded {
+            let (_, sort) = self.view(u);
+            queues.push(
+                self.reader
+                    .members(
+                        u.id(),
+                        Which::Collections,
+                        &sort,
+                        self.threshold,
+                        MAX_MEMBERS,
+                        0,
+                    )?
+                    .into(),
+            );
+        }
+        let mut picked: Vec<Vec<Item>> = vec![Vec::new(); queues.len()];
+        while room > 0 && queues.iter().any(|q| !q.is_empty()) {
+            for (queue, picked) in queues.iter_mut().zip(picked.iter_mut()) {
+                if room == 0 {
+                    break;
+                }
+                while let Some(next) = queue.pop_front() {
+                    if taken.insert(next.node.id.clone()) {
+                        picked.push(next);
+                        room -= 1;
+                        break;
+                    }
+                }
+            }
+        }
+        let mut picked = picked.into_iter();
+        let children: HashSet<String> = picked
+            .next()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|c| c.node.id)
+            .collect();
+        let mut bank = Bank {
+            owner: focus.node.id.clone(),
+            stones: Vec::new(),
+            first: 0,
+        };
+        for child in all {
+            let is_unfolded = unfolded_ids.contains(child.id());
+            let id = child.node.id.clone();
+            if (is_unfolded || children.contains(&id))
+                && self.place(child, GraphRiverRole::Child, Some(focus.id()), is_unfolded)
+            {
+                bank.stones.push(id);
+            }
+        }
+        self.banks.push(bank);
+        for (u, members) in unfolded.iter().zip(picked) {
+            let mut bank = Bank {
+                owner: u.node.id.clone(),
+                stones: Vec::new(),
+                first: 0,
+            };
+            for member in members {
+                let id = member.node.id.clone();
+                if self.place(member, GraphRiverRole::Child, Some(u.id()), false) {
+                    bank.stones.push(id);
+                }
+            }
+            self.banks.push(bank);
+        }
+        Ok(())
+    }
+
+    /// Each stone's rows by its view; the selected node stays a row of the
+    /// current stone (INV-13).
+    fn rows(&mut self, selected: Option<&Item>) -> Result<(), ReadError> {
+        for stone in &mut self.placed {
+            let which = match stone.view.mode {
+                GraphStoneMode::Title => continue,
+                GraphStoneMode::Names => Which::Any,
+                GraphStoneMode::Records => Which::Entries,
+            };
+            let rows = usize::try_from(stone.view.rows).unwrap_or(1);
+            stone.rows = self.reader.members(
+                stone.item.id(),
+                which,
+                &stone.sort,
+                self.threshold,
+                rows,
+                0,
+            )?;
+        }
+        let (Some(selected), Some(current)) = (selected, self.placed.first_mut()) else {
+            return Ok(());
+        };
+        // A collection is a stone, never a row (INV-13).
+        if !selected.collection()
+            && !current.rows.iter().any(|r| r.id() == selected.id())
+            && self.reader.contains(current.item.id(), selected.id())?
+        {
+            let most = usize::try_from(current.view.rows).unwrap_or(1);
+            current.rows.truncate(most.saturating_sub(1));
+            current.rows.push(selected.clone());
+        }
+        Ok(())
+    }
+
+    /// Source stones: the selected node's link sources' collections not
+    /// drawn yet, `reserved` at most; a source in a drawn stone is a row of
+    /// that stone. No stone lists more than `graphRiverMaxRows` rows: a
+    /// source past it is not drawn, its link counted hidden. How many source
+    /// collections were not drawn.
+    fn sources(&mut self, collections: Vec<(Item, Vec<Item>)>, reserved: usize) -> u32 {
+        // The frame's rows per stone when it names them, never past the
+        // contract's bound.
+        let max_rows = usize::try_from(self.rows_over.map_or(RIVER_LIMITS.max_rows, |rows| {
+            rows.min(RIVER_LIMITS.max_rows)
+        }))
+        .unwrap_or(usize::MAX);
+        let mut hidden = 0u32;
+        let mut drawn = 0usize;
+        for (collection, sources) in collections {
+            if let Some(stone) = self
+                .placed
+                .iter_mut()
+                .find(|p| p.item.id() == collection.id())
+            {
+                for source in sources {
+                    if stone.rows.len() >= max_rows {
+                        break;
+                    }
+                    if !stone.rows.iter().any(|r| r.id() == source.id()) {
+                        stone.rows.push(source);
+                    }
+                }
+            } else if drawn < reserved {
+                drawn += 1;
+                self.place(collection, GraphRiverRole::Source, None, false);
+                if let Some(stone) = self.placed.last_mut() {
+                    stone.rows = sources;
+                    stone.rows.truncate(max_rows);
+                }
+            } else {
+                hidden += 1;
+            }
+        }
+        hidden
+    }
+}
+
+/// The drawn edges, and how many `okf:links_to` edges between drawn nodes
+/// were past [`MAX_EDGES`].
+fn edges(
+    reader: &Reader<'_>,
+    stone_ids: &[String],
+    shown: &[String],
+    owner_of: &BTreeMap<String, String>,
+) -> Result<(Vec<GraphRiverEdgeVm>, u32), ReadError> {
+    let mut edges = Vec::new();
+    let (contains, _) = reader.between("contains", stone_ids, stone_ids, MAX_EDGES)?;
+    let (links, more) = reader.between(LINKS_TO, shown, shown, MAX_EDGES)?;
+    let overflow = if more {
+        reader
+            .between_total(LINKS_TO, shown)?
+            .saturating_sub(len(MAX_EDGES))
+    } else {
+        0
+    };
+    for (relation, list) in [("contains", contains), (LINKS_TO, links)] {
+        for (id, from, to) in list {
+            let (Some(from_stone), Some(to_stone)) = (owner_of.get(&from), owner_of.get(&to))
+            else {
+                continue;
+            };
+            edges.push(GraphRiverEdgeVm {
+                id,
+                relation: relation.to_owned(),
+                from_stone: from_stone.clone(),
+                to_stone: to_stone.clone(),
+                from,
+                to,
+            });
+        }
+    }
+    Ok((edges, overflow))
+}
+
+fn compute(
+    reader: &Reader<'_>,
+    input: &River,
+    revision: String,
+) -> Result<GraphRiverFrameVm, RiverError> {
+    let threshold = rank(input.min_priority);
+    let budget = usize::try_from(input.budget.clamp(1, RIVER_LIMITS.max_stones)).unwrap_or(1);
+    let at = locate(reader, input)?;
+    let source_collections = sources(reader, &at)?;
+    let reserved = source_collections
+        .iter()
+        .filter(|(c, _)| {
+            c.id() != at.focus.id() && at.parent.as_ref().is_none_or(|p| p.id() != c.id())
+        })
+        .count()
+        .min(MAX_SOURCES);
+    // The current stone always; the parent, then the sources, only within
+    // the budget.
+    let parent_slot = usize::from(at.parent.is_some() && budget >= 2);
+    let reserved = reserved.min(budget.saturating_sub(1 + parent_slot));
+    let room = budget.saturating_sub(1 + parent_slot + reserved);
+
+    let mut b = Builder {
+        reader,
+        layout: input.layout,
+        threshold,
+        rows_over: input.rows_per_stone,
+        sort_over: input.sort.clone(),
+        placed: Vec::new(),
+        drawn: HashSet::new(),
+        banks: Vec::new(),
+    };
+    b.place(at.focus.clone(), GraphRiverRole::Current, None, false);
+    if let (Some(parent), 1) = (&at.parent, parent_slot) {
+        b.place(parent.clone(), GraphRiverRole::Parent, None, false);
+    }
+    match input.layout {
+        GraphRiverLayout::Journey => b.journey(&at.focus, room, input.page)?,
+        GraphRiverLayout::Chart => b.chart(&at.focus, room, &input.unfold)?,
+    }
+    b.rows(at.selected.as_ref())?;
+    let hidden_sources = b.sources(source_collections, reserved);
+    let Builder { placed, banks, .. } = b;
+
+    // Which stone each drawn node is, or is a row of.
+    let stone_ids: Vec<String> = placed.iter().map(|p| p.item.node.id.clone()).collect();
+    let mut owner_of: BTreeMap<String, String> = BTreeMap::new();
+    for stone in &placed {
+        for row in &stone.rows {
+            owner_of
+                .entry(row.node.id.clone())
+                .or_insert_with(|| stone.item.node.id.clone());
+        }
+    }
+    let row_ids: Vec<String> = owner_of.keys().cloned().collect();
+    for id in &stone_ids {
+        owner_of.insert(id.clone(), id.clone());
+    }
+    let shown: Vec<String> = owner_of.keys().cloned().collect();
+    let (edges, overflow) = edges(reader, &stone_ids, &shown, &owner_of)?;
+
+    // Counts.
+    let counts = reader.counts(&stone_ids, threshold)?;
+    let incoming = reader.links_in(&row_ids)?;
+    let out_of = reader.links_out_of(&shown)?;
+    let mut hidden_edges_of: HashMap<&str, u32> = HashMap::new();
+    for (node, n) in &out_of {
+        if let Some(stone) = owner_of.get(node) {
+            *hidden_edges_of.entry(stone.as_str()).or_default() += n;
+        }
+    }
+    let selected_id = at.selected.as_ref().map(Item::id);
+    let stones: Vec<GraphRiverStoneVm> = placed
+        .iter()
+        .map(|p| {
+            let c = counts.get(p.item.id()).copied().unwrap_or_default();
+            let (members, below) = match p.view.mode {
+                GraphStoneMode::Records => (c.entries, c.entries_below),
+                GraphStoneMode::Names | GraphStoneMode::Title => (
+                    c.collections + c.entries,
+                    c.collections_below + c.entries_below,
+                ),
+            };
+            let rows_below = len(p.rows.iter().filter(|r| r.below(threshold)).count());
+            GraphRiverStoneVm {
+                node: p.item.node.clone(),
+                role: p.role,
+                bank: p.bank.clone(),
+                view: p.view.clone(),
+                collections: c.collections,
+                entries: c.entries,
+                rows: p
+                    .rows
+                    .iter()
+                    .map(|r| GraphRiverRowVm {
+                        incoming: incoming.get(r.id()).copied().unwrap_or(0),
+                        selected: selected_id == Some(r.id()),
+                        node: r.node.clone(),
+                    })
+                    .collect(),
+                hidden_nodes: members.saturating_sub(len(p.rows.len())),
+                below_priority: below.saturating_sub(rows_below),
+                hidden_edges: hidden_edges_of.get(p.item.id()).copied().unwrap_or(0),
+                unfolded: p.unfolded,
+            }
+        })
+        .collect();
+    let mut bank_vms = Vec::new();
+    for bank in banks {
+        let c = counts.get(&bank.owner).copied().unwrap_or_default();
+        let drawn = len(bank.stones.len());
+        let drawn_below = len(placed
+            .iter()
+            .filter(|p| p.bank.as_deref() == Some(bank.owner.as_str()))
+            .filter(|p| p.item.below(threshold))
+            .count());
+        let hidden_edges = if c.collections > drawn {
+            reader.bank_links(&bank.owner, &bank.stones)?
+        } else {
+            0
+        };
+        bank_vms.push(GraphRiverBankVm {
+            hidden_nodes: c.collections.saturating_sub(drawn),
+            below_priority: c.collections_below.saturating_sub(drawn_below),
+            hidden_edges,
+            total: c.collections,
+            first: bank.first,
+            owner: bank.owner,
+            stones: bank.stones,
+        });
+    }
+    Ok(GraphRiverFrameVm {
+        ok: true,
+        domain: reader.domain.to_owned(),
+        revision,
+        layout: input.layout,
+        budget: len(budget),
+        page: input.page,
+        min_priority: input.min_priority,
+        hidden_nodes: bank_vms.iter().map(|b| b.hidden_nodes).sum::<u32>() + hidden_sources,
+        hidden_edges: out_of.values().sum::<u32>() + overflow,
+        below_priority: bank_vms.iter().map(|b| b.below_priority).sum::<u32>(),
+        path: at.path.into_iter().map(|i| i.node).collect(),
+        focus: at.focus.node.id,
+        parent: at.parent.map(|p| p.node.id),
+        selected: at.selected.map(|s| s.node),
+        stones,
+        banks: bank_vms,
+        edges,
+    })
+}
+
+// ── graph.view_node ────────────────────────────────────────────────────
+
+/// This device's edits of the domain, read from its queue when the file
+/// exists (a read never creates it).
+fn overlay(graph: &Graph<'_>, source: &Source, state: &Path, server: &str) -> Overlay {
+    let path = ui::queue_file(state, &source.database);
+    if !path.exists() {
+        return Overlay::empty();
+    }
+    let Some(url) = ServerUrl::parse(server).ok().flatten() else {
+        return Overlay::unreadable(ui::queue_sentence("storage_unavailable"));
+    };
+    match GraphQueue::open(&path, Binding::of(&url, source)).and_then(|queue| queue.intents()) {
+        Ok(intents) => Overlay::new(graph, intents, &BTreeMap::new()),
+        Err(error) => Overlay::unreadable(ui::queue_sentence(error.code())),
+    }
+}
+
+/// One property as the inspector shows it; on a node a person may not edit
+/// (archived, merged) no property is editable, with the node's reason.
+fn inspector_property(
+    property: &GraphPropertyVm,
+    read_only: Option<&String>,
+) -> GraphInspectorPropertyVm {
+    let value = match property.value_kind {
+        GraphValueKind::Text => Value::String(property.display.clone()),
+        _ => serde_json::from_str(&property.display)
+            .unwrap_or_else(|_| Value::String(property.display.clone())),
+    };
+    GraphInspectorPropertyVm {
+        key: property.key.clone(),
+        value,
+        display: property.display.clone(),
+        kind: property.value_kind,
+        lock: lock(&property.key),
+        reason: read_only.or(property.reason.as_ref()).cloned(),
+        editable: property.editable && read_only.is_none(),
+        pending: property.pending.clone(),
+    }
+}
+
+fn locator_vm(envelope: &Value) -> GraphLocatorVm {
+    let field = |key: &str| envelope.get(key).and_then(Value::as_str).map(str::to_owned);
+    let locator = field("locator");
+    GraphLocatorVm {
+        entry_id: (field("kind").as_deref() == Some("internal"))
+            .then(|| locator.as_deref().and_then(file_ref::parse))
+            .flatten()
+            .map(|target| target.entry_id),
+        kind: field("kind"),
+        management: field("management"),
+        format: field("format"),
+        locator,
+    }
+}
+
+/// The inspector's model of node `id` over `source`'s replica, with the
+/// domain's queue under `state` (opened only when it exists) for `server`.
+pub fn view_node(
+    source: &Source,
+    state: &Path,
+    server: &str,
+    id: &str,
+) -> Result<GraphViewNodeVm, RiverError> {
+    let graph = Graph::new(source.replica.as_ref(), &source.database);
+    let reader = Reader {
+        graph: &graph,
+        domain: &source.database,
+    };
+    let overlay = overlay(&graph, source, state, server);
+    let node = match ui::node_vm(&graph, &overlay, id, &|_| None) {
+        Ok(Some(node)) => node,
+        Ok(None) | Err(ReadError::NotHere) => return Err(RiverError::Unknown),
+        Err(error) => return Err(error.into()),
+    };
+    let properties: Vec<GraphInspectorPropertyVm> = node
+        .properties
+        .iter()
+        .map(|p| inspector_property(p, node.read_only_reason.as_ref()))
+        .collect();
+    let value_of = |key: &str| properties.iter().find(|p| p.key == key).map(|p| &p.value);
+    let importance = value_of("okf:importance").and_then(importance);
+    let extra = value_of("okf:extra");
+    let date = extra.and_then(|e| e.get("date")).and_then(|d| match d {
+        Value::String(text) => Some(text.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    });
+    let view = (node.kind == "Collection").then(|| {
+        let stored = extra
+            .and_then(|e| e.get("keeper"))
+            .and_then(|k| k.get("view"));
+        view_of(stored, GraphRiverLayout::Journey, None, None).0
+    });
+    let locator = value_of(locator::MEMBER).map(locator_vm);
+    let parent = reader
+        .holders(std::slice::from_ref(&node.id))?
+        .remove(&node.id)
+        .map(|p| p.node);
+    let links = reader.incoming(&node.id, None, MAX_LINKS)?;
+    let source_ids: Vec<String> = links.iter().map(|(_, _, s)| s.node.id.clone()).collect();
+    let holders = reader.holders(&source_ids)?;
+    let incoming = links
+        .into_iter()
+        .map(|(edge_id, relation, source)| GraphRiverLinkVm {
+            collection: holders.get(source.id()).map(|c| c.node.clone()),
+            edge_id,
+            relation,
+            source: source.node,
+        })
+        .collect();
+    let incoming_total = reader.incoming_total(&node.id)?;
+    Ok(GraphViewNodeVm {
+        ok: true,
+        domain: source.database.clone(),
+        revision: source.replica.state().rows.to_string(),
+        node: GraphRiverNodeVm {
+            link: keeper_graph_api::node_link(&source.database, &node.id),
+            id: node.id.clone(),
+            kind: node.kind.clone(),
+            title: node.title.clone(),
+            priority: priority(importance),
+            importance,
+            date,
+        },
+        description: node.description.clone(),
+        lifecycle: node.lifecycle.clone(),
+        node_revision: node.revision.clone(),
+        parent,
+        tags: node.tags.iter().map(|t| t.text.clone()).collect(),
+        properties,
+        locator,
+        incoming,
+        incoming_total,
+        view,
+        editable: node.editable,
+        read_only_reason: node.read_only_reason.clone(),
+        queue_sentence: overlay.unreadable.clone(),
+    })
+}

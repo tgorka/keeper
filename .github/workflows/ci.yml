@@ -44,6 +44,8 @@ jobs:
       - run: bun run check:syncular
       - run: bun run typecheck
       - run: bun run test
+      - run: bun run check:art-provenance
+      - run: bun run check:journey-chunks
       - name: PostHog provisioning safety (no credentials)
         run: node --test scripts/posthog/*.test.mjs
 
