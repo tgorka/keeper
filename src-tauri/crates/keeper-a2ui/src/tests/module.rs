@@ -413,5 +413,64 @@ async fn two_runtimes_over_one_store_share_it() {
     drop((first, second));
     let a = A2uiModule::new(Arc::clone(&shared));
     let b = A2uiModule::new(Arc::clone(&shared));
-    assert!(Arc::ptr_eq(a.store(), b.store()));
+    assert!(Arc::ptr_eq(
+        &a.store().expect("open"),
+        &b.store().expect("open")
+    ));
+}
+
+/// E03.1b on E04.1: a composition built before its store opens (the
+/// desktop's registry composition) lists the same manifest, answers every
+/// operation `UNAVAILABLE` `a2ui_unavailable` (retryable) and ends
+/// `state_watch` with it until the slot holds the store; then the person
+/// draws and watches through it, on that very store.
+#[tokio::test]
+async fn a_module_composed_before_its_store_opens_serves_it_once_open() {
+    let slot: &'static std::sync::OnceLock<Arc<Store>> =
+        Box::leak(Box::new(std::sync::OnceLock::new()));
+    let module: Arc<dyn Module> = Arc::new(A2uiModule::opening(slot));
+    let dir = tempfile::tempdir().expect("dir");
+    let opened = A2uiModule::new(store(dir.path()));
+    assert_eq!(module.manifest().id, opened.manifest().id);
+    assert!(std::ptr::eq(
+        module.manifest().operations,
+        opened.manifest().operations
+    ));
+    let (runtime, local) =
+        Runtime::build(info(), vec![app_module(), module]).expect("the a2ui module starts");
+    assert!(runtime
+        .shell_registry()
+        .panel_kinds
+        .iter()
+        .any(|kind| kind.module == MODULE && kind.id == A2uiPanelKind::A2ui.id()));
+    let before = local
+        .call("a2ui.surface_upsert", upsert("orders"))
+        .await
+        .expect_err("not open yet");
+    assert_eq!(before.code, ErrorCode::Unavailable);
+    assert_eq!(before.reason, crate::NOT_OPEN_REASON);
+    assert!(before.retryable);
+    let mut early = local.watch("a2ui.state_watch", json!({}));
+    let ended = next(&mut early)
+        .await
+        .expect("an answer")
+        .expect_err("not open yet");
+    assert_eq!(ended.reason, crate::NOT_OPEN_REASON);
+    assert!(next(&mut early).await.is_none());
+
+    let shared = opened.store().expect("open");
+    assert!(slot.set(Arc::clone(&shared)).is_ok());
+    let mut watch = local.watch("a2ui.state_watch", json!({}));
+    local
+        .call("a2ui.surface_upsert", upsert("orders"))
+        .await
+        .expect("drawn once open");
+    let batch = next(&mut watch).await.expect("a batch").expect("ok");
+    assert_eq!(batch["surfaceId"], "orders");
+    assert!(shared
+        .state_get(
+            crate::Caller::Person,
+            serde_json::from_value(json!({"surface_id": "orders"})).expect("input")
+        )
+        .is_ok());
 }

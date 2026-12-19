@@ -201,9 +201,11 @@ mod a2ui_sync;
 // keeper's local socket and the data directory's lock (story 123.3).
 #[cfg(target_os = "macos")]
 mod wire;
-// The one A2UI surfaces store of the data directory (A2UI/AD-12), opened at
-// start and listed through the `a2ui` module by the registry composition (E03)
-// and, on macOS, by every composition of the wire (E02). The desktop only.
+// The one A2UI surfaces store of the data directory (A2UI/AD-12), opened once
+// after the start (macOS: by the wire's task, under the lock, on the backend
+// the sync target picks, E04; Linux: by `setup`, local only) and listed
+// through the `a2ui` module by the registry composition (E03) and, on macOS,
+// by every composition of the wire (E02). The desktop only.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod a2ui_store;
 // Agent surfaces' two shell commands, `a2ui_call` and `a2ui_subscribe`
@@ -326,13 +328,6 @@ pub fn run() {
         wire::run_refused(context, sentence);
         return;
     }
-    // The data directory's one A2UI store (A2UI/AD-12), before the registry
-    // composition that lists it: on macOS only in the process holding the
-    // lock (`lock_holder` is `None` exactly then), on Linux always — it has
-    // no data lock, and a second launch ends in the single-instance plugin
-    // (D1 of E03.1b). A store that does not open is logged and left out.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    a2ui_ipc::open_store();
     // The app's runtime, on every target that has a webview (story 124.1):
     // its start check over what each module adds to the interface
     // (FR-E124-2) runs before any window exists, so a mis-declared
@@ -553,9 +548,6 @@ pub fn run() {
                 // The lock's answer, once logging can carry its one WARN.
                 #[cfg(target_os = "macos")]
                 wire::announce();
-                // The A2UI store's failure to open, if it had one (E03).
-                #[cfg(any(target_os = "macos", target_os = "linux"))]
-                a2ui_ipc::announce();
                 for fault in keeper_core::config::faults() {
                     // `Display`, not `summary()`: the log form keeps `toml`'s
                     // own caret diagram over the offending line, which is the
@@ -609,6 +601,15 @@ pub fn run() {
             if let Ok(data_dir) = app.state::<ipc::AppState>().platform.data_dir() {
                 module_ports::set_app(app.handle().clone());
                 wire::start(data_dir);
+            }
+            // Linux's one A2UI store (A2UI/AD-12, E03): local only, since only
+            // the holder of a data directory lock may replicate it and Linux
+            // has none; opened here, after the single-instance plugin has ended
+            // a second launch, and off the start's path. macOS opens it in
+            // `wire::start`'s task.
+            #[cfg(target_os = "linux")]
+            if let Ok(data_dir) = app.state::<ipc::AppState>().platform.data_dir() {
+                tauri::async_runtime::spawn(a2ui_store::open(data_dir));
             }
 
             // Forward every incoming `keeper://` deep link: `keeper://voice/talk`
@@ -1773,8 +1774,9 @@ pub fn run() {
             }
             // The A2UI surfaces' rows still inside a coalescing window reach
             // the sync target's replica outbox, bounded; its run loop stops
-            // (E04 story 1). A store on this device alone has nothing to do.
-            #[cfg(target_os = "macos")]
+            // (E04 story 1). A store on this device alone (always on Linux)
+            // has nothing to do.
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             a2ui_store::stop_for_quit();
             // A short, bounded graceful shutdown: `shutdown_all` awaits each
             // account's `sync.stop()`. Bounding it keeps quit responsive even if a

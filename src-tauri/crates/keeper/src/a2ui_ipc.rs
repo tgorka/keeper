@@ -20,13 +20,18 @@
 //!   forwarder, and with it the store follower it held; a forwarder also
 //!   ends when a send fails or its stream ends.
 //!
-//! It also opens the store at start ([`open_store`]) and logs, once logging
-//! is up, why it did not open ([`announce`]); `crate::a2ui_store` keeps it.
-//!
-//! The registry composition lists the `a2ui` module only on macOS and Linux
-//! when the store opened; elsewhere, or without it, both answer `UNAVAILABLE`
-//! `a2ui_unavailable`, and the webview never calls them (it starts its mirror
-//! only when the registry lists the `a2ui` kind).
+//! The registry composition lists the `a2ui` module on macOS and Linux when
+//! this process opens the store (`crate::a2ui_store::will_open`), before
+//! the store opens: it opens after the start, and on macOS with a sync
+//! target only once the agents server links the target's domain (up to
+//! ten seconds, E04 story 1). So both commands first wait, bounded by
+//! [`OPEN_WAIT`], for that opening to finish (`crate::a2ui_store::opened`):
+//! the webview's subscription made at boot is answered once the store is
+//! there, with its opening batches, and nothing needs retrying. A store
+//! that did not open, or no opening in time, answers `UNAVAILABLE`
+//! `a2ui_unavailable`; so does every target without an A2UI store, and
+//! the webview never calls them there (it starts its mirror only when the
+//! registry lists the `a2ui` kind).
 
 use serde::Serialize;
 use serde_json::Value;
@@ -56,59 +61,37 @@ impl From<&keeper_runtime_api::OpError> for A2uiCallError {
     }
 }
 
+/// The module's own answer while its store is not open, so the webview
+/// reads one reason for "no store here".
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+const UNAVAILABLE_REASON: &str = keeper_a2ui::NOT_OPEN_REASON;
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+const UNAVAILABLE_REASON: &str = "a2ui_unavailable";
+
 /// No `a2ui` module here: no store linked, or it did not open.
 fn unavailable() -> A2uiCallError {
     A2uiCallError::from(&keeper_runtime_api::OpError::new(
         keeper_runtime_api::ErrorCode::Unavailable,
-        "a2ui_unavailable",
+        UNAVAILABLE_REASON,
         "agent surfaces are not available in this keeper",
     ))
 }
 
-/// Why the store did not open, logged once logging is up ([`announce`]):
-/// `run()` opens it before `debug_log::init`, so a line written then would
-/// reach no log.
+/// How long a command waits for the store's opening to finish: past the
+/// sync target's link wait (ten seconds, `crate::a2ui_sync`) and the open
+/// itself, so only an opening that never comes runs into it.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-static STORE_NOT_OPENED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+const OPEN_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// Open the data directory's one A2UI store at start, before the registry
-/// composition lists it (`crate::a2ui_store`, A2UI/AD-12): on macOS only in
-/// the process holding the data directory's lock (`lock_holder` is `None`
-/// exactly then), on Linux always — it has no data lock, and a second
-/// launch ends in the single-instance plugin (D1 of E03.1b).
+/// The registry composition's dispatcher, once the store it lists opened
+/// (waiting up to [`OPEN_WAIT`] for the opening to finish). Without a
+/// store the dispatcher would answer every `a2ui.*` operation `NOT_FOUND`
+/// or `UNAVAILABLE`, so the commands answer `UNAVAILABLE` themselves.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-pub(crate) fn open_store() {
-    use keeper_core::platform::Platform as _;
-    #[cfg(target_os = "macos")]
-    if crate::wire::lock_holder().is_some() {
-        return;
-    }
-    match crate::ipc::DesktopPlatform.data_dir() {
-        Ok(data_dir) => crate::a2ui_store::open(&data_dir),
-        Err(error) => store_not_opened(format!("no data directory: {error}")),
-    }
-}
-
-/// Record why the store did not open, for [`announce`].
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-pub(crate) fn store_not_opened(reason: String) {
-    let _ = STORE_NOT_OPENED.set(reason);
-}
-
-/// Log why the store did not open, after `debug_log::init`.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-pub(crate) fn announce() {
-    if let Some(error) = STORE_NOT_OPENED.get() {
-        tracing::error!(%error, "a2ui: the surfaces store did not open; agents cannot draw surfaces");
-    }
-}
-
-/// The registry composition's dispatcher, when it lists the `a2ui` module:
-/// the store opened. Without it the dispatcher would answer every `a2ui.*`
-/// operation `NOT_FOUND`, so the commands answer `UNAVAILABLE` instead.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-fn local() -> Result<keeper_runtime::LocalDispatcher, A2uiCallError> {
-    crate::a2ui_store::get().ok_or_else(unavailable)?;
+async fn local() -> Result<keeper_runtime::LocalDispatcher, A2uiCallError> {
+    crate::a2ui_store::opened(OPEN_WAIT)
+        .await
+        .ok_or_else(unavailable)?;
     crate::shell_registry::local().ok_or_else(unavailable)
 }
 
@@ -117,7 +100,7 @@ fn local() -> Result<keeper_runtime::LocalDispatcher, A2uiCallError> {
 pub async fn a2ui_call(operation: String, input: Value) -> Result<Value, A2uiCallError> {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
-        let local = local()?;
+        let local = local().await?;
         linked::call(&local, &operation, input).await
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
@@ -133,7 +116,7 @@ pub async fn a2ui_call(operation: String, input: Value) -> Result<Value, A2uiCal
 pub async fn a2ui_subscribe(channel: Channel<Value>) -> Result<u32, A2uiCallError> {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
-        let local = local()?;
+        let local = local().await?;
         let sink = channel.clone();
         let (opened, rest) = linked::open(&local, &mut |batch| sink.send(batch).is_ok())?;
         let forwarder = tauri::async_runtime::spawn(linked::forward(local, rest, move |batch| {
@@ -559,15 +542,38 @@ mod tests {
         assert_eq!(polled.actions[0].source_component_id, CHROME_SOURCE);
     }
 
-    /// E03-REQ-02: the registry composition lists the `a2ui` module over the
-    /// process's one store: a surface the person draws through it is the
-    /// store's, as `a2ui_store::get()` reads it.
+    /// E03-REQ-02, on E04 story 1's opening: the registry composition is
+    /// built before the store opens and answers `UNAVAILABLE` until then; a
+    /// command waits for the opening (as the webview's boot subscription
+    /// does) and then reaches the process's one store through it, as
+    /// `a2ui_store::get()` reads it. Linux: on macOS only the lock's holder
+    /// lists the module, and a test process holds no lock.
+    #[cfg(target_os = "linux")]
     #[tokio::test]
-    async fn the_registry_composition_serves_the_one_store() {
-        let dir = tempfile::tempdir().expect("dir");
-        crate::a2ui_store::open(dir.path());
+    async fn the_registry_composition_waits_for_and_serves_the_one_store() {
         crate::shell_registry::start().expect("the registry composes");
-        let local = crate::shell_registry::local().expect("its dispatcher");
+        let early = crate::shell_registry::local().expect("its dispatcher");
+        let refused = call(
+            &early,
+            "a2ui.state_get",
+            json!({"surface_id": "s1_surface"}),
+        )
+        .await
+        .expect_err("not open yet");
+        assert_eq!(refused.code, "UNAVAILABLE");
+        assert_eq!(refused.reason, keeper_a2ui::NOT_OPEN_REASON);
+        assert!(refused.retryable);
+
+        let waiting = tokio::spawn(super::local());
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(!waiting.is_finished(), "a command waits for the opening");
+        let dir = tempfile::tempdir().expect("dir");
+        crate::a2ui_store::open(dir.path().to_path_buf()).await;
+        let local = tokio::time::timeout(std::time::Duration::from_secs(5), waiting)
+            .await
+            .expect("the opening ends the wait")
+            .expect("no panic")
+            .expect("the store opened");
         call(&local, "a2ui.surface_upsert", upsert("s1_surface"))
             .await
             .expect("drawn through the registry composition");
@@ -578,5 +584,6 @@ mod tests {
             .state_get(Caller::Person, input)
             .expect("the one store holds it");
         assert_eq!(read.surface_id, "s1_surface");
+        assert!(dir.path().join("a2ui").join("a2ui.db").exists());
     }
 }

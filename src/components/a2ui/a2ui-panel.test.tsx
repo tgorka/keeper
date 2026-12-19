@@ -90,7 +90,7 @@ afterEach(() => {
 describe("the a2ui panel kind (E03-REQ-06, E03-REQ-09)", () => {
   it("is bound in PANEL_KINDS, after the app's own kinds", () => {
     expect(PANEL_KINDS.a2ui).toBe(A2UI_PANEL);
-    expect(Object.keys(PANEL_KINDS)).toEqual(["note", "run", "a2ui"]);
+    expect(Object.keys(PANEL_KINDS)).toEqual(["note", "a2ui"]);
   });
 
   it("names the panel by the surface's title and draws keeper's chrome outside the surface", async () => {

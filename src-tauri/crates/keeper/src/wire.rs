@@ -15,9 +15,7 @@
 //!    windows' webviews before `setup`, so a refusal inside `setup` would
 //!    already have served their IPC), which names the holder and offers to
 //!    try again. When the lock cannot be asked for here, open the data,
-//!    leave the socket off and log one WARN ([`announce`]). Right after it,
-//!    `run()` opens the one A2UI store ([`crate::a2ui_store`]) when this
-//!    process holds the lock, before the registry composition lists it.
+//!    leave the socket off and log one WARN ([`announce`]).
 //! 2. The app is built and its `setup` opens the data.
 //! 3. [`start`]: serve `<data dir>/wire/wire.sock` while `wire.enabled` is on
 //!    (a debug build also with `KEEPER_WIRE_DEBUG_ON=1`), and stop within a
@@ -291,9 +289,9 @@ pub(crate) fn compose_runtime(data_dir: &Path) -> Result<Composed, String> {
             server.clone(),
         )));
     }
-    // E02 (A2UI/AD-12): the `a2ui` module over the one store `run()` opened
-    // right after the lock (only the lock's holder opens it); none when it
-    // did not open. The registry composition lists the same `Arc`.
+    // E02 (A2UI/AD-12): the `a2ui` module over the one store `start` opened
+    // under the data directory's lock; none when it did not open. The
+    // registry composition reaches the same `Arc` through the store's slot.
     if let Some(store) = crate::a2ui_store::get() {
         modules.push(Arc::new(keeper_a2ui::A2uiModule::new(store)));
     }

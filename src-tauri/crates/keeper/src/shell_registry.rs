@@ -11,8 +11,11 @@
 //! on every target that has a webview: the `app` module, whose contributions
 //! are today's views, settings and panel kinds, and the `files` module,
 //! which hosts Files' header slot (story 123.7; no domain is bound here).
-//! On macOS and Linux, when the data directory's one A2UI store opened
-//! (`crate::a2ui_store`, A2UI/AD-12), the `a2ui` module over it too: it
+//! On macOS and Linux, when this process opens the data directory's one
+//! A2UI store (`crate::a2ui_store::will_open`, A2UI/AD-12), the `a2ui`
+//! module too, over the store's slot (`A2uiModule::opening`): the store
+//! opens after this composition (on macOS possibly waiting for the sync
+//! target's link, E04 story 1), and the module reaches it once it does. It
 //! contributes the `a2ui` panel kind (A2UI/AD-13), and this composition's
 //! [`LocalDispatcher`] ([`local`]) serves the shell's `a2ui_call` and
 //! `a2ui_subscribe` as the person. `graph` is hosted on the desktop by the
@@ -42,8 +45,8 @@ static RUNTIME: OnceLock<Runtime> = OnceLock::new();
 static LOCAL: OnceLock<LocalDispatcher> = OnceLock::new();
 
 /// The modules the app lists for its interface, in order: `a2ui` is the
-/// `a2ui` module over the process's one store, when it opened (macOS and
-/// Linux; a phone links no A2UI crate and passes `None`).
+/// `a2ui` module over the process's one store, when this process opens it
+/// (macOS and Linux; a phone links no A2UI crate and passes `None`).
 fn modules(a2ui: Option<Arc<dyn Module>>) -> Vec<Arc<dyn Module>> {
     let mut modules: Vec<Arc<dyn Module>> = vec![
         keeper_runtime::app_module(),
@@ -53,12 +56,14 @@ fn modules(a2ui: Option<Arc<dyn Module>>) -> Vec<Arc<dyn Module>> {
     modules
 }
 
-/// The `a2ui` module over the store `run()` opened, if it did.
+/// The `a2ui` module over the store this process opens after the start,
+/// if it opens one: it answers `UNAVAILABLE` until the store is open.
 fn a2ui_module() -> Option<Arc<dyn Module>> {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
-        crate::a2ui_store::get()
-            .map(|store| Arc::new(keeper_a2ui::A2uiModule::new(store)) as Arc<dyn Module>)
+        crate::a2ui_store::will_open().then(|| {
+            Arc::new(keeper_a2ui::A2uiModule::opening(crate::a2ui_store::slot())) as Arc<dyn Module>
+        })
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
@@ -82,9 +87,9 @@ fn compose(a2ui: Option<Arc<dyn Module>>) -> Result<(Runtime, LocalDispatcher), 
     Runtime::build(info, modules(a2ui))
 }
 
-/// Compose the runtime once, at start, over the A2UI store `run()` opened
-/// just before. `Err`: a module's declaration is malformed, and keeper must
-/// not open.
+/// Compose the runtime once, at start, before the A2UI store opens (its
+/// module reaches it through the store's slot). `Err`: a module's
+/// declaration is malformed, and keeper must not open.
 pub(crate) fn start() -> Result<(), StartError> {
     let (runtime, local) = compose(a2ui_module())?;
     // A second call keeps the first runtime: the composition is fixed per
@@ -186,20 +191,15 @@ mod tests {
     /// 124.1-AC3: the shell's own composition answers exactly the committed
     /// registry snapshot `keeper-cli`'s test writes.
     ///
-    /// On macOS and Linux with the `a2ui` module over a store in a temporary
-    /// directory, as `run()` composes it when the store opened: the
-    /// snapshot is the desktop app's interface (E03-REQ-04).
+    /// On macOS and Linux with the `a2ui` module as `run()` composes it in a
+    /// process that opens the store, before the store opens: the snapshot is
+    /// the desktop app's interface (E03-REQ-04).
     #[test]
     fn the_shell_answers_the_committed_registry_snapshot() {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
-        let (_dir, a2ui) = {
-            let dir = tempfile::tempdir().expect("dir");
-            let store =
-                keeper_a2ui::Store::open_local(dir.path(), Arc::new(keeper_a2ui::SystemClock))
-                    .expect("the a2ui store opens");
-            let module: Arc<dyn Module> = Arc::new(keeper_a2ui::A2uiModule::new(Arc::new(store)));
-            (dir, Some(module))
-        };
+        let a2ui: Option<Arc<dyn Module>> = Some(Arc::new(keeper_a2ui::A2uiModule::opening(
+            crate::a2ui_store::slot(),
+        )));
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         let a2ui = None;
         let (runtime, _) = compose(a2ui).expect("the app's own list starts");
