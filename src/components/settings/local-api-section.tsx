@@ -62,6 +62,33 @@ export const WIRE_LIMITS = [
 ] as const;
 export const WIRE_LOCK_HELD = (holder: string): string =>
   `Another keeper holds this data directory (${holder}); the socket stays off here.`;
+export const WIRE_DIR_UNSAFE = (reason: string): string =>
+  `This data directory is not private (${reason}); the socket stays off until it is.`;
+export const WIRE_LOCK_UNAVAILABLE = (reason: string): string =>
+  `This data directory cannot be locked here (${reason}); the socket stays off.`;
+export const WIRE_LOCK_PENDING =
+  "keeper is still asking for this data directory's lock; these settings wait until it has it.";
+
+/**
+ * The sentence for why the socket cannot be used here, from the lock's
+ * answer: its stable code prefix tells an unsafe directory, a lock that
+ * cannot be asked for and a start still asking from another keeper holding it.
+ */
+export function wireLockSentence(lockHolder: string): string {
+  const [code, ...rest] = lockHolder.split(": ");
+  const detail = rest.join(": ");
+  switch (code) {
+    case "data_dir_unsafe":
+      return WIRE_DIR_UNSAFE(detail);
+    case "lock_unsupported":
+    case "lock_io":
+      return WIRE_LOCK_UNAVAILABLE(detail);
+    case "lock_pending":
+      return WIRE_LOCK_PENDING;
+    default:
+      return WIRE_LOCK_HELD(lockHolder);
+  }
+}
 export const WIRE_PROPOSALS_TITLE = "Proposals made through the socket";
 export const WIRE_PROPOSALS_EMPTY = "No proposal is waiting.";
 export const WIRE_UNRESOLVED = "unresolved";
@@ -340,9 +367,11 @@ export function LocalApiSection({ open }: { open: boolean }) {
   }, [isReduced, open]);
 
   const enabled = settings?.enabled ?? false;
+  // Not this keeper's lock: its proposals and switches are the holder's.
+  const locked = (settings?.lockHolder ?? null) !== null;
 
   useEffect(() => {
-    if (isReduced || !open || !enabled) {
+    if (isReduced || !open || !enabled || locked) {
       setProposals([]);
       return;
     }
@@ -378,7 +407,7 @@ export function LocalApiSection({ open }: { open: boolean }) {
         );
       }
     };
-  }, [isReduced, open, enabled]);
+  }, [isReduced, open, enabled, locked]);
 
   if (isReduced || !open || unsupported || (settings === null && error === null)) {
     return null;
@@ -456,7 +485,9 @@ export function LocalApiSection({ open }: { open: boolean }) {
               <span>{WIRE_SWITCH}</span>
             </label>
             {settings.lockHolder !== null ? (
-              <p className="text-xs text-muted-foreground">{WIRE_LOCK_HELD(settings.lockHolder)}</p>
+              <p className="text-xs text-muted-foreground">
+                {wireLockSentence(settings.lockHolder)}
+              </p>
             ) : null}
           </div>
 
@@ -468,7 +499,7 @@ export function LocalApiSection({ open }: { open: boolean }) {
                 checked={settings.surfaces}
                 aria-checked={settings.surfaces}
                 aria-describedby={surfacesSentenceId}
-                disabled={saving}
+                disabled={saving || locked}
                 onChange={(event) => {
                   void applySettings({ surfaces: event.target.checked });
                 }}
@@ -493,7 +524,7 @@ export function LocalApiSection({ open }: { open: boolean }) {
                         type="checkbox"
                         aria-label={`List ${entry.domain} on ${entry.server}`}
                         checked={entry.listed}
-                        disabled={saving || (entry.reason !== null && !entry.listed)}
+                        disabled={saving || locked || (entry.reason !== null && !entry.listed)}
                         onChange={(event) => toggleDomain(entry, event.target.checked)}
                       />
                       <span>
@@ -522,7 +553,7 @@ export function LocalApiSection({ open }: { open: boolean }) {
                         type="checkbox"
                         aria-label={`Let programs read the notes of ${entry.name}`}
                         checked={entry.ticked}
-                        disabled={saving}
+                        disabled={saving || locked}
                         onChange={(event) => toggleVault(entry, event.target.checked)}
                       />
                       <span>{entry.name}</span>
@@ -551,7 +582,7 @@ export function LocalApiSection({ open }: { open: boolean }) {
                         name="wire-writes"
                         value={mode}
                         checked={settings.writes === mode}
-                        disabled={saving}
+                        disabled={saving || locked}
                         aria-describedby={descId}
                         onChange={() => {
                           void applySettings({ writes: mode });
@@ -577,7 +608,7 @@ export function LocalApiSection({ open }: { open: boolean }) {
             ))}
           </ul>
 
-          {settings.enabled ? (
+          {settings.enabled && !locked ? (
             <div className="space-y-2">
               <h4 className="text-sm font-medium">{WIRE_PROPOSALS_TITLE}</h4>
               {proposals.length === 0 ? (

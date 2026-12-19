@@ -1,8 +1,6 @@
 //! The ports the shell implements for keeper-core's adapter (story 123.8,
-//! MA/AD-10; socket rungs C and D; macOS only, beside the socket it serves).
-//!
-//! Edited by inspection: the shell crate does not build on the Linux dev
-//! host, so CI's macOS `Rust (fmt, clippy, test)` job is this file's gate.
+//! MA/AD-10; socket rungs C and D; macOS and Linux, beside the socket it
+//! serves).
 //!
 //! - [`ShellVaults`]: implements [`NotesVaults`] (`vaults`, `search`, `read`,
 //!   `name`, `index`, `source`, `history`, `siblings`, `today`, `now_ms`,

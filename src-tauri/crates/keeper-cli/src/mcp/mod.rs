@@ -65,9 +65,6 @@ const PRESENT: &str = "present";
 /// at this rung (m9).
 const TRUST: &str = "untrusted";
 
-/// The app's data directory, as the desktop app names it.
-const APP_DIR: &str = "dev.tgorka.keeper";
-
 /// `keeper-cli mcp`'s arguments.
 #[derive(clap::Args)]
 pub struct Args {
@@ -156,13 +153,8 @@ pub fn main(args: Args) -> u8 {
     }
     let data_dir = match args.state {
         Some(state) => state,
-        None => match std::env::var_os("HOME").map(PathBuf::from) {
-            Some(home) if cfg!(target_os = "macos") => {
-                home.join("Library/Application Support").join(APP_DIR)
-            }
-            Some(home) => std::env::var_os("XDG_DATA_HOME")
-                .map_or_else(|| home.join(".local/share"), PathBuf::from)
-                .join(APP_DIR),
+        None => match crate::state::app_data_dir() {
+            Some(data_dir) => data_dir,
             None => return EXIT_CONFIG,
         },
     };

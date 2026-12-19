@@ -1,11 +1,11 @@
 //! What the app's modules add to the interface (story 124.1; MA/AD-9,
 //! FR-E124-1 to FR-E124-4).
 //!
-//! Edited by inspection: the shell crate does not build on the Linux dev
-//! host, so CI's macOS `Rust (fmt, clippy, test)` job, the iOS compile check
-//! and the Android compile are this file's gates. `keeper-cli`'s tests run
-//! the same runtime calls on Linux (the start check, `shell_registry()`,
-//! the committed snapshot).
+//! CI's macOS `Rust (fmt, clippy, test)` job, the iOS compile check and the
+//! Android compile gate this file's other targets; CI's `Rust (Linux: the
+//! app shell)` job builds and tests it on Linux. `keeper-cli`'s tests run the
+//! same runtime calls (the start check, `shell_registry()`, the committed
+//! snapshot).
 //!
 //! The app composes its runtime once, in `run()`, before any window exists,
 //! on every target that has a webview: the `app` module, whose contributions
@@ -14,8 +14,9 @@
 //! On macOS and Linux, when this process opens the data directory's one
 //! A2UI store (`crate::a2ui_store::will_open`, A2UI/AD-12), the `a2ui`
 //! module too, over the store's slot (`A2uiModule::opening`): the store
-//! opens after this composition (on macOS possibly waiting for the sync
-//! target's link, E04 story 1), and the module reaches it once it does. It
+//! opens after this composition, in the lock holder's wire task (possibly
+//! waiting for the sync target's link, E04 story 1), and the module reaches
+//! it once it does. It
 //! contributes the `a2ui` panel kind (A2UI/AD-13), and this composition's
 //! [`LocalDispatcher`] ([`local`]) serves the shell's `a2ui_call` and
 //! `a2ui_subscribe` as the person. `graph` is hosted on the desktop by the

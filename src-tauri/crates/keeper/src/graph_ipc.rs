@@ -10,11 +10,10 @@
 //! `graph.resume` from [`spawn_send_driver`] whenever the domain's link is
 //! connected: an edit made offline waits on this device, survives a
 //! restart and is sent when the link returns. Registered on every desktop;
-//! the graph client is linked on macOS only, so elsewhere each command
-//! answers `unsupported` and the view renders itself away.
-//!
-//! Edited by inspection: the shell crate does not build on the Linux dev
-//! host, so CI's macOS job is this file's gate.
+//! the Graph view is macOS's only (the graph module is linked on Linux too,
+//! for the socket, but no Graph view is offered there), so elsewhere each
+//! command answers `unsupported` and the view renders itself away. CI's
+//! macOS job is the gate of its macOS lines.
 
 use keeper_core::vm::{IpcError, IpcErrorCode};
 use keeper_graph_api::{

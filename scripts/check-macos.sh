@@ -104,9 +104,14 @@ ssh -o BatchMode=yes "$HOST" \
   "cd $REMOTE_DIR/src-tauri && $CARGO_ENV && cargo clippy --workspace --all-targets -- -D warnings" \
   || fail "clippy"
 
-say "cargo test --workspace"
+# The repository's runner is cargo-nextest (AGENTS.md): one process per test.
+# Plain `cargo test` runs a file's tests as threads of one process, where a
+# test that captures its own log lines races its siblings over tracing's
+# process-wide callsite cache; so without nextest on the host the tests run one
+# at a time.
+say "tests (cargo-nextest, or cargo test one thread at a time)"
 ssh -o BatchMode=yes "$HOST" \
-  "cd $REMOTE_DIR/src-tauri && $CARGO_ENV && cargo test --workspace" \
+  "cd $REMOTE_DIR/src-tauri && $CARGO_ENV && { ulimit -n 65536 2>/dev/null || true; } && if cargo nextest --version >/dev/null 2>&1; then cargo nextest run --workspace --no-fail-fast; else cargo test --workspace -- --test-threads=1; fi" \
   || fail "tests"
 
 # ts-rs writes its bindings during the test run. Drift here means a view model

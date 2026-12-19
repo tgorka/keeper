@@ -195,17 +195,19 @@ mod web_auth;
 #[cfg(target_os = "ios")]
 mod web_auth_apple;
 // The A2UI store's sync target (E04 story 1): beside the store, which only
-// the holder of the data directory's lock opens (macOS, story 123.3).
-#[cfg(target_os = "macos")]
+// the holder of the data directory's lock opens (story 123.3; macOS and
+// Linux).
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod a2ui_sync;
-// keeper's local socket and the data directory's lock (story 123.3).
-#[cfg(target_os = "macos")]
+// keeper's local socket and the data directory's lock (story 123.3; Linux
+// since E02.2).
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod wire;
 // The one A2UI surfaces store of the data directory (A2UI/AD-12), opened once
-// after the start (macOS: by the wire's task, under the lock, on the backend
-// the sync target picks, E04; Linux: by `setup`, local only) and listed
-// through the `a2ui` module by the registry composition (E03) and, on macOS,
-// by every composition of the wire (E02). The desktop only.
+// after the start by the wire's task, under the data directory's lock, on the
+// backend the sync target picks (E04), and listed through the `a2ui` module
+// by the registry composition (E03) and by every composition of the wire
+// (E02). The desktop only.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod a2ui_store;
 // Agent surfaces' two shell commands, `a2ui_call` and `a2ui_subscribe`
@@ -214,9 +216,10 @@ mod a2ui_store;
 mod a2ui_ipc;
 // The ports keeper-core's adapter reads through (story 123.8): beside the
 // socket that serves it.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod module_ports;
-// Settings › Local socket (story 123.4): on every desktop, `unsupported` off macOS.
+// Settings › Local socket (story 123.4): on every desktop, `unsupported` off
+// macOS and Linux.
 #[cfg(desktop)]
 mod wire_ipc;
 // The Graph view and node panels: on every desktop, `unsupported` off macOS.
@@ -323,6 +326,12 @@ pub fn run() {
     // whether the local socket is on or off. Held elsewhere: run a keeper with
     // no window, no webview and no app state that only names the holder and
     // offers to try again.
+    //
+    // Linux asks for the lock later, in `setup` (`wire::start`), but its data
+    // directory is made private here, before anything creates it under the
+    // process's umask: the lock refuses one others may write (E02.2).
+    #[cfg(target_os = "linux")]
+    wire::prepare_data_dir();
     #[cfg(target_os = "macos")]
     if let Some(sentence) = wire::take_lock() {
         wire::run_refused(context, sentence);
@@ -336,12 +345,16 @@ pub fn run() {
         panic!("keeper's modules failed their start check: {error}");
     }
     let builder = tauri::Builder::default();
-    // One keeper per Linux session (Lane L). Linux has no data-directory lock
-    // (the socket's is macOS-only) and no Dock: launching keeper again from a
+    // One keeper per Linux session (Lane L). Linux has no Dock, and takes the
+    // data directory's lock only in `setup` (`wire::start`'s task, E02.2), so
+    // this plugin is what ends a second launch: launching keeper again from a
     // launcher or a Hyprland binding, or opening a `keeper://` link (which
     // Linux delivers as a new process's argument), reaches the running keeper
     // instead — the link through the deep-link plugin's `on_open_url`, the
-    // launch by bringing the window forward. Registered first, as the plugin
+    // launch by bringing the window forward. A second keeper the plugin did
+    // not end (no usable session bus) finds the lock held: it runs with the
+    // socket off and the A2UI store closed, and Settings names the holder.
+    // Registered first, as the plugin
     // requires — and only where the session-bus address parses: the plugin
     // `unwrap()`s zbus's parse of it at setup, so an address zbus cannot read
     // (`DBUS_SESSION_BUS_ADDRESS=disabled:` in some containers) would panic
@@ -596,20 +609,15 @@ pub fn run() {
             // read through them; opens the replicas this device holds.
             hq_ipc::init(app);
             // keeper's local socket follows `wire.enabled` from here on
-            // (story 123.3); off unless the person switched it on.
-            #[cfg(target_os = "macos")]
+            // (story 123.3); off unless the person switched it on. Its task
+            // opens the one A2UI store (A2UI/AD-12) under the data
+            // directory's lock first. macOS took the lock in `run()`; Linux
+            // takes it at the head of that task, here, after the
+            // single-instance plugin has ended a second launch (E02.2).
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             if let Ok(data_dir) = app.state::<ipc::AppState>().platform.data_dir() {
                 module_ports::set_app(app.handle().clone());
                 wire::start(data_dir);
-            }
-            // Linux's one A2UI store (A2UI/AD-12, E03): local only, since only
-            // the holder of a data directory lock may replicate it and Linux
-            // has none; opened here, after the single-instance plugin has ended
-            // a second launch, under the store's own lock file, and off the
-            // start's path. macOS opens it in `wire::start`'s task.
-            #[cfg(target_os = "linux")]
-            if let Ok(data_dir) = app.state::<ipc::AppState>().platform.data_dir() {
-                tauri::async_runtime::spawn(a2ui_store::open(data_dir));
             }
 
             // Forward every incoming `keeper://` deep link: `keeper://voice/talk`
@@ -1774,8 +1782,7 @@ pub fn run() {
             }
             // The A2UI surfaces' rows still inside a coalescing window reach
             // the sync target's replica outbox, bounded; its run loop stops
-            // (E04 story 1). A store on this device alone (always on Linux)
-            // has nothing to do.
+            // (E04 story 1). A store on this device alone has nothing to do.
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             a2ui_store::stop_for_quit();
             // A short, bounded graceful shutdown: `shutdown_all` awaits each

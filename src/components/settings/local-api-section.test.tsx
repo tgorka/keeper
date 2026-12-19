@@ -3,11 +3,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   LocalApiSection,
   WIRE_CHANGED_SINCE_PROPOSED,
+  WIRE_DIR_UNSAFE,
   WIRE_EGRESS,
   WIRE_FILE_KIND,
   WIRE_GATED,
   WIRE_LIMITS,
   WIRE_LOCK_HELD,
+  WIRE_LOCK_PENDING,
   WIRE_NO_PROPOSED_REVISION,
   WIRE_PROPOSALS_EMPTY,
   WIRE_PROPOSALS_TITLE,
@@ -385,6 +387,53 @@ describe("LocalApiSection", () => {
     const toggle = await screen.findByRole("switch", { name: WIRE_SWITCH });
     expect(isDisabled(toggle)).toBe(true);
     expect(screen.getByText(WIRE_LOCK_HELD("keeper, pid 7"))).toBeTruthy();
+  });
+
+  it("disables every control and subscribes to no proposals when the lock is another keeper's", async () => {
+    mockWireSettingsGet.mockResolvedValue(
+      makeSettings({
+        enabled: true,
+        lockHolder: "keeper (the app), pid 4242",
+        domains: [{ server: "srv-a", domain: "tgdrive", listed: false, reason: null }],
+        vaults: [{ id: "v1", name: "Notes", ticked: false }],
+      }),
+    );
+    render(<LocalApiSection open />);
+
+    const surfaces = await screen.findByRole("switch", { name: WIRE_SURFACES_SWITCH });
+    expect(isDisabled(surfaces)).toBe(true);
+    for (const radio of screen.getAllByRole("radio")) {
+      expect(isDisabled(radio)).toBe(true);
+    }
+    for (const box of screen.getAllByRole("checkbox")) {
+      expect(isDisabled(box)).toBe(true);
+    }
+    expect(screen.queryByText(WIRE_PROPOSALS_TITLE)).toBeNull();
+    expect(mockWireProposalsSubscribe).not.toHaveBeenCalled();
+  });
+
+  it("tells an unsafe data directory and a start still asking apart from a held lock", async () => {
+    const unsafe =
+      "data_dir_unsafe: /home/p/.local/share/dev.tgorka.keeper may be written by others; keeper uses only a data directory of your own that nobody else can write";
+    mockWireSettingsGet.mockResolvedValue(makeSettings({ lockHolder: unsafe }));
+    render(<LocalApiSection open />);
+    expect(
+      await screen.findByText(
+        WIRE_DIR_UNSAFE(
+          "/home/p/.local/share/dev.tgorka.keeper may be written by others; keeper uses only a data directory of your own that nobody else can write",
+        ),
+      ),
+    ).toBeTruthy();
+    expect(screen.queryByText(WIRE_LOCK_HELD(unsafe))).toBeNull();
+    cleanup();
+
+    mockWireSettingsGet.mockResolvedValue(
+      makeSettings({
+        lockHolder: "lock_pending: keeper is still asking for this data directory's lock",
+      }),
+    );
+    render(<LocalApiSection open />);
+    expect(await screen.findByText(WIRE_LOCK_PENDING)).toBeTruthy();
   });
 
   it("renders the egress sentence and all three limit lines verbatim", async () => {

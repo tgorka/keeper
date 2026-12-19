@@ -169,7 +169,25 @@ git commit -m "pin the v<version> linux tarball" nix/release.json
   a newer release is out.
 - **One keeper per session** needs a session bus. Where the session-bus
   address cannot be read (for example `DBUS_SESSION_BUS_ADDRESS=disabled:` in
-  a container) keeper starts without that check and logs a warning.
+  a container) keeper starts without that check and logs a warning. A second
+  keeper started that way finds the data directory's lock
+  (`~/.local/share/dev.tgorka.keeper/keeper.lock`, or
+  `$XDG_DATA_HOME/dev.tgorka.keeper/keeper.lock` when `XDG_DATA_HOME` is
+  absolute) held: it runs with its local socket off and agent panels closed,
+  logs a warning naming the holder, and Settings › Agents › Local socket
+  names it too and changes nothing there.
+- **Local socket and MCP.** keeper serves the same local API as on a Mac
+  (`docs/local-api.md`), at `~/.local/share/dev.tgorka.keeper/wire/wire.sock`
+  (`$XDG_DATA_HOME/dev.tgorka.keeper/wire/wire.sock` when `XDG_DATA_HOME` is
+  absolute): a Unix socket in a `0700` directory, mode `0600`, checked against
+  the caller's uid; never a TCP or UDP port. It is off until you switch it on
+  in Settings › Agents › Local socket; "Let agents on this computer draw panels
+  in keeper" lets agents draw panels there. `keeper-cli` ships beside `keeper`
+  (`bin/keeper-cli` in the tarball, on `PATH` with the Nix package), so an
+  agent reaches keeper with
+  `claude mcp add --transport stdio keeper -- keeper-cli mcp` (any other MCP
+  client: `{"command": "keeper-cli", "args": ["mcp"]}`), run as you with your
+  `HOME` and `XDG_DATA_HOME`.
 - **A file another device deleted or a release frees** leaves this disk only
   when keeper can see that no program has it open: it reads every process's
   `/proc/<pid>/fd`. A process of yours whose descriptors the kernel will not

@@ -87,7 +87,7 @@ function A2uiPanelBody({
         className="px-3"
         identity={
           <span className="flex min-w-0 items-center gap-2">
-            <h2 className={cn(FOLD_STRIP.titleClass, "min-w-0 flex-none")} title={name}>
+            <h2 className={cn(FOLD_STRIP.titleClass, "min-w-0 flex-initial")} title={name}>
               {name}
             </h2>
             <Badge variant="outline" className="shrink-0">
@@ -111,7 +111,7 @@ function A2uiPanelBody({
         }
         frame={frame}
       />
-      <div className="min-h-0 flex-1 overflow-auto">
+      <div className="min-h-0 flex-1 overflow-auto p-3">
         {waiting !== null ? (
           <PanelReason reason={waiting} />
         ) : (

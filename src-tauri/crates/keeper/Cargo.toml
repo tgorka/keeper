@@ -47,8 +47,8 @@ keeper-runtime = { path = "../keeper-runtime" }
 keeper-runtime-api = { path = "../keeper-runtime-api" }
 keeper-app-api = { path = "../keeper-app-api", features = ["catalogue"] }
 # What keeper already holds, by name (story 123.8): the adapter over the
-# frozen keeper-core. Its modules are composed only on macOS, beside the
-# socket (`src/wire.rs`, `src/module_ports.rs`); every target links it for
+# frozen keeper-core. Its modules are composed only on macOS and Linux,
+# beside the socket (`src/wire.rs`, `src/module_ports.rs`); every target links it for
 # the one notes scan the notes view and `notes.search` share.
 keeper-core-adapter = { path = "../keeper-core-adapter" }
 keeper-notes-api = { path = "../keeper-notes-api" }
@@ -145,7 +145,8 @@ keeper-folder = { path = "../keeper-folder" }
 # injected `desktop`/`mobile`), hence the explicit target_os list.
 [target.'cfg(not(any(target_os = "ios", target_os = "android")))'.dependencies]
 # Settings › Local socket's view models (123.4, `src/wire_ipc.rs`): its
-# commands are registered on every desktop and answer `unsupported` off macOS.
+# commands are registered on every desktop and answer `unsupported` off macOS
+# and Linux.
 keeper-graph-api = { path = "../keeper-graph-api" }
 # The desktop-only `tray-icon` tauri feature backing the opt-in menu-bar presence
 # (Story 10.3, FR-53) plus `image-png`, which unlocks `Image::from_bytes` for the
@@ -190,16 +191,25 @@ tauri-plugin-single-instance = { workspace = true }
 zbus = { workspace = true }
 
 # Agent surfaces (A2UI/AD-1, AD-12; E02, E03): the store and its module,
-# opened once per process after the start and listed in the registry
-# composition (the `a2ui` panel kind, `a2ui_call`, `a2ui_subscribe`) and, on
-# macOS, in every composition of the wire, over the same `Arc`. The desktop
-# only: iOS and Android link no A2UI crate (`check:ios-graph`,
-# `check:android-graph`). `keeper-a2ui-api` names the batch and panel kind,
-# `futures-core` the stream `a2ui_subscribe` drains.
+# opened once per process by the holder of the data directory's lock and
+# listed in the registry composition (the `a2ui` panel kind, `a2ui_call`,
+# `a2ui_subscribe`) and in every composition of the wire, over the same
+# `Arc`. The desktop only: iOS and Android link no A2UI crate
+# (`check:ios-graph`, `check:android-graph`). `keeper-a2ui-api` names the
+# batch and panel kind, `futures-core` the stream `a2ui_subscribe` drains.
+#
+# keeper's local socket (story 123.3, SR-20, XR-7; Linux since E02.2): the
+# data directory's lock, the wire, and the runtime composed with the `graph`
+# module, worker-free (`src/wire.rs`), on macOS and Linux alike. The runtime
+# crates themselves are on every target (story 124.1); a phone links none
+# of these three.
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
 keeper-a2ui = { path = "../keeper-a2ui", features = ["module"] }
 keeper-a2ui-api = { path = "../keeper-a2ui-api" }
 futures-core = { workspace = true }
+keeper-wire = { path = "../keeper-wire" }
+keeper-wire-api = { path = "../keeper-wire-api" }
+keeper-graph = { path = "../keeper-graph", features = ["module"] }
 
 # iOS-only keychain fallback (Story 12.3, AD-29). Spike verdict: keyring's `apple-native`
 # iOS backend calls `set_generic_password` with no options and exposes no accessibility
@@ -240,13 +250,6 @@ objc2-natural-language = { workspace = true }
 # only from `<data_dir>/models`; the fork has no download path. Building it
 # needs Xcode (Swift 6.2+) and fetches FluidAudio through SwiftPM.
 fluidaudio-rs = { path = "../../../tools/fluidaudio-rs" }
-# keeper's local socket (story 123.3, SR-20, XR-7): macOS only. The data
-# directory's lock, the wire, and the runtime composed with the `graph`
-# module, worker-free (`src/wire.rs`). The runtime crates themselves are
-# on every target (story 124.1).
-keeper-wire = { path = "../keeper-wire" }
-keeper-wire-api = { path = "../keeper-wire-api" }
-keeper-graph = { path = "../keeper-graph", features = ["module"] }
 # macOS open-file probe for `keeper-files` release (story 119.1, decision 2
 # (R2), D-42): `libproc` (`proc_listpids`, `proc_pidinfo`, `proc_pidfdinfo`),
 # reached only from `macos_open_probe.rs` with audited function-level

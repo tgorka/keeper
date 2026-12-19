@@ -10,11 +10,8 @@
 //!
 //! The backend is chosen once, when the store opens: a target set, cleared
 //! or moved later takes effect at the next start (logged when the store
-//! opens). macOS only, beside the store: only the process holding the data
-//! directory's lock opens `a2ui.db`, and that lock is macOS's (story 123.3).
-//!
-//! Edited by inspection: the shell crate does not build on the Linux dev
-//! host, so CI's macOS job is this file's gate.
+//! opens). macOS and Linux, beside the store: only the process holding the
+//! data directory's lock opens `a2ui.db` (story 123.3, E02.2).
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -209,6 +206,25 @@ mod tests {
             reachable(TARGET, Some(TARGET), Some(TARGET), HqPhase::Paired),
             Ok(())
         );
+    }
+
+    /// E02-REQ-34: a target set with no agents server started links nothing,
+    /// at once, so the store opens on this device alone (macOS and Linux).
+    #[tokio::test]
+    async fn a_target_without_an_agents_server_stays_local() {
+        let dir = tempfile::tempdir().expect("dir");
+        let settings = keeper_a2ui::SyncSettings::parse(
+            Some(r#"{"server": "https://hq.example", "domain": "tgdrive"}"#),
+            None,
+        );
+        assert!(settings.target.is_some(), "a target is set");
+        let linked = tokio::time::timeout(
+            Duration::from_secs(1),
+            sync_link(dir.path(), &settings, Some(TARGET), None),
+        )
+        .await
+        .expect("answered without waiting for a link");
+        assert!(linked.is_none());
     }
 
     /// The server set is read as the agents server names it, so it compares
