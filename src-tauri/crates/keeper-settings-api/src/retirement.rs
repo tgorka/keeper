@@ -50,7 +50,7 @@ pub struct RetiredDrive {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RetirementRecord {
-    /// The decision that ended git sync (`D-<n>` in keeper's `docs/decisions.md`).
+    /// The decision that ended git sync (`D-45` in keeper's `docs/decisions.md`).
     pub decision: String,
     /// Every retired git drive.
     pub drives: Vec<RetiredDrive>,
