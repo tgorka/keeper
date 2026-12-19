@@ -13,6 +13,7 @@
 //! to take; [`Core::follow_switch`] is handed it.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, OnceLock};
 
 use keeper_core::hq::Hq;
@@ -28,9 +29,16 @@ use tokio::sync::watch;
 
 use crate::{info, modules, Core};
 
-/// The slot the data directory's one A2UI store is kept in
-/// (`A2uiModule::opening`).
-pub type A2uiSlot = &'static OnceLock<Arc<keeper_a2ui::Store>>;
+/// Where the data directory's one A2UI store is kept once it opens
+/// (`A2uiModule::opening`), and the flag its opener sets when the opening
+/// has ended without one (`A2uiModule::with_failure`): until then the
+/// `a2ui` module answers retryable `UNAVAILABLE` (`a2ui_unavailable`), after
+/// it non-retryable `UNAVAILABLE` (`a2ui_store_failed`).
+#[derive(Clone, Copy)]
+pub struct A2uiSlot {
+    pub store: &'static OnceLock<Arc<keeper_a2ui::Store>>,
+    pub failed: &'static AtomicBool,
+}
 
 /// What the shell lends the composition: its ports.
 pub trait Shell: Send + Sync + 'static {
@@ -44,9 +52,10 @@ pub trait Shell: Send + Sync + 'static {
     fn vaults(&self) -> Arc<dyn NotesVaults>;
 }
 
-/// The `a2ui` module over `slot`: `UNAVAILABLE` until the store is open.
+/// The `a2ui` module over `slot`: `UNAVAILABLE` until the store is open,
+/// not retryable once its opening has failed.
 pub(crate) fn a2ui_module(slot: A2uiSlot) -> Arc<dyn Module> {
-    Arc::new(keeper_a2ui::A2uiModule::opening(slot))
+    Arc::new(keeper_a2ui::A2uiModule::opening(slot.store).with_failure(slot.failed))
 }
 
 /// Whether the switch is on: `wire.enabled` from this device's settings

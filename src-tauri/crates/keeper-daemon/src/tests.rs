@@ -36,7 +36,9 @@ fn committed() -> ShellRegistryVm {
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod desktop_tests {
     use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, OnceLock};
+    use std::time::{Duration, Instant};
 
     use keeper_core::error::CoreError;
     use keeper_core::hq::Hq;
@@ -46,10 +48,11 @@ mod desktop_tests {
     use keeper_files::Files;
     use keeper_notes_api::{CreateAnswer, CreateInput, NoteHit, Revision};
     use keeper_runtime_api::{Door, ErrorCode};
-    use serde_json::json;
+    use keeper_wire_api::client::{CallOptions, Client};
+    use serde_json::{json, Value};
 
     use super::{committed, ids, module_ids};
-    use crate::{policy, Core, Shell, Start};
+    use crate::{policy, A2uiSlot, Core, Shell, Start};
 
     /// The list a switch-on composes with an `Hq`, as `app.modules` sorts it.
     const BOUND: [&str; 10] = [
@@ -166,7 +169,20 @@ mod desktop_tests {
         )
     }
 
-    fn start(slot: &'static OnceLock<Arc<keeper_a2ui::Store>>) -> Core {
+    /// A slot of its own: a store `OnceLock` and a failure flag, both
+    /// `'static`, per expansion.
+    macro_rules! slot {
+        () => {{
+            static STORE: OnceLock<Arc<keeper_a2ui::Store>> = OnceLock::new();
+            static FAILED: AtomicBool = AtomicBool::new(false);
+            A2uiSlot {
+                store: &STORE,
+                failed: &FAILED,
+            }
+        }};
+    }
+
+    fn start(slot: A2uiSlot) -> Core {
         Core::start(Start {
             build: "test-build".to_owned(),
             reserved_actions: vec!["fixture-reserved".to_owned()],
@@ -180,8 +196,8 @@ mod desktop_tests {
     /// lists `app`, `files` and `a2ui`.
     #[tokio::test]
     async fn the_start_list_answers_the_committed_registry() {
-        static SLOT: OnceLock<Arc<keeper_a2ui::Store>> = OnceLock::new();
-        let core = start(&SLOT);
+        let slot = slot!();
+        let core = start(slot);
         assert_eq!(core.compositions(), 1);
         assert_eq!(core.runtime().shell_registry(), committed());
         assert_eq!(module_ids(&core.local()).await, ["a2ui", "app", "files"]);
@@ -193,9 +209,9 @@ mod desktop_tests {
     /// answer the same list, and the registry is unchanged.
     #[tokio::test]
     async fn a_switch_on_makes_the_bound_list_live_for_the_shell_and_the_socket() {
-        static SLOT: OnceLock<Arc<keeper_a2ui::Store>> = OnceLock::new();
+        let slot = slot!();
         let dir = tempfile::tempdir().expect("dir");
-        let core = start(&SLOT);
+        let core = start(slot);
         let shell: Arc<dyn Shell> = Arc::new(Ports(Some(hq(dir.path()))));
         let actions = |core: &Core| -> Vec<&str> {
             core.runtime()
@@ -239,10 +255,7 @@ mod desktop_tests {
         let none: Arc<dyn Shell> = Arc::new(Ports(None));
         core.recompose(dir.path(), &none).expect("recomposes");
         assert_eq!(core.compositions(), 3);
-        assert_eq!(
-            module_ids(&core.local()).await,
-            ["a2ui", "accounts", "app", "files", "graph", "jobs", "notes"]
-        );
+        assert_eq!(module_ids(&core.local()).await, BOUND_NO_HQ);
     }
 
     /// E01-REQ-01: the `a2ui` module reaches the one store through its slot:
@@ -250,9 +263,9 @@ mod desktop_tests {
     /// the start runtime and every recomposition alike.
     #[tokio::test]
     async fn a2ui_answers_unavailable_until_the_store_opens_then_serves_it() {
-        static SLOT: OnceLock<Arc<keeper_a2ui::Store>> = OnceLock::new();
+        let slot = slot!();
         let dir = tempfile::tempdir().expect("dir");
-        let core = start(&SLOT);
+        let core = start(slot);
         let refused = core
             .local()
             .call("a2ui.state_get", json!({"surface_id": "s1_surface"}))
@@ -263,7 +276,7 @@ mod desktop_tests {
 
         let store = keeper_a2ui::Store::open_local(dir.path(), Arc::new(keeper_a2ui::SystemClock))
             .expect("the store opens");
-        assert!(SLOT.set(Arc::new(store)).is_ok());
+        assert!(slot.store.set(Arc::new(store)).is_ok());
         let missing = core
             .local()
             .call("a2ui.state_get", json!({"surface_id": "s1_surface"}))
@@ -279,6 +292,252 @@ mod desktop_tests {
             .await
             .expect_err("no such surface");
         assert_eq!(again.code, ErrorCode::NotFound);
+    }
+
+    /// The bound list without an `Hq`, as `app.modules` sorts it.
+    const BOUND_NO_HQ: [&str; 7] = ["a2ui", "accounts", "app", "files", "graph", "jobs", "notes"];
+
+    /// Poll `done` every 50 ms for up to `within`.
+    async fn until(within: Duration, mut done: impl FnMut() -> bool) -> bool {
+        let deadline = Instant::now() + within;
+        while Instant::now() < deadline {
+            if done() {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        done()
+    }
+
+    /// The first accepted C3 vector's upsert (`syncular/a2ui.vectors.json`),
+    /// under `surface_id`.
+    fn upsert(surface_id: &str) -> Value {
+        let vectors: Value =
+            serde_json::from_str(include_str!("../../../../syncular/a2ui.vectors.json"))
+                .expect("the vectors file");
+        let mut input = vectors["groups"]["C3"]["accept"][0]["steps"][0]["input"].clone();
+        input["surface_id"] = Value::from(surface_id);
+        input
+    }
+
+    /// Review (Neon) 2: while the store's opening runs, `a2ui.*` answers
+    /// retryable `UNAVAILABLE` "not open yet"; once the opening has ended
+    /// without a store, non-retryable `UNAVAILABLE` `a2ui_store_failed`,
+    /// through the shell and the socket alike.
+    #[tokio::test]
+    async fn a2ui_answers_not_retryable_once_the_store_failed_to_open() {
+        let slot = slot!();
+        let dir = tempfile::tempdir().expect("dir");
+        keeper_core::registry::set_setting(dir.path(), "wire.surfaces", "on").expect("surfaces on");
+        let core = start(slot);
+        let shell: Arc<dyn Shell> = Arc::new(Ports(None));
+        let wire = core.recompose(dir.path(), &shell).expect("recomposes");
+        let input = json!({"surface_id": "s1_surface", "owner_token": "0".repeat(64)});
+
+        let waiting = core
+            .local()
+            .call("a2ui.state_get", json!({"surface_id": "s1_surface"}))
+            .await
+            .expect_err("not open yet");
+        assert_eq!(waiting.code, ErrorCode::Unavailable);
+        assert_eq!(waiting.reason, keeper_a2ui::NOT_OPEN_REASON);
+        assert!(waiting.retryable);
+        let waiting = wire
+            .call(Door::Mcp, "c1", "a2ui.state_get", input.clone())
+            .await
+            .expect_err("not open yet");
+        assert_eq!(waiting.code, ErrorCode::Unavailable);
+        assert_eq!(waiting.reason, keeper_a2ui::NOT_OPEN_REASON);
+        assert!(waiting.retryable);
+
+        slot.failed.store(true, Ordering::Release);
+        let failed = core
+            .local()
+            .call("a2ui.state_get", json!({"surface_id": "s1_surface"}))
+            .await
+            .expect_err("failed");
+        assert_eq!(failed.code, ErrorCode::Unavailable);
+        assert_eq!(failed.reason, keeper_a2ui::FAILED_REASON);
+        assert!(!failed.retryable);
+        let failed = wire
+            .call(Door::Mcp, "c2", "a2ui.state_get", input)
+            .await
+            .expect_err("failed");
+        assert_eq!(failed.code, ErrorCode::Unavailable);
+        assert_eq!(failed.reason, keeper_a2ui::FAILED_REASON);
+        assert!(!failed.retryable);
+    }
+
+    /// Review (Neon) 3a, A2UI/AD-12: one store behind both doors. A surface
+    /// an agent draws and patches over the socket is read by the person
+    /// through the shell's `local()`; the person's patch is read back over
+    /// the socket; the person's delete ends it for the agent.
+    #[tokio::test]
+    async fn one_store_serves_the_shell_and_the_socket() {
+        let slot = slot!();
+        let dir = tempfile::tempdir().expect("dir");
+        keeper_core::registry::set_setting(dir.path(), "wire.surfaces", "on").expect("surfaces on");
+        let store = keeper_a2ui::Store::open_local(dir.path(), Arc::new(keeper_a2ui::SystemClock))
+            .expect("the store opens");
+        assert!(slot.store.set(Arc::new(store)).is_ok());
+        let core = start(slot);
+        let shell: Arc<dyn Shell> = Arc::new(Ports(None));
+        let wire = core.recompose(dir.path(), &shell).expect("recomposes");
+        let local = core.local();
+
+        let created = wire
+            .call(Door::Mcp, "c1", "a2ui.surface_upsert", upsert("both_1"))
+            .await
+            .expect("drawn over the socket");
+        let token = created["owner_token"]
+            .as_str()
+            .unwrap_or_else(|| panic!("an owner token: {created}"))
+            .to_owned();
+        wire.call(
+            Door::Mcp,
+            "c2",
+            "a2ui.state_patch",
+            json!({"surface_id": "both_1", "owner_token": token,
+                   "patches": [{"path": "/state/title", "value": "from the socket"}]}),
+        )
+        .await
+        .expect("patched over the socket");
+        let read = local
+            .call(
+                "a2ui.state_get",
+                json!({"surface_id": "both_1", "path": "/state/title"}),
+            )
+            .await
+            .expect("read in the shell");
+        assert_eq!(read["value"], "from the socket", "{read}");
+
+        local
+            .call(
+                "a2ui.state_patch",
+                json!({"surface_id": "both_1",
+                       "patches": [{"path": "/state/title", "value": "from the shell"}]}),
+            )
+            .await
+            .expect("patched in the shell");
+        let read = wire
+            .call(
+                Door::Mcp,
+                "c3",
+                "a2ui.state_get",
+                json!({"surface_id": "both_1", "owner_token": token, "path": "/state/title"}),
+            )
+            .await
+            .expect("read over the socket");
+        assert_eq!(read["value"], "from the shell", "{read}");
+
+        local
+            .call("a2ui.surface_delete", json!({"surface_id": "both_1"}))
+            .await
+            .expect("deleted in the shell");
+        let gone = wire
+            .call(
+                Door::Mcp,
+                "c4",
+                "a2ui.state_get",
+                json!({"surface_id": "both_1", "owner_token": token, "path": "/state/title"}),
+            )
+            .await
+            .expect_err("gone for the agent");
+        assert_eq!(gone.code, ErrorCode::NotFound);
+    }
+
+    /// `app.modules` through a client of `<data>/wire/wire.sock`.
+    async fn modules_over_the_socket(data: &Path) -> Vec<String> {
+        let client = Client::connect(data, "keeper-daemon-test")
+            .await
+            .expect("the socket answers");
+        let answer = client
+            .call("app.modules", json!({}), CallOptions::default())
+            .await
+            .expect("app.modules over the socket");
+        client.close().await;
+        ids(&answer)
+    }
+
+    /// Review (Neon) 3b: `Core::follow_switch` serves nothing until the
+    /// switch is on; a switch-on makes the bound list live for the shell
+    /// and the socket alike; a switch-off stops the socket and leaves the
+    /// shell its list; the next switch-on recomposes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn follow_switch_recomposes_at_each_switch_on() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let slot = slot!();
+        let t = tempfile::tempdir().expect("dir");
+        std::fs::set_permissions(t.path(), std::fs::Permissions::from_mode(0o700))
+            .expect("private");
+        let data = t.path().join("dev.tgorka.keeper");
+        let keeper_wire_api::Admission::Held(lock) =
+            keeper_wire_api::admit(&data, "keeper-daemon test", Duration::ZERO)
+        else {
+            panic!("the test takes the lock");
+        };
+        let core = Arc::new(start(slot));
+        let (quit, watching) = tokio::sync::watch::channel(false);
+        let task = tokio::spawn(Arc::clone(&core).follow_switch(
+            data.clone(),
+            Arc::new(lock),
+            Arc::new(Ports(None)),
+            watching,
+        ));
+        let socket = data.join("wire").join("wire.sock");
+
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(!socket.exists(), "off until switched on");
+        assert_eq!(core.compositions(), 1);
+
+        keeper_core::registry::set_setting(&data, "wire.enabled", "1").expect("switch on");
+        assert!(
+            until(Duration::from_secs(15), || socket.exists()
+                && core.compositions() == 2)
+            .await,
+            "the switch-on serves the recomposed runtime"
+        );
+        assert_eq!(module_ids(&core.local()).await, BOUND_NO_HQ);
+        assert_eq!(modules_over_the_socket(&data).await, BOUND_NO_HQ);
+
+        keeper_core::registry::set_setting(&data, "wire.enabled", "0").expect("switch off");
+        let mut stopped = false;
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < deadline {
+            if Client::connect(&data, "keeper-daemon-test").await.is_err() {
+                stopped = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(stopped, "the switch-off stops the socket");
+        assert_eq!(core.compositions(), 2, "a switch-off composes nothing");
+        assert_eq!(module_ids(&core.local()).await, BOUND_NO_HQ);
+
+        keeper_core::registry::set_setting(&data, "wire.enabled", "1").expect("switch on");
+        assert!(
+            until(Duration::from_secs(15), || core.compositions() == 3).await,
+            "the next switch-on recomposes"
+        );
+        let mut served = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < deadline {
+            if let Ok(client) = Client::connect(&data, "keeper-daemon-test").await {
+                client.close().await;
+                served = modules_over_the_socket(&data).await;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(served, BOUND_NO_HQ);
+        assert_eq!(module_ids(&core.local()).await, BOUND_NO_HQ);
+
+        quit.send_replace(true);
+        tokio::time::timeout(Duration::from_secs(10), task)
+            .await
+            .expect("the switch's task ends on quit")
+            .expect("no panic");
     }
 
     /// DR-13 (story 123.8): a wire caller reaches the ticked vaults this

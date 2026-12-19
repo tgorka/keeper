@@ -93,9 +93,11 @@ type Domains = std::convert::Infallible;
 /// `sessions`, `agents`, `hq`); then `a2ui` when this process lists it.
 fn modules(domains: Option<Domains>, a2ui: Option<Arc<dyn Module>>) -> Vec<Arc<dyn Module>> {
     let mut modules: Vec<Arc<dyn Module>> = vec![keeper_runtime::app_module()];
-    match domains {
+    // `map(bound)`, not a call on the bound value: off macOS and Linux
+    // `Domains` is uninhabited, and a call on it is unreachable code.
+    match domains.map(bound) {
         None => modules.push(Arc::new(keeper_files::module::FilesModule::new(Vec::new()))),
-        Some(domains) => modules.extend(bound(domains)),
+        Some(bound) => modules.extend(bound),
     }
     modules.extend(a2ui);
     modules
@@ -170,6 +172,12 @@ impl Core {
     #[must_use]
     pub fn compositions(&self) -> u64 {
         self.compositions.load(Ordering::Relaxed)
+    }
+
+    /// The build id the shell stamped, as [`Start`] handed it.
+    #[must_use]
+    pub fn build(&self) -> &str {
+        &self.build
     }
 
     /// The action ids the palette holds, as [`Start`] handed them.
