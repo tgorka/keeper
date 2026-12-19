@@ -9,17 +9,28 @@
  *
  * The shell's `Slot` has no boundary (A-15), so the boundary sits here too: a renderer chunk that
  * fails to load, or a session that throws, blanks this surface alone (INV-6).
+ *
+ * A surface drawn from a catalog this keeper does not know (the mirror's `catalogKnown: false`: a
+ * newer catalog id, or a digest Rust does not know) gets the update sentence here, before the
+ * `React.lazy`: the renderer chunk is not loaded for a surface it could not draw (E03-REQ-35).
  */
 import { lazy, Suspense } from "react";
 import { SurfaceErrorBoundary } from "@/components/a2ui/surface-error-boundary";
 import { PANEL_RESOLVING_SENTENCE, PanelReason } from "@/lib/panel-kinds";
 import { type A2uiMirror, useA2uiSurfaceEntry } from "@/lib/stores/a2ui-mirror";
 
+/** What a surface drawn from a catalog this keeper does not know says instead (E03-REQ-21). */
+export const A2UI_CATALOG_UNKNOWN_SENTENCE = "keeper needs an update to show this surface.";
+
 const A2uiSurfaceView = lazy(() => import("./surface-view"));
 
 export function A2uiLazySurface({ mirror, surfaceId }: { mirror: A2uiMirror; surfaceId: string }) {
+  const entry = useA2uiSurfaceEntry(mirror, surfaceId);
+  if (entry !== null && !entry.catalogKnown) {
+    return <PanelReason reason={A2UI_CATALOG_UNKNOWN_SENTENCE} />;
+  }
   // A newer revision clears a failure here too, as the view's own boundary does.
-  const revision = useA2uiSurfaceEntry(mirror, surfaceId)?.revision ?? 0;
+  const revision = entry?.revision ?? 0;
   return (
     <SurfaceErrorBoundary
       key={surfaceId}

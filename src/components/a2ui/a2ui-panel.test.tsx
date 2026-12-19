@@ -17,6 +17,7 @@ import {
   A2UI_UNAVAILABLE_SENTENCE,
 } from "@/components/a2ui/a2ui-panel";
 import { TRIAGE_COMPONENTS, TRIAGE_STATE, TRIAGE_TITLE } from "@/components/a2ui/fixtures";
+import { A2UI_CATALOG_UNKNOWN_SENTENCE } from "@/components/a2ui/lazy-surface";
 import { PANE_HEADER_ACTIONS_SLOT, PANE_HEADER_FRAME_SLOT } from "@/components/layout/pane-header";
 import { PANEL_CLOSE_LABEL, PANEL_FOLD_LABEL, PanelStrip } from "@/components/layout/panel-strip";
 import { PANEL_KINDS } from "@/lib/contributions/panels";
@@ -27,7 +28,12 @@ import {
   createMemoryA2uiTransport,
   type MemoryA2uiTransport,
 } from "@/lib/stores/a2ui-memory-transport";
-import type { A2uiCalls, A2uiSurfaceInput, A2uiTransport } from "@/lib/stores/a2ui-transport";
+import {
+  A2UI_CATALOG_ID,
+  type A2uiCalls,
+  type A2uiSurfaceInput,
+  type A2uiTransport,
+} from "@/lib/stores/a2ui-transport";
 import { panelsStore, resetPanelsStoreForTest } from "@/lib/stores/panels";
 
 const ID = "triage_1";
@@ -201,6 +207,29 @@ describe("the a2ui panel kind (E03-REQ-06, E03-REQ-09)", () => {
     const after = panel(TRIAGE_TITLE);
     expect(await within(after).findByRole("textbox")).toBeInTheDocument();
     expect(within(after).queryByText(PANEL_RESOLVING_SENTENCE)).toBeNull();
+  });
+
+  it("E03-REQ-35 says keeper needs an update for a surface of a newer catalog, inside keeper's chrome", async () => {
+    resetA2uiAppForTest(fake.transport);
+    startA2uiSurfaces();
+    fake.deliver({
+      surfaceId: ID,
+      revision: 1,
+      title: TRIAGE_TITLE,
+      newerCatalog: true,
+      messages: [
+        { version: "1.0", createSurface: { surfaceId: ID, catalogId: A2UI_CATALOG_ID } },
+        { version: "1.0", updateDataModel: { surfaceId: ID, path: "/state", value: {} } },
+      ],
+    });
+    panelsStore.getState().openPanel(FILE);
+    panelsStore.getState().presentPanel(TARGET);
+    render(<PanelStrip />);
+    const section = panel(TRIAGE_TITLE);
+    expect(within(section).getByText(A2UI_CATALOG_UNKNOWN_SENTENCE)).toBeInTheDocument();
+    expect(within(section).getByText(A2UI_SOURCE_BADGE)).toBeInTheDocument();
+    expect(within(section).getByRole("button", { name: A2UI_DISMISS_NAME })).toBeEnabled();
+    expect(within(section).queryByRole("textbox")).toBeNull();
   });
 
   it("treats an empty title as none: the panel is named by its surface id", async () => {

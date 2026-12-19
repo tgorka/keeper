@@ -216,4 +216,29 @@ describe("check:a2ui-chunks' analysis", () => {
     expect(over.ok).toBe(true);
     expect(over.summary).toContain("(OVER)");
   });
+
+  it("warns MARGIN with the size above the 110 KB margin, still passing (E03-REQ-39)", () => {
+    expect(DEFAULT_OPTIONS.marginKb).toBe(110);
+    const chunks = clean();
+    const within = analyseA2uiChunks(chunks);
+    expect(within.overMargin).toBe(false);
+    expect(within.marginWarning).toBeNull();
+
+    const lowered = analyseA2uiChunks(chunks, { ...DEFAULT_OPTIONS, marginKb: 0.01 });
+    expect(lowered.ok).toBe(true);
+    expect(lowered.overMargin).toBe(true);
+    expect(lowered.overBudget).toBe(false);
+    expect(lowered.summary).toContain("(OK)");
+    const size = (lowered.lazyGzipBytes / 1024).toFixed(1);
+    expect(lowered.marginWarning).toBe(
+      `MARGIN: the A2UI lazy chunk is ${size} KB gzip, above the 0.01 KB margin of the 120 KB budget`,
+    );
+
+    // A vacuous lazy set fails on its own terms; no margin is measured.
+    const vacuous = analyseA2uiChunks(
+      chunks.filter((item) => item.facadeModuleId !== VIEW),
+      { ...DEFAULT_OPTIONS, marginKb: 0 },
+    );
+    expect(vacuous.marginWarning).toBeNull();
+  });
 });
