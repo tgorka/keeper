@@ -50,7 +50,7 @@ Not a device, but every 97 run waits on it (epic-97:154):
 
 Prerequisites the operator sets up once:
 - an installed keeper.app built from stack #486 (or from main once it merges), signed in, with hesperia reachable over `ssh mac` and at least 30 GB free;
-- for shell-crate test runs, `cargo nextest` with `ulimit -n 65536` — `scripts/check-macos.sh` still runs `cargo test`, which fails `agent_turns` under ssh's 256-descriptor limit (see the program retrospective's action items);
+- for shell-crate test runs, `cargo nextest` with `ulimit -n 65536` — `scripts/check-macos.sh` now does this itself (nextest when the host has it, `ulimit -n 65536`; else `cargo test` one thread at a time);
 - the turn models in the config repository (§ *Before any voice run*), for every 97 run;
 - (the screen runs' Peekaboo and the 99 runs' gate went with their withdrawn rows.)
 
