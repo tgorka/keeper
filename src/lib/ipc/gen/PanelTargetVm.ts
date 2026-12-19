@@ -38,4 +38,10 @@ relativePath: string, } | { "kind": "recording",
  * already keys its rows by, and the only handle that outlives a retitle
  * of the session folder.
  */
-sessionId: string, };
+sessionId: string, } | { "kind": "a2ui", 
+/**
+ * The agent's surface id in this device's A2UI store, and nothing
+ * else: the surface's title is the webview mirror's, read when the
+ * panel draws, never stored with the panel.
+ */
+surfaceId: string, };

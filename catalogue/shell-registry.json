@@ -474,6 +474,12 @@
   ],
   "panelKinds": [
     {
+      "id": "a2ui",
+      "module": "a2ui",
+      "fallbackName": "Agent surface",
+      "component": "a2ui"
+    },
+    {
       "id": "note",
       "module": "app",
       "fallbackName": "Note",

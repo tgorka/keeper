@@ -17,8 +17,9 @@
 //!   composition root ([`SyncSettings`], [`SyncLink`]).
 //!
 //! Behind the `module` feature, [`A2uiModule`] binds the eight `a2ui.*`
-//! operations to one store; its facade takes the `Present` witness for the
-//! mutators (A2UI/AD-8). E03 streams the batches to the webview.
+//! operations to one store, given when it is built or opened later into a
+//! slot ([`A2uiModule::opening`]); its facade takes the `Present` witness
+//! for the mutators (A2UI/AD-8). E03 streams the batches to the webview.
 
 mod clock;
 mod codec;
@@ -39,7 +40,7 @@ pub use codec::LoroCodec;
 pub use compose::{compose, Composed, PolicyInputs, SyncLink, SyncSettings, SyncTarget};
 pub use error::{A2uiError, Code};
 #[cfg(feature = "module")]
-pub use module::A2uiModule;
+pub use module::{person_watch, A2uiModule, NOT_OPEN_REASON};
 pub use sqlite::LocalSqliteBackend;
 pub use store::{Caller, Store, Watch, WATCH_CAPACITY};
 pub use syncular::{PolicyFn, SyncPolicy, SyncularBackend};

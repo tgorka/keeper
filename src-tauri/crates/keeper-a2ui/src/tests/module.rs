@@ -9,13 +9,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use keeper_a2ui_api::catalogue::{MODULE, OPERATIONS};
-use keeper_a2ui_api::LIMITS;
+use keeper_a2ui_api::{A2uiPanelKind, LIMITS};
 use keeper_runtime::{
     app_module, AppInfo, LocalDispatcher, Runtime, WireDispatcher, PRESENT_LIMIT,
 };
 use keeper_runtime_api::{
     BoxStream, DomainRef, Door, EdgeFacts, Effect, ErrorCode, Facts, Listener, Module, OpError,
-    OpenProposals, ProposalMade, Reply, WireHost, WirePolicy, WriteMode,
+    OpenProposals, ProposalMade, RegistryPanelKindVm, Reply, WireHost, WirePolicy, WriteMode,
 };
 use serde_json::{json, Value};
 
@@ -137,6 +137,27 @@ fn the_module_binds_each_operation_to_its_class() {
         .map(|spec| spec.id)
         .collect();
     assert_eq!(ours.len(), OPERATIONS.len());
+}
+
+/// E03-REQ-04: the module contributes one panel kind, `a2ui`, which the
+/// registry of `app` + `a2ui` lists as the a2ui module's (A2UI/AD-13).
+#[test]
+fn the_registry_lists_the_a2ui_panel_kind() {
+    let dir = tempfile::tempdir().expect("dir");
+    let (runtime, _, _) = compose(&store(dir.path()), false);
+    let kinds = runtime.shell_registry().panel_kinds;
+    let ours: Vec<&RegistryPanelKindVm> =
+        kinds.iter().filter(|kind| kind.module == MODULE).collect();
+    assert_eq!(
+        ours,
+        [&RegistryPanelKindVm {
+            id: "a2ui".to_owned(),
+            module: "a2ui".to_owned(),
+            fallback_name: Some("Agent surface".to_owned()),
+            component: Some("a2ui".to_owned()),
+        }]
+    );
+    assert_eq!(ours[0].id, A2uiPanelKind::A2ui.id());
 }
 
 /// D1: the runtime's copies equal the contract's.
@@ -392,5 +413,129 @@ async fn two_runtimes_over_one_store_share_it() {
     drop((first, second));
     let a = A2uiModule::new(Arc::clone(&shared));
     let b = A2uiModule::new(Arc::clone(&shared));
-    assert!(Arc::ptr_eq(a.store(), b.store()));
+    assert!(Arc::ptr_eq(
+        &a.store().expect("open"),
+        &b.store().expect("open")
+    ));
+}
+
+/// E03.1b on E04.1: a composition built before its store opens (the
+/// desktop's registry composition) lists the same manifest, answers every
+/// operation `UNAVAILABLE` `a2ui_unavailable` (retryable) and ends
+/// `state_watch` with it until the slot holds the store; then the person
+/// draws and watches through it, on that very store.
+#[tokio::test]
+async fn a_module_composed_before_its_store_opens_serves_it_once_open() {
+    let slot: &'static std::sync::OnceLock<Arc<Store>> =
+        Box::leak(Box::new(std::sync::OnceLock::new()));
+    let module: Arc<dyn Module> = Arc::new(A2uiModule::opening(slot));
+    let dir = tempfile::tempdir().expect("dir");
+    let opened = A2uiModule::new(store(dir.path()));
+    assert_eq!(module.manifest().id, opened.manifest().id);
+    assert!(std::ptr::eq(
+        module.manifest().operations,
+        opened.manifest().operations
+    ));
+    let (runtime, local) =
+        Runtime::build(info(), vec![app_module(), module]).expect("the a2ui module starts");
+    assert!(runtime
+        .shell_registry()
+        .panel_kinds
+        .iter()
+        .any(|kind| kind.module == MODULE && kind.id == A2uiPanelKind::A2ui.id()));
+    let before = local
+        .call("a2ui.surface_upsert", upsert("orders"))
+        .await
+        .expect_err("not open yet");
+    assert_eq!(before.code, ErrorCode::Unavailable);
+    assert_eq!(before.reason, crate::NOT_OPEN_REASON);
+    assert!(before.retryable);
+    let mut early = local.watch("a2ui.state_watch", json!({}));
+    let ended = next(&mut early)
+        .await
+        .expect("an answer")
+        .expect_err("not open yet");
+    assert_eq!(ended.reason, crate::NOT_OPEN_REASON);
+    assert!(next(&mut early).await.is_none());
+
+    let shared = opened.store().expect("open");
+    assert!(slot.set(Arc::clone(&shared)).is_ok());
+    let mut watch = local.watch("a2ui.state_watch", json!({}));
+    local
+        .call("a2ui.surface_upsert", upsert("orders"))
+        .await
+        .expect("drawn once open");
+    let batch = next(&mut watch).await.expect("a batch").expect("ok");
+    assert_eq!(batch["surfaceId"], "orders");
+    assert!(shared
+        .state_get(
+            crate::Caller::Person,
+            serde_json::from_value(json!({"surface_id": "orders"})).expect("input")
+        )
+        .is_ok());
+}
+
+/// E03.1b review (Neon) 1: `person_watch` answers how many of its first
+/// batches are the opening, as the store counted them while it registered
+/// the watch: a surface drawn after it is a live change behind them.
+#[tokio::test]
+async fn person_watch_counts_the_surfaces_live_as_it_opened() {
+    let dir = tempfile::tempdir().expect("dir");
+    let shared = store(dir.path());
+    let (_, local, _) = compose(&shared, false);
+    for id in ["orders", "triage"] {
+        local
+            .call("a2ui.surface_upsert", upsert(id))
+            .await
+            .expect("drawn");
+    }
+    let (opening, mut stream) = crate::person_watch(&shared).expect("the watch opens");
+    assert_eq!(opening, 2);
+    local
+        .call("a2ui.surface_upsert", upsert("late"))
+        .await
+        .expect("drawn after");
+    let mut ids = Vec::new();
+    for _ in 0..3 {
+        let batch = next(&mut stream).await.expect("a batch").expect("ok");
+        ids.push(batch["surfaceId"].as_str().unwrap_or_default().to_owned());
+    }
+    assert_eq!(ids[2], "late", "the late surface follows the opening");
+}
+
+/// E03.1b review (Neon) 2: an agent's delete leaves a revision floor, so the
+/// same id drawn again continues above the delete batch's revision; a
+/// follower that missed the delete (it lagged) sees a newer revision, never
+/// one it would drop as already applied.
+#[tokio::test]
+async fn an_agents_recreated_surface_continues_above_its_deleted_revision() {
+    let dir = tempfile::tempdir().expect("dir");
+    let shared = store(dir.path());
+    let (_, _, wire) = compose(&shared, true);
+    let (_, mut stream) = crate::person_watch(&shared).expect("the watch opens");
+    let created = wire
+        .call(Door::Mcp, "c1", "a2ui.surface_upsert", upsert("orders"))
+        .await
+        .expect("the agent draws");
+    let token = created["owner_token"].clone();
+    wire.call(
+        Door::Mcp,
+        "d1",
+        "a2ui.surface_delete",
+        json!({"surface_id": "orders", "owner_token": token}),
+    )
+    .await
+    .expect("the agent deletes");
+    wire.call(Door::Mcp, "c2", "a2ui.surface_upsert", upsert("orders"))
+        .await
+        .expect("the agent draws it again");
+    let mut revisions = Vec::new();
+    for _ in 0..3 {
+        let batch = next(&mut stream).await.expect("a batch").expect("ok");
+        revisions.push(batch["revision"].as_u64().expect("a revision"));
+    }
+    assert!(
+        revisions[0] < revisions[1] && revisions[1] < revisions[2],
+        "{revisions:?}"
+    );
 }

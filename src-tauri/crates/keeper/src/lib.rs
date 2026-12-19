@@ -201,10 +201,17 @@ mod a2ui_sync;
 // keeper's local socket and the data directory's lock (story 123.3).
 #[cfg(target_os = "macos")]
 mod wire;
-// The one A2UI surfaces store of the data directory (A2UI/AD-12), which every
-// composition of the wire lists through the `a2ui` module (E02).
-#[cfg(target_os = "macos")]
+// The one A2UI surfaces store of the data directory (A2UI/AD-12), opened once
+// after the start (macOS: by the wire's task, under the lock, on the backend
+// the sync target picks, E04; Linux: by `setup`, local only) and listed
+// through the `a2ui` module by the registry composition (E03) and, on macOS,
+// by every composition of the wire (E02). The desktop only.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod a2ui_store;
+// Agent surfaces' two shell commands, `a2ui_call` and `a2ui_subscribe`
+// (A2UI/AD-12, E03): on every desktop, `UNAVAILABLE` where no store is linked.
+#[cfg(desktop)]
+mod a2ui_ipc;
 // The ports keeper-core's adapter reads through (story 123.8): beside the
 // socket that serves it.
 #[cfg(target_os = "macos")]
@@ -594,6 +601,15 @@ pub fn run() {
             if let Ok(data_dir) = app.state::<ipc::AppState>().platform.data_dir() {
                 module_ports::set_app(app.handle().clone());
                 wire::start(data_dir);
+            }
+            // Linux's one A2UI store (A2UI/AD-12, E03): local only, since only
+            // the holder of a data directory lock may replicate it and Linux
+            // has none; opened here, after the single-instance plugin has ended
+            // a second launch, under the store's own lock file, and off the
+            // start's path. macOS opens it in `wire::start`'s task.
+            #[cfg(target_os = "linux")]
+            if let Ok(data_dir) = app.state::<ipc::AppState>().platform.data_dir() {
+                tauri::async_runtime::spawn(a2ui_store::open(data_dir));
             }
 
             // Forward every incoming `keeper://` deep link: `keeper://voice/talk`
@@ -1566,6 +1582,10 @@ pub fn run() {
         // The Recordings pane's "Reconcile now": the pane itself is
         // desktop-only (the `recording` capability), so there is no twin.
         ipc::recordings_reconcile_now,
+        // Agent surfaces (A2UI/AD-12, E03): the two commands, desktop only
+        // and absent on a phone, so there is no twin.
+        a2ui_ipc::a2ui_call,
+        a2ui_ipc::a2ui_subscribe,
         // Settings › Local socket (123.4): desktop only, and absent on a
         // phone (`cfg(desktop)`, m11), so there is no twin.
         wire_ipc::wire_settings_get,
@@ -1754,8 +1774,9 @@ pub fn run() {
             }
             // The A2UI surfaces' rows still inside a coalescing window reach
             // the sync target's replica outbox, bounded; its run loop stops
-            // (E04 story 1). A store on this device alone has nothing to do.
-            #[cfg(target_os = "macos")]
+            // (E04 story 1). A store on this device alone (always on Linux)
+            // has nothing to do.
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             a2ui_store::stop_for_quit();
             // A short, bounded graceful shutdown: `shutdown_all` awaits each
             // account's `sync.stop()`. Bounding it keeps quit responsive even if a

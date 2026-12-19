@@ -290,7 +290,8 @@ pub(crate) fn compose_runtime(data_dir: &Path) -> Result<Composed, String> {
         )));
     }
     // E02 (A2UI/AD-12): the `a2ui` module over the one store `start` opened
-    // under the data directory's lock; none when it did not open.
+    // under the data directory's lock; none when it did not open. The
+    // registry composition reaches the same `Arc` through the store's slot.
     if let Some(store) = crate::a2ui_store::get() {
         modules.push(Arc::new(keeper_a2ui::A2uiModule::new(store)));
     }

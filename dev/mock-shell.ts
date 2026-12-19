@@ -46,6 +46,12 @@
 
 import { emit } from "@tauri-apps/api/event";
 import { mockConvertFileSrc, mockIPC, mockWindows } from "@tauri-apps/api/mocks";
+import {
+  TRIAGE_COMPONENTS,
+  TRIAGE_STATE,
+  TRIAGE_SURFACE_ID,
+  TRIAGE_TITLE,
+} from "@/components/a2ui/fixtures";
 import { IDLE_RECORDING_STATUS } from "@/hooks/use-recording-session";
 import type {
   AccountDeviceVm,
@@ -159,10 +165,13 @@ import type {
   WireSettingsVm,
 } from "@/lib/ipc/client";
 import { PUSH_OPEN_EVENT, UNIFIEDPUSH_STATUS_EVENT, VOICE_WAKE_EVENT } from "@/lib/ipc/client";
+import type { A2uiBatchVm } from "@/lib/ipc/gen/A2uiBatchVm";
 import type { DeletePlanVm } from "@/lib/ipc/gen/DeletePlanVm";
 import type { UploadPlanVm } from "@/lib/ipc/gen/UploadPlanVm";
 import type { UploadProgressVm } from "@/lib/ipc/gen/UploadProgressVm";
 import type { UploadRunVm } from "@/lib/ipc/gen/UploadRunVm";
+import { createMemoryA2uiTransport } from "@/lib/stores/a2ui-memory-transport";
+import type { A2uiCalls } from "@/lib/stores/a2ui-transport";
 import { DEFAULT_CAPABILITIES } from "@/lib/stores/capabilities";
 import { platformStore } from "@/lib/stores/platform";
 // The registry this build's composition answers (story 124.1): the one
@@ -10175,9 +10184,65 @@ let mockGitRetirementNotice: GitRetirementNoticeVm | null = {
   ],
 };
 
+/**
+ * Agent surfaces (E03.1b): `a2ui_call` and `a2ui_subscribe` over 3.1a's in-memory store, so the
+ * mirror, the opener and the `a2ui` panel run in the browser with no Rust. `?a2ui=triage` has an
+ * agent draw the triage surface once the subscription has opened, as a live create — the opener
+ * shows it in a panel.
+ */
+const a2uiParam = new URLSearchParams(window.location.search).get("a2ui");
+const a2uiFake = createMemoryA2uiTransport();
+const a2uiHandlers: Record<string, (payload: Record<string, unknown>) => unknown> = {
+  a2ui_call: (payload) => {
+    const operation = String(payload.operation);
+    if (!["a2ui.action_emit", "a2ui.state_get", "a2ui.surface_delete"].includes(operation)) {
+      return Promise.reject({
+        code: "NOT_FOUND",
+        reason: "unknown_operation",
+        message: operation,
+        retryable: false,
+      });
+    }
+    return a2uiFake.transport.call(
+      operation as keyof A2uiCalls,
+      payload.input as A2uiCalls[keyof A2uiCalls]["input"],
+    );
+  },
+  a2ui_subscribe: (payload) => {
+    const channel = payload.channel as MockChannel<A2uiBatchVm>;
+    // The fake opens synchronously: every batch before `onOpened` is an opening batch, and the
+    // command answers their count, as the shell does.
+    let opening = 0;
+    let opened = false;
+    a2uiFake.transport.subscribe(
+      (batch) => {
+        if (!opened) {
+          opening += 1;
+        }
+        channel.onmessage?.(batch);
+      },
+      () => {
+        opened = true;
+        if (a2uiParam === "triage") {
+          // After the answer, as an agent's later call would be: a live create.
+          setTimeout(() => {
+            a2uiFake.agent.upsert(TRIAGE_SURFACE_ID, {
+              components: TRIAGE_COMPONENTS,
+              state: TRIAGE_STATE,
+              title: TRIAGE_TITLE,
+            });
+          }, 300);
+        }
+      },
+    );
+    return opening;
+  },
+};
+
 const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = {
   ...hqHandlers,
   ...wireHandlers,
+  ...a2uiHandlers,
   ...graphMockHandlers(),
   ...sessionHandlers,
   ...peopleHandlers,

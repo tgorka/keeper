@@ -9,6 +9,8 @@
 import { Channel, invoke as tauriInvoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import { isA2uiCallError } from "./a2ui-call-error";
+import type { A2uiBatchVm } from "./gen/A2uiBatchVm";
 import type { AgentCommandResultVm } from "./gen/AgentCommandResultVm";
 import type { AgentSettingsChange } from "./gen/AgentSettingsChange";
 import type { AgentSettingsChangedVm } from "./gen/AgentSettingsChangedVm";
@@ -1024,7 +1026,8 @@ export async function invoke<T>(cmd: string, args?: Record<string, unknown>): Pr
   try {
     return await tauriInvoke<T>(cmd, args);
   } catch (raw) {
-    if (isIpcError(raw)) {
+    // `a2ui_call`'s own refusal keeps its code: a gone surface is not a failure (E03.1b, D2).
+    if (isIpcError(raw) || isA2uiCallError(raw)) {
       throw raw;
     }
     // Backend contract guarantees an IpcError; anything else is unexpected.
@@ -1060,6 +1063,28 @@ export async function capabilities(): Promise<CapabilitiesVm> {
  */
 export async function shellRegistry(): Promise<ShellRegistryVm> {
   return await invoke<ShellRegistryVm>("shell_registry");
+}
+
+/**
+ * Call one `a2ui.*` operation as the person (A2UI/AD-12): the shell forwards it to the store and
+ * decides nothing. Rejects with an `A2uiCallError` (`{code, reason, message, retryable}`, `code` one
+ * of the runtime's: `NOT_FOUND` for a gone surface or an operation outside `a2ui.`).
+ */
+export async function a2uiCall(operation: string, input: unknown): Promise<unknown> {
+  return await invoke<unknown>("a2ui_call", { operation, input });
+}
+
+/**
+ * Follow every agent surface as the person (A2UI/AD-12): one `Channel` carrying each
+ * `a2ui.state_watch` batch verbatim, armed before the command runs. Resolves with how many opening
+ * batches (one full batch per live surface) were sent before the answer; every later batch is a
+ * live change. There is no unsubscribe: the one app-level subscription lives with the document.
+ */
+export async function a2uiSubscribe(onBatch: (batch: A2uiBatchVm) => void): Promise<number> {
+  const channel = new Channel<A2uiBatchVm>();
+  // Armed BEFORE invoking: the opening batches are sent before the command answers.
+  channel.onmessage = onBatch;
+  return await invoke<number>("a2ui_subscribe", { channel });
 }
 
 /**

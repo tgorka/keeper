@@ -5,7 +5,7 @@ import {
   blindEntries,
   type ChunkFacts,
   DEFAULT_OPTIONS,
-  WRAPPER_ENTRY,
+  wrapperReached,
 } from "./check-a2ui-chunks";
 
 const NM = "/repo/node_modules";
@@ -87,6 +87,19 @@ describe("check:a2ui-chunks' analysis", () => {
     expect(report.perEntry).toEqual({ main: 1, capture: 1, voice: 0 });
   });
 
+  it("fails on zod reached statically from main (review (Neon) minor 3)", () => {
+    const chunks = clean().map((item) =>
+      item.name === "main"
+        ? { ...item, moduleIds: [...item.moduleIds, `${NM}/zod/v4/classic/schemas.js`] }
+        : item,
+    );
+    const report = analyseA2uiChunks(chunks);
+    expect(report.ok).toBe(false);
+    expect(report.violations).toEqual([
+      `main › assets/main-x.js › ${NM}/zod/v4/classic/schemas.js`,
+    ]);
+  });
+
   it("fails on an A2UI module in an entry's static module graph that tree-shaking dropped", () => {
     const graph = new Map<string, readonly string[]>([
       ["/repo/main.html", ["/repo/src/main.tsx"]],
@@ -110,20 +123,44 @@ describe("check:a2ui-chunks' analysis", () => {
     expect(analyseA2uiChunks(clean(), DEFAULT_OPTIONS, graph).ok).toBe(true);
   });
 
-  it("fails on a static renderer import in the lazy wrapper's own entry", () => {
-    const wrapper = entry(WRAPPER_ENTRY, {
-      facadeModuleId: "/repo/src/components/a2ui/lazy-surface.tsx",
-      dynamicImports: ["assets/surface-view-x.js"],
-    });
+  it("fails on a static renderer import in the lazy wrapper, reached from main", () => {
     const graph = new Map<string, readonly string[]>([
+      ["/repo/main.html", ["/repo/src/main.tsx"]],
+      ["/repo/src/main.tsx", ["/repo/src/components/a2ui/a2ui-panel.tsx"]],
+      ["/repo/src/components/a2ui/a2ui-panel.tsx", ["/repo/src/components/a2ui/lazy-surface.tsx"]],
       ["/repo/src/components/a2ui/lazy-surface.tsx", [`${NM}/@a2ui/react/index.js`]],
     ]);
-    const entries = [...DEFAULT_OPTIONS.entries, WRAPPER_ENTRY];
-    const report = analyseA2uiChunks([...clean(), wrapper], { ...DEFAULT_OPTIONS, entries }, graph);
+    const report = analyseA2uiChunks(clean(), DEFAULT_OPTIONS, graph);
     expect(report.ok).toBe(false);
-    expect(report.violations).toEqual([
-      `${WRAPPER_ENTRY} › assets/${WRAPPER_ENTRY}-x.js › ${NM}/@a2ui/react/index.js`,
+    expect(report.violations).toEqual([`main › assets/main-x.js › ${NM}/@a2ui/react/index.js`]);
+  });
+
+  it("knows whether main's static module graph reaches the lazy wrapper", () => {
+    const reaching = new Map<string, readonly string[]>([
+      ["/repo/main.html", ["/repo/src/main.tsx"]],
+      ["/repo/src/main.tsx", ["/repo/src/lib/contributions/panels.tsx"]],
+      ["/repo/src/lib/contributions/panels.tsx", ["/repo/src/components/a2ui/a2ui-panel.tsx"]],
+      ["/repo/src/components/a2ui/a2ui-panel.tsx", ["/repo/src/components/a2ui/lazy-surface.tsx"]],
     ]);
+    expect(wrapperReached(clean(), reaching)).toBe(true);
+
+    // Only through a dynamic import (not in the static graph), or not at all: not reached.
+    const notReaching = new Map<string, readonly string[]>([
+      ["/repo/main.html", ["/repo/src/main.tsx"]],
+      ["/repo/src/main.tsx", ["/repo/src/lib/panel-kinds.tsx"]],
+      ["/repo/src/components/a2ui/lazy-surface.tsx", []],
+    ]);
+    expect(wrapperReached(clean(), notReaching)).toBe(false);
+    expect(wrapperReached(clean(), new Map())).toBe(false);
+    // Another entry reaching it does not count for main.
+    const captureOnly = new Map<string, readonly string[]>([
+      ["/repo/main.html", []],
+      ["/repo/capture.html", ["/repo/src/components/a2ui/lazy-surface.tsx"]],
+    ]);
+    expect(wrapperReached(clean(), captureOnly)).toBe(false);
+    expect(
+      wrapperReached(clean(), captureOnly, { entry: "capture", wrapper: /lazy-surface/ }),
+    ).toBe(true);
   });
 
   it("names the entries whose facade the module graph does not hold (a blind run)", () => {

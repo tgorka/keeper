@@ -1109,3 +1109,77 @@ describe("a fold that survives a restart", () => {
     expect(read.folded).toEqual([1]);
   });
 });
+
+describe("an agent surface's panel (E03.1b)", () => {
+  const SURFACE: PanelTargetVm = { kind: "a2ui", surfaceId: "triage_1" };
+  const OTHER: PanelTargetVm = { kind: "a2ui", surfaceId: "orders_1" };
+
+  it("is one panel per surface id, never equal to another kind", () => {
+    expect(sameTarget(SURFACE, { kind: "a2ui", surfaceId: "triage_1" })).toBe(true);
+    expect(sameTarget(SURFACE, OTHER)).toBe(false);
+    expect(sameTarget(SURFACE, { kind: "recording", sessionId: "triage_1" })).toBe(false);
+  });
+
+  it("survives a restart: restores a surface id of the store's grammar and drops any other", () => {
+    expect(isRestorableTarget(SURFACE)).toBe(true);
+    for (const surfaceId of [
+      "../x",
+      "",
+      "ab",
+      "Triage",
+      "1triage",
+      "a-b-c",
+      `a${"b".repeat(56)}`,
+    ]) {
+      expect(isRestorableTarget({ kind: "a2ui", surfaceId }), surfaceId).toBe(false);
+    }
+    const cookie = `${PANELS_COOKIE}=${encodeURIComponent(
+      JSON.stringify({
+        v: 2,
+        a: 0,
+        t: [SURFACE, { kind: "a2ui", surfaceId: "../x" }, { kind: "a2ui", surfaceId: 7 }],
+      }),
+    )}`;
+    expect(readPanelTargets(cookie).targets).toEqual([SURFACE]);
+    hydratePanels(cookie);
+    expect(shown()).toEqual([SURFACE]);
+  });
+
+  it("E03-REQ-05 presentPanel fills the one empty panel a fresh keeper starts with, unfolded", () => {
+    const before = store().activeId;
+    store().toggleFold(before);
+    store().presentPanel(SURFACE);
+    expect(shown()).toEqual([SURFACE]);
+    expect(folds()).toEqual([false]);
+    expect(store().activeId).toBe(before);
+  });
+
+  it("E03-REQ-05 presentPanel appends after the last panel, unfolded, and moves no focus", () => {
+    store().openPanel(A);
+    store().openPanel(B);
+    store().focusPanel(store().panels[0]?.id ?? "");
+    const focused = store().activeId;
+    store().presentPanel(SURFACE);
+    expect(shown()).toEqual([A, B, SURFACE]);
+    expect(store().activeId).toBe(focused);
+    expect(folds()).toEqual([false, false, false]);
+  });
+
+  it("E03-REQ-05 presentPanel leaves a panel already holding the surface as it is, folded too", () => {
+    store().openPanel(A);
+    store().presentPanel(SURFACE);
+    const held = store().panels.find((panel) => sameTarget(panel.target, SURFACE));
+    store().toggleFold(held?.id ?? "");
+    const focused = store().activeId;
+    store().presentPanel(SURFACE);
+    expect(shown()).toEqual([A, SURFACE]);
+    expect(folds()).toEqual([false, true]);
+    expect(store().activeId).toBe(focused);
+  });
+
+  it("presentPanel fills nothing when the only panel already shows something", () => {
+    store().openPanel(A);
+    store().presentPanel(SURFACE);
+    expect(shown()).toEqual([A, SURFACE]);
+  });
+});

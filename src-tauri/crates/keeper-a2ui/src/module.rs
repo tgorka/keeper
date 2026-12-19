@@ -1,6 +1,7 @@
 //! The a2ui module of keeper's runtime (A2UI/AD-8, AD-9; feature `module`):
 //! `keeper-a2ui-api`'s eight operations bound to one shell-created
-//! [`Store`] (A2UI/AD-12).
+//! [`Store`] (A2UI/AD-12), given to the module or opened after the
+//! composition that lists it ([`A2uiModule::opening`]).
 //!
 //! - `surface_upsert`, `surface_delete` and `state_patch` are `present`
 //!   handlers. Their facade functions below take the [`Present`] witness, so
@@ -20,7 +21,7 @@
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 
 use keeper_a2ui_api::catalogue::{MODULE, OPERATIONS};
@@ -28,21 +29,64 @@ use keeper_a2ui_api::op::{
     ActionEmitInput, ActionPollInput, StateGetInput, StatePatchInput, StateWatchInput,
     SurfaceInput, SurfaceUpsertInput,
 };
-use keeper_a2ui_api::A2uiBatchVm;
+use keeper_a2ui_api::{A2uiBatchVm, A2uiPanelKind};
 use keeper_runtime_api::{
     stream_error, Bindings, BoxStream, CallContext, Caller as RuntimeCaller, Contributions, Decide,
-    ErrorCode, Manifest, Module, OpError, Present, Read, Reply,
+    ErrorCode, Manifest, Module, OpError, PanelKindDecl, Present, Read, Reply,
 };
 
 use crate::error::{A2uiError, Code};
 use crate::store::{Caller, Store, Watch};
 
+/// What the module adds to the interface (A2UI/AD-13, MA/AD-9): one panel
+/// kind, `a2ui`, whose panel shows one surface. The shell binds it to a
+/// keeper-owned frame around the lazy renderer; no capability flag and no
+/// `app`-module kind stand in for it.
+static CONTRIBUTIONS: Contributions = Contributions {
+    panel_kinds: &[PanelKindDecl {
+        id: A2uiPanelKind::A2ui.id(),
+        fallback_name: Some("Agent surface"),
+        component: Some(A2uiPanelKind::A2ui.id()),
+    }],
+    ..Contributions::NONE
+};
+
 /// The reason of a store failure that carries none (storage or codec).
 const INTERNAL_REASON: &str = "a2ui_internal";
 
+/// The reason every operation answers while the store a module was
+/// composed to wait for is not open yet ([`A2uiModule::opening`]):
+/// `UNAVAILABLE`, so retryable. Not a store refusal, so not in
+/// `keeper_a2ui_api::reason::ALL`.
+pub const NOT_OPEN_REASON: &str = "a2ui_unavailable";
+
 /// The a2ui module, over the one store the composition root opened.
 pub struct A2uiModule {
-    store: Arc<Store>,
+    source: Source,
+}
+
+/// Where the module finds its store.
+#[derive(Clone)]
+enum Source {
+    /// Opened before the composition.
+    Open(Arc<Store>),
+    /// Put in this slot by the composition root once it opens.
+    Later(&'static OnceLock<Arc<Store>>),
+}
+
+impl Source {
+    fn get(&self) -> Result<Arc<Store>, OpError> {
+        match self {
+            Self::Open(store) => Ok(Arc::clone(store)),
+            Self::Later(slot) => slot.get().cloned().ok_or_else(|| {
+                OpError::new(
+                    ErrorCode::Unavailable,
+                    NOT_OPEN_REASON,
+                    "the surfaces store is not open yet",
+                )
+            }),
+        }
+    }
 }
 
 impl A2uiModule {
@@ -50,13 +94,30 @@ impl A2uiModule {
     /// lists it, so a wire toggle never opens a second store (A2UI/AD-12).
     #[must_use]
     pub fn new(store: Arc<Store>) -> Self {
-        Self { store }
+        Self {
+            source: Source::Open(store),
+        }
     }
 
-    /// The store the module serves.
+    /// The module over the store the composition root opens later into
+    /// `slot`, for a composition built before the store can open (the
+    /// desktop's registry composition is built before any window, and a
+    /// store with a sync target waits for the agents server, E04 story 1).
+    /// Its manifest is [`A2uiModule::new`]'s. Until `slot` holds the store,
+    /// every operation answers `UNAVAILABLE` [`NOT_OPEN_REASON`] and
+    /// `state_watch` ends with that error; once it does, each call reaches
+    /// that store, the same `Arc` every other composition is handed.
     #[must_use]
-    pub fn store(&self) -> &Arc<Store> {
-        &self.store
+    pub fn opening(slot: &'static OnceLock<Arc<Store>>) -> Self {
+        Self {
+            source: Source::Later(slot),
+        }
+    }
+
+    /// The store the module serves, once it is open.
+    #[must_use]
+    pub fn store(&self) -> Option<Arc<Store>> {
+        self.source.get().ok()
     }
 }
 
@@ -194,23 +255,42 @@ impl futures_core::Stream for Batches {
     }
 }
 
+/// `a2ui.state_watch` as the person over every surface, as the module's
+/// binding streams it (each batch as JSON; a lagging follower ends
+/// `RESOURCE_EXHAUSTED` `fell_behind`), with how many of its first batches
+/// are the opening ([`Watch::opening`]). The runtime's stream carries no
+/// such framing, so the shell's subscription, which must tell the opening
+/// from what an agent draws after it (E03-REQ-05), follows the store here.
+///
+/// # Errors
+///
+/// The store's refusal or failure, as the runtime answers it.
+pub fn person_watch(store: &Store) -> Result<(usize, BoxStream<'static, Reply>), OpError> {
+    let watch = store
+        .watch(Caller::Person, StateWatchInput::default())
+        .map_err(|error| op_error(&error))?;
+    let opening = watch.opening();
+    Ok((opening, Box::pin(Batches(Some(next(watch))))))
+}
+
 impl Module for A2uiModule {
     fn manifest(&self) -> Manifest {
         Manifest {
             id: MODULE,
             requires: &[],
             operations: OPERATIONS,
-            contributions: &Contributions::NONE,
+            contributions: &CONTRIBUTIONS,
         }
     }
 
     fn bind(&self, bindings: &mut Bindings) {
-        let store = Arc::clone(&self.store);
+        let source = self.source.clone();
         bindings.present(
             "a2ui.surface_upsert",
             move |context: CallContext<Present>, input: SurfaceUpsertInput| {
-                let store = Arc::clone(&store);
+                let store = source.get();
                 async move {
+                    let store = store?;
                     blocking(move || {
                         let who = caller(context.caller());
                         surface_upsert(&store, context.witness(), who, input)
@@ -219,12 +299,13 @@ impl Module for A2uiModule {
                 }
             },
         );
-        let store = Arc::clone(&self.store);
+        let source = self.source.clone();
         bindings.present(
             "a2ui.surface_delete",
             move |context: CallContext<Present>, input: SurfaceInput| {
-                let store = Arc::clone(&store);
+                let store = source.get();
                 async move {
+                    let store = store?;
                     blocking(move || {
                         let who = caller(context.caller());
                         surface_delete(&store, context.witness(), who, input)
@@ -233,12 +314,13 @@ impl Module for A2uiModule {
                 }
             },
         );
-        let store = Arc::clone(&self.store);
+        let source = self.source.clone();
         bindings.present(
             "a2ui.state_patch",
             move |context: CallContext<Present>, input: StatePatchInput| {
-                let store = Arc::clone(&store);
+                let store = source.get();
                 async move {
+                    let store = store?;
                     blocking(move || {
                         let who = caller(context.caller());
                         state_patch(&store, context.witness(), who, input)
@@ -247,34 +329,43 @@ impl Module for A2uiModule {
                 }
             },
         );
-        let store = Arc::clone(&self.store);
+        let source = self.source.clone();
         bindings.read(
             "a2ui.state_get",
             move |context: CallContext<Read>, input: StateGetInput| {
-                let store = Arc::clone(&store);
+                let store = source.get();
                 let who = caller(context.caller());
-                async move { blocking(move || store.state_get(who, input)).await }
+                async move {
+                    let store = store?;
+                    blocking(move || store.state_get(who, input)).await
+                }
             },
         );
-        let store = Arc::clone(&self.store);
+        let source = self.source.clone();
         bindings.read(
             "a2ui.state_snapshot",
             move |context: CallContext<Read>, input: SurfaceInput| {
-                let store = Arc::clone(&store);
+                let store = source.get();
                 let who = caller(context.caller());
-                async move { blocking(move || store.state_snapshot(who, input)).await }
+                async move {
+                    let store = store?;
+                    blocking(move || store.state_snapshot(who, input)).await
+                }
             },
         );
-        let store = Arc::clone(&self.store);
+        let source = self.source.clone();
         bindings.read(
             "a2ui.action_poll",
             move |context: CallContext<Read>, input: ActionPollInput| {
-                let store = Arc::clone(&store);
+                let store = source.get();
                 let who = caller(context.caller());
-                async move { blocking(move || store.action_poll(who, input)).await }
+                async move {
+                    let store = store?;
+                    blocking(move || store.action_poll(who, input)).await
+                }
             },
         );
-        let store = Arc::clone(&self.store);
+        let source = self.source.clone();
         bindings.stream(
             "a2ui.state_watch",
             move |context: CallContext<Read>,
@@ -282,18 +373,25 @@ impl Module for A2uiModule {
                   -> BoxStream<'static, Reply> {
                 // Memory only, under the store's read lock: the full batches
                 // are queued before any later change commits (A2UI/AD-12).
+                let store = match source.get() {
+                    Ok(store) => store,
+                    Err(error) => return stream_error(error),
+                };
                 match store.watch(caller(context.caller()), input) {
                     Ok(watch) => Box::pin(Batches(Some(next(watch)))),
                     Err(error) => stream_error(op_error(&error)),
                 }
             },
         );
-        let store = Arc::clone(&self.store);
+        let source = self.source.clone();
         bindings.decide(
             "a2ui.action_emit",
             move |context: CallContext<Decide>, input: ActionEmitInput| {
-                let store = Arc::clone(&store);
-                async move { blocking(move || action_emit(&store, context.witness(), input)).await }
+                let store = source.get();
+                async move {
+                    let store = store?;
+                    blocking(move || action_emit(&store, context.witness(), input)).await
+                }
             },
         );
     }

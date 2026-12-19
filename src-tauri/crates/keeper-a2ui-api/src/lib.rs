@@ -30,6 +30,9 @@ pub mod op;
 pub mod ports;
 pub mod reason;
 
+use serde::{Deserialize, Serialize};
+use ts_rs::TS;
+
 pub use batch::{
     A2uiBatchVm, A2uiCreateSurface, A2uiDeleteSurface, A2uiMessage, A2uiUpdateComponents,
     A2uiUpdateDataModel, A2uiVersion,
@@ -50,6 +53,29 @@ pub const DISMISSED_EVENT: &str = "surface_dismissed";
 /// The source component of a system action: keeper's own chrome, never a
 /// component of the surface (a component id cannot start with `$`).
 pub const CHROME_SOURCE: &str = "$keeper_chrome";
+
+/// The panel kind the `a2ui` module contributes to the shell (A2UI/AD-13):
+/// one panel shows one surface. Its serde form is the kind's id, and the
+/// frontend's `PanelKind | A2uiPanelKind` equals `PanelTargetVm["kind"]`
+/// (`src/lib/contributions/kinds.ts`), so a target kind no module declares
+/// fails `bun run typecheck`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[serde(rename_all = "kebab-case")]
+#[ts(export)]
+pub enum A2uiPanelKind {
+    /// One agent-drawn surface.
+    A2ui,
+}
+
+impl A2uiPanelKind {
+    /// Kebab-case identifier matching this variant's serialized form.
+    #[must_use]
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::A2ui => "a2ui",
+        }
+    }
+}
 
 /// The contract's bounds, `syncular/limits.json`, compiled in.
 const LIMITS_JSON: &str = include_str!("../../../../syncular/limits.json");
@@ -200,6 +226,17 @@ mod tests {
         assert_eq!(compiled, file);
         assert_eq!(LIMITS.get("a2uiMaxComponents"), Some(LIMITS.max_components));
         assert_eq!(LIMITS.get("jobRowMaxBytes"), None);
+    }
+
+    /// The panel kind's serde form is its id, and the id is the module's.
+    #[test]
+    fn the_panel_kind_serializes_as_its_id() {
+        let kind = A2uiPanelKind::A2ui;
+        assert_eq!(
+            serde_json::to_value(kind).expect("serialize"),
+            Value::from(kind.id())
+        );
+        assert_eq!(kind.id(), MODULE);
     }
 
     /// The system action's source can never be a component's id.

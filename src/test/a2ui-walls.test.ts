@@ -160,7 +160,10 @@ function boundaryViolations(files: ReadonlyMap<string, string>): string[] {
 /** The files the approval wall guards. */
 function walled(file: string): boolean {
   return (
-    (RENDERER.test(file) || /^src\/lib\/stores\/a2ui([^/]*$|\/)/.test(file)) &&
+    (RENDERER.test(file) ||
+      /^src\/lib\/stores\/a2ui([^/]*$|\/)/.test(file) ||
+      /^src\/hooks\/use-a2ui[^/]*$/.test(file) ||
+      /^src\/lib\/ipc\/a2ui[^/]*$/.test(file)) &&
     !/\.test\.(ts|tsx)$/.test(file)
   );
 }
@@ -316,6 +319,20 @@ describe("E03-REQ-22: the A2UI renderer never reaches approvals (INV-3, C2)", ()
     const violations = approvalViolations(mutated(file, line));
     expect(violations).toHaveLength(1);
     expect(violations[0]).toContain(`${file}:1 ${what}`);
+  });
+
+  it("guards the a2ui hooks and ipc helpers too (review (Neon) minor 4)", () => {
+    const seen = [...tree().keys()].filter(walled);
+    expect(seen).toContain("src/hooks/use-a2ui-surfaces.ts");
+    expect(seen).toContain("src/lib/ipc/a2ui-call-error.ts");
+    expect(walled("src/lib/ipc/client.ts")).toBe(false);
+    const violations = approvalViolations(
+      mutated(
+        "src/hooks/use-a2ui-surfaces.ts",
+        'import { agentSessionApprovalDecide } from "@/lib/ipc/client";',
+      ),
+    );
+    expect(violations).toHaveLength(1);
   });
 
   it("guards a module under src/lib/stores/a2ui/, and still not its tests", () => {
