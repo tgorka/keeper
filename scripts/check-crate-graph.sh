@@ -12,6 +12,7 @@ bun run check:paths-pure
 bun run check:ported-pure
 bun run check:llm-lean
 bun run check:agent-tauri-free
+bun run check:daemon-lean
 bun run check:nse-lean
 bun run check:graph-protocol-lean
 bun run check:one-sqlite

@@ -18,6 +18,7 @@
   "keeper-jobs-api": "contract",
   "keeper-jobs": "implementation",
   "keeper-core-adapter": "adapter",
+  "keeper-daemon": "composition-root",
   "keeper-notes-api": "contract",
   "keeper-sessions-api": "contract",
   "keeper-llm": "legacy",

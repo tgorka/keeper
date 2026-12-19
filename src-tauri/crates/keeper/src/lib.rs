@@ -218,6 +218,10 @@ mod a2ui_ipc;
 // socket that serves it.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod module_ports;
+// The ports the shell lends keeper-daemon's composition (KD/AD-1): beside the
+// socket its switch-on composition serves.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod daemon_shell;
 // Settings › Local socket (story 123.4): on every desktop, `unsupported` off
 // macOS and Linux.
 #[cfg(desktop)]

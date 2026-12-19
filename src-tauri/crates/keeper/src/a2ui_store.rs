@@ -1,12 +1,12 @@
 //! The data directory's one A2UI surfaces store (A2UI/AD-12; E02, E03,
 //! E04 story 1), opened once per process and kept for it, so every
-//! composition that lists the `a2ui` module is handed the same store: the
-//! registry composition (built in `run()` before any window, with
-//! `A2uiModule::opening` over [`slot`], so the `a2ui` panel kind is listed
-//! and the shell's `a2ui_call` / `a2ui_subscribe` reach the store once it
-//! opens) and every composition of the wire (each toggle recomposes it,
-//! with `A2uiModule::new` over [`get`]). The desktop only: iOS and Android
-//! link no A2UI crate.
+//! composition of the app's core (`keeper_daemon::Core`, KD/AD-1) that lists
+//! the `a2ui` module reaches the same store through [`slot`]
+//! (`A2uiModule::opening`): the start's (in `run()` before any window, so
+//! the `a2ui` panel kind is listed and the shell's `a2ui_call` /
+//! `a2ui_subscribe` reach the store once it opens), each switch-on's (the
+//! socket's and, from then on, the shell's), and Settings' transient ones.
+//! The desktop only: iOS and Android link no A2UI crate.
 //!
 //! Who opens it, and when ([`will_open`]): only the process holding the
 //! data directory's lock, at the top of the holder's task
@@ -72,8 +72,21 @@ struct Settles;
 
 impl Drop for Settles {
     fn drop(&mut self) {
-        SETTLED.send_replace(true);
+        settle();
     }
+}
+
+/// Set once the opening has settled with no store: this process will not
+/// open one, so the `a2ui` module answers non-retryable `UNAVAILABLE`
+/// (`keeper_a2ui::FAILED_REASON`) instead of "not open yet".
+static FAILED: AtomicBool = AtomicBool::new(false);
+
+/// Mark the opening settled, and failed when it left no store.
+fn settle() {
+    if STORE.get().is_none() {
+        FAILED.store(true, Ordering::Release);
+    }
+    SETTLED.send_replace(true);
 }
 
 /// Whether this process may open the store, asked when the registry
@@ -94,9 +107,14 @@ pub(crate) fn will_open() -> bool {
     }
 }
 
-/// The slot the store is kept in, for `A2uiModule::opening`.
-pub(crate) fn slot() -> &'static OnceLock<Arc<Store>> {
-    &STORE
+/// The slot the store is kept in and the flag set when its opening
+/// settled without one, for the core's `a2ui` module
+/// (`A2uiModule::opening(..).with_failure(..)`).
+pub(crate) fn slot() -> keeper_daemon::A2uiSlot {
+    keeper_daemon::A2uiSlot {
+        store: &STORE,
+        failed: &FAILED,
+    }
 }
 
 /// Open `<data dir>/a2ui/a2ui.db` once, on the backend the device's sync
@@ -184,7 +202,7 @@ async fn sync_link(data_dir: &Path) -> Option<(Option<SyncLink>, bool)> {
 /// data directory's lock and will never open one, so [`opened`] answers
 /// `None` at once instead of waiting out its bound.
 pub(crate) fn none_opens() {
-    SETTLED.send_replace(true);
+    settle();
 }
 
 /// The store, once its opening has finished: at once when it is open,

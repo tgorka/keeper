@@ -21,6 +21,7 @@
 
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 
@@ -60,6 +61,12 @@ const INTERNAL_REASON: &str = "a2ui_internal";
 /// `keeper_a2ui_api::reason::ALL`.
 pub const NOT_OPEN_REASON: &str = "a2ui_unavailable";
 
+/// The reason every operation answers once the composition root's opening
+/// of the store a module waits for has ended without one
+/// ([`A2uiModule::with_failure`]): `UNAVAILABLE`, not retryable, since this
+/// process will not open it. Not a store refusal either.
+pub const FAILED_REASON: &str = "a2ui_store_failed";
+
 /// The a2ui module, over the one store the composition root opened.
 pub struct A2uiModule {
     source: Source,
@@ -70,20 +77,30 @@ pub struct A2uiModule {
 enum Source {
     /// Opened before the composition.
     Open(Arc<Store>),
-    /// Put in this slot by the composition root once it opens.
-    Later(&'static OnceLock<Arc<Store>>),
+    /// Put in this slot by the composition root once it opens; the flag,
+    /// when given, is set once its opening has ended without a store.
+    Later(&'static OnceLock<Arc<Store>>, Option<&'static AtomicBool>),
 }
 
 impl Source {
     fn get(&self) -> Result<Arc<Store>, OpError> {
         match self {
             Self::Open(store) => Ok(Arc::clone(store)),
-            Self::Later(slot) => slot.get().cloned().ok_or_else(|| {
-                OpError::new(
-                    ErrorCode::Unavailable,
-                    NOT_OPEN_REASON,
-                    "the surfaces store is not open yet",
-                )
+            Self::Later(slot, failed) => slot.get().cloned().ok_or_else(|| {
+                if failed.is_some_and(|failed| failed.load(Ordering::Acquire)) {
+                    OpError::new(
+                        ErrorCode::Unavailable,
+                        FAILED_REASON,
+                        "the surfaces store could not be opened",
+                    )
+                    .retryable(false)
+                } else {
+                    OpError::new(
+                        ErrorCode::Unavailable,
+                        NOT_OPEN_REASON,
+                        "the surfaces store is not open yet",
+                    )
+                }
             }),
         }
     }
@@ -110,7 +127,22 @@ impl A2uiModule {
     #[must_use]
     pub fn opening(slot: &'static OnceLock<Arc<Store>>) -> Self {
         Self {
-            source: Source::Later(slot),
+            source: Source::Later(slot, None),
+        }
+    }
+
+    /// The [`A2uiModule::opening`] module told, through `failed`, when the
+    /// composition root's opening has ended without a store: from then on
+    /// every operation answers `UNAVAILABLE` [`FAILED_REASON`], not
+    /// retryable, instead of [`NOT_OPEN_REASON`]. A module over an open
+    /// store ([`A2uiModule::new`]) is unchanged.
+    #[must_use]
+    pub fn with_failure(self, failed: &'static AtomicBool) -> Self {
+        match self.source {
+            Source::Later(slot, _) => Self {
+                source: Source::Later(slot, Some(failed)),
+            },
+            Source::Open(_) => self,
         }
     }
 

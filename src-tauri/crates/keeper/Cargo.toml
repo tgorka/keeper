@@ -45,6 +45,11 @@ keeper-ports = { path = "../keeper-ports" }
 # composition roots that turn the contributions on (DR-14).
 keeper-runtime = { path = "../keeper-runtime" }
 keeper-runtime-api = { path = "../keeper-runtime-api" }
+# The one module list and the one live runtime per data directory (KD/AD-1,
+# story E01 S1): the shell's commands and, on macOS and Linux, the socket
+# dispatch to what its `Core` holds. On every target: a phone embeds it with
+# no wire and no A2UI crate.
+keeper-daemon = { path = "../keeper-daemon" }
 keeper-app-api = { path = "../keeper-app-api", features = ["catalogue"] }
 # What keeper already holds, by name (story 123.8): the adapter over the
 # frozen keeper-core. Its modules are composed only on macOS and Linux,
@@ -192,22 +197,22 @@ zbus = { workspace = true }
 
 # Agent surfaces (A2UI/AD-1, AD-12; E02, E03): the store and its module,
 # opened once per process by the holder of the data directory's lock and
-# listed in the registry composition (the `a2ui` panel kind, `a2ui_call`,
-# `a2ui_subscribe`) and in every composition of the wire, over the same
-# `Arc`. The desktop only: iOS and Android link no A2UI crate
-# (`check:ios-graph`, `check:android-graph`). `keeper-a2ui-api` names the
-# batch and panel kind, `futures-core` the stream `a2ui_subscribe` drains.
+# listed by keeper-daemon's one runtime over the store's slot (the `a2ui`
+# panel kind, `a2ui_call`, `a2ui_subscribe`, the socket's `a2ui.*`). The
+# desktop only: iOS and Android link no A2UI crate (`check:ios-graph`,
+# `check:android-graph`). `keeper-a2ui-api` names the batch and panel kind,
+# `futures-core` the stream `a2ui_subscribe` drains.
 #
 # keeper's local socket (story 123.3, SR-20, XR-7; Linux since E02.2): the
-# data directory's lock, the wire, and the runtime composed with the `graph`
-# module, worker-free (`src/wire.rs`), on macOS and Linux alike. The runtime
-# crates themselves are on every target (story 124.1); a phone links none
-# of these three.
+# data directory's lock (`src/wire.rs`) and the Graph view's `graph` module,
+# worker-free, on macOS and Linux alike; keeper-daemon composes the socket's
+# runtime and follows its switch (so the shell links `keeper-wire` only
+# through it). The runtime crates themselves are on every target (story
+# 124.1); a phone links neither of these two.
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
 keeper-a2ui = { path = "../keeper-a2ui", features = ["module"] }
 keeper-a2ui-api = { path = "../keeper-a2ui-api" }
 futures-core = { workspace = true }
-keeper-wire = { path = "../keeper-wire" }
 keeper-wire-api = { path = "../keeper-wire-api" }
 keeper-graph = { path = "../keeper-graph", features = ["module"] }
 
