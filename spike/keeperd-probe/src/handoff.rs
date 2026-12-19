@@ -1,6 +1,7 @@
-//! The fd hand-over of KD/AD-7: the daemon maps exactly one end of a socket
-//! pair onto fd 3 inside the forked child only (`command-fds`, see
-//! `daemon.rs`) and names it in `KEEPER_SHELL_FD`; the shell adopts it,
+//! The fd hand-over of KD/AD-7: the daemon clears `FD_CLOEXEC` on exactly one
+//! end of a socket pair inside the forked child only, at its own number
+//! (`command-fds`' `preserved_fds`, see `daemon.rs`), and names that number
+//! in `KEEPER_SHELL_FD`; the shell adopts it,
 //! makes it close-on-exec again and forgets the variable, so nothing the
 //! shell starts inherits the person's authority.
 
@@ -12,8 +13,16 @@ use rustix::io::FdFlags;
 /// The variable naming the shell's end of the pair.
 pub const SHELL_FD_VAR: &str = "KEEPER_SHELL_FD";
 
-/// The descriptor number the shell's end lands on in the child.
-pub const SHELL_FD: RawFd = 3;
+/// Whether descriptor `fd`, owned elsewhere in this process (by a live
+/// `Command`), is close-on-exec right now; `None` when it is not open.
+#[allow(unsafe_code)]
+pub fn cloexec_of_raw(fd: RawFd) -> Option<bool> {
+    // SAFETY: `fcntl(F_GETFD)` on any integer is sound: it only reads the
+    // descriptor table and answers -1 for a number that is not open; no
+    // borrow or ownership is created.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+    (flags != -1).then_some(flags & libc::FD_CLOEXEC != 0)
+}
 
 /// Why the shell holds no pair end.
 #[derive(Debug)]

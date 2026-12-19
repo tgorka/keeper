@@ -13,6 +13,7 @@ mod impostor;
 mod pair;
 mod probe;
 mod shell;
+mod spawncheck;
 
 use std::io::IsTerminal as _;
 use std::path::PathBuf;
@@ -117,7 +118,7 @@ fn main() -> ExitCode {
     init_tracing();
     let mut argv: Vec<String> = std::env::args().skip(1).collect();
     if argv.is_empty() {
-        tracing::error!("usage: keeperd-probe daemon|shell|bench|launch|impostor …");
+        tracing::error!("usage: keeperd-probe daemon|shell|bench|launch|impostor|spawn-check …");
         return ExitCode::from(2);
     }
     let role = argv.remove(0);
@@ -128,6 +129,7 @@ fn main() -> ExitCode {
         "bench" => shell::main(&args, shell::Mode::Bench),
         "launch" => launch(&args),
         "impostor" => impostor::main(&args),
+        "spawn-check" => spawncheck::main(),
         other => Err(format!("unknown role {other}").into()),
     };
     match result {

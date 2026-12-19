@@ -15,7 +15,7 @@ use keeper_wire_api::DataLock;
 use tokio::signal::unix::{signal, SignalKind};
 use tokio::sync::broadcast;
 
-use command_fds::{CommandFdExt as _, FdMapping};
+use command_fds::CommandFdExt as _;
 
 use crate::handoff::{self, SHELL_FD_VAR};
 use crate::probe::{Counts, ProbeModule};
@@ -101,37 +101,37 @@ async fn run(
     );
 
     // The pair: both ends stay close-on-exec in this process for their whole
-    // life. `command-fds` maps the shell's end onto fd 3 inside the forked
-    // child only (its audited `pre_exec`: `dup2`, which leaves the copy
-    // inheritable), so no other spawn racing on another thread of this
-    // multi-threaded runtime can ever inherit it (review HIGH 1).
+    // life. `command-fds`' `preserved_fds` clears `FD_CLOEXEC` on the shell's
+    // end inside the forked child only, at the end's own number, so no other
+    // spawn racing on another runtime thread inherits it (review HIGH 1), and
+    // std's exec-error channel can never take that number, because the
+    // command keeps the end open until it is dropped (re-review MED A: a
+    // fixed child fd 3 could be the channel's write end).
     let (ours, theirs) = std::os::unix::net::UnixStream::pair()?;
     let theirs = std::os::fd::OwnedFd::from(theirs);
-    let parent_fd = theirs.as_raw_fd();
+    let fd = theirs.as_raw_fd();
     let mut command = tokio::process::Command::new(&child.exe);
     command
         .args(&child.args)
-        .env(SHELL_FD_VAR, handoff::SHELL_FD.to_string())
+        .env(SHELL_FD_VAR, fd.to_string())
         .env(DATA_VAR, &data_dir)
         .kill_on_drop(true);
-    command
-        .fd_mappings(vec![FdMapping {
-            parent_fd: theirs,
-            child_fd: handoff::SHELL_FD,
-        }])
-        .map_err(|_| "fd 3 is already mapped")?;
+    command.preserved_fds(vec![theirs]);
     let started = std::time::Instant::now();
     let mut shell = command.spawn()?;
+    let spawn_us = started.elapsed().as_micros() as u64;
+    // Read, not assumed (re-review LOW C): the parent's copy, still owned by
+    // `command`, is close-on-exec after the spawn.
+    let parent_cloexec = handoff::cloexec_of_raw(fd);
     // `command` owns the parent's copy of the shell's end: drop it now, so
     // the daemon keeps no copy (and the pair closes when the shell exits).
     drop(command);
     tracing::info!(
         shell_pid = shell.id(),
-        fd = handoff::SHELL_FD,
-        parent_fd,
-        parent_cloexec = true,
+        fd,
+        parent_cloexec = ?parent_cloexec,
         exe = %child.exe.display(),
-        spawn_us = started.elapsed().as_micros() as u64,
+        spawn_us,
         "daemon started the shell with one end of a socket pair"
     );
     ours.set_nonblocking(true)?;

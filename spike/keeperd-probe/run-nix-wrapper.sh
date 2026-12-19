@@ -56,8 +56,8 @@ for exe in "$WRAPPER" "$OUTER"; do
       failed=1
     fi
   }
-  expect "shell adopted fd 3, close-on-exec again, variable unset" \
-    'shell adopted its end of the pair .*fd=3 cloexec=true env_unset=true'
+  expect "shell adopted its end, close-on-exec again, variable unset" \
+    'shell adopted its end of the pair .*fd=[0-9]+ cloexec=true env_unset=true'
   expect "pair probe.decide as Local" 'shell call over the pair .*operation="probe.decide".*local=true'
   expect "wire.sock decide/secret NOT_FOUND on Cli and Mcp" \
     'shell call over wire.sock .*operation="probe.(decide|secret)" answer=Err\("NOT_FOUND' 4

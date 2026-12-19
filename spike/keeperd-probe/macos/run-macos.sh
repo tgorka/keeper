@@ -187,17 +187,24 @@ grep -E "daemon.ready|started the shell|probe.link ran|pair call answered|the sh
 
 say "assertions over the logs"
 SW="$LOGS/swift.log"
-expect_log "shell adopted fd 3, close-on-exec again, variable unset" "$SW" \
-  'shell adopted its end of the pair fd=3 cloexec=true env_unset=true'
+expect_log "shell adopted its end, close-on-exec again, variable unset" "$SW" \
+  'shell adopted its end of the pair fd=[0-9]+ cloexec=true env_unset=true'
 expect_log "probe.decide over the pair as Local" "$SW" 'shell call over the pair operation=probe.decide .*"caller":"local".* local=true'
 expect_log "probe.secret over the pair as Local" "$SW" 'shell call over the pair operation=probe.secret .*"caller":"local".* local=true'
 expect_log "decide/secret over wire.sock answer NOT_FOUND on cli and mcp" "$SW" \
   'shell call over wire.sock door=(cli|mcp) operation=probe.(decide|secret) answer=error NOT_FOUND' 4
-expect_log "a child of the shell sees neither the fd nor the variable" "$SW" 'child_sees=fd3=closed KEEPER_SHELL_FD=unset'
-expect_log "the daemon started the shell on fd 3, its own copy close-on-exec" "$LOGS/daemon.log" \
-  'daemon started the shell with one end of a socket pair .*fd=3 .*parent_cloexec=true'
+expect_log "a child of the shell sees neither the fd nor the variable" "$SW" 'child_sees=fd[0-9]+=closed KEEPER_SHELL_FD=unset'
+expect_log "the daemon started the shell, its own copy of the end close-on-exec (read)" "$LOGS/daemon.log" \
+  'daemon started the shell with one end of a socket pair .*fd=[0-9]+ parent_cloexec=Some\(true\)'
 expect_log "launcher path: the link reached the daemon over wire.sock" "$LOGS/daemon.log" \
   'probe.link ran: handing the link to the shell caller=wire:cli'
+
+say "spawn-check: a shell path that cannot be executed makes spawn fail (fd 0 and fd 3 free)"
+if "$PROBE" spawn-check 2>&1 | tee -a "$OUT" | grep -q 'spawn-check.summary .*preserved_answers_err=true'; then
+  note "ok: preserved_fds spawn of a missing shell answers Err"
+else
+  fail "spawn-check: preserved_fds spawn of a missing shell did not answer Err"
+fi
 
 say "bench: 1000 probe.ping round trips over the pair and over wire.sock"
 "$PROBE" daemon --data-dir "$ROOT/bench" --child bench --exit-with-child 2>&1 | grep -E "bench:" | tee -a "$OUT" ||

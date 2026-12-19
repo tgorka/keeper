@@ -196,15 +196,24 @@ grep -E "daemon.ready|started the shell|adopted|over the pair|over wire.sock|han
   "$OUT/journal.log" | tee -a "$OUT/run.log"
 
 say "assertions over the daemon's journal"
-expect_journal "shell adopted fd 3, close-on-exec again, variable unset" \
-  'shell adopted its end of the pair .*fd=3 cloexec=true env_unset=true'
+expect_journal "the daemon started the shell, its own copy of the end close-on-exec (read)" \
+  'daemon started the shell with one end of a socket pair .*fd=[0-9]+ parent_cloexec=Some\(true\)'
+expect_journal "shell adopted its end, close-on-exec again, variable unset" \
+  'shell adopted its end of the pair .*fd=[0-9]+ cloexec=true env_unset=true'
 expect_journal "probe.decide over the pair as Local" 'shell call over the pair .*operation="probe.decide".*"caller": String\("local"\).*local=true'
 expect_journal "probe.secret over the pair as Local" 'shell call over the pair .*operation="probe.secret".*"caller": String\("local"\).*local=true'
 expect_journal "decide/secret over wire.sock answer NOT_FOUND on Cli and Mcp" \
   'shell call over wire.sock .*operation="probe.(decide|secret)" answer=Err\("NOT_FOUND' 4
 expect_journal "no wire.sock decide/secret ran a handler" 'handler counts .*"decide": Number\(1\).*"secret": Number\(1\)'
-expect_journal "a child of the shell sees neither the fd nor the variable" 'child_sees=fd3=closed KEEPER_SHELL_FD=unset'
+expect_journal "a child of the shell sees neither the fd nor the variable" 'child_sees=fd[0-9]+=closed KEEPER_SHELL_FD=unset'
 expect_journal "launcher path: links reached the daemon over wire.sock" 'probe.link ran: handing the link to the shell caller=wire:cli' 2
+
+say "spawn-check: a shell path that cannot be executed makes spawn fail (fd 0 and fd 3 free)"
+if "$BIN" spawn-check 2>&1 | tee -a "$OUT/run.log" | grep -q 'spawn-check.summary .*preserved_answers_err=true'; then
+  echo "ok: preserved_fds spawn of a missing shell answers Err" | tee -a "$OUT/run.log"
+else
+  fail "spawn-check: preserved_fds spawn of a missing shell did not answer Err"
+fi
 
 say "bench: 1000 probe.ping round trips over the pair and over wire.sock"
 "$BIN" daemon --data-dir "$BENCH_DATA" --child bench --exit-with-child 2>&1 |
