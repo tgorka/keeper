@@ -143,6 +143,68 @@ export function encodeRgbPng({ width, height, pixels }: Png): Uint8Array {
   ]);
 }
 
+/**
+ * Encode RGBA as an 8-bit colour-type-6 PNG, choosing each row's filter by the
+ * minimum-sum-of-absolute-differences heuristic and deflating at level 9.
+ *
+ * Written for the journey's cut-outs (`scripts/lib/journey-art.ts`): their PNG
+ * fallback is the defringed pixels themselves, so the encoder is lossless by
+ * construction and `decodePng` reads back exactly what was written. No ancillary
+ * chunk is emitted, so the bytes depend only on the pixels and on zlib.
+ */
+export function encodeRgbaPng({ width, height, pixels }: Png): Uint8Array {
+  const stride = width * 4;
+  const raw = new Uint8Array((stride + 1) * height);
+  const candidate = new Uint8Array(stride);
+  const best = new Uint8Array(stride);
+  for (let y = 0; y < height; y++) {
+    const row = pixels.subarray(y * stride, (y + 1) * stride);
+    const prior = y > 0 ? pixels.subarray((y - 1) * stride, y * stride) : null;
+    let bestFilter = 0;
+    let bestScore = Number.POSITIVE_INFINITY;
+    for (let filter = 0; filter <= 4; filter++) {
+      let score = 0;
+      for (let i = 0; i < stride; i++) {
+        const a = i >= 4 ? row[i - 4] : 0;
+        const b = prior === null ? 0 : prior[i];
+        const c = prior !== null && i >= 4 ? prior[i - 4] : 0;
+        let predicted = 0;
+        if (filter === 1) predicted = a;
+        else if (filter === 2) predicted = b;
+        else if (filter === 3) predicted = (a + b) >> 1;
+        else if (filter === 4) {
+          const pa = Math.abs(b - c);
+          const pb = Math.abs(a - c);
+          const pc = Math.abs(a + b - 2 * c);
+          predicted = pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
+        }
+        const value = (row[i] - predicted) & 255;
+        candidate[i] = value;
+        score += value < 128 ? value : 256 - value;
+      }
+      if (score < bestScore) {
+        bestScore = score;
+        bestFilter = filter;
+        best.set(candidate);
+      }
+    }
+    raw[y * (stride + 1)] = bestFilter;
+    raw.set(best, y * (stride + 1) + 1);
+  }
+  const ihdr = new Uint8Array(13);
+  const view = new DataView(ihdr.buffer);
+  view.setUint32(0, width);
+  view.setUint32(4, height);
+  ihdr[8] = 8;
+  ihdr[9] = 6;
+  return Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    chunk("IHDR", ihdr),
+    chunk("IDAT", new Uint8Array(deflateSync(raw, { level: 9 }))),
+    chunk("IEND", new Uint8Array(0)),
+  ]);
+}
+
 export type Hole = { area: number; box: [number, number, number, number] };
 
 /**

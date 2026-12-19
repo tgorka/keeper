@@ -65,6 +65,36 @@
       # `imports = [ keeper.nixosModules.default ]; programs.keeper.enable = true;`
       nixosModules.default = import ./nix/module.nix self;
 
+      # The journey art's encoders (RJ/AD-9): `scripts/journey-art.sh` runs in
+      # this shell, so the derived AVIF and WebP files come from the libavif and
+      # libwebp of the nixpkgs flake.lock pins. Build-time tools only: nothing
+      # here is linked into keeper. libavif is BSD-2-Clause, libwebp
+      # BSD-3-Clause.
+      #
+      # Unlike the package, the shell is offered on every system keeper is
+      # developed on, so the Mac path derives with the same pinned encoders.
+      devShells =
+        nixpkgs.lib.genAttrs
+          [
+            "x86_64-linux"
+            "aarch64-linux"
+            "aarch64-darwin"
+          ]
+          (
+            shellSystem:
+            let
+              shellPkgs = nixpkgs.legacyPackages.${shellSystem};
+            in
+            {
+              art = shellPkgs.mkShell {
+                packages = [
+                  shellPkgs.libavif
+                  shellPkgs.libwebp
+                ];
+              };
+            }
+          );
+
       # For home-manager: `home.packages = [ keeper.packages.x86_64-linux.default ];`
       apps.${system}.default = {
         type = "app";

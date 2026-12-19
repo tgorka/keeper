@@ -34,19 +34,18 @@
  * Run: bun run check:a2ui-chunks
  */
 import { gzipSync } from "node:zlib";
+import {
+  blindEntries,
+  buildChunks,
+  type ChunkFacts,
+  entryChunk,
+  lazySet,
+  type ModuleGraph,
+  moduleClosure,
+  staticMatches,
+} from "./lib/vite-chunks";
 
-/** What the guard reads of one Rollup output chunk. */
-export interface ChunkFacts {
-  fileName: string;
-  name: string;
-  isEntry: boolean;
-  isDynamicEntry: boolean;
-  facadeModuleId: string | null;
-  imports: readonly string[];
-  dynamicImports: readonly string[];
-  moduleIds: readonly string[];
-  code: string;
-}
+export { blindEntries, type ChunkFacts, type ModuleGraph };
 
 export interface A2uiChunkOptions {
   /** The entry chunks that must stay free of the renderer. */
@@ -87,47 +86,7 @@ export const DEFAULT_OPTIONS: A2uiChunkOptions = {
 /** A module of the renderer's packages. */
 export const A2UI_MODULE = /node_modules\/(@a2ui\/|lit\/|lit-html\/|lit-element\/|@lit\/|zod\/)/;
 
-/** The chunks a chunk loads statically, itself included. */
-function staticClosure(start: ChunkFacts, byFile: ReadonlyMap<string, ChunkFacts>): ChunkFacts[] {
-  const seen = new Map<string, ChunkFacts>();
-  const stack = [start];
-  while (stack.length > 0) {
-    const chunk = stack.pop();
-    if (chunk === undefined || seen.has(chunk.fileName)) {
-      continue;
-    }
-    seen.set(chunk.fileName, chunk);
-    for (const imported of chunk.imports) {
-      const next = byFile.get(imported);
-      if (next !== undefined) {
-        stack.push(next);
-      }
-    }
-  }
-  return [...seen.values()];
-}
-
 const kb = (bytes: number) => (bytes / 1024).toFixed(1);
-
-/** Module id → the ids it imports statically, as Rollup's module graph has it. */
-export type ModuleGraph = ReadonlyMap<string, readonly string[]>;
-
-/**
- * The named entries whose facade the module graph does not hold: the graph half would see nothing
- * of them, so a tree-shaken bare import there would pass. The guard refuses to run blind.
- */
-export function blindEntries(
-  chunks: readonly ChunkFacts[],
-  entries: readonly string[],
-  graph: ModuleGraph,
-): string[] {
-  return entries.filter((entry) => {
-    const chunk = chunks.find((candidate) => candidate.isEntry && candidate.name === entry);
-    return (
-      chunk !== undefined && (chunk.facadeModuleId === null || !graph.has(chunk.facadeModuleId))
-    );
-  });
-}
 
 /** The entry that must reach the lazy wrapper statically, and the wrapper. */
 export interface WrapperOptions {
@@ -140,21 +99,6 @@ export const DEFAULT_WRAPPER: WrapperOptions = {
   wrapper: /src\/components\/a2ui\/lazy-surface\.tsx$/,
 };
 
-/** The modules a module imports statically, transitively, itself included. */
-function moduleClosure(start: string, graph: ModuleGraph): string[] {
-  const seen = new Set<string>();
-  const stack = [start];
-  while (stack.length > 0) {
-    const id = stack.pop();
-    if (id === undefined || seen.has(id)) {
-      continue;
-    }
-    seen.add(id);
-    stack.push(...(graph.get(id) ?? []));
-  }
-  return [...seen];
-}
-
 /**
  * Whether the entry's static module graph reaches the lazy wrapper (E03-REQ-09): the `a2ui` panel
  * binding is bound into the strip, so `main` imports the wrapper statically and the renderer only
@@ -165,7 +109,7 @@ export function wrapperReached(
   graph: ModuleGraph,
   options: WrapperOptions = DEFAULT_WRAPPER,
 ): boolean {
-  const chunk = chunks.find((candidate) => candidate.isEntry && candidate.name === options.entry);
+  const chunk = entryChunk(chunks, options.entry);
   if (chunk === undefined || chunk.facadeModuleId === null) {
     return false;
   }
@@ -183,47 +127,19 @@ export function analyseA2uiChunks(
   const perEntry: Record<string, number> = {};
 
   for (const entry of options.entries) {
-    const chunk = chunks.find((candidate) => candidate.isEntry && candidate.name === entry);
+    const chunk = entryChunk(chunks, entry);
     if (chunk === undefined) {
       missing.push(entry);
       continue;
     }
-    const found = new Map<string, string>();
-    for (const member of staticClosure(chunk, byFile)) {
-      for (const id of member.moduleIds) {
-        if (A2UI_MODULE.test(id)) {
-          found.set(id, member.fileName);
-        }
-      }
-    }
-    if (chunk.facadeModuleId !== null) {
-      for (const id of moduleClosure(chunk.facadeModuleId, graph)) {
-        if (A2UI_MODULE.test(id) && !found.has(id)) {
-          found.set(id, chunk.fileName);
-        }
-      }
-    }
+    const found = staticMatches(chunk, byFile, graph, A2UI_MODULE);
     for (const [id, fileName] of found) {
       violations.push(`${entry} › ${fileName} › ${id}`);
     }
     perEntry[entry] = found.size;
   }
 
-  const eager = new Set(
-    chunks
-      .filter((chunk) => chunk.isEntry)
-      .flatMap((chunk) => staticClosure(chunk, byFile).map((member) => member.fileName)),
-  );
-  const lazy = new Map<string, ChunkFacts>();
-  for (const chunk of chunks) {
-    if (chunk.facadeModuleId !== null && options.lazyFacade.test(chunk.facadeModuleId)) {
-      for (const member of staticClosure(chunk, byFile)) {
-        if (!eager.has(member.fileName)) {
-          lazy.set(member.fileName, member);
-        }
-      }
-    }
-  }
+  const lazy = lazySet(chunks, options.lazyFacade);
   const lazyChunks = [...lazy.keys()].sort();
   const lazyA2uiModules = [...lazy.values()].reduce(
     (sum, chunk) => sum + chunk.moduleIds.filter((id) => A2UI_MODULE.test(id)).length,
@@ -269,57 +185,8 @@ export function analyseA2uiChunks(
   };
 }
 
-/** Builds the app in memory and answers its chunks and its module graph. */
-async function buildChunks(): Promise<{ chunks: ChunkFacts[]; graph: ModuleGraph }> {
-  const { build } = await import("vite");
-  const graph = new Map<string, readonly string[]>();
-  const output = await build({
-    configFile: "vite.config.ts",
-    logLevel: "warn",
-    plugins: [
-      {
-        name: "keeper-a2ui-chunk-guard",
-        generateBundle() {
-          for (const id of this.getModuleIds()) {
-            const info = this.getModuleInfo(id);
-            if (info !== null) {
-              graph.set(id, info.importedIds);
-            }
-          }
-        },
-      },
-    ],
-    build: {
-      write: false,
-    },
-  });
-  const outputs = Array.isArray(output) ? output : [output];
-  const chunks: ChunkFacts[] = [];
-  for (const result of outputs) {
-    if (!("output" in result)) {
-      throw new Error("check:a2ui-chunks: the build answered a watcher, not its output");
-    }
-    for (const item of result.output) {
-      if (item.type === "chunk") {
-        chunks.push({
-          fileName: item.fileName,
-          name: item.name,
-          isEntry: item.isEntry,
-          isDynamicEntry: item.isDynamicEntry,
-          facadeModuleId: item.facadeModuleId,
-          imports: item.imports,
-          dynamicImports: item.dynamicImports,
-          moduleIds: item.moduleIds,
-          code: item.code,
-        });
-      }
-    }
-  }
-  return { chunks, graph };
-}
-
 async function main(): Promise<number> {
-  const { chunks, graph } = await buildChunks();
+  const { chunks, graph } = await buildChunks("check:a2ui-chunks");
   const entries = DEFAULT_OPTIONS.entries;
   const blind = blindEntries(chunks, entries, graph);
   for (const entry of blind) {

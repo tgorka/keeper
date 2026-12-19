@@ -1,4 +1,5 @@
 keeper — licensed under the Apache License, Version 2.0 (LICENSE).
+The river journey's art: provenance in design/art/graph-journey/PROVENANCE.md.
 
 This file records third-party code linked into keeper that is not a cargo or
 npm package, and so is not covered by `cargo deny` or the JS licence gate.
