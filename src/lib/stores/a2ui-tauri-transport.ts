@@ -7,8 +7,10 @@
  * The opening boundary: `a2ui_subscribe` sends one full batch per live surface before it answers
  * with their count `n`. A batch can still reach the channel before the answer does, so every batch
  * is buffered until the answer, then handed on in arrival order; `onOpened` fires once, right after
- * the `n`-th (at once when `n` is 0). Nothing reaches `onBatch` after the unsubscribe, and a start
- * that fails is logged here (`logFailure("a2ui.subscribe")`), since nobody awaits it.
+ * the `n`-th (at once when `n` is 0). Nothing reaches `onBatch` after the unsubscribe, and an
+ * unsubscribe before the start runs starts nothing. A start that fails is logged here
+ * (`logFailure("a2ui.subscribe")`), since nobody awaits it, ends the subscription and calls
+ * `onFailed`.
  *
  * This module imports no `@a2ui/*`: only `src/components/a2ui/**` may (A2UI/AD-13).
  */
@@ -38,7 +40,7 @@ export function createTauriA2uiTransport(ipc: A2uiTauriIpc = SHELL): A2uiTranspo
       // The shell answers the operation's output as the store wrote it (`op.rs`).
       return ipc.a2uiCall(operation, input) as Promise<A2uiCalls[K]["output"]>;
     },
-    subscribe(onBatch, onOpened) {
+    subscribe(onBatch, onOpened, onFailed) {
       let live = true;
       let opening: number | null = null;
       let delivered = 0;
@@ -64,10 +66,14 @@ export function createTauriA2uiTransport(ipc: A2uiTauriIpc = SHELL): A2uiTranspo
         }
       };
       // Through a promise, so a start that throws is a rejection logged below, never a throw into
-      // the caller's render.
+      // the caller's render. An unsubscribe before the microtask runs starts nothing: the shell
+      // keeps one subscription per process, and a new one would end the live one's forwarder.
       void Promise.resolve()
-        .then(() => ipc.a2uiSubscribe(onChannel))
+        .then(() => (live ? ipc.a2uiSubscribe(onChannel) : null))
         .then((count) => {
+          if (count === null) {
+            return;
+          }
           if (!live) {
             return;
           }
@@ -79,7 +85,16 @@ export function createTauriA2uiTransport(ipc: A2uiTauriIpc = SHELL): A2uiTranspo
             deliver(batch);
           }
         })
-        .catch(logFailure("a2ui.subscribe"));
+        .catch((error: unknown) => {
+          logFailure("a2ui.subscribe")(error);
+          // Nothing more comes of this start: no batch, no opening.
+          const failed = live;
+          live = false;
+          early.length = 0;
+          if (failed) {
+            onFailed?.(error);
+          }
+        });
       return () => {
         live = false;
         early.length = 0;

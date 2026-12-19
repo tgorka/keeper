@@ -474,3 +474,68 @@ async fn a_module_composed_before_its_store_opens_serves_it_once_open() {
         )
         .is_ok());
 }
+
+/// E03.1b review (Neon) 1: `person_watch` answers how many of its first
+/// batches are the opening, as the store counted them while it registered
+/// the watch: a surface drawn after it is a live change behind them.
+#[tokio::test]
+async fn person_watch_counts_the_surfaces_live_as_it_opened() {
+    let dir = tempfile::tempdir().expect("dir");
+    let shared = store(dir.path());
+    let (_, local, _) = compose(&shared, false);
+    for id in ["orders", "triage"] {
+        local
+            .call("a2ui.surface_upsert", upsert(id))
+            .await
+            .expect("drawn");
+    }
+    let (opening, mut stream) = crate::person_watch(&shared).expect("the watch opens");
+    assert_eq!(opening, 2);
+    local
+        .call("a2ui.surface_upsert", upsert("late"))
+        .await
+        .expect("drawn after");
+    let mut ids = Vec::new();
+    for _ in 0..3 {
+        let batch = next(&mut stream).await.expect("a batch").expect("ok");
+        ids.push(batch["surfaceId"].as_str().unwrap_or_default().to_owned());
+    }
+    assert_eq!(ids[2], "late", "the late surface follows the opening");
+}
+
+/// E03.1b review (Neon) 2: an agent's delete leaves a revision floor, so the
+/// same id drawn again continues above the delete batch's revision; a
+/// follower that missed the delete (it lagged) sees a newer revision, never
+/// one it would drop as already applied.
+#[tokio::test]
+async fn an_agents_recreated_surface_continues_above_its_deleted_revision() {
+    let dir = tempfile::tempdir().expect("dir");
+    let shared = store(dir.path());
+    let (_, _, wire) = compose(&shared, true);
+    let (_, mut stream) = crate::person_watch(&shared).expect("the watch opens");
+    let created = wire
+        .call(Door::Mcp, "c1", "a2ui.surface_upsert", upsert("orders"))
+        .await
+        .expect("the agent draws");
+    let token = created["owner_token"].clone();
+    wire.call(
+        Door::Mcp,
+        "d1",
+        "a2ui.surface_delete",
+        json!({"surface_id": "orders", "owner_token": token}),
+    )
+    .await
+    .expect("the agent deletes");
+    wire.call(Door::Mcp, "c2", "a2ui.surface_upsert", upsert("orders"))
+        .await
+        .expect("the agent draws it again");
+    let mut revisions = Vec::new();
+    for _ in 0..3 {
+        let batch = next(&mut stream).await.expect("a batch").expect("ok");
+        revisions.push(batch["revision"].as_u64().expect("a revision"));
+    }
+    assert!(
+        revisions[0] < revisions[1] && revisions[1] < revisions[2],
+        "{revisions:?}"
+    );
+}

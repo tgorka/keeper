@@ -255,6 +255,24 @@ impl futures_core::Stream for Batches {
     }
 }
 
+/// `a2ui.state_watch` as the person over every surface, as the module's
+/// binding streams it (each batch as JSON; a lagging follower ends
+/// `RESOURCE_EXHAUSTED` `fell_behind`), with how many of its first batches
+/// are the opening ([`Watch::opening`]). The runtime's stream carries no
+/// such framing, so the shell's subscription, which must tell the opening
+/// from what an agent draws after it (E03-REQ-05), follows the store here.
+///
+/// # Errors
+///
+/// The store's refusal or failure, as the runtime answers it.
+pub fn person_watch(store: &Store) -> Result<(usize, BoxStream<'static, Reply>), OpError> {
+    let watch = store
+        .watch(Caller::Person, StateWatchInput::default())
+        .map_err(|error| op_error(&error))?;
+    let opening = watch.opening();
+    Ok((opening, Box::pin(Batches(Some(next(watch))))))
+}
+
 impl Module for A2uiModule {
     fn manifest(&self) -> Manifest {
         Manifest {

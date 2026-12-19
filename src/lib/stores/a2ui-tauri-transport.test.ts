@@ -129,6 +129,30 @@ describe("the shell's A2UI transport (E03-REQ-03)", () => {
     expect(onOpened).not.toHaveBeenCalled();
   });
 
+  it("never starts a subscription it was asked to stop before the start ran (review (Neon) 4)", async () => {
+    const fake = shell();
+    const stop = createTauriA2uiTransport(fake.ipc).subscribe(vi.fn(), vi.fn());
+    stop();
+    await flush();
+    // The shell keeps one subscription per process: a start here would end the live one's.
+    expect(fake.ipc.a2uiSubscribe).not.toHaveBeenCalled();
+  });
+
+  it("ends a refused start: onFailed once, and a batch the channel still carries is dropped (review (Neon) 4)", async () => {
+    logged.length = 0;
+    const fake = shell();
+    const onBatch = vi.fn();
+    const onFailed = vi.fn();
+    createTauriA2uiTransport(fake.ipc).subscribe(onBatch, vi.fn(), onFailed);
+    await flush();
+    fake.send(batch("triage_1", 1));
+    fake.refuse(new Error("no store"));
+    await flush();
+    fake.send(batch("triage_1", 2));
+    expect(onFailed).toHaveBeenCalledTimes(1);
+    expect(onBatch).not.toHaveBeenCalled();
+  });
+
   it("logs a start that throws instead of throwing into the caller", async () => {
     logged.length = 0;
     const ipc: A2uiTauriIpc = {

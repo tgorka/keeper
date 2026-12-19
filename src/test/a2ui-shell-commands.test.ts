@@ -30,7 +30,10 @@ function desktopSplice(): string {
 
 /** Every `<path>::a2ui_<name>` registered anywhere in `lib.rs`, and in the desktop splice. */
 function registered(text: string): string[] {
-  return [...text.matchAll(/[a-z0-9_]+::(a2ui_[a-z0-9_]+)\s*,/g)].map(([, name]) => name).sort();
+  // A list's last entry has no comma: end at a comma or a line end, as `command-registration.test.ts`.
+  return [...text.matchAll(/[a-z0-9_]+::(a2ui_[a-z0-9_]+)\s*(?:,|\n)/g)]
+    .map(([, name]) => name)
+    .sort();
 }
 
 /** `a2ui_ipc.rs` without its `#[cfg(test)]` module: the code the shell runs. */
@@ -45,6 +48,12 @@ describe("the shell's A2UI commands", () => {
     expect(registered(SHELL_LIB)).toEqual(["a2ui_call", "a2ui_subscribe"]);
   });
 
+  it("counts a registration that ends a list with no comma (review (Neon) minor 6)", () => {
+    expect(registered("        a2ui_ipc::a2ui_call,\n        a2ui_ipc::a2ui_extra\n    ]")).toEqual(
+      ["a2ui_call", "a2ui_extra"],
+    );
+  });
+
   it("are the only a2ui_* commands client.ts invokes", () => {
     const invoked = [...CLIENT.matchAll(/invoke(?:<[^>]*>)?\(\s*"(a2ui_[a-z0-9_]+)"/g)]
       .map(([, name]) => name)
@@ -54,9 +63,10 @@ describe("the shell's A2UI commands", () => {
 
   it("decide nothing: no branch on an operation but the a2ui. prefix test", () => {
     const code = production();
-    // The one test of an operation's name, and the one stream followed.
+    // The one test of an operation's name; the stream followed is `keeper_a2ui::person_watch`.
     const literals = [...code.matchAll(/"(a2ui\.[a-z_]*)"/g)].map(([, literal]) => literal).sort();
-    expect(literals).toEqual(["a2ui.", "a2ui.state_watch"]);
+    expect(literals).toEqual(["a2ui."]);
+    expect(code).toContain("keeper_a2ui::person_watch");
     const branches = code
       .split("\n")
       .filter((line) => /\b(if|match)\b/.test(line) && /\boperation\b/.test(line));

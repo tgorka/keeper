@@ -12,7 +12,9 @@
 //! holding the data directory's lock, at the top of [`crate::wire::start`]'s
 //! task, before the wire's first composition; on Linux, which has no data
 //! lock, the app's `setup`, after the single-instance plugin has ended a
-//! second launch. The opening never blocks the start: a command that needs
+//! second launch, and only under the store's own lock file
+//! (`a2ui/a2ui.db.lock`), so a second keeper the plugin did not end leaves
+//! the store closed. The opening never blocks the start: a command that needs
 //! the store waits for it ([`opened`]), bounded.
 //!
 //! Its backend (A2UI/AD-3, AD-14; E04 story 1) is chosen as it opens. On
@@ -111,8 +113,14 @@ pub(crate) async fn open(data_dir: PathBuf) {
     let Some((link, target_set)) = sync_link(&data_dir).await else {
         return;
     };
-    let opened =
-        tauri::async_runtime::spawn_blocking(move || open_in(&STORE, &data_dir, link)).await;
+    let opened = tauri::async_runtime::spawn_blocking(move || {
+        #[cfg(not(target_os = "macos"))]
+        if !hold_store_lock(&data_dir) {
+            return None;
+        }
+        open_in(&STORE, &data_dir, link)
+    })
+    .await;
     let backend = match opened {
         Ok(Some(backend)) => backend,
         Ok(None) => {
@@ -184,6 +192,53 @@ async fn sync_link(data_dir: &Path) -> Option<(Option<SyncLink>, bool)> {
 #[cfg(not(target_os = "macos"))]
 async fn sync_link(_: &Path) -> Option<(Option<SyncLink>, bool)> {
     Some((None, false))
+}
+
+/// Linux's stand-in for the data directory's lock, for the store alone:
+/// held for the process once taken, so a second keeper over the same data
+/// directory (one the single-instance plugin did not end: no usable session
+/// bus) never opens `a2ui.db` beside the first (E03.1b review (Neon) 5).
+#[cfg(not(target_os = "macos"))]
+static STORE_LOCK: OnceLock<std::fs::File> = OnceLock::new();
+
+/// Take [`STORE_LOCK`]; `false` (logged) when another process holds it or
+/// it cannot be taken, and the store then stays closed.
+#[cfg(not(target_os = "macos"))]
+fn hold_store_lock(data_dir: &Path) -> bool {
+    if STORE_LOCK.get().is_some() {
+        return true;
+    }
+    match take_store_lock(data_dir) {
+        Ok(file) => {
+            let _ = STORE_LOCK.set(file);
+            true
+        }
+        Err(why) => {
+            tracing::warn!(%why, "a2ui: the surfaces store stays closed in this keeper; agents cannot draw surfaces here");
+            false
+        }
+    }
+}
+
+/// An exclusive lock on `<data dir>/a2ui/a2ui.db.lock`, kept while the
+/// returned file is open.
+#[cfg(not(target_os = "macos"))]
+fn take_store_lock(data_dir: &Path) -> Result<std::fs::File, String> {
+    let dir = data_dir.join("a2ui");
+    std::fs::create_dir_all(&dir).map_err(|error| format!("no store directory: {error}"))?;
+    let file = std::fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join("a2ui.db.lock"))
+        .map_err(|error| format!("no lock file: {error}"))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => {
+            Err("another keeper holds this data directory's surfaces store".to_owned())
+        }
+        Err(std::fs::TryLockError::Error(error)) => Err(format!("the lock was not taken: {error}")),
+    }
 }
 
 /// The store, once its opening has finished: at once when it is open,
@@ -331,6 +386,22 @@ mod tests {
         let quitting = AtomicBool::new(false);
         assert!(start_unless_quitting(&slot, &quitting, || 2));
         assert_eq!(quit(&slot, &quitting), Some(2));
+    }
+
+    /// Review (Neon) 5: on Linux a second holder of the store's lock is
+    /// refused while the first keeps it, and admitted once it is released.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn a_second_keeper_cannot_take_the_store_lock() {
+        let dir = tempfile::tempdir().expect("dir");
+        let first = take_store_lock(dir.path()).expect("the first keeper takes it");
+        let refused = take_store_lock(dir.path()).expect_err("held");
+        assert!(refused.contains("another keeper"), "{refused}");
+        drop(first);
+        assert!(
+            take_store_lock(dir.path()).is_ok(),
+            "released with the process"
+        );
     }
 
     /// E04-REQ-04: with no target stored, the settings name none, so the

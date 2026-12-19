@@ -3,7 +3,7 @@
  * The A2UI chunk guard (A2UI/AD-13, OKR-3, NFR-27; E03-REQ-10, E03-REQ-25).
  *
  * keeper's initial chunks — `main`, `capture`, `voice` — carry no byte of the A2UI renderer: no
- * module of `@a2ui/*`, `lit`, `lit-html`, `lit-element` or `@lit/*` may sit in the static import
+ * module of `@a2ui/*`, `lit`, `lit-html`, `lit-element`, `@lit/*` or `zod` may sit in the static import
  * graph of their entry chunks. The renderer loads with the first surface a person opens, through
  * `src/components/a2ui/lazy-surface.tsx`'s `React.lazy` of `surface-view.tsx`.
  *
@@ -75,7 +75,7 @@ export const DEFAULT_OPTIONS: A2uiChunkOptions = {
 };
 
 /** A module of the renderer's packages. */
-export const A2UI_MODULE = /node_modules\/(@a2ui\/|lit\/|lit-html\/|lit-element\/|@lit\/)/;
+export const A2UI_MODULE = /node_modules\/(@a2ui\/|lit\/|lit-html\/|lit-element\/|@lit\/|zod\/)/;
 
 /** The chunks a chunk loads statically, itself included. */
 function staticClosure(start: ChunkFacts, byFile: ReadonlyMap<string, ChunkFacts>): ChunkFacts[] {
@@ -319,7 +319,7 @@ async function main(): Promise<number> {
   const report = analyseA2uiChunks(chunks, { ...DEFAULT_OPTIONS, entries }, graph);
   for (const [entry, count] of Object.entries(report.perEntry)) {
     console.log(
-      `${entry}: ${count === 0 ? "free of" : `${count} module(s) of`} @a2ui/, lit, lit-html, lit-element, @lit/`,
+      `${entry}: ${count === 0 ? "free of" : `${count} module(s) of`} @a2ui/, lit, lit-html, lit-element, @lit/, zod`,
     );
   }
   for (const violation of report.violations) {

@@ -147,6 +147,9 @@ struct Subscriber {
 pub struct Watch {
     rx: Receiver<A2uiBatchVm>,
     lagged: Arc<AtomicBool>,
+    /// How many opening batches were queued, under the read lock that
+    /// also registered the watch.
+    opening: usize,
 }
 
 impl Watch {
@@ -159,6 +162,15 @@ impl Watch {
     /// inside one, as tokio's does).
     pub fn blocking_recv(&mut self) -> Option<A2uiBatchVm> {
         self.rx.blocking_recv()
+    }
+
+    /// How many of the first batches are the opening: one full batch per
+    /// surface the caller could see as the watch opened, counted under the
+    /// same read lock that registered it, so a surface committed after it
+    /// is never among them (E03.1b review (Neon) 1).
+    #[must_use]
+    pub fn opening(&self) -> usize {
+        self.opening
     }
 
     /// The store cut this subscriber off for falling [`WATCH_CAPACITY`]
@@ -1533,6 +1545,7 @@ impl Store {
         };
         let max = usize::try_from(LIMITS.max_surfaces).unwrap_or(usize::MAX);
         let (tx, rx) = channel(WATCH_CAPACITY.max(max));
+        let opening = visible.len();
         for live in visible {
             // The queue holds at least `a2uiMaxSurfaces` batches and the
             // receiver is held here: the opening always fits.
@@ -1552,7 +1565,11 @@ impl Store {
             tx,
             lagged: Arc::clone(&lagged),
         });
-        Ok(Watch { rx, lagged })
+        Ok(Watch {
+            rx,
+            lagged,
+            opening,
+        })
     }
 
     /// The surface's state as a headed blob: a snapshot, or the changes

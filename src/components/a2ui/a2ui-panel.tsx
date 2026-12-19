@@ -20,6 +20,7 @@ import { Button } from "@/components/ui/button";
 import type { PanelTargetVm } from "@/lib/ipc/client";
 import { PANEL_RESOLVING_SENTENCE, type PanelKindBinding, PanelReason } from "@/lib/panel-kinds";
 import { a2uiApp, dismissA2uiSurface } from "@/lib/stores/a2ui-app";
+import { cn } from "@/lib/utils";
 
 /** The source badge every agent surface's row carries. */
 export const A2UI_SOURCE_BADGE = "Agent surface";
@@ -27,6 +28,9 @@ export const A2UI_SOURCE_BADGE = "Agent surface";
 /** Dismiss's visible word and its accessible name, which starts with it (WCAG 2.5.3). */
 export const A2UI_DISMISS_LABEL = "Dismiss";
 export const A2UI_DISMISS_NAME = "Dismiss surface";
+
+/** What a restored panel says when the surfaces subscription failed: no opening will come. */
+export const A2UI_UNAVAILABLE_SENTENCE = "Agent surfaces are not available right now.";
 
 /** An `a2ui` panel's answers: which surface, and its title once the mirror holds one. */
 export interface A2uiResolution {
@@ -54,10 +58,14 @@ function A2uiPanelBody({
 }) {
   const mirror = a2uiApp();
   // A restored panel before the mirror's opening has arrived: the surface may still be there, so
-  // say "Reading…" rather than that it is gone (and keep saying it if the opening never comes).
-  const waiting = useStore(
-    mirror.store,
-    (state) => !state.opened && state.surfaces[surfaceId] === undefined,
+  // say "Reading…" rather than that it is gone; if the subscription failed, no opening will come,
+  // so say that instead.
+  const waiting = useStore(mirror.store, (state) =>
+    state.opened || state.surfaces[surfaceId] !== undefined
+      ? null
+      : state.subscribeFailed
+        ? A2UI_UNAVAILABLE_SENTENCE
+        : PANEL_RESOLVING_SENTENCE,
   );
   const [dismissing, setDismissing] = useState(false);
   // A second press before the first re-render must not send a second delete.
@@ -78,31 +86,34 @@ function A2uiPanelBody({
       <PaneHeader
         className="px-3"
         identity={
-          <span className="flex min-w-0 flex-1 items-center gap-2">
-            <span className={FOLD_STRIP.titleClass}>{name}</span>
-            <Badge variant="outline">{A2UI_SOURCE_BADGE}</Badge>
+          <span className="flex min-w-0 items-center gap-2">
+            <h2 className={cn(FOLD_STRIP.titleClass, "min-w-0 flex-none")} title={name}>
+              {name}
+            </h2>
+            <Badge variant="outline" className="shrink-0">
+              {A2UI_SOURCE_BADGE}
+            </Badge>
           </span>
         }
         actions={
-          <>
-            <Button
-              type="button"
-              variant="ghost"
-              size="sm"
-              aria-label={A2UI_DISMISS_NAME}
-              aria-busy={dismissing}
-              disabled={dismissing}
-              onClick={onDismiss}
-            >
-              {A2UI_DISMISS_LABEL}
-            </Button>
-            {frame}
-          </>
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            className="shrink-0"
+            aria-label={A2UI_DISMISS_NAME}
+            aria-busy={dismissing}
+            disabled={dismissing}
+            onClick={onDismiss}
+          >
+            {A2UI_DISMISS_LABEL}
+          </Button>
         }
+        frame={frame}
       />
       <div className="min-h-0 flex-1 overflow-auto">
-        {waiting ? (
-          <PanelReason reason={PANEL_RESOLVING_SENTENCE} />
+        {waiting !== null ? (
+          <PanelReason reason={waiting} />
         ) : (
           <A2uiLazySurface mirror={mirror} surfaceId={surfaceId} />
         )}

@@ -203,9 +203,17 @@ mod tests {
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         let a2ui = None;
         let (runtime, _) = compose(a2ui).expect("the app's own list starts");
-        let committed: ShellRegistryVm =
+        #[cfg_attr(
+            any(target_os = "macos", target_os = "linux"),
+            allow(unused_mut, reason = "only a phone drops the a2ui kind")
+        )]
+        let mut committed: ShellRegistryVm =
             serde_json::from_str(include_str!("../../../../catalogue/shell-registry.json"))
                 .expect("catalogue/shell-registry.json");
+        // A phone links no A2UI crate: its registry is the desktop's without
+        // the a2ui module's kind (review (Neon) minor 5).
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        committed.panel_kinds.retain(|kind| kind.module != "a2ui");
         assert_eq!(runtime.shell_registry(), committed);
     }
 

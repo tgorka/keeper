@@ -96,6 +96,11 @@ export interface A2uiMirrorState {
    * after is a live change (the opener in `a2ui-app.ts` reads this boundary).
    */
   opened: boolean;
+  /**
+   * Whether the subscription {@link A2uiMirror.start} opened failed to start (the transport called
+   * its `onFailed`): no opening will come, so a panel waiting for one says so instead of "Reading…".
+   */
+  subscribeFailed: boolean;
 }
 
 /** When a batch was received, handed to listeners so a paint can be timed (REQ-23). */
@@ -138,6 +143,11 @@ export interface A2uiMirror {
   start(): () => void;
   /** Applies one batch; what the transport's subscription calls. */
   receive(batch: A2uiBatchVm): void;
+  /**
+   * Drops a surface the store says it does not hold (Dismiss answered `a2ui_unknown_surface`): an
+   * entry left behind when its `deleteSurface` batch was lost, as after a lagging stream reopened.
+   */
+  forget(surfaceId: string): void;
   /** The messages that draw the surface as it stands; `[]` when unknown or not drawable. */
   replay(surfaceId: string): A2uiMessage[];
   listen(surfaceId: string, listener: A2uiListener): () => void;
@@ -320,7 +330,12 @@ export function createA2uiMirror(
   const report = options.report ?? defaultReport;
   const onPaint = options.onPaint ?? (() => undefined);
   const now = options.now ?? (() => performance.now());
-  const store = createStore<A2uiMirrorState>(() => ({ surfaces: {}, errors: [], opened: false }));
+  const store = createStore<A2uiMirrorState>(() => ({
+    surfaces: {},
+    errors: [],
+    opened: false,
+    subscribeFailed: false,
+  }));
   const drafts = new Map<string, unknown>();
   const listeners = new Map<string, Set<A2uiListener>>();
   const buffers = new Map<string, A2uiBatchVm[]>();
@@ -768,7 +783,12 @@ export function createA2uiMirror(
           },
           () => {
             if (live && !disposed) {
-              store.setState({ opened: true });
+              store.setState({ opened: true, subscribeFailed: false });
+            }
+          },
+          () => {
+            if (live && !disposed) {
+              store.setState({ subscribeFailed: true });
             }
           },
         );
@@ -786,6 +806,19 @@ export function createA2uiMirror(
       };
     },
     receive,
+    forget(surfaceId) {
+      const entry = store.getState().surfaces[surfaceId];
+      if (disposed || entry === undefined) {
+        return;
+      }
+      drafts.delete(surfaceId);
+      buffers.delete(surfaceId);
+      setEntry(surfaceId, null);
+      notify(surfaceId, [{ version: "1.0", deleteSurface: { surfaceId } }], {
+        revision: entry.revision,
+        receivedAt: now(),
+      });
+    },
     replay(surfaceId) {
       const entry = store.getState().surfaces[surfaceId];
       if (entry === undefined || !entry.catalogKnown) {

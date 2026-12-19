@@ -10,8 +10,14 @@ vi.mock("@/lib/failure", () => ({
   sayFailure: () => () => undefined,
 }));
 
-import { A2UI_DISMISS_NAME, A2UI_PANEL, A2UI_SOURCE_BADGE } from "@/components/a2ui/a2ui-panel";
+import {
+  A2UI_DISMISS_NAME,
+  A2UI_PANEL,
+  A2UI_SOURCE_BADGE,
+  A2UI_UNAVAILABLE_SENTENCE,
+} from "@/components/a2ui/a2ui-panel";
 import { TRIAGE_COMPONENTS, TRIAGE_STATE, TRIAGE_TITLE } from "@/components/a2ui/fixtures";
+import { PANE_HEADER_ACTIONS_SLOT, PANE_HEADER_FRAME_SLOT } from "@/components/layout/pane-header";
 import { PANEL_CLOSE_LABEL, PANEL_FOLD_LABEL, PanelStrip } from "@/components/layout/panel-strip";
 import { PANEL_KINDS } from "@/lib/contributions/panels";
 import type { PanelTargetVm } from "@/lib/ipc/client";
@@ -37,7 +43,8 @@ function holdingDeletes(): {
 } {
   let settle: (outcome: "answer" | "fail") => void = () => undefined;
   const transport: A2uiTransport = {
-    subscribe: (onBatch, onOpened) => fake.transport.subscribe(onBatch, onOpened),
+    subscribe: (onBatch, onOpened, onFailed) =>
+      fake.transport.subscribe(onBatch, onOpened, onFailed),
     call: ((operation: keyof A2uiCalls, input: A2uiSurfaceInput) => {
       if (operation !== "a2ui.surface_delete") {
         return fake.transport.call(operation, input as never);
@@ -108,6 +115,40 @@ describe("the a2ui panel kind (E03-REQ-06, E03-REQ-09)", () => {
     for (const chrome of [badge, dismiss, fold, close]) {
       expect(content?.contains(chrome)).toBe(false);
     }
+  });
+
+  it("puts fold and close in the row's frame group, Dismiss alone in its actions, and the title in an h2 (review (Neon) 3)", async () => {
+    await mount();
+    const section = panel(TRIAGE_TITLE);
+    const heading = within(section).getByRole("heading", { level: 2, name: TRIAGE_TITLE });
+    expect(heading).toHaveAttribute("title", TRIAGE_TITLE);
+    expect(heading.className).not.toMatch(/(^|\s)flex-1(\s|$)/);
+    const frame = section.querySelector(`[data-slot="${PANE_HEADER_FRAME_SLOT}"]`);
+    const actions = section.querySelector(`[data-slot="${PANE_HEADER_ACTIONS_SLOT}"]`);
+    expect(frame).not.toBeNull();
+    for (const name of [PANEL_FOLD_LABEL, PANEL_CLOSE_LABEL]) {
+      const button = within(section).getByRole("button", { name });
+      expect(frame?.contains(button)).toBe(true);
+      expect(actions?.contains(button)).toBe(false);
+    }
+    const dismiss = within(section).getByRole("button", { name: A2UI_DISMISS_NAME });
+    expect(actions?.contains(dismiss)).toBe(true);
+  });
+
+  it("says agent surfaces are unavailable when the subscription failed, not Reading… (review (Neon) minor 2)", async () => {
+    const failing = createMemoryA2uiTransport({ startAsync: true });
+    failing.failNextStart("UNAVAILABLE");
+    resetA2uiAppForTest(failing.transport);
+    panelsStore.getState().openPanel(FILE);
+    panelsStore.getState().presentPanel(TARGET);
+    render(<PanelStrip />);
+    await act(async () => {
+      startA2uiSurfaces();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    const section = panel(ID);
+    expect(within(section).getByText(A2UI_UNAVAILABLE_SENTENCE)).toBeInTheDocument();
+    expect(within(section).queryByText(PANEL_RESOLVING_SENTENCE)).toBeNull();
   });
 
   it("falls back to the surface id when the surface has no title", async () => {

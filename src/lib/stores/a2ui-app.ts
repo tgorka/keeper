@@ -139,8 +139,10 @@ export function watchA2uiOpenings(
 /**
  * The person's Dismiss (A2UI/AD-9): `a2ui.surface_delete` as the person, a dismissal the agent
  * polls. Answered, or `NOT_FOUND` `a2ui_unknown_surface` (already gone): no panel holds the
- * surface after. Any other
- * failure keeps the panel and is logged. Resolves `true` when the panels were closed.
+ * surface after, and a surface the store no longer holds leaves the mirror too (an entry whose
+ * `deleteSurface` was lost, as when a lagging stream reopened), so the opener's baseline forgets it
+ * and a re-created one opens again. Any other failure keeps the panel and is logged. Resolves
+ * `true` when the panels were closed.
  */
 export async function dismissA2uiSurface(surfaceId: string): Promise<boolean> {
   const target: PanelTargetVm = { kind: A2UI_PANEL_KIND, surfaceId };
@@ -157,6 +159,7 @@ export async function dismissA2uiSurface(surfaceId: string): Promise<boolean> {
       logFailure("a2ui.dismiss")(error);
       return false;
     }
+    a2uiApp().forget(surfaceId);
   }
   panelsStore.getState().closeTarget(target);
   return true;

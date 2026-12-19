@@ -87,6 +87,19 @@ describe("check:a2ui-chunks' analysis", () => {
     expect(report.perEntry).toEqual({ main: 1, capture: 1, voice: 0 });
   });
 
+  it("fails on zod reached statically from main (review (Neon) minor 3)", () => {
+    const chunks = clean().map((item) =>
+      item.name === "main"
+        ? { ...item, moduleIds: [...item.moduleIds, `${NM}/zod/v4/classic/schemas.js`] }
+        : item,
+    );
+    const report = analyseA2uiChunks(chunks);
+    expect(report.ok).toBe(false);
+    expect(report.violations).toEqual([
+      `main › assets/main-x.js › ${NM}/zod/v4/classic/schemas.js`,
+    ]);
+  });
+
   it("fails on an A2UI module in an entry's static module graph that tree-shaking dropped", () => {
     const graph = new Map<string, readonly string[]>([
       ["/repo/main.html", ["/repo/src/main.tsx"]],

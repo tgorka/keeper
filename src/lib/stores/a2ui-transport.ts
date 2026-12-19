@@ -104,6 +104,13 @@ export interface A2uiTransport {
    * batches (one per surface live when the subscription opened) has reached `onBatch`, and at once
    * when there were none. Every batch after it is a live change. Never called after the unsubscribe
    * or when the start fails.
+   *
+   * `onFailed` is called once when the start fails (after the implementation logged it): no
+   * opening will come. Never called after the unsubscribe.
    */
-  subscribe(onBatch: (batch: A2uiBatchVm) => void, onOpened?: () => void): () => void;
+  subscribe(
+    onBatch: (batch: A2uiBatchVm) => void,
+    onOpened?: () => void,
+    onFailed?: (error: unknown) => void,
+  ): () => void;
 }

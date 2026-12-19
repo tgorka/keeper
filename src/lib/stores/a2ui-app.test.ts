@@ -142,6 +142,33 @@ describe("Dismiss (E03-REQ-07)", () => {
     expect(logged).toEqual([]);
   });
 
+  it("drops a surface the store no longer holds from the mirror, so its re-creation opens again (review (Neon) 2)", async () => {
+    const ghostly: A2uiTransport = {
+      subscribe: fake.transport.subscribe,
+      call: (operation, input) =>
+        operation === "a2ui.surface_delete"
+          ? Promise.reject({
+              code: "NOT_FOUND",
+              reason: "a2ui_unknown_surface",
+              message: "gone",
+              retryable: false,
+            })
+          : fake.transport.call(operation, input),
+    };
+    resetA2uiAppForTest(ghostly);
+    panels().openPanel(FILE);
+    startA2uiSurfaces();
+    fake.agent.upsert(Y.surfaceId, { components: TEXT });
+    expect(shown()).toEqual([FILE, Y]);
+    // Its deleteSurface was lost (a lagging stream reopened): the mirror still holds it.
+    await expect(dismissA2uiSurface(Y.surfaceId)).resolves.toBe(true);
+    expect(shown()).toEqual([FILE]);
+    expect(a2uiApp().store.getState().surfaces[Y.surfaceId]).toBeUndefined();
+    fake.agent.remove(Y.surfaceId);
+    fake.agent.upsert(Y.surfaceId, { components: TEXT });
+    expect(shown()).toEqual([FILE, Y]);
+  });
+
   it("keeps the panel and logs any other failure", async () => {
     const failing: A2uiTransport = {
       subscribe: fake.transport.subscribe,

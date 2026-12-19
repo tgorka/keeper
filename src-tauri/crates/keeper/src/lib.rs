@@ -605,8 +605,8 @@ pub fn run() {
             // Linux's one A2UI store (A2UI/AD-12, E03): local only, since only
             // the holder of a data directory lock may replicate it and Linux
             // has none; opened here, after the single-instance plugin has ended
-            // a second launch, and off the start's path. macOS opens it in
-            // `wire::start`'s task.
+            // a second launch, under the store's own lock file, and off the
+            // start's path. macOS opens it in `wire::start`'s task.
             #[cfg(target_os = "linux")]
             if let Ok(data_dir) = app.state::<ipc::AppState>().platform.data_dir() {
                 tauri::async_runtime::spawn(a2ui_store::open(data_dir));

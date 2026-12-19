@@ -270,7 +270,7 @@ export function createMemoryA2uiTransport(
       calls.push({ operation, input });
       return handlers[operation](input);
     },
-    subscribe(onBatch, onOpened) {
+    subscribe(onBatch, onOpened, onFailed) {
       if (options.startAsync !== true) {
         for (const [surfaceId, surface] of surfaces) {
           onBatch(fullBatch(surfaceId, surface));
@@ -305,7 +305,13 @@ export function createMemoryA2uiTransport(
           }
           subscribers.add(gated);
         })
-        .catch(logFailure("a2ui.subscribe"));
+        .catch((error: unknown) => {
+          logFailure("a2ui.subscribe")(error);
+          if (live) {
+            live = false;
+            onFailed?.(error);
+          }
+        });
       return () => {
         live = false;
         subscribers.delete(gated);

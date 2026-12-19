@@ -8,12 +8,15 @@
 //!   `a2ui.` is refused `NOT_FOUND` `unknown_operation` before anything is
 //!   dispatched: that composition also lists `app` and `files`, and a
 //!   command named for A2UI must not reach them (D2).
-//! - `a2ui_subscribe(channel)` follows `a2ui.state_watch` as the person and
-//!   sends each reply over one `Channel`, verbatim (D3): it is
-//!   `A2uiBatchVm`'s JSON by construction. The store queues one full batch
-//!   per live surface before `watch` returns; every batch ready now is sent
-//!   before the command answers with their count, the opening boundary the
-//!   webview's mirror waits for. A forwarder carries the rest. No unsubscribe
+//! - `a2ui_subscribe(channel)` follows every surface as the person and
+//!   sends each batch over one `Channel`, verbatim (D3): it is
+//!   `A2uiBatchVm`'s JSON by construction. It follows the store through
+//!   `keeper_a2ui::person_watch` — the module's `state_watch` stream with
+//!   the store's opening count, which the runtime's stream cannot carry —
+//!   and sends exactly that many opening batches before the command answers
+//!   with their count, the opening boundary the webview's mirror waits for;
+//!   a surface drawn meanwhile follows as a live change. A forwarder
+//!   carries the rest. No unsubscribe
 //!   command: there is one app-level subscription per process. A new
 //!   `a2ui_subscribe` (the webview reloaded: Tauri's `Channel::send` keeps
 //!   answering `Ok` for the old document's channel) aborts the previous
@@ -116,12 +119,16 @@ pub async fn a2ui_call(operation: String, input: Value) -> Result<Value, A2uiCal
 pub async fn a2ui_subscribe(channel: Channel<Value>) -> Result<u32, A2uiCallError> {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
-        let local = local().await?;
+        let store = crate::a2ui_store::opened(OPEN_WAIT)
+            .await
+            .ok_or_else(unavailable)?;
         let sink = channel.clone();
-        let (opened, rest) = linked::open(&local, &mut |batch| sink.send(batch).is_ok())?;
-        let forwarder = tauri::async_runtime::spawn(linked::forward(local, rest, move |batch| {
-            channel.send(batch).is_ok()
-        }));
+        let (opened, rest) = linked::open(&store, &mut |batch| sink.send(batch).is_ok()).await?;
+        let forwarder = tauri::async_runtime::spawn(linked::forward(
+            linked::reopen(store),
+            rest,
+            move |batch| channel.send(batch).is_ok(),
+        ));
         // One app-level subscription per process: a reloaded webview's new
         // subscription ends the old one's forwarder.
         linked::replace_forwarder(forwarder.inner().abort_handle());
@@ -137,22 +144,19 @@ pub async fn a2ui_subscribe(channel: Channel<Value>) -> Result<u32, A2uiCallErro
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod linked {
     use std::future::poll_fn;
-    use std::sync::{Mutex, PoisonError};
-    use std::task::{Context, Poll, Waker};
+    use std::sync::{Arc, Mutex, PoisonError};
 
     use tokio::task::AbortHandle;
 
+    use keeper_a2ui::Store;
     use keeper_runtime::LocalDispatcher;
     use keeper_runtime_api::{BoxStream, ErrorCode, OpError, Reply};
-    use serde_json::{json, Value};
+    use serde_json::Value;
 
     use super::A2uiCallError;
 
     /// The operations `a2ui_call` forwards: the a2ui module's, by id.
     const PREFIX: &str = "a2ui.";
-
-    /// The stream `a2ui_subscribe` follows.
-    const STATE_WATCH: &str = "a2ui.state_watch";
 
     /// The running forwarder of the process's one app-level subscription.
     static FORWARDER: Mutex<Option<AbortHandle>> = Mutex::new(None);
@@ -189,22 +193,24 @@ mod linked {
             .map_err(|error| A2uiCallError::from(&error))
     }
 
-    /// Open `a2ui.state_watch` as the person and hand every reply ready now
-    /// to `send`: the store queued the opening batches before `watch`
-    /// returned (A2UI/AD-12), so they are all ready. Answers their count
-    /// and the stream for [`forward`]. Polled with a no-op waker: nothing
-    /// waits here. (At most `a2uiMaxSurfaces` opening batches, well under
-    /// tokio's per-task budget, so none is reported pending while ready.)
-    pub(crate) fn open(
-        local: &LocalDispatcher,
+    /// Follow every surface as the person (`keeper_a2ui::person_watch`, the
+    /// module's `state_watch` stream with its opening count) and hand the
+    /// opening's batches to `send`: exactly as many as the store counted
+    /// while it registered the watch, so a surface drawn while they are
+    /// being sent is a live change after them, never part of the opening
+    /// (review (Neon) 1). They are queued before the watch returns, so
+    /// none is waited for. Answers their count and the stream for
+    /// [`forward`].
+    pub(crate) async fn open(
+        store: &Store,
         send: &mut impl FnMut(Value) -> bool,
     ) -> Result<(u32, BoxStream<'static, Reply>), A2uiCallError> {
-        let mut stream = local.watch(STATE_WATCH, json!({}));
-        let mut context = Context::from_waker(Waker::noop());
+        let (opening, mut stream) =
+            keeper_a2ui::person_watch(store).map_err(|error| A2uiCallError::from(&error))?;
         let mut sent: u32 = 0;
-        loop {
-            match stream.as_mut().poll_next(&mut context) {
-                Poll::Ready(Some(Ok(batch))) => {
+        for _ in 0..opening {
+            match next(&mut stream).await {
+                Some(Ok(batch)) => {
                     if !send(batch) {
                         return Err(A2uiCallError::from(&OpError::new(
                             ErrorCode::Cancelled,
@@ -214,11 +220,20 @@ mod linked {
                     }
                     sent = sent.saturating_add(1);
                 }
-                Poll::Ready(Some(Err(error))) => return Err(A2uiCallError::from(&error)),
-                Poll::Ready(None) | Poll::Pending => return Ok((sent, stream)),
+                Some(Err(error)) => return Err(A2uiCallError::from(&error)),
+                None => break,
             }
         }
+        Ok((sent, stream))
     }
+
+    /// The stream [`forward`] opens again after a `fell_behind` end.
+    pub(crate) fn reopen(store: Arc<Store>) -> impl FnMut() -> Reopened + Send + 'static {
+        move || keeper_a2ui::person_watch(&store).map(|(_, stream)| stream)
+    }
+
+    /// A reopened stream, or why it did not open.
+    pub(crate) type Reopened = Result<BoxStream<'static, Reply>, OpError>;
 
     async fn next(stream: &mut BoxStream<'static, Reply>) -> Option<Reply> {
         poll_fn(|cx| stream.as_mut().poll_next(cx)).await
@@ -226,12 +241,13 @@ mod linked {
 
     /// Send every later reply of `stream` until a send fails (the webview
     /// went away) or the stream ends. A stream that ends with an error (the
-    /// store cut a lagging follower off: `fell_behind`) is opened again,
-    /// after one WARN: the new opening's batches reach the mirror as
-    /// ordinary batches and its revision rules resync. A second error
-    /// before any batch ends it with an ERROR line.
+    /// store cut a lagging follower off: `fell_behind`) is opened again
+    /// through `reopen`, after one WARN: the new opening's batches reach the
+    /// mirror as ordinary batches and its revision rules resync. A second
+    /// error before any batch, or a reopening that fails, ends it with an
+    /// ERROR line.
     pub(crate) async fn forward(
-        local: LocalDispatcher,
+        mut reopen: impl FnMut() -> Reopened + Send + 'static,
         mut stream: BoxStream<'static, Reply>,
         mut send: impl FnMut(Value) -> bool + Send + 'static,
     ) {
@@ -258,7 +274,17 @@ mod linked {
                         reason = %error.reason,
                         "a2ui: the surfaces stream ended; opening it again"
                     );
-                    stream = local.watch(STATE_WATCH, json!({}));
+                    match reopen() {
+                        Ok(again) => stream = again,
+                        Err(error) => {
+                            tracing::error!(
+                                code = error.code.as_str(),
+                                reason = %error.reason,
+                                "a2ui: the surfaces stream did not open again; agent surfaces stop updating"
+                            );
+                            return;
+                        }
+                    }
                     reopened = true;
                 }
                 None => return,
@@ -278,7 +304,7 @@ mod tests {
     use keeper_runtime_api::Module;
     use serde_json::{json, Value};
 
-    use super::linked::{call, forward, open, replace_forwarder};
+    use super::linked::{call, forward, open, reopen, replace_forwarder};
     use super::A2uiCallError;
     use keeper_runtime_api::{ErrorCode, OpError};
 
@@ -399,17 +425,18 @@ mod tests {
     #[tokio::test]
     async fn subscribe_sends_the_opening_then_forwards_until_the_sink_closes() {
         let dir = tempfile::tempdir().expect("dir");
-        let (_, local) = composed(dir.path());
+        let (store, local) = composed(dir.path());
         for id in ["triage_1", "orders_1"] {
             call(&local, "a2ui.surface_upsert", upsert(id))
                 .await
                 .expect("drawn");
         }
         let mut opening: Vec<Value> = Vec::new();
-        let (count, rest) = open(&local, &mut |batch| {
+        let (count, rest) = open(&store, &mut |batch| {
             opening.push(batch);
             true
         })
+        .await
         .expect("the watch opens");
         assert_eq!(count, 2);
         assert_eq!(opening.len(), 2);
@@ -427,7 +454,7 @@ mod tests {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
         let open_sink = Arc::new(Mutex::new(true));
         let gate = Arc::clone(&open_sink);
-        let forwarder = tokio::spawn(forward(local.clone(), rest, move |batch| {
+        let forwarder = tokio::spawn(forward(reopen(store), rest, move |batch| {
             *gate.lock().expect("gate") && tx.send(batch).is_ok()
         }));
         call(
@@ -461,7 +488,7 @@ mod tests {
     #[tokio::test]
     async fn a_stream_cut_off_for_lagging_is_opened_again() {
         let dir = tempfile::tempdir().expect("dir");
-        let (_, local) = composed(dir.path());
+        let (store, local) = composed(dir.path());
         call(&local, "a2ui.surface_upsert", upsert("triage_1"))
             .await
             .expect("drawn");
@@ -471,7 +498,7 @@ mod tests {
             "the subscriber fell behind; open the stream again",
         ));
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
-        let forwarder = tokio::spawn(forward(local.clone(), lagged, move |batch| {
+        let forwarder = tokio::spawn(forward(reopen(store), lagged, move |batch| {
             tx.send(batch).is_ok()
         }));
         let reopened: A2uiBatchVm = serde_json::from_value(
@@ -496,12 +523,101 @@ mod tests {
             .expect("no panic");
     }
 
+    /// Review (Neon) 1: a surface created while the opening batches are
+    /// being sent is a live change, not part of the opening: the count is
+    /// the store's, captured as the watch opened, and the late surface
+    /// reaches the sink after it (so the webview's opener shows it).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_surface_created_during_the_opening_is_not_counted_in_it() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (store, local) = composed(dir.path());
+        for id in ["triage_1", "orders_1"] {
+            call(&local, "a2ui.surface_upsert", upsert(id))
+                .await
+                .expect("drawn");
+        }
+        let mut sent: Vec<String> = Vec::new();
+        let late = local.clone();
+        let (count, mut rest) = open(&store, &mut |batch| {
+            if sent.is_empty() {
+                tokio::task::block_in_place(|| {
+                    tokio::runtime::Handle::current().block_on(call(
+                        &late,
+                        "a2ui.surface_upsert",
+                        upsert("late_1"),
+                    ))
+                })
+                .expect("drawn mid-opening");
+            }
+            sent.push(batch["surfaceId"].as_str().unwrap_or_default().to_owned());
+            true
+        })
+        .await
+        .expect("the watch opens");
+        assert_eq!(count, 2, "the opening is what was live as the watch opened");
+        assert!(!sent.contains(&"late_1".to_owned()));
+        let after = std::future::poll_fn(|cx| rest.as_mut().poll_next(cx))
+            .await
+            .expect("a batch")
+            .expect("ok");
+        assert_eq!(
+            after["surfaceId"], "late_1",
+            "the late surface follows the opening"
+        );
+    }
+
+    /// Review (Neon) minor 6: a reopened stream that fails again before any
+    /// batch, or a reopening that fails, ends the forwarder (one ERROR line)
+    /// instead of reopening forever.
+    #[tokio::test]
+    async fn a_second_failure_on_reopening_ends_the_forwarder() {
+        let lagged = || {
+            keeper_runtime_api::stream_error(keeper_runtime_api::OpError::new(
+                keeper_runtime_api::ErrorCode::ResourceExhausted,
+                "fell_behind",
+                "the subscriber fell behind; open the stream again",
+            ))
+        };
+        let reopened = Arc::new(Mutex::new(0_u32));
+        let count = Arc::clone(&reopened);
+        let ended = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            forward(
+                move || {
+                    *count.lock().expect("count") += 1;
+                    Ok(lagged())
+                },
+                lagged(),
+                |_| true,
+            ),
+        )
+        .await;
+        assert!(ended.is_ok(), "the forwarder ends");
+        assert_eq!(*reopened.lock().expect("count"), 1, "reopened once only");
+        let failed = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            forward(
+                || {
+                    Err(keeper_runtime_api::OpError::new(
+                        keeper_runtime_api::ErrorCode::Internal,
+                        "a2ui_internal",
+                        "poisoned",
+                    ))
+                },
+                lagged(),
+                |_| true,
+            ),
+        )
+        .await;
+        assert!(failed.is_ok(), "a reopening that fails ends it too");
+    }
+
     /// No surface: the opening is empty and the answer is zero.
     #[tokio::test]
     async fn an_empty_store_opens_with_zero() {
         let dir = tempfile::tempdir().expect("dir");
-        let (_, local) = composed(dir.path());
-        let (count, _) = open(&local, &mut |_| true).expect("opens");
+        let (store, _) = composed(dir.path());
+        let (count, _) = open(&store, &mut |_| true).await.expect("opens");
         assert_eq!(count, 0);
     }
 
