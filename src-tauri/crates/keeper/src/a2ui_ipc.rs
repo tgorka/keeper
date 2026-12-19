@@ -25,10 +25,12 @@
 //!
 //! The registry composition lists the `a2ui` module on macOS and Linux when
 //! this process opens the store (`crate::a2ui_store::will_open`), before
-//! the store opens: it opens after the start, and on macOS with a sync
-//! target only once the agents server links the target's domain (up to
-//! ten seconds, E04 story 1). So both commands first wait, bounded by
-//! [`OPEN_WAIT`], for that opening to finish (`crate::a2ui_store::opened`):
+//! the store opens: it opens after the start, in the lock holder's wire
+//! task, and with a sync target only once the agents server links the
+//! target's domain (up to ten seconds, E04 story 1). So both commands first
+//! wait, bounded by [`OPEN_WAIT`], for that opening to finish
+//! (`crate::a2ui_store::opened`; a Linux keeper refused the lock settles it
+//! at once with no store):
 //! the webview's subscription made at boot is answered once the store is
 //! there, with its opening batches, and nothing needs retrying. A store
 //! that did not open, or no opening in time, answers `UNAVAILABLE`
@@ -663,7 +665,8 @@ mod tests {
     /// command waits for the opening (as the webview's boot subscription
     /// does) and then reaches the process's one store through it, as
     /// `a2ui_store::get()` reads it. Linux: on macOS only the lock's holder
-    /// lists the module, and a test process holds no lock.
+    /// lists the module, and a test process holds no lock (Linux lists it
+    /// before its lock is asked for, in `setup`'s task).
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn the_registry_composition_waits_for_and_serves_the_one_store() {

@@ -3,6 +3,8 @@
 keeper serves a local API over one Unix domain socket at `<data dir>/wire/wire.sock` (story 123.3):
 
 - the macOS app: `~/Library/Application Support/dev.tgorka.keeper/wire/wire.sock`;
+- the Linux app: `~/.local/share/dev.tgorka.keeper/wire/wire.sock`, or `$XDG_DATA_HOME/dev.tgorka.keeper/wire/wire.sock`
+  when `XDG_DATA_HOME` is an absolute path (a relative or empty one is ignored);
 - `keeper-cli serve --state <dir>`: `<dir>/wire/wire.sock`.
 
 `$XDG_RUNTIME_DIR`, `/tmp` and TCP are never used. There is one listener per data directory.
@@ -13,7 +15,7 @@ The `wire/` directory is mode `0700` and the socket mode `0600`. On every connec
 
 The setting `wire.enabled` is `0`. It is session state on this device only: no config file, no synced settings file and no other device can switch it on.
 
-Until 123.4 adds a Settings control, it is switched on by `keeper-cli serve` at a terminal, or in a debug build by `KEEPER_WIRE_DEBUG_ON=1` (a release build ignores the variable).
+The app's socket is switched on in Settings › Agents › Local socket, on macOS and Linux; `keeper-cli serve` is switched on at a terminal; a debug build also serves with `KEEPER_WIRE_DEBUG_ON=1` (a release build ignores the variable). Agents draw panels only while the same section's second switch, "Let agents on this computer draw panels in keeper" (`wire.surfaces`), is on too.
 
 ## What it serves
 
@@ -70,7 +72,9 @@ An error carries a code (`NOT_FOUND`, `INVALID_ARGUMENT`, `REFUSED`, `UNAVAILABL
 
 ## A second keeper on the same data directory
 
-keeper holds `<data dir>/keeper.lock` for its whole run, wire on or off. A second keeper process on the same data directory (a development build beside the installed app, say) asks again for ten seconds, then opens nothing there, names the holder and offers to try again. Where the lock cannot be asked for at all (a file system without locks), keeper opens its data, logs one warning, and the socket stays off.
+keeper holds `<data dir>/keeper.lock` for its whole run, wire on or off. On macOS a second keeper process on the same data directory (a development build beside the installed app, say) asks again for ten seconds, then opens nothing there, names the holder and offers to try again. On macOS and Linux alike, where the lock cannot be asked for at all (a file system without locks), keeper opens its data, logs one warning, and the socket stays off; agent panels stay closed too.
+
+On Linux a second launch normally never gets that far: keeper is one per session, and launching it again brings the running window forward. A second keeper that does start (no usable session bus, so nothing ends it) takes the lock as it finishes starting, asking again for ten seconds; still refused, it runs on with the socket off and agent panels closed, logs one warning naming the holder, and Settings › Agents › Local socket names the holder and changes nothing there: the switches are the holder's. Quit the other keeper and start this one again.
 
 ## Graph rows of an unlisted domain
 
@@ -86,8 +90,10 @@ cargo run --manifest-path src-tauri/Cargo.toml -p keeper-wire-api --example wire
 
 keeper ships `keeper-cli` inside the app: `/Applications/keeper.app/Contents/MacOS/keeper-cli` on a Mac. To put it on
 `PATH`, link it (`ln -s /Applications/keeper.app/Contents/MacOS/keeper-cli ~/.local/bin/keeper-cli`, or any directory
-on your `PATH`); a link follows the app across updates. On Linux it is the release's `keeper-cli-<target>` asset; check
-it with `sha256sum -c keeper-cli-<target>.sha256` before installing it.
+on your `PATH`); a link follows the app across updates. On Linux it is `bin/keeper-cli` beside `bin/keeper` in the
+release tarball, and the Nix package (`programs.keeper.enable`) puts it on `PATH` with the app; the release's separate
+`keeper-cli-<target>` asset is the same program, checked with `sha256sum -c keeper-cli-<target>.sha256` before
+installing it.
 
 Its verbs are keeper's list: `keeper-cli <module> <verb>`, the flags from the operation's input (`--input <json | @file
 | ->` for anything nested), `--json`, `--deadline <seconds>`, and `--follow` for a stream. `keeper-cli describe [words…]`
@@ -224,16 +230,26 @@ holds; an unticked or unknown vault answers `NOT_FOUND`.
 clients). It dials keeper's socket, sends every call through the MCP door, and holds no rule,
 replica or credential of its own. The app itself never speaks MCP.
 
-Switch keeper's wire on first (Settings › Local API), list the domains an agent may reach, and
-choose how writes are treated. Then add the program to Claude Code:
+Switch keeper's wire on first (Settings › Agents › Local socket, on macOS and Linux), list the
+domains an agent may reach, and choose how writes are treated. For an agent to draw panels, also
+turn on "Let agents on this computer draw panels in keeper". Then add the program to Claude Code:
 
 ```sh
-claude mcp add --transport stdio keeper -- <path>/keeper-cli mcp
+claude mcp add --transport stdio keeper -- keeper-cli mcp
 ```
 
-`<path>` is where `keeper-cli` is installed. Against a `keeper-cli serve` instead of the app, add
-`--state <dir>`. Cursor and VS Code are not listed here: 123.1 could not yet observe what they hand
-to the model.
+With `keeper-cli` not on `PATH`, give its full path instead (`<path>/keeper-cli mcp`). Another
+client that starts a stdio server from a command takes the same program:
+
+```json
+{"command": "keeper-cli", "args": ["mcp"]}
+```
+
+The program finds the app's socket in the app's own data directory (on Linux under
+`$XDG_DATA_HOME` when it is absolute, else `~/.local/share`), so the client must start it as the
+same user, with the same `HOME` and `XDG_DATA_HOME` as keeper. Against a `keeper-cli serve`
+instead of the app, add `--state <dir>`. Cursor and VS Code are not listed here: 123.1 could not
+yet observe what they hand to the model.
 
 - The client sees three tools: `search_operations`, `describe_operation` and `call_operation`.
   Against a running keeper it also sees `graph_history` and `app_domains`, two aliases of one

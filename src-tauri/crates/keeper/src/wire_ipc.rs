@@ -1,11 +1,11 @@
 //! Settings › Local socket (story 123.4, UX-DR-E123-1): the switch, the reach
 //! list, the write mode, and the list where a proposal the wire made is
 //! decided. Registered on every desktop; where the wire is not linked (every
-//! target but macOS, XR-7) each command answers `unsupported` and the section
-//! renders itself away (AD-179).
+//! target but macOS and Linux, XR-7) each command answers `unsupported` and
+//! the section renders itself away (AD-179).
 //!
-//! Edited by inspection: the shell crate does not build on the Linux dev
-//! host, so CI's macOS job is this file's gate.
+//! The switches are written here and nowhere else (`linked::set_in`): no
+//! file sets them.
 
 use keeper_core::vm::{IpcError, IpcErrorCode};
 use keeper_graph_api::{WireDecisionVm, WireProposalsVm, WireSettingsVm};
@@ -13,11 +13,11 @@ use serde::Deserialize;
 use tauri::ipc::Channel;
 
 /// What `wire_settings_set` changes; a field left out stays as it is.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
-// Read only by the macOS socket; elsewhere the command answers `unsupported`
-// after deserializing, so the fields are never read there.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+// Read only where the socket is linked; elsewhere the command answers
+// `unsupported` after deserializing, so the fields are never read there.
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
 pub struct WireSettingsChange {
     pub enabled: Option<bool>,
     pub writes: Option<String>,
@@ -45,7 +45,7 @@ fn failure(code: IpcErrorCode, message: impl Into<String>) -> IpcError {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn unsupported<T>() -> Result<T, IpcError> {
     Err(failure(
         IpcErrorCode::Unsupported,
@@ -53,10 +53,10 @@ fn unsupported<T>() -> Result<T, IpcError> {
     ))
 }
 
-#[cfg(target_os = "macos")]
-mod linked {
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) mod linked {
     use std::collections::HashMap;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::sync::{LazyLock, Mutex, PoisonError};
     use std::time::Duration;
 
@@ -92,11 +92,15 @@ mod linked {
     }
 
     pub fn settings() -> Result<WireSettingsVm, IpcError> {
-        let data_dir = data_dir()?;
-        let composed = crate::wire::compose_runtime(&data_dir).map_err(internal)?;
+        settings_in(&data_dir()?)
+    }
+
+    /// The section's settings for `data_dir`.
+    pub(crate) fn settings_in(data_dir: &Path) -> Result<WireSettingsVm, IpcError> {
+        let composed = crate::wire::compose_runtime(data_dir).map_err(internal)?;
         let host = composed.host;
         let policy = host.policy();
-        let enabled = keeper_core::registry::get_setting(&data_dir, "wire.enabled")
+        let enabled = keeper_core::registry::get_setting(data_dir, "wire.enabled")
             .ok()
             .flatten()
             .is_some_and(|v| v.trim() == "1");
@@ -115,13 +119,13 @@ mod linked {
             writes: policy.writes.as_str().to_owned(),
             domains,
             lock_holder: crate::wire::lock_holder(),
-            vaults: vaults(&data_dir),
+            vaults: vaults(data_dir),
             surfaces: policy.surfaces,
         })
     }
 
     /// Every vault this device holds and whether it is ticked (story 123.8, DR-13).
-    fn vaults(data_dir: &std::path::Path) -> Vec<WireVaultVm> {
+    fn vaults(data_dir: &Path) -> Vec<WireVaultVm> {
         let ticked = keeper_runtime::parse_vaults(
             keeper_core::registry::get_setting(data_dir, "wire.vaults")
                 .ok()
@@ -139,19 +143,34 @@ mod linked {
     }
 
     pub fn set(change: WireSettingsChange) -> Result<WireSettingsVm, IpcError> {
-        let data_dir = data_dir()?;
+        set_in(&data_dir()?, change)
+    }
+
+    /// Change `data_dir`'s switches: the one writer of `wire.*` (the
+    /// Settings path), then the section's settings as they now stand.
+    pub(crate) fn set_in(
+        data_dir: &Path,
+        change: WireSettingsChange,
+    ) -> Result<WireSettingsVm, IpcError> {
+        // A keeper refused the lock (Linux) changes nothing here: the
+        // switches are the holder's, read by its live socket.
+        if let Some(holder) = crate::wire::held_elsewhere() {
+            return Err(internal(format!(
+                "{holder} holds this data directory; its socket settings are changed there"
+            )));
+        }
         if let Some(writes) = change.writes {
             let Some(mode) = WriteMode::parse(&writes) else {
                 return Err(internal(format!("{writes} is not a write mode")));
             };
-            keeper_core::registry::set_setting(&data_dir, "wire.writes", mode.as_str())
+            keeper_core::registry::set_setting(data_dir, "wire.writes", mode.as_str())
                 .map_err(|e| internal(e.to_string()))?;
         }
         if let Some(domains) = change.domains {
             // Only a domain that passes the eligibility rule now may be
             // listed (MA/OQ-3); one already listed may stay, and stops being
             // visible at the next call while it fails.
-            let composed = crate::wire::compose_runtime(&data_dir).map_err(internal)?;
+            let composed = crate::wire::compose_runtime(data_dir).map_err(internal)?;
             let listed = composed.host.policy().domains;
             for pair in &domains {
                 let d = keeper_runtime_api::DomainRef::new(&pair.server, &pair.domain);
@@ -169,7 +188,7 @@ mod linked {
                 }
             }
             let json = serde_json::to_string(&domains).map_err(|e| internal(e.to_string()))?;
-            keeper_core::registry::set_setting(&data_dir, "wire.domains", &json)
+            keeper_core::registry::set_setting(data_dir, "wire.domains", &json)
                 .map_err(|e| internal(e.to_string()))?;
         }
         if let Some(vaults) = change.vaults {
@@ -182,12 +201,12 @@ mod linked {
                 return Err(internal(format!("{unknown} is not a vault on this device")));
             }
             let json = serde_json::to_string(&vaults).map_err(|e| internal(e.to_string()))?;
-            keeper_core::registry::set_setting(&data_dir, "wire.vaults", &json)
+            keeper_core::registry::set_setting(data_dir, "wire.vaults", &json)
                 .map_err(|e| internal(e.to_string()))?;
         }
         if let Some(surfaces) = change.surfaces {
             let value = if surfaces { "on" } else { "off" };
-            keeper_core::registry::set_setting(&data_dir, "wire.surfaces", value)
+            keeper_core::registry::set_setting(data_dir, "wire.surfaces", value)
                 .map_err(|e| internal(e.to_string()))?;
         }
         if let Some(enabled) = change.enabled {
@@ -195,10 +214,10 @@ mod linked {
                 return Err(internal("the socket cannot be switched on here"));
             }
             let value = if enabled { "1" } else { "0" };
-            keeper_core::registry::set_setting(&data_dir, "wire.enabled", value)
+            keeper_core::registry::set_setting(data_dir, "wire.enabled", value)
                 .map_err(|e| internal(e.to_string()))?;
         }
-        settings()
+        settings_in(data_dir)
     }
 
     fn list() -> Result<WireProposalsVm, IpcError> {
@@ -285,18 +304,18 @@ mod linked {
 /// listed and why it may not be, the write mode, and the lock's holder.
 #[tauri::command]
 pub fn wire_settings_get() -> Result<WireSettingsVm, IpcError> {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     return linked::settings();
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     unsupported()
 }
 
 /// Change the switch, the write mode or the reach list on this device.
 #[tauri::command]
 pub fn wire_settings_set(change: WireSettingsChange) -> Result<WireSettingsVm, IpcError> {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     return linked::set(change);
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         let _ = change;
         unsupported()
@@ -306,9 +325,9 @@ pub fn wire_settings_set(change: WireSettingsChange) -> Result<WireSettingsVm, I
 /// Stream the proposals this device's wire made, at once and at every change.
 #[tauri::command]
 pub fn wire_proposals_subscribe(channel: Channel<WireProposalsVm>) -> Result<String, IpcError> {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     return linked::subscribe(channel);
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         let _ = channel;
         unsupported()
@@ -318,9 +337,9 @@ pub fn wire_proposals_subscribe(channel: Channel<WireProposalsVm>) -> Result<Str
 /// End a [`wire_proposals_subscribe`] stream; an unknown id is a no-op.
 #[tauri::command]
 pub fn wire_proposals_unsubscribe(subscription_id: String) {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     linked::unsubscribe(&subscription_id);
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     let _ = subscription_id;
 }
 
@@ -332,9 +351,9 @@ pub async fn wire_proposal_decide(
     revision: String,
     decision: String,
 ) -> Result<WireDecisionVm, IpcError> {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     return linked::decide(proposal_id, revision, decision).await;
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         let _ = (proposal_id, revision, decision);
         unsupported()

@@ -155,6 +155,10 @@ jobs:
           tool: cargo-nextest
       - run: cargo clippy -p keeper --all-targets -- -D warnings
         working-directory: src-tauri
+      # The shell's Linux wire test spawns `keeper-cli mcp` beside its own
+      # test binary (`target/debug/keeper-cli`, E02.2).
+      - run: cargo build -p keeper-cli
+        working-directory: src-tauri
       - run: cargo nextest run -p keeper --no-tests=pass
         working-directory: src-tauri
       # The test run rewrites the ts-rs bindings of every type it exports; a

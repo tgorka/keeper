@@ -8,25 +8,25 @@
 //! with `A2uiModule::new` over [`get`]). The desktop only: iOS and Android
 //! link no A2UI crate.
 //!
-//! Who opens it, and when ([`will_open`]): on macOS only the process
-//! holding the data directory's lock, at the top of [`crate::wire::start`]'s
-//! task, before the wire's first composition; on Linux, which has no data
-//! lock, the app's `setup`, after the single-instance plugin has ended a
-//! second launch, and only under the store's own lock file
-//! (`a2ui/a2ui.db.lock`), so a second keeper the plugin did not end leaves
-//! the store closed. The opening never blocks the start: a command that needs
-//! the store waits for it ([`opened`]), bounded.
+//! Who opens it, and when ([`will_open`]): only the process holding the
+//! data directory's lock, at the top of the holder's task
+//! (`crate::wire::start`), before the wire's first composition. macOS takes
+//! the lock in `run()`; Linux at the head of that task, after the
+//! single-instance plugin has ended a second launch, so a second keeper the
+//! plugin did not end (no usable session bus) never opens `a2ui.db` beside
+//! the first: it marks the opening settled with no store ([`none_opens`]).
+//! The opening never blocks the start: a command that needs the store waits
+//! for it ([`opened`]), bounded.
 //!
-//! Its backend (A2UI/AD-3, AD-14; E04 story 1) is chosen as it opens. On
-//! macOS from the device's `a2ui.sync_target` ([`crate::a2ui_sync`]): with
-//! none, or one the agents server does not link in time, `LocalSqliteBackend`
-//! alone; with one linked, a `SyncularBackend` over that domain's replica,
-//! whose run loop follows the replica on the app's async runtime until the
+//! Its backend (A2UI/AD-3, AD-14; E04 story 1) is chosen as it opens, from
+//! the device's `a2ui.sync_target` ([`crate::a2ui_sync`]): with none, or one
+//! the agents server does not link in time, `LocalSqliteBackend` alone;
+//! with one linked, a `SyncularBackend` over that domain's replica, whose
+//! run loop follows the replica on the app's async runtime until the
 //! replica closes or the app quits ([`stop_for_quit`]). The choice holds for
 //! the process: a target changed later, or a replica the agents server
 //! closes (a server change, the domain left), takes effect at the next
-//! start. On Linux always `LocalSqliteBackend` alone: only the holder of a
-//! data directory lock may replicate the store, and Linux has none yet.
+//! start.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -58,14 +58,9 @@ static QUITTING: AtomicBool = AtomicBool::new(false);
 /// catch-up.
 const QUIT_FLUSH: Duration = Duration::from_secs(2);
 
-/// Said once a store opened with no replication. A target is read only on
-/// macOS.
-#[cfg(target_os = "macos")]
+/// Said once a store opened with no replication.
 const LOCAL_ONLY: &str =
     "a2ui: surfaces stay on this device; a sync target set later takes effect at the next start";
-#[cfg(not(target_os = "macos"))]
-const LOCAL_ONLY: &str =
-    "a2ui: surfaces stay on this device; sync needs a data directory lock, which Linux has not";
 
 struct Running {
     backend: SyncularBackend,
@@ -81,9 +76,13 @@ impl Drop for Settles {
     }
 }
 
-/// Whether this process opens the store: on macOS only the holder of the
-/// data directory's lock (`lock_holder` is `None` exactly then; a process
-/// that cannot ask for the lock opens no store), on Linux always.
+/// Whether this process may open the store, asked when the registry
+/// composes in `run()`: on macOS only the holder of the data directory's
+/// lock (`lock_holder` is `None` exactly then; a process that cannot ask for
+/// the lock opens no store), on Linux always, since its lock is asked for
+/// only later, in `setup`'s task. A Linux keeper refused the lock then marks
+/// the opening settled with no store ([`none_opens`]), so its commands
+/// answer `UNAVAILABLE` at once.
 pub(crate) fn will_open() -> bool {
     #[cfg(target_os = "macos")]
     {
@@ -101,7 +100,8 @@ pub(crate) fn slot() -> &'static OnceLock<Arc<Store>> {
 }
 
 /// Open `<data dir>/a2ui/a2ui.db` once, on the backend the device's sync
-/// target picks (macOS; local on Linux). A store that does not open is
+/// target picks. Only the holder of the data directory's lock calls it
+/// (`crate::wire::start`). A store that does not open is
 /// logged and left out: keeper runs on with no store, never panics. With a
 /// target set this waits (bounded, [`crate::a2ui_sync`]) for the agents
 /// server to link the target's domain; with none it opens at once.
@@ -113,14 +113,8 @@ pub(crate) async fn open(data_dir: PathBuf) {
     let Some((link, target_set)) = sync_link(&data_dir).await else {
         return;
     };
-    let opened = tauri::async_runtime::spawn_blocking(move || {
-        #[cfg(not(target_os = "macos"))]
-        if !hold_store_lock(&data_dir) {
-            return None;
-        }
-        open_in(&STORE, &data_dir, link)
-    })
-    .await;
+    let opened =
+        tauri::async_runtime::spawn_blocking(move || open_in(&STORE, &data_dir, link)).await;
     let backend = match opened {
         Ok(Some(backend)) => backend,
         Ok(None) => {
@@ -163,7 +157,6 @@ pub(crate) async fn open(data_dir: PathBuf) {
 
 /// The link the device's sync target picks and whether a target is set,
 /// or `None` when the settings could not be read (nothing opens).
-#[cfg(target_os = "macos")]
 async fn sync_link(data_dir: &Path) -> Option<(Option<SyncLink>, bool)> {
     let read_dir = data_dir.to_path_buf();
     let Ok((settings, stored_server)) = tauri::async_runtime::spawn_blocking(move || {
@@ -187,58 +180,11 @@ async fn sync_link(data_dir: &Path) -> Option<(Option<SyncLink>, bool)> {
     Some((link, settings.target.is_some()))
 }
 
-/// Linux: no link (no data directory lock, so no replication; E04 story 1
-/// kept sync to the lock's holder).
-#[cfg(not(target_os = "macos"))]
-async fn sync_link(_: &Path) -> Option<(Option<SyncLink>, bool)> {
-    Some((None, false))
-}
-
-/// Linux's stand-in for the data directory's lock, for the store alone:
-/// held for the process once taken, so a second keeper over the same data
-/// directory (one the single-instance plugin did not end: no usable session
-/// bus) never opens `a2ui.db` beside the first (E03.1b review (Neon) 5).
-#[cfg(not(target_os = "macos"))]
-static STORE_LOCK: OnceLock<std::fs::File> = OnceLock::new();
-
-/// Take [`STORE_LOCK`]; `false` (logged) when another process holds it or
-/// it cannot be taken, and the store then stays closed.
-#[cfg(not(target_os = "macos"))]
-fn hold_store_lock(data_dir: &Path) -> bool {
-    if STORE_LOCK.get().is_some() {
-        return true;
-    }
-    match take_store_lock(data_dir) {
-        Ok(file) => {
-            let _ = STORE_LOCK.set(file);
-            true
-        }
-        Err(why) => {
-            tracing::warn!(%why, "a2ui: the surfaces store stays closed in this keeper; agents cannot draw surfaces here");
-            false
-        }
-    }
-}
-
-/// An exclusive lock on `<data dir>/a2ui/a2ui.db.lock`, kept while the
-/// returned file is open.
-#[cfg(not(target_os = "macos"))]
-fn take_store_lock(data_dir: &Path) -> Result<std::fs::File, String> {
-    let dir = data_dir.join("a2ui");
-    std::fs::create_dir_all(&dir).map_err(|error| format!("no store directory: {error}"))?;
-    let file = std::fs::File::options()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(dir.join("a2ui.db.lock"))
-        .map_err(|error| format!("no lock file: {error}"))?;
-    match file.try_lock() {
-        Ok(()) => Ok(file),
-        Err(std::fs::TryLockError::WouldBlock) => {
-            Err("another keeper holds this data directory's surfaces store".to_owned())
-        }
-        Err(std::fs::TryLockError::Error(error)) => Err(format!("the lock was not taken: {error}")),
-    }
+/// Mark the opening settled with no store: this process does not hold the
+/// data directory's lock and will never open one, so [`opened`] answers
+/// `None` at once instead of waiting out its bound.
+pub(crate) fn none_opens() {
+    SETTLED.send_replace(true);
 }
 
 /// The store, once its opening has finished: at once when it is open,
@@ -388,25 +334,8 @@ mod tests {
         assert_eq!(quit(&slot, &quitting), Some(2));
     }
 
-    /// Review (Neon) 5: on Linux a second holder of the store's lock is
-    /// refused while the first keeps it, and admitted once it is released.
-    #[cfg(not(target_os = "macos"))]
-    #[test]
-    fn a_second_keeper_cannot_take_the_store_lock() {
-        let dir = tempfile::tempdir().expect("dir");
-        let first = take_store_lock(dir.path()).expect("the first keeper takes it");
-        let refused = take_store_lock(dir.path()).expect_err("held");
-        assert!(refused.contains("another keeper"), "{refused}");
-        drop(first);
-        assert!(
-            take_store_lock(dir.path()).is_ok(),
-            "released with the process"
-        );
-    }
-
-    /// E04-REQ-04: with no target stored, the settings name none, so the
-    /// store opens on the local backend alone.
-    #[cfg(target_os = "macos")]
+    /// E04-REQ-04, E02-REQ-34: the settings read: with no target stored
+    /// they name none; with one stored they name it (macOS and Linux).
     #[test]
     fn no_target_stored_means_local_only() {
         let dir = tempfile::tempdir().expect("dir");
@@ -421,5 +350,24 @@ mod tests {
             .target
             .expect("a target");
         assert_eq!(target.domain, "tgdrive");
+    }
+
+    /// E02-REQ-34: the store reads its sync target through [`sync_link`] on
+    /// Linux too: a stored target with no agents server started links
+    /// nothing, and is reported as set.
+    #[tokio::test]
+    async fn a_stored_target_is_read_through_the_sync_link() {
+        let dir = tempfile::tempdir().expect("dir");
+        keeper_core::registry::set_setting(
+            dir.path(),
+            "a2ui.sync_target",
+            r#"{"server": "https://hq.example", "domain": "tgdrive"}"#,
+        )
+        .expect("set the setting");
+        let Some((link, target_set)) = sync_link(dir.path()).await else {
+            panic!("the settings were read");
+        };
+        assert!(link.is_none(), "no agents server runs here");
+        assert!(target_set);
     }
 }

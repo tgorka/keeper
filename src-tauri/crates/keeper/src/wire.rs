@@ -1,36 +1,54 @@
 //! keeper's local socket in the app (story 123.3; MA/AD-4, A-2, DR-3, SR-4,
-//! A-5, DR-17; macOS only, SR-20, XR-7).
+//! A-5, DR-17; SR-20, XR-7), on macOS and Linux (E02.2).
 //!
-//! Edited by inspection: the shell crate does not build on the Linux dev
-//! host, so CI's macOS `Rust (fmt, clippy, test)` job is this file's gate.
-//! `keeper-cli debug app-start` is its test composition on Linux (SR-14):
-//! the same order with the same calls.
+//! CI's macOS `Rust (fmt, clippy, test)` job gates the macOS lines; the
+//! Linux half builds and runs its tests in `Rust (Linux: the app shell)`.
+//! `keeper-cli debug app-start` is its test composition (SR-14): the same
+//! order with the same calls.
 //!
 //! The order at start:
-//! 1. [`take_lock`] in `run()`, before the app state, the plugins and the
-//!    config windows exist: the lock is the data directory's, held for the
-//!    whole run whether the socket is on or off. While another process holds
-//!    it, ask again for up to ten seconds; then [`run_refused`] runs a keeper
-//!    with no window, no webview and no app state (Tauri starts the config
-//!    windows' webviews before `setup`, so a refusal inside `setup` would
-//!    already have served their IPC), which names the holder and offers to
-//!    try again. When the lock cannot be asked for here, open the data,
-//!    leave the socket off and log one WARN ([`announce`]).
+//! 1. The data directory's lock, held for the whole run whether the socket
+//!    is on or off ([`take_lock_at`], one `keeper_wire_api::admit` for both
+//!    platforms).
+//!    - macOS: `take_lock` in `run()`, before the app state, the plugins
+//!      and the config windows exist. While another process holds it, ask
+//!      again for up to ten seconds; then `run_refused` runs a keeper with
+//!      no window, no webview and no app state (Tauri starts the config
+//!      windows' webviews before `setup`, so a refusal inside `setup` would
+//!      already have served their IPC), which names the holder and offers to
+//!      try again.
+//!    - Linux: at the head of [`start`]'s task, spawned from `setup`, after
+//!      the single-instance plugin has ended a second launch (in `run()` a
+//!      second launch would wait ten seconds on the lock before the plugin
+//!      could forward it). The bounded wait covers a restart racing the old
+//!      process. A keeper that still finds the lock held (no usable session
+//!      bus, so the plugin did not end it) already has its windows: it runs
+//!      on with the socket off and the A2UI store closed, logs one WARN, and
+//!      Settings names the holder ([`lock_holder`]); it never shows
+//!      `run_refused`.
+//!
+//!    When the lock cannot be asked for here, the data opens, the socket
+//!    stays off and one WARN is logged ([`announce`]).
 //! 2. The app is built and its `setup` opens the data.
-//! 3. [`start`]: serve `<data dir>/wire/wire.sock` while `wire.enabled` is on
-//!    (a debug build also with `KEEPER_WIRE_DEBUG_ON=1`), and stop within a
-//!    second of it going off. At each switch-on the runtime is composed with
-//!    the `graph` module, worker-free, over `Hq::sources()` with the person
-//!    as caller, and each listed domain's replica is subscribed to the
-//!    graph's units. The reach list (`wire.domains`) starts empty (A-9); the
-//!    dispatcher reads `wire.domains` and `wire.writes` at every call
-//!    (123.4, MA/AD-5), and [`crate::wire_ipc`] is the Settings section's.
+//! 3. [`start`]: the lock's holder opens the data directory's one A2UI store
+//!    ([`crate::a2ui_store::open`], A2UI/AD-12), then serves
+//!    `<data dir>/wire/wire.sock` while `wire.enabled` is on (a debug build
+//!    also with `KEEPER_WIRE_DEBUG_ON=1`), and stops within a second of it
+//!    going off. At each switch-on the runtime is composed with the `graph`
+//!    module, worker-free, over `Hq::sources()` with the person as caller,
+//!    and each listed domain's replica is subscribed to the graph's units.
+//!    The reach list (`wire.domains`) starts empty (A-9); the dispatcher
+//!    reads `wire.domains`, `wire.writes` and `wire.surfaces` at every call
+//!    (123.4, MA/AD-5, A2UI/AD-8), and [`crate::wire_ipc`] is the Settings
+//!    section's. A process that does not hold the lock opens no store
+//!    ([`crate::a2ui_store::none_opens`]) and serves nothing.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use keeper_app_api::DomainVm;
+#[cfg(target_os = "macos")]
 use keeper_core::platform::Platform as _;
 use keeper_graph::module::{DomainBinding, GraphConfig, GraphModule};
 use keeper_graph::wire_host::{GraphWireHost, HeldDomain};
@@ -39,6 +57,7 @@ use keeper_runtime_api::{DomainRef, Listener, Module, WireHost, WirePolicy};
 use keeper_wire::{Dispatch, Limits};
 use keeper_wire_api::{Admission, DataLock};
 use sha2::{Digest as _, Sha256};
+#[cfg(target_os = "macos")]
 use tauri_plugin_dialog::{DialogExt as _, MessageDialogButtons};
 
 /// How long the app asks again while another process holds the lock.
@@ -53,18 +72,19 @@ static LOCK: OnceLock<Arc<DataLock>> = OnceLock::new();
 /// Why the lock could not be asked for, logged once logging is up.
 static UNSUPPORTED: OnceLock<String> = OnceLock::new();
 
-/// Take the data directory's lock before anything opens the data or builds a
-/// window. `Some(sentence)`: another process holds it (or the directory is
-/// unsafe), so open nothing and show the sentence. A data directory the
-/// platform cannot name, or a lock that cannot be asked for, opens the data
-/// with the socket off, so a broken lock file never keeps a person out of
-/// keeper.
-pub(crate) fn take_lock() -> Option<String> {
-    let Ok(data_dir) = crate::ipc::DesktopPlatform.data_dir() else {
-        return None;
-    };
+/// Linux: who holds the lock this keeper was refused (a keeper the
+/// single-instance plugin did not end), for Settings.
+#[cfg(target_os = "linux")]
+static HELD: OnceLock<String> = OnceLock::new();
+
+/// Ask for `data_dir`'s lock, waiting up to `wait` while another process
+/// holds it. `Some(sentence)`: another process holds it (or the directory is
+/// unsafe), and the sentence names it. `None`: the lock is this process's
+/// ([`LOCK`]), or it cannot be asked for here ([`UNSUPPORTED`]), so a broken
+/// lock file never keeps a person out of keeper.
+fn take_lock_at(data_dir: &Path, wait: Duration) -> Option<String> {
     let holder = format!("keeper (the app), pid {}", std::process::id());
-    match keeper_wire_api::admit(&data_dir, &holder, LOCK_WAIT) {
+    match keeper_wire_api::admit(data_dir, &holder, wait) {
         Admission::Held(lock) => {
             let _ = LOCK.set(Arc::new(lock));
             None
@@ -75,6 +95,19 @@ pub(crate) fn take_lock() -> Option<String> {
         }
         Admission::Refused(sentence) => Some(sentence),
     }
+}
+
+/// Take the data directory's lock before anything opens the data or builds a
+/// window (macOS, in `run()`). `Some(sentence)`: another process holds it (or
+/// the directory is unsafe), so open nothing and show the sentence. A data
+/// directory the platform cannot name, or a lock that cannot be asked for,
+/// opens the data with the socket off.
+#[cfg(target_os = "macos")]
+pub(crate) fn take_lock() -> Option<String> {
+    let Ok(data_dir) = crate::ipc::DesktopPlatform.data_dir() else {
+        return None;
+    };
+    take_lock_at(&data_dir, LOCK_WAIT)
 }
 
 /// Log what the lock answered, after `debug_log::init`.
@@ -88,6 +121,7 @@ pub(crate) fn announce() {
 /// that opens nothing — no config window, so no webview and no IPC, no app
 /// state, none of the data's plugins — says so, and offers to try again (a
 /// restart asks for the lock afresh) or to quit.
+#[cfg(target_os = "macos")]
 pub(crate) fn run_refused(mut context: tauri::Context<tauri::Wry>, sentence: String) {
     context.config_mut().app.windows.clear();
     let app = tauri::Builder::default()
@@ -348,7 +382,9 @@ fn graph_parts(
 
 /// The graph module alone over `Hq::sources()`, behind the in-process
 /// dispatcher: what the Graph view's edits and send driver call. Composing
-/// it subscribes no other module's units and opens nothing else.
+/// it subscribes no other module's units and opens nothing else. macOS
+/// only: the Graph view answers `unsupported` elsewhere (`graph_ipc`).
+#[cfg(target_os = "macos")]
 pub(crate) fn compose_graph(data_dir: &Path) -> Result<LocalDispatcher, String> {
     let sources = crate::hq_ipc::service()
         .map(|hq| hq.sources())
@@ -385,45 +421,114 @@ fn compose(data_dir: &Path) -> Result<Arc<dyn Dispatch>, String> {
 }
 
 /// Why the socket cannot be switched on here, when the lock is not this
-/// process's.
+/// process's: why it could not be asked for, or (Linux) who holds it. Also
+/// `Some` on Linux while the start's task is still asking.
 pub(crate) fn lock_holder() -> Option<String> {
     if LOCK.get().is_some() {
         return None;
     }
-    Some(
-        UNSUPPORTED
-            .get()
-            .cloned()
-            .unwrap_or_else(|| "another keeper".to_owned()),
-    )
+    let named = UNSUPPORTED.get().cloned();
+    #[cfg(target_os = "linux")]
+    let named = named.or_else(|| HELD.get().cloned());
+    Some(named.unwrap_or_else(|| "another keeper".to_owned()))
 }
 
-/// Follow the switch for the rest of the run. Does nothing when the lock is
-/// not this process's (the socket stays off).
-pub(crate) fn start(data_dir: PathBuf) {
-    let Some(lock) = LOCK.get().cloned() else {
-        return;
-    };
+/// The holder's task: open the data directory's one A2UI store (A2UI/AD-12;
+/// with a sync target set it waits, bounded, for the target's domain, E04
+/// S1), before the wire composes its first runtime, then follow the switch
+/// for the rest of the run. Every later composition reuses the store.
+async fn serve(data_dir: PathBuf, lock: Arc<DataLock>) {
     // The app never quits the switch: the process's end stops it, and the
     // kernel releases the lock with it.
     let (quit, watching) = tokio::sync::watch::channel(false);
-    tauri::async_runtime::spawn(async move {
-        let _quit = quit;
-        // The data directory's one A2UI store (A2UI/AD-12): opened only by
-        // the process holding the directory's lock, before the wire composes
-        // its first runtime; every later composition reuses it. With a sync
-        // target set it waits, bounded, for the target's domain (E04 S1).
-        crate::a2ui_store::open(data_dir.clone()).await;
-        let on_dir = data_dir.clone();
-        keeper_wire::follow_switch(
-            lock,
-            move || switched_on(&on_dir),
-            move || compose(&data_dir),
-            Limits::default(),
-            watching,
-        )
-        .await;
-    });
+    let _quit = quit;
+    crate::a2ui_store::open(data_dir.clone()).await;
+    let on_dir = data_dir.clone();
+    keeper_wire::follow_switch(
+        lock,
+        move || switched_on(&on_dir),
+        move || compose(&data_dir),
+        Limits::default(),
+        watching,
+    )
+    .await;
+}
+
+/// Who holds the lock this keeper was refused, when another process does
+/// (Linux: a keeper the single-instance plugin did not end runs with its
+/// windows). `None` on macOS, where a refused keeper opens nothing, and
+/// whenever the lock is this process's, cannot be asked for, or is still
+/// being asked for.
+pub(crate) fn held_elsewhere() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    if LOCK.get().is_none() {
+        return HELD.get().cloned();
+    }
+    None
+}
+
+/// Linux: take the lock (asking again for up to `wait` while another process
+/// holds it), then serve as the holder; refused, keep the socket off and the
+/// store closed, record the holder for Settings, and say so once.
+#[cfg(target_os = "linux")]
+async fn hold_then_serve(data_dir: PathBuf, wait: Duration) {
+    let dir = data_dir.clone();
+    let asked = tauri::async_runtime::spawn_blocking(move || take_lock_at(&dir, wait)).await;
+    announce();
+    match asked {
+        Ok(None) => {}
+        Ok(Some(sentence)) => {
+            tracing::warn!(
+                %sentence,
+                "this keeper did not get the data directory's lock; its socket stays off and agent surfaces closed"
+            );
+            let _ = HELD.set(holder_named(&data_dir, &sentence));
+        }
+        Err(_) => {
+            const NOT_ASKED: &str = "the data directory's lock was not asked for";
+            tracing::error!("{NOT_ASKED}; the socket stays off and agent surfaces closed");
+            let _ = HELD.set(NOT_ASKED.to_owned());
+        }
+    }
+    match LOCK.get().cloned() {
+        Some(lock) => serve(data_dir, lock).await,
+        None => crate::a2ui_store::none_opens(),
+    }
+}
+
+/// Linux: who holds the lock, as Settings names it — what the holder wrote
+/// into the lock file (`keeper (the app), pid 4242`) when the refusal is a
+/// held lock and the file says, else the refusal's own sentence.
+#[cfg(target_os = "linux")]
+fn holder_named(data_dir: &Path, sentence: &str) -> String {
+    if sentence.starts_with("data_dir_locked") {
+        if let Ok(written) =
+            std::fs::read_to_string(data_dir.join(keeper_wire_api::lock::LOCK_FILE))
+        {
+            let written = written.trim();
+            if !written.is_empty() {
+                return written.to_owned();
+            }
+        }
+    }
+    sentence.to_owned()
+}
+
+/// Follow the switch for the rest of the run, on the app's async runtime.
+/// macOS: when the lock `run()` asked for is not this process's, the socket
+/// stays off and no store opens. Linux: the task asks for the lock first
+/// (`hold_then_serve`), for up to ten seconds.
+pub(crate) fn start(data_dir: PathBuf) {
+    #[cfg(target_os = "macos")]
+    {
+        let Some(lock) = LOCK.get().cloned() else {
+            crate::a2ui_store::none_opens();
+            return;
+        };
+        tauri::async_runtime::spawn(serve(data_dir, lock));
+    }
+    #[cfg(target_os = "linux")]
+    tauri::async_runtime::spawn(hold_then_serve(data_dir, LOCK_WAIT));
 }
 
 #[cfg(test)]
@@ -442,5 +547,316 @@ mod surfaces_tests {
                 .expect("set the setting");
             assert_eq!(policy(dir.path()).surfaces, on, "{value:?}");
         }
+    }
+}
+
+/// E02.2: the shell's own wire task on Linux, end to end. Each test leans on
+/// the process's statics (the lock, the store), so each runs in its own
+/// process, as nextest runs them.
+#[cfg(all(test, target_os = "linux"))]
+mod linux_tests {
+    use std::io::{BufRead as _, BufReader, Write as _};
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::path::{Path, PathBuf};
+    use std::process::{Child, ChildStdin, Command, Stdio};
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    use serde_json::{json, Value};
+
+    use super::{hold_then_serve, lock_holder, start};
+    use crate::wire_ipc::{linked::set_in, WireSettingsChange};
+
+    const SURFACES_REFUSED: &str =
+        "REFUSED: this device does not let programs draw surfaces in keeper";
+
+    /// Poll `done` every 50 ms for up to `within`.
+    fn until(within: Duration, mut done: impl FnMut() -> bool) -> bool {
+        let deadline = Instant::now() + within;
+        while Instant::now() < deadline {
+            if done() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        done()
+    }
+
+    fn mode(path: &Path) -> u32 {
+        std::fs::metadata(path)
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777
+    }
+
+    /// E02-REQ-29: a second keeper (one the single-instance plugin did not
+    /// end) is refused the lock at once, names its holder, keeps its socket
+    /// off and its store closed, and its commands do not wait out their
+    /// bound; Settings names the holder and changes none of its switches.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_second_keeper_keeps_its_socket_off_and_its_store_closed() {
+        const FIRST: &str = "keeper (the app), pid 4242";
+        let t = tempfile::tempdir().expect("dir");
+        let data = t.path().join("dev.tgorka.keeper");
+        let keeper_wire_api::Admission::Held(_first) =
+            keeper_wire_api::admit(&data, FIRST, Duration::ZERO)
+        else {
+            panic!("the first keeper takes the lock");
+        };
+        hold_then_serve(data.clone(), Duration::ZERO).await;
+        assert_eq!(lock_holder().as_deref(), Some(FIRST));
+        let asked = Instant::now();
+        assert!(crate::a2ui_store::opened(Duration::from_secs(5))
+            .await
+            .is_none());
+        assert!(
+            asked.elapsed() < Duration::from_secs(1),
+            "answered at once: {:?}",
+            asked.elapsed()
+        );
+        assert!(crate::a2ui_store::get().is_none());
+        assert!(
+            !data.join("a2ui").exists(),
+            "no store, no lock file of its own"
+        );
+        assert!(!data.join("wire").join("wire.sock").exists());
+
+        let settings = crate::wire_ipc::linked::settings_in(&data).expect("the section reads");
+        assert_eq!(settings.lock_holder.as_deref(), Some(FIRST));
+        for change in [
+            WireSettingsChange {
+                enabled: Some(true),
+                ..WireSettingsChange::default()
+            },
+            WireSettingsChange {
+                surfaces: Some(true),
+                ..WireSettingsChange::default()
+            },
+        ] {
+            let refused = set_in(&data, change).expect_err("the holder's switches");
+            assert!(refused.message.contains(FIRST), "{}", refused.message);
+        }
+        for key in ["wire.enabled", "wire.surfaces"] {
+            assert_eq!(
+                keeper_core::registry::get_setting(&data, key).expect("read"),
+                None,
+                "{key}"
+            );
+        }
+    }
+
+    /// The keeper-cli binary the test drives: `KEEPER_CLI_BIN`, else the one
+    /// built in the profile directory this test binary lies under
+    /// (`target/<profile>/keeper-cli`, whether the test binary is in
+    /// `deps/` or in a build directory below the profile).
+    fn keeper_cli() -> PathBuf {
+        if let Some(bin) = std::env::var_os("KEEPER_CLI_BIN") {
+            return PathBuf::from(bin);
+        }
+        let exe = std::env::current_exe().expect("the test binary");
+        exe.ancestors()
+            .skip(1)
+            .map(|dir| dir.join("keeper-cli"))
+            .find(|bin| bin.is_file())
+            .unwrap_or_else(|| {
+                panic!(
+                    "no keeper-cli above {}; build keeper-cli first: cargo build -p keeper-cli",
+                    exe.display()
+                )
+            })
+    }
+
+    /// `keeper-cli mcp` on stdio, newline-delimited JSON-RPC.
+    struct Mcp {
+        child: Child,
+        stdin: ChildStdin,
+        lines: mpsc::Receiver<String>,
+        next: u64,
+    }
+
+    impl Mcp {
+        fn spawn(home: &Path) -> Self {
+            let mut child = Command::new(keeper_cli())
+                .arg("mcp")
+                .env_clear()
+                .env("HOME", home)
+                .env("XDG_DATA_HOME", home)
+                .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("keeper-cli mcp starts");
+            let stdin = child.stdin.take().expect("stdin");
+            let stdout = child.stdout.take().expect("stdout");
+            let (tx, lines) = mpsc::channel();
+            std::thread::spawn(move || {
+                for line in BufReader::new(stdout).lines() {
+                    let Ok(line) = line else { return };
+                    if tx.send(line).is_err() {
+                        return;
+                    }
+                }
+            });
+            Self {
+                child,
+                stdin,
+                lines,
+                next: 1,
+            }
+        }
+
+        fn send(&mut self, message: &Value) {
+            writeln!(self.stdin, "{message}").expect("write");
+            self.stdin.flush().expect("flush");
+        }
+
+        /// A request and its answer, read by id within ten seconds.
+        fn request(&mut self, method: &str, params: Value) -> Value {
+            let id = self.next;
+            self.next += 1;
+            self.send(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}));
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let left = deadline.saturating_duration_since(Instant::now());
+                let line = self
+                    .lines
+                    .recv_timeout(left)
+                    .unwrap_or_else(|_| panic!("no answer to {method} in 10 s"));
+                let Ok(message) = serde_json::from_str::<Value>(&line) else {
+                    continue;
+                };
+                if message["id"] == json!(id) {
+                    assert!(message.get("error").is_none(), "{method}: {message}");
+                    return message["result"].clone();
+                }
+            }
+        }
+
+        fn call(&mut self, operation: &str, arguments: Value) -> Value {
+            self.request(
+                "tools/call",
+                json!({"name": "call_operation",
+                       "arguments": {"operation": operation, "arguments": arguments,
+                                     "detail": "full"}}),
+            )
+        }
+    }
+
+    impl Drop for Mcp {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    fn text(result: &Value) -> String {
+        result["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned()
+    }
+
+    fn failed(result: &Value) -> bool {
+        result["isError"] == json!(true)
+    }
+
+    /// The first accepted C3 vector's upsert (`syncular/a2ui.vectors.json`),
+    /// under `surface_id`.
+    fn upsert(surface_id: &str) -> Value {
+        let vectors: Value =
+            serde_json::from_str(include_str!("../../../../syncular/a2ui.vectors.json"))
+                .expect("the vectors file");
+        let mut input = vectors["groups"]["C3"]["accept"][0]["steps"][0]["input"].clone();
+        input["surface_id"] = Value::from(surface_id);
+        input
+    }
+
+    /// E02-REQ-28, E02-REQ-30, E02-REQ-31, E02-REQ-32, E02-REQ-36,
+    /// E02-REQ-37: the shell's own task takes the lock and opens the one
+    /// store under it (no store lock file of its own); the Settings setter
+    /// switches the socket and surfaces on; a spawned `keeper-cli mcp`, with
+    /// the app's data directory from `HOME`/`XDG_DATA_HOME`, draws, patches
+    /// and reads a surface through `<data dir>/wire/wire.sock`; and once the
+    /// switch goes off the next patch is refused.
+    #[test]
+    fn keeper_cli_mcp_draws_through_the_shells_own_socket() {
+        let t = tempfile::tempdir().expect("dir");
+        std::fs::set_permissions(t.path(), std::fs::Permissions::from_mode(0o700))
+            .expect("private");
+        let data = t.path().join("dev.tgorka.keeper");
+        start(data.clone());
+        assert!(
+            until(Duration::from_secs(15), || lock_holder().is_none()),
+            "the task takes the lock: {:?}",
+            lock_holder()
+        );
+        assert!(data.join(keeper_wire_api::lock::LOCK_FILE).exists());
+        assert!(
+            until(Duration::from_secs(15), || crate::a2ui_store::get()
+                .is_some()),
+            "the store opens under the lock"
+        );
+        assert!(!data.join("a2ui").join("a2ui.db.lock").exists());
+
+        let settings = set_in(
+            &data,
+            WireSettingsChange {
+                enabled: Some(true),
+                surfaces: Some(true),
+                ..WireSettingsChange::default()
+            },
+        )
+        .expect("the Settings setter");
+        assert!(settings.enabled && settings.surfaces);
+        assert_eq!(settings.lock_holder, None);
+        let socket = data.join("wire").join("wire.sock");
+        assert!(
+            until(Duration::from_secs(15), || socket.exists()),
+            "the socket serves"
+        );
+        assert_eq!(mode(&data.join("wire")), 0o700);
+        assert_eq!(mode(&socket), 0o600);
+
+        let mut mcp = Mcp::spawn(t.path());
+        mcp.request(
+            "initialize",
+            json!({"protocolVersion": "2025-11-25", "capabilities": {},
+                   "clientInfo": {"name": "keeper-linux-test", "version": "0"}}),
+        );
+        mcp.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+
+        let created = mcp.call("a2ui.surface_upsert", upsert("linux_1"));
+        assert!(!failed(&created), "{}", text(&created));
+        let token = created["structuredContent"]["result"]["owner_token"]
+            .as_str()
+            .unwrap_or_else(|| panic!("an owner token: {created}"))
+            .to_owned();
+        let patch = json!({"surface_id": "linux_1", "owner_token": token,
+                           "patches": [{"path": "/state/title", "value": "nixarchy"}]});
+        let patched = mcp.call("a2ui.state_patch", patch.clone());
+        assert!(!failed(&patched), "{}", text(&patched));
+        let read = mcp.call(
+            "a2ui.state_get",
+            json!({"surface_id": "linux_1", "owner_token": token, "path": "/state/title"}),
+        );
+        assert!(!failed(&read), "{}", text(&read));
+        assert_eq!(
+            read["structuredContent"]["result"]["value"], "nixarchy",
+            "{read}"
+        );
+
+        set_in(
+            &data,
+            WireSettingsChange {
+                surfaces: Some(false),
+                ..WireSettingsChange::default()
+            },
+        )
+        .expect("the Settings setter");
+        let refused = mcp.call("a2ui.state_patch", patch);
+        assert!(failed(&refused), "{refused}");
+        assert_eq!(text(&refused), SURFACES_REFUSED);
     }
 }
