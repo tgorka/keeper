@@ -298,7 +298,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use keeper_a2ui::{A2uiModule, Caller, Store, SystemClock};
-    use keeper_a2ui_api::op::{ActionPollInput, StateGetInput};
+    use keeper_a2ui_api::op::ActionPollInput;
     use keeper_a2ui_api::{A2uiBatchVm, CHROME_SOURCE, DISMISSED_EVENT};
     use keeper_runtime::{AppInfo, LocalDispatcher, Runtime};
     use keeper_runtime_api::Module;
@@ -693,7 +693,7 @@ mod tests {
         call(&local, "a2ui.surface_upsert", upsert("s1_surface"))
             .await
             .expect("drawn through the registry composition");
-        let input: StateGetInput =
+        let input: keeper_a2ui_api::op::StateGetInput =
             serde_json::from_value(json!({"surface_id": "s1_surface"})).expect("input");
         let read = crate::a2ui_store::get()
             .expect("the store opened")
