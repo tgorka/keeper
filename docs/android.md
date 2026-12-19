@@ -11,8 +11,8 @@ Play Store or F-Droid build (DW-407).
 no Android device has run keeper yet:
 
 - **CI's `Android (compile and debug APK)` job** (`.github/workflows/ci.yml`,
-  `ubuntu-latest`) is the gate: it type-checks `keeper`, `keeper-core`,
-  `keeper-sync` and `keeper-agent` for `aarch64-linux-android` with the NDK,
+  `ubuntu-latest`) is the gate: it type-checks `keeper`, `keeper-core`
+  and `keeper-agent` for `aarch64-linux-android` with the NDK,
   builds a debug APK (signed with the runner's throwaway debug key, as every
   debug build is — not an installable release), scans what Gradle resolved
   for it (below) and uploads the APK as an artifact. **Its first green run is
@@ -389,9 +389,7 @@ tablet"** (on an Android phone the same lines say "phone"):
 And, for whoever builds it:
 
 - Drives use `keeper-files` under `<app data dir>/files/<drive id>` (no backups, 2 GiB
-  unpinned fetch budget, foreground rounds; Story 119.5). Non-drive repositories still
-  run `keeper-sync` with gitoxide in-process, like the iPhone (`GitEngine::HOST`), until
-  Story 121.4: there is no `git` binary to spawn.
+  unpinned fetch budget, foreground rounds; Story 119.5).
 - Media responses are capped at 8 MiB per range request, as on the iPhone,
   so one large video cannot allocate a second full copy in memory.
 - keeper's own URLs (`keeper-media`, `keeper-file`, `keeper-note`,
@@ -419,7 +417,6 @@ decision for each.
 
 | Site | Decision |
 |---|---|
-| `keeper-sync` `GitEngine::HOST` | **widened**: gitoxide on Android too |
 | `ipc.rs` `AppState::new` guard | **narrowed**: fails only on a mobile target that is neither iOS nor Android |
 | `ipc.rs` / `recorder.rs` recorder | **widened**: `MobileRecorder` (`cfg(mobile)`), honestly `Unsupported` |
 | `media_protocol.rs` range cap | **widened**: 8 MiB on Android too |

@@ -17,9 +17,12 @@ const ROOT = resolve(__dirname, "../..");
 
 describe("the print window can reach the app it was opened by", () => {
   it("builds a label the capability's glob matches", () => {
-    const rust = readFileSync(resolve(ROOT, "src-tauri/crates/keeper/src/sync_ipc.rs"), "utf8");
+    const rust = readFileSync(
+      resolve(ROOT, "src-tauri/crates/keeper/src/files_entry_ipc.rs"),
+      "utf8",
+    );
     const built = /let label = format!\("(print-[^"]*)"/.exec(rust);
-    expect(built, "sync_export_pdf no longer builds a label this can read").not.toBeNull();
+    expect(built, "files_entry_ipc no longer builds a label this can read").not.toBeNull();
 
     const capability = JSON.parse(
       readFileSync(resolve(ROOT, "src-tauri/crates/keeper/capabilities/print.json"), "utf8"),

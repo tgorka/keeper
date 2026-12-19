@@ -2,7 +2,6 @@
 import type { FileSizeVm } from "./FileSizeVm";
 import type { FilesEntrySyncVm } from "./FilesEntrySyncVm";
 import type { FilesFolderRoleVm } from "./FilesFolderRoleVm";
-import type { FilesReleaseVm } from "./FilesReleaseVm";
 import type { FilesWriteVm } from "./FilesWriteVm";
 import type { RecordingNoteTargetKind } from "./RecordingNoteTargetKind";
 
@@ -69,25 +68,6 @@ sync: FilesEntrySyncVm,
  */
 size: FileSizeVm | null, 
 /**
- * The object id of the LFS pointer this entry's bytes are, if they are one
- * (Story 56.2, FR-336).
- *
- * **`Some` is what makes [`Self::size`] legible.** A virtual path is about
- * 130 bytes on disk and its `size` is the gigabytes the pointer names, so
- * without this field a surface has a number it cannot account for and no
- * way to tell it apart from an ordinary file's. With it, the row can say
- * where the bytes are.
- *
- * Also the handle the later verbs of this epic need — the store path, the
- * batch request and the release ledger are all keyed by oid — carried on
- * the entry rather than re-derived, because re-deriving it means reading
- * the file again.
- *
- * `None` for a directory, for an ordinary file, and for an entry whose
- * metadata could not be read.
- */
-lfsOid: string | null, 
-/**
  * When this entry was last written, ms since the Unix epoch (Story 56.2,
  * FR-340).
  *
@@ -107,17 +87,6 @@ lfsOid: string | null,
  * against a `number` accepts.
  */
 mtimeMs: number | null, 
-/**
- * When keeper may let this entry's content go again, or why it will not
- * (Story 56.9, FR-343).
- *
- * `None` means release is not a concept for this row: an ordinary file
- * whose bytes are the user's own, a folder, a pointer with nothing here
- * to release, or a download still in flight. Only a materialized file can
- * carry one, and [`Self::new`] enforces that rather than trusting its
- * caller.
- */
-release: FilesReleaseVm | null, 
 /**
  * Whether keeper itself put something here (Story 45.5, FR-178).
  *
@@ -143,33 +112,6 @@ folderRole: FilesFolderRoleVm | null,
  * the action would have been.
  */
 write: FilesWriteVm, 
-/**
- * How many entries beneath this **directory** are virtual — content that
- * is not fetched (Story 69.2, AD-219).
- *
- * `0` for a file, and `0` for a directory whose marks walk did not read
- * the inventory, which is why the folder row says "N not fetched" only
- * when N is non-zero: a zero is "nothing to fetch, or nothing known" and
- * the row must not claim the first when it means the second.
- *
- * The count is the reason a folder can carry a Fetch verb at all. Without
- * it the pane would have to walk every child to know whether the verb
- * applies, which is the walk this listing exists to avoid.
- */
-virtualChildren: number, 
-/**
- * The bytes those children would bring down, from their pointers' own
- * `size` (Story 69.2).
- *
- * The pointer states the object's size, so this is exact rather than an
- * estimate — the one number a person needs before pressing Fetch on a
- * folder over a phone connection. `0` wherever
- * [`Self::virtual_children`] is.
- *
- * `number` for [`FileSizeVm::bytes`]'s reason: a folder of pointers is
- * bytes, not a bigint, and every other size on this wire is a number.
- */
-virtualBytes: number, 
 /**
  * Whether keeper can transcribe this entry here, now (AD-344): a file
  * whose extension is one of [`crate::transcription::plan::is_media_file`]'s

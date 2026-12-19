@@ -139,7 +139,6 @@ function seedVault(): void {
     indexed: true,
     noteCount: 2,
     unreadCount: 0,
-    cadence: { commitIdleMs: 1000, pushIntervalMs: 5000, pushOnBlur: true },
   } as NoteVaultVm;
   notesVaultsStore.getState().setVaults([vault]);
 }

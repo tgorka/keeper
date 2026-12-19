@@ -10,9 +10,8 @@
  * module renders the view model and never composes a path — the folder is
  * revealed by naming the drive.
  *
- * `DrivesSyncSection` is embeddable (the git Sync pane mounts it at its top);
- * `DrivesSyncPane` is the standalone pane with the Sync title, for a build
- * whose Sync view holds drives only.
+ * `DrivesSyncPane` is the Sync view (desktop and phone) since git folder sync
+ * ended (121.4): the Sync title over `DrivesSyncSection`.
  */
 
 import { useCallback, useEffect, useRef, useState } from "react";

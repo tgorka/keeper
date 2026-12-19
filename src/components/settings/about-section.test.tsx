@@ -136,7 +136,6 @@ const DESKTOP_CAPABILITIES = {
   // Story 66.3: the phone's reveal; false on every desktop fixture.
   shareOut: false,
   recording: false,
-  sync: false,
   notes: false,
   sessions: false,
   overlayTitleBar: false,
@@ -156,17 +155,6 @@ const MIXED_EGRESS: EgressEndpointVm[] = [
   { url: "https://matrix.example.org", kind: "homeserver", label: "Matrix homeserver" },
   { url: "https://matrix.beeper.com", kind: "homeserver", label: "Matrix homeserver" },
   { url: "https://api.beeper.com", kind: "beeper", label: "Beeper account service" },
-  { url: UPDATE_ENDPOINT, kind: "update", label: "Signed app updates" },
-];
-
-/**
- * A fleet with one folder-sync profile: the account homeserver, the profile's remote
- * HOST (never its URL — the Rust `compute_egress` reduces it, Story 23.7) and the
- * update endpoint.
- */
-const SYNC_EGRESS: EgressEndpointVm[] = [
-  { url: "https://matrix.example.org", kind: "homeserver", label: "Matrix homeserver" },
-  { url: "github.com", kind: "gitRemote", label: "Folder sync remote" },
   { url: UPDATE_ENDPOINT, kind: "update", label: "Signed app updates" },
 ];
 
@@ -263,39 +251,6 @@ describe("AboutSection egress list", () => {
     });
     expect(screen.queryByText("https://api.beeper.com")).not.toBeInTheDocument();
     expect(screen.getByText(UPDATE_ENDPOINT)).toBeInTheDocument();
-  });
-
-  it("renders a folder-sync remote host beside the account destinations", async () => {
-    mockEgress.mockResolvedValue(SYNC_EGRESS);
-    render(<AboutSection open />);
-
-    await waitFor(() => {
-      expect(screen.getByText("github.com")).toBeInTheDocument();
-    });
-    expect(screen.getByText("Folder sync remote")).toBeInTheDocument();
-    expect(screen.getByText("https://matrix.example.org")).toBeInTheDocument();
-    expect(screen.getByText(UPDATE_ENDPOINT)).toBeInTheDocument();
-  });
-
-  it("drops the folder-sync row once that profile is gone", async () => {
-    // The list is re-read on every open and never cached in the component, which is
-    // what makes removing a profile remove its entry (Story 23.7 AC). A row that
-    // survived the profile would be a destination disclosed for a repository keeper
-    // no longer talks to.
-    mockEgress.mockResolvedValue(SYNC_EGRESS);
-    const withProfile = render(<AboutSection open />);
-    await waitFor(() => {
-      expect(screen.getByText("github.com")).toBeInTheDocument();
-    });
-    withProfile.unmount();
-
-    mockEgress.mockResolvedValue(NON_BEEPER_EGRESS);
-    render(<AboutSection open />);
-    await waitFor(() => {
-      expect(screen.getByText("https://matrix.example.org")).toBeInTheDocument();
-    });
-    expect(screen.queryByText("github.com")).not.toBeInTheDocument();
-    expect(screen.queryByText("Folder sync remote")).not.toBeInTheDocument();
   });
 
   it("renders an honest error line when the egress list cannot load", async () => {

@@ -191,9 +191,9 @@ all answer `NOT_FOUND`.
   refuses it with `widens_tools` in every mode), ticking a drive, attaching a file, and leaving or
   closing a session.
 
-## Notes and sync (socket rungs C and D)
+## Notes (socket rung C)
 
-The rest of `notes`, plus a `sync` module, through the same adapter. Every vault-scoped call
+The rest of `notes`, through the same adapter. Every vault-scoped call
 reaches only a notes vault ticked for the socket in Settings (`wire.vaults`) that this device
 holds; an unticked or unknown vault answers `NOT_FOUND`.
 
@@ -215,12 +215,8 @@ holds; an unticked or unknown vault answers `NOT_FOUND`.
   system cannot move a note without risking another, a rename or trash is refused with
   `unsupported_filesystem`. Reads never go through a link at a note itself.
 - Not served: `notes.write` (editing a note's body needs a proposal form first).
-- Sync: `sync.status` covers the sync folders behind the ticked vaults only, never a remote
-  address; a reply carries fixed codes, counts and states only, never a message. `remote` is
-  `same`, `ahead`, `behind` or `diverged`. `sync.now` runs one sync pass of a ticked vault's
-  folder under the same write rules as above.
-- CLI: `keeper-cli notes list --vault <id>`, `keeper-cli sync status`, and the other operations by
-  splitting the id at the dot.
+- CLI: `keeper-cli notes list --vault <id>`, and the other operations by splitting the id at the
+  dot.
 
 ## Add keeper to an MCP client
 

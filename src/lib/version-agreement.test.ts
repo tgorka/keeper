@@ -43,7 +43,7 @@ function cargoWorkspaceVersion(): string {
 /** Every workspace crate's version as the lockfile records it. */
 function lockedWorkspaceVersions(): Record<string, string> {
   const lock = readFileSync(resolve(ROOT, "src-tauri/Cargo.lock"), "utf8");
-  const wanted = ["keeper", "keeper-core", "keeper-sync", "keeper-syncd"];
+  const wanted = ["keeper", "keeper-core", "keeper-files", "keeper-cli"];
   const found: Record<string, string> = {};
   for (const name of wanted) {
     // `name = "x"` then the very next `version = "…"`; a locked crate's two
@@ -86,8 +86,8 @@ describe("the version is one number", () => {
     expect(lockedWorkspaceVersions()).toEqual({
       keeper: expected,
       "keeper-core": expected,
-      "keeper-sync": expected,
-      "keeper-syncd": expected,
+      "keeper-files": expected,
+      "keeper-cli": expected,
     });
   });
 

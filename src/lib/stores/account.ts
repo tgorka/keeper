@@ -47,9 +47,8 @@ export const NO_ACCOUNT: OrgAccountVm = {
   device: null,
   devices: [],
   lastSyncedMs: null,
-  forgeConnected: false,
   faults: [],
-  offers: { drives: [], providers: [], matrix: [] },
+  offers: { providers: [], matrix: [] },
   restore: { sentence: null, pending: [], listeningOff: false },
   revision: 0,
 };

@@ -6,9 +6,9 @@ This document is the canonical, diffable record of every network destination kee
 and it is enforced in two ways:
 
 1. **In the app.** Settings → About renders the *live* egress list, computed in Rust from your
-   actual signed-in accounts, folder-sync profiles, model providers and local observability
+   actual signed-in accounts, model providers and local observability
    policy (`egress::compute_egress`, wired through `egress_list`). Entries derive from
-   the same accounts, profiles, providers and consent/study state that control those
+   the same accounts, providers and consent/study state that control those
    features, rather than a hand-maintained account or folder list. The `api.beeper.com`
    and update-endpoint hosts are fixed constants surfaced by that live state
    (and single-sourced — see below).
@@ -22,11 +22,8 @@ and it is enforced in two ways:
 | --- | --- | --- |
 | Each account's **Matrix homeserver** (e.g. `https://matrix.example.org`) | One entry per distinct homeserver you are signed into (duplicates collapse to one) | All Matrix protocol traffic — sync, sending, media, key backup, verification. |
 | **`api.beeper.com`** | Only when at least one account is a Beeper account (by provider tag **or** by homeserver host `matrix.beeper.com`) | Beeper's unofficial email-code login and account service. Appears exactly once. |
-| Each sync profile's **git remote host** (e.g. `github.com`, `forgejo.example.org`) | One entry per distinct remote *host* across your folder-sync profiles (duplicates collapse to one); absent entirely for a profile whose remote is a local path or a pendrive, which reaches no network | Fetch, push and LFS transfer for that folder. Only the **host** is shown — never the repository path, the username, or a credential that a badly-stored profile put in the URL. See `egress::remote_host`. |
 | Each configured **model provider's host** (e.g. `localhost`, `127.0.0.1`, `gw.example.org`) | One entry per distinct provider *host* across Settings › Notes › *Model providers* (duplicates collapse to one), labelled *Notes search provider*; absent entirely when no provider is configured, which is how keeper ships | Embeddings for notes search, the model list its picker reads, and *Test*, against the Hermes, Ollama or OpenAI-compatible (`openai`) endpoint you typed. Only the **host** is shown — never the `/v1` path, a profile prefix, or a credential. See the provider chapter below, and `egress::remote_host`. |
 | Each **organisation account destination** (e.g. `id.acme.dev`, `git.acme.dev`) | Only while an account is set up in Settings › Account (`~/.keeper/account.toml`); absent entirely without one, which is how keeper ships. One entry per distinct host the account's descriptor names: its identity provider and any endpoint it overrides, the address the setup link was read from (while keeper still knows it), the settings repository and its `api_base`, and in `oauth` mode the forge's own sign-in | Sign-in, token refresh and sign-out against the identity provider; fetch and push of your own directory in the settings repository; reading the descriptor once when you paste or open a setup link (HTTPS only, no redirects, 64 KiB cap). The push includes **this device's log**: the newest 512 KB of `keeper.log`, cut at a line, replacing `<login>/logs/<device>.log`, where everyone with access to the repository can read it. Before it leaves, every line is scrubbed: your home folder is written as `~`, and URL user names and passwords, credential-named query and fragment parameters (`access_token`, `code`, `client_secret`, …) and `Authorization`, `Bearer` and `Basic` values as `***`. The rest of the log goes as it is — account and Matrix ids, device and microphone names, paths outside your home folder, error text. It goes once a day while **Send this device's log to your account daily** in Settings › About (`diagnostics.log_upload`) is on, which it is unless switched off, and whenever you press **Send log now** there. See `docs/account.md` § *This device's log*. Only the **host** is shown. The identity provider's discovery document may name further hosts (for example a `jwks_uri` on a CDN); those are the provider's choice and are reached only as it names them. See `egress::org_account_egress`. |
-| **GitHub, for browsing repositories** (`api.github.com`; also `github.com` with a connection) | Only while GitHub is a repository source in use. While the account's descriptor names a GitHub broker (`[github_broker]`): `api.github.com`, the host the broker's tokens are sent to. While this device holds a GitHub connection made with *Connect GitHub*: that source's web host and API host, `github.com` and `api.github.com`. Absent otherwise, which is how keeper ships, since keeper's own GitHub app is not registered yet | `api.github.com`: listing the repositories the person may reach (`/installation/repositories` with a broker's token; `/user` and `/user/repos` with a connection). `github.com`: *Connect GitHub*'s device code, the wait for approval, and the refresh of an expiring connection. A GitHub drive's git and LFS traffic is the sync-remote row above. Only the **host** is shown, labelled *`<source name>` repositories* (*GitHub repositories* for the `github` source). See `egress::forge_egress` and the browsing chapter below. |
-| **The GitHub broker's host** (e.g. `broker.acme.dev`) | Only while the account's descriptor names `[github_broker]`; absent without an account | `GET /v1/whoami` and `POST /v1/token`, each carrying the account's sign-in access token, to get one-hour GitHub tokens for listing and for GitHub drives. See `docs/account.md` § *GitHub through your organization's broker*. Only the **host** is shown, labelled *GitHub access broker*. See `egress::forge_egress`. |
 | **`github.com/tgorka/keeper/releases/...`** (the signed-update `latest.json` endpoint) | On a cadence while the app runs (about every 6 hours, starting 2 minutes after launch) while **Update automatically** is on, and on every "Check for updates" click. Off — the switch in Settings → About, or `update.auto = false` in a config file — leaves the click as the only time it is contacted | Signed auto-updates (NFR-12). Downloads are cryptographically verified against keeper's minisign public key before installing. |
 | **`*.githubusercontent.com`** (GitHub's release-asset CDN) | While an update is downloading: either one the user chose to install, or one the background updater found while **Update automatically** is on | GitHub serves release files (the update binary) from its content-delivery network, which the `github.com` release URL redirects to. Disclosed so the egress list is exhaustive, not just the check endpoint. |
 | **`api.github.com/repos/tgorka/keeper/releases/latest`** (the phone tier's release check) | Only on an iPhone or Android build, and only when the person presses **Check for updates** in Settings › About; listed there instead of the desktop updater's `latest.json`, which these builds never contact | Reads the latest release's tag, unauthenticated, with a 15-second timeout and a 1 MiB cap, to say whether a newer keeper is out (story 102.9, R464). Downloads and installs nothing — a new build is installed from the Mac. |
@@ -35,26 +32,6 @@ and it is enforced in two ways:
 | **The push gateway you run** (e.g. `push.example.org`, `push.example.org:8443`) | Only on a phone, only while Settings › Notifications › *Push gateway* (`push.gateway_url`) holds an address keeper registers — `https://`, no user name or password, the push path — which is how keeper does not ship; one entry, the host and the port when the address names one, labelled *Push gateway — the agents server sends it ids for this device* | keeper itself never contacts it. It sends the address to the agents server as this device's push target (the row above, iPhone, `docs/ios.md` § *Push*), and the **agents server** sends it ids only — the database, the session, the kind and the item, never words — which it relays to Apple's push service. The phone reads the item from the agents server with its own token and shows only an approval waiting for you or your own agent's answer (`docs/agents.md` § *A push from the agents server*). keeper registers no pusher with a homeserver: one an older build registered is removed from each account (DW-E108-1). Only the host is shown, never the path. See `egress::push_egress`. |
 | **Your UnifiedPush server** (e.g. `ntfy.example.org`) — Android | Only on Android, only after you confirmed a UnifiedPush distributor in Settings › Notifications and it gave keeper an endpoint (kept as `unifiedpush-endpoint` in the data directory); one entry, the endpoint's host and its port when it names one, labelled with the distributor by name and package — *UnifiedPush server of ntfy (io.heckel.ntfy) — keeper asks it, once per address, whether it is a Matrix push gateway; the agents server sends it ids for this device* | Unlike the iPhone's gateway, **keeper itself contacts it**, once per endpoint: `GET https://<host>/_matrix/push/v1/notify`, no redirects followed, 10 s, answer read up to 16 KiB — asking whether it is a Matrix push gateway (`agents::unifiedpush::discover_gateway`, story 98.4). The agents server's push uses that gateway shape. When it answers so, keeper sends that same address to the agents server as this device's push target, and the **agents server** sends it ids only, which it forwards to the distributor on this device; keeper reads the item from the agents server and shows only an approval waiting for you or your own agent's answer. keeper registers no pusher with a homeserver: one an older build registered is removed from each account (DW-E108-1). The endpoint's path and query are a secret (anyone holding them can post to this device) and are never shown. See `egress::unifiedpush_egress`, `docs/android.md` § *Push*. |
 | **`us.i.posthog.com`** | Only when configured and a relevant local observability category is enabled, or an explicitly started synthetic study is active; all default off | Closed diagnostic/product observations, OTLP diagnostic records/traces, separately consented public remote configuration, or content-isolated synthetic study replay/heatmaps. No raw app log export. See the consent boundary below. |
-
-### The folder-sync daemon
-
-`keeper-syncd` is a separate binary sharing the same profile shape. The app drives folder sync
-itself (its own supervisor), so each profile's remote host is in the app's live view above; the
-rows below are the destinations that are the **daemon's alone**, plus the LFS destinations that
-are derived at transfer time rather than from the profile — so no live view can enumerate them
-ahead of the transfer, and they are disclosed here instead.
-
-| Destination | When | Why |
-| --- | --- | --- |
-| **The LFS API endpoint the server names**, for an `ssh://` or scp-style profile | The first LFS transfer for that profile, and again whenever the credential is re-derived | The LFS API is HTTP even when git is not, so keeper asks the server where it is: `git-lfs-authenticate` returns an `href`, and that `href` is what keeper contacts. **It is usually the same host, and it is not guaranteed to be.** Forgejo and Gitea build it from `AppURL`/`ROOT_URL`, a different setting from `SSH_DOMAIN`, so a deployment that serves its web UI and its git-ssh on different names discloses a *second* host here — and keeper follows it, because the server is the authority on where its own API lives. Only the scheme is checked (`http`/`https`). Which credential goes there is decided by host: the server-minted `Bearer` whenever the server supplies one, and the profile's **stored** token only when the named host equals the ssh remote's host. A named host that is not the ssh host and mints no token of its own is contacted with no credential at all — keeper never forwards a token to a host the profile did not name. |
-| **A `.lfsconfig`'s `lfs.url` / `remote.origin.lfsurl`**, when the repository sets one | Every LFS transfer for that profile | The repository, not the profile, decides where its LFS server is; git-lfs reads these keys and so does keeper, and they outrank everything derived. This is the one way a profile whose git remote is a **local path or a pendrive** still reaches the network: without such a key that profile transfers objects by file copy and contacts nothing, but a repository that names an LFS server beside a path remote means it, and keeper honours it with the profile's stored token. |
-| **`api.github.com/repos/tgorka/keeper/releases/latest`** | On `keeper-syncd doctor`, and on `keeper-syncd update` | The version check. Read-only, unauthenticated, and it never installs anything by itself. |
-| **`*.githubusercontent.com`** | Only during `keeper-syncd update`, after you ran it | Where GitHub actually serves the release binary and its `.sha256`. |
-
-Unlike the app, the daemon's update is **verified by checksum, not by signature**: it compares
-the download against the `.sha256` published beside it. That authenticates the transfer, not the
-publisher — a weaker guarantee than the app's minisign check, stated plainly rather than implied
-to be equivalent.
 
 ### The agents' hosts
 
@@ -83,114 +60,6 @@ talks to the bridge — so a bridge adds no distinct client egress. The homeserv
 covers it. keeper never contacts a per-bridge host directly, and the egress list never fabricates
 one.
 
-## A sync remote is disclosed as a host, never as a URL
-
-The live list shows `forgejo.example.org`, not
-`https://oauth2:ghp_liveToken@forgejo.example.org/team/notes.git`. That is deliberate, and the
-omission is part of the disclosure rather than a gap in it.
-
-A remote URL is a destination *plus* three things that are nobody else's business: the
-repository path (which names what you keep and where), a username, and — in a profile whose
-credential was pasted into the URL instead of stored in the keychain — a live token. Settings →
-About is a screen people open precisely so they can look at it, and show it to someone else;
-rendering a token there would turn the honesty surface into a credential leak. The host is the
-complete answer to "where do these bytes go", so the host is the whole entry.
-
-Two consequences follow, and both are intended:
-
-- Two profiles on one forge are **one** entry, because they are one destination. A list that
-  repeated the host would overstate the egress surface as surely as omitting it would
-  understate it.
-- A profile whose remote is a **local path or a pendrive** discloses **nothing at all**. It
-  contacts no network, and naming a directory as a "destination" would be a fabricated network
-  claim in the one place that must not fabricate. (Its LFS objects can still reach the network
-  if the *repository* names an LFS server — see the `.lfsconfig` row above.)
-
-The derivation lives in `keeper-core::egress::remote_host` and is unit-tested against every
-remote form git accepts — `https`, `ssh`, `git`, the scp-like `git@host:path` shorthand,
-`file:`, and bare paths — including the cases that must yield no entry and the cases that
-must not leak a username or token.
-
-### The phone reaches the same remote, and nothing else new
-
-Since Epic 66 (AD-198, AD-204) the phone has a folder, so the sync-remote row above is
-reached from a second device. It is the **same destination class, from a second device,
-and no new row**: a profile on the phone names a remote host and, through it, the LFS
-endpoint that server's batch API answers with — exactly what the Mac's profile for the same
-remote already discloses. What the phone does on the wire, stated so this file can be
-checked against the code:
-
-| Request | Made by | Purpose |
-| --- | --- | --- |
-| gitoxide fetch and clone over HTTPS | `src-tauri/crates/keeper-sync/src/git/fetch.rs` (the `blocking-http-transport-reqwest-rust-tls` transport, `src-tauri/Cargo.toml:199`) | The mirror: a clone into the app container, then a fetch on open, on foreground and on pull-to-refresh (`crates/keeper/src/sync.rs:600-654`). No watcher, no supervisor, no tick. |
-| `GET …/info/refs?service=git-receive-pack`, then `POST …/git-receive-pack` | `src-tauri/crates/keeper-sync/src/git/push_http.rs:127` (Story 66.5, AD-202) | The phone's push — keeper speaks `receive-pack` itself, because there is no `git` on a phone and gitoxide has no push. One pack of the objects the remote lacks; refused client-side before any byte leaves unless the remote's tip is in this copy's history (`:289-328`, AD-50). |
-| The LFS batch API and the object URLs it returns | `src-tauri/crates/keeper-sync/src/lfs/batch.rs`, `lfs/hydrate.rs` | Materialising a pointer on open, and uploading the objects a phone commit stages before its push may run (`engine.rs:6679-6689`). The endpoint is derived from the remote as on the Mac; a `.lfsconfig` `lfs.url` outranks it, as the daemon row above says. |
-
-The credential is a header and never a URL, on every one of those requests. gitoxide gets
-it through its programmatic `set_credentials` callback (`fetch.rs:9-14`, `:140`), so it never
-reaches a helper, an argument list or `~/.git-credentials`; `push_http` builds one
-`Authorization: Basic` value through the same sensitive-header path the LFS client uses
-(`push_http.rs:454-461`, `lfs/batch.rs:422`) and strips userinfo from the URL before the
-request is made (`push_http.rs:434-440`); the LFS client sends its `Authorization` the same
-way. Every server line a push answers with — an `ng`, a hook's stderr — passes through
-`scrub_userinfo` before it becomes an error the person can read (`push_http.rs:204-207`;
-NFR-26). The secret itself lives in the phone's keychain under
-`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly` (`crates/keeper/src/ipc.rs:841-849`).
-
-The live list on the phone is derived the same way as the Mac's: `sync_remote_urls` reads
-every profile's remote on every target since Epic 66 (`crates/keeper/src/ipc.rs:10976-10993`)
-and `egress::remote_host` reduces it to the host — so a folder added on the phone appears
-under Settings → About on the phone on the next open, as a host, with no cache and no
-hand-written row.
-
-What the phone does **not** reach, because the code for it is either absent or refuses
-there: no `ssh` (`lfs/ssh.rs:325` and gitoxide's ssh transport both spawn one, and a phone
-spawns nothing — an `ssh://` remote fails at its first sync, DW-241); no `git-lfs-authenticate`
-for the same reason; none of the daemon's rows (`keeper-syncd` does not exist on the phone);
-no `git` credential helper. The phone and the Mac never contact each other — the remote is
-the only meeting point (D-15) — so this section adds no device-to-device destination either.
-
-## Browsing repositories adds GitHub and the organization's broker
-
-Epic 86 (AD-333…AD-335) lets a person list the repositories they can reach and add them as
-drives. It adds the two rows above, and nothing else. What it sends, stated so this file
-can be checked against the code (`keeper-core/src/forges/`, the shell's `forge_ipc.rs`):
-
-| Request | To | When |
-| --- | --- | --- |
-| `GET {issuer}/login/oauth/userinfo`, then `GET {api_base}/repos/search?uid=…&private=true&limit=50&page=N` | the account's forge: hosts the organisation-account row already lists | the person opens the account's forge in *Browse repositories…*, or refreshes it |
-| `GET /v1/whoami`, `POST /v1/token` | the broker's host | listing GitHub through a broker (one token per owner, at most 20 owners), and a GitHub drive's token (one per drive, reused until five minutes before it expires) |
-| `GET /installation/repositories?per_page=100` | `api.github.com` | listing through a broker, per owner, at most 10 pages; a broker listing makes at most 60 requests in all |
-| `POST /login/device/code`, `POST /login/oauth/access_token` | `github.com` | *Connect GitHub*: the code, then polling at GitHub's own `interval` (held between 1 and 60 seconds) only while the flow the person started is open, for at most 30 minutes; and the refresh of an expiring connection |
-| `GET /user`, `GET /user/repos?…&per_page=100` | `api.github.com` | once after connecting, for the login; and listing through a connection, at most 10 pages |
-
-- **A token is a header, never a URL.** Every token rides `Authorization`, only over
-  https (loopback excepted, for tests). A response that redirects is refused rather than
-  followed with the token (`keeper-core/src/forges/mod.rs`).
-- **Nothing runs by itself.** A list is fetched when the person opens a source or refreshes
-  it, and kept in memory for the process and for the person signed in; signing in or out,
-  forgetting the account and setting one up drop it. There is no timer, and nothing about
-  a list is written to disk.
-- **Only hosts the setup sheet showed.** A repository source's API must sit on its own web
-  host (`api.github.com` for github.com), a second Forgejo cannot be named at all, and the
-  setup sheet lists every host that will receive a repository token. So no row here is a
-  host the person was not shown before *Continue*.
-- **The in-use test is the disclosure's own.** Whether a source is in use is decided inside
-  `egress::forge_egress`, not by its caller, so the rows above and the test that pins them
-  cannot drift apart.
-- **Where nothing goes.** Without `[github_broker]` no broker is contacted. Without a
-  GitHub source, GitHub is not contacted for browsing, and keeper's own GitHub app is not
-  registered yet, so an install without a descriptor that names GitHub sends nothing to
-  GitHub for this feature.
-- **Connecting comes before the row.** The row for a connection is computed from the
-  connection, so the device-code request and the wait for approval reach `github.com`
-  while the list does not show it yet. That happens only inside the *Connect GitHub* flow
-  the person started and is watching, and the row appears as soon as the connection is
-  made. It leaves the list again when *Disconnect* deletes the connection.
-- **The broker decides the rest.** The broker itself calls GitHub's App API
-  (`/app/installations/…/access_tokens`) and the identity provider's JWKS. Those are the
-  broker's destinations, not keeper's.
-
 ## A model provider is a destination you typed, disclosed as a host
 
 Notes search asks a model for the meaning of your notes, over the OpenAI-compatible wire, and a
@@ -205,15 +74,12 @@ The provider reasoning is recorded as `docs/decisions.md` D-4.
 
 The row is **derived, never hand-written**. `EgressKind::ModelProvider` is computed by
 `egress::compute_egress` from `providers::store::provider_base_urls`, read from the same store
-notes search reads, exactly as the git-remote rows are read from the sync profiles the engine
-drives (AD-53). And it is reduced by the **same** `egress::remote_host` a git remote goes
-through — not a second reduction that would have to be kept in step with it — so the list shows
+notes search reads. It is reduced by `egress::remote_host` so the list shows
 `gw.example.org`, not `https://gw.example.org/v1` and not `/p/<profile>/v1`. The base-URL grammar
 in `providers::url` already refuses userinfo and a query string, so a credential cannot legally reach
 this function from a provider row; it is stripped anyway, because Settings → About is a screen
 people share and the row that leaks a token is the one written by a build whose grammar was
-looser than this one. Two providers on one host are one entry, for the reason the sync-remote
-chapter gives: they are one destination.
+looser than this one. Two providers on one host are one entry, because they are one destination.
 
 **A loopback or private-network host is the normal case here, and it is disclosed, not hidden.**
 Ollama's documentation points every user at `http://localhost:11434`; Hermes' api-server binds
@@ -231,8 +97,8 @@ query string, a path beyond a profile prefix.
 Because this file is diffed on every release, the release workflow's egress diff note fires on
 this chapter's arrival, and that is the mechanism working as designed: a new *kind* of
 destination is exactly the change the note exists to make visible. The derivation and its
-reductions are unit-tested beside the git-remote cases in `keeper-core::egress` — host-only,
-de-duplicated, ordered after the sync remotes and before the update endpoint, and gone entirely
+reductions are unit-tested in `keeper-core::egress` — host-only,
+de-duplicated, ordered before the update endpoint, and gone entirely
 when the last provider is removed.
 
 A *spoken* question does not reach this endpoint. It is a message to an agent in the agents'
@@ -305,8 +171,8 @@ speakers and matches them against a voices bank — and it adds **no row** to th
 Enforced by `keeper-core/tests/transcription_on_device.rs` (NFR-105): it reads
 `keeper_core::transcription`, the shell's `transcribe*.rs` and the bridge's Swift and Rust off
 disk and fails on any network API token, and on any FluidAudio download entry point in the
-bridge. The config repository hydration (keeper-sync `config_repo`) is the one sanctioned fetch
-and lives outside that set.
+bridge. Model downloads from the organisation's general domain (D-41, story 121.3) live outside that
+set.
 
 ## Voice adds no egress
 

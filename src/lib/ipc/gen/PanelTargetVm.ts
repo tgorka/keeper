@@ -38,4 +38,4 @@ relativePath: string, } | { "kind": "recording",
  * already keys its rows by, and the only handle that outlives a retitle
  * of the session folder.
  */
-sessionId: string, } | { "kind": "run", taskId: string, runId: number, };
+sessionId: string, };

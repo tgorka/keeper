@@ -51,11 +51,11 @@ Without the module: `environment.systemPackages = [ keeper.packages.x86_64-linux
 read-only, so keeper's in-app updater is off in a Nix install; Settings ›
 About says so and *Check for updates* tells you when a newer release is out.
 
-**Git repositories keeper syncs** get keeper's own executable as their Git LFS
-filter (`filter.lfs.clean`/`smudge`). Under Nix that is a store path of the
-generation keeper ran from; after an update and a garbage collection, plain
-`git` in those repositories skips the LFS filter (it is not marked required)
-until keeper opens them again and writes the current path.
+**Former git drives** whose repository config still names keeper's executable
+as their Git LFS filter (`filter.lfs.clean`/`smudge`): git folder sync has
+ended (121.4), keeper refuses the filter invocation (exit 1) and git passes
+the content through. Run `git lfs install` in such a repository to restore
+standard git-lfs handling.
 
 ### Before the first Linux release is published
 
@@ -102,8 +102,8 @@ reproducible inputs (commit, `bun.lock`, `Cargo.lock`, toolchain) do not.
 ## Releasing
 
 The release workflow's `linux-app` job builds the tarball on the tag and
-attaches it with its `.sha256` to the hand-made draft, like keeper-cli and
-keeper-syncd. A tag cannot carry its own artifact's hash, so after the upload:
+attaches it with its `.sha256` to the hand-made draft, like keeper-cli. A tag
+cannot carry its own artifact's hash, so after the upload:
 
 ```sh
 scripts/pin-linux-release.sh v<version>        # writes nix/release.json

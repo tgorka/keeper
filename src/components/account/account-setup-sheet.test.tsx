@@ -203,7 +203,6 @@ describe("AccountSetupSheet", () => {
         problem: true,
         attempt: "failed",
         repoMode: "oauth",
-        forgeConnected: false,
         sentence:
           "Connecting Acme's repository failed (keeper could not open the repository's sign-in page). Sign in again.",
       }),
@@ -215,7 +214,6 @@ describe("AccountSetupSheet", () => {
         problem: true,
         attempt: "failed",
         repoMode: "oauth",
-        forgeConnected: false,
         sentence:
           "keeper could not reach Acme's repository to connect it. Check the connection, then sign in again.",
       }),

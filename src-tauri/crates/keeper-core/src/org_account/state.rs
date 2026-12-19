@@ -58,7 +58,6 @@ pub struct AccountVm {
     pub devices: Vec<AccountDeviceVm>,
     #[ts(type = "number | null")]
     pub last_synced_ms: Option<i64>,
-    pub forge_connected: bool,
     /// `account.toml` faults, one line each.
     pub faults: Vec<String>,
     /// Drives, model providers and Matrix accounts the person uses on their
@@ -86,14 +85,14 @@ pub struct AccountVm {
     pub revision: u64,
 }
 
-/// What the account's repository offers this device (AD-323). Nothing is
-/// added by itself: a drive needs a folder, a Matrix account a sign-in, a
-/// provider a key unless it uses the account.
+/// What the person's other devices use that this one does not (AD-323).
+/// Nothing is added by itself: a Matrix account needs a sign-in, a provider
+/// a key unless it uses the account. Git drives ended with 121.4 and are
+/// offered no more.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct AccountOffersVm {
-    pub drives: Vec<DriveOfferVm>,
     pub providers: Vec<ProviderOfferVm>,
     pub matrix: Vec<MatrixOfferVm>,
 }
@@ -136,38 +135,6 @@ pub struct RestoreSignInVm {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub link: Option<crate::sign_in_link::SignInLinkVm>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export)]
-pub struct DriveOfferVm {
-    /// `drive:<normalized remote>#<branch>^<name>`.
-    pub key: String,
-    pub name: String,
-    pub remote_url: String,
-    pub branch: String,
-    /// `account`, `own` or `none`.
-    pub credential: String,
-    /// Each role's subfolder; `Some` means the role is on.
-    pub notes: Option<String>,
-    pub recordings: Option<String>,
-    pub sessions: Option<String>,
-    pub tasks: Option<String>,
-    pub voices: Option<String>,
-    pub agents: Option<String>,
-    pub excludes: Vec<String>,
-    #[ts(type = "number | null")]
-    pub lfs_threshold_bytes: Option<u64>,
-    pub virtual_patterns: Option<Vec<String>>,
-    #[ts(type = "number | null")]
-    pub virtual_over_bytes: Option<u64>,
-    #[ts(type = "number | null")]
-    pub release_ttl_ms: Option<u64>,
-    pub tags: Vec<String>,
-    pub commit_subject_template: Option<String>,
-    /// The device slugs that use it.
-    pub devices: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -454,9 +421,6 @@ pub struct AccountFacts {
     pub this_device: Option<String>,
     pub last_synced_ms: Option<i64>,
     pub now_ms: i64,
-    pub forge_connected: bool,
-    /// `oauth` mode: the repository needs its own connection.
-    pub forge_needed: bool,
     /// What the last sync found on the person's other devices.
     pub offers: AccountOffersVm,
     /// What restoring this device did and what waits.
@@ -611,7 +575,6 @@ pub fn vm(facts: &AccountFacts) -> AccountVm {
             device: None,
             devices: Vec::new(),
             last_synced_ms: None,
-            forge_connected: false,
             faults: facts.faults.clone(),
             offers: AccountOffersVm::default(),
             restore: AccountRestoreVm::default(),
@@ -637,7 +600,6 @@ pub fn vm(facts: &AccountFacts) -> AccountVm {
         device,
         devices,
         last_synced_ms: facts.last_synced_ms,
-        forge_connected: facts.forge_connected,
         faults: facts.faults.clone(),
         offers: facts.offers.clone(),
         restore: restore_vm(&facts.restore),
@@ -905,38 +867,6 @@ fn compose(facts: &AccountFacts, name: &str) -> (AccountStateVm, String, bool) {
     if facts.phase == AccountPhase::Syncing {
         return (S::Syncing, "Syncing your settings…".to_owned(), false);
     }
-    if facts.forge_needed && !facts.forge_connected {
-        // Connecting the repository is what failed — its sign-in page did
-        // not open, or its server could not be reached — so that failure is
-        // what is said, as a problem, never the neutral instruction alone
-        // (R387). An account whose repository was connected before keeps its
-        // quiet offline status below.
-        return match &facts.problem {
-            Some(AccountProblem::Offline) => (
-                S::Offline,
-                format!("keeper could not reach {name}'s repository to connect it. Check the connection, then sign in again."),
-                true,
-            ),
-            Some(AccountProblem::NoAnswer(sentence)) => (
-                S::Offline,
-                format!("{sentence} Then sign in again."),
-                true,
-            ),
-            Some(AccountProblem::Failed(reason)) => (
-                S::NeedsSignIn,
-                format!(
-                    "Connecting {name}'s repository failed ({}). Sign in again.",
-                    reason.trim_end_matches('.')
-                ),
-                true,
-            ),
-            _ => (
-                S::NeedsSignIn,
-                "Reconnect the repository to keep your settings in sync.".to_owned(),
-                false,
-            ),
-        };
-    }
     let since = facts
         .last_synced_ms
         .map(|at| format!("from {}", clock(at, facts.now_ms)))
@@ -1166,60 +1096,6 @@ mod tests {
         assert!(vm(&facts).problem);
         facts.problem = None;
         assert!(!vm(&facts).problem);
-    }
-
-    /// R387 (FIX 06): signed in, but connecting the `oauth` repository failed
-    /// during setup — its page did not open, or its server was unreachable.
-    /// That failure is the account's sentence, as a problem; the neutral
-    /// "Reconnect" instruction is only for a repository nobody tried yet. A
-    /// cached account whose repository was connected and is simply offline
-    /// stays a quiet status.
-    #[test]
-    fn a_failed_repository_connection_is_the_problem_not_the_neutral_reconnect() {
-        let forge_down = |problem: Option<AccountProblem>| {
-            let mut facts = signed_in();
-            facts.forge_needed = true;
-            facts.forge_connected = false;
-            facts.problem = problem;
-            vm(&facts)
-        };
-        let opened = forge_down(problem_of(AccountError::Internal(
-            "keeper could not open the repository's sign-in page.".to_owned(),
-        )));
-        assert_eq!(
-            (opened.state, opened.sentence.as_deref(), opened.problem),
-            (
-                AccountStateVm::NeedsSignIn,
-                Some("Connecting Acme's repository failed (keeper could not open the repository's sign-in page). Sign in again."),
-                true
-            )
-        );
-        let unreachable = forge_down(problem_of(AccountError::Unreachable(
-            "keeper could not reach git.acme.dev.".to_owned(),
-        )));
-        assert_eq!(
-            (unreachable.state, unreachable.sentence.as_deref(), unreachable.problem),
-            (
-                AccountStateVm::Offline,
-                Some("keeper could not reach Acme's repository to connect it. Check the connection, then sign in again."),
-                true
-            )
-        );
-        let untried = forge_down(None);
-        assert_eq!(
-            (untried.state, untried.problem),
-            (AccountStateVm::NeedsSignIn, false)
-        );
-
-        let mut cached = signed_in();
-        cached.forge_needed = true;
-        cached.forge_connected = true;
-        cached.problem = problem_of(AccountError::Unreachable("offline".to_owned()));
-        let cached = vm(&cached);
-        assert_eq!(
-            (cached.state, cached.problem),
-            (AccountStateVm::Offline, false)
-        );
     }
 
     /// The single sign-on a restore starts by itself has its own place on
@@ -1463,16 +1339,12 @@ mod tests {
     }
 
     #[test]
-    fn an_unconnected_forge_needs_sign_in_and_a_clean_sync_is_up_to_date() {
-        let mut facts = signed_in();
+    fn a_clean_sync_is_up_to_date() {
+        let facts = signed_in();
         assert_eq!(
             (vm(&facts).state, vm(&facts).sentence.as_deref()),
             (AccountStateVm::Ready, Some("Up to date."))
         );
-        facts.forge_needed = true;
-        assert_eq!(vm(&facts).state, AccountStateVm::NeedsSignIn);
-        facts.forge_connected = true;
-        assert_eq!(vm(&facts).state, AccountStateVm::Ready);
     }
 
     #[test]

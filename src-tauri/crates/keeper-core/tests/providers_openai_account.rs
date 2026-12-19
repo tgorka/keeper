@@ -76,7 +76,7 @@ fn an_openai_provider_is_offered_by_its_own_kind() {
         base_url: base_url.clone(),
         ..ProviderRecord::default()
     }];
-    let offered = offers(&[], &remote, &[], &[], &as_ollama, &[]).providers;
+    let offered = offers(&remote, &[], &as_ollama, &[]).providers;
     let shape: Vec<(&str, &str)> = offered
         .iter()
         .map(|offer| (offer.kind.as_str(), offer.base_url.as_str()))
@@ -89,7 +89,5 @@ fn an_openai_provider_is_offered_by_its_own_kind() {
         base_url,
         ..ProviderRecord::default()
     }];
-    assert!(offers(&[], &remote, &[], &[], &as_openai, &[])
-        .providers
-        .is_empty());
+    assert!(offers(&remote, &[], &as_openai, &[]).providers.is_empty());
 }

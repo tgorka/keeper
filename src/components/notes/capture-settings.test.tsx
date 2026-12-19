@@ -5,25 +5,22 @@ import type { NoteTemplateVm, NoteVaultVm } from "@/lib/ipc/client";
 vi.mock("@/lib/ipc/client", () => ({
   notesTemplates: vi.fn(),
   notesCaptureImpact: vi.fn(),
-  notesVaultSettingsSave: vi.fn(),
   frontendErrorReport: vi.fn(() => Promise.resolve()),
 }));
 
 import {
   CAPTURE_IMPACT_TITLE,
-  CAPTURE_SAVE_FAILED,
   CAPTURE_SECTION_TITLE,
   CAPTURE_TAG_NOTE,
   CAPTURE_TEMPLATE_MISSING,
   CAPTURE_TEMPLATE_NOTE,
   CaptureSettingsSection,
 } from "@/components/notes/capture-settings";
-import { notesCaptureImpact, notesTemplates, notesVaultSettingsSave } from "@/lib/ipc/client";
+import { notesCaptureImpact, notesTemplates } from "@/lib/ipc/client";
 import { notesVaultsStore, resetNotesVaultsStoreForTest } from "@/lib/stores/notes-vaults";
 
 const mockTemplates = vi.mocked(notesTemplates);
 const mockImpact = vi.mocked(notesCaptureImpact);
-const mockSave = vi.mocked(notesVaultSettingsSave);
 
 /**
  * Two templates, never one.
@@ -50,11 +47,6 @@ function vault(p: Partial<NoteVaultVm> = {}): NoteVaultVm {
     unreadCount: p.unreadCount ?? 0,
     captureTemplate: p.captureTemplate ?? null,
     captureTag: p.captureTag ?? null,
-    cadence: p.cadence ?? {
-      commitIdleMs: 2000,
-      pushIntervalMs: 30000,
-      pushOnBlur: true,
-    },
   };
 }
 
@@ -68,33 +60,12 @@ beforeEach(() => {
   resetNotesVaultsStoreForTest();
   mockTemplates.mockResolvedValue(TEMPLATES);
   mockImpact.mockResolvedValue([]);
-  mockSave.mockImplementation(async (_id, settings) =>
-    vault({
-      captureTemplate: settings.captureTemplate === "" ? null : (settings.captureTemplate ?? null),
-      // Mirrors the one thing Rust does that the form cannot: the tag comes
-      // back folded, and the marker comes back refused. A stub that echoed the
-      // input would make every assertion below an assertion about the stub.
-      captureTag: fold(settings.captureTag),
-    }),
-  );
 });
 
 afterEach(() => {
   vi.clearAllMocks();
   resetNotesVaultsStoreForTest();
 });
-
-/** `keeper_core::notes::seed::capture_tag`, in the little the form can see. */
-function fold(typed: string | null | undefined): string | null {
-  if (typed === null || typed === undefined) {
-    return null;
-  }
-  const canonical = typed.trim().replace(/^#+/, "").toLowerCase().replace(/\s+/g, "-");
-  if (canonical === "" || canonical === "template") {
-    return null;
-  }
-  return canonical;
-}
 
 describe("CaptureSettingsSection", () => {
   it("renders nothing when no folder has been flagged as a vault", () => {
@@ -150,118 +121,6 @@ describe("CaptureSettingsSection", () => {
     expect(screen.getByText(CAPTURE_TAG_NOTE)).toBeTruthy();
   });
 
-  /**
-   * The saved VM goes back into the shared mirror, or the vault switcher and
-   * every other reader keep the pre-save tag until something else refetches.
-   * Nothing renders this, so no assertion about the screen can see it.
-   */
-  it("puts what Rust stored back into the shared vault list", async () => {
-    mount([vault({ id: "v1" }), vault({ id: "v2", captureTag: "other" })], "v1");
-    await waitFor(() => expect(mockTemplates).toHaveBeenCalled());
-
-    const field = screen.getByLabelText("Tag every capture with");
-    fireEvent.change(field, { target: { value: "Capture" } });
-    fireEvent.blur(field);
-
-    await waitFor(() => {
-      const mirrored = notesVaultsStore.getState().vaults;
-      expect(mirrored?.find((entry) => entry.id === "v1")?.captureTag).toBe("capture");
-    });
-    // …and only that vault. A mirror that replaced the list would take the
-    // other vault's setting with it.
-    expect(notesVaultsStore.getState().vaults).toHaveLength(2);
-    expect(notesVaultsStore.getState().vaults?.find((entry) => entry.id === "v2")?.captureTag).toBe(
-      "other",
-    );
-  });
-
-  /**
-   * A7 (W3Capture's shape, one level out). The field has two producers and they
-   * are SEQUENCED, not racing: the user's typing, then the save's response. Blur
-   * and keep typing while the write is in flight and the response would land on
-   * top of the keystrokes made since — silently, and with a value that looks
-   * authoritative because it came from Rust.
-   */
-  it("does not overwrite what is being typed with the answer to an older save", async () => {
-    // An array rather than a nullable local: TypeScript narrows a `let` that is
-    // only assigned inside a callback to `never` at the read site, and the cast
-    // that would silence it is the fixture-cast W3NoteFile warned about.
-    const pending: ((vm: NoteVaultVm) => void)[] = [];
-    mockSave.mockImplementation(() => new Promise<NoteVaultVm>((resolve) => pending.push(resolve)));
-    mount([vault()]);
-    await waitFor(() => expect(mockTemplates).toHaveBeenCalled());
-
-    const field = screen.getByLabelText("Tag every capture with");
-    fireEvent.change(field, { target: { value: "capture" } });
-    fireEvent.blur(field);
-    await waitFor(() => expect(pending).toHaveLength(1));
-
-    // The person kept typing while the write was in flight.
-    fireEvent.change(field, { target: { value: "capture/mobile" } });
-    pending[0]?.(vault({ captureTag: "capture" }));
-
-    await waitFor(() => expect(mockSave).toHaveBeenCalledTimes(1));
-    expect(field).toHaveValue("capture/mobile");
-  });
-
-  /**
-   * A10. The same guard on the chooser, and it survived its first probe — the
-   * code was right and nothing held it there. Reachable: two choices while the
-   * first write is still in flight, after which the older answer would put the
-   * older template back under a control already showing the newer one.
-   */
-  it("does not overwrite a newer template choice with the answer to an older save", async () => {
-    const pending: ((vm: NoteVaultVm) => void)[] = [];
-    mockSave.mockImplementation(() => new Promise<NoteVaultVm>((resolve) => pending.push(resolve)));
-    mount([vault()]);
-    await waitFor(() => expect(mockTemplates).toHaveBeenCalled());
-
-    const select = screen.getByLabelText("Captures start from");
-    fireEvent.change(select, { target: { value: "templates/capture.md" } });
-    await waitFor(() => expect(pending).toHaveLength(1));
-    fireEvent.change(select, { target: { value: "templates/journal-entry.md" } });
-    await waitFor(() => expect(pending).toHaveLength(2));
-
-    // The FIRST write answers last. Its answer is about a template the person
-    // has already moved on from.
-    pending[1]?.(vault({ captureTemplate: "templates/journal-entry.md" }));
-    pending[0]?.(vault({ captureTemplate: "templates/capture.md" }));
-
-    await waitFor(() => expect(mockSave).toHaveBeenCalledTimes(2));
-    expect(select).toHaveValue("templates/journal-entry.md");
-  });
-
-  it("saves the chosen template as its vault-relative path and expresses nothing else", async () => {
-    mount([vault()]);
-    await waitFor(() => expect(mockTemplates).toHaveBeenCalled());
-
-    fireEvent.change(screen.getByLabelText("Captures start from"), {
-      target: { value: "templates/capture.md" },
-    });
-
-    await waitFor(() => expect(mockSave).toHaveBeenCalled());
-    expect(mockSave).toHaveBeenCalledWith("v1", {
-      subfolder: null,
-      spacesSubfolder: "spaces",
-      journalTemplate: null,
-      defaultTemplate: null,
-      captureTemplate: "templates/capture.md",
-      captureTag: null,
-      cadence: null,
-    });
-  });
-
-  it("clears the template to an empty path rather than leaving the setting alone", async () => {
-    mount([vault({ captureTemplate: "templates/capture.md" })]);
-    await waitFor(() => expect(mockTemplates).toHaveBeenCalled());
-
-    fireEvent.change(screen.getByLabelText("Captures start from"), { target: { value: "" } });
-
-    await waitFor(() => expect(mockSave).toHaveBeenCalled());
-    expect(mockSave.mock.calls[0]?.[1].captureTemplate).toBe("");
-    expect(mockSave.mock.calls[0]?.[1].captureTag).toBeNull();
-  });
-
   it("keeps showing a template the vault no longer has, and says so", async () => {
     mount([vault({ captureTemplate: "templates/gone.md" })]);
     await waitFor(() => expect(mockTemplates).toHaveBeenCalled());
@@ -292,61 +151,6 @@ describe("CaptureSettingsSection", () => {
     expect(screen.queryByText(CAPTURE_TEMPLATE_MISSING)).toBeNull();
   });
 
-  it("saves the tag on blur and shows the folded spelling Rust stored", async () => {
-    mount([vault()]);
-    await waitFor(() => expect(mockTemplates).toHaveBeenCalled());
-
-    const field = screen.getByLabelText("Tag every capture with");
-    fireEvent.change(field, { target: { value: "#Quick Capture" } });
-    fireEvent.blur(field);
-
-    await waitFor(() => expect(mockSave).toHaveBeenCalled());
-    expect(mockSave).toHaveBeenCalledWith("v1", {
-      subfolder: null,
-      spacesSubfolder: "spaces",
-      journalTemplate: null,
-      defaultTemplate: null,
-      captureTemplate: null,
-      captureTag: "#Quick Capture",
-      cadence: null,
-    });
-    // AD-34-8: the field must end up showing what is in force, not what was
-    // typed, or the form and the notes disagree about the tag's spelling.
-    await waitFor(() => expect(field).toHaveValue("quick-capture"));
-  });
-
-  /**
-   * A capture tagged `template` would make every captured thought a scaffold
-   * (AD-82). Rust refuses it, and the form has to show the refusal rather than
-   * keep displaying a tag no note will carry.
-   */
-  it("shows the tag cleared when Rust refused the template marker", async () => {
-    mount([vault()]);
-    await waitFor(() => expect(mockTemplates).toHaveBeenCalled());
-
-    const field = screen.getByLabelText("Tag every capture with");
-    fireEvent.change(field, { target: { value: "template" } });
-    fireEvent.blur(field);
-
-    await waitFor(() => expect(mockSave).toHaveBeenCalledWith("v1", expect.anything()));
-    await waitFor(() => expect(field).toHaveValue(""));
-  });
-
-  it("keeps the old value and says so when the save does not land", async () => {
-    mockSave.mockImplementation(async () => {
-      throw new Error("read-only volume");
-    });
-    mount([vault({ captureTag: "capture" })]);
-    await waitFor(() => expect(mockTemplates).toHaveBeenCalled());
-
-    const field = screen.getByLabelText("Tag every capture with");
-    fireEvent.change(field, { target: { value: "inbox" } });
-    fireEvent.blur(field);
-
-    await screen.findByText(CAPTURE_SAVE_FAILED);
-    expect(field).toHaveValue("inbox");
-  });
-
   // -------------------------------------------------------------------------
   // The consequence, which is the reason this surface exists
   // -------------------------------------------------------------------------
@@ -360,7 +164,6 @@ describe("CaptureSettingsSection", () => {
     });
 
     await waitFor(() => expect(mockImpact).toHaveBeenCalledWith("v1", "capture"));
-    expect(mockSave).not.toHaveBeenCalled();
   });
 
   it("renders every space the tag would displace, not only the first", async () => {

@@ -29,7 +29,6 @@ const SWEPT_FILES = [
   "layout/fold-strip.tsx",
   "layout/spaces-group.tsx",
   "layout/sidebar-pane.tsx",
-  "layout/sync-pane.tsx",
   "layout/account-footer.tsx",
   "layout/chat-list-pane.tsx",
   "layout/conversation-pane.tsx",
@@ -40,7 +39,6 @@ const SWEPT_FILES = [
   "layout/verify-banner.tsx",
   "export/export-file-button.tsx",
   "recording/recording-meta-fields.tsx",
-  "sync/add-folder-form.tsx",
   "viewers/text-file-frame.tsx",
 ];
 

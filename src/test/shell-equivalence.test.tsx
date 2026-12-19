@@ -74,11 +74,9 @@ const PRIMARY_VIEWS: readonly PrimaryView[] = [
   "bridges",
   "recording",
   "recordings",
-  "sync",
   "files",
   "notes",
   "sessions",
-  "tasks",
   "settings",
 ];
 
@@ -105,17 +103,11 @@ function keyOf(combo: Partial<Record<keyof CapabilitiesVm, boolean>>): string {
 }
 
 /** The four flags the sidebar's rows read. */
-const ROW_FLAGS = ["recording", "sync", "notes", "sessions"] as const;
+const ROW_FLAGS = ["recording", "notes", "sessions"] as const;
 /** The tier-neutral flags (`capabilities.ts`), the phone's only shapes. */
-const PHONE_FLAGS = ["sync", "notes", "sessions", "shareOut"] as const;
-/** The five flags `SettingsBody` reads beside the tier. */
-const SETTINGS_FLAGS = [
-  "globalHotkey",
-  "recording",
-  "launchAtLogin",
-  "transcription",
-  "sync",
-] as const;
+const PHONE_FLAGS = ["notes", "sessions", "shareOut"] as const;
+/** The four flags `SettingsBody` reads beside the tier. */
+const SETTINGS_FLAGS = ["globalHotkey", "recording", "launchAtLogin", "transcription"] as const;
 
 /** A desktop: one desktop-only flag on, so the tier reads as a desktop. */
 function desktop(flags: Partial<CapabilitiesVm>): CapabilitiesVm {
@@ -337,10 +329,8 @@ function recordAll(): Record<string, unknown> {
   for (const combo of combinations(SETTINGS_FLAGS)) {
     recordSettingsFor(`desktop:${keyOf(combo)}`, desktop(combo));
   }
-  // The phone tier: every flag but the tier-neutral `sync` is desktop-only.
-  for (const sync of [false, true]) {
-    recordSettingsFor(`phone:sync=${sync ? 1 : 0}`, phone({ sync }));
-  }
+  // The phone tier.
+  recordSettingsFor("phone", phone({}));
 
   return { sidebar, drawer, frame, settings };
 }
@@ -358,7 +348,7 @@ describe("the shell equals the one recorded at the base (124.2-AC1)", () => {
 
 describe("the same elements survive the same switches (124.2-AC2)", () => {
   it("keeps one panel strip, and one editor, across Files, Sessions and Tasks", () => {
-    hydrate(desktop({ sync: true, notes: true, sessions: true }));
+    hydrate(desktop({ notes: true, sessions: true }));
     notesVaultsStore.getState().setVaults([{ id: "v1" } as NoteVaultVm]);
     act(() => {
       panelsStore.getState().setActiveTarget({ kind: "note", vaultId: "v1", noteId: "n1" });
@@ -372,7 +362,7 @@ describe("the same elements survive the same switches (124.2-AC2)", () => {
     const mounted = editor.mounts;
     expect(mounted).toBeGreaterThan(0);
 
-    for (const view of ["sessions", "tasks", "files"] as const) {
+    for (const view of ["sessions", "files"] as const) {
       act(() => primaryViewStore.getState().setView(view));
       expect(screen.getByLabelText(PANEL_STRIP_LABEL)).toBe(strip);
       expect(screen.getByTestId("note-editor-stub")).toBeInTheDocument();

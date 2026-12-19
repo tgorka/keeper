@@ -14,7 +14,7 @@ use keeper_files_api::roles::{DeviceUse, RECORDINGS};
 use tempfile::TempDir;
 
 use crate::files_drives::tests::{device, device_using, wb, World, DRIVE};
-use crate::transcribe_ipc::{drive_for_path, execute_plan, voices_drives_with_held};
+use crate::transcribe_ipc::{drive_for_path, execute_plan, voices_drives_of_held};
 
 #[test]
 fn s1194_ac4_archive_db_lists_a_session_on_a_second_device_with_default_pins_only() {
@@ -142,7 +142,7 @@ fn s1194_ac5_confirming_a_speaker_writes_the_bank_on_the_pinned_subtree() {
 
     let transcript_path = t1.path("recordings/s1/transcript.json");
     let drive_t1 = drive_for_path(
-        voices_drives_with_held(Vec::new(), slice::from_ref(&t1.held)),
+        voices_drives_of_held(slice::from_ref(&t1.held)),
         &transcript_path,
     )
     .expect("held keeper-files drive with voices role resolves as a voices drive");
@@ -188,7 +188,7 @@ fn s1194_ac5_confirming_a_speaker_writes_the_bank_on_the_pinned_subtree() {
     plain.follow();
 
     let drive_t2 = drive_for_path(
-        voices_drives_with_held(Vec::new(), slice::from_ref(&t2.held)),
+        voices_drives_of_held(slice::from_ref(&t2.held)),
         &t2.path("recordings/s1/transcript.json"),
     )
     .expect("second transcribing device resolves its held voices drive");

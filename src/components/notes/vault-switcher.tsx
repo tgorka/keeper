@@ -22,24 +22,18 @@
  * not a total, so the row says the vault is still being read rather than showing
  * a number that will change under the user.
  */
-import { Check, Loader2, NotebookPen, Plus, Settings } from "lucide-react";
+import { Check, Loader2, NotebookPen } from "lucide-react";
 import { useEffect, useState } from "react";
 import { Button } from "@/components/ui/button";
 import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
-  DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import type { NoteVaultVm } from "@/lib/ipc/client";
 import { setActiveVault, useNotesVaultsStore } from "@/lib/stores/notes-vaults";
-import { primaryViewStore } from "@/lib/stores/primary-view";
 import { cn } from "@/lib/utils";
-
-/** The two entries below the vault rows, worded exactly as the menu shows them. */
-export const VAULT_SETTINGS_LABEL = "Vault settings…";
-export const ADD_VAULT_LABEL = "Add a notes vault…";
 
 /**
  * The vault's index state as a glyph. A spinner while the cold scan is running,
@@ -119,18 +113,6 @@ export function VaultSwitcher() {
             )}
           </DropdownMenuItem>
         ))}
-        <DropdownMenuSeparator />
-        {/* One editor, two doors: the knobs live in the folder's own card in
-            Settings → Sync, and a second copy here would be a drift surface. */}
-        <DropdownMenuItem onSelect={() => primaryViewStore.getState().setView("sync")}>
-          <Settings aria-hidden="true" />
-          {VAULT_SETTINGS_LABEL}
-        </DropdownMenuItem>
-        {/* Always last and never gated by count — the account switcher's rule. */}
-        <DropdownMenuItem onSelect={() => primaryViewStore.getState().setView("sync")}>
-          <Plus aria-hidden="true" />
-          {ADD_VAULT_LABEL}
-        </DropdownMenuItem>
       </DropdownMenuContent>
     </DropdownMenu>
   );

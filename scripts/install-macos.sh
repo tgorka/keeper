@@ -11,8 +11,8 @@
 # container, `cargo build -p keeper` does NOT succeed on Linux either — there is
 # no `pkg-config` and no glib development headers, so `gio-sys` fails its build
 # script before the shell crate is reached. What IS usable on Linux is
-# `keeper-core` and `keeper-sync` (`cargo nextest run -p keeper-core -p
-# keeper-sync`) plus the whole frontend. The shell crate's only gates are CI's
+# `keeper-core` (`cargo nextest run -p keeper-core`) plus the whole frontend.
+# The shell crate's only gates are CI's
 # Rust job (macos-latest) and this script's host. An earlier version of this
 # comment claimed the opposite, and a whole epic's shell code was written
 # against that claim before anyone ran the command.

@@ -161,7 +161,7 @@ describe("useSessionsShortcut on a phone with a zone", () => {
     primaryViewStore.setState({ view: "inbox" });
     capabilitiesStore
       .getState()
-      .applySnapshot({ ...DEFAULT_CAPABILITIES, sync: true, notes: true, sessions: true });
+      .applySnapshot({ ...DEFAULT_CAPABILITIES, notes: true, sessions: true });
     renderHook(() => useSessionsShortcut());
     // Logging today is a desktop verb: the chord does nothing on a phone.
     expect(press("l", "KeyL", true).defaultPrevented).toBe(false);
@@ -176,7 +176,6 @@ describe("useSessionsShortcut on a phone with a zone", () => {
     primaryViewStore.setState({ view: "inbox" });
     capabilitiesStore.getState().applySnapshot({
       ...DEFAULT_CAPABILITIES,
-      sync: true,
       notes: true,
       sessions: true,
       trayIcon: true,

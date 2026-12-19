@@ -71,12 +71,6 @@ export const EXPORT_UNSAVED_SENTENCE =
  *  here is a component crashing on a case the store's own type allows. */
 export const EXPORT_UNSUPPORTED_SENTENCE = "keeper cannot export a recording yet.";
 
-/** The same, for a task. Worded as a fact about tasks rather than as *yet*: a
- *  recording is bytes keeper has not learned to copy, and a task is a row in
- *  keeper's own record with no file behind it to copy anywhere. */
-export const EXPORT_NOT_A_DOCUMENT_SENTENCE =
-  "keeper cannot export a task: a task is a record keeper keeps, not a document.";
-
 /** The fallback when a rejection carries no sentence of its own. Rust words
  *  every refusal this command can produce, so reaching this means something
  *  threw that was not an `IpcError` — and a finished sentence beats the
@@ -122,9 +116,6 @@ export async function exportTarget(target: PanelTargetVm): Promise<ExportOutcome
   // here as a compile error and not as a call with the wrong arguments.
   if (target.kind === "recording") {
     return { status: "refused", reason: EXPORT_UNSUPPORTED_SENTENCE };
-  }
-  if (target.kind === "run") {
-    return { status: "refused", reason: EXPORT_NOT_A_DOCUMENT_SENTENCE };
   }
   if (target.kind === "note" && !(await flushed(target.vaultId, target.noteId))) {
     return { status: "refused", reason: EXPORT_UNSAVED_SENTENCE };

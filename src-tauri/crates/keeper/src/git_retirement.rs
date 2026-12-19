@@ -39,10 +39,6 @@ pub struct GitRetirementNoticeVm {
     pub drives: Vec<RetiredDriveVm>,
 }
 
-/// Off until the release that removes `keeper-sync` (121.4 T2b) turns it on;
-/// before then git drives still sync, so no device may retire them.
-pub(crate) const GIT_SYNC_RETIRED: bool = false;
-
 struct Pending {
     data_dir: PathBuf,
     domain: String,

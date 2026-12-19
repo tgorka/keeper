@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Attach companion assets (keeper-syncd, keeper-cli and their .sha256) to the
+# Attach companion assets (keeper-cli and its .sha256) to the
 # tag's DRAFT release, from release.yml's companion jobs.
 #
 #   scripts/attach-release-companion.sh <tag> <file>...

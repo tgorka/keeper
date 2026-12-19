@@ -4,3 +4,13 @@
 # id = "domain.operation"
 # change = "removed" # removed | kind | effect | output | input | enum
 # reason = "why this break was approved"
+
+[[breaking]]
+id = "sync.status"
+change = "removed"
+reason = "121.4: git folder sync ended (D-46); the op answered git sync folders only"
+
+[[breaking]]
+id = "sync.now"
+change = "removed"
+reason = "121.4: git folder sync ended (D-46); the op answered git sync folders only"

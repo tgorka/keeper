@@ -44,9 +44,7 @@ import {
   ShortcutsSection,
   StorageSection,
 } from "@/components/settings/settings-dialog";
-import { SyncGitRow } from "@/components/settings/sync-git-row";
-import { DeviceSection, SyncSection } from "@/components/settings/sync-section";
-import { TasksSection } from "@/components/settings/tasks-section";
+import { SyncSection } from "@/components/settings/sync-section";
 import { TelemetrySection } from "@/components/settings/telemetry-section";
 import { TranscriptionSection } from "@/components/settings/transcription-section";
 import { VoiceSection } from "@/components/settings/voice-section";
@@ -56,15 +54,12 @@ import {
   CAPTURE_NOTE,
   DEVICE_NAME_NOTE,
   type DeviceNote,
-  DRIVE_FOLDER_NOTE,
   ENDPOINT_KEY_NOTE,
   LAUNCH_AT_LOGIN_NOTE,
   RECORDING_FOLDER_NOTE,
   SHORTCUTS_NOTE,
   STORE_PASSPHRASE_NOTE,
   STORE_POSTURE_NOTE,
-  SYNC_GIT_NOTE,
-  TASKS_LEDGER_NOTE,
   VOICE_NOTE,
 } from "@/lib/settings-device-notes";
 
@@ -103,9 +98,6 @@ export const SETTINGS_SECTIONS: Readonly<Record<string, SettingsSectionBinding>>
     ),
     staysHere: [DEVICE_NAME_NOTE],
   },
-  device: {
-    render: ({ open, deviceRevision }) => <DeviceSection key={deviceRevision} open={open} />,
-  },
   encryption: { render: () => <EncryptionSection /> },
   setup: { render: ({ onOpenChange }) => <SetupSection onOpenChange={onOpenChange} /> },
   notifications: { render: ({ open }) => <NotificationsSection open={open} /> },
@@ -134,13 +126,8 @@ export const SETTINGS_SECTIONS: Readonly<Record<string, SettingsSectionBinding>>
     render: ({ open }) => <ModelProvidersSection open={open} />,
     staysHere: [ENDPOINT_KEY_NOTE],
   },
-  sync: { render: ({ open }) => <SyncSection open={open} />, staysHere: [DRIVE_FOLDER_NOTE] },
-  tasks: { render: ({ open }) => <TasksSection open={open} />, staysHere: [TASKS_LEDGER_NOTE] },
+  sync: { render: ({ open }) => <SyncSection open={open} /> },
   jobs: { render: ({ open }) => <JobsSection open={open} /> },
-  // Beside the Sync section's gate, not behind it: the report explaining why
-  // there is no usable `git`, and the field that fixes it, must be reachable
-  // exactly when Sync is absent (Story 34.14, DW-122).
-  "sync-git": { render: ({ open }) => <SyncGitRow open={open} />, staysHere: [SYNC_GIT_NOTE] },
   recording: {
     render: ({ open }) => <RecordingSection open={open} />,
     staysHere: [RECORDING_FOLDER_NOTE],

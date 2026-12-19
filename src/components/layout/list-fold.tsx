@@ -4,17 +4,12 @@
  *
  * Every list in this app that can outgrow its card shows a fixed number of rows
  * and offers one link-weight control to show the rest — Activity, Pending and
- * Parked on the Sync pane, a copy report's per-outcome groups, and a task's run
- * history. One implementation rather than one per pane, because the folded and
- * unfolded numbers are a **single global preference** read out of Rust
- * ({@link syncListSizes}), and a second copy of this hook would be a second
- * place for that preference to be honoured differently.
- *
- * `tasks-pane.tsx` states the rule this file exists to keep honest: the Tasks
- * pane reuses the Sync pane's list idioms *"rather than inventing a third"*.
+ * history. One implementation rather than one per pane, using a shared default
+ * folded/unfolded size.
  */
 import { useState } from "react";
-import { syncListSizes } from "@/lib/stores/sync-detail";
+
+const DEFAULT_LIST_FOLD_SIZES = { folded: 10, unfolded: 100 } as const;
 
 /**
  * The fold control's labels.
@@ -70,7 +65,7 @@ export function useFold<T>(
   unfoldedLimit: number;
 } {
   const [expanded, setExpanded] = useState(false);
-  const { folded, unfolded } = syncListSizes();
+  const { folded, unfolded } = DEFAULT_LIST_FOLD_SIZES;
   // What a press will reveal: every row for a whole list, the global unfolded
   // size otherwise. Returned as well as used, so the control's label promises
   // the same number this hook will actually show.
