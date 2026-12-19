@@ -159,11 +159,13 @@ fn limit(n: usize) -> Value {
 // ── priority, views, sorts ─────────────────────────────────────────────
 
 /// The band of an importance (RJ/AD-4 as amended): high at [`HIGH_AT`] or
-/// more, low at [`LOW_AT`] or less, normal from 34 to 66 and when absent.
-/// The one band rule; [`band_sql`] is its SQL form.
+/// more, low at [`LOW_AT`] or less, normal from 34 to 66, when absent and
+/// when no importance (past 100). The one band rule; [`band_sql`] is its SQL
+/// form.
 #[must_use]
 pub fn priority(importance: Option<u8>) -> GraphRiverPriority {
     match importance {
+        Some(i) if i > 100 => GraphRiverPriority::Normal,
         Some(i) if i >= HIGH_AT => GraphRiverPriority::High,
         Some(i) if i <= LOW_AT => GraphRiverPriority::Low,
         _ => GraphRiverPriority::Normal,
@@ -305,7 +307,7 @@ fn view_of(
 fn lock(key: &str) -> GraphLock {
     if key == locator::MEMBER || key == file_ref::DIRECTORY {
         GraphLock::Source
-    } else if ui::GENERATED_KEYS.contains(&key) {
+    } else if ui::generated_key(key) {
         GraphLock::Derived
     } else if ui::kept_key(key).is_some() {
         GraphLock::Server
@@ -330,7 +332,7 @@ impl Item {
         let importance = row.get("importance").and_then(importance);
         Some(Self {
             node: GraphRiverNodeVm {
-                link: format!("keeper://{domain}/node/{id}"),
+                link: keeper_graph_api::node_link(domain, &id),
                 kind: text(row, "kind")?,
                 title: text(row, "title").unwrap_or_default(),
                 priority: priority(importance),
@@ -528,7 +530,8 @@ impl Reader<'_> {
     }
 
     /// `owner`'s active members of `which` kind at or above `threshold`,
-    /// in the owner's order: band, `sort`, title, id.
+    /// each once however many `contains` edges hold it (the earliest order
+    /// key of them), in the owner's order: band, `sort`, title, id.
     fn members(
         &self,
         owner: &str,
@@ -544,10 +547,11 @@ impl Reader<'_> {
         let band = band_sql();
         let (key, direction, path) = sort.sql();
         let sql = format!(
-            "SELECT {NODE}, {band} AS band, {key} AS sort_key FROM kg_edges e JOIN kg_nodes n \
-               ON n.graph = e.graph AND n.id = e.to_id \
+            "SELECT {NODE}, {band} AS band, MIN({key}) AS sort_key FROM kg_edges e \
+               JOIN kg_nodes n ON n.graph = e.graph AND n.id = e.to_id \
              WHERE e.graph = ?1 AND e.from_id = ?2 AND e.type = 'contains' \
              AND e.lifecycle = 'active' AND {ACTIVE}{} AND {band} <= ?3 \
+             GROUP BY n.id \
              ORDER BY band, sort_key IS NULL, sort_key {direction}, n.title, n.id \
              LIMIT ?4 OFFSET ?5",
             which.filter()
@@ -574,8 +578,8 @@ impl Reader<'_> {
             .is_empty())
     }
 
-    /// Each of `owners`' members by kind, and how many are below
-    /// `threshold`.
+    /// Each of `owners`' members by kind, each node once, and how many are
+    /// below `threshold`.
     fn counts(
         &self,
         owners: &[String],
@@ -586,11 +590,12 @@ impl Reader<'_> {
         for chunk in owners.chunks(CHUNK) {
             let sql = format!(
                 "SELECT e.from_id AS owner, \
-                   SUM(CASE WHEN n.kind = 'Collection' THEN 1 ELSE 0 END) AS collections, \
-                   SUM(CASE WHEN n.kind <> 'Collection' THEN 1 ELSE 0 END) AS entries, \
-                   SUM(CASE WHEN n.kind = 'Collection' AND {band} > ? THEN 1 ELSE 0 END) \
+                   COUNT(DISTINCT CASE WHEN n.kind = 'Collection' THEN n.id END) \
+                     AS collections, \
+                   COUNT(DISTINCT CASE WHEN n.kind <> 'Collection' THEN n.id END) AS entries, \
+                   COUNT(DISTINCT CASE WHEN n.kind = 'Collection' AND {band} > ? THEN n.id END) \
                      AS collections_below, \
-                   SUM(CASE WHEN n.kind <> 'Collection' AND {band} > ? THEN 1 ELSE 0 END) \
+                   COUNT(DISTINCT CASE WHEN n.kind <> 'Collection' AND {band} > ? THEN n.id END) \
                      AS entries_below \
                  FROM kg_edges e JOIN kg_nodes n ON n.graph = e.graph AND n.id = e.to_id \
                  WHERE e.graph = ? AND e.type = 'contains' AND e.lifecycle = 'active' \
@@ -779,7 +784,7 @@ impl Reader<'_> {
     /// collections that are not among `drawn`.
     fn bank_links(&self, owner: &str, drawn: &[String]) -> Result<u32, ReadError> {
         let sql = format!(
-            "SELECT COUNT(*) AS n FROM kg_edges c JOIN kg_nodes n \
+            "SELECT COUNT(DISTINCT l.id) AS n FROM kg_edges c JOIN kg_nodes n \
                ON n.graph = c.graph AND n.id = c.to_id \
              JOIN kg_edges l ON l.graph = c.graph AND l.to_id = c.to_id AND l.type = ? \
                AND l.lifecycle = 'active' \
@@ -971,9 +976,18 @@ impl Builder<'_, '_> {
         )
     }
 
-    /// Place `item` as a stone (once).
-    fn place(&mut self, item: Item, role: GraphRiverRole, bank: Option<&str>, unfolded: bool) {
-        self.drawn.insert(item.node.id.clone());
+    /// Place `item` as a stone, once: `false` when it is drawn already
+    /// (parallel `contains` edges, a node reached twice).
+    fn place(
+        &mut self,
+        item: Item,
+        role: GraphRiverRole,
+        bank: Option<&str>,
+        unfolded: bool,
+    ) -> bool {
+        if !self.drawn.insert(item.node.id.clone()) {
+            return false;
+        }
         let (view, sort) = self.view(&item);
         self.placed.push(Placed {
             item,
@@ -984,6 +998,7 @@ impl Builder<'_, '_> {
             rows: Vec::new(),
             unfolded,
         });
+        true
     }
 
     /// Journey: one page of the current stone's member collections.
@@ -1007,9 +1022,9 @@ impl Builder<'_, '_> {
             first: len(offset),
         };
         for child in children {
-            if !self.drawn.contains(child.id()) {
-                bank.stones.push(child.node.id.clone());
-                self.place(child, GraphRiverRole::Child, Some(focus.id()), false);
+            let id = child.node.id.clone();
+            if self.place(child, GraphRiverRole::Child, Some(focus.id()), false) {
+                bank.stones.push(id);
             }
         }
         self.banks.push(bank);
@@ -1091,9 +1106,11 @@ impl Builder<'_, '_> {
         };
         for child in all {
             let is_unfolded = unfolded_ids.contains(child.id());
-            if is_unfolded || children.contains(child.id()) {
-                bank.stones.push(child.node.id.clone());
-                self.place(child, GraphRiverRole::Child, Some(focus.id()), is_unfolded);
+            let id = child.node.id.clone();
+            if (is_unfolded || children.contains(&id))
+                && self.place(child, GraphRiverRole::Child, Some(focus.id()), is_unfolded)
+            {
+                bank.stones.push(id);
             }
         }
         self.banks.push(bank);
@@ -1104,8 +1121,10 @@ impl Builder<'_, '_> {
                 first: 0,
             };
             for member in members {
-                bank.stones.push(member.node.id.clone());
-                self.place(member, GraphRiverRole::Child, Some(u.id()), false);
+                let id = member.node.id.clone();
+                if self.place(member, GraphRiverRole::Child, Some(u.id()), false) {
+                    bank.stones.push(id);
+                }
             }
             self.banks.push(bank);
         }
@@ -1152,7 +1171,12 @@ impl Builder<'_, '_> {
     /// source past it is not drawn, its link counted hidden. How many source
     /// collections were not drawn.
     fn sources(&mut self, collections: Vec<(Item, Vec<Item>)>, reserved: usize) -> u32 {
-        let max_rows = usize::try_from(RIVER_LIMITS.max_rows).unwrap_or(usize::MAX);
+        // The frame's rows per stone when it names them, never past the
+        // contract's bound.
+        let max_rows = usize::try_from(self.rows_over.map_or(RIVER_LIMITS.max_rows, |rows| {
+            rows.min(RIVER_LIMITS.max_rows)
+        }))
+        .unwrap_or(usize::MAX);
         let mut hidden = 0u32;
         let mut drawn = 0usize;
         for (collection, sources) in collections {
@@ -1391,7 +1415,12 @@ fn overlay(graph: &Graph<'_>, source: &Source, state: &Path, server: &str) -> Ov
     }
 }
 
-fn inspector_property(property: &GraphPropertyVm) -> GraphInspectorPropertyVm {
+/// One property as the inspector shows it; on a node a person may not edit
+/// (archived, merged) no property is editable, with the node's reason.
+fn inspector_property(
+    property: &GraphPropertyVm,
+    read_only: Option<&String>,
+) -> GraphInspectorPropertyVm {
     let value = match property.value_kind {
         GraphValueKind::Text => Value::String(property.display.clone()),
         _ => serde_json::from_str(&property.display)
@@ -1403,8 +1432,8 @@ fn inspector_property(property: &GraphPropertyVm) -> GraphInspectorPropertyVm {
         display: property.display.clone(),
         kind: property.value_kind,
         lock: lock(&property.key),
-        reason: property.reason.clone(),
-        editable: property.editable,
+        reason: read_only.or(property.reason.as_ref()).cloned(),
+        editable: property.editable && read_only.is_none(),
         pending: property.pending.clone(),
     }
 }
@@ -1443,8 +1472,11 @@ pub fn view_node(
         Ok(None) | Err(ReadError::NotHere) => return Err(RiverError::Unknown),
         Err(error) => return Err(error.into()),
     };
-    let properties: Vec<GraphInspectorPropertyVm> =
-        node.properties.iter().map(inspector_property).collect();
+    let properties: Vec<GraphInspectorPropertyVm> = node
+        .properties
+        .iter()
+        .map(|p| inspector_property(p, node.read_only_reason.as_ref()))
+        .collect();
     let value_of = |key: &str| properties.iter().find(|p| p.key == key).map(|p| &p.value);
     let importance = value_of("okf:importance").and_then(importance);
     let extra = value_of("okf:extra");
@@ -1482,7 +1514,7 @@ pub fn view_node(
         domain: source.database.clone(),
         revision: source.replica.state().rows.to_string(),
         node: GraphRiverNodeVm {
-            link: format!("keeper://{}/node/{}", source.database, node.id),
+            link: keeper_graph_api::node_link(&source.database, &node.id),
             id: node.id.clone(),
             kind: node.kind.clone(),
             title: node.title.clone(),

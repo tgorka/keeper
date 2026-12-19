@@ -29,10 +29,10 @@ pub use inputs::{
     ProposalRead, Proposals, Query, Reverse, River, Sync, Target, TargetOnly, Targeted, ViewNode,
 };
 pub use river_vm::{
-    GraphInspectorPropertyVm, GraphLocatorVm, GraphLock, GraphRiverBankVm, GraphRiverEdgeVm,
-    GraphRiverFrameVm, GraphRiverLayout, GraphRiverLinkVm, GraphRiverNodeVm, GraphRiverPriority,
-    GraphRiverRole, GraphRiverRowVm, GraphRiverStoneVm, GraphStoneMode, GraphStoneViewVm,
-    GraphViewNodeVm, RiverLimits, RIVER_LIMITS,
+    node_link, GraphInspectorPropertyVm, GraphLocatorVm, GraphLock, GraphRiverBankVm,
+    GraphRiverEdgeVm, GraphRiverFrameVm, GraphRiverLayout, GraphRiverLinkVm, GraphRiverNodeVm,
+    GraphRiverPriority, GraphRiverRole, GraphRiverRowVm, GraphRiverStoneVm, GraphStoneMode,
+    GraphStoneViewVm, GraphViewNodeVm, RiverLimits, RIVER_LIMITS,
 };
 pub use ui_vm::{
     GraphCollectionItemVm, GraphCollectionsVm, GraphConnectionVm, GraphDomainVm, GraphDomainsVm,

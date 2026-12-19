@@ -8261,7 +8261,7 @@
                 "type": "string"
               },
               "link": {
-                "description": "`keeper://<domain>/node/<id>`.",
+                "description": "`keeper://d/<domain>/node/<id>` (KD/AD-8), from [`node_link`].",
                 "type": "string"
               },
               "priority": {
@@ -9074,7 +9074,7 @@
                 "type": "string"
               },
               "link": {
-                "description": "`keeper://<domain>/node/<id>`.",
+                "description": "`keeper://d/<domain>/node/<id>` (KD/AD-8), from [`node_link`].",
                 "type": "string"
               },
               "priority": {

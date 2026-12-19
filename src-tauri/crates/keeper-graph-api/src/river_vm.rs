@@ -152,7 +152,7 @@ pub struct GraphRiverNodeVm {
     pub id: String,
     pub kind: String,
     pub title: String,
-    /// `keeper://<domain>/node/<id>`.
+    /// `keeper://d/<domain>/node/<id>` (KD/AD-8), from [`node_link`].
     pub link: String,
     pub priority: GraphRiverPriority,
     /// Its `okf:importance`, when that is a valid importance (0 to 100).
@@ -366,6 +366,27 @@ pub struct GraphViewNodeVm {
     pub queue_sentence: Option<String>,
 }
 
+/// A graph node's `keeper://` link (KD/AD-8, RJ/AD-6):
+/// `keeper://d/<domain>/node/<id>`. Each segment is percent-encoded but for
+/// RFC 3986's unreserved bytes, so a segment never carries a `/`, `?` or
+/// `#`; a domain name and a ULID pass unchanged.
+#[must_use]
+pub fn node_link(domain: &str, id: &str) -> String {
+    format!("keeper://d/{}/node/{}", segment(domain), segment(id))
+}
+
+fn segment(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            out.push(char::from(byte));
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -381,6 +402,25 @@ mod tests {
         assert_eq!(
             limits["graphRiverMaxRows"].as_u64(),
             Some(u64::from(RIVER_LIMITS.max_rows))
+        );
+    }
+
+    /// KD/AD-8: `keeper://d/<domain>/node/<id>`, never the old
+    /// `keeper://<domain>/node/<id>` (an `invalid_link` vector of story D1.3).
+    #[test]
+    fn a_node_link_is_namespaced_under_d_and_percent_encoded() {
+        assert_eq!(
+            node_link("tgdrive", "01JF0000000000000000000008"),
+            "keeper://d/tgdrive/node/01JF0000000000000000000008"
+        );
+        assert_ne!(node_link("tgdrive", "x"), "keeper://tgdrive/node/x");
+        assert_eq!(
+            node_link("tgdrive", "a/b?c#d e%"),
+            "keeper://d/tgdrive/node/a%2Fb%3Fc%23d%20e%25"
+        );
+        assert_eq!(
+            node_link("tgdrive", "żx"),
+            "keeper://d/tgdrive/node/%C5%BCx"
         );
     }
 

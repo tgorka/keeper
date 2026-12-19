@@ -6,7 +6,7 @@ import type { GraphRiverPriority } from "./GraphRiverPriority";
  */
 export type GraphRiverNodeVm = { id: string, kind: string, title: string, 
 /**
- * `keeper://<domain>/node/<id>`.
+ * `keeper://d/<domain>/node/<id>` (KD/AD-8), from [`node_link`].
  */
 link: string, priority: GraphRiverPriority, 
 /**
