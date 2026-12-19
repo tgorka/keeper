@@ -29,7 +29,7 @@ use tokio::sync::{watch, Notify};
 use tokio::task::AbortHandle;
 use tokio::time::Instant;
 
-use crate::{CheckedPeer, Counter, Shared};
+use crate::{CheckedPeer, Counter, Dispatch, Mode, Shared};
 
 /// A call's place: one on its connection and one on the listener, given back
 /// when the last holder drops it (the written terminal frame and, for a
@@ -98,6 +98,9 @@ struct Entry {
 
 #[derive(Default)]
 struct State {
+    /// The listener drains ([`crate::Server::drain`]): every new frame is
+    /// refused `stopping`.
+    draining: bool,
     closed: bool,
     /// Closed with nothing more to write: the writer stops mid-frame too.
     hard: bool,
@@ -112,8 +115,13 @@ struct Conn {
     writer_wake: Notify,
     reader_wake: Notify,
     closed_wake: Notify,
+    /// Woken whenever a call leaves the in-flight map (a drain waits on it).
+    idle_wake: Notify,
     shared: Arc<Shared>,
     places: Arc<Counter>,
+    /// What this connection serves, as the listener's mode was when it
+    /// began: `None` is the launcher alone (KD/AD-17).
+    dispatch: Option<Arc<dyn Dispatch>>,
 }
 
 /// What the reader does after a line.
@@ -272,6 +280,8 @@ impl Conn {
             };
             self.push(&mut state, out);
         }
+        drop(state);
+        self.idle_wake.notify_waiters();
         Some(entry)
     }
 
@@ -305,6 +315,8 @@ impl Conn {
             };
             self.push(&mut state, out);
         }
+        drop(state);
+        self.idle_wake.notify_waiters();
         Some(entry)
     }
 
@@ -407,6 +419,50 @@ impl Conn {
         self.closed_wake.notify_waiters();
     }
 
+    /// The start of a drain: no new frame is admitted, and every stream
+    /// ends now with `end` (`UNAVAILABLE`, `stopping`).
+    fn begin_drain(&self) {
+        let streams: Vec<String> = {
+            let mut state = self.lock();
+            state.draining = true;
+            state
+                .in_flight
+                .iter()
+                .filter(|(_, entry)| entry.kind == Kind::Stream)
+                .map(|(id, _)| id.clone())
+                .collect()
+        };
+        for call_id in streams {
+            let stopping = WireError::fixed(Code::Unavailable, "stopping");
+            if let Some(entry) = self.decide_with(&call_id, None, |_| {
+                terminal(Kind::Stream, &call_id, stopping)
+            }) {
+                if let Some(task) = entry.task {
+                    task.abort();
+                }
+            }
+        }
+    }
+
+    /// Wait until no call is in flight: each one's answer is decided (a
+    /// command's deadline task bounds it). A stream that entered while the
+    /// drain began (its frame read just before) is ended too.
+    async fn idle(&self) {
+        loop {
+            let notified = self.idle_wake.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            self.begin_drain();
+            {
+                let state = self.lock();
+                if state.closed || state.in_flight.is_empty() {
+                    return;
+                }
+            }
+            notified.await;
+        }
+    }
+
     async fn closed(&self, hard: bool) {
         loop {
             let notified = self.closed_wake.notified();
@@ -450,13 +506,22 @@ pub(crate) async fn serve_halves(
         }
     }
     let _connection = ConnectionPlace(Arc::clone(&shared.connections));
+    // The mode this connection serves for its whole life: a change closes it.
+    let mut mode = shared.mode.subscribe();
+    let dispatch = match &*mode.borrow_and_update() {
+        Mode::Launcher => None,
+        Mode::Catalogue(dispatch) => Some(Arc::clone(dispatch)),
+    };
+    let mut draining = shared.draining.subscribe();
     let conn = Arc::new(Conn {
         state: Mutex::new(State::default()),
         writer_wake: Notify::new(),
         reader_wake: Notify::new(),
         closed_wake: Notify::new(),
+        idle_wake: Notify::new(),
         places: Arc::new(Counter::new(shared.limits.per_connection)),
         shared,
+        dispatch,
     });
     let writer = tokio::spawn(write_loop(Arc::clone(&conn), write));
     let mut reader = Reader {
@@ -464,13 +529,38 @@ pub(crate) async fn serve_halves(
         read: BufReader::with_capacity(64 * 1024, read),
         hello: false,
     };
+    // A drain runs beside the reader, which keeps answering new frames
+    // `stopping` until the calls in flight are answered.
+    let drainer = {
+        let conn = Arc::clone(&conn);
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = draining.wait_for(|drain| *drain) => {}
+                () = conn.closed(false) => return,
+            }
+            conn.begin_drain();
+            conn.idle().await;
+            conn.end(Some(WireError::fixed(Code::Unavailable, "stopping")));
+        })
+    };
     tokio::select! {
         () = reader.run() => {}
         () = conn.closed(false) => {}
         _ = shutdown.wait_for(|stop| *stop) => {
             conn.end(Some(WireError::fixed(Code::Unavailable, "switched_off")));
         }
+        changed = mode.changed() => {
+            // A dropped sender is the listener's end: `shutdown` says it.
+            if changed.is_ok() {
+                let kind = match &*mode.borrow() {
+                    Mode::Launcher => "switched_off",
+                    Mode::Catalogue(_) => "switched_on",
+                };
+                conn.end(Some(WireError::fixed(Code::Unavailable, kind)));
+            }
+        }
     }
+    drainer.abort();
     // A reader that stopped at the end of its input: the client went away,
     // and nothing more is written. A reader that closed the connection with
     // a `close` frame (or a stop) left it queued for the writer.
@@ -651,6 +741,9 @@ impl Reader {
             ));
             Next::Read
         };
+        if kind == Some("open_window") {
+            return self.open_window(&frame, call_id);
+        }
         let frame_kind = match kind {
             Some("call") => Kind::Query,
             Some("watch") => Kind::Stream,
@@ -690,6 +783,15 @@ impl Reader {
                 },
             }
         };
+        // The listener drains: nothing new is admitted (KD/AD-12).
+        if self.conn.lock().draining {
+            self.conn.refuse(&terminal(
+                frame_kind,
+                &call_id,
+                WireError::fixed(Code::Unavailable, "stopping"),
+            ));
+            return Next::Read;
+        }
         // 5. The place.
         let Some(place) = Place::take(&self.conn.places, &self.conn.shared.calls) else {
             self.conn.refuse(&terminal(
@@ -697,6 +799,13 @@ impl Reader {
                 &call_id,
                 WireError::fixed(Code::ResourceExhausted, "places"),
             ));
+            return Next::Read;
+        };
+        // The launcher alone (KD/AD-17): the wire is off, and no call,
+        // stream or catalogue is served.
+        let Some(dispatch) = self.conn.dispatch.clone() else {
+            let wire_off = WireError::fixed(Code::Refused, "wire_off");
+            self.answer_now(frame_kind, &call_id, place, wire_off);
             return Next::Read;
         };
         // 6. The dispatcher.
@@ -709,9 +818,7 @@ impl Reader {
             Door::Mcp => RtDoor::Mcp,
         };
         if is_describe {
-            let conn = Arc::clone(&self.conn);
             let work = Box::pin(async move {
-                let dispatch = &conn.shared.dispatch;
                 let operations = dispatch
                     .describe(rt_door, detail)
                     .into_iter()
@@ -731,7 +838,6 @@ impl Reader {
             return Next::Read;
         }
         let operation = operation.unwrap_or_default();
-        let dispatch = Arc::clone(&self.conn.shared.dispatch);
         let Some(op_kind) = dispatch.kind(rt_door, &operation) else {
             let error = wire_error(
                 &operation,
@@ -750,14 +856,56 @@ impl Reader {
                 let work = dispatch.call(rt_door, &call_id, &operation, input);
                 self.spawn_query(call_id, place, deadline_ms, operation, work);
             }
-            Kind::Command => {
-                self.spawn_command(call_id, place, deadline_ms, rt_door, operation, input)
-            }
+            Kind::Command => self.spawn_command(
+                call_id,
+                place,
+                deadline_ms,
+                (dispatch, rt_door),
+                operation,
+                input,
+            ),
             Kind::Stream => {
                 let stream = dispatch.watch(rt_door, &operation, input);
                 self.spawn_stream(call_id, place, operation, stream);
             }
         }
+        Next::Read
+    }
+
+    /// The launcher frame (KD/AD-17): answered by the listener's launcher in
+    /// either mode, as one `reply`; on a listener with none, an unknown type.
+    fn open_window(&self, frame: &Map<String, Value>, call_id: String) -> Next {
+        let refuse = |field: &str| {
+            self.conn.refuse(&reply_frame(
+                &call_id,
+                Err(WireError::fixed(Code::InvalidArgument, "framing").with_field(field)),
+            ));
+            Next::Read
+        };
+        let Some(launcher) = self.conn.shared.launcher.clone() else {
+            return refuse("/type");
+        };
+        let link = match frame.get("link") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(link)) => Some(link.clone()),
+            Some(_) => return refuse("/link"),
+        };
+        if self.conn.lock().draining {
+            self.conn.refuse(&reply_frame(
+                &call_id,
+                Err(WireError::fixed(Code::Unavailable, "stopping")),
+            ));
+            return Next::Read;
+        }
+        let Some(place) = Place::take(&self.conn.places, &self.conn.shared.calls) else {
+            self.conn.refuse(&reply_frame(
+                &call_id,
+                Err(WireError::fixed(Code::ResourceExhausted, "places")),
+            ));
+            return Next::Read;
+        };
+        let work = launcher.open_window(link);
+        self.spawn_query(call_id, place, None, "open_window".to_owned(), work);
         Next::Read
     }
 
@@ -777,14 +925,28 @@ impl Reader {
             tracing::info!(client, "keeper's socket: hello");
         }
         self.hello = true;
-        let dispatch = &self.conn.shared.dispatch;
+        // The launcher alone names no catalogue and no module (KD/AD-16).
+        let (app_version, catalogue_digest, state) = match &self.conn.dispatch {
+            Some(dispatch) => (dispatch.app_version(), dispatch.catalogue_digest(), None),
+            None => (
+                self.conn
+                    .shared
+                    .launcher
+                    .as_ref()
+                    .map(|launcher| launcher.app_version())
+                    .unwrap_or_default(),
+                String::new(),
+                Some("launcher".to_owned()),
+            ),
+        };
         let limits = self.conn.limits();
         let hello = ServerFrame::Hello(ServerHello {
             wire: WIRE_V1.to_owned(),
-            app_version: dispatch.app_version(),
-            catalogue_digest: dispatch.catalogue_digest(),
+            app_version,
+            catalogue_digest,
             max_line_bytes: limits.max_line_bytes as u64,
             max_in_flight: u32::try_from(limits.per_connection).unwrap_or(u32::MAX),
+            state,
         });
         let bytes = line(&hello);
         let mut state = self.conn.lock();
@@ -819,6 +981,9 @@ impl Reader {
                 seq: 0,
             },
         );
+        drop(state);
+        // A drain waiting for the connection to be idle looks again.
+        self.conn.idle_wake.notify_waiters();
         (generation, place)
     }
 
@@ -880,7 +1045,7 @@ impl Reader {
         call_id: String,
         place: Place,
         deadline_ms: Option<u64>,
-        door: RtDoor,
+        (dispatch, door): (Arc<dyn Dispatch>, RtDoor),
         operation: String,
         input: Value,
     ) {
@@ -913,11 +1078,7 @@ impl Reader {
                     _ => return,
                 }
             }
-            let answer = conn
-                .shared
-                .dispatch
-                .call(door, &id, &operation, input)
-                .await;
+            let answer = dispatch.call(door, &id, &operation, input).await;
             let answer = answer.map_err(|error| wire_error(&operation, &error));
             conn.decide(&id, generation, &reply_frame(&id, answer));
         });

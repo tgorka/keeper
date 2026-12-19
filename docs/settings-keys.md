@@ -246,3 +246,27 @@ An integer outside its range is a named fault rather than a silent clamp. A row
 already in the database is still clamped on read — a value that rotted degrades
 to the documented default — but a number a person typed into a file they can see
 is worth a sentence back.
+
+## keeper's background service: `wire/state.db`
+
+`keeperd`, keeper's background service, keeps its own session state in
+`<data dir>/wire/state.db` (SQLite, mode 0600), not in the `settings` table
+above: the local socket's switches `wire.enabled`, `wire.domains`,
+`wire.writes`, `wire.vaults`, `wire.surfaces` and `wire.web`, the device's
+`daemon.mode`, and `a2ui.sync_target` and `a2ui.sync_actions`, with the same
+shapes as above. No file sets any of them, none travels, and no operation on
+the local socket reads or changes them: Settings reaches them through
+operations only keeper's own window may call.
+
+The first time `keeperd` holds the data directory's lock and finds no
+`state.db`, it copies those keys once from `keeper.db`, read-only and only when
+`keeper.db` exists; a key `keeper.db` lacks stays absent, and `keeper.db` is
+never read for them again. Until keeper's window moves its Settings onto
+`state.db`, the window started without `keeperd` keeps reading `keeper.db`.
+
+- `daemon.mode` — one of `embedded`, `daemon`; absent reads as `embedded`.
+  `embedded` (the default): keeper's core runs inside keeper's window, and
+  `keeperd` refuses to start. `daemon`: `keeperd` hosts the core and serves the
+  local socket while the window is closed.
+- `wire.web` — one of `off`, `on`; absent reads as `off`. Whether the browser
+  extension's door may reach the local socket, on top of `wire.enabled`.

@@ -1,0 +1,467 @@
+//! `keeperd` as a real process (story E02 S2; Decision (h): the "Linux e2e
+//! script" rows run here, driving the real `keeperd`, `keeper-cli` and
+//! `keeper-cli mcp`): the lock taken first, `embedded` refused, the launcher
+//! while the wire is off, the catalogue with no window while it is on, the
+//! ready and stores lines, the stop on SIGTERM, and a second start that
+//! reads no `keeper.db`.
+#![cfg(any(target_os = "macos", target_os = "linux"))]
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::io::{BufRead as _, BufReader, Write as _};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use keeper_wire_api::client::Client;
+use keeper_wire_api::{Code, DataLock};
+use serde_json::{json, Value};
+
+const WINDOW_CLOSED: &str = "keeper's window is not open";
+const WIRE_OFF: &str = "keeper's wire is off: switch it on in keeper's Settings";
+
+/// The keeper-cli binary: `KEEPER_CLI_BIN`, else the one built in the
+/// profile directory this test binary lies under (as the shell's tests find
+/// it, `keeper/src/wire.rs`).
+fn keeper_cli() -> PathBuf {
+    if let Some(bin) = std::env::var_os("KEEPER_CLI_BIN") {
+        return PathBuf::from(bin);
+    }
+    let exe = std::env::current_exe().expect("the test binary");
+    exe.ancestors()
+        .skip(1)
+        .map(|dir| dir.join("keeper-cli"))
+        .find(|bin| bin.is_file())
+        .unwrap_or_else(|| {
+            panic!(
+                "no keeper-cli above {}; build keeper-cli first: cargo build -p keeper-cli",
+                exe.display()
+            )
+        })
+}
+
+/// A home whose data directory is the app's, where `dirs::data_dir()` puts
+/// it for keeper-cli: `<home>/Library/Application Support/dev.tgorka.keeper`
+/// on macOS, `$XDG_DATA_HOME/dev.tgorka.keeper` (`XDG_DATA_HOME` = the home)
+/// elsewhere. The home lies under `/tmp`, so the socket's path fits macOS's
+/// 104-byte `sun_path`.
+struct Home {
+    home: tempfile::TempDir,
+}
+
+impl Home {
+    fn new() -> Self {
+        use std::os::unix::fs::PermissionsExt as _;
+        let home = tempfile::Builder::new()
+            .prefix("kd")
+            .tempdir_in("/tmp")
+            .expect("home");
+        std::fs::set_permissions(home.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let this = Self { home };
+        std::fs::create_dir_all(this.data()).unwrap();
+        std::fs::set_permissions(this.data(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        this
+    }
+
+    fn data(&self) -> PathBuf {
+        let base = if cfg!(target_os = "macos") {
+            self.home.path().join("Library").join("Application Support")
+        } else {
+            self.home.path().to_path_buf()
+        };
+        base.join("dev.tgorka.keeper")
+    }
+
+    fn socket(&self) -> PathBuf {
+        keeper_wire_api::socket_path(&self.data())
+    }
+
+    fn store_log(&self) -> PathBuf {
+        self.home.path().join("stores.log")
+    }
+
+    fn stores_opened(&self) -> Vec<String> {
+        std::fs::read_to_string(self.store_log())
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// The app's `keeper.db` holding `values` in its settings table.
+    fn keeper_db(&self, values: &[(&str, &str)]) {
+        let conn = rusqlite::Connection::open(self.data().join("keeper.db")).unwrap();
+        conn.execute_batch("CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);")
+            .unwrap();
+        for (key, value) in values {
+            conn.execute(
+                "INSERT INTO settings(key, value) VALUES (?1, ?2)",
+                [key, value],
+            )
+            .unwrap();
+        }
+    }
+
+    /// `keeper-cli --json <args>` against this home's data directory.
+    fn cli(&self, args: &[&str]) -> (Option<i32>, Value, String) {
+        let out = Command::new(keeper_cli())
+            .arg("--json")
+            .args(args)
+            .env_clear()
+            .env("HOME", self.home.path())
+            .env("XDG_DATA_HOME", self.home.path())
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .output()
+            .expect("keeper-cli runs");
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        let last = stdout.lines().last().unwrap_or_default();
+        let document = serde_json::from_str(last).unwrap_or(Value::Null);
+        (out.status.code(), document, stdout)
+    }
+}
+
+/// A running `keeperd` and what it wrote on stderr.
+struct Keeperd {
+    child: Child,
+    lines: Arc<Mutex<Vec<String>>>,
+}
+
+impl Keeperd {
+    fn spawn(home: &Home) -> Self {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_keeperd"))
+            .arg("--data-dir")
+            .arg(home.data())
+            .env("RUST_LOG", "info")
+            .env("KEEPER_DAEMON_STORE_LOG", home.store_log())
+            .env_remove("KEEPER_WIRE_DEBUG_ON")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("keeperd starts");
+        let stderr = child.stderr.take().expect("stderr");
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let kept = Arc::clone(&lines);
+        std::thread::spawn(move || {
+            for line in BufReader::new(stderr).lines() {
+                let Ok(line) = line else { return };
+                kept.lock().unwrap().push(line);
+            }
+        });
+        Self { child, lines }
+    }
+
+    /// Spawned, and ready (`daemon.ready` logged).
+    fn start(home: &Home) -> Self {
+        let keeperd = Self::spawn(home);
+        assert!(
+            until(Duration::from_secs(20), || keeperd.said("daemon.ready")),
+            "keeperd is not ready: {:?}",
+            keeperd.lines()
+        );
+        keeperd
+    }
+
+    fn lines(&self) -> Vec<String> {
+        self.lines.lock().unwrap().clone()
+    }
+
+    fn said(&self, text: &str) -> bool {
+        self.lines().iter().any(|line| line.contains(text))
+    }
+
+    fn line(&self, text: &str) -> String {
+        self.lines()
+            .into_iter()
+            .find(|line| line.contains(text))
+            .unwrap_or_else(|| panic!("no line with {text}: {:?}", self.lines()))
+    }
+
+    /// Its exit, within `within`.
+    fn exit(&mut self, within: Duration) -> ExitStatus {
+        let deadline = Instant::now() + within;
+        loop {
+            if let Some(status) = self.child.try_wait().expect("wait") {
+                // Let the stderr reader drain.
+                std::thread::sleep(Duration::from_millis(100));
+                return status;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "keeperd did not exit: {:?}",
+                self.lines()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn terminate(&mut self) -> ExitStatus {
+        let killed = Command::new("kill")
+            .arg("-TERM")
+            .arg(self.child.id().to_string())
+            .status()
+            .expect("kill runs");
+        assert!(killed.success());
+        self.exit(Duration::from_secs(20))
+    }
+}
+
+impl Drop for Keeperd {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn until(within: Duration, mut done: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + within;
+    while Instant::now() < deadline {
+        if done() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    done()
+}
+
+/// `keeper-cli mcp` on stdio, newline-delimited JSON-RPC (as
+/// `keeper/src/wire.rs`' test drives it).
+struct Mcp {
+    child: Child,
+    stdin: ChildStdin,
+    lines: mpsc::Receiver<String>,
+    next: u64,
+}
+
+impl Mcp {
+    fn spawn(home: &Path) -> Self {
+        let mut child = Command::new(keeper_cli())
+            .arg("mcp")
+            .env_clear()
+            .env("HOME", home)
+            .env("XDG_DATA_HOME", home)
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("keeper-cli mcp starts");
+        let stdin = child.stdin.take().expect("stdin");
+        let stdout = child.stdout.take().expect("stdout");
+        let (tx, lines) = mpsc::channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines() {
+                let Ok(line) = line else { return };
+                if tx.send(line).is_err() {
+                    return;
+                }
+            }
+        });
+        Self {
+            child,
+            stdin,
+            lines,
+            next: 1,
+        }
+    }
+
+    fn send(&mut self, message: &Value) {
+        writeln!(self.stdin, "{message}").expect("write");
+        self.stdin.flush().expect("flush");
+    }
+
+    fn request(&mut self, method: &str, params: Value) -> Value {
+        let id = self.next;
+        self.next += 1;
+        self.send(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}));
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let line = self
+                .lines
+                .recv_timeout(left)
+                .unwrap_or_else(|_| panic!("no answer to {method}"));
+            let Ok(message) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            if message["id"] == json!(id) {
+                assert!(message.get("error").is_none(), "{method}: {message}");
+                return message["result"].clone();
+            }
+        }
+    }
+}
+
+impl Drop for Mcp {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// E02-REQ-03, E02-REQ-04: another process holds `keeper.lock`: exit 3,
+/// the holder named, no store opened, no `wire/state.db`.
+#[test]
+fn a_held_lock_exits_3_naming_the_holder_and_opens_nothing() {
+    let home = Home::new();
+    home.keeper_db(&[("daemon.mode", "daemon")]);
+    let held = DataLock::acquire(&home.data(), "keeper, pid 4242").expect("the test holds it");
+    let mut keeperd = Keeperd::spawn(&home);
+    let status = keeperd.exit(Duration::from_secs(20));
+    assert_eq!(status.code(), Some(3), "{:?}", keeperd.lines());
+    assert!(keeperd.said("keeper, pid 4242"), "{:?}", keeperd.lines());
+    assert!(
+        home.stores_opened().is_empty(),
+        "{:?}",
+        home.stores_opened()
+    );
+    assert!(!home.data().join("wire").join("state.db").exists());
+    drop(held);
+}
+
+/// E02-REQ-05: `daemon.mode` left `embedded`: exit 3 with the sentence, no
+/// socket, the lock free again.
+#[test]
+fn embedded_mode_exits_3() {
+    let home = Home::new();
+    let mut keeperd = Keeperd::spawn(&home);
+    let status = keeperd.exit(Duration::from_secs(20));
+    assert_eq!(status.code(), Some(3), "{:?}", keeperd.lines());
+    assert!(
+        keeperd.said("daemon mode is off for this data directory"),
+        "{:?}",
+        keeperd.lines()
+    );
+    assert!(!home.socket().exists());
+    assert!(
+        !home.data().join("keeper.db").exists(),
+        "no keeper.db is created"
+    );
+    DataLock::acquire(&home.data(), "after").expect("the lock is free");
+}
+
+/// E02-REQ-05, E02-REQ-25, E02-REQ-10: daemon mode with the wire off: the
+/// socket (0600) answers `hello` as the launcher, `keeper-cli app health`
+/// exits 3 `wire_off`, and `open_window` is the launcher's own answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_wire_off_serves_the_launcher_alone() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let home = Home::new();
+    home.keeper_db(&[("daemon.mode", "daemon")]);
+    let keeperd = Keeperd::start(&home);
+    let ready = keeperd.line("daemon.ready");
+    assert!(
+        ready.contains("listener=\"daemon\"") || ready.contains("listener=daemon"),
+        "{ready}"
+    );
+    assert!(ready.contains("launcher"), "{ready}");
+    assert!(ready.contains("wire.sock"), "{ready}");
+    let stores = keeperd.line("daemon.stores");
+    assert!(
+        stores.contains("wire/state.db,wire/proposals.jsonl"),
+        "{stores}"
+    );
+    let mode = std::fs::metadata(home.socket())
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o600);
+
+    let client = Client::connect(&home.data(), "keeperd-test").await.unwrap();
+    assert_eq!(client.server_hello().state.as_deref(), Some("launcher"));
+    assert_eq!(client.server_hello().catalogue_digest, "");
+    let answered = client.open_window(None).await.unwrap_err();
+    assert_eq!(answered.code, Code::Unavailable);
+    assert_eq!(answered.reason.as_deref(), Some("window_unstarted"));
+
+    // The thin client's own run: blocking, beside keeperd's process.
+    let (code, document, raw) = home.cli(&["app", "health"]);
+    assert_eq!(code, Some(3), "{raw}");
+    assert_eq!(document["error"], "REFUSED", "{raw}");
+    assert_eq!(document["detail"], WIRE_OFF, "{raw}");
+}
+
+/// E02-REQ-23, E02-REQ-26, E02-REQ-06, E02-REQ-07: the wire on and no
+/// window: `keeper-cli app health` and `app version` answer, MCP's
+/// `call_operation app.health` answers, and `keeper-cli sessions list`
+/// exits 1 with "keeper's window is not open".
+#[test]
+fn the_wire_on_answers_with_no_window() {
+    let home = Home::new();
+    home.keeper_db(&[("daemon.mode", "daemon"), ("wire.enabled", "1")]);
+    let keeperd = Keeperd::start(&home);
+    assert!(keeperd.line("daemon.ready").contains("catalogue"));
+
+    let (code, health, raw) = home.cli(&["app", "health"]);
+    assert_eq!(code, Some(0), "{raw}");
+    assert_eq!(health["state"], "serving", "{raw}");
+    let (code, version, raw) = home.cli(&["app", "version"]);
+    assert_eq!(code, Some(0), "{raw}");
+    assert_eq!(version["version"], env!("CARGO_PKG_VERSION"), "{raw}");
+    let (code, closed, raw) = home.cli(&["sessions", "list", "--database", "work"]);
+    assert_eq!(code, Some(1), "{raw}");
+    assert_eq!(closed["error"], "UNAVAILABLE", "{raw}");
+    assert_eq!(closed["detail"], WINDOW_CLOSED, "{raw}");
+
+    let mut mcp = Mcp::spawn(home.home.path());
+    mcp.request(
+        "initialize",
+        json!({"protocolVersion": "2025-11-25", "capabilities": {},
+               "clientInfo": {"name": "keeperd-test", "version": "0"}}),
+    );
+    mcp.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    let answer = mcp.request(
+        "tools/call",
+        json!({"name": "call_operation",
+               "arguments": {"operation": "app.health", "arguments": {}, "detail": "full"}}),
+    );
+    assert_ne!(answer["isError"], json!(true), "{answer}");
+    assert_eq!(
+        answer["structuredContent"]["result"]["state"], "serving",
+        "{answer}"
+    );
+}
+
+/// E02-REQ-11: SIGTERM with a client connected: exit 0, the socket gone,
+/// the lock free.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sigterm_stops_cleanly_with_a_client_connected() {
+    let home = Home::new();
+    home.keeper_db(&[("daemon.mode", "daemon"), ("wire.enabled", "1")]);
+    let mut keeperd = Keeperd::start(&home);
+    let client = Client::connect(&home.data(), "keeperd-test").await.unwrap();
+    assert!(client.server_hello().state.is_none());
+    let status = tokio::task::spawn_blocking(move || {
+        let status = keeperd.terminate();
+        (status, keeperd)
+    })
+    .await
+    .unwrap();
+    let (status, keeperd) = status;
+    assert_eq!(status.code(), Some(0), "{:?}", keeperd.lines());
+    assert!(keeperd.said("keeperd stopped"), "{:?}", keeperd.lines());
+    assert!(!home.socket().exists(), "the socket is unlinked");
+    DataLock::acquire(&home.data(), "after").expect("the lock is free");
+    assert!(
+        until(Duration::from_secs(5), || client.is_closed()),
+        "the client's connection ended"
+    );
+}
+
+/// E02-REQ-29: the first start reads `keeper.db` once; a second start
+/// opens `wire/state.db` and never `keeper.db`.
+#[test]
+fn a_second_start_reads_no_keeper_db() {
+    let home = Home::new();
+    home.keeper_db(&[("daemon.mode", "daemon"), ("wire.enabled", "1")]);
+    let mut first = Keeperd::start(&home);
+    assert_eq!(home.stores_opened(), ["wire/state.db", "keeper.db"]);
+    assert_eq!(first.terminate().code(), Some(0));
+    std::fs::remove_file(home.store_log()).unwrap();
+    let mut second = Keeperd::start(&home);
+    let opened = home.stores_opened();
+    assert!(opened.contains(&"wire/state.db".to_owned()), "{opened:?}");
+    assert!(!opened.contains(&"keeper.db".to_owned()), "{opened:?}");
+    assert!(second.line("daemon.ready").contains("catalogue"));
+    assert_eq!(second.terminate().code(), Some(0));
+}

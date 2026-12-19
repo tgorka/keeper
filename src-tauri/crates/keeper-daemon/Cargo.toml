@@ -37,8 +37,25 @@ keeper-jobs = { path = "../keeper-jobs", features = ["module"] }
 keeper-ports = { path = "../keeper-ports" }
 keeper-wire = { path = "../keeper-wire" }
 keeper-wire-api = { path = "../keeper-wire-api" }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["net", "io-util", "time", "sync", "rt"] }
 tracing = { workspace = true }
+# `keeperd`'s half (story E02 S2): the `wire` module's contract, its
+# session-state store (`wire/state.db`, KD/AD-18), and the catalogues of the
+# modules it proxies to keeper's window (KD/AD-5), so the proxies and the
+# snapshot cannot drift.
+keeper-daemon-api = { path = "../keeper-daemon-api" }
+keeper-graph-api = { path = "../keeper-graph-api" }
+keeper-files-api = { path = "../keeper-files-api", features = ["catalogue"] }
+keeper-accounts-api = { path = "../keeper-accounts-api", features = ["catalogue"] }
+keeper-jobs-api = { path = "../keeper-jobs-api", features = ["catalogue"] }
+keeper-notes-api = { path = "../keeper-notes-api", features = ["catalogue"] }
+keeper-sessions-api = { path = "../keeper-sessions-api", features = ["catalogue"] }
+keeper-a2ui-api = { path = "../keeper-a2ui-api", features = ["catalogue"] }
+futures-core = { workspace = true }
+rusqlite = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+ulid = { workspace = true }
 
 [dev-dependencies]
 serde_json = { workspace = true }

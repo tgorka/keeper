@@ -10,6 +10,15 @@
 //! Every bound of the envelope is a field of [`Limits`]; its `Default` is
 //! MA/AD-3's numbers, and only a test sets others.
 //!
+//! [`Server::start_daemon`] is `keeperd`'s listener (KD/AD-17, story E02
+//! S2): bound whatever the switch says, it serves the launcher alone while
+//! the wire is off (`hello` names no catalogue, every `call`, `watch` and
+//! `describe` is `REFUSED` `wire_off`) and the catalogue while it is on; the
+//! `open_window` frame goes to its [`Launcher`] in either mode. A connection
+//! keeps the mode it met at its start and is closed when the mode changes.
+//! [`Server::drain`] is its stop: streams end, calls in flight finish within
+//! their deadline, new frames are refused `stopping`.
+//!
 //! Role `transport` (MA-G3): edges to keeper-runtime, keeper-runtime-api and
 //! keeper-wire-api only, and none of `tonic`, `prost`, `hyper` or `tower`.
 
@@ -28,9 +37,9 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 
-pub use dispatch::{Dispatch, Stream};
+pub use dispatch::{Dispatch, Launcher, Stream};
 pub use keeper_runtime::WireDispatcher;
-pub use switch::{debug_override, follow_switch, DEBUG_ON_VAR, SWITCH_POLL};
+pub use switch::{debug_override, follow_switch, follow_switch_daemon, DEBUG_ON_VAR, SWITCH_POLL};
 
 /// Every number of the envelope (MA/AD-3 *Limits*, *Streamed answers*,
 /// *Deadlines*). The composition root passes [`Limits::default`].
@@ -146,11 +155,27 @@ impl Counter {
     }
 }
 
+/// What a listener serves: the catalogue through a dispatcher, or, on
+/// `keeperd`'s listener while the wire is off, the launcher alone.
+#[derive(Clone)]
+pub(crate) enum Mode {
+    Launcher,
+    Catalogue(Arc<dyn Dispatch>),
+}
+
 /// What the listener shares with its connections.
 pub(crate) struct Shared {
     pub limits: Limits,
     pub hooks: Hooks,
-    pub dispatch: Arc<dyn Dispatch>,
+    /// The mode a new connection takes; a change closes the connections that
+    /// took another (`switched_off` / `switched_on`). Only `keeperd`'s
+    /// listener ever changes it.
+    pub mode: watch::Sender<Mode>,
+    /// Who answers `open_window`: `keeperd`'s launcher, or nobody (the
+    /// frame is then an unknown type, as before it existed).
+    pub launcher: Option<Arc<dyn Launcher>>,
+    /// Set once the listener drains ([`Server::drain`]).
+    pub draining: watch::Sender<bool>,
     pub calls: Arc<Counter>,
     pub connections: Arc<Counter>,
     pub open_streams: AtomicUsize,
@@ -236,6 +261,28 @@ impl Server {
         limits: Limits,
         hooks: Hooks,
     ) -> Result<Self, ServeError> {
+        Self::bind(lock, Mode::Catalogue(dispatch), None, limits, hooks)
+    }
+
+    /// `keeperd`'s listener (KD/AD-17): bound whatever the switch says,
+    /// serving the launcher alone until [`Self::serve_catalogue`];
+    /// `open_window` goes to `launcher` in either mode.
+    pub fn start_daemon(
+        lock: Arc<DataLock>,
+        launcher: Arc<dyn Launcher>,
+        limits: Limits,
+        hooks: Hooks,
+    ) -> Result<Self, ServeError> {
+        Self::bind(lock, Mode::Launcher, Some(launcher), limits, hooks)
+    }
+
+    fn bind(
+        lock: Arc<DataLock>,
+        mode: Mode,
+        launcher: Option<Arc<dyn Launcher>>,
+        limits: Limits,
+        hooks: Hooks,
+    ) -> Result<Self, ServeError> {
         let socket = prepare_wire_dir(lock.data_dir()).map_err(ServeError::Place)?;
         clear_stale(&lock, &socket).map_err(ServeError::Place)?;
         let bind_error = |error| ServeError::Bind {
@@ -253,7 +300,9 @@ impl Server {
             connections: Arc::new(Counter::new(limits.connections)),
             limits,
             hooks,
-            dispatch,
+            mode: watch::channel(mode).0,
+            launcher,
+            draining: watch::channel(false).0,
             open_streams: AtomicUsize::new(0),
             longest_line_held: AtomicUsize::new(0),
         });
@@ -288,6 +337,25 @@ impl Server {
             shutdown,
         ));
         theirs
+    }
+
+    /// The handle that switches this listener between the launcher and the
+    /// catalogue ([`follow_switch_daemon`]).
+    #[must_use]
+    pub fn switch(&self) -> Switch {
+        Switch(Arc::clone(&self.shared))
+    }
+
+    /// Serve the catalogue through `dispatch` from now on: every connection
+    /// that took another mode is closed `UNAVAILABLE` (`switched_on`).
+    pub fn serve_catalogue(&self, dispatch: Arc<dyn Dispatch>) {
+        self.switch().serve_catalogue(dispatch);
+    }
+
+    /// Serve the launcher alone from now on: every connection that took the
+    /// catalogue is closed `UNAVAILABLE` (`switched_off`). The socket stays.
+    pub fn serve_launcher(&self) {
+        self.switch().serve_launcher();
     }
 
     /// The socket's path.
@@ -337,6 +405,35 @@ impl Server {
         self.unlink();
     }
 
+    /// `keeperd`'s stop (KD/AD-12, E02-REQ-11): stop accepting; refuse every
+    /// new frame `UNAVAILABLE` (`stopping`); end every stream with `end`
+    /// (`stopping`); let each call in flight finish, within its deadline (a
+    /// command past it is answered `DEADLINE_EXCEEDED` and runs on), then
+    /// close each connection (`stopping`) and unlink the socket while the
+    /// lock is still held. The lock itself is the caller's.
+    pub async fn drain(mut self) {
+        self.shared.draining.send_replace(true);
+        if let Some(accept) = self.accept.take() {
+            if let Ok(mut connections) = accept.await {
+                // Every call is bounded by its deadline and every write by
+                // the stall limit; past both, nothing is left to wait for.
+                let bound = self.shared.limits.command_ceiling
+                    + self.shared.limits.query_ceiling
+                    + self.shared.limits.stall
+                    + Duration::from_secs(1);
+                let drained = tokio::time::timeout(bound, async {
+                    while connections.join_next().await.is_some() {}
+                })
+                .await;
+                if drained.is_err() {
+                    connections.abort_all();
+                }
+            }
+        }
+        let _ = self.shutdown.send(true);
+        self.unlink();
+    }
+
     fn unlink(&mut self) {
         if self.stopped {
             return;
@@ -358,16 +455,49 @@ impl Drop for Server {
     }
 }
 
+/// Switches `keeperd`'s listener between the launcher and the catalogue
+/// ([`Server::switch`]); the socket stays bound either way.
+#[derive(Clone)]
+pub struct Switch(Arc<Shared>);
+
+impl Switch {
+    /// Serve the catalogue through `dispatch`; connections that took
+    /// another mode are closed `switched_on`.
+    pub fn serve_catalogue(&self, dispatch: Arc<dyn Dispatch>) {
+        self.0.mode.send_replace(Mode::Catalogue(dispatch));
+    }
+
+    /// Serve the launcher alone; connections that took the catalogue are
+    /// closed `switched_off`. Nothing happens when it already does.
+    pub fn serve_launcher(&self) {
+        self.0.mode.send_if_modified(|mode| {
+            if matches!(mode, Mode::Launcher) {
+                return false;
+            }
+            *mode = Mode::Launcher;
+            true
+        });
+    }
+
+    /// Whether the catalogue is served now.
+    #[must_use]
+    pub fn serves_catalogue(&self) -> bool {
+        matches!(*self.0.mode.borrow(), Mode::Catalogue(_))
+    }
+}
+
 async fn accept_loop(
     listener: UnixListener,
     shared: Arc<Shared>,
     mut shutdown: watch::Receiver<bool>,
 ) -> JoinSet<()> {
     let mut connections = JoinSet::new();
+    let mut draining = shared.draining.subscribe();
     loop {
         let accepted = tokio::select! {
             accepted = listener.accept() => accepted,
             _ = shutdown.wait_for(|stop| *stop) => break,
+            _ = draining.wait_for(|drain| *drain) => break,
         };
         while connections.try_join_next().is_some() {}
         let stream = match accepted {
