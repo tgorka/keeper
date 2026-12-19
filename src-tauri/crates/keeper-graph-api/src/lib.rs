@@ -123,12 +123,14 @@ fn derived<T: schemars::JsonSchema>() -> Schema {
 }
 
 /// `T`'s schema without its words: every `description` and `title`
-/// removed at any depth, and no `$schema` (B3: `describe_operation` stays
-/// within its budget). For the journey's outputs, whose words are the
-/// view models' own documentation, not a caller's guide.
+/// removed at any depth, no `$schema`, and none of [`plain`]'s noise (B3:
+/// `describe_operation` stays well within its budget). For the journey's
+/// outputs, whose words are the view models' own documentation, not a
+/// caller's guide.
 fn lean<T: schemars::JsonSchema>() -> Schema {
     let mut value = schemars::schema_for!(T).to_value();
     strip(&mut value);
+    plain(&mut value);
     if let Some(object) = value.as_object_mut() {
         object.remove("$schema");
     }
@@ -138,30 +140,88 @@ fn lean<T: schemars::JsonSchema>() -> Schema {
 /// Remove every `description` and `title` keyword under `value`; the keys
 /// of a map of names (`properties`, `$defs`) are names, never keywords.
 fn strip(value: &mut serde_json::Value) {
+    keywords(value, &mut |object| {
+        object.remove("description");
+        object.remove("title");
+    });
+}
+
+/// Remove what says nothing a caller acts on, at any depth: an integer's
+/// Rust `format` (`uint32`, `uint8`, …) with the `minimum: 0` and `u8`
+/// `maximum: 255` it brings, and `default: null`; and write a `oneOf` of
+/// string constants as the `enum` it is. Every value admitted before is
+/// admitted after, and no other.
+fn plain(value: &mut serde_json::Value) {
+    keywords(value, &mut |object| {
+        let format = object
+            .get("format")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
+        if let Some(format) = format.filter(|f| f.starts_with("uint") || f.starts_with("int")) {
+            object.remove("format");
+            if format.starts_with("uint") && object.get("minimum") == Some(&serde_json::json!(0)) {
+                object.remove("minimum");
+            }
+            if format == "uint8" && object.get("maximum") == Some(&serde_json::json!(255)) {
+                object.remove("maximum");
+            }
+        }
+        if object.get("default") == Some(&serde_json::Value::Null) {
+            object.remove("default");
+        }
+        let constants: Option<Vec<serde_json::Value>> = object
+            .get("oneOf")
+            .and_then(serde_json::Value::as_array)
+            .and_then(|branches| {
+                branches
+                    .iter()
+                    .map(|branch| {
+                        let branch = branch.as_object()?;
+                        (branch.len() == 2 && branch.get("type")? == "string")
+                            .then(|| branch.get("const").cloned())
+                            .flatten()
+                    })
+                    .collect()
+            });
+        if let Some(constants) = constants {
+            object.remove("oneOf");
+            object.insert("type".to_owned(), serde_json::json!("string"));
+            object.insert("enum".to_owned(), serde_json::Value::Array(constants));
+        }
+    });
+}
+
+/// Run `edit` on every schema object under `value`; the keys of a map of
+/// names (`properties`, `$defs`) are names, never keywords.
+fn keywords(
+    value: &mut serde_json::Value,
+    edit: &mut dyn FnMut(&mut serde_json::Map<String, serde_json::Value>),
+) {
     match value {
         serde_json::Value::Object(object) => {
-            object.remove("description");
-            object.remove("title");
+            edit(object);
             for (key, child) in object.iter_mut() {
                 match (key.as_str(), child) {
                     (
                         "properties" | "$defs" | "definitions" | "patternProperties",
                         serde_json::Value::Object(names),
-                    ) => {
-                        names.values_mut().for_each(strip);
-                    }
-                    (_, child) => strip(child),
+                    ) => names.values_mut().for_each(|child| keywords(child, edit)),
+                    (_, child) => keywords(child, edit),
                 }
             }
         }
-        serde_json::Value::Array(items) => items.iter_mut().for_each(strip),
+        serde_json::Value::Array(items) => {
+            items.iter_mut().for_each(|child| keywords(child, edit));
+        }
         _ => {}
     }
 }
 
 /// An input's schema with its own members' words kept (keeper-cli's help
-/// reads them) and its definitions lean (`graph.edit`'s edit, the river's
-/// enums): B3's budget.
+/// reads them), its definitions lean, none of [`plain`]'s noise, and no
+/// `$schema` or type-name `title` (`graph.edit`'s edit, the river's and the
+/// search's inputs): B3's budget. `additionalProperties: false` stays, as
+/// the decode refuses an unknown member.
 fn lean_defs<T: schemars::JsonSchema>() -> Schema {
     let mut value = schemars::schema_for!(T).to_value();
     if let Some(defs) = value
@@ -169,6 +229,11 @@ fn lean_defs<T: schemars::JsonSchema>() -> Schema {
         .and_then(serde_json::Value::as_object_mut)
     {
         defs.values_mut().for_each(strip);
+    }
+    plain(&mut value);
+    if let Some(object) = value.as_object_mut() {
+        object.remove("$schema");
+        object.remove("title");
     }
     schema_of(value)
 }
@@ -506,7 +571,7 @@ pub static OPERATIONS: &[OperationSpec] = &[
         ..read(
             "graph.find",
             "a search over titles and properties with filters, or a collection's members in order, one page grouped by collection, from this device's replica",
-            (derived::<Find>, lean::<GraphFindVm>),
+            (lean_defs::<Find>, lean::<GraphFindVm>),
             &["graph", "find"],
             &[],
         )

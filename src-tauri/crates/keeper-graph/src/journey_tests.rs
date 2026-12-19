@@ -1921,3 +1921,82 @@ async fn measure_a_tick_on_a_large_domain() {
     let (_, rows) = crate::watch::signature(&source).expect("signature");
     println!("graph rows {rows}: full fingerprint read {before:?}, signature {after:?}");
 }
+
+/// The signature is integers: one commit that removes a tag membership and
+/// adds another on the same node (the count unchanged) moves it.
+#[tokio::test(flavor = "current_thread")]
+async fn a_swapped_tag_membership_moves_the_signature() {
+    let w = world();
+    let source = Source {
+        database: DB.to_owned(),
+        replica: Arc::clone(&w.replica) as Arc<dyn Replica>,
+        actor: "ana".to_owned(),
+        client: "dev1".to_owned(),
+    };
+    let (before, rows) = crate::watch::signature(&source).expect("signature");
+    assert!(!before.contains('.'), "integer sums: {before}");
+    w.replica
+        .mutate(vec![
+            RowOp::Delete {
+                table: "kg_node_tags".into(),
+                row_id: id(TAG + 1),
+                base_version: None,
+            },
+            upsert(
+                "kg_node_tags",
+                json!({"graph": DB, "id": id(TAG + 60), "node_id": id(HARBOR),
+                       "tag_id": id(TAG), "created_event_id": "e",
+                       "author_actor": "server", "author_client": "server"}),
+            ),
+        ])
+        .expect("a swap");
+    let (after, rows_after) = crate::watch::signature(&source).expect("signature");
+    assert_eq!(rows, rows_after, "the same count");
+    assert_ne!(before, after);
+}
+
+/// Past the bound of rows fingerprinted, a graph commit ticks with no node
+/// named and `more`; a commit of no graph row emits nothing.
+#[tokio::test(flavor = "current_thread")]
+async fn past_the_bound_a_tick_names_nothing_and_says_more() {
+    let w = world();
+    let source = Source {
+        database: DB.to_owned(),
+        replica: Arc::clone(&w.replica) as Arc<dyn Replica>,
+        actor: "ana".to_owned(),
+        client: "dev1".to_owned(),
+    };
+    let mut stream = crate::watch::watch_with(source, 5);
+    w.replica
+        .mutate(vec![upsert(
+            "settings_values",
+            json!({"id": "s2", "owner_actor": "ana", "device": "dev1", "key": "k",
+                   "value": "v", "value_blob": null, "revision": 1,
+                   "updated_by_client": "dev1", "updated_at_ms": 1,
+                   "author_actor": "ana", "author_client": "dev1"}),
+        )])
+        .expect("a commit of no graph row");
+    let quiet = tokio::time::timeout(
+        Duration::from_millis(500),
+        poll_fn(|cx| stream.as_mut().poll_next(cx)),
+    )
+    .await;
+    assert!(quiet.is_err(), "no tick: {quiet:?}");
+    w.replica
+        .mutate(vec![node_at(
+            WINTER,
+            "Resource",
+            "Winter light",
+            json!({}),
+            "2",
+        )])
+        .expect("a graph commit");
+    let event: GraphWatchEventVm =
+        serde_json::from_value(next(&mut stream).await.expect("a tick").expect("ok"))
+            .expect("shape");
+    assert_eq!(
+        (event.changed, event.more),
+        (Vec::<String>::new(), true),
+        "past the bound"
+    );
+}

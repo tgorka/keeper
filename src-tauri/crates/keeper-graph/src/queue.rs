@@ -850,9 +850,11 @@ impl GraphQueue {
     /// Persist a person's `prepared` as [`State::Queued`] and withdraw the
     /// entries it `replaces` (edits it joins, whose operations it holds),
     /// in one transaction: either the new entry stands and every one of
-    /// them is withdrawn, or nothing changed. A replaced entry no longer
-    /// never sent (the send driver took it) refuses it all with
-    /// [`QueueError::Moved`] and its state; a fenced domain refuses it all.
+    /// them is withdrawn, or nothing changed. Only a [`State::Queued`]
+    /// entry is withdrawn here: a replaced entry in any other state (the
+    /// send driver took it, or an agent's awaiting its approval, which never
+    /// becomes withdrawn) refuses it all with [`QueueError::Moved`] and its
+    /// state; a fenced domain refuses it all.
     pub fn enqueue_replacing(
         &mut self,
         prepared: &Prepared,
@@ -862,12 +864,6 @@ impl GraphQueue {
         if prepared.request().context_id.is_some() {
             return Err(QueueError::Unbound);
         }
-        let never_sent = STATES
-            .into_iter()
-            .filter(|state| state.never_sent())
-            .map(|state| format!("'{}'", state.as_str()))
-            .collect::<Vec<_>>()
-            .join(", ");
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -884,12 +880,14 @@ impl GraphQueue {
         for request_id in replaces {
             let changed = tx
                 .execute(
-                    &format!(
-                        "UPDATE graph_intents SET state = ?1, updated_at = ?2, \
-                         last_cause = 'joined' WHERE request_id = ?3 \
-                         AND state IN ({never_sent})"
-                    ),
-                    params![State::Withdrawn.as_str(), now_ms, request_id],
+                    "UPDATE graph_intents SET state = ?1, updated_at = ?2, \
+                     last_cause = 'joined' WHERE request_id = ?3 AND state = ?4",
+                    params![
+                        State::Withdrawn.as_str(),
+                        now_ms,
+                        request_id,
+                        State::Queued.as_str()
+                    ],
                 )
                 .map_err(storage)?;
             if changed == 0 {

@@ -215,8 +215,7 @@ fn nine() -> u32 {
     9
 }
 
-/// `graph.river` (RJ/AD-3): one frame of the river map, from the domain's
-/// local replica only.
+/// One frame of the river map (RJ/AD-3), from the replica.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct River {
@@ -224,22 +223,23 @@ pub struct River {
     /// The collection to frame (a member: its collection); else the root.
     #[serde(default)]
     pub focus: Option<String>,
-    /// The row whose incoming links are drawn, with their sources.
+    /// The row whose incoming links are drawn.
     #[serde(default)]
     pub selected: Option<String>,
+    /// `journey` (one level) or `chart` (unfolded banks).
     #[serde(default)]
     pub layout: GraphRiverLayout,
     /// The most stones: 1 to `graphRiverMaxStones`.
     #[serde(default = "nine")]
     pub budget: u32,
-    /// Journey's page of member collections, from 0.
+    /// Journey's page, from 0.
     #[serde(default)]
     pub page: u32,
-    /// Chart: member collections drawn with their members (`--unfold`).
+    /// Chart: collections drawn unfolded.
     #[serde(default)]
     #[schemars(extend("x-cli-flag" = "unfold"))]
     pub unfold: Vec<String>,
-    /// The lowest priority drawn; lower ones are counted.
+    /// The lowest priority drawn.
     #[serde(default)]
     pub min_priority: GraphRiverPriority,
     /// Rows per stone: 1 to `graphRiverMaxRows`.

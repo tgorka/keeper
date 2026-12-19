@@ -1065,3 +1065,37 @@ fn enqueue_replacing_refuses_whole_when_a_joined_edit_was_taken() {
         Err(QueueError::Unknown(_))
     ));
 }
+
+/// A replaced entry awaiting its approval (an agent's) is never withdrawn
+/// here: it refuses it all, nothing inserted, nothing withdrawn.
+#[test]
+fn enqueue_replacing_never_withdraws_an_entry_awaiting_approval() {
+    let dir = tempfile::tempdir().expect("dir");
+    let client = agent_client(dir.path());
+    let mut queue = agent_queue(dir.path());
+    let waiting = agent_minted(&client, APPROVAL);
+    queue
+        .enqueue_for_approval(&waiting, APPROVAL, "row-1", 1)
+        .expect("bound");
+    let waiting_id = waiting.request().request_id.clone();
+    let person = GraphClient::new(source(dir.path(), "agent-1", "inst-1"));
+    let joining = minted(&person);
+    let error = queue
+        .enqueue_replacing(&joining, &[waiting_id.as_str()], 2)
+        .expect_err("refused");
+    assert!(
+        matches!(
+            &error,
+            QueueError::Moved {
+                actual: State::AwaitingApproval,
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+    assert_eq!(state_of(dir.path(), &waiting_id), "awaiting_approval");
+    assert!(matches!(
+        queue.state_of(&joining.request().request_id),
+        Err(QueueError::Unknown(_))
+    ));
+}

@@ -5835,23 +5835,18 @@
                       {
                         "type": "null"
                       }
-                    ],
-                    "default": null
+                    ]
                   },
                   "node_id": {
                     "type": "string"
                   },
                   "rows": {
-                    "default": null,
-                    "format": "uint32",
-                    "minimum": 0,
                     "type": [
                       "integer",
                       "null"
                     ]
                   },
                   "sort": {
-                    "default": null,
                     "type": [
                       "string",
                       "null"
@@ -5875,20 +5870,12 @@
             "type": "string"
           },
           "GraphStoneMode": {
-            "oneOf": [
-              {
-                "const": "title",
-                "type": "string"
-              },
-              {
-                "const": "names",
-                "type": "string"
-              },
-              {
-                "const": "records",
-                "type": "string"
-              }
-            ]
+            "enum": [
+              "title",
+              "names",
+              "records"
+            ],
+            "type": "string"
           },
           "GraphTargetVm": {
             "oneOf": [
@@ -5999,7 +5986,6 @@
             "type": "object"
           }
         },
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
         "description": "`graph.edit` (RJ/AD-3): one edit a person asks for, planned over the\ndomain's replica; kept in this device's queue, or proposed from a door\nthat writes only proposals.",
         "properties": {
@@ -6016,7 +6002,6 @@
           "target",
           "edit"
         ],
-        "title": "Edit",
         "type": "object"
       },
       "input_enums": {
@@ -6777,7 +6762,6 @@
       "input": {
         "$defs": {
           "GraphRiverPriority": {
-            "description": "A node's priority (RJ/AD-4): its `okf:importance` read as a band —\nhigh at 67 or more, low at 33 or less, normal otherwise, absent or not a\nvalid importance.",
             "enum": [
               "low",
               "normal",
@@ -6787,7 +6771,6 @@
           },
           "Target": {
             "additionalProperties": false,
-            "description": "The domain an operation addresses: the agents server's address and the\ndatabase.",
             "properties": {
               "domain": {
                 "type": "string"
@@ -6803,12 +6786,10 @@
             "type": "object"
           }
         },
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
         "description": "`graph.find` (RJ/AD-3): a search over the domain's local replica, or a\ncollection's members in order, one page of hits grouped by collection.",
         "properties": {
           "after": {
-            "default": null,
             "description": "The page cursor the previous page answered (`next`).",
             "type": [
               "string",
@@ -6816,7 +6797,6 @@
             ]
           },
           "collection": {
-            "default": null,
             "description": "Search under this collection only (its members, theirs and so on);\nwithout `text`, its own members in its order.",
             "type": [
               "string",
@@ -6833,7 +6813,6 @@
             "x-cli-flag": "incoming"
           },
           "kind": {
-            "default": null,
             "description": "Only nodes of this kind.",
             "type": [
               "string",
@@ -6843,8 +6822,6 @@
           "limit": {
             "default": 100,
             "description": "1 to `graphFindPage`.",
-            "format": "uint32",
-            "minimum": 0,
             "type": "integer"
           },
           "outgoing": {
@@ -6875,7 +6852,6 @@
             "x-cli-flag": "property"
           },
           "sort": {
-            "default": null,
             "description": "`order` (the drive's own order; the default when listing), `title`\n(the default when searching), `date` (newest first) or a property\nkey (ascending), within each priority band.",
             "type": [
               "string",
@@ -6895,7 +6871,6 @@
             "$ref": "#/$defs/Target"
           },
           "text": {
-            "default": null,
             "description": "Words to find in a node's title, description or text properties\n(case-insensitive for ASCII letters), 1 to 200 characters once\ntrimmed. Without it, `collection`'s members are listed.",
             "type": [
               "string",
@@ -6906,7 +6881,6 @@
         "required": [
           "target"
         ],
-        "title": "Find",
         "type": "object"
       },
       "input_enums": {
@@ -6953,8 +6927,6 @@
           "GraphFindHitVm": {
             "properties": {
               "incoming": {
-                "format": "uint32",
-                "minimum": 0,
                 "type": "integer"
               },
               "node": {
@@ -6979,9 +6951,6 @@
                 "type": "string"
               },
               "importance": {
-                "format": "uint8",
-                "maximum": 255,
-                "minimum": 0,
                 "type": [
                   "integer",
                   "null"
@@ -7020,8 +6989,6 @@
         },
         "properties": {
           "count": {
-            "format": "uint32",
-            "minimum": 0,
             "type": "integer"
           },
           "domain": {
@@ -8940,19 +8907,15 @@
             "type": "object"
           }
         },
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
-        "description": "`graph.river` (RJ/AD-3): one frame of the river map, from the domain's\nlocal replica only.",
+        "description": "One frame of the river map (RJ/AD-3), from the replica.",
         "properties": {
           "budget": {
             "default": 9,
             "description": "The most stones: 1 to `graphRiverMaxStones`.",
-            "format": "uint32",
-            "minimum": 0,
             "type": "integer"
           },
           "focus": {
-            "default": null,
             "description": "The collection to frame (a member: its collection); else the root.",
             "type": [
               "string",
@@ -8961,40 +8924,34 @@
           },
           "layout": {
             "$ref": "#/$defs/GraphRiverLayout",
-            "default": "journey"
+            "default": "journey",
+            "description": "`journey` (one level) or `chart` (unfolded banks)."
           },
           "min_priority": {
             "$ref": "#/$defs/GraphRiverPriority",
             "default": "normal",
-            "description": "The lowest priority drawn; lower ones are counted."
+            "description": "The lowest priority drawn."
           },
           "page": {
             "default": 0,
-            "description": "Journey's page of member collections, from 0.",
-            "format": "uint32",
-            "minimum": 0,
+            "description": "Journey's page, from 0.",
             "type": "integer"
           },
           "rows_per_stone": {
-            "default": null,
             "description": "Rows per stone: 1 to `graphRiverMaxRows`.",
-            "format": "uint32",
-            "minimum": 0,
             "type": [
               "integer",
               "null"
             ]
           },
           "selected": {
-            "default": null,
-            "description": "The row whose incoming links are drawn, with their sources.",
+            "description": "The row whose incoming links are drawn.",
             "type": [
               "string",
               "null"
             ]
           },
           "sort": {
-            "default": null,
             "description": "A sort for every stone: `order`, `title`, `date` or a property key.",
             "type": [
               "string",
@@ -9006,7 +8963,7 @@
           },
           "unfold": {
             "default": [],
-            "description": "Chart: member collections drawn with their members (`--unfold`).",
+            "description": "Chart: collections drawn unfolded.",
             "items": {
               "type": "string"
             },
@@ -9017,7 +8974,6 @@
         "required": [
           "target"
         ],
-        "title": "River",
         "type": "object"
       },
       "input_enums": {
@@ -9037,23 +8993,15 @@
           "GraphRiverBankVm": {
             "properties": {
               "below_priority": {
-                "format": "uint32",
-                "minimum": 0,
                 "type": "integer"
               },
               "first": {
-                "format": "uint32",
-                "minimum": 0,
                 "type": "integer"
               },
               "hidden_edges": {
-                "format": "uint32",
-                "minimum": 0,
                 "type": "integer"
               },
               "hidden_nodes": {
-                "format": "uint32",
-                "minimum": 0,
                 "type": "integer"
               },
               "owner": {
@@ -9066,8 +9014,6 @@
                 "type": "array"
               },
               "total": {
-                "format": "uint32",
-                "minimum": 0,
                 "type": "integer"
               }
             },
@@ -9132,9 +9078,6 @@
                 "type": "string"
               },
               "importance": {
-                "format": "uint8",
-                "maximum": 255,
-                "minimum": 0,
                 "type": [
                   "integer",
                   "null"
@@ -9171,30 +9114,17 @@
             "type": "string"
           },
           "GraphRiverRole": {
-            "oneOf": [
-              {
-                "const": "current",
-                "type": "string"
-              },
-              {
-                "const": "parent",
-                "type": "string"
-              },
-              {
-                "const": "child",
-                "type": "string"
-              },
-              {
-                "const": "source",
-                "type": "string"
-              }
-            ]
+            "enum": [
+              "current",
+              "parent",
+              "child",
+              "source"
+            ],
+            "type": "string"
           },
           "GraphRiverRowVm": {
             "properties": {
               "incoming": {
-                "format": "uint32",
-                "minimum": 0,
                 "type": "integer"
               },
               "node": {
@@ -9220,28 +9150,18 @@
                 ]
               },
               "below_priority": {
-                "format": "uint32",
-                "minimum": 0,
                 "type": "integer"
               },
               "collections": {
-                "format": "uint32",
-                "minimum": 0,
                 "type": "integer"
               },
               "entries": {
-                "format": "uint32",
-                "minimum": 0,
                 "type": "integer"
               },
               "hidden_edges": {
-                "format": "uint32",
-                "minimum": 0,
                 "type": "integer"
               },
               "hidden_nodes": {
-                "format": "uint32",
-                "minimum": 0,
                 "type": "integer"
               },
               "node": {
@@ -9278,20 +9198,12 @@
             "type": "object"
           },
           "GraphStoneMode": {
-            "oneOf": [
-              {
-                "const": "title",
-                "type": "string"
-              },
-              {
-                "const": "names",
-                "type": "string"
-              },
-              {
-                "const": "records",
-                "type": "string"
-              }
-            ]
+            "enum": [
+              "title",
+              "names",
+              "records"
+            ],
+            "type": "string"
           },
           "GraphStoneViewVm": {
             "properties": {
@@ -9299,8 +9211,6 @@
                 "$ref": "#/$defs/GraphStoneMode"
               },
               "rows": {
-                "format": "uint32",
-                "minimum": 0,
                 "type": "integer"
               },
               "sort": {
@@ -9327,13 +9237,9 @@
             "type": "array"
           },
           "below_priority": {
-            "format": "uint32",
-            "minimum": 0,
             "type": "integer"
           },
           "budget": {
-            "format": "uint32",
-            "minimum": 0,
             "type": "integer"
           },
           "domain": {
@@ -9349,13 +9255,9 @@
             "type": "string"
           },
           "hidden_edges": {
-            "format": "uint32",
-            "minimum": 0,
             "type": "integer"
           },
           "hidden_nodes": {
-            "format": "uint32",
-            "minimum": 0,
             "type": "integer"
           },
           "layout": {
@@ -9368,8 +9270,6 @@
             "type": "boolean"
           },
           "page": {
-            "format": "uint32",
-            "minimum": 0,
             "type": "integer"
           },
           "parent": {
@@ -9826,24 +9726,13 @@
             "type": "object"
           },
           "GraphLock": {
-            "oneOf": [
-              {
-                "const": "source",
-                "type": "string"
-              },
-              {
-                "const": "derived",
-                "type": "string"
-              },
-              {
-                "const": "server",
-                "type": "string"
-              },
-              {
-                "const": "none",
-                "type": "string"
-              }
-            ]
+            "enum": [
+              "source",
+              "derived",
+              "server",
+              "none"
+            ],
+            "type": "string"
           },
           "GraphRiverLinkVm": {
             "properties": {
@@ -9886,9 +9775,6 @@
                 "type": "string"
               },
               "importance": {
-                "format": "uint8",
-                "maximum": 255,
-                "minimum": 0,
                 "type": [
                   "integer",
                   "null"
@@ -9925,20 +9811,12 @@
             "type": "string"
           },
           "GraphStoneMode": {
-            "oneOf": [
-              {
-                "const": "title",
-                "type": "string"
-              },
-              {
-                "const": "names",
-                "type": "string"
-              },
-              {
-                "const": "records",
-                "type": "string"
-              }
-            ]
+            "enum": [
+              "title",
+              "names",
+              "records"
+            ],
+            "type": "string"
           },
           "GraphStoneViewVm": {
             "properties": {
@@ -9946,8 +9824,6 @@
                 "$ref": "#/$defs/GraphStoneMode"
               },
               "rows": {
-                "format": "uint32",
-                "minimum": 0,
                 "type": "integer"
               },
               "sort": {
@@ -10002,8 +9878,6 @@
             "type": "array"
           },
           "incoming_total": {
-            "format": "uint32",
-            "minimum": 0,
             "type": "integer"
           },
           "lifecycle": {

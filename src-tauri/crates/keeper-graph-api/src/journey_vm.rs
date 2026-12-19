@@ -50,6 +50,9 @@ pub struct GraphFindVm {
 }
 
 /// One tick of `graph.watch`: the replica moved and these nodes changed.
+/// With `more`, the tick does not name every node that changed — it may
+/// name none (`changed` empty, on a domain too large to compare row by
+/// row): read every frame again.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 #[ts(export)]
 pub struct GraphWatchEventVm {
@@ -59,7 +62,8 @@ pub struct GraphWatchEventVm {
     /// The ids of the nodes whose rows, edges, contents or tags changed,
     /// sorted, at most a thousand.
     pub changed: Vec<String>,
-    /// More nodes changed than `changed` lists: read the frame again whole.
+    /// More nodes changed than `changed` lists, which may be empty: read
+    /// every frame again.
     pub more: bool,
 }
 

@@ -45,24 +45,59 @@ pub const MAX_CHANGED: usize = 1000;
 /// The most graph rows a watch fingerprints; past it, the signature alone.
 pub const MAX_PRINTED: u64 = 100_000;
 
-/// Per graph table, the statement of its signature: values that move with
-/// every insert, update and removal of its rows (revisions only grow).
-const SIGNATURES: [&str; 4] = [
-    "SELECT count(*) AS n, total(CAST(revision AS INTEGER)) AS r, \
-       total(CAST(lifecycle_revision AS INTEGER)) AS l, count(merged_into_id) AS m \
-     FROM kg_nodes WHERE graph = ?1",
-    "SELECT count(*) AS n, total(CAST(revision AS INTEGER)) AS r FROM kg_edges WHERE graph = ?1",
-    "SELECT count(*) AS n, total(CAST(revision AS INTEGER)) AS r \
-     FROM kg_contents WHERE graph = ?1",
-    "SELECT count(*) AS n, max(id) AS i FROM kg_node_tags WHERE graph = ?1",
-];
+/// The modulus every summed term is taken under: integer sums, no float
+/// rounding, no `i64` overflow (a million rows of terms below it).
+const MODULUS: i64 = 1_000_000_007;
+
+/// An integer checksum of `column`'s last eight characters, each weighted
+/// by its place from `weight` on, under [`MODULUS`].
+fn checksum(column: &str, weight: u32) -> String {
+    let terms: Vec<String> = (1..=8u32)
+        .map(|k| {
+            format!(
+                "coalesce(unicode(substr({column}, -{k}, 1)), 0) * {}",
+                weight + k
+            )
+        })
+        .collect();
+    format!("(({}) % {MODULUS})", terms.join(" + "))
+}
+
+/// Per graph table, the statement of its signature: integers that move
+/// with every insert, update and removal of its rows (revisions only grow;
+/// a tag membership has none, so its ids and nodes are summed instead).
+fn signatures() -> [String; 4] {
+    let revision = |column: &str| format!("SUM(CAST({column} AS INTEGER) % {MODULUS})");
+    [
+        format!(
+            "SELECT count(*) AS n, {} AS r, {} AS l, count(merged_into_id) AS m \
+             FROM kg_nodes WHERE graph = ?1",
+            revision("revision"),
+            revision("lifecycle_revision")
+        ),
+        format!(
+            "SELECT count(*) AS n, {} AS r FROM kg_edges WHERE graph = ?1",
+            revision("revision")
+        ),
+        format!(
+            "SELECT count(*) AS n, {} AS r FROM kg_contents WHERE graph = ?1",
+            revision("revision")
+        ),
+        format!(
+            "SELECT count(*) AS n, SUM(({} + {}) % {MODULUS}) AS c \
+             FROM kg_node_tags WHERE graph = ?1",
+            checksum("id", 0),
+            checksum("node_id", 8)
+        ),
+    ]
+}
 
 /// The domain's graph signature, and how many graph rows it holds.
 pub(crate) fn signature(source: &Source) -> Result<(String, u64), String> {
     let mut out = String::new();
     let mut rows = 0u64;
-    for sql in SIGNATURES {
-        let found = match source.replica.query(sql, &[json!(source.database)]) {
+    for sql in signatures() {
+        let found = match source.replica.query(&sql, &[json!(source.database)]) {
             Ok(found) => found,
             Err(error) if error.to_string().contains("no such table") => Vec::new(),
             Err(error) => return Err(error.to_string()),
@@ -184,6 +219,8 @@ struct Following {
     source: Source,
     state: watch::Receiver<ReplicaState>,
     rows: u64,
+    /// The most graph rows fingerprinted ([`MAX_PRINTED`] but in tests).
+    max_printed: u64,
     signature: String,
     /// `None` past [`MAX_PRINTED`] graph rows: the signature alone.
     prints: Option<Prints>,
@@ -197,12 +234,12 @@ type Read = (String, Option<Prints>);
 /// the domain holds at most [`MAX_PRINTED`] graph rows (the signature is
 /// read first, so a commit landing between is in the fingerprints and
 /// moves the next signature). `None`: the signature did not move.
-fn read(source: &Source, was: Option<&str>) -> Result<Option<Read>, String> {
+fn read(source: &Source, was: Option<&str>, max_printed: u64) -> Result<Option<Read>, String> {
     let (signature, rows) = signature(source)?;
     if was == Some(signature.as_str()) {
         return Ok(None);
     }
-    let prints = if rows > MAX_PRINTED {
+    let prints = if rows > max_printed {
         None
     } else {
         Some(fingerprints(source)?)
@@ -226,10 +263,12 @@ fn next(mut following: Following) -> Next {
             following.rows = rows;
             let source = following.source.clone();
             let was = following.signature.clone();
+            let max_printed = following.max_printed;
             // The revision after the reads: a commit landing during them is
             // in what they read, and the revision names it.
             let read = tokio::task::spawn_blocking(move || {
-                read(&source, Some(&was)).map(|read| (source.replica.state().rows, read))
+                read(&source, Some(&was), max_printed)
+                    .map(|read| (source.replica.state().rows, read))
             })
             .await;
             let (revision, now) = match read {
@@ -290,6 +329,11 @@ impl futures_core::Stream for Ticks {
 /// closes. The fingerprints are read now, at open, so a commit made after
 /// this returns is a tick.
 pub fn watch(source: Source) -> BoxStream<'static, Reply> {
+    watch_with(source, MAX_PRINTED)
+}
+
+/// [`watch`] fingerprinting at most `max_printed` graph rows.
+pub(crate) fn watch_with(source: Source, max_printed: u64) -> BoxStream<'static, Reply> {
     let mut state = source.replica.watch();
     let rows = state.borrow_and_update().rows;
     // Read at open, so a commit after open is a tick; off the worker's
@@ -297,9 +341,9 @@ pub fn watch(source: Source) -> BoxStream<'static, Reply> {
     let multi = tokio::runtime::Handle::try_current()
         .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread);
     let opened = if multi {
-        tokio::task::block_in_place(|| read(&source, None))
+        tokio::task::block_in_place(|| read(&source, None, max_printed))
     } else {
-        read(&source, None)
+        read(&source, None, max_printed)
     };
     let (signature, prints) = match opened {
         Ok(Some(read)) => read,
@@ -310,6 +354,7 @@ pub fn watch(source: Source) -> BoxStream<'static, Reply> {
         source,
         state,
         rows,
+        max_printed,
         signature,
         prints,
     }))))
