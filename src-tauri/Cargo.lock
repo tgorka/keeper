@@ -4360,6 +4360,7 @@ dependencies = [
 name = "keeper-graph"
 version = "0.13.1"
 dependencies = [
+ "futures-core",
  "keeper-graph-api",
  "keeper-graph-protocol",
  "keeper-ports",

@@ -57,6 +57,13 @@ pub const MAX_LINKS: usize = 100;
 pub const HIGH_AT: u8 = 67;
 /// `okf:importance` at or below this is low priority.
 pub const LOW_AT: u8 = 33;
+/// The `okf:importance` setting a priority writes (RJ/AD-4): one value per
+/// band, inside it.
+pub const WRITES: [(GraphRiverPriority, u8); 3] = [
+    (GraphRiverPriority::High, 80),
+    (GraphRiverPriority::Normal, 50),
+    (GraphRiverPriority::Low, 20),
+];
 /// The rows a stone without a stored `rows` lists.
 const DEFAULT_ROWS: u32 = 2;
 /// The most member collections one bank considers (a hub is never read
@@ -103,7 +110,7 @@ type Ends = (String, String, String);
 /// A node's columns as the river reads them (`n`): its importance only
 /// when it is an integer, its date only when it is text or a number, its
 /// view only when it is an object.
-const NODE: &str = "n.id AS id, n.kind AS kind, n.title AS title, \
+pub(crate) const NODE: &str = "n.id AS id, n.kind AS kind, n.title AS title, \
      CASE WHEN json_type(n.properties, '$.\"okf:importance\"') = 'integer' \
        THEN json_extract(n.properties, '$.\"okf:importance\"') END AS importance, \
      CASE WHEN json_type(n.properties, '$.\"okf:extra\".date') IN ('text', 'integer', 'real') \
@@ -112,7 +119,7 @@ const NODE: &str = "n.id AS id, n.kind AS kind, n.title AS title, \
        THEN json_extract(n.properties, '$.\"okf:extra\".keeper.view') END AS view";
 
 /// Node `n` is active and not merged away.
-const ACTIVE: &str = "n.lifecycle = 'active' AND n.merged_into_id IS NULL";
+pub(crate) const ACTIVE: &str = "n.lifecycle = 'active' AND n.merged_into_id IS NULL";
 
 /// The band of node `n` as a rank: 0 high, 1 normal, 2 low — [`priority`]'s
 /// rule in SQL, over the same [`HIGH_AT`] and [`LOW_AT`]: the one band rule
@@ -129,30 +136,30 @@ pub(crate) fn band_sql() -> String {
     )
 }
 
-fn placeholders(count: usize) -> String {
+pub(crate) fn placeholders(count: usize) -> String {
     vec!["?"; count].join(", ")
 }
 
-fn ids(values: &[String]) -> impl Iterator<Item = Value> + '_ {
+pub(crate) fn ids(values: &[String]) -> impl Iterator<Item = Value> + '_ {
     values.iter().map(|id| json!(id))
 }
 
-fn text(row: &Map<String, Value>, key: &str) -> Option<String> {
+pub(crate) fn text(row: &Map<String, Value>, key: &str) -> Option<String> {
     row.get(key).and_then(Value::as_str).map(str::to_owned)
 }
 
-fn count(row: &Map<String, Value>, key: &str) -> u32 {
+pub(crate) fn count(row: &Map<String, Value>, key: &str) -> u32 {
     row.get(key)
         .and_then(Value::as_u64)
         .and_then(|n| u32::try_from(n).ok())
         .unwrap_or(0)
 }
 
-fn len(n: usize) -> u32 {
+pub(crate) fn len(n: usize) -> u32 {
     u32::try_from(n).unwrap_or(u32::MAX)
 }
 
-fn limit(n: usize) -> Value {
+pub(crate) fn limit(n: usize) -> Value {
     json!(i64::try_from(n).unwrap_or(i64::MAX))
 }
 
@@ -172,8 +179,17 @@ pub fn priority(importance: Option<u8>) -> GraphRiverPriority {
     }
 }
 
+/// The `okf:importance` setting `priority` writes ([`WRITES`]).
+#[must_use]
+pub fn importance_of(priority: GraphRiverPriority) -> u8 {
+    WRITES
+        .iter()
+        .find(|(band, _)| *band == priority)
+        .map_or(50, |(_, value)| *value)
+}
+
 /// A band's rank in the SQL order (high first).
-fn rank(priority: GraphRiverPriority) -> i64 {
+pub(crate) fn rank(priority: GraphRiverPriority) -> i64 {
     match priority {
         GraphRiverPriority::High => 0,
         GraphRiverPriority::Normal => 1,
@@ -194,7 +210,7 @@ fn importance(value: &Value) -> Option<u8> {
 
 /// How a stone orders its rows and its bank (design note of story 1.1).
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum Sort {
+pub(crate) enum Sort {
     /// The `contains` edge's `order_key`: the drive's own order.
     Order,
     Title,
@@ -205,7 +221,7 @@ enum Sort {
 }
 
 impl Sort {
-    fn parse(text: &str) -> Option<Self> {
+    pub(crate) fn parse(text: &str) -> Option<Self> {
         match text {
             "order" => Some(Self::Order),
             "title" => Some(Self::Title),
@@ -228,19 +244,30 @@ impl Sort {
 
     /// The sort key over `n` (node) and `e` (its `contains` edge), its
     /// direction, and the JSON path it binds as `?6`, if any.
-    fn sql(&self) -> (&'static str, &'static str, Option<String>) {
+    fn sql(&self) -> (String, &'static str, Option<String>) {
+        self.key_sql("?6")
+    }
+
+    /// [`Sort::sql`] with the JSON path bound as `param` (`?6`, or `?` in a
+    /// statement of positional parameters).
+    pub(crate) fn key_sql(&self, param: &str) -> (String, &'static str, Option<String>) {
         match self {
-            Self::Order => ("json_extract(e.properties, '$.order_key')", "ASC", None),
-            Self::Title => ("n.title", "ASC", None),
+            Self::Order => (
+                "json_extract(e.properties, '$.order_key')".to_owned(),
+                "ASC",
+                None,
+            ),
+            Self::Title => ("n.title".to_owned(), "ASC", None),
             Self::Date => (
                 "CASE WHEN json_type(n.properties, '$.\"okf:extra\".date') \
                    IN ('text', 'integer', 'real') \
-                 THEN json_extract(n.properties, '$.\"okf:extra\".date') END",
+                 THEN json_extract(n.properties, '$.\"okf:extra\".date') END"
+                    .to_owned(),
                 "DESC",
                 None,
             ),
             Self::Property(key) => (
-                "json_extract(n.properties, ?6)",
+                format!("json_extract(n.properties, {param})"),
                 "ASC",
                 Some(format!("$.\"{key}\"")),
             ),
@@ -321,13 +348,13 @@ fn lock(key: &str) -> GraphLock {
 /// A node as the river reads it, with its stored view and, when read as a
 /// member, the `contains` edge it was reached by.
 #[derive(Clone, Debug)]
-struct Item {
-    node: GraphRiverNodeVm,
+pub(crate) struct Item {
+    pub(crate) node: GraphRiverNodeVm,
     view: Option<Value>,
 }
 
 impl Item {
-    fn of(row: &Map<String, Value>, domain: &str) -> Option<Self> {
+    pub(crate) fn of(row: &Map<String, Value>, domain: &str) -> Option<Self> {
         let id = text(row, "id")?;
         let importance = row.get("importance").and_then(importance);
         Some(Self {
@@ -344,11 +371,11 @@ impl Item {
         })
     }
 
-    fn id(&self) -> &str {
+    pub(crate) fn id(&self) -> &str {
         &self.node.id
     }
 
-    fn collection(&self) -> bool {
+    pub(crate) fn collection(&self) -> bool {
         self.node.kind == "Collection"
     }
 
@@ -386,24 +413,24 @@ struct Counts {
 }
 
 /// One domain's rows, read for the river.
-struct Reader<'a> {
-    graph: &'a Graph<'a>,
-    domain: &'a str,
+pub(crate) struct Reader<'a> {
+    pub(crate) graph: &'a Graph<'a>,
+    pub(crate) domain: &'a str,
 }
 
 impl Reader<'_> {
-    fn query(&self, sql: &str, params: &[Value]) -> Result<Rows, ReadError> {
+    pub(crate) fn query(&self, sql: &str, params: &[Value]) -> Result<Rows, ReadError> {
         self.graph.query(sql, params)
     }
 
-    fn items(&self, rows: &Rows) -> Vec<Item> {
+    pub(crate) fn items(&self, rows: &Rows) -> Vec<Item> {
         rows.iter()
             .filter_map(|row| Item::of(row, self.domain))
             .collect()
     }
 
     /// Node `id`, when it is here and active.
-    fn node(&self, id: &str) -> Result<Option<Item>, ReadError> {
+    pub(crate) fn node(&self, id: &str) -> Result<Option<Item>, ReadError> {
         let sql =
             format!("SELECT {NODE} FROM kg_nodes n WHERE n.graph = ?1 AND n.id = ?2 AND {ACTIVE}");
         Ok(self
@@ -414,7 +441,7 @@ impl Reader<'_> {
 
     /// The domain's root `Collection`: the one carrying
     /// `okf:profile_version`, else the first collection nothing contains.
-    fn root(&self) -> Result<Option<Item>, ReadError> {
+    pub(crate) fn root(&self) -> Result<Option<Item>, ReadError> {
         let profiled = format!(
             "SELECT {NODE} FROM kg_nodes n WHERE n.graph = ?1 AND n.kind = 'Collection' \
              AND {ACTIVE} AND json_type(n.properties, '$.\"{PROFILE_VERSION}\"') IS NOT NULL \
@@ -462,7 +489,7 @@ impl Reader<'_> {
     }
 
     /// Each of `children`'s first collection.
-    fn holders(&self, children: &[String]) -> Result<HashMap<String, Item>, ReadError> {
+    pub(crate) fn holders(&self, children: &[String]) -> Result<HashMap<String, Item>, ReadError> {
         let mut out = HashMap::new();
         for (child, parent) in self.parents(children)? {
             out.entry(child).or_insert(parent);
@@ -472,7 +499,7 @@ impl Reader<'_> {
 
     /// From `root` to `focus` by `contains` edges, the shortest way; a focus
     /// not under the root has the chain of its first collections.
-    fn path(&self, root: Option<&Item>, focus: &Item) -> Result<Vec<Item>, ReadError> {
+    pub(crate) fn path(&self, root: Option<&Item>, focus: &Item) -> Result<Vec<Item>, ReadError> {
         if let Some(root) = root {
             if root.id() == focus.id() {
                 return Ok(vec![focus.clone()]);
@@ -673,7 +700,7 @@ impl Reader<'_> {
 
     /// How many active `okf:links_to` edges from active nodes end on each
     /// of `targets`.
-    fn links_in(&self, targets: &[String]) -> Result<HashMap<String, u32>, ReadError> {
+    pub(crate) fn links_in(&self, targets: &[String]) -> Result<HashMap<String, u32>, ReadError> {
         let mut out = HashMap::new();
         for chunk in targets.chunks(CHUNK) {
             let sql = format!(
@@ -1401,7 +1428,7 @@ fn compute(
 
 /// This device's edits of the domain, read from its queue when the file
 /// exists (a read never creates it).
-fn overlay(graph: &Graph<'_>, source: &Source, state: &Path, server: &str) -> Overlay {
+pub(crate) fn overlay(graph: &Graph<'_>, source: &Source, state: &Path, server: &str) -> Overlay {
     let path = ui::queue_file(state, &source.database);
     if !path.exists() {
         return Overlay::empty();
@@ -1509,6 +1536,11 @@ pub fn view_node(
         })
         .collect();
     let incoming_total = reader.incoming_total(&node.id)?;
+    let keys: Map<String, Value> = properties
+        .iter()
+        .map(|p| (p.key.clone(), p.value.clone()))
+        .collect();
+    let parent_lock = ui::parent_locked(&keys).then(|| ui::PARENT_LOCK.to_owned());
     Ok(GraphViewNodeVm {
         ok: true,
         domain: source.database.clone(),
@@ -1534,6 +1566,7 @@ pub fn view_node(
         view,
         editable: node.editable,
         read_only_reason: node.read_only_reason.clone(),
+        parent_lock,
         queue_sentence: overlay.unreadable.clone(),
     })
 }

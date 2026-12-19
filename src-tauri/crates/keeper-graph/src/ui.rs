@@ -31,9 +31,10 @@ use std::future::Future;
 use keeper_graph_api::{
     GraphCollectionItemVm, GraphCollectionsVm, GraphConnectionVm, GraphDomainVm, GraphEditResultVm,
     GraphEditVm, GraphFileVm, GraphIntentVm, GraphNeighbourhoodVm, GraphNodeAnswerVm,
-    GraphNodeRefVm, GraphNodeVm, GraphPendingVm, GraphPropertyVm, GraphStructureEdgeVm,
-    GraphStructureNodeVm, GraphSuggestField, GraphSuggestionsVm, GraphSyncLineVm,
-    GraphTagSuggestionVm, GraphTagVm, GraphTargetVm, GraphValueInput, GraphValueKind,
+    GraphNodeRefVm, GraphNodeVm, GraphPendingVm, GraphPropertyVm, GraphRiverPriority,
+    GraphStoneMode, GraphStructureEdgeVm, GraphStructureNodeVm, GraphSuggestField,
+    GraphSuggestionsVm, GraphSyncLineVm, GraphTagSuggestionVm, GraphTagVm, GraphTargetVm,
+    GraphValueInput, GraphValueKind,
 };
 use keeper_ports::{LinkState, Replica, ReplicaError, Unit};
 use keeper_runtime_api::Reply;
@@ -1146,6 +1147,25 @@ pub(crate) const PROFILE_NODES: &str = "okf:profile_nodes";
 /// "written only by the profile tool"; keeper-hq refuses any other writer).
 pub(crate) const PROFILE_MARKERS: [&str; 2] = [file_ref::PROFILE_VERSION, PROFILE_NODES];
 
+/// Why the collection holding a node that stands for a drive's file or
+/// folder is not a person's to change here: the drive's path puts it there
+/// (its `contains` parent is the server's, from the path).
+pub const PARENT_LOCK: &str = "Set by the drive's path.";
+
+/// Whether a node with `properties` stands for a drive's file or folder
+/// (`$locator`, `okf:directory`), so its `contains` parent is
+/// [`PARENT_LOCK`]ed.
+pub(crate) fn parent_locked(properties: &Map<String, Value>) -> bool {
+    properties.contains_key(crate::protocol::locator::MEMBER)
+        || properties.contains_key(file_ref::DIRECTORY)
+}
+
+/// The sentence of an edit refused because it would move a node
+/// [`parent_locked`] in or out of a collection.
+fn parent_refused() -> String {
+    format!("Its collection is not a person's to change here. {PARENT_LOCK}")
+}
+
 /// Why property `key` is not a person's to change here, if it is not.
 pub(crate) fn kept_key(key: &str) -> Option<&'static str> {
     if key == crate::protocol::locator::MEMBER {
@@ -1754,7 +1774,7 @@ fn level(
 }
 
 /// `%` and `_` taken literally in a `LIKE … ESCAPE '\'`.
-fn like(text: &str) -> String {
+pub(crate) fn like(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
         if matches!(c, '%' | '_' | '\\') {
@@ -2269,12 +2289,15 @@ pub fn plan(
             let now = current(graph, overlay, node_id)?;
             editable(&now)?;
             connectable(overlay, &now)?;
+            let now_locked = parent_locked(&now.node.properties);
+            let mut other_locked = false;
             let mut ops = Vec::new();
             let (other_id, other_title, other_lifecycle) = match target {
                 GraphTargetVm::Existing { id } => {
                     let other = current(graph, overlay, id)?;
                     editable(&other)?;
                     connectable(overlay, &other)?;
+                    other_locked = parent_locked(&other.node.properties);
                     (id.clone(), other.node.title, Some(other.lifecycle_revision))
                 }
                 GraphTargetVm::New { title, node_kind } => {
@@ -2300,6 +2323,18 @@ pub fn plan(
             } else {
                 (other_id.clone(), node_id.clone())
             };
+            // A node standing for a drive's file or folder is held where the
+            // drive's path puts it: no `contains` edge into it is a person's.
+            if relation == CONTAINS {
+                let member = if *outgoing {
+                    &other_locked
+                } else {
+                    &now_locked
+                };
+                if *member {
+                    return Err(parent_refused());
+                }
+            }
             if created_node.is_none() {
                 let held = !now.node.pending
                     && graph
@@ -2361,6 +2396,9 @@ pub fn plan(
             let expected_revision = latest(&edge.revision, overlay.accepted(|m| &m.edges, edge_id));
             let from = current(graph, overlay, &edge.from)?;
             let to = current(graph, overlay, &edge.to)?;
+            if edge.relation == CONTAINS && parent_locked(&to.node.properties) {
+                return Err(parent_refused());
+            }
             if !archive {
                 if !from.node.active() || !to.node.active() {
                     return Err("Restore both of its nodes first.".to_owned());
@@ -2480,6 +2518,39 @@ pub fn plan(
                 )
             }
         }
+        GraphEditVm::SetPriority { node_id, priority } => {
+            let now = current(graph, overlay, node_id)?;
+            editable(&now)?;
+            let value = json!(crate::river::importance_of(*priority));
+            if now.node.properties.get(IMPORTANCE) == Some(&value) {
+                return Err("It already has that priority.".to_owned());
+            }
+            let mut op = update(&now);
+            if let ChangeOp::UpdateNode { set_properties, .. } = &mut op {
+                set_properties.insert(IMPORTANCE.to_owned(), value);
+            }
+            let band = match priority {
+                GraphRiverPriority::High => "high",
+                GraphRiverPriority::Normal => "normal",
+                GraphRiverPriority::Low => "low",
+            };
+            (vec![op], format!("Set the priority to {band}"))
+        }
+        GraphEditVm::SetView {
+            node_id,
+            mode,
+            rows,
+            sort,
+        } => {
+            let now = current(graph, overlay, node_id)?;
+            editable(&now)?;
+            let extra = view_update(&now.node, *mode, *rows, sort.as_deref())?;
+            let mut op = update(&now);
+            if let ChangeOp::UpdateNode { set_properties, .. } = &mut op {
+                set_properties.insert(EXTRA.to_owned(), extra);
+            }
+            (vec![op], "Change the view".to_owned())
+        }
     };
     let lifecycle = |id: &str| {
         current(graph, overlay, id)
@@ -2555,6 +2626,81 @@ fn collection_node(id: &str, domain: &str, entry_id: &str, title: &str) -> Chang
         description: None,
         properties,
     }
+}
+
+/// The relation a collection holds its members by.
+const CONTAINS: &str = "contains";
+/// A node's priority (RJ/AD-4).
+const IMPORTANCE: &str = "okf:importance";
+/// Where a collection's view lives: `okf:extra.keeper.view` (RJ/AD-5).
+const EXTRA: &str = "okf:extra";
+
+/// `node`'s `okf:extra` with the given view fields merged into
+/// `keeper.view` (RJ/AD-5): every other key of `okf:extra`, and of
+/// `keeper`, stays as it was; a `view` that is no object starts afresh.
+/// Refused for a node that is no collection, with no field given, a field
+/// out of bounds, an `okf:extra` or `keeper` that is no object (left as it
+/// is), or a view already so.
+fn view_update(
+    node: &NodeRow,
+    mode: Option<GraphStoneMode>,
+    rows: Option<u32>,
+    sort: Option<&str>,
+) -> Result<Value, String> {
+    if node.kind != "Collection" {
+        return Err("Only a collection has a view.".to_owned());
+    }
+    if mode.is_none() && rows.is_none() && sort.is_none() {
+        return Err("Choose what the view shows: its display, rows or sort.".to_owned());
+    }
+    let max_rows = keeper_graph_api::RIVER_LIMITS.max_rows;
+    if rows.is_some_and(|rows| !(1..=max_rows).contains(&rows)) {
+        return Err(format!("A stone shows 1 to {max_rows} rows."));
+    }
+    let sort = sort.map(str::trim);
+    if sort.is_some_and(|sort| !crate::river::sort_ok(sort)) {
+        return Err("A view sorts by order, title, date or a property name.".to_owned());
+    }
+    let before = node.properties.get(EXTRA);
+    let mut extra = match before {
+        None => Map::new(),
+        Some(Value::Object(extra)) => extra.clone(),
+        Some(_) => {
+            return Err("okf:extra is not an object on this node: it is left as it is.".to_owned())
+        }
+    };
+    let mut keeper = match extra.get("keeper") {
+        None => Map::new(),
+        Some(Value::Object(keeper)) => keeper.clone(),
+        Some(_) => {
+            return Err(
+                "okf:extra.keeper is not an object on this node: it is left as it is.".to_owned(),
+            )
+        }
+    };
+    let mut view = match keeper.get("view") {
+        Some(Value::Object(view)) => view.clone(),
+        _ => Map::new(),
+    };
+    if let Some(mode) = mode {
+        view.insert(
+            "mode".to_owned(),
+            serde_json::to_value(mode).map_err(|e| e.to_string())?,
+        );
+    }
+    if let Some(rows) = rows {
+        view.insert("rows".to_owned(), json!(rows));
+    }
+    if let Some(sort) = sort {
+        view.insert("sort".to_owned(), json!(sort));
+    }
+    keeper.insert("view".to_owned(), Value::Object(view));
+    extra.insert("keeper".to_owned(), Value::Object(keeper));
+    let extra = Value::Object(extra);
+    if before == Some(&extra) {
+        return Err("That is already its view.".to_owned());
+    }
+    Ok(extra)
 }
 
 /// Said of an edit that cannot be one change with the waiting edit of the

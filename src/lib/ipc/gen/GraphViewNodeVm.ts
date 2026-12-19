@@ -41,6 +41,12 @@ view: GraphStoneViewVm | null,
  */
 editable: boolean, read_only_reason: string | null, 
 /**
+ * Why the collection holding it is not a person's to change here (a
+ * node standing for a drive's file or folder is held where the drive's
+ * path puts it), when it is not.
+ */
+parent_lock: string | null, 
+/**
  * Why this device's edits of the domain cannot be read now.
  */
 queue_sentence: string | null, };

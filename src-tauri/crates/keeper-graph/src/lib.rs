@@ -39,6 +39,14 @@ pub mod write;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod admission;
+#[cfg(feature = "module")]
+pub mod find;
+#[cfg(all(
+    test,
+    feature = "module",
+    any(target_os = "linux", target_os = "macos")
+))]
+mod journey_tests;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod ledger;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -65,6 +73,8 @@ pub mod supervisor;
 pub mod ui;
 #[cfg(all(test, feature = "module"))]
 mod ui_tests;
+#[cfg(feature = "module")]
+pub mod watch;
 #[cfg(all(feature = "module", any(target_os = "linux", target_os = "macos")))]
 pub mod wire_host;
 #[cfg(all(feature = "module", any(target_os = "linux", target_os = "macos")))]

@@ -1,8 +1,8 @@
 //! The graph module's catalogue (story 123.2; A-4): one operation per verb
-//! of `keeper-cli graph` — twenty-three (113.5's seventeen, 116.5's
+//! of `keeper-cli graph` — twenty-six (113.5's seventeen, 116.5's
 //! `annotate`, 117.5's `outline` and `neighbours`, and the river journey's
-//! `river` and `view-node`, RJ/AD-3) — each naming the `(server, domain)`
-//! pair it addresses at `/target`.
+//! `river`, `view-node`, `find`, `watch` and `edit`, RJ/AD-3) — each naming
+//! the `(server, domain)` pair it addresses at `/target`.
 //!
 //! A crate of its own, not a feature of `keeper-graph-protocol`: cargo
 //! unifies features across one build, so a feature there would change the
@@ -18,15 +18,20 @@
 
 mod gate;
 mod inputs;
+mod journey_vm;
 mod river_vm;
 pub mod schemas;
 mod ui_vm;
 mod wire_vm;
 
-pub use gate::{propose_gate, to_proposal, wire_gate};
+pub use gate::{edit_gate, edit_to_proposal, propose_gate, to_proposal, wire_gate};
 pub use inputs::{
-    Acknowledge, Annotate, Direction, Discard, Entity, EventId, Inspect, Neighbours, Outline, Page,
-    ProposalRead, Proposals, Query, Reverse, River, Sync, Target, TargetOnly, Targeted, ViewNode,
+    Acknowledge, Annotate, Direction, Discard, Edit, Entity, EventId, Find, Inspect, Neighbours,
+    Outline, Page, ProposalRead, Proposals, Query, Reverse, River, Sync, Target, TargetOnly,
+    Targeted, ViewNode, Watch,
+};
+pub use journey_vm::{
+    GraphEditAnswerVm, GraphFindGroupVm, GraphFindHitVm, GraphFindVm, GraphWatchEventVm,
 };
 pub use river_vm::{
     node_link, GraphInspectorPropertyVm, GraphLocatorVm, GraphLock, GraphRiverBankVm,
@@ -207,6 +212,13 @@ const WALKED: Option<PageSpec> = Some(PageSpec {
     cursor: "/after",
     limit: "/limit",
     next: "/page/after",
+});
+
+/// `graph.find`: the page's own `next` offset.
+const FOUND: Option<PageSpec> = Some(PageSpec {
+    cursor: "/after",
+    limit: "/limit",
+    next: "/next",
 });
 
 /// `graph.proposals`: the page's `next` revision id.
@@ -438,4 +450,40 @@ pub static OPERATIONS: &[OperationSpec] = &[
         &["graph", "view-node"],
         &["/node"],
     ),
+    OperationSpec {
+        page: FOUND,
+        ..read(
+            "graph.find",
+            "a search over titles and properties with filters, or a collection's members in order, one page grouped by collection, from this device's replica",
+            (derived::<Find>, derived::<GraphFindVm>),
+            &["graph", "find"],
+            &[],
+        )
+    },
+    base(
+        "graph.watch",
+        Kind::Stream,
+        Effect::Read,
+        "a tick with the changed node ids after each replica commit that changes the domain's graph rows, from this device's replica",
+        (derived::<Watch>, derived::<GraphWatchEventVm>),
+        &["graph", "watch"],
+        &[],
+    ),
+    OperationSpec {
+        proposal: ProposalForm::Via("graph.propose"),
+        to_proposal: Some(edit_to_proposal),
+        wire_gate: Some(edit_gate),
+        vectors: &[
+            "catalogue/vectors/graph.edit.to_proposal.json",
+            "catalogue/vectors/graph.edit.wire_gate.json",
+        ],
+        ..command(
+            "graph.edit",
+            Effect::Write,
+            "one edit a person asks for, planned over this device's replica and kept in its queue (offline too), or proposed",
+            (derived::<Edit>, derived::<GraphEditAnswerVm>),
+            &["graph", "edit"],
+            &[],
+        )
+    },
 ];

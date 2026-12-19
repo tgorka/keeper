@@ -16,13 +16,16 @@ use crate::GraphValueKind;
 /// The contract's bounds, `syncular/limits.json`, compiled in.
 const LIMITS_JSON: &str = include_str!("../../../../syncular/limits.json");
 
-/// The `graphRiver*` bounds of `syncular/limits.json`.
+/// The river journey's bounds of `syncular/limits.json`: `graphRiver*` and
+/// `graphFindPage`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RiverLimits {
     /// The most stones one frame draws (`graphRiverMaxStones`).
     pub max_stones: u32,
     /// The most rows one stone lists (`graphRiverMaxRows`).
     pub max_rows: u32,
+    /// The most hits one `graph.find` page answers (`graphFindPage`).
+    pub find_page: u32,
 }
 
 /// The bounds this build was compiled with. A `limits.json` without one of
@@ -30,6 +33,7 @@ pub struct RiverLimits {
 pub const RIVER_LIMITS: RiverLimits = RiverLimits {
     max_stones: contract_number(LIMITS_JSON, b"\"graphRiverMaxStones\""),
     max_rows: contract_number(LIMITS_JSON, b"\"graphRiverMaxRows\""),
+    find_page: contract_number(LIMITS_JSON, b"\"graphFindPage\""),
 };
 
 /// The whole number `key` (with its quotes) names in the JSON `text`, as a
@@ -362,6 +366,10 @@ pub struct GraphViewNodeVm {
     /// Whether a person may edit it here, and why not.
     pub editable: bool,
     pub read_only_reason: Option<String>,
+    /// Why the collection holding it is not a person's to change here (a
+    /// node standing for a drive's file or folder is held where the drive's
+    /// path puts it), when it is not.
+    pub parent_lock: Option<String>,
     /// Why this device's edits of the domain cannot be read now.
     pub queue_sentence: Option<String>,
 }
@@ -402,6 +410,10 @@ mod tests {
         assert_eq!(
             limits["graphRiverMaxRows"].as_u64(),
             Some(u64::from(RIVER_LIMITS.max_rows))
+        );
+        assert_eq!(
+            limits["graphFindPage"].as_u64(),
+            Some(u64::from(RIVER_LIMITS.find_page))
         );
     }
 

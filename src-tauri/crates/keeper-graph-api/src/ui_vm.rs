@@ -7,6 +7,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
+use crate::{GraphRiverPriority, GraphStoneMode};
+
 /// A node as another view names it: in a connection, a search result, the
 /// structure view or a collection.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -284,7 +286,7 @@ pub struct GraphSuggestionsVm {
 
 /// Where a connection's other end is: an existing node or one the same
 /// edit creates.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 #[ts(export)]
 pub enum GraphTargetVm {
@@ -293,7 +295,7 @@ pub enum GraphTargetVm {
 }
 
 /// A value typed into the properties editor.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 #[ts(export)]
 pub enum GraphValueInput {
@@ -304,8 +306,9 @@ pub enum GraphValueInput {
 }
 
 /// One edit a person asks for. Every precondition (revisions) is read by
-/// Rust from the replica; the webview never sends one.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+/// Rust from the replica; the webview never sends one. `graph.edit` takes
+/// it as its input's `edit` (RJ/AD-3).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 #[ts(export)]
 pub enum GraphEditVm {
@@ -362,6 +365,71 @@ pub enum GraphEditVm {
         entry_id: String,
         title: String,
     },
+    /// A node's priority (RJ/AD-4): its `okf:importance` written as 80, 50
+    /// or 20.
+    SetPriority {
+        node_id: String,
+        priority: GraphRiverPriority,
+    },
+    /// A collection's view (RJ/AD-5): the fields given merged into its
+    /// `okf:extra.keeper.view`, every other key of `okf:extra` left as it is.
+    SetView {
+        node_id: String,
+        #[serde(default)]
+        #[ts(optional)]
+        mode: Option<GraphStoneMode>,
+        /// 1 to `graphRiverMaxRows`.
+        #[serde(default)]
+        #[ts(optional)]
+        rows: Option<u32>,
+        /// `order`, `title`, `date` or a property key.
+        #[serde(default)]
+        #[ts(optional)]
+        sort: Option<String>,
+    },
+}
+
+impl GraphEditVm {
+    /// `edit` decoded strictly: an edit whose members, or its target's or
+    /// value's, are not exactly some of its kind's is refused (serde's
+    /// `deny_unknown_fields`, which ts-rs cannot read on an enum). The
+    /// error names what is wrong.
+    ///
+    /// # Errors
+    ///
+    /// Why `edit` is not an edit.
+    pub fn strict(edit: &serde_json::Value) -> Result<Self, String> {
+        let decoded: Self = serde_json::from_value(edit.clone()).map_err(|e| e.to_string())?;
+        let again = serde_json::to_value(&decoded).map_err(|e| e.to_string())?;
+        match unknown_member(edit, &again, "") {
+            Some(at) => Err(format!("unknown field `{at}`")),
+            None => Ok(decoded),
+        }
+    }
+}
+
+/// The first member of `given` (an object, at any depth) that `known`, the
+/// same value decoded and written again, does not have.
+fn unknown_member(
+    given: &serde_json::Value,
+    known: &serde_json::Value,
+    at: &str,
+) -> Option<String> {
+    let (serde_json::Value::Object(given), serde_json::Value::Object(known)) = (given, known)
+    else {
+        return None;
+    };
+    given.iter().find_map(|(key, value)| {
+        let path = if at.is_empty() {
+            key.clone()
+        } else {
+            format!("{at}.{key}")
+        };
+        match known.get(key) {
+            None => Some(path),
+            Some(again) => unknown_member(value, again, &path),
+        }
+    })
 }
 
 /// What an edit came to at once: kept to sync (with its request id), or

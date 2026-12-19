@@ -1,9 +1,19 @@
 //! The graph as a module of keeper's runtime (story 123.2; feature
 //! `module`): the verbs of `keeper-cli graph` (113.5's seventeen, 116.5's
 //! `annotate`, 117.5's `outline` and `neighbours`), moved here from the
-//! command line, and the river journey's `river` and `view_node` reads
-//! (RJ/AD-3, [`crate::river`]), bound by id to `keeper-graph-api`'s
+//! command line, and the river journey's `river`, `view_node`, `find` and
+//! `watch` reads and its `edit` (RJ/AD-3, [`crate::river`],
+//! [`crate::find`], [`crate::watch`]), bound by id to `keeper-graph-api`'s
 //! operations.
+//!
+//! **`graph.edit`** plans a person's edit over the domain's replica and
+//! this device's waiting edits ([`crate::ui::plan`]) and keeps it through
+//! the module's own queue path ([`crate::ui::keep`]: the enqueue
+//! `graph.enqueue` runs, and the withdrawal of the never-sent edits it
+//! joins, whose operations the kept change holds). A door that writes only
+//! proposals reaches `graph.propose` with the edit instead (its
+//! `to_proposal`), which plans it over the replica alone into the change it
+//! proposes: a proposal never joins this device's queue.
 //!
 //! **A module opens nothing it is not given** (SR-5): the composition root
 //! opens one replica per domain and hands it in as a [`DomainBinding`]
@@ -170,6 +180,9 @@ struct Inner {
 /// taking the witness of its operation's class.
 pub struct GraphFacade {
     inner: Arc<Inner>,
+    /// Held while `graph.edit` plans and keeps an edit: two edits of this
+    /// facade never plan over the same waiting edits.
+    keeping: tokio::sync::Mutex<()>,
 }
 
 /// The graph module: the facade bound to `keeper-graph-api`'s operations.
@@ -183,6 +196,7 @@ impl GraphModule {
         Self {
             facade: Arc::new(GraphFacade {
                 inner: Arc::new(Inner { config, domains }),
+                keeping: tokio::sync::Mutex::new(()),
             }),
         }
     }
@@ -239,6 +253,12 @@ impl Module for GraphModule {
         bind!(b, f, read, "graph.status", status);
         bind!(b, f, read, "graph.river", river);
         bind!(b, f, read, "graph.view_node", view_node);
+        bind!(b, f, read, "graph.find", find);
+        bind!(b, f, write, "graph.edit", edit);
+        let facade = Arc::clone(f);
+        b.stream("graph.watch", move |context, input| {
+            facade.watch(context.witness(), input)
+        });
     }
 
     fn unavailable(&self, id: &str) -> Option<String> {
@@ -454,6 +474,13 @@ impl GraphFacade {
     }
 
     pub async fn discard(&self, _: &Decide, input: api::Discard) -> Reply {
+        self.withdraw(input).await
+    }
+
+    /// Withdraw a queue entry never sent, suspended or locked: `graph.discard`,
+    /// and `graph.edit`'s withdrawal of the never-sent edits a kept change
+    /// joins (their operations are in it, so nothing is dropped).
+    async fn withdraw(&self, input: api::Discard) -> Reply {
         let Opened {
             source, lifecycle, ..
         } = match self.open(&input.target) {
@@ -593,7 +620,43 @@ impl GraphFacade {
             Ok(opened) => opened,
             Err(error) => return reply(error),
         };
-        let proposal = match proposal::parse(&Value::Object(input.payload), normalise) {
+        let mut payload = input.payload;
+        // `graph.edit`'s proposal form: the edit, planned over the replica
+        // alone (a proposal never joins this device's queue) into the
+        // change proposed under the fixed fields the dispatcher set.
+        if let Some(edit) = payload.remove("edit") {
+            if payload.contains_key("change") {
+                return Err(OpError::invalid_argument(
+                    "/change",
+                    "a proposal carries a change or an edit, not both",
+                ));
+            }
+            let edit = api::GraphEditVm::strict(&edit)
+                .map_err(|detail| OpError::invalid_argument("/edit", detail))?;
+            let planning = source.clone();
+            let planned = tokio::task::spawn_blocking(move || {
+                let graph = crate::ui::Graph::new(planning.replica.as_ref(), &planning.database);
+                let mut mint = || ulid::Ulid::new().to_string();
+                crate::ui::plan(
+                    &graph,
+                    &crate::ui::Overlay::empty(),
+                    &edit,
+                    &|_| None,
+                    &mut mint,
+                )
+            })
+            .await
+            .map_err(|e| {
+                OpError::new(ErrorCode::Unavailable, "storage_unavailable", e.to_string())
+            })?;
+            match planned {
+                Ok(planned) => {
+                    payload.insert("change".to_owned(), planned.change.payload());
+                }
+                Err(sentence) => return reply(fail("invalid_change", &sentence)),
+            }
+        }
+        let proposal = match proposal::parse(&Value::Object(payload), normalise) {
             Ok(p) => p,
             Err(r) => return reply(fail(r.code(), "payload")),
         };
@@ -866,6 +929,109 @@ impl GraphFacade {
             .map_err(river_error)?;
         serde_json::to_value(frame)
             .map_err(|e| OpError::new(ErrorCode::Internal, "internal", e.to_string()))
+    }
+
+    /// `graph.find` (RJ/AD-3): one page of a search, or of a collection's
+    /// members, from the domain's replica, offline too.
+    pub async fn find(&self, _: &Read, input: api::Find) -> Reply {
+        let (_, source) = self.bound(&input.target)?;
+        let parsed = crate::find::parse(&input)?;
+        let page = tokio::task::spawn_blocking(move || crate::find::find(&source, &parsed))
+            .await
+            .map_err(|e| {
+                OpError::new(ErrorCode::Unavailable, "storage_unavailable", e.to_string())
+            })?
+            .map_err(river_error)?;
+        serde_json::to_value(page)
+            .map_err(|e| OpError::new(ErrorCode::Internal, "internal", e.to_string()))
+    }
+
+    /// `graph.watch` (RJ/AD-3, KD/AD-9): a tick after each commit that
+    /// changes the domain's graph rows, from its replica; a domain not
+    /// bound here is the stream's one answer.
+    pub fn watch(
+        &self,
+        _: &Read,
+        input: api::Watch,
+    ) -> keeper_runtime_api::BoxStream<'static, Reply> {
+        match self.bound(&input.target) {
+            Ok((_, source)) => crate::watch::watch(source),
+            Err(error) => keeper_runtime_api::stream_error(error),
+        }
+    }
+
+    /// `graph.edit` (RJ/AD-3): plan a person's edit over the domain's
+    /// replica and this device's waiting edits, and keep it in the queue
+    /// through the module's own enqueue (offline too); the never-sent
+    /// edits it joins are withdrawn, their operations being in it. A plan
+    /// refused, or an edit not kept, answers `ok: false` with the sentence
+    /// of why.
+    pub async fn edit(&self, _: &Write, input: api::Edit) -> Reply {
+        let (binding, source) = self.bound(&input.target)?;
+        let _keeping = self.keeping.lock().await;
+        let state = self.inner.config.state.clone();
+        let server = binding.server.clone();
+        let edit = input.edit;
+        let (planned, link) = tokio::task::spawn_blocking(move || {
+            let graph = crate::ui::Graph::new(source.replica.as_ref(), &source.database);
+            let overlay = crate::river::overlay(&graph, &source, &state, &server);
+            let mut mint = || ulid::Ulid::new().to_string();
+            (
+                crate::ui::plan(&graph, &overlay, &edit, &|_| None, &mut mint),
+                source.replica.state().link,
+            )
+        })
+        .await
+        .map_err(|e| OpError::new(ErrorCode::Unavailable, "storage_unavailable", e.to_string()))?;
+        let answer = match planned {
+            Err(sentence) => api::GraphEditAnswerVm {
+                ok: false,
+                kept: false,
+                request_id: None,
+                sentence,
+                created_node: None,
+            },
+            Ok(planned) => {
+                let target = serde_json::to_value(&input.target)
+                    .map_err(|e| OpError::new(ErrorCode::Internal, "internal", e.to_string()))?;
+                let kept = crate::ui::keep(&planned, link, &target, |id, input| {
+                    self.keep_call(id, input)
+                })
+                .await;
+                api::GraphEditAnswerVm {
+                    ok: kept.kept,
+                    kept: kept.kept,
+                    request_id: kept.request_id,
+                    sentence: kept.sentence,
+                    created_node: kept.created_node,
+                }
+            }
+        };
+        serde_json::to_value(answer)
+            .map_err(|e| OpError::new(ErrorCode::Internal, "internal", e.to_string()))
+    }
+
+    /// What [`crate::ui::keep`] asks of the queue, run by this module's own
+    /// paths: `graph.enqueue`'s enqueue, and the withdrawal `graph.discard`
+    /// makes. No other operation is asked for.
+    async fn keep_call(&self, id: &'static str, input: Value) -> Reply {
+        match id {
+            "graph.enqueue" => {
+                let input: api::Targeted = serde_json::from_value(input)
+                    .map_err(|e| OpError::invalid_argument("", e.to_string()))?;
+                reply(self.apply_or_enqueue(input, true).await)
+            }
+            "graph.discard" => {
+                let input: api::Discard = serde_json::from_value(input)
+                    .map_err(|e| OpError::invalid_argument("", e.to_string()))?;
+                self.withdraw(input).await
+            }
+            other => Err(OpError::new(
+                ErrorCode::Internal,
+                "internal",
+                format!("{other} is not a queue step"),
+            )),
+        }
     }
 
     /// `graph.view_node` (RJ/AD-3): the inspector's model of one node from

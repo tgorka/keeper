@@ -1,0 +1,1437 @@
+//! `graph.find`, `graph.watch` and `graph.edit` (journey story 1.2,
+//! RJ/AD-3) over a real on-disk replica seeded as a sync leaves it, through
+//! the real dispatchers: the in-process one for a person (Local) and the
+//! wire's for a door (`Runtime::wire_dispatcher`). The fixture is fictional:
+//! a harbour walk three documents link to, a year of 97 dated entries, and
+//! a file and a folder the drive's path places.
+
+use std::future::poll_fn;
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use keeper_graph_api::{
+    GraphEditAnswerVm, GraphFindVm, GraphViewNodeVm, GraphWatchEventVm, RIVER_LIMITS,
+};
+use keeper_ports::server::ServerUrl;
+use keeper_ports::{CommandResult, LinkState, Replica, ReplicaError, ReplicaState, RowOp, Source};
+use keeper_replica::SyncularReplica;
+use keeper_runtime::{AppInfo, LocalDispatcher, Runtime, WireDispatcher};
+use keeper_runtime_api::{
+    BoxStream, DomainRef, Door, EdgeFacts, ErrorCode, Facts, Listener, OpError, OpenProposals,
+    ProposalMade, Reply, WireHost, WirePolicy, WriteMode,
+};
+use serde_json::{json, Map, Value};
+use tempfile::tempdir;
+
+use crate::module::{DomainBinding, GraphConfig, GraphModule};
+use crate::queue::{Binding, GraphQueue};
+use crate::river_tests::{edge, id, node, open, target, unknown, upsert, Seed, DB, SERVER};
+
+// ── fixture ────────────────────────────────────────────────────────────
+
+const ROOT: u32 = 1;
+const NOTES: u32 = 2;
+const JOURNAL: u32 = 3;
+const Y2026: u32 = 4;
+const Y2023: u32 = 5;
+const WORK: u32 = 6;
+const SESSIONS: u32 = 7;
+/// A folder's collection: `okf:directory` names it.
+const FOLDER: u32 = 8;
+/// A collection whose `okf:extra` holds other keys.
+const STONE: u32 = 9;
+/// A collection whose view is already records / 4 / date.
+const VIEWED: u32 = 10;
+/// Collections whose `okf:extra`, or its `keeper`, is no object.
+const ODD_EXTRA: u32 = 11;
+const ODD_KEEPER: u32 = 12;
+const HARBOR: u32 = 100;
+const LIGHTS: u32 = 101;
+const PILOT: u32 = 102;
+const JETTY: u32 = 103;
+const WINTER: u32 = 104;
+/// A `Concept` no collection holds.
+const CONCEPT: u32 = 105;
+/// A drive's file: `$locator` names it.
+const FILE: u32 = 106;
+const CALL: u32 = 107;
+const LOG: u32 = 108;
+const ARCHIVED: u32 = 109;
+/// The `contains` edge from 2026 to the file.
+const FILE_EDGE: u32 = 90_001;
+/// An archived `contains` edge from Work to the folder.
+const FOLDER_EDGE: u32 = 90_002;
+const TAG: u32 = 95_000;
+
+/// 2023's `n`th entry's date: 97 distinct days.
+fn day(n: u32) -> String {
+    format!("2023-{:02}-{:02}", 1 + n / 28, 1 + n % 28)
+}
+
+fn tag_rows(s: &mut Seed, text: &str, nodes: &[u32]) {
+    s.ops.push(upsert(
+        "kg_tags",
+        json!({"graph": DB, "id": id(TAG), "text": text, "label": null, "revision": "1",
+               "created_event_id": "e", "updated_event_id": "e",
+               "author_actor": "server", "author_client": "server"}),
+    ));
+    for (i, n) in nodes.iter().enumerate() {
+        s.ops.push(upsert(
+            "kg_node_tags",
+            json!({"graph": DB, "id": id(TAG + 1 + u32::try_from(i).expect("few")),
+                   "node_id": id(*n), "tag_id": id(TAG), "created_event_id": "e",
+                   "author_actor": "server", "author_client": "server"}),
+        ));
+    }
+}
+
+/// A node row at `revision`, else as [`node`] writes it.
+fn node_at(n: u32, kind: &str, title: &str, properties: Value, revision: &str) -> RowOp {
+    let RowOp::Upsert { table, values, .. } = node(n, kind, title, properties) else {
+        panic!("an upsert");
+    };
+    let mut values = values;
+    values.insert("revision".into(), json!(revision));
+    RowOp::Upsert {
+        table,
+        values,
+        base_version: None,
+    }
+}
+
+fn seeded(replica: &SyncularReplica) {
+    let mut s = Seed::new();
+    s.node(
+        ROOT,
+        "Collection",
+        "tgdrive",
+        json!({"okf:profile_version": 2}),
+    );
+    let member = |s: &mut Seed, owner: u32, n: u32, kind: &str, title: &str, props: Value| {
+        s.member(owner, n, kind, title, props, Some("m"));
+    };
+    member(
+        &mut s,
+        ROOT,
+        NOTES,
+        "Collection",
+        "Notes",
+        json!({"okf:importance": 90}),
+    );
+    member(&mut s, NOTES, JOURNAL, "Collection", "Journal", json!({}));
+    member(&mut s, JOURNAL, Y2026, "Collection", "2026", json!({}));
+    member(&mut s, JOURNAL, Y2023, "Collection", "2023", json!({}));
+    member(&mut s, NOTES, WORK, "Collection", "Work", json!({}));
+    member(&mut s, NOTES, SESSIONS, "Collection", "Sessions", json!({}));
+    member(
+        &mut s,
+        NOTES,
+        FOLDER,
+        "Collection",
+        "Photos",
+        json!({"okf:directory": format!("files:{DB}/{}", id(5001))}),
+    );
+    member(
+        &mut s,
+        NOTES,
+        STONE,
+        "Collection",
+        "Stone",
+        json!({"okf:extra": {"other": 1, "keeper": {"x": 2}}}),
+    );
+    member(
+        &mut s,
+        NOTES,
+        VIEWED,
+        "Collection",
+        "Viewed",
+        json!({"okf:extra": {"keeper": {"view": {"mode": "records", "rows": 4, "sort": "date"}}}}),
+    );
+    member(
+        &mut s,
+        NOTES,
+        ODD_EXTRA,
+        "Collection",
+        "Odd extra",
+        json!({"okf:extra": "plain"}),
+    );
+    member(
+        &mut s,
+        NOTES,
+        ODD_KEEPER,
+        "Collection",
+        "Odd keeper",
+        json!({"okf:extra": {"keeper": 5}}),
+    );
+    member(
+        &mut s,
+        Y2026,
+        HARBOR,
+        "Resource",
+        "Harbor walk",
+        json!({"okf:importance": 80, "okf:status": "draft", "okf:extra": {"date": "2026-12-18"}}),
+    );
+    member(
+        &mut s,
+        Y2026,
+        LIGHTS,
+        "Resource",
+        "Harbor lights",
+        json!({"okf:status": "done", "okf:extra": {"date": "2026-12-10"}}),
+    );
+    member(
+        &mut s,
+        Y2026,
+        PILOT,
+        "Resource",
+        "Pilot station",
+        json!({"okf:importance": 20}),
+    );
+    // Found by its description.
+    if let Some(RowOp::Upsert { values, .. }) = s.ops.iter_mut().rev().nth(1) {
+        values.insert("description".into(), json!("Near the HARBOR mouth"));
+    }
+    member(
+        &mut s,
+        Y2026,
+        JETTY,
+        "Resource",
+        "Jetty repairs",
+        json!({"okf:status": "draft", "okf:extra": {"place": "the harbor front"}}),
+    );
+    member(&mut s, Y2026, WINTER, "Resource", "Winter light", json!({}));
+    s.node(CONCEPT, "Concept", "Harbor", json!({}));
+    s.node(
+        FILE,
+        "Resource",
+        "Tide table",
+        json!({"$locator": {"kind": "internal", "management": "managed",
+                            "locator": format!("files:{DB}/{}", id(5000)),
+                            "selector": null, "version": null, "format": "markdown"}}),
+    );
+    s.ops.push(edge(
+        FILE_EDGE,
+        "contains",
+        Y2026,
+        FILE,
+        json!({"order_key": "m"}),
+    ));
+    s.ops.push(upsert(
+        "kg_edges",
+        json!({
+            "graph": DB, "author_actor": "server", "author_client": "server",
+            "id": id(FOLDER_EDGE), "from_id": id(WORK), "to_id": id(FOLDER), "type": "contains",
+            "properties": "{}", "lifecycle": "archived", "revision": "2",
+            "created_event_id": "e", "updated_event_id": "e",
+        }),
+    ));
+    member(&mut s, WORK, CALL, "Resource", "Client call", json!({}));
+    member(&mut s, SESSIONS, LOG, "Resource", "Session log", json!({}));
+    for from in [CALL, LOG] {
+        s.edge("okf:links_to", from, HARBOR, json!({}));
+    }
+    // An archived harbour note: never found.
+    let RowOp::Upsert { mut values, .. } = node(ARCHIVED, "Resource", "Harbor archive", json!({}))
+    else {
+        panic!("an upsert");
+    };
+    values.insert("lifecycle".into(), json!("archived"));
+    s.ops.push(RowOp::Upsert {
+        table: "kg_nodes".into(),
+        values,
+        base_version: None,
+    });
+    s.edge("contains", Y2026, ARCHIVED, json!({}));
+    tag_rows(&mut s, "harbor", &[HARBOR, LIGHTS]);
+    for i in 0..97u32 {
+        member(
+            &mut s,
+            Y2023,
+            2000 + i,
+            "Resource",
+            &format!("Entry {i:02}"),
+            json!({"okf:extra": {"date": day(i)}}),
+        );
+    }
+    replica.mutate(s.ops).expect("seeded");
+}
+
+fn info() -> AppInfo {
+    AppInfo {
+        version: "test".into(),
+        build: "test".into(),
+        snapshot_digest: String::new(),
+        domains: Vec::new(),
+        reserved_actions: Vec::new(),
+    }
+}
+
+fn module(state: &Path, replica: Arc<dyn Replica>) -> GraphModule {
+    GraphModule::new(
+        GraphConfig {
+            state: state.to_path_buf(),
+            worker: None,
+            macos_evidence: false,
+            worker_sha256: None,
+            ledger: None,
+        },
+        vec![DomainBinding {
+            server: SERVER.to_owned(),
+            database: DB.to_owned(),
+            actor: "ana".to_owned(),
+            client: "dev1".to_owned(),
+            source: Ok(Source {
+                database: DB.to_owned(),
+                replica,
+                actor: "ana".to_owned(),
+                client: "dev1".to_owned(),
+            }),
+        }],
+    )
+}
+
+struct World {
+    dir: tempfile::TempDir,
+    replica: Arc<SyncularReplica>,
+    d: LocalDispatcher,
+}
+
+fn world() -> World {
+    let dir = tempdir().expect("dir");
+    let replica = open(dir.path());
+    seeded(&replica);
+    let d = crate::river_tests::dispatcher(dir.path(), &replica);
+    World { dir, replica, d }
+}
+
+impl World {
+    async fn find(&self, mut input: Value) -> Reply {
+        input["target"] = target();
+        self.d.call("graph.find", input).await
+    }
+
+    async fn found(&self, input: Value) -> GraphFindVm {
+        let answer = self.find(input).await.expect("a page");
+        serde_json::from_value(answer).expect("a page's shape")
+    }
+
+    async fn edit(&self, edit: Value) -> GraphEditAnswerVm {
+        let answer = self
+            .d
+            .call("graph.edit", json!({"target": target(), "edit": edit}))
+            .await
+            .expect("an answer");
+        serde_json::from_value(answer).expect("an answer's shape")
+    }
+
+    /// The queue's entries: request id and payload.
+    fn queued(&self) -> Vec<(String, Option<Value>)> {
+        let source = Source {
+            database: DB.to_owned(),
+            replica: Arc::clone(&self.replica) as Arc<dyn Replica>,
+            actor: "ana".to_owned(),
+            client: "dev1".to_owned(),
+        };
+        let url = ServerUrl::parse(SERVER).ok().flatten().expect("a server");
+        let path = crate::ui::queue_file(self.dir.path(), DB);
+        if !path.exists() {
+            return Vec::new();
+        }
+        GraphQueue::open(&path, Binding::of(&url, &source))
+            .and_then(|q| q.intents())
+            .expect("the queue")
+            .into_iter()
+            .map(|i| (i.request_id, i.payload))
+            .collect()
+    }
+
+    /// Node `n`'s properties as the replica holds them.
+    fn properties(&self, n: u32) -> Value {
+        let rows = self
+            .replica
+            .query(
+                "SELECT properties FROM kg_nodes WHERE graph = ?1 AND id = ?2",
+                &[json!(DB), json!(id(n))],
+            )
+            .expect("read");
+        let raw = rows[0]["properties"].as_str().expect("text").to_owned();
+        serde_json::from_str(&raw).expect("JSON")
+    }
+}
+
+/// The ids of a page's hits, in order.
+fn hits(page: &GraphFindVm) -> Vec<String> {
+    page.groups
+        .iter()
+        .flat_map(|g| g.hits.iter().map(|h| h.node.id.clone()))
+        .collect()
+}
+
+fn ids(ns: &[u32]) -> Vec<String> {
+    ns.iter().map(|n| id(*n)).collect()
+}
+
+fn invalid(answer: Reply, pointer: &str) {
+    let error = answer.expect_err("refused");
+    assert_eq!(error.code, ErrorCode::InvalidArgument, "{error:?}");
+    assert_eq!(error.reason, pointer, "{error:?}");
+}
+
+// ── E01-REQ-08 ─────────────────────────────────────────────────────────
+
+/// E01-REQ-08: text, an incoming relation, a band and a tag together: the
+/// fixture's one matching entry, grouped under its collection with the
+/// collection's path from the root.
+#[tokio::test(flavor = "current_thread")]
+async fn a_search_with_every_filter_finds_exactly_its_entries() {
+    let w = world();
+    let page = w
+        .found(json!({"text": "harbor", "incoming": ["okf:links_to"],
+                      "priorities": ["high"], "tags": ["harbor"]}))
+        .await;
+    assert!(page.ok);
+    assert_eq!(page.domain, DB);
+    assert_eq!(hits(&page), ids(&[HARBOR]));
+    assert_eq!(page.count, 1);
+    assert_eq!(page.next, None);
+    let group = &page.groups[0];
+    assert_eq!(
+        group.collection.as_ref().map(|c| c.title.as_str()),
+        Some("2026")
+    );
+    let path: Vec<&str> = group.path.iter().map(|n| n.title.as_str()).collect();
+    assert_eq!(path, ["tgdrive", "Notes", "Journal", "2026"]);
+    let hit = &group.hits[0];
+    assert_eq!(hit.incoming, 2);
+    assert_eq!(
+        hit.node.link,
+        format!("keeper://d/{DB}/node/{}", id(HARBOR))
+    );
+    assert_eq!(
+        page.revision,
+        w.replica.state().rows.to_string(),
+        "read at the replica's revision"
+    );
+}
+
+/// E01-REQ-08: the text alone matches titles, descriptions and text
+/// properties, case-insensitively, active nodes only; hits are grouped by
+/// collection in the order of their first hit, band first, then title.
+#[tokio::test(flavor = "current_thread")]
+async fn text_matches_titles_descriptions_and_text_properties() {
+    let w = world();
+    let page = w.found(json!({"text": "  HARBOR "})).await;
+    assert_eq!(
+        hits(&page),
+        ids(&[HARBOR, LIGHTS, JETTY, PILOT, CONCEPT]),
+        "{page:?}"
+    );
+    assert_eq!(page.count, 5);
+    let collections: Vec<Option<&str>> = page
+        .groups
+        .iter()
+        .map(|g| g.collection.as_ref().map(|c| c.title.as_str()))
+        .collect();
+    assert_eq!(collections, [Some("2026"), None]);
+    assert!(page.groups[1].path.is_empty());
+    // Under a collection: its descendants only.
+    let under = w
+        .found(json!({"text": "harbor", "collection": id(NOTES)}))
+        .await;
+    assert_eq!(hits(&under), ids(&[HARBOR, LIGHTS, JETTY, PILOT]));
+    let none = w
+        .found(json!({"text": "harbor", "collection": id(WORK)}))
+        .await;
+    assert!(none.groups.is_empty() && none.count == 0);
+    // `%` and `_` are taken literally.
+    let literal = w.found(json!({"text": "%"})).await;
+    assert_eq!(literal.count, 0);
+}
+
+/// E01-REQ-08: each filter alone narrows to its own set.
+#[tokio::test(flavor = "current_thread")]
+async fn each_filter_narrows_alone() {
+    let w = world();
+    let cases: Vec<(Value, Vec<String>)> = vec![
+        (
+            json!({"text": "harbor", "kind": "Concept"}),
+            ids(&[CONCEPT]),
+        ),
+        (
+            json!({"text": "harbor", "tags": ["#Harbor"]}),
+            ids(&[HARBOR, LIGHTS]),
+        ),
+        (json!({"tags": ["harbor"]}), ids(&[HARBOR, LIGHTS])),
+        (
+            json!({"text": "harbor", "properties": ["okf:status=draft"]}),
+            ids(&[HARBOR, JETTY]),
+        ),
+        (json!({"outgoing": ["okf:links_to"]}), ids(&[CALL, LOG])),
+        (json!({"incoming": ["okf:links_to"]}), ids(&[HARBOR])),
+        (
+            json!({"text": "harbor", "priorities": ["low"]}),
+            ids(&[PILOT]),
+        ),
+        (json!({"priorities": ["high"]}), ids(&[NOTES, HARBOR])),
+    ];
+    for (input, expected) in cases {
+        let page = w.found(input.clone()).await;
+        let mut found = hits(&page);
+        found.sort();
+        let mut expected = expected;
+        expected.sort();
+        assert_eq!(found, expected, "{input}");
+    }
+}
+
+/// E01-REQ-08: a text past 200 characters or empty once trimmed, and a
+/// property not written `key=value`, are refused at their member.
+#[tokio::test(flavor = "current_thread")]
+async fn a_text_or_property_out_of_bounds_is_refused() {
+    let w = world();
+    invalid(w.find(json!({"text": "   "})).await, "/text");
+    invalid(w.find(json!({"text": "x".repeat(201)})).await, "/text");
+    let at_bound = w.find(json!({"text": "é".repeat(200)})).await;
+    assert!(at_bound.is_ok(), "200 characters are searched");
+    for bad in ["status", "=draft", "$x=1", "a\"b=1"] {
+        invalid(w.find(json!({"properties": [bad]})).await, "/properties");
+    }
+    invalid(w.find(json!({"tags": ["!!"]})).await, "/tags");
+}
+
+// ── E01-REQ-09 ─────────────────────────────────────────────────────────
+
+/// E01-REQ-09: a collection's list without text: its 97 dated entries in
+/// one page, newest first, one group, no next page.
+#[tokio::test(flavor = "current_thread")]
+async fn a_collection_lists_its_entries_newest_first() {
+    let w = world();
+    let page = w
+        .found(json!({"collection": id(Y2023), "limit": 100, "sort": "date"}))
+        .await;
+    assert_eq!(page.count, 97);
+    assert_eq!(page.next, None);
+    assert_eq!(page.groups.len(), 1);
+    let group = &page.groups[0];
+    assert_eq!(
+        group.collection.as_ref().map(|c| c.id.clone()),
+        Some(id(Y2023))
+    );
+    let path: Vec<&str> = group.path.iter().map(|n| n.title.as_str()).collect();
+    assert_eq!(path, ["tgdrive", "Notes", "Journal", "2023"]);
+    let dates: Vec<String> = group
+        .hits
+        .iter()
+        .map(|h| h.node.date.clone().expect("dated"))
+        .collect();
+    let mut newest_first = dates.clone();
+    newest_first.sort_unstable_by(|a, b| b.cmp(a));
+    assert_eq!(dates.len(), 97);
+    assert_eq!(dates, newest_first);
+    assert_eq!(dates[0], day(96));
+    // The default when listing is the drive's own order.
+    let ordered = w.found(json!({"collection": id(Y2026)})).await;
+    assert_eq!(ordered.groups.len(), 1);
+    assert_eq!(ordered.groups[0].hits[0].node.id, id(HARBOR), "high first");
+}
+
+/// E01-REQ-09: pages of 40, 40 and 17 through `after`, none repeated; the
+/// bounds of `limit`, `sort` and `after` are refused at their member.
+#[tokio::test(flavor = "current_thread")]
+async fn a_collection_pages_through_after() {
+    let w = world();
+    let mut seen = Vec::new();
+    let mut after: Option<String> = None;
+    let mut sizes = Vec::new();
+    loop {
+        let mut input = json!({"collection": id(Y2023), "limit": 40, "sort": "date"});
+        if let Some(after) = &after {
+            input["after"] = json!(after);
+        }
+        let page = w.found(input).await;
+        assert_eq!(page.count, 97);
+        sizes.push(page.groups.iter().map(|g| g.hits.len()).sum::<usize>());
+        seen.extend(hits(&page));
+        match page.next {
+            Some(next) => after = Some(next),
+            None => break,
+        }
+    }
+    assert_eq!(sizes, [40, 40, 17]);
+    let mut unique = seen.clone();
+    unique.sort();
+    unique.dedup();
+    assert_eq!(unique.len(), 97, "no hit repeated");
+    let page = RIVER_LIMITS.find_page;
+    for limit in [0, page + 1] {
+        invalid(
+            w.find(json!({"collection": id(Y2023), "limit": limit}))
+                .await,
+            "/limit",
+        );
+    }
+    invalid(
+        w.find(json!({"collection": id(Y2023), "sort": "$x"})).await,
+        "/sort",
+    );
+    for after in ["x", "-1", "+4", "1.5", ""] {
+        invalid(
+            w.find(json!({"collection": id(Y2023), "after": after}))
+                .await,
+            "/after",
+        );
+    }
+}
+
+// ── E01-REQ-10 ─────────────────────────────────────────────────────────
+
+async fn next(stream: &mut BoxStream<'static, Reply>) -> Option<Reply> {
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        poll_fn(|cx| stream.as_mut().poll_next(cx)),
+    )
+    .await
+    .expect("the stream answers in time")
+}
+
+/// E01-REQ-10: no opening event; one commit updating two nodes is one tick
+/// naming both at the next revision; a commit touching no graph row is
+/// none; the stream ends when the replica closes.
+#[tokio::test(flavor = "current_thread")]
+async fn a_commit_is_one_tick_naming_the_nodes_it_changed() {
+    let w = world();
+    let mut stream = w.d.watch("graph.watch", json!({"target": target()}));
+    let before = w.replica.state().rows;
+    w.replica
+        .mutate(vec![
+            node_at(
+                HARBOR,
+                "Resource",
+                "Harbor walk",
+                json!({"okf:status": "reviewed"}),
+                "2",
+            ),
+            node_at(WINTER, "Resource", "Winter light", json!({}), "2"),
+        ])
+        .expect("a commit");
+    let event: GraphWatchEventVm =
+        serde_json::from_value(next(&mut stream).await.expect("a tick").expect("ok"))
+            .expect("shape");
+    let mut changed = ids(&[HARBOR, WINTER]);
+    changed.sort();
+    assert_eq!(
+        event,
+        GraphWatchEventVm {
+            domain: DB.to_owned(),
+            revision: (before + 1).to_string(),
+            changed,
+            more: false,
+        }
+    );
+    // A commit of no graph row, then one of a tag: only the tag's node.
+    w.replica
+        .mutate(vec![upsert(
+            "settings_values",
+            json!({"id": "s1", "owner_actor": "ana", "device": "dev1", "key": "k",
+                   "value": "v", "value_blob": null, "revision": 1,
+                   "updated_by_client": "dev1", "updated_at_ms": 1,
+                   "author_actor": "ana", "author_client": "dev1"}),
+        )])
+        .expect("a commit of no graph row");
+    w.replica
+        .mutate(vec![upsert(
+            "kg_node_tags",
+            json!({"graph": DB, "id": id(TAG + 50), "node_id": id(JETTY), "tag_id": id(TAG),
+                   "created_event_id": "e", "author_actor": "server", "author_client": "server"}),
+        )])
+        .expect("a tag");
+    let event: GraphWatchEventVm =
+        serde_json::from_value(next(&mut stream).await.expect("a tick").expect("ok"))
+            .expect("shape");
+    assert_eq!(
+        event.changed,
+        ids(&[JETTY]),
+        "the settings commit is no tick"
+    );
+    assert_eq!(event.revision, w.replica.state().rows.to_string());
+    // An edge names both its ends.
+    w.replica
+        .mutate(vec![edge(90_100, "okf:links_to", PILOT, LIGHTS, json!({}))])
+        .expect("an edge");
+    let event: GraphWatchEventVm =
+        serde_json::from_value(next(&mut stream).await.expect("a tick").expect("ok"))
+            .expect("shape");
+    let mut ends = ids(&[PILOT, LIGHTS]);
+    ends.sort();
+    assert_eq!(event.changed, ends);
+    w.replica.close();
+    assert!(w.replica.join());
+    assert!(next(&mut stream).await.is_none(), "the stream ends");
+}
+
+// ── E01-REQ-11 ─────────────────────────────────────────────────────────
+
+/// E01-REQ-11, INV-18: with no link at all, find and watch answer from the
+/// replica, and neither asks the server anything.
+#[tokio::test(flavor = "current_thread")]
+async fn find_and_watch_never_ask_the_server() {
+    let dir = tempdir().expect("dir");
+    let inner = open(dir.path());
+    seeded(&inner);
+    let recording = Arc::new(Recording::new(Arc::clone(&inner), LinkState::Offline));
+    let (_, d) = Runtime::build(
+        info(),
+        vec![Arc::new(module(
+            dir.path(),
+            Arc::clone(&recording) as Arc<dyn Replica>,
+        ))],
+    )
+    .expect("starts");
+    let page: GraphFindVm = serde_json::from_value(
+        d.call(
+            "graph.find",
+            json!({"target": target(), "text": "harbor", "tags": ["harbor"]}),
+        )
+        .await
+        .expect("a page"),
+    )
+    .expect("shape");
+    assert_eq!(hits(&page), ids(&[HARBOR, LIGHTS]));
+    let mut stream = d.watch("graph.watch", json!({"target": target()}));
+    inner
+        .mutate(vec![node_at(
+            LIGHTS,
+            "Resource",
+            "Harbor lights",
+            json!({}),
+            "2",
+        )])
+        .expect("a commit");
+    let tick = next(&mut stream).await.expect("a tick").expect("ok");
+    assert_eq!(tick["changed"], json!([id(LIGHTS)]));
+    assert_eq!(recording.remote(), 0, "no remote call");
+}
+
+// ── E01-REQ-13 ─────────────────────────────────────────────────────────
+
+/// E01-REQ-13: an unknown collection, and find or watch on a domain not
+/// bound here, are the wire's unknown-domain bytes; for watch, the stream's
+/// one item.
+#[tokio::test(flavor = "current_thread")]
+async fn unknown_is_unknown_for_find_and_watch() {
+    let w = world();
+    for collection in [id(999), id(HARBOR)] {
+        let answer = w.find(json!({"collection": collection})).await;
+        assert_eq!(answer.expect_err("unknown"), unknown(), "{collection}");
+    }
+    let elsewhere = json!({"server": SERVER, "domain": "other"});
+    let answer =
+        w.d.call("graph.find", json!({"target": elsewhere, "text": "x"}))
+            .await;
+    assert_eq!(answer.expect_err("unbound"), unknown());
+    let mut stream = w.d.watch("graph.watch", json!({"target": elsewhere}));
+    assert_eq!(
+        next(&mut stream)
+            .await
+            .expect("one item")
+            .expect_err("unbound"),
+        unknown()
+    );
+    assert!(next(&mut stream).await.is_none(), "and nothing else");
+}
+
+// ── E01-REQ-14 ─────────────────────────────────────────────────────────
+
+/// E01-REQ-14: a person's edit is planned and kept in the queue (the
+/// replica unchanged, `graph.pending` listing it); a plan refused answers
+/// `ok: false` with its sentence.
+#[tokio::test(flavor = "current_thread")]
+async fn a_persons_edit_is_kept_in_the_queue() {
+    let w = world();
+    let answer = w
+        .edit(
+            json!({"kind": "set_property", "node_id": id(HARBOR), "key": "okf:status",
+                     "value": {"kind": "text", "value": "Reviewed"}}),
+        )
+        .await;
+    assert!(answer.ok && answer.kept, "{answer:?}");
+    let request_id = answer.request_id.clone().expect("a request id");
+    let pending =
+        w.d.call("graph.pending", json!({"target": target()}))
+            .await
+            .expect("pending");
+    let listed: Vec<&str> = pending["entries"]
+        .as_array()
+        .expect("entries")
+        .iter()
+        .filter_map(|e| e["request_id"].as_str())
+        .collect();
+    assert_eq!(listed, [request_id.as_str()]);
+    assert_eq!(
+        w.properties(HARBOR)["okf:status"],
+        "draft",
+        "replica unchanged"
+    );
+    let queued = w.queued();
+    let payload = queued[0].1.clone().expect("a payload");
+    let op = &payload["ops"][0];
+    assert_eq!(op["op"], "update_node");
+    assert_eq!(op["id"], id(HARBOR));
+    assert_eq!(op["expected_revision"], "1");
+    assert_eq!(op["set_properties"]["okf:status"], "Reviewed");
+    // Refused by the plan: nothing more is kept.
+    let refused = w
+        .edit(
+            json!({"kind": "set_property", "node_id": id(LIGHTS), "key": "okf:status",
+                     "value": {"kind": "text", "value": "done"}}),
+        )
+        .await;
+    assert_eq!(
+        refused,
+        GraphEditAnswerVm {
+            ok: false,
+            kept: false,
+            request_id: None,
+            sentence: "okf:status already holds that value.".to_owned(),
+            created_node: None,
+        }
+    );
+    assert_eq!(w.queued().len(), 1);
+    // A second edit of the same node joins the first, which is withdrawn:
+    // one entry waits, holding both.
+    let joined = w
+        .edit(json!({"kind": "add_tag", "node_id": id(HARBOR), "tag": "field"}))
+        .await;
+    assert!(joined.kept, "{joined:?}");
+    let joined_id = joined.request_id.clone().expect("id");
+    let pending =
+        w.d.call("graph.pending", json!({"target": target()}))
+            .await
+            .expect("pending");
+    let states: Vec<(String, String)> = pending["entries"]
+        .as_array()
+        .expect("entries")
+        .iter()
+        .map(|e| {
+            (
+                e["request_id"].as_str().unwrap_or_default().to_owned(),
+                e["state"].as_str().unwrap_or_default().to_owned(),
+            )
+        })
+        .collect();
+    assert!(
+        states.contains(&(joined_id.clone(), "queued".to_owned()))
+            && states.contains(&(request_id.clone(), "withdrawn".to_owned())),
+        "{states:?}"
+    );
+    let payload = w
+        .queued()
+        .into_iter()
+        .find(|q| q.0 == joined_id)
+        .and_then(|q| q.1)
+        .expect("payload");
+    assert_eq!(
+        payload["ops"].as_array().map(Vec::len),
+        Some(2),
+        "{payload}"
+    );
+    // An edit's input is strict.
+    let strict = w
+        .d
+        .call(
+            "graph.edit",
+            json!({"target": target(), "edit": {"kind": "archive_node", "node_id": id(LIGHTS), "x": 1}}),
+        )
+        .await;
+    assert_eq!(strict.expect_err("strict").code, ErrorCode::InvalidArgument);
+}
+
+// ── E01-REQ-16, E01-REQ-19 ─────────────────────────────────────────────
+
+/// E01-REQ-16, E01-REQ-19: a stone's view merged into `okf:extra`, every
+/// other key kept.
+#[tokio::test(flavor = "current_thread")]
+async fn a_view_merges_into_okf_extra() {
+    let w = world();
+    let answer = w
+        .edit(
+            json!({"kind": "set_view", "node_id": id(STONE), "mode": "records",
+                     "rows": 4, "sort": "date"}),
+        )
+        .await;
+    assert!(answer.kept, "{answer:?}");
+    let payload = w.queued()[0].1.clone().expect("payload");
+    assert_eq!(
+        payload["ops"][0]["set_properties"]["okf:extra"],
+        json!({"other": 1, "keeper": {"x": 2, "view": {"mode": "records", "rows": 4, "sort": "date"}}})
+    );
+    // A collection with no `okf:extra` gets one; one field alone is enough.
+    let answer = w
+        .edit(json!({"kind": "set_view", "node_id": id(Y2023), "rows": 8}))
+        .await;
+    assert!(answer.kept, "{answer:?}");
+}
+
+/// E01-REQ-16: what a view refuses, each with its sentence.
+#[tokio::test(flavor = "current_thread")]
+async fn a_view_refuses_what_it_cannot_write() {
+    let w = world();
+    let cases = [
+        (
+            json!({"kind": "set_view", "node_id": id(HARBOR), "mode": "title"}),
+            "Only a collection has a view.",
+        ),
+        (
+            json!({"kind": "set_view", "node_id": id(STONE), "rows": 0}),
+            "A stone shows 1 to 8 rows.",
+        ),
+        (
+            json!({"kind": "set_view", "node_id": id(STONE), "rows": 9}),
+            "A stone shows 1 to 8 rows.",
+        ),
+        (
+            json!({"kind": "set_view", "node_id": id(STONE), "sort": "a\"b"}),
+            "A view sorts by order, title, date or a property name.",
+        ),
+        (
+            json!({"kind": "set_view", "node_id": id(ODD_EXTRA), "mode": "names"}),
+            "okf:extra is not an object on this node: it is left as it is.",
+        ),
+        (
+            json!({"kind": "set_view", "node_id": id(ODD_KEEPER), "mode": "names"}),
+            "okf:extra.keeper is not an object on this node: it is left as it is.",
+        ),
+        (
+            json!({"kind": "set_view", "node_id": id(STONE)}),
+            "Choose what the view shows: its display, rows or sort.",
+        ),
+        (
+            json!({"kind": "set_view", "node_id": id(VIEWED), "mode": "records", "rows": 4}),
+            "That is already its view.",
+        ),
+    ];
+    for (edit, sentence) in cases {
+        let answer = w.edit(edit.clone()).await;
+        assert!(!answer.ok && !answer.kept, "{edit}");
+        assert_eq!(answer.sentence, sentence, "{edit}");
+    }
+    assert!(w.queued().is_empty());
+}
+
+// ── E01-REQ-21 ─────────────────────────────────────────────────────────
+
+/// E01-REQ-21: a priority writes `okf:importance` 80, 50 or 20; the value
+/// it already has is refused.
+#[tokio::test(flavor = "current_thread")]
+async fn a_priority_writes_its_importance() {
+    let w = world();
+    for (n, priority, value) in [
+        (LIGHTS, "high", 80),
+        (HARBOR, "normal", 50),
+        (WINTER, "low", 20),
+    ] {
+        let answer = w
+            .edit(json!({"kind": "set_priority", "node_id": id(n), "priority": priority}))
+            .await;
+        assert!(answer.kept, "{answer:?}");
+        let request_id = answer.request_id.expect("id");
+        let queued = w.queued();
+        let payload = queued
+            .iter()
+            .find(|q| q.0 == request_id)
+            .and_then(|q| q.1.clone())
+            .expect("payload");
+        assert_eq!(
+            payload["ops"][0]["set_properties"]["okf:importance"],
+            json!(value),
+            "{priority}"
+        );
+    }
+    // Pilot station's importance is 20 already.
+    let refused = w
+        .edit(json!({"kind": "set_priority", "node_id": id(PILOT), "priority": "low"}))
+        .await;
+    assert!(!refused.ok && !refused.kept, "{refused:?}");
+    assert_eq!(refused.sentence, "It already has that priority.");
+    assert_eq!(w.queued().len(), 3);
+}
+
+// ── E01-REQ-18 ─────────────────────────────────────────────────────────
+
+/// E01-REQ-18: a node standing for a drive's file or folder keeps the
+/// collection the drive's path gives it, and its locator is not a person's.
+#[tokio::test(flavor = "current_thread")]
+async fn the_drives_path_locks_a_files_collection() {
+    let w = world();
+    let parent = crate::ui::PARENT_LOCK;
+    let cases = [
+        // Into the file, from a collection.
+        json!({"kind": "connect", "node_id": id(WORK), "relation": "contains", "outgoing": true,
+               "target": {"kind": "existing", "id": id(FILE)}}),
+        // The file into a collection, from the file's side.
+        json!({"kind": "connect", "node_id": id(FILE), "relation": "contains", "outgoing": false,
+               "target": {"kind": "existing", "id": id(WORK)}}),
+        // The folder's collection likewise.
+        json!({"kind": "connect", "node_id": id(WORK), "relation": "contains", "outgoing": true,
+               "target": {"kind": "existing", "id": id(FOLDER)}}),
+        json!({"kind": "archive_connection", "edge_id": id(FILE_EDGE)}),
+        json!({"kind": "restore_connection", "edge_id": id(FOLDER_EDGE)}),
+    ];
+    for edit in cases {
+        let answer = w.edit(edit.clone()).await;
+        assert!(!answer.kept, "{edit}");
+        assert!(
+            answer.sentence.contains(parent),
+            "{edit}: {}",
+            answer.sentence
+        );
+    }
+    let locator = w
+        .edit(
+            json!({"kind": "set_property", "node_id": id(FILE), "key": "$locator",
+                     "value": {"kind": "text", "value": "x"}}),
+        )
+        .await;
+    assert!(!locator.kept);
+    assert!(
+        locator
+            .sentence
+            .contains(crate::ui::kept_key("$locator").expect("kept")),
+        "{}",
+        locator.sentence
+    );
+    assert!(w.queued().is_empty());
+    // Any other connection of the file is a person's; so is `contains`
+    // into a note no path places.
+    let linked = w
+        .edit(
+            json!({"kind": "connect", "node_id": id(FILE), "relation": "okf:links_to",
+                     "outgoing": true, "target": {"kind": "existing", "id": id(HARBOR)}}),
+        )
+        .await;
+    assert!(linked.kept, "{linked:?}");
+    let held = w
+        .edit(
+            json!({"kind": "connect", "node_id": id(WORK), "relation": "contains",
+                     "outgoing": true, "target": {"kind": "existing", "id": id(WINTER)}}),
+        )
+        .await;
+    assert!(held.kept, "{held:?}");
+    // The inspector says so.
+    for (n, lock) in [(FILE, Some(parent)), (FOLDER, Some(parent)), (HARBOR, None)] {
+        let vm: GraphViewNodeVm = serde_json::from_value(
+            w.d.call(
+                "graph.view_node",
+                json!({"target": target(), "node": id(n)}),
+            )
+            .await
+            .expect("a node"),
+        )
+        .expect("shape");
+        assert_eq!(vm.parent_lock.as_deref(), lock, "{n}");
+    }
+}
+
+// ── E01-REQ-15, E01-REQ-20 ─────────────────────────────────────────────
+
+/// The replica a wire test runs over: the real one, with a link said to be
+/// `link`, and every server call recorded instead of made.
+struct Recording {
+    inner: Arc<SyncularReplica>,
+    link: LinkState,
+    commands: Mutex<Vec<(String, Value)>>,
+    queries: AtomicUsize,
+}
+
+impl Recording {
+    fn new(inner: Arc<SyncularReplica>, link: LinkState) -> Self {
+        Self {
+            inner,
+            link,
+            commands: Mutex::new(Vec::new()),
+            queries: AtomicUsize::new(0),
+        }
+    }
+
+    fn commands(&self) -> Vec<(String, Value)> {
+        self.commands.lock().expect("lock").clone()
+    }
+
+    fn remote(&self) -> usize {
+        self.commands().len() + self.queries.load(Ordering::SeqCst)
+    }
+}
+
+impl Replica for Recording {
+    fn mutate(&self, ops: Vec<RowOp>) -> Result<String, ReplicaError> {
+        self.inner.mutate(ops)
+    }
+    fn query(&self, sql: &str, params: &[Value]) -> Result<Vec<Map<String, Value>>, ReplicaError> {
+        self.inner.query(sql, params)
+    }
+    fn query_covered(
+        &self,
+        sql: &str,
+        params: &[Value],
+        base: &keeper_ports::WindowBase,
+        units: &[String],
+    ) -> Result<keeper_ports::Covered, ReplicaError> {
+        self.inner.query_covered(sql, params, base, units)
+    }
+    fn subscribe(&self, unit: keeper_ports::Unit) -> Result<(), ReplicaError> {
+        self.inner.subscribe(unit)
+    }
+    fn set_window(
+        &self,
+        base: &keeper_ports::WindowBase,
+        units: &[String],
+    ) -> Result<(), ReplicaError> {
+        self.inner.set_window(base, units)
+    }
+    fn window_state(
+        &self,
+        base: &keeper_ports::WindowBase,
+    ) -> Result<keeper_ports::WindowState, ReplicaError> {
+        self.inner.window_state(base)
+    }
+    fn set_presence(&self, key: &str, doc: Option<Value>) -> Result<(), ReplicaError> {
+        self.inner.set_presence(key, doc)
+    }
+    fn presence(&self, key: &str) -> Result<Vec<keeper_ports::Peer>, ReplicaError> {
+        self.inner.presence(key)
+    }
+    fn commit_with_blobs(
+        &self,
+        blobs: Vec<keeper_ports::BlobBody>,
+        ops: Vec<RowOp>,
+    ) -> Result<String, ReplicaError> {
+        self.inner.commit_with_blobs(blobs, ops)
+    }
+    fn fetch_blob(&self, blob: &str) -> Result<Vec<u8>, ReplicaError> {
+        self.inner.fetch_blob(blob)
+    }
+    fn cached_blob(&self, blob: &str) -> Result<Vec<u8>, ReplicaError> {
+        self.inner.cached_blob(blob)
+    }
+    fn delivery(&self, commit: &str) -> Result<keeper_ports::Delivery, ReplicaError> {
+        self.inner.delivery(commit)
+    }
+    fn row_writes(
+        &self,
+        table: &str,
+        row_id: &str,
+        field: Option<&str>,
+    ) -> Result<keeper_ports::RowWrites, ReplicaError> {
+        self.inner.row_writes(table, row_id, field)
+    }
+    fn refused_commits(
+        &self,
+        table: &str,
+    ) -> Result<Vec<keeper_ports::RefusedCommit>, ReplicaError> {
+        self.inner.refused_commits(table)
+    }
+    fn granted(&self, table: &str, variable: &str) -> Result<Vec<String>, ReplicaError> {
+        self.inner.granted(table, variable)
+    }
+    fn revoked_units(&self, base: &keeper_ports::WindowBase) -> Result<Vec<String>, ReplicaError> {
+        self.inner.revoked_units(base)
+    }
+    fn upload_refusals(&self) -> Vec<keeper_ports::UploadRefusal> {
+        self.inner.upload_refusals()
+    }
+    fn blob_cache_bytes(&self) -> Result<u64, ReplicaError> {
+        self.inner.blob_cache_bytes()
+    }
+    fn mutate_superseding(
+        &self,
+        ops: Vec<RowOp>,
+        earlier: Vec<String>,
+    ) -> Result<String, ReplicaError> {
+        self.inner.mutate_superseding(ops, earlier)
+    }
+    fn remote_query(&self, _: &str, _: Value) -> Result<Vec<Map<String, Value>>, ReplicaError> {
+        self.queries.fetch_add(1, Ordering::SeqCst);
+        Ok(Vec::new())
+    }
+    fn remote_command(
+        &self,
+        operation_id: &str,
+        request_id: &str,
+        params: Value,
+    ) -> Result<CommandResult, ReplicaError> {
+        self.commands
+            .lock()
+            .expect("lock")
+            .push((operation_id.to_owned(), params));
+        Ok(CommandResult {
+            request_id: request_id.to_owned(),
+            commit_seq: None,
+            cached: false,
+        })
+    }
+    fn sync_now(&self) {}
+    fn state(&self) -> ReplicaState {
+        ReplicaState {
+            link: self.link,
+            ..self.inner.state()
+        }
+    }
+    fn watch(&self) -> tokio::sync::watch::Receiver<ReplicaState> {
+        self.inner.watch()
+    }
+    fn close(&self) {
+        self.inner.close();
+    }
+    fn join(&self) -> bool {
+        self.inner.join()
+    }
+}
+
+/// keeper's own listener with `tgdrive` listed and writes applied, so the
+/// MCP door writes proposals; it records each proposal made.
+struct Host {
+    replica: Arc<SyncularReplica>,
+    proposed: Mutex<Vec<(String, String)>>,
+}
+
+struct ReplicaFacts<'a>(&'a SyncularReplica);
+
+impl Facts for ReplicaFacts<'_> {
+    fn node_kind(&self, id: &str) -> Option<String> {
+        self.0
+            .query(
+                "SELECT kind FROM kg_nodes WHERE graph = ?1 AND id = ?2",
+                &[json!(DB), json!(id)],
+            )
+            .ok()?
+            .first()?
+            .get("kind")?
+            .as_str()
+            .map(str::to_owned)
+    }
+    fn edge(&self, _: &str) -> Option<EdgeFacts> {
+        None
+    }
+}
+
+impl WireHost for Host {
+    fn policy(&self) -> WirePolicy {
+        WirePolicy {
+            listener: Listener::App,
+            domains: vec![DomainRef::new(SERVER, DB)],
+            writes: WriteMode::Apply,
+            surfaces: false,
+        }
+    }
+    fn held(&self) -> Vec<DomainRef> {
+        vec![DomainRef::new(SERVER, DB)]
+    }
+    fn eligible(&self, _: &DomainRef) -> Result<(), String> {
+        Ok(())
+    }
+    fn facts(&self, _: &DomainRef) -> Box<dyn Facts + Send + '_> {
+        Box::new(ReplicaFacts(&self.replica))
+    }
+    fn actor(&self, _: &DomainRef) -> Option<String> {
+        Some("ana".to_owned())
+    }
+    fn now_ms(&self) -> u64 {
+        keeper_runtime::system_now_ms()
+    }
+    fn open_proposals(&self, _: u64) -> OpenProposals {
+        OpenProposals::default()
+    }
+    fn proposed(&self, made: &ProposalMade<'_>) -> Result<(), OpError> {
+        self.proposed
+            .lock()
+            .expect("lock")
+            .push((made.requested.to_owned(), made.operation.to_owned()));
+        Ok(())
+    }
+}
+
+struct Wire {
+    dir: tempfile::TempDir,
+    replica: Arc<SyncularReplica>,
+    recording: Arc<Recording>,
+    host: Arc<Host>,
+    local: LocalDispatcher,
+    wire: WireDispatcher,
+}
+
+fn wire() -> Wire {
+    let dir = tempdir().expect("dir");
+    let replica = open(dir.path());
+    seeded(&replica);
+    let recording = Arc::new(Recording::new(Arc::clone(&replica), LinkState::Connected));
+    let (runtime, local) = Runtime::build(
+        info(),
+        vec![Arc::new(module(
+            dir.path(),
+            Arc::clone(&recording) as Arc<dyn Replica>,
+        ))],
+    )
+    .expect("starts");
+    let host = Arc::new(Host {
+        replica: Arc::clone(&replica),
+        proposed: Mutex::new(Vec::new()),
+    });
+    let wire = runtime.wire_dispatcher(Arc::clone(&host) as Arc<dyn WireHost>);
+    Wire {
+        dir,
+        replica,
+        recording,
+        host,
+        local,
+        wire,
+    }
+}
+
+/// The first `ops` array anywhere in `value`.
+fn ops_in(value: &Value) -> Option<&Vec<Value>> {
+    match value {
+        Value::Object(map) => map
+            .get("ops")
+            .and_then(Value::as_array)
+            .or_else(|| map.values().find_map(ops_in)),
+        Value::Array(items) => items.iter().find_map(ops_in),
+        _ => None,
+    }
+}
+
+/// E01-REQ-15, E01-REQ-20: the same edit over the MCP door (keeper's own
+/// listener, proposals only) reaches `graph.propose` with the change it
+/// plans: nothing queued, the replica unchanged, the host's `proposed`
+/// called once.
+#[tokio::test(flavor = "current_thread")]
+async fn a_proposing_doors_edit_is_proposed_as_its_planned_change() {
+    let w = wire();
+    let edit = json!({"kind": "set_property", "node_id": id(HARBOR), "key": "okf:status",
+                      "value": {"kind": "text", "value": "Reviewed"}});
+    let answer = w
+        .wire
+        .call(
+            Door::Mcp,
+            "c1",
+            "graph.edit",
+            json!({"target": target(), "edit": edit}),
+        )
+        .await
+        .expect("proposed");
+    assert_eq!(answer["ok"], true, "{answer}");
+    let commands = w.recording.commands();
+    assert_eq!(commands.len(), 1, "{commands:?}");
+    let (operation, params) = &commands[0];
+    assert!(operation.contains("propose"), "{operation}");
+    let ops = ops_in(params).expect("the proposed change");
+    assert_eq!(ops.len(), 1, "{params}");
+    assert_eq!(ops[0]["op"], "update_node");
+    assert_eq!(ops[0]["id"], id(HARBOR));
+    assert_eq!(ops[0]["expected_revision"], "1", "the replica's revision");
+    assert_eq!(ops[0]["set_properties"]["okf:status"], "Reviewed");
+    assert_eq!(
+        *w.host.proposed.lock().expect("lock"),
+        [("graph.edit".to_owned(), "graph.propose".to_owned())]
+    );
+    let pending = w
+        .local
+        .call("graph.pending", json!({"target": target()}))
+        .await
+        .expect("pending");
+    assert_eq!(pending["entries"], json!([]), "nothing queued");
+    let rows = w
+        .replica
+        .query(
+            "SELECT properties FROM kg_nodes WHERE graph = ?1 AND id = ?2",
+            &[json!(DB), json!(id(HARBOR))],
+        )
+        .expect("read");
+    assert!(
+        rows[0]["properties"]
+            .as_str()
+            .expect("text")
+            .contains("\"draft\""),
+        "replica unchanged"
+    );
+    // A plan the replica refuses is the proposal's refusal.
+    let refused = w
+        .wire
+        .call(
+            Door::Mcp,
+            "c2",
+            "graph.edit",
+            json!({"target": target(), "edit": {"kind": "set_property", "node_id": id(HARBOR),
+                   "key": "okf:status", "value": {"kind": "text", "value": "draft"}}}),
+        )
+        .await
+        .expect_err("refused");
+    assert_eq!(refused.code, ErrorCode::InvalidArgument);
+    assert_eq!(refused.detail, "okf:status already holds that value.");
+    assert_eq!(w.recording.commands().len(), 1, "nothing more proposed");
+    let _ = &w.dir;
+}
+
+/// E01-REQ-15: an edit that does not decode, or a member beside it, is
+/// refused by `to_proposal`, before anything is proposed.
+#[tokio::test(flavor = "current_thread")]
+async fn an_undecodable_edit_is_refused_by_to_proposal() {
+    let w = wire();
+    for (n, input, pointer) in [
+        (
+            1,
+            json!({"target": target(), "edit": {"kind": "set_title", "node_id": id(HARBOR),
+                   "title": "x", "bogus": 1}}),
+            "/edit",
+        ),
+        (
+            2,
+            json!({"target": target(), "edit": {"kind": "no_such_edit"}}),
+            "/edit",
+        ),
+        (
+            3,
+            json!({"target": target(), "edit": {"kind": "archive_node", "node_id": id(HARBOR)},
+                   "extra": 1}),
+            "/extra",
+        ),
+    ] {
+        let error = w
+            .wire
+            .call(Door::Mcp, &format!("u{n}"), "graph.edit", input)
+            .await
+            .expect_err("refused");
+        assert_eq!(error.code, ErrorCode::InvalidArgument, "{error:?}");
+        assert_eq!(error.reason, pointer, "{error:?}");
+    }
+    assert!(w.recording.commands().is_empty());
+    assert!(w.host.proposed.lock().expect("lock").is_empty());
+}
+
+/// E01-REQ-14 over the CLI door (writes applied): the edit is kept in the
+/// queue as a person's, nothing proposed.
+#[tokio::test(flavor = "current_thread")]
+async fn the_cli_doors_edit_is_kept() {
+    let w = wire();
+    let answer = w
+        .wire
+        .call(
+            Door::Cli,
+            "k1",
+            "graph.edit",
+            json!({"target": target(), "edit": {"kind": "set_priority",
+                   "node_id": id(LIGHTS), "priority": "high"}}),
+        )
+        .await
+        .expect("kept");
+    assert_eq!(answer["kept"], true, "{answer}");
+    assert!(w.recording.commands().is_empty());
+    assert!(w.host.proposed.lock().expect("lock").is_empty());
+    let pending = w
+        .local
+        .call("graph.pending", json!({"target": target()}))
+        .await
+        .expect("pending");
+    assert_eq!(pending["entries"].as_array().map(Vec::len), Some(1));
+}

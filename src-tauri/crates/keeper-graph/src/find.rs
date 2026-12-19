@@ -1,0 +1,361 @@
+//! `graph.find` (RJ/AD-3; feature `module`): the river view's search panel
+//! and a collection's full ordered list, over the domain's local replica.
+//!
+//! **The replica only** (INV-18): no `remote_*` call, no wait for the
+//! link, no fence, as `graph.river`'s reads ([`crate::river`]).
+//!
+//! **What matches.** With `text`, a case-insensitive substring (ASCII
+//! letters fold, SQLite's `LIKE`) of a node's title, description or any
+//! text value of its properties; under `collection`, among its active
+//! `contains` descendants (at most 64 levels down), else among the domain's
+//! active nodes. Without `text`, `collection`'s own active members, in its
+//! order. Every filter given narrows it further: the kind, every tag held,
+//! a priority band among those asked for ([`crate::river::band_sql`]), an
+//! active edge of each incoming and outgoing type, and each property read
+//! as text.
+//!
+//! **Order and pages.** Band (high first), then the sort (`order` when
+//! listing, `title` when searching, unless asked), then title, then id;
+//! a page is at most `graphFindPage` hits, and `next` is the offset of the
+//! following one. Hits are grouped by the collection holding them, in the
+//! order of each group's first hit, each with its path from the root.
+
+use std::collections::HashMap;
+
+use keeper_graph_api::{
+    Find, GraphFindGroupVm, GraphFindHitVm, GraphFindVm, GraphRiverNodeVm, RIVER_LIMITS,
+};
+use keeper_ports::Source;
+use keeper_runtime_api::OpError;
+use serde_json::{json, Value};
+
+use crate::protocol::tag::normalise;
+use crate::protocol::value::property_key;
+use crate::river::{self, Item, Reader, RiverError, Sort, ACTIVE, NODE};
+use crate::ui::{self, Graph};
+
+/// The longest text searched for, in characters, once trimmed.
+pub const MAX_TEXT: usize = 200;
+/// The deepest a search under a collection goes.
+const MAX_DEPTH: usize = 64;
+
+/// A `graph.find` input checked: what the query binds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Parsed {
+    text: Option<String>,
+    collection: Option<String>,
+    kind: Option<String>,
+    tags: Vec<String>,
+    bands: Vec<i64>,
+    incoming: Vec<String>,
+    outgoing: Vec<String>,
+    properties: Vec<(String, String)>,
+    sort: Sort,
+    limit: usize,
+    offset: usize,
+}
+
+impl Parsed {
+    /// A collection's own members in order, not a search.
+    fn listing(&self) -> bool {
+        self.collection.is_some() && self.text.is_none()
+    }
+}
+
+/// `input` checked, or the member it is refused at (`InvalidArgument`).
+///
+/// # Errors
+///
+/// The first member out of its bounds: `/text`, `/limit`, `/sort`,
+/// `/after`, `/kind`, `/tags`, `/incoming`, `/outgoing` or `/properties`.
+pub fn parse(input: &Find) -> Result<Parsed, OpError> {
+    let text = match input.text.as_deref().map(str::trim) {
+        None => None,
+        Some(text) if (1..=MAX_TEXT).contains(&text.chars().count()) => Some(text.to_owned()),
+        Some(_) => {
+            return Err(OpError::invalid_argument(
+                "/text",
+                format!("1 to {MAX_TEXT} characters"),
+            ))
+        }
+    };
+    let page = RIVER_LIMITS.find_page;
+    if !(1..=page).contains(&input.limit) {
+        return Err(OpError::invalid_argument("/limit", format!("1 to {page}")));
+    }
+    let listing = input.collection.is_some() && text.is_none();
+    let sort = match input.sort.as_deref() {
+        None if listing => Sort::Order,
+        None => Sort::Title,
+        Some(sort) => Sort::parse(sort).ok_or_else(|| {
+            OpError::invalid_argument("/sort", "order, title, date or a property key")
+        })?,
+    };
+    let offset = match input.after.as_deref() {
+        None => 0,
+        Some(after) => after
+            .bytes()
+            .all(|b| b.is_ascii_digit())
+            .then(|| after.parse::<usize>().ok())
+            .flatten()
+            .ok_or_else(|| OpError::invalid_argument("/after", "a page's `next`"))?,
+    };
+    if input.kind.as_deref().is_some_and(|k| k.trim().is_empty()) {
+        return Err(OpError::invalid_argument("/kind", "a node kind"));
+    }
+    let tags = input
+        .tags
+        .iter()
+        .map(|tag| normalise(tag).ok_or_else(|| OpError::invalid_argument("/tags", "not a tag")))
+        .collect::<Result<Vec<_>, _>>()?;
+    for (pointer, relations) in [
+        ("/incoming", &input.incoming),
+        ("/outgoing", &input.outgoing),
+    ] {
+        if relations.iter().any(|r| r.trim().is_empty()) {
+            return Err(OpError::invalid_argument(pointer, "an edge type"));
+        }
+    }
+    let properties = input
+        .properties
+        .iter()
+        .map(|pair| {
+            pair.split_once('=')
+                .filter(|(key, _)| property_key(key) && !key.contains(['"', '\\']))
+                .map(|(key, value)| (key.to_owned(), value.to_owned()))
+                .ok_or_else(|| OpError::invalid_argument("/properties", "key=value"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut bands: Vec<i64> = input.priorities.iter().map(|p| river::rank(*p)).collect();
+    bands.sort_unstable();
+    bands.dedup();
+    Ok(Parsed {
+        text,
+        collection: input.collection.clone(),
+        kind: input.kind.clone(),
+        tags,
+        bands,
+        incoming: input.incoming.iter().map(|r| r.trim().to_owned()).collect(),
+        outgoing: input.outgoing.iter().map(|r| r.trim().to_owned()).collect(),
+        properties,
+        sort,
+        limit: usize::try_from(input.limit).unwrap_or(usize::MAX),
+        offset,
+    })
+}
+
+/// A statement being written: its text and, in order, what it binds.
+#[derive(Default)]
+struct Sql {
+    text: String,
+    params: Vec<Value>,
+}
+
+impl Sql {
+    fn push(&mut self, text: &str, params: impl IntoIterator<Item = Value>) {
+        self.text.push_str(text);
+        self.params.extend(params);
+    }
+}
+
+/// The scope, joins and filters of `parsed` over `domain`: a `WITH` clause
+/// (searching under a collection) and the `FROM … WHERE …` every statement
+/// of the search shares, `n` the node and `e` a `contains` edge ending on
+/// it (the listed collection's when listing).
+fn body(parsed: &Parsed, domain: &str) -> (Sql, Sql) {
+    let mut with = Sql::default();
+    let mut from = Sql::default();
+    match (&parsed.collection, parsed.listing()) {
+        (Some(collection), true) => from.push(
+            &format!(
+                " FROM kg_edges e JOIN kg_nodes n ON n.graph = e.graph AND n.id = e.to_id \
+                 WHERE e.graph = ? AND e.from_id = ? AND e.type = 'contains' \
+                 AND e.lifecycle = 'active' AND {ACTIVE}"
+            ),
+            [json!(domain), json!(collection)],
+        ),
+        (scope, _) => {
+            if let Some(collection) = scope {
+                with.push(
+                    "WITH RECURSIVE scope(id, depth) AS (SELECT ?, 0 UNION \
+                     SELECT c.to_id, s.depth + 1 FROM scope s JOIN kg_edges c \
+                       ON c.from_id = s.id \
+                     JOIN kg_nodes m ON m.graph = c.graph AND m.id = c.to_id \
+                     WHERE c.graph = ? AND c.type = 'contains' AND c.lifecycle = 'active' \
+                     AND m.lifecycle = 'active' AND m.merged_into_id IS NULL AND s.depth < ?) ",
+                    [json!(collection), json!(domain), river::limit(MAX_DEPTH)],
+                );
+            }
+            from.push(
+                &format!(
+                    " FROM kg_nodes n LEFT JOIN kg_edges e ON e.graph = n.graph \
+                     AND e.to_id = n.id AND e.type = 'contains' AND e.lifecycle = 'active' \
+                     WHERE n.graph = ? AND {ACTIVE}"
+                ),
+                [json!(domain)],
+            );
+            if scope.is_some() {
+                from.push(" AND n.id IN (SELECT id FROM scope WHERE depth > 0)", []);
+            }
+        }
+    }
+    if let Some(text) = &parsed.text {
+        let pattern = json!(format!("%{}%", ui::like(text)));
+        from.push(
+            " AND (n.title LIKE ? ESCAPE '\\' OR n.description LIKE ? ESCAPE '\\' \
+             OR EXISTS (SELECT 1 FROM json_tree(CASE WHEN json_valid(n.properties) \
+               THEN n.properties ELSE '{}' END) t \
+             WHERE t.type = 'text' AND t.atom LIKE ? ESCAPE '\\'))",
+            [pattern.clone(), pattern.clone(), pattern],
+        );
+    }
+    if let Some(kind) = &parsed.kind {
+        from.push(" AND n.kind = ?", [json!(kind)]);
+    }
+    for tag in &parsed.tags {
+        from.push(
+            " AND EXISTS (SELECT 1 FROM kg_node_tags nt JOIN kg_tags t ON t.id = nt.tag_id \
+             WHERE nt.graph = n.graph AND nt.node_id = n.id AND t.text = ?)",
+            [json!(tag)],
+        );
+    }
+    if !parsed.bands.is_empty() {
+        from.push(
+            &format!(
+                " AND {} IN ({})",
+                river::band_sql(),
+                river::placeholders(parsed.bands.len())
+            ),
+            parsed.bands.iter().map(|b| json!(b)),
+        );
+    }
+    for (relations, near, far) in [
+        (&parsed.incoming, "to_id", "from_id"),
+        (&parsed.outgoing, "from_id", "to_id"),
+    ] {
+        for relation in relations {
+            from.push(
+                &format!(
+                    " AND EXISTS (SELECT 1 FROM kg_edges l JOIN kg_nodes o \
+                       ON o.graph = l.graph AND o.id = l.{far} \
+                     WHERE l.graph = n.graph AND l.{near} = n.id AND l.type = ? \
+                     AND l.lifecycle = 'active' AND o.lifecycle = 'active' \
+                     AND o.merged_into_id IS NULL)"
+                ),
+                [json!(relation)],
+            );
+        }
+    }
+    for (key, value) in &parsed.properties {
+        from.push(
+            " AND CAST(json_extract(n.properties, ?) AS TEXT) = ?",
+            [json!(format!("$.\"{key}\"")), json!(value)],
+        );
+    }
+    (with, from)
+}
+
+/// One page of `parsed` over `source`'s replica.
+///
+/// # Errors
+///
+/// [`RiverError::Unknown`] for a `collection` that is not an active
+/// collection here; [`RiverError::NotHere`] when the domain's graph rows
+/// are not on this device; [`RiverError::Replica`] when they cannot be read.
+pub fn find(source: &Source, parsed: &Parsed) -> Result<GraphFindVm, RiverError> {
+    let graph = Graph::new(source.replica.as_ref(), &source.database);
+    let reader = Reader {
+        graph: &graph,
+        domain: &source.database,
+    };
+    let revision = source.replica.state().rows.to_string();
+    let scope = match &parsed.collection {
+        Some(id) => Some(
+            reader
+                .node(id)?
+                .filter(Item::collection)
+                .ok_or(RiverError::Unknown)?,
+        ),
+        None => None,
+    };
+    let (with, from) = body(parsed, &source.database);
+    let band = river::band_sql();
+    let (key, direction, path) = parsed.sort.key_sql("?");
+    let mut page = Sql::default();
+    page.push(&with.text, with.params.iter().cloned());
+    page.push(
+        &format!("SELECT {NODE}, {band} AS band, MIN({key}) AS sort_key"),
+        path.map(Value::String),
+    );
+    page.push(&from.text, from.params.iter().cloned());
+    page.push(
+        &format!(
+            " GROUP BY n.id ORDER BY band, sort_key IS NULL, sort_key {direction}, n.title, n.id \
+             LIMIT ? OFFSET ?"
+        ),
+        [
+            river::limit(parsed.limit.saturating_add(1)),
+            river::limit(parsed.offset),
+        ],
+    );
+    let mut hits = reader.items(&reader.query(&page.text, &page.params)?);
+    let more = hits.len() > parsed.limit;
+    hits.truncate(parsed.limit);
+    let mut total = Sql::default();
+    total.push(&with.text, with.params);
+    total.push("SELECT COUNT(DISTINCT n.id) AS n", []);
+    total.push(&from.text, from.params);
+    let count = reader
+        .query(&total.text, &total.params)?
+        .first()
+        .map_or(0, |row| river::count(row, "n"));
+    let ids: Vec<String> = hits.iter().map(|hit| hit.node.id.clone()).collect();
+    let incoming = reader.links_in(&ids)?;
+    let holders = match &scope {
+        // A collection's own list: every hit is its member.
+        Some(collection) if parsed.listing() => ids
+            .iter()
+            .map(|id| (id.clone(), collection.clone()))
+            .collect(),
+        _ => reader.holders(&ids)?,
+    };
+    let root = reader.root()?;
+    let mut groups: Vec<GraphFindGroupVm> = Vec::new();
+    let mut at: HashMap<Option<String>, usize> = HashMap::new();
+    for hit in hits {
+        let holder = holders.get(hit.id());
+        let key = holder.map(|h| h.node.id.clone());
+        let index = match at.get(&key) {
+            Some(index) => *index,
+            None => {
+                let path: Vec<GraphRiverNodeVm> = match holder {
+                    Some(holder) => reader
+                        .path(root.as_ref(), holder)?
+                        .into_iter()
+                        .map(|item| item.node)
+                        .collect(),
+                    None => Vec::new(),
+                };
+                groups.push(GraphFindGroupVm {
+                    collection: holder.map(|h| h.node.clone()),
+                    path,
+                    hits: Vec::new(),
+                });
+                at.insert(key, groups.len() - 1);
+                groups.len() - 1
+            }
+        };
+        groups[index].hits.push(GraphFindHitVm {
+            incoming: incoming.get(hit.id()).copied().unwrap_or(0),
+            node: hit.node,
+        });
+    }
+    Ok(GraphFindVm {
+        ok: true,
+        domain: source.database.clone(),
+        revision,
+        groups,
+        count,
+        next: more.then(|| parsed.offset.saturating_add(parsed.limit).to_string()),
+    })
+}
