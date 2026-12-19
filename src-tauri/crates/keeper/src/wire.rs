@@ -612,448 +612,450 @@ pub(crate) fn start(data_dir: PathBuf) {
 }
 
 #[cfg(test)]
-mod surfaces_tests {
-    use super::policy;
+mod tests {
+    mod surfaces_tests {
+        use super::super::policy;
 
-    /// E02-REQ-03, E02-REQ-13: the shell's policy reads `wire.surfaces` as
-    /// the Settings switch writes it (`on` / `off`); absent, `off` and any
-    /// other spelling are off.
-    #[test]
-    fn the_policy_reads_surfaces_as_the_switch_writes_it() {
-        let dir = tempfile::tempdir().expect("dir");
-        assert!(!policy(dir.path()).surfaces, "absent");
-        for (value, on) in [("on", true), ("off", false), ("ON", false), (" on", false)] {
-            keeper_core::registry::set_setting(dir.path(), "wire.surfaces", value)
-                .expect("set the setting");
-            assert_eq!(policy(dir.path()).surfaces, on, "{value:?}");
-        }
-    }
-}
-
-/// E02.2: the shell's own wire task on Linux, end to end. Each test leans on
-/// the process's statics (the lock, the store), so each runs in its own
-/// process, as nextest runs them.
-#[cfg(all(test, target_os = "linux"))]
-mod linux_tests {
-    use std::io::{BufRead as _, BufReader, Write as _};
-    use std::os::unix::fs::PermissionsExt as _;
-    use std::path::{Path, PathBuf};
-    use std::process::{Child, ChildStdin, Command, Stdio};
-    use std::sync::mpsc;
-    use std::time::{Duration, Instant};
-
-    use serde_json::{json, Value};
-
-    use super::{hold_then_serve, lock_holder, start};
-    use crate::wire_ipc::{linked::set_in, WireSettingsChange};
-
-    const SURFACES_REFUSED: &str =
-        "REFUSED: this device does not let programs draw surfaces in keeper";
-
-    /// Poll `done` every 50 ms for up to `within`.
-    fn until(within: Duration, mut done: impl FnMut() -> bool) -> bool {
-        let deadline = Instant::now() + within;
-        while Instant::now() < deadline {
-            if done() {
-                return true;
+        /// E02-REQ-03, E02-REQ-13: the shell's policy reads `wire.surfaces` as
+        /// the Settings switch writes it (`on` / `off`); absent, `off` and any
+        /// other spelling are off.
+        #[test]
+        fn the_policy_reads_surfaces_as_the_switch_writes_it() {
+            let dir = tempfile::tempdir().expect("dir");
+            assert!(!policy(dir.path()).surfaces, "absent");
+            for (value, on) in [("on", true), ("off", false), ("ON", false), (" on", false)] {
+                keeper_core::registry::set_setting(dir.path(), "wire.surfaces", value)
+                    .expect("set the setting");
+                assert_eq!(policy(dir.path()).surfaces, on, "{value:?}");
             }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        done()
-    }
-
-    fn mode(path: &Path) -> u32 {
-        std::fs::metadata(path)
-            .expect("metadata")
-            .permissions()
-            .mode()
-            & 0o777
-    }
-
-    /// E02-REQ-29: a second keeper (one the single-instance plugin did not
-    /// end) is refused the lock at once, names its holder, keeps its socket
-    /// off and its store closed, and its commands do not wait out their
-    /// bound; Settings names the holder and changes none of its switches.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_second_keeper_keeps_its_socket_off_and_its_store_closed() {
-        const FIRST: &str = "keeper (the app), pid 4242";
-        let t = tempfile::tempdir().expect("dir");
-        let data = t.path().join("dev.tgorka.keeper");
-        let keeper_wire_api::Admission::Held(_first) =
-            keeper_wire_api::admit(&data, FIRST, Duration::ZERO)
-        else {
-            panic!("the first keeper takes the lock");
-        };
-        hold_then_serve(data.clone(), Duration::ZERO).await;
-        assert_eq!(lock_holder().as_deref(), Some(FIRST));
-        let asked = Instant::now();
-        assert!(crate::a2ui_store::opened(Duration::from_secs(5))
-            .await
-            .is_none());
-        assert!(
-            asked.elapsed() < Duration::from_secs(1),
-            "answered at once: {:?}",
-            asked.elapsed()
-        );
-        assert!(crate::a2ui_store::get().is_none());
-        assert!(
-            !data.join("a2ui").exists(),
-            "no store, no lock file of its own"
-        );
-        assert!(!data.join("wire").join("wire.sock").exists());
-
-        let settings = crate::wire_ipc::linked::settings_in(&data).expect("the section reads");
-        assert_eq!(settings.lock_holder.as_deref(), Some(FIRST));
-        for change in [
-            WireSettingsChange {
-                enabled: Some(true),
-                ..WireSettingsChange::default()
-            },
-            WireSettingsChange {
-                surfaces: Some(true),
-                ..WireSettingsChange::default()
-            },
-        ] {
-            let refused = set_in(&data, change).expect_err("the holder's switches");
-            assert!(refused.message.contains(FIRST), "{}", refused.message);
-        }
-        for key in ["wire.enabled", "wire.surfaces"] {
-            assert_eq!(
-                keeper_core::registry::get_setting(&data, key).expect("read"),
-                None,
-                "{key}"
-            );
         }
     }
 
-    /// Neon review 1: while the start's task is still asking for the lock
-    /// (up to ten seconds), this keeper is not the holder either: Settings
-    /// says so, and no switch, reach list, write mode, vault or proposal
-    /// decision is written through it.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_keeper_still_asking_for_the_lock_changes_and_decides_nothing() {
-        let t = tempfile::tempdir().expect("dir");
-        let data = t.path().join("dev.tgorka.keeper");
-        std::fs::create_dir(&data).expect("data dir");
-        assert_eq!(
-            super::held_elsewhere().as_deref(),
-            Some(super::LOCK_PENDING)
-        );
-        assert_eq!(lock_holder().as_deref(), Some(super::LOCK_PENDING));
-        for change in [
-            WireSettingsChange {
-                enabled: Some(false),
-                ..WireSettingsChange::default()
-            },
-            WireSettingsChange {
-                surfaces: Some(true),
-                ..WireSettingsChange::default()
-            },
-            WireSettingsChange {
-                writes: Some("apply".to_owned()),
-                ..WireSettingsChange::default()
-            },
-            WireSettingsChange {
-                vaults: Some(Vec::new()),
-                ..WireSettingsChange::default()
-            },
-        ] {
-            let refused = set_in(&data, change).expect_err("not the holder yet");
+    /// E02.2: the shell's own wire task on Linux, end to end. Each test leans on
+    /// the process's statics (the lock, the store), so each runs in its own
+    /// process, as nextest runs them.
+    #[cfg(target_os = "linux")]
+    mod linux_tests {
+        use std::io::{BufRead as _, BufReader, Write as _};
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::path::{Path, PathBuf};
+        use std::process::{Child, ChildStdin, Command, Stdio};
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        use serde_json::{json, Value};
+
+        use super::super::{hold_then_serve, lock_holder, start};
+        use crate::wire_ipc::{linked::set_in, WireSettingsChange};
+
+        const SURFACES_REFUSED: &str =
+            "REFUSED: this device does not let programs draw surfaces in keeper";
+
+        /// Poll `done` every 50 ms for up to `within`.
+        fn until(within: Duration, mut done: impl FnMut() -> bool) -> bool {
+            let deadline = Instant::now() + within;
+            while Instant::now() < deadline {
+                if done() {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            done()
+        }
+
+        fn mode(path: &Path) -> u32 {
+            std::fs::metadata(path)
+                .expect("metadata")
+                .permissions()
+                .mode()
+                & 0o777
+        }
+
+        /// E02-REQ-29: a second keeper (one the single-instance plugin did not
+        /// end) is refused the lock at once, names its holder, keeps its socket
+        /// off and its store closed, and its commands do not wait out their
+        /// bound; Settings names the holder and changes none of its switches.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_second_keeper_keeps_its_socket_off_and_its_store_closed() {
+            const FIRST: &str = "keeper (the app), pid 4242";
+            let t = tempfile::tempdir().expect("dir");
+            let data = t.path().join("dev.tgorka.keeper");
+            let keeper_wire_api::Admission::Held(_first) =
+                keeper_wire_api::admit(&data, FIRST, Duration::ZERO)
+            else {
+                panic!("the first keeper takes the lock");
+            };
+            hold_then_serve(data.clone(), Duration::ZERO).await;
+            assert_eq!(lock_holder().as_deref(), Some(FIRST));
+            let asked = Instant::now();
+            assert!(crate::a2ui_store::opened(Duration::from_secs(5))
+                .await
+                .is_none());
             assert!(
-                refused.message.contains(super::LOCK_PENDING),
-                "{}",
-                refused.message
+                asked.elapsed() < Duration::from_secs(1),
+                "answered at once: {:?}",
+                asked.elapsed()
             );
+            assert!(crate::a2ui_store::get().is_none());
+            assert!(
+                !data.join("a2ui").exists(),
+                "no store, no lock file of its own"
+            );
+            assert!(!data.join("wire").join("wire.sock").exists());
+
+            let settings = crate::wire_ipc::linked::settings_in(&data).expect("the section reads");
+            assert_eq!(settings.lock_holder.as_deref(), Some(FIRST));
+            for change in [
+                WireSettingsChange {
+                    enabled: Some(true),
+                    ..WireSettingsChange::default()
+                },
+                WireSettingsChange {
+                    surfaces: Some(true),
+                    ..WireSettingsChange::default()
+                },
+            ] {
+                let refused = set_in(&data, change).expect_err("the holder's switches");
+                assert!(refused.message.contains(FIRST), "{}", refused.message);
+            }
+            for key in ["wire.enabled", "wire.surfaces"] {
+                assert_eq!(
+                    keeper_core::registry::get_setting(&data, key).expect("read"),
+                    None,
+                    "{key}"
+                );
+            }
         }
-        for key in [
-            "wire.enabled",
-            "wire.surfaces",
-            "wire.writes",
-            "wire.vaults",
-        ] {
+
+        /// Neon review 1: while the start's task is still asking for the lock
+        /// (up to ten seconds), this keeper is not the holder either: Settings
+        /// says so, and no switch, reach list, write mode, vault or proposal
+        /// decision is written through it.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_keeper_still_asking_for_the_lock_changes_and_decides_nothing() {
+            let t = tempfile::tempdir().expect("dir");
+            let data = t.path().join("dev.tgorka.keeper");
+            std::fs::create_dir(&data).expect("data dir");
             assert_eq!(
-                keeper_core::registry::get_setting(&data, key).expect("read"),
-                None,
-                "{key}"
+                super::super::held_elsewhere().as_deref(),
+                Some(super::super::LOCK_PENDING)
+            );
+            assert_eq!(lock_holder().as_deref(), Some(super::super::LOCK_PENDING));
+            for change in [
+                WireSettingsChange {
+                    enabled: Some(false),
+                    ..WireSettingsChange::default()
+                },
+                WireSettingsChange {
+                    surfaces: Some(true),
+                    ..WireSettingsChange::default()
+                },
+                WireSettingsChange {
+                    writes: Some("apply".to_owned()),
+                    ..WireSettingsChange::default()
+                },
+                WireSettingsChange {
+                    vaults: Some(Vec::new()),
+                    ..WireSettingsChange::default()
+                },
+            ] {
+                let refused = set_in(&data, change).expect_err("not the holder yet");
+                assert!(
+                    refused.message.contains(super::super::LOCK_PENDING),
+                    "{}",
+                    refused.message
+                );
+            }
+            for key in [
+                "wire.enabled",
+                "wire.surfaces",
+                "wire.writes",
+                "wire.vaults",
+            ] {
+                assert_eq!(
+                    keeper_core::registry::get_setting(&data, key).expect("read"),
+                    None,
+                    "{key}"
+                );
+            }
+            let decided = crate::wire_ipc::linked::decide(
+                "01J00000000000000000000000".to_owned(),
+                "1".to_owned(),
+                "approve".to_owned(),
+            )
+            .await
+            .expect_err("not the holder yet");
+            assert!(
+                decided.message.contains(super::super::LOCK_PENDING),
+                "{}",
+                decided.message
             );
         }
-        let decided = crate::wire_ipc::linked::decide(
-            "01J00000000000000000000000".to_owned(),
-            "1".to_owned(),
-            "approve".to_owned(),
-        )
-        .await
-        .expect_err("not the holder yet");
-        assert!(
-            decided.message.contains(super::LOCK_PENDING),
-            "{}",
-            decided.message
-        );
-    }
 
-    /// Neon review 2: a data directory an earlier build created under a
-    /// `0002` umask (`0775`) is refused by the lock as unsafe for good;
-    /// `prepare_data_dir` (first in `run()`) takes the group and other write
-    /// bits off, and creates a missing one `0700`, so the lock is admitted.
-    #[test]
-    fn the_data_dir_is_made_private_before_the_lock_is_asked_for() {
-        let t = tempfile::tempdir().expect("dir");
-        let loose = t.path().join("loose");
-        std::fs::create_dir(&loose).expect("dir");
-        std::fs::set_permissions(&loose, std::fs::Permissions::from_mode(0o775)).expect("0775");
-        assert!(matches!(
-            keeper_wire_api::admit(&loose, "probe", Duration::ZERO),
-            keeper_wire_api::Admission::Refused(ref s) if s.starts_with("data_dir_unsafe")
-        ));
-        let said = super::prepare_data_dir_at(&loose).expect("it says what it changed");
-        assert!(said.contains("now 755"), "{said}");
-        assert_eq!(mode(&loose), 0o755);
-        assert!(matches!(
-            keeper_wire_api::admit(&loose, "probe", Duration::ZERO),
-            keeper_wire_api::Admission::Held(_)
-        ));
+        /// Neon review 2: a data directory an earlier build created under a
+        /// `0002` umask (`0775`) is refused by the lock as unsafe for good;
+        /// `prepare_data_dir` (first in `run()`) takes the group and other write
+        /// bits off, and creates a missing one `0700`, so the lock is admitted.
+        #[test]
+        fn the_data_dir_is_made_private_before_the_lock_is_asked_for() {
+            let t = tempfile::tempdir().expect("dir");
+            let loose = t.path().join("loose");
+            std::fs::create_dir(&loose).expect("dir");
+            std::fs::set_permissions(&loose, std::fs::Permissions::from_mode(0o775)).expect("0775");
+            assert!(matches!(
+                keeper_wire_api::admit(&loose, "probe", Duration::ZERO),
+                keeper_wire_api::Admission::Refused(ref s) if s.starts_with("data_dir_unsafe")
+            ));
+            let said = super::super::prepare_data_dir_at(&loose).expect("it says what it changed");
+            assert!(said.contains("now 755"), "{said}");
+            assert_eq!(mode(&loose), 0o755);
+            assert!(matches!(
+                keeper_wire_api::admit(&loose, "probe", Duration::ZERO),
+                keeper_wire_api::Admission::Held(_)
+            ));
 
-        let missing = t.path().join("share").join("dev.tgorka.keeper");
-        assert!(super::prepare_data_dir_at(&missing).is_none());
-        assert_eq!(mode(&missing), 0o700);
-        assert!(
-            super::prepare_data_dir_at(&missing).is_none(),
-            "already private"
-        );
-    }
-
-    /// The keeper-cli binary the test drives: `KEEPER_CLI_BIN`, else the one
-    /// built in the profile directory this test binary lies under
-    /// (`target/<profile>/keeper-cli`, whether the test binary is in
-    /// `deps/` or in a build directory below the profile).
-    fn keeper_cli() -> PathBuf {
-        if let Some(bin) = std::env::var_os("KEEPER_CLI_BIN") {
-            return PathBuf::from(bin);
+            let missing = t.path().join("share").join("dev.tgorka.keeper");
+            assert!(super::super::prepare_data_dir_at(&missing).is_none());
+            assert_eq!(mode(&missing), 0o700);
+            assert!(
+                super::super::prepare_data_dir_at(&missing).is_none(),
+                "already private"
+            );
         }
-        let exe = std::env::current_exe().expect("the test binary");
-        exe.ancestors()
-            .skip(1)
-            .map(|dir| dir.join("keeper-cli"))
-            .find(|bin| bin.is_file())
-            .unwrap_or_else(|| {
-                panic!(
-                    "no keeper-cli above {}; build keeper-cli first: cargo build -p keeper-cli",
-                    exe.display()
-                )
-            })
-    }
 
-    /// `keeper-cli mcp` on stdio, newline-delimited JSON-RPC.
-    struct Mcp {
-        child: Child,
-        stdin: ChildStdin,
-        lines: mpsc::Receiver<String>,
-        next: u64,
-    }
+        /// The keeper-cli binary the test drives: `KEEPER_CLI_BIN`, else the one
+        /// built in the profile directory this test binary lies under
+        /// (`target/<profile>/keeper-cli`, whether the test binary is in
+        /// `deps/` or in a build directory below the profile).
+        fn keeper_cli() -> PathBuf {
+            if let Some(bin) = std::env::var_os("KEEPER_CLI_BIN") {
+                return PathBuf::from(bin);
+            }
+            let exe = std::env::current_exe().expect("the test binary");
+            exe.ancestors()
+                .skip(1)
+                .map(|dir| dir.join("keeper-cli"))
+                .find(|bin| bin.is_file())
+                .unwrap_or_else(|| {
+                    panic!(
+                        "no keeper-cli above {}; build keeper-cli first: cargo build -p keeper-cli",
+                        exe.display()
+                    )
+                })
+        }
 
-    impl Mcp {
-        fn spawn(home: &Path) -> Self {
-            let mut child = Command::new(keeper_cli())
-                .arg("mcp")
-                .env_clear()
-                .env("HOME", home)
-                .env("XDG_DATA_HOME", home)
-                .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-                // Not on the door's list: the door clears its environment by
-                // running itself again, and `HOME`/`XDG_DATA_HOME` must survive
-                // that re-exec for it to find the socket (Neon review 3).
-                .env("KEEPER_E2E_NOT_KEPT", "a value the door must drop")
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .spawn()
-                .expect("keeper-cli mcp starts");
-            let stdin = child.stdin.take().expect("stdin");
-            let stdout = child.stdout.take().expect("stdout");
-            let (tx, lines) = mpsc::channel();
-            std::thread::spawn(move || {
-                for line in BufReader::new(stdout).lines() {
-                    let Ok(line) = line else { return };
-                    if tx.send(line).is_err() {
-                        return;
+        /// `keeper-cli mcp` on stdio, newline-delimited JSON-RPC.
+        struct Mcp {
+            child: Child,
+            stdin: ChildStdin,
+            lines: mpsc::Receiver<String>,
+            next: u64,
+        }
+
+        impl Mcp {
+            fn spawn(home: &Path) -> Self {
+                let mut child = Command::new(keeper_cli())
+                    .arg("mcp")
+                    .env_clear()
+                    .env("HOME", home)
+                    .env("XDG_DATA_HOME", home)
+                    .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+                    // Not on the door's list: the door clears its environment by
+                    // running itself again, and `HOME`/`XDG_DATA_HOME` must survive
+                    // that re-exec for it to find the socket (Neon review 3).
+                    .env("KEEPER_E2E_NOT_KEPT", "a value the door must drop")
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .expect("keeper-cli mcp starts");
+                let stdin = child.stdin.take().expect("stdin");
+                let stdout = child.stdout.take().expect("stdout");
+                let (tx, lines) = mpsc::channel();
+                std::thread::spawn(move || {
+                    for line in BufReader::new(stdout).lines() {
+                        let Ok(line) = line else { return };
+                        if tx.send(line).is_err() {
+                            return;
+                        }
+                    }
+                });
+                Self {
+                    child,
+                    stdin,
+                    lines,
+                    next: 1,
+                }
+            }
+
+            fn send(&mut self, message: &Value) {
+                writeln!(self.stdin, "{message}").expect("write");
+                self.stdin.flush().expect("flush");
+            }
+
+            /// A request and its answer, read by id within ten seconds.
+            fn request(&mut self, method: &str, params: Value) -> Value {
+                let id = self.next;
+                self.next += 1;
+                self.send(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}));
+                let deadline = Instant::now() + Duration::from_secs(10);
+                loop {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    let line = self
+                        .lines
+                        .recv_timeout(left)
+                        .unwrap_or_else(|_| panic!("no answer to {method} in 10 s"));
+                    let Ok(message) = serde_json::from_str::<Value>(&line) else {
+                        continue;
+                    };
+                    if message["id"] == json!(id) {
+                        assert!(message.get("error").is_none(), "{method}: {message}");
+                        return message["result"].clone();
                     }
                 }
-            });
-            Self {
-                child,
-                stdin,
-                lines,
-                next: 1,
             }
-        }
 
-        fn send(&mut self, message: &Value) {
-            writeln!(self.stdin, "{message}").expect("write");
-            self.stdin.flush().expect("flush");
-        }
-
-        /// A request and its answer, read by id within ten seconds.
-        fn request(&mut self, method: &str, params: Value) -> Value {
-            let id = self.next;
-            self.next += 1;
-            self.send(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}));
-            let deadline = Instant::now() + Duration::from_secs(10);
-            loop {
-                let left = deadline.saturating_duration_since(Instant::now());
-                let line = self
-                    .lines
-                    .recv_timeout(left)
-                    .unwrap_or_else(|_| panic!("no answer to {method} in 10 s"));
-                let Ok(message) = serde_json::from_str::<Value>(&line) else {
-                    continue;
-                };
-                if message["id"] == json!(id) {
-                    assert!(message.get("error").is_none(), "{method}: {message}");
-                    return message["result"].clone();
-                }
-            }
-        }
-
-        fn call(&mut self, operation: &str, arguments: Value) -> Value {
-            self.request(
-                "tools/call",
-                json!({"name": "call_operation",
+            fn call(&mut self, operation: &str, arguments: Value) -> Value {
+                self.request(
+                    "tools/call",
+                    json!({"name": "call_operation",
                        "arguments": {"operation": operation, "arguments": arguments,
                                      "detail": "full"}}),
+                )
+            }
+        }
+
+        impl Drop for Mcp {
+            fn drop(&mut self) {
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+            }
+        }
+
+        fn text(result: &Value) -> String {
+            result["content"][0]["text"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned()
+        }
+
+        fn failed(result: &Value) -> bool {
+            result["isError"] == json!(true)
+        }
+
+        /// The first accepted C3 vector's upsert (`syncular/a2ui.vectors.json`),
+        /// under `surface_id`.
+        fn upsert(surface_id: &str) -> Value {
+            let vectors: Value =
+                serde_json::from_str(include_str!("../../../../syncular/a2ui.vectors.json"))
+                    .expect("the vectors file");
+            let mut input = vectors["groups"]["C3"]["accept"][0]["steps"][0]["input"].clone();
+            input["surface_id"] = Value::from(surface_id);
+            input
+        }
+
+        /// E02-REQ-28, E02-REQ-30, E02-REQ-31, E02-REQ-32, E02-REQ-36,
+        /// E02-REQ-37: the shell's own task takes the lock and opens the one
+        /// store under it (no store lock file of its own); the Settings setter
+        /// switches the socket and surfaces on; a spawned `keeper-cli mcp`, with
+        /// the app's data directory from `HOME`/`XDG_DATA_HOME`, draws, patches
+        /// and reads a surface through `<data dir>/wire/wire.sock`; and once the
+        /// switch goes off the next patch is refused.
+        #[test]
+        fn keeper_cli_mcp_draws_through_the_shells_own_socket() {
+            let t = tempfile::tempdir().expect("dir");
+            std::fs::set_permissions(t.path(), std::fs::Permissions::from_mode(0o700))
+                .expect("private");
+            let data = t.path().join("dev.tgorka.keeper");
+            start(data.clone());
+            assert!(
+                until(Duration::from_secs(15), || lock_holder().is_none()),
+                "the task takes the lock: {:?}",
+                lock_holder()
+            );
+            assert!(data.join(keeper_wire_api::lock::LOCK_FILE).exists());
+            assert!(
+                until(Duration::from_secs(15), || crate::a2ui_store::get()
+                    .is_some()),
+                "the store opens under the lock"
+            );
+            assert!(!data.join("a2ui").join("a2ui.db.lock").exists());
+            // Off until switched on (MA/AD-4): a second of switch polls serves
+            // nothing (Neon review 3).
+            let socket = data.join("wire").join("wire.sock");
+            std::thread::sleep(Duration::from_secs(1));
+            assert!(!socket.exists(), "the socket is off by default");
+
+            let settings = set_in(
+                &data,
+                WireSettingsChange {
+                    enabled: Some(true),
+                    surfaces: Some(true),
+                    ..WireSettingsChange::default()
+                },
             )
-        }
-    }
+            .expect("the Settings setter");
+            assert!(settings.enabled && settings.surfaces);
+            assert_eq!(settings.lock_holder, None);
+            assert!(
+                until(Duration::from_secs(15), || socket.exists()),
+                "the socket serves"
+            );
+            assert_eq!(mode(&data.join("wire")), 0o700);
+            assert_eq!(mode(&socket), 0o600);
 
-    impl Drop for Mcp {
-        fn drop(&mut self) {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-        }
-    }
-
-    fn text(result: &Value) -> String {
-        result["content"][0]["text"]
-            .as_str()
-            .unwrap_or_default()
-            .to_owned()
-    }
-
-    fn failed(result: &Value) -> bool {
-        result["isError"] == json!(true)
-    }
-
-    /// The first accepted C3 vector's upsert (`syncular/a2ui.vectors.json`),
-    /// under `surface_id`.
-    fn upsert(surface_id: &str) -> Value {
-        let vectors: Value =
-            serde_json::from_str(include_str!("../../../../syncular/a2ui.vectors.json"))
-                .expect("the vectors file");
-        let mut input = vectors["groups"]["C3"]["accept"][0]["steps"][0]["input"].clone();
-        input["surface_id"] = Value::from(surface_id);
-        input
-    }
-
-    /// E02-REQ-28, E02-REQ-30, E02-REQ-31, E02-REQ-32, E02-REQ-36,
-    /// E02-REQ-37: the shell's own task takes the lock and opens the one
-    /// store under it (no store lock file of its own); the Settings setter
-    /// switches the socket and surfaces on; a spawned `keeper-cli mcp`, with
-    /// the app's data directory from `HOME`/`XDG_DATA_HOME`, draws, patches
-    /// and reads a surface through `<data dir>/wire/wire.sock`; and once the
-    /// switch goes off the next patch is refused.
-    #[test]
-    fn keeper_cli_mcp_draws_through_the_shells_own_socket() {
-        let t = tempfile::tempdir().expect("dir");
-        std::fs::set_permissions(t.path(), std::fs::Permissions::from_mode(0o700))
-            .expect("private");
-        let data = t.path().join("dev.tgorka.keeper");
-        start(data.clone());
-        assert!(
-            until(Duration::from_secs(15), || lock_holder().is_none()),
-            "the task takes the lock: {:?}",
-            lock_holder()
-        );
-        assert!(data.join(keeper_wire_api::lock::LOCK_FILE).exists());
-        assert!(
-            until(Duration::from_secs(15), || crate::a2ui_store::get()
-                .is_some()),
-            "the store opens under the lock"
-        );
-        assert!(!data.join("a2ui").join("a2ui.db.lock").exists());
-        // Off until switched on (MA/AD-4): a second of switch polls serves
-        // nothing (Neon review 3).
-        let socket = data.join("wire").join("wire.sock");
-        std::thread::sleep(Duration::from_secs(1));
-        assert!(!socket.exists(), "the socket is off by default");
-
-        let settings = set_in(
-            &data,
-            WireSettingsChange {
-                enabled: Some(true),
-                surfaces: Some(true),
-                ..WireSettingsChange::default()
-            },
-        )
-        .expect("the Settings setter");
-        assert!(settings.enabled && settings.surfaces);
-        assert_eq!(settings.lock_holder, None);
-        assert!(
-            until(Duration::from_secs(15), || socket.exists()),
-            "the socket serves"
-        );
-        assert_eq!(mode(&data.join("wire")), 0o700);
-        assert_eq!(mode(&socket), 0o600);
-
-        let mut mcp = Mcp::spawn(t.path());
-        mcp.request(
-            "initialize",
-            json!({"protocolVersion": "2025-11-25", "capabilities": {},
+            let mut mcp = Mcp::spawn(t.path());
+            mcp.request(
+                "initialize",
+                json!({"protocolVersion": "2025-11-25", "capabilities": {},
                    "clientInfo": {"name": "keeper-linux-test", "version": "0"}}),
-        );
-        mcp.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+            );
+            mcp.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
 
-        let created = mcp.call("a2ui.surface_upsert", upsert("linux_1"));
-        assert!(!failed(&created), "{}", text(&created));
-        let token = created["structuredContent"]["result"]["owner_token"]
-            .as_str()
-            .unwrap_or_else(|| panic!("an owner token: {created}"))
-            .to_owned();
-        let patch = json!({"surface_id": "linux_1", "owner_token": token,
+            let created = mcp.call("a2ui.surface_upsert", upsert("linux_1"));
+            assert!(!failed(&created), "{}", text(&created));
+            let token = created["structuredContent"]["result"]["owner_token"]
+                .as_str()
+                .unwrap_or_else(|| panic!("an owner token: {created}"))
+                .to_owned();
+            let patch = json!({"surface_id": "linux_1", "owner_token": token,
                            "patches": [{"path": "/state/title", "value": "nixarchy"}]});
-        // A token that is not the owner's reaches nothing (A2UI/AD-9), through
-        // the shell's own composition (Neon review 3).
-        let stranger = mcp.call(
-            "a2ui.state_patch",
-            json!({"surface_id": "linux_1", "owner_token": "0".repeat(64),
+            // A token that is not the owner's reaches nothing (A2UI/AD-9), through
+            // the shell's own composition (Neon review 3).
+            let stranger = mcp.call(
+                "a2ui.state_patch",
+                json!({"surface_id": "linux_1", "owner_token": "0".repeat(64),
                    "patches": [{"path": "/state/title", "value": "taken"}]}),
-        );
-        assert!(failed(&stranger), "{stranger}");
-        assert!(
-            text(&stranger).starts_with("NOT_FOUND"),
-            "{}",
-            text(&stranger)
-        );
-        let patched = mcp.call("a2ui.state_patch", patch.clone());
-        assert!(!failed(&patched), "{}", text(&patched));
-        let read = mcp.call(
-            "a2ui.state_get",
-            json!({"surface_id": "linux_1", "owner_token": token, "path": "/state/title"}),
-        );
-        assert!(!failed(&read), "{}", text(&read));
-        assert_eq!(
-            read["structuredContent"]["result"]["value"], "nixarchy",
-            "{read}"
-        );
+            );
+            assert!(failed(&stranger), "{stranger}");
+            assert!(
+                text(&stranger).starts_with("NOT_FOUND"),
+                "{}",
+                text(&stranger)
+            );
+            let patched = mcp.call("a2ui.state_patch", patch.clone());
+            assert!(!failed(&patched), "{}", text(&patched));
+            let read = mcp.call(
+                "a2ui.state_get",
+                json!({"surface_id": "linux_1", "owner_token": token, "path": "/state/title"}),
+            );
+            assert!(!failed(&read), "{}", text(&read));
+            assert_eq!(
+                read["structuredContent"]["result"]["value"], "nixarchy",
+                "{read}"
+            );
 
-        set_in(
-            &data,
-            WireSettingsChange {
-                surfaces: Some(false),
-                ..WireSettingsChange::default()
-            },
-        )
-        .expect("the Settings setter");
-        let refused = mcp.call("a2ui.state_patch", patch);
-        assert!(failed(&refused), "{refused}");
-        assert_eq!(text(&refused), SURFACES_REFUSED);
+            set_in(
+                &data,
+                WireSettingsChange {
+                    surfaces: Some(false),
+                    ..WireSettingsChange::default()
+                },
+            )
+            .expect("the Settings setter");
+            let refused = mcp.call("a2ui.state_patch", patch);
+            assert!(failed(&refused), "{refused}");
+            assert_eq!(text(&refused), SURFACES_REFUSED);
+        }
     }
 }
