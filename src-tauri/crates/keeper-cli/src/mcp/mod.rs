@@ -84,24 +84,35 @@ pub struct Args {
 /// SSH's stock `AcceptEnv LANG LC_*` forwards.
 fn kept(name: &OsStr) -> bool {
     name.to_str().is_some_and(|name| {
-        matches!(
-            name,
-            "HOME"
-                | "XDG_DATA_HOME"
-                | "PATH"
-                | "TMPDIR"
-                | "TZ"
-                | "LANG"
-                | "LC_ALL"
-                | "LC_CTYPE"
-                | "LC_COLLATE"
-                | "LC_MESSAGES"
-                | "LC_MONETARY"
-                | "LC_NUMERIC"
-                | "LC_TIME"
-        )
+        // macOS: CoreFoundation, which the program links, sets
+        // `__CF_USER_TEXT_ENCODING` (an encoding number, never a credential)
+        // whenever it loads, so a run that dropped it would find it again.
+        (cfg!(target_os = "macos") && name == "__CF_USER_TEXT_ENCODING")
+            || matches!(
+                name,
+                "HOME"
+                    | "XDG_DATA_HOME"
+                    | "PATH"
+                    | "TMPDIR"
+                    | "TZ"
+                    | "LANG"
+                    | "LC_ALL"
+                    | "LC_CTYPE"
+                    | "LC_COLLATE"
+                    | "LC_MESSAGES"
+                    | "LC_MONETARY"
+                    | "LC_NUMERIC"
+                    | "LC_TIME"
+            )
     })
 }
+
+/// The `argv[0]` of the run [`clear_environment`] starts. A run started
+/// under it that still finds a variable it does not keep was given one by
+/// the platform as it loaded: it stops there instead of running itself
+/// again for ever (which a variable the platform adds at every load would
+/// otherwise make it do).
+const CLEARED_ARG0: &str = "keeper-cli (environment cleared)";
 
 /// m4: the program holds no credential, not even one it was handed. When
 /// its environment holds anything it does not keep, it runs itself again on
@@ -114,6 +125,7 @@ fn clear_environment() -> std::io::Error {
     };
     let mut command = std::process::Command::new(exe);
     command
+        .arg0(CLEARED_ARG0)
         .args(std::env::args_os().skip(1))
         .env_clear()
         .envs(std::env::vars_os().filter(|(name, _)| kept(name)));
@@ -123,6 +135,18 @@ fn clear_environment() -> std::io::Error {
 /// Serve MCP on stdio until stdin closes; the exit code.
 pub fn main(args: Args) -> u8 {
     if std::env::vars_os().any(|(name, _)| !kept(&name)) {
+        if std::env::args_os().next().as_deref() == Some(OsStr::new(CLEARED_ARG0)) {
+            // Fail closed, naming the variables (never their values).
+            let names: Vec<String> = std::env::vars_os()
+                .filter(|(name, _)| !kept(name))
+                .map(|(name, _)| name.to_string_lossy().into_owned())
+                .collect();
+            eprintln!(
+                "keeper-cli mcp: the platform set variables it does not keep: {}",
+                names.join(", ")
+            );
+            return EXIT_FAILURE;
+        }
         // Returns only when the re-exec failed. No tracing subscriber runs
         // on this path, so the one sign is a fixed line on stderr (stdout
         // is the MCP stream).

@@ -6,7 +6,7 @@
 //! dispatcher. No test calls the program's functions.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::too_many_lines)]
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 
 use std::fs;
 use std::io::{BufRead as _, BufReader};

@@ -12,27 +12,17 @@
     clippy::too_many_lines,
     clippy::print_stdout
 )]
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 
-use std::fs;
 use std::io::{BufRead as _, BufReader};
-use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use keeper_a2ui::{A2uiModule, Caller, Store, SystemClock};
+use keeper_a2ui::Caller;
 use keeper_a2ui_api::op::StateWatchInput;
-use keeper_runtime::{app_module, AppInfo, Runtime};
-use keeper_runtime_api::{
-    DomainRef, EdgeFacts, Facts, Listener, Module, OpError, OpenProposals, ProposalMade, WireHost,
-    WirePolicy, WriteMode,
-};
-use keeper_wire::{Dispatch, Hooks, Limits, Server};
-use keeper_wire_api::client::{CallOptions, Client};
-use keeper_wire_api::{Code, DataLock, Door, WireError};
+use keeper_wire_api::{Code, Door};
 use rmcp::model::{
     CallToolRequestParams, CallToolResult, ClientCapabilities, ClientConfig, Implementation,
     ProtocolVersion,
@@ -55,178 +45,10 @@ const NOT_RUNNING: &str = "keeper is not running with its wire on";
 
 // ------------------------------------------------------------- the listener
 
-struct NoFacts;
-
-impl Facts for NoFacts {
-    fn node_kind(&self, _: &str) -> Option<String> {
-        None
-    }
-    fn edge(&self, _: &str) -> Option<EdgeFacts> {
-        None
-    }
-}
-
-/// keeper's own listener: nothing listed, writes refused, the surfaces
-/// switch as a test sets it.
-#[derive(Default)]
-struct SwitchHost {
-    surfaces: AtomicBool,
-}
-
-impl WireHost for SwitchHost {
-    fn policy(&self) -> WirePolicy {
-        WirePolicy {
-            listener: Listener::App,
-            domains: Vec::new(),
-            writes: WriteMode::Refuse,
-            surfaces: self.surfaces.load(Ordering::SeqCst),
-        }
-    }
-    fn held(&self) -> Vec<DomainRef> {
-        Vec::new()
-    }
-    fn eligible(&self, _: &DomainRef) -> Result<(), String> {
-        Err("this device holds no domain".into())
-    }
-    fn facts(&self, _: &DomainRef) -> Box<dyn Facts + Send + '_> {
-        Box::new(NoFacts)
-    }
-    fn actor(&self, _: &DomainRef) -> Option<String> {
-        None
-    }
-    fn now_ms(&self) -> u64 {
-        keeper_runtime::system_now_ms()
-    }
-    fn open_proposals(&self, _: u64) -> OpenProposals {
-        OpenProposals::default()
-    }
-    fn proposed(&self, _: &ProposalMade<'_>) -> Result<(), OpError> {
-        panic!("a present call never becomes a proposal")
-    }
-}
-
-fn private_dir() -> tempfile::TempDir {
-    let dir = tempfile::tempdir().expect("tempdir");
-    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
-    fs::write(
-        dir.path().join(".keeper-cli"),
-        "keeper-cli state directory\n",
-    )
-    .unwrap();
-    dir
-}
-
-fn open_store(dir: &Path) -> Arc<Store> {
-    Arc::new(Store::open_local(dir, Arc::new(SystemClock)).expect("the store opens"))
-}
-
-/// The app's wire over `store`, as the shell composes it: the `app` and
-/// `a2ui` modules, on `dir`'s socket.
-struct Listening {
-    server: Option<Server>,
-    host: Arc<SwitchHost>,
-    store: Arc<Store>,
-}
-
-impl Listening {
-    fn start(dir: &Path, store: &Arc<Store>, surfaces: bool) -> Self {
-        let info = AppInfo {
-            version: "0.0.0-a2ui".into(),
-            build: "test".into(),
-            snapshot_digest: "a2ui".into(),
-            domains: Vec::new(),
-            reserved_actions: Vec::new(),
-        };
-        let module: Arc<dyn Module> = Arc::new(A2uiModule::new(Arc::clone(store)));
-        let (runtime, _) =
-            Runtime::build(info, vec![app_module(), module]).expect("the composition starts");
-        let host = Arc::new(SwitchHost::default());
-        host.surfaces.store(surfaces, Ordering::SeqCst);
-        let host_dyn: Arc<dyn WireHost> = host.clone();
-        let dispatch: Arc<dyn Dispatch> = Arc::new(runtime.wire_dispatcher(host_dyn));
-        let lock = Arc::new(DataLock::acquire(dir, "a2ui test").expect("lock"));
-        let server =
-            Server::start(lock, dispatch, Limits::default(), Hooks::default()).expect("serve");
-        Self {
-            server: Some(server),
-            host,
-            store: Arc::clone(store),
-        }
-    }
-
-    fn switch(&self, on: bool) {
-        self.host.surfaces.store(on, Ordering::SeqCst);
-    }
-
-    async fn stop(mut self) {
-        if let Some(server) = self.server.take() {
-            server.stop().await;
-        }
-    }
-}
-
-/// The first accepted C3 vector's upsert (`syncular/a2ui.vectors.json`),
-/// under `surface_id`.
-fn upsert(surface_id: &str) -> Value {
-    let vectors: Value =
-        serde_json::from_str(include_str!("../../../../syncular/a2ui.vectors.json"))
-            .expect("the vectors file");
-    let mut input = vectors["groups"]["C3"]["accept"][0]["steps"][0]["input"].clone();
-    input["surface_id"] = Value::from(surface_id);
-    input
-}
-
-fn patch(surface_id: &str, token: &str, title: &str) -> Value {
-    json!({
-        "surface_id": surface_id,
-        "owner_token": token,
-        "patches": [{"path": "/state/title", "value": title}],
-    })
-}
-
-async fn client(dir: &Path) -> Client {
-    Client::connect(dir, "a2ui test").await.expect("connect")
-}
-
-/// A call id (a ULID's spelling) named by `label`: one label, one id.
-fn call_id(label: &str) -> String {
-    use sha2::Digest as _;
-    const CROCKFORD: &[u8] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
-    let digest = sha2::Sha256::digest(label.as_bytes());
-    let tail: String = digest
-        .iter()
-        .take(21)
-        .map(|b| char::from(CROCKFORD[usize::from(*b) % 32]))
-        .collect();
-    format!("01JFZ{tail}")
-}
-
-fn through(door: Door, label: &str) -> CallOptions {
-    CallOptions {
-        call_id: Some(call_id(label)),
-        door: Some(door),
-        ..CallOptions::default()
-    }
-}
-
-/// An error's bytes, but the id of the call it answered.
-fn bytes(mut error: WireError) -> String {
-    error.request_id = None;
-    serde_json::to_string(&error).unwrap()
-}
-
-/// Create `surface_id` through the CLI door; its owner token.
-async fn create(client: &Client, surface_id: &str) -> String {
-    let created = client
-        .call(
-            "a2ui.surface_upsert",
-            upsert(surface_id),
-            through(Door::Cli, &format!("create-{surface_id}")),
-        )
-        .await
-        .expect("created");
-    created["owner_token"].as_str().expect("a token").to_owned()
-}
+mod a2ui_common;
+use a2ui_common::{
+    bytes, client, create, open_store, patch, private_dir, through, upsert, Listening,
+};
 
 // ------------------------------------------------------------------ the door
 
@@ -873,105 +695,6 @@ async fn b3_describe_every_operation_with_a2ui_composed() {
     }
     door.close().await;
     listening.stop().await;
-}
-
-/// A `tracing` writer into a shared buffer.
-#[derive(Clone, Default)]
-struct Captured(Arc<std::sync::Mutex<Vec<u8>>>);
-
-impl std::io::Write for Captured {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().write(bytes)
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Captured {
-    type Writer = Self;
-    fn make_writer(&'a self) -> Self::Writer {
-        self.clone()
-    }
-}
-
-/// Audit C1: `a2ui.*` calls the store's schema or the handler's decoding
-/// refuse leave no component payload and no misplaced token in the log.
-/// keeper-wire logs every module error's detail at INFO; the listener,
-/// runtime and store are real, and every line any of them writes is
-/// captured (a process-wide subscriber: the server's tasks and the store's
-/// blocking calls run on other threads).
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn refused_a2ui_calls_log_no_payload_and_no_token() {
-    const MARK: &str = "LEAKMARK01JFZ000000000000A";
-    let captured = Captured::default();
-    tracing::subscriber::set_global_default(
-        tracing_subscriber::fmt()
-            .with_writer(captured.clone())
-            .with_ansi(false)
-            .with_max_level(tracing::Level::TRACE)
-            .finish(),
-    )
-    .expect("the one subscriber of this test");
-    let dir = private_dir();
-    let store = open_store(dir.path());
-    let listening = Listening::start(dir.path(), &store, true);
-    let client = client(dir.path()).await;
-    let token = create(&client, "orders").await;
-
-    // The schema refuses a component property it does not know, a
-    // component name outside the catalog and a component id given twice.
-    let mut unknown_property = upsert("drawn");
-    unknown_property["components"][1]["colour"] = Value::from(MARK);
-    let mut unknown_name = upsert("drawn");
-    unknown_name["components"][1]["component"] = Value::from(MARK);
-    let mut twice = upsert("drawn");
-    twice["components"][0]["id"] = Value::from(MARK);
-    twice["components"][1]["id"] = Value::from(MARK);
-    // Decoding refuses a token sent where another type belongs.
-    let misplaced = [
-        (
-            "a2ui.state_patch",
-            json!({"surface_id": "orders", "owner_token": token, "patches": token}),
-        ),
-        (
-            "a2ui.state_patch",
-            json!({"surface_id": "orders", "owner_token": token,
-                   "patches": [{"path": "/state/title", "value": 1, "op": token}]}),
-        ),
-        (
-            "a2ui.state_get",
-            json!({"surface_id": "orders", "owner_token": [token]}),
-        ),
-    ];
-    let mut calls: Vec<(&str, Value)> = vec![
-        ("a2ui.surface_upsert", unknown_property),
-        ("a2ui.surface_upsert", unknown_name),
-        ("a2ui.surface_upsert", twice),
-    ];
-    calls.extend(misplaced);
-    for (n, (operation, input)) in calls.into_iter().enumerate() {
-        let refused = client
-            .call(operation, input, through(Door::Mcp, &format!("leak-{n}")))
-            .await
-            .expect_err("refused");
-        assert_eq!(refused.code, Code::InvalidArgument, "{operation} #{n}");
-    }
-    client.close().await;
-    listening.stop().await;
-
-    let text = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
-    let errors = text
-        .lines()
-        .filter(|l| l.contains("a wire call answered an error"))
-        .count();
-    assert_eq!(errors, 6, "every refusal was logged: {text}");
-    assert!(text.contains("a2ui_not_in_catalog"), "{text}");
-    assert!(
-        !text.contains("LEAKMARK"),
-        "a payload reached the log: {text}"
-    );
-    assert!(!text.contains(&token), "a token reached the log: {text}");
 }
 
 #[test]
