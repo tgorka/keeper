@@ -706,6 +706,57 @@ fn columns(conn: &Connection, table: &str) -> Result<Vec<String>, QueueError> {
 }
 
 /// The SQL list of terminal state names.
+/// One new entry in `state` on `conn` for `binding`, with an agent's
+/// approval binding `(approval_id, tool_call_id, bound_args)` when it has one.
+fn insert_on(
+    conn: &Connection,
+    binding: &Binding,
+    prepared: &Prepared,
+    state: State,
+    approval: Option<(&str, &str, &str)>,
+    now_ms: i64,
+) -> Result<(), QueueError> {
+    let key = prepared.key();
+    if key.domain() != binding.domain
+        || key.client_scope() != client_scope(&binding.actor, &binding.client)
+    {
+        return Err(QueueError::ForeignRequest);
+    }
+    let request = prepared.request();
+    let jcs = envelope_jcs(request)?;
+    let (approval_id, tool_call_id, bound) = match approval {
+        Some((approval_id, tool_call_id, bound)) => {
+            (Some(approval_id), Some(tool_call_id), Some(bound))
+        }
+        None => (None, None, None),
+    };
+    conn.execute(
+        "INSERT INTO graph_intents(request_id, server, domain, actor, client, \
+                 descriptor, version, context_id, request_jcs, request_digest, state, \
+                 enqueued_at, updated_at, approval_id, tool_call_id, bound_args) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12, ?13, ?14, ?15)",
+        params![
+            request.request_id,
+            binding.server,
+            binding.domain,
+            binding.actor,
+            binding.client,
+            key.descriptor(),
+            i64::from(CONTRACT_VERSION),
+            request.context_id,
+            jcs,
+            key.request_digest(),
+            state.as_str(),
+            now_ms,
+            approval_id,
+            tool_call_id,
+            bound,
+        ],
+    )
+    .map_err(storage)?;
+    Ok(())
+}
+
 fn terminal_names() -> String {
     STATES
         .into_iter()
@@ -793,46 +844,75 @@ impl GraphQueue {
         approval: Option<(&str, &str, &str)>,
         now_ms: i64,
     ) -> Result<(), QueueError> {
-        let key = prepared.key();
-        if key.domain() != self.binding.domain
-            || key.client_scope() != client_scope(&self.binding.actor, &self.binding.client)
-        {
-            return Err(QueueError::ForeignRequest);
+        insert_on(&self.conn, &self.binding, prepared, state, approval, now_ms)
+    }
+
+    /// Persist a person's `prepared` as [`State::Queued`] and withdraw the
+    /// entries it `replaces` (edits it joins, whose operations it holds),
+    /// in one transaction: either the new entry stands and every one of
+    /// them is withdrawn, or nothing changed. A replaced entry no longer
+    /// never sent (the send driver took it) refuses it all with
+    /// [`QueueError::Moved`] and its state; a fenced domain refuses it all.
+    pub fn enqueue_replacing(
+        &mut self,
+        prepared: &Prepared,
+        replaces: &[&str],
+        now_ms: i64,
+    ) -> Result<(), QueueError> {
+        if prepared.request().context_id.is_some() {
+            return Err(QueueError::Unbound);
         }
-        let request = prepared.request();
-        let jcs = envelope_jcs(request)?;
-        let (approval_id, tool_call_id, bound) = match approval {
-            Some((approval_id, tool_call_id, bound)) => {
-                (Some(approval_id), Some(tool_call_id), Some(bound))
-            }
-            None => (None, None, None),
-        };
-        self.conn
-            .execute(
-                "INSERT INTO graph_intents(request_id, server, domain, actor, client, \
-                 descriptor, version, context_id, request_jcs, request_digest, state, \
-                 enqueued_at, updated_at, approval_id, tool_call_id, bound_args) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12, ?13, ?14, ?15)",
-                params![
-                    request.request_id,
-                    self.binding.server,
-                    self.binding.domain,
-                    self.binding.actor,
-                    self.binding.client,
-                    key.descriptor(),
-                    i64::from(CONTRACT_VERSION),
-                    request.context_id,
-                    jcs,
-                    key.request_digest(),
-                    state.as_str(),
-                    now_ms,
-                    approval_id,
-                    tool_call_id,
-                    bound,
-                ],
-            )
+        let never_sent = STATES
+            .into_iter()
+            .filter(|state| state.never_sent())
+            .map(|state| format!("'{}'", state.as_str()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(storage)?;
-        Ok(())
+        let fenced: Option<i64> = tx
+            .query_row("SELECT 1 FROM graph_fence WHERE only = 1", [], |row| {
+                row.get(0)
+            })
+            .optional()
+            .map_err(storage)?;
+        if fenced.is_some() {
+            return Err(QueueError::Fenced);
+        }
+        for request_id in replaces {
+            let changed = tx
+                .execute(
+                    &format!(
+                        "UPDATE graph_intents SET state = ?1, updated_at = ?2, \
+                         last_cause = 'joined' WHERE request_id = ?3 \
+                         AND state IN ({never_sent})"
+                    ),
+                    params![State::Withdrawn.as_str(), now_ms, request_id],
+                )
+                .map_err(storage)?;
+            if changed == 0 {
+                let name: Option<String> = tx
+                    .query_row(
+                        "SELECT state FROM graph_intents WHERE request_id = ?1",
+                        [request_id],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .map_err(storage)?;
+                let name = name.ok_or_else(|| QueueError::Unknown((*request_id).to_owned()))?;
+                let actual = State::parse(&name).ok_or(QueueError::Unreadable(name))?;
+                return Err(QueueError::Moved {
+                    request_id: (*request_id).to_owned(),
+                    expected: State::Queued,
+                    actual,
+                });
+            }
+        }
+        insert_on(&tx, &self.binding, prepared, State::Queued, None, now_ms)?;
+        tx.commit().map_err(storage)?;
+        self.clean_payloads()
     }
 
     fn state_of(&self, request_id: &str) -> Result<State, QueueError> {

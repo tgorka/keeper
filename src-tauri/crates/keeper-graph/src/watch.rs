@@ -14,8 +14,15 @@
 //! fingerprint, or an edge's, content's or tag's on it, changed — sorted,
 //! at most [`MAX_CHANGED`], `more` past that. A commit touching no graph row
 //! changes no fingerprint and emits nothing. Decision (journey story 1.2):
-//! a full read per tick, not the graph's event rows, since a device may
-//! prune `kg_events`.
+//! fingerprints, not the graph's event rows, since a device may prune
+//! `kg_events`.
+//!
+//! **A signature first.** Before any full read a tick computes each graph
+//! table's signature in SQL (its row count and the totals of its revisions,
+//! which only grow: an update moves a total, a removal a count) and reads
+//! the fingerprints again only when it moved. A domain holding more than
+//! [`MAX_PRINTED`] graph rows keeps the signature alone, and a tick that
+//! moves it names no node and says `more` (read the frame again whole).
 //!
 //! The stream ends when the replica's state stops (the replica closed); a
 //! read that fails ends it with `UNAVAILABLE` `storage_unavailable`.
@@ -35,11 +42,44 @@ use crate::protocol::generated::revision_text;
 
 /// The most node ids one tick names.
 pub const MAX_CHANGED: usize = 1000;
+/// The most graph rows a watch fingerprints; past it, the signature alone.
+pub const MAX_PRINTED: u64 = 100_000;
+
+/// Per graph table, the statement of its signature: values that move with
+/// every insert, update and removal of its rows (revisions only grow).
+const SIGNATURES: [&str; 4] = [
+    "SELECT count(*) AS n, total(CAST(revision AS INTEGER)) AS r, \
+       total(CAST(lifecycle_revision AS INTEGER)) AS l, count(merged_into_id) AS m \
+     FROM kg_nodes WHERE graph = ?1",
+    "SELECT count(*) AS n, total(CAST(revision AS INTEGER)) AS r FROM kg_edges WHERE graph = ?1",
+    "SELECT count(*) AS n, total(CAST(revision AS INTEGER)) AS r \
+     FROM kg_contents WHERE graph = ?1",
+    "SELECT count(*) AS n, max(id) AS i FROM kg_node_tags WHERE graph = ?1",
+];
+
+/// The domain's graph signature, and how many graph rows it holds.
+pub(crate) fn signature(source: &Source) -> Result<(String, u64), String> {
+    let mut out = String::new();
+    let mut rows = 0u64;
+    for sql in SIGNATURES {
+        let found = match source.replica.query(sql, &[json!(source.database)]) {
+            Ok(found) => found,
+            Err(error) if error.to_string().contains("no such table") => Vec::new(),
+            Err(error) => return Err(error.to_string()),
+        };
+        if let Some(row) = found.first() {
+            rows = rows.saturating_add(row.get("n").and_then(Value::as_u64).unwrap_or(0));
+            out.push_str(&Value::Object(row.clone()).to_string());
+        }
+        out.push('|');
+    }
+    Ok((out, rows))
+}
 
 /// One row's fingerprint and the nodes it is on.
 type Print = (String, Vec<String>);
 /// Every graph row of the domain, by `(table, id)`.
-type Prints = HashMap<(&'static str, String), Print>;
+pub(crate) type Prints = HashMap<(&'static str, String), Print>;
 
 /// The statements that read the fingerprints: per table, the row id, its
 /// fingerprint and the node ids it is on.
@@ -72,7 +112,7 @@ fn field(row: &Map<String, Value>, key: &str) -> String {
 
 /// Every graph row of `source`'s domain, fingerprinted. A table the
 /// replica does not have yet holds no row.
-fn fingerprints(source: &Source) -> Result<Prints, String> {
+pub(crate) fn fingerprints(source: &Source) -> Result<Prints, String> {
     let mut prints = Prints::new();
     for (table, sql) in READS {
         let rows = match source.replica.query(sql, &[json!(source.database)]) {
@@ -144,7 +184,30 @@ struct Following {
     source: Source,
     state: watch::Receiver<ReplicaState>,
     rows: u64,
-    prints: Prints,
+    signature: String,
+    /// `None` past [`MAX_PRINTED`] graph rows: the signature alone.
+    prints: Option<Prints>,
+}
+
+/// What one tick read: the signature, and the fingerprints when the
+/// domain is small enough to hold them (`None` past [`MAX_PRINTED`]).
+type Read = (String, Option<Prints>);
+
+/// The signature, and the fingerprints only when it moved from `was` and
+/// the domain holds at most [`MAX_PRINTED`] graph rows (the signature is
+/// read first, so a commit landing between is in the fingerprints and
+/// moves the next signature). `None`: the signature did not move.
+fn read(source: &Source, was: Option<&str>) -> Result<Option<Read>, String> {
+    let (signature, rows) = signature(source)?;
+    if was == Some(signature.as_str()) {
+        return Ok(None);
+    }
+    let prints = if rows > MAX_PRINTED {
+        None
+    } else {
+        Some(fingerprints(source)?)
+    };
+    Ok(Some((signature, prints)))
 }
 
 /// The next tick, with what follows it (`None`: the stream ends after it).
@@ -162,27 +225,38 @@ fn next(mut following: Following) -> Next {
             }
             following.rows = rows;
             let source = following.source.clone();
-            // The revision after the read: a commit landing during it is in
-            // the prints, and the revision names it.
+            let was = following.signature.clone();
+            // The revision after the reads: a commit landing during them is
+            // in what they read, and the revision names it.
             let read = tokio::task::spawn_blocking(move || {
-                fingerprints(&source).map(|prints| (source.replica.state().rows, prints))
+                read(&source, Some(&was)).map(|read| (source.replica.state().rows, read))
             })
             .await;
             let (revision, now) = match read {
-                Ok(Ok(read)) => read,
+                Ok(Ok((_, None))) => continue,
+                Ok(Ok((revision, Some(now)))) => (revision, now),
                 Ok(Err(detail)) => return (None, Some(Err(storage(detail)))),
                 Err(error) => return (None, Some(Err(storage(error.to_string())))),
             };
-            let ids = changed(&following.prints, &now);
-            following.prints = now;
-            if ids.is_empty() {
+            let (signature, prints) = now;
+            following.signature = signature;
+            let (changed, more) = match (&following.prints, &prints) {
+                (Some(was), Some(now)) => {
+                    let ids = changed(was, now);
+                    let more = ids.len() > MAX_CHANGED;
+                    (ids.into_iter().take(MAX_CHANGED).collect(), more)
+                }
+                // Past the bound, or just back under it: nothing to diff.
+                _ => (Vec::new(), true),
+            };
+            following.prints = prints;
+            if changed.is_empty() && !more {
                 continue;
             }
-            let more = ids.len() > MAX_CHANGED;
             let event = GraphWatchEventVm {
                 domain: following.source.database.clone(),
                 revision: revision.to_string(),
-                changed: ids.into_iter().take(MAX_CHANGED).collect(),
+                changed,
                 more,
             };
             let reply = serde_json::to_value(event)
@@ -222,19 +296,21 @@ pub fn watch(source: Source) -> BoxStream<'static, Reply> {
     // async duty on a multi-thread runtime, directly elsewhere.
     let multi = tokio::runtime::Handle::try_current()
         .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread);
-    let read = if multi {
-        tokio::task::block_in_place(|| fingerprints(&source))
+    let opened = if multi {
+        tokio::task::block_in_place(|| read(&source, None))
     } else {
-        fingerprints(&source)
+        read(&source, None)
     };
-    let prints = match read {
-        Ok(prints) => prints,
+    let (signature, prints) = match opened {
+        Ok(Some(read)) => read,
+        Ok(None) => (String::new(), Some(Prints::new())),
         Err(detail) => return keeper_runtime_api::stream_error(storage(detail)),
     };
     Box::pin(Ticks(Some(next(Following {
         source,
         state,
         rows,
+        signature,
         prints,
     }))))
 }

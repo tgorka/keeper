@@ -221,39 +221,31 @@ fn nine() -> u32 {
 #[serde(deny_unknown_fields)]
 pub struct River {
     pub target: Target,
-    /// The collection to frame; a member that is no collection frames its
-    /// collection with it selected. The domain's root when none is named.
+    /// The collection to frame (a member: its collection); else the root.
     #[serde(default)]
     pub focus: Option<String>,
-    /// A row whose incoming `okf:links_to` edges the frame draws, with
-    /// their sources' collections as stones.
+    /// The row whose incoming links are drawn, with their sources.
     #[serde(default)]
     pub selected: Option<String>,
     #[serde(default)]
     pub layout: GraphRiverLayout,
-    /// The most stones to draw: 1 to `graphRiverMaxStones` (9 with both
-    /// panels open, 16 with both folded).
+    /// The most stones: 1 to `graphRiverMaxStones`.
     #[serde(default = "nine")]
     pub budget: u32,
-    /// Journey's page of the current stone's member collections, from 0.
+    /// Journey's page of member collections, from 0.
     #[serde(default)]
     pub page: u32,
-    /// Chart: member collections of the current stone whose own members
-    /// are drawn as the next bank. One `--unfold` per stone on the command
-    /// line (`x-cli-flag`).
+    /// Chart: member collections drawn with their members (`--unfold`).
     #[serde(default)]
     #[schemars(extend("x-cli-flag" = "unfold"))]
     pub unfold: Vec<String>,
-    /// The lowest priority shown; lower stones and rows are counted, not
-    /// drawn.
+    /// The lowest priority drawn; lower ones are counted.
     #[serde(default)]
     pub min_priority: GraphRiverPriority,
-    /// Rows per stone for every stone, over each stone's own view: 1 to
-    /// `graphRiverMaxRows`.
+    /// Rows per stone: 1 to `graphRiverMaxRows`.
     #[serde(default)]
     pub rows_per_stone: Option<u32>,
-    /// A sort for every stone, over each stone's own view (`order`,
-    /// `title`, `date` or a property key).
+    /// A sort for every stone: `order`, `title`, `date` or a property key.
     #[serde(default)]
     pub sort: Option<String>,
 }

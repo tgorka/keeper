@@ -7,10 +7,12 @@
 //! operations.
 //!
 //! **`graph.edit`** plans a person's edit over the domain's replica and
-//! this device's waiting edits ([`crate::ui::plan`]) and keeps it through
-//! the module's own queue path ([`crate::ui::keep`]: the enqueue
-//! `graph.enqueue` runs, and the withdrawal of the never-sent edits it
-//! joins, whose operations the kept change holds). A door that writes only
+//! this device's waiting edits ([`crate::ui::plan`]) and keeps it in the
+//! queue in one step ([`GraphQueue::enqueue_replacing`]): the new entry,
+//! and the withdrawal of the never-sent edits it joins, whose operations it
+//! holds. Only the person (a `Local` caller) joins waiting edits: a wire
+//! caller's edit of a node with one is refused, so no door ever withdraws
+//! a person's edit (`graph.discard` is `decide`). A door that writes only
 //! proposals reaches `graph.propose` with the edit instead (its
 //! `to_proposal`), which plans it over the replica alone into the change it
 //! proposes: a proposal never joins this device's queue.
@@ -66,7 +68,7 @@ use crate::protocol::{change, proposal, walk};
 #[cfg(feature = "human-reads")]
 use crate::query::{Completeness, Freshness, GraphRemote, HumanReader, Inspected, QueryResult};
 use crate::query::{GraphReads, QueryError};
-use crate::queue::{resume_sends, Binding, FenceCause, GraphQueue, Restored, State};
+use crate::queue::{resume_sends, Binding, FenceCause, GraphQueue, QueueError, Restored, State};
 use crate::runtime::{Runtime, VerifiedWorker};
 use crate::source::{revocation_with, GraphSource, Revocation, ScopeState};
 #[cfg(feature = "human-reads")]
@@ -180,10 +182,17 @@ struct Inner {
 /// taking the witness of its operation's class.
 pub struct GraphFacade {
     inner: Arc<Inner>,
-    /// Held while `graph.edit` plans and keeps an edit: two edits of this
-    /// facade never plan over the same waiting edits.
-    keeping: tokio::sync::Mutex<()>,
 }
+
+/// Held while `graph.edit` plans and keeps an edit: two edits of this
+/// process never plan over the same waiting edits.
+static KEEPING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Why a wire caller's edit of a node with an edit of this device waiting
+/// is refused: joining it would withdraw the person's edit, a decision no
+/// door makes.
+pub const WAITING_HERE: &str = "This node has an edit waiting to sync on this device: it can \
+     be changed from keeper itself until that edit is sent.";
 
 /// The graph module: the facade bound to `keeper-graph-api`'s operations.
 pub struct GraphModule {
@@ -196,7 +205,6 @@ impl GraphModule {
         Self {
             facade: Arc::new(GraphFacade {
                 inner: Arc::new(Inner { config, domains }),
-                keeping: tokio::sync::Mutex::new(()),
             }),
         }
     }
@@ -254,7 +262,13 @@ impl Module for GraphModule {
         bind!(b, f, read, "graph.river", river);
         bind!(b, f, read, "graph.view_node", view_node);
         bind!(b, f, read, "graph.find", find);
-        bind!(b, f, write, "graph.edit", edit);
+        // `graph.edit` reads who calls: only the person joins waiting edits.
+        let facade = Arc::clone(f);
+        b.write("graph.edit", move |context, input| {
+            let facade = Arc::clone(&facade);
+            let local = context.caller().is_local();
+            async move { facade.edit(context.witness(), local, input).await }
+        });
         let facade = Arc::clone(f);
         b.stream("graph.watch", move |context, input| {
             facade.watch(context.witness(), input)
@@ -481,13 +495,6 @@ impl GraphFacade {
     }
 
     pub async fn discard(&self, _: &Decide, input: api::Discard) -> Reply {
-        self.withdraw(input).await
-    }
-
-    /// Withdraw a queue entry never sent, suspended or locked: `graph.discard`,
-    /// and `graph.edit`'s withdrawal of the never-sent edits a kept change
-    /// joins (their operations are in it, so nothing is dropped).
-    async fn withdraw(&self, input: api::Discard) -> Reply {
         let Opened {
             source, lifecycle, ..
         } = match self.open(&input.target) {
@@ -971,86 +978,107 @@ impl GraphFacade {
     }
 
     /// `graph.edit` (RJ/AD-3): plan a person's edit over the domain's
-    /// replica and this device's waiting edits, and keep it in the queue
-    /// through the module's own enqueue (offline too); the never-sent
-    /// edits it joins are withdrawn, their operations being in it. A plan
-    /// refused, or an edit not kept, answers `ok: false` with the sentence
-    /// of why.
-    pub async fn edit(&self, _: &Write, input: api::Edit) -> Reply {
+    /// replica and this device's waiting edits, and keep it in the queue in
+    /// one step with the withdrawal of the never-sent edits it joins (their
+    /// operations are in it), offline too. A wire caller (`local` false)
+    /// joins none: its edit of a node with one waiting is refused
+    /// ([`WAITING_HERE`]). A plan refused, or an edit not kept, answers
+    /// `ok: false` with the sentence of why.
+    pub async fn edit(&self, _: &Write, local: bool, input: api::Edit) -> Reply {
         let (binding, source) = self.bound(&input.target)?;
-        let _keeping = self.keeping.lock().await;
+        let _keeping = KEEPING.lock().await;
         let state = self.inner.config.state.clone();
         let server = binding.server.clone();
         let edit = input.edit;
-        if matches!(edit, api::GraphEditVm::CreateEntryNode { .. }) {
-            return serde_json::to_value(api::GraphEditAnswerVm {
-                ok: false,
-                kept: false,
-                request_id: None,
-                sentence: ENTRY_NODE_ELSEWHERE.to_owned(),
-                created_node: None,
-            })
-            .map_err(|e| OpError::new(ErrorCode::Internal, "internal", e.to_string()));
-        }
-        let (planned, link) = tokio::task::spawn_blocking(move || {
-            let graph = crate::ui::Graph::new(source.replica.as_ref(), &source.database);
-            let overlay = crate::river::overlay(&graph, &source, &state, &server);
-            let mut mint = || ulid::Ulid::new().to_string();
-            (
-                crate::ui::plan(&graph, &overlay, &edit, &|_| None, &mut mint),
-                source.replica.state().link,
-            )
-        })
-        .await
-        .map_err(|e| OpError::new(ErrorCode::Unavailable, "storage_unavailable", e.to_string()))?;
-        let answer = match planned {
-            Err(sentence) => api::GraphEditAnswerVm {
+        let not_kept = |sentence: String| {
+            serde_json::to_value(api::GraphEditAnswerVm {
                 ok: false,
                 kept: false,
                 request_id: None,
                 sentence,
                 created_node: None,
-            },
-            Ok(planned) => {
-                let target = serde_json::to_value(&input.target)
-                    .map_err(|e| OpError::new(ErrorCode::Internal, "internal", e.to_string()))?;
-                let kept = crate::ui::keep(&planned, link, &target, |id, input| {
-                    self.keep_call(id, input)
-                })
-                .await;
-                api::GraphEditAnswerVm {
-                    ok: kept.kept,
-                    kept: kept.kept,
-                    request_id: kept.request_id,
-                    sentence: kept.sentence,
-                    created_node: kept.created_node,
-                }
-            }
-        };
-        serde_json::to_value(answer)
+            })
             .map_err(|e| OpError::new(ErrorCode::Internal, "internal", e.to_string()))
+        };
+        if matches!(edit, api::GraphEditVm::CreateEntryNode { .. }) {
+            return not_kept(ENTRY_NODE_ELSEWHERE.to_owned());
+        }
+        let planning = source.clone();
+        let (planned, link) = tokio::task::spawn_blocking(move || {
+            let graph = crate::ui::Graph::new(planning.replica.as_ref(), &planning.database);
+            let overlay = crate::river::overlay(&graph, &planning, &state, &server);
+            let mut mint = || ulid::Ulid::new().to_string();
+            (
+                crate::ui::plan(&graph, &overlay, &edit, &|_| None, &mut mint),
+                planning.replica.state().link,
+            )
+        })
+        .await
+        .map_err(|e| OpError::new(ErrorCode::Unavailable, "storage_unavailable", e.to_string()))?;
+        let planned = match planned {
+            Ok(planned) => planned,
+            Err(sentence) => return not_kept(sentence),
+        };
+        if !local && !planned.replaces.is_empty() {
+            return not_kept(WAITING_HERE.to_owned());
+        }
+        // Keeping it would lock every edit waiting here (a credential fence).
+        if link == LinkState::Refused {
+            return not_kept(crate::ui::REFUSED_DEVICE.to_owned());
+        }
+        let kept = self.keep(&input.target, &source, &planned).await;
+        if let Err(OpError { reason, .. }) = &kept {
+            if reason == "moved" {
+                return not_kept(crate::ui::SENDING.to_owned());
+            }
+        }
+        let vm = crate::ui::kept(&kept, &planned);
+        serde_json::to_value(api::GraphEditAnswerVm {
+            ok: vm.kept,
+            kept: vm.kept,
+            request_id: vm.request_id,
+            sentence: vm.sentence,
+            created_node: vm.created_node,
+        })
+        .map_err(|e| OpError::new(ErrorCode::Internal, "internal", e.to_string()))
     }
 
-    /// What [`crate::ui::keep`] asks of the queue, run by this module's own
-    /// paths: `graph.enqueue`'s enqueue, and the withdrawal `graph.discard`
-    /// makes. No other operation is asked for.
-    async fn keep_call(&self, id: &'static str, input: Value) -> Reply {
-        match id {
-            "graph.enqueue" => {
-                let input: api::Targeted = serde_json::from_value(input)
-                    .map_err(|e| OpError::invalid_argument("", e.to_string()))?;
-                reply(self.apply_or_enqueue(input, true).await)
-            }
-            "graph.discard" => {
-                let input: api::Discard = serde_json::from_value(input)
-                    .map_err(|e| OpError::invalid_argument("", e.to_string()))?;
-                self.withdraw(input).await
-            }
-            other => Err(OpError::new(
-                ErrorCode::Internal,
-                "internal",
-                format!("{other} is not a queue step"),
+    /// Keep `planned` in `target`'s queue in one step with the withdrawal
+    /// of the edits it replaces: `graph.enqueue`'s answer, or why not (a
+    /// replaced edit the send driver took meanwhile is reason `moved`).
+    async fn keep(
+        &self,
+        target: &api::Target,
+        source: &Source,
+        planned: &crate::ui::Planned,
+    ) -> Reply {
+        let Opened { lifecycle, .. } = match self.open(target) {
+            Ok(opened) => opened,
+            Err(error) => return reply(error),
+        };
+        if let Some(error) = signals(&lifecycle, source, None).await {
+            return reply(error);
+        }
+        let prepared = match GraphClient::new(source.clone()).mint(&planned.change) {
+            Ok(prepared) => prepared,
+            Err(refusal) => return reply(fail(refusal.code(), "payload")),
+        };
+        let replaces: Vec<&str> = planned
+            .replaces
+            .iter()
+            .map(|joined| joined.request_id.as_str())
+            .collect();
+        match lifecycle.with_queue(|q| q.enqueue_replacing(&prepared, &replaces, now_ms())) {
+            Ok(()) => Ok(
+                json!({"ok": true, "request_id": prepared.request().request_id,
+                                "state": State::Queued.as_str()}),
+            ),
+            Err(LifecycleError::Queue(QueueError::Moved { .. })) => Err(OpError::new(
+                ErrorCode::Conflict,
+                "moved",
+                crate::ui::SENDING,
             )),
+            Err(error) => reply(lifecycle_error(&error)),
         }
     }
 

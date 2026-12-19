@@ -122,6 +122,57 @@ fn derived<T: schemars::JsonSchema>() -> Schema {
     schemars::schema_for!(T)
 }
 
+/// `T`'s schema without its words: every `description` and `title`
+/// removed at any depth, and no `$schema` (B3: `describe_operation` stays
+/// within its budget). For the journey's outputs, whose words are the
+/// view models' own documentation, not a caller's guide.
+fn lean<T: schemars::JsonSchema>() -> Schema {
+    let mut value = schemars::schema_for!(T).to_value();
+    strip(&mut value);
+    if let Some(object) = value.as_object_mut() {
+        object.remove("$schema");
+    }
+    schema_of(value)
+}
+
+/// Remove every `description` and `title` keyword under `value`; the keys
+/// of a map of names (`properties`, `$defs`) are names, never keywords.
+fn strip(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Object(object) => {
+            object.remove("description");
+            object.remove("title");
+            for (key, child) in object.iter_mut() {
+                match (key.as_str(), child) {
+                    (
+                        "properties" | "$defs" | "definitions" | "patternProperties",
+                        serde_json::Value::Object(names),
+                    ) => {
+                        names.values_mut().for_each(strip);
+                    }
+                    (_, child) => strip(child),
+                }
+            }
+        }
+        serde_json::Value::Array(items) => items.iter_mut().for_each(strip),
+        _ => {}
+    }
+}
+
+/// An input's schema with its own members' words kept (keeper-cli's help
+/// reads them) and its definitions lean (`graph.edit`'s edit, the river's
+/// enums): B3's budget.
+fn lean_defs<T: schemars::JsonSchema>() -> Schema {
+    let mut value = schemars::schema_for!(T).to_value();
+    if let Some(defs) = value
+        .get_mut("$defs")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        defs.values_mut().for_each(strip);
+    }
+    schema_of(value)
+}
+
 const APPLY_FORBID: &[&str] = &["/approval_id", "/event_time_ms"];
 
 /// A payload verb's one positional: the input itself, read from a JSON file
@@ -439,14 +490,14 @@ pub static OPERATIONS: &[OperationSpec] = &[
     read(
         "graph.river",
         "one frame of the river map: path, parent, stones with their rows, banks, edges and hidden counts, from this device's replica",
-        (derived::<River>, derived::<GraphRiverFrameVm>),
+        (lean_defs::<River>, lean::<GraphRiverFrameVm>),
         &["graph", "river"],
         &[],
     ),
     read(
         "graph.view_node",
         "the inspector's model of one node: properties with their locks, source locator and incoming links, from this device's replica",
-        (derived::<ViewNode>, derived::<GraphViewNodeVm>),
+        (derived::<ViewNode>, lean::<GraphViewNodeVm>),
         &["graph", "view-node"],
         &["/node"],
     ),
@@ -455,7 +506,7 @@ pub static OPERATIONS: &[OperationSpec] = &[
         ..read(
             "graph.find",
             "a search over titles and properties with filters, or a collection's members in order, one page grouped by collection, from this device's replica",
-            (derived::<Find>, derived::<GraphFindVm>),
+            (derived::<Find>, lean::<GraphFindVm>),
             &["graph", "find"],
             &[],
         )
@@ -465,7 +516,7 @@ pub static OPERATIONS: &[OperationSpec] = &[
         Kind::Stream,
         Effect::Read,
         "a tick with the changed node ids after each replica commit that changes the domain's graph rows, from this device's replica",
-        (derived::<Watch>, derived::<GraphWatchEventVm>),
+        (derived::<Watch>, lean::<GraphWatchEventVm>),
         &["graph", "watch"],
         &[],
     ),
@@ -481,7 +532,7 @@ pub static OPERATIONS: &[OperationSpec] = &[
             "graph.edit",
             Effect::Write,
             "one edit a person asks for, planned over this device's replica and kept in its queue (offline too), or proposed",
-            (derived::<Edit>, derived::<GraphEditAnswerVm>),
+            (lean_defs::<Edit>, lean::<GraphEditAnswerVm>),
             &["graph", "edit"],
             &[],
         )

@@ -38,6 +38,9 @@ use crate::ui::{self, Graph};
 pub const MAX_TEXT: usize = 200;
 /// The deepest a search under a collection goes.
 const MAX_DEPTH: usize = 64;
+/// The most entries each list filter (`tags`, `priorities`, `incoming`,
+/// `outgoing`, `properties`) takes.
+pub const MAX_FILTERS: usize = 16;
 
 /// A `graph.find` input checked: what the query binds.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -79,6 +82,20 @@ pub fn parse(input: &Find) -> Result<Parsed, OpError> {
             ))
         }
     };
+    for (pointer, len) in [
+        ("/tags", input.tags.len()),
+        ("/priorities", input.priorities.len()),
+        ("/incoming", input.incoming.len()),
+        ("/outgoing", input.outgoing.len()),
+        ("/properties", input.properties.len()),
+    ] {
+        if len > MAX_FILTERS {
+            return Err(OpError::invalid_argument(
+                pointer,
+                format!("at most {MAX_FILTERS}"),
+            ));
+        }
+    }
     let page = RIVER_LIMITS.find_page;
     if !(1..=page).contains(&input.limit) {
         return Err(OpError::invalid_argument("/limit", format!("1 to {page}")));
@@ -170,9 +187,9 @@ fn body(parsed: &Parsed, domain: &str) -> (Sql, Sql) {
             &format!(
                 " FROM kg_edges e JOIN kg_nodes n ON n.graph = e.graph AND n.id = e.to_id \
                  WHERE e.graph = ? AND e.from_id = ? AND e.type = 'contains' \
-                 AND e.lifecycle = 'active' AND {ACTIVE}"
+                 AND e.lifecycle = 'active' AND {ACTIVE} AND n.id <> ?"
             ),
-            [json!(domain), json!(collection)],
+            [json!(domain), json!(collection), json!(collection)],
         ),
         (scope, _) => {
             if let Some(collection) = scope {
@@ -194,8 +211,12 @@ fn body(parsed: &Parsed, domain: &str) -> (Sql, Sql) {
                 ),
                 [json!(domain)],
             );
-            if scope.is_some() {
-                from.push(" AND n.id IN (SELECT id FROM scope WHERE depth > 0)", []);
+            // Never the collection itself, even where `contains` loops back.
+            if let Some(collection) = scope {
+                from.push(
+                    " AND n.id IN (SELECT id FROM scope WHERE depth > 0) AND n.id <> ?",
+                    [json!(collection)],
+                );
             }
         }
     }
@@ -246,11 +267,19 @@ fn body(parsed: &Parsed, domain: &str) -> (Sql, Sql) {
             );
         }
     }
+    // `true` and `false` match the JSON booleans only; any other value a
+    // text or a number read as text, never a boolean.
     for (key, value) in &parsed.properties {
-        from.push(
-            " AND CAST(json_extract(n.properties, ?) AS TEXT) = ?",
-            [json!(format!("$.\"{key}\"")), json!(value)],
-        );
+        let path = json!(format!("$.\"{key}\""));
+        if matches!(value.as_str(), "true" | "false") {
+            from.push(" AND json_type(n.properties, ?) = ?", [path, json!(value)]);
+        } else {
+            from.push(
+                " AND json_type(n.properties, ?) NOT IN ('true', 'false') \
+                 AND CAST(json_extract(n.properties, ?) AS TEXT) = ?",
+                [path.clone(), path, json!(value)],
+            );
+        }
     }
     (with, from)
 }
@@ -302,7 +331,7 @@ pub fn find(source: &Source, parsed: &Parsed) -> Result<GraphFindVm, RiverError>
     let more = hits.len() > parsed.limit;
     hits.truncate(parsed.limit);
     let mut total = Sql::default();
-    total.push(&with.text, with.params);
+    total.push(&with.text, with.params.iter().cloned());
     total.push("SELECT COUNT(DISTINCT n.id) AS n", []);
     total.push(&from.text, from.params);
     let count = reader
@@ -317,7 +346,20 @@ pub fn find(source: &Source, parsed: &Parsed) -> Result<GraphFindVm, RiverError>
             .iter()
             .map(|id| (id.clone(), collection.clone()))
             .collect(),
-        _ => reader.holders(&ids)?,
+        // Under a collection: a holder inside the scope, else the first.
+        Some(_) => {
+            let mut inside = holders_in(&reader, &with, &ids)?;
+            let outside: Vec<String> = ids
+                .iter()
+                .filter(|id| !inside.contains_key(*id))
+                .cloned()
+                .collect();
+            for (child, holder) in reader.holders(&outside)? {
+                inside.entry(child).or_insert(holder);
+            }
+            inside
+        }
+        None => reader.holders(&ids)?,
     };
     let root = reader.root()?;
     let mut groups: Vec<GraphFindGroupVm> = Vec::new();
@@ -358,4 +400,42 @@ pub fn find(source: &Source, parsed: &Parsed) -> Result<GraphFindVm, RiverError>
         count,
         next: more.then(|| parsed.offset.saturating_add(parsed.limit).to_string()),
     })
+}
+
+/// Each of `ids`' holder inside the scope `with` defines (the collection
+/// or a collection under it): the active collection holding it by an
+/// active `contains` edge, the earliest order key first, then title, id.
+fn holders_in(
+    reader: &Reader<'_>,
+    with: &Sql,
+    ids: &[String],
+) -> Result<HashMap<String, Item>, RiverError> {
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let mut sql = Sql::default();
+    sql.push(&with.text, with.params.iter().cloned());
+    sql.push(
+        &format!(
+            "SELECT e.to_id AS child, {NODE}, \
+               MIN(json_extract(e.properties, '$.order_key')) AS order_key \
+             FROM kg_edges e JOIN kg_nodes n ON n.graph = e.graph AND n.id = e.from_id \
+             WHERE e.graph = ? AND e.type = 'contains' AND e.lifecycle = 'active' \
+             AND n.kind = 'Collection' AND {ACTIVE} AND e.from_id IN (SELECT id FROM scope) \
+             AND e.to_id IN ({}) \
+             GROUP BY e.to_id, n.id \
+             ORDER BY e.to_id, order_key IS NULL, order_key, n.title, n.id",
+            river::placeholders(ids.len())
+        ),
+        std::iter::once(json!(reader.domain)).chain(river::ids(ids)),
+    );
+    let mut out = HashMap::new();
+    for row in reader.query(&sql.text, &sql.params)? {
+        if let (Some(child), Some(item)) =
+            (river::text(&row, "child"), Item::of(&row, reader.domain))
+        {
+            out.entry(child).or_insert(item);
+        }
+    }
+    Ok(out)
 }

@@ -5542,7 +5542,6 @@
       "input": {
         "$defs": {
           "GraphEditVm": {
-            "description": "One edit a person asks for. Every precondition (revisions) is read by\nRust from the replica; the webview never sends one. `graph.edit` takes\nit as its input's `edit` (RJ/AD-3).",
             "oneOf": [
               {
                 "properties": {
@@ -5783,7 +5782,6 @@
                 "type": "object"
               },
               {
-                "description": "A node for a file or folder entry that has none: a file's\n`Resource`, a folder's `Collection` (by the manifest's kind).",
                 "properties": {
                   "entry_id": {
                     "type": "string"
@@ -5804,7 +5802,6 @@
                 "type": "object"
               },
               {
-                "description": "A node's priority (RJ/AD-4): its `okf:importance` written as 80, 50\nor 20.",
                 "properties": {
                   "kind": {
                     "const": "set_priority",
@@ -5825,7 +5822,6 @@
                 "type": "object"
               },
               {
-                "description": "A collection's view (RJ/AD-5): the fields given merged into its\n`okf:extra.keeper.view`, every other key of `okf:extra` left as it is.",
                 "properties": {
                   "kind": {
                     "const": "set_view",
@@ -5847,7 +5843,6 @@
                   },
                   "rows": {
                     "default": null,
-                    "description": "1 to `graphRiverMaxRows`.",
                     "format": "uint32",
                     "minimum": 0,
                     "type": [
@@ -5857,7 +5852,6 @@
                   },
                   "sort": {
                     "default": null,
-                    "description": "`order`, `title`, `date` or a property key.",
                     "type": [
                       "string",
                       "null"
@@ -5873,7 +5867,6 @@
             ]
           },
           "GraphRiverPriority": {
-            "description": "A node's priority (RJ/AD-4): its `okf:importance` read as a band —\nhigh at 67 or more, low at 33 or less, normal otherwise, absent or not a\nvalid importance.",
             "enum": [
               "low",
               "normal",
@@ -5882,27 +5875,22 @@
             "type": "string"
           },
           "GraphStoneMode": {
-            "description": "What a stone shows of its members (RJ/AD-5).",
             "oneOf": [
               {
                 "const": "title",
-                "description": "The title and counts only; the selected row and the selected row's\nlink sources are its only rows, so their edges can be drawn.",
                 "type": "string"
               },
               {
                 "const": "names",
-                "description": "A few members' names, collections or entries.",
                 "type": "string"
               },
               {
                 "const": "records",
-                "description": "Ordered rows of its entries (members that are not collections).",
                 "type": "string"
               }
             ]
           },
           "GraphTargetVm": {
-            "description": "Where a connection's other end is: an existing node or one the same\nedit creates.",
             "oneOf": [
               {
                 "properties": {
@@ -5943,7 +5931,6 @@
             ]
           },
           "GraphValueInput": {
-            "description": "A value typed into the properties editor.",
             "oneOf": [
               {
                 "properties": {
@@ -5962,7 +5949,6 @@
                 "type": "object"
               },
               {
-                "description": "As typed; Rust reads the number.",
                 "properties": {
                   "kind": {
                     "const": "number",
@@ -5998,7 +5984,6 @@
           },
           "Target": {
             "additionalProperties": false,
-            "description": "The domain an operation addresses: the agents server's address and the\ndatabase.",
             "properties": {
               "domain": {
                 "type": "string"
@@ -6074,11 +6059,8 @@
       },
       "kind": "command",
       "output": {
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "description": "What `graph.edit` came to: kept in this device's queue (or proposed),\nor refused before anything was kept, with the sentence that says so.",
         "properties": {
           "created_node": {
-            "description": "The node the edit created, when it made one.",
             "type": [
               "string",
               "null"
@@ -6088,11 +6070,9 @@
             "type": "boolean"
           },
           "ok": {
-            "description": "`true` exactly when the edit was kept.",
             "type": "boolean"
           },
           "request_id": {
-            "description": "The queue entry that holds it, when kept.",
             "type": [
               "string",
               "null"
@@ -6107,7 +6087,6 @@
           "kept",
           "sentence"
         ],
-        "title": "GraphEditAnswerVm",
         "type": "object"
       },
       "page": null,
@@ -6941,7 +6920,6 @@
       "output": {
         "$defs": {
           "GraphFindGroupVm": {
-            "description": "The hits one collection holds, in the page's order.",
             "properties": {
               "collection": {
                 "anyOf": [
@@ -6951,8 +6929,7 @@
                   {
                     "type": "null"
                   }
-                ],
-                "description": "The collection holding the hits (`None` for hits no collection\nholds, such as the domain's root)."
+                ]
               },
               "hits": {
                 "items": {
@@ -6961,7 +6938,6 @@
                 "type": "array"
               },
               "path": {
-                "description": "From the domain's root to the collection, both included (empty\nwithout a collection).",
                 "items": {
                   "$ref": "#/$defs/GraphRiverNodeVm"
                 },
@@ -6975,10 +6951,8 @@
             "type": "object"
           },
           "GraphFindHitVm": {
-            "description": "One hit of a search: a node and how many links end on it.",
             "properties": {
               "incoming": {
-                "description": "How many active `okf:links_to` edges from active nodes end on it.",
                 "format": "uint32",
                 "minimum": 0,
                 "type": "integer"
@@ -6994,10 +6968,8 @@
             "type": "object"
           },
           "GraphRiverNodeVm": {
-            "description": "A node as the river names it.",
             "properties": {
               "date": {
-                "description": "Its `okf:extra.date`, as written.",
                 "type": [
                   "string",
                   "null"
@@ -7007,7 +6979,6 @@
                 "type": "string"
               },
               "importance": {
-                "description": "Its `okf:importance`, when that is a valid importance (0 to 100).",
                 "format": "uint8",
                 "maximum": 255,
                 "minimum": 0,
@@ -7020,7 +6991,6 @@
                 "type": "string"
               },
               "link": {
-                "description": "`keeper://d/<domain>/node/<id>` (KD/AD-8), from [`node_link`].",
                 "type": "string"
               },
               "priority": {
@@ -7040,7 +7010,6 @@
             "type": "object"
           },
           "GraphRiverPriority": {
-            "description": "A node's priority (RJ/AD-4): its `okf:importance` read as a band —\nhigh at 67 or more, low at 33 or less, normal otherwise, absent or not a\nvalid importance.",
             "enum": [
               "low",
               "normal",
@@ -7049,11 +7018,8 @@
             "type": "string"
           }
         },
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "description": "One page of `graph.find`: hits grouped by the collection holding them,\nin the order of each group's first hit.",
         "properties": {
           "count": {
-            "description": "How many nodes match, on every page.",
             "format": "uint32",
             "minimum": 0,
             "type": "integer"
@@ -7068,18 +7034,15 @@
             "type": "array"
           },
           "next": {
-            "description": "The next page's `after`, `None` on the last page.",
             "type": [
               "string",
               "null"
             ]
           },
           "ok": {
-            "description": "Always `true`: the graph module's documents say `ok` (keeper-cli's\nexit code and sentence read it), a refusal being an error instead.",
             "type": "boolean"
           },
           "revision": {
-            "description": "The replica's revision the page was read at (its rows counter).",
             "type": "string"
           }
         },
@@ -7090,7 +7053,6 @@
           "groups",
           "count"
         ],
-        "title": "GraphFindVm",
         "type": "object"
       },
       "page": {
@@ -8947,7 +8909,6 @@
       "input": {
         "$defs": {
           "GraphRiverLayout": {
-            "description": "How the frame is laid out (RJ/AD-2): one level at a time, or the chart\nof up to [`RiverLimits::max_stones`] stones with unfolded branches.",
             "enum": [
               "journey",
               "chart"
@@ -8955,7 +8916,6 @@
             "type": "string"
           },
           "GraphRiverPriority": {
-            "description": "A node's priority (RJ/AD-4): its `okf:importance` read as a band —\nhigh at 67 or more, low at 33 or less, normal otherwise, absent or not a\nvalid importance.",
             "enum": [
               "low",
               "normal",
@@ -8965,7 +8925,6 @@
           },
           "Target": {
             "additionalProperties": false,
-            "description": "The domain an operation addresses: the agents server's address and the\ndatabase.",
             "properties": {
               "domain": {
                 "type": "string"
@@ -8987,14 +8946,14 @@
         "properties": {
           "budget": {
             "default": 9,
-            "description": "The most stones to draw: 1 to `graphRiverMaxStones` (9 with both\npanels open, 16 with both folded).",
+            "description": "The most stones: 1 to `graphRiverMaxStones`.",
             "format": "uint32",
             "minimum": 0,
             "type": "integer"
           },
           "focus": {
             "default": null,
-            "description": "The collection to frame; a member that is no collection frames its\ncollection with it selected. The domain's root when none is named.",
+            "description": "The collection to frame (a member: its collection); else the root.",
             "type": [
               "string",
               "null"
@@ -9007,18 +8966,18 @@
           "min_priority": {
             "$ref": "#/$defs/GraphRiverPriority",
             "default": "normal",
-            "description": "The lowest priority shown; lower stones and rows are counted, not\ndrawn."
+            "description": "The lowest priority drawn; lower ones are counted."
           },
           "page": {
             "default": 0,
-            "description": "Journey's page of the current stone's member collections, from 0.",
+            "description": "Journey's page of member collections, from 0.",
             "format": "uint32",
             "minimum": 0,
             "type": "integer"
           },
           "rows_per_stone": {
             "default": null,
-            "description": "Rows per stone for every stone, over each stone's own view: 1 to\n`graphRiverMaxRows`.",
+            "description": "Rows per stone: 1 to `graphRiverMaxRows`.",
             "format": "uint32",
             "minimum": 0,
             "type": [
@@ -9028,7 +8987,7 @@
           },
           "selected": {
             "default": null,
-            "description": "A row whose incoming `okf:links_to` edges the frame draws, with\ntheir sources' collections as stones.",
+            "description": "The row whose incoming links are drawn, with their sources.",
             "type": [
               "string",
               "null"
@@ -9036,7 +8995,7 @@
           },
           "sort": {
             "default": null,
-            "description": "A sort for every stone, over each stone's own view (`order`,\n`title`, `date` or a property key).",
+            "description": "A sort for every stone: `order`, `title`, `date` or a property key.",
             "type": [
               "string",
               "null"
@@ -9047,7 +9006,7 @@
           },
           "unfold": {
             "default": [],
-            "description": "Chart: member collections of the current stone whose own members\nare drawn as the next bank. One `--unfold` per stone on the command\nline (`x-cli-flag`).",
+            "description": "Chart: member collections drawn with their members (`--unfold`).",
             "items": {
               "type": "string"
             },
@@ -9076,45 +9035,37 @@
       "output": {
         "$defs": {
           "GraphRiverBankVm": {
-            "description": "One bank: an owner stone's member collections drawn as stones.",
             "properties": {
               "below_priority": {
-                "description": "Of those, the ones below the frame's shown priority.",
                 "format": "uint32",
                 "minimum": 0,
                 "type": "integer"
               },
               "first": {
-                "description": "The position of the first stone drawn, in the bank's order\n(Journey's page).",
                 "format": "uint32",
                 "minimum": 0,
                 "type": "integer"
               },
               "hidden_edges": {
-                "description": "Active `okf:links_to` edges on the members not drawn.",
                 "format": "uint32",
                 "minimum": 0,
                 "type": "integer"
               },
               "hidden_nodes": {
-                "description": "Member collections not drawn.",
                 "format": "uint32",
                 "minimum": 0,
                 "type": "integer"
               },
               "owner": {
-                "description": "The stone whose members these are.",
                 "type": "string"
               },
               "stones": {
-                "description": "The stones drawn, in the bank's order.",
                 "items": {
                   "type": "string"
                 },
                 "type": "array"
               },
               "total": {
-                "description": "How many member collections the owner has.",
                 "format": "uint32",
                 "minimum": 0,
                 "type": "integer"
@@ -9132,27 +9083,23 @@
             "type": "object"
           },
           "GraphRiverEdgeVm": {
-            "description": "One edge drawn between stones or rows.",
             "properties": {
               "from": {
                 "type": "string"
               },
               "from_stone": {
-                "description": "The stone `from` is (or is a row of).",
                 "type": "string"
               },
               "id": {
                 "type": "string"
               },
               "relation": {
-                "description": "`contains` or `okf:links_to`.",
                 "type": "string"
               },
               "to": {
                 "type": "string"
               },
               "to_stone": {
-                "description": "The stone `to` is (or is a row of).",
                 "type": "string"
               }
             },
@@ -9167,7 +9114,6 @@
             "type": "object"
           },
           "GraphRiverLayout": {
-            "description": "How the frame is laid out (RJ/AD-2): one level at a time, or the chart\nof up to [`RiverLimits::max_stones`] stones with unfolded branches.",
             "enum": [
               "journey",
               "chart"
@@ -9175,10 +9121,8 @@
             "type": "string"
           },
           "GraphRiverNodeVm": {
-            "description": "A node as the river names it.",
             "properties": {
               "date": {
-                "description": "Its `okf:extra.date`, as written.",
                 "type": [
                   "string",
                   "null"
@@ -9188,7 +9132,6 @@
                 "type": "string"
               },
               "importance": {
-                "description": "Its `okf:importance`, when that is a valid importance (0 to 100).",
                 "format": "uint8",
                 "maximum": 255,
                 "minimum": 0,
@@ -9201,7 +9144,6 @@
                 "type": "string"
               },
               "link": {
-                "description": "`keeper://d/<domain>/node/<id>` (KD/AD-8), from [`node_link`].",
                 "type": "string"
               },
               "priority": {
@@ -9221,7 +9163,6 @@
             "type": "object"
           },
           "GraphRiverPriority": {
-            "description": "A node's priority (RJ/AD-4): its `okf:importance` read as a band —\nhigh at 67 or more, low at 33 or less, normal otherwise, absent or not a\nvalid importance.",
             "enum": [
               "low",
               "normal",
@@ -9230,35 +9171,28 @@
             "type": "string"
           },
           "GraphRiverRole": {
-            "description": "Where a stone stands in the frame.",
             "oneOf": [
               {
                 "const": "current",
-                "description": "The framed collection, in the river.",
                 "type": "string"
               },
               {
                 "const": "parent",
-                "description": "The collection holding it, on the left bank.",
                 "type": "string"
               },
               {
                 "const": "child",
-                "description": "A member collection of the current stone or of an unfolded stone.",
                 "type": "string"
               },
               {
                 "const": "source",
-                "description": "The collection of a source of the selected row's incoming links.",
                 "type": "string"
               }
             ]
           },
           "GraphRiverRowVm": {
-            "description": "One row of a stone: a member it lists.",
             "properties": {
               "incoming": {
-                "description": "How many active `okf:links_to` edges end on it.",
                 "format": "uint32",
                 "minimum": 0,
                 "type": "integer"
@@ -9267,7 +9201,6 @@
                 "$ref": "#/$defs/GraphRiverNodeVm"
               },
               "selected": {
-                "description": "It is the frame's selected node.",
                 "type": "boolean"
               }
             },
@@ -9279,41 +9212,34 @@
             "type": "object"
           },
           "GraphRiverStoneVm": {
-            "description": "One stone of the frame.",
             "properties": {
               "bank": {
-                "description": "The bank it is drawn in: the id of the bank's owner (a child stone).",
                 "type": [
                   "string",
                   "null"
                 ]
               },
               "below_priority": {
-                "description": "Of those, the ones below the frame's shown priority.",
                 "format": "uint32",
                 "minimum": 0,
                 "type": "integer"
               },
               "collections": {
-                "description": "Its member collections.",
                 "format": "uint32",
                 "minimum": 0,
                 "type": "integer"
               },
               "entries": {
-                "description": "Its other members (entries).",
                 "format": "uint32",
                 "minimum": 0,
                 "type": "integer"
               },
               "hidden_edges": {
-                "description": "Active `okf:links_to` edges on it or its rows whose other end is not\nin the frame.",
                 "format": "uint32",
                 "minimum": 0,
                 "type": "integer"
               },
               "hidden_nodes": {
-                "description": "The members its mode lists that are not rows (all of them for a\n`title` stone without a selected row or link source).",
                 "format": "uint32",
                 "minimum": 0,
                 "type": "integer"
@@ -9331,7 +9257,6 @@
                 "type": "array"
               },
               "unfolded": {
-                "description": "Its member collections are drawn as a bank of their own (Chart).",
                 "type": "boolean"
               },
               "view": {
@@ -9353,43 +9278,35 @@
             "type": "object"
           },
           "GraphStoneMode": {
-            "description": "What a stone shows of its members (RJ/AD-5).",
             "oneOf": [
               {
                 "const": "title",
-                "description": "The title and counts only; the selected row and the selected row's\nlink sources are its only rows, so their edges can be drawn.",
                 "type": "string"
               },
               {
                 "const": "names",
-                "description": "A few members' names, collections or entries.",
                 "type": "string"
               },
               {
                 "const": "records",
-                "description": "Ordered rows of its entries (members that are not collections).",
                 "type": "string"
               }
             ]
           },
           "GraphStoneViewVm": {
-            "description": "A stone's view (RJ/AD-5): its `okf:extra.keeper.view`, each field that\nis absent or not valid read as the layout's default.",
             "properties": {
               "mode": {
                 "$ref": "#/$defs/GraphStoneMode"
               },
               "rows": {
-                "description": "1 to [`RiverLimits::max_rows`].",
                 "format": "uint32",
                 "minimum": 0,
                 "type": "integer"
               },
               "sort": {
-                "description": "`order` (the drive's own order), `title`, `date` (newest first) or a\nproperty key (ascending).",
                 "type": "string"
               },
               "stored": {
-                "description": "Whether the node carries a view of its own (`okf:extra.keeper.view`\nis an object).",
                 "type": "boolean"
               }
             },
@@ -9402,8 +9319,6 @@
             "type": "object"
           }
         },
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "description": "One frame of the river map (`graph.river`).",
         "properties": {
           "banks": {
             "items": {
@@ -9412,13 +9327,11 @@
             "type": "array"
           },
           "below_priority": {
-            "description": "Of the collections not drawn, the ones below `min_priority` (every\nbank's; a stone's rows below it are the stone's own count).",
             "format": "uint32",
             "minimum": 0,
             "type": "integer"
           },
           "budget": {
-            "description": "The most stones this frame could draw.",
             "format": "uint32",
             "minimum": 0,
             "type": "integer"
@@ -9433,17 +9346,14 @@
             "type": "array"
           },
           "focus": {
-            "description": "The current stone's id.",
             "type": "string"
           },
           "hidden_edges": {
-            "description": "Edges on drawn stones and rows that are not drawn.",
             "format": "uint32",
             "minimum": 0,
             "type": "integer"
           },
           "hidden_nodes": {
-            "description": "Collections not drawn as stones: every bank's, and the source\ncollections past the three drawn (a stone's rows not listed are the\nstone's own count).",
             "format": "uint32",
             "minimum": 0,
             "type": "integer"
@@ -9455,31 +9365,26 @@
             "$ref": "#/$defs/GraphRiverPriority"
           },
           "ok": {
-            "description": "Always `true`: the graph module's documents say `ok` (keeper-cli's\nexit code and sentence read it), a refusal being an error instead.",
             "type": "boolean"
           },
           "page": {
-            "description": "Journey's page of the current stone's member collections.",
             "format": "uint32",
             "minimum": 0,
             "type": "integer"
           },
           "parent": {
-            "description": "The parent stone's id (`None` at the root).",
             "type": [
               "string",
               "null"
             ]
           },
           "path": {
-            "description": "From the domain's root to the current stone.",
             "items": {
               "$ref": "#/$defs/GraphRiverNodeVm"
             },
             "type": "array"
           },
           "revision": {
-            "description": "The replica's revision the frame was read at (its rows counter).",
             "type": "string"
           },
           "selected": {
@@ -9490,8 +9395,7 @@
               {
                 "type": "null"
               }
-            ],
-            "description": "The selected node: a row, never a stone of its own."
+            ]
           },
           "stones": {
             "items": {
@@ -9517,7 +9421,6 @@
           "hidden_edges",
           "below_priority"
         ],
-        "title": "GraphRiverFrameVm",
         "type": "object"
       },
       "page": null,
@@ -9847,14 +9750,11 @@
       "output": {
         "$defs": {
           "GraphInspectorPropertyVm": {
-            "description": "One property in the inspector.",
             "properties": {
               "display": {
-                "description": "The value as the inspector shows it.",
                 "type": "string"
               },
               "editable": {
-                "description": "Whether a person may change its value here.",
                 "type": "boolean"
               },
               "key": {
@@ -9867,14 +9767,12 @@
                 "$ref": "#/$defs/GraphLock"
               },
               "pending": {
-                "description": "`setting` or `removing` while an edit of this device waits to sync.",
                 "type": [
                   "string",
                   "null"
                 ]
               },
               "reason": {
-                "description": "Why it is locked or not editable here, when it is either.",
                 "type": [
                   "string",
                   "null"
@@ -9893,10 +9791,8 @@
             "type": "object"
           },
           "GraphLocatorVm": {
-            "description": "The file a node stands for, as its `$locator` names it.",
             "properties": {
               "entry_id": {
-                "description": "The entry it names, for a drive's file.",
                 "type": [
                   "string",
                   "null"
@@ -9915,7 +9811,6 @@
                 ]
               },
               "locator": {
-                "description": "The locator's text (`files:<domain>/<entry_id>` for a drive's file).",
                 "type": [
                   "string",
                   "null"
@@ -9931,32 +9826,26 @@
             "type": "object"
           },
           "GraphLock": {
-            "description": "Why a property is not a person's to change in the inspector.",
             "oneOf": [
               {
                 "const": "source",
-                "description": "Set by the file or folder the node stands for.",
                 "type": "string"
               },
               {
                 "const": "derived",
-                "description": "Written with a model's description of the node; it changes with it.",
                 "type": "string"
               },
               {
                 "const": "server",
-                "description": "Kept by the server (an assertion's status, a definition, a reserved\nmember).",
                 "type": "string"
               },
               {
                 "const": "none",
-                "description": "Not locked.",
                 "type": "string"
               }
             ]
           },
           "GraphRiverLinkVm": {
-            "description": "One link ending on the inspected node.",
             "properties": {
               "collection": {
                 "anyOf": [
@@ -9966,14 +9855,12 @@
                   {
                     "type": "null"
                   }
-                ],
-                "description": "The collection holding the source, when one does."
+                ]
               },
               "edge_id": {
                 "type": "string"
               },
               "relation": {
-                "description": "The edge's type (`okf:links_to`, …).",
                 "type": "string"
               },
               "source": {
@@ -9988,10 +9875,8 @@
             "type": "object"
           },
           "GraphRiverNodeVm": {
-            "description": "A node as the river names it.",
             "properties": {
               "date": {
-                "description": "Its `okf:extra.date`, as written.",
                 "type": [
                   "string",
                   "null"
@@ -10001,7 +9886,6 @@
                 "type": "string"
               },
               "importance": {
-                "description": "Its `okf:importance`, when that is a valid importance (0 to 100).",
                 "format": "uint8",
                 "maximum": 255,
                 "minimum": 0,
@@ -10014,7 +9898,6 @@
                 "type": "string"
               },
               "link": {
-                "description": "`keeper://d/<domain>/node/<id>` (KD/AD-8), from [`node_link`].",
                 "type": "string"
               },
               "priority": {
@@ -10034,7 +9917,6 @@
             "type": "object"
           },
           "GraphRiverPriority": {
-            "description": "A node's priority (RJ/AD-4): its `okf:importance` read as a band —\nhigh at 67 or more, low at 33 or less, normal otherwise, absent or not a\nvalid importance.",
             "enum": [
               "low",
               "normal",
@@ -10043,43 +9925,35 @@
             "type": "string"
           },
           "GraphStoneMode": {
-            "description": "What a stone shows of its members (RJ/AD-5).",
             "oneOf": [
               {
                 "const": "title",
-                "description": "The title and counts only; the selected row and the selected row's\nlink sources are its only rows, so their edges can be drawn.",
                 "type": "string"
               },
               {
                 "const": "names",
-                "description": "A few members' names, collections or entries.",
                 "type": "string"
               },
               {
                 "const": "records",
-                "description": "Ordered rows of its entries (members that are not collections).",
                 "type": "string"
               }
             ]
           },
           "GraphStoneViewVm": {
-            "description": "A stone's view (RJ/AD-5): its `okf:extra.keeper.view`, each field that\nis absent or not valid read as the layout's default.",
             "properties": {
               "mode": {
                 "$ref": "#/$defs/GraphStoneMode"
               },
               "rows": {
-                "description": "1 to [`RiverLimits::max_rows`].",
                 "format": "uint32",
                 "minimum": 0,
                 "type": "integer"
               },
               "sort": {
-                "description": "`order` (the drive's own order), `title`, `date` (newest first) or a\nproperty key (ascending).",
                 "type": "string"
               },
               "stored": {
-                "description": "Whether the node carries a view of its own (`okf:extra.keeper.view`\nis an object).",
                 "type": "boolean"
               }
             },
@@ -10092,7 +9966,6 @@
             "type": "object"
           },
           "GraphValueKind": {
-            "description": "How a property's value is shown and edited.",
             "oneOf": [
               {
                 "enum": [
@@ -10104,14 +9977,11 @@
               },
               {
                 "const": "structured",
-                "description": "A list, an object, a typed reference or null: shown, removable, not\nedited here.",
                 "type": "string"
               }
             ]
           }
         },
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "description": "The inspector's model of one node (`graph.view_node`).",
         "properties": {
           "description": {
             "type": [
@@ -10123,11 +9993,9 @@
             "type": "string"
           },
           "editable": {
-            "description": "Whether a person may edit it here, and why not.",
             "type": "boolean"
           },
           "incoming": {
-            "description": "Its incoming links (`contains` aside), the first\n[`GraphViewNodeVm::incoming_total`] of them at most a page.",
             "items": {
               "$ref": "#/$defs/GraphRiverLinkVm"
             },
@@ -10139,7 +10007,6 @@
             "type": "integer"
           },
           "lifecycle": {
-            "description": "`active` or `archived`.",
             "type": "string"
           },
           "locator": {
@@ -10156,14 +10023,12 @@
             "$ref": "#/$defs/GraphRiverNodeVm"
           },
           "node_revision": {
-            "description": "The node's accepted revision (`None` for a node only an edit waiting\nto sync creates).",
             "type": [
               "string",
               "null"
             ]
           },
           "ok": {
-            "description": "Always `true`: the graph module's documents say `ok` (keeper-cli's\nexit code and sentence read it), a refusal being an error instead.",
             "type": "boolean"
           },
           "parent": {
@@ -10174,11 +10039,9 @@
               {
                 "type": "null"
               }
-            ],
-            "description": "The collection holding it, when one does."
+            ]
           },
           "parent_lock": {
-            "description": "Why the collection holding it is not a person's to change here (a\nnode standing for a drive's file or folder is held where the drive's\npath puts it), when it is not.",
             "type": [
               "string",
               "null"
@@ -10191,7 +10054,6 @@
             "type": "array"
           },
           "queue_sentence": {
-            "description": "Why this device's edits of the domain cannot be read now.",
             "type": [
               "string",
               "null"
@@ -10220,8 +10082,7 @@
               {
                 "type": "null"
               }
-            ],
-            "description": "A collection's view (RJ/AD-5), as its stone reads it in Journey."
+            ]
           }
         },
         "required": [
@@ -10236,7 +10097,6 @@
           "incoming_total",
           "editable"
         ],
-        "title": "GraphViewNodeVm",
         "type": "object"
       },
       "page": null,
@@ -10302,11 +10162,8 @@
       "input_enums": {},
       "kind": "stream",
       "output": {
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "description": "One tick of `graph.watch`: the replica moved and these nodes changed.",
         "properties": {
           "changed": {
-            "description": "The ids of the nodes whose rows, edges, contents or tags changed,\nsorted, at most a thousand.",
             "items": {
               "type": "string"
             },
@@ -10316,11 +10173,9 @@
             "type": "string"
           },
           "more": {
-            "description": "More nodes changed than `changed` lists: read the frame again whole.",
             "type": "boolean"
           },
           "revision": {
-            "description": "The replica's revision the change was read at (its rows counter).",
             "type": "string"
           }
         },
@@ -10330,7 +10185,6 @@
           "changed",
           "more"
         ],
-        "title": "GraphWatchEventVm",
         "type": "object"
       },
       "page": null,
