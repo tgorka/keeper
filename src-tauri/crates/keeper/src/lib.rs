@@ -205,8 +205,9 @@ mod zero_egress;
 mod web_auth;
 #[cfg(target_os = "ios")]
 mod web_auth_apple;
-// The A2UI store's sync target (E04 story 1): desktop only (A2UI/AD-1).
-#[cfg(not(any(target_os = "ios", target_os = "android")))]
+// The A2UI store's sync target (E04 story 1): beside the store, which only
+// the holder of the data directory's lock opens (macOS, story 123.3).
+#[cfg(target_os = "macos")]
 mod a2ui_sync;
 // keeper's local socket and the data directory's lock (story 123.3).
 #[cfg(target_os = "macos")]
@@ -2060,6 +2061,11 @@ pub fn run() {
             // dropped.
             #[cfg(desktop)]
             notes_vault::flush_for_quit();
+            // The A2UI surfaces' rows still inside a coalescing window reach
+            // the sync target's replica outbox, bounded; its run loop stops
+            // (E04 story 1). A store on this device alone has nothing to do.
+            #[cfg(target_os = "macos")]
+            a2ui_store::stop_for_quit();
             // Ask the sync supervisor to stop before the account teardown
             // below: the engine finishes the unit it holds and leaves its
             // journal row intact, so an interrupted push is re-driven next
