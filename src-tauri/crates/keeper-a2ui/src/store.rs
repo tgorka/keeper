@@ -449,6 +449,7 @@ fn remote_definition(text: &str, title: Option<&str>) -> Result<Definition, A2ui
     }
     for component in &definition.components {
         validate::scan_map(component, true)?;
+        validate::json_depth(component, validate::COMPONENT_DEPTH)?;
     }
     if let Some(title) = title {
         validate::scan(&Value::String(title.to_owned()), false)?;
@@ -569,8 +570,9 @@ fn only_state_containers(doc: &LoroDoc, before: &VersionVector) -> Result<(), A2
     Ok(())
 }
 
-/// A surface id fit to log: the caller's text only when it is well formed.
-fn shown(surface_id: &str) -> &str {
+/// A surface id fit to log: the caller's (or a replica's) text only when
+/// it is well formed.
+pub(crate) fn shown(surface_id: &str) -> &str {
     if validate::surface_id(surface_id).is_ok() {
         surface_id
     } else {
@@ -901,6 +903,7 @@ impl Store {
         }
         for component in &input.components {
             validate::scan_map(component, true)?;
+            validate::json_depth(component, validate::COMPONENT_DEPTH)?;
         }
         if let Some(state) = &input.state {
             validate::scan_map(state, false)?;
@@ -1349,6 +1352,7 @@ impl Store {
         }
         validate::scan(&Value::String(input.event.clone()), false)?;
         validate::scan_map(&input.context, false)?;
+        validate::json_depth(&input.context, 0)?;
 
         let now = self.clock.now_ms();
         let action = ActionRecord {

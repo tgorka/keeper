@@ -33,7 +33,9 @@ static STORE: OnceLock<Arc<Store>> = OnceLock::new();
 static SYNC: Mutex<Option<Running>> = Mutex::new(None);
 
 /// Set once the app quits: the run loop's end is then expected, not a
-/// closed link to report.
+/// closed link to report, and an opening that finishes after it starts no
+/// run loop. Set and read under [`SYNC`]'s lock ([`quit`],
+/// [`start_unless_quitting`]).
 static QUITTING: AtomicBool = AtomicBool::new(false);
 
 /// How long the quit waits for the rows still in the coalescing window to
@@ -56,13 +58,24 @@ pub(crate) async fn open(data_dir: PathBuf) {
         return;
     }
     let read_dir = data_dir.clone();
-    let Ok(settings) =
-        tauri::async_runtime::spawn_blocking(move || crate::a2ui_sync::settings(&read_dir)).await
+    let Ok((settings, stored_server)) = tauri::async_runtime::spawn_blocking(move || {
+        (
+            crate::a2ui_sync::settings(&read_dir),
+            crate::a2ui_sync::stored_server(&read_dir),
+        )
+    })
+    .await
     else {
         tracing::error!("a2ui: the sync settings were not read; agents cannot draw surfaces");
         return;
     };
-    let link = crate::a2ui_sync::sync_link(&data_dir, &settings, crate::hq_ipc::service()).await;
+    let link = crate::a2ui_sync::sync_link(
+        &data_dir,
+        &settings,
+        stored_server.as_deref(),
+        crate::hq_ipc::service(),
+    )
+    .await;
     let opened =
         tauri::async_runtime::spawn_blocking(move || open_in(&STORE, &data_dir, link)).await;
     let backend = match opened {
@@ -82,19 +95,53 @@ pub(crate) async fn open(data_dir: PathBuf) {
             return;
         }
     };
-    tracing::info!(
-        "a2ui: surfaces sync through the target's domain; a target changed later takes effect at the next start"
-    );
-    let loop_backend = backend.clone();
-    let task = tauri::async_runtime::spawn(async move {
-        loop_backend.run().await;
-        if !QUITTING.load(Ordering::Relaxed) {
-            tracing::warn!(
-                "a2ui: the sync target's replica closed; surfaces stay on this device until the next start"
-            );
-        }
+    // A quit while the store opened took nothing to stop: no run loop
+    // starts after it (Review 3 (Neon), finding 7).
+    let started = start_unless_quitting(&SYNC, &QUITTING, || {
+        let loop_backend = backend.clone();
+        let task = tauri::async_runtime::spawn(async move {
+            loop_backend.run().await;
+            if !QUITTING.load(Ordering::Acquire) {
+                tracing::warn!(
+                    "a2ui: the sync target's replica closed; surfaces stay on this device until the next start"
+                );
+            }
+        });
+        Running { backend, task }
     });
-    *SYNC.lock().unwrap_or_else(PoisonError::into_inner) = Some(Running { backend, task });
+    if started {
+        tracing::info!(
+            "a2ui: surfaces sync through the target's domain; a target changed later takes effect at the next start"
+        );
+    } else {
+        tracing::info!(
+            "a2ui: the app quits as the store opens; what waits is sent at the next start"
+        );
+    }
+}
+
+/// Run `start` and keep what it answers in `slot`, unless `quitting` is
+/// set: checked under `slot`'s lock, where [`quit`] sets it and takes what
+/// runs, so a run loop either starts before the quit (and the quit stops
+/// it) or never. Answers whether it started.
+fn start_unless_quitting<T>(
+    slot: &Mutex<Option<T>>,
+    quitting: &AtomicBool,
+    start: impl FnOnce() -> T,
+) -> bool {
+    let mut running = slot.lock().unwrap_or_else(PoisonError::into_inner);
+    if quitting.load(Ordering::Acquire) {
+        return false;
+    }
+    *running = Some(start());
+    true
+}
+
+/// Mark the quit and take what runs, under `slot`'s lock.
+fn quit<T>(slot: &Mutex<Option<T>>, quitting: &AtomicBool) -> Option<T> {
+    let mut running = slot.lock().unwrap_or_else(PoisonError::into_inner);
+    quitting.store(true, Ordering::Release);
+    running.take()
 }
 
 /// [`open`]'s blocking part, into `slot`: the process's [`STORE`], or a
@@ -144,10 +191,7 @@ pub(crate) fn get() -> Option<Arc<Store>> {
 /// still waiting in a coalescing window to the replica's outbox. Called
 /// once from the app's exit; a store with no replication does nothing.
 pub(crate) fn stop_for_quit() {
-    QUITTING.store(true, Ordering::Relaxed);
-    let Some(Running { backend, task }) =
-        SYNC.lock().unwrap_or_else(PoisonError::into_inner).take()
-    else {
+    let Some(Running { backend, task }) = quit(&SYNC, &QUITTING) else {
         return;
     };
     task.abort();
@@ -188,6 +232,26 @@ mod tests {
         assert!(Arc::ptr_eq(&kept, slot.get().expect("still open")));
         assert!(first.path().join("a2ui").join("a2ui.db").exists());
         assert!(!second.path().join("a2ui").exists());
+    }
+
+    /// Review 3 (Neon), finding 7: a quit while the store opens (it took
+    /// nothing to stop) keeps the run loop from starting after it; with no
+    /// quit, it starts and the quit takes it.
+    #[test]
+    fn a_quit_before_the_sync_starts_keeps_it_from_starting() {
+        let slot = Mutex::new(None::<u8>);
+        let quitting = AtomicBool::new(false);
+        assert_eq!(quit(&slot, &quitting), None, "nothing runs yet");
+        let mut called = false;
+        assert!(!start_unless_quitting(&slot, &quitting, || {
+            called = true;
+            1
+        }));
+        assert!(!called, "nothing was spawned");
+        assert!(slot.lock().expect("slot").is_none());
+        let quitting = AtomicBool::new(false);
+        assert!(start_unless_quitting(&slot, &quitting, || 2));
+        assert_eq!(quit(&slot, &quitting), Some(2));
     }
 
     /// E04-REQ-04: with no target stored, the settings name none, so the

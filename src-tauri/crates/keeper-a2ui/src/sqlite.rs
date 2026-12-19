@@ -74,6 +74,11 @@ const MIGRATIONS: &[&str] = &[
     DELETE FROM meta WHERE key IN ('epoch_floor', 'revision_floor');
     ALTER TABLE snapshot ADD COLUMN arrived INTEGER NOT NULL DEFAULT 0;
     ALTER TABLE delta ADD COLUMN arrived INTEGER NOT NULL DEFAULT 0;",
+    // v4 (E04 story 1, Review 3 (Neon)): when this device first wrote a
+    // delta, so a delta sent again carries the same `created_at_ms` (the
+    // agents server refuses a change of it); absent for an arrived delta
+    // and one written before v4.
+    "ALTER TABLE delta ADD COLUMN created_at_ms INTEGER;",
 ];
 
 /// The key of the database's peer id in `meta`.
@@ -88,6 +93,9 @@ pub(crate) struct Origins {
     pub(crate) snapshot_arrived: bool,
     /// Per delta, in the order [`StoredSurface::deltas`] holds them.
     pub(crate) deltas_arrived: Vec<bool>,
+    /// Per delta, in the same order: when this device first wrote it
+    /// ([`LocalSqliteBackend::commit_at`]), if it recorded that.
+    pub(crate) deltas_created_ms: Vec<Option<u64>>,
 }
 
 fn storage(error: impl std::fmt::Display) -> PortError {
@@ -175,14 +183,46 @@ impl LocalSqliteBackend {
     }
 
     /// One `IMMEDIATE` transaction: every change or none; `arrived` marks
-    /// the blobs it stores as a replica's.
-    fn commit_as(&self, changes: &[Change], arrived: bool) -> Result<(), PortError> {
+    /// the blobs it stores as a replica's, and the deltas it appends record
+    /// `created_ms` as when they were written.
+    fn commit_as(
+        &self,
+        changes: &[Change],
+        arrived: bool,
+        created_ms: Option<u64>,
+    ) -> Result<(), PortError> {
         let mut conn = self.conn()?;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(storage)?;
         for change in changes {
-            apply(&tx, change, arrived)?;
+            apply(&tx, change, arrived, created_ms)?;
+        }
+        tx.commit().map_err(storage)
+    }
+
+    /// [`StateBackend::commit`] at `now_ms`: the deltas it appends record it,
+    /// so a replicating backend sends each one with the same
+    /// `created_at_ms` every time.
+    pub(crate) fn commit_at(&self, changes: &[Change], now_ms: u64) -> Result<(), PortError> {
+        self.commit_as(changes, false, Some(now_ms))
+    }
+
+    /// Clear the tombstone the floors of `surface_ids` keep: surfaces
+    /// deleted here that never left this device, whose deletion a
+    /// replicating backend must not answer another device's surface of the
+    /// same id with after a restart (Review 3 (Neon), finding 5).
+    pub(crate) fn forget_tombstones(&self, surface_ids: &[String]) -> Result<(), PortError> {
+        let mut conn = self.conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(storage)?;
+        for surface_id in surface_ids {
+            tx.execute(
+                "UPDATE surface_floor SET tombstone_rev = NULL WHERE surface_id = ?1",
+                [surface_id],
+            )
+            .map_err(storage)?;
         }
         tx.commit().map_err(storage)
     }
@@ -200,16 +240,26 @@ impl LocalSqliteBackend {
             .map_err(storage)?
             .is_none_or(|arrived| arrived != 0);
         let mut stmt = conn
-            .prepare_cached("SELECT arrived FROM delta WHERE surface_id = ?1 ORDER BY seq")
+            .prepare_cached(
+                "SELECT arrived, created_at_ms FROM delta WHERE surface_id = ?1 ORDER BY seq",
+            )
             .map_err(storage)?;
-        let deltas_arrived = stmt
-            .query_map([surface_id], |r| r.get::<_, i64>(0).map(|a| a != 0))
+        let (deltas_arrived, deltas_created_ms) = stmt
+            .query_map([surface_id], |r| {
+                Ok((
+                    r.get::<_, i64>(0)? != 0,
+                    r.get::<_, Option<i64>>(1)?.map(from_sql),
+                ))
+            })
             .map_err(storage)?
             .collect::<Result<Vec<_>, _>>()
-            .map_err(storage)?;
+            .map_err(storage)?
+            .into_iter()
+            .unzip();
         Ok(Origins {
             snapshot_arrived,
             deltas_arrived,
+            deltas_created_ms,
         })
     }
 }
@@ -395,8 +445,28 @@ fn raise_floor(tx: &Transaction<'_>, surface_id: &str, deleted: bool) -> Result<
     Ok(())
 }
 
-/// Apply `change`; `arrived` marks the blobs it stores as a replica's.
-fn apply(tx: &Transaction<'_>, change: &Change, arrived: bool) -> Result<(), PortError> {
+/// Whether a compaction of `surface_id` covering its first `covered`
+/// deltas folds in anything of this device's own: one of those deltas, or
+/// the snapshot it replaces.
+fn folds_own(tx: &Transaction<'_>, surface_id: &str, covered: usize) -> Result<bool, PortError> {
+    tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM snapshot WHERE surface_id = ?1 AND arrived = 0) \
+         OR EXISTS (SELECT 1 FROM (SELECT arrived FROM delta WHERE surface_id = ?1 \
+         ORDER BY seq LIMIT ?2) WHERE arrived = 0)",
+        params![surface_id, i64::try_from(covered).map_err(storage)?],
+        |r| r.get::<_, bool>(0),
+    )
+    .map_err(storage)
+}
+
+/// Apply `change`; `arrived` marks the blobs it stores as a replica's, and
+/// a delta it appends records `created_ms`.
+fn apply(
+    tx: &Transaction<'_>,
+    change: &Change,
+    arrived: bool,
+    created_ms: Option<u64>,
+) -> Result<(), PortError> {
     match change {
         Change::PutSurface(row) => {
             tx.prepare_cached(&format!(
@@ -445,8 +515,14 @@ fn apply(tx: &Transaction<'_>, change: &Change, arrived: bool) -> Result<(), Por
                 )));
             }
             match snapshot {
-                Some(snapshot) => tx
-                    .execute(
+                Some(snapshot) => {
+                    // A compaction an arrival triggers is the replica's only
+                    // when all it folds in arrived too: one that covers an
+                    // own delta or replaces an own snapshot carries this
+                    // device's edits, which a restart must still send
+                    // (Review 3 (Neon), finding 3).
+                    let arrived = arrived && !folds_own(tx, surface_id, *covered)?;
+                    tx.execute(
                         "INSERT INTO snapshot (surface_id, bytes, version, arrived) \
                          VALUES (?1, ?2, ?3, ?4) \
                          ON CONFLICT (surface_id) DO UPDATE SET bytes = excluded.bytes, \
@@ -458,7 +534,8 @@ fn apply(tx: &Transaction<'_>, change: &Change, arrived: bool) -> Result<(), Por
                             i64::from(arrived)
                         ],
                     )
-                    .map_err(storage)?,
+                    .map_err(storage)?
+                }
                 None => tx
                     .execute("DELETE FROM snapshot WHERE surface_id = ?1", [surface_id])
                     .map_err(storage)?,
@@ -472,10 +549,17 @@ fn apply(tx: &Transaction<'_>, change: &Change, arrived: bool) -> Result<(), Por
         }
         Change::AppendDelta { surface_id, bytes } => {
             tx.prepare_cached(
-                "INSERT INTO delta (surface_id, seq, bytes, arrived) VALUES (?1, \
-                 (SELECT COALESCE(MAX(seq), 0) + 1 FROM delta WHERE surface_id = ?1), ?2, ?3)",
+                "INSERT INTO delta (surface_id, seq, bytes, arrived, created_at_ms) VALUES (?1, \
+                 (SELECT COALESCE(MAX(seq), 0) + 1 FROM delta WHERE surface_id = ?1), ?2, ?3, ?4)",
             )
-            .and_then(|mut stmt| stmt.execute(params![surface_id, bytes, i64::from(arrived)]))
+            .and_then(|mut stmt| {
+                stmt.execute(params![
+                    surface_id,
+                    bytes,
+                    i64::from(arrived),
+                    created_ms.map(to_sql)
+                ])
+            })
             .map_err(storage)?;
         }
         Change::AppendAction { surface_id, action } => {
@@ -577,12 +661,12 @@ impl StateBackend for LocalSqliteBackend {
 
     /// One `IMMEDIATE` transaction: every change or none.
     fn commit(&self, changes: &[Change]) -> Result<(), PortError> {
-        self.commit_as(changes, false)
+        self.commit_as(changes, false, None)
     }
 
     /// As [`StateBackend::commit`], its blobs marked as a replica's.
     fn commit_arrival(&self, changes: &[Change]) -> Result<(), PortError> {
-        self.commit_as(changes, true)
+        self.commit_as(changes, true, None)
     }
 
     /// No remote side: nothing arrives, so the callback is never called.
@@ -794,7 +878,10 @@ mod tests {
 
     /// Review 2 (Neon), finding 3: an arrival's blobs are marked as a
     /// replica's, this device's own are not, and a compaction's snapshot
-    /// takes its commit's origin.
+    /// takes its commit's origin. Review 3 (Neon), finding 3: a compaction
+    /// an arrival triggers is the replica's only when everything it folds
+    /// in arrived too: one that covers an own delta, or replaces an own
+    /// snapshot, is this device's, so a restart still sends those edits.
     #[test]
     fn blobs_remember_where_they_came_from() {
         let dir = tempfile::tempdir().expect("dir");
@@ -804,12 +891,13 @@ mod tests {
             bytes: blob(tag),
         };
         backend
-            .commit(&[Change::PutSurface(row("orders")), delta(1)])
+            .commit(&[Change::PutSurface(row("orders"))])
             .expect("own");
-        backend.commit_arrival(&[delta(2)]).expect("arrived");
-        backend.commit(&[delta(3)]).expect("own");
+        backend.commit_arrival(&[delta(1)]).expect("arrived");
+        backend.commit(&[delta(2)]).expect("own");
+        backend.commit_arrival(&[delta(3)]).expect("arrived");
         let origins = backend.origins("orders").expect("origins");
-        assert_eq!(origins.deltas_arrived, vec![false, true, false]);
+        assert_eq!(origins.deltas_arrived, vec![true, false, true]);
         assert!(origins.snapshot_arrived, "no snapshot is nothing to upload");
         let compact = |covered| Change::ReplaceState {
             surface_id: "orders".to_owned(),
@@ -819,16 +907,55 @@ mod tests {
             }),
             covered,
         };
+        let origins = |backend: &LocalSqliteBackend| backend.origins("orders").expect("origins");
+        // Only an arrived delta folded in, no snapshot replaced: arrived.
+        backend.commit_arrival(&[compact(1)]).expect("arrived");
+        assert!(origins(&backend).snapshot_arrived);
+        assert_eq!(origins(&backend).deltas_arrived, vec![false, true]);
+        // An arrived snapshot replaced, nothing folded in: still arrived.
+        backend.commit_arrival(&[compact(0)]).expect("arrived");
+        assert!(origins(&backend).snapshot_arrived);
+        // An own delta folded in: this device's.
+        backend.commit_arrival(&[compact(1)]).expect("arrived");
+        assert!(
+            !origins(&backend).snapshot_arrived,
+            "an own delta folded in"
+        );
+        assert_eq!(origins(&backend).deltas_arrived, vec![true]);
+        // An own snapshot replaced: this device's, whatever it folds in.
+        backend.commit_arrival(&[compact(1)]).expect("arrived");
+        assert!(
+            !origins(&backend).snapshot_arrived,
+            "an own snapshot replaced"
+        );
+        assert!(origins(&backend).deltas_arrived.is_empty());
+        backend.commit(&[compact(0)]).expect("own compaction");
+        assert!(!origins(&backend).snapshot_arrived);
+    }
+
+    /// keeper-hq E04.2: an own delta records when it was first written,
+    /// so it is sent again with the same `created_at_ms`; an arrived one,
+    /// or one written with no time, records none.
+    #[test]
+    fn a_delta_records_when_it_was_first_written() {
+        let dir = tempfile::tempdir().expect("dir");
+        let backend = LocalSqliteBackend::open(dir.path()).expect("open");
+        let delta = |tag| Change::AppendDelta {
+            surface_id: "orders".to_owned(),
+            bytes: blob(tag),
+        };
         backend
-            .commit_arrival(&[compact(2)])
-            .expect("arrived compaction");
-        let origins = backend.origins("orders").expect("origins");
-        assert!(origins.snapshot_arrived);
-        assert_eq!(origins.deltas_arrived, vec![false]);
-        backend.commit(&[compact(1)]).expect("own compaction");
-        let origins = backend.origins("orders").expect("origins");
-        assert!(!origins.snapshot_arrived);
-        assert!(origins.deltas_arrived.is_empty());
+            .commit_at(&[Change::PutSurface(row("orders")), delta(1)], 42)
+            .expect("own");
+        backend.commit_arrival(&[delta(2)]).expect("arrived");
+        backend.commit(&[delta(3)]).expect("no time");
+        assert_eq!(
+            backend
+                .origins("orders")
+                .expect("origins")
+                .deltas_created_ms,
+            vec![Some(42), None, None]
+        );
     }
 
     #[test]

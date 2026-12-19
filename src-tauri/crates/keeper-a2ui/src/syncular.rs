@@ -33,7 +33,7 @@ use tokio::sync::Notify;
 
 use crate::clock::Clock;
 use crate::sqlite::{LocalSqliteBackend, Origins};
-use crate::store::{definition_key, definition_key_of, DefinitionKey};
+use crate::store::{definition_key, definition_key_of, shown, DefinitionKey, REMOTE_MAX};
 
 /// The scope variable of the four tables, valued by the owner's actor id.
 const OWNER_SCOPE: &str = "a2ui_owner";
@@ -148,6 +148,26 @@ struct Found {
     held: Vec<Held>,
     refused: Vec<(RowKey, String, &'static str)>,
     seen: BTreeSet<RowKey>,
+}
+
+/// A definition row as [`SyncularBackend::definition_shape`] takes it: the
+/// owner's, numbered within what a store takes, bounded.
+struct Shape {
+    epoch: u64,
+    definition_rev: u64,
+    title: Option<String>,
+    definition: Option<String>,
+}
+
+/// What [`SyncularBackend::queue_in`] leaves to do with no state lock held.
+#[derive(Default)]
+struct Queued {
+    /// The live surfaces that just became replicable: their document goes
+    /// whole.
+    revive: Vec<String>,
+    /// The surfaces deleted here that never left this device: their floor
+    /// keeps no tombstone (Review 3 (Neon), finding 5).
+    unshared: Vec<String>,
 }
 
 #[derive(Default)]
@@ -549,11 +569,14 @@ impl SyncularBackend {
 
     /// Queue what `changes` mean for the replica; then the document of
     /// every surface that just became replicable goes whole.
-    fn queue(&self, changes: &[Change], origin: Origin) -> Result<(), PortError> {
-        let revive = {
+    fn queue(&self, changes: &[Change], origin: Origin, now: u64) -> Result<(), PortError> {
+        let Queued { revive, unshared } = {
             let mut state = self.state()?;
-            self.queue_in(&mut state, changes, origin)?
+            self.queue_in(&mut state, changes, origin, now)?
         };
+        if !unshared.is_empty() {
+            self.inner.local.forget_tombstones(&unshared)?;
+        }
         for surface_id in revive {
             if let Some(stored) = self.inner.local.surface(&surface_id)? {
                 let origins = self.inner.local.origins(&surface_id)?;
@@ -564,16 +587,19 @@ impl SyncularBackend {
     }
 
     /// [`Self::queue`] under the state lock: answers the live surfaces that
-    /// were not replicated and now are, whose document the replica lacks.
+    /// were not replicated and now are, whose document the replica lacks,
+    /// and the deleted ones that never left this device. `now` is the time
+    /// the commit recorded with its deltas.
     fn queue_in(
         &self,
         state: &mut State,
         changes: &[Change],
         origin: Origin,
-    ) -> Result<Vec<String>, PortError> {
-        let now = self.inner.clock.now_ms();
+        now: u64,
+    ) -> Result<Queued, PortError> {
         let policy = self.policy();
         let mut revive = Vec::new();
+        let mut unshared = Vec::new();
         for change in changes {
             match change {
                 Change::PutSurface(row) => {
@@ -597,16 +623,31 @@ impl SyncularBackend {
                                 // A replica's greater definition replaced
                                 // ours: our own still waiting is older and
                                 // must not be written over it (Review 2
-                                // (Neon), finding 7).
-                                let row_id = self.surface_row_id(id);
+                                // (Neon), finding 7), nor given back by a
+                                // write of it that is held now and fails
+                                // (Review 3 (Neon), finding 1).
+                                let key = (Table::Surfaces, self.surface_row_id(id));
                                 if let Some(pending) = state.queue.get_mut(id) {
-                                    pending.rows.remove(&(Table::Surfaces, row_id));
+                                    pending.rows.remove(&key);
+                                }
+                                if let Some(flying) = state.in_flight.get_mut(id) {
+                                    flying.remove(&key);
+                                    if flying.is_empty() {
+                                        state.in_flight.remove(id);
+                                    }
                                 }
                             }
-                            if moved {
+                            let epoch = row.epoch;
+                            if row.definition.is_none() {
+                                // A tombstone, of a new document (a
+                                // dismissal, a delete) or of this one (a
+                                // withdrawal): no state row of ours at or
+                                // below it stays (Review 3 (Neon), 6).
+                                self.remove_own(state, now, id, Table::Snapshots, |e| e <= epoch)?;
+                                self.remove_own(state, now, id, Table::Deltas, |e| e <= epoch)?;
+                            } else if moved {
                                 // A replica's newer document replaced ours:
                                 // our rows of the old one go.
-                                let epoch = row.epoch;
                                 self.remove_own(state, now, id, Table::Snapshots, |e| e < epoch)?;
                                 self.remove_own(state, now, id, Table::Deltas, |e| e < epoch)?;
                             }
@@ -691,8 +732,22 @@ impl SyncularBackend {
                         );
                         continue;
                     }
-                    let values = self.delta_values(surface_id, row.epoch, bytes, now);
                     let row_id = self.delta_row_id(surface_id, row.epoch, bytes);
+                    let key = (Table::Deltas, row_id.clone());
+                    let waiting = state
+                        .queue
+                        .get(surface_id.as_str())
+                        .is_some_and(|pending| matches!(pending.rows.get(&key), Some(Some(_))))
+                        || state
+                            .in_flight
+                            .get(surface_id.as_str())
+                            .is_some_and(|rows| matches!(rows.get(&key), Some(Some(_))));
+                    if waiting {
+                        // The same bytes again: one row, written once, with
+                        // the time it was first written.
+                        continue;
+                    }
+                    let values = self.delta_values(surface_id, row.epoch, bytes, now);
                     Self::put(state, now, surface_id, Table::Deltas, row_id, values);
                 }
                 Change::AppendAction { surface_id, action } => {
@@ -784,10 +839,12 @@ impl SyncularBackend {
                             }
                         }
                         _ => {
-                            // It never left this device.
+                            // It never left this device: nor does its
+                            // tombstone, at a restart either.
                             state.queue.remove(surface_id);
                             state.in_flight.remove(surface_id);
                             state.deleted.remove(surface_id);
+                            unshared.push(surface_id.clone());
                         }
                     }
                 }
@@ -804,7 +861,7 @@ impl SyncularBackend {
         }
         self.sweep(state, now, policy)?;
         state.queue.retain(|_, pending| !pending.rows.is_empty());
-        Ok(revive)
+        Ok(Queued { revive, unshared })
     }
 
     /// Queue a tombstone over `row`'s definition row: `row` itself when it
@@ -886,30 +943,30 @@ impl SyncularBackend {
         let policy = self.policy();
         let surfaces = self.rows(
             Table::Surfaces,
-            "id, owner_actor, surface_id, epoch, definition_rev, title, definition",
+            "id, owner_actor, surface_id, epoch, definition_rev, title, definition, author_actor",
             surface,
         )?;
         // Per surface: the replica's key, and the epoch of a live
-        // definition it holds.
+        // definition it holds. A row `found` refuses is as none: it never
+        // holds this device's upload back, and nothing of it is parsed
+        // (Review 3 (Neon), finding 2).
         let mut replica_keys: BTreeMap<String, DefinitionKey> = BTreeMap::new();
         let mut replica_live: BTreeMap<String, u64> = BTreeMap::new();
         for row in &surfaces {
-            let (Some(id), Some(epoch), Some(definition_rev)) = (
-                text(row, "surface_id"),
-                number(row, "epoch"),
-                number(row, "definition_rev"),
-            ) else {
+            let (Some(row_id), Some(id)) = (text(row, "id"), text(row, "surface_id")) else {
                 continue;
             };
-            let definition = json_text(row, "definition");
-            if definition.is_some() {
-                replica_live.insert(id.clone(), epoch);
+            let Ok(shape) = self.definition_shape(row, &row_id, &id) else {
+                continue;
+            };
+            if shape.definition.is_some() {
+                replica_live.insert(id.clone(), shape.epoch);
             }
             let key = definition_key_of(
-                epoch,
-                definition_rev,
-                definition.as_deref(),
-                row.get("title").and_then(Value::as_str),
+                shape.epoch,
+                shape.definition_rev,
+                shape.definition.as_deref(),
+                shape.title.as_deref(),
             );
             replica_keys.insert(id, key);
         }
@@ -1026,7 +1083,15 @@ impl SyncularBackend {
                 }
                 let row_id = self.delta_row_id(id, row.epoch, delta);
                 if !deltas.contains(&row_id) && !too_large(delta) {
-                    let values = self.delta_values(id, row.epoch, delta, now);
+                    // Sent again with the time it was first written: the
+                    // agents server refuses a changed `created_at_ms`.
+                    let created = origins
+                        .deltas_created_ms
+                        .get(i)
+                        .copied()
+                        .flatten()
+                        .unwrap_or(now);
+                    let values = self.delta_values(id, row.epoch, delta, created);
                     Self::put(state, now, id, Table::Deltas, row_id, values);
                 }
             }
@@ -1137,7 +1202,9 @@ impl SyncularBackend {
                     pending.first_ms = now_ms;
                 }
                 for (key, values) in flown {
-                    // A newer write (or delete) of the row stands.
+                    // A newer write (or delete) of the row stands; a row a
+                    // replica's superseded meanwhile is no longer here
+                    // (Review 3 (Neon), finding 1).
                     pending.rows.entry(key).or_insert(values);
                 }
             }
@@ -1152,14 +1219,62 @@ impl SyncularBackend {
         }
     }
 
+    /// A definition row `row_id` of `surface_id`, as both [`Self::found`]
+    /// and [`Self::catch_up`] take it before anything of it is parsed or
+    /// hashed: refused (with the reason) when its id is not its surface's,
+    /// another actor wrote it, an epoch or `definition_rev` is missing or
+    /// past [`REMOTE_MAX`], its definition passes `a2uiBatchMaxBytes` or its
+    /// title `a2uiStringMaxBytes`, or it is a tombstone that keeps a title
+    /// (Review 2 (Neon), findings 4 and 8; Review 3 (Neon), finding 2).
+    fn definition_shape(
+        &self,
+        row: &Map<String, Value>,
+        row_id: &str,
+        surface_id: &str,
+    ) -> Result<Shape, &'static str> {
+        if row_id != self.surface_row_id(surface_id)
+            || row.get("author_actor").and_then(Value::as_str) != Some(self.owner())
+        {
+            return Err(reason::DEFINITION);
+        }
+        let title = text(row, "title");
+        let definition = json_text(row, "definition");
+        if definition
+            .as_ref()
+            .is_some_and(|text| too_long(text, LIMITS.batch_max_bytes))
+        {
+            return Err(reason::BATCH_BYTES);
+        }
+        if title
+            .as_ref()
+            .is_some_and(|text| too_long(text, LIMITS.string_max_bytes))
+        {
+            return Err(reason::STRING_LENGTH);
+        }
+        if definition.is_none() && title.is_some() {
+            return Err(reason::DEFINITION);
+        }
+        match (number(row, "epoch"), number(row, "definition_rev")) {
+            (Some(epoch), Some(definition_rev))
+                if epoch <= REMOTE_MAX && definition_rev <= REMOTE_MAX =>
+            {
+                Ok(Shape {
+                    epoch,
+                    definition_rev,
+                    title,
+                    definition,
+                })
+            }
+            _ => Err(reason::DEFINITION),
+        }
+    }
+
     /// Every row other than this device's state rows the replica holds and
-    /// `settled` does not name, read with no lock held: a row whose shape
-    /// is not the owner's (a definition row whose id is not its surface's,
-    /// any row another actor wrote, a tombstone that keeps a title, a
-    /// definition past `a2uiBatchMaxBytes` or a title past
-    /// `a2uiStringMaxBytes`, a blob whose hex alone passes
-    /// `a2uiBlobMaxBytes`) is refused before anything of it is parsed,
-    /// hashed or decoded (Review 2 (Neon), findings 4 and 8).
+    /// `settled` does not name, read with no lock held: a definition row
+    /// [`Self::definition_shape`] refuses, a state row another actor wrote
+    /// or a blob whose hex alone passes `a2uiBlobMaxBytes` is refused before
+    /// anything of it is parsed, hashed or decoded (Review 2 (Neon),
+    /// findings 4 and 8).
     fn found(&self, settled: &BTreeSet<RowKey>) -> Result<Found, PortError> {
         let owner = self.owner();
         let client = self.inner.source.client.as_str();
@@ -1182,30 +1297,13 @@ impl SyncularBackend {
             if settled.contains(&key) {
                 continue;
             }
-            let title = text(&row, "title");
-            let definition = json_text(&row, "definition");
-            let shape = if key.1 != self.surface_row_id(&surface_id) || !by_owner(&row) {
-                Err(reason::DEFINITION)
-            } else if definition
-                .as_ref()
-                .is_some_and(|text| too_long(text, LIMITS.batch_max_bytes))
-            {
-                Err(reason::BATCH_BYTES)
-            } else if title
-                .as_ref()
-                .is_some_and(|text| too_long(text, LIMITS.string_max_bytes))
-            {
-                Err(reason::STRING_LENGTH)
-            } else if definition.is_none() && title.is_some() {
-                Err(reason::DEFINITION)
-            } else {
-                match (number(&row, "epoch"), number(&row, "definition_rev")) {
-                    (Some(epoch), Some(definition_rev)) => Ok((epoch, definition_rev)),
-                    _ => Err(reason::DEFINITION),
-                }
-            };
-            let (epoch, definition_rev) = match shape {
-                Ok(numbers) => numbers,
+            let Shape {
+                epoch,
+                definition_rev,
+                title,
+                definition,
+            } = match self.definition_shape(&row, &key.1, &surface_id) {
+                Ok(shape) => shape,
                 Err(why) => {
                     found.refused.push((key, surface_id, why));
                     continue;
@@ -1310,7 +1408,7 @@ impl SyncularBackend {
             for (key, surface_id, why) in found.refused {
                 if state.settled.insert(key) {
                     tracing::warn!(
-                        surface = %surface_id,
+                        surface = %shown(&surface_id),
                         reason = why,
                         "a2ui: a remote row was refused"
                     );
@@ -1553,8 +1651,9 @@ impl StateBackend for SyncularBackend {
 
     /// `a2ui.db` first; then the rows the change means are queued.
     fn commit(&self, changes: &[Change]) -> Result<(), PortError> {
-        self.inner.local.commit(changes)?;
-        self.queue_logged(changes, Origin::Local);
+        let now = self.inner.clock.now_ms();
+        self.inner.local.commit_at(changes, now)?;
+        self.queue_logged(changes, Origin::Local, now);
         Ok(())
     }
 
@@ -1562,7 +1661,7 @@ impl StateBackend for SyncularBackend {
     /// this device's rows of an older document are queued.
     fn commit_arrival(&self, changes: &[Change]) -> Result<(), PortError> {
         self.inner.local.commit_arrival(changes)?;
-        self.queue_logged(changes, Origin::Arrival);
+        self.queue_logged(changes, Origin::Arrival, self.inner.clock.now_ms());
         Ok(())
     }
 
@@ -1577,8 +1676,8 @@ impl StateBackend for SyncularBackend {
 impl SyncularBackend {
     /// The change is durable in `a2ui.db`: a failure to queue its rows is
     /// logged, never answered as the commit's failure.
-    fn queue_logged(&self, changes: &[Change], origin: Origin) {
-        if let Err(error) = self.queue(changes, origin) {
+    fn queue_logged(&self, changes: &[Change], origin: Origin, now: u64) {
+        if let Err(error) = self.queue(changes, origin, now) {
             tracing::warn!(%error, "a2ui: a change was not queued for the replica");
         }
         self.inner.wake.notify_one();

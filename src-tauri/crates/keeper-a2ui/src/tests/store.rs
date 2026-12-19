@@ -2076,3 +2076,48 @@ fn a_recreated_evicted_surface_starts_above_its_eviction() {
         evicted.revision
     );
 }
+
+/// `levels` arrays nested in one another, around nothing.
+fn nested(levels: u64) -> Value {
+    (0..levels).fold(Value::Null, |inner, _| Value::Array(vec![inner]))
+}
+
+/// keeper-hq E04.2: syncular takes a JSON cell nested at most
+/// `a2uiJsonMaxDepth` containers deep (keeper's own reader takes 128). A
+/// definition whose stored document (the envelope, its `components` array,
+/// the component) nests deeper, or an action's context that does, is
+/// refused with `a2ui_json_depth`, so nothing is held here that could
+/// never sync; one at the bound passes the depth check.
+#[test]
+fn json_deeper_than_a_replica_carries_is_refused() {
+    let dir = tempfile::tempdir().expect("dir");
+    let store = open(dir.path(), &ManualClock::at(T0));
+    let max = LIMITS.json_max_depth;
+    let component = |levels| {
+        with_component(
+            json!({"id": "c", "component": "Text", "text": "x", "extra": nested(levels)}),
+        )
+    };
+    assert_eq!(
+        reason_of(store.surface_upsert(Caller::Person, component(max - 2))),
+        Some(reason::JSON_DEPTH)
+    );
+    assert_eq!(
+        reason_of(store.surface_upsert(Caller::Person, component(max - 3))),
+        Some(reason::NOT_IN_CATALOG),
+        "at the bound, only the catalog refuses the extra property"
+    );
+    assert!(store
+        .state_get(Caller::Person, get("orders", None))
+        .is_err());
+
+    store
+        .surface_upsert(Caller::Person, upsert("orders"))
+        .expect("create");
+    let mut deep = emit("orders", &ulid(1));
+    deep.context = object(json!({"deep": nested(max)}));
+    assert_eq!(reason_of(store.action_emit(deep)), Some(reason::JSON_DEPTH));
+    let mut at_bound = emit("orders", &ulid(2));
+    at_bound.context = object(json!({"deep": nested(max - 1)}));
+    store.action_emit(at_bound).expect("a context at the bound");
+}
