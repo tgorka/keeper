@@ -10,14 +10,17 @@ edition.workspace = true
 [lints]
 workspace = true
 
-# An implementation (A2UI/AD-1, INV-8): the a2ui contract and third-party
-# crates only (`bun run check:module-edges`). No keeper-core, keeper-agent,
-# keeper-replica, other implementation crate, Tauri or socket. The ports
-# edge (E04's SyncularBackend) comes with its story; the runtime contract
-# only with the `module` feature. No component name or bound is written here: both are
-# read from the contract's catalog and LIMITS.
+# An implementation (A2UI/AD-1, INV-8): the a2ui contract, the replica port
+# and third-party crates only (`bun run check:module-edges`). No
+# keeper-core, keeper-agent, keeper-replica, other implementation crate,
+# Tauri or socket. The runtime contract only with the `module` feature. No
+# component name or bound is written here: both are read from the contract's
+# catalog and LIMITS.
 [dependencies]
 keeper-a2ui-api = { path = "../keeper-a2ui-api" }
+# The replica port E04's SyncularBackend writes through (a `port`); the
+# composition root injects keeper-replica's handle.
+keeper-ports = { path = "../keeper-ports" }
 # The CRDT of a surface's /state (A2UI/AD-4): pinned exactly; a move is its
 # own commit and re-runs the merge fuzz and `cargo deny check`. MIT.
 loro = "=1.21.1"
@@ -33,8 +36,8 @@ hex = { workspace = true }
 subtle = "2"
 thiserror = { workspace = true }
 tracing = { workspace = true }
-# `sync::mpsc` only: state_watch's bounded channels. The store is
-# synchronous.
+# `sync::mpsc`: state_watch's receivers (the store is synchronous); `time`,
+# `rt` and `macros`: SyncularBackend::run, which the composition root spawns.
 tokio = { workspace = true }
 # UAX #31 component ids. Already in the lock.
 unicode-ident = "1"
@@ -53,6 +56,8 @@ futures-core = { workspace = true, optional = true }
 module = ["keeper-a2ui-api/catalogue", "dep:keeper-runtime-api", "dep:futures-core"]
 
 [dev-dependencies]
+# The in-memory replicas of one domain the sync tests run two devices over.
+keeper-testkit = { path = "../keeper-testkit" }
 tempfile = { workspace = true }
 tracing-subscriber = { workspace = true }
 # The module's tests start it in a real runtime and call it as the person.

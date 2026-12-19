@@ -27,7 +27,8 @@
     { "version": 15, "through": "0015_files_facts" },
     { "version": 16, "through": "0016_knowledge_graph_reviewers" },
     { "version": 17, "through": "0017_files_agent_writes" },
-    { "version": 18, "through": "0018_knowledge_graph_generated" }
+    { "version": 18, "through": "0018_knowledge_graph_generated" },
+    { "version": 19, "through": "0019_a2ui" }
   ],
   "tables": [
     { "name": "actors", "scopes": ["dir:{dir}"] },
@@ -172,6 +173,22 @@
     {
       "name": "files_facts",
       "scopes": [{ "pattern": "files_facts:{files_facts}", "column": "facts_key" }]
+    },
+    {
+      "name": "a2ui_surfaces",
+      "scopes": [{ "pattern": "a2ui_owner:{a2ui_owner}", "column": "owner_actor" }]
+    },
+    {
+      "name": "a2ui_snapshots",
+      "scopes": [{ "pattern": "a2ui_owner:{a2ui_owner}", "column": "owner_actor" }]
+    },
+    {
+      "name": "a2ui_deltas",
+      "scopes": [{ "pattern": "a2ui_owner:{a2ui_owner}", "column": "owner_actor" }]
+    },
+    {
+      "name": "a2ui_actions",
+      "scopes": [{ "pattern": "a2ui_owner:{a2ui_owner}", "column": "owner_actor" }]
     }
   ],
   "subscriptions": [
@@ -199,6 +216,7 @@
     { "name": "settingsOwn", "scopes": { "settings_owner": "{actorId}" } },
     { "name": "jobsPage", "scopes": { "jobs_page": "{pageKey}" } },
     { "name": "jobsNodes", "scopes": { "jobs_nodes": "{database}" } },
-    { "name": "filesFacts", "scopes": { "files_facts": "{factsKey}" } }
+    { "name": "filesFacts", "scopes": { "files_facts": "{factsKey}" } },
+    { "name": "a2uiOwn", "scopes": { "a2ui_owner": "{actorId}" } }
   ]
 }

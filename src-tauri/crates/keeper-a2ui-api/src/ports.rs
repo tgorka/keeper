@@ -80,6 +80,21 @@ pub struct SurfaceRow {
     pub last_active_ms: u64,
     /// The sequence number of the last action appended.
     pub action_seq: u64,
+    /// The generation of the surface's state document: a create, a redraw,
+    /// a dismissal and the adoption of a remote higher one start a new
+    /// document at a higher epoch, so two documents are never merged; a
+    /// definition replaced over the same document keeps it. A new epoch is a
+    /// counter in the high bits with 20 random low bits, so two writers'
+    /// documents of one surface differ even from the same last epoch; it
+    /// never passes 2^53 - 1, and a store takes no remote one past
+    /// 2^52 - 1, so every surface keeps 2^32 documents of headroom. Each
+    /// surface counts its own: no surface's epoch raises another's.
+    /// Carried in every replicated row.
+    pub epoch: u64,
+    /// Sticky: an agent upserted or patched the surface. Local only, never
+    /// replicated: a replicating backend sends such a surface only to a
+    /// target the wire reaches (A2UI/AD-14).
+    pub wire_authored: bool,
 }
 
 /// A surface's state snapshot: the codec's bytes and the version they hold.
@@ -127,6 +142,10 @@ pub enum Change {
     PutSurface(SurfaceRow),
     /// Remove the surface: its row, state, deltas and action log.
     DeleteSurface { surface_id: String },
+    /// Remove the surface from this device only (an idle eviction): as
+    /// [`Change::DeleteSurface`] here, and a replicating backend never sends
+    /// it.
+    EvictSurface { surface_id: String },
     /// Replace the snapshot and drop the first `covered` deltas, which it
     /// covers (compaction); `None` drops the snapshot too (a dismissal).
     /// `covered` never exceeds the deltas the surface holds: a backend
@@ -151,14 +170,89 @@ pub enum Change {
     },
 }
 
-/// A remote arrival a backend reports: the surface whose bytes changed.
+/// What one surface id's removed documents leave behind: the highest epoch
+/// a removed row of it had, and the highest revision its removal batches
+/// carried (the removed row's revision + 1). A re-created surface of that
+/// id starts above both, so no replica mistakes its new document for the
+/// old one and no renderer drops its batches as seen. Floors are per
+/// surface id: no row of one surface raises another's (Review 2 (Neon)).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Floor {
+    pub epoch: u64,
+    pub revision: u64,
+    /// Set when the surface was deleted (not evicted) and its last row was
+    /// the tombstone `(epoch, tombstone_rev)` (no definition, no title):
+    /// a replicating store takes no definition of this id ordered at or
+    /// below that tombstone. An eviction clears it: an evicted surface may
+    /// be adopted again.
+    pub tombstone_rev: Option<u64>,
+}
+
+impl Floor {
+    /// The floor after `row` is removed: deleted (`Change::DeleteSurface`)
+    /// or evicted (`Change::EvictSurface`).
+    #[must_use]
+    pub fn raised(self, row: &SurfaceRow, deleted: bool) -> Self {
+        let tombstone_rev = if deleted && row.definition.is_none() && row.epoch >= self.epoch {
+            Some(row.definition_rev)
+        } else if row.epoch >= self.epoch {
+            None
+        } else {
+            self.tombstone_rev
+        };
+        Self {
+            epoch: self.epoch.max(row.epoch),
+            revision: self.revision.max(row.revision.saturating_add(1)),
+            tombstone_rev,
+        }
+    }
+}
+
+/// Every surface id's [`Floor`].
+pub type Floors = std::collections::BTreeMap<String, Floor>;
+
+/// What a replica holds of a surface, as a backend reports it: opaque to
+/// the backend, decoded and validated only by the store (INV-4).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Remote {
+    /// A definition row. `definition` is its JSON text (catalog id,
+    /// components); `None` once the surface was dismissed or deleted on the
+    /// device that wrote it, and then `title` is `None` too (a store refuses
+    /// a tombstone that keeps a title).
+    Surface {
+        epoch: u64,
+        definition_rev: u64,
+        title: Option<String>,
+        definition: Option<String>,
+    },
+    /// A snapshot or a delta of the surface's state document at `epoch`,
+    /// headed by [`CODEC_HEADER`].
+    State { epoch: u64, bytes: Vec<u8> },
+}
+
+/// A remote arrival a backend reports: one row of one surface.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Arrival {
     pub surface_id: String,
+    pub remote: Remote,
+}
+
+/// What the store made of an [`Arrival`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Receipt {
+    /// Taken, or nothing to take (older than what the store holds): the
+    /// backend need not deliver it again until the row changes.
+    Applied,
+    /// Not applicable yet (a delta waiting for its dependency, a state
+    /// whose definition has not arrived, a full store): deliver it again.
+    Deferred,
+    /// Refused (off the catalog, outside `/state`, malformed, too large):
+    /// never delivered again until the row changes.
+    Refused,
 }
 
 /// What a backend calls with each remote arrival.
-pub type RemoteCallback = Arc<dyn Fn(Arrival) + Send + Sync>;
+pub type RemoteCallback = Arc<dyn Fn(Arrival) -> Receipt + Send + Sync>;
 
 /// Where a device's surfaces are kept: `LocalSqliteBackend` (E01) or
 /// `SyncularBackend` (E04). The composition root picks one per data
@@ -183,14 +277,33 @@ pub trait StateBackend: Send + Sync {
     /// [`PortError::Storage`].
     fn surface(&self, surface_id: &str) -> Result<Option<StoredSurface>, PortError>;
 
+    /// The [`Floor`] of every surface id deleted or evicted, persisted with
+    /// the surfaces.
+    ///
+    /// # Errors
+    /// [`PortError::Storage`].
+    fn floors(&self) -> Result<Floors, PortError>;
+
     /// Apply `changes` all or none, durably, before returning.
+    /// [`Change::DeleteSurface`] and [`Change::EvictSurface`] raise the
+    /// removed id's [`Floor`] ([`Floor::raised`]) in the same transaction.
     ///
     /// # Errors
     /// [`PortError::Storage`]: nothing of `changes` was applied.
     fn commit(&self, changes: &[Change]) -> Result<(), PortError>;
 
-    /// Call `callback` with every remote arrival from now on. A backend with
-    /// no remote side never calls it.
+    /// Apply `changes` that came from a replica (an [`Arrival`] the store
+    /// took): as [`StateBackend::commit`], and a replicating backend never
+    /// sends them back.
+    ///
+    /// # Errors
+    /// As [`StateBackend::commit`].
+    fn commit_arrival(&self, changes: &[Change]) -> Result<(), PortError> {
+        self.commit(changes)
+    }
+
+    /// Call `callback` with every remote arrival from now on, with no lock
+    /// of the backend held. A backend with no remote side never calls it.
     fn on_remote(&self, callback: RemoteCallback);
 }
 
@@ -279,5 +392,51 @@ mod tests {
         fn send_sync<T: Send + Sync + ?Sized>() {}
         send_sync::<dyn StateBackend>();
         send_sync::<RemoteCallback>();
+    }
+
+    /// A backend with no remote side commits an arrival as any change.
+    #[test]
+    fn an_arrival_commits_as_a_change_by_default() {
+        #[derive(Default)]
+        struct Counting(std::sync::Mutex<Vec<Change>>);
+        impl StateBackend for Counting {
+            fn peer_id(&self) -> Result<PeerId, PortError> {
+                Ok(PeerId(1))
+            }
+            fn load(&self) -> Result<Vec<StoredSurface>, PortError> {
+                Ok(Vec::new())
+            }
+            fn surface(&self, _: &str) -> Result<Option<StoredSurface>, PortError> {
+                Ok(None)
+            }
+            fn floors(&self) -> Result<Floors, PortError> {
+                Ok(Floors::default())
+            }
+            fn commit(&self, changes: &[Change]) -> Result<(), PortError> {
+                self.0
+                    .lock()
+                    .map_err(|_| PortError::Storage("poisoned".to_owned()))?
+                    .extend_from_slice(changes);
+                Ok(())
+            }
+            fn on_remote(&self, _: RemoteCallback) {}
+        }
+        let backend = Counting::default();
+        let change = Change::EvictSurface {
+            surface_id: "orders".to_owned(),
+        };
+        backend
+            .commit_arrival(std::slice::from_ref(&change))
+            .expect("commit");
+        assert_eq!(*backend.0.lock().expect("lock"), vec![change]);
+        let callback: RemoteCallback = Arc::new(|_| Receipt::Deferred);
+        let receipt = callback(Arrival {
+            surface_id: "orders".to_owned(),
+            remote: Remote::State {
+                epoch: 1,
+                bytes: CODEC_HEADER.to_vec(),
+            },
+        });
+        assert_eq!(receipt, Receipt::Deferred);
     }
 }

@@ -119,6 +119,34 @@ pub(crate) fn scan_map(map: &Map<String, Value>, bindings: bool) -> Result<(), A
     Ok(())
 }
 
+/// How many containers a definition's stored document holds around each
+/// component: the envelope object and its `components` array.
+pub(crate) const COMPONENT_DEPTH: u64 = 2;
+
+/// `map`, an object under `above` containers of its JSON cell, nests at
+/// most `a2uiJsonMaxDepth` containers in all: syncular refuses a deeper
+/// cell (a definition, an action's context), so a store refuses it first.
+/// Walks no deeper than the bound.
+pub(crate) fn json_depth(map: &Map<String, Value>, above: u64) -> Result<(), A2uiError> {
+    fn deeper(value: &Value, above: u64) -> bool {
+        let children: Box<dyn Iterator<Item = &Value>> = match value {
+            Value::Array(items) => Box::new(items.iter()),
+            Value::Object(map) => Box::new(map.values()),
+            _ => return false,
+        };
+        let depth = above + 1;
+        depth > LIMITS.json_max_depth || children.into_iter().any(|child| deeper(child, depth))
+    }
+    let depth = above + 1;
+    if depth > LIMITS.json_max_depth || map.values().any(|value| deeper(value, depth)) {
+        return Err(refuse(
+            reason::JSON_DEPTH,
+            "JSON nested deeper than a2uiJsonMaxDepth containers",
+        ));
+    }
+    Ok(())
+}
+
 /// `^[a-z][a-z0-9_]{2,55}$`.
 pub(crate) fn surface_id(id: &str) -> Result<(), A2uiError> {
     let bytes = id.as_bytes();

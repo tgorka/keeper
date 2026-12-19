@@ -36,8 +36,9 @@ pub use batch::{
 };
 pub use catalog::{Catalog, CATALOG_JSON};
 pub use ports::{
-    strip_header, ActionRecord, Arrival, Change, PeerId, PortError, RemoteCallback, SnapshotRow,
-    StateBackend, StateCodec, StoredSurface, SurfaceRow, CODEC, CODEC_HEADER, CODEC_VERSION,
+    strip_header, ActionRecord, Arrival, Change, Floor, Floors, PeerId, PortError, Receipt, Remote,
+    RemoteCallback, SnapshotRow, StateBackend, StateCodec, StoredSurface, SurfaceRow, CODEC,
+    CODEC_HEADER, CODEC_VERSION,
 };
 
 /// The module's id.
@@ -85,12 +86,19 @@ pub struct Limits {
     /// `a2uiCoalesceWindowMs`: the window within which a replica coalesces
     /// one surface's deltas.
     pub coalesce_window_ms: u64,
+    /// `a2uiBlobMaxBytes`: the most bytes of one snapshot or delta blob,
+    /// header included; a store refuses a larger one before decoding it.
+    pub blob_max_bytes: u64,
+    /// `a2uiJsonMaxDepth`: the most nested containers of one JSON cell a
+    /// store writes (a definition with its envelope, an action's context):
+    /// syncular refuses a deeper one, so a store does too.
+    pub json_max_depth: u64,
 }
 
 impl Limits {
     /// Every bound with its `limits.json` key.
     #[must_use]
-    pub fn entries(&self) -> [(&'static str, u64); 12] {
+    pub fn entries(&self) -> [(&'static str, u64); 14] {
         [
             ("a2uiMaxSurfaces", self.max_surfaces),
             ("a2uiBatchMaxBytes", self.batch_max_bytes),
@@ -104,6 +112,8 @@ impl Limits {
             ("a2uiSurfaceIdleTtlMs", self.surface_idle_ttl_ms),
             ("a2uiPresentMaxPerMinute", self.present_max_per_minute),
             ("a2uiCoalesceWindowMs", self.coalesce_window_ms),
+            ("a2uiBlobMaxBytes", self.blob_max_bytes),
+            ("a2uiJsonMaxDepth", self.json_max_depth),
         ]
     }
 
@@ -131,6 +141,8 @@ pub const LIMITS: Limits = Limits {
     surface_idle_ttl_ms: contract_number(LIMITS_JSON, b"\"a2uiSurfaceIdleTtlMs\""),
     present_max_per_minute: contract_number(LIMITS_JSON, b"\"a2uiPresentMaxPerMinute\""),
     coalesce_window_ms: contract_number(LIMITS_JSON, b"\"a2uiCoalesceWindowMs\""),
+    blob_max_bytes: contract_number(LIMITS_JSON, b"\"a2uiBlobMaxBytes\""),
+    json_max_depth: contract_number(LIMITS_JSON, b"\"a2uiJsonMaxDepth\""),
 };
 
 /// The whole number `key` (with its quotes) names in the JSON `text`.

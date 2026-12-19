@@ -20,6 +20,18 @@
     },
     {
       "class": "never",
+      "family": false,
+      "key": "a2ui.sync_target",
+      "settable": "never"
+    },
+    {
+      "class": "never",
+      "family": false,
+      "key": "a2ui.sync_actions",
+      "settable": "never"
+    },
+    {
+      "class": "never",
       "family": true,
       "key": "account.",
       "settable": "never"

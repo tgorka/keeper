@@ -403,15 +403,16 @@ pub(crate) fn start(data_dir: PathBuf) {
     let Some(lock) = LOCK.get().cloned() else {
         return;
     };
-    // The data directory's one A2UI store (A2UI/AD-12): opened only by the
-    // process holding the directory's lock, before the wire composes its
-    // first runtime; every later composition reuses it.
-    crate::a2ui_store::open(&data_dir);
     // The app never quits the switch: the process's end stops it, and the
     // kernel releases the lock with it.
     let (quit, watching) = tokio::sync::watch::channel(false);
     tauri::async_runtime::spawn(async move {
         let _quit = quit;
+        // The data directory's one A2UI store (A2UI/AD-12): opened only by
+        // the process holding the directory's lock, before the wire composes
+        // its first runtime; every later composition reuses it. With a sync
+        // target set it waits, bounded, for the target's domain (E04 S1).
+        crate::a2ui_store::open(data_dir.clone()).await;
         let on_dir = data_dir.clone();
         keeper_wire::follow_switch(
             lock,

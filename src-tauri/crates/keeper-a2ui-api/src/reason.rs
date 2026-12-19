@@ -58,6 +58,17 @@ pub const ACTION: &str = "a2ui_action";
 /// sequence number.
 pub const CURSOR: &str = "a2ui_cursor";
 
+/// `RESOURCE_EXHAUSTED`: a snapshot or delta blob over `a2uiBlobMaxBytes`,
+/// refused before it is decoded.
+pub const BLOB_BYTES: &str = "a2ui_blob_bytes";
+/// `INVALID_ARGUMENT`: a snapshot or delta blob the codec cannot read (no
+/// codec header, or bytes it cannot decode).
+pub const CODEC: &str = "a2ui_codec";
+/// `RESOURCE_EXHAUSTED`: a definition (with its envelope) or an action's
+/// context nested deeper than `a2uiJsonMaxDepth` containers, which no
+/// replica could carry.
+pub const JSON_DEPTH: &str = "a2ui_json_depth";
+
 /// `NOT_FOUND`, as `keeper_runtime_api::ErrorCode::as_str` spells it.
 pub const NOT_FOUND: &str = "NOT_FOUND";
 /// `INVALID_ARGUMENT`.
@@ -87,6 +98,9 @@ pub const ALL: &[(&str, &str)] = &[
     (DEFINITION, INVALID_ARGUMENT),
     (ACTION, INVALID_ARGUMENT),
     (CURSOR, INVALID_ARGUMENT),
+    (BLOB_BYTES, RESOURCE_EXHAUSTED),
+    (CODEC, INVALID_ARGUMENT),
+    (JSON_DEPTH, RESOURCE_EXHAUSTED),
 ];
 
 /// The code `reason` is refused with, when it is one of the module's.

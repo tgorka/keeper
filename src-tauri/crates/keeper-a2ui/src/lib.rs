@@ -10,20 +10,25 @@
 //! - [`Store`] validates a whole call, applies it to a fork of the surface's
 //!   document, persists it, swaps the fork in and only then emits
 //!   `A2uiBatchVm`s to `state_watch` subscribers (I1).
+//! - [`SyncularBackend`] (E04) keeps `a2ui.db` the truth and replicates its
+//!   surfaces into one domain's replica as schema 19's `a2ui_*` rows; the
+//!   store validates and merges what arrives ([`Store::arrive`]).
+//! - [`compose`] picks the backend from the device's settings, read by the
+//!   composition root ([`SyncSettings`], [`SyncLink`]).
 //!
 //! Behind the `module` feature, [`A2uiModule`] binds the eight `a2ui.*`
 //! operations to one store; its facade takes the `Present` witness for the
-//! mutators (A2UI/AD-8). E03 streams the batches to the webview, E04 adds
-//! the Syncular backend; the entry points only E04 calls carry their own
-//! `allow(dead_code)`.
+//! mutators (A2UI/AD-8). E03 streams the batches to the webview.
 
 mod clock;
 mod codec;
+mod compose;
 mod error;
 #[cfg(feature = "module")]
 mod module;
 mod sqlite;
 mod store;
+mod syncular;
 mod validate;
 
 #[cfg(test)]
@@ -31,8 +36,10 @@ mod tests;
 
 pub use clock::{Clock, SystemClock};
 pub use codec::LoroCodec;
+pub use compose::{compose, Composed, PolicyInputs, SyncLink, SyncSettings, SyncTarget};
 pub use error::{A2uiError, Code};
 #[cfg(feature = "module")]
 pub use module::A2uiModule;
 pub use sqlite::LocalSqliteBackend;
 pub use store::{Caller, Store, Watch, WATCH_CAPACITY};
+pub use syncular::{PolicyFn, SyncPolicy, SyncularBackend};

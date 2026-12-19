@@ -11,6 +11,7 @@ use rusqlite::Connection;
 use serde_json::{json, Value};
 
 use super::{open, upsert, ManualClock, T0};
+use crate::store::Imported;
 use crate::{Caller, Store};
 
 const INTERLEAVINGS: u64 = 1_000;
@@ -60,6 +61,9 @@ struct Side {
     store: Store,
     token: String,
     dir: tempfile::TempDir,
+    /// Blobs it deferred (a dependency had not arrived): retried until a
+    /// pass applies none.
+    waiting: Vec<Vec<u8>>,
 }
 
 fn side() -> Side {
@@ -69,6 +73,7 @@ fn side() -> Side {
         store,
         token: String::new(),
         dir,
+        waiting: Vec::new(),
     }
 }
 
@@ -86,15 +91,41 @@ fn whole(side: &Side, id: &str) -> Value {
         .value
 }
 
-/// Deliver one queued blob, picked at random, to `to`.
-fn deliver(rng: &mut Rng, queue: &mut Vec<Vec<u8>>, to: &Side, id: &str, seed: u64) {
+/// Import `blob` into `to`: whether it applied (a deferred one waits).
+fn import(to: &mut Side, id: &str, blob: Vec<u8>, seed: u64) -> bool {
+    match to
+        .store
+        .import_state(id, &blob)
+        .unwrap_or_else(|e| panic!("seed {seed:#x}: an import failed: {e:?}"))
+    {
+        Imported::Deferred => {
+            to.waiting.push(blob);
+            false
+        }
+        Imported::Applied(_) | Imported::Unchanged => true,
+    }
+}
+
+/// Deliver one queued blob, picked at random, to `to`; while that or a
+/// retry applies, retry the blobs `to` deferred.
+fn deliver(rng: &mut Rng, queue: &mut Vec<Vec<u8>>, to: &mut Side, id: &str, seed: u64) {
     if queue.is_empty() {
         return;
     }
     let blob = queue.swap_remove(rng.below(queue.len()));
-    to.store
-        .import_state(id, &blob)
-        .unwrap_or_else(|e| panic!("seed {seed:#x}: an import failed: {e:?}"));
+    take(to, id, blob, seed);
+}
+
+/// Import `blob` into `to`; while that or a retry applies, retry the blobs
+/// `to` deferred.
+fn take(to: &mut Side, id: &str, blob: Vec<u8>, seed: u64) {
+    let mut progress = import(to, id, blob, seed);
+    while progress && !to.waiting.is_empty() {
+        progress = false;
+        for blob in std::mem::take(&mut to.waiting) {
+            progress |= import(to, id, blob, seed);
+        }
+    }
 }
 
 fn all_blobs_headed(store: &Side) -> bool {
@@ -136,9 +167,9 @@ fn concurrent_edits_converge_on_both_stores() {
         for _ in 0..2 + rng.below(6) {
             let on_a = rng.below(2) == 0;
             let (from, queue) = if on_a {
-                (&a, &mut to_b)
+                (&mut a, &mut to_b)
             } else {
-                (&b, &mut to_a)
+                (&mut b, &mut to_a)
             };
             let before = from.store.state_version(&id).expect("version");
             let patches = (0..1 + rng.below(3))
@@ -161,16 +192,20 @@ fn concurrent_edits_converge_on_both_stores() {
                 queue.push(delta.blob);
             }
             if rng.below(3) == 0 {
-                deliver(&mut rng, &mut to_a, &a, &id, seed);
+                deliver(&mut rng, &mut to_a, &mut a, &id, seed);
             }
             if rng.below(3) == 0 {
-                deliver(&mut rng, &mut to_b, &b, &id, seed);
+                deliver(&mut rng, &mut to_b, &mut b, &id, seed);
             }
         }
         while !to_a.is_empty() || !to_b.is_empty() {
-            deliver(&mut rng, &mut to_a, &a, &id, seed);
-            deliver(&mut rng, &mut to_b, &b, &id, seed);
+            deliver(&mut rng, &mut to_a, &mut a, &id, seed);
+            deliver(&mut rng, &mut to_b, &mut b, &id, seed);
         }
+        assert!(
+            a.waiting.is_empty() && b.waiting.is_empty(),
+            "seed {seed:#x}: a delta still waits after every one arrived"
+        );
         // The deltas alone converge: no snapshot repairs a broken delta path.
         assert_eq!(
             whole(&a, &id),
@@ -273,7 +308,7 @@ fn compaction_holds_under_shuffled_duplicate_deltas_and_reopens() {
                         .blob,
                 );
             }
-            for (queue, to) in [(&mut to_a, &a), (&mut to_b, &b)] {
+            for (queue, to) in [(&mut to_a, &mut a), (&mut to_b, &mut b)] {
                 if !queue.is_empty() && rng.below(3) == 0 {
                     let at = rng.below(queue.len());
                     // A quarter of the deliveries repeat a blob that stays
@@ -283,9 +318,7 @@ fn compaction_holds_under_shuffled_duplicate_deltas_and_reopens() {
                     } else {
                         queue.swap_remove(at)
                     };
-                    to.store
-                        .import_state(&id, &blob)
-                        .unwrap_or_else(|e| panic!("seed {seed:#x}: an import failed: {e:?}"));
+                    take(to, &id, blob, seed);
                 }
             }
             if rng.below(40) == 0 {
@@ -294,9 +327,13 @@ fn compaction_holds_under_shuffled_duplicate_deltas_and_reopens() {
         }
         reopen(&mut b);
         while !to_a.is_empty() || !to_b.is_empty() {
-            deliver(&mut rng, &mut to_a, &a, &id, seed);
-            deliver(&mut rng, &mut to_b, &b, &id, seed);
+            deliver(&mut rng, &mut to_a, &mut a, &id, seed);
+            deliver(&mut rng, &mut to_b, &mut b, &id, seed);
         }
+        assert!(
+            a.waiting.is_empty() && b.waiting.is_empty(),
+            "seed {seed:#x}: a delta still waits after every one arrived"
+        );
         assert_eq!(
             whole(&a, &id),
             whole(&b, &id),

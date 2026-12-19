@@ -194,6 +194,10 @@ mod zero_egress;
 mod web_auth;
 #[cfg(target_os = "ios")]
 mod web_auth_apple;
+// The A2UI store's sync target (E04 story 1): beside the store, which only
+// the holder of the data directory's lock opens (macOS, story 123.3).
+#[cfg(target_os = "macos")]
+mod a2ui_sync;
 // keeper's local socket and the data directory's lock (story 123.3).
 #[cfg(target_os = "macos")]
 mod wire;
@@ -1748,6 +1752,11 @@ pub fn run() {
                 // `kill_on_drop`) if it hangs. Bounded — quit is never stuck.
                 ipc::finalize_recording_for_quit(&state);
             }
+            // The A2UI surfaces' rows still inside a coalescing window reach
+            // the sync target's replica outbox, bounded; its run loop stops
+            // (E04 story 1). A store on this device alone has nothing to do.
+            #[cfg(target_os = "macos")]
+            a2ui_store::stop_for_quit();
             // A short, bounded graceful shutdown: `shutdown_all` awaits each
             // account's `sync.stop()`. Bounding it keeps quit responsive even if a
             // network teardown hangs.

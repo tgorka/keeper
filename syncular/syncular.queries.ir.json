@@ -2,6 +2,862 @@
   "queryIrVersion": 4,
   "queries": [
     {
+      "name": "a2uiSurfaces",
+      "file": "a2ui.syql",
+      "sourceSql": "select id, owner_actor, surface_id, epoch, definition_rev, title, definition, updated_at_ms, author_actor, author_client\n  from a2ui_surfaces\n  where a2ui_surfaces.owner_actor = :ownerActor\n  order by id",
+      "sql": "select id, owner_actor, surface_id, epoch, definition_rev, title, definition, updated_at_ms, author_actor, author_client\n  from a2ui_surfaces\n  where a2ui_surfaces.owner_actor = :ownerActor\n  order by id",
+      "positionalSql": "select id, owner_actor, surface_id, epoch, definition_rev, title, definition, updated_at_ms, author_actor, author_client from a2ui_surfaces where a2ui_surfaces.owner_actor = ? order by id",
+      "relations": [
+        {
+          "table": "a2ui_surfaces",
+          "start": 126,
+          "end": 139
+        }
+      ],
+      "params": [
+        {
+          "name": "ownerActor",
+          "langName": "ownerActor",
+          "type": "string"
+        }
+      ],
+      "columns": [
+        {
+          "name": "id",
+          "langName": "id",
+          "type": "string",
+          "nullable": false,
+          "fidelity": "exact",
+          "origin": {
+            "table": "a2ui_surfaces",
+            "column": "id"
+          }
+        },
+        {
+          "name": "owner_actor",
+          "langName": "owner_actor",
+          "type": "string",
+          "nullable": false,
+          "fidelity": "exact",
+          "origin": {
+            "table": "a2ui_surfaces",
+            "column": "owner_actor"
+          }
+        },
+        {
+          "name": "surface_id",
+          "langName": "surface_id",
+          "type": "string",
+          "nullable": false,
+          "fidelity": "exact",
+          "origin": {
+            "table": "a2ui_surfaces",
+            "column": "surface_id"
+          }
+        },
+        {
+          "name": "epoch",
+          "langName": "epoch",
+          "type": "integer",
+          "nullable": false,
+          "fidelity": "exact",
+          "origin": {
+            "table": "a2ui_surfaces",
+            "column": "epoch"
+          }
+        },
+        {
+          "name": "definition_rev",
+          "langName": "definition_rev",
+          "type": "integer",
+          "nullable": false,
+          "fidelity": "exact",
+          "origin": {
+            "table": "a2ui_surfaces",
+            "column": "definition_rev"
+          }
+        },
+        {
+          "name": "title",
+          "langName": "title",
+          "type": "string",
+          "nullable": true,
+          "fidelity": "exact",
+          "origin": {
+            "table": "a2ui_surfaces",
+            "column": "title"
+          }
+        },
+        {
+          "name": "definition",
+          "langName": "definition",
+          "type": "json",
+          "nullable": true,
+          "fidelity": "exact",
+          "origin": {
+            "table": "a2ui_surfaces",
+            "column": "definition"
+          }
+        },
+        {
+          "name": "updated_at_ms",
+          "langName": "updated_at_ms",
+          "type": "integer",
+          "nullable": false,
+          "fidelity": "exact",
+          "origin": {
+            "table": "a2ui_surfaces",
+            "column": "updated_at_ms"
+          }
+        },
+        {
+          "name": "author_actor",
+          "langName": "author_actor",
+          "type": "string",
+          "nullable": false,
+          "fidelity": "exact",
+          "origin": {
+            "table": "a2ui_surfaces",
+            "column": "author_actor"
+          }
+        },
+        {
+          "name": "author_client",
+          "langName": "author_client",
+          "type": "string",
+          "nullable": false,
+          "fidelity": "exact",
+          "origin": {
+            "table": "a2ui_surfaces",
+            "column": "author_client"
+          }
+        }
+      ],
+      "tables": [
+        "a2ui_surfaces"
+      ],
+      "reactive": {
+        "dependencies": [
+          {
+            "table": "a2ui_surfaces",
+            "scopes": [
+              {
+                "variable": "a2ui_owner",
+                "pattern": "a2ui_owner:{a2ui_owner}",
+                "params": [
+                  "ownerActor"
+                ]
+              }
+            ]
+          }
+        ],
+        "coverage": [
+          {
+            "table": "a2ui_surfaces",
+            "variable": "a2ui_owner",
+            "units": [
+              "ownerActor"
+            ],
+            "fixedScopes": []
+          }
+        ],
+        "rowKey": [
+          "id"
+        ]
+      },
+      "syql": {
+        "revision": 1,
+        "inputs": [
+          {
+            "kind": "value",
+            "name": "ownerActor",
+            "langName": "ownerActor",
+            "type": "string",
+            "nullable": false,
+            "required": true
+          }
+        ],
+        "plan": {
+          "backend": "variants",
+          "activationControls": [],
+          "conditions": [],
+          "statements": [
+            {
+              "activationMask": 0,
+              "sql": "select id, owner_actor, surface_id, epoch, definition_rev, title, definition, updated_at_ms, author_actor, author_client\n  from a2ui_surfaces\n  where a2ui_surfaces.owner_actor = :ownerActor\n  order by id",
+              "positionalSql": "select id, owner_actor, surface_id, epoch, definition_rev, title, definition, updated_at_ms, author_actor, author_client from a2ui_surfaces where a2ui_surfaces.owner_actor = ? order by id",
+              "relations": [
+                {
+                  "table": "a2ui_surfaces",
+                  "start": 126,
+                  "end": 139
+                }
+              ],
+              "binds": [
+                {
+                  "kind": "value",
+                  "name": "ownerActor",
+                  "type": "string",
+                  "input": "ownerActor"
+                }
+              ]
+            }
+          ]
+        },
+        "identity": [
+          "id"
+        ]
+      }
+    },
+    {
+      "name": "a2uiSnapshots",
+      "file": "a2ui.syql",
+      "sourceSql": "select id, owner_actor, surface_id, epoch, bytes, updated_at_ms, author_actor, author_client\n  from a2ui_snapshots\n  where a2ui_snapshots.owner_actor = :ownerActor\n    and a2ui_snapshots.surface_id = :surfaceId\n  order by id",
+      "sql": "select id, owner_actor, surface_id, epoch, bytes, updated_at_ms, author_actor, author_client\n  from a2ui_snapshots\n  where a2ui_snapshots.owner_actor = :ownerActor\n    and a2ui_snapshots.surface_id = :surfaceId\n  order by id",
+      "positionalSql": "select id, owner_actor, surface_id, epoch, bytes, updated_at_ms, author_actor, author_client from a2ui_snapshots where a2ui_snapshots.owner_actor = ? and a2ui_snapshots.surface_id = ? order by id",
+      "relations": [
+        {
+          "table": "a2ui_snapshots",
+          "start": 98,
+          "end": 112
+        }
+      ],
+      "params": [
+        {
+          "name": "ownerActor",
+          "langName": "ownerActor",
+          "type": "string"
+        },
+        {
+          "name": "surfaceId",
+          "langName": "surfaceId",
+          "type": "string"
+        }
+      ],
+      "columns": [
+        {
+          "name": "id",
+          "langName": "id",
+          "type": "string",
+          "nullable": false,
+          "fidelity": "exact",
+          "origin": {
+            "table": "a2ui_snapshots",
+            "column": "id"
+          }
+        },
+        {
+          "name": "owner_actor",
+          "langName": "owner_actor",
+          "type": "string",
+          "nullable": false,
+          "fidelity": "exact",
+          "origin": {
+            "table": "a2ui_snapshots",
+            "column": "owner_actor"
+          }
+        },
+        {
+          "name": "surface_id",
+          "langName": "surface_id",
+          "type": "string",
+          "nullable": false,
+          "fidelity": "exact",
+          "origin": {
+            "table": "a2ui_snapshots",
+            "column": "surface_id"
+          }
+        },
+        {
+          "name": "epoch",
+          "langName": "epoch",
+          "type": "integer",
+          "nullable": false,
+          "fidelity": "exact",
+          "origin": {
+            "table": "a2ui_snapshots",
+            "column": "epoch"
+          }
+        },
+        {
+          "name": "bytes",
+          "langName": "bytes",
+          "type": "bytes",
+          "nullable": false,
+          "fidelity": "exact",
+          "origin": {
+            "table": "a2ui_snapshots",
+            "column": "bytes"
+          }
+        },
+        {
+          "name": "updated_at_ms",
+          "langName": "updated_at_ms",
+          "type": "integer",
+          "nullable": false,
+          "fidelity": "exact",
+          "origin": {
+            "table": "a2ui_snapshots",
+            "column": "updated_at_ms"
+          }
+        },
+        {
+          "name": "author_actor",
+          "langName": "author_actor",
+          "type": "string",
+          "nullable": false,
+          "fidelity": "exact",
+          "origin": {
+            "table": "a2ui_snapshots",
+            "column": "author_actor"
+          }
+        },
+        {
+          "name": "author_client",
+          "langName": "author_client",
+          "type": "string",
+          "nullable": false,
+          "fidelity": "exact",
+          "origin": {
+            "table": "a2ui_snapshots",
+            "column": "author_client"
+          }
+        }
+      ],
+      "tables": [
+        "a2ui_snapshots"
+      ],
+      "reactive": {
+        "dependencies": [
+          {
+            "table": "a2ui_snapshots",
+            "scopes": [
+              {
+                "variable": "a2ui_owner",
+                "pattern": "a2ui_owner:{a2ui_owner}",
+                "params": [
+                  "ownerActor"
+                ]
+              }
+            ]
+          }
+        ],
+        "coverage": [
+          {
+            "table": "a2ui_snapshots",
+            "variable": "a2ui_owner",
+            "units": [
+              "ownerActor"
+            ],
+            "fixedScopes": []
+          }
+        ],
+        "rowKey": [
+          "id"
+        ]
+      },
+      "syql": {
+        "revision": 1,
+        "inputs": [
+          {
+            "kind": "value",
+            "name": "ownerActor",
+            "langName": "ownerActor",
+            "type": "string",
+            "nullable": false,
+            "required": true
+          },
+          {
+            "kind": "value",
+            "name": "surfaceId",
+            "langName": "surfaceId",
+            "type": "string",
+            "nullable": false,
+            "required": true
+          }
+        ],
+        "plan": {
+          "backend": "variants",
+          "activationControls": [],
+          "conditions": [],
+          "statements": [
+            {
+              "activationMask": 0,
+              "sql": "select id, owner_actor, surface_id, epoch, bytes, updated_at_ms, author_actor, author_client\n  from a2ui_snapshots\n  where a2ui_snapshots.owner_actor = :ownerActor\n    and a2ui_snapshots.surface_id = :surfaceId\n  order by id",
+              "positionalSql": "select id, owner_actor, surface_id, epoch, bytes, updated_at_ms, author_actor, author_client from a2ui_snapshots where a2ui_snapshots.owner_actor = ? and a2ui_snapshots.surface_id = ? order by id",
+              "relations": [
+                {
+                  "table": "a2ui_snapshots",
+                  "start": 98,
+                  "end": 112
+                }
+              ],
+              "binds": [
+                {
+                  "kind": "value",
+                  "name": "ownerActor",
+                  "type": "string",
+                  "input": "ownerActor"
+                },
+                {
+                  "kind": "value",
+                  "name": "surfaceId",
+                  "type": "string",
+                  "input": "surfaceId"
+                }
+              ]
+            }
+          ]
+        },
+        "identity": [
+          "id"
+        ]
+      }
+    },
+    {
+      "name": "a2uiDeltas",
+      "file": "a2ui.syql",
+      "sourceSql": "select id, owner_actor, surface_id, epoch, bytes, created_at_ms, author_actor, author_client\n  from a2ui_deltas\n  where a2ui_deltas.owner_actor = :ownerActor\n    and a2ui_deltas.surface_id = :surfaceId\n  order by id",
+      "sql": "select id, owner_actor, surface_id, epoch, bytes, created_at_ms, author_actor, author_client\n  from a2ui_deltas\n  where a2ui_deltas.owner_actor = :ownerActor\n    and a2ui_deltas.surface_id = :surfaceId\n  order by id",
+      "positionalSql": "select id, owner_actor, surface_id, epoch, bytes, created_at_ms, author_actor, author_client from a2ui_deltas where a2ui_deltas.owner_actor = ? and a2ui_deltas.surface_id = ? order by id",
+      "relations": [
+        {
+          "table": "a2ui_deltas",
+          "start": 98,
+          "end": 109
+        }
+      ],
+      "params": [
+        {
+          "name": "ownerActor",
+          "langName": "ownerActor",
+          "type": "string"
+        },
+        {
+          "name": "surfaceId",
+          "langName": "surfaceId",
+          "type": "string"
+        }
+      ],
+      "columns": [
+        {
+          "name": "id",
+          "langName": "id",
+          "type": "string",
+          "nullable": false,
+          "fidelity": "exact",
+          "origin": {
+            "table": "a2ui_deltas",
+            "column": "id"
+          }
+        },
+        {
+          "name": "owner_actor",
+          "langName": "owner_actor",
+          "type": "string",
+          "nullable": false,
+          "fidelity": "exact",
+          "origin": {
+            "table": "a2ui_deltas",
+            "column": "owner_actor"
+          }
+        },
+        {
+          "name": "surface_id",
+          "langName": "surface_id",
+          "type": "string",
+          "nullable": false,
+          "fidelity": "exact",
+          "origin": {
+            "table": "a2ui_deltas",
+            "column": "surface_id"
+          }
+        },
+        {
+          "name": "epoch",
+          "langName": "epoch",
+          "type": "integer",
+          "nullable": false,
+          "fidelity": "exact",
+          "origin": {
+            "table": "a2ui_deltas",
+            "column": "epoch"
+          }
+        },
+        {
+          "name": "bytes",
+          "langName": "bytes",
+          "type": "bytes",
+          "nullable": false,
+          "fidelity": "exact",
+          "origin": {
+            "table": "a2ui_deltas",
+            "column": "bytes"
+          }
+        },
+        {
+          "name": "created_at_ms",
+          "langName": "created_at_ms",
+          "type": "integer",
+          "nullable": false,
+          "fidelity": "exact",
+          "origin": {
+            "table": "a2ui_deltas",
+            "column": "created_at_ms"
+          }
+        },
+        {
+          "name": "author_actor",
+          "langName": "author_actor",
+          "type": "string",
+          "nullable": false,
+          "fidelity": "exact",
+          "origin": {
+            "table": "a2ui_deltas",
+            "column": "author_actor"
+          }
+        },
+        {
+          "name": "author_client",
+          "langName": "author_client",
+          "type": "string",
+          "nullable": false,
+          "fidelity": "exact",
+          "origin": {
+            "table": "a2ui_deltas",
+            "column": "author_client"
+          }
+        }
+      ],
+      "tables": [
+        "a2ui_deltas"
+      ],
+      "reactive": {
+        "dependencies": [
+          {
+            "table": "a2ui_deltas",
+            "scopes": [
+              {
+                "variable": "a2ui_owner",
+                "pattern": "a2ui_owner:{a2ui_owner}",
+                "params": [
+                  "ownerActor"
+                ]
+              }
+            ]
+          }
+        ],
+        "coverage": [
+          {
+            "table": "a2ui_deltas",
+            "variable": "a2ui_owner",
+            "units": [
+              "ownerActor"
+            ],
+            "fixedScopes": []
+          }
+        ],
+        "rowKey": [
+          "id"
+        ]
+      },
+      "syql": {
+        "revision": 1,
+        "inputs": [
+          {
+            "kind": "value",
+            "name": "ownerActor",
+            "langName": "ownerActor",
+            "type": "string",
+            "nullable": false,
+            "required": true
+          },
+          {
+            "kind": "value",
+            "name": "surfaceId",
+            "langName": "surfaceId",
+            "type": "string",
+            "nullable": false,
+            "required": true
+          }
+        ],
+        "plan": {
+          "backend": "variants",
+          "activationControls": [],
+          "conditions": [],
+          "statements": [
+            {
+              "activationMask": 0,
+              "sql": "select id, owner_actor, surface_id, epoch, bytes, created_at_ms, author_actor, author_client\n  from a2ui_deltas\n  where a2ui_deltas.owner_actor = :ownerActor\n    and a2ui_deltas.surface_id = :surfaceId\n  order by id",
+              "positionalSql": "select id, owner_actor, surface_id, epoch, bytes, created_at_ms, author_actor, author_client from a2ui_deltas where a2ui_deltas.owner_actor = ? and a2ui_deltas.surface_id = ? order by id",
+              "relations": [
+                {
+                  "table": "a2ui_deltas",
+                  "start": 98,
+                  "end": 109
+                }
+              ],
+              "binds": [
+                {
+                  "kind": "value",
+                  "name": "ownerActor",
+                  "type": "string",
+                  "input": "ownerActor"
+                },
+                {
+                  "kind": "value",
+                  "name": "surfaceId",
+                  "type": "string",
+                  "input": "surfaceId"
+                }
+              ]
+            }
+          ]
+        },
+        "identity": [
+          "id"
+        ]
+      }
+    },
+    {
+      "name": "a2uiActions",
+      "file": "a2ui.syql",
+      "sourceSql": "select id, owner_actor, surface_id, epoch, action_id, source_component_id, event, context, at_ms, author_actor, author_client\n  from a2ui_actions\n  where a2ui_actions.owner_actor = :ownerActor\n    and a2ui_actions.surface_id = :surfaceId\n  order by at_ms, id",
+      "sql": "select id, owner_actor, surface_id, epoch, action_id, source_component_id, event, context, at_ms, author_actor, author_client\n  from a2ui_actions\n  where a2ui_actions.owner_actor = :ownerActor\n    and a2ui_actions.surface_id = :surfaceId\n  order by at_ms, id",
+      "positionalSql": "select id, owner_actor, surface_id, epoch, action_id, source_component_id, event, context, at_ms, author_actor, author_client from a2ui_actions where a2ui_actions.owner_actor = ? and a2ui_actions.surface_id = ? order by at_ms, id",
+      "relations": [
+        {
+          "table": "a2ui_actions",
+          "start": 131,
+          "end": 143
+        }
+      ],
+      "params": [
+        {
+          "name": "ownerActor",
+          "langName": "ownerActor",
+          "type": "string"
+        },
+        {
+          "name": "surfaceId",
+          "langName": "surfaceId",
+          "type": "string"
+        }
+      ],
+      "columns": [
+        {
+          "name": "id",
+          "langName": "id",
+          "type": "string",
+          "nullable": false,
+          "fidelity": "exact",
+          "origin": {
+            "table": "a2ui_actions",
+            "column": "id"
+          }
+        },
+        {
+          "name": "owner_actor",
+          "langName": "owner_actor",
+          "type": "string",
+          "nullable": false,
+          "fidelity": "exact",
+          "origin": {
+            "table": "a2ui_actions",
+            "column": "owner_actor"
+          }
+        },
+        {
+          "name": "surface_id",
+          "langName": "surface_id",
+          "type": "string",
+          "nullable": false,
+          "fidelity": "exact",
+          "origin": {
+            "table": "a2ui_actions",
+            "column": "surface_id"
+          }
+        },
+        {
+          "name": "epoch",
+          "langName": "epoch",
+          "type": "integer",
+          "nullable": false,
+          "fidelity": "exact",
+          "origin": {
+            "table": "a2ui_actions",
+            "column": "epoch"
+          }
+        },
+        {
+          "name": "action_id",
+          "langName": "action_id",
+          "type": "string",
+          "nullable": false,
+          "fidelity": "exact",
+          "origin": {
+            "table": "a2ui_actions",
+            "column": "action_id"
+          }
+        },
+        {
+          "name": "source_component_id",
+          "langName": "source_component_id",
+          "type": "string",
+          "nullable": false,
+          "fidelity": "exact",
+          "origin": {
+            "table": "a2ui_actions",
+            "column": "source_component_id"
+          }
+        },
+        {
+          "name": "event",
+          "langName": "event",
+          "type": "string",
+          "nullable": false,
+          "fidelity": "exact",
+          "origin": {
+            "table": "a2ui_actions",
+            "column": "event"
+          }
+        },
+        {
+          "name": "context",
+          "langName": "context",
+          "type": "json",
+          "nullable": false,
+          "fidelity": "exact",
+          "origin": {
+            "table": "a2ui_actions",
+            "column": "context"
+          }
+        },
+        {
+          "name": "at_ms",
+          "langName": "at_ms",
+          "type": "integer",
+          "nullable": false,
+          "fidelity": "exact",
+          "origin": {
+            "table": "a2ui_actions",
+            "column": "at_ms"
+          }
+        },
+        {
+          "name": "author_actor",
+          "langName": "author_actor",
+          "type": "string",
+          "nullable": false,
+          "fidelity": "exact",
+          "origin": {
+            "table": "a2ui_actions",
+            "column": "author_actor"
+          }
+        },
+        {
+          "name": "author_client",
+          "langName": "author_client",
+          "type": "string",
+          "nullable": false,
+          "fidelity": "exact",
+          "origin": {
+            "table": "a2ui_actions",
+            "column": "author_client"
+          }
+        }
+      ],
+      "tables": [
+        "a2ui_actions"
+      ],
+      "reactive": {
+        "dependencies": [
+          {
+            "table": "a2ui_actions",
+            "scopes": [
+              {
+                "variable": "a2ui_owner",
+                "pattern": "a2ui_owner:{a2ui_owner}",
+                "params": [
+                  "ownerActor"
+                ]
+              }
+            ]
+          }
+        ],
+        "coverage": [
+          {
+            "table": "a2ui_actions",
+            "variable": "a2ui_owner",
+            "units": [
+              "ownerActor"
+            ],
+            "fixedScopes": []
+          }
+        ],
+        "rowKey": [
+          "id"
+        ]
+      },
+      "syql": {
+        "revision": 1,
+        "inputs": [
+          {
+            "kind": "value",
+            "name": "ownerActor",
+            "langName": "ownerActor",
+            "type": "string",
+            "nullable": false,
+            "required": true
+          },
+          {
+            "kind": "value",
+            "name": "surfaceId",
+            "langName": "surfaceId",
+            "type": "string",
+            "nullable": false,
+            "required": true
+          }
+        ],
+        "plan": {
+          "backend": "variants",
+          "activationControls": [],
+          "conditions": [],
+          "statements": [
+            {
+              "activationMask": 0,
+              "sql": "select id, owner_actor, surface_id, epoch, action_id, source_component_id, event, context, at_ms, author_actor, author_client\n  from a2ui_actions\n  where a2ui_actions.owner_actor = :ownerActor\n    and a2ui_actions.surface_id = :surfaceId\n  order by at_ms, id",
+              "positionalSql": "select id, owner_actor, surface_id, epoch, action_id, source_component_id, event, context, at_ms, author_actor, author_client from a2ui_actions where a2ui_actions.owner_actor = ? and a2ui_actions.surface_id = ? order by at_ms, id",
+              "relations": [
+                {
+                  "table": "a2ui_actions",
+                  "start": 131,
+                  "end": 143
+                }
+              ],
+              "binds": [
+                {
+                  "kind": "value",
+                  "name": "ownerActor",
+                  "type": "string",
+                  "input": "ownerActor"
+                },
+                {
+                  "kind": "value",
+                  "name": "surfaceId",
+                  "type": "string",
+                  "input": "surfaceId"
+                }
+              ]
+            }
+          ]
+        },
+        "identity": [
+          "id"
+        ]
+      }
+    },
+    {
       "name": "memberSessions",
       "file": "member-sessions.syql",
       "sourceSql": "select sessions.id, sessions.title, sessions.status, sessions.agent_actor, sessions.parent_session, sessions.archived, sessions.heard_until, sessions.created_at_ms, sessions.last_activity_ms, session_members.role, session_members.reads_trace, session_members.read_until\n  from session_members join sessions on sessions.id = session_members.session_id\n  where session_members.actor_id = :actorId\n  order by sessions.last_activity_ms desc, sessions.id desc",

@@ -29,5 +29,7 @@
   "a2uiCompactAfterDeltas": 64,
   "a2uiSurfaceIdleTtlMs": 3600000,
   "a2uiPresentMaxPerMinute": 600,
-  "a2uiCoalesceWindowMs": 250
+  "a2uiCoalesceWindowMs": 250,
+  "a2uiBlobMaxBytes": 4194304,
+  "a2uiJsonMaxDepth": 64
 }

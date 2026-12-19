@@ -27,6 +27,7 @@ use tracing_subscriber::registry::LookupSpan;
 use tracing_subscriber::Layer;
 
 use super::{object, open, upsert, ManualClock, T0};
+use crate::store::Imported;
 use crate::{A2uiError, Caller, Code, Store, Watch, WATCH_CAPACITY};
 
 fn db(dir: &Path) -> Connection {
@@ -407,13 +408,21 @@ fn nothing_lands_outside_state() {
             .revision,
         1
     );
-    assert_eq!(
-        store
-            .import_state("orders", b"no header")
-            .expect_err("garbage")
-            .code(),
-        Code::Internal
-    );
+    // E01.2 defer (B): bytes the codec cannot read are the sender's fault,
+    // and a blob past the bound is refused before it is decoded.
+    for garbage in [
+        &b"no header"[..],
+        &[CODEC_HEADER, b"\x00\x01garbage"].concat(),
+    ] {
+        let error = store.import_state("orders", garbage).expect_err("garbage");
+        assert_eq!(error.code(), Code::InvalidArgument);
+        assert_eq!(error.reason(), Some(reason::CODEC));
+    }
+    let huge = vec![0_u8; usize::try_from(LIMITS.blob_max_bytes).expect("n") + 1];
+    let error = store.import_state("orders", &huge).expect_err("huge");
+    assert_eq!(error.code(), Code::ResourceExhausted);
+    assert_eq!(error.reason(), Some(reason::BLOB_BYTES));
+    assert_eq!(state(&store, "orders"), json!({"n": 1, "l": [1]}));
     assert_eq!(
         reason_of(store.state_get(
             Caller::Person,
@@ -1355,10 +1364,12 @@ fn an_import_creates_no_other_state_root() {
     assert_eq!(now.revision, 1);
 }
 
-/// E01-REQ-17, E01-REQ-16: a delta that waits for its dependency is kept
-/// across a reopen and applies when the dependency arrives.
+/// E01.2 defer (B): a delta that waits for its dependency is deferred:
+/// nothing of it enters the document or `a2ui.db` (not across a reopen
+/// either), and it applies once its dependency has. One whose ops break
+/// validation once applicable is refused and never enters either.
 #[test]
-fn a_pending_import_survives_a_reopen() {
+fn an_out_of_order_import_waits_unpersisted() {
     let a_dir = tempfile::tempdir().expect("dir");
     let b_dir = tempfile::tempdir().expect("dir");
     let clock = ManualClock::at(T0);
@@ -1376,13 +1387,75 @@ fn a_pending_import_survives_a_reopen() {
             .expect("patch");
         deltas.push(a.export_state("orders", Some(&since)).expect("export").blob);
     }
-    assert_eq!(b.import_state("orders", &deltas[1]).expect("pending"), 1);
+    let held = stored_blobs(b_dir.path());
+    assert_eq!(
+        b.import_state("orders", &deltas[1]).expect("deferred"),
+        Imported::Deferred
+    );
     assert_eq!(state(&b, "orders"), json!({}));
+    assert_eq!(stored_blobs(b_dir.path()), held, "nothing persisted");
     drop(b);
     let b = open(b_dir.path(), &clock);
-    assert_eq!(b.import_state("orders", &deltas[0]).expect("import"), 2);
-    assert_eq!(state(&b, "orders"), state(&a, "orders"));
+    assert_eq!(state(&b, "orders"), json!({}));
+    assert_eq!(
+        b.import_state("orders", &deltas[1])
+            .expect("still deferred"),
+        Imported::Deferred
+    );
+    assert_eq!(
+        b.import_state("orders", &deltas[0]).expect("import"),
+        Imported::Applied(2)
+    );
+    assert_eq!(
+        b.import_state("orders", &deltas[1]).expect("import"),
+        Imported::Applied(3)
+    );
+    assert_eq!(
+        b.import_state("orders", &deltas[1]).expect("again"),
+        Imported::Unchanged
+    );
     assert_eq!(state(&b, "orders"), json!({"a": 1, "b": 2}));
+
+    // A foreign document: a fine first change, then a forbidden key.
+    let outsider = LoroDoc::new();
+    outsider
+        .get_map("state")
+        .insert("ok", true)
+        .expect("insert");
+    outsider.commit();
+    let first = outsider.oplog_vv();
+    outsider
+        .get_map("state")
+        .insert("__proto__", 1)
+        .expect("insert");
+    outsider.commit();
+    let headed = |bytes: Vec<u8>| [CODEC_HEADER.to_vec(), bytes].concat();
+    let dependency = headed(
+        outsider
+            .export(loro::ExportMode::updates_till(&first))
+            .expect("export"),
+    );
+    let bad = headed(
+        outsider
+            .export(loro::ExportMode::updates(&first))
+            .expect("export"),
+    );
+    assert_eq!(
+        b.import_state("orders", &bad).expect("deferred"),
+        Imported::Deferred
+    );
+    assert!(matches!(
+        b.import_state("orders", &dependency).expect("import"),
+        Imported::Applied(_)
+    ));
+    let held = stored_blobs(b_dir.path());
+    assert_eq!(
+        reason_of(b.import_state("orders", &bad)),
+        Some(reason::FORBIDDEN_SEGMENT)
+    );
+    assert_eq!(state(&b, "orders"), json!({"a": 1, "b": 2, "ok": true}));
+    assert_eq!(stored_blobs(b_dir.path()), held);
+    assert!(!stored_blobs(b_dir.path()).contains(&bad));
 }
 
 /// A patch names at least one path: an empty one is refused and changes,
@@ -1673,6 +1746,8 @@ fn seed_surfaces(dir: &Path, ids: &[String], at: u64) {
                 owner_token_sha256: None,
                 last_active_ms: at,
                 action_seq: 0,
+                epoch: 0,
+                wire_authored: false,
             })
         })
         .collect();
@@ -1856,4 +1931,193 @@ fn a_slow_subscriber_is_cut_off_without_holding_the_store() {
     let opening = drain(&mut again);
     assert_eq!(opening.len(), 1);
     assert_eq!(opening[0].revision, seen[seen.len() - 1].revision);
+}
+
+/// The epoch `a2ui.db` holds for `id`.
+fn epoch_of(dir: &Path, id: &str) -> u64 {
+    db(dir)
+        .query_row(
+            "SELECT epoch FROM surface WHERE surface_id = ?1",
+            [id],
+            |r| r.get::<_, i64>(0),
+        )
+        .map(|epoch| u64::try_from(epoch).expect("an epoch"))
+        .expect("row")
+}
+
+/// The one batch `rx` received for `id` since the last drain.
+fn batch_of(rx: &mut Watch, id: &str) -> A2uiBatchVm {
+    let batches: Vec<A2uiBatchVm> = drain(rx)
+        .into_iter()
+        .filter(|batch| batch.surface_id == id)
+        .collect();
+    assert_eq!(batches.len(), 1, "{id}: {batches:?}");
+    batches.into_iter().next().expect("one batch")
+}
+
+fn is_delete(batch: &A2uiBatchVm) -> bool {
+    matches!(
+        batch.messages.as_slice(),
+        [A2uiMessage::DeleteSurface { .. }]
+    )
+}
+
+/// Review 7: a surface an agent deleted, re-created after a reopen, takes a
+/// higher epoch, and its first batch a revision above the delete batch's,
+/// so no renderer drops it as seen; without a reopen too.
+#[test]
+fn a_recreated_surface_starts_above_its_delete_batch() {
+    for reopen in [true, false] {
+        let dir = tempfile::tempdir().expect("dir");
+        let clock = ManualClock::at(T0);
+        let mut store = open(dir.path(), &clock);
+        let token = store
+            .surface_upsert(Caller::Agent, upsert("orders"))
+            .expect("create")
+            .owner_token
+            .expect("token");
+        store
+            .state_patch(
+                Caller::Agent,
+                patch("orders", Some(&token), &[("/state/title", json!("x"))]),
+            )
+            .expect("patch");
+        let old_epoch = epoch_of(dir.path(), "orders");
+        let mut rx = store
+            .watch(Caller::Person, StateWatchInput::default())
+            .expect("watch");
+        drain(&mut rx);
+        store
+            .surface_delete(Caller::Agent, surface("orders", Some(&token)))
+            .expect("delete");
+        let deleted = batch_of(&mut rx, "orders");
+        assert!(is_delete(&deleted), "{deleted:?}");
+        if reopen {
+            drop(rx);
+            drop(store);
+            store = open(dir.path(), &clock);
+            rx = store
+                .watch(Caller::Person, StateWatchInput::default())
+                .expect("watch");
+            drain(&mut rx);
+        }
+        let created = store
+            .surface_upsert(Caller::Agent, upsert("orders"))
+            .expect("re-create");
+        assert!(created.created);
+        assert!(
+            epoch_of(dir.path(), "orders") > old_epoch,
+            "reopen {reopen}"
+        );
+        let first = batch_of(&mut rx, "orders");
+        assert!(
+            first.revision > deleted.revision,
+            "reopen {reopen}: {} after the delete's {}",
+            first.revision,
+            deleted.revision
+        );
+        assert_eq!(created.revision, first.revision);
+    }
+}
+
+/// Review 7: an evicted surface re-created takes a higher epoch and a
+/// revision above its eviction's `deleteSurface`, across a reopen.
+#[test]
+fn a_recreated_evicted_surface_starts_above_its_eviction() {
+    let dir = tempfile::tempdir().expect("dir");
+    let clock = ManualClock::at(T0);
+    let store = open(dir.path(), &clock);
+    store
+        .surface_upsert(Caller::Person, upsert("victim"))
+        .expect("create");
+    for _ in 0..3 {
+        store
+            .state_patch(
+                Caller::Person,
+                patch("victim", None, &[("/state/title", json!("x"))]),
+            )
+            .expect("patch");
+    }
+    let old_epoch = epoch_of(dir.path(), "victim");
+    for i in 1..LIMITS.max_surfaces {
+        clock.advance(1);
+        store
+            .surface_upsert(Caller::Person, upsert(&format!("s{i:02}")))
+            .expect("create");
+    }
+    clock.advance(LIMITS.surface_idle_ttl_ms);
+    let mut rx = store
+        .watch(Caller::Person, StateWatchInput::default())
+        .expect("watch");
+    drain(&mut rx);
+    store
+        .surface_upsert(Caller::Person, upsert("one_more"))
+        .expect("evicts the victim");
+    let evicted = batch_of(&mut rx, "victim");
+    assert!(is_delete(&evicted), "{evicted:?}");
+    drop(rx);
+    drop(store);
+
+    let store = open(dir.path(), &clock);
+    let mut rx = store
+        .watch(Caller::Person, StateWatchInput::default())
+        .expect("watch");
+    drain(&mut rx);
+    let created = store
+        .surface_upsert(Caller::Person, upsert("victim"))
+        .expect("re-create, evicting the next idle");
+    assert!(created.created);
+    assert!(epoch_of(dir.path(), "victim") > old_epoch);
+    let first = batch_of(&mut rx, "victim");
+    assert!(
+        first.revision > evicted.revision,
+        "{} after the eviction's {}",
+        first.revision,
+        evicted.revision
+    );
+}
+
+/// `levels` arrays nested in one another, around nothing.
+fn nested(levels: u64) -> Value {
+    (0..levels).fold(Value::Null, |inner, _| Value::Array(vec![inner]))
+}
+
+/// keeper-hq E04.2: syncular takes a JSON cell nested at most
+/// `a2uiJsonMaxDepth` containers deep (keeper's own reader takes 128). A
+/// definition whose stored document (the envelope, its `components` array,
+/// the component) nests deeper, or an action's context that does, is
+/// refused with `a2ui_json_depth`, so nothing is held here that could
+/// never sync; one at the bound passes the depth check.
+#[test]
+fn json_deeper_than_a_replica_carries_is_refused() {
+    let dir = tempfile::tempdir().expect("dir");
+    let store = open(dir.path(), &ManualClock::at(T0));
+    let max = LIMITS.json_max_depth;
+    let component = |levels| {
+        with_component(
+            json!({"id": "c", "component": "Text", "text": "x", "extra": nested(levels)}),
+        )
+    };
+    assert_eq!(
+        reason_of(store.surface_upsert(Caller::Person, component(max - 2))),
+        Some(reason::JSON_DEPTH)
+    );
+    assert_eq!(
+        reason_of(store.surface_upsert(Caller::Person, component(max - 3))),
+        Some(reason::NOT_IN_CATALOG),
+        "at the bound, only the catalog refuses the extra property"
+    );
+    assert!(store
+        .state_get(Caller::Person, get("orders", None))
+        .is_err());
+
+    store
+        .surface_upsert(Caller::Person, upsert("orders"))
+        .expect("create");
+    let mut deep = emit("orders", &ulid(1));
+    deep.context = object(json!({"deep": nested(max)}));
+    assert_eq!(reason_of(store.action_emit(deep)), Some(reason::JSON_DEPTH));
+    let mut at_bound = emit("orders", &ulid(2));
+    at_bound.context = object(json!({"deep": nested(max - 1)}));
+    store.action_emit(at_bound).expect("a context at the bound");
 }
