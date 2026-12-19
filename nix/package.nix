@@ -105,6 +105,15 @@ stdenv.mkDerivation {
     gappsWrapperArgs+=(--prefix PATH : ${lib.makeBinPath [ xdg-utils ]})
   '';
 
+  # Only the app is wrapped: keeper-cli is no GTK program, and `keeper-cli
+  # mcp` keeps only the environment it reads (HOME, XDG_DATA_HOME, PATH, the
+  # locale), so a wrapper's GIO/GStreamer variables would only make it run
+  # itself again to drop them.
+  dontWrapGApps = true;
+  postFixup = ''
+    wrapGApp "$out/bin/keeper"
+  '';
+
   meta = {
     description = "keeper: Matrix messenger, notes and drives in one window";
     homepage = "https://github.com/tgorka/keeper";

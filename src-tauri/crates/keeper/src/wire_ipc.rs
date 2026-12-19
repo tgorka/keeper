@@ -91,6 +91,14 @@ pub(crate) mod linked {
         failure(IpcErrorCode::Internal, message)
     }
 
+    /// The refusal of a change or a decision by a keeper that does not hold
+    /// the data directory's lock (`crate::wire::held_elsewhere`).
+    fn not_holder(holder: &str) -> IpcError {
+        internal(format!(
+            "this keeper does not hold the data directory's lock ({holder}); the socket's settings and proposals are changed in the keeper that does"
+        ))
+    }
+
     pub fn settings() -> Result<WireSettingsVm, IpcError> {
         settings_in(&data_dir()?)
     }
@@ -155,9 +163,7 @@ pub(crate) mod linked {
         // A keeper refused the lock (Linux) changes nothing here: the
         // switches are the holder's, read by its live socket.
         if let Some(holder) = crate::wire::held_elsewhere() {
-            return Err(internal(format!(
-                "{holder} holds this data directory; its socket settings are changed there"
-            )));
+            return Err(not_holder(&holder));
         }
         if let Some(writes) = change.writes {
             let Some(mode) = WriteMode::parse(&writes) else {
@@ -265,6 +271,11 @@ pub(crate) mod linked {
         revision: String,
         decision: String,
     ) -> Result<WireDecisionVm, IpcError> {
+        // A keeper that does not hold the lock (Linux: refused, or still
+        // asking) decides nothing: the proposals are the holder's socket's.
+        if let Some(holder) = crate::wire::held_elsewhere() {
+            return Err(not_holder(&holder));
+        }
         let data_dir = data_dir()?;
         let approve = match decision.as_str() {
             "approve" => true,

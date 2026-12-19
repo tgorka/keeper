@@ -48,7 +48,6 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use keeper_app_api::DomainVm;
-#[cfg(target_os = "macos")]
 use keeper_core::platform::Platform as _;
 use keeper_graph::module::{DomainBinding, GraphConfig, GraphModule};
 use keeper_graph::wire_host::{GraphWireHost, HeldDomain};
@@ -76,6 +75,73 @@ static UNSUPPORTED: OnceLock<String> = OnceLock::new();
 /// single-instance plugin did not end), for Settings.
 #[cfg(target_os = "linux")]
 static HELD: OnceLock<String> = OnceLock::new();
+
+/// Linux: what Settings names while the start's task is still asking for
+/// the lock (up to [`LOCK_WAIT`]): this keeper is not the holder yet, so it
+/// changes nothing either.
+#[cfg(target_os = "linux")]
+pub(crate) const LOCK_PENDING: &str =
+    "lock_pending: keeper is still asking for this data directory's lock";
+
+/// Linux: what [`prepare_data_dir`] did, logged once logging is up.
+#[cfg(target_os = "linux")]
+static PREPARED: OnceLock<String> = OnceLock::new();
+
+/// Linux, first thing in `run()`, before anything creates or opens the data
+/// directory: create it `0700` when it is missing, and take the group and
+/// other write bits off one of this user's that has them (an earlier build
+/// created it under the process's umask, `0775` under `0002`). The lock and
+/// the socket refuse a data directory others may write (`data_dir_unsafe`),
+/// which would keep the socket and the A2UI store off for good. macOS's
+/// `take_lock` creates it the same way through `admit`, in `run()`.
+#[cfg(target_os = "linux")]
+pub(crate) fn prepare_data_dir() {
+    let Ok(data_dir) = crate::ipc::DesktopPlatform.data_dir() else {
+        return;
+    };
+    if let Some(done) = prepare_data_dir_at(&data_dir) {
+        let _ = PREPARED.set(done);
+    }
+}
+
+/// [`prepare_data_dir`] on `data_dir`: what it changed, if anything.
+#[cfg(target_os = "linux")]
+fn prepare_data_dir_at(data_dir: &Path) -> Option<String> {
+    use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
+
+    if !data_dir.exists() {
+        if let Some(parent) = data_dir.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        return match std::fs::DirBuilder::new().mode(0o700).create(data_dir) {
+            Ok(()) => None,
+            Err(error) => Some(format!(
+                "data_dir: {} could not be created 0700: {error}",
+                data_dir.display()
+            )),
+        };
+    }
+    let meta = std::fs::metadata(data_dir).ok()?;
+    if !meta.is_dir()
+        || meta.uid() != keeper_wire_api::place::effective_uid()
+        || meta.mode() & 0o022 == 0
+    {
+        return None;
+    }
+    let mode = meta.mode() & 0o7777 & !0o022;
+    Some(
+        match std::fs::set_permissions(data_dir, std::fs::Permissions::from_mode(mode)) {
+            Ok(()) => format!(
+                "data_dir: {} was writable by others; now {mode:o}",
+                data_dir.display()
+            ),
+            Err(error) => format!(
+                "data_dir: {} is writable by others and could not be tightened: {error}",
+                data_dir.display()
+            ),
+        },
+    )
+}
 
 /// Ask for `data_dir`'s lock, waiting up to `wait` while another process
 /// holds it. `Some(sentence)`: another process holds it (or the directory is
@@ -112,6 +178,10 @@ pub(crate) fn take_lock() -> Option<String> {
 
 /// Log what the lock answered, after `debug_log::init`.
 pub(crate) fn announce() {
+    #[cfg(target_os = "linux")]
+    if let Some(done) = PREPARED.get() {
+        tracing::warn!("{done}");
+    }
     if let Some(sentence) = UNSUPPORTED.get() {
         tracing::warn!(code = "lock_unsupported", "{sentence}");
     }
@@ -421,15 +491,18 @@ fn compose(data_dir: &Path) -> Result<Arc<dyn Dispatch>, String> {
 }
 
 /// Why the socket cannot be switched on here, when the lock is not this
-/// process's: why it could not be asked for, or (Linux) who holds it. Also
-/// `Some` on Linux while the start's task is still asking.
+/// process's: why it could not be asked for, or (Linux) who holds it, or
+/// [`LOCK_PENDING`] while the start's task is still asking.
 pub(crate) fn lock_holder() -> Option<String> {
     if LOCK.get().is_some() {
         return None;
     }
     let named = UNSUPPORTED.get().cloned();
+    // Linux: who holds it, or that the start's task is still asking.
     #[cfg(target_os = "linux")]
-    let named = named.or_else(|| HELD.get().cloned());
+    let named = named
+        .or_else(|| HELD.get().cloned())
+        .or(Some(LOCK_PENDING.to_owned()));
     Some(named.unwrap_or_else(|| "another keeper".to_owned()))
 }
 
@@ -454,15 +527,22 @@ async fn serve(data_dir: PathBuf, lock: Arc<DataLock>) {
     .await;
 }
 
-/// Who holds the lock this keeper was refused, when another process does
-/// (Linux: a keeper the single-instance plugin did not end runs with its
-/// windows). `None` on macOS, where a refused keeper opens nothing, and
-/// whenever the lock is this process's, cannot be asked for, or is still
-/// being asked for.
+/// Why this keeper may change none of the socket's settings or decisions:
+/// on Linux, while the lock is not this process's and could be asked for —
+/// refused (who holds it, or why the directory is unsafe) or still being
+/// asked for ([`LOCK_PENDING`]). A keeper the single-instance plugin did not
+/// end runs with its windows there, and the settings are the holder's, read
+/// by its live socket. `None` once the lock is this process's, when it
+/// cannot be asked for at all (nobody serves), and always on macOS, where a
+/// refused keeper opens nothing.
 pub(crate) fn held_elsewhere() -> Option<String> {
     #[cfg(target_os = "linux")]
-    if LOCK.get().is_none() {
-        return HELD.get().cloned();
+    if LOCK.get().is_none() && UNSUPPORTED.get().is_none() {
+        return Some(
+            HELD.get()
+                .cloned()
+                .unwrap_or_else(|| LOCK_PENDING.to_owned()),
+        );
     }
     None
 }
@@ -646,6 +726,102 @@ mod linux_tests {
         }
     }
 
+    /// Neon review 1: while the start's task is still asking for the lock
+    /// (up to ten seconds), this keeper is not the holder either: Settings
+    /// says so, and no switch, reach list, write mode, vault or proposal
+    /// decision is written through it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_keeper_still_asking_for_the_lock_changes_and_decides_nothing() {
+        let t = tempfile::tempdir().expect("dir");
+        let data = t.path().join("dev.tgorka.keeper");
+        std::fs::create_dir(&data).expect("data dir");
+        assert_eq!(
+            super::held_elsewhere().as_deref(),
+            Some(super::LOCK_PENDING)
+        );
+        assert_eq!(lock_holder().as_deref(), Some(super::LOCK_PENDING));
+        for change in [
+            WireSettingsChange {
+                enabled: Some(false),
+                ..WireSettingsChange::default()
+            },
+            WireSettingsChange {
+                surfaces: Some(true),
+                ..WireSettingsChange::default()
+            },
+            WireSettingsChange {
+                writes: Some("apply".to_owned()),
+                ..WireSettingsChange::default()
+            },
+            WireSettingsChange {
+                vaults: Some(Vec::new()),
+                ..WireSettingsChange::default()
+            },
+        ] {
+            let refused = set_in(&data, change).expect_err("not the holder yet");
+            assert!(
+                refused.message.contains(super::LOCK_PENDING),
+                "{}",
+                refused.message
+            );
+        }
+        for key in [
+            "wire.enabled",
+            "wire.surfaces",
+            "wire.writes",
+            "wire.vaults",
+        ] {
+            assert_eq!(
+                keeper_core::registry::get_setting(&data, key).expect("read"),
+                None,
+                "{key}"
+            );
+        }
+        let decided = crate::wire_ipc::linked::decide(
+            "01J00000000000000000000000".to_owned(),
+            "1".to_owned(),
+            "approve".to_owned(),
+        )
+        .await
+        .expect_err("not the holder yet");
+        assert!(
+            decided.message.contains(super::LOCK_PENDING),
+            "{}",
+            decided.message
+        );
+    }
+
+    /// Neon review 2: a data directory an earlier build created under a
+    /// `0002` umask (`0775`) is refused by the lock as unsafe for good;
+    /// `prepare_data_dir` (first in `run()`) takes the group and other write
+    /// bits off, and creates a missing one `0700`, so the lock is admitted.
+    #[test]
+    fn the_data_dir_is_made_private_before_the_lock_is_asked_for() {
+        let t = tempfile::tempdir().expect("dir");
+        let loose = t.path().join("loose");
+        std::fs::create_dir(&loose).expect("dir");
+        std::fs::set_permissions(&loose, std::fs::Permissions::from_mode(0o775)).expect("0775");
+        assert!(matches!(
+            keeper_wire_api::admit(&loose, "probe", Duration::ZERO),
+            keeper_wire_api::Admission::Refused(ref s) if s.starts_with("data_dir_unsafe")
+        ));
+        let said = super::prepare_data_dir_at(&loose).expect("it says what it changed");
+        assert!(said.contains("now 755"), "{said}");
+        assert_eq!(mode(&loose), 0o755);
+        assert!(matches!(
+            keeper_wire_api::admit(&loose, "probe", Duration::ZERO),
+            keeper_wire_api::Admission::Held(_)
+        ));
+
+        let missing = t.path().join("share").join("dev.tgorka.keeper");
+        assert!(super::prepare_data_dir_at(&missing).is_none());
+        assert_eq!(mode(&missing), 0o700);
+        assert!(
+            super::prepare_data_dir_at(&missing).is_none(),
+            "already private"
+        );
+    }
+
     /// The keeper-cli binary the test drives: `KEEPER_CLI_BIN`, else the one
     /// built in the profile directory this test binary lies under
     /// (`target/<profile>/keeper-cli`, whether the test binary is in
@@ -683,6 +859,10 @@ mod linux_tests {
                 .env("HOME", home)
                 .env("XDG_DATA_HOME", home)
                 .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+                // Not on the door's list: the door clears its environment by
+                // running itself again, and `HOME`/`XDG_DATA_HOME` must survive
+                // that re-exec for it to find the socket (Neon review 3).
+                .env("KEEPER_E2E_NOT_KEPT", "a value the door must drop")
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null())
@@ -799,6 +979,11 @@ mod linux_tests {
             "the store opens under the lock"
         );
         assert!(!data.join("a2ui").join("a2ui.db.lock").exists());
+        // Off until switched on (MA/AD-4): a second of switch polls serves
+        // nothing (Neon review 3).
+        let socket = data.join("wire").join("wire.sock");
+        std::thread::sleep(Duration::from_secs(1));
+        assert!(!socket.exists(), "the socket is off by default");
 
         let settings = set_in(
             &data,
@@ -811,7 +996,6 @@ mod linux_tests {
         .expect("the Settings setter");
         assert!(settings.enabled && settings.surfaces);
         assert_eq!(settings.lock_holder, None);
-        let socket = data.join("wire").join("wire.sock");
         assert!(
             until(Duration::from_secs(15), || socket.exists()),
             "the socket serves"
@@ -835,6 +1019,19 @@ mod linux_tests {
             .to_owned();
         let patch = json!({"surface_id": "linux_1", "owner_token": token,
                            "patches": [{"path": "/state/title", "value": "nixarchy"}]});
+        // A token that is not the owner's reaches nothing (A2UI/AD-9), through
+        // the shell's own composition (Neon review 3).
+        let stranger = mcp.call(
+            "a2ui.state_patch",
+            json!({"surface_id": "linux_1", "owner_token": "0".repeat(64),
+                   "patches": [{"path": "/state/title", "value": "taken"}]}),
+        );
+        assert!(failed(&stranger), "{stranger}");
+        assert!(
+            text(&stranger).starts_with("NOT_FOUND"),
+            "{}",
+            text(&stranger)
+        );
         let patched = mcp.call("a2ui.state_patch", patch.clone());
         assert!(!failed(&patched), "{}", text(&patched));
         let read = mcp.call(

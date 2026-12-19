@@ -194,7 +194,9 @@ crate is compiled, linted and tested on Linux by CI (`rust-linux-shell`) and pac
   sheet carry every item.
 - **Closing the window quits keeper when no tray icon is up**; with the tray it hides as on a
   Mac. A second launch or a `keeper://` link reaches the running keeper
-  (`tauri-plugin-single-instance`); there is no data-directory lock on Linux otherwise.
+  (`tauri-plugin-single-instance`). The data directory's lock (`keeper.lock`) is taken in
+  `setup`, after that plugin; a second keeper it did not end (no usable session bus) runs with
+  its local socket off and its agent panels closed, and changes none of the socket's settings.
 - **No title bar under a tiling compositor** (Hyprland, sway, niri, river), decided from the
   session's environment (`platform::desktop::Session`).
 - **No in-app updater** (`CapabilitiesVm.in_app_updater` false on all of Linux: the Linux

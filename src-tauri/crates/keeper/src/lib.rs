@@ -326,6 +326,12 @@ pub fn run() {
     // whether the local socket is on or off. Held elsewhere: run a keeper with
     // no window, no webview and no app state that only names the holder and
     // offers to try again.
+    //
+    // Linux asks for the lock later, in `setup` (`wire::start`), but its data
+    // directory is made private here, before anything creates it under the
+    // process's umask: the lock refuses one others may write (E02.2).
+    #[cfg(target_os = "linux")]
+    wire::prepare_data_dir();
     #[cfg(target_os = "macos")]
     if let Some(sentence) = wire::take_lock() {
         wire::run_refused(context, sentence);
