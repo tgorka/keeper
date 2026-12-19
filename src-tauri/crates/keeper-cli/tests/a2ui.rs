@@ -12,7 +12,7 @@
     clippy::too_many_lines,
     clippy::print_stdout
 )]
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 
 use std::fs;
 use std::io::{BufRead as _, BufReader};
