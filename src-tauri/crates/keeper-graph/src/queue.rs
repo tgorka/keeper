@@ -705,7 +705,6 @@ fn columns(conn: &Connection, table: &str) -> Result<Vec<String>, QueueError> {
     Ok(names)
 }
 
-/// The SQL list of terminal state names.
 /// One new entry in `state` on `conn` for `binding`, with an agent's
 /// approval binding `(approval_id, tool_call_id, bound_args)` when it has one.
 fn insert_on(
@@ -757,6 +756,7 @@ fn insert_on(
     Ok(())
 }
 
+/// The SQL list of terminal state names.
 fn terminal_names() -> String {
     STATES
         .into_iter()
