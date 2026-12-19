@@ -1,5 +1,6 @@
-//! The fd hand-over of KD/AD-7: the daemon makes exactly one end of a socket
-//! pair inheritable and names it in `KEEPER_SHELL_FD`; the shell adopts it,
+//! The fd hand-over of KD/AD-7: the daemon maps exactly one end of a socket
+//! pair onto fd 3 inside the forked child only (`command-fds`, see
+//! `daemon.rs`) and names it in `KEEPER_SHELL_FD`; the shell adopts it,
 //! makes it close-on-exec again and forgets the variable, so nothing the
 //! shell starts inherits the person's authority.
 
@@ -11,11 +12,8 @@ use rustix::io::FdFlags;
 /// The variable naming the shell's end of the pair.
 pub const SHELL_FD_VAR: &str = "KEEPER_SHELL_FD";
 
-/// Clear `FD_CLOEXEC` on `fd` alone: every other descriptor the daemon holds
-/// keeps the close-on-exec flag Rust's standard library sets on all of them.
-pub fn make_inheritable(fd: impl AsFd) -> rustix::io::Result<()> {
-    rustix::io::fcntl_setfd(fd, FdFlags::empty())
-}
+/// The descriptor number the shell's end lands on in the child.
+pub const SHELL_FD: RawFd = 3;
 
 /// Why the shell holds no pair end.
 #[derive(Debug)]
@@ -29,6 +27,8 @@ pub enum AdoptError {
     NotOpen(RawFd, rustix::io::Errno),
     /// Open, but not a socket.
     NotASocket(RawFd),
+    /// A socket, but not a Unix stream socket.
+    NotUnixStream(RawFd, String),
     Cloexec(rustix::io::Errno),
 }
 
@@ -40,6 +40,9 @@ impl std::fmt::Display for AdoptError {
             Self::Stdio(fd) => write!(f, "{SHELL_FD_VAR}={fd} names a standard stream"),
             Self::NotOpen(fd, e) => write!(f, "{SHELL_FD_VAR}={fd} is not open: {e}"),
             Self::NotASocket(fd) => write!(f, "{SHELL_FD_VAR}={fd} is not a socket"),
+            Self::NotUnixStream(fd, what) => {
+                write!(f, "{SHELL_FD_VAR}={fd} is not a Unix stream socket: {what}")
+            }
             Self::Cloexec(e) => write!(f, "could not set close-on-exec again: {e}"),
         }
     }
@@ -55,7 +58,11 @@ impl std::error::Error for AdoptError {}
 ///
 /// The one `unsafe` of the probe: a descriptor number from the environment
 /// becomes an owned descriptor. It is validated first (open, not a standard
-/// stream, a socket) through a borrow that only `fcntl` and `fstat` use.
+/// stream, a Unix stream socket) with a raw `fcntl(F_GETFD)` first, then
+/// through a borrow that only `fstat`, `getsockname` and `SO_TYPE` use.
+///
+/// Precondition for E02 S3's audited-FFI inventory: it runs before any
+/// thread exists, because `std::env::remove_var` is not thread-safe.
 #[allow(unsafe_code)]
 pub fn adopt_shell_fd() -> Result<OwnedFd, AdoptError> {
     let raw = std::env::var(SHELL_FD_VAR).map_err(|_| AdoptError::Unset)?;
@@ -68,17 +75,33 @@ pub fn adopt_shell_fd() -> Result<OwnedFd, AdoptError> {
     if fd <= 2 {
         return Err(AdoptError::Stdio(fd));
     }
-    // SAFETY: `fd` is not -1 (checked above). No code in this process has
-    // opened, closed or taken ownership of a descriptor yet (see the doc
-    // comment: single-threaded, no descriptor of our own), so the borrow
-    // cannot alias an owner; it is
-    // used only for `fcntl(F_GETFD)` and `fstat`, which answer `EBADF` for a
-    // descriptor that is not open, and it ends before anything else runs.
+    // SAFETY: `fcntl(F_GETFD)` on any integer is sound: it reads the
+    // descriptor table and answers -1/EBADF for a number that is not open.
+    // It runs before any borrow exists, so no `BorrowedFd` is ever made of a
+    // descriptor that is not open (review MED 4).
+    if unsafe { libc::fcntl(fd, libc::F_GETFD) } == -1 {
+        return Err(AdoptError::NotOpen(fd, rustix::io::Errno::BADF));
+    }
+    // SAFETY: `fd` is open (F_GETFD answered just above) and, per this
+    // function's precondition (first code of the shell's role, single
+    // threaded, no descriptor of its own yet), nothing in this process owns
+    // or closes it; the borrow is used only for `fstat`, `getsockname` and
+    // `SO_TYPE`, and ends before ownership is taken below.
     let borrowed = unsafe { BorrowedFd::borrow_raw(fd) };
-    rustix::io::fcntl_getfd(borrowed).map_err(|e| AdoptError::NotOpen(fd, e))?;
     let stat = rustix::fs::fstat(borrowed).map_err(|e| AdoptError::NotOpen(fd, e))?;
     if FileType::from_raw_mode(stat.st_mode) != FileType::Socket {
         return Err(AdoptError::NotASocket(fd));
+    }
+    let family = rustix::net::getsockname(borrowed)
+        .map(|addr| addr.address_family())
+        .map_err(|e| AdoptError::NotUnixStream(fd, e.to_string()))?;
+    if family != rustix::net::AddressFamily::UNIX {
+        return Err(AdoptError::NotUnixStream(fd, format!("family {family:?}")));
+    }
+    let kind = rustix::net::sockopt::socket_type(borrowed)
+        .map_err(|e| AdoptError::NotUnixStream(fd, e.to_string()))?;
+    if kind != rustix::net::SocketType::STREAM {
+        return Err(AdoptError::NotUnixStream(fd, format!("type {kind:?}")));
     }
     // SAFETY: `fd` is open (F_GETFD answered) and is a socket; the daemon
     // handed it to this process alone through exec, nothing else in this

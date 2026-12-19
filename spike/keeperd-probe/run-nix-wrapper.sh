@@ -46,10 +46,21 @@ for exe in "$WRAPPER" "$OUTER"; do
   kill -TERM "$daemon" 2>/dev/null || true
   wait "$daemon" 2>/dev/null || true
   grep -E "shell adopted|shell call over the pair.*probe\.decide|shell call over wire\.sock.*probe\.decide" "$log" || true
-  if ! grep -q 'shell call over the pair.*operation="probe.decide".*local=true' "$log"; then
-    echo "MISSING: pair probe.decide through $exe"
-    grep -E "ERROR|failed" "$log" || true
-    failed=1
-  fi
+  expect() { # expect <label> <extended regex> [count]
+    local n
+    n=$(grep -cE -- "$2" "$log" || true)
+    if ((n >= ${3:-1})); then
+      echo "ok: $1 ($n)"
+    else
+      echo "MISSING: $1 through $exe (expected ${3:-1}, found $n)"
+      failed=1
+    fi
+  }
+  expect "shell adopted fd 3, close-on-exec again, variable unset" \
+    'shell adopted its end of the pair .*fd=3 cloexec=true env_unset=true'
+  expect "pair probe.decide as Local" 'shell call over the pair .*operation="probe.decide".*local=true'
+  expect "wire.sock decide/secret NOT_FOUND on Cli and Mcp" \
+    'shell call over wire.sock .*operation="probe.(decide|secret)" answer=Err\("NOT_FOUND' 4
+  ((failed == 0)) || grep -E "ERROR|failed" "$log" || true
 done
 exit "$failed"

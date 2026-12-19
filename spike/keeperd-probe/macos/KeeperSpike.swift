@@ -28,7 +28,13 @@ let stamp: ISO8601DateFormatter = {
     return f
 }()
 
+/// `log` runs on the main thread and on the pair's reader thread: one lock
+/// guards the shared formatter and the file append (review LOW 8).
+let logLock = NSLock()
+
 func log(_ message: String) {
+    logLock.lock()
+    defer { logLock.unlock() }
     let line = "\(stamp.string(from: Date())) KeeperSpike pid=\(getpid()) \(message)\n"
     let data = Data(line.utf8)
     FileHandle.standardError.write(data)
@@ -110,6 +116,18 @@ func adoptShellFd() -> Result<Int32, AdoptError> {
     var st = stat()
     if fstat(fd, &st) != 0 { return .failure(.notOpen(fd)) }
     if (st.st_mode & S_IFMT) != S_IFSOCK { return .failure(.notASocket(fd)) }
+    // A Unix stream socket, not merely a socket (review MED 4).
+    var kind: Int32 = 0
+    var kindLen = socklen_t(MemoryLayout<Int32>.size)
+    if getsockopt(fd, SOL_SOCKET, SO_TYPE, &kind, &kindLen) != 0 || kind != SOCK_STREAM {
+        return .failure(.notASocket(fd))
+    }
+    var addr = sockaddr_storage()
+    var addrLen = socklen_t(MemoryLayout<sockaddr_storage>.size)
+    let named = withUnsafeMutablePointer(to: &addr) {
+        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(fd, $0, &addrLen) }
+    }
+    if named != 0 || Int32(addr.ss_family) != AF_UNIX { return .failure(.notASocket(fd)) }
     if fcntl(fd, F_SETFD, FD_CLOEXEC) == -1 { return .failure(.cloexec(fd)) }
     return .success(fd)
 }
@@ -302,12 +320,21 @@ final class Delegate: NSObject, NSApplicationDelegate {
 }
 
 func impostor(_ pid: pid_t) -> Never {
+    // A refusal for a process that is not there proves nothing (review MED 3).
+    if kill(pid, 0) != 0 {
+        log("impostor attempt=\"task_for_pid \(pid)\" outcome=\"inconclusive\" how=\"no such process before the attempt\"")
+        exit(3)
+    }
     var task: mach_port_t = 0
     let kr = task_for_pid(mach_task_self_, pid, &task)
     let name = String(cString: mach_error_string(kr))
     if kr == KERN_SUCCESS {
         log("impostor attempt=\"task_for_pid \(pid)\" outcome=\"TAKEN\" how=\"a task port for the shell\"")
         exit(1)
+    }
+    if kill(pid, 0) != 0 {
+        log("impostor attempt=\"task_for_pid \(pid)\" outcome=\"inconclusive\" how=\"the target exited during the attempt (kr=\(kr))\"")
+        exit(3)
     }
     log("impostor attempt=\"task_for_pid \(pid)\" outcome=\"refused\" how=\"kr=\(kr) \(name)\"")
     exit(0)
@@ -331,10 +358,20 @@ func windows(_ pid: pid_t) -> Never {
 // MARK: main
 
 let arguments = CommandLine.arguments
-if let i = arguments.firstIndex(of: "--windows"), i + 1 < arguments.count, let pid = pid_t(arguments[i + 1]) {
+/// `--windows <pid>` / `--impostor <pid>`: a missing or bad pid is an error,
+/// never a fall-through into launcher mode (review MED 3).
+func pidArgument(_ flag: String) -> pid_t? {
+    guard let i = arguments.firstIndex(of: flag) else { return nil }
+    guard i + 1 < arguments.count, let pid = pid_t(arguments[i + 1]), pid > 0 else {
+        log("\(flag) needs a pid")
+        exit(2)
+    }
+    return pid
+}
+if let pid = pidArgument("--windows") {
     windows(pid)
 }
-if let i = arguments.firstIndex(of: "--impostor"), i + 1 < arguments.count, let pid = pid_t(arguments[i + 1]) {
+if let pid = pidArgument("--impostor") {
     impostor(pid)
 }
 

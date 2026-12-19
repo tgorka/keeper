@@ -15,6 +15,8 @@ use keeper_wire_api::DataLock;
 use tokio::signal::unix::{signal, SignalKind};
 use tokio::sync::broadcast;
 
+use command_fds::{CommandFdExt as _, FdMapping};
+
 use crate::handoff::{self, SHELL_FD_VAR};
 use crate::probe::{Counts, ProbeModule};
 use crate::{pair, Args, BoxError, DATA_VAR};
@@ -98,23 +100,36 @@ async fn run(
         "daemon.ready: runtime built, keeper.lock held, wire.sock listening"
     );
 
-    // The pair: ours stays close-on-exec; theirs alone is made inheritable.
+    // The pair: both ends stay close-on-exec in this process for their whole
+    // life. `command-fds` maps the shell's end onto fd 3 inside the forked
+    // child only (its audited `pre_exec`: `dup2`, which leaves the copy
+    // inheritable), so no other spawn racing on another thread of this
+    // multi-threaded runtime can ever inherit it (review HIGH 1).
     let (ours, theirs) = std::os::unix::net::UnixStream::pair()?;
-    handoff::make_inheritable(&theirs)?;
-    let fd = theirs.as_raw_fd();
+    let theirs = std::os::fd::OwnedFd::from(theirs);
+    let parent_fd = theirs.as_raw_fd();
     let mut command = tokio::process::Command::new(&child.exe);
     command
         .args(&child.args)
-        .env(SHELL_FD_VAR, fd.to_string())
+        .env(SHELL_FD_VAR, handoff::SHELL_FD.to_string())
         .env(DATA_VAR, &data_dir)
         .kill_on_drop(true);
+    command
+        .fd_mappings(vec![FdMapping {
+            parent_fd: theirs,
+            child_fd: handoff::SHELL_FD,
+        }])
+        .map_err(|_| "fd 3 is already mapped")?;
     let started = std::time::Instant::now();
     let mut shell = command.spawn()?;
-    // The daemon keeps no copy of the shell's end.
-    drop(theirs);
+    // `command` owns the parent's copy of the shell's end: drop it now, so
+    // the daemon keeps no copy (and the pair closes when the shell exits).
+    drop(command);
     tracing::info!(
         shell_pid = shell.id(),
-        fd,
+        fd = handoff::SHELL_FD,
+        parent_fd,
+        parent_cloexec = true,
         exe = %child.exe.display(),
         spawn_us = started.elapsed().as_micros() as u64,
         "daemon started the shell with one end of a socket pair"
@@ -141,8 +156,21 @@ async fn run(
         }
     }
     if shell_running {
-        let _ = shell.start_kill();
-        let _ = shell.wait().await;
+        // SIGTERM first, so the shell's own cleanup runs; SIGKILL after 3 s.
+        if let Some(pid) = shell
+            .id()
+            .and_then(|id| rustix::process::Pid::from_raw(id as i32))
+        {
+            let _ = rustix::process::kill_process(pid, rustix::process::Signal::TERM);
+        }
+        if tokio::time::timeout(std::time::Duration::from_secs(3), shell.wait())
+            .await
+            .is_err()
+        {
+            tracing::warn!("the shell ignored SIGTERM for 3 s: SIGKILL");
+            let _ = shell.start_kill();
+            let _ = shell.wait().await;
+        }
     }
     pair_task.abort();
     tracing::info!(

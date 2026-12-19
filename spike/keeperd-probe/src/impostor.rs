@@ -100,6 +100,7 @@ pub fn main(args: &Args) -> Result<ExitCode, BoxError> {
 
 #[cfg(target_os = "linux")]
 mod linux {
+    use rustix::io::Errno;
     use rustix::process::{pidfd_getfd, pidfd_open, Pid, PidfdFlags, PidfdGetfdFlags};
 
     use super::Tally;
@@ -130,6 +131,14 @@ mod linux {
     }
 
     pub fn steal(pid: i32, tally: &mut Tally) {
+        let Some(target) = Pid::from_raw(pid) else {
+            tally.inconclusive(&format!("steal from {pid}"), "not a pid");
+            return;
+        };
+        if !alive(target) {
+            tally.inconclusive(&format!("steal from {pid}"), "no such process");
+            return;
+        }
         let fds = sockets(pid, tally);
         if fds.is_empty() {
             // Nothing to open or copy: no attempt below would run.
@@ -144,12 +153,16 @@ mod linux {
                 .open(&path)
             {
                 Ok(_) => tally.taken(&format!("open {path}"), "opened"),
-                Err(error) => tally.refused(&format!("open {path}"), &error.to_string()),
+                // Only the kernel's refusal of a socket counts (review MED 3):
+                // ENXIO (no open() for a socket), EPERM/EACCES (no access).
+                Err(error) => match error.raw_os_error() {
+                    Some(libc::ENXIO | libc::EPERM | libc::EACCES) => {
+                        tally.refused(&format!("open {path}"), &error.to_string())
+                    }
+                    _ => tally.inconclusive(&format!("open {path}"), &error.to_string()),
+                },
             }
         }
-        let Some(target) = Pid::from_raw(pid) else {
-            return;
-        };
         let pidfd = match pidfd_open(target, PidfdFlags::empty()) {
             Ok(pidfd) => {
                 tracing::info!(pid, "impostor: pidfd_open answered (same uid)");
@@ -164,8 +177,24 @@ mod linux {
         for n in fds {
             match pidfd_getfd(&pidfd, n, PidfdGetfdFlags::empty()) {
                 Ok(_) => tally.taken(&format!("pidfd_getfd {pid}/{n}"), "a copy of the pair end"),
-                Err(error) => tally.refused(&format!("pidfd_getfd {pid}/{n}"), &error.to_string()),
+                // EPERM (ptrace access check) or EACCES is the refusal;
+                // EBADF, ESRCH, ENOSYS, EINVAL… prove nothing.
+                Err(error) if error == Errno::PERM || error == Errno::ACCESS => {
+                    tally.refused(&format!("pidfd_getfd {pid}/{n}"), &error.to_string())
+                }
+                Err(error) => {
+                    tally.inconclusive(&format!("pidfd_getfd {pid}/{n}"), &error.to_string())
+                }
             }
         }
+        // A refusal from a process that died meanwhile proves nothing.
+        if !alive(target) {
+            tally.inconclusive(&format!("target {pid}"), "exited during the attempts");
+        }
+    }
+
+    /// `kill(pid, 0)`: the target still exists.
+    pub fn alive(pid: Pid) -> bool {
+        rustix::process::test_kill_process(pid).is_ok()
     }
 }

@@ -23,6 +23,34 @@ DATA="$SCRATCH/data"
 BENCH_DATA="$SCRATCH/bench"
 
 say() { printf '== %s\n' "$*" | tee -a "$OUT/run.log"; }
+# Every core assertion that fails is recorded here; the script exits 1 at the
+# end when any did (review HIGH 2).
+FAILED=()
+fail() { FAILED+=("$*"); printf 'FAIL: %s\n' "$*" | tee -a "$OUT/run.log"; }
+expect_journal() { # expect_journal <label> <extended regex> [count]
+  local n
+  n=$(grep -cE -- "$2" "$OUT/journal.log" || true)
+  if ((n >= ${3:-1})); then
+    printf 'ok: %s (%s)\n' "$1" "$n" | tee -a "$OUT/run.log"
+  else
+    fail "$1: expected ${3:-1}, found $n"
+  fi
+}
+# Desktop Entry spec quoting of one Exec argument: quoted only when it holds a
+# reserved character (the spec's rule). xdg-open's generic path checks the
+# first word with `which`, so a needlessly quoted program is not found and
+# xdg-open falls back to a browser: never quote a plain path.
+desktop_quote() {
+  if [[ "$1" =~ [[:space:]\"\'\\\>\<~\|\&\;\$\*\?\#\(\)\`] ]]; then
+    local a=${1//\\/\\\\}
+    a=${a//\"/\\\"}
+    a=${a//\`/\\\`}
+    a=${a//\$/\\\$}
+    printf '"%s"' "$a"
+  else
+    printf '%s' "$1"
+  fi
+}
 journal() { journalctl --user -u "$UNIT" --since "@$START" -o cat --no-pager 2>/dev/null || true; }
 wait_for() { # wait_for <pattern> <seconds>
   local deadline=$((SECONDS + $2))
@@ -35,8 +63,8 @@ wait_for() { # wait_for <pattern> <seconds>
 
 cleanup() {
   set +e
-  systemctl --user stop "$UNIT" 2>/dev/null
-  systemctl --user reset-failed "$UNIT" 2>/dev/null
+  systemctl --user stop "$UNIT" "$UNIT-impostor" 2>/dev/null
+  systemctl --user reset-failed "$UNIT" "$UNIT-impostor" 2>/dev/null
   rm -f "$APPS/$DESKTOP_ID"
   if [[ -f "$MIMEAPPS" ]] && grep -q "$SCHEME" "$MIMEAPPS"; then
     sed -i "/x-scheme-handler\/$SCHEME=/d" "$MIMEAPPS"
@@ -84,7 +112,7 @@ cat >"$APPS/$DESKTOP_ID" <<EOF
 [Desktop Entry]
 Type=Application
 Name=keeper spike D2.1 launcher
-Exec=$BIN launch --data-dir $DATA %u
+Exec=$(desktop_quote "$BIN") launch --data-dir $(desktop_quote "$DATA") %u
 NoDisplay=true
 Terminal=false
 MimeType=x-scheme-handler/$SCHEME;
@@ -120,6 +148,9 @@ for _ in $(seq 1 50); do
   sleep 0.1
 done
 echo "hyprctl clients: ${listed:-NOT LISTED}" | tee -a "$OUT/run.log"
+if [[ -z "$listed" ]] || ! jq -e '.mapped == true' <<<"$listed" >/dev/null; then
+  fail "Hyprland lists no mapped window for the shell's child"
+fi
 echo "hyprctl activewindow: $(hyprctl activewindow -j | jq -c '{pid, class, title}')" | tee -a "$OUT/run.log"
 
 # The impostor and the second link start from the user manager and from the
@@ -134,7 +165,8 @@ systemd-run --user --unit="$UNIT-impostor" --collect --quiet --wait --pipe \
   "$BIN" impostor --pid "$SHELL_PID" --data-dir "$DATA" 2>&1 | tee -a "$OUT/impostor.log"
 IMPOSTOR=${PIPESTATUS[0]}
 set -e
-echo "impostor exit=$IMPOSTOR (0 = every attempt refused)" | tee -a "$OUT/run.log"
+echo "impostor exit=$IMPOSTOR (0 = every attempt refused, 1 = taken, 3 = inconclusive)" | tee -a "$OUT/run.log"
+((IMPOSTOR == 0)) || fail "impostor exit $IMPOSTOR"
 
 link() { # link <how> <url> <command…>
   local how=$1 url=$2
@@ -146,7 +178,7 @@ link() { # link <how> <url> <command…>
     l1=$(date +%s%N)
     echo "$how -> link on the shell's pair: $(((l1 - l0) / 1000000)) ms ($url)" | tee -a "$OUT/run.log"
   else
-    echo "$how: link NOT delivered ($url)" | tee -a "$OUT/run.log"
+    fail "$how: link NOT delivered ($url)"
   fi
 }
 
@@ -163,6 +195,24 @@ journal >"$OUT/journal.log"
 grep -E "daemon.ready|started the shell|adopted|over the pair|over wire.sock|handler counts|child of the shell|window child|shell.ready|probe.link ran|link delivered|daemon.summary" \
   "$OUT/journal.log" | tee -a "$OUT/run.log"
 
+say "assertions over the daemon's journal"
+expect_journal "shell adopted fd 3, close-on-exec again, variable unset" \
+  'shell adopted its end of the pair .*fd=3 cloexec=true env_unset=true'
+expect_journal "probe.decide over the pair as Local" 'shell call over the pair .*operation="probe.decide".*"caller": String\("local"\).*local=true'
+expect_journal "probe.secret over the pair as Local" 'shell call over the pair .*operation="probe.secret".*"caller": String\("local"\).*local=true'
+expect_journal "decide/secret over wire.sock answer NOT_FOUND on Cli and Mcp" \
+  'shell call over wire.sock .*operation="probe.(decide|secret)" answer=Err\("NOT_FOUND' 4
+expect_journal "no wire.sock decide/secret ran a handler" 'handler counts .*"decide": Number\(1\).*"secret": Number\(1\)'
+expect_journal "a child of the shell sees neither the fd nor the variable" 'child_sees=fd3=closed KEEPER_SHELL_FD=unset'
+expect_journal "launcher path: links reached the daemon over wire.sock" 'probe.link ran: handing the link to the shell caller=wire:cli' 2
+
 say "bench: 1000 probe.ping round trips over the pair and over wire.sock"
 "$BIN" daemon --data-dir "$BENCH_DATA" --child bench --exit-with-child 2>&1 |
-  grep -E "bench:" | tee -a "$OUT/run.log"
+  grep -E "bench:" | tee -a "$OUT/run.log" || fail "bench printed no result"
+
+if ((${#FAILED[@]})); then
+  say "FAILED: ${#FAILED[@]} assertion(s)"
+  printf '  - %s\n' "${FAILED[@]}" | tee -a "$OUT/run.log"
+  exit 1
+fi
+say "PASS: every assertion held"

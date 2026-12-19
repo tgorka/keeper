@@ -57,6 +57,15 @@ mkdir -p "$LOGS"
 
 say() { printf '== %s\n' "$*" | tee -a "$OUT"; }
 note() { printf '%s\n' "$*" | tee -a "$OUT"; }
+# Every core assertion that fails is recorded; the script exits 1 at the end
+# when any did (review HIGH 2): this script is the owed HITL leg's evidence.
+FAILED=()
+fail() { FAILED+=("$*"); printf 'FAIL: %s\n' "$*" | tee -a "$OUT"; }
+expect_log() { # expect_log <label> <file> <extended regex> [count]
+  local n
+  n=$(grep -cE -- "$3" "$2" 2>/dev/null || true)
+  if ((n >= ${4:-1})); then note "ok: $1 ($n)"; else fail "$1: expected ${4:-1}, found $n"; fi
+}
 ms() { perl -MTime::HiRes=time -e 'printf "%d\n", time*1000'; }
 wait_for() { # wait_for <file> <pattern> <seconds>
   local deadline=$((SECONDS + $3))
@@ -124,16 +133,27 @@ say "LaunchServices: the shell as an application"
 ASN=$(lsappinfo find "bundleid=$BUNDLE_ID" | head -1)
 note "lsappinfo find bundleid=$BUNDLE_ID -> ${ASN:-NOT FOUND}"
 if [[ -n "$ASN" ]]; then
-  lsappinfo info -only name -only pid -only bundleid -only ApplicationType -only LSBackgroundOnly "$ASN" | tee -a "$OUT"
+  INFO=$(lsappinfo info -only name -only pid -only bundleid -only ApplicationType -only LSBackgroundOnly "$ASN")
+  note "$INFO"
+  grep -q 'Foreground' <<<"$INFO" || fail "LaunchServices does not list the shell as a foreground app"
+else
+  fail "LaunchServices does not know the running bundle"
 fi
 note "front: $(lsappinfo info -only name -only pid "$(lsappinfo front)" | tr -s '\n' ' ')"
-"$APP/Contents/MacOS/KeeperSpike" --windows "$SHELL_PID" | tee -a "$OUT"
+WINDOWS=$("$APP/Contents/MacOS/KeeperSpike" --windows "$SHELL_PID")
+note "$WINDOWS"
+grep -q 'onscreen=true' <<<"$WINDOWS" || fail "the window server lists no on-screen window for the shell"
 
 say "impostor: same uid (this ssh session), not a descendant of the daemon"
 set +e
 "$PROBE" impostor --pid "$SHELL_PID" --data-dir "$ROOT/data" 2>&1 | tee -a "$LOGS/impostor.log" | tee -a "$OUT"
+IMPOSTOR_WIRE=${PIPESTATUS[0]}
 "$APP/Contents/MacOS/KeeperSpike" --impostor "$SHELL_PID" 2>&1 | tee -a "$OUT"
+IMPOSTOR_TASK=${PIPESTATUS[0]}
 set -e
+note "impostor exits: wire=$IMPOSTOR_WIRE task_for_pid=$IMPOSTOR_TASK (0 = refused, 1 = taken, 3 = inconclusive)"
+((IMPOSTOR_WIRE == 0)) || fail "wire impostor exit $IMPOSTOR_WIRE"
+((IMPOSTOR_TASK == 0)) || fail "task_for_pid impostor exit $IMPOSTOR_TASK"
 
 say "deep link with the shell running: open $SCHEME://x/from-open"
 L0=$(ms)
@@ -141,18 +161,18 @@ open "$SCHEME://x/from-open" 2>&1 | tee -a "$OUT" || true
 if wait_for "$LOGS/swift.log" "link delivered to the shell.*from-open" 10; then
   note "open -> link in the shell: $(($(ms) - L0)) ms"
 else
-  note "link NOT delivered to the running shell"
+  fail "link NOT delivered to the running shell"
 fi
 
 say "deep link with no shell: the launcher path"
 kill "$SHELL_PID"
-wait_for "$LOGS/daemon.log" "the shell exited" 10 || note "the shell did not exit"
+wait_for "$LOGS/daemon.log" "the shell exited" 10 || fail "the shell did not exit on SIGTERM"
 L0=$(ms)
 open "$SCHEME://x/no-shell" 2>&1 | tee -a "$OUT" || true
 if wait_for "$LOGS/swift.log" "launcher: link sent.*no-shell" 10; then
   note "open -> launcher -> wire.sock: $(($(ms) - L0)) ms"
 else
-  note "launcher path NOT taken"
+  fail "launcher path NOT taken"
 fi
 
 say "boot the agent out"
@@ -165,5 +185,27 @@ grep -E "adopted|over the pair|over wire.sock|handler counts|child of the shell|
 grep -E "daemon.ready|started the shell|probe.link ran|pair call answered|the shell exited|no shell attached|daemon.summary" \
   "$LOGS/daemon.log" | tee -a "$OUT"
 
+say "assertions over the logs"
+SW="$LOGS/swift.log"
+expect_log "shell adopted fd 3, close-on-exec again, variable unset" "$SW" \
+  'shell adopted its end of the pair fd=3 cloexec=true env_unset=true'
+expect_log "probe.decide over the pair as Local" "$SW" 'shell call over the pair operation=probe.decide .*"caller":"local".* local=true'
+expect_log "probe.secret over the pair as Local" "$SW" 'shell call over the pair operation=probe.secret .*"caller":"local".* local=true'
+expect_log "decide/secret over wire.sock answer NOT_FOUND on cli and mcp" "$SW" \
+  'shell call over wire.sock door=(cli|mcp) operation=probe.(decide|secret) answer=error NOT_FOUND' 4
+expect_log "a child of the shell sees neither the fd nor the variable" "$SW" 'child_sees=fd3=closed KEEPER_SHELL_FD=unset'
+expect_log "the daemon started the shell on fd 3, its own copy close-on-exec" "$LOGS/daemon.log" \
+  'daemon started the shell with one end of a socket pair .*fd=3 .*parent_cloexec=true'
+expect_log "launcher path: the link reached the daemon over wire.sock" "$LOGS/daemon.log" \
+  'probe.link ran: handing the link to the shell caller=wire:cli'
+
 say "bench: 1000 probe.ping round trips over the pair and over wire.sock"
-"$PROBE" daemon --data-dir "$ROOT/bench" --child bench --exit-with-child 2>&1 | grep -E "bench:" | tee -a "$OUT"
+"$PROBE" daemon --data-dir "$ROOT/bench" --child bench --exit-with-child 2>&1 | grep -E "bench:" | tee -a "$OUT" ||
+  fail "bench printed no result"
+
+if ((${#FAILED[@]})); then
+  say "FAILED: ${#FAILED[@]} assertion(s)"
+  printf '  - %s\n' "${FAILED[@]}" | tee -a "$OUT"
+  exit 1
+fi
+say "PASS: every assertion held"

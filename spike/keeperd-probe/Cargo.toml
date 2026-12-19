@@ -20,12 +20,15 @@ all = { level = "warn", priority = -1 }
 unwrap_used = "warn"
 
 [dependencies]
+# The child-side fd mapping (dup2 in the forked child only): review HIGH 1.
+command-fds = { version = "0.3.4", features = ["tokio"] }
 keeper-app-api = { path = "../../src-tauri/crates/keeper-app-api" }
 keeper-runtime = { path = "../../src-tauri/crates/keeper-runtime" }
 keeper-runtime-api = { path = "../../src-tauri/crates/keeper-runtime-api" }
 keeper-wire = { path = "../../src-tauri/crates/keeper-wire" }
 keeper-wire-api = { path = "../../src-tauri/crates/keeper-wire-api" }
-rustix = { version = "1.1", default-features = false, features = ["std", "fs", "process"] }
+rustix = { version = "1.1", default-features = false, features = ["std", "fs", "process", "net"] }
+libc = "0.2"
 schemars = "1"
 serde_json = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "process", "io-util", "net", "signal"] }

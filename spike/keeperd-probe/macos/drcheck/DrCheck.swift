@@ -1,7 +1,11 @@
 // Spike D2.1, the macOS fallback evaluated (audit I6): a daemon checks the peer
 // of a Unix socket against a designated requirement through its audit token
-// (LOCAL_PEERTOKEN), plus the hardened-runtime and library-validation flags,
-// and refuses a peer whose entitlements carry an injection exemption.
+// (LOCAL_PEERTOKEN), plus the hardened-runtime flag of its signature, and
+// refuses a peer whose entitlements carry an injection exemption. Flags are
+// read from the static signature, not the running process's dynamic status:
+// `lv_static_flag` is CS_REQUIRE_LV as signed (`--options library`); library
+// validation is in force at run time through the hardened runtime unless an
+// exemption entitlement switches it off, which the verdict refuses.
 // Throwaway; nothing ships.
 //
 //   drcheck server <socket> <requirement>   accept peers, print the verdict per peer
@@ -68,7 +72,7 @@ func verdict(_ fd: Int32, _ requirement: String) -> String {
     let teamShown = team == "-" ? "none" : "<team>"
     let exemptShown = exempt.isEmpty ? "none" : exempt.joined(separator: ",")
     return "pid=\(pid) identifier=\(ident) team=\(teamShown) requirement_status=\(valid) " +
-        "runtime=\(runtime) library_validation_flag=\(lv) exemptions=\(exemptShown) " +
+        "runtime=\(runtime) lv_static_flag=\(lv) exemptions=\(exemptShown) " +
         "verdict=\(accepted ? "LOCAL" : "REFUSED")"
 }
 
@@ -82,8 +86,11 @@ var addr = sockaddr(path)
 let size = socklen_t(MemoryLayout<sockaddr_un>.size)
 if args[1] == "server" {
     unlink(path)
-    _ = withUnsafePointer(to: &addr) { $0.withMemoryRebound(to: Darwin.sockaddr.self, capacity: 1) { bind(fd, $0, size) } }
-    listen(fd, 8)
+    let bound = withUnsafePointer(to: &addr) { $0.withMemoryRebound(to: Darwin.sockaddr.self, capacity: 1) { bind(fd, $0, size) } }
+    guard fd >= 0, bound == 0, listen(fd, 8) == 0 else {
+        print("drcheck server: socket/bind/listen failed errno=\(errno)")
+        exit(1)
+    }
     print("drcheck server listening requirement=\(args[3].replacingOccurrences(of: #""[0-9A-Z]{10}""#, with: "\"<team>\"", options: .regularExpression))")
     fflush(stdout)
     while true {
