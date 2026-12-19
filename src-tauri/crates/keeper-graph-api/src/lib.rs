@@ -1,7 +1,8 @@
 //! The graph module's catalogue (story 123.2; A-4): one operation per verb
-//! of `keeper-cli graph` — twenty (113.5's seventeen, 116.5's `annotate`
-//! and 117.5's `outline` and `neighbours`) — each naming the `(server, domain)` pair it addresses at
-//! `/target`.
+//! of `keeper-cli graph` — twenty-three (113.5's seventeen, 116.5's
+//! `annotate`, 117.5's `outline` and `neighbours`, and the river journey's
+//! `river` and `view-node`, RJ/AD-3) — each naming the `(server, domain)`
+//! pair it addresses at `/target`.
 //!
 //! A crate of its own, not a feature of `keeper-graph-protocol`: cargo
 //! unifies features across one build, so a feature there would change the
@@ -17,6 +18,7 @@
 
 mod gate;
 mod inputs;
+mod river_vm;
 pub mod schemas;
 mod ui_vm;
 mod wire_vm;
@@ -24,7 +26,13 @@ mod wire_vm;
 pub use gate::{propose_gate, to_proposal, wire_gate};
 pub use inputs::{
     Acknowledge, Annotate, Direction, Discard, Entity, EventId, Inspect, Neighbours, Outline, Page,
-    ProposalRead, Proposals, Query, Reverse, Sync, Target, TargetOnly, Targeted,
+    ProposalRead, Proposals, Query, Reverse, River, Sync, Target, TargetOnly, Targeted, ViewNode,
+};
+pub use river_vm::{
+    node_link, GraphInspectorPropertyVm, GraphLocatorVm, GraphLock, GraphRiverBankVm,
+    GraphRiverEdgeVm, GraphRiverFrameVm, GraphRiverLayout, GraphRiverLinkVm, GraphRiverNodeVm,
+    GraphRiverPriority, GraphRiverRole, GraphRiverRowVm, GraphRiverStoneVm, GraphStoneMode,
+    GraphStoneViewVm, GraphViewNodeVm, RiverLimits, RIVER_LIMITS,
 };
 pub use ui_vm::{
     GraphCollectionItemVm, GraphCollectionsVm, GraphConnectionVm, GraphDomainVm, GraphDomainsVm,
@@ -416,4 +424,18 @@ pub static OPERATIONS: &[OperationSpec] = &[
             &["/node"],
         )
     },
+    read(
+        "graph.river",
+        "one frame of the river map: path, parent, stones with their rows, banks, edges and hidden counts, from this device's replica",
+        (derived::<River>, derived::<GraphRiverFrameVm>),
+        &["graph", "river"],
+        &[],
+    ),
+    read(
+        "graph.view_node",
+        "the inspector's model of one node: properties with their locks, source locator and incoming links, from this device's replica",
+        (derived::<ViewNode>, derived::<GraphViewNodeVm>),
+        &["graph", "view-node"],
+        &["/node"],
+    ),
 ];

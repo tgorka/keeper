@@ -421,5 +421,29 @@
   "importance": {
     "accepted": [0, 1, 50, 100],
     "refused": [-1, 101, 1.5, "50", null, true]
+  },
+  "extra": {
+    "admitted": [
+      {
+        "why": "a stone's view (RJ/AD-5): okf:extra holds keeper.view as a nested object",
+        "kind": "Collection",
+        "properties": {
+          "okf:extra": {
+            "keeper": { "view": { "mode": "records", "rows": 4, "sort": "date" } }
+          }
+        }
+      },
+      {
+        "why": "a view beside other frontmatter keys",
+        "kind": "Collection",
+        "properties": {
+          "okf:importance": 80,
+          "okf:extra": {
+            "date": "2026-12-18",
+            "keeper": { "view": { "mode": "names", "rows": 2, "sort": "okf:status" } }
+          }
+        }
+      }
+    ]
   }
 }

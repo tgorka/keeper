@@ -6,6 +6,8 @@ use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value};
 
+use crate::{GraphRiverLayout, GraphRiverPriority};
+
 /// The domain an operation addresses: the agents server's address and the
 /// database.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -207,6 +209,62 @@ pub struct Neighbours {
     /// 1 to 200.
     #[serde(default = "fifty")]
     pub limit: u32,
+}
+
+fn nine() -> u32 {
+    9
+}
+
+/// `graph.river` (RJ/AD-3): one frame of the river map, from the domain's
+/// local replica only.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct River {
+    pub target: Target,
+    /// The collection to frame; a member that is no collection frames its
+    /// collection with it selected. The domain's root when none is named.
+    #[serde(default)]
+    pub focus: Option<String>,
+    /// A row whose incoming `okf:links_to` edges the frame draws, with
+    /// their sources' collections as stones.
+    #[serde(default)]
+    pub selected: Option<String>,
+    #[serde(default)]
+    pub layout: GraphRiverLayout,
+    /// The most stones to draw: 1 to `graphRiverMaxStones` (9 with both
+    /// panels open, 16 with both folded).
+    #[serde(default = "nine")]
+    pub budget: u32,
+    /// Journey's page of the current stone's member collections, from 0.
+    #[serde(default)]
+    pub page: u32,
+    /// Chart: member collections of the current stone whose own members
+    /// are drawn as the next bank. One `--unfold` per stone on the command
+    /// line (`x-cli-flag`).
+    #[serde(default)]
+    #[schemars(extend("x-cli-flag" = "unfold"))]
+    pub unfold: Vec<String>,
+    /// The lowest priority shown; lower stones and rows are counted, not
+    /// drawn.
+    #[serde(default)]
+    pub min_priority: GraphRiverPriority,
+    /// Rows per stone for every stone, over each stone's own view: 1 to
+    /// `graphRiverMaxRows`.
+    #[serde(default)]
+    pub rows_per_stone: Option<u32>,
+    /// A sort for every stone, over each stone's own view (`order`,
+    /// `title`, `date` or a property key).
+    #[serde(default)]
+    pub sort: Option<String>,
+}
+
+/// `graph.view_node` (RJ/AD-3): the inspector's model of one node, from
+/// the domain's local replica only.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ViewNode {
+    pub target: Target,
+    pub node: String,
 }
 
 /// `graph.proposal`.
