@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+# Spike D2.1 (audit I6 b): does the inherited pair survive keeper's Nix
+# wrapping? Builds nix-wrapper.nix (wrapGApp, as nix/package.nix wraps keeper)
+# around target/debug/keeperd-probe, writes an outer bash layer shaped like the
+# installed ~/.local/bin/keeper (`#!bash -e`, `export GTK_MODULES`, `exec`),
+# and has the probe daemon exec the shell through each: the wrapper, then the
+# outer layer. Prints the adoption, pair-decide and wire-decide lines; exits
+# non-zero when a run has no pair `probe.decide` line.
+set -euo pipefail
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SCRATCH="$(mktemp -d /tmp/keeper-spike-d21-wrap.XXXXXX)"
+chmod 700 "$SCRATCH"
+trap 'pkill -f "$HERE/target/debug/keeperd-probe daemon --data-dir $SCRATCH" 2>/dev/null || true; rm -rf "$SCRATCH"' EXIT
+
+cargo build --manifest-path "$HERE/Cargo.toml" 2>&1 | tail -1
+BIN="$HERE/target/debug/keeperd-probe"
+
+WRAPPED=$(nix build --impure --no-link --print-out-paths --expr \
+  "(import $HERE/nix-wrapper.nix { probe = builtins.path { path = $BIN; name = \"keeperd-probe\"; }; })")
+WRAPPER="$WRAPPED/bin/keeper"
+echo "wrapper: $WRAPPER ($(head -c 2 "$WRAPPER" | grep -q '#!' && echo script || echo binary))"
+
+OUTER="$SCRATCH/outer.sh"
+cat >"$OUTER" <<EOF
+#! $(command -v bash) -e
+GTK_MODULES=\${GTK_MODULES:+':'\$GTK_MODULES':'}
+export GTK_MODULES
+exec "$WRAPPER"  "\$@"
+EOF
+chmod +x "$OUTER"
+
+failed=0
+for exe in "$WRAPPER" "$OUTER"; do
+  data="$SCRATCH/data.$RANDOM"
+  log="$SCRATCH/run.log"
+  echo "== shell exec'd through $exe"
+  timeout 30 "$BIN" daemon --data-dir "$data" --child-exe "$exe" --child-arg shell \
+    --child-arg --data-dir --child-arg "$data" --child-arg --no-window --exit-with-child >"$log" 2>&1 &
+  daemon=$!
+  for _ in $(seq 1 200); do
+    grep -q "shell.ready" "$log" && break
+    kill -0 "$daemon" 2>/dev/null || break
+    sleep 0.1
+  done
+  kill -TERM "$daemon" 2>/dev/null || true
+  wait "$daemon" 2>/dev/null || true
+  grep -E "shell adopted|shell call over the pair.*probe\.decide|shell call over wire\.sock.*probe\.decide" "$log" || true
+  if ! grep -q 'shell call over the pair.*operation="probe.decide".*local=true' "$log"; then
+    echo "MISSING: pair probe.decide through $exe"
+    grep -E "ERROR|failed" "$log" || true
+    failed=1
+  fi
+done
+exit "$failed"

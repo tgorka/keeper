@@ -1,0 +1,33 @@
+# Spike D2.1 (E02 S1): a throwaway probe of KD/AD-7, outside keeper's cargo
+# workspace. It links keeper's runtime and wire crates by path and never edits
+# them; nothing here ships. Delete this directory when E02 S3 lands.
+[package]
+name = "keeperd-probe"
+version = "0.0.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+description = "Spike D2.1: keeperd hands the shell its authority through an inherited socket pair"
+
+# Not a member of src-tauri's workspace: a workspace of its own.
+[workspace]
+
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+
+[dependencies]
+keeper-app-api = { path = "../../src-tauri/crates/keeper-app-api" }
+keeper-runtime = { path = "../../src-tauri/crates/keeper-runtime" }
+keeper-runtime-api = { path = "../../src-tauri/crates/keeper-runtime-api" }
+keeper-wire = { path = "../../src-tauri/crates/keeper-wire" }
+keeper-wire-api = { path = "../../src-tauri/crates/keeper-wire-api" }
+rustix = { version = "1.1", default-features = false, features = ["std", "fs", "process"] }
+schemars = "1"
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "process", "io-util", "net", "signal"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }

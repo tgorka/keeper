@@ -1,0 +1,169 @@
+#!/usr/bin/env bash
+# Spike D2.1, macOS evidence: keeperd-probe's daemon as a LaunchAgent in the
+# Aqua session execs the KeeperSpike bundle with one end of a socket pair;
+# lsappinfo lists it as a foreground app; a same-uid impostor tries
+# task_for_pid and wire.sock; `open keeper-spike-d21://…` reaches the shell
+# (Apple event), and with no shell it reaches the launcher path.
+#
+# On Linux:  spike/keeperd-probe/macos/run-macos.sh --stage <ssh host>
+#            (copies the probe and the keeper crates it links to
+#            ~/keeper-spike-d21 on the Mac, this script beside them, and
+#            macos/drcheck/ to ~/keeper-spike-d21/drcheck/)
+# On macOS:  ~/keeper-spike-d21/run-macos.sh
+#
+# Scratch only: ~/keeper-spike-d21, the probe-only scheme and bundle id. The
+# LaunchAgent, its plist, the LaunchServices registration, the bundle and
+# every probe process are removed on exit (trap), and the script checks.
+set -euo pipefail
+
+if [[ "$(uname -s)" != Darwin ]]; then
+  [[ "${1:-}" == --stage && -n "${2:-}" ]] || {
+    echo "usage on Linux: $0 --stage <ssh host>" >&2
+    exit 2
+  }
+  HOST=$2
+  REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
+  ssh -o BatchMode=yes "$HOST" \
+    'mkdir -p ~/keeper-spike-d21/keeper/src-tauri ~/keeper-spike-d21/keeper/syncular ~/keeper-spike-d21/keeper/spike ~/keeper-spike-d21/drcheck'
+  rsync -a "$REPO/src-tauri/Cargo.toml" "$HOST:keeper-spike-d21/keeper/src-tauri/"
+  rsync -a --delete --exclude target "$REPO/src-tauri/crates/" "$HOST:keeper-spike-d21/keeper/src-tauri/crates/"
+  rsync -a "$REPO/syncular/limits.json" "$HOST:keeper-spike-d21/keeper/syncular/"
+  rsync -a --delete --exclude target --exclude macos/build \
+    "$REPO/spike/keeperd-probe/" "$HOST:keeper-spike-d21/keeper/spike/keeperd-probe/"
+  rsync -a "$REPO/spike/keeperd-probe/macos/run-macos.sh" "$HOST:keeper-spike-d21/run-macos.sh"
+  # The fallback check, where its evidence names it: ~/keeper-spike-d21/drcheck/run-drcheck.sh.
+  rsync -a --exclude build "$REPO/spike/keeperd-probe/macos/drcheck/" "$HOST:keeper-spike-d21/drcheck/"
+  echo "staged on $HOST:~/keeper-spike-d21; run: ssh $HOST '~/keeper-spike-d21/run-macos.sh'"
+  exit 0
+fi
+
+ROOT="$HOME/keeper-spike-d21"
+SRC="$ROOT/keeper/spike/keeperd-probe"
+export CARGO_TARGET_DIR="$ROOT/target"
+PROBE="$CARGO_TARGET_DIR/release/keeperd-probe"
+APP="$ROOT/build/KeeperSpike.app"
+BUNDLE_ID=dev.tgorka.keeper-spike-d21
+SCHEME=keeper-spike-d21
+LABEL=dev.tgorka.keeper-spike-d21.daemon
+DOMAIN="gui/$(id -u)"
+PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
+LSREGISTER=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
+LOGS="$ROOT/logs"
+OUT="$LOGS/run.log"
+
+rm -rf "$LOGS" "$ROOT/data" "$ROOT/bench"
+mkdir -p "$LOGS"
+: >"$LOGS/swift.log"
+
+say() { printf '== %s\n' "$*" | tee -a "$OUT"; }
+note() { printf '%s\n' "$*" | tee -a "$OUT"; }
+ms() { perl -MTime::HiRes=time -e 'printf "%d\n", time*1000'; }
+wait_for() { # wait_for <file> <pattern> <seconds>
+  local deadline=$((SECONDS + $3))
+  while ((SECONDS < deadline)); do
+    if grep -q -- "$2" "$1" 2>/dev/null; then return 0; fi
+    sleep 0.05
+  done
+  return 1
+}
+
+cleanup() {
+  set +e
+  launchctl bootout "$DOMAIN/$LABEL" 2>/dev/null
+  rm -f "$PLIST"
+  pkill -f "$APP/Contents/MacOS/KeeperSpike" 2>/dev/null
+  pkill -f "$PROBE" 2>/dev/null
+  sleep 0.5
+  "$LSREGISTER" -u "$APP" 2>/dev/null
+  rm -rf "$APP" "$ROOT/data" "$ROOT/bench"
+  {
+    echo "== cleanup check"
+    if launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1; then echo "agent: STILL LOADED"; else echo "agent: gone"; fi
+    echo "plist: $(ls "$PLIST" 2>/dev/null || echo absent)"
+    echo "probe processes: $(pgrep -f "KeeperSpike|keeperd-probe (daemon|shell|bench|launch|impostor)" | wc -l | tr -d ' ')"
+    echo "running bundle: $(lsappinfo find bundleid=$BUNDLE_ID 2>/dev/null || true)"
+    echo "LaunchServices entries naming the bundle: $("$LSREGISTER" -dump 2>/dev/null | grep -c "$BUNDLE_ID" || true)"
+    echo "bundle on disk: $(ls -d "$APP" 2>/dev/null || echo absent)"
+  } | tee -a "$OUT"
+  echo "logs: $LOGS"
+}
+trap cleanup EXIT
+
+say "environment"
+note "$(sw_vers -productName) $(sw_vers -productVersion) ($(sw_vers -buildVersion)) $(uname -m)"
+note "ssh session: $(launchctl managername 2>/dev/null || echo '?') bootstrap; console user: $(stat -f %Su /dev/console)"
+note "console locked: $(ioreg -n Root -d1 | grep -o 'CGSSessionScreenIsLocked"=[A-Za-z]*' | cut -d= -f2 || echo no)"
+
+say "build"
+cargo build --release --manifest-path "$SRC/Cargo.toml" 2>&1 | tail -1 | tee -a "$OUT"
+"$SRC/macos/build.sh" "$ROOT/build" | tee -a "$OUT"
+
+say "register the bundle with LaunchServices"
+"$LSREGISTER" -f "$APP"
+note "registered: $APP"
+
+say "bootstrap the daemon as a LaunchAgent into $DOMAIN"
+mkdir -p "$(dirname "$PLIST")"
+sed -e "s|@ROOT@|$ROOT|g" -e "s|@PROBE@|$PROBE|g" -e "s|@APP@|$APP|g" \
+  "$SRC/macos/$LABEL.plist.in" >"$PLIST"
+plutil -lint "$PLIST" >/dev/null
+T0=$(ms)
+launchctl bootstrap "$DOMAIN" "$PLIST"
+if ! wait_for "$LOGS/swift.log" "shell.ready" 20; then
+  say "the shell never became ready"
+  cat "$LOGS/daemon.log" "$LOGS/swift.log" 2>/dev/null
+  exit 1
+fi
+note "bootstrap -> shell.ready: $(($(ms) - T0)) ms"
+DAEMON_PID=$(launchctl print "$DOMAIN/$LABEL" | awk '$1 == "pid" {print $3; exit}')
+SHELL_PID=$(pgrep -P "$DAEMON_PID" -f KeeperSpike | head -1)
+note "daemon pid=$DAEMON_PID shell pid=$SHELL_PID (ppid $(ps -o ppid= -p "$SHELL_PID" | tr -d ' '))"
+note "launchd job: $(launchctl print "$DOMAIN/$LABEL" | grep -E '^\s*(state|domain|type|session) =' | tr -s ' \n' ' ')"
+
+say "LaunchServices: the shell as an application"
+ASN=$(lsappinfo find "bundleid=$BUNDLE_ID" | head -1)
+note "lsappinfo find bundleid=$BUNDLE_ID -> ${ASN:-NOT FOUND}"
+if [[ -n "$ASN" ]]; then
+  lsappinfo info -only name -only pid -only bundleid -only ApplicationType -only LSBackgroundOnly "$ASN" | tee -a "$OUT"
+fi
+note "front: $(lsappinfo info -only name -only pid "$(lsappinfo front)" | tr -s '\n' ' ')"
+"$APP/Contents/MacOS/KeeperSpike" --windows "$SHELL_PID" | tee -a "$OUT"
+
+say "impostor: same uid (this ssh session), not a descendant of the daemon"
+set +e
+"$PROBE" impostor --pid "$SHELL_PID" --data-dir "$ROOT/data" 2>&1 | tee -a "$LOGS/impostor.log" | tee -a "$OUT"
+"$APP/Contents/MacOS/KeeperSpike" --impostor "$SHELL_PID" 2>&1 | tee -a "$OUT"
+set -e
+
+say "deep link with the shell running: open $SCHEME://x/from-open"
+L0=$(ms)
+open "$SCHEME://x/from-open" 2>&1 | tee -a "$OUT" || true
+if wait_for "$LOGS/swift.log" "link delivered to the shell.*from-open" 10; then
+  note "open -> link in the shell: $(($(ms) - L0)) ms"
+else
+  note "link NOT delivered to the running shell"
+fi
+
+say "deep link with no shell: the launcher path"
+kill "$SHELL_PID"
+wait_for "$LOGS/daemon.log" "the shell exited" 10 || note "the shell did not exit"
+L0=$(ms)
+open "$SCHEME://x/no-shell" 2>&1 | tee -a "$OUT" || true
+if wait_for "$LOGS/swift.log" "launcher: link sent.*no-shell" 10; then
+  note "open -> launcher -> wire.sock: $(($(ms) - L0)) ms"
+else
+  note "launcher path NOT taken"
+fi
+
+say "boot the agent out"
+launchctl bootout "$DOMAIN/$LABEL"
+sleep 1
+
+say "excerpts"
+grep -E "adopted|over the pair|over wire.sock|handler counts|child of the shell|shell.ready|via Apple event|launcher|impostor" \
+  "$LOGS/swift.log" | tee -a "$OUT"
+grep -E "daemon.ready|started the shell|probe.link ran|pair call answered|the shell exited|no shell attached|daemon.summary" \
+  "$LOGS/daemon.log" | tee -a "$OUT"
+
+say "bench: 1000 probe.ping round trips over the pair and over wire.sock"
+"$PROBE" daemon --data-dir "$ROOT/bench" --child bench --exit-with-child 2>&1 | grep -E "bench:" | tee -a "$OUT"
