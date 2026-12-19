@@ -5,7 +5,7 @@
 //! counted as this one's.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 
 use std::sync::Arc;
 
