@@ -248,16 +248,43 @@ fn next(mut watch: Watch) -> Next {
 }
 
 /// `state_watch`'s batches, each as JSON, for as long as the store keeps
-/// the subscription. A subscriber the store cut off for lagging ends with
-/// `RESOURCE_EXHAUSTED` `fell_behind` instead of a silent end, so the
-/// follower knows it missed revisions and resyncs.
-struct Batches(Option<Next>);
+/// the subscription. The opening's full batches ([`Watch::opening`], counted
+/// under the read lock that registered the watch) are followed by the
+/// stream's opening boundary (`keeper_runtime_api::opening_complete`, KD/AD-9),
+/// first when there are none, so every follower on every channel tells the
+/// opening from what is drawn after it. A subscriber the store cut off for
+/// lagging ends with `RESOURCE_EXHAUSTED` `fell_behind` instead of a silent
+/// end, so the follower knows it missed revisions and resyncs.
+struct Batches {
+    pending: Option<Next>,
+    /// Opening batches still to come before the boundary; `None` once the
+    /// boundary was sent.
+    opening_left: Option<usize>,
+    /// How many opening batches the boundary counts.
+    opening: usize,
+}
+
+impl Batches {
+    fn new(watch: Watch) -> Self {
+        let opening = watch.opening();
+        Self {
+            pending: Some(next(watch)),
+            opening_left: Some(opening),
+            opening,
+        }
+    }
+}
 
 impl futures_core::Stream for Batches {
     type Item = Reply;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Reply>> {
-        let Some(pending) = self.0.as_mut() else {
+        if self.opening_left == Some(0) {
+            self.opening_left = None;
+            let count = u64::try_from(self.opening).unwrap_or(u64::MAX);
+            return Poll::Ready(Some(Ok(keeper_runtime_api::opening_complete(count))));
+        }
+        let Some(pending) = self.pending.as_mut() else {
             return Poll::Ready(None);
         };
         let (watch, batch) = match pending.as_mut().poll(cx) {
@@ -266,13 +293,16 @@ impl futures_core::Stream for Batches {
         };
         match batch {
             Some(batch) => {
-                self.0 = Some(next(watch));
+                self.pending = Some(next(watch));
+                if let Some(left) = self.opening_left.as_mut() {
+                    *left = left.saturating_sub(1);
+                }
                 Poll::Ready(Some(serde_json::to_value(batch).map_err(|e| {
                     OpError::new(ErrorCode::Internal, INTERNAL_REASON, e.to_string())
                 })))
             }
             None => {
-                self.0 = None;
+                self.pending = None;
                 if watch.lagged() {
                     Poll::Ready(Some(Err(OpError::new(
                         ErrorCode::ResourceExhausted,
@@ -285,24 +315,6 @@ impl futures_core::Stream for Batches {
             }
         }
     }
-}
-
-/// `a2ui.state_watch` as the person over every surface, as the module's
-/// binding streams it (each batch as JSON; a lagging follower ends
-/// `RESOURCE_EXHAUSTED` `fell_behind`), with how many of its first batches
-/// are the opening ([`Watch::opening`]). The runtime's stream carries no
-/// such framing, so the shell's subscription, which must tell the opening
-/// from what an agent draws after it (E03-REQ-05), follows the store here.
-///
-/// # Errors
-///
-/// The store's refusal or failure, as the runtime answers it.
-pub fn person_watch(store: &Store) -> Result<(usize, BoxStream<'static, Reply>), OpError> {
-    let watch = store
-        .watch(Caller::Person, StateWatchInput::default())
-        .map_err(|error| op_error(&error))?;
-    let opening = watch.opening();
-    Ok((opening, Box::pin(Batches(Some(next(watch))))))
 }
 
 impl Module for A2uiModule {
@@ -410,7 +422,7 @@ impl Module for A2uiModule {
                     Err(error) => return stream_error(error),
                 };
                 match store.watch(caller(context.caller()), input) {
-                    Ok(watch) => Box::pin(Batches(Some(next(watch)))),
+                    Ok(watch) => Box::pin(Batches::new(watch)),
                     Err(error) => stream_error(op_error(&error)),
                 }
             },

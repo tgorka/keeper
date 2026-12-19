@@ -53,6 +53,28 @@ The server answers:
 
 An error carries a code (`NOT_FOUND`, `INVALID_ARGUMENT`, `REFUSED`, `UNAVAILABLE`, `CONFLICT`, `DEADLINE_EXCEEDED`, `CANCELLED`, `RESOURCE_EXHAUSTED`, `INTERNAL`) and keeper's fixed sentence for it; a module's own text is logged, never sent.
 
+### A stream's opening
+
+A stream whose first events are an opening set ends that set with one ordinary `event` whose `output` is the reserved object `{"opening_complete":{"count":n}}`, `n` being how many events came before it (KD/AD-9). `a2ui.state_watch` sends one full batch per surface the caller may see, then the boundary (first, with `count` 0, when there is none), then each change:
+
+```json
+{"type":"event","call_id":"01JD3N1X8Q2W9V4C7B6M5K0H3R","seq":1,"output":{"surfaceId":"orders","revision":2,"messages":[…]}}
+{"type":"event","call_id":"01JD3N1X8Q2W9V4C7B6M5K0H3R","seq":2,"output":{"opening_complete":{"count":1}}}
+```
+
+The key is reserved: no operation answers an object whose one key is `opening_complete`. It belongs to the stream, not to the operation, so no output schema in `catalogue/snapshot.json` names it; every channel relays it unchanged (the socket, `keeper-cli … --follow`, the window's `core_watch`).
+
+### keeper's window: the `core_*` commands
+
+keeper's own window reaches the same catalogue as the person (`Caller::Local`), in process, through four generic commands (KD/AD-2); no view has a command of its own for an operation:
+
+- `core_call(operation, input)`: one call. An id the running catalogue does not list answers `NOT_FOUND` `unknown_operation` with the sentence above, before anything is dispatched; a stream answers `INVALID_ARGUMENT`. Any other refusal keeps the module's code, reason and detail (`CoreError`: `code`, `reason`, `message`, `retryable`), since the window is the person and not a door.
+- `core_watch(operation, input, channel, document)`: follow one stream. Its frames are this envelope's: `{"type":"event","seq":n,"output":…}`, then `{"type":"end"}`, with `error` when the stream ended with one. Answers the watch's id. `document` is an id the page mints once: a watch from a new document of a window (it reloaded) ends that window's watches from the old one.
+- `core_cancel(watch)`: end one watch; an unknown id does nothing.
+- `core_describe()`: the running keeper's version, the catalogue digest (the SHA-256 of `catalogue/snapshot.json`) and every operation it lists, with its kind, effect, summary and input and output schemas.
+
+The webview's client is `CoreClient` (`src/lib/core/`), typed from `catalogue/snapshot.json` by `bun run gen:core-types`; `bun run check:core-types` fails when `src/lib/core/gen/operations.ts` differs from the snapshot. Each call logs one `core.call` line at debug level (target `core`: `channel`, `hosted`, `operation`, `elapsed_us`, `outcome`), never a payload.
+
 ### Limits
 
 | Limit | Value |

@@ -89,7 +89,7 @@ function registeredOn(target: "desktop" | "mobile"): Set<string> {
   // The shared literal: everything the macro body registers on every target.
   const body = SHELL_LIB.indexOf("tauri::generate_handler![");
   const shared = SHELL_LIB.slice(body, SHELL_LIB.indexOf("\n            ]", body));
-  // A module path may hold a digit (`a2ui_ipc::a2ui_call`), as a command name may.
+  // A module path may hold a digit (`a2ui_store::…`), as a command name may.
   return new Set(
     [...`${shared}\n${spliced}`.matchAll(/(?:^|\s)[a-z0-9_]+::([a-z0-9_]+)\s*(?:,|\n)/g)].map(
       ([, name]) => name,
@@ -137,6 +137,18 @@ describe("the commands the frontend invokes", () => {
     // normal case (`CapabilitiesVm.notes` is false on iOS, so nothing calls
     // them) and requiring a twin for each would be a different, wrong rule.
     expect([...mobile].filter((name) => !registered.has(name))).toEqual([]);
+  });
+
+  it("registers the Core API's commands on every target, and no a2ui_* command (KD/AD-2)", () => {
+    // The webview's door to the catalogue is generic and on every target (E01-REQ-08); the A2UI
+    // panel's bespoke commands retired with it.
+    const core = ["core_call", "core_watch", "core_cancel", "core_describe"];
+    for (const target of ["desktop", "mobile"] as const) {
+      const names = registeredOn(target);
+      expect(core.filter((command) => !names.has(command))).toEqual([]);
+      expect([...names].filter((name) => name.startsWith("a2ui_"))).toEqual([]);
+    }
+    expect(invoked.filter((command) => command.startsWith("a2ui_"))).toEqual([]);
   });
 
   it("is a list long enough that a broken scan would be obvious", () => {

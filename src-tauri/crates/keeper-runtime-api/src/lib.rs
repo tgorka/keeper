@@ -26,6 +26,7 @@ mod host;
 mod module;
 mod schema;
 mod spec;
+mod stream;
 
 pub use call::{CallContext, Caller, Decide, Door, Local, Present, Read, Secret, Witness, Write};
 pub use contribution::{
@@ -45,6 +46,7 @@ pub use spec::{
     CliHint, EdgeFacts, Effect, Facts, Fixed, Gate, GateFn, Kind, OperationSpec, PageSpec,
     ProposalForm, Scope, ToProposalFn, WireRefuseFn,
 };
+pub use stream::{opening_complete, opening_count, OPENING_COMPLETE};
 
 /// The JSON Schema type every operation's input and output is described
 /// with (JSON Schema 2020-12, `schemars` 1.x).

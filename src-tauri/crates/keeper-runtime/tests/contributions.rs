@@ -62,6 +62,7 @@ const fn view(id: &'static str) -> ViewContribution {
         component: None,
         document_area: DocumentArea::None,
         condition: Condition::ALWAYS,
+        web: false,
     }
 }
 

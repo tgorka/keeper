@@ -1,0 +1,681 @@
+//! `core_ipc`'s tests: the inner functions over a real runtime (and, on macOS
+//! and Linux, a real A2UI store), the watch registry, the frames and the
+//! `core.call` line.
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use keeper_runtime::{AppInfo, LocalDispatcher, Runtime};
+use keeper_runtime_api::{ErrorCode, Module, OpError};
+use serde_json::json;
+
+use super::{call, describe, forward, hosted, open, CoreError, CoreFrame, Watches};
+
+fn info() -> AppInfo {
+    keeper_daemon::info("test".to_owned(), Vec::new(), Vec::new())
+}
+
+/// The start's composition on a phone: `app` and `files`.
+fn embedded() -> LocalDispatcher {
+    let modules: Vec<Arc<dyn Module>> = vec![
+        keeper_runtime::app_module(),
+        Arc::new(keeper_files::module::FilesModule::new(Vec::new())),
+    ];
+    Runtime::build(info(), modules)
+        .expect("the composition starts")
+        .1
+}
+
+/// `CoreError`'s serde form is what the webview's `isCoreError` and
+/// `invoke` gate on (`A2uiCallError`'s shape).
+#[test]
+fn a_core_error_serializes_as_the_webview_reads_it() {
+    let error = CoreError::from(&OpError::new(
+        ErrorCode::NotFound,
+        "a2ui_unknown_surface",
+        "x",
+    ));
+    assert_eq!(
+        serde_json::to_value(error).expect("serialize"),
+        json!({"code": "NOT_FOUND", "reason": "a2ui_unknown_surface", "message": "x", "retryable": false})
+    );
+}
+
+/// E01-REQ-05: the frames mirror `keeper.wire.v1`'s `event` and `end`.
+#[test]
+fn frames_mirror_the_wire_envelope() {
+    assert_eq!(
+        serde_json::to_value(CoreFrame::Event {
+            seq: 1,
+            output: json!({"a": 1})
+        })
+        .expect("serialize"),
+        json!({"type": "event", "seq": 1, "output": {"a": 1}})
+    );
+    assert_eq!(
+        serde_json::to_value(CoreFrame::End { error: None }).expect("serialize"),
+        json!({"type": "end"})
+    );
+    let failed = CoreFrame::End {
+        error: Some(CoreError::from(&OpError::new(
+            ErrorCode::ResourceExhausted,
+            "fell_behind",
+            "x",
+        ))),
+    };
+    assert_eq!(
+        serde_json::to_value(failed).expect("serialize")["error"]["reason"],
+        "fell_behind"
+    );
+}
+
+/// E01-REQ-04: `app.version` answers through the call as it answers.
+#[tokio::test]
+async fn a_call_answers_as_the_operation_does() {
+    let local = embedded();
+    let answer = call(&local, "app.version", json!({}))
+        .await
+        .expect("app.version");
+    assert_eq!(answer["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(answer["build"], "test");
+    assert!(answer["snapshot_digest"].is_string());
+}
+
+/// E01-REQ-04: an id the live catalogue does not list is refused with
+/// keeper's sentence, and nothing reaches the dispatcher.
+#[tokio::test]
+async fn an_unknown_operation_is_refused_and_not_dispatched() {
+    let local = embedded();
+    let before = local.dispatches();
+    for operation in ["nope.nothing", "", "app", "APP.version"] {
+        let refused = call(&local, operation, json!({}))
+            .await
+            .expect_err("unknown");
+        assert_eq!(
+            refused,
+            CoreError {
+                code: "NOT_FOUND".to_owned(),
+                reason: "unknown_operation".to_owned(),
+                message: "no such operation, domain or entity".to_owned(),
+                retryable: false,
+            },
+            "{operation}"
+        );
+    }
+    let watched = open(&local, "nope.nothing", json!({})).err();
+    assert_eq!(
+        watched.map(|e| e.reason),
+        Some("unknown_operation".to_owned())
+    );
+    assert_eq!(local.dispatches(), before);
+}
+
+/// E01-REQ-05: a watch of an operation that is not a stream is refused
+/// `INVALID_ARGUMENT`, and nothing is dispatched.
+#[tokio::test]
+async fn a_watch_of_a_call_is_refused() {
+    let local = embedded();
+    let before = local.dispatches();
+    let refused = open(&local, "app.version", json!({}))
+        .err()
+        .expect("refused");
+    assert_eq!(refused.code, "INVALID_ARGUMENT");
+    assert_eq!(local.dispatches(), before);
+}
+
+/// E01-REQ-06: the description is the live runtime's: its version, the
+/// SHA-256 of `catalogue/snapshot.json` and every listed operation.
+#[tokio::test]
+async fn describe_lists_the_live_catalogue() {
+    use sha2::Digest as _;
+    let local = embedded();
+    let described = describe(&local).await.expect("described");
+    assert_eq!(described.app_version, env!("CARGO_PKG_VERSION"));
+    let snapshot = include_bytes!("../../../../catalogue/snapshot.json");
+    assert_eq!(
+        described.catalogue_digest,
+        format!("{:x}", sha2::Sha256::digest(snapshot))
+    );
+    let ids: Vec<&str> = described
+        .operations
+        .iter()
+        .map(|op| op.id.as_str())
+        .collect();
+    let listed: Vec<&str> = local
+        .runtime()
+        .catalogue()
+        .into_iter()
+        .map(|spec| spec.id)
+        .collect();
+    assert_eq!(ids, listed);
+    let version = described
+        .operations
+        .iter()
+        .find(|op| op.id == "app.version")
+        .expect("app.version is listed");
+    assert_eq!(version.kind, "query");
+    assert_eq!(version.effect, "read");
+    assert!(version.output_schema["properties"]["snapshot_digest"].is_object());
+    let wire = serde_json::to_value(&described).expect("serialize");
+    assert!(wire["appVersion"].is_string() && wire["catalogueDigest"].is_string());
+    assert!(wire["operations"][0]["inputSchema"].is_object());
+}
+
+/// E01-REQ-09: the module map until E02's manifest (KD/AD-5).
+#[test]
+fn hosted_names_the_shell_hosted_modules() {
+    for shell in ["sessions.follow", "notes.read", "agents.list", "hq.status"] {
+        assert_eq!(hosted(shell), "shell", "{shell}");
+    }
+    for daemon in [
+        "app.version",
+        "a2ui.state_watch",
+        "graph.river",
+        "files.list",
+        "nope",
+    ] {
+        assert_eq!(hosted(daemon), "daemon", "{daemon}");
+    }
+}
+
+/// E01-REQ-05: each item is an event frame counting from 1; the stream's
+/// end is one end frame, after which nothing is sent.
+#[tokio::test]
+async fn forward_sends_events_then_the_end() {
+    let items: Vec<keeper_runtime_api::Reply> = vec![Ok(json!(1)), Ok(json!(2))];
+    let stream: keeper_runtime_api::BoxStream<'static, keeper_runtime_api::Reply> =
+        Box::pin(Items(items.into_iter()));
+    let mut sent = Vec::new();
+    forward(stream, |frame| {
+        sent.push(serde_json::to_value(frame).expect("serialize"));
+        true
+    })
+    .await;
+    assert_eq!(
+        sent,
+        [
+            json!({"type": "event", "seq": 1, "output": 1}),
+            json!({"type": "event", "seq": 2, "output": 2}),
+            json!({"type": "end"}),
+        ]
+    );
+}
+
+/// E01-REQ-05: a stream that ends with an error sends one end frame
+/// carrying it, and the forwarder stops there.
+#[tokio::test]
+async fn a_failed_stream_ends_with_its_error() {
+    let items: Vec<keeper_runtime_api::Reply> = vec![
+        Ok(json!(1)),
+        Err(OpError::new(
+            ErrorCode::ResourceExhausted,
+            "fell_behind",
+            "x",
+        )),
+        Ok(json!(2)),
+    ];
+    let mut sent = Vec::new();
+    forward(Box::pin(Items(items.into_iter())), |frame| {
+        sent.push(frame);
+        true
+    })
+    .await;
+    assert_eq!(sent.len(), 2);
+    match &sent[1] {
+        CoreFrame::End { error: Some(error) } => {
+            assert_eq!(error.code, "RESOURCE_EXHAUSTED");
+            assert_eq!(error.reason, "fell_behind");
+        }
+        other => panic!("not an end with an error: {other:?}"),
+    }
+}
+
+/// A send that fails (the webview went away) stops the forwarder.
+#[tokio::test]
+async fn a_failed_send_stops_the_forwarder() {
+    let items: Vec<keeper_runtime_api::Reply> = vec![Ok(json!(1)), Ok(json!(2))];
+    let mut sends = 0;
+    forward(Box::pin(Items(items.into_iter())), |_| {
+        sends += 1;
+        false
+    })
+    .await;
+    assert_eq!(sends, 1);
+}
+
+/// A stream over a list of items.
+struct Items(std::vec::IntoIter<keeper_runtime_api::Reply>);
+
+impl futures_core::Stream for Items {
+    type Item = keeper_runtime_api::Reply;
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        std::task::Poll::Ready(self.0.next())
+    }
+}
+
+/// A watch task that never ends by itself, and a probe telling whether it
+/// was aborted.
+fn pending() -> (tokio::task::JoinHandle<()>, tokio::task::AbortHandle) {
+    let task = tokio::spawn(std::future::pending::<()>());
+    let abort = task.abort_handle();
+    (task, abort)
+}
+
+async fn ended(task: tokio::task::JoinHandle<()>) -> bool {
+    tokio::time::timeout(Duration::from_millis(100), task)
+        .await
+        .is_ok_and(|done| done.is_err_and(|e| e.is_cancelled()))
+}
+
+/// E01-REQ-05: `core_cancel` aborts the watch's task within 100 ms; an
+/// unknown id is a no-op.
+#[tokio::test]
+async fn cancel_ends_the_watch() {
+    let watches = Watches::new();
+    let (task, abort) = pending();
+    watches.enter("main", "doc-1");
+    let id = watches.start("main", "doc-1", |_| abort).expect("started");
+    watches.cancel(id + 100);
+    assert_eq!(watches.running(), 1);
+    watches.cancel(id);
+    assert!(ended(task).await, "aborted within 100 ms");
+    assert_eq!(watches.running(), 0);
+    watches.cancel(id);
+}
+
+/// E01-REQ-05: a watch from a new document of a webview aborts that
+/// webview's watches from older documents, never its own document's nor
+/// another webview's.
+#[tokio::test]
+async fn a_reloaded_document_ends_its_webviews_older_watches() {
+    let watches = Watches::new();
+    let (old, old_abort) = pending();
+    let (same, same_abort) = pending();
+    let (other, other_abort) = pending();
+    watches.enter("main", "doc-1");
+    watches.start("main", "doc-1", |_| old_abort);
+    watches.enter("capture", "doc-9");
+    watches.start("capture", "doc-9", |_| other_abort);
+    watches.enter("main", "doc-2");
+    assert!(ended(old).await, "the old document's watch ends");
+    let first = watches.start("main", "doc-2", |_| same_abort);
+    let (again, again_abort) = pending();
+    watches.enter("main", "doc-2");
+    let second = watches
+        .start("main", "doc-2", |_| again_abort)
+        .expect("started");
+    assert_ne!(first, Some(second));
+    assert!(!same.is_finished());
+    assert!(!again.is_finished());
+    assert!(!other.is_finished());
+    assert_eq!(watches.running(), 3);
+    watches.finished(second);
+    assert_eq!(watches.running(), 2);
+    for task in [same, again, other] {
+        task.abort();
+    }
+}
+
+/// E01-REQ-05: an old document's watch whose start arrives after the new
+/// document's (both woke from the same wait) is refused and spawns nothing;
+/// the new page's watch keeps running.
+#[tokio::test]
+async fn a_superseded_documents_late_start_is_refused() {
+    let watches = Watches::new();
+    // Both pages entered `core_watch`, old first, before either started.
+    watches.enter("main", "doc-old");
+    watches.enter("main", "doc-new");
+    let (new, new_abort) = pending();
+    watches
+        .start("main", "doc-new", |_| new_abort)
+        .expect("the new page's watch starts");
+    let mut spawned = false;
+    let late = watches.start("main", "doc-old", |_| {
+        spawned = true;
+        tokio::spawn(async {}).abort_handle()
+    });
+    assert_eq!(late, None, "the old page's late start is refused");
+    assert!(!spawned, "nothing is spawned for it");
+    // An old document met again later is still superseded.
+    watches.enter("main", "doc-old");
+    assert_eq!(watches.start("main", "doc-old", |_| unreachable!()), None);
+    tokio::task::yield_now().await;
+    assert!(!new.is_finished(), "the new page's watch keeps running");
+    assert_eq!(watches.running(), 1);
+    assert_eq!(super::superseded().code, "CANCELLED");
+    new.abort();
+}
+
+/// A `tracing` writer into a shared buffer.
+#[derive(Clone, Default)]
+struct Captured(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Captured {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .write(bytes)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Captured {
+    type Writer = Captured;
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+/// E01-REQ-09: one `core_call` under a `core=debug` subscriber writes
+/// exactly one `core.call` record with its channel, where its module is
+/// hosted, the operation and the elapsed µs; a refused call writes one too,
+/// with its outcome. No input value reaches the log.
+#[tokio::test]
+async fn one_call_logs_one_core_call_line() {
+    let captured = Captured::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(captured.clone())
+        .with_ansi(false)
+        .with_env_filter(tracing_subscriber::EnvFilter::new("core=debug"))
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let local = embedded();
+    call(&local, "app.version", json!({}))
+        .await
+        .expect("answered");
+    let text = String::from_utf8(captured.0.lock().expect("buffer").clone()).expect("utf-8");
+    let lines: Vec<&str> = text.lines().filter(|l| l.contains("core.call")).collect();
+    assert_eq!(lines.len(), 1, "{text}");
+    for field in [
+        "channel=\"embedded\"",
+        "hosted=\"daemon\"",
+        "operation=\"app.version\"",
+        "elapsed_us=",
+        "outcome=\"ok\"",
+    ] {
+        assert!(lines[0].contains(field), "{field}: {}", lines[0]);
+    }
+    captured.0.lock().expect("buffer").clear();
+    call(&local, "nope.nothing", json!({"secret": "PLAINTEXT_INPUT"}))
+        .await
+        .expect_err("unknown");
+    let text = String::from_utf8(captured.0.lock().expect("buffer").clone()).expect("utf-8");
+    let lines: Vec<&str> = text.lines().filter(|l| l.contains("core.call")).collect();
+    assert_eq!(lines.len(), 1, "{text}");
+    assert!(lines[0].contains("outcome=\"NOT_FOUND\""), "{}", lines[0]);
+    assert!(!text.contains("PLAINTEXT_INPUT"), "{text}");
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod a2ui {
+    //! The A2UI behaviour the retired `a2ui_call` / `a2ui_subscribe` held,
+    //! through the generic commands' inner functions.
+
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use keeper_a2ui::{A2uiModule, Caller, Store, SystemClock};
+    use keeper_a2ui_api::op::ActionPollInput;
+    use keeper_a2ui_api::{A2uiBatchVm, CHROME_SOURCE, DISMISSED_EVENT};
+    use keeper_runtime::{LocalDispatcher, Runtime};
+    use keeper_runtime_api::{opening_count, Module};
+    use serde_json::{json, Value};
+
+    use super::super::{call, forward, open, CoreFrame, A2UI_MODULE};
+    use super::info;
+
+    /// The start's desktop composition: `app`, `files` and `a2ui` over a
+    /// real store in `dir`.
+    fn composed(dir: &std::path::Path) -> (Arc<Store>, LocalDispatcher) {
+        let store = Arc::new(Store::open_local(dir, Arc::new(SystemClock)).expect("store"));
+        let modules: Vec<Arc<dyn Module>> = vec![
+            keeper_runtime::app_module(),
+            Arc::new(keeper_files::module::FilesModule::new(Vec::new())),
+            Arc::new(A2uiModule::new(Arc::clone(&store))),
+        ];
+        let (_, local) = Runtime::build(info(), modules).expect("the composition starts");
+        (store, local)
+    }
+
+    fn upsert(surface_id: &str) -> Value {
+        json!({
+            "surface_id": surface_id,
+            "catalog_id": "keeper:a2ui/v1",
+            "title": "Triage",
+            "components": [
+                {"id": "root", "component": "Column", "children": ["heading"]},
+                {"id": "heading", "component": "Text", "text": {"@path": "/state/title"}}
+            ],
+            "state": {"title": "first"}
+        })
+    }
+
+    /// The readiness wait names the a2ui module's id.
+    #[test]
+    fn the_readiness_wait_names_the_a2ui_module() {
+        assert_eq!(A2UI_MODULE, keeper_a2ui_api::catalogue::MODULE);
+    }
+
+    /// The unknown-operation sentence is the wire's, byte for byte.
+    #[test]
+    fn the_unknown_sentence_is_keepers_wire_sentence() {
+        assert_eq!(
+            super::super::UNKNOWN_SENTENCE,
+            keeper_wire_api::sentence(keeper_wire_api::Code::NotFound, "")
+        );
+    }
+
+    /// E01-REQ-04: a stream called answers the dispatcher's own
+    /// `INVALID_ARGUMENT`.
+    #[tokio::test]
+    async fn a_stream_called_is_the_dispatchers_invalid_argument() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (_, local) = composed(dir.path());
+        let refused = call(&local, "a2ui.state_watch", json!({}))
+            .await
+            .expect_err("a stream");
+        assert_eq!(refused.code, "INVALID_ARGUMENT");
+    }
+
+    /// E01-REQ-08: the person draws and reads through the call, with no
+    /// switch and no token; a refusal keeps the store's code and reason.
+    #[tokio::test]
+    async fn the_person_draws_and_reads_through_the_call() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (_, local) = composed(dir.path());
+        let created = call(&local, "a2ui.surface_upsert", upsert("triage_1"))
+            .await
+            .expect("the person draws");
+        assert_eq!(created["surface_id"], "triage_1");
+        let read = call(
+            &local,
+            "a2ui.state_get",
+            json!({"surface_id": "triage_1", "path": "/state/title"}),
+        )
+        .await
+        .expect("the person reads");
+        assert_eq!(read["value"], "first");
+        let gone = call(&local, "a2ui.state_get", json!({"surface_id": "nobody_1"}))
+            .await
+            .expect_err("unknown surface");
+        assert_eq!(gone.code, "NOT_FOUND");
+        assert!(gone.reason.starts_with("a2ui_"), "{}", gone.reason);
+    }
+
+    /// E01-REQ-05, E01-REQ-18: three live surfaces open with three full
+    /// batches as events 1–3, the boundary with their count as event 4, then
+    /// a patch's delta as a live event.
+    #[tokio::test]
+    async fn the_watch_sends_the_opening_the_boundary_then_live_changes() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (_, local) = composed(dir.path());
+        for id in ["triage_1", "orders_1", "billing_1"] {
+            call(&local, "a2ui.surface_upsert", upsert(id))
+                .await
+                .expect("drawn");
+        }
+        let stream = open(&local, "a2ui.state_watch", json!({})).expect("a stream");
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<CoreFrame>();
+        let forwarder = tokio::spawn(forward(stream, move |frame| tx.send(frame).is_ok()));
+        let mut frames = Vec::new();
+        for _ in 0..4 {
+            frames.push(
+                tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                    .await
+                    .expect("in time")
+                    .expect("a frame"),
+            );
+        }
+        let mut ids = Vec::new();
+        for (n, frame) in frames.iter().enumerate() {
+            let CoreFrame::Event { seq, output } = frame else {
+                panic!("an event: {frame:?}");
+            };
+            assert_eq!(*seq, n as u64 + 1);
+            if n < 3 {
+                let batch: A2uiBatchVm =
+                    serde_json::from_value(output.clone()).expect("an A2uiBatchVm");
+                ids.push(batch.surface_id);
+            } else {
+                assert_eq!(opening_count(output), Some(3));
+            }
+        }
+        ids.sort();
+        assert_eq!(ids, ["billing_1", "orders_1", "triage_1"]);
+        call(
+            &local,
+            "a2ui.state_patch",
+            json!({"surface_id": "triage_1", "patches": [{"path": "/state/title", "value": "second"}]}),
+        )
+        .await
+        .expect("patched");
+        let Some(CoreFrame::Event { seq: 5, output }) = rx.recv().await else {
+            panic!("the patch's event");
+        };
+        let patched: A2uiBatchVm = serde_json::from_value(output).expect("an A2uiBatchVm");
+        assert_eq!(patched.surface_id, "triage_1");
+        drop(rx);
+        call(
+            &local,
+            "a2ui.state_patch",
+            json!({"surface_id": "triage_1", "patches": [{"path": "/state/title", "value": "third"}]}),
+        )
+        .await
+        .expect("patched again");
+        tokio::time::timeout(Duration::from_secs(5), forwarder)
+            .await
+            .expect("the forwarder ends when a send fails")
+            .expect("no panic");
+    }
+
+    /// E01-REQ-18: no surface: the boundary is the first event.
+    #[tokio::test]
+    async fn an_empty_store_opens_with_the_boundary_first() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (_, local) = composed(dir.path());
+        let stream = open(&local, "a2ui.state_watch", json!({})).expect("a stream");
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<CoreFrame>();
+        tokio::spawn(forward(stream, move |frame| tx.send(frame).is_ok()));
+        let Some(CoreFrame::Event { seq: 1, output }) = rx.recv().await else {
+            panic!("the boundary");
+        };
+        assert_eq!(opening_count(&output), Some(0));
+    }
+
+    /// E01-REQ-08: Dismiss is the person's dismissal: the call answers, the
+    /// surface is gone for the person, and the token holder polls one
+    /// `surface_dismissed` action from keeper's chrome.
+    #[tokio::test]
+    async fn dismiss_through_the_call_is_a_dismissal_the_agent_polls() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (store, local) = composed(dir.path());
+        let created = call(&local, "a2ui.surface_upsert", upsert("triage_1"))
+            .await
+            .expect("drawn");
+        let token = created["owner_token"]
+            .as_str()
+            .expect("a create answers its token")
+            .to_owned();
+        let dismissed = call(
+            &local,
+            "a2ui.surface_delete",
+            json!({"surface_id": "triage_1"}),
+        )
+        .await
+        .expect("dismissed");
+        assert_eq!(dismissed["surface_id"], "triage_1");
+        let again = call(&local, "a2ui.state_get", json!({"surface_id": "triage_1"}))
+            .await
+            .expect_err("gone");
+        assert_eq!(again.code, "NOT_FOUND");
+        let input: ActionPollInput =
+            serde_json::from_value(json!({"surface_id": "triage_1", "owner_token": token}))
+                .expect("poll input");
+        let polled = store
+            .action_poll(Caller::Agent, input)
+            .expect("the token holder polls");
+        assert_eq!(polled.actions.len(), 1);
+        assert_eq!(polled.actions[0].event, DISMISSED_EVENT);
+        assert_eq!(polled.actions[0].source_component_id, CHROME_SOURCE);
+    }
+
+    /// E01-REQ-08 (E03-REQ-02, on E04 story 1's opening): the live runtime
+    /// is built before the store opens and answers `UNAVAILABLE` until then;
+    /// an `a2ui.*` operation waits for the opening (as the webview's boot
+    /// watch does) and then reaches the process's one store, as
+    /// `a2ui_store::get()` reads it. Linux: on macOS only the lock's holder
+    /// lists the module, and a test process holds no lock.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn an_a2ui_operation_waits_for_and_serves_the_one_store() {
+        crate::shell_registry::start().expect("the registry composes");
+        let early = crate::shell_registry::local().expect("its dispatcher");
+        let refused = call(
+            &early,
+            "a2ui.state_get",
+            json!({"surface_id": "s1_surface"}),
+        )
+        .await
+        .expect_err("not open yet");
+        assert_eq!(refused.code, "UNAVAILABLE");
+        assert_eq!(refused.reason, keeper_a2ui::NOT_OPEN_REASON);
+        assert!(refused.retryable);
+
+        let waiting = tokio::spawn(super::super::ready("a2ui.surface_upsert"));
+        let app = tokio::spawn(super::super::ready("app.version"));
+        let not_waiting = tokio::time::timeout(Duration::from_secs(5), app)
+            .await
+            .expect("app.version waits for no store")
+            .expect("no panic");
+        assert!(not_waiting.is_ok());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            !waiting.is_finished(),
+            "an a2ui operation waits for the opening"
+        );
+        let dir = tempfile::tempdir().expect("dir");
+        crate::a2ui_store::open(dir.path().to_path_buf()).await;
+        let local = tokio::time::timeout(Duration::from_secs(5), waiting)
+            .await
+            .expect("the opening ends the wait")
+            .expect("no panic")
+            .expect("the live runtime");
+        call(&local, "a2ui.surface_upsert", upsert("s1_surface"))
+            .await
+            .expect("drawn through the live runtime");
+        let input: keeper_a2ui_api::op::StateGetInput =
+            serde_json::from_value(json!({"surface_id": "s1_surface"})).expect("input");
+        let read = crate::a2ui_store::get()
+            .expect("the store opened")
+            .state_get(Caller::Person, input)
+            .expect("the one store holds it");
+        assert_eq!(read.surface_id, "s1_surface");
+        assert!(dir.path().join("a2ui").join("a2ui.db").exists());
+    }
+}
