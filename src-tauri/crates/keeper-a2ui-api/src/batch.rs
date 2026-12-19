@@ -6,6 +6,10 @@
 //! The messages are A2UI's own, in its `camelCase`: `{"version": "1.0",
 //! "createSurface": {…}}`. `createSurface` carries no `sendDataModel`: an
 //! action sends only its bound context (A2UI/AD-5, I4).
+//!
+//! What is keeper's own rides on the batch, never inside a message
+//! (E03-REQ-40): the panel's `title`, and `newerCatalog` on a surface drawn
+//! from a catalog this keeper does not know.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -31,6 +35,17 @@ pub struct A2uiBatchVm {
     #[ts(type = "number")]
     pub revision: u64,
     pub messages: Vec<A2uiMessage>,
+    /// `true` on a batch that creates (or redefines) a surface drawn from a
+    /// catalog this keeper does not know: a newer `keeper:a2ui/vN` id, or a
+    /// digest outside its history (E03-REQ-33, E03-REQ-34). Such a batch
+    /// carries `createSurface` and `/state` but no `updateComponents`, and
+    /// the panel says keeper needs an update. Omitted otherwise. Rust decides
+    /// it (INV-4); the webview only mirrors it. Left out of the operation's
+    /// schema, as the catalogue snapshot stands (the field is optional).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "catalogue", schemars(skip))]
+    #[ts(optional)]
+    pub newer_catalog: Option<bool>,
 }
 
 /// The A2UI protocol version every message names.
@@ -201,6 +216,7 @@ mod tests {
                 A2uiMessage::update_data_model("orders", "/state", json!({"total": 1})),
                 A2uiMessage::delete_surface("orders"),
             ],
+            newer_catalog: None,
         };
         let wire = serde_json::to_value(&batch).expect("json");
         assert_eq!(
@@ -240,6 +256,7 @@ mod tests {
                 "/state/total",
                 json!(2),
             )],
+            newer_catalog: None,
         };
         let wire = serde_json::to_value(&batch).expect("json");
         assert!(wire.get("title").is_none());
@@ -250,5 +267,56 @@ mod tests {
         let rootless =
             json!({"version": "1.0", "updateDataModel": {"surfaceId": "orders", "value": {}}});
         assert!(serde_json::from_value::<A2uiMessage>(rootless).is_err());
+    }
+
+    /// E03-REQ-34, E03-REQ-40: a newer catalog's batch carries
+    /// `newerCatalog` on the batch alone; its messages stay standard A2UI
+    /// v1.0 (`createSurface` and `/state`, no `updateComponents`), and a
+    /// batch without the flag serializes no key for it.
+    #[test]
+    fn a_newer_catalog_rides_on_the_batch_only() {
+        let batch = A2uiBatchVm {
+            surface_id: "orders".to_owned(),
+            title: Some("Orders".to_owned()),
+            revision: 2,
+            messages: vec![
+                A2uiMessage::create_surface("orders", "keeper:a2ui/v2"),
+                A2uiMessage::update_data_model("orders", "/state", json!({})),
+            ],
+            newer_catalog: Some(true),
+        };
+        let wire = serde_json::to_value(&batch).expect("json");
+        assert_eq!(
+            wire,
+            json!({
+                "surfaceId": "orders",
+                "title": "Orders",
+                "revision": 2,
+                "messages": [
+                    {"version": "1.0", "createSurface": {"surfaceId": "orders", "catalogId": "keeper:a2ui/v2"}},
+                    {"version": "1.0", "updateDataModel": {"surfaceId": "orders", "path": "/state", "value": {}}},
+                ],
+                "newerCatalog": true,
+            })
+        );
+        for message in wire["messages"].as_array().expect("messages") {
+            let text = message.to_string();
+            assert!(
+                !text.contains("newerCatalog") && !text.contains("digest"),
+                "{text}"
+            );
+        }
+        assert_eq!(
+            serde_json::from_value::<A2uiBatchVm>(wire).expect("round trip"),
+            batch
+        );
+        let known = A2uiBatchVm {
+            newer_catalog: None,
+            ..batch
+        };
+        let wire = serde_json::to_value(&known).expect("json");
+        assert!(wire.get("newerCatalog").is_none());
+        let back: A2uiBatchVm = serde_json::from_value(wire).expect("round trip");
+        assert_eq!(back.newer_catalog, None);
     }
 }

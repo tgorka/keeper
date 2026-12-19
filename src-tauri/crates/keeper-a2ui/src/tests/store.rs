@@ -2121,3 +2121,238 @@ fn json_deeper_than_a_replica_carries_is_refused() {
     at_bound.context = object(json!({"deep": nested(max - 1)}));
     store.action_emit(at_bound).expect("a context at the bound");
 }
+
+/// The definition text `a2ui.db` holds for `id`.
+fn stored_definition(dir: &Path, id: &str) -> Option<String> {
+    db(dir)
+        .query_row(
+            "SELECT definition FROM surface WHERE surface_id = ?1",
+            [id],
+            |r| r.get(0),
+        )
+        .expect("row")
+}
+
+/// E03-REQ-30, E03-REQ-31: while the catalog is at its baseline, a stored
+/// definition is exactly `{"catalog_id", "components"}` (no
+/// `catalog_digest` key: earlier keepers and keeper-hq's server at its pin
+/// take the row as before), and it reads back, across a reopen, as drawn
+/// at the baseline.
+#[test]
+fn an_upsert_at_the_baseline_stores_no_digest() {
+    let catalog = keeper_a2ui_api::Catalog::v1().expect("catalog");
+    assert_eq!(
+        catalog.digest,
+        catalog.baseline(),
+        "this keeper's catalog is at its baseline"
+    );
+    let dir = tempfile::tempdir().expect("dir");
+    let clock = ManualClock::at(T0);
+    let store = open(dir.path(), &clock);
+    let input = upsert("orders");
+    store
+        .surface_upsert(Caller::Person, input.clone())
+        .expect("create");
+    let text = stored_definition(dir.path(), "orders").expect("a definition");
+    let stored: Value = serde_json::from_str(&text).expect("json");
+    let keys: Vec<&String> = stored.as_object().expect("object").keys().collect();
+    assert_eq!(keys, ["catalog_id", "components"]);
+    assert_eq!(
+        stored,
+        json!({"catalog_id": keeper_a2ui_api::CATALOG_ID, "components": input.components})
+    );
+    drop(store);
+    let store = open(dir.path(), &clock);
+    let mut rx = store
+        .watch(Caller::Person, StateWatchInput::default())
+        .expect("watch");
+    let opening = drain(&mut rx);
+    assert_eq!(opening.len(), 1);
+    assert_eq!(opening[0].newer_catalog, None);
+    assert!(opening[0]
+        .messages
+        .iter()
+        .any(|message| matches!(message, A2uiMessage::UpdateComponents { .. })));
+    store
+        .action_emit(emit("orders", &ulid(1)))
+        .expect("a drawn surface takes an action");
+}
+
+/// E03-REQ-37: a stored definition of a known digest that the catalog
+/// refuses (its row edited on disk to an `Image`) is evicted from this
+/// device as the store opens: no batch draws it, it is gone from
+/// `a2ui.db`, its floor rises so a re-created one starts above it, a
+/// warning names only the reason, and the other surfaces stay. A stored
+/// definition of a newer catalog is kept, undrawn.
+#[test]
+fn a_stored_definition_its_catalog_refuses_is_evicted_on_open() {
+    let dir = tempfile::tempdir().expect("dir");
+    let clock = ManualClock::at(T0);
+    let store = open(dir.path(), &clock);
+    for id in [
+        "orders",
+        "pictures",
+        "future",
+        "elsewhere",
+        "malformed",
+        "unknown_key",
+        "corrupt",
+        "oversized",
+    ] {
+        store
+            .surface_upsert(Caller::Person, upsert(id))
+            .expect("create");
+    }
+    let revision = store
+        .state_get(Caller::Person, get("pictures", None))
+        .expect("state")
+        .revision;
+    drop(store);
+    let image = json!({
+        "catalog_id": keeper_a2ui_api::CATALOG_ID,
+        "components": [{"id": "root", "component": "Image", "url": "https://x.example/p.png"}],
+    })
+    .to_string();
+    let future = json!({
+        "catalog_id": "keeper:a2ui/v2",
+        "components": [{"id": "root", "component": "Image", "url": "https://x.example/p.png"}],
+    })
+    .to_string();
+    let other = json!({
+        "catalog_id": "other:x",
+        "components": [{"id": "root", "component": "Text", "text": "hi"}],
+    })
+    .to_string();
+    let malformed = json!({
+        "catalog_id": keeper_a2ui_api::CATALOG_ID,
+        "catalog_digest": "ZZ",
+        "components": [{"id": "root", "component": "Text", "text": "hi"}],
+    })
+    .to_string();
+    // A field a later keeper added (as `catalog_digest` is now), JSON that
+    // does not parse, and a definition past `a2uiBatchMaxBytes`: each is
+    // evicted alone; none keeps the store from opening.
+    let unknown_key = json!({
+        "catalog_id": keeper_a2ui_api::CATALOG_ID,
+        "components": [{"id": "root", "component": "Text", "text": "hi"}],
+        "layout": "grid",
+    })
+    .to_string();
+    let corrupt = "{\"catalog_id\": \"keeper:a2ui/v1\", \"components\": [".to_owned();
+    let long_text = "y".repeat(1_000);
+    let oversized_components: Vec<Value> = (0..100)
+        .map(|i| {
+            if i == 0 {
+                json!({"id": "root", "component": "Text", "text": long_text})
+            } else {
+                json!({"id": format!("t{i}"), "component": "Text", "text": long_text})
+            }
+        })
+        .collect();
+    let oversized = json!({
+        "catalog_id": keeper_a2ui_api::CATALOG_ID,
+        "components": oversized_components,
+    })
+    .to_string();
+    assert!(u64::try_from(oversized.len()).expect("len") > LIMITS.batch_max_bytes);
+    let conn = db(dir.path());
+    for (id, text) in [
+        ("pictures", &image),
+        ("future", &future),
+        ("elsewhere", &other),
+        ("malformed", &malformed),
+        ("unknown_key", &unknown_key),
+        ("corrupt", &corrupt),
+        ("oversized", &oversized),
+    ] {
+        conn.execute(
+            "UPDATE surface SET definition = ?1 WHERE surface_id = ?2",
+            [text.as_str(), id],
+        )
+        .expect("edit the row");
+    }
+    drop(conn);
+
+    let warnings = Arc::new(Mutex::new(Vec::<String>::new()));
+    let subscriber = tracing_subscriber::registry().with(Recorder(Arc::clone(&warnings)));
+    let store = tracing::subscriber::with_default(subscriber, || open(dir.path(), &clock));
+    let logged = warnings.lock().expect("lock").join("\n");
+    assert!(logged.contains(reason::NOT_IN_CATALOG), "{logged}");
+    assert!(logged.contains(reason::DEFINITION), "{logged}");
+    assert!(logged.contains(reason::BATCH_BYTES), "{logged}");
+    for payload in ["Image", "x.example", "pictures", "other:x", "grid", "yyyy"] {
+        assert!(!logged.contains(payload), "a payload in the log: {payload}");
+    }
+
+    assert_eq!(
+        reason_of(store.state_get(Caller::Person, get("pictures", None))),
+        Some(reason::UNKNOWN_SURFACE)
+    );
+    for id in [
+        "pictures",
+        "elsewhere",
+        "malformed",
+        "unknown_key",
+        "corrupt",
+        "oversized",
+    ] {
+        assert_eq!(
+            reason_of(store.state_get(Caller::Person, get(id, None))),
+            Some(reason::UNKNOWN_SURFACE),
+            "{id}"
+        );
+        assert_eq!(stored_definition_count(dir.path(), id), 0, "{id}");
+    }
+    let mut rx = store
+        .watch(Caller::Person, StateWatchInput::default())
+        .expect("watch");
+    let opening = drain(&mut rx);
+    let ids: Vec<&str> = opening.iter().map(|b| b.surface_id.as_str()).collect();
+    assert_eq!(ids, ["future", "orders"]);
+    assert_eq!(opening[0].newer_catalog, Some(true));
+    assert_eq!(opening[1].newer_catalog, None);
+    let created = store
+        .surface_upsert(Caller::Person, upsert("pictures"))
+        .expect("re-create");
+    assert!(created.created);
+    assert!(created.revision > revision, "the floor rose");
+    // Reopened again, nothing more is evicted.
+    drop(rx);
+    drop(store);
+    let store = open(dir.path(), &clock);
+    for id in ["orders", "pictures", "future"] {
+        assert!(
+            store.state_get(Caller::Person, get(id, None)).is_ok(),
+            "{id}"
+        );
+    }
+}
+
+fn stored_definition_count(dir: &Path, id: &str) -> i64 {
+    db(dir)
+        .query_row(
+            "SELECT COUNT(*) FROM surface WHERE surface_id = ?1",
+            [id],
+            |r| r.get(0),
+        )
+        .expect("count")
+}
+
+/// Every event's fields, as `key=value;`.
+struct Recorder(Arc<Mutex<Vec<String>>>);
+
+impl<S: Subscriber> Layer<S> for Recorder {
+    fn on_event(&self, event: &Event<'_>, _: Context<'_, S>) {
+        struct Fields(String);
+        impl Visit for Fields {
+            fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+                self.0.push_str(&format!("{}={value:?};", field.name()));
+            }
+        }
+        let mut fields = Fields(String::new());
+        event.record(&mut fields);
+        if let Ok(mut all) = self.0.lock() {
+            all.push(fields.0);
+        }
+    }
+}

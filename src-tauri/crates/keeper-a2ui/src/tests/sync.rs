@@ -34,7 +34,7 @@ use tracing_subscriber::Layer;
 use super::{object, upsert, ManualClock, T0};
 use crate::store::REMOTE_MAX;
 use crate::{
-    compose, Caller, Clock, Composed, PolicyFn, Store, SyncLink, SyncPolicy, SyncularBackend,
+    compose, Caller, Clock, Code, Composed, PolicyFn, Store, SyncLink, SyncPolicy, SyncularBackend,
 };
 
 const OWNER: &str = "ana";
@@ -2863,4 +2863,409 @@ fn a_delta_sent_again_keeps_its_created_at() {
     assert_eq!(a.flush(&clock), 1, "the surface's rows were sent again");
     a.replica.sync_now();
     assert_eq!(created_at(&hub), first);
+}
+
+/// A definition text drawn from `catalog_id`, recording `digest` when given.
+fn catalog_definition(
+    catalog_id: &str,
+    digest: Option<&str>,
+    components: &[Map<String, Value>],
+) -> String {
+    let mut definition = json!({"catalog_id": catalog_id, "components": components});
+    if let (Some(digest), Value::Object(fields)) = (digest, &mut definition) {
+        fields.insert("catalog_digest".to_owned(), json!(digest));
+    }
+    definition.to_string()
+}
+
+/// A definition row of `id` at `epoch` and `definition_rev`, titled `T`.
+fn arrive_definition(
+    store: &Store,
+    id: &str,
+    epoch: u64,
+    definition_rev: u64,
+    text: String,
+) -> Receipt {
+    store.arrive(Arrival {
+        surface_id: id.to_owned(),
+        remote: Remote::Surface {
+            epoch,
+            definition_rev,
+            title: Some("T".to_owned()),
+            definition: Some(text),
+        },
+    })
+}
+
+/// The one batch the watch holds for `id`.
+fn only_batch(rx: &mut crate::Watch, id: &str) -> A2uiBatchVm {
+    let batches: Vec<A2uiBatchVm> = drain(rx)
+        .into_iter()
+        .filter(|batch| batch.surface_id == id)
+        .collect();
+    assert_eq!(batches.len(), 1, "{id}: {batches:?}");
+    batches.into_iter().next().expect("one batch")
+}
+
+fn updates_components(batch: &A2uiBatchVm) -> bool {
+    batch
+        .messages
+        .iter()
+        .any(|message| matches!(message, A2uiMessage::UpdateComponents { .. }))
+}
+
+/// Components no `keeper:a2ui/v1` holds: a newer catalog's.
+fn future_components() -> Vec<Map<String, Value>> {
+    vec![
+        object(json!({"id": "root", "component": "Tabs", "tabs": ["send"]})),
+        object(json!({"id": "send", "component": "Button", "label": "Send",
+            "action": {"event": {"name": "send"}}})),
+    ]
+}
+
+fn person_watch(store: &Store) -> crate::Watch {
+    store
+        .watch(Caller::Person, StateWatchInput::default())
+        .expect("watch")
+}
+
+/// E03-REQ-32, E03-REQ-33, E03-REQ-34: a definition at the baseline digest
+/// (named, or absent) is validated and drawn; one naming a digest outside
+/// the history, or a newer `keeper:a2ui/vN`, is held undrawn: its batch
+/// carries `newerCatalog`, `createSurface` and `/state`, and no
+/// `updateComponents`.
+#[test]
+fn a_known_digest_draws_and_a_newer_catalog_is_held_undrawn() {
+    let clock = ManualClock::at(T0);
+    let dir = tempfile::tempdir().expect("dir");
+    let store = super::open(dir.path(), &clock);
+    let mut rx = person_watch(&store);
+    let catalog = keeper_a2ui_api::Catalog::v1().expect("catalog");
+    let components = upsert("x").components;
+    for (id, digest) in [
+        ("known_named", Some(catalog.baseline())),
+        ("known_bare", None),
+    ] {
+        let text = catalog_definition(keeper_a2ui_api::CATALOG_ID, digest, &components);
+        assert_eq!(
+            arrive_definition(&store, id, 1 << 20, 1, text),
+            Receipt::Applied
+        );
+        let batch = only_batch(&mut rx, id);
+        assert_eq!(batch.newer_catalog, None, "{id}");
+        assert!(updates_components(&batch), "{id}");
+        assert_eq!(
+            store
+                .state_snapshot(Caller::Person, input(id, None))
+                .expect("drawn")
+                .components,
+            components
+        );
+    }
+    let unknown = "f".repeat(64);
+    for (id, catalog_id, digest) in [
+        (
+            "newer_digest",
+            keeper_a2ui_api::CATALOG_ID,
+            Some(unknown.as_str()),
+        ),
+        ("newer_id", "keeper:a2ui/v2", None),
+        ("newer_both", "keeper:a2ui/v12", Some(unknown.as_str())),
+    ] {
+        let text = catalog_definition(catalog_id, digest, &future_components());
+        assert_eq!(
+            arrive_definition(&store, id, 1 << 20, 1, text),
+            Receipt::Applied,
+            "{id}"
+        );
+        let batch = only_batch(&mut rx, id);
+        assert_eq!(batch.newer_catalog, Some(true), "{id}");
+        assert_eq!(
+            batch.messages,
+            vec![
+                A2uiMessage::create_surface(id, catalog_id),
+                A2uiMessage::update_data_model(id, "/state", json!({})),
+            ],
+            "{id}"
+        );
+        assert_eq!(batch.title.as_deref(), Some("T"));
+        assert!(
+            store.state_get(Caller::Person, get(id)).is_ok(),
+            "{id} held"
+        );
+    }
+    // A new subscription opens with the same: held undrawn, flagged.
+    let opening = drain(&mut person_watch(&store));
+    for batch in &opening {
+        let newer = batch.surface_id.starts_with("newer_");
+        assert_eq!(batch.newer_catalog, newer.then_some(true), "{batch:?}");
+        assert_eq!(updates_components(batch), !newer, "{batch:?}");
+    }
+    assert_eq!(opening.len(), 5);
+}
+
+/// E03-REQ-33: a definition of another catalog id, a malformed digest, a
+/// newer one past a bound (a string, the component count) is refused with
+/// its reason, held nowhere and emitted to no one.
+#[test]
+fn a_newer_definition_is_held_only_within_its_bounds() {
+    let clock = ManualClock::at(T0);
+    let dir = tempfile::tempdir().expect("dir");
+    let store = super::open(dir.path(), &clock);
+    let mut rx = person_watch(&store);
+    let unknown = "f".repeat(64);
+    let long = object(json!({"id": "root", "component": "Text",
+        "text": "x".repeat(usize::try_from(LIMITS.string_max_bytes + 1).expect("n"))}));
+    let many: Vec<Map<String, Value>> = (0..=LIMITS.max_components)
+        .map(|i| object(json!({"id": format!("c{i}"), "component": "Future"})))
+        .collect();
+    let forbidden = object(json!({"id": "root", "component": "Text",
+        "text": {"@path": "/state/__proto__"}}));
+    let cases = [
+        (
+            "other_catalog",
+            catalog_definition("other:x", None, &future_components()),
+            reason::NOT_IN_CATALOG,
+        ),
+        (
+            "zero_catalog",
+            catalog_definition("keeper:a2ui/v0", None, &future_components()),
+            reason::NOT_IN_CATALOG,
+        ),
+        (
+            "bad_digest",
+            catalog_definition(
+                keeper_a2ui_api::CATALOG_ID,
+                Some("ZZ"),
+                &future_components(),
+            ),
+            reason::DEFINITION,
+        ),
+        (
+            "long_string",
+            catalog_definition(keeper_a2ui_api::CATALOG_ID, Some(&unknown), &[long]),
+            reason::STRING_LENGTH,
+        ),
+        (
+            "many_components",
+            catalog_definition("keeper:a2ui/v2", None, &many),
+            reason::COMPONENTS,
+        ),
+        (
+            "forbidden_pointer",
+            catalog_definition("keeper:a2ui/v2", None, &[forbidden]),
+            reason::FORBIDDEN_SEGMENT,
+        ),
+    ];
+    let warnings = Warnings::default();
+    let subscriber = tracing_subscriber::registry().with(warnings.clone());
+    tracing::subscriber::with_default(subscriber, || {
+        for (id, text, expected) in cases {
+            assert_eq!(
+                arrive_definition(&store, id, 1 << 20, 1, text),
+                Receipt::Refused,
+                "{id}"
+            );
+            let logged = warnings.take();
+            assert!(
+                logged.iter().any(|line| line.contains(expected)),
+                "{id}: {logged:?}"
+            );
+            assert!(store.state_get(Caller::Person, get(id)).is_err(), "{id}");
+        }
+    });
+    assert!(drain(&mut rx).is_empty(), "no batch");
+}
+
+/// E03-REQ-34: one surface's definition rising known → newer → newer →
+/// known: a change between two drawn definitions updates the components
+/// alone; every change into, out of or within a newer catalog is a full
+/// batch carrying (or not) `newerCatalog`, over the same `/state`.
+#[test]
+fn a_surface_crossing_into_and_out_of_a_newer_catalog_is_redrawn_whole() {
+    let clock = ManualClock::at(T0);
+    let dir = tempfile::tempdir().expect("dir");
+    let store = super::open(dir.path(), &clock);
+    let mut rx = person_watch(&store);
+    let id = "orders";
+    let epoch = 1 << 20;
+    let known = |components: &[Map<String, Value>]| {
+        catalog_definition(keeper_a2ui_api::CATALOG_ID, None, components)
+    };
+    let unknown = "f".repeat(64);
+    assert_eq!(
+        arrive_definition(&store, id, epoch, 1, known(&upsert(id).components)),
+        Receipt::Applied
+    );
+    let first = only_batch(&mut rx, id);
+    assert!(updates_components(&first) && first.newer_catalog.is_none());
+    store
+        .state_patch(
+            Caller::Person,
+            patch(id, None, "/state/title", json!("kept")),
+        )
+        .expect("patch");
+    drain(&mut rx);
+
+    let steps: [(String, Option<bool>, bool); 4] = [
+        (known(&redrawn(id).components), None, false),
+        (
+            catalog_definition(
+                keeper_a2ui_api::CATALOG_ID,
+                Some(&unknown),
+                &future_components(),
+            ),
+            Some(true),
+            true,
+        ),
+        (
+            catalog_definition("keeper:a2ui/v2", None, &future_components()),
+            Some(true),
+            true,
+        ),
+        (known(&upsert(id).components), None, true),
+    ];
+    let mut revision = first.revision + 1;
+    for (rev, (text, newer, whole)) in (2_u64..).zip(steps) {
+        assert_eq!(
+            arrive_definition(&store, id, epoch, rev, text),
+            Receipt::Applied
+        );
+        let batch = only_batch(&mut rx, id);
+        assert!(batch.revision > revision, "rising revisions");
+        revision = batch.revision;
+        assert_eq!(batch.newer_catalog, newer, "rev {rev}");
+        let creates = batch
+            .messages
+            .iter()
+            .any(|message| matches!(message, A2uiMessage::CreateSurface { .. }));
+        assert_eq!(creates, whole, "rev {rev}: {batch:?}");
+        assert_eq!(updates_components(&batch), newer.is_none(), "rev {rev}");
+        if whole {
+            assert!(batch.messages.contains(&A2uiMessage::update_data_model(
+                id,
+                "/state",
+                json!({"title": "kept"})
+            )));
+        }
+    }
+    assert_eq!(
+        store
+            .state_get(Caller::Person, get(id))
+            .expect("state")
+            .value,
+        json!({"title": "kept"})
+    );
+}
+
+/// E03-REQ-36: the person's action on a surface held undrawn is refused
+/// with `a2ui_action` and appends nothing; once the person draws it anew
+/// from this keeper's catalog (a full batch, no longer newer) it takes one.
+#[test]
+fn an_undrawn_surface_takes_no_action() {
+    let clock = ManualClock::at(T0);
+    let dir = tempfile::tempdir().expect("dir");
+    let store = super::open(dir.path(), &clock);
+    let id = "orders";
+    let known = catalog_definition(keeper_a2ui_api::CATALOG_ID, None, &upsert(id).components);
+    assert_eq!(
+        arrive_definition(&store, id, 1 << 20, 1, known),
+        Receipt::Applied
+    );
+    let recorded = store
+        .action_emit(emit(id, &ulid(9)))
+        .expect("a drawn surface takes an action");
+    assert_eq!(
+        arrive_definition(
+            &store,
+            id,
+            1 << 20,
+            2,
+            catalog_definition("keeper:a2ui/v2", None, &future_components()),
+        ),
+        Receipt::Applied
+    );
+    // An action recorded before still answers its receipt.
+    assert_eq!(
+        store.action_emit(emit(id, &ulid(9))).expect("its receipt"),
+        recorded
+    );
+    let refused = store
+        .action_emit(emit(id, &ulid(1)))
+        .expect_err("an undrawn surface takes no action");
+    assert_eq!(refused.code(), Code::InvalidArgument);
+    assert_eq!(refused.reason(), Some(reason::ACTION));
+    let mut rx = person_watch(&store);
+    drain(&mut rx);
+    store
+        .surface_upsert(Caller::Person, upsert(id))
+        .expect("drawn anew");
+    let batch = only_batch(&mut rx, id);
+    assert_eq!(batch.newer_catalog, None);
+    assert!(updates_components(&batch));
+    assert!(batch
+        .messages
+        .iter()
+        .any(|message| matches!(message, A2uiMessage::CreateSurface { .. })));
+    store.action_emit(emit(id, &ulid(2))).expect("an action");
+}
+
+/// Review of E03.2 (important 2): a definition this device adopted (an
+/// undrawn one of a newer catalog above all, which it never validated) is
+/// never written to the replica as its own: not by the pull that finds a
+/// lower definition there, not by a restart's catch-up.
+#[test]
+fn an_adopted_definition_is_never_uploaded_as_its_own() {
+    let clock = ManualClock::at(T0);
+    let hub = Hub::new();
+    let a = device(&hub, "dev-a", &clock, false, false);
+    let mut b = device(&hub, "dev-b", &clock, false, false);
+    adopted(&clock, &a, &b, "orders", json!({"title": "one"}));
+    assert_eq!(by_client(&hub, "a2ui_surfaces", "dev-b"), 0);
+    // A newer catalog's definition of the same surface reaches B by another
+    // way than this replica (another domain, a relay), above A's row.
+    use keeper_a2ui_api::StateBackend as _;
+    let row = b.sync.surface("orders").expect("read").expect("held").row;
+    let newer = catalog_definition("keeper:a2ui/v2", None, &future_components());
+    assert_eq!(
+        arrive_definition(
+            &b.store,
+            "orders",
+            row.epoch,
+            row.definition_rev + 4,
+            newer.clone()
+        ),
+        Receipt::Applied
+    );
+    // A replaces its definition: a row below B's adopted one reaches B's
+    // pull, which must not answer it with the adopted definition as B's.
+    let mut replaced = upsert("orders");
+    replaced.title = Some("Orders 2".to_owned());
+    a.store
+        .surface_upsert(Caller::Person, replaced)
+        .expect("replace on A");
+    // Another device's surface that only arrived, never in this replica.
+    assert_eq!(
+        arrive_definition(&b.store, "relayed", 1 << 20, 1, newer),
+        Receipt::Applied
+    );
+    settle(&clock, &[&a, &b]);
+    assert_eq!(
+        by_client(&hub, "a2ui_surfaces", "dev-b"),
+        0,
+        "the pull put no adopted definition back as B's"
+    );
+    b.reopen(&clock);
+    settle(&clock, &[&a, &b]);
+    assert_eq!(
+        by_client(&hub, "a2ui_surfaces", "dev-b"),
+        0,
+        "the restart's catch-up uploaded no adopted definition"
+    );
+    // B's own definition still goes up.
+    b.store
+        .surface_upsert(Caller::Person, upsert("mine"))
+        .expect("create");
+    settle(&clock, &[&a, &b]);
+    assert_eq!(by_client(&hub, "a2ui_surfaces", "dev-b"), 1);
 }

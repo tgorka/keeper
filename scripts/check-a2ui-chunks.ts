@@ -17,7 +17,10 @@
  *   reached some other way, and the wrapper's graph unchecked), or when the lazy set holds no A2UI
  *   module at all (a vacuous pass);
  * - reports the lazy set's gzip size against the 120 KB budget. Over budget prints `OVER` and
- *   still exits 0: the spine says the guard *reports* the size.
+ *   still exits 0: the spine says the guard *reports* the size. Above the 110 KB margin it prints
+ *   a `MARGIN` warning with the size, and still exits 0, so headroom shrinking is seen before the
+ *   budget is spent (E03-REQ-39). The production build's A2UI trim (`scripts/vite-a2ui-trim.ts`)
+ *   is what keeps the chunk under the margin (E03-REQ-38).
  *
  * An entry's static graph is read twice: the chunks it loads statically (what ships), and the module
  * graph from its facade over static imports (what it asks for). The second catches what the first
@@ -52,6 +55,8 @@ export interface A2uiChunkOptions {
   lazyFacade: RegExp;
   /** The lazy set's gzip budget, in KB. */
   budgetKb: number;
+  /** The headroom line below the budget, in KB: above it the guard warns `MARGIN`. */
+  marginKb: number;
 }
 
 export interface A2uiChunkReport {
@@ -65,6 +70,10 @@ export interface A2uiChunkReport {
   lazyA2uiModules: number;
   lazyGzipBytes: number;
   overBudget: boolean;
+  /** The lazy set is above {@link A2uiChunkOptions.marginKb}. */
+  overMargin: boolean;
+  /** The `MARGIN` warning, when the lazy set is above the margin; `null` otherwise. */
+  marginWarning: string | null;
   summary: string;
 }
 
@@ -72,6 +81,7 @@ export const DEFAULT_OPTIONS: A2uiChunkOptions = {
   entries: ["main", "capture", "voice"],
   lazyFacade: /src\/components\/a2ui\/surface-view\.tsx$/,
   budgetKb: 120,
+  marginKb: 110,
 };
 
 /** A module of the renderer's packages. */
@@ -224,6 +234,7 @@ export function analyseA2uiChunks(
     0,
   );
   const overBudget = lazyGzipBytes > options.budgetKb * 1024;
+  const overMargin = lazyGzipBytes > options.marginKb * 1024;
   const vacuous = lazyA2uiModules === 0;
   const ok = violations.length === 0 && missing.length === 0 && !vacuous;
 
@@ -238,6 +249,11 @@ export function analyseA2uiChunks(
     `check:a2ui-chunks — ${named}: ${total} A2UI module${total === 1 ? "" : "s"}` +
     `${missing.length > 0 ? ` (missing: ${missing.join(", ")})` : ""}; A2UI lazy chunk ${verdict}`;
 
+  const marginWarning =
+    overMargin && !vacuous
+      ? `MARGIN: the A2UI lazy chunk is ${kb(lazyGzipBytes)} KB gzip, above the ${options.marginKb} KB margin of the ${options.budgetKb} KB budget`
+      : null;
+
   return {
     ok,
     violations,
@@ -247,6 +263,8 @@ export function analyseA2uiChunks(
     lazyA2uiModules,
     lazyGzipBytes,
     overBudget,
+    overMargin,
+    marginWarning,
     summary,
   };
 }
@@ -330,6 +348,9 @@ async function main(): Promise<number> {
   }
   console.log(`lazy chunks: ${report.lazyChunks.join(", ") || "none"}`);
   console.log(report.summary);
+  if (report.marginWarning !== null) {
+    console.warn(report.marginWarning);
+  }
   return report.ok && blind.length === 0 && reached ? 0 : 1;
 }
 

@@ -17,4 +17,14 @@ title?: string,
  * The surface's revision after these messages; strictly increasing per
  * surface. A renderer drops a batch whose revision it has seen.
  */
-revision: number, messages: Array<A2uiMessage>, };
+revision: number, messages: Array<A2uiMessage>, 
+/**
+ * `true` on a batch that creates (or redefines) a surface drawn from a
+ * catalog this keeper does not know: a newer `keeper:a2ui/vN` id, or a
+ * digest outside its history (E03-REQ-33, E03-REQ-34). Such a batch
+ * carries `createSurface` and `/state` but no `updateComponents`, and
+ * the panel says keeper needs an update. Omitted otherwise. Rust decides
+ * it (INV-4); the webview only mirrors it. Left out of the operation's
+ * schema, as the catalogue snapshot stands (the field is optional).
+ */
+newerCatalog?: boolean, };

@@ -2,6 +2,7 @@ import path from "node:path";
 import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
 import { defineConfig } from "vite";
+import { a2uiTrim } from "./scripts/vite-a2ui-trim";
 
 const host = process.env.TAURI_DEV_HOST;
 
@@ -37,7 +38,10 @@ const mockShell = {
 
 // https://vite.dev/config/
 export default defineConfig(async () => ({
-  plugins: [react(), tailwindcss(), mockShell],
+  // `a2uiTrim` stubs the parts of `@a2ui/web_core` the renderer never calls, in the production
+  // build only (OKR-3): `bun run check:a2ui-trim` runs the renderer's suites under the same stubs,
+  // and `bun run check:a2ui-chunks` measures what it leaves (see `scripts/vite-a2ui-trim.ts`).
+  plugins: [react(), tailwindcss(), mockShell, a2uiTrim({ apply: "build" })],
 
   resolve: {
     alias: {

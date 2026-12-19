@@ -68,7 +68,10 @@ export interface A2uiSurfaceEntry {
   /** The last revision applied. */
   revision: number;
   catalogId: string;
-  /** Whether this renderer draws `catalogId`; when not, keeper needs an update. */
+  /**
+   * Whether this renderer draws the surface: `catalogId` is this keeper's and its batch did not
+   * say `newerCatalog` (a digest Rust does not know). When not, keeper needs an update.
+   */
   catalogKnown: boolean;
   /** How many definitions (`updateComponents`) have been applied. */
   definitionRev: number;
@@ -222,6 +225,13 @@ function messageOf(error: unknown): string {
 /** Why an unexpected throw refused a batch, for the log. */
 function unexpected(error: unknown): string {
   return `applying it failed unexpectedly: ${messageOf(error)}`;
+}
+
+/** Why the mirror marks a surface's catalog unknown, for its `CATALOG_UNKNOWN` record. */
+function unknownCatalog(catalogId: string): string {
+  return catalogId === A2UI_CATALOG_ID
+    ? `The surface is drawn from a newer ${A2UI_CATALOG_ID} than this keeper's.`
+    : `The surface is drawn from ${catalogId}; this keeper draws ${A2UI_CATALOG_ID}.`;
 }
 
 /** Whether a batch carries what `a2ui.state_get` cannot answer: a definition. */
@@ -405,7 +415,9 @@ export function createA2uiMirror(
         if (typeof body.catalogId !== "string") {
           throw new Refusal("BATCH_REFUSED", "createSurface names no catalog.");
         }
-        const catalogKnown = body.catalogId === A2UI_CATALOG_ID;
+        // Rust decides whether this keeper draws the surface (INV-4): its catalog id, and its
+        // digest, which only Rust reads and which reaches the webview as `newerCatalog`.
+        const catalogKnown = body.catalogId === A2UI_CATALOG_ID && batch.newerCatalog !== true;
         catalogUnknown = catalogUnknown || !catalogKnown;
         entry = {
           surfaceId: batch.surfaceId,
@@ -414,7 +426,8 @@ export function createA2uiMirror(
           catalogId: body.catalogId,
           catalogKnown,
           definitionRev: entry?.definitionRev ?? 0,
-          components: entry?.components ?? [],
+          // Nothing of a surface this keeper cannot draw is kept to draw.
+          components: catalogKnown ? (entry?.components ?? []) : [],
           state: entry?.state ?? {},
           pendingActionId: entry?.pendingActionId ?? null,
           resyncing: entry?.resyncing ?? false,
@@ -440,7 +453,10 @@ export function createA2uiMirror(
         }
         entry = {
           ...entry,
-          components: jsonClone(components) as Record<string, unknown>[],
+          // A surface this keeper cannot draw keeps none, whatever a batch carries.
+          components: entry.catalogKnown
+            ? (jsonClone(components) as Record<string, unknown>[])
+            : [],
           definitionRev: entry.definitionRev + 1,
         };
       } else if (op === "updateDataModel") {
@@ -513,11 +529,7 @@ export function createA2uiMirror(
       setEntry(batch.surfaceId, { ...result.entry, revision });
     }
     if (result.catalogUnknown && result.entry !== null && !result.entry.catalogKnown) {
-      recordError(
-        batch.surfaceId,
-        "CATALOG_UNKNOWN",
-        `The surface is drawn from ${result.entry.catalogId}; this keeper draws ${A2UI_CATALOG_ID}.`,
-      );
+      recordError(batch.surfaceId, "CATALOG_UNKNOWN", unknownCatalog(result.entry.catalogId));
     }
     if (result.applied.length > 0) {
       notify(batch.surfaceId, result.applied, { revision, receivedAt });
@@ -619,11 +631,7 @@ export function createA2uiMirror(
       next = { ...next, state, revision: covered, resyncing: false };
       setEntry(surfaceId, next);
       if (catalogUnknown && !next.catalogKnown) {
-        recordError(
-          surfaceId,
-          "CATALOG_UNKNOWN",
-          `The surface is drawn from ${next.catalogId}; this keeper draws ${A2UI_CATALOG_ID}.`,
-        );
+        recordError(surfaceId, "CATALOG_UNKNOWN", unknownCatalog(next.catalogId));
       }
       const stateMessage: A2uiMessage = {
         version: "1.0",
@@ -634,13 +642,18 @@ export function createA2uiMirror(
         defined
           ? [
               { version: "1.0", createSurface: { surfaceId, catalogId: next.catalogId } },
-              {
-                version: "1.0",
-                updateComponents: {
-                  surfaceId,
-                  components: jsonClone(next.components) as Record<string, unknown>[],
-                },
-              },
+              // A surface this keeper cannot draw hands its renderer no components.
+              ...(next.catalogKnown
+                ? [
+                    {
+                      version: "1.0",
+                      updateComponents: {
+                        surfaceId,
+                        components: jsonClone(next.components) as Record<string, unknown>[],
+                      },
+                    } as A2uiMessage,
+                  ]
+                : []),
               stateMessage,
             ]
           : [stateMessage],

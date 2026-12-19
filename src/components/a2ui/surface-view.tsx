@@ -5,6 +5,7 @@
 import { A2uiSurface } from "@a2ui/react";
 import { useLayoutEffect } from "react";
 import { A2uiActionPendingContext } from "@/components/a2ui/catalog";
+import { A2UI_CATALOG_UNKNOWN_SENTENCE } from "@/components/a2ui/lazy-surface";
 import { SurfaceErrorBoundary } from "@/components/a2ui/surface-error-boundary";
 import { useSurfaceSession } from "@/components/a2ui/surface-session";
 import { PANEL_RESOLVING_SENTENCE, PanelReason } from "@/lib/panel-kinds";
@@ -14,7 +15,7 @@ import { type A2uiMirror, useA2uiSurfaceEntry } from "@/lib/stores/a2ui-mirror";
 export const A2UI_SURFACE_GONE_SENTENCE = "This surface is gone.";
 
 /** What the view says when the surface is drawn from a catalog this keeper does not know. */
-export const A2UI_CATALOG_UNKNOWN_SENTENCE = "keeper needs an update to show this surface.";
+export { A2UI_CATALOG_UNKNOWN_SENTENCE };
 
 export default function A2uiSurfaceView({
   mirror,

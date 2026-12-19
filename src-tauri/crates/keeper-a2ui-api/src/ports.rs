@@ -265,7 +265,10 @@ pub trait StateBackend: Send + Sync {
     /// [`PortError::Storage`].
     fn peer_id(&self) -> Result<PeerId, PortError>;
 
-    /// Every surface held.
+    /// Every surface held. The store calls it once, as it opens, before a
+    /// replicating backend's loop runs (no row is written yet): the store
+    /// then evicts the rows it refuses with one [`Change::EvictSurface`]
+    /// commit, which drops whatever `load` queued for them.
     ///
     /// # Errors
     /// [`PortError::Storage`].

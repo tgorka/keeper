@@ -18,9 +18,18 @@
  * is not closed. The allowlists are pinned here, apart from `catalog-api.ts`, so that changing an
  * entry there and regenerating does not pass on its own: it is two edits a reviewer sees.
  *
+ * The file carries the catalog's `digest` (E03-REQ-28): the SHA-256, lowercase hex, of the canonical
+ * JSON (sorted keys, no whitespace) of its `catalogId`, `protocolVersion`, `components`,
+ * `functions`, `inputBindings` and `validationSchema`. `about` and `capabilities` stay out, so a
+ * prose or `@a2ui/web_core` formatting change mints no new catalog. `digests` is the history,
+ * oldest first, pinned below in `CATALOG_DIGESTS`: both commands fail while the catalog's digest is
+ * not its last entry, naming the digest to pin (E03-REQ-29). A definition records the digest of the
+ * catalog that validated it; a keeper draws only the digests of its history (A2UI/AD-7).
+ *
  * Run: bun run gen:a2ui-catalog
  */
 
+import { createHash } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 import { Catalog, type ComponentApi, MessageProcessor } from "@a2ui/web_core/v1_0";
 import {
@@ -33,6 +42,19 @@ import {
 
 /** Where the catalog file lives, from the repository root. */
 export const CATALOG_PATH = "syncular/a2ui-catalog-v1.json";
+
+/**
+ * Every digest `keeper:a2ui/v1` has had, oldest first; the last is the catalog's. The first is the
+ * baseline: a definition validated at it records no `catalog_digest` key (E03-REQ-31). Within v1
+ * the catalog only grows (A2UI/AD-7), so every entry validates under the current catalog. A catalog
+ * change appends its digest here: two edits a reviewer sees, the catalog and this line.
+ */
+export const CATALOG_DIGESTS: readonly string[] = [
+  "45ef99fa5e5726eac4d3fcb94e8da27092cce0ca6803c837022c3806b1a6dd99",
+];
+
+/** A catalog digest: SHA-256, 64 lowercase hex characters. */
+export const DIGEST_PATTERN = /^[0-9a-f]{64}$/;
 
 /** The twelve primitives of `keeper:a2ui/v1` (A2UI/AD-7). */
 export const ALLOWED_COMPONENTS: readonly string[] = [
@@ -146,6 +168,10 @@ export interface CatalogDocument {
   about: string;
   catalogId: string;
   protocolVersion: string;
+  /** The catalog's SHA-256 ({@link catalogDigest}). */
+  digest: string;
+  /** Every digest of `keeper:a2ui/v1`, oldest first; the last is `digest`. */
+  digests: string[];
   components: string[];
   functions: string[];
   inputBindings: Record<string, string>;
@@ -161,7 +187,10 @@ const ABOUT =
   "for v1.0; `validationSchema` is the catalog's self-contained, closed JSON Schema (each " +
   "component composes $defs/ComponentCommon under unevaluatedProperties false); `inputBindings` " +
   "names the property of each input component that binds the person's value (under /draft, " +
-  "never /state). Within v1 the catalog changes only by addition.";
+  "never /state). Within v1 the catalog changes only by addition. `digest` is the SHA-256 of the " +
+  "canonical JSON (sorted keys, no whitespace) of catalogId, protocolVersion, components, " +
+  "functions, inputBindings and validationSchema; `digests` is its history, oldest first, the " +
+  "last being `digest`. A definition validated at a digest after the first records it.";
 
 /** Builds the document from the catalog's APIs. */
 export function buildDocument(): CatalogDocument {
@@ -175,8 +204,7 @@ export function buildDocument(): CatalogDocument {
     versions: ["v1.0"],
     includeInlineCatalogs: true,
   });
-  return {
-    about: ABOUT,
+  const parts = {
     catalogId: KEEPER_A2UI_CATALOG_ID,
     protocolVersion: KEEPER_A2UI_PROTOCOL_VERSION,
     components: [...catalog.components.keys()].sort(),
@@ -184,9 +212,56 @@ export function buildDocument(): CatalogDocument {
     inputBindings: Object.fromEntries(
       Object.entries(KEEPER_A2UI_INPUT_BINDINGS).sort(([a], [b]) => (a < b ? -1 : 1)),
     ),
-    capabilities: toJson(capabilities["v1.0"]),
     validationSchema: closeSchema(toJson(catalog.validationSchema)),
   };
+  return {
+    about: ABOUT,
+    catalogId: parts.catalogId,
+    protocolVersion: parts.protocolVersion,
+    digest: catalogDigest(parts),
+    digests: [...CATALOG_DIGESTS],
+    components: parts.components,
+    functions: parts.functions,
+    inputBindings: parts.inputBindings,
+    capabilities: toJson(capabilities["v1.0"]),
+    validationSchema: parts.validationSchema,
+  };
+}
+
+/** What the digest covers: every field but `about`, `capabilities` and the digests themselves. */
+export const DIGESTED_KEYS = [
+  "catalogId",
+  "protocolVersion",
+  "components",
+  "functions",
+  "inputBindings",
+  "validationSchema",
+] as const;
+
+/**
+ * `value` as canonical JSON: every object's keys sorted, no whitespace, scalars as
+ * `JSON.stringify` writes them. The catalog holds no float, so Rust's `canonical_json` over
+ * `serde_json::Value` writes the same bytes (keeper-a2ui's cross-check test).
+ */
+export function canonicalJson(value: unknown): string {
+  if (Array.isArray(value)) {
+    // As JSON.stringify: an undefined item is null.
+    return `[${value.map((item) => (item === undefined ? "null" : canonicalJson(item))).join(",")}]`;
+  }
+  if (isObject(value)) {
+    // As JSON.stringify: an undefined member is left out.
+    const keys = Object.keys(value)
+      .filter((key) => value[key] !== undefined)
+      .sort();
+    return `{${keys.map((key) => `${JSON.stringify(key)}:${canonicalJson(value[key])}`).join(",")}}`;
+  }
+  return JSON.stringify(value);
+}
+
+/** The catalog's digest: SHA-256, lowercase hex, of the canonical JSON of {@link DIGESTED_KEYS}. */
+export function catalogDigest(document: Record<string, unknown>): string {
+  const digested = Object.fromEntries(DIGESTED_KEYS.map((key) => [key, document[key]]));
+  return createHash("sha256").update(canonicalJson(digested), "utf8").digest("hex");
 }
 
 /**
@@ -362,7 +437,42 @@ export function scan(document: unknown): string[] {
   }
 
   for (const problem of envelopeProblems(defs, schemaComponents)) problems.add(problem);
+  for (const problem of digestProblems(document)) problems.add(problem);
   return [...problems];
+}
+
+/**
+ * What is wrong with the file's `digest` and `digests` (E03-REQ-28, E03-REQ-29): a digest that is
+ * not 64 lowercase hex or not the catalog's own, a history that is not a list of such digests, that
+ * repeats one, or whose last entry is not the digest.
+ */
+export function digestProblems(document: Record<string, unknown>): string[] {
+  const problems: string[] = [];
+  const actual = catalogDigest(document);
+  const digest = document.digest;
+  if (typeof digest !== "string" || !DIGEST_PATTERN.test(digest)) {
+    problems.push(`/digest is not 64 lowercase hex characters: ${JSON.stringify(digest)}`);
+  } else if (digest !== actual) {
+    problems.push(`/digest ${digest} is not the catalog's SHA-256 ${actual}`);
+  }
+  const digests = document.digests;
+  if (!Array.isArray(digests) || digests.length === 0) {
+    problems.push("/digests is not a non-empty list of digests");
+    return problems;
+  }
+  digests.forEach((entry, i) => {
+    if (typeof entry !== "string" || !DIGEST_PATTERN.test(entry)) {
+      problems.push(`/digests/${i} is not 64 lowercase hex characters: ${JSON.stringify(entry)}`);
+    } else if (digests.indexOf(entry) !== i) {
+      problems.push(`/digests/${i} repeats ${entry}`);
+    }
+  });
+  if (digests[digests.length - 1] !== actual) {
+    problems.push(
+      `/digests does not end with the catalog's digest: pin ${actual} as the last entry of CATALOG_DIGESTS in scripts/gen-a2ui-catalog.ts`,
+    );
+  }
+  return problems;
 }
 
 /** What keeps a component schema from being closed over the envelope (A2UI/AD-6, C2). */
@@ -433,7 +543,11 @@ function main(argv: readonly string[]) {
   const expected = render(buildDocument());
   const generated = scan(JSON.parse(expected));
   if (generated.length > 0) {
-    throw new Error(`catalog-api.ts builds a catalog the check refuses:\n${generated.join("\n")}`);
+    const command = argv.includes("--check") ? "check:a2ui-catalog" : "gen:a2ui-catalog";
+    console.error(
+      `${command}: catalog-api.ts builds a catalog the check refuses:\n${generated.join("\n")}`,
+    );
+    process.exit(1);
   }
   if (!argv.includes("--check")) {
     writeFileSync(CATALOG_PATH, expected);

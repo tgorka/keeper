@@ -46,6 +46,56 @@ pub(crate) fn validator() -> Result<&'static Validator, A2uiError> {
         .map_err(|e| A2uiError::internal(format!("the a2ui catalog does not load: {e}")))
 }
 
+/// The catalog this build was compiled with: its digest and history.
+pub(crate) fn catalog() -> Result<&'static Catalog, A2uiError> {
+    Ok(&validator()?.catalog)
+}
+
+/// The prefix of every `keeper:a2ui/vN` catalog id.
+const CATALOG_ID_PREFIX: &str = "keeper:a2ui/v";
+
+/// `^keeper:a2ui/v[1-9][0-9]{0,5}$` with N above 1: a later catalog of
+/// keeper's own, which a newer keeper may draw from (E03-REQ-33). Any other
+/// id is no catalog of keeper's and stays refused (`a2ui_not_in_catalog`).
+pub(crate) fn newer_catalog_id(id: &str) -> bool {
+    let Some(version) = id.strip_prefix(CATALOG_ID_PREFIX) else {
+        return false;
+    };
+    let bytes = version.as_bytes();
+    (1..=6).contains(&bytes.len())
+        && bytes[0] != b'0'
+        && bytes.iter().all(u8::is_ascii_digit)
+        && version != "1"
+}
+
+/// A definition's recorded catalog digest: SHA-256, 64 lowercase hex
+/// characters (`a2ui_definition` otherwise).
+pub(crate) fn catalog_digest(digest: &str) -> Result<(), A2uiError> {
+    let well_formed = digest.len() == 64
+        && digest
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    if well_formed {
+        Ok(())
+    } else {
+        Err(refuse(
+            reason::DEFINITION,
+            "a catalog digest is 64 lowercase hex characters",
+        ))
+    }
+}
+
+/// A definition holds at most `a2uiMaxComponents` components.
+pub(crate) fn component_count(components: &[Map<String, Value>]) -> Result<(), A2uiError> {
+    if u64::try_from(components.len()).unwrap_or(u64::MAX) > LIMITS.max_components {
+        return Err(refuse(
+            reason::COMPONENTS,
+            "more components than a2uiMaxComponents",
+        ));
+    }
+    Ok(())
+}
+
 /// Where in a component the schema failed: its JSON pointer, `/` for the
 /// component itself.
 fn instance_pointer(pointer: &str) -> &str {
@@ -436,12 +486,7 @@ impl Validator {
                 "a definition draws from keeper:a2ui/v1",
             ));
         }
-        if u64::try_from(components.len()).unwrap_or(u64::MAX) > LIMITS.max_components {
-            return Err(refuse(
-                reason::COMPONENTS,
-                "more components than a2uiMaxComponents",
-            ));
-        }
+        component_count(components)?;
         let mut seen = BTreeSet::new();
         for component in components {
             let id = component
@@ -522,6 +567,45 @@ mod tests {
             "{}",
             error.message()
         );
+    }
+
+    /// E03-REQ-33: a newer catalog is `keeper:a2ui/vN` with N above 1, no
+    /// leading zero and at most six digits; a digest is 64 lowercase hex.
+    #[test]
+    fn newer_catalog_ids_and_digests_follow_their_grammar() {
+        for newer in ["keeper:a2ui/v2", "keeper:a2ui/v10", "keeper:a2ui/v999999"] {
+            assert!(newer_catalog_id(newer), "{newer}");
+        }
+        for other in [
+            CATALOG_ID,
+            "keeper:a2ui/v0",
+            "keeper:a2ui/v01",
+            "keeper:a2ui/v1000000",
+            "keeper:a2ui/v",
+            "keeper:a2ui/v2a",
+            "keeper:a2ui/v-2",
+            "keeper:a2ui/V2",
+            "other:x",
+            "",
+        ] {
+            assert!(!newer_catalog_id(other), "{other}");
+        }
+        assert_eq!(catalog_digest(&"a".repeat(64)), Ok(()));
+        assert_eq!(catalog_digest(&"0123456789abcdef".repeat(4)), Ok(()));
+        for bad in [
+            "ZZ".to_owned(),
+            "A".repeat(64),
+            "a".repeat(63),
+            "a".repeat(65),
+            String::new(),
+            format!("{}g", "a".repeat(63)),
+        ] {
+            assert_eq!(
+                catalog_digest(&bad).err().and_then(|e| e.reason()),
+                Some(reason::DEFINITION),
+                "{bad}"
+            );
+        }
     }
 
     #[test]

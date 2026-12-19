@@ -401,6 +401,23 @@ describe("the A2UI mirror applies Rust's batches (INV-4)", () => {
     ]);
   });
 
+  it("REQ-16 hands a listener no components when a resync covers a newerCatalog definition", async () => {
+    const { mirror, answer } = setup();
+    const listener = vi.fn<A2uiListener>();
+    mirror.receive(create(ID, 1));
+    mirror.listen(ID, listener);
+    // Revision 2 went missing; revision 3 redefines the surface from a newer catalog.
+    mirror.receive({ ...create(ID, 3), newerCatalog: true });
+    answer({ surface_id: ID, revision: 3, value: { s: 3 } });
+    await flush();
+    expect(entryOf(mirror)).toMatchObject({ catalogKnown: false, components: [], revision: 3 });
+    expect(listener).toHaveBeenCalledTimes(1);
+    expect(listener.mock.calls[0]?.[0]).toEqual([
+      { version: "1.0", createSurface: { surfaceId: ID, catalogId: A2UI_CATALOG_ID } },
+      { version: "1.0", updateDataModel: { surfaceId: ID, path: "/state", value: { s: 3 } } },
+    ]);
+  });
+
   it("REQ-16 takes the answer as the re-created surface's state when a deletion is among the covered batches", async () => {
     const { mirror, answer } = setup();
     mirror.receive(create(ID, 1));
@@ -467,6 +484,45 @@ describe("the A2UI mirror applies Rust's batches (INV-4)", () => {
     expect(entryOf(mirror)).toMatchObject({ catalogId: "keeper:a2ui/v2", catalogKnown: false });
     expect(mirror.replay(ID)).toEqual([]);
     expect(codes(mirror)).toEqual(["CATALOG_UNKNOWN"]);
+  });
+
+  it("E03-REQ-21 marks a newerCatalog batch of keeper:a2ui/v1 unknown, keeps no components, replays nothing", () => {
+    const { mirror } = setup();
+    const listener = vi.fn<A2uiListener>();
+    mirror.listen(ID, listener);
+    // What Rust streams for a definition of a digest it does not know: createSurface and /state,
+    // no updateComponents, the flag on the batch only.
+    mirror.receive({
+      surfaceId: ID,
+      revision: 1,
+      title: "Later",
+      newerCatalog: true,
+      messages: [
+        { version: "1.0", createSurface: { surfaceId: ID, catalogId: A2UI_CATALOG_ID } },
+        { version: "1.0", updateDataModel: { surfaceId: ID, path: "/state", value: { n: 1 } } },
+      ],
+    });
+    expect(entryOf(mirror)).toMatchObject({
+      catalogId: A2UI_CATALOG_ID,
+      catalogKnown: false,
+      components: [],
+      state: { n: 1 },
+      title: "Later",
+    });
+    expect(mirror.replay(ID)).toEqual([]);
+    expect(codes(mirror)).toEqual(["CATALOG_UNKNOWN"]);
+
+    // Redrawn from this keeper's catalog (a full batch without the flag): known again.
+    mirror.receive(create(ID, 2));
+    expect(entryOf(mirror)).toMatchObject({ catalogKnown: true, components: COMPONENTS });
+    expect(mirror.replay(ID)).toHaveLength(3);
+
+    // And back to a newer one: the components it held are dropped.
+    mirror.receive({ ...create(ID, 3), newerCatalog: true });
+    expect(entryOf(mirror)).toMatchObject({ catalogKnown: false, components: [] });
+    expect(mirror.replay(ID)).toEqual([]);
+    expect(codes(mirror)).toEqual(["CATALOG_UNKNOWN", "CATALOG_UNKNOWN"]);
+    expect(listener).toHaveBeenCalledTimes(3);
   });
 
   it("removes the entry and its draft on deleteSurface; a listener stays for a re-created surface", () => {
