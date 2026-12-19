@@ -28,7 +28,9 @@ import {
   alphaBounds,
   assetFile,
   expectedAssets,
+  half,
   haloPixels,
+  imageFormat,
   imageSize,
   MANIFEST,
   type Manifest,
@@ -153,6 +155,13 @@ export function checkArtProvenance(tree: ArtTree): ArtProvenanceReport {
       problems.push(`${asset(file)}: bytes differ from its ${MANIFEST} row`);
       continue;
     }
+    const container = imageFormat(bytes);
+    if (container !== row.format) {
+      problems.push(
+        `${asset(file)}: its bytes are ${container ?? "no known image container"}, ${MANIFEST} says ${row.format}`,
+      );
+      continue;
+    }
     const size = imageSize(bytes);
     if (size === null || size.width !== row.width || size.height !== row.height) {
       problems.push(
@@ -189,7 +198,7 @@ export function checkArtProvenance(tree: ArtTree): ArtProvenanceReport {
     const wanted = new Map(
       expectedAssets().map((want) => [key(want.name, want.format, want.variant), want]),
     );
-    const seen = new Set<string>();
+    const seen = new Map<string, ManifestRow>();
     for (const row of rows) {
       const k = key(row.name, row.format, row.variant);
       const want = wanted.get(k);
@@ -198,7 +207,47 @@ export function checkArtProvenance(tree: ArtTree): ArtProvenanceReport {
       } else if (want.kind !== row.kind || want.source !== row.source) {
         problems.push(`${asset(row.file)}: kind or source differs from its sheet`);
       }
-      seen.add(k);
+      const other = seen.get(k);
+      if (other !== undefined) {
+        problems.push(`${asset(row.file)}: the same ${k} as ${other.file}`);
+      } else {
+        seen.set(k, row);
+      }
+    }
+    // Width against variant: a landscape is as wide as its variant names, at the source's aspect;
+    // a cut-out's AVIF and WebP at natural size match its PNG, and at half size are half of it.
+    const natural = new Map(
+      rows
+        .filter((row) => row.kind !== "landscape" && row.format === "png")
+        .map((row) => [row.name, row]),
+    );
+    const sourceSize = new Map<string, { width: number; height: number }>();
+    for (const [file, bytes] of tree.sources) {
+      const size = imageSize(bytes);
+      if (size !== null) sourceSize.set(file, size);
+    }
+    for (const row of rows) {
+      let want: { width: number; height: number } | undefined;
+      if (row.kind === "landscape") {
+        const source = sourceSize.get(row.source);
+        const width = Number(row.variant);
+        if (source !== undefined && Number.isInteger(width)) {
+          want = { width, height: Math.max(1, Math.round((source.height * width) / source.width)) };
+        }
+      } else {
+        const png = natural.get(row.name);
+        if (png !== undefined) {
+          want =
+            row.variant === "half"
+              ? half({ width: png.width, height: png.height })
+              : { width: png.width, height: png.height };
+        }
+      }
+      if (want !== undefined && (row.width !== want.width || row.height !== want.height)) {
+        problems.push(
+          `${asset(row.file)}: ${row.width}×${row.height} for variant ${row.variant}, expected ${want.width}×${want.height}`,
+        );
+      }
     }
     for (const [k, want] of wanted) {
       if (!seen.has(k)) {

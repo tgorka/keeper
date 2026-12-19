@@ -1,6 +1,7 @@
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
+  chmodSync,
   cpSync,
   existsSync,
   mkdirSync,
@@ -112,6 +113,33 @@ describe("the sources (E02-REQ-01, E02-REQ-06)", () => {
       });
       expect(run.status).toBe(1);
       expect(run.stderr).toContain(`${SOURCE_DIR}/calico.png`);
+      expect(readdirSync(join(root, ASSET_DIR))).toEqual(["sentinel"]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("refuses encoders other than the pinned releases, before writing anything", () => {
+    const root = mkdtempSync(join(tmpdir(), "journey-art-encoders-"));
+    try {
+      cpSync(SOURCE_DIR, join(root, SOURCE_DIR), { recursive: true });
+      const bin = join(root, "bin");
+      mkdirSync(bin);
+      writeFileSync(join(bin, "avifenc"), "#!/bin/sh\necho 'Version: 1.5.0 (aom)'\n");
+      writeFileSync(join(bin, "cwebp"), "#!/bin/sh\necho '1.6.0'\n");
+      chmodSync(join(bin, "avifenc"), 0o755);
+      chmodSync(join(bin, "cwebp"), 0o755);
+      mkdirSync(join(root, ASSET_DIR), { recursive: true });
+      writeFileSync(join(root, ASSET_DIR, "sentinel"), "untouched");
+
+      const run = spawnSync("bun", [resolve("scripts/journey-art.ts")], {
+        cwd: root,
+        encoding: "utf8",
+        env: { ...process.env, PATH: `${bin}:${process.env.PATH ?? ""}` },
+      });
+      expect(run.status).toBe(1);
+      expect(run.stderr).toContain("avifenc is 1.5.0, the pinned release is 1.4.2");
+      expect(run.stderr).not.toContain("cwebp is");
       expect(readdirSync(join(root, ASSET_DIR))).toEqual(["sentinel"]);
     } finally {
       rmSync(root, { recursive: true, force: true });

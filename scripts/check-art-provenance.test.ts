@@ -4,6 +4,7 @@ import { beforeAll, describe, expect, it } from "vitest";
 import { type ArtTree, checkArtProvenance, readArtTree } from "./check-art-provenance";
 import {
   ASSET_DIR,
+  firstSceneBytes,
   type Manifest,
   type ManifestRow,
   SHEETS,
@@ -132,5 +133,57 @@ describe("check:art-provenance", () => {
       true,
     );
     expect(report.problems.join("\n")).toMatch(/halo pixels past the bound/);
+  });
+  it("fails on two rows of one (name, format, variant), and the first scene refuses to pick one", () => {
+    const assets = new Map(committed.assets);
+    const bend = manifestOf(committed).files.find((row) => row.file === "bend.1672.avif");
+    expect(bend).toBeDefined();
+    const bytes = assets.get("bend.1672.avif") ?? new Uint8Array();
+    assets.set("bend.100.avif", bytes);
+    const tree = withRows({ ...committed, assets }, (rows) => [
+      { ...(bend as ManifestRow), file: "bend.100.avif", width: 100 },
+      ...rows,
+    ]);
+    const problems = checkArtProvenance(tree).problems.join("\n");
+    expect(problems).toContain(
+      `${ASSET_DIR}/bend.1672.avif: the same bend avif 1672 as bend.100.avif`,
+    );
+    expect(problems).toContain(`${ASSET_DIR}/bend.100.avif: 1672×941, assets.json says 100×941`);
+    expect(() => firstSceneBytes(manifestOf(tree), "avif")).toThrow(
+      "assets.json: 2 avif 1672 rows for bend, expected exactly one",
+    );
+  });
+
+  it("fails when a row's size does not match its variant", () => {
+    const tree = withRows(committed, (rows) =>
+      rows.map((row) =>
+        row.file === "rock-fern.377.webp"
+          ? { ...row, width: 300, file: "rock-fern.300.webp" }
+          : row,
+      ),
+    );
+    const assets = new Map(committed.assets);
+    assets.set("rock-fern.300.webp", assets.get("rock-fern.377.webp") ?? new Uint8Array());
+    assets.delete("rock-fern.377.webp");
+    const problems = checkArtProvenance({ ...tree, assets }).problems.join("\n");
+    expect(problems).toContain(
+      `${ASSET_DIR}/rock-fern.300.webp: 300×160 for variant half, expected 377×160`,
+    );
+  });
+
+  it("fails naming the file when its container is not its format (a PNG named .avif)", () => {
+    const assets = new Map(committed.assets);
+    const png = assets.get("rock-fern.753.png") ?? new Uint8Array();
+    assets.set("rock-fern.753.avif", png);
+    const tree = withRows({ ...committed, assets }, (rows) =>
+      rows.map((row) =>
+        row.file === "rock-fern.753.avif"
+          ? { ...row, bytes: png.length, sha256: sha256(png) }
+          : row,
+      ),
+    );
+    expect(checkArtProvenance(tree).problems).toContain(
+      `${ASSET_DIR}/rock-fern.753.avif: its bytes are png, assets.json says avif`,
+    );
   });
 });

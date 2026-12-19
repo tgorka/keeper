@@ -70,12 +70,31 @@
       # libwebp of the nixpkgs flake.lock pins. Build-time tools only: nothing
       # here is linked into keeper. libavif is BSD-2-Clause, libwebp
       # BSD-3-Clause.
-      devShells.${system}.art = pkgs.mkShell {
-        packages = [
-          pkgs.libavif
-          pkgs.libwebp
-        ];
-      };
+      #
+      # Unlike the package, the shell is offered on every system keeper is
+      # developed on, so the Mac path derives with the same pinned encoders.
+      devShells =
+        nixpkgs.lib.genAttrs
+          [
+            "x86_64-linux"
+            "aarch64-linux"
+            "aarch64-darwin"
+            "x86_64-darwin"
+          ]
+          (
+            shellSystem:
+            let
+              shellPkgs = nixpkgs.legacyPackages.${shellSystem};
+            in
+            {
+              art = shellPkgs.mkShell {
+                packages = [
+                  shellPkgs.libavif
+                  shellPkgs.libwebp
+                ];
+              };
+            }
+          );
 
       # For home-manager: `home.packages = [ keeper.packages.x86_64-linux.default ];`
       apps.${system}.default = {

@@ -19,6 +19,21 @@ export interface ChunkFacts {
   dynamicImports: readonly string[];
   moduleIds: readonly string[];
   code: string;
+  /** Vite's `viteMetadata.importedAssets`: emitted asset files the chunk references. */
+  importedAssets?: readonly string[];
+  /** Vite's `viteMetadata.importedCss`: emitted CSS files the chunk loads. */
+  importedCss?: readonly string[];
+}
+
+/** What a guard reads of one emitted asset (CSS, HTML, images). */
+export interface AssetFacts {
+  fileName: string;
+  /** Rollup's `names`: the source file's base name(s). */
+  names: readonly string[];
+  /** Rollup's `originalFileNames`: the source path(s) relative to the root, when Vite knows them. */
+  originalFileNames: readonly string[];
+  /** The text of a `.css` or `.html` asset; empty for binary assets. */
+  text: string;
 }
 
 /** Module id → the ids it imports statically, as Rollup's module graph has it. */
@@ -145,7 +160,7 @@ export function lazySet(chunks: readonly ChunkFacts[], facade: RegExp): Map<stri
 /** Builds the app in memory (`write: false`) and answers its chunks and its module graph. */
 export async function buildChunks(
   guard: string,
-): Promise<{ chunks: ChunkFacts[]; graph: ModuleGraph }> {
+): Promise<{ chunks: ChunkFacts[]; graph: ModuleGraph; assets: AssetFacts[] }> {
   const { build } = await import("vite");
   const graph = new Map<string, readonly string[]>();
   const output = await build({
@@ -170,6 +185,7 @@ export async function buildChunks(
   });
   const outputs = Array.isArray(output) ? output : [output];
   const chunks: ChunkFacts[] = [];
+  const assets: AssetFacts[] = [];
   for (const result of outputs) {
     if (!("output" in result)) {
       throw new Error(`${guard}: the build answered a watcher, not its output`);
@@ -186,9 +202,23 @@ export async function buildChunks(
           dynamicImports: item.dynamicImports,
           moduleIds: item.moduleIds,
           code: item.code,
+          importedAssets: [...(item.viteMetadata?.importedAssets ?? [])],
+          importedCss: [...(item.viteMetadata?.importedCss ?? [])],
+        });
+      } else {
+        const textual = /\.(css|html)$/.test(item.fileName);
+        assets.push({
+          fileName: item.fileName,
+          names: item.names,
+          originalFileNames: item.originalFileNames,
+          text: textual
+            ? typeof item.source === "string"
+              ? item.source
+              : new TextDecoder().decode(item.source)
+            : "",
         });
       }
     }
   }
-  return { chunks, graph };
+  return { chunks, graph, assets };
 }

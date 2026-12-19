@@ -215,6 +215,16 @@ async function encodeAll(jobs: readonly Job[], staging: string): Promise<Uint8Ar
 const version = (command: string, args: string[]) =>
   execFileSync(command, args, { encoding: "utf8" }).split("\n")[0].trim();
 
+/**
+ * The encoder releases of the nixpkgs keeper's `flake.lock` pins (`nix develop .#art`). The derived
+ * bytes depend on them, so any other release refuses to run: moving the pin means changing these
+ * two lines and re-deriving in the same commit.
+ */
+export const PINNED_ENCODERS = { avifenc: "1.4.2", cwebp: "1.6.0" } as const;
+
+/** The release number in an encoder's version line (`Version: 1.4.2 (dav1d …)`, `1.6.0`). */
+export const releaseOf = (line: string) => /(\d+\.\d+\.\d+)/.exec(line)?.[1] ?? line;
+
 async function main(): Promise<number> {
   const root = process.cwd();
   const sources = verifySources(root);
@@ -222,6 +232,20 @@ async function main(): Promise<number> {
     avifenc: version("avifenc", ["--version"]),
     cwebp: version("cwebp", ["-version"]),
   };
+  const wrong = (["avifenc", "cwebp"] as const).filter(
+    (tool) => releaseOf(encoders[tool]) !== PINNED_ENCODERS[tool],
+  );
+  if (wrong.length > 0) {
+    for (const tool of wrong) {
+      console.error(
+        `journey-art: ${tool} is ${releaseOf(encoders[tool])}, the pinned release is ${PINNED_ENCODERS[tool]}`,
+      );
+    }
+    console.error(
+      "journey-art: run it through scripts/journey-art.sh, which uses nix develop .#art; a moved flake.lock pin means updating PINNED_ENCODERS and re-deriving",
+    );
+    return 1;
+  }
   const jobs = plan(sources);
   const staging = mkdtempSync(join(tmpdir(), "keeper-journey-art-"));
   let outputs: Uint8Array[];
@@ -252,7 +276,8 @@ async function main(): Promise<number> {
   const manifest: Manifest = {
     generator: "scripts/journey-art.sh",
     encoders,
-    files: [...rows].sort((a, b) => a.file.localeCompare(b.file)),
+    // Code-point order, not locale order: the manifest's bytes must not depend on the host's locale.
+    files: [...rows].sort((a, b) => (a.file < b.file ? -1 : a.file > b.file ? 1 : 0)),
   };
 
   const dir = join(root, ASSET_DIR);

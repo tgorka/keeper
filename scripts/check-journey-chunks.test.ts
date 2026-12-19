@@ -6,11 +6,13 @@ import {
   analyseJourneyChunks,
   assetImportLeaks,
   BUDGETS,
+  builtLeaks,
   DEFAULT_OPTIONS,
+  resolveReference,
   sceneBudgets,
 } from "./check-journey-chunks";
 import { ASSET_DIR, MANIFEST, type Manifest } from "./lib/journey-art";
-import type { ChunkFacts, ModuleGraph } from "./lib/vite-chunks";
+import type { AssetFacts, ChunkFacts, ModuleGraph } from "./lib/vite-chunks";
 
 const NM = "/repo/node_modules";
 const ART = "/repo/src/assets/graph-journey/bend.1672.avif";
@@ -168,7 +170,10 @@ describe("check:journey-chunks' source scan", () => {
           path: "src/app.css",
           text: ".x { background: url(./assets/graph-journey/bend.1672.png); }",
         },
-        { path: "src/lazy.ts", text: 'const m = import("../assets/graph-journey/assets.json");' },
+        {
+          path: "src/lib/lazy.ts",
+          text: 'const m = import("../assets/graph-journey/assets.json");',
+        },
         {
           path: "src/components/graph-journey/scene.tsx",
           text: 'import bend from "@/assets/graph-journey/bend.1672.avif";',
@@ -187,8 +192,126 @@ describe("check:journey-chunks' source scan", () => {
       "index.html",
       "src/app.css",
       "src/components/banner.tsx",
-      "src/lazy.ts",
+      "src/lib/lazy.ts",
       "src/main.tsx",
+    ]);
+  });
+
+  it("resolves image-set strings, srcset lists and paths relative to a stylesheet under src/assets/", () => {
+    expect(
+      assetImportLeaks([
+        {
+          path: "src/styles/river.css",
+          text: '.x { background-image: image-set("../assets/graph-journey/bend.1672.avif" type("image/avif") 1x); }',
+        },
+        {
+          path: "src/assets/theme.css",
+          text: ".y { background: url(./graph-journey/bend.1024.webp); }",
+        },
+        {
+          path: "src/assets/quoted.css",
+          text: '.z { background: url("graph-journey/falls.1024.avif"); }',
+        },
+        {
+          path: "src/components/hero.tsx",
+          text: 'return <img alt="" srcSet="/src/assets/other.png 1x, /src/assets/graph-journey/bend.1672.webp 2x" />;',
+        },
+      ]),
+    ).toEqual([
+      "src/assets/quoted.css",
+      "src/assets/theme.css",
+      "src/components/hero.tsx",
+      "src/styles/river.css",
+    ]);
+  });
+
+  it("passes references that only mention graph-journey without resolving into the art folder", () => {
+    expect(
+      assetImportLeaks([
+        { path: "src/components/label.tsx", text: 'const id = "graph-journey";' },
+        {
+          path: "src/components/x.tsx",
+          text: 'import a from "./assets/graph-journey/a.png";',
+        },
+        { path: "src/lib/pkg.ts", text: 'import x from "graph-journey-lib";' },
+        {
+          path: "src/components/graph-journey/view.css",
+          text: ".v { background: url(../../assets/graph-journey/bend.1672.avif); }",
+        },
+      ]),
+    ).toEqual([]);
+  });
+
+  it("resolves @/, root-absolute and relative references", () => {
+    expect(resolveReference("src/main.tsx", "@/assets/graph-journey/a.avif?url")).toBe(
+      "src/assets/graph-journey/a.avif",
+    );
+    expect(resolveReference("index.html", "/src/assets/graph-journey/a.avif")).toBe(
+      "src/assets/graph-journey/a.avif",
+    );
+    expect(resolveReference("src/assets/theme.css", "./graph-journey/a.avif#x")).toBe(
+      "src/assets/graph-journey/a.avif",
+    );
+  });
+});
+
+describe("check:journey-chunks' built-output check", () => {
+  const art = new Set(["bend.1672.avif"]);
+  const avif: AssetFacts = {
+    fileName: "assets/bend.1672-Ab12.avif",
+    names: ["bend.1672.avif"],
+    originalFileNames: ["src/assets/graph-journey/bend.1672.avif"],
+    text: "",
+  };
+  const css = (text: string): AssetFacts => ({
+    fileName: "assets/index-x.css",
+    names: ["index.css"],
+    originalFileNames: [],
+    text,
+  });
+  const html = (text: string): AssetFacts => ({
+    fileName: "index.html",
+    names: ["index.html"],
+    originalFileNames: ["index.html"],
+    text,
+  });
+  const entries = ["main", "capture", "voice"];
+  const build = () =>
+    clean().map((item) =>
+      item.name === "main"
+        ? { ...item, facadeModuleId: "/repo/index.html", importedCss: ["assets/index-x.css"] }
+        : item,
+    );
+
+  it("passes when no initial entry's output references journey art", () => {
+    expect(builtLeaks(build(), [avif, css(".a{}"), html("<div></div>")], entries, art)).toEqual([]);
+  });
+
+  it("names the CSS a main chunk loads when it references a journey art file", () => {
+    expect(
+      builtLeaks(
+        build(),
+        [avif, css(".a{background:url(/assets/bend.1672-Ab12.avif)}"), html("")],
+        entries,
+        art,
+      ),
+    ).toEqual(["main › assets/index-x.css › assets/bend.1672-Ab12.avif"]);
+  });
+
+  it("names main's HTML when it preloads journey art, and a chunk whose importedAssets lists it", () => {
+    const chunks = build().map((item) =>
+      item.name === "capture" ? { ...item, importedAssets: [avif.fileName] } : item,
+    );
+    expect(
+      builtLeaks(
+        chunks,
+        [avif, css(""), html('<link rel="preload" href="/assets/bend.1672-Ab12.avif">')],
+        entries,
+        art,
+      ),
+    ).toEqual([
+      "capture › assets/capture-x.js › assets/bend.1672-Ab12.avif",
+      "main › index.html › assets/bend.1672-Ab12.avif",
     ]);
   });
 });

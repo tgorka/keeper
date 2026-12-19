@@ -444,7 +444,7 @@ export function deriveCutouts(sheet: Png, spec: SheetSpec): Cutout[] {
 }
 
 /** The half-size variant's dimensions: each side halved and rounded, never below one pixel. */
-export const half = (png: Png) => ({
+export const half = (png: { width: number; height: number }) => ({
   width: Math.max(1, Math.round(png.width / 2)),
   height: Math.max(1, Math.round(png.height / 2)),
 });
@@ -557,12 +557,16 @@ export const FIRST_SCENE = {
 /** The first scene's bytes in one format, from the manifest; a missing row throws. */
 export function firstSceneBytes(manifest: Manifest, format: "avif" | "webp"): number {
   const pick = (name: string, variant: AssetVariant) => {
-    const row = manifest.files.find(
+    const rows = manifest.files.filter(
       (candidate) =>
         candidate.name === name && candidate.variant === variant && candidate.format === format,
     );
-    if (row === undefined) throw new Error(`${MANIFEST}: no ${format} ${variant} row for ${name}`);
-    return row.bytes;
+    if (rows.length !== 1) {
+      throw new Error(
+        `${MANIFEST}: ${rows.length === 0 ? "no" : `${rows.length}`} ${format} ${variant} row${rows.length === 1 ? "" : "s"} for ${name}, expected exactly one`,
+      );
+    }
+    return rows[0].bytes;
   };
   return (
     pick(FIRST_SCENE.landscape.name, FIRST_SCENE.landscape.variant) +
@@ -592,6 +596,16 @@ export function provenanceHashes(markdown: string): Map<string, string> {
     hashes.set(row[1], digest[1]);
   }
   return hashes;
+}
+
+/** The container a file's magic bytes name, or `null` when it is none of the three. */
+export function imageFormat(bytes: Uint8Array): AssetFormat | null {
+  const ascii = (at: number, length: number) =>
+    String.fromCharCode(...bytes.subarray(at, at + length));
+  if (bytes.length >= 8 && bytes[0] === 0x89 && ascii(1, 3) === "PNG") return "png";
+  if (bytes.length >= 12 && ascii(0, 4) === "RIFF" && ascii(8, 4) === "WEBP") return "webp";
+  if (bytes.length >= 12 && ascii(4, 4) === "ftyp" && ascii(8, 4) === "avif") return "avif";
+  return null;
 }
 
 /**

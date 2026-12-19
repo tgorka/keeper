@@ -7,8 +7,9 @@
  * static graph, read as `check:a2ui-chunks` reads it (the chunks an entry loads statically, then
  * the module graph from its facade, so a tree-shaken import is still seen). And only
  * `src/components/graph-journey/` may import `src/assets/graph-journey/`: a source anywhere else
- * that names the folder in an import, `url()` or `new URL()` fails, naming the file — this also
- * covers CSS, which the module graph does not show.
+ * with a string or CSS `url()` resolving into the folder fails, naming the file — this also covers
+ * CSS and HTML, which the module graph does not show. The built output is read the same way: an
+ * emitted journey art file that an initial entry's JS, CSS or HTML references fails.
  *
  * It reports, against the spine's OKR-6 lines, and fails only above a Passable line:
  *
@@ -23,7 +24,7 @@
  * Run: bun run check:journey-chunks
  */
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
-import { join, relative } from "node:path";
+import { join, posix, relative } from "node:path";
 import { gzipSync } from "node:zlib";
 import {
   ASSET_DIR,
@@ -34,12 +35,14 @@ import {
   type Manifest,
 } from "./lib/journey-art";
 import {
+  type AssetFacts,
   blindEntries,
   buildChunks,
   type ChunkFacts,
   entryChunk,
   lazySet,
   type ModuleGraph,
+  staticClosure,
   staticMatches,
 } from "./lib/vite-chunks";
 
@@ -134,22 +137,112 @@ export function analyseJourneyChunks(
 }
 
 /**
- * The sources outside `src/components/graph-journey/` that import `src/assets/graph-journey/`:
- * an `import`/`from`/`import()`/`require()`/`import.meta.glob()`, a CSS `url()`, a `new URL()` or
- * an HTML/JSX `src=`/`href=`/`srcset=` naming the folder.
+ * The references a source makes to other files: every quoted string (imports, `src=`/`href=`,
+ * `image-set("…")`, `new URL("…")`) and every unquoted CSS `url(…)`, as written.
+ */
+function references(text: string): string[] {
+  const found: string[] = [];
+  for (const match of text.matchAll(/"([^"\n]*)"|'([^'\n]*)'|`([^`$\n]*)`/g)) {
+    found.push(match[1] ?? match[2] ?? match[3] ?? "");
+  }
+  for (const match of text.matchAll(/\burl\(\s*([^"'`)\s][^)\s]*)\s*\)/g)) {
+    found.push(match[1]);
+  }
+  return found;
+}
+
+/**
+ * Where a reference written in `from` (a path relative to the repository root) points, relative to
+ * the root: `@/…` is Vite's alias for `src/`, `/…` is the root, anything else is relative to the
+ * referring file. Query strings and fragments are dropped. Package specifiers resolve to a path
+ * that is never under `src/`, so they never match.
+ */
+export function resolveReference(from: string, specifier: string): string {
+  const bare = specifier.split(/[?#]/)[0];
+  if (bare.startsWith("@/")) return posix.normalize(`src/${bare.slice(2)}`);
+  if (bare.startsWith("/")) return posix.normalize(bare.slice(1));
+  return posix.normalize(posix.join(posix.dirname(from), bare));
+}
+
+/**
+ * The sources outside `src/components/graph-journey/` that reference `src/assets/graph-journey/`:
+ * any quoted string or CSS `url()` that resolves into the folder — an import, `import()`,
+ * `new URL()`, `url()`, `image-set("…")`, or an HTML/JSX `src=`/`href=`/`srcset=` — with `@/`,
+ * root-absolute and relative paths resolved against the referring file.
  */
 export function assetImportLeaks(files: readonly { path: string; text: string }[]): string[] {
-  const reference =
-    /(?:\bfrom\s*|\b(?:src|href|srcset)\s*=\s*\{?\s*|\bimport\s*\(?\s*|\brequire\s*\(\s*|\bglob\s*\(\s*\[?\s*|\burl\(\s*|\bURL\(\s*)["'`]?[^"'`)\n]*assets\/graph-journey\b/;
+  const inside = (path: string) => path === ASSET_DIR || path.startsWith(`${ASSET_DIR}/`);
   return files
     .filter(
       (file) =>
         !file.path.startsWith(`${JOURNEY_DIR}/`) &&
-        !file.path.startsWith(`${ASSET_DIR}/`) &&
-        reference.test(file.text),
+        !inside(file.path) &&
+        references(file.text).some(
+          (reference) =>
+            reference.includes("graph-journey") &&
+            reference
+              .split(/\s*,\s*|\s+/)
+              .some((part) => part !== "" && inside(resolveReference(file.path, part))),
+        ),
     )
     .map((file) => file.path)
     .sort();
+}
+
+/** Whether an emitted asset is built from a file of `src/assets/graph-journey/`. */
+export function isJourneyAsset(asset: AssetFacts, artFiles: ReadonlySet<string>): boolean {
+  return (
+    asset.originalFileNames.some((name) => name.replace(/^\/+/, "").startsWith(`${ASSET_DIR}/`)) ||
+    asset.names.some((name) => artFiles.has(name))
+  );
+}
+
+/**
+ * What the built output says, beyond the module graph (CSS and HTML reach assets Rollup's module
+ * ids do not show): `entry › file › asset` for every emitted journey art file an initial entry
+ * references — through its static chunks' `importedAssets`, their code, the CSS they load, or the
+ * entry's own HTML.
+ */
+export function builtLeaks(
+  chunks: readonly ChunkFacts[],
+  assets: readonly AssetFacts[],
+  entries: readonly string[],
+  artFiles: ReadonlySet<string>,
+): string[] {
+  const journey = assets.filter((asset) => isJourneyAsset(asset, artFiles));
+  if (journey.length === 0) return [];
+  const byFile = new Map(chunks.map((chunk) => [chunk.fileName, chunk]));
+  const assetByFile = new Map(assets.map((asset) => [asset.fileName, asset]));
+  const base = (fileName: string) => fileName.slice(fileName.lastIndexOf("/") + 1);
+  const leaks = new Set<string>();
+  for (const entry of entries) {
+    const chunk = entryChunk(chunks, entry);
+    if (chunk === undefined) continue;
+    const texts: { file: string; text: string; imported: readonly string[] }[] = [];
+    for (const member of staticClosure(chunk, byFile)) {
+      texts.push({
+        file: member.fileName,
+        text: member.code,
+        imported: member.importedAssets ?? [],
+      });
+      for (const css of member.importedCss ?? []) {
+        texts.push({ file: css, text: assetByFile.get(css)?.text ?? "", imported: [] });
+      }
+    }
+    const facade = chunk.facadeModuleId ?? "";
+    if (facade.endsWith(".html")) {
+      const html = assetByFile.get(base(facade));
+      if (html !== undefined) texts.push({ file: html.fileName, text: html.text, imported: [] });
+    }
+    for (const { file, text, imported } of texts) {
+      for (const asset of journey) {
+        if (imported.includes(asset.fileName) || text.includes(base(asset.fileName))) {
+          leaks.add(`${entry} › ${file} › ${asset.fileName}`);
+        }
+      }
+    }
+  }
+  return [...leaks].sort();
 }
 
 export interface SceneReport {
@@ -219,7 +312,7 @@ async function main(): Promise<number> {
   }
   failed ||= leaks.length > 0;
 
-  const { chunks, graph } = await buildChunks("check:journey-chunks");
+  const { chunks, graph, assets } = await buildChunks("check:journey-chunks");
   const entries = DEFAULT_OPTIONS.entries;
   const blind = blindEntries(chunks, entries, graph);
   for (const entry of blind) {
@@ -241,6 +334,16 @@ async function main(): Promise<number> {
   for (const entry of report.missing) {
     console.error(`entry chunk ${entry} is missing from the build`);
   }
+  const artDir = join(root, ASSET_DIR);
+  const artFiles = new Set(existsSync(artDir) ? readdirSync(artDir) : []);
+  const built = builtLeaks(chunks, assets, entries, artFiles);
+  for (const leak of built) {
+    console.error(`journey art referenced by an initial entry's output: ${leak}`);
+  }
+  if (built.length === 0) {
+    console.log("main, capture, voice: their emitted JS, CSS and HTML reference no journey art");
+  }
+  failed ||= built.length > 0;
   if (report.lazyChunks.length > 0) {
     console.log(`journey lazy chunks: ${report.lazyChunks.join(", ")}`);
   }
