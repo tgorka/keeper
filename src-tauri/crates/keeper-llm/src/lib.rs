@@ -70,8 +70,7 @@ impl ProviderKind {
     /// `None` rather than a default: a row written by a newer build names a kind
     /// this one cannot speak, and answering "Hermes" for it would send a Hermes
     /// request to something else. The reader surfaces the row as unreadable
-    /// instead — the same posture `keeper_core::tasks` takes for an unknown task
-    /// row.
+    /// instead.
     pub fn from_registry_str(value: &str) -> Option<Self> {
         match value {
             "hermes" => Some(ProviderKind::Hermes),

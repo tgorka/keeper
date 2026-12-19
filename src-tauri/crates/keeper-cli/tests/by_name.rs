@@ -223,9 +223,10 @@ async fn rung_b_verbs_are_offered_and_answer_over_the_socket() {
     server.stop().await;
 }
 
-/// Socket rungs C and D: the new `notes` verbs and the `sync` module are
-/// offered by the thin client and answer over the socket; writes are refused
-/// while the wire refuses changes, and unticked vaults answer `NOT_FOUND`.
+/// Socket rungs C and D: the `notes` verbs are offered by the thin client and
+/// answer over the socket; writes are refused while the wire refuses changes,
+/// and unticked vaults answer `NOT_FOUND`. The `sync` module ended with git
+/// folder sync (121.4) and is no longer offered.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rung_c_and_d_verbs_are_offered_and_answer_over_the_socket() {
     let world = world().await;
@@ -239,8 +240,8 @@ async fn rung_c_and_d_verbs_are_offered_and_answer_over_the_socket() {
     let (code, _, help) = cli(state, &["--help"]).await;
     assert_eq!(code, Some(0), "{help}");
     assert!(
-        help.lines().any(|l| l.trim_start().starts_with("sync")),
-        "sync not offered: {help}"
+        !help.lines().any(|l| l.trim_start().starts_with("sync")),
+        "the retired sync module is still offered: {help}"
     );
 
     let (code, vaults_ans, raw) = cli(state, &["notes", "vaults"]).await;
@@ -268,13 +269,6 @@ async fn rung_c_and_d_verbs_are_offered_and_answer_over_the_socket() {
     assert_eq!(code, Some(0), "{raw}");
     assert!(tags["tags"].is_array(), "{raw}");
 
-    let (code, status, raw) = cli(state, &["sync", "status"]).await;
-    assert_eq!(code, Some(0), "{raw}");
-    assert!(
-        status["folders"].as_array().expect("folders").is_empty(),
-        "{raw}"
-    );
-
     let (code, refused, raw) = cli(
         state,
         &["notes", "trash", "--vault", "main", "--note", "alpha"],
@@ -283,10 +277,6 @@ async fn rung_c_and_d_verbs_are_offered_and_answer_over_the_socket() {
     assert_ne!(code, Some(0), "{raw}");
     assert_eq!(refused["error"], "REFUSED", "{raw}");
     assert!(notes.path().join("main").join("alpha.md").exists());
-
-    let (code, refused, raw) = cli(state, &["sync", "now", "--vault", "main"]).await;
-    assert_ne!(code, Some(0), "{raw}");
-    assert_eq!(refused["error"], "REFUSED", "{raw}");
 
     let (code, unticked, raw) = cli(state, &["notes", "list", "--vault", "other"]).await;
     assert_ne!(code, Some(0), "{raw}");

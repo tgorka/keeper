@@ -74,36 +74,12 @@ pub struct NoteVaultVm {
     /// still showing the typed spelling would be describing a tag that is not
     /// in any note.
     pub capture_tag: Option<String>,
-    /// The commit/push cadence in force for this vault.
-    pub cadence: NoteCadenceVm,
     /// Why the vault shows no notes when keeper knows (119.4, UX-DR-E119-1):
     /// a `keeper-files` vault whose notes are in the drive but none is on
     /// this device and nothing pins it. Absent otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub empty_reason: Option<String>,
-}
-
-/// The commit/push cadence of one vault (FR-120).
-///
-/// `commit_idle_ms` is measured from the *last* change, not the first, so a
-/// typing burst produces one commit rather than one per keystroke. Both intervals
-/// are clamped when the profile validates (500 ms / 5 s floors), so a value that
-/// arrives here is already in force, not merely requested.
-#[derive(Debug, Clone, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export)]
-pub struct NoteCadenceVm {
-    /// Quiet period after the last change before a commit is attempted.
-    #[ts(type = "number")]
-    pub commit_idle_ms: u64,
-    /// How long after a commit the push is due.
-    #[ts(type = "number")]
-    pub push_interval_ms: u64,
-    /// Bring the push deadline forward when the main window loses focus — the
-    /// user walking away is the strongest available signal that the other machine
-    /// wants these bytes.
-    pub push_on_blur: bool,
 }
 
 /// The passage that answered a list query (AD-266).
@@ -1433,11 +1409,10 @@ pub struct NoteSearchReq {
 ///
 /// A complete description of the space, not a patch: an update rewrites the
 /// definition wholesale, so a caller that omits a field is saying "this space
-/// has none" rather than "leave it alone". That is the opposite of
-/// [`NoteVaultSettingsReq`]'s rule and it is deliberate — a space is a handful
-/// of values on one form, all of them on screen at once, so "absent means
-/// unchanged" would only be a way for a stale form to resurrect a term the
-/// user deleted.
+/// has none" rather than "leave it alone". That is deliberate — a space is a
+/// handful of values on one form, all of them on screen at once, so "absent
+/// means unchanged" would only be a way for a stale form to resurrect a term
+/// the user deleted.
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
@@ -1481,29 +1456,6 @@ pub struct NoteSpaceReq {
     /// empty string clears the key rather than storing a folder that names
     /// nothing.
     pub folder: Option<String>,
-}
-
-/// Change a vault's settings (FR-120).
-///
-/// Every field is optional because a form that does not show a knob must never
-/// reset it (AD-34-9): the request carries what the user changed, and everything
-/// absent keeps the value already in force.
-#[derive(Debug, Clone, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export)]
-pub struct NoteVaultSettingsReq {
-    pub subfolder: Option<String>,
-    pub spaces_subfolder: Option<String>,
-    pub journal_template: Option<String>,
-    pub default_template: Option<String>,
-    /// The template a quick capture starts from. An empty string clears it —
-    /// "the user chose no template" and "the user never touched the field" are
-    /// different requests, and only the first may unset what is stored.
-    pub capture_template: Option<String>,
-    /// The tag every quick capture carries, as typed. keeper folds it to the
-    /// canonical form before storing it, and an empty string clears it.
-    pub capture_tag: Option<String>,
-    pub cadence: Option<NoteCadenceVm>,
 }
 
 /// How to resolve one conflict (FR-116). Whichever arm is chosen, the conflict
@@ -1692,17 +1644,6 @@ mod tests {
             serde_json::to_string(&NoteFlag::Pinned).expect("serialize flag"),
             "\"pinned\""
         );
-    }
-
-    #[test]
-    fn an_omitted_settings_knob_stays_omitted_rather_than_becoming_a_default() {
-        // AD-34-9: a form that does not show a knob must not reset it, which only
-        // works if the wire can actually express "not mentioned".
-        let req: NoteVaultSettingsReq =
-            serde_json::from_str("{\"subfolder\":\"notes\"}").expect("deserialize partial");
-        assert_eq!(req.subfolder.as_deref(), Some("notes"));
-        assert!(req.journal_template.is_none());
-        assert!(req.cadence.is_none());
     }
 
     #[test]

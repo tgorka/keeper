@@ -630,7 +630,7 @@ describe("LoginScreen Matrix accounts from the account (Epic 84, UX-DR118)", () 
   });
 
   function offering(...matrix: MatrixOfferVm[]) {
-    accountStore.getState().setVm(accountVm({ offers: { drives: [], providers: [], matrix } }));
+    accountStore.getState().setVm(accountVm({ offers: { providers: [], matrix } }));
   }
 
   it("has no offers block while the account offers no Matrix account", () => {

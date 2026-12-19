@@ -115,10 +115,9 @@ impl ProviderRow {
 /// A provider row keeper could read but cannot speak to (Story 61.1).
 ///
 /// Produced when `kind` holds a value this build does not know — a row written
-/// by a newer build, or hand-edited. Surfaced rather than skipped, for the
-/// reason [`crate::tasks::UnknownTaskVm`] exists: a provider that silently
-/// vanished from the list is a provider the user will add a second time, and
-/// then wonder why the first one's egress row is still there.
+/// by a newer build, or hand-edited. Surfaced rather than skipped: a provider
+/// that silently vanished from the list is a provider the user will add a
+/// second time, and then wonder why the first one's egress row is still there.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnknownProviderRow {
     /// The row's id, which is readable even when its kind is not.

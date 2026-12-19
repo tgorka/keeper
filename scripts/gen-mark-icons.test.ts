@@ -20,18 +20,7 @@ const MARK_SVG = `${ICON_DIR}/mark.svg`;
 const RETINA = 44;
 const POINTS = 22;
 
-const GLYPHS = [
-  "tray-idle-template",
-  "tray-live-template",
-  "tray-working-template",
-  "tray-fault-template",
-  "tray-sync-template",
-  "tray-sync-up-template",
-  "tray-sync-down-template",
-  "tray-sync-updown-template",
-  "tray-sync-paused-template",
-  "tray-sync-warning-template",
-];
+const GLYPHS = ["tray-idle-template", "tray-live-template", "tray-fault-template"];
 
 /**
  * The pinned rasters, per glyph at 22px — the same numbers the generator pins,
@@ -49,14 +38,7 @@ const GLYPHS = [
 const EXPECTED: Record<string, { partial: number; holes: number; box: string }> = {
   "tray-idle-template": { partial: 72, holes: 1, box: "3,3,18,18" },
   "tray-live-template": { partial: 82, holes: 1, box: "3,3,18,18" },
-  "tray-working-template": { partial: 90, holes: 1, box: "3,3,18,18" },
   "tray-fault-template": { partial: 84, holes: 1, box: "3,3,18,18" },
-  "tray-sync-template": { partial: 98, holes: 1, box: "1,3,18,20" },
-  "tray-sync-up-template": { partial: 87, holes: 0, box: "2,3,18,20" },
-  "tray-sync-down-template": { partial: 87, holes: 0, box: "2,3,18,20" },
-  "tray-sync-updown-template": { partial: 83, holes: 0, box: "1,3,18,20" },
-  "tray-sync-paused-template": { partial: 60, holes: 1, box: "3,3,18,18" },
-  "tray-sync-warning-template": { partial: 84, holes: 0, box: "3,3,18,20" },
 };
 
 describe("the tray template family", () => {
@@ -93,7 +75,7 @@ describe("the tray template family", () => {
   it("keeps the cell in identical pixels in every glyph", () => {
     // The face states change the mouth and eyes, the transport states change the
     // corner — but the cell's top band belongs to no slot, so its pixels must be
-    // bit-identical across all ten glyphs. If this fails the cell has moved in
+    // bit-identical across all glyphs. If this fails the cell has moved in
     // the canvas, and since macOS centres the bitmap, a moved cell is a head
     // that jumps in the menu bar the moment a state changes.
     const bands = new Set<string>();
@@ -105,7 +87,7 @@ describe("the tray template family", () => {
     expect(bands.size).toBe(1);
   });
 
-  it("draws all ten states differently", () => {
+  it("draws all states differently", () => {
     // Two states that rasterise identically are a status indicator that lies.
     const owner = new Map<string, string>();
     for (const name of GLYPHS) {

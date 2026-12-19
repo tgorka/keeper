@@ -36,6 +36,12 @@ oversight and not a purchase — recorded here because the deferral is load-bear
 
 ## D-2 — Virtual files are pointer files, not filesystem virtualization
 
+> **Amended by D-45 (story 120.4).** For tgdrive and neuradrive, a virtual file is no longer a
+> committed LFS pointer: it is a manifest entry whose bytes are in the object store the server names,
+> and nothing is at its path on a device where it is not (D-42, story 119.1). The refusals below —
+> File Provider, FUSE, `fanotify`, on-read hydration — stand. Folders still synced through git keep
+> this entry as written until story 121.4. The entry is kept as written.
+
 keeper will let a clone hold LFS-tracked content as metadata only, materialize it on request and
 release it again — but it will **not** make that content appear at its true size in `ls` or in
 Finder. This is a closed question on macOS and a deferred one on Linux, and it is recorded here
@@ -86,6 +92,8 @@ because the "why not" will otherwise be re-asked every time somebody sees Dropbo
 - **Status / owner:** decided. Owner is the architect; Epic 56 implements the pointer design.
 
 ## D-3 — Scheduled work is keeper's own; scheduled *self-update* is not
+
+> **Superseded by D-46 (121.4).**
 
 keeper will hold named tasks with a schedule, a last run and a last result, runnable on the sync
 daemon and on the desktop app and drivable from `cron`. It will **not** let a schedule replace or
@@ -757,6 +765,12 @@ lapses.
 
 ## D-15 — The folder on the phone is a mirror, the remote is the hub, the phone never merges
 
+> **Amended by D-45 (story 120.4).** For tgdrive and neuradrive the phone holds what story 119.5
+> decided (a `keeper-files` drive in the app's container, D-44 "The phone holds keeper-files
+> drives"), the hub is the person's keeper-hq, and nothing on a phone speaks git for a drive. D-16
+> stays in force for what is still git on a phone (the config repository) until story 121.4 amends
+> it. The entry is kept as written.
+
 keeper will give the phone a folder: a profile that is a remote URL plus a credential in
 the keychain, cloned by gitoxide into the app container, fully virtual by default, fetched
 and fast-forwarded on open, on foreground and on pull-to-refresh; and it will **not** merge
@@ -800,9 +814,8 @@ shortcut.
   - *libgit2* (`git2`), which has push, merge and worktrees: a second git implementation
     beside gitoxide, a C library with its own TLS and ssh stacks to audit for AD-53, a
     second LFS story, and a second place every refusal would have to be worded. gitoxide
-    already carries fetch, clone, commit and the filter pipeline keeper forked
-    (`docs/upstream/gitoxide-filter-process-leak.md`); what it lacked for the phone was
-    one wire protocol, which D-16 writes in nine hundred lines.
+    already carries fetch, clone, commit and the filter pipeline keeper forked;
+    what it lacked for the phone was one wire protocol, which D-16 writes in nine hundred lines.
   - *Sparse or materialised by default*: sparse-checkout patterns are a CLI verb, and a
     materialising clone would pull every LFS object onto a phone over the air on first
     sync. Fully virtual is the only default that is honest without a filter driver — a
@@ -858,6 +871,8 @@ shortcut.
 - **Status / owner:** decided. Owner is the architect; Epic 66, Story 66.2 implements it.
 
 ## D-16 — A push keeper does itself
+
+> **Superseded by D-46 (121.4).**
 
 keeper will push a phone's commits by speaking `git-receive-pack` over smart HTTP itself —
 one `GET` for the advertisement, one `POST` with a single ref update and a pack written by
@@ -1085,6 +1100,13 @@ time a webview is found not running.
 
 ## D-18 — The store is git, and what that costs
 
+> **Superseded by D-45 for the drives (story 120.4).** tgdrive and neuradrive are manifest rows in
+> their domain and bytes in its object store; their git repositories are frozen and archived as
+> their history, which is not imported. Folders still synced through `keeper-sync` keep this entry
+> until story 121.4 removes it. The entry is kept as written.
+
+> **Superseded by D-46 for the repositories not cut over (121.4).**
+
 keeper's folder sync stores the tree in a git repository with git-LFS for content above a
 threshold, and it will keep doing so. This is recorded here because it was never a decision
 before: `epics.md` enters git as an owner premise ("synchronize a local folder with a server
@@ -1169,6 +1191,8 @@ files inside the hundred milliseconds a keystroke allows, and this is the answer
   are the bars, measured on hesperia before any story closes.
 
 ## D-22 — A copy stays a job; two named options let it delete and refill, and the default is unchanged
+
+> **Superseded by D-46 (121.4).**
 
 keeper's verified copy (epic 33, AD-C1) was written as a job, never a relationship: it walks
 a source once, moves the bytes, reports each file, and changes nothing about either folder
@@ -1403,6 +1427,8 @@ back from the repository, and when it stops.
   the `account.<id>.restored` marker.
 
 ## D-28 — Repository tokens come from the forge or the organization's broker; keeper runs no server
+
+> **Superseded by D-46 (121.4).**
 
 > **Amended by D-43 (story 123.4).** "keeper runs no server" now reads "except the local socket of D-43": keeper
 > may open one Unix domain socket per data directory, off until a person switches it on. The rest
@@ -2141,6 +2167,10 @@ take a client's word for which device wrote a row.
   `webui` stays until one exists); an invitation endpoint for people outside the tailnet; notes and the
   drive in the database; a Rust server; an agent runtime independent of `keeper-core`. A peer-to-peer
   channel beside the database is refused: it saves one tailnet half-trip and loses the history.
+
+  > **Amended by D-45 (story 120.4).** "Notes and the drive in the database" is half done: the drive
+  > is now rows and bytes (D-45), notes stay files in a pinned folder of that drive, and notes as
+  > rows remain deferred (KG1 R7). The entry is kept as written.
 - **Revisit triggers:** NFR-123 or NFR-124 measured above three times its target (p95 above 300 ms)
   by story 103.1 or after, in either database; one database's load measured slowing the other's;
   syncular abandoned upstream; people outside the tailnet becoming a goal. None reopens the second
@@ -2378,3 +2408,121 @@ own container rather than a separate phone sync protocol.
 - **Subscription.** The phone subscribes to every drive its domain grants it, receiving whole
   drive rows (the drive is the only scope key below the domain).
 - **Status / owner.** Decided for story 119.5, 2026-12-02; the owner.
+
+## D-45 — The drives are rows and bytes the person runs, and git keeps their history
+
+The owner noted that "obezne drivy ktore sa w git ciagle sie zacinaja i nie synchronizuja dobrze"
+and "przelaczenie danych z drive na rustfs to jest bardzo istnotne" (OI §4). This entry records that
+tgdrive and neuradrive move from git to synced manifest rows and object-store bytes served by the
+person's keeper-hq, what changes for devices and agents, and what that costs.
+
+keeper will keep tgdrive and neuradrive as manifest rows in their domain and bytes in the object
+store the server names, with git keeping only their frozen history; it will **not** sync these
+drives through git again, import their git history, keep a pointer file at a virtual path, or let a
+device carry out an agent's write.
+
+- **What changes:** a drive is synced manifest rows per domain, written only via `files.*` commands
+  with nothing physically deleted, under a contract naming no server, database or bucket
+  (`syncular/README.md` § *The drive*; story 116.1). Bytes go by presigned link to the store the
+  server names — one RustFS bucket per domain in keeper-hq via syncular's `S3BlobStore` — and keeper
+  holds no S3 key (D-40; stories 115.2, 115.3). `keeper-files` reads the tree from `files_entries`,
+  fetches bytes on demand into a device-local content-id cache (never in replica SQLite), and queues
+  offline `files.put` commits until the next flush (`src-tauri/crates/keeper-files/src/lib.rs`;
+  story 116.4). Local state and release vocabulary stay device-local, never sent, with default pins
+  (`src-tauri/crates/keeper-files-api/src/lib.rs`; stories 119.1, 119.4); `keeper-cli files keep`
+  holds pins read-only on a server, never uploading (`docs/sync.md` § 23; story 119.6). Agents read
+  an `open` drive from their replica of its manifest and store; until its flip they read the
+  container's read-only mount, removed at each flip (stories 120.1–120.3). An agent writes a drive
+  itself in domain `T` from a session in `S` under Access (readers of `S` may open `T`; ceiling
+  names `T`) and Context (every reader of `T` reads `S`, the agent's memory for `S`, and every
+  domain in the session's label — so a cross-domain write succeeds only where its readers are the
+  session's own); no device carries it out (`syncular/README.md` § *An agent's write*; story 120.2).
+  Only the server records session graph sources in `files_entry_sources` (DF/OQ-19). Where Context
+  refuses an `ask`- or `apply`-mode write, the call may park as a release: one file, released once
+  by a person holding `owner` of every source that leaves and `editor` in `T`, and recorded
+  (DF/OQ-30; `syncular/README.md` § *Releases*). Before cutover a domain announces `files_writes`
+  `shadow` for a read-only copy (`docs/sync.md` § 22; story 118.4); at cutover it turns `open` and
+  keeper stops offering the git drive (`src-tauri/crates/keeper/src/account_ipc.rs`; story
+  120.2-AC11).
+- **Why:** the ground is the owner's own decision (OI §4): D-18's owner is the architect (D-18,
+  *Status / owner*), and D-18 says nothing but its triggers reopens it (its *Revisit triggers*).
+  None of D-18's four triggers has fired: tgdrive's 157 516 entries are below 10^6 (the
+  data-foundation plan's F13); no record read for this entry shows more than three concurrent
+  writers on one remote; first materialize in minutes does not apply ("pierwszy sync jest ok gdy
+  jest dlugi", OI §5); and a second owner not a git host's tenant has not fired, only been
+  anticipated by OI §5's per-person buckets ("ewentualnie bucket w rustfs - latwo zrobic, niz
+  instance repo"; owner ruling 2026-12-08). D-18's own finding was that the measured field cost was
+  keeper's walk cadence, which Epic 70 removed, not git (D-18, *Where the field cost actually was*);
+  this decision rests on what the owner asked for (OI §4), not on a fired trigger or a re-measured
+  cost.
+- **What it costs, stated so it is chosen:** the server must be up for a write to commit (offline it
+  waits). There is no `git log` for new history: import reads one pinned git tree, never history, so
+  history after F is the manifest's events while the git repo is frozen at F and archived on the
+  forge, refusing every push (stories 118.2, 118.4, 120.1, 120.3). Release on macOS uses the
+  `libproc` open-file probe (R2), phones and Windows keep R1 (D-42), and phones hold keeper-files
+  drives in the app container with no merge and foreground-only sync (story 119.5).
+- **What stays true:** D-34 (no byte to a wider audience; releases are D-34's "one flow, recorded");
+  no on-read hydration (D-2's refusal; D-42: nothing at a virtual path); explicit conflict copies
+  (story 119.3); D-33.
+- **What it supersedes:** D-18, entirely, for the drives. Other folders still sync through
+  `keeper-sync` (git) until story 121.4 removes it (DF/OQ-10), and D-18 still describes them.
+- **What it amends:** D-2 — a virtual file is a manifest entry whose bytes live in the object store
+  with nothing at its path (D-42); the refusals (File Provider, FUSE, fanotify, on-read hydration)
+  stand. D-15 — the phone holds what 119.5 decided, the hub is the person's keeper-hq, nothing on a
+  phone speaks git for a drive, and D-16 stays for the config repo until 121.4 (DF/OQ-10). D-37 —
+  the drive is now rows and bytes, notes stay files in a pinned folder (notes as rows deferred, KG1
+  R7), and its sentence "an agent subscribed to both databases keeps a memory in each, so what it
+  learned in tgdrive never reaches neuradrive's readers" carries 120.2's note (D-37, *What stays
+  true*): it holds except through one recorded release of one file.
+- **What is deferred, not refused:** CRDT editing, history import, and a FUSE mirror (D-2's
+  read-only Linux mirror).
+- **Revisit triggers:** a drive's domain needing writes while its server is down longer than a
+  working day; needing a drive's history before F inside keeper (history import); a request for
+  on-read hydration or a mirror mount.
+- **Status / owner:** decided for story 120.4 (DF/AD-12), by the owner (OI §4); owner is the
+  architect; stories 116.1–116.6, 118.4, 119.1–119.6, 120.1–120.3 implement it.
+
+## D-46 — keeper without keeper-sync: git folder sync ends (121.4)
+
+Owner decision DF/OQ-10: `keeper-sync` leaves after the last drive's cutover. Remaining git drives
+are not migrated, their folders on disk are not removed, and each device is told explicitly rather
+than left to discover it.
+
+- **What ends:** crates `keeper-sync` and the Linux daemon `keeper-syncd` are deleted; git sync
+  profiles, Settings › Sync folder list, the Tasks view (D-3 tasks) with its ledger picker, copy jobs (D-22),
+  forges/repository sources (D-28), the phone's git push (D-16 `push_http`), keeper as a git-lfs
+  filter, and the folder tier all end.
+- **What stays:** `keeper-files` drives (a person's domain drives, 119.x/120.x) for notes,
+  recordings, transcription, sessions, and viewers; the Sync view, which shows those drives' sync
+  with the server (desktop and phone); Files and Graph, on every tier.
+- **Retirement record, acknowledgement, and notice:** on first launch each device shows a one-time
+  notice in Settings listing the git drives keeper no longer syncs, backed by the retirement record
+  `drives.retired` and per-device acknowledgement `drives.retired.ack`. Folders stay on disk with
+  `.git` untouched; nothing is deleted. For a former git drive whose repo config names keeper as the
+  git-lfs filter, keeper refuses (exit 1) and git passes content through; run `git lfs install`
+  there.
+- **Dispositions of the 433 inventory uses:**
+
+| Disposition | Count |
+| --- | ---: |
+| Moved to `keeper-paths` by 113.7 | 31 |
+| Moved to `keeper-folder` by 119.1 | 24 |
+| Re-pointed onto `keeper-files` by 119.4 | 27 |
+| Closed by 120.2 | 25 |
+| Closed by 120.3 (`keeper-hq`) | 25 |
+| Closed by 121.2 | 7 |
+| Closed by 121.3 | 6 |
+| Moved by 121.4 | 13 |
+| Ended with the feature | 273 |
+| Kept | 2 |
+
+- **Moves in 121.4:**
+
+| Component | Destination |
+| --- | --- |
+| Log rotation, filter, and panic hook | Crate `keeper-logfile` |
+| Recording's device identity | Device-local identity file kept by `keeper-settings` (same ULID) |
+| Card schedule parser | `keeper-agent` |
+
+- **What it supersedes:** D-3, D-16, D-22, D-28, and D-18 for repositories not cut over.
+- **Status / owner:** decided for story 121.4 (DF/OQ-10), 2026-12-09; the owner.

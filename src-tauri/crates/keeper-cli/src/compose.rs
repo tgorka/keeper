@@ -178,7 +178,6 @@ mod tests {
         specs.extend(keeper_sessions_api::catalogue::AGENTS_OPERATIONS);
         specs.extend(keeper_sessions_api::catalogue::HQ_OPERATIONS);
         specs.extend(keeper_notes_api::catalogue::OPERATIONS);
-        specs.extend(keeper_notes_api::catalogue::SYNC_OPERATIONS);
         specs.extend(keeper_a2ui_api::catalogue::OPERATIONS);
         specs.sort_by_key(|spec| spec.id);
         let operations: Vec<Value> = specs
@@ -560,7 +559,7 @@ mod tests {
         // `graph` adds nothing (F15): the registry is `app`'s alone.
         let registry = runtime.shell_registry();
         assert!(registry.views.iter().all(|view| view.module == "app"));
-        assert_eq!(registry.views.len(), 14);
+        assert_eq!(registry.views.len(), 13);
     }
 
     /// A module that fills a slot its required host does not declare.

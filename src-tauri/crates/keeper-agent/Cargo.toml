@@ -16,7 +16,6 @@ workspace = true
 keeper-paths = { path = "../keeper-paths" }
 keeper-folder = { path = "../keeper-folder" }
 keeper-core = { path = "../keeper-core" }
-keeper-sync = { path = "../keeper-sync" }
 tracing = { workspace = true }
 thiserror = { workspace = true }
 ulid = { workspace = true }

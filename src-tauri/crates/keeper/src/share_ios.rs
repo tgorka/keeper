@@ -43,8 +43,8 @@ use std::path::{Path, PathBuf};
 
 use keeper_core::vm::IpcError;
 
+use crate::files_entry_ipc::open_failure;
 use crate::ipc::AppState;
-use crate::sync_ipc::{engine_of, find_profile, missing_sentence, open_failure, sync_ipc_error};
 
 /// What a Mac answers: Share is the phone's verb, and the desktop has Reveal.
 /// Reached only if the frontend offered Share where `share_out` was false,
@@ -122,29 +122,17 @@ pub async fn share_out(
     id: String,
     subpath: String,
 ) -> Result<(), IpcError> {
-    let target = if id.starts_with(keeper_files_api::roles::DRIVE_ID_PREFIX) {
-        let named = subpath.clone();
-        tokio::task::spawn_blocking(move || {
-            let held = crate::files_drives::by_id(&id)
-                .ok_or_else(|| format!("This device holds no drive {id}."))?;
-            let files = crate::files_drives::open(&held.domain)?;
-            files_share_path(&files, &held.folder, &held.drive, &subpath)
-        })
-        .await
-        .map_err(|err| open_failure(format!("could not share {named}: {err}")))?
-        .map_err(open_failure)?
-    } else {
-        let engine = engine_of(&state)?;
-        let profiles = engine.list_profiles().map_err(|e| sync_ipc_error(&e))?;
-        let profile = find_profile(&profiles, &id)?;
-        let target = share_target(&profile.local_path, &subpath)
-            .map_err(open_failure)?
-            .ok_or_else(|| open_failure(missing_sentence(profile, &subpath)))?;
-        // A use keeper can observe (Story 56.5, AD-126), as `sync_open_entry` notes
-        // one: the release clock for this path moves.
-        engine.note_use(&id, &subpath);
-        target
-    };
+    let _ = &state;
+    let named = subpath.clone();
+    let target = tokio::task::spawn_blocking(move || {
+        let held = crate::files_drives::by_id(&id)
+            .ok_or_else(|| format!("This device holds no drive {id}."))?;
+        let files = crate::files_drives::open(&held.domain)?;
+        files_share_path(&files, &held.folder, &held.drive, &subpath)
+    })
+    .await
+    .map_err(|err| open_failure(format!("could not share {named}: {err}")))?
+    .map_err(open_failure)?;
     #[cfg(target_os = "ios")]
     {
         present(&window, &target).map_err(open_failure)

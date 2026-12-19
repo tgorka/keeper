@@ -32,8 +32,7 @@ pub fn init(app: &tauri::App) {
 /// the account's consent through them (R462) and attach the WARN/ERROR
 /// export layer (R461). With no account on this installation, its settings
 /// are already all there is, so an epic-71 "on" may be adopted now; with an
-/// account, that waits for a settled settings sync ([`account_settled`],
-/// R495 07).
+/// account, that waits for a settled settings sync (R495 07).
 pub fn start_problem_export(app: &tauri::App) {
     let telemetry = Arc::clone(app.state::<Arc<Telemetry>>().inner());
     let read = if crate::account_ipc::descriptor().is_none() {
@@ -45,28 +44,6 @@ pub fn start_problem_export(app: &tauri::App) {
         tracing::warn!(%error, "telemetry: the account's consent could not be read; collection is off");
     }
     crate::debug_log::attach_telemetry(&telemetry);
-}
-
-/// Settings sync applied one of the two consent keys (R462): make it
-/// effective here and tell every window.
-pub fn consent_pulled(app: &tauri::AppHandle) {
-    consent_changed(app, "the synced consent did not take effect");
-}
-
-/// A settings sync with the account settled: `known` is what it established
-/// about each consent key, so an epic-71 "on" is adopted only where the
-/// account provably has none (R495 07, R511), and every window hears the
-/// result.
-pub fn account_settled(app: &tauri::AppHandle, known: AccountConsentKnown) {
-    let telemetry = app.state::<Arc<Telemetry>>();
-    match telemetry.account_settled(known) {
-        Ok(status) => {
-            let _ = app.emit("telemetry-status-changed", status);
-        }
-        Err(error) => {
-            tracing::warn!(%error, "telemetry: an earlier installation's consent was not adopted; it is tried again after the next sync");
-        }
-    }
 }
 
 /// Re-read the effective consent and tell every window (R496).

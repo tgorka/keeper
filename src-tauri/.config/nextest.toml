@@ -1,8 +1,7 @@
 # nextest configuration for the `src-tauri` workspace.
 #
 # This file exists for one reason: a test that hangs must fail, and must fail
-# soon. On 2026-07-29 `keeper-syncd::durability_matrix
-# a_kill_at_any_instant_costs_no_data_and_corrupts_no_index` stopped making
+# soon. On 2026-07-29 a durability integration test stopped making
 # progress on a macos-latest runner and nextest waited for it for ninety-six
 # minutes, logging `SLOW [>5760.000s]` once a minute and nothing else, until a
 # human noticed and cancelled the run. The other 1525 tests had finished inside

@@ -18,7 +18,7 @@ function capabilityShapes(): CapabilitiesVm[] {
 
 describe("phone surfaces (Story 66.1, AD-197, AD-27)", () => {
   it("routes the three chat windows and every surface it names, and nothing else", () => {
-    const phone: CapabilitiesVm = { ...DEFAULT_CAPABILITIES, sync: true };
+    const phone: CapabilitiesVm = { ...DEFAULT_CAPABILITIES };
     const routed: Record<PrimaryView, PhoneSurface | "level-0" | null> = {
       inbox: "level-0",
       archive: "level-0",
@@ -26,8 +26,8 @@ describe("phone surfaces (Story 66.1, AD-197, AD-27)", () => {
       approval: "approval",
       bridges: "bridges",
       settings: "settings",
+      // The drives' Sync view and Files are on every tier since 121.4.
       sync: "sync",
-      // Story 66.3: Files rides `sync`. Not yet on the phone: 66.4 adds notes.
       files: "files",
       notes: null,
       // The Graph view is desktop-first: no phone surface.
@@ -35,7 +35,6 @@ describe("phone surfaces (Story 66.1, AD-197, AD-27)", () => {
       recording: null,
       recordings: null,
       sessions: null,
-      tasks: null,
     };
     for (const [view, expected] of Object.entries(routed) as Array<
       [PrimaryView, PhoneSurface | "level-0" | null]
@@ -46,19 +45,16 @@ describe("phone surfaces (Story 66.1, AD-197, AD-27)", () => {
   });
 
   it("routes Sessions only where a folder on the phone has a sessions zone (98.2)", () => {
-    const phone: CapabilitiesVm = { ...DEFAULT_CAPABILITIES, sync: true };
+    const phone: CapabilitiesVm = { ...DEFAULT_CAPABILITIES };
     expect(phoneSurfaceFor("sessions", phone)).toBeNull();
     expect(phoneRoutesView("sessions", phone)).toBe(false);
     const withZone: CapabilitiesVm = { ...phone, sessions: true };
     expect(phoneSurfaceFor("sessions", withZone)).toBe("sessions");
     expect(phoneRoutesView("sessions", withZone)).toBe(true);
-    // The Tasks view rides the same flag on the desktop and has no phone surface.
-    expect(phoneRoutesView("tasks", withZone)).toBe(false);
   });
 
   it("keeps a gated surface absent where its capability is off", () => {
-    expect(phoneSurfaceFor("sync", DEFAULT_CAPABILITIES)).toBeNull();
-    expect(phoneSurfaceFor("files", DEFAULT_CAPABILITIES)).toBeNull();
+    expect(phoneSurfaceFor("sessions", DEFAULT_CAPABILITIES)).toBeNull();
     expect(phoneSurfaceFor("approval", DEFAULT_CAPABILITIES)).toBe("approval");
   });
 

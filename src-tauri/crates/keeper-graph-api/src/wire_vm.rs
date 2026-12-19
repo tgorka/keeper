@@ -140,9 +140,6 @@ pub struct WireVaultVm {
     pub id: String,
     /// Its name, as the notes view shows it.
     pub name: String,
-    /// The sync remote of its folder; `None` for a folder that syncs with
-    /// none. Anyone who can push to it can change what the vault holds.
-    pub remote: Option<String>,
     /// Ticked for the socket now.
     pub ticked: bool,
 }

@@ -32,7 +32,6 @@ pub enum CapabilityFlag {
     RevealInFileManager,
     ShareOut,
     Recording,
-    Sync,
     Notes,
     Sessions,
     OverlayTitleBar,
@@ -41,7 +40,7 @@ pub enum CapabilityFlag {
 
 impl CapabilityFlag {
     /// Every flag, in `CapabilitiesVm`'s field order.
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 13] = [
         Self::TrayIcon,
         Self::GlobalHotkey,
         Self::LaunchAtLogin,
@@ -51,7 +50,6 @@ impl CapabilityFlag {
         Self::RevealInFileManager,
         Self::ShareOut,
         Self::Recording,
-        Self::Sync,
         Self::Notes,
         Self::Sessions,
         Self::OverlayTitleBar,
@@ -315,14 +313,14 @@ mod tests {
 
     #[test]
     fn a_condition_needs_both_of_its_parts() {
-        let on = |flag| flag == CapabilityFlag::Sync;
+        let on = |flag| flag == CapabilityFlag::Recording;
         assert!(Condition::ALWAYS.holds(|_| false, false));
-        assert!(Condition::on(CapabilityFlag::Sync).holds(on, false));
+        assert!(Condition::on(CapabilityFlag::Recording).holds(on, false));
         assert!(!Condition::on(CapabilityFlag::Notes).holds(on, true));
         assert!(Condition::DESKTOP.holds(|_| false, true));
         assert!(!Condition::DESKTOP.holds(|_| true, false));
         let both = Condition {
-            capability: Some(CapabilityFlag::Sync),
+            capability: Some(CapabilityFlag::Recording),
             tier: Some(Desktop::Desktop),
         };
         assert!(both.holds(on, true));

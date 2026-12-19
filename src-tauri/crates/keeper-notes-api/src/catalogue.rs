@@ -1,17 +1,15 @@
 //! The notes module's catalogue (story 123.8; DR-14): two reads of a ticked
 //! vault; then socket rung C: the ticked vaults, the list, a query, a note's
 //! history and the tags as reads, and create, trash and rename as writes
-//! (MA/OQ-1: no proposal form); and the `sync` module's (socket rung D). The
-//! handlers are keeper-core adapter's, over the `NotesVaults` and
-//! `SyncFolders` ports the shell implements (AD-56: vault IO is the shell's).
+//! (MA/OQ-1: no proposal form). The handlers are keeper-core adapter's, over
+//! the `NotesVaults` port the shell implements (AD-56: vault IO is the shell's).
 
 use keeper_runtime_api::{CliHint, Effect, Kind, OperationSpec, ProposalForm, Schema, Scope};
 
 use crate::{
     CreateAnswer, CreateInput, HistoryAnswer, HistoryInput, ListInput, NoteRef, NotesPage,
     NothingInput, QueryInput, ReadAnswer, ReadInput, RenameInput, SearchAnswer, SearchInput,
-    SyncNowAnswer, SyncNowInput, SyncStatusAnswer, TagsAnswer, TagsInput, TrashAnswer, TrashInput,
-    VaultsAnswer,
+    TagsAnswer, TagsInput, TrashAnswer, TrashInput, VaultsAnswer,
 };
 
 fn schema<T: schemars::JsonSchema>() -> Schema {
@@ -27,7 +25,7 @@ const READ: (Kind, Effect) = (Kind::Query, Effect::Read);
 /// `propose` (no proposal form, MA/OQ-1).
 const WRITE: (Kind, Effect) = (Kind::Command, Effect::Write);
 
-/// A socket rung C or D operation of `scope`, with no proposal form and no
+/// A socket rung C operation of `scope`, with no proposal form and no
 /// wire rule of its own: a path a write takes is held inside its vault by the
 /// handler (keeper-paths), refused the same way in every mode.
 const fn op(
@@ -213,34 +211,6 @@ pub static OPERATIONS: &[OperationSpec] = &[
         CliHint {
             words: &["notes", "rename"],
             positional: &["/vault", "/note", "/title"],
-        },
-    ),
-];
-
-/// The sync module's operations (socket rung D): the folders behind the
-/// ticked vaults, and no other.
-pub static SYNC_OPERATIONS: &[OperationSpec] = &[
-    op(
-        "sync.status",
-        READ,
-        Scope::App,
-        "the sync state of the folders behind the vaults ticked for the socket, without any \
-         remote address",
-        (schema::<NothingInput>, schema::<SyncStatusAnswer>),
-        CliHint {
-            words: &["sync", "status"],
-            positional: &[],
-        },
-    ),
-    op(
-        "sync.now",
-        WRITE,
-        VAULT,
-        "sync the folder behind a ticked vault now, as the person",
-        (schema::<SyncNowInput>, schema::<SyncNowAnswer>),
-        CliHint {
-            words: &["sync", "now"],
-            positional: &["/vault"],
         },
     ),
 ];

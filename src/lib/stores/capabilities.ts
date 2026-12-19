@@ -32,7 +32,6 @@ export const DEFAULT_CAPABILITIES: CapabilitiesVm = Object.freeze({
   shareOut: false,
   recording: false,
   transcription: false,
-  sync: false,
   notes: false,
   sessions: false,
   overlayTitleBar: false,
@@ -96,7 +95,6 @@ export function useCapabilitiesStore<T>(selector: (state: CapabilitiesState) => 
  * offers Reveal or Share by reading the two flags themselves, never the tier.
  */
 const TIER_NEUTRAL_FLAGS: Partial<Record<keyof CapabilitiesVm, true>> = {
-  sync: true,
   notes: true,
   sessions: true,
   shareOut: true,

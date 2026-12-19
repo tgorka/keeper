@@ -104,17 +104,9 @@ function entry(name: string, relativePath: string): FilesEntryVm {
     // and that is why Story 56.2's two additions reached it too.
     // `size` is what a real `stat` produced; `write` refuses because these are
     // panel-rendering fixtures and a panel must draw a listing identically
-    // whether or not the folder happens to be writable. `lfsOid` is null
-    // because these are ordinary files, not virtual ones — a null there is the
-    // statement that `size` came off the dirent.
+    // whether or not the folder happens to be writable.
     size: { bytes: 4300000, label: "4.3 MB" },
-    lfsOid: null,
     mtimeMs: 1700000000000,
-    // Story 56.9: `null` because an ordinary file has no release standing —
-    // keeper put none of these bytes here, so there is nothing to let go of.
-    release: null,
-    virtualChildren: 0,
-    virtualBytes: 0,
     folderRole: null,
     transcribable: false,
     transcript: null,
@@ -158,7 +150,7 @@ beforeEach(() => {
   toastError.mockReset();
   capabilitiesStore
     .getState()
-    .applySnapshot({ ...DEFAULT_CAPABILITIES, sync: true, revealInFileManager: true });
+    .applySnapshot({ ...DEFAULT_CAPABILITIES, revealInFileManager: true });
 });
 
 /** The note door: the item as it is mounted, inside a real Radix menu. */
@@ -280,7 +272,7 @@ describe("the file door — a panel's header", () => {
   it("offers no Reveal where the platform has no file manager, and still exports", async () => {
     capabilitiesStore
       .getState()
-      .applySnapshot({ ...DEFAULT_CAPABILITIES, sync: true, revealInFileManager: false });
+      .applySnapshot({ ...DEFAULT_CAPABILITIES, revealInFileManager: false });
     await mountFilePanel();
     fireEvent.click(await screen.findByRole("button", { name: EXPORT_FILE_LABEL }));
 

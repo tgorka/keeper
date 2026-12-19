@@ -47,7 +47,7 @@ import {
 } from "@/lib/ipc/client";
 import { accountStore, NO_ACCOUNT } from "@/lib/stores/account";
 import { voiceStore } from "@/lib/stores/voice";
-import { accountVm, driveOffer, matrixOffer, providerOffer } from "@/test/account-fixture";
+import { accountVm, matrixOffer, providerOffer } from "@/test/account-fixture";
 
 const mockState = vi.mocked(accountState);
 
@@ -141,7 +141,6 @@ describe("AccountSection signed in", () => {
         state: "needsSignIn",
         problem: true,
         repoMode: "oauth",
-        forgeConnected: false,
         sentence:
           "Connecting Acme's repository failed (keeper could not open the repository's sign-in page). Sign in again.",
       }),
@@ -152,7 +151,6 @@ describe("AccountSection signed in", () => {
         state: "offline",
         problem: true,
         repoMode: "oauth",
-        forgeConnected: false,
         sentence:
           "keeper could not reach Acme's repository to connect it. Check the connection, then sign in again.",
       }),
@@ -367,23 +365,23 @@ describe("AccountSection's settings line (Epic 84, UX-DR118)", () => {
   });
 
   it("counts what the other devices use, leaving out zeros and saying one as one", () => {
-    const offers = (drives: number, providers: number, matrix: number) =>
+    const offers = (providers: number, matrix: number) =>
       accountVm({
         offers: {
-          drives: Array.from({ length: drives }, (_, i) => driveOffer({ key: `d${i}` })),
           providers: Array.from({ length: providers }, (_, i) => providerOffer({ key: `p${i}` })),
           matrix: Array.from({ length: matrix }, (_, i) => matrixOffer({ key: `m${i}` })),
         },
       });
-    expect(accountSyncLine(offers(2, 1, 0))).toBe(
-      `${SYNCED} On your other devices: 2 drives, 1 model provider.`,
+    expect(accountSyncLine(offers(1, 0))).toBe(
+      `${SYNCED} On your other devices: 1 model provider.`,
     );
-    expect(accountSyncLine(offers(1, 2, 3))).toBe(
-      `${SYNCED} On your other devices: 1 drive, 2 model providers, 3 Matrix accounts.`,
+    expect(accountSyncLine(offers(2, 3))).toBe(
+      `${SYNCED} On your other devices: 2 model providers, 3 Matrix accounts.`,
     );
-    expect(accountSyncLine(offers(0, 0, 1))).toBe(
+    expect(accountSyncLine(offers(0, 1))).toBe(
       `${SYNCED} On your other devices: 1 Matrix account.`,
     );
+    expect(accountSyncLine(offers(0, 0))).toBe(SYNCED);
   });
 });
 

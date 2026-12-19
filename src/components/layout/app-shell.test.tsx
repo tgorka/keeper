@@ -48,13 +48,6 @@ const beginTitleBarDrag = vi.fn();
  */
 const DESKTOP_WITHOUT_VIEWS = { ...DEFAULT_CAPABILITIES, trayIcon: true };
 
-/**
- * A desktop that can sync. `sync` alone stopped telling the tiers apart in
- * Epic 66 (a phone can sync too), so the fixture carries the same kind of
- * desktop-only flag as above or the shell renders the phone stack.
- */
-const DESKTOP_WITH_SYNC = { ...DESKTOP_WITHOUT_VIEWS, sync: true };
-
 // The band's drag path is asserted here as "the app asked for a drag"; what the
 // window layer answers is `titlebar-drag`'s own suite.
 vi.mock("@/lib/titlebar-drag", () => ({
@@ -352,95 +345,22 @@ describe("AppShell", () => {
     expect(screen.queryByRole("region", { name: "Recordings" })).not.toBeInTheDocument();
   });
 
-  // ── Sync view (Story 32.5) ─────────────────────────────────────────────────
-  it("renders the Sync pane for the sync view when the capability is on", () => {
-    capabilitiesStore.getState().applySnapshot(DESKTOP_WITH_SYNC);
-    primaryViewStore.getState().setView("sync");
-    render(<AppShell />);
-
-    expect(screen.getByRole("region", { name: "Sync" })).toBeInTheDocument();
-    expect(screen.queryByText("Select a conversation to start reading.")).not.toBeInTheDocument();
-  });
-
-  it("does not render the Sync pane when the sync capability is off", () => {
-    // A stale "sync" primary-view must never show the pane on a machine with no
-    // usable `git`, where every command behind it rejects as unsupported.
-    capabilitiesStore.getState().applySnapshot(DESKTOP_WITHOUT_VIEWS);
-    primaryViewStore.getState().setView("sync");
-    render(<AppShell />);
-
-    expect(screen.queryByRole("region", { name: "Sync" })).not.toBeInTheDocument();
-  });
-
   // ── Files view (Story 43.8) ────────────────────────────────────────────────
-  it("renders the Files pane for the files view when the sync capability is on", () => {
-    capabilitiesStore.getState().applySnapshot(DESKTOP_WITH_SYNC);
+  it("renders the Files pane for the files view", () => {
+    capabilitiesStore.getState().applySnapshot(DESKTOP_WITHOUT_VIEWS);
     primaryViewStore.getState().setView("files");
     render(<AppShell />);
 
     expect(screen.getByRole("region", { name: "Files" })).toBeInTheDocument();
     // The browser replaces the chat cluster rather than sitting beside it.
     expect(screen.queryByText("Select a conversation to start reading.")).not.toBeInTheDocument();
-    // Sibling surfaces, not the same one.
-    expect(screen.queryByRole("region", { name: "Sync" })).not.toBeInTheDocument();
   });
 
-  it("does not render the Files pane when the sync capability is off", () => {
-    // A stale "files" primary-view must never show a browser over folders this
-    // build cannot sync — the same rule the Sync pane above is gated by.
-    capabilitiesStore.getState().applySnapshot(DESKTOP_WITHOUT_VIEWS);
+  it("renders the Files pane with the default capabilities", () => {
     primaryViewStore.getState().setView("files");
     render(<AppShell />);
 
-    expect(screen.queryByRole("region", { name: "Files" })).not.toBeInTheDocument();
-  });
-
-  // ── Tasks view (Story 59.12, corrected by 59.13) ───────────────────────────
-  it("keeps an empty panel strip out of the Tasks view, so the pane owns the surface", () => {
-    // The defect Story 59.13 measured. The strip is a claimant — `grow shrink
-    // basis-[280px] min-w-[280px]` — and mounted unconditionally it took 628 of
-    // a 1024px window to render one sentence, leaving the pane's detail region
-    // 28px and the add form inside it 0px wide. Right for Files and Notes, where
-    // the strip IS the document area; wrong here, where Story 59.1's detail
-    // region already is.
-    //
-    // A `queryByLabelText` and not a width assertion, deliberately: jsdom lays
-    // nothing out, so the only thing a component test can own is whether the
-    // claimant is in the tree at all. The widths are measured with `dev/probe`.
-    // The desktop's Tasks view: `sessions` alone is a phone with a zone (98.2).
-    capabilitiesStore
-      .getState()
-      .applySnapshot({ ...DEFAULT_CAPABILITIES, trayIcon: true, sessions: true });
-    primaryViewStore.getState().setView("tasks");
-    render(<AppShell />);
-
-    expect(screen.getByRole("region", { name: "Tasks" })).toBeInTheDocument();
-    expect(screen.queryByLabelText("Open panels")).not.toBeInTheDocument();
-  });
-
-  it("puts the panel strip beside the Tasks pane once a panel is holding something", () => {
-    // The reachability half of Story 59.12, and it belongs here because nothing
-    // else can assert it: the pane writes a `task` target into `panelsStore` and
-    // the strip renders it, but the two are only ever siblings HERE. Untested, a
-    // pane that composed no strip would ship a gesture with nothing on the other
-    // end of it — which is the shape of the report that started 59.12.
-    //
-    // A FILE target on purpose: the condition is "some panel holds something",
-    // not "some panel holds a task". A file left open in the Files surface is
-    // still a document somebody asked to keep, and it must not vanish because
-    // the reader pressed ⌘8.
-    // The desktop's Tasks view: `sessions` alone is a phone with a zone (98.2).
-    capabilitiesStore
-      .getState()
-      .applySnapshot({ ...DEFAULT_CAPABILITIES, trayIcon: true, sessions: true });
-    primaryViewStore.getState().setView("tasks");
-    act(() => {
-      panelsStore.getState().openPanel({ kind: "file", profileId: "p1", relativePath: "notes.md" });
-    });
-    render(<AppShell />);
-
-    expect(screen.getByRole("region", { name: "Tasks" })).toBeInTheDocument();
-    expect(screen.getByLabelText("Open panels")).toBeInTheDocument();
+    expect(screen.getByRole("region", { name: "Files" })).toBeInTheDocument();
   });
 
   // ── Overlay-titlebar drag band (Story 34.2) ────────────────────────────────
@@ -596,7 +516,7 @@ describe("AppShell", () => {
       ],
       "p",
     );
-    capabilitiesStore.getState().applySnapshot(DESKTOP_WITH_SYNC);
+    capabilitiesStore.getState().applySnapshot(DESKTOP_WITHOUT_VIEWS);
     primaryViewStore.getState().setView("files");
 
     render(<AppShell />);
@@ -625,7 +545,7 @@ describe("AppShell", () => {
   it("restores the folders the Files tree last had open", async () => {
     // biome-ignore lint/suspicious/noDocumentCookie: arranging cookie state is this test's subject
     document.cookie = filesTreeCookie(new Set([nodeKey("p1", ""), nodeKey("p1", "docs")]));
-    capabilitiesStore.getState().applySnapshot(DESKTOP_WITH_SYNC);
+    capabilitiesStore.getState().applySnapshot(DESKTOP_WITHOUT_VIEWS);
     primaryViewStore.getState().setView("files");
 
     render(<AppShell />);

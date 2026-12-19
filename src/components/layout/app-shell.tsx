@@ -34,7 +34,6 @@ import { useRecordingShortcut } from "@/hooks/use-recording-shortcut";
 import { useSearchShortcuts } from "@/hooks/use-search-shortcuts";
 import { useSessionsShortcut } from "@/hooks/use-sessions-shortcut";
 import { useShellLayout } from "@/hooks/use-shell-layout";
-import { useTasksShortcut } from "@/hooks/use-tasks-shortcut";
 import { useUnreadJump } from "@/hooks/use-unread-jump";
 import { useVerification } from "@/hooks/use-verification";
 import { useViewShortcuts } from "@/hooks/use-view-shortcuts";
@@ -88,9 +87,6 @@ export function AppShell() {
   // Wire ⌘7 to the Sessions board and ⌘⌥L to log-today (Phase 7, FR-251);
   // self-gated on the sessions capability by the same rule.
   useSessionsShortcut();
-  // Wire ⌘8 to the Tasks view (Epic 57, FR-351, FR-352), self-gated on the same
-  // capability — the third surface over the one `sync.db` (AD-137).
-  useTasksShortcut();
   // Wire ⌘3 to the Approval Pane (Story 7.3).
   useApprovalShortcut();
   // Wire ⌘K to toggle the command palette (Story 9.1).

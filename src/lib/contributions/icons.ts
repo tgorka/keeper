@@ -10,7 +10,6 @@
 import {
   Archive,
   Cable,
-  CalendarClock,
   Film,
   FlaskConical,
   FolderSync,
@@ -58,7 +57,6 @@ export const ICONS: Readonly<Record<string, LucideIcon>> = {
   "notebook-pen": NotebookPen,
   waypoints: Waypoints,
   "flask-conical": FlaskConical,
-  "calendar-clock": CalendarClock,
   settings: Settings,
 };
 

@@ -42,13 +42,10 @@ export type PhoneSurface =
  * for it. Gated where the desktop is (`sync`, `files`, `notes`, `sessions`),
  * by the same fact: the view is present in the shell registry for these
  * capabilities — absent, never a dead level, where the build cannot do the
- * thing. Files rides `sync` exactly as the desktop's nav entry does (Story
- * 66.3, AD-200): where no folder can be synced there is nothing to browse.
- * Notes rides `notes`, which since Story 66.4 is `sync` on every tier — a vault
- * is a synced folder, and the phone has the folder now. Sessions rides
- * `sessions`, which on a phone is true only while a folder there has a
- * sessions zone (98.2, `sessions_capability_of`); the Tasks view has no phone
- * surface.
+ * thing. Sync is the drives' sync with the server and Files their browser
+ * (both present on every tier since git folder sync ended, 121.4). Notes
+ * rides `notes`. Sessions rides `sessions`, which on a phone is true only
+ * while a folder there has a sessions zone (98.2, `sessions_capability_of`).
  */
 export function phoneSurfaceFor(
   view: PrimaryView,

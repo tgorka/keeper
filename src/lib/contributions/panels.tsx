@@ -16,7 +16,6 @@
  */
 import { ExportFileButton } from "@/components/export/export-file-button";
 import type { SlotFills } from "@/components/layout/slot";
-import { RUN_PANEL } from "@/components/layout/task-run-panel";
 import { NOTE_PANEL } from "@/components/notes/note-panel";
 import type { PanelKindBinding } from "@/lib/panel-kinds";
 
@@ -30,7 +29,6 @@ export const HOST_PANEL_KIND = "file";
  */
 export const PANEL_KINDS: Readonly<Record<string, PanelKindBinding<unknown>>> = Object.freeze({
   note: NOTE_PANEL,
-  run: RUN_PANEL,
 });
 
 /** The file panel's controls, before fold and close. */
