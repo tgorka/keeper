@@ -224,7 +224,9 @@ describe("the a2ui panel kind (E03-REQ-06, E03-REQ-09)", () => {
     });
     panelsStore.getState().openPanel(FILE);
     panelsStore.getState().presentPanel(TARGET);
-    render(<PanelStrip />);
+    await act(async () => {
+      render(<PanelStrip />);
+    });
     const section = panel(TRIAGE_TITLE);
     expect(within(section).getByText(A2UI_CATALOG_UNKNOWN_SENTENCE)).toBeInTheDocument();
     expect(within(section).getByText(A2UI_SOURCE_BADGE)).toBeInTheDocument();

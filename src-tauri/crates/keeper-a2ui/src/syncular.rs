@@ -194,6 +194,11 @@ struct State {
     /// definition_rev)`: a replica row ordered below it is answered with
     /// the tombstone again (Review 2 (Neon), finding 9).
     deleted: BTreeMap<String, (u64, u64)>,
+    /// The surfaces whose definition arrived from a replica (the last
+    /// change of it was an arrival's): never written back as this
+    /// device's own, an undrawn one of a newer catalog, which this device
+    /// never validated, above all (review of E03.2, important 2).
+    adopted: BTreeSet<String>,
 }
 
 struct Inner {
@@ -620,6 +625,9 @@ impl SyncularBackend {
                                 .as_ref()
                                 .is_none_or(|b| definition_key(b) != definition_key(row));
                             if key_moved {
+                                state.adopted.insert(id.to_owned());
+                            }
+                            if key_moved {
                                 // A replica's greater definition replaced
                                 // ours: our own still waiting is older and
                                 // must not be written over it (Review 2
@@ -659,6 +667,7 @@ impl SyncularBackend {
                                 .as_ref()
                                 .is_none_or(|b| definition_key(b) != definition_key(row));
                             if key_moved {
+                                state.adopted.remove(id);
                                 let values = self.surface_values(row, now);
                                 let row_id = self.surface_row_id(id);
                                 Self::put(state, now, id, Table::Surfaces, row_id, values);
@@ -682,7 +691,14 @@ impl SyncularBackend {
                         // An agent's surface the target may not reach:
                         // nothing of it leaves this device, and what left
                         // before is withdrawn below.
-                        Origin::Local => {}
+                        Origin::Local => {
+                            if before
+                                .as_ref()
+                                .is_none_or(|b| definition_key(b) != definition_key(row))
+                            {
+                                state.adopted.remove(id);
+                            }
+                        }
                     }
                 }
                 Change::ReplaceState {
@@ -809,6 +825,7 @@ impl SyncularBackend {
                     }
                 }
                 Change::DeleteSurface { surface_id } => {
+                    state.adopted.remove(surface_id);
                     let row = state.known.remove(surface_id);
                     state.actions.remove(surface_id);
                     let replicated = state.replicated.remove(surface_id);
@@ -852,6 +869,7 @@ impl SyncularBackend {
                     // From this device only: the replica keeps it, and a
                     // write of it that fails is not given back.
                     state.known.remove(surface_id);
+                    state.adopted.remove(surface_id);
                     state.actions.remove(surface_id);
                     state.queue.remove(surface_id);
                     state.in_flight.remove(surface_id);
@@ -1018,12 +1036,20 @@ impl SyncularBackend {
                 // sweep withdraws it if it may not be.
                 state.replicated.insert(id.to_owned());
             }
+            if origins.definition_arrived {
+                state.adopted.insert(id.to_owned());
+            } else {
+                state.adopted.remove(id);
+            }
             if !replicable(row, policy) {
                 continue;
             }
             let local_key = definition_key(row);
             let replica_key = replica_keys.get(id);
-            if replica_key.is_none_or(|replica| *replica < local_key) {
+            // An adopted definition is another device's: never written as
+            // this device's own.
+            if !origins.definition_arrived && replica_key.is_none_or(|replica| *replica < local_key)
+            {
                 let values = self.surface_values(row, now);
                 Self::put(
                     state,
@@ -1430,7 +1456,10 @@ impl SyncularBackend {
                     .map(|&(epoch, rev)| (epoch, rev, definition_key_of(epoch, rev, None, None)));
                 match state.known.get(&held.surface_id).cloned() {
                     Some(local) if remote <= definition_key(&local) => {
-                        if remote < definition_key(&local) && replicable(&local, policy) {
+                        if remote < definition_key(&local)
+                            && replicable(&local, policy)
+                            && !state.adopted.contains(&held.surface_id)
+                        {
                             let values = self.surface_values(&local, now);
                             let row_id = self.surface_row_id(&local.surface_id);
                             Self::put(
@@ -1615,7 +1644,10 @@ impl StateBackend for SyncularBackend {
 
     /// Every surface `a2ui.db` holds; what the replica lacks of them is
     /// queued, and the tombstones of the surfaces deleted here are known
-    /// again.
+    /// again. Called by `Store::open` before [`SyncularBackend::run`] or a
+    /// flush writes anything (`compose` spawns neither first): the rows the
+    /// store refuses as it opens are evicted by one commit that drops what
+    /// this queued for them, so none of them is written.
     fn load(&self) -> Result<Vec<StoredSurface>, PortError> {
         let stored = self.inner.local.load()?;
         let with_origins = stored

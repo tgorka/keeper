@@ -552,9 +552,13 @@ fn path_error(error: PortError) -> A2uiError {
     }
 }
 
-fn parse_definition(text: &str) -> Result<Definition, A2uiError> {
+/// A stored definition's text, read as an arrival's is: within
+/// `a2uiBatchMaxBytes`, and parsing as a [`Definition`] (`a2ui_definition`
+/// otherwise; the error names no payload).
+fn stored_definition(text: &str) -> Result<Definition, A2uiError> {
+    batch_bytes(text.len())?;
     serde_json::from_str(text)
-        .map_err(|e| A2uiError::internal(format!("a stored definition does not parse: {e}")))
+        .map_err(|_| A2uiError::refuse(reason::DEFINITION, "a stored definition does not parse"))
 }
 
 fn components_of(live: &Live) -> &[Map<String, Value>] {
@@ -699,7 +703,24 @@ impl Store {
         let peer = backend.peer_id()?;
         let mut floors = backend.floors()?;
         let mut surfaces = BTreeMap::new();
+        // A row whose definition does not parse (a field a later keeper
+        // added, corrupt JSON) or passes `a2uiBatchMaxBytes` is evicted with
+        // the others `revalidate` refuses; it never keeps the store from
+        // opening (review of E03.2, important 1).
+        let mut unreadable = Vec::new();
         for stored in backend.load()? {
+            let definition = match stored.row.definition.as_deref().map(stored_definition) {
+                None => None,
+                Some(Ok(definition)) => Some(definition),
+                Some(Err(error)) => {
+                    tracing::warn!(
+                        reason = error.reason().unwrap_or_default(),
+                        "a2ui: a stored definition its catalog refuses was evicted"
+                    );
+                    unreadable.push(stored.row);
+                    continue;
+                }
+            };
             let mut doc = codec.empty(peer)?;
             if let Some(snapshot) = &stored.snapshot {
                 codec.import(&mut doc, &snapshot.bytes)?;
@@ -707,12 +728,6 @@ impl Store {
             for delta in &stored.deltas {
                 codec.import(&mut doc, delta)?;
             }
-            let definition = stored
-                .row
-                .definition
-                .as_deref()
-                .map(parse_definition)
-                .transpose()?;
             surfaces.insert(
                 stored.row.surface_id.clone(),
                 Live {
@@ -724,7 +739,7 @@ impl Store {
                 },
             );
         }
-        Self::revalidate(backend.as_ref(), &mut surfaces, &mut floors)?;
+        Self::revalidate(backend.as_ref(), unreadable, &mut surfaces, &mut floors)?;
         Ok(Self {
             backend,
             codec,
@@ -737,7 +752,9 @@ impl Store {
     }
 
     /// Check each stored live definition as an arrival's is, and evict from
-    /// this device each one refused (E03-REQ-37): a drawn one against the
+    /// this device each one refused (E03-REQ-37), with the `unreadable`
+    /// rows `open` could not read (past `a2uiBatchMaxBytes`, or not a
+    /// definition), in one commit: a drawn one against the
     /// catalog, an undrawn (newer) one against its bounds and grammar, any
     /// other catalog id outright. A row written by an older or broken build,
     /// or edited on disk, is never drawn or streamed. Its floor rises as an
@@ -748,6 +765,7 @@ impl Store {
     /// failed.
     fn revalidate(
         backend: &dyn StateBackend,
+        unreadable: Vec<SurfaceRow>,
         surfaces: &mut BTreeMap<String, Live>,
         floors: &mut Floors,
     ) -> Result<(), A2uiError> {
@@ -768,21 +786,26 @@ impl Store {
                 }
             }
         }
-        if refused.is_empty() {
+        let mut gone: Vec<SurfaceRow> = unreadable;
+        gone.extend(
+            refused
+                .iter()
+                .filter_map(|id| surfaces.remove(id).map(|live| live.row)),
+        );
+        if gone.is_empty() {
             return Ok(());
         }
-        let changes: Vec<Change> = refused
+        // One transaction: every refused row goes, or none does.
+        let changes: Vec<Change> = gone
             .iter()
-            .map(|id| Change::EvictSurface {
-                surface_id: id.clone(),
+            .map(|row| Change::EvictSurface {
+                surface_id: row.surface_id.clone(),
             })
             .collect();
         backend.commit(&changes)?;
-        for id in refused {
-            if let Some(gone) = surfaces.remove(&id) {
-                let floor = floors.get(&id).copied().unwrap_or_default();
-                floors.insert(id, floor.raised(&gone.row, false));
-            }
+        for row in gone {
+            let floor = floors.get(&row.surface_id).copied().unwrap_or_default();
+            floors.insert(row.surface_id.clone(), floor.raised(&row, false));
         }
         Ok(())
     }

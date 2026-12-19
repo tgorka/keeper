@@ -3209,3 +3209,63 @@ fn an_undrawn_surface_takes_no_action() {
         .any(|message| matches!(message, A2uiMessage::CreateSurface { .. })));
     store.action_emit(emit(id, &ulid(2))).expect("an action");
 }
+
+/// Review of E03.2 (important 2): a definition this device adopted (an
+/// undrawn one of a newer catalog above all, which it never validated) is
+/// never written to the replica as its own: not by the pull that finds a
+/// lower definition there, not by a restart's catch-up.
+#[test]
+fn an_adopted_definition_is_never_uploaded_as_its_own() {
+    let clock = ManualClock::at(T0);
+    let hub = Hub::new();
+    let a = device(&hub, "dev-a", &clock, false, false);
+    let mut b = device(&hub, "dev-b", &clock, false, false);
+    adopted(&clock, &a, &b, "orders", json!({"title": "one"}));
+    assert_eq!(by_client(&hub, "a2ui_surfaces", "dev-b"), 0);
+    // A newer catalog's definition of the same surface reaches B by another
+    // way than this replica (another domain, a relay), above A's row.
+    use keeper_a2ui_api::StateBackend as _;
+    let row = b.sync.surface("orders").expect("read").expect("held").row;
+    let newer = catalog_definition("keeper:a2ui/v2", None, &future_components());
+    assert_eq!(
+        arrive_definition(
+            &b.store,
+            "orders",
+            row.epoch,
+            row.definition_rev + 4,
+            newer.clone()
+        ),
+        Receipt::Applied
+    );
+    // A replaces its definition: a row below B's adopted one reaches B's
+    // pull, which must not answer it with the adopted definition as B's.
+    let mut replaced = upsert("orders");
+    replaced.title = Some("Orders 2".to_owned());
+    a.store
+        .surface_upsert(Caller::Person, replaced)
+        .expect("replace on A");
+    // Another device's surface that only arrived, never in this replica.
+    assert_eq!(
+        arrive_definition(&b.store, "relayed", 1 << 20, 1, newer),
+        Receipt::Applied
+    );
+    settle(&clock, &[&a, &b]);
+    assert_eq!(
+        by_client(&hub, "a2ui_surfaces", "dev-b"),
+        0,
+        "the pull put no adopted definition back as B's"
+    );
+    b.reopen(&clock);
+    settle(&clock, &[&a, &b]);
+    assert_eq!(
+        by_client(&hub, "a2ui_surfaces", "dev-b"),
+        0,
+        "the restart's catch-up uploaded no adopted definition"
+    );
+    // B's own definition still goes up.
+    b.store
+        .surface_upsert(Caller::Person, upsert("mine"))
+        .expect("create");
+    settle(&clock, &[&a, &b]);
+    assert_eq!(by_client(&hub, "a2ui_surfaces", "dev-b"), 1);
+}

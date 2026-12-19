@@ -642,13 +642,18 @@ export function createA2uiMirror(
         defined
           ? [
               { version: "1.0", createSurface: { surfaceId, catalogId: next.catalogId } },
-              {
-                version: "1.0",
-                updateComponents: {
-                  surfaceId,
-                  components: jsonClone(next.components) as Record<string, unknown>[],
-                },
-              },
+              // A surface this keeper cannot draw hands its renderer no components.
+              ...(next.catalogKnown
+                ? [
+                    {
+                      version: "1.0",
+                      updateComponents: {
+                        surfaceId,
+                        components: jsonClone(next.components) as Record<string, unknown>[],
+                      },
+                    } as A2uiMessage,
+                  ]
+                : []),
               stateMessage,
             ]
           : [stateMessage],

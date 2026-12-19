@@ -131,6 +131,11 @@ describe("the keeper:a2ui/v1 catalog file", () => {
       expect(canonicalJson({ b: [1, { d: "x", c: null }], a: true })).toBe(
         '{"a":true,"b":[1,{"c":null,"d":"x"}]}',
       );
+      // As JSON.stringify writes a document: an undefined member is left out, an undefined item
+      // is null, so the digest of an object equals the digest of its JSON.
+      expect(canonicalJson({ b: undefined, a: [undefined, 1] })).toBe('{"a":[null,1]}');
+      const withHole = { z: 1, y: undefined, x: { w: undefined } };
+      expect(canonicalJson(withHole)).toBe(canonicalJson(JSON.parse(JSON.stringify(withHole))));
       const base = document as unknown as Record<string, unknown>;
       expect(catalogDigest({ ...base, about: "other", capabilities: {} })).toBe(document.digest);
       expect(catalogDigest({ ...base, functions: [...document.functions, "extra"] })).not.toBe(

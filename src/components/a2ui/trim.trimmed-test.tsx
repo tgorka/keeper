@@ -30,7 +30,7 @@ describe("the A2UI trim's stubs", () => {
         versions: ["v1.0"],
         includeInlineCatalogs: true,
       }),
-    ).toThrow(/^a2ui trimmed: /);
+    ).toThrow("a2ui trimmed: serializeCatalogDocument");
     expect(() => keeper.validationSchema).toThrow("a2ui trimmed: generateValidationSchema");
     // The pre-1.0 inline catalog calls `zodToJsonSchema` straight from the message processor, so
     // this proves the third stub is the module resolved.

@@ -79,6 +79,11 @@ const MIGRATIONS: &[&str] = &[
     // agents server refuses a change of it); absent for an arrived delta
     // and one written before v4.
     "ALTER TABLE delta ADD COLUMN created_at_ms INTEGER;",
+    // v5 (E03 story 2, review): whether a surface's definition arrived from
+    // a replica, so a replicating backend never writes an adopted (and,
+    // from a newer catalog, unvalidated) definition as this device's own.
+    // A row written before v5 reads as its own, as it always did.
+    "ALTER TABLE surface ADD COLUMN definition_arrived INTEGER NOT NULL DEFAULT 0;",
 ];
 
 /// The key of the database's peer id in `meta`.
@@ -89,6 +94,9 @@ const PEER_KEY: &str = "peer_id";
 /// device's own writes: what a replicating backend never uploads as its own.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Origins {
+    /// The definition arrived: the last commit that changed it was an
+    /// arrival's.
+    pub(crate) definition_arrived: bool,
     /// The snapshot arrived (or there is none).
     pub(crate) snapshot_arrived: bool,
     /// Per delta, in the order [`StoredSurface::deltas`] holds them.
@@ -230,6 +238,15 @@ impl LocalSqliteBackend {
     /// Which of `surface_id`'s stored blobs arrived from a replica.
     pub(crate) fn origins(&self, surface_id: &str) -> Result<Origins, PortError> {
         let conn = self.conn()?;
+        let definition_arrived = conn
+            .query_row(
+                "SELECT definition_arrived FROM surface WHERE surface_id = ?1",
+                [surface_id],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()
+            .map_err(storage)?
+            .is_some_and(|arrived| arrived != 0);
         let snapshot_arrived = conn
             .query_row(
                 "SELECT arrived FROM snapshot WHERE surface_id = ?1",
@@ -257,6 +274,7 @@ impl LocalSqliteBackend {
             .into_iter()
             .unzip();
         Ok(Origins {
+            definition_arrived,
             snapshot_arrived,
             deltas_arrived,
             deltas_created_ms,
@@ -470,9 +488,15 @@ fn apply(
     match change {
         Change::PutSurface(row) => {
             tx.prepare_cached(&format!(
-                "INSERT INTO surface ({SURFACE_COLUMNS}) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) \
-                 ON CONFLICT (surface_id) DO UPDATE SET title = excluded.title, \
+                "INSERT INTO surface ({SURFACE_COLUMNS}, definition_arrived) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) \
+                 ON CONFLICT (surface_id) DO UPDATE SET \
+                 definition_arrived = CASE WHEN surface.definition IS excluded.definition \
+                 AND surface.title IS excluded.title \
+                 AND surface.definition_rev = excluded.definition_rev \
+                 AND surface.epoch = excluded.epoch \
+                 THEN surface.definition_arrived ELSE excluded.definition_arrived END, \
+                 title = excluded.title, \
                  definition_rev = excluded.definition_rev, definition = excluded.definition, \
                  revision = excluded.revision, owner_token_sha256 = excluded.owner_token_sha256, \
                  last_active_ms = excluded.last_active_ms, action_seq = excluded.action_seq, \
@@ -490,6 +514,7 @@ fn apply(
                     to_sql(row.action_seq),
                     to_sql(row.epoch),
                     i64::from(row.wire_authored),
+                    i64::from(arrived),
                 ])
             })
             .map_err(storage)?;

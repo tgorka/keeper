@@ -2189,7 +2189,16 @@ fn a_stored_definition_its_catalog_refuses_is_evicted_on_open() {
     let dir = tempfile::tempdir().expect("dir");
     let clock = ManualClock::at(T0);
     let store = open(dir.path(), &clock);
-    for id in ["orders", "pictures", "future", "elsewhere", "malformed"] {
+    for id in [
+        "orders",
+        "pictures",
+        "future",
+        "elsewhere",
+        "malformed",
+        "unknown_key",
+        "corrupt",
+        "oversized",
+    ] {
         store
             .surface_upsert(Caller::Person, upsert(id))
             .expect("create");
@@ -2220,12 +2229,41 @@ fn a_stored_definition_its_catalog_refuses_is_evicted_on_open() {
         "components": [{"id": "root", "component": "Text", "text": "hi"}],
     })
     .to_string();
+    // A field a later keeper added (as `catalog_digest` is now), JSON that
+    // does not parse, and a definition past `a2uiBatchMaxBytes`: each is
+    // evicted alone; none keeps the store from opening.
+    let unknown_key = json!({
+        "catalog_id": keeper_a2ui_api::CATALOG_ID,
+        "components": [{"id": "root", "component": "Text", "text": "hi"}],
+        "layout": "grid",
+    })
+    .to_string();
+    let corrupt = "{\"catalog_id\": \"keeper:a2ui/v1\", \"components\": [".to_owned();
+    let long_text = "y".repeat(1_000);
+    let oversized_components: Vec<Value> = (0..100)
+        .map(|i| {
+            if i == 0 {
+                json!({"id": "root", "component": "Text", "text": long_text})
+            } else {
+                json!({"id": format!("t{i}"), "component": "Text", "text": long_text})
+            }
+        })
+        .collect();
+    let oversized = json!({
+        "catalog_id": keeper_a2ui_api::CATALOG_ID,
+        "components": oversized_components,
+    })
+    .to_string();
+    assert!(u64::try_from(oversized.len()).expect("len") > LIMITS.batch_max_bytes);
     let conn = db(dir.path());
     for (id, text) in [
         ("pictures", &image),
         ("future", &future),
         ("elsewhere", &other),
         ("malformed", &malformed),
+        ("unknown_key", &unknown_key),
+        ("corrupt", &corrupt),
+        ("oversized", &oversized),
     ] {
         conn.execute(
             "UPDATE surface SET definition = ?1 WHERE surface_id = ?2",
@@ -2241,7 +2279,8 @@ fn a_stored_definition_its_catalog_refuses_is_evicted_on_open() {
     let logged = warnings.lock().expect("lock").join("\n");
     assert!(logged.contains(reason::NOT_IN_CATALOG), "{logged}");
     assert!(logged.contains(reason::DEFINITION), "{logged}");
-    for payload in ["Image", "x.example", "pictures", "other:x"] {
+    assert!(logged.contains(reason::BATCH_BYTES), "{logged}");
+    for payload in ["Image", "x.example", "pictures", "other:x", "grid", "yyyy"] {
         assert!(!logged.contains(payload), "a payload in the log: {payload}");
     }
 
@@ -2249,7 +2288,14 @@ fn a_stored_definition_its_catalog_refuses_is_evicted_on_open() {
         reason_of(store.state_get(Caller::Person, get("pictures", None))),
         Some(reason::UNKNOWN_SURFACE)
     );
-    for id in ["pictures", "elsewhere", "malformed"] {
+    for id in [
+        "pictures",
+        "elsewhere",
+        "malformed",
+        "unknown_key",
+        "corrupt",
+        "oversized",
+    ] {
         assert_eq!(
             reason_of(store.state_get(Caller::Person, get(id, None))),
             Some(reason::UNKNOWN_SURFACE),
