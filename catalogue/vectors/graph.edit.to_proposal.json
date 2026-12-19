@@ -1,0 +1,215 @@
+{
+  "about": "journey story 1.2 (RJ/AD-3): committed vectors of keeper-graph-api's edit_to_proposal for graph.edit, the edit forwarded to graph.propose as it is, decoded strictly; the snapshot carries this file's digest, so a changed case fails scripts/check-catalogue.py until its classification line is written.",
+  "cases": [
+    {
+      "id": "set-property",
+      "input": {
+        "edit": {
+          "kind": "set_property",
+          "node_id": "01JF0000000000000000000001",
+          "key": "okf:status",
+          "value": {
+            "kind": "text",
+            "value": "Reviewed"
+          }
+        },
+        "target": {
+          "server": "https://hq.example",
+          "domain": "work"
+        }
+      },
+      "expect": {
+        "target": {
+          "server": "https://hq.example",
+          "domain": "work"
+        },
+        "edit": {
+          "kind": "set_property",
+          "node_id": "01JF0000000000000000000001",
+          "key": "okf:status",
+          "value": {
+            "kind": "text",
+            "value": "Reviewed"
+          }
+        }
+      }
+    },
+    {
+      "id": "set-view",
+      "input": {
+        "edit": {
+          "kind": "set_view",
+          "node_id": "01JF0000000000000000000002",
+          "mode": "records",
+          "rows": 4,
+          "sort": "date"
+        },
+        "target": {
+          "server": "https://hq.example",
+          "domain": "work"
+        }
+      },
+      "expect": {
+        "target": {
+          "server": "https://hq.example",
+          "domain": "work"
+        },
+        "edit": {
+          "kind": "set_view",
+          "node_id": "01JF0000000000000000000002",
+          "mode": "records",
+          "rows": 4,
+          "sort": "date"
+        }
+      }
+    },
+    {
+      "id": "connect-to-a-new-node",
+      "input": {
+        "edit": {
+          "kind": "connect",
+          "node_id": "01JF0000000000000000000001",
+          "relation": "okf:links_to",
+          "outgoing": true,
+          "target": {
+            "kind": "new",
+            "title": "T",
+            "node_kind": "Concept"
+          }
+        },
+        "target": {
+          "server": "https://hq.example",
+          "domain": "work"
+        }
+      },
+      "expect": {
+        "target": {
+          "server": "https://hq.example",
+          "domain": "work"
+        },
+        "edit": {
+          "kind": "connect",
+          "node_id": "01JF0000000000000000000001",
+          "relation": "okf:links_to",
+          "outgoing": true,
+          "target": {
+            "kind": "new",
+            "title": "T",
+            "node_kind": "Concept"
+          }
+        }
+      }
+    },
+    {
+      "id": "set-priority",
+      "input": {
+        "edit": {
+          "kind": "set_priority",
+          "node_id": "01JF0000000000000000000001",
+          "priority": "high"
+        },
+        "target": {
+          "server": "https://hq.example",
+          "domain": "work"
+        }
+      },
+      "expect": {
+        "target": {
+          "server": "https://hq.example",
+          "domain": "work"
+        },
+        "edit": {
+          "kind": "set_priority",
+          "node_id": "01JF0000000000000000000001",
+          "priority": "high"
+        }
+      }
+    },
+    {
+      "id": "a-member-beside-the-edit-refused",
+      "input": {
+        "edit": {
+          "kind": "archive_node",
+          "node_id": "01JF0000000000000000000001"
+        },
+        "target": {
+          "server": "https://hq.example",
+          "domain": "work"
+        },
+        "extra": 1
+      },
+      "expect": {
+        "invalid_argument": "/extra"
+      }
+    },
+    {
+      "id": "an-unknown-edit-member-refused",
+      "input": {
+        "edit": {
+          "kind": "set_title",
+          "node_id": "01JF0000000000000000000001",
+          "title": "T",
+          "bogus": 1
+        },
+        "target": {
+          "server": "https://hq.example",
+          "domain": "work"
+        }
+      },
+      "expect": {
+        "invalid_argument": "/edit"
+      }
+    },
+    {
+      "id": "an-unknown-target-member-refused",
+      "input": {
+        "edit": {
+          "kind": "connect",
+          "node_id": "01JF0000000000000000000001",
+          "relation": "okf:links_to",
+          "outgoing": true,
+          "target": {
+            "kind": "existing",
+            "id": "01JF0000000000000000000002",
+            "title": "x"
+          }
+        },
+        "target": {
+          "server": "https://hq.example",
+          "domain": "work"
+        }
+      },
+      "expect": {
+        "invalid_argument": "/edit"
+      }
+    },
+    {
+      "id": "an-unknown-kind-refused",
+      "input": {
+        "edit": {
+          "kind": "no_such_edit",
+          "node_id": "01JF0000000000000000000001"
+        },
+        "target": {
+          "server": "https://hq.example",
+          "domain": "work"
+        }
+      },
+      "expect": {
+        "invalid_argument": "/edit"
+      }
+    },
+    {
+      "id": "no-edit-refused",
+      "input": {
+        "target": {
+          "server": "https://hq.example",
+          "domain": "work"
+        }
+      },
+      "expect": {
+        "invalid_argument": "/edit"
+      }
+    }
+  ]
+}

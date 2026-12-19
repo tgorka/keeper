@@ -276,8 +276,11 @@ pub fn change_input() -> Value {
     with_target(required, &optional)
 }
 
-/// `graph.propose`'s input: `{proposal_id, base_revision, change, reviewers,
-/// expires_at_ms}` and `target`.
+/// `graph.propose`'s input: `{proposal_id, base_revision, reviewers,
+/// expires_at_ms}`, `target`, and exactly one of `change` and `edit` (a
+/// `graph.edit` edit, RJ/AD-3, which the handler plans over the replica
+/// into the change it proposes; its rules are `GraphEditVm`'s, read by the
+/// handler).
 #[must_use]
 pub fn propose_input() -> Value {
     with_target(
@@ -287,7 +290,6 @@ pub fn propose_input() -> Value {
                 "base_revision",
                 json!({"type": ["string", "null"], "pattern": "^[1-9][0-9]{0,19}$"}),
             ),
-            ("change", change()),
             (
                 "reviewers",
                 json!({"type": "array", "items": {"type": "string"}, "minItems": 1,
@@ -298,8 +300,14 @@ pub fn propose_input() -> Value {
                 json!({"type": ["integer", "null"], "minimum": 0}),
             ),
         ],
-        &[],
+        &[("change", change()), ("edit", edit())],
     )
+}
+
+/// A `graph.edit` edit inside `graph.propose`'s input: an object whose
+/// `kind` names the edit.
+fn edit() -> Value {
+    json!({"type": "object", "properties": {"kind": {"type": "string"}}, "required": ["kind"]})
 }
 
 /// `graph.decide`'s input: `{proposal_id, proposal_revision,
