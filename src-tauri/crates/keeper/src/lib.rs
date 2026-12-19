@@ -201,10 +201,15 @@ mod a2ui_sync;
 // keeper's local socket and the data directory's lock (story 123.3).
 #[cfg(target_os = "macos")]
 mod wire;
-// The one A2UI surfaces store of the data directory (A2UI/AD-12), which every
-// composition of the wire lists through the `a2ui` module (E02).
-#[cfg(target_os = "macos")]
+// The one A2UI surfaces store of the data directory (A2UI/AD-12), opened at
+// start and listed through the `a2ui` module by the registry composition (E03)
+// and, on macOS, by every composition of the wire (E02). The desktop only.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod a2ui_store;
+// Agent surfaces' two shell commands, `a2ui_call` and `a2ui_subscribe`
+// (A2UI/AD-12, E03): on every desktop, `UNAVAILABLE` where no store is linked.
+#[cfg(desktop)]
+mod a2ui_ipc;
 // The ports keeper-core's adapter reads through (story 123.8): beside the
 // socket that serves it.
 #[cfg(target_os = "macos")]
@@ -321,6 +326,13 @@ pub fn run() {
         wire::run_refused(context, sentence);
         return;
     }
+    // The data directory's one A2UI store (A2UI/AD-12), before the registry
+    // composition that lists it: on macOS only in the process holding the
+    // lock (`lock_holder` is `None` exactly then), on Linux always — it has
+    // no data lock, and a second launch ends in the single-instance plugin
+    // (D1 of E03.1b). A store that does not open is logged and left out.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    a2ui_ipc::open_store();
     // The app's runtime, on every target that has a webview (story 124.1):
     // its start check over what each module adds to the interface
     // (FR-E124-2) runs before any window exists, so a mis-declared
@@ -541,6 +553,9 @@ pub fn run() {
                 // The lock's answer, once logging can carry its one WARN.
                 #[cfg(target_os = "macos")]
                 wire::announce();
+                // The A2UI store's failure to open, if it had one (E03).
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                a2ui_ipc::announce();
                 for fault in keeper_core::config::faults() {
                     // `Display`, not `summary()`: the log form keeps `toml`'s
                     // own caret diagram over the offending line, which is the
@@ -1566,6 +1581,10 @@ pub fn run() {
         // The Recordings pane's "Reconcile now": the pane itself is
         // desktop-only (the `recording` capability), so there is no twin.
         ipc::recordings_reconcile_now,
+        // Agent surfaces (A2UI/AD-12, E03): the two commands, desktop only
+        // and absent on a phone, so there is no twin.
+        a2ui_ipc::a2ui_call,
+        a2ui_ipc::a2ui_subscribe,
         // Settings › Local socket (123.4): desktop only, and absent on a
         // phone (`cfg(desktop)`, m11), so there is no twin.
         wire_ipc::wire_settings_get,

@@ -540,12 +540,32 @@ mod tests {
         text
     }
 
-    /// 124.1-AC3: `catalogue/shell-registry.json` is what this composition
-    /// adds to the interface, byte for byte; a declaration changed without
-    /// regenerating fails here. `KEEPER_WRITE_CATALOGUE=1` rewrites it.
+    /// 124.1-AC3, E03-REQ-04: `catalogue/shell-registry.json` is what the
+    /// desktop app's composition adds to the interface, byte for byte: this
+    /// binary's list plus the `a2ui` module over a store in a temporary
+    /// directory, which only the desktop shell links (A2UI/AD-1; here a
+    /// dev-dependency, so the normal tree stays A2UI-free). The snapshot is
+    /// the desktop app's interface; a phone's lacks the `a2ui` kind. A
+    /// declaration changed without regenerating fails here.
+    /// `KEEPER_WRITE_CATALOGUE=1` rewrites it.
     #[test]
     fn the_registry_snapshot_is_the_composition() {
-        let (runtime, _) = composed();
+        let (config, domains) = list_inputs();
+        let dir = tempfile::tempdir().expect("a2ui dir");
+        let store = keeper_a2ui::Store::open_local(dir.path(), Arc::new(keeper_a2ui::SystemClock))
+            .expect("the a2ui store opens");
+        let app = info(&domains);
+        let mut listed = modules(
+            config,
+            Some("https://hq.example"),
+            domains,
+            Vec::new(),
+            Vec::new(),
+        );
+        listed.push(Arc::new(keeper_a2ui::A2uiModule::new(Arc::new(store))));
+        let runtime = Runtime::build(app, listed)
+            .map(|(runtime, _)| runtime)
+            .expect("keeper-cli's list and the a2ui module start");
         let generated = registry_snapshot(&runtime);
         let path = repo_root().join("catalogue/shell-registry.json");
         if std::env::var_os("KEEPER_WRITE_CATALOGUE").is_some() {
@@ -556,10 +576,18 @@ mod tests {
             committed == generated,
             "catalogue/shell-registry.json is stale: rerun this test with KEEPER_WRITE_CATALOGUE=1"
         );
-        // `graph` adds nothing (F15): the registry is `app`'s alone.
+        // `graph` adds nothing (F15): the views are `app`'s alone, and the
+        // one panel kind no `app` declaration holds is `a2ui`'s.
         let registry = runtime.shell_registry();
         assert!(registry.views.iter().all(|view| view.module == "app"));
         assert_eq!(registry.views.len(), 13);
+        let a2ui: Vec<&str> = registry
+            .panel_kinds
+            .iter()
+            .filter(|kind| kind.module == "a2ui")
+            .map(|kind| kind.id.as_str())
+            .collect();
+        assert_eq!(a2ui, ["a2ui"]);
     }
 
     /// A module that fills a slot its required host does not declare.

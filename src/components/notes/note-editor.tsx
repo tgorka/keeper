@@ -1892,7 +1892,9 @@ function NavigationEntry({ target, onSelect }: { target: PanelTargetVm; onSelect
       ? target.noteId
       : target.kind === "file"
         ? target.relativePath
-        : target.sessionId;
+        : target.kind === "recording"
+          ? target.sessionId
+          : target.surfaceId;
   return <DropdownMenuItem onSelect={onSelect}>{title ?? fallback}</DropdownMenuItem>;
 }
 

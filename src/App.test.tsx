@@ -22,6 +22,8 @@ const mockCapabilities = vi.hoisted(() => vi.fn(() => new Promise(() => {})));
 // setup can stick*). Pending is never the default here: every test above the
 // first-run path needs a resolved answer, since the boot decision waits for it.
 const mockFirstRunSetupSkipped = vi.hoisted(() => vi.fn<() => Promise<boolean>>());
+// Agent surfaces' subscription (E03.1b). Pending: the app mirror starts and nothing arrives.
+const mockA2uiSubscribe = vi.hoisted(() => vi.fn(() => new Promise<number>(() => {})));
 
 vi.mock("@/lib/ipc/client", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/ipc/client")>();
@@ -43,10 +45,12 @@ vi.mock("@/lib/ipc/client", async (importOriginal) => {
     telemetryStudyStop: vi.fn(async () => {}),
     firstRunSetupSkippedGet: mockFirstRunSetupSkipped,
     firstRunSetupSkippedSet: vi.fn(async () => {}),
+    a2uiSubscribe: mockA2uiSubscribe,
   };
 });
 
 import { CHOICE_TITLE } from "@/components/settings/at-rest-encryption-choice";
+import { resetA2uiAppForTest } from "@/lib/stores/a2ui-app";
 import { accountsStore } from "@/lib/stores/accounts";
 import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabilities";
 import { leadingDrawerStore } from "@/lib/stores/leading-drawer";
@@ -367,5 +371,19 @@ describe("App", () => {
     render(<App />);
 
     await waitFor(() => expect(mockListenNotesOpenNote).toHaveBeenCalledTimes(1));
+  });
+
+  /**
+   * E03.1b: agent surfaces are mirrored from the app root, wherever the person is, as soon as the
+   * registry lists the `a2ui` kind (the setup's committed desktop registry does). Asserted here for
+   * the same reason as the open-note bridge: the hook's own suite cannot tell that `App` mounts it.
+   */
+  it("subscribes to agent surfaces as soon as the app mounts", async () => {
+    resetA2uiAppForTest();
+    mockA2uiSubscribe.mockClear();
+    render(<App />);
+
+    await waitFor(() => expect(mockA2uiSubscribe).toHaveBeenCalledTimes(1));
+    resetA2uiAppForTest();
   });
 });

@@ -28,14 +28,27 @@ use keeper_a2ui_api::op::{
     ActionEmitInput, ActionPollInput, StateGetInput, StatePatchInput, StateWatchInput,
     SurfaceInput, SurfaceUpsertInput,
 };
-use keeper_a2ui_api::A2uiBatchVm;
+use keeper_a2ui_api::{A2uiBatchVm, A2uiPanelKind};
 use keeper_runtime_api::{
     stream_error, Bindings, BoxStream, CallContext, Caller as RuntimeCaller, Contributions, Decide,
-    ErrorCode, Manifest, Module, OpError, Present, Read, Reply,
+    ErrorCode, Manifest, Module, OpError, PanelKindDecl, Present, Read, Reply,
 };
 
 use crate::error::{A2uiError, Code};
 use crate::store::{Caller, Store, Watch};
+
+/// What the module adds to the interface (A2UI/AD-13, MA/AD-9): one panel
+/// kind, `a2ui`, whose panel shows one surface. The shell binds it to a
+/// keeper-owned frame around the lazy renderer; no capability flag and no
+/// `app`-module kind stand in for it.
+static CONTRIBUTIONS: Contributions = Contributions {
+    panel_kinds: &[PanelKindDecl {
+        id: A2uiPanelKind::A2ui.id(),
+        fallback_name: Some("Agent surface"),
+        component: Some(A2uiPanelKind::A2ui.id()),
+    }],
+    ..Contributions::NONE
+};
 
 /// The reason of a store failure that carries none (storage or codec).
 const INTERNAL_REASON: &str = "a2ui_internal";
@@ -200,7 +213,7 @@ impl Module for A2uiModule {
             id: MODULE,
             requires: &[],
             operations: OPERATIONS,
-            contributions: &Contributions::NONE,
+            contributions: &CONTRIBUTIONS,
         }
     }
 

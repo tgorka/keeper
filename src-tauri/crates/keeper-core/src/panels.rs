@@ -31,6 +31,9 @@
 //!   rows by it, and it is the one handle that survives a Story 40.4 retitle.
 //! - `Run` carries the task id and the numeric run id, so opening history
 //!   shows the recorded attempt rather than duplicating the task editor.
+//! - `A2ui` carries the agent's surface id (A2UI/AD-13): the one identity
+//!   the device's A2UI store keys a surface by. The kind is the `a2ui`
+//!   module's contribution; this crate holds only the identity.
 //!
 //! **No absolute path, anywhere.** A panel is restored after a restart, and a
 //! panel that had stored an absolute path would come back pointing at a volume
@@ -92,6 +95,14 @@ pub enum PanelTargetVm {
         /// of the session folder.
         session_id: String,
     },
+    /// One agent-drawn A2UI surface (A2UI/AD-13), contributed by the `a2ui`
+    /// module's panel kind.
+    A2ui {
+        /// The agent's surface id in this device's A2UI store, and nothing
+        /// else: the surface's title is the webview mirror's, read when the
+        /// panel draws, never stored with the panel.
+        surface_id: String,
+    },
 }
 
 #[cfg(test)]
@@ -131,6 +142,13 @@ mod tests {
             .expect("serialize recording"),
             r#"{"kind":"recording","sessionId":"sess-1"}"#
         );
+        assert_eq!(
+            serde_json::to_string(&PanelTargetVm::A2ui {
+                surface_id: "triage_1".into(),
+            })
+            .expect("serialize a2ui"),
+            r#"{"kind":"a2ui","surfaceId":"triage_1"}"#
+        );
     }
 
     /// A persisted panel list is read back into these variants, so the reverse
@@ -148,6 +166,9 @@ mod tests {
             },
             PanelTargetVm::Recording {
                 session_id: "sess-1".into(),
+            },
+            PanelTargetVm::A2ui {
+                surface_id: "triage_1".into(),
             },
         ] {
             let json = serde_json::to_string(&target).expect("serialize");

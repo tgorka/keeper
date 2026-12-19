@@ -43,6 +43,7 @@ import { useStore } from "zustand";
 import { createStore } from "zustand/vanilla";
 import { writeCookie } from "@/components/ui/cookie-writer";
 import type { PanelTargetVm } from "@/lib/ipc/client";
+import { A2UI_SURFACE_ID_PATTERN } from "@/lib/stores/a2ui-mirror";
 import { type NoteScope, notesFiltersStore } from "@/lib/stores/notes-filters";
 
 /** The cookie the panel list is remembered in. One cookie for the whole list. */
@@ -224,6 +225,18 @@ export interface PanelsState {
    * Story 46.12 removed it: see the note above {@link Panel}.
    */
   openPanel: (target: PanelTargetVm) => void;
+  /**
+   * Show this target without taking the person's attention: what keeper does on someone else's
+   * initiative (an agent drew a surface, A2UI/AD-13), never on a gesture.
+   *
+   * Unlike {@link openPanel} it never moves focus and never unfolds anything:
+   * - a panel already holds the target (folded included): nothing changes — the person closed or
+   *   folded what they chose to;
+   * - the only panel is the empty one a fresh keeper starts with: it shows the target, unfolded, so
+   *   no empty frame sits beside it;
+   * - otherwise a new, unfolded panel is appended after the last one, and `activeId` stays.
+   */
+  presentPanel: (target: PanelTargetVm) => void;
   /** Focus a panel without changing what anything shows. */
   focusPanel: (id: string) => void;
   /**
@@ -306,6 +319,8 @@ export function sameTarget(a: PanelTargetVm | null, b: PanelTargetVm | null): bo
       return b.kind === "file" && a.profileId === b.profileId && a.relativePath === b.relativePath;
     case "recording":
       return b.kind === "recording" && a.sessionId === b.sessionId;
+    case "a2ui":
+      return b.kind === "a2ui" && a.surfaceId === b.surfaceId;
   }
 }
 
@@ -339,6 +354,9 @@ export function isRestorableTarget(target: PanelTargetVm): boolean {
       );
     case "recording":
       return target.sessionId !== "";
+    case "a2ui":
+      // The store's surface-id grammar: a hand-edited cookie names no path or other id.
+      return A2UI_SURFACE_ID_PATTERN.test(target.surfaceId);
     default:
       return false;
   }
@@ -438,6 +456,8 @@ function isTarget(value: unknown): value is PanelTargetVm {
       );
     case "recording":
       return "sessionId" in value && typeof value.sessionId === "string";
+    case "a2ui":
+      return "surfaceId" in value && typeof value.surfaceId === "string";
     default:
       return false;
   }
@@ -773,6 +793,29 @@ export const panelsStore = createStore<PanelsState>()((set, get) => ({
     }
 
     appendBeside(set, panels, activeId, target);
+  },
+
+  presentPanel: (target) => {
+    const { panels, activeId } = get();
+    if (panels.some((panel) => sameTarget(panel.target, target))) {
+      return;
+    }
+    const only = panels.length === 1 ? panels[0] : undefined;
+    if (only !== undefined && only.target === null) {
+      // Unfolded, as `shown` would: a fresh panel that was folded must not hide the new surface.
+      const next = withPanel(panels, only.id, (panel) => ({
+        ...panel,
+        target,
+        replaced: null,
+        folded: false,
+      }));
+      set({ panels: next });
+      persist(next, activeId);
+      return;
+    }
+    const next = [...panels, makePanel(target)];
+    set({ panels: next });
+    persist(next, activeId);
   },
 
   focusPanel: (id) => {

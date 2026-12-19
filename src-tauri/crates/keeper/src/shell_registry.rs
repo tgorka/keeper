@@ -11,16 +11,23 @@
 //! on every target that has a webview: the `app` module, whose contributions
 //! are today's views, settings and panel kinds, and the `files` module,
 //! which hosts Files' header slot (story 123.7; no domain is bound here).
-//! `graph` is hosted on the desktop by the local socket's own composition
-//! (story 123.3) and adds nothing to the interface (F15), so the registry
-//! is the same on every target. The start check refuses a contributed action
-//! that takes one of `palette_actions()`' ids; a refusal stops keeper.
+//! On macOS and Linux, when the data directory's one A2UI store opened
+//! (`crate::a2ui_store`, A2UI/AD-12), the `a2ui` module over it too: it
+//! contributes the `a2ui` panel kind (A2UI/AD-13), and this composition's
+//! [`LocalDispatcher`] ([`local`]) serves the shell's `a2ui_call` and
+//! `a2ui_subscribe` as the person. `graph` is hosted on the desktop by the
+//! local socket's own composition (story 123.3) and adds nothing to the
+//! interface (F15). So the registry is the desktop's on macOS and Linux —
+//! `catalogue/shell-registry.json` — and a phone's lacks the `a2ui` kind
+//! (iOS and Android link no A2UI crate). The start check refuses a
+//! contributed action that takes one of `palette_actions()`' ids; a refusal
+//! stops keeper.
 
 use std::sync::{Arc, OnceLock};
 
 use keeper_core::palette::palette_actions;
 use keeper_core::vm::{CapabilitiesVm, IpcError, IpcErrorCode, PaletteActionVm};
-use keeper_runtime::{AppInfo, Runtime, StartError};
+use keeper_runtime::{AppInfo, LocalDispatcher, Runtime, StartError};
 use keeper_runtime_api::{ActionContribution, CapabilityFlag, Module, ShellRegistryVm};
 use sha2::{Digest as _, Sha256};
 
@@ -30,17 +37,38 @@ const SNAPSHOT: &[u8] = include_bytes!("../../../../catalogue/snapshot.json");
 /// The runtime composed at start.
 static RUNTIME: OnceLock<Runtime> = OnceLock::new();
 
-/// The modules the app lists for its interface, in order.
-fn modules() -> Vec<Arc<dyn Module>> {
-    vec![
+/// That runtime's local dispatcher: the person's calls, `a2ui_call` and
+/// `a2ui_subscribe`'s (A2UI/AD-12).
+static LOCAL: OnceLock<LocalDispatcher> = OnceLock::new();
+
+/// The modules the app lists for its interface, in order: `a2ui` is the
+/// `a2ui` module over the process's one store, when it opened (macOS and
+/// Linux; a phone links no A2UI crate and passes `None`).
+fn modules(a2ui: Option<Arc<dyn Module>>) -> Vec<Arc<dyn Module>> {
+    let mut modules: Vec<Arc<dyn Module>> = vec![
         keeper_runtime::app_module(),
         Arc::new(keeper_files::module::FilesModule::new(Vec::new())),
-    ]
+    ];
+    modules.extend(a2ui);
+    modules
+}
+
+/// The `a2ui` module over the store `run()` opened, if it did.
+fn a2ui_module() -> Option<Arc<dyn Module>> {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        crate::a2ui_store::get()
+            .map(|store| Arc::new(keeper_a2ui::A2uiModule::new(store)) as Arc<dyn Module>)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        None
+    }
 }
 
 /// Build the app's runtime: the start check over every listed module's
 /// operations and contributions, with keeper's own action ids reserved.
-fn compose() -> Result<Runtime, StartError> {
+fn compose(a2ui: Option<Arc<dyn Module>>) -> Result<(Runtime, LocalDispatcher), StartError> {
     let info = AppInfo {
         version: env!("CARGO_PKG_VERSION").to_owned(),
         build: option_env!("KEEPER_BUILD_SHA").unwrap_or("dev").to_owned(),
@@ -51,17 +79,30 @@ fn compose() -> Result<Runtime, StartError> {
             .map(|action| action.id)
             .collect(),
     };
-    Runtime::build(info, modules()).map(|(runtime, _)| runtime)
+    Runtime::build(info, modules(a2ui))
 }
 
-/// Compose the runtime once, at start. `Err`: a module's declaration is
-/// malformed, and keeper must not open.
+/// Compose the runtime once, at start, over the A2UI store `run()` opened
+/// just before. `Err`: a module's declaration is malformed, and keeper must
+/// not open.
 pub(crate) fn start() -> Result<(), StartError> {
-    let runtime = compose()?;
+    let (runtime, local) = compose(a2ui_module())?;
     // A second call keeps the first runtime: the composition is fixed per
     // binary.
-    let _ = RUNTIME.set(runtime);
+    if RUNTIME.set(runtime).is_ok() {
+        let _ = LOCAL.set(local);
+    }
     Ok(())
+}
+
+/// The registry composition's local dispatcher, once [`start`] has run: the
+/// person's door to the modules it lists (the shell's `a2ui_*` commands).
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux")),
+    allow(dead_code, reason = "only the macOS and Linux a2ui commands call it")
+)]
+pub(crate) fn local() -> Option<LocalDispatcher> {
+    LOCAL.get().cloned()
 }
 
 /// The registry view model of the app's own composition: what the present
@@ -144,9 +185,24 @@ mod tests {
 
     /// 124.1-AC3: the shell's own composition answers exactly the committed
     /// registry snapshot `keeper-cli`'s test writes.
+    ///
+    /// On macOS and Linux with the `a2ui` module over a store in a temporary
+    /// directory, as `run()` composes it when the store opened: the
+    /// snapshot is the desktop app's interface (E03-REQ-04).
     #[test]
     fn the_shell_answers_the_committed_registry_snapshot() {
-        let runtime = compose().expect("the app's own list starts");
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let (_dir, a2ui) = {
+            let dir = tempfile::tempdir().expect("dir");
+            let store =
+                keeper_a2ui::Store::open_local(dir.path(), Arc::new(keeper_a2ui::SystemClock))
+                    .expect("the a2ui store opens");
+            let module: Arc<dyn Module> = Arc::new(keeper_a2ui::A2uiModule::new(Arc::new(store)));
+            (dir, Some(module))
+        };
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        let a2ui = None;
+        let (runtime, _) = compose(a2ui).expect("the app's own list starts");
         let committed: ShellRegistryVm =
             serde_json::from_str(include_str!("../../../../catalogue/shell-registry.json"))
                 .expect("catalogue/shell-registry.json");

@@ -89,8 +89,9 @@ function registeredOn(target: "desktop" | "mobile"): Set<string> {
   // The shared literal: everything the macro body registers on every target.
   const body = SHELL_LIB.indexOf("tauri::generate_handler![");
   const shared = SHELL_LIB.slice(body, SHELL_LIB.indexOf("\n            ]", body));
+  // A module path may hold a digit (`a2ui_ipc::a2ui_call`), as a command name may.
   return new Set(
-    [...`${shared}\n${spliced}`.matchAll(/(?:^|\s)[a-z_]+::([a-z0-9_]+)\s*(?:,|\n)/g)].map(
+    [...`${shared}\n${spliced}`.matchAll(/(?:^|\s)[a-z0-9_]+::([a-z0-9_]+)\s*(?:,|\n)/g)].map(
       ([, name]) => name,
     ),
   );

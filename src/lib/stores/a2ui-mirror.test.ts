@@ -956,3 +956,47 @@ describe("the in-memory transport", () => {
     ]);
   });
 });
+
+describe("the opening boundary (E03.1b)", () => {
+  it("turns opened on once the opening batches are in, and off on the stop", () => {
+    const fake = createMemoryA2uiTransport();
+    fake.agent.upsert(ID, { components: COMPONENTS, state: { status: "open" } });
+    const mirror = createA2uiMirror(fake.transport, { report: vi.fn(), onPaint: vi.fn() });
+    const seen: [boolean, boolean][] = [];
+    mirror.store.subscribe((state) => {
+      seen.push([state.opened, state.surfaces[ID] !== undefined]);
+    });
+    expect(mirror.store.getState().opened).toBe(false);
+    const stop = mirror.start();
+    // The surface arrived before `opened` turned on: it is part of the opening.
+    expect(seen).toEqual([
+      [false, true],
+      [true, true],
+    ]);
+    stop();
+    expect(mirror.store.getState().opened).toBe(false);
+  });
+
+  it("the fake calls onOpened once after its opening, at once when it holds nothing, never after an early unsubscribe", async () => {
+    const empty = createMemoryA2uiTransport();
+    const onOpened = vi.fn();
+    empty.transport.subscribe(vi.fn(), onOpened);
+    expect(onOpened).toHaveBeenCalledTimes(1);
+
+    const fake = createMemoryA2uiTransport({ startAsync: true });
+    fake.agent.upsert(ID, { components: COMPONENTS });
+    const order: string[] = [];
+    fake.transport.subscribe(
+      (batch) => order.push(`batch ${batch.revision}`),
+      () => order.push("opened"),
+    );
+    await flush();
+    fake.agent.patch(ID, [{ path: "/state/status", value: "live" }]);
+    expect(order).toEqual(["batch 1", "opened", "batch 2"]);
+
+    const late = vi.fn();
+    fake.transport.subscribe(vi.fn(), late)();
+    await flush();
+    expect(late).not.toHaveBeenCalled();
+  });
+});

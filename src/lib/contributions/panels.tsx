@@ -14,6 +14,7 @@
  * registry names that these tables do not bind, and on a binding nothing
  * names.
  */
+import { A2UI_PANEL } from "@/components/a2ui/a2ui-panel";
 import { ExportFileButton } from "@/components/export/export-file-button";
 import type { SlotFills } from "@/components/layout/slot";
 import { NOTE_PANEL } from "@/components/notes/note-panel";
@@ -29,6 +30,8 @@ export const HOST_PANEL_KIND = "file";
  */
 export const PANEL_KINDS: Readonly<Record<string, PanelKindBinding<unknown>>> = Object.freeze({
   note: NOTE_PANEL,
+  // The a2ui module's kind (A2UI/AD-13): keeper's frame around the lazy renderer.
+  a2ui: A2UI_PANEL,
 });
 
 /** The file panel's controls, before fold and close. */

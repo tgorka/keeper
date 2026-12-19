@@ -6,6 +6,7 @@
  * removed on either side fails `bun run typecheck`. Types only: nothing here
  * exists at run time.
  */
+import type { A2uiPanelKind } from "@/lib/ipc/gen/A2uiPanelKind";
 import type { CapabilitiesVm } from "@/lib/ipc/gen/CapabilitiesVm";
 import type { CapabilityFlag } from "@/lib/ipc/gen/CapabilityFlag";
 import type { PanelKind } from "@/lib/ipc/gen/PanelKind";
@@ -18,8 +19,13 @@ type Equal<A, B> =
 /** Compiles only for `true`. */
 type Assert<T extends true> = T;
 
-/** The declared panel kinds are the kinds a panel target has. */
-export type PanelKindsAreTargetKinds = Assert<Equal<PanelKind, PanelTargetVm["kind"]>>;
+/**
+ * The declared panel kinds are the kinds a panel target has: the `app` module's, and `a2ui`, the
+ * a2ui module's own kind (`keeper-a2ui-api`'s `A2uiPanelKind`, A2UI/AD-13).
+ */
+export type PanelKindsAreTargetKinds = Assert<
+  Equal<PanelKind | A2uiPanelKind, PanelTargetVm["kind"]>
+>;
 
 /** A condition's flag is a field of `CapabilitiesVm`, and every field is a flag. */
 export type CapabilityFlagsAreCapabilities = Assert<Equal<CapabilityFlag, keyof CapabilitiesVm>>;

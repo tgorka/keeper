@@ -11,6 +11,7 @@
  * This module imports no `@a2ui/*`: only `src/components/a2ui/**` may (A2UI/AD-13).
  */
 import type { A2uiBatchVm } from "@/lib/ipc/gen/A2uiBatchVm";
+import type { A2uiPanelKind } from "@/lib/ipc/gen/A2uiPanelKind";
 
 /** The catalog id this renderer draws; a surface naming another shows that keeper needs an update. */
 export const A2UI_CATALOG_ID = "keeper:a2ui/v1";
@@ -20,6 +21,15 @@ export const A2UI_DISMISSED_EVENT = "surface_dismissed";
 
 /** The source of that action: keeper's own chrome (`keeper-a2ui-api`'s `CHROME_SOURCE`). */
 export const A2UI_CHROME_SOURCE = "$keeper_chrome";
+
+/** The panel kind the `a2ui` module contributes: one panel shows one surface (A2UI/AD-13). */
+export const A2UI_PANEL_KIND: A2uiPanelKind = "a2ui";
+
+export {
+  A2UI_UNKNOWN_SURFACE_REASON,
+  type A2uiCallError,
+  isA2uiCallError,
+} from "@/lib/ipc/a2ui-call-error";
 
 /** `a2ui.action_emit`'s input: the person used a component. */
 export interface A2uiActionEmitInput {
@@ -89,6 +99,11 @@ export interface A2uiTransport {
    * unsubscribe before the start completes closes the channel once it opens; and no batch reaches
    * `onBatch` after the unsubscribe, however late it arrives. The mirror ignores such a batch too
    * (`createA2uiMirror`'s `start`), and the in-memory fake's `startAsync` mode behaves this way.
+   *
+   * `onOpened` marks the opening boundary: it is called once, right after the last of the opening
+   * batches (one per surface live when the subscription opened) has reached `onBatch`, and at once
+   * when there were none. Every batch after it is a live change. Never called after the unsubscribe
+   * or when the start fails.
    */
-  subscribe(onBatch: (batch: A2uiBatchVm) => void): () => void;
+  subscribe(onBatch: (batch: A2uiBatchVm) => void, onOpened?: () => void): () => void;
 }

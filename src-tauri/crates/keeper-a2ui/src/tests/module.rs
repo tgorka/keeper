@@ -9,13 +9,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use keeper_a2ui_api::catalogue::{MODULE, OPERATIONS};
-use keeper_a2ui_api::LIMITS;
+use keeper_a2ui_api::{A2uiPanelKind, LIMITS};
 use keeper_runtime::{
     app_module, AppInfo, LocalDispatcher, Runtime, WireDispatcher, PRESENT_LIMIT,
 };
 use keeper_runtime_api::{
     BoxStream, DomainRef, Door, EdgeFacts, Effect, ErrorCode, Facts, Listener, Module, OpError,
-    OpenProposals, ProposalMade, Reply, WireHost, WirePolicy, WriteMode,
+    OpenProposals, ProposalMade, RegistryPanelKindVm, Reply, WireHost, WirePolicy, WriteMode,
 };
 use serde_json::{json, Value};
 
@@ -137,6 +137,27 @@ fn the_module_binds_each_operation_to_its_class() {
         .map(|spec| spec.id)
         .collect();
     assert_eq!(ours.len(), OPERATIONS.len());
+}
+
+/// E03-REQ-04: the module contributes one panel kind, `a2ui`, which the
+/// registry of `app` + `a2ui` lists as the a2ui module's (A2UI/AD-13).
+#[test]
+fn the_registry_lists_the_a2ui_panel_kind() {
+    let dir = tempfile::tempdir().expect("dir");
+    let (runtime, _, _) = compose(&store(dir.path()), false);
+    let kinds = runtime.shell_registry().panel_kinds;
+    let ours: Vec<&RegistryPanelKindVm> =
+        kinds.iter().filter(|kind| kind.module == MODULE).collect();
+    assert_eq!(
+        ours,
+        [&RegistryPanelKindVm {
+            id: "a2ui".to_owned(),
+            module: "a2ui".to_owned(),
+            fallback_name: Some("Agent surface".to_owned()),
+            component: Some("a2ui".to_owned()),
+        }]
+    );
+    assert_eq!(ours[0].id, A2uiPanelKind::A2ui.id());
 }
 
 /// D1: the runtime's copies equal the contract's.

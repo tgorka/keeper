@@ -5,6 +5,7 @@
  * without Rust.
  */
 import { logFailure } from "@/lib/failure";
+import { A2UI_UNKNOWN_SURFACE_REASON } from "@/lib/ipc/a2ui-call-error";
 import type { A2uiBatchVm } from "@/lib/ipc/gen/A2uiBatchVm";
 import type { A2uiMessage } from "@/lib/ipc/gen/A2uiMessage";
 import { newActionId } from "@/lib/stores/a2ui-mirror";
@@ -76,6 +77,19 @@ export interface MemoryA2uiTransport {
   deliver(batch: A2uiBatchVm): void;
   /** In `startAsync` mode, the next subscription's start fails with `reason`. */
   failNextStart(reason: string): void;
+}
+
+/**
+ * The store's refusal of a surface it does not hold, as the shell answers it: an `A2uiCallError`
+ * (`code` `NOT_FOUND`, reason `a2ui_unknown_surface`) that is also an `Error` whose message is the
+ * code.
+ */
+function notFound(): Error {
+  return Object.assign(new Error("NOT_FOUND"), {
+    code: "NOT_FOUND",
+    reason: A2UI_UNKNOWN_SURFACE_REASON,
+    retryable: false,
+  });
 }
 
 interface Held {
@@ -208,7 +222,7 @@ export function createMemoryA2uiTransport(
     "a2ui.state_get": async (input) => {
       const surface = surfaces.get(input.surface_id);
       if (surface === undefined) {
-        throw new Error("NOT_FOUND");
+        throw notFound();
       }
       const value =
         input.path === undefined ? surface.state : getAt(surface.state, statePointer(input.path));
@@ -220,7 +234,7 @@ export function createMemoryA2uiTransport(
         return Promise.resolve(replay);
       }
       if (!surfaces.has(input.surface_id)) {
-        return Promise.reject(new Error("NOT_FOUND"));
+        return Promise.reject(notFound());
       }
       const at_ms = Date.now();
       const answer = { action_id: input.action_id, at_ms };
@@ -236,7 +250,7 @@ export function createMemoryA2uiTransport(
     "a2ui.surface_delete": async (input) => {
       const surface = surfaces.get(input.surface_id);
       if (surface === undefined) {
-        throw new Error("NOT_FOUND");
+        throw notFound();
       }
       agent.remove(input.surface_id);
       actions.push({
@@ -256,11 +270,12 @@ export function createMemoryA2uiTransport(
       calls.push({ operation, input });
       return handlers[operation](input);
     },
-    subscribe(onBatch) {
+    subscribe(onBatch, onOpened) {
       if (options.startAsync !== true) {
         for (const [surfaceId, surface] of surfaces) {
           onBatch(fullBatch(surfaceId, surface));
         }
+        onOpened?.();
         subscribers.add(onBatch);
         return () => {
           subscribers.delete(onBatch);
@@ -284,6 +299,9 @@ export function createMemoryA2uiTransport(
           }
           for (const [surfaceId, surface] of surfaces) {
             gated(fullBatch(surfaceId, surface));
+          }
+          if (live) {
+            onOpened?.();
           }
           subscribers.add(gated);
         })

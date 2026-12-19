@@ -29,6 +29,7 @@ vi.mock("@/lib/ipc/client", () => ({
 
 import {
   EXPORT_FAILED_SENTENCE,
+  EXPORT_NOT_A_FILE_SURFACE_SENTENCE,
   EXPORT_PICKER_TITLE,
   EXPORT_UNSAVED_SENTENCE,
   EXPORT_UNSUPPORTED_SENTENCE,
@@ -224,6 +225,12 @@ describe("when nothing should happen", () => {
   it("has no export path for a recording, and says so instead of throwing", async () => {
     const outcome = await exportTarget({ kind: "recording", sessionId: "s1" });
     expect(outcome).toEqual({ status: "refused", reason: EXPORT_UNSUPPORTED_SENTENCE });
+    expect(openFolder).not.toHaveBeenCalled();
+  });
+
+  it("has no export path for an agent surface, and says so instead of throwing", async () => {
+    const outcome = await exportTarget({ kind: "a2ui", surfaceId: "triage_1" });
+    expect(outcome).toEqual({ status: "refused", reason: EXPORT_NOT_A_FILE_SURFACE_SENTENCE });
     expect(openFolder).not.toHaveBeenCalled();
   });
 });

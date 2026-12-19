@@ -7,13 +7,15 @@
  * graph of their entry chunks. The renderer loads with the first surface a person opens, through
  * `src/components/a2ui/lazy-surface.tsx`'s `React.lazy` of `surface-view.tsx`.
  *
- * It runs a production build in memory (`write: false`) with one extra input, the lazy wrapper,
- * because nothing binds the wrapper until the `a2ui` panel kind does (story 3.1b); the input adds
- * no module to `main`'s graph, and its own static graph is checked like an entry's. It then:
+ * It runs a production build in memory (`write: false`). The `a2ui` panel kind's binding
+ * (`src/components/a2ui/a2ui-panel.tsx`, story 3.1b) puts the lazy wrapper in `main`'s static graph,
+ * so `main`'s check covers the wrapper's own static imports. It then:
  *
  * - fails when a named entry's static graph holds an A2UI module (`entry › chunk › module`), when a
- *   named entry is missing, when the module graph holds no facade of one (a blind pass), or when
- *   the lazy set holds no A2UI module at all (a vacuous pass);
+ *   named entry is missing, when the module graph holds no facade of one (a blind pass), when
+ *   `main`'s static module graph does not reach the wrapper (the renderer would be unreachable, or
+ *   reached some other way, and the wrapper's graph unchecked), or when the lazy set holds no A2UI
+ *   module at all (a vacuous pass);
  * - reports the lazy set's gzip size against the 120 KB budget. Over budget prints `OVER` and
  *   still exits 0: the spine says the guard *reports* the size.
  *
@@ -117,8 +119,16 @@ export function blindEntries(
   });
 }
 
-/** The lazy wrapper's own input: its static graph must stay free of the renderer too. */
-export const WRAPPER_ENTRY = "a2uiLazyProbe";
+/** The entry that must reach the lazy wrapper statically, and the wrapper. */
+export interface WrapperOptions {
+  entry: string;
+  wrapper: RegExp;
+}
+
+export const DEFAULT_WRAPPER: WrapperOptions = {
+  entry: "main",
+  wrapper: /src\/components\/a2ui\/lazy-surface\.tsx$/,
+};
 
 /** The modules a module imports statically, transitively, itself included. */
 function moduleClosure(start: string, graph: ModuleGraph): string[] {
@@ -133,6 +143,23 @@ function moduleClosure(start: string, graph: ModuleGraph): string[] {
     stack.push(...(graph.get(id) ?? []));
   }
   return [...seen];
+}
+
+/**
+ * Whether the entry's static module graph reaches the lazy wrapper (E03-REQ-09): the `a2ui` panel
+ * binding is bound into the strip, so `main` imports the wrapper statically and the renderer only
+ * through its `React.lazy`.
+ */
+export function wrapperReached(
+  chunks: readonly ChunkFacts[],
+  graph: ModuleGraph,
+  options: WrapperOptions = DEFAULT_WRAPPER,
+): boolean {
+  const chunk = chunks.find((candidate) => candidate.isEntry && candidate.name === options.entry);
+  if (chunk === undefined || chunk.facadeModuleId === null) {
+    return false;
+  }
+  return moduleClosure(chunk.facadeModuleId, graph).some((id) => options.wrapper.test(id));
 }
 
 export function analyseA2uiChunks(
@@ -246,9 +273,6 @@ async function buildChunks(): Promise<{ chunks: ChunkFacts[]; graph: ModuleGraph
     ],
     build: {
       write: false,
-      rollupOptions: {
-        input: { [WRAPPER_ENTRY]: "src/components/a2ui/lazy-surface.tsx" },
-      },
     },
   });
   const outputs = Array.isArray(output) ? output : [output];
@@ -278,12 +302,19 @@ async function buildChunks(): Promise<{ chunks: ChunkFacts[]; graph: ModuleGraph
 
 async function main(): Promise<number> {
   const { chunks, graph } = await buildChunks();
-  // The wrapper is checked like an entry: a static renderer import there is the regression the
-  // guard exists for, and nothing binds the wrapper into `main` until story 3.1b.
-  const entries = [...DEFAULT_OPTIONS.entries, WRAPPER_ENTRY];
+  const entries = DEFAULT_OPTIONS.entries;
   const blind = blindEntries(chunks, entries, graph);
   for (const entry of blind) {
     console.error(`check:a2ui-chunks: the module graph holds no facade of entry ${entry}`);
+  }
+  // The wrapper's static imports are checked as part of `main`'s graph, which must reach it.
+  const reached = wrapperReached(chunks, graph);
+  if (reached) {
+    console.log(`${DEFAULT_WRAPPER.entry} reaches src/components/a2ui/lazy-surface.tsx statically`);
+  } else {
+    console.error(
+      `check:a2ui-chunks: ${DEFAULT_WRAPPER.entry} does not reach src/components/a2ui/lazy-surface.tsx`,
+    );
   }
   const report = analyseA2uiChunks(chunks, { ...DEFAULT_OPTIONS, entries }, graph);
   for (const [entry, count] of Object.entries(report.perEntry)) {
@@ -299,7 +330,7 @@ async function main(): Promise<number> {
   }
   console.log(`lazy chunks: ${report.lazyChunks.join(", ") || "none"}`);
   console.log(report.summary);
-  return report.ok && blind.length === 0 ? 0 : 1;
+  return report.ok && blind.length === 0 && reached ? 0 : 1;
 }
 
 if (import.meta.main) {

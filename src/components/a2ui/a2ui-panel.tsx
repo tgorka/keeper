@@ -1,0 +1,143 @@
+/**
+ * The `a2ui` panel kind (A2UI/AD-13, E03.1b): one agent-drawn surface in the panel strip.
+ *
+ * The a2ui module's contribution, bound through `src/lib/contributions/panels.tsx`. The chrome is
+ * keeper's and sits outside the surface (REQ-06): the panel's own row names it (the surface's title,
+ * else its id), marks it "Agent surface", and carries Dismiss, then the strip's fold and close. The
+ * content below is the renderer, reached only through `A2uiLazySurface`'s `React.lazy`, so nothing
+ * here pulls `@a2ui/*` or `lit` into keeper's first chunks (REQ-09, `check:a2ui-chunks`).
+ *
+ * Close (×) only closes the panel; the mirror keeps the surface. Dismiss is the person's dismissal
+ * through `a2ui.surface_delete`, and only it deletes the surface (REQ-07, REQ-08).
+ */
+import { type ReactNode, useRef, useState } from "react";
+import { useStore } from "zustand";
+import { A2uiLazySurface } from "@/components/a2ui/lazy-surface";
+import { FOLD_STRIP } from "@/components/layout/fold-strip";
+import { PaneHeader } from "@/components/layout/pane-header";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import type { PanelTargetVm } from "@/lib/ipc/client";
+import { PANEL_RESOLVING_SENTENCE, type PanelKindBinding, PanelReason } from "@/lib/panel-kinds";
+import { a2uiApp, dismissA2uiSurface } from "@/lib/stores/a2ui-app";
+
+/** The source badge every agent surface's row carries. */
+export const A2UI_SOURCE_BADGE = "Agent surface";
+
+/** Dismiss's visible word and its accessible name, which starts with it (WCAG 2.5.3). */
+export const A2UI_DISMISS_LABEL = "Dismiss";
+export const A2UI_DISMISS_NAME = "Dismiss surface";
+
+/** An `a2ui` panel's answers: which surface, and its title once the mirror holds one. */
+export interface A2uiResolution {
+  readonly surfaceId: string;
+  readonly title: string | null;
+}
+
+function surfaceOf(target: PanelTargetVm | null): string | null {
+  return target?.kind === "a2ui" ? target.surfaceId : null;
+}
+
+/** The panel's name: the surface's title, else (none, or empty) its id. */
+function nameOf(title: string | null | undefined, surfaceId: string): string {
+  return title === null || title === undefined || title === "" ? surfaceId : title;
+}
+
+function A2uiPanelBody({
+  surfaceId,
+  name,
+  frame,
+}: {
+  surfaceId: string;
+  name: string;
+  frame: ReactNode;
+}) {
+  const mirror = a2uiApp();
+  // A restored panel before the mirror's opening has arrived: the surface may still be there, so
+  // say "Reading…" rather than that it is gone (and keep saying it if the opening never comes).
+  const waiting = useStore(
+    mirror.store,
+    (state) => !state.opened && state.surfaces[surfaceId] === undefined,
+  );
+  const [dismissing, setDismissing] = useState(false);
+  // A second press before the first re-render must not send a second delete.
+  const pending = useRef(false);
+  const onDismiss = () => {
+    if (pending.current) {
+      return;
+    }
+    pending.current = true;
+    setDismissing(true);
+    void dismissA2uiSurface(surfaceId).finally(() => {
+      pending.current = false;
+      setDismissing(false);
+    });
+  };
+  return (
+    <div className="flex h-full min-h-0 flex-col">
+      <PaneHeader
+        className="px-3"
+        identity={
+          <span className="flex min-w-0 flex-1 items-center gap-2">
+            <span className={FOLD_STRIP.titleClass}>{name}</span>
+            <Badge variant="outline">{A2UI_SOURCE_BADGE}</Badge>
+          </span>
+        }
+        actions={
+          <>
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              aria-label={A2UI_DISMISS_NAME}
+              aria-busy={dismissing}
+              disabled={dismissing}
+              onClick={onDismiss}
+            >
+              {A2UI_DISMISS_LABEL}
+            </Button>
+            {frame}
+          </>
+        }
+      />
+      <div className="min-h-0 flex-1 overflow-auto">
+        {waiting ? (
+          <PanelReason reason={PANEL_RESOLVING_SENTENCE} />
+        ) : (
+          <A2uiLazySurface mirror={mirror} surfaceId={surfaceId} />
+        )}
+      </div>
+    </div>
+  );
+}
+
+/** The `a2ui` kind, as `src/lib/contributions/panels.tsx` binds it. */
+export const A2UI_PANEL: PanelKindBinding<A2uiResolution> = {
+  useResolution(target) {
+    const surfaceId = surfaceOf(target);
+    const title = useStore(a2uiApp().store, (state) =>
+      surfaceId === null ? null : (state.surfaces[surfaceId]?.title ?? null),
+    );
+    return surfaceId === null ? null : { surfaceId, title };
+  },
+  // The surface's title, else its id; never the kind's fallback, which names no surface.
+  name: (target, resolution) => {
+    const surfaceId = surfaceOf(target);
+    return surfaceId === null ? null : nameOf(resolution?.title, surfaceId);
+  },
+  // The row is always the panel's own: the surface below draws no chrome of keeper's.
+  ownsRow: () => true,
+  heading: false,
+  body({ target, resolution, frame }) {
+    const surfaceId = surfaceOf(target);
+    return surfaceId === null ? null : (
+      <A2uiPanelBody
+        // A retarget to another surface is a new body: no Dismiss state carries over.
+        key={surfaceId}
+        surfaceId={surfaceId}
+        name={nameOf(resolution?.title, surfaceId)}
+        frame={frame}
+      />
+    );
+  },
+};

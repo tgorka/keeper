@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { DemoBatch, IpcError, NetworksSnapshot, SpacesSnapshot } from "./client";
 import {
+  a2uiCall,
+  a2uiSubscribe,
   chatNotifyModeGet,
   chatNotifyModeSet,
   dndGetGlobal,
@@ -19,6 +21,7 @@ import {
   subscribeInbox,
   tagsVocabulary,
 } from "./client";
+import type { A2uiBatchVm } from "./gen/A2uiBatchVm";
 
 // `vi.mock` is hoisted above imports, so the mock's dependencies must be created
 // with `vi.hoisted` to be available when the factory runs. `Channel` is mocked
@@ -74,6 +77,49 @@ describe("invoke", () => {
       message: "raw string boom",
       retriable: false,
     });
+  });
+});
+
+describe("the A2UI commands (E03.1b)", () => {
+  it("invoke rejects with a2ui_call's own error unchanged", async () => {
+    const refusal = {
+      code: "NOT_FOUND",
+      reason: "a2ui_unknown_surface",
+      message: "x",
+      retryable: false,
+    };
+    invokeMock.mockRejectedValueOnce(refusal);
+    await expect(invoke("a2ui_call")).rejects.toStrictEqual(refusal);
+  });
+
+  it("a2uiCall invokes a2ui_call with the operation and its input", async () => {
+    invokeMock.mockResolvedValueOnce({ surface_id: "triage_1" });
+    await expect(a2uiCall("a2ui.surface_delete", { surface_id: "triage_1" })).resolves.toEqual({
+      surface_id: "triage_1",
+    });
+    expect(invokeMock).toHaveBeenCalledWith("a2ui_call", {
+      operation: "a2ui.surface_delete",
+      input: { surface_id: "triage_1" },
+    });
+  });
+
+  it("a2uiSubscribe arms its channel before the command answers and resolves with the count", async () => {
+    let answer: (count: number) => void = () => undefined;
+    invokeMock.mockImplementationOnce(
+      () =>
+        new Promise<number>((resolve) => {
+          answer = resolve;
+        }),
+    );
+    const received: A2uiBatchVm[] = [];
+    const subscribed = a2uiSubscribe((batch) => received.push(batch));
+    const channel = channelInstances[0] as { onmessage: ((message: A2uiBatchVm) => void) | null };
+    expect(invokeMock).toHaveBeenCalledWith("a2ui_subscribe", { channel });
+    const opening: A2uiBatchVm = { surfaceId: "triage_1", revision: 1, messages: [] };
+    channel.onmessage?.(opening);
+    expect(received).toEqual([opening]);
+    answer(1);
+    await expect(subscribed).resolves.toBe(1);
   });
 });
 

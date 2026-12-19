@@ -7,6 +7,7 @@ import { AtRestEncryptionChoice } from "@/components/settings/at-rest-encryption
 import { NoBackgroundSyncDisclosure } from "@/components/settings/no-background-sync-disclosure";
 import { Toaster } from "@/components/ui/sonner";
 import { FirstRunWizard } from "@/components/wizard/first-run-wizard";
+import { useA2uiSurfaces } from "@/hooks/use-a2ui-surfaces";
 import { useAccountMirror } from "@/hooks/use-account-mirror";
 import { useActiveChatReporter } from "@/hooks/use-active-chat-reporter";
 import { useAppLifecycle } from "@/hooks/use-app-lifecycle";
@@ -139,6 +140,9 @@ function App() {
   useAccountMirror();
   // A scanned agents-server pairing QR: open Settings on its confirmation.
   useHqPairOffer();
+  // Agent surfaces (A2UI/AD-13): once the registry lists the `a2ui` kind, mirror every surface and
+  // open a panel when an agent draws one, wherever the person is.
+  useA2uiSurfaces();
   const hydrated = useAccountsStore((s) => s.hydrated);
   const hasAccount = useAccountsStore((s) => s.accounts.length > 0);
   const addAccountOpen = useAddAccountStore((s) => s.open);

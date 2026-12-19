@@ -90,6 +90,12 @@ export interface A2uiMirrorError {
 export interface A2uiMirrorState {
   surfaces: Readonly<Record<string, A2uiSurfaceEntry>>;
   errors: readonly A2uiMirrorError[];
+  /**
+   * Whether the subscription {@link A2uiMirror.start} opened has delivered its opening: one full
+   * batch per surface live then. Entries present when it turns `true` were already there; anything
+   * after is a live change (the opener in `a2ui-app.ts` reads this boundary).
+   */
+  opened: boolean;
 }
 
 /** When a batch was received, handed to listeners so a paint can be timed (REQ-23). */
@@ -125,7 +131,10 @@ export interface A2uiMirrorOptions {
 
 export interface A2uiMirror {
   readonly store: StoreApi<A2uiMirrorState>;
-  /** Subscribes to the transport once; a second call returns the same stop. */
+  /**
+   * Subscribes to the transport once; a second call returns the same stop. The state's `opened`
+   * turns `true` when the transport says its opening batches are in, and back on the stop.
+   */
   start(): () => void;
   /** Applies one batch; what the transport's subscription calls. */
   receive(batch: A2uiBatchVm): void;
@@ -311,7 +320,7 @@ export function createA2uiMirror(
   const report = options.report ?? defaultReport;
   const onPaint = options.onPaint ?? (() => undefined);
   const now = options.now ?? (() => performance.now());
-  const store = createStore<A2uiMirrorState>(() => ({ surfaces: {}, errors: [] }));
+  const store = createStore<A2uiMirrorState>(() => ({ surfaces: {}, errors: [], opened: false }));
   const drafts = new Map<string, unknown>();
   const listeners = new Map<string, Set<A2uiListener>>();
   const buffers = new Map<string, A2uiBatchVm[]>();
@@ -751,14 +760,24 @@ export function createA2uiMirror(
         // A transport may start asynchronously and deliver late; a batch after the stop is ignored
         // here as well as there.
         let live = true;
-        const unsubscribe = transport.subscribe((batch) => {
-          if (live) {
-            receive(batch);
-          }
-        });
+        const unsubscribe = transport.subscribe(
+          (batch) => {
+            if (live) {
+              receive(batch);
+            }
+          },
+          () => {
+            if (live && !disposed) {
+              store.setState({ opened: true });
+            }
+          },
+        );
         stop = () => {
           live = false;
           unsubscribe();
+          if (!disposed) {
+            store.setState({ opened: false });
+          }
         };
       }
       return () => {
