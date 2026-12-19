@@ -762,6 +762,44 @@ impl Overlay {
         }
     }
 
+    /// The value of property `key` of node `id` the latest waiting edit
+    /// never sent sets (`Some(None)`: it removes it), if one does.
+    pub(crate) fn waiting_property(&self, id: &str, key: &str) -> Option<Option<Value>> {
+        let mut found = None;
+        for pending in self
+            .pending
+            .iter()
+            .filter(|p| waiting(p.intent.state) && p.intent.state.never_sent())
+        {
+            let Some(change) = &pending.change else {
+                continue;
+            };
+            for op in change.ops() {
+                match op {
+                    ChangeOp::CreateNode {
+                        id: made,
+                        properties,
+                        ..
+                    } if made == id => found = Some(properties.get(key).cloned()),
+                    ChangeOp::UpdateNode {
+                        id: updated,
+                        set_properties,
+                        remove_properties,
+                        ..
+                    } if updated == id => {
+                        if let Some(value) = set_properties.get(key) {
+                            found = Some(Some(value.clone()));
+                        } else if remove_properties.iter().any(|k| k == key) {
+                            found = Some(None);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        found
+    }
+
     fn open_changes(&self) -> impl Iterator<Item = &Change> {
         self.pending
             .iter()
@@ -2544,7 +2582,15 @@ pub fn plan(
         } => {
             let now = current(graph, overlay, node_id)?;
             editable(&now)?;
-            let extra = view_update(&now.node, *mode, *rows, sort.as_deref())?;
+            // A waiting edit never sent that sets this node's `okf:extra`
+            // is what this one joins: merge onto its value, not the
+            // replica's, so neither edit's fields are lost.
+            let waiting = overlay.waiting_property(node_id, EXTRA);
+            let before = match &waiting {
+                Some(value) => value.as_ref(),
+                None => now.node.properties.get(EXTRA),
+            };
+            let extra = view_update(&now.node, before, *mode, *rows, sort.as_deref())?;
             let mut op = update(&now);
             if let ChangeOp::UpdateNode { set_properties, .. } = &mut op {
                 set_properties.insert(EXTRA.to_owned(), extra);
@@ -2635,7 +2681,8 @@ const IMPORTANCE: &str = "okf:importance";
 /// Where a collection's view lives: `okf:extra.keeper.view` (RJ/AD-5).
 const EXTRA: &str = "okf:extra";
 
-/// `node`'s `okf:extra` with the given view fields merged into
+/// `before` (`node`'s `okf:extra`, as accepted or as a waiting edit sets
+/// it) with the given view fields merged into
 /// `keeper.view` (RJ/AD-5): every other key of `okf:extra`, and of
 /// `keeper`, stays as it was; a `view` that is no object starts afresh.
 /// Refused for a node that is no collection, with no field given, a field
@@ -2643,6 +2690,7 @@ const EXTRA: &str = "okf:extra";
 /// is), or a view already so.
 fn view_update(
     node: &NodeRow,
+    before: Option<&Value>,
     mode: Option<GraphStoneMode>,
     rows: Option<u32>,
     sort: Option<&str>,
@@ -2661,7 +2709,6 @@ fn view_update(
     if sort.is_some_and(|sort| !crate::river::sort_ok(sort)) {
         return Err("A view sorts by order, title, date or a property name.".to_owned());
     }
-    let before = node.properties.get(EXTRA);
     let mut extra = match before {
         None => Map::new(),
         Some(Value::Object(extra)) => extra.clone(),

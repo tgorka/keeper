@@ -1435,3 +1435,105 @@ async fn the_cli_doors_edit_is_kept() {
         .expect("pending");
     assert_eq!(pending["entries"].as_array().map(Vec::len), Some(1));
 }
+
+/// A node for a file or folder entry is made from the file's own side,
+/// which knows what the entry is: `graph.edit` refuses it.
+#[tokio::test(flavor = "current_thread")]
+async fn an_entry_node_is_not_made_by_graph_edit() {
+    let w = world();
+    let answer = w
+        .edit(json!({"kind": "create_entry_node", "entry_id": id(5002), "title": "Photos"}))
+        .await;
+    assert_eq!(
+        answer,
+        GraphEditAnswerVm {
+            ok: false,
+            kept: false,
+            request_id: None,
+            sentence: "A file's or folder's node is made from the file itself, not here."
+                .to_owned(),
+            created_node: None,
+        }
+    );
+    assert!(w.queued().is_empty());
+}
+
+/// The proposal form refuses it too, before anything is proposed.
+#[tokio::test(flavor = "current_thread")]
+async fn an_entry_node_is_not_proposed_by_graph_edit() {
+    let w = wire();
+    let error = w
+        .wire
+        .call(
+            Door::Mcp,
+            "e1",
+            "graph.edit",
+            json!({"target": target(), "edit": {"kind": "create_entry_node",
+                   "entry_id": id(5002), "title": "Photos"}}),
+        )
+        .await
+        .expect_err("refused");
+    assert_eq!(error.code, ErrorCode::InvalidArgument);
+    assert_eq!(error.reason, "invalid_change");
+    assert_eq!(
+        error.detail,
+        "A file's or folder's node is made from the file itself, not here."
+    );
+    assert!(w.recording.commands().is_empty());
+    assert!(w.host.proposed.lock().expect("lock").is_empty());
+}
+
+/// E01-REQ-19: two view edits made offline join into one waiting change
+/// that keeps both fields (the second merges onto the first's `okf:extra`).
+#[tokio::test(flavor = "current_thread")]
+async fn two_view_edits_waiting_keep_both_fields() {
+    let w = world();
+    let first = w
+        .edit(json!({"kind": "set_view", "node_id": id(STONE), "mode": "records"}))
+        .await;
+    assert!(first.kept, "{first:?}");
+    let second = w
+        .edit(json!({"kind": "set_view", "node_id": id(STONE), "rows": 4}))
+        .await;
+    assert!(second.kept, "{second:?}");
+    let payload = w
+        .queued()
+        .into_iter()
+        .find(|q| Some(&q.0) == second.request_id.as_ref())
+        .and_then(|q| q.1)
+        .expect("the joined change");
+    assert_eq!(
+        payload["ops"].as_array().map(Vec::len),
+        Some(1),
+        "{payload}"
+    );
+    assert_eq!(
+        payload["ops"][0]["set_properties"]["okf:extra"],
+        json!({"other": 1, "keeper": {"x": 2, "view": {"mode": "records", "rows": 4}}})
+    );
+    // The same fields again are already its view, waiting as it is.
+    let again = w
+        .edit(json!({"kind": "set_view", "node_id": id(STONE), "mode": "records", "rows": 4}))
+        .await;
+    assert!(!again.kept);
+    assert_eq!(again.sentence, "That is already its view.");
+}
+
+/// On a multi-thread runtime the opening read runs under `block_in_place`:
+/// a commit after open is still a tick.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_watch_opened_on_a_multi_thread_runtime_ticks() {
+    let w = world();
+    let mut stream = w.d.watch("graph.watch", json!({"target": target()}));
+    w.replica
+        .mutate(vec![node_at(
+            WINTER,
+            "Resource",
+            "Winter light",
+            json!({}),
+            "2",
+        )])
+        .expect("a commit");
+    let tick = next(&mut stream).await.expect("a tick").expect("ok");
+    assert_eq!(tick["changed"], json!([id(WINTER)]));
+}

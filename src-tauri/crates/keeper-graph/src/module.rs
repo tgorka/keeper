@@ -290,6 +290,13 @@ fn unknown_domain() -> OpError {
     OpError::new(ErrorCode::NotFound, "unknown_domain", "unknown_domain")
 }
 
+/// Why `graph.edit` and `graph.propose`'s edit form refuse
+/// `create_entry_node`: neither knows what the entry is (a folder's node is
+/// a `Collection`, any other file's a `Resource`), which only the file's
+/// own side does.
+const ENTRY_NODE_ELSEWHERE: &str =
+    "A file's or folder's node is made from the file itself, not here.";
+
 /// A journey read's refusal as the catalogue answers it.
 fn river_error(error: crate::river::RiverError) -> OpError {
     match error {
@@ -633,6 +640,9 @@ impl GraphFacade {
             }
             let edit = api::GraphEditVm::strict(&edit)
                 .map_err(|detail| OpError::invalid_argument("/edit", detail))?;
+            if matches!(edit, api::GraphEditVm::CreateEntryNode { .. }) {
+                return reply(fail("invalid_change", ENTRY_NODE_ELSEWHERE));
+            }
             let planning = source.clone();
             let planned = tokio::task::spawn_blocking(move || {
                 let graph = crate::ui::Graph::new(planning.replica.as_ref(), &planning.database);
@@ -972,6 +982,16 @@ impl GraphFacade {
         let state = self.inner.config.state.clone();
         let server = binding.server.clone();
         let edit = input.edit;
+        if matches!(edit, api::GraphEditVm::CreateEntryNode { .. }) {
+            return serde_json::to_value(api::GraphEditAnswerVm {
+                ok: false,
+                kept: false,
+                request_id: None,
+                sentence: ENTRY_NODE_ELSEWHERE.to_owned(),
+                created_node: None,
+            })
+            .map_err(|e| OpError::new(ErrorCode::Internal, "internal", e.to_string()));
+        }
         let (planned, link) = tokio::task::spawn_blocking(move || {
             let graph = crate::ui::Graph::new(source.replica.as_ref(), &source.database);
             let overlay = crate::river::overlay(&graph, &source, &state, &server);

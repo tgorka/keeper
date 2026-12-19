@@ -162,9 +162,10 @@ fn next(mut following: Following) -> Next {
             }
             following.rows = rows;
             let source = following.source.clone();
+            // The revision after the read: a commit landing during it is in
+            // the prints, and the revision names it.
             let read = tokio::task::spawn_blocking(move || {
-                let revision = source.replica.state().rows;
-                fingerprints(&source).map(|prints| (revision, prints))
+                fingerprints(&source).map(|prints| (source.replica.state().rows, prints))
             })
             .await;
             let (revision, now) = match read {
@@ -217,7 +218,16 @@ impl futures_core::Stream for Ticks {
 pub fn watch(source: Source) -> BoxStream<'static, Reply> {
     let mut state = source.replica.watch();
     let rows = state.borrow_and_update().rows;
-    let prints = match fingerprints(&source) {
+    // Read at open, so a commit after open is a tick; off the worker's
+    // async duty on a multi-thread runtime, directly elsewhere.
+    let multi = tokio::runtime::Handle::try_current()
+        .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread);
+    let read = if multi {
+        tokio::task::block_in_place(|| fingerprints(&source))
+    } else {
+        fingerprints(&source)
+    };
+    let prints = match read {
         Ok(prints) => prints,
         Err(detail) => return keeper_runtime_api::stream_error(storage(detail)),
     };
