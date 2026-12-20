@@ -402,14 +402,17 @@ export default function RiverView() {
     observer.observe(el);
     return () => observer.disconnect();
   }, []);
+  // The panel the person asked for last: set by each of their actions, never read back from which
+  // state flipped (a row selected with the inspector already open still asks for the inspector).
   const openedLast = useRef<"inspector" | "results">("inspector");
-  // Declared in this order: a row that opens both (Flow A step 5) leaves the inspector last.
-  useEffect(() => {
-    if (finder.open) openedLast.current = "results";
-  }, [finder.open]);
-  useEffect(() => {
-    if (inspectorOpen) openedLast.current = "inspector";
-  }, [inspectorOpen]);
+  const asked = useCallback((panel: "inspector" | "results") => {
+    openedLast.current = panel;
+  }, []);
+  /** Entries of `stone`, as the person asked for them. */
+  const askEntries = (stone: GraphRiverNodeVm) => {
+    asked("results");
+    finder.openEntries(stone);
+  };
   // biome-ignore lint/correctness/useExhaustiveDependencies: `finder` is rebuilt every render; its `open` is what counts.
   useEffect(() => {
     if (!inspectorOpen || !finder.open) return;
@@ -445,6 +448,7 @@ export default function RiverView() {
         // The current stone: inspect the collection itself (Flow E); no row's links stay drawn.
         setSelection(null);
         river.showIncoming(null);
+        asked("inspector");
         setInspectorOpen(true);
         return;
       }
@@ -452,7 +456,7 @@ export default function RiverView() {
       travelFocus.current = mapRef.current?.contains(document.activeElement) ? id : null;
       river.travel(id, stoneDepth(frame, id, place === "source"));
     },
-    [frame, river],
+    [frame, river, asked],
   );
 
   // A crumb is the map's own travel too: the crumb activated becomes the current crumb (a span,
@@ -482,7 +486,6 @@ export default function RiverView() {
     if (frame === null) return;
     keepIncomingOf(id);
     setSelection({ id, holder: stoneId, node: rowOf(frame, id) ?? null });
-    setInspectorOpen(true);
     const stone = frame.stones.find((s) => s.node.id === stoneId);
     if (
       stoneId === frame.focus &&
@@ -492,6 +495,9 @@ export default function RiverView() {
     ) {
       finder.openEntries(stone.node);
     }
+    // The person asked to inspect the row; Entries came with it (Flow A step 5).
+    asked("inspector");
+    setInspectorOpen(true);
   };
 
   /** A search result or an entry: travel to its collection and select it (E02-REQ-28). */
@@ -507,6 +513,8 @@ export default function RiverView() {
     const holder = hit.collection?.id ?? null;
     if (holder === null || holder === frame.focus) keepIncomingOf(hit.node.id);
     setSelection({ id: hit.node.id, holder, node: hit.node });
+    // Picking a hit asks to inspect it.
+    asked("inspector");
     setInspectorOpen(true);
     if (holder !== null && holder !== frame.focus) {
       river.travel(holder, Math.max(hit.path.length, 1));
@@ -517,6 +525,8 @@ export default function RiverView() {
   const openLink = (link: GraphRiverLinkVm) => {
     const collection = link.collection;
     if (frame === null || collection == null) return;
+    // Staying here, the links drawn go with the selection; a travel draws none anyway.
+    if (collection.id === frame.focus) keepIncomingOf(link.source.id);
     setSelection({ id: link.source.id, holder: collection.id, node: link.source });
     if (collection.id !== frame.focus) {
       river.travel(collection.id, stoneDepth(frame, collection.id, true));
@@ -545,12 +555,14 @@ export default function RiverView() {
     return viewRef.current?.querySelector(selector)?.contains(document.activeElement) === true;
   };
   const setInspector = (open: boolean) => {
+    if (open) asked("inspector");
     if (open === inspectorOpen) return;
     if (!open && focusIn(LEFT_PANEL)) focusAfter.current = LEFT_RAIL;
     if (open && focusIn(LEFT_RAIL)) focusAfter.current = `${LEFT_PANEL} [data-fold]`;
     setInspectorOpen(open);
   };
   const setResults = (open: boolean, entries?: () => void) => {
+    if (open) asked("results");
     if (open === finder.open) return;
     if (!open && focusIn(RIGHT_PANEL)) focusAfter.current = RIGHT_RAIL;
     if (open && focusIn(RIGHT_RAIL)) focusAfter.current = `${RIGHT_PANEL} [data-fold]`;
@@ -741,6 +753,7 @@ export default function RiverView() {
             finder={finder}
             domain={domain?.domain ?? null}
             onLeave={() => focusStone(frame?.focus)}
+            onSearch={() => asked("results")}
           />
         </div>
       </header>
@@ -804,7 +817,7 @@ export default function RiverView() {
               selectedRow={selectedRow}
               onActivate={activate}
               onSelectRow={selectRow}
-              onAllEntries={(stone) => finder.openEntries(stone.node)}
+              onAllEntries={(stone) => askEntries(stone.node)}
             />
           )}
           {frame !== null && frame.layout === "chart" && (
@@ -815,7 +828,7 @@ export default function RiverView() {
               selectedRow={selectedRow}
               onActivate={activate}
               onSelectRow={selectRow}
-              onAllEntries={(stone) => finder.openEntries(stone.node)}
+              onAllEntries={(stone) => askEntries(stone.node)}
               onToggleUnfold={river.toggleUnfold}
             />
           )}
@@ -876,7 +889,7 @@ export default function RiverView() {
           resultsOpen={finder.open}
           onResults={() => {
             if (finder.open) finder.setOpen(false);
-            else if (focusNode !== null) finder.openEntries(focusNode);
+            else if (focusNode !== null) askEntries(focusNode);
           }}
         />
         <Legend layout={layout} />

@@ -39,11 +39,13 @@ export interface SearchFieldProps {
   domain: string | null;
   /** Escape on an empty field: give focus back to the map. */
   onLeave(): void;
+  /** Words typed: the person asks for the search panel. */
+  onSearch(): void;
 }
 
 /** The header's large search field (Flow C step 1): the search chord focuses it. */
 export const SearchField = forwardRef<HTMLInputElement, SearchFieldProps>(function SearchField(
-  { finder, domain, onLeave },
+  { finder, domain, onLeave, onSearch },
   ref,
 ) {
   const chord = useSearchChordLabel();
@@ -58,7 +60,10 @@ export const SearchField = forwardRef<HTMLInputElement, SearchFieldProps>(functi
         placeholder="Search notes, sessions, files and collections"
         maxLength={MAX_TEXT}
         value={finder.text}
-        onChange={(event) => finder.setText(event.target.value)}
+        onChange={(event) => {
+          if (event.target.value.trim() !== "") onSearch();
+          finder.setText(event.target.value);
+        }}
         onKeyDown={(event) => {
           if (event.key !== "Escape") return;
           event.preventDefault();

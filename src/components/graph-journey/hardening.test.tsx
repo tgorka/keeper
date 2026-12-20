@@ -18,7 +18,14 @@ import type {
 } from "@/lib/core/gen/operations";
 import type { DesktopVm } from "@/lib/ipc/client";
 import { platformStore } from "@/lib/stores/platform";
-import { editNode, findNodes, RIVER_DOMAIN, RIVER_IDS, viewNode } from "../../../dev/river-fixture";
+import {
+  editNode,
+  findNodes,
+  RIVER_DOMAIN,
+  RIVER_IDS,
+  riverFrame,
+  viewNode,
+} from "../../../dev/river-fixture";
 import {
   type RiverTransport,
   type RiverTransportOptions,
@@ -928,5 +935,129 @@ describe("the re-check (one high, two mediums, four lows)", () => {
     await waitFor(() => expect(within(field("tags")).getByText("#field")).toBeInTheDocument());
     act(() => t.emit(["n-elsewhere"], true));
     await waitFor(() => expect(within(field("tags")).queryByText("#field")).toBeNull());
+  });
+});
+
+describe("round 3", () => {
+  function viewport(width: number) {
+    vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockImplementation(function (
+      this: HTMLElement,
+    ) {
+      return this.classList.contains("journey-body") ? width - 156 : 0;
+    });
+    vi.spyOn(window, "innerWidth", "get").mockReturnValue(width);
+  }
+  const inspectorShown = () => screen.queryByRole("complementary", { name: "Inspector" });
+
+  it("keeps the inspector at 1280 when a second row is selected", async () => {
+    viewport(1280);
+    rig();
+    await at2026();
+    fireEvent.click(rowOf(RIVER_IDS.harborWalk));
+    await waitFor(() => expect(inspectorShown()).toBeInTheDocument());
+    fireEvent.click(rowOf(RIVER_IDS.winterLight));
+    await waitFor(() => expect(within(panel()).getByText("Winter light")).toBeInTheDocument());
+    expect(inspectorShown()).toBeInTheDocument();
+    expect(screen.queryByRole("complementary", { name: "Search & filters" })).toBeNull();
+  });
+
+  it("keeps the inspector at 1280 when a row is selected after the current stone", async () => {
+    viewport(1280);
+    rig();
+    await at2026();
+    fireEvent.click(button(RIVER_IDS.y2026));
+    await waitFor(() => expect(within(field("type")).getByText("Collection")).toBeInTheDocument());
+    fireEvent.click(rowOf(RIVER_IDS.harborWalk));
+    await waitFor(() => expect(within(panel()).getByText("Harbor walk")).toBeInTheDocument());
+    expect(inspectorShown()).toBeInTheDocument();
+    expect(screen.queryByRole("complementary", { name: "Search & filters" })).toBeNull();
+  });
+
+  it("keeps Search & filters at 1280 when the person opens it after the inspector", async () => {
+    viewport(1280);
+    rig();
+    await at2026();
+    fireEvent.click(rowOf(RIVER_IDS.harborWalk));
+    await waitFor(() => expect(inspectorShown()).toBeInTheDocument());
+    fireEvent.click(screen.getByRole("button", { name: "All 32 entries →" }));
+    await waitFor(() => expect(searchPanel()).toBeInTheDocument());
+    expect(inspectorShown()).toBeNull();
+    fireEvent.keyDown(document.body.querySelector(".journey-view") as Element, { key: "i" });
+    await waitFor(() => expect(inspectorShown()).toBeInTheDocument());
+    expect(screen.queryByRole("complementary", { name: "Search & filters" })).toBeNull();
+    fireEvent.change(searchField(), { target: { value: "harbor" } });
+    await waitFor(() => expect(searchPanel()).toBeInTheDocument());
+    expect(inspectorShown()).toBeNull();
+  });
+
+  it("names a bank stone's whole title on hover, and none on the river", async () => {
+    rig();
+    await opened();
+    await travel(RIVER_IDS.notes);
+    const title = (id: string) => button(id).querySelector(".journey-title-text");
+    expect(title(RIVER_IDS.journal)).toHaveAttribute("title", "Journal");
+    expect(title(RIVER_IDS.notes)).not.toHaveAttribute("title");
+  });
+
+  it("draws only the first source row of a source stone, so none is focusable out of view", async () => {
+    rig({
+      answer: (operation, input) => {
+        if (operation !== "graph.river") return undefined;
+        const frame = riverFrame(input as GraphRiverInput);
+        return {
+          ...frame,
+          stones: frame.stones.map((stone) =>
+            stone.role === "source"
+              ? {
+                  ...stone,
+                  rows: [
+                    ...stone.rows,
+                    {
+                      ...stone.rows[0],
+                      node: {
+                        ...stone.rows[0].node,
+                        id: `${stone.node.id}-more`,
+                        title: "Another source",
+                      },
+                    },
+                  ],
+                }
+              : stone,
+          ),
+        };
+      },
+    });
+    await inspectHarborWalk();
+    fireEvent.click(within(panel()).getByRole("button", { name: "Show" }));
+    await waitFor(() => expect(document.querySelectorAll('[data-place="source"]')).toHaveLength(3));
+    for (const stone of document.querySelectorAll<HTMLElement>('[data-place="source"]')) {
+      expect(stone.querySelectorAll("[data-row]")).toHaveLength(1);
+    }
+    expect(screen.queryByText("Another source")).toBeNull();
+  });
+
+  it("hides incoming links when a source in this collection is opened from the inspector", async () => {
+    const t = rig({
+      answer: (operation, input) => {
+        if (operation !== "graph.view_node") return undefined;
+        const model = viewNode(input as ViewNode);
+        if (model.node.id !== RIVER_IDS.harborWalk) return model;
+        const here = viewNode({ node: RIVER_IDS.y2026, target: TARGET }).node;
+        const winter = viewNode({ node: RIVER_IDS.winterLight, target: TARGET }).node;
+        return {
+          ...model,
+          incoming: [
+            ...model.incoming,
+            { edge_id: "l-winter", relation: "okf:links_to", source: winter, collection: here },
+          ],
+        };
+      },
+    });
+    await inspectHarborWalk();
+    fireEvent.click(within(panel()).getByRole("button", { name: "Show" }));
+    await waitFor(() => expect(last(rivers(t))?.selected).toBe(RIVER_IDS.harborWalk));
+    fireEvent.click(within(panel()).getByRole("button", { name: /Winter light/ }));
+    await waitFor(() => expect(last(rivers(t))?.selected).toBeUndefined());
+    expect(rowOf(RIVER_IDS.winterLight)).toHaveAttribute("aria-current", "true");
   });
 });
