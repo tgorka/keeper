@@ -227,6 +227,46 @@ RSS stays flat at about 15 MiB. Wakeups fall to **about 0.6 per second** (371 sw
 about 10: the 200 ms poll is gone, and what is left is the fallback read and the runtime's timers. The
 earlier flag is closed; a zero-wakeup idle would need the fallback removed, which is the switch's to decide.
 
+## keeperd at idle on macOS (story E03 S2, E03-REQ-14)
+
+keeper's background service under its per-user LaunchAgent, idle for 10 minutes with the wire on
+(`wire.enabled=1`, `state=catalogue`), no client connected and no window, measured by
+`scripts/test-macos-launchagent.sh` (`KEEPER_IDLE_SECONDS=600`).
+
+- **Where:** hesperia (MacBookPro17,1, Apple M1, 8 cores, 16 GiB, macOS 27.0 26A428), in its Aqua session,
+  2026-12-20 ~20:01–20:11 UTC. The host carried other lanes' builds: load average about 80 at the start,
+  under 10 at the end.
+- **Binary:** the release `keeperd` of an ad-hoc `tauri build --bundles app` of keeper
+  `daemon/d3-2-macos-launchagent` (`b0ddf454`, the merge of #778), started by a scratch copy of the bundle's
+  agent (`dev.tgorka.keeperd.d32probe`, scratch HOME) as `keeperd --service`.
+- **Method:** `ps -o rss=` and `top -l 1 -pid <pid> -stats pid,mem,idlew,cpu` at the start and 600 s
+  later (`keeper-cli app health` answered `serving` before).
+
+| Figure | At start | After 10 min idle |
+| --- | --- | --- |
+| RSS (`ps`) | 17 536 KiB | 4 480 KiB |
+| Memory (`top` `mem`) | 8 545 KiB | 5 505 KiB |
+| Idle wakeups (`top` `idlew`, cumulative) | 0 | 1 |
+| CPU | 0.0 % | 0.0 % |
+
+Well inside the spine's 60 MB; macOS compresses the pages an idle process does not touch, so its RSS falls
+over the run. `top`'s `idlew` counts the times the process woke the CPU from idle: one in ten minutes, so on
+macOS keeperd adds no idle wakeup to speak of (the switch's slow fallback read rides on timers the system
+coalesces). It is not the same figure as Linux's context-switch count above.
+
+Re-run on the reviewed tree (`a7c20e30`, origin/main merged as `57e79de5`), hesperia at load average about
+45 falling to single digits, 2026-12-20 ~21:00–21:10 UTC, the same script and method:
+
+| Figure | At start | After 10 min idle |
+| --- | --- | --- |
+| RSS (`ps`) | 18 128 KiB | 18 176 KiB |
+| Memory (`top` `mem`) | 9 008 KiB | 6 288 KiB |
+| Idle wakeups (`top` `idlew`, cumulative) | 0 | 0 |
+| CPU | 0.0 % | 0.0 % |
+
+The pages were not compressed this time (less memory pressure), so RSS stayed flat at about 18 MiB, and no
+idle wakeup was counted in ten minutes.
+
 ## What CI does NOT measure
 
 CI never measures the **full** cold-start-to-interactive figure or idle memory —

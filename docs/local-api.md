@@ -159,12 +159,38 @@ switch changed in keeper's window reaches a `keeperd --service` started later.
   embeds: it says "keeper's background service is not answering." and offers Restart, the service manager's restart,
   never a kill.
 - **Ready and stores**: `RUST_LOG=info keeperd` logs `daemon.ready` (`listener`, `state`, `doors`, `socket`) and
-`daemon.mode` is `daemon` (default `embedded`: it exits `3`, "daemon mode is off for this data directory"), unless the
-person's service manager started it (`--service`, below). `keeperd` reads it from `wire/state.db`, or, before that store
-exists, from `keeper.db` read-only, and exits `3` while it is `embedded`, creating nothing: no `wire/` and no
-`state.db`, so the one-time copy waits for the first host of the core to hold the lock in daemon mode, or the first
-`keeperd --service` start. Both hosts read the switches from `wire/state.db` after that copy (story E02 S3), so a
-switch changed in keeper's window reaches a `keeperd --service` started later.
+  `daemon.stores` (the stores it owns: `wire/state.db`, `wire/proposals.jsonl`, `a2ui/a2ui.db`) on stderr.
+- **As a service** (story E03 S1, `docs/linux.md` § keeper's background service): `--service` is how the person's
+  service manager starts it. The enabled unit (or the loaded LaunchAgent) is daemon mode, so `daemon.mode` is neither
+  read nor written: it serves whatever `daemon.mode` says. The lock still comes first, so a running embedded keeper
+  makes it exit `3`.
+- **Readiness**: under systemd (`$NOTIFY_SOCKET` set, a path or an `@abstract` name; Linux only) `keeperd` sends one
+  datagram `READY=1` with `STATUS=launcher` or `STATUS=catalogue` once it holds the lock and `wire.sock` is bound, and
+  `STOPPING=1` when a signal stops it. A held lock exits `3` before any `READY=1`. A send that fails is logged and
+  `keeperd` keeps serving. It reads `$NOTIFY_SOCKET` once at start, before any thread exists, and removes it from its
+  environment, so nothing it starts inherits it; it sends non-blocking from an unbound socket and listens on nothing
+  new (an empty `@` name is refused).
+- **At login on macOS** (story E03 S2): the bundle carries `Contents/MacOS/keeperd` and the agent template
+  `Contents/Library/LaunchAgents/dev.tgorka.keeperd.plist` (`deploy/macos/dev.tgorka.keeperd.plist`). Settings ›
+  Background & dock › Background service renders it for the `keeperd` beside the running `keeper`, writes it to
+  `~/Library/LaunchAgents/dev.tgorka.keeperd.plist` (`0644`, whole or not at all, never through a symbolic link or
+  over a linked file) and runs `launchctl bootstrap gui/<uid>` on it; off removes the file first, then runs
+  `launchctl bootout gui/<uid>/dev.tgorka.keeperd` (keeperd gets SIGTERM) and waits up to 50 s for launchd to let the
+  job go. The file goes first because a switch made from keeper's window attached to keeperd may not outlive the
+  bootout (the window is keeperd's child and exits with it); with the file gone keeperd does not start at the next
+  login either way. A `keeperd` under App Translocation (a downloaded build opened where it lies) is refused: move
+  keeper to a folder such as /Applications first. The agent runs `keeperd --service` in the
+  person's Aqua session (`RunAtLoad`, `LimitLoadToSessionType=Aqua`, `ExitTimeOut=45`), and launchd starts it again
+  only after a crash (`KeepAlive` = `Crashed`): exit `1`, `2` or `3` stays down, so switching it on while keeper's
+  window embeds the core (which holds `keeper.lock`) makes it exit `3` once, and it starts at the next login or at
+  the launcher's `launchctl kickstart`. Its stdout and stderr go to `~/Library/Logs/keeper/keeperd.log`, beside the
+  app's `keeper.log`. When the person has turned keeper off under System Settings › General › Login Items › Allow in
+  the Background, `launchctl print-disabled` lists the label as disabled, the switch reads on, and the sentence under
+  it says where to allow it; the switch then writes the file and bootstraps nothing. A plain agent, not
+  `SMAppService`: keeper is signed ad-hoc (no Apple Developer Program membership), and an `SMAppService` registration
+  pins one build's signature, so every rebuild would stop the login start (`docs/constraints-and-limitations.md`).
+  Switching it off while keeper's window is attached to keeperd ends the pair, and the window goes with it; the next
+  launch embeds.
 - **Stop**: on SIGTERM or SIGINT it stops accepting, ends every open stream with `end` (`UNAVAILABLE`, `stopping`),
   refuses every new frame `stopping`, lets each call in flight finish within its deadline (a command past it is
   answered `DEADLINE_EXCEEDED` and runs on), then closes each connection and the window's pair, waits up to 10 s for
@@ -586,6 +612,33 @@ every peer's kernel credentials for the same uid before reading a byte. Three ca
   `$NOTIFY_SOCKET` names, from an unbound datagram socket; nothing new listens. A unit written by keeper's Settings
   names the `keeperd` beside the running `keeper` by absolute path; a same-uid program can rewrite that file as it can
   rewrite any of the person's files.
+- **LaunchAgent** (story E03 S2). On macOS launchd starts `keeperd` in the person's Aqua session from
+  `~/Library/LaunchAgents/dev.tgorka.keeperd.plist`; neither the agent nor the switch writes any `wire.*` switch. The
+  plist names the `keeperd` beside the running `keeper` by absolute path, and like the unit it is the person's file: a
+  same-uid program can rewrite it, or put another program at that path, as it can change any of the person's files
+  and login items. Another user cannot: the switch (and Linux's unit writer the same way) resolves `keeperd`
+  and refuses it unless the file is owned by the person or root and nobody else can write it, and no folder from it up
+  to `/` is owned by another user or writable by everyone, sticky or not. A keeper under `/tmp`, `/private/tmp`,
+  `/var/tmp` or `/Users/Shared` is therefore refused: once that keeper moved or was deleted, another user could put a
+  program at the path the plist names. A group-writable folder passes (`/Applications` is `root:admin` 0775). keeper's builds are signed ad-hoc (no Developer ID, no notarisation): nothing ties the `keeperd`
+  launchd starts to keeper's signer, and a downloaded (quarantined) build meets Gatekeeper until it is built locally
+  or its quarantine attribute is removed (`xattr -d com.apple.quarantine`). The shell channel's authority is the
+  inherited descriptor (above), never a signature, so the pair stays only as private as the shell process. What
+  keeps that process private on an ad-hoc build is the hardened runtime, which `tauri build` applies with the
+  ad-hoc signature (flags `adhoc,runtime`, no `get-task-allow`). Measured on hesperia (macOS 27.0, SIP on) against
+  the bundle's own `keeperd`, signed exactly as `keeper` is:
+  - `task_for_pid` from a same-uid program is refused (`KERN_FAILURE`).
+  - `lldb -p` is refused ("Not allowed to attach to process").
+  - `DYLD_INSERT_LIBRARIES` is not loaded.
+
+  The same binary re-signed ad-hoc **without** `--options runtime` still refuses `task_for_pid` to an unentitled
+  program. But `lldb` attaches and stops it, and an inserted library runs. A build signed that way (a bare
+  `codesign -s -`) gives a same-uid debugger the pair, so keeper's builds keep the runtime flag. What a Developer ID
+  would add is not available (owner, 2026-12-20: "i dont have active apple developer program membership"):
+  - notarisation and Gatekeeper's trust of a downloaded copy;
+  - a designated requirement naming a team (the spike's rejected fallback could not be built anyway);
+  - TCC grants that survive a rebuild. An ad-hoc build's designated requirement is its cdhash, so Screen
+    Recording and the microphone ask again after each rebuild.
 
 ### The browser door (KD/AD-16, story E04 S1)
 

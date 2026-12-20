@@ -28,6 +28,20 @@ risk sections.
 - **No WhatsApp automation features** (bulk send, auto-reply) — ban-bait for bridge users.
 - **No native VoIP implementation now.** MatrixRTC (MSC4143) is pre-spec and volatile;
   calls arrive post-MVP via the Element Call widget.
+- **keeper's background service starts at login on macOS through a plain LaunchAgent, not
+  `SMAppService`, and with no FFI** (story E03 S2; owner, 2026-12-20: "i dont have active apple
+  developer program membership"). The Settings switch writes `~/Library/LaunchAgents/dev.tgorka.keeperd.plist`
+  naming the `keeperd` beside the running `keeper` and runs `/bin/launchctl bootstrap`/`bootout`
+  (`keeper-daemon/src/launchd.rs`): no `unsafe`, no Objective-C, no ServiceManagement framework.
+  Measured on hesperia (macOS 27.0 26A428) with an ad-hoc scratch bundle: `SMAppService.agent` registers
+  and runs without a team, but after a rebuild (a new cdhash) its `status` still reads `enabled` while
+  `kickstart` ends `last exit reason = OS_REASON_CODESIGNING` — the registration pins the old signature,
+  so every local ad-hoc rebuild would silently break login start. A plist names a path, launchd loads it
+  at every login, and a rebuild in place keeps working. KD/AD-12's "registered with `SMAppService.agent`
+  … through the shell crate's audited FFI" is superseded for this (spine amendment owed to the
+  coordinator); there is no row in the audited FFI inventory below because there is no FFI. Without a
+  Developer ID there is no notarisation either: a downloaded (quarantined) build meets Gatekeeper until
+  it is built locally or `xattr -d com.apple.quarantine` is run on it.
 - **Push on the iPhone needs the paid Apple Developer Program and a gateway you run.** D-35
   ended D-1's deferral: the build carries `aps-environment`, an App Group and the notification
   extension (Epic 98, story 98.1), and with a build signed by the owner's paid team and a Sygnal

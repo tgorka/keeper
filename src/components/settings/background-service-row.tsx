@@ -1,7 +1,8 @@
 /**
- * Settings › Background & dock › Background service (story E03 S1, KD/AD-12): whether keeper's
- * background service, `keeperd`, starts with the session. Linux only: the row exists only when
- * Rust answers `daemonServiceGet`; elsewhere it rejects `unsupported` and the row is absent.
+ * Settings › Background & dock › Background service (stories E03 S1 and S2, KD/AD-12): whether
+ * keeper's background service, `keeperd`, starts with the session — a systemd user unit on Linux, a
+ * per-user LaunchAgent on macOS. The row exists only when Rust answers `daemonServiceGet`;
+ * elsewhere it rejects `unsupported` and the row is absent.
  *
  * Rust decides everything: on a Nix install the switch is disabled and says who sets it
  * (`setBy`, "Set by your system configuration"); the sentence under it (`note`) is Rust's. A

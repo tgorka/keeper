@@ -26,6 +26,15 @@ const NIX: DaemonServiceVm = {
   note: "keeper keeps answering on this computer while its window is closed.",
 };
 
+// What Rust answers on macOS while Login Items › Allow in the Background is off for keeper.
+const NOT_ALLOWED: DaemonServiceVm = {
+  on: true,
+  setBy: null,
+  note:
+    "macOS is not letting keeper's background service run. " +
+    "Turn keeper on under System Settings › General › Login Items › Allow in the Background.",
+};
+
 const getMock = vi.mocked(daemonServiceGet);
 const setMock = vi.mocked(daemonServiceSet);
 
@@ -96,6 +105,17 @@ describe("BackgroundServiceRow", () => {
     });
     await waitFor(() => expect(control).not.toBeDisabled());
     expect(control).toBeChecked();
+  });
+
+  it("on macOS says where to allow it in the background (E03-REQ-12)", async () => {
+    getMock.mockResolvedValue(NOT_ALLOWED);
+    render(<BackgroundServiceRow open />);
+    const control = await theSwitch();
+    expect(control).toBeChecked();
+    expect(control).not.toBeDisabled();
+    expect(
+      screen.getByText(/System Settings › General › Login Items › Allow in the Background/),
+    ).toBeInTheDocument();
   });
 
   it("a failure reverts the switch and says why in Rust's words", async () => {
