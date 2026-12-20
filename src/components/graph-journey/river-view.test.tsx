@@ -35,6 +35,8 @@ interface Fake {
   domainsGate: Promise<void> | null;
   /** While set, `graph.river` waits for it after recording its input. */
   riverGate: Promise<void> | null;
+  /** While set, a watch's start is refused (the graph not here). */
+  watchRefused: boolean;
 }
 
 function fakeClient(domains: DomainVm[] = [RIVER_DOMAIN]): Fake {
@@ -47,6 +49,7 @@ function fakeClient(domains: DomainVm[] = [RIVER_DOMAIN]): Fake {
     domainsFail: null,
     domainsGate: null,
     riverGate: null,
+    watchRefused: false,
   };
   const client = {
     async call(operation: string, input: unknown) {
@@ -66,7 +69,15 @@ function fakeClient(domains: DomainVm[] = [RIVER_DOMAIN]): Fake {
     },
     watch(_operation: string, _input: unknown, handlers: CoreWatchHandlers<GraphWatchOutput>) {
       fake.watches.push(handlers);
-      return { started: Promise.resolve(), stop() {} };
+      const started = fake.watchRefused
+        ? Promise.reject({
+            code: "NOT_FOUND",
+            reason: "unknown_domain",
+            message: "no",
+            retryable: false,
+          })
+        : Promise.resolve();
+      return { started, stop() {} };
     },
     describe: () => Promise.reject(new Error("not in this test")),
   };
@@ -119,11 +130,11 @@ async function travel(id: string) {
   await waitFor(() => expect(stoneOf(id)?.dataset.place).toBe("river"));
 }
 
-/** Serious and critical axe violations in `root`. */
+/** Moderate, serious and critical axe violations in `root`. */
 async function axeSerious(root: Element) {
   const result = await axe.run(root, { resultTypes: ["violations"] });
   return result.violations
-    .filter((v) => v.impact === "serious" || v.impact === "critical")
+    .filter((v) => v.impact === "moderate" || v.impact === "serious" || v.impact === "critical")
     .map((v) => `${v.id}: ${v.nodes.map((n) => n.target.join(" ")).join(", ")}`);
 }
 
@@ -246,6 +257,30 @@ describe("open (E02-REQ-09, E02-REQ-16)", () => {
     expect(last(fake.rivers)).toMatchObject({ focus: null, page_size: 4 });
     expect(screen.queryByText("tgdrive is not on this device.")).toBeNull();
   });
+
+  it("reopens a refused watch on Retry, so the map follows changes once the graph is here", async () => {
+    const fake = fakeClient();
+    fake.watchRefused = true;
+    fake.fail = {
+      code: "UNAVAILABLE",
+      reason: "graph_unavailable",
+      message: "This domain's graph is not on this device yet.",
+      retryable: true,
+    };
+    render(<RiverView />);
+    await screen.findByText("tgdrive is not on this device.");
+    expect(fake.watches).toHaveLength(1);
+    fake.fail = null;
+    fake.watchRefused = false;
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    await waitFor(() => expect(button(RIVER_IDS.root)).toBeInTheDocument());
+    await waitFor(() => expect(fake.watches).toHaveLength(2));
+    const count = fake.rivers.length;
+    act(() => {
+      fake.watches[1].onEvent({ domain: "tgdrive", revision: "next", changed: [], more: true });
+    });
+    await waitFor(() => expect(fake.rivers).toHaveLength(count + 1));
+  });
 });
 
 describe("travel (E02-REQ-11, E02-REQ-16, E02-REQ-47)", () => {
@@ -316,10 +351,10 @@ describe("rows and display modes (E02-REQ-12, E02-REQ-13)", () => {
     const year = stoneOf(RIVER_IDS.y2026) as HTMLElement;
     const rows = within(year).getAllByRole("link");
     expect(rows.map((row) => row.textContent)).toEqual([
-      "Harbor walk18 Dec",
-      "Winter light16 Dec",
-      "Pilot station13 Dec",
-      "Jetty repairs11 Dec",
+      "Harbor walk, 18 Dec",
+      "Winter light, 16 Dec",
+      "Pilot station, 13 Dec",
+      "Jetty repairs, 11 Dec",
     ]);
     expect(within(year).getByText("All 32 entries →")).toBeInTheDocument();
     for (const row of rows) {
@@ -451,7 +486,7 @@ describe("Chart (E02-REQ-17, E02-REQ-18, E02-REQ-19)", () => {
     const frame = riverFrame(last(fake.rivers) as GraphRiverInput);
     expect(frame.hidden_nodes).toBeGreaterThan(frame.below_priority);
     expect(screen.getByTestId("journey-hidden").textContent).toBe(
-      `Hidden by priority${frame.below_priority} collections`,
+      `Hidden by priority: ${frame.below_priority} collections`,
     );
 
     // The zoom stops are frame inputs: Rust reads the rows each stop shows (E02-REQ-19).
@@ -467,14 +502,14 @@ describe("Chart (E02-REQ-17, E02-REQ-18, E02-REQ-19)", () => {
       within(work)
         .getAllByRole("link")
         .map((row) => row.textContent),
-    ).toEqual(["Pier schedule4 Dec", "Survey brief28 Nov"]);
+    ).toEqual(["Pier schedule, 4 Dec", "Survey brief, 28 Nov"]);
     // The centre draws the stop too: the drive's own files as rows.
     const centre = stoneOf(RIVER_IDS.root) as HTMLElement;
     expect(
       within(centre)
         .getAllByRole("link")
         .map((row) => row.textContent),
-    ).toEqual(["Todo10 Dec", "README1 Dec", "Keys2 Nov"]);
+    ).toEqual(["Todo, 10 Dec", "README, 1 Dec", "Keys, 2 Nov"]);
     fireEvent.click(screen.getByRole("button", { name: "Groups" }));
     await waitFor(() =>
       expect(within(stoneOf(RIVER_IDS.root) as HTMLElement).queryAllByRole("link")).toHaveLength(0),
@@ -570,8 +605,8 @@ describe("the keyboard (E02-REQ-20)", () => {
     expect(document.activeElement).toBe(button("n-sessions"));
     fireEvent.keyDown(document.activeElement as Element, { key: "ArrowUp" });
     expect(document.activeElement).toBe(button(RIVER_IDS.notes));
-    // Enter is the stone's own click.
-    fireEvent.click(document.activeElement as Element);
+    // Enter, as a key: the map opens the stone it is on.
+    fireEvent.keyDown(document.activeElement as Element, { key: "Enter" });
     await waitFor(() => expect(stoneOf(RIVER_IDS.notes)?.dataset.place).toBe("river"));
     expect(map).toHaveAccessibleName("River map, tgdrive › Notes");
     fireEvent.keyDown(document.activeElement as Element, { key: "ArrowLeft" });
@@ -601,7 +636,7 @@ describe("the keyboard (E02-REQ-20)", () => {
     expect(document.activeElement).toBe(rows[0]);
     fireEvent.keyDown(document.activeElement as Element, { key: "ArrowDown" });
     expect(document.activeElement).toBe(rows[1]);
-    fireEvent.click(rows[1]);
+    fireEvent.keyDown(document.activeElement as Element, { key: "Enter" });
     expect(rows[1]).toHaveAttribute("aria-current", "true");
     // Selecting a row opens the inspector (E02-REQ-23): the first Escape folds it, the row stays.
     expect(screen.getByRole("complementary", { name: "Inspector" })).toBeInTheDocument();
@@ -748,8 +783,148 @@ describe("a stale frame (INV-18, KD/AD-9)", () => {
   });
 });
 
+describe("focus (E02-REQ-20)", () => {
+  it("never moves focus on a watch tick: the pager, or the page outside the map, keep it", async () => {
+    const fake = await opened(fakeClient());
+    // A key pressed in the map first: the person walks by keyboard, then leaves for the pager.
+    button(RIVER_IDS.root).focus();
+    fireEvent.keyDown(button(RIVER_IDS.root), { key: "ArrowRight" });
+    expect(document.activeElement).toBe(button(RIVER_IDS.notes));
+    const next = within(screen.getByTestId("journey-pager")).getByRole("button", {
+      name: "Next collections",
+    });
+    next.focus();
+    let count = fake.rivers.length;
+    act(() => {
+      fake.watches[0].onEvent({ domain: "tgdrive", revision: "tick-1", changed: [], more: true });
+    });
+    await waitFor(() => expect(fake.rivers).toHaveLength(count + 1));
+    expect(document.activeElement).toBe(next);
+    next.blur();
+    expect(document.activeElement).toBe(document.body);
+    count = fake.rivers.length;
+    act(() => {
+      fake.watches[0].onEvent({ domain: "tgdrive", revision: "tick-2", changed: [], more: true });
+    });
+    await waitFor(() => expect(fake.rivers).toHaveLength(count + 1));
+    expect(document.activeElement).toBe(document.body);
+  });
+
+  it("gives the current stone focus when a keyboard travel took the focused row away", async () => {
+    await opened(fakeClient());
+    await travel(RIVER_IDS.notes);
+    await travel(RIVER_IDS.journal);
+    // 2026 is a records stone on Journal's bank: focus one of its rows.
+    const rows = within(stoneOf(RIVER_IDS.y2026) as HTMLElement).getAllByRole("link");
+    rows[0].focus();
+    fireEvent.keyDown(rows[0], { key: "ArrowLeft" });
+    await waitFor(() => expect(stoneOf(RIVER_IDS.notes)?.dataset.place).toBe("river"));
+    // Notes' frame draws no 2026: the row went with it, and the river takes focus.
+    expect(stoneOf(RIVER_IDS.y2026)).toBeNull();
+    await waitFor(() => expect(document.activeElement).toBe(button(RIVER_IDS.notes)));
+  });
+});
+
+describe("the breadcrumb by keyboard (E02-REQ-10, E02-REQ-20)", () => {
+  it("lands focus on the new focus stone after Enter on a crumb", async () => {
+    await opened(fakeClient());
+    await travel(RIVER_IDS.notes);
+    await travel(RIVER_IDS.journal);
+    await travel(RIVER_IDS.y2026);
+    const notes = within(breadcrumb()).getByRole("button", { name: "Notes" });
+    notes.focus();
+    fireEvent.keyDown(notes, { key: "Enter" });
+    await waitFor(() => expect(stoneOf(RIVER_IDS.notes)?.dataset.place).toBe("river"));
+    // The crumb is the current crumb now, not a button: the river holds focus, never the page.
+    await waitFor(() => expect(document.activeElement).toBe(button(RIVER_IDS.notes)));
+  });
+
+  it("deselects the row on Enter on the focus's own crumb, and gives the river focus", async () => {
+    const fake = await opened(fakeClient());
+    await travel(RIVER_IDS.notes);
+    await travel(RIVER_IDS.journal);
+    await travel(RIVER_IDS.y2026);
+    const rows = within(stoneOf(RIVER_IDS.y2026) as HTMLElement).getAllByRole("link");
+    rows[0].focus();
+    fireEvent.keyDown(rows[0], { key: "Enter" });
+    expect(rows[0]).toHaveAttribute("aria-current", "true");
+    const reads = fake.rivers.length;
+    const own = within(breadcrumb()).getByRole("button", { name: "2026" });
+    own.focus();
+    fireEvent.keyDown(own, { key: "Enter" });
+    await waitFor(() => expect(rows[0]).not.toHaveAttribute("aria-current"));
+    expect(within(breadcrumb()).queryByRole("button", { name: "2026" })).toBeNull();
+    await waitFor(() => expect(document.activeElement).toBe(button(RIVER_IDS.y2026)));
+    expect(fake.rivers).toHaveLength(reads);
+  });
+});
+
+describe("watch ticks are coalesced (INV-18, RJ/AD-11)", () => {
+  it("reads at most twice for a burst of twenty ticks, and not at all for the revision on screen", async () => {
+    const fake = await opened(fakeClient());
+    const onScreen = riverFrame(last(fake.rivers) as GraphRiverInput).revision;
+    let count = fake.rivers.length;
+    act(() => {
+      fake.watches[0].onEvent({ domain: "tgdrive", revision: onScreen, changed: [], more: false });
+    });
+    await act(async () => {});
+    expect(fake.rivers).toHaveLength(count);
+    const held = gate();
+    fake.riverGate = held.promise;
+    act(() => {
+      for (let tick = 1; tick <= 20; tick += 1) {
+        fake.watches[0].onEvent({
+          domain: "tgdrive",
+          revision: `burst-${tick}`,
+          changed: [],
+          more: false,
+        });
+      }
+    });
+    await waitFor(() => expect(fake.rivers).toHaveLength(count + 1));
+    fake.riverGate = null;
+    await act(async () => held.open());
+    await waitFor(() => expect(fake.rivers).toHaveLength(count + 2));
+    await act(async () => {});
+    count += 2;
+    expect(fake.rivers).toHaveLength(count);
+  });
+});
+
+describe("reduced motion (E02-REQ-41, RJ/AD-12)", () => {
+  it("marks the view still when the system asks for reduced motion", async () => {
+    // Replaced and put back by hand: the setup's `matchMedia` is a mock a spy's restore would empty.
+    const original = window.matchMedia;
+    window.matchMedia = (query: string) =>
+      ({
+        matches: query === "(prefers-reduced-motion: reduce)",
+        media: query,
+        onchange: null,
+        addListener: () => {},
+        removeListener: () => {},
+        addEventListener: () => {},
+        removeEventListener: () => {},
+        dispatchEvent: () => false,
+      }) as MediaQueryList;
+    try {
+      await opened(fakeClient());
+      expect(screen.getByRole("region", { name: "River" })).toHaveAttribute(
+        "data-motion",
+        "reduce",
+      );
+    } finally {
+      window.matchMedia = original;
+    }
+  });
+
+  it("moves when the system does not ask for reduced motion", async () => {
+    await opened(fakeClient());
+    expect(screen.getByRole("region", { name: "River" })).toHaveAttribute("data-motion", "full");
+  });
+});
+
 describe("axe (E02-REQ-44, OKR-7)", () => {
-  it("finds no serious or critical violation in Journey or Chart", async () => {
+  it("finds no moderate, serious or critical violation in Journey or Chart", async () => {
     await opened(fakeClient());
     await travel(RIVER_IDS.notes);
     const view = screen.getByRole("region", { name: "River" });

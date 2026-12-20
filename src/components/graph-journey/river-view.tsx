@@ -17,6 +17,7 @@
 import "./river.css";
 import { Info, Search } from "lucide-react";
 import { type KeyboardEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useReducedMotion } from "@/hooks/use-reduced-motion";
 import type {
   DomainVm,
   GraphRiverLinkVm,
@@ -312,6 +313,21 @@ function Rail({ side, label, onOpen }: { side: "left" | "right"; label: string; 
   );
 }
 
+/** Where a stone sits, read back from its `data-place`. */
+const PLACES: readonly StonePlace[] = ["river", "parent", "right", "source", "chart"];
+const placeOf = (el: HTMLElement): StonePlace => {
+  const place = el.closest<HTMLElement>("[data-place]")?.dataset.place;
+  return PLACES.find((p) => p === place) ?? "right";
+};
+
+/** The Chart slots kept for one focus, and the frame they were placed for. */
+interface ChartMemo {
+  frame: GraphRiverOutput | null;
+  focus: string | null;
+  slots: ChartSlots;
+}
+const NO_CHART: ChartMemo = { frame: null, focus: null, slots: new Map() };
+
 export default function RiverView() {
   const river = useRiver();
   const { frame, shown, status, domain, error, setPanelsOpen } = river;
@@ -319,19 +335,27 @@ export default function RiverView() {
   const [inspectorOpen, setInspectorOpen] = useState(false);
   const mapRef = useRef<HTMLElement>(null);
   const searchRef = useRef<HTMLInputElement>(null);
-  const keyboard = useRef(false);
   const selectedRow = selection?.id ?? null;
+  // Reduced motion: K0 → K2 at once (EXPERIENCE.md › Keyframes); the CSS reads `data-motion`.
+  const reducedMotion = useReducedMotion();
+  /**
+   * A travel the map started while focus was inside it: its target. When that frame lands and the
+   * focused stone went with the old one (focus fell to the page), the current stone takes focus.
+   * A watch tick, or a travel started from outside the map, never moves focus.
+   */
+  const travelFocus = useRef<string | null>(null);
 
-  // Chart: a stone keeps its slot between frames of one focus (E02-REQ-18).
-  const chartSlots = useRef<{ focus: string; slots: ChartSlots } | null>(null);
-  const slots = useMemo<ChartSlots>(() => {
-    if (frame === null || frame.layout !== "chart") return new Map();
-    const previous =
-      chartSlots.current?.focus === frame.focus ? chartSlots.current.slots : new Map();
-    const next = chartPlacement(frame, CHART.grids[gridFor(frame.budget)], previous);
-    chartSlots.current = { focus: frame.focus, slots: next };
-    return next;
-  }, [frame]);
+  // Chart: a stone keeps its slot between frames of one focus (E02-REQ-18). Derived during render
+  // from the previous frame's slots (React's "state from the previous render"), never a ref
+  // written while rendering.
+  const [chart, setChart] = useState<ChartMemo>(NO_CHART);
+  // Only a new Chart frame touches this state: a Journey step costs no extra render.
+  let slots = chart.slots;
+  if (frame !== null && frame.layout === "chart" && frame !== chart.frame) {
+    const previous = chart.focus === frame.focus ? chart.slots : new Map<string, number>();
+    slots = chartPlacement(frame, CHART.grids[gridFor(frame.budget)], previous);
+    setChart({ frame, focus: frame.focus, slots });
+  }
 
   const path = frame?.path ?? [];
   const depth = Math.max(path.length, 1);
@@ -370,14 +394,18 @@ export default function RiverView() {
         return;
       }
       setSelection(null);
+      travelFocus.current = mapRef.current?.contains(document.activeElement) ? id : null;
       river.travel(id, stoneDepth(frame, id, place === "source"));
     },
     [frame, river],
   );
 
+  // A crumb is the map's own travel too: the crumb activated becomes the current crumb (a span,
+  // not focusable), so focus lands on the new focus stone, as after a travel from the map.
   const jump = useCallback(
     (node: GraphRiverNodeVm, at: number) => {
       setSelection(null);
+      travelFocus.current = node.id;
       // The focus's own crumb, after a selected row: deselect, no travel.
       if (frame !== null && node.id === frame.focus) return;
       river.travel(node.id, at);
@@ -432,14 +460,21 @@ export default function RiverView() {
     finder.setOpen(false);
   };
 
-  // A travel by key unmounts the focused stone: give focus back to the current stone.
+  // The map's own travel landed (or its crumb deselected the row): if the focused stone, row or
+  // crumb went with the old frame, the current stone takes focus. Focus anywhere else (the pager,
+  // the zoom, the sidebar) is the person's: kept.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: a deselect by crumb lands here too.
   useEffect(() => {
-    if (frame === null || !keyboard.current) return;
-    const map = mapRef.current;
-    if (map === null || map.contains(document.activeElement)) return;
-    if (document.activeElement !== null && document.activeElement !== document.body) return;
-    focusStone(frame.focus);
-  }, [frame, focusStone]);
+    if (frame === null || travelFocus.current === null || travelFocus.current !== frame.focus) {
+      return;
+    }
+    travelFocus.current = null;
+    const active = document.activeElement;
+    if (active !== null && active !== document.body && active.isConnected) return;
+    mapRef.current
+      ?.querySelector<HTMLElement>(`[data-stone-button="${CSS.escape(frame.focus)}"]`)
+      ?.focus();
+  }, [frame, selectedRow]);
 
   const onKeyDown = (event: KeyboardEvent<HTMLElement>) => {
     if (frame === null || isTyping(event.target)) return;
@@ -448,13 +483,25 @@ export default function RiverView() {
       { ctrl: event.ctrlKey, meta: event.metaKey, alt: event.altKey },
       frame.layout,
     );
-    // Enter on a stone or a row is the button's own click.
-    if (action === null || action.type === "open") return;
+    if (action === null) return;
     const map = mapRef.current;
     if (map === null) return;
-    keyboard.current = true;
-    event.preventDefault();
     const target = event.target instanceof HTMLElement ? event.target : null;
+    // Enter opens the stone or selects the row it is on; on any other control it is that
+    // control's own (Unfold, Retry…).
+    if (action.type === "open") {
+      const stone = target?.dataset.stoneButton;
+      const row = target?.dataset.row;
+      if (target !== null && stone !== undefined) {
+        event.preventDefault();
+        activate(stone, placeOf(target));
+      } else if (row !== undefined) {
+        event.preventDefault();
+        selectRow(row, target?.dataset.rowOf ?? frame.focus);
+      }
+      return;
+    }
+    event.preventDefault();
     switch (action.type) {
       case "parent":
         if (frame.parent != null) activate(frame.parent, "parent");
@@ -541,7 +588,12 @@ export default function RiverView() {
       : (frame.stones.flatMap((s) => s.rows).find((r) => r.node.id === selectedRow)?.incoming ?? 0);
 
   return (
-    <section className="journey-view" aria-label="River" onKeyDown={onViewKeyDown}>
+    <section
+      className="journey-view"
+      aria-label="River"
+      data-motion={reducedMotion ? "reduce" : "full"}
+      onKeyDown={onViewKeyDown}
+    >
       <header className="journey-header">
         <Breadcrumb
           path={path}
@@ -557,7 +609,7 @@ export default function RiverView() {
               domain={domain}
               onChoose={(next) => {
                 setSelection(null);
-                chartSlots.current = null;
+                setChart(NO_CHART);
                 river.chooseDomain(next);
               }}
             />
@@ -622,10 +674,9 @@ export default function RiverView() {
           aria-label={`River map, ${crumbs}`}
           aria-busy={status === "loading"}
           onKeyDown={onKeyDown}
-          onPointerDown={() => {
-            keyboard.current = false;
-          }}
         >
+          {/* The stones' headings sit under this one (heading order, E02-REQ-44). */}
+          <h2 className="sr-only">River map</h2>
           {status === "no-domain" && <Absent sentence="No drive is on this device." />}
           {status === "unavailable" && (
             <Absent

@@ -1337,9 +1337,11 @@ fn compute(
     }
     match input.layout {
         GraphRiverLayout::Journey => {
-            let page_size = input
-                .page_size
-                .map_or(JOURNEY_PAGE, |size| usize::try_from(size).unwrap_or(1));
+            // Clamped like the budget: the module refuses a size outside 1 to 5, and a frame
+            // computed by any other caller still never pages past the bridge's five slots.
+            let page_size = input.page_size.map_or(JOURNEY_PAGE, |size| {
+                usize::try_from(size.clamp(1, JOURNEY_MAX_PAGE)).unwrap_or(1)
+            });
             b.journey(&at.focus, room, input.page, page_size)?;
         }
         GraphRiverLayout::Chart => b.chart(&at.focus, room, &input.unfold)?,

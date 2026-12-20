@@ -875,7 +875,9 @@
 
 .journey-stone-button:focus-visible,
 .journey-row:focus-visible,
-.journey-unfold:focus-visible {
+.journey-unfold:focus-visible,
+.journey-error-retry:focus-visible,
+.journey-absent-link:focus-visible {
   outline: 2px solid var(--ring);
   outline-offset: 3px;
 }
@@ -1127,8 +1129,18 @@
   --journey-panel-from: 12px;
 }
 
+/* K0 → K2 at once under reduced motion: no travel, no fade, no edge draw. `data-motion` is the
+   view's own reading of the preference (`useReducedMotion`); the media query covers the first paint. */
+.journey-view[data-motion="reduce"] .journey-stone,
+.journey-view[data-motion="reduce"] .journey-landscape img,
+.journey-view[data-motion="reduce"] .journey-edge-layer,
+.journey-view[data-motion="reduce"] .journey-panel,
+.journey-view[data-motion="reduce"] .journey-lock-reason {
+  transition: none;
+  animation: none;
+}
+
 @media (prefers-reduced-motion: reduce) {
-  /* K0 → K2 at once: no travel, no fade, no edge draw. */
   .journey-view .journey-stone,
   .journey-view .journey-landscape img,
   .journey-view .journey-edge-layer,
