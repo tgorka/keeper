@@ -3975,3 +3975,36 @@ fn a_mid_session_journal_outage_rewrites_nothing() {
         .count();
     assert_eq!(outage, 1, "{lines:?}");
 }
+
+/// Neon round 5: a retry that read a surface before the person used it
+/// keeps the action this backend learned since: the stale list it read
+/// never replaces the live one (an action moves no key the retry checks).
+#[test]
+fn a_retried_catch_up_keeps_an_action_emitted_since_its_read() {
+    let clock = ManualClock::at(T0);
+    let hub = Hub::new();
+    let flaky = Arc::new(Flaky::over(hub.replica("dev-a")));
+    let dir = tempfile::tempdir().expect("dir");
+    {
+        let (store, _sync) = over_flaky(dir.path(), &clock, &flaky);
+        store
+            .surface_upsert(Caller::Person, upsert("orders"))
+            .expect("create");
+    }
+    flaky.journal_fails.store(true, Ordering::SeqCst);
+    let (store, sync) = over_flaky(dir.path(), &clock, &flaky);
+    flaky.journal_fails.store(false, Ordering::SeqCst);
+    let stale = sync.stored("orders").expect("read").expect("held");
+    assert!(stale.actions.is_empty());
+    let action = "01J0000000000000000000000A";
+    store
+        .action_emit(emit("orders", action))
+        .expect("the person's click");
+    assert_eq!(sync.action_ids("orders").expect("actions"), vec![action]);
+    sync.retry_with(stale).expect("retry");
+    assert_eq!(
+        sync.action_ids("orders").expect("actions"),
+        vec![action],
+        "the emitted action is still known"
+    );
+}

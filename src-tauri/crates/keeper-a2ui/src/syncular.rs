@@ -1169,15 +1169,21 @@ impl SyncularBackend {
                     continue;
                 }
             }
-            state.known.insert(id.to_owned(), row.clone());
-            state.actions.insert(
-                id.to_owned(),
-                surface
-                    .actions
-                    .iter()
-                    .map(|action| (action.seq, action.action_id.clone()))
-                    .collect(),
-            );
+            // A retry's row and actions were read beside the store's writes:
+            // what this backend holds of them is already live (an action
+            // emitted since moves no key the check above reads), so only a
+            // load takes them from `a2ui.db` (Neon round 5).
+            if !retry {
+                state.known.insert(id.to_owned(), row.clone());
+                state.actions.insert(
+                    id.to_owned(),
+                    surface
+                        .actions
+                        .iter()
+                        .map(|action| (action.seq, action.action_id.clone()))
+                        .collect(),
+                );
+            }
             if row.definition.is_some()
                 && (replicable(row, policy) || replica_live.get(id) == Some(&row.epoch))
             {
@@ -1904,6 +1910,17 @@ impl SyncularBackend {
     #[cfg(test)]
     pub(crate) fn stored(&self, surface_id: &str) -> Result<Option<StoredSurface>, PortError> {
         self.inner.local.surface(surface_id)
+    }
+
+    /// Test seam: the action ids this backend holds of `surface_id`.
+    #[cfg(test)]
+    pub(crate) fn action_ids(&self, surface_id: &str) -> Result<Vec<String>, PortError> {
+        Ok(self
+            .state()?
+            .actions
+            .get(surface_id)
+            .map(|actions| actions.iter().map(|(_, id)| id.clone()).collect())
+            .unwrap_or_default())
     }
 
     /// Test seam: a pull's retry of catch-up with `stored` read earlier, as
