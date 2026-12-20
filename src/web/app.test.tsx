@@ -1,5 +1,5 @@
 import { act, render, screen, within } from "@testing-library/react";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { type CoreTransport, createCoreClient } from "@/lib/core/client";
 import type { ModulesVm } from "@/lib/core/gen/operations";
 import {
@@ -10,8 +10,15 @@ import {
 } from "@/lib/core/native-transport";
 import type { RegistryViewVm } from "@/lib/ipc/gen/RegistryViewVm";
 import type { ShellRegistryVm } from "@/lib/ipc/gen/ShellRegistryVm";
-import { NO_WEB_VIEW_SENTENCE, OTHER_VERSION_SENTENCE, WebApp } from "./app";
+import SHELL_REGISTRY_SNAPSHOT from "../../catalogue/shell-registry.json";
+import { NO_WEB_VIEW_SENTENCE, OTHER_VERSION_SENTENCE, WebApp, type WebAppProps } from "./app";
 import { createConnection } from "./connection";
+import { WEB_VIEWS } from "./views";
+
+// The River's own chunk (J2.2) is not what this page tests: a stand-in shows it was mounted.
+vi.mock("@/components/graph-journey/river-view", () => ({
+  default: () => <p>the river map</p>,
+}));
 
 const DIGEST = "built-digest";
 const OWN_VERSION = "0.13.1";
@@ -151,7 +158,13 @@ const READY: ModulesVm = {
   ],
 };
 
-function mount(keepers: ConstructorParameters<typeof Host>[0][]) {
+function mount(
+  keepers: ConstructorParameters<typeof Host>[0][],
+  page: { registry: ShellRegistryVm; views: WebAppProps["views"] } = {
+    registry: REGISTRY,
+    views: VIEWS,
+  },
+) {
   const hosts: Host[] = [];
   const timers = new Timers();
   const { connection, onState } = createConnection();
@@ -185,8 +198,8 @@ function mount(keepers: ConstructorParameters<typeof Host>[0][]) {
     <WebApp
       client={createCoreClient(recording)}
       connection={connection}
-      registry={REGISTRY}
-      views={VIEWS}
+      registry={page.registry}
+      views={page.views}
       digest={DIGEST}
       version={OWN_VERSION}
     />,
@@ -195,6 +208,22 @@ function mount(keepers: ConstructorParameters<typeof Host>[0][]) {
 }
 
 describe("WebApp", () => {
+  it("lists and mounts the committed registry's River (J2.2) while the graph module is ready", async () => {
+    const all: ModulesVm = {
+      modules: [...new Set(SHELL_REGISTRY_SNAPSHOT.views.map((v) => v.module))].map((id) => ({
+        id,
+        state: "ready",
+      })),
+    };
+    mount([{ version: OWN_VERSION, digest: DIGEST, modules: all }], {
+      registry: SHELL_REGISTRY_SNAPSHOT as ShellRegistryVm,
+      views: WEB_VIEWS,
+    });
+    const nav = await screen.findByRole("navigation", { name: "Views" });
+    expect(await within(nav).findByRole("button", { name: "River" })).toBeInTheDocument();
+    expect(await screen.findByText("the river map")).toBeInTheDocument();
+  });
+
   it("lists only ready web views, says where agent panels open, and shows keeper's version", async () => {
     const { operations, hosts } = mount([{ version: "0.13.1", digest: DIGEST, modules: READY }]);
     expect(screen.getByTestId("web-state")).toHaveTextContent("Connecting…");

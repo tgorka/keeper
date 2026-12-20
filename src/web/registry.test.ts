@@ -4,6 +4,7 @@ import type { RegistryViewVm } from "@/lib/ipc/gen/RegistryViewVm";
 import type { ShellRegistryVm } from "@/lib/ipc/gen/ShellRegistryVm";
 import SHELL_REGISTRY_SNAPSHOT from "../../catalogue/shell-registry.json";
 import { parseModules, parseVersion, showsAgentPanels, webViews } from "./registry";
+import { WEB_VIEWS } from "./views";
 
 function view(id: string, module: string, web: boolean, component: string | null = id) {
   return {
@@ -58,7 +59,7 @@ describe("webViews", () => {
     ).toEqual([]);
   });
 
-  it("lists none of the committed registry's views with this base's empty table", () => {
+  it("lists the committed registry's River, and only it, while the graph module is ready", () => {
     const snapshot = SHELL_REGISTRY_SNAPSHOT as ShellRegistryVm;
     const all: ModulesVm = {
       modules: [...new Set(snapshot.views.map((v) => v.module))].map((id) => ({
@@ -66,7 +67,11 @@ describe("webViews", () => {
         state: "ready",
       })),
     };
-    expect(webViews(snapshot, all, {})).toEqual([]);
+    expect(webViews(snapshot, all, WEB_VIEWS).map((v) => [v.id, v.title])).toEqual([
+      ["journey", "River"],
+    ]);
+    const noGraph: ModulesVm = { modules: all.modules.filter((m) => m.id !== "graph") };
+    expect(webViews(snapshot, noGraph, WEB_VIEWS)).toEqual([]);
   });
 });
 

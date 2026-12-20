@@ -3,8 +3,9 @@
  *
  * The page's composition root, as `src/lib/contributions/views.tsx` is the desktop shell's. A view
  * joins it when its contribution declares `web: true` and it reads keeper only through
- * `coreClient()` — never a shell command, a platform port or an agent surface. None does on this
- * base; the river view (J2.2) is the first, and binds itself here when it lands.
+ * `coreClient()` — never a shell command, a platform port or an agent surface. The graph module's
+ * River view (`journey`, J2.2) is the first: the same lazy binding the desktop uses, so its code
+ * and art load as their own chunk when the view is opened.
  *
  * A web view that follows a stream must handle `watch.started`'s rejection
  * (`coreClient().watch(…).started.catch(…)`): over the native port a refusal the page decides
@@ -16,6 +17,9 @@
  * does not bind, and on a binding no `web: true` view names.
  */
 import type { ComponentType } from "react";
+import { JourneyView } from "@/lib/contributions/journey-view";
 
 /** Web view component id → its view. */
-export const WEB_VIEWS: Readonly<Record<string, ComponentType>> = {};
+export const WEB_VIEWS: Readonly<Record<string, ComponentType>> = {
+  journey: JourneyView,
+};

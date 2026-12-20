@@ -22,20 +22,23 @@ function mismatch(registry: ShellRegistryVm, bound: readonly string[]) {
 
 describe("the web view table binds exactly the registry's web views", () => {
   it("binds every web view of the committed registry, and no other", () => {
+    // The graph module's River view (J2.2) is the first.
+    expect(Object.keys(WEB_VIEWS)).toEqual(["journey"]);
     expect(mismatch(SNAPSHOT, Object.keys(WEB_VIEWS))).toEqual({ unbound: [], undeclared: [] });
   });
 
   it("fails on a web view with no binding, and on a binding no web view names", () => {
+    const bound = Object.keys(WEB_VIEWS);
     const flipped: ShellRegistryVm = {
       ...SNAPSHOT,
       views: SNAPSHOT.views.map((view) => (view.id === "graph" ? { ...view, web: true } : view)),
     };
-    expect(mismatch(flipped, [])).toEqual({ unbound: ["graph"], undeclared: [] });
-    expect(mismatch(SNAPSHOT, ["river"])).toEqual({ unbound: [], undeclared: ["river"] });
+    expect(mismatch(flipped, bound)).toEqual({ unbound: ["graph"], undeclared: [] });
+    expect(mismatch(SNAPSHOT, [...bound, "river"])).toEqual({ unbound: [], undeclared: ["river"] });
     const noComponent: ShellRegistryVm = {
       ...SNAPSHOT,
       views: SNAPSHOT.views.map((view) => (view.id === "inbox" ? { ...view, web: true } : view)),
     };
-    expect(mismatch(noComponent, []).unbound).toEqual(["inbox (no component)"]);
+    expect(mismatch(noComponent, bound).unbound).toEqual(["inbox (no component)"]);
   });
 });
