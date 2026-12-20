@@ -583,6 +583,10 @@ mod tests {
         let registry = runtime.shell_registry();
         assert!(registry.views.iter().all(|view| view.module == "app"));
         assert_eq!(registry.views.len(), 13);
+        // E01-REQ-19: no view runs in the Web UI yet (KD/AD-6); the snapshot
+        // carries the flag.
+        assert!(registry.views.iter().all(|view| !view.web));
+        assert!(committed.contains("\"web\": false"));
         let a2ui: Vec<&str> = registry
             .panel_kinds
             .iter()

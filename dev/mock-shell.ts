@@ -53,6 +53,7 @@ import {
   TRIAGE_TITLE,
 } from "@/components/a2ui/fixtures";
 import { IDLE_RECORDING_STATUS } from "@/hooks/use-recording-session";
+import { CATALOGUE_DIGEST, type CoreFrame } from "@/lib/core";
 import type {
   AccountDeviceVm,
   AccountOffersVm,
@@ -10185,46 +10186,62 @@ let mockGitRetirementNotice: GitRetirementNoticeVm | null = {
 };
 
 /**
- * Agent surfaces (E03.1b): `a2ui_call` and `a2ui_subscribe` over 3.1a's in-memory store, so the
- * mirror, the opener and the `a2ui` panel run in the browser with no Rust. `?a2ui=triage` has an
- * agent draw the triage surface once the subscription has opened, as a live create — the opener
- * shows it in a panel.
+ * Agent surfaces (E03.1b) through the Core API's commands (KD/AD-2): `core_call` for the three
+ * `a2ui.*` calls the webview makes and `core_watch` for `a2ui.state_watch`, over 3.1a's in-memory
+ * store, so the mirror, the opener and the `a2ui` panel run in the browser with no Rust.
+ * `?a2ui=triage` has an agent draw the triage surface once the watch has opened, as a live create —
+ * the opener shows it in a panel. Any other operation answers the runtime's unknown-operation error.
  */
 const a2uiParam = new URLSearchParams(window.location.search).get("a2ui");
 const a2uiFake = createMemoryA2uiTransport();
+const coreWatches = new Map<number, () => void>();
+let coreWatchSeq = 0;
+const unknownOperation = () => ({
+  code: "NOT_FOUND",
+  reason: "unknown_operation",
+  message: "no such operation, domain or entity",
+  retryable: false,
+});
 const a2uiHandlers: Record<string, (payload: Record<string, unknown>) => unknown> = {
-  a2ui_call: (payload) => {
+  core_call: (payload) => {
     const operation = String(payload.operation);
     if (!["a2ui.action_emit", "a2ui.state_get", "a2ui.surface_delete"].includes(operation)) {
-      return Promise.reject({
-        code: "NOT_FOUND",
-        reason: "unknown_operation",
-        message: operation,
-        retryable: false,
-      });
+      return Promise.reject(unknownOperation());
     }
     return a2uiFake.transport.call(
       operation as keyof A2uiCalls,
       payload.input as A2uiCalls[keyof A2uiCalls]["input"],
     );
   },
-  a2ui_subscribe: (payload) => {
-    const channel = payload.channel as MockChannel<A2uiBatchVm>;
+  core_watch: (payload) => {
+    const operation = String(payload.operation);
+    if (operation !== "a2ui.state_watch") {
+      return Promise.reject(unknownOperation());
+    }
+    const channel = payload.channel as MockChannel<CoreFrame>;
+    coreWatchSeq += 1;
+    const id = coreWatchSeq;
+    let seq = 0;
+    const send = (output: unknown) => {
+      seq += 1;
+      channel.onmessage?.({ type: "event", seq, output });
+    };
     // The fake opens synchronously: every batch before `onOpened` is an opening batch, and the
-    // command answers their count, as the shell does.
+    // boundary follows them, as the store's stream sends it.
     let opening = 0;
     let opened = false;
-    a2uiFake.transport.subscribe(
-      (batch) => {
+    const stop = a2uiFake.transport.subscribe(
+      (batch: A2uiBatchVm) => {
         if (!opened) {
           opening += 1;
         }
-        channel.onmessage?.(batch);
+        send(batch);
       },
       () => {
         opened = true;
+        send({ opening_complete: { count: opening } });
         if (a2uiParam === "triage") {
-          // After the answer, as an agent's later call would be: a live create.
+          // After the opening, as an agent's later call would be: a live create.
           setTimeout(() => {
             a2uiFake.agent.upsert(TRIAGE_SURFACE_ID, {
               components: TRIAGE_COMPONENTS,
@@ -10235,8 +10252,16 @@ const a2uiHandlers: Record<string, (payload: Record<string, unknown>) => unknown
         }
       },
     );
-    return opening;
+    coreWatches.set(id, stop);
+    return id;
   },
+  core_cancel: (payload) => {
+    const id = Number(payload.watch);
+    coreWatches.get(id)?.();
+    coreWatches.delete(id);
+    return null;
+  },
+  core_describe: () => ({ appVersion: "dev", catalogueDigest: CATALOGUE_DIGEST, operations: [] }),
 };
 
 const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = {

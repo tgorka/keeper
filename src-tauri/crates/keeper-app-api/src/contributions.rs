@@ -353,6 +353,7 @@ pub static CONTRIBUTIONS: Contributions = Contributions {
             component: None,
             document_area: DocumentArea::None,
             condition: Condition::ALWAYS,
+            web: false,
         },
         ViewContribution {
             id: PrimaryView::Archive.id(),
@@ -361,6 +362,7 @@ pub static CONTRIBUTIONS: Contributions = Contributions {
             component: None,
             document_area: DocumentArea::None,
             condition: Condition::ALWAYS,
+            web: false,
         },
         ViewContribution {
             id: PrimaryView::Agents.id(),
@@ -369,6 +371,7 @@ pub static CONTRIBUTIONS: Contributions = Contributions {
             component: Some(PrimaryView::Agents.id()),
             document_area: DocumentArea::None,
             condition: Condition::ALWAYS,
+            web: false,
         },
         ViewContribution {
             id: PrimaryView::Approval.id(),
@@ -377,6 +380,7 @@ pub static CONTRIBUTIONS: Contributions = Contributions {
             component: Some(PrimaryView::Approval.id()),
             document_area: DocumentArea::None,
             condition: Condition::ALWAYS,
+            web: false,
         },
         ViewContribution {
             id: PrimaryView::Bridges.id(),
@@ -385,6 +389,7 @@ pub static CONTRIBUTIONS: Contributions = Contributions {
             component: Some(PrimaryView::Bridges.id()),
             document_area: DocumentArea::None,
             condition: Condition::ALWAYS,
+            web: false,
         },
         ViewContribution {
             id: PrimaryView::Recording.id(),
@@ -393,6 +398,7 @@ pub static CONTRIBUTIONS: Contributions = Contributions {
             component: Some(PrimaryView::Recording.id()),
             document_area: DocumentArea::None,
             condition: Condition::on(CapabilityFlag::Recording),
+            web: false,
         },
         ViewContribution {
             id: PrimaryView::Recordings.id(),
@@ -401,6 +407,7 @@ pub static CONTRIBUTIONS: Contributions = Contributions {
             component: Some(PrimaryView::Recordings.id()),
             document_area: DocumentArea::None,
             condition: Condition::on(CapabilityFlag::Recording),
+            web: false,
         },
         ViewContribution {
             id: PrimaryView::Sync.id(),
@@ -409,6 +416,7 @@ pub static CONTRIBUTIONS: Contributions = Contributions {
             component: Some(PrimaryView::Sync.id()),
             document_area: DocumentArea::None,
             condition: Condition::ALWAYS,
+            web: false,
         },
         ViewContribution {
             id: PrimaryView::Files.id(),
@@ -417,6 +425,7 @@ pub static CONTRIBUTIONS: Contributions = Contributions {
             component: Some(PrimaryView::Files.id()),
             document_area: DocumentArea::Beside,
             condition: Condition::ALWAYS,
+            web: false,
         },
         ViewContribution {
             id: PrimaryView::Notes.id(),
@@ -425,6 +434,7 @@ pub static CONTRIBUTIONS: Contributions = Contributions {
             component: Some(PrimaryView::Notes.id()),
             document_area: DocumentArea::None,
             condition: Condition::on(CapabilityFlag::Notes),
+            web: false,
         },
         ViewContribution {
             id: PrimaryView::Graph.id(),
@@ -433,6 +443,7 @@ pub static CONTRIBUTIONS: Contributions = Contributions {
             component: Some(PrimaryView::Graph.id()),
             document_area: DocumentArea::None,
             condition: Condition::ALWAYS,
+            web: false,
         },
         ViewContribution {
             id: PrimaryView::Sessions.id(),
@@ -441,6 +452,7 @@ pub static CONTRIBUTIONS: Contributions = Contributions {
             component: Some(PrimaryView::Sessions.id()),
             document_area: DocumentArea::Beside,
             condition: Condition::on(CapabilityFlag::Sessions),
+            web: false,
         },
         ViewContribution {
             id: PrimaryView::Settings.id(),
@@ -449,6 +461,7 @@ pub static CONTRIBUTIONS: Contributions = Contributions {
             component: Some(PrimaryView::Settings.id()),
             document_area: DocumentArea::None,
             condition: Condition::ALWAYS,
+            web: false,
         },
     ],
     categories: &[

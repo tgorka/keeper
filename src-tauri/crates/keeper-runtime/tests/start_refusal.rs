@@ -52,6 +52,21 @@ static ALPHA_OPS: &[OperationSpec] = &[read_op("alpha.ping")];
 static DUP_OPS: &[OperationSpec] = &[read_op("dup.ping"), read_op("dup.ping")];
 static UNBOUND_OPS: &[OperationSpec] = &[read_op("unbound.ping")];
 static EXTRA_OPS: &[OperationSpec] = &[read_op("extra.ping")];
+/// A stream event naming the opening boundary's reserved key (KD/AD-9).
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+struct BoundaryOut {
+    opening_complete: u32,
+}
+
+fn boundary_schema() -> schemars::Schema {
+    schema::<BoundaryOut>()
+}
+
+static RESERVED_OPS: &[OperationSpec] = &[OperationSpec {
+    kind: Kind::Stream,
+    output: boundary_schema,
+    ..read_op("reserved.ticks")
+}];
 // Story 123.8: a stream bound to a plain read handler.
 static STREAM_OPS: &[OperationSpec] = &[OperationSpec {
     kind: Kind::Stream,
@@ -333,6 +348,15 @@ fn scenario_modules(name: &str) -> Vec<Arc<dyn Module>> {
                 bind_mode: BindMode::WriteAll,
             }),
         ],
+        "reserved_output" => vec![
+            app_module(),
+            Arc::new(Fixture {
+                id: "reserved",
+                requires: &[],
+                operations: RESERVED_OPS,
+                bind_mode: BindMode::Normal,
+            }),
+        ],
         "stream_mismatch" => vec![
             app_module(),
             Arc::new(Fixture {
@@ -497,6 +521,10 @@ fn start_check_refusals_exit_3_naming_module_and_problem() {
         (
             "stream_mismatch",
             &["'streamed.ticks'", "a stream takes a stream handler"][..],
+        ),
+        (
+            "reserved_output",
+            &["'reserved.ticks'", "opening boundary's key"][..],
         ),
         (
             "bad_op_id",

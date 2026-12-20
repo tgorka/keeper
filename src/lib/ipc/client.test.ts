@@ -1,10 +1,11 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { DemoBatch, IpcError, NetworksSnapshot, SpacesSnapshot } from "./client";
 import {
-  a2uiCall,
-  a2uiSubscribe,
   chatNotifyModeGet,
   chatNotifyModeSet,
+  coreCall,
+  coreCancel,
+  coreWatch,
   dndGetGlobal,
   dndSetGlobal,
   invoke,
@@ -21,7 +22,7 @@ import {
   subscribeInbox,
   tagsVocabulary,
 } from "./client";
-import type { A2uiBatchVm } from "./gen/A2uiBatchVm";
+import type { CoreFrame } from "./gen/CoreFrame";
 
 // `vi.mock` is hoisted above imports, so the mock's dependencies must be created
 // with `vi.hoisted` to be available when the factory runs. `Channel` is mocked
@@ -80,8 +81,8 @@ describe("invoke", () => {
   });
 });
 
-describe("the A2UI commands (E03.1b)", () => {
-  it("invoke rejects with a2ui_call's own error unchanged", async () => {
+describe("the Core API commands (KD/AD-2)", () => {
+  it("invoke rejects with the Core API's own error unchanged", async () => {
     const refusal = {
       code: "NOT_FOUND",
       reason: "a2ui_unknown_surface",
@@ -89,37 +90,49 @@ describe("the A2UI commands (E03.1b)", () => {
       retryable: false,
     };
     invokeMock.mockRejectedValueOnce(refusal);
-    await expect(invoke("a2ui_call")).rejects.toStrictEqual(refusal);
+    await expect(invoke("core_call")).rejects.toStrictEqual(refusal);
   });
 
-  it("a2uiCall invokes a2ui_call with the operation and its input", async () => {
+  it("coreCall invokes core_call with the operation and its input", async () => {
     invokeMock.mockResolvedValueOnce({ surface_id: "triage_1" });
-    await expect(a2uiCall("a2ui.surface_delete", { surface_id: "triage_1" })).resolves.toEqual({
+    await expect(coreCall("a2ui.surface_delete", { surface_id: "triage_1" })).resolves.toEqual({
       surface_id: "triage_1",
     });
-    expect(invokeMock).toHaveBeenCalledWith("a2ui_call", {
+    expect(invokeMock).toHaveBeenCalledWith("core_call", {
       operation: "a2ui.surface_delete",
       input: { surface_id: "triage_1" },
     });
   });
 
-  it("a2uiSubscribe arms its channel before the command answers and resolves with the count", async () => {
-    let answer: (count: number) => void = () => undefined;
+  it("coreWatch arms its channel before the command answers and resolves with the watch id", async () => {
+    let answer: (id: number) => void = () => undefined;
     invokeMock.mockImplementationOnce(
       () =>
         new Promise<number>((resolve) => {
           answer = resolve;
         }),
     );
-    const received: A2uiBatchVm[] = [];
-    const subscribed = a2uiSubscribe((batch) => received.push(batch));
-    const channel = channelInstances[0] as { onmessage: ((message: A2uiBatchVm) => void) | null };
-    expect(invokeMock).toHaveBeenCalledWith("a2ui_subscribe", { channel });
-    const opening: A2uiBatchVm = { surfaceId: "triage_1", revision: 1, messages: [] };
+    const received: CoreFrame[] = [];
+    const watching = coreWatch("a2ui.state_watch", {}, "doc-1", (frame) => received.push(frame));
+    const channel = channelInstances[0] as { onmessage: ((message: CoreFrame) => void) | null };
+    expect(invokeMock).toHaveBeenCalledWith("core_watch", {
+      operation: "a2ui.state_watch",
+      input: {},
+      channel,
+      document: "doc-1",
+    });
+    const opening: CoreFrame = {
+      type: "event",
+      seq: 1,
+      output: { opening_complete: { count: 0 } },
+    };
     channel.onmessage?.(opening);
     expect(received).toEqual([opening]);
-    answer(1);
-    await expect(subscribed).resolves.toBe(1);
+    answer(3);
+    await expect(watching).resolves.toBe(3);
+    invokeMock.mockResolvedValueOnce(undefined);
+    await coreCancel(3);
+    expect(invokeMock).toHaveBeenLastCalledWith("core_cancel", { watch: 3 });
   });
 });
 

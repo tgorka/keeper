@@ -1,8 +1,8 @@
 /**
  * The app's one A2UI mirror and what keeper itself does with it (A2UI/AD-12, AD-13; E03.1b).
  *
- * - {@link a2uiApp}: one mirror per document over the shell's transport (`a2ui_call`,
- *   `a2ui_subscribe`), logging each painted revision ({@link logA2uiPaint}, at most
+ * - {@link a2uiApp}: one mirror per document over the Core API's transport (`CoreClient`'s call
+ *   and its watch of `a2ui.state_watch`, KD/AD-2), logging each painted revision ({@link logA2uiPaint}, at most
  *   `a2uiPresentMaxPerMinute` lines a minute: REQ-23's timing harness reads them in a real build,
  *   and `no-user-agent-gating` keeps a build flag out of `src/`).
  * - {@link startA2uiSurfaces}: subscribes it, and starts the opener, once per document; the
@@ -19,6 +19,7 @@
 import { logFailure } from "@/lib/failure";
 import { A2UI_UNKNOWN_SURFACE_REASON, isA2uiCallError } from "@/lib/ipc/a2ui-call-error";
 import type { PanelTargetVm } from "@/lib/ipc/client";
+import { createCoreA2uiTransport } from "@/lib/stores/a2ui-core-transport";
 import {
   type A2uiMirror,
   type A2uiMirrorState,
@@ -27,7 +28,6 @@ import {
   createA2uiMirror,
   logA2uiPaint,
 } from "@/lib/stores/a2ui-mirror";
-import { createTauriA2uiTransport } from "@/lib/stores/a2ui-tauri-transport";
 import { A2UI_PANEL_KIND, type A2uiTransport } from "@/lib/stores/a2ui-transport";
 import { panelsStore } from "@/lib/stores/panels";
 import A2UI_LIMITS from "../../../syncular/limits.json";
@@ -62,9 +62,9 @@ let transport: A2uiTransport | null = null;
 let mirror: A2uiMirror | null = null;
 let started = false;
 
-/** The document's transport: the shell's, unless a test installed another. */
+/** The document's transport: the Core API's, unless a test installed another. */
 function appTransport(): A2uiTransport {
-  transport ??= createTauriA2uiTransport();
+  transport ??= createCoreA2uiTransport();
   return transport;
 }
 
@@ -75,8 +75,8 @@ export function a2uiApp(): A2uiMirror {
 }
 
 /**
- * Subscribe the app mirror and start the opener; once per document, never stopped: the shell has no
- * unsubscribe, and one subscription lives as long as the document (D3).
+ * Subscribe the app mirror and start the opener; once per document, never stopped: one subscription
+ * lives as long as the document (D3), and the shell ends it when the document is replaced.
  */
 export function startA2uiSurfaces(): void {
   if (started) {

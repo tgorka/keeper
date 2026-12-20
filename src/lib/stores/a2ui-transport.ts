@@ -2,8 +2,8 @@
  * The seam between the webview's A2UI mirror and the store that owns every surface (A2UI/AD-12).
  *
  * Rust's `keeper-a2ui` owns surfaces, state and actions (INV-4). The webview reaches it through two
- * things only: a call to one `a2ui.*` operation, and a stream of {@link A2uiBatchVm}es. The shell
- * implements this over its `a2ui_call` and `a2ui_subscribe` commands (story 3.1b); tests and the dev
+ * things only: a call to one `a2ui.*` operation, and a stream of {@link A2uiBatchVm}es. The app
+ * implements this over keeper's Core API (`a2ui-core-transport.ts`, KD/AD-2); tests and the dev
  * probe use the in-memory fake (`a2ui-memory-transport.ts`).
  *
  * The operation inputs and outputs mirror `keeper-a2ui-api`'s `op.rs` in its `snake_case`.
