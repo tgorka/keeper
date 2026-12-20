@@ -16,7 +16,7 @@
  *   chromium --headless=new --disable-gpu --hide-scrollbars \
  *     --remote-debugging-address=127.0.0.1 --remote-debugging-port=9333 \
  *     --user-data-dir=/tmp/chrome-journey --no-first-run about:blank &
- *   OUT=<mockups dir> CDP_URL=http://127.0.0.1:9333 APP_URL=http://127.0.0.1:8133/ \
+ *   OUT=<a folder outside every checkout> CDP_URL=http://127.0.0.1:9333 APP_URL=http://127.0.0.1:8133/ \
  *     bun run dev/journey-review.ts
  *
  * Exit status is the motion verdict; the screenshots are the owner's to judge.
