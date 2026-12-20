@@ -89,7 +89,7 @@ ssh -o BatchMode=yes "$HOST" \
   "cd $REMOTE_DIR && bash scripts/build-keeper-rec.sh >/tmp/keeper-rec-build.log 2>&1" \
   || { ssh -o BatchMode=yes "$HOST" 'tail -30 /tmp/keeper-rec-build.log'; fail "sidecar build failed"; }
 
-say "building keeper-cli (the shell's second externalBin, story 123.5)"
+say "building keeper-cli, keeper-web-host and keeperd (the shell's other externalBins)"
 ssh -o BatchMode=yes "$HOST" \
   "cd $REMOTE_DIR && $CARGO_ENV && bash scripts/build-keeper-cli.sh >/tmp/keeper-cli-build.log 2>&1" \
   || { ssh -o BatchMode=yes "$HOST" 'tail -30 /tmp/keeper-cli-build.log'; fail "keeper-cli build failed"; }

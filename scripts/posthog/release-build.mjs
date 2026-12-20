@@ -31,6 +31,7 @@ try {
     `${app}/Contents/MacOS/keeper-rec`,
     `${app}/Contents/MacOS/keeper-cli`,
     `${app}/Contents/MacOS/keeper-web-host`,
+    `${app}/Contents/MacOS/keeperd`,
   ];
   for (const executable of executables) {
     const entry = await lstat(executable);
@@ -38,9 +39,15 @@ try {
       throw new Error("Missing app executable");
     }
   }
+  // keeper's background service's LaunchAgent template (story E03 S2): the
+  // bundle carries the one source the Settings switch renders.
+  const agent = await lstat(`${app}/Contents/Library/LaunchAgents/dev.tgorka.keeperd.plist`);
+  if (!agent.isFile() || agent.size === 0) {
+    throw new Error("Missing LaunchAgent template");
+  }
   execute("bun", ["scripts/check-client-secrets.ts", "dist", app, ...executables]);
   console.info(
-    "Pre-upload gate passed for frontend assets and uncompressed .app contents, including keeper-rec, keeper-cli and keeper-web-host. Compressed DMG/tar archives are not scanned.",
+    "Pre-upload gate passed for frontend assets and uncompressed .app contents, including keeper-rec, keeper-cli, keeper-web-host and keeperd. Compressed DMG/tar archives are not scanned.",
   );
 } catch {
   console.error(
