@@ -512,6 +512,18 @@ impl Validator {
                 "a reference component carries no label or title of its own",
             ));
         }
+        // Nor an accessible name or description (Neon review): the
+        // catalog's schema refuses `@accessibility` on a reference, and a
+        // legacy bare `accessibility` is promoted to it.
+        if ["@accessibility", "accessibility"]
+            .iter()
+            .any(|key| component.contains_key(*key))
+        {
+            return Err(refuse(
+                reason::DEFINITION,
+                "a reference component carries no accessibility text of its own",
+            ));
+        }
         let properties = &self.catalog.validation_schema["components"][name]["properties"];
         for (key, value) in component {
             let Value::Array(items) = value else {
@@ -1164,7 +1176,19 @@ mod tests {
             ),
             (
                 json!([{"id": "root", "component": "NodeRef", "node": NODE, "@accessibility": {"label": "x"}}]),
-                reason::ACCESSIBILITY_LABEL,
+                reason::DEFINITION,
+            ),
+            (
+                json!([{"id": "root", "component": "NodeRef", "node": NODE, "@accessibility": {"description": "Bank details"}}]),
+                reason::DEFINITION,
+            ),
+            (
+                json!([{"id": "root", "component": "NodeList", "nodes": [NODE], "accessibility": {"description": "x"}}]),
+                reason::DEFINITION,
+            ),
+            (
+                json!([{"id": "root", "component": "PathTrail", "node": NODE, "@accessibility": {"hidden": true}}]),
+                reason::DEFINITION,
             ),
         ] {
             assert_eq!(reason_of(graph(value.clone())), Some(expected), "{value}");

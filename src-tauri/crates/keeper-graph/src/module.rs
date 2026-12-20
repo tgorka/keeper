@@ -231,16 +231,7 @@ static CONTRIBUTIONS: keeper_runtime_api::Contributions = keeper_runtime_api::Co
         condition: keeper_runtime_api::Condition::ALWAYS,
         web: true,
     }],
-    slots: &[
-        keeper_runtime_api::SlotDecl {
-            id: api::JOURNEY_FINDER_AGENT_SLOT,
-            order: &[],
-        },
-        keeper_runtime_api::SlotDecl {
-            id: api::JOURNEY_INSPECTOR_AGENT_SLOT,
-            order: &[],
-        },
-    ],
+    slots: api::AGENT_SLOTS,
     ..keeper_runtime_api::Contributions::NONE
 };
 

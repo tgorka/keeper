@@ -17,7 +17,8 @@
 import "./river.css";
 import { Info, Search } from "lucide-react";
 import { type KeyboardEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { nodeRefResolver, type ResolvedNode, reachOnce } from "@/components/a2ui/node-ref-resolver";
+import { useStore } from "zustand";
+import { nodeRefResolver, type ResolvedNode } from "@/components/a2ui/node-ref-resolver";
 import { useReducedMotion } from "@/hooks/use-reduced-motion";
 import { coreClient } from "@/lib/core";
 import type {
@@ -27,9 +28,9 @@ import type {
   GraphRiverOutput,
   GraphRiverStoneVm,
 } from "@/lib/core/gen/operations";
-import { wireSettingsGet } from "@/lib/ipc/client";
 import { primaryViewStore } from "@/lib/stores/primary-view";
 import { settingsUiStore } from "@/lib/stores/settings-ui";
+import { readWireReach, wireReachStore } from "@/lib/stores/wire-reach";
 import { cn } from "@/lib/utils";
 import { artSources, preloadArt } from "./art";
 import { ChartControls, Legend, LevelInset, Pager, PanelToggles } from "./bottom-bar";
@@ -531,20 +532,22 @@ export default function RiverView() {
   const server = domain?.server ?? null;
   const drive = domain?.domain ?? null;
   const revision = frame?.revision ?? null;
-  // A new frame revision reads the titles again; a step within one revision does not.
-  // biome-ignore lint/correctness/useExhaustiveDependencies: the revision keys the resolver's reads
+  // A new frame revision reads the titles again; a step within one revision does not. A change of the
+  // wire's settings drops every node read under the old reach.
+  const reachGeneration = useStore(wireReachStore, (state) => state.generation);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: the revision and the reach key the reads
   const agentResolver = useMemo(
     () =>
       nodeRefResolver({
         client: coreClient(),
         domain: server === null || drive === null ? null : { server, domain: drive },
-        reach: reachOnce(wireSettingsGet),
+        reach: readWireReach,
         focus: ({ node, path }: ResolvedNode) => {
           const collection = node.kind === "Collection" ? null : (path[path.length - 1] ?? null);
           pickRef.current({ node, incoming: 0, collection, path });
         },
       }),
-    [server, drive, revision],
+    [server, drive, revision, reachGeneration],
   );
 
   /** An incoming link's source: travel to its collection and select it (Flow B step 3). */

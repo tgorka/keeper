@@ -98,8 +98,8 @@ pub struct Manifest {
 #[derive(Clone, Debug, Default)]
 pub struct StartContext {
     present: Vec<&'static str>,
-    /// The slot ids the present modules' contributions declare
-    /// (`Contributions::slots`), in module order.
+    /// The slot ids the present modules' contributions declare for agent
+    /// surfaces (`SlotDecl::agents`), in module order.
     slots: Vec<&'static str>,
 }
 

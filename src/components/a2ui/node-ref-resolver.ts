@@ -33,30 +33,20 @@ export interface NodeRefResolverOptions {
    * focusable. Absent: any server `link.resolve` answers, still under the wire's reach.
    */
   domain?: { server: string; domain: string } | null;
-  /** The wire's reach on this device, the person's listed pairs (`wireSettingsGet().domains`). */
+  /**
+   * The wire's reach on this device, the person's listed pairs, read fresh for every resolution
+   * (`readWireReach`); a rejection is a failure, never an empty reach kept.
+   */
   reach: () => Promise<readonly WireReachVm[]>;
   /** Move the journey to a resolved node, as a search result's pick does. Absent: text only. */
   focus?: (resolved: ResolvedNode) => void;
 }
 
-/** `read` once, then its answer every time; a failed read is an empty reach. */
-export function reachOnce(
-  read: () => Promise<{ domains: readonly WireReachVm[] }>,
-): () => Promise<readonly WireReachVm[]> {
-  let reach: Promise<readonly WireReachVm[]> | null = null;
-  return () => {
-    reach ??= read().then(
-      (settings) => settings.domains,
-      () => [],
-    );
-    return reach;
-  };
-}
-
 /**
  * keeper's resolver of node links: `link.resolve`, the reach (and server) check, then one
- * `graph.river` frame focused on the node. Each link is read once per resolver; every failure
- * answers `null`.
+ * `graph.river` frame focused on the node. A link's answer is kept for the resolver's life, which a
+ * host keys on the wire's settings generation (`wireReachStore`), so a change of reach drops it; a
+ * read that failed (a rejection) is not kept. Every failure answers `null`.
  */
 export function nodeRefResolver(options: NodeRefResolverOptions): NodeRefResolver {
   const { client, reach, focus } = options;
@@ -115,7 +105,11 @@ export function nodeRefResolver(options: NodeRefResolverOptions): NodeRefResolve
             if (resolved !== null) known.set(link, resolved);
             return resolved;
           },
-          () => null,
+          () => {
+            // A failed read is not kept: the next resolve of the link reads again.
+            read.delete(link);
+            return null;
+          },
         );
         read.set(link, pending);
       }

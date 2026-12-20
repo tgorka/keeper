@@ -3,6 +3,7 @@
 //! `libsqlite3-sys`). It stores opaque, header-prefixed bytes and never
 //! decodes them (INV-4); it has no remote side.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
@@ -85,6 +86,10 @@ const MIGRATIONS: &[&str] = &[
     // A row written before v5 reads as its own, as it always did.
     "ALTER TABLE surface ADD COLUMN definition_arrived INTEGER NOT NULL DEFAULT 0;",
 ];
+
+/// The prefix of the `meta` keys that record a server refusal already
+/// logged (E03-REQ-11); the rest of the key is the refused commit's id.
+const LOGGED_REFUSAL_PREFIX: &str = "refusal_logged:";
 
 /// The key of the database's peer id in `meta`.
 const PEER_KEY: &str = "peer_id";
@@ -229,6 +234,51 @@ impl LocalSqliteBackend {
             tx.execute(
                 "UPDATE surface_floor SET tombstone_rev = NULL WHERE surface_id = ?1",
                 [surface_id],
+            )
+            .map_err(storage)?;
+        }
+        tx.commit().map_err(storage)
+    }
+
+    /// The ids of the server's refused commits a replicating backend has
+    /// already logged (E03-REQ-11), kept in `meta` under
+    /// [`LOGGED_REFUSAL_PREFIX`] so a restart does not log a standing
+    /// refusal again.
+    pub(crate) fn logged_refusals(&self) -> Result<BTreeSet<String>, PortError> {
+        let conn = self.conn()?;
+        let mut stmt = conn
+            .prepare_cached("SELECT key FROM meta WHERE substr(key, 1, ?1) = ?2")
+            .map_err(storage)?;
+        let prefix_len = i64::try_from(LOGGED_REFUSAL_PREFIX.len()).map_err(storage)?;
+        let keys = stmt
+            .query_map(params![prefix_len, LOGGED_REFUSAL_PREFIX], |r| {
+                r.get::<_, String>(0)
+            })
+            .map_err(storage)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(storage)?;
+        Ok(keys
+            .into_iter()
+            .filter_map(|key| key.strip_prefix(LOGGED_REFUSAL_PREFIX).map(str::to_owned))
+            .collect())
+    }
+
+    /// Replace the logged refusals with `ids`: the ones still standing.
+    pub(crate) fn keep_logged_refusals(&self, ids: &BTreeSet<String>) -> Result<(), PortError> {
+        let mut conn = self.conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(storage)?;
+        let prefix_len = i64::try_from(LOGGED_REFUSAL_PREFIX.len()).map_err(storage)?;
+        tx.execute(
+            "DELETE FROM meta WHERE substr(key, 1, ?1) = ?2",
+            params![prefix_len, LOGGED_REFUSAL_PREFIX],
+        )
+        .map_err(storage)?;
+        for id in ids {
+            tx.execute(
+                "INSERT INTO meta (key, value) VALUES (?1, 1)",
+                [format!("{LOGGED_REFUSAL_PREFIX}{id}")],
             )
             .map_err(storage)?;
         }

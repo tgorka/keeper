@@ -517,6 +517,19 @@ describe("the keeper:graph/v1 catalog file (RJ/AD-6)", () => {
       expect(problems).toContain("reference PathTrail declares an agent title");
     });
 
+    it("fails on a reference that admits @accessibility (Neon review)", () => {
+      const graph = JSON.parse(graphCommitted) as CatalogDocument;
+      for (const name of GRAPH_REFERENCES) {
+        expect((component(graph, name) as Record<string, unknown>).not, name).toEqual({
+          required: ["@accessibility"],
+        });
+      }
+      const problems = graphProblems((document) => {
+        delete (component(document, "NodeRef") as Record<string, unknown>).not;
+      });
+      expect(problems).toContain("reference NodeRef does not refuse @accessibility");
+    });
+
     it("fails on a component or function that opens, saves or reveals", () => {
       const problems = graphProblems((document) => {
         document.components.push("OpenWindow");

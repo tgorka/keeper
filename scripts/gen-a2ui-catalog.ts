@@ -142,6 +142,12 @@ export const BARE_MIXIN_KEYS: readonly string[] = [
   "metadata",
 ];
 
+/**
+ * What a reference component's schema refuses besides the envelope's rules: any `@accessibility`, so
+ * an agent's description never reaches the accessible tree of a node keeper names (INV-12).
+ */
+export const NO_ACCESSIBILITY = { required: ["@accessibility"] } as const;
+
 /** The keys of the closed component envelope, `$defs/ComponentCommon`. */
 export const ENVELOPE_KEYS: readonly string[] = ["id", "component", "@catalogId", "@accessibility"];
 
@@ -221,7 +227,7 @@ const ABOUT =
  * graph catalog only grows; a change appends its digest here.
  */
 export const GRAPH_CATALOG_DIGESTS: readonly string[] = [
-  "a2560f4a583a02a750ab5d1ce4c73696abd928cc67cc970ab27e400a0f092d30",
+  "7d91c1c2a5129bd40cc7f9c329ce2e60397d5fd2dcaed635780f6308ab880102",
 ];
 
 /** Where the graph catalog file lives, from the repository root. */
@@ -324,7 +330,11 @@ export function buildDocument(spec: CatalogSpec = V1_SPEC): CatalogDocument {
     inputBindings: Object.fromEntries(
       Object.entries(spec.inputBindings).sort(([a], [b]) => (a < b ? -1 : 1)),
     ),
-    validationSchema: closeSchema(toJson(catalog.validationSchema), spec.catalogId),
+    validationSchema: closeSchema(
+      toJson(catalog.validationSchema),
+      spec.catalogId,
+      spec.references,
+    ),
   };
   return {
     about: spec.about,
@@ -386,7 +396,11 @@ export function catalogDigest(document: Record<string, unknown>): string {
  *   emitting `$defs/ComponentCommon` or `$defs/AccessibilityAttributes`: either is a change a
  *   reviewer decides, not one the generator absorbs.
  */
-export function closeSchema(schema: Json, catalogId: string = KEEPER_A2UI_CATALOG_ID): Json {
+export function closeSchema(
+  schema: Json,
+  catalogId: string = KEEPER_A2UI_CATALOG_ID,
+  references: readonly string[] = [],
+): Json {
   if (!isObject(schema) || !isObject(schema.components) || !isObject(schema.$defs)) {
     throw new Error("the catalog's validation schema has no components or $defs");
   }
@@ -408,6 +422,9 @@ export function closeSchema(schema: Json, catalogId: string = KEEPER_A2UI_CATALO
       ...component,
       allOf: [{ $ref: "#/$defs/ComponentCommon" }],
       unevaluatedProperties: false,
+      // A reference shows only what keeper resolves: no agent text reaches its accessible
+      // description either (Neon review).
+      ...(references.includes(name) ? { not: NO_ACCESSIBILITY } : {}),
     };
   }
   return {
@@ -562,8 +579,8 @@ export function scan(document: unknown, spec: CatalogSpec = V1_SPEC): string[] {
 
 /**
  * What would let the graph catalog carry a trusted action (E03-REQ-09): a reference component that
- * declares an `action`, a `label` or a `title` (or misses from the schema: keeper renders what a
- * reference shows, INV-12), and a component or function whose name says
+ * declares an `action`, a `label` or a `title`, or admits `@accessibility` (or misses from the
+ * schema: keeper renders what a reference shows, INV-12), and a component or function whose name says
  * open, window, save or reveal (`openUrl` among them).
  */
 export function trustedActionProblems(
@@ -579,6 +596,12 @@ export function trustedActionProblems(
       problems.push(`reference ${name} has no schema in /validationSchema/components`);
     } else {
       if ("action" in properties) problems.push(`reference ${name} declares an action`);
+      if (
+        !isObject(definition) ||
+        JSON.stringify(definition.not) !== JSON.stringify(NO_ACCESSIBILITY)
+      ) {
+        problems.push(`reference ${name} does not refuse @accessibility`);
+      }
       for (const key of ["label", "title"]) {
         if (key in properties) problems.push(`reference ${name} declares an agent ${key}`);
       }

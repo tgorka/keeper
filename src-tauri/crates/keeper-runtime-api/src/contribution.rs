@@ -183,6 +183,11 @@ pub struct SlotDecl {
     /// `<host module>/<place>/v<n>`: a change to what a slot hands its fills
     /// is a new version.
     pub id: &'static str,
+    /// Whether an agent's A2UI surface may ask for this slot (RJ/AD-7): a
+    /// place keeper draws one agent surface in, inside its own chrome. A
+    /// slot without it hosts only modules' fills, and the a2ui store
+    /// refuses a surface that names it (`a2ui_slot`).
+    pub agents: bool,
     /// Fill ids in the order they render; fills it does not name come after
     /// them, by id.
     pub order: &'static [&'static str],

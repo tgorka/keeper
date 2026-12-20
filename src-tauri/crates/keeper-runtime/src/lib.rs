@@ -86,12 +86,20 @@ impl Runtime {
         modules: Vec<Arc<dyn Module>>,
     ) -> Result<(Self, LocalDispatcher), StartError> {
         let checked = check::validate(modules, &info.reserved_actions)?;
-        // The slots the present modules declare: a module that places
-        // content by slot id (the a2ui store, RJ/AD-7) accepts only these.
+        // The slots the present modules declare for agent surfaces
+        // (`SlotDecl::agents`): the a2ui store (RJ/AD-7) accepts only
+        // these; a fill-only slot is never an agent's.
         let slots = checked
             .manifests
             .values()
-            .flat_map(|manifest| manifest.contributions.slots.iter().map(|decl| decl.id))
+            .flat_map(|manifest| {
+                manifest
+                    .contributions
+                    .slots
+                    .iter()
+                    .filter(|decl| decl.agents)
+                    .map(|decl| decl.id)
+            })
             .collect();
         let start_context = StartContext::with_slots(checked.present.clone(), slots);
 

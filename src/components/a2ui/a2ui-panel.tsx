@@ -18,15 +18,16 @@ import { type ReactNode, useMemo, useRef, useState } from "react";
 import { useStore } from "zustand";
 import { A2uiLazySurface } from "@/components/a2ui/lazy-surface";
 import { NodeRefContext } from "@/components/a2ui/node-ref-context";
-import { nodeRefResolver, reachOnce } from "@/components/a2ui/node-ref-resolver";
+import { nodeRefResolver } from "@/components/a2ui/node-ref-resolver";
 import { FOLD_STRIP } from "@/components/layout/fold-strip";
 import { PaneHeader } from "@/components/layout/pane-header";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { type CoreClient, coreClient } from "@/lib/core";
-import { type PanelTargetVm, wireSettingsGet } from "@/lib/ipc/client";
+import type { PanelTargetVm } from "@/lib/ipc/client";
 import { PANEL_RESOLVING_SENTENCE, type PanelKindBinding, PanelReason } from "@/lib/panel-kinds";
 import { a2uiApp, dismissA2uiSurface } from "@/lib/stores/a2ui-app";
+import { readWireReach, wireReachStore } from "@/lib/stores/wire-reach";
 import { cn } from "@/lib/utils";
 
 /** The source badge every agent surface's row carries. */
@@ -74,14 +75,17 @@ function A2uiPanelBody({
         ? A2UI_UNAVAILABLE_SENTENCE
         : PANEL_RESOLVING_SENTENCE,
   );
-  // References resolve under the wire's reach, on any server; the core client is made on first use.
+  // References resolve under the wire's reach as it stands, on any server; a change of the wire's
+  // settings rebuilds the resolver, dropping what it read. The core client is made on first use.
+  const reachGeneration = useStore(wireReachStore, (state) => state.generation);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: the generation keys the resolver's reads
   const resolver = useMemo(
     () =>
       nodeRefResolver({
         client: { call: ((...args) => coreClient().call(...args)) as CoreClient["call"] },
-        reach: reachOnce(wireSettingsGet),
+        reach: readWireReach,
       }),
-    [],
+    [reachGeneration],
   );
   const [dismissing, setDismissing] = useState(false);
   // A second press before the first re-render must not send a second delete.

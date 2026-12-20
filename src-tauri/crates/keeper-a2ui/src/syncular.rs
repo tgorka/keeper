@@ -33,7 +33,7 @@ use keeper_a2ui_api::{
     reason, Arrival, Change, Floors, PeerId, PortError, Receipt, Remote, RemoteCallback,
     SnapshotRow, StateBackend, StoredSurface, SurfaceRow, LIMITS,
 };
-use keeper_ports::{LinkState, ReplicaError, RowOp, Source, Unit};
+use keeper_ports::{LinkState, RefusedCommit, ReplicaError, RowOp, Source, Unit};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use tokio::sync::Notify;
@@ -207,8 +207,38 @@ struct State {
     /// never validated, above all (review of E03.2, important 2).
     adopted: BTreeSet<String>,
     /// The refused `a2ui_surfaces` commits already logged: each refusal is
-    /// logged once while it stands (E03-REQ-11).
-    refusals_logged: BTreeSet<String>,
+    /// logged once while it stands, across restarts too (E03-REQ-11).
+    /// `None` until read from `a2ui.db`.
+    refusals_logged: Option<BTreeSet<String>>,
+    /// The definitions the server refused while its refusal stands, as
+    /// `(surface_id, epoch, definition_rev)`: never written again until
+    /// the surface's definition changes, so a refusal is no upload loop.
+    refused_definitions: BTreeSet<Refused>,
+}
+
+/// A refused definition: its surface, epoch and definition revision.
+type Refused = (String, u64, u64);
+
+/// The `(surface_id, epoch, definition_rev)` of each `a2ui_surfaces` row
+/// the commits in `refused` wrote.
+fn refused_definitions(refused: &[RefusedCommit]) -> BTreeSet<Refused> {
+    let table = Table::Surfaces.name();
+    refused
+        .iter()
+        .flat_map(|commit| commit.rows.iter())
+        .filter(|(row_table, _)| row_table == table)
+        .filter_map(|(_, values)| {
+            let surface_id = values.get("surface_id").and_then(Value::as_str)?;
+            let epoch = values.get("epoch").and_then(Value::as_u64)?;
+            let rev = values.get("definition_rev").and_then(Value::as_u64)?;
+            Some((surface_id.to_owned(), epoch, rev))
+        })
+        .collect()
+}
+
+/// Whether `row`'s definition is one the server refused.
+fn is_refused(refused: &BTreeSet<Refused>, row: &SurfaceRow) -> bool {
+    refused.contains(&(row.surface_id.clone(), row.epoch, row.definition_rev))
 }
 
 /// A rejection code fit to log: the server's text only when it is a short
@@ -1038,9 +1068,12 @@ impl SyncularBackend {
             .filter_map(|row| text(row, "id"))
             .collect();
 
+        // A definition the server refused is not written again (E03-REQ-11).
+        let refused = self.refused_definitions();
         let now = self.inner.clock.now_ms();
         let mut state = self.state()?;
         let state = &mut *state;
+        state.refused_definitions.clone_from(&refused);
         for (surface, origins) in stored {
             let row = &surface.row;
             let id = row.surface_id.as_str();
@@ -1072,7 +1105,9 @@ impl SyncularBackend {
             let replica_key = replica_keys.get(id);
             // An adopted definition is another device's: never written as
             // this device's own.
-            if !origins.definition_arrived && replica_key.is_none_or(|replica| *replica < local_key)
+            if !origins.definition_arrived
+                && replica_key.is_none_or(|replica| *replica < local_key)
+                && !is_refused(&refused, row)
             {
                 let values = self.surface_values(row, now);
                 Self::put(
@@ -1484,6 +1519,7 @@ impl SyncularBackend {
                         if remote < definition_key(&local)
                             && replicable(&local, policy)
                             && !state.adopted.contains(&held.surface_id)
+                            && !is_refused(&state.refused_definitions, &local)
                         {
                             let values = self.surface_values(&local, now);
                             let row_id = self.surface_row_id(&local.surface_id);
@@ -1567,53 +1603,86 @@ impl SyncularBackend {
         Ok(())
     }
 
-    /// Log, once each, the standing refusals of commits this device wrote to
-    /// `a2ui_surfaces` (E03-REQ-11): an older keeper-hq refuses a graph
-    /// definition, and the surface stays here. Only the surface id (when
-    /// well formed) and the rejection code are logged; a refusal no longer
-    /// standing is forgotten, so the set stays as small as the journal.
-    /// Nothing of the store changes.
-    fn log_refusals(&self) {
-        let table = Table::Surfaces.name();
-        let refused = match self.inner.source.replica.refused_commits(table) {
+    /// The standing refusals of commits this device wrote to
+    /// `a2ui_surfaces`, as the replica's outcome journal keeps them; none
+    /// when it cannot be read.
+    fn standing_refusals(&self) -> Vec<RefusedCommit> {
+        match self
+            .inner
+            .source
+            .replica
+            .refused_commits(Table::Surfaces.name())
+        {
             Ok(refused) => refused,
             Err(error) => {
                 tracing::debug!(%error, "a2ui: the replica's refusals were not read");
-                return;
+                Vec::new()
             }
-        };
+        }
+    }
+
+    /// The definitions the server refused while its refusal stands
+    /// (E03-REQ-11): `(surface_id, epoch, definition_rev)` of each refused
+    /// commit's `a2ui_surfaces` row.
+    fn refused_definitions(&self) -> BTreeSet<Refused> {
+        refused_definitions(&self.standing_refusals())
+    }
+
+    /// Log, once each, the standing refusals of commits this device wrote to
+    /// `a2ui_surfaces` (E03-REQ-11): an older keeper-hq refuses a graph
+    /// definition, and the surface stays here. Only the surface id (when
+    /// well formed) and the rejection code are logged; which refusals were
+    /// logged is kept in `a2ui.db`, so a restart does not log one again,
+    /// and a refusal no longer standing is forgotten. The refused
+    /// definitions are kept too: pull and catch-up never write one again
+    /// until the surface's definition changes. Nothing of the store changes.
+    fn log_refusals(&self) {
+        let table = Table::Surfaces.name();
+        let refused = self.standing_refusals();
         let Ok(mut state) = self.state() else {
             return;
         };
+        state.refused_definitions = refused_definitions(&refused);
+        let mut logged = match state.refusals_logged.take() {
+            Some(logged) => logged,
+            None => self.inner.local.logged_refusals().unwrap_or_else(|error| {
+                tracing::debug!(%error, "a2ui: the logged refusals were not read");
+                BTreeSet::new()
+            }),
+        };
+        let before = logged.clone();
         let standing: BTreeSet<&str> = refused.iter().map(|c| c.commit_id.as_str()).collect();
-        state
-            .refusals_logged
-            .retain(|id| standing.contains(id.as_str()));
+        logged.retain(|id| standing.contains(id.as_str()));
         for commit in &refused {
-            if !state.refusals_logged.insert(commit.commit_id.clone()) {
+            if !logged.insert(commit.commit_id.clone()) {
                 continue;
             }
-            let surfaces = commit
+            let surfaces: Vec<&str> = commit
                 .rows
                 .iter()
                 .filter(|(row_table, _)| row_table == table)
-                .filter_map(|(_, values)| values.get("surface_id").and_then(Value::as_str));
-            let mut logged = false;
+                .filter_map(|(_, values)| values.get("surface_id").and_then(Value::as_str))
+                .collect();
+            if surfaces.is_empty() {
+                tracing::warn!(
+                    code = shown_code(&commit.rejection.code),
+                    "a2ui: the server refused a surface; it stays on this device"
+                );
+            }
             for surface_id in surfaces {
-                logged = true;
                 tracing::warn!(
                     surface = %shown(surface_id),
                     code = shown_code(&commit.rejection.code),
                     "a2ui: the server refused a surface; it stays on this device"
                 );
             }
-            if !logged {
-                tracing::warn!(
-                    code = shown_code(&commit.rejection.code),
-                    "a2ui: the server refused a surface; it stays on this device"
-                );
+        }
+        if logged != before {
+            if let Err(error) = self.inner.local.keep_logged_refusals(&logged) {
+                tracing::debug!(%error, "a2ui: the logged refusals were not kept");
             }
         }
+        state.refusals_logged = Some(logged);
     }
 
     /// Follow the replica until its state stream ends or it is closed: pull

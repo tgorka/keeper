@@ -565,15 +565,24 @@ async fn an_agents_recreated_surface_continues_above_its_deleted_revision() {
     );
 }
 
-/// A module that hosts one slot and serves nothing, as the graph module
-/// hosts the journey's agent slots.
+/// A module that hosts one agent slot, as the graph module hosts the
+/// journey's, and one slot for fills only, as Files hosts its header's;
+/// it serves nothing.
 struct Hosting;
 
 static HOSTING: Contributions = Contributions {
-    slots: &[SlotDecl {
-        id: "hosting/finder-agent/v1",
-        order: &[],
-    }],
+    slots: &[
+        SlotDecl {
+            id: "hosting/finder-agent/v1",
+            agents: true,
+            order: &[],
+        },
+        SlotDecl {
+            id: "hosting/fill-actions/v1",
+            agents: false,
+            order: &[],
+        },
+    ],
     ..Contributions::NONE
 };
 
@@ -602,7 +611,8 @@ fn slotted(surface_id: &str, slot: &str) -> Value {
 }
 
 /// E03-REQ-15, E03-REQ-16: through the runtime, a surface may ask for a
-/// slot a module of the composition declares and for no other; while no
+/// slot a module of the composition declares for agent surfaces and for no
+/// other, a fill-only one included; while no
 /// module declares one, every slotted upsert is refused `a2ui_slot`. The
 /// person's `node_focused` click comes back to the agent's poll, and an
 /// agent still cannot emit an action (INV-3).
@@ -637,6 +647,18 @@ async fn a_surface_asks_only_for_a_declared_slot() {
         .expect_err("an undeclared slot");
     assert_eq!(nope.code, ErrorCode::InvalidArgument);
     assert_eq!(nope.reason, keeper_a2ui_api::reason::SLOT);
+    // A slot for modules' fills is never an agent's (Neon review).
+    let fill = wire
+        .call(
+            Door::Mcp,
+            "s3",
+            "a2ui.surface_upsert",
+            slotted("finder_fill", "hosting/fill-actions/v1"),
+        )
+        .await
+        .expect_err("a fill-only slot");
+    assert_eq!(fill.code, ErrorCode::InvalidArgument);
+    assert_eq!(fill.reason, keeper_a2ui_api::reason::SLOT);
 
     local
         .call(

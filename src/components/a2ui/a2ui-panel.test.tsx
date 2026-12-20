@@ -34,6 +34,7 @@ import { PANEL_CLOSE_LABEL, PANEL_FOLD_LABEL, PanelStrip } from "@/components/la
 import { PANEL_KINDS } from "@/lib/contributions/panels";
 import { type CoreClient, resetCoreClientForTest } from "@/lib/core";
 import type { PanelTargetVm } from "@/lib/ipc/client";
+import { wireSettingsGet } from "@/lib/ipc/client";
 import { PANEL_RESOLVING_SENTENCE } from "@/lib/panel-kinds";
 import { a2uiApp, resetA2uiAppForTest, startA2uiSurfaces } from "@/lib/stores/a2ui-app";
 import {
@@ -47,6 +48,7 @@ import {
   type A2uiTransport,
 } from "@/lib/stores/a2ui-transport";
 import { panelsStore, resetPanelsStoreForTest } from "@/lib/stores/panels";
+import { wireReachChanged } from "@/lib/stores/wire-reach";
 
 const ID = "triage_1";
 const TARGET: PanelTargetVm = { kind: "a2ui", surfaceId: ID };
@@ -350,5 +352,55 @@ describe("a keeper:graph/v1 surface in the Panel Strip (E03-REQ-03)", () => {
     expect(section.querySelector('[data-node-ref="button"]')).toBeNull();
     expect(section.querySelector("a, [href]")).toBeNull();
     expect(call.mock.calls.filter(([operation]) => operation === "graph.river")).toHaveLength(1);
+  });
+
+  it("stops showing a node once the person unlists its domain (Neon review: reach read fresh)", async () => {
+    const call = vi.fn(async (operation: string, input: Record<string, unknown>) => {
+      if (operation === "link.resolve") {
+        const [, domain, node] = /^keeper:\/\/d\/([^/]+)\/node\/(.+)$/.exec(
+          input.link as string,
+        ) ?? ["", "", ""];
+        return { kind: "node", server: "https://hq.example", domain, node };
+      }
+      return {
+        ok: true,
+        path: [{ id: "root", kind: "Collection", title: "tgdrive", link: "x", priority: "normal" }],
+        focus: "root",
+        selected: {
+          id: "harbor_walk",
+          kind: "Note",
+          title: "Harbor walk",
+          link: "y",
+          priority: "normal",
+        },
+      };
+    });
+    resetCoreClientForTest({ call } as unknown as CoreClient);
+    fake.agent.upsert(ID, {
+      components: [
+        { id: "root", component: "NodeRef", node: "keeper://d/tgdrive/node/harbor_walk" },
+      ],
+      catalogId: "keeper:graph/v1",
+      title: "Look here",
+    });
+    resetA2uiAppForTest(fake.transport);
+    startA2uiSurfaces();
+    panelsStore.getState().openPanel(FILE);
+    panelsStore.getState().presentPanel(TARGET);
+    render(<PanelStrip />);
+    const section = await screen.findByRole("region", { name: "Look here" });
+    expect(await within(section).findByText("Harbor walk")).toBeInTheDocument();
+    vi.mocked(wireSettingsGet).mockResolvedValue({
+      domains: [
+        { server: "https://hq.example", domain: "tgdrive", listed: false, reason: "not listed" },
+      ],
+    } as Awaited<ReturnType<typeof wireSettingsGet>>);
+    act(() => {
+      wireReachChanged();
+    });
+    await waitFor(() => {
+      expect(within(section).getByText(NODE_NOT_AVAILABLE)).toBeInTheDocument();
+    });
+    expect(within(section).queryByText("Harbor walk")).toBeNull();
   });
 });

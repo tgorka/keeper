@@ -15,7 +15,8 @@ use keeper_a2ui_api::op::{
     SurfaceUpsertInput,
 };
 use keeper_a2ui_api::{
-    reason, A2uiBatchVm, A2uiMessage, Arrival, Receipt, Remote, CODEC_HEADER, LIMITS,
+    reason, A2uiBatchVm, A2uiMessage, Arrival, Receipt, Remote, CODEC_HEADER, GRAPH_CATALOG_ID,
+    LIMITS,
 };
 use keeper_ports::{
     BlobBody, CommandResult, Covered, Delivery, Peer, RefusedCommit, Replica, ReplicaError,
@@ -408,7 +409,6 @@ struct Flaky {
     inner: Arc<HubReplica>,
     /// Refusals it adds to the hub's outcome journal, as a server that
     /// refuses a commit would record them.
-    refused: Mutex<Vec<RefusedCommit>>,
     fail: AtomicBool,
     closed: AtomicBool,
     hold: AtomicBool,
@@ -422,7 +422,6 @@ impl Flaky {
     fn over(inner: Arc<HubReplica>) -> Self {
         Self {
             inner,
-            refused: Mutex::new(Vec::new()),
             fail: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             hold: AtomicBool::new(false),
@@ -502,16 +501,7 @@ impl Replica for Flaky {
         self.inner.row_writes(table, row_id, field)
     }
     fn refused_commits(&self, table: &str) -> Result<Vec<RefusedCommit>, ReplicaError> {
-        let mut refused: Vec<RefusedCommit> = self
-            .refused
-            .lock()
-            .map_err(|_| ReplicaError::Closed)?
-            .iter()
-            .filter(|commit| commit.rows.iter().any(|(t, _)| t == table))
-            .cloned()
-            .collect();
-        refused.extend(self.inner.refused_commits(table)?);
-        Ok(refused)
+        self.inner.refused_commits(table)
     }
     fn granted(&self, table: &str, variable: &str) -> Result<Vec<String>, ReplicaError> {
         self.inner.granted(table, variable)
@@ -3383,54 +3373,62 @@ fn a_remote_slot_is_checked_for_its_grammar() {
 /// E03-REQ-11: an older keeper-hq refuses a graph definition's commit
 /// (`hq.a2ui.definition`): the surface stays in the local store, and the
 /// refusal is logged once, with its surface id and code and no payload,
-/// however many sync rounds follow.
-#[test]
-fn an_upstream_refusal_keeps_the_surface_and_logs_once() {
-    let clock = ManualClock::at(T0);
+/// The warnings an upstream refusal logged, from `lines`.
+fn refusal_lines(lines: Vec<String>) -> Vec<String> {
+    lines
+        .into_iter()
+        .filter(|line| line.contains("hq.a2ui.definition"))
+        .collect()
+}
+
+/// A hub whose server refuses every `keeper:graph/v1` definition, as a
+/// keeper-hq whose pin lacks the graph catalog does.
+fn refusing_hub() -> Hub {
     let hub = Hub::new();
-    let inner = hub.replica("dev-a");
-    let flaky = Arc::new(Flaky::over(inner));
-    let dir = tempfile::tempdir().expect("dir");
-    let (store, sync) = composed(
-        dir.path(),
-        &clock,
-        SyncLink {
-            source: source("dev-a", flaky.clone()),
-            policy: fixed(false, false),
-        },
-    );
-    store
-        .surface_upsert_declared(
-            Caller::Person,
-            graph_upsert("finder_help", Some(FINDER_SLOT)),
-            &[FINDER_SLOT],
-        )
-        .expect("create");
-    clock.advance(LIMITS.coalesce_window_ms);
-    sync.flush(clock.now_ms()).expect("flush");
-    let row = hub_row_values("finder_help");
-    flaky.refused.lock().expect("refused").push(RefusedCommit {
-        commit_id: "commit-1".to_owned(),
-        rejection: keeper_ports::Rejection::new(
+    hub.refuse_writes(
+        "a2ui_surfaces",
+        GRAPH_CATALOG_ID,
+        keeper_ports::Rejection::new(
             "hq.a2ui.definition",
             "SECRET a definition outside the pinned catalog",
         ),
-        rows: vec![("a2ui_surfaces".to_owned(), row)],
-    });
+    );
+    hub
+}
+
+/// E03-REQ-11: a server that refuses a new graph surface's definition and
+/// rolls it back leaves the surface on the device; the definition is
+/// uploaded once and logged once, across many sync rounds and a restart,
+/// and the log carries no payload. A changed definition is sent once more.
+#[test]
+fn an_upstream_refusal_keeps_the_surface_and_logs_once() {
+    let clock = ManualClock::at(T0);
+    let hub = refusing_hub();
+    let mut a = device(&hub, "dev-a", &clock, false, false);
     let warnings = Warnings::default();
     let subscriber = tracing_subscriber::registry().with(warnings.clone());
     tracing::subscriber::with_default(subscriber, || {
-        for _ in 0..3 {
-            sync.pull().expect("pull");
-            clock.advance(LIMITS.coalesce_window_ms);
-            sync.flush(clock.now_ms()).expect("flush");
+        a.store
+            .surface_upsert_declared(
+                Caller::Person,
+                graph_upsert("finder_help", Some(FINDER_SLOT)),
+                &[FINDER_SLOT],
+            )
+            .expect("create");
+        for _ in 0..5 {
+            settle(&clock, &[&a]);
+        }
+        a.reopen(&clock);
+        for _ in 0..5 {
+            settle(&clock, &[&a]);
         }
     });
-    let logged: Vec<String> = warnings
-        .take()
-        .into_iter()
-        .filter(|line| line.contains("hq.a2ui.definition"))
-        .collect();
+    assert_eq!(hub.refused_writes(), 1, "one upload, refused once");
+    assert!(
+        hub.rows("a2ui_surfaces").is_empty(),
+        "nothing reached the server"
+    );
+    let logged = refusal_lines(warnings.take());
     assert_eq!(logged.len(), 1, "{logged:?}");
     assert!(logged[0].contains("finder_help"), "{logged:?}");
     for payload in ["SECRET", "NodeRef", "harbor_walk"] {
@@ -3439,23 +3437,72 @@ fn an_upstream_refusal_keeps_the_surface_and_logs_once() {
             "a payload in the log: {payload}"
         );
     }
-    let snapshot = store
+    let snapshot = a
+        .store
         .state_snapshot(Caller::Person, input("finder_help", None))
         .expect("the surface stays on this device");
-    assert_eq!(snapshot.catalog_id, "keeper:graph/v1");
+    assert_eq!(snapshot.catalog_id, GRAPH_CATALOG_ID);
+
+    // A changed definition is a new one: sent (and refused) once more.
+    let mut changed = graph_upsert("finder_help", Some(FINDER_SLOT));
+    changed.title = Some("Look there".to_owned());
+    a.store
+        .surface_upsert_declared(Caller::Person, changed, &[FINDER_SLOT])
+        .expect("redefine");
+    for _ in 0..5 {
+        settle(&clock, &[&a]);
+    }
+    assert_eq!(hub.refused_writes(), 2);
 }
 
-/// The values a device wrote to `a2ui_surfaces` for `id`, as a refused
-/// commit's journal row carries them.
-fn hub_row_values(id: &str) -> Map<String, Value> {
-    object(json!({
-        "id": format!("{OWNER}:{id}"),
-        "owner_actor": OWNER,
-        "surface_id": id,
-        "definition": {"catalog_id": "keeper:graph/v1", "components": [
-            {"id": "walk", "component": "NodeRef", "node": "keeper://d/tgdrive/node/harbor_walk"}
-        ]},
-    }))
+/// E03-REQ-11, Neon review: a synced v1 surface an agent redefines under
+/// `keeper:graph/v1` is refused and rolled back to the server's v1 row; the
+/// lower remote definition never makes this device write the refused one
+/// again, before or after a restart, and the surface stays a graph one
+/// here.
+#[test]
+fn a_refused_redefinition_is_not_written_again_over_the_older_row() {
+    let clock = ManualClock::at(T0);
+    let hub = refusing_hub();
+    let mut a = device(&hub, "dev-a", &clock, false, false);
+    a.store
+        .surface_upsert(Caller::Person, upsert("orders"))
+        .expect("create v1");
+    settle(&clock, &[&a]);
+    assert_eq!(
+        hub.rows("a2ui_surfaces").len(),
+        1,
+        "the v1 definition is synced"
+    );
+    let warnings = Warnings::default();
+    let subscriber = tracing_subscriber::registry().with(warnings.clone());
+    tracing::subscriber::with_default(subscriber, || {
+        let mut graph = graph_upsert("orders", None);
+        graph.surface_id = "orders".to_owned();
+        a.store
+            .surface_upsert(Caller::Person, graph)
+            .expect("redefine as graph");
+        for _ in 0..6 {
+            settle(&clock, &[&a]);
+        }
+        a.reopen(&clock);
+        for _ in 0..6 {
+            settle(&clock, &[&a]);
+        }
+    });
+    assert_eq!(hub.refused_writes(), 1, "the refused definition went once");
+    assert_eq!(refusal_lines(warnings.take()).len(), 1);
+    let rows = hub.rows("a2ui_surfaces");
+    assert_eq!(rows.len(), 1);
+    assert!(
+        !rows[0]["definition"].to_string().contains(GRAPH_CATALOG_ID),
+        "the server keeps the v1 row"
+    );
+    let snapshot = a
+        .store
+        .state_snapshot(Caller::Person, input("orders", None))
+        .expect("orders");
+    assert_eq!(snapshot.catalog_id, GRAPH_CATALOG_ID);
 }
 
 /// A remote definition that moves a drawn surface to another catalog, over
