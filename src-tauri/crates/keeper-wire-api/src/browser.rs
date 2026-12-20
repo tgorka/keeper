@@ -335,10 +335,10 @@ mod tests {
     fn the_pinned_id_is_the_keys() {
         assert_eq!(EXTENSION_ID.len(), 32);
         assert_eq!(id_of(KEY), EXTENSION_ID);
-        assert_eq!(EXTENSION_ID, "jdemncdipgfaehipjieehipahajnjeio");
+        assert_eq!(EXTENSION_ID, "lebdgneckmnncgjalmcdhkpcncbmjfhh");
         assert_eq!(
             origin(),
-            "chrome-extension://jdemncdipgfaehipjieehipahajnjeio/"
+            "chrome-extension://lebdgneckmnncgjalmcdhkpcncbmjfhh/"
         );
     }
 
@@ -352,7 +352,7 @@ mod tests {
                 "description": "keeper's browser door",
                 "path": "/opt/keeper/keeper-web-host",
                 "type": "stdio",
-                "allowed_origins": ["chrome-extension://jdemncdipgfaehipjieehipahajnjeio/"],
+                "allowed_origins": ["chrome-extension://lebdgneckmnncgjalmcdhkpcncbmjfhh/"],
             })
         );
     }
