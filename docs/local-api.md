@@ -607,8 +607,22 @@ every peer's kernel credentials for the same uid before reading a byte. Three ca
   and login items. keeper's builds are signed ad-hoc (no Developer ID, no notarisation): nothing ties the `keeperd`
   launchd starts to keeper's signer, and a downloaded (quarantined) build meets Gatekeeper until it is built locally
   or its quarantine attribute is removed (`xattr -d com.apple.quarantine`). The shell channel's authority is the
-  inherited descriptor (above), never a signature, so an ad-hoc build widens nothing a same-uid process could not
-  already do.
+  inherited descriptor (above), never a signature, so the pair stays only as private as the shell process. What
+  keeps that process private on an ad-hoc build is the hardened runtime, which `tauri build` applies with the
+  ad-hoc signature (flags `adhoc,runtime`, no `get-task-allow`). Measured on hesperia (macOS 27.0, SIP on) against
+  the bundle's own `keeperd`, signed exactly as `keeper` is:
+  - `task_for_pid` from a same-uid program is refused (`KERN_FAILURE`).
+  - `lldb -p` is refused ("Not allowed to attach to process").
+  - `DYLD_INSERT_LIBRARIES` is not loaded.
+
+  The same binary re-signed ad-hoc **without** `--options runtime` still refuses `task_for_pid` to an unentitled
+  program. But `lldb` attaches and stops it, and an inserted library runs. A build signed that way (a bare
+  `codesign -s -`) gives a same-uid debugger the pair, so keeper's builds keep the runtime flag. What a Developer ID
+  would add is not available (owner, 2026-12-20: "i dont have active apple developer program membership"):
+  - notarisation and Gatekeeper's trust of a downloaded copy;
+  - a designated requirement naming a team (the spike's rejected fallback could not be built anyway);
+  - TCC grants that survive a rebuild. An ad-hoc build's designated requirement is its cdhash, so Screen
+    Recording and the microphone ask again after each rebuild.
 
 ### The browser door (KD/AD-16, story E04 S1)
 

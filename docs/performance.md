@@ -254,6 +254,19 @@ over the run. `top`'s `idlew` counts the times the process woke the CPU from idl
 macOS keeperd adds no idle wakeup to speak of (the switch's slow fallback read rides on timers the system
 coalesces). It is not the same figure as Linux's context-switch count above.
 
+Re-run on the reviewed tree (`a7c20e30`, origin/main merged as `57e79de5`), hesperia at load average about
+45 falling to single digits, 2026-12-20 ~21:00–21:10 UTC, the same script and method:
+
+| Figure | At start | After 10 min idle |
+| --- | --- | --- |
+| RSS (`ps`) | 18 128 KiB | 18 176 KiB |
+| Memory (`top` `mem`) | 9 008 KiB | 6 288 KiB |
+| Idle wakeups (`top` `idlew`, cumulative) | 0 | 0 |
+| CPU | 0.0 % | 0.0 % |
+
+The pages were not compressed this time (less memory pressure), so RSS stayed flat at about 18 MiB, and no
+idle wakeup was counted in ten minutes.
+
 ## What CI does NOT measure
 
 CI never measures the **full** cold-start-to-interactive figure or idle memory —
