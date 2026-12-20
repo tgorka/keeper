@@ -10,15 +10,16 @@
 # Three checks:
 #   --spawn   (any host): the shell's one spawn path (`start.rs`, one
 #             `preserved_fds` call) is the only fork-to-exec work in keeperd
-#             and keeper-daemon (no other pre_exec, fd_mappings,
-#             preserved_fds, CommandFdExt or posix_spawn).
+#             and keeper-daemon (no other pre_exec, before_exec,
+#             fd_mappings, preserved_fds, CommandFdExt or posix_spawn; a
+#             call split over lines or made by path counts).
 #   --tree    (any host): keeperd's macOS dependency tree has no
 #             objc2-app-kit, cocoa, tauri*, tao or wry.
 #   <binary>  (macOS): `otool -L` on the built keeperd; fails on AppKit, UIKit, Cocoa
 #             or any framework outside the allowlist below.
 #
 # Usage:
-#   scripts/check-keeperd-frameworks.sh --spawn
+#   scripts/check-keeperd-frameworks.sh --spawn [crates dir]
 #   scripts/check-keeperd-frameworks.sh --tree
 #   scripts/check-keeperd-frameworks.sh src-tauri/target/debug/keeperd
 
@@ -40,23 +41,38 @@ fail() { printf 'check-keeperd-frameworks: %s\n' "$*" >&2; exit 1; }
 
 if [ "${1:-}" = "--spawn" ]; then
   # Invariant 1 and 2 of the command-fds row: one spawn path for the shell,
-  # and no other fork-to-exec work in keeperd's own crates.
-  crates="$REPO_ROOT/src-tauri/crates"
+  # and no other fork-to-exec work in keeperd's own crates. `--spawn <dir>`
+  # checks a crates directory laid out as `src-tauri/crates` (the seeded
+  # proofs in the command-fds row use it).
+  crates="${2:-$REPO_ROOT/src-tauri/crates}"
   starter="$crates/keeper-daemon/src/start.rs"
   [ -f "$starter" ] || fail "no $starter"
-  pattern='pre_exec|fd_mappings|preserved_fds|CommandFdExt|posix_spawn'
-  others="$(grep -rnE "$pattern" --include='*.rs' "$crates/keeperd" "$crates/keeper-daemon" |
+  command -v perl >/dev/null || fail "perl is needed to read calls across lines"
+  names='pre_exec|before_exec|fd_mappings|preserved_fds|CommandFdExt|posix_spawn'
+  # Anywhere else, any mention at all, comments included.
+  others="$(grep -rnE "\b($names)\b" --include='*.rs' "$crates/keeperd" "$crates/keeper-daemon" |
     grep -v "^$starter:" || true)"
   if [ -n "$others" ]; then
     printf '%s\n' "$others" >&2
     fail "only keeper-daemon/src/start.rs may fork with work before exec"
   fi
-  # Code lines only (comments mention the API by name); every call counted.
-  code="$(grep -vE '^[[:space:]]*//' "$starter")"
-  calls="$(printf '%s\n' "$code" | grep -oE '\.(preserved_fds|fd_mappings|pre_exec)\(' || true)"
-  count="$(printf '%s' "$calls" | grep -c . || true)"
-  [ "$count" = "1" ] || fail "start.rs holds $count fork-to-exec calls; exactly one preserved_fds call is allowed"
-  [ "$calls" = ".preserved_fds(" ] || fail "start.rs's one fork-to-exec call is not preserved_fds"
+  # start.rs: its code (whole-line comments dropped; a trailing or block
+  # comment naming the API fails closed) read as one text, so a call split
+  # over lines (`.pre_exec` then `(` below), a path call
+  # (`CommandExt::pre_exec(&mut c, …)`) or a renamed import is still seen.
+  # Exactly one `preserved_fds` call, and no other mention of the API.
+  # shellcheck disable=SC2016
+  calls="$(perl -0777 -ne '
+    s{^[ \t]*//[^\n]*\n}{}mg;
+    my @calls = m{(?:::|\.)\s*(preserved_fds|fd_mappings|pre_exec|before_exec)\s*\(}g;
+    my @named = m{\b(preserved_fds|fd_mappings|pre_exec|before_exec)\b}g;
+    print join(" ", scalar(@named), @calls), "\n";
+  ' "$starter")"
+  read -r named first rest <<<"$calls"
+  [ -z "${rest:-}" ] && [ -n "${first:-}" ] ||
+    fail "start.rs's fork-to-exec calls are [${calls#"$named"}]; exactly one preserved_fds call is allowed"
+  [ "$first" = "preserved_fds" ] || fail "start.rs's one fork-to-exec call is $first, not preserved_fds"
+  [ "$named" = "1" ] || fail "start.rs names the fork-to-exec API $named times in code; only its one preserved_fds call may"
   echo "check-keeperd-frameworks: one spawn path (start.rs, preserved_fds) and no other pre_exec in keeperd"
   exit 0
 fi

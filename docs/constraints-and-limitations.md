@@ -582,8 +582,10 @@ Fork-safety invariant (within the owner's decision "b", as the coordinator worde
 If a future change needs any work between `fork` and `exec`, `keeperd` switches to `posix_spawn`.
 Guarded by `scripts/check-keeperd-frameworks.sh`: `--spawn` (any host, in `bun run check`) fails
 when any source of `keeperd` or `keeper-daemon` other than `start.rs` names `pre_exec`,
-`fd_mappings`, `preserved_fds`, `CommandFdExt` or `posix_spawn`, or when `start.rs` holds anything
-but its one `preserved_fds` call; `--tree` and the macOS `otool -L` check refuse AppKit (below).
+`before_exec`, `fd_mappings`, `preserved_fds`, `CommandFdExt` or `posix_spawn`, or when `start.rs`
+holds anything but its one `preserved_fds` call — a call split over lines, made by path
+(`CommandExt::pre_exec(&mut c, …)`) or through a renamed import counts, and its seeded proofs are
+`scripts/check-keeperd-frameworks.test.ts`; `--tree` and the macOS `otool -L` check refuse AppKit (below).
 Linking Security and Foundation is accepted (below): they are frameworks the parent loads, never
 called in the child.
 
