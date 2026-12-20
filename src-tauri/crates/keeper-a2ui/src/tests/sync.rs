@@ -414,6 +414,12 @@ struct Flaky {
     hold: AtomicBool,
     /// Its outcome journal cannot be read while set (`refused_commits`).
     journal_fails: AtomicBool,
+    /// Its next query fails, once.
+    query_fails_once: AtomicBool,
+    /// Its next query of `a2ui_surfaces` answers no row, once: as the real
+    /// replica shows a commit's own rows over the server's while it is in
+    /// flight (the hub shows the server's only).
+    hide_surfaces_once: AtomicBool,
     /// Told when a held write starts waiting.
     entered: Mutex<Option<std::sync::mpsc::Sender<()>>>,
     /// What a held write waits for.
@@ -428,6 +434,8 @@ impl Flaky {
             closed: AtomicBool::new(false),
             hold: AtomicBool::new(false),
             journal_fails: AtomicBool::new(false),
+            query_fails_once: AtomicBool::new(false),
+            hide_surfaces_once: AtomicBool::new(false),
             entered: Mutex::new(None),
             release: Mutex::new(None),
         }
@@ -453,6 +461,12 @@ impl Replica for Flaky {
         self.inner.mutate(ops)
     }
     fn query(&self, sql: &str, params: &[Value]) -> Result<Vec<Map<String, Value>>, ReplicaError> {
+        if self.query_fails_once.swap(false, Ordering::SeqCst) {
+            return Err(ReplicaError::Client("the replica is busy".to_owned()));
+        }
+        if sql.contains("a2ui_surfaces") && self.hide_surfaces_once.swap(false, Ordering::SeqCst) {
+            return Ok(Vec::new());
+        }
         self.inner.query(sql, params)
     }
     fn query_covered(
@@ -686,6 +700,20 @@ impl<S: Subscriber> Layer<S> for Warnings {
 }
 
 impl Warnings {
+    /// A collector for one test's `with_default`. The process's global
+    /// subscriber is set first, interested in every event, so no callsite's
+    /// interest is cached as "never" by a thread that ran without one: under
+    /// a plain parallel `cargo test`, events still reach each test's own
+    /// subscriber (Neon round 4).
+    fn new() -> Self {
+        static GLOBAL: std::sync::Once = std::sync::Once::new();
+        GLOBAL.call_once(|| {
+            let _ = tracing::subscriber::set_global_default(tracing_subscriber::registry());
+            tracing::callsite::rebuild_interest_cache();
+        });
+        Self::default()
+    }
+
     fn take(&self) -> Vec<String> {
         self.0
             .lock()
@@ -768,7 +796,7 @@ fn bad_remote_rows_are_refused_once() {
     }
     b.replica.sync_now();
 
-    let warnings = Warnings::default();
+    let warnings = Warnings::new();
     let subscriber = tracing_subscriber::registry().with(warnings.clone());
     tracing::subscriber::with_default(subscriber, || {
         b.sync.pull().expect("pull");
@@ -2744,7 +2772,7 @@ fn a_refused_rows_surface_id_is_logged_only_when_well_formed() {
     forged.insert("author_actor".to_owned(), json!("eve"));
     hub.put("a2ui_surfaces", forged);
     a.replica.sync_now();
-    let warnings = Warnings::default();
+    let warnings = Warnings::new();
     let subscriber = tracing_subscriber::registry().with(warnings.clone());
     tracing::subscriber::with_default(subscriber, || {
         a.sync.pull().expect("pull");
@@ -3066,7 +3094,7 @@ fn a_newer_definition_is_held_only_within_its_bounds() {
             reason::FORBIDDEN_SEGMENT,
         ),
     ];
-    let warnings = Warnings::default();
+    let warnings = Warnings::new();
     let subscriber = tracing_subscriber::registry().with(warnings.clone());
     tracing::subscriber::with_default(subscriber, || {
         for (id, text, expected) in cases {
@@ -3411,7 +3439,7 @@ fn an_upstream_refusal_keeps_the_surface_and_logs_once() {
     let clock = ManualClock::at(T0);
     let hub = refusing_hub();
     let mut a = device(&hub, "dev-a", &clock, false, false);
-    let warnings = Warnings::default();
+    let warnings = Warnings::new();
     let subscriber = tracing_subscriber::registry().with(warnings.clone());
     tracing::subscriber::with_default(subscriber, || {
         a.store
@@ -3480,7 +3508,7 @@ fn a_refused_redefinition_is_not_written_again_over_the_older_row() {
         1,
         "the v1 definition is synced"
     );
-    let warnings = Warnings::default();
+    let warnings = Warnings::new();
     let subscriber = tracing_subscriber::registry().with(warnings.clone());
     tracing::subscriber::with_default(subscriber, || {
         let mut graph = graph_upsert("orders", None);
@@ -3568,7 +3596,7 @@ fn an_unreadable_refusal_journal_forgets_nothing() {
         source: source("dev-a", flaky.clone()),
         policy: fixed(false, false),
     };
-    let warnings = Warnings::default();
+    let warnings = Warnings::new();
     let subscriber = tracing_subscriber::registry().with(warnings.clone());
     let round = |sync: &SyncularBackend| {
         clock.advance(LIMITS.coalesce_window_ms);
@@ -3686,7 +3714,7 @@ fn a_cold_start_without_the_journal_never_rewrites_a_refused_redefinition() {
     let hub = refusing_hub();
     let flaky = Arc::new(Flaky::over(hub.replica("dev-a")));
     let dir = tempfile::tempdir().expect("dir");
-    let warnings = Warnings::default();
+    let warnings = Warnings::new();
     let subscriber = tracing_subscriber::registry().with(warnings.clone());
     tracing::subscriber::with_default(subscriber, || {
         let (store, sync) = over_flaky(dir.path(), &clock, &flaky);
@@ -3746,7 +3774,7 @@ fn a_catch_up_skipped_at_open_runs_once_the_journal_reads() {
     }
     assert!(hub.rows("a2ui_surfaces").is_empty());
     flaky.journal_fails.store(true, Ordering::SeqCst);
-    let warnings = Warnings::default();
+    let warnings = Warnings::new();
     let subscriber = tracing_subscriber::registry().with(warnings.clone());
     tracing::subscriber::with_default(subscriber, || {
         let (_store, sync) = over_flaky(dir.path(), &clock, &flaky);
@@ -3815,4 +3843,135 @@ fn a_refused_definitions_state_waits_for_an_accepted_definition() {
         by_client(&hub, "a2ui_snapshots", "dev-a") + by_client(&hub, "a2ui_deltas", "dev-a") > 0,
         "the held state went with the accepted definition"
     );
+}
+
+/// One window, written, synced and pulled; a pull's failure is the
+/// replica's for this round, and the next round goes on.
+fn round_tolerant(clock: &ManualClock, flaky: &Flaky, sync: &SyncularBackend) {
+    clock.advance(LIMITS.coalesce_window_ms);
+    let _ = sync.flush(clock.now_ms());
+    flaky.sync_now();
+    let _ = sync.pull();
+}
+
+/// Neon round 4, finding 1: a retried catch-up whose replica read fails
+/// keeps the surface pending; a later pull catches it up.
+#[test]
+fn a_failed_read_in_a_retried_catch_up_is_retried() {
+    let clock = ManualClock::at(T0);
+    let hub = Hub::new();
+    let flaky = Arc::new(Flaky::over(hub.replica("dev-a")));
+    let dir = tempfile::tempdir().expect("dir");
+    {
+        let (store, _sync) = over_flaky(dir.path(), &clock, &flaky);
+        store
+            .surface_upsert(Caller::Person, upsert("orders"))
+            .expect("create");
+    }
+    flaky.journal_fails.store(true, Ordering::SeqCst);
+    let (_store, sync) = over_flaky(dir.path(), &clock, &flaky);
+    round_over(&clock, &flaky, &sync);
+    assert!(hub.rows("a2ui_surfaces").is_empty());
+    flaky.journal_fails.store(false, Ordering::SeqCst);
+    // The journal reads again; the retry's first row read fails.
+    flaky.query_fails_once.store(true, Ordering::SeqCst);
+    round_tolerant(&clock, &flaky, &sync);
+    for _ in 0..3 {
+        round_tolerant(&clock, &flaky, &sync);
+    }
+    assert_eq!(
+        by_client(&hub, "a2ui_surfaces", "dev-a"),
+        1,
+        "caught up later"
+    );
+}
+
+/// Neon round 4, finding 2: a retry that read a surface before the store
+/// changed it never writes the stale row over what the store queued since.
+#[test]
+fn a_retried_catch_up_never_writes_a_stale_surface() {
+    let clock = ManualClock::at(T0);
+    let hub = Hub::new();
+    let flaky = Arc::new(Flaky::over(hub.replica("dev-a")));
+    let dir = tempfile::tempdir().expect("dir");
+    {
+        let (store, _sync) = over_flaky(dir.path(), &clock, &flaky);
+        store
+            .surface_upsert(Caller::Person, upsert("orders"))
+            .expect("create");
+    }
+    flaky.journal_fails.store(true, Ordering::SeqCst);
+    let (store, sync) = over_flaky(dir.path(), &clock, &flaky);
+    flaky.journal_fails.store(false, Ordering::SeqCst);
+    // The retry reads the live surface; the person dismisses it before the
+    // retry writes.
+    let stale = sync.stored("orders").expect("read").expect("held");
+    store
+        .surface_delete(Caller::Person, input("orders", None))
+        .expect("dismiss");
+    sync.retry_with(stale).expect("retry");
+    for _ in 0..3 {
+        round_over(&clock, &flaky, &sync);
+    }
+    for row in hub.rows("a2ui_surfaces") {
+        if row["surface_id"] == json!("orders") {
+            assert!(
+                row["definition"].is_null(),
+                "a stale live row went: {row:?}"
+            );
+        }
+    }
+}
+
+/// Neon round 4, finding 3: a journal that stops reading mid-session
+/// holds a lower remote's surface back (neither written again nor
+/// settled), so a redefinition refused during the outage goes once; the
+/// outage is warned about once.
+#[test]
+fn a_mid_session_journal_outage_rewrites_nothing() {
+    let clock = ManualClock::at(T0);
+    let hub = refusing_hub();
+    let flaky = Arc::new(Flaky::over(hub.replica("dev-a")));
+    let dir = tempfile::tempdir().expect("dir");
+    let warnings = Warnings::new();
+    let subscriber = tracing_subscriber::registry().with(warnings.clone());
+    tracing::subscriber::with_default(subscriber, || {
+        let (store, sync) = over_flaky(dir.path(), &clock, &flaky);
+        store
+            .surface_upsert(Caller::Person, upsert("orders"))
+            .expect("create v1");
+        for _ in 0..3 {
+            round_over(&clock, &flaky, &sync);
+        }
+        flaky.journal_fails.store(true, Ordering::SeqCst);
+        let mut graph = graph_upsert("orders", None);
+        graph.surface_id = "orders".to_owned();
+        store
+            .surface_upsert(Caller::Person, graph)
+            .expect("redefine as graph");
+        round_over(&clock, &flaky, &sync);
+        assert_eq!(hub.refused_writes(), 1);
+        // The server's v1 row stops being settled, as when the replica
+        // showed the refused commit's row over it until the refusal came.
+        flaky.hide_surfaces_once.store(true, Ordering::SeqCst);
+        for _ in 0..5 {
+            round_over(&clock, &flaky, &sync);
+        }
+        assert_eq!(
+            hub.refused_writes(),
+            1,
+            "nothing rewritten during the outage"
+        );
+        flaky.journal_fails.store(false, Ordering::SeqCst);
+        for _ in 0..5 {
+            round_over(&clock, &flaky, &sync);
+        }
+        assert_eq!(hub.refused_writes(), 1, "nothing rewritten after it");
+    });
+    let lines = warnings.take();
+    let outage = lines
+        .iter()
+        .filter(|line| line.contains("cannot be read"))
+        .count();
+    assert_eq!(outage, 1, "{lines:?}");
 }
