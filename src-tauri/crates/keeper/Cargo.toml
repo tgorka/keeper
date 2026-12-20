@@ -45,6 +45,9 @@ keeper-ports = { path = "../keeper-ports" }
 # composition roots that turn the contributions on (DR-14).
 keeper-runtime = { path = "../keeper-runtime" }
 keeper-runtime-api = { path = "../keeper-runtime-api" }
+# The keeper:// grammar's classification of a deep link and `link.resolve`'s
+# target (KD/AD-8, story D1.3): the shell never parses a new-form link itself.
+keeper-link-api = { path = "../keeper-link-api" }
 # The one module list and the one live runtime per data directory (KD/AD-1,
 # story E01 S1): the shell's commands and, on macOS and Linux, the socket
 # dispatch to what its `Core` holds. On every target: a phone embeds it with

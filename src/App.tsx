@@ -15,6 +15,7 @@ import { useAutoUpdate } from "@/hooks/use-auto-update";
 import { useCapabilitiesHydrate } from "@/hooks/use-capabilities-hydrate";
 import { useDefaultAgentFollowsSync } from "@/hooks/use-default-agent-follows-sync";
 import { useHqPairOffer } from "@/hooks/use-hq-pair-offer";
+import { useKeeperLink } from "@/hooks/use-keeper-link";
 import { useLaunchIntoAgents } from "@/hooks/use-launch-into-agents";
 import { useNavStatePersistence } from "@/hooks/use-nav-state-persistence";
 import { useNotesOpenNote } from "@/hooks/use-notes-open-note";
@@ -25,16 +26,12 @@ import { useSessionRestore } from "@/hooks/use-session-restore";
 import { useTelemetryReadiness } from "@/hooks/use-telemetry";
 import { useWebviewGuard } from "@/hooks/use-webview-guard";
 import { logFailure } from "@/lib/failure";
-import {
-  encryptionPosture,
-  firstRunSetupSkippedGet,
-  shellRegistry,
-  telemetryStudyStop,
-} from "@/lib/ipc/client";
+import { encryptionPosture, firstRunSetupSkippedGet, telemetryStudyStop } from "@/lib/ipc/client";
 import { useAccountsStore } from "@/lib/stores/accounts";
 import { useAddAccountStore } from "@/lib/stores/add-account";
 import { useFailureNotices } from "@/lib/stores/failure-notices";
 import { shellRegistryStore, useShellRegistry } from "@/lib/stores/shell-registry";
+import { followShellRegistry } from "@/lib/stores/shell-registry-follow";
 import { useWizardStore, wizardStore } from "@/lib/stores/wizard";
 
 /**
@@ -77,16 +74,13 @@ function App() {
   // shell mounts only once it has answered — behind the splash that already
   // waits on IPC — so its first frame is today's first frame. A failure is
   // logged once and said in place of the shell.
+  // After it, the shell says when a binding of keeper's modules may have changed it (the graph
+  // module's River view joins once the device's domains are bound), and it is read again.
   useEffect(() => {
     if (shellRegistryStore.getState().registry !== null) {
       return;
     }
-    void shellRegistry()
-      .then((vm) => shellRegistryStore.getState().applyRegistry(vm))
-      .catch((raw: unknown) => {
-        logFailure("app.shellRegistry")(raw);
-        shellRegistryStore.getState().failRegistry();
-      });
+    followShellRegistry();
   }, []);
   const registryAnswered = useShellRegistry((s) => s.registry !== null || s.failed);
   const registryFailed = useShellRegistry((s) => s.registry === null && s.failed);
@@ -140,6 +134,8 @@ function App() {
   useAccountMirror();
   // A scanned agents-server pairing QR: open Settings on its confirmation.
   useHqPairOffer();
+  // A `keeper://d/…` or `keeper://view/…` link the shell resolved (KD/AD-8): navigate to it.
+  useKeeperLink();
   // Agent surfaces (A2UI/AD-13): once the registry lists the `a2ui` kind, mirror every surface and
   // open a panel when an agent draws one, wherever the person is.
   useA2uiSurfaces();

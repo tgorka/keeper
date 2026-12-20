@@ -108,12 +108,14 @@ use desktop::Domains;
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 type Domains = std::convert::Infallible;
 
-/// The one module list (KD/AD-1), in order: `app`; with no domain bound
+/// The one module list (KD/AD-1), in order: `app`, `link` (KD/AD-8: it
+/// reads the runtime's bound domains, as `app.domains` does); with no domain bound
 /// (the start, and every phone) `files` with no binding, else the bound
 /// modules (`graph`, `accounts`, `jobs`, `files`, `notes`, and with an `Hq`
 /// `sessions`, `agents`, `hq`); then `a2ui` when this process lists it.
 fn modules(domains: Option<Domains>, a2ui: Option<Arc<dyn Module>>) -> Vec<Arc<dyn Module>> {
-    let mut modules: Vec<Arc<dyn Module>> = vec![keeper_runtime::app_module()];
+    let mut modules: Vec<Arc<dyn Module>> =
+        vec![keeper_runtime::app_module(), keeper_runtime::link_module()];
     // `map(bound)`, not a call on the bound value: off macOS and Linux
     // `Domains` is uninhabited, and a call on it is unreachable code.
     match domains.map(bound) {
@@ -245,6 +247,11 @@ pub struct Core {
     /// start).
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     nudged: tokio::sync::Notify,
+    /// The live registry's generation ([`Core::registry_changes`]): one more
+    /// each time a binding makes a runtime live, and when the first binding
+    /// settles.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    registry: tokio::sync::watch::Sender<u64>,
 }
 
 impl Core {
@@ -283,6 +290,8 @@ impl Core {
             binding: std::sync::Mutex::new(()),
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             nudged: tokio::sync::Notify::new(),
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            registry: tokio::sync::watch::channel(0).0,
         })
     }
 
@@ -362,6 +371,9 @@ impl Core {
         };
         drop(live);
         self.compositions.fetch_add(1, Ordering::Relaxed);
+        // A new live runtime may draw another registry (the bound `graph`'s
+        // River view): whoever follows it reads it again.
+        self.registry.send_modify(|generation| *generation += 1);
     }
 }
 

@@ -2,11 +2,15 @@
 // run `bun run gen:core-types`; `bun run check:core-types` fails on any difference.
 
 import type { A2uiBatchVm } from "@/lib/ipc/gen/A2uiBatchVm";
+import type { LinkResolveInput } from "@/lib/ipc/gen/LinkResolveInput";
+import type { LinkTargetVm } from "@/lib/ipc/gen/LinkTargetVm";
 
 /** The SHA-256 of `catalogue/snapshot.json` these types were generated from. */
-export const CATALOGUE_DIGEST = "af7ffc5fd2f20c21c6676a8dfb3e7de0c9f3930f9a6f760e185e0f064009b6da";
+export const CATALOGUE_DIGEST = "f13d2722f323bad6c2b93a3a7315182a86426d11b4033f2a07c7617587819ef4";
 
 export type { A2uiBatchVm };
+export type { LinkResolveInput };
+export type { LinkTargetVm };
 
 /**
  * `(server, domain)`: the one domain a caller asks about (SR-7).
@@ -1477,9 +1481,19 @@ export type GraphRiverInput = {
    */
   min_priority?: GraphRiverPriority;
   /**
+   * A display mode for every stone, over its stored view (Chart's zoom
+   * stops, E02-REQ-19).
+   */
+  mode?: GraphStoneMode | null;
+  /**
    * Journey's page, from 0.
    */
   page?: number;
+  /**
+   * Journey's child stones per page: 1 to 5, the landscape's right-bank
+   * slots (E02-REQ-47); 4 when absent.
+   */
+  page_size?: number | null;
   /**
    * Rows per stone: 1 to `graphRiverMaxRows`.
    */
@@ -3842,6 +3856,12 @@ export interface CoreOperations {
     effect: "write";
     input: SubmitInput;
     output: SentAnswer;
+  };
+  "link.resolve": {
+    kind: "query";
+    effect: "read";
+    input: LinkResolveInput;
+    output: LinkTargetVm;
   };
   "notes.create": {
     kind: "command";

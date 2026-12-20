@@ -1,4 +1,5 @@
-//! The built-in `app` module: answers from the runtime's own state.
+//! The built-in `app` module: answers from the runtime's own state; and the
+//! slots every runtime-state module (`app`, `link`) reads that state through.
 
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, Weak};
@@ -11,13 +12,36 @@ use keeper_runtime_api::{Bindings, ErrorCode, Manifest, Module, OpError};
 
 use crate::RuntimeInner;
 
-type StateSlot = Arc<OnceLock<Weak<RuntimeInner>>>;
+/// A runtime-state module's slot: the runtime that composes it fills it.
+pub(crate) type StateSlot = Arc<OnceLock<Weak<RuntimeInner>>>;
 
-/// The state slot of every live `app` module, by its address: the runtime
-/// that composes one fills its slot (`attach_if_app`).
+/// The state slot of every live runtime-state module (`app`, `link`), by
+/// its address: the runtime that composes one fills its slot
+/// ([`attach_runtime_state`]).
 type Slots = Mutex<HashMap<usize, Weak<OnceLock<Weak<RuntimeInner>>>>>;
 
-static APP_SLOTS: LazyLock<Slots> = LazyLock::new(|| Mutex::new(HashMap::new()));
+static RUNTIME_SLOTS: LazyLock<Slots> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Make a runtime-state module over a fresh slot, registered by its address.
+pub(crate) fn runtime_state_module<M: Module + 'static>(
+    make: impl FnOnce(StateSlot) -> M,
+) -> Arc<dyn Module> {
+    let state: StateSlot = Arc::new(OnceLock::new());
+    let module = Arc::new(make(Arc::clone(&state)));
+    let key = Arc::as_ptr(&module) as usize;
+    if let Ok(mut map) = RUNTIME_SLOTS.lock() {
+        map.insert(key, Arc::downgrade(&state));
+    }
+    module
+}
+
+/// Forget `module`'s slot: its `Drop`.
+pub(crate) fn forget_runtime_state<M>(module: &M) {
+    let key = std::ptr::from_ref(module) as usize;
+    if let Ok(mut map) = RUNTIME_SLOTS.lock() {
+        map.remove(&key);
+    }
+}
 
 struct AppModule {
     state: StateSlot,
@@ -25,31 +49,21 @@ struct AppModule {
 
 impl Drop for AppModule {
     fn drop(&mut self) {
-        let key = std::ptr::from_ref(self) as usize;
-        if let Ok(mut map) = APP_SLOTS.lock() {
-            map.remove(&key);
-        }
+        forget_runtime_state(self);
     }
 }
 
 /// Create the `app` module; its handlers read the built runtime's state.
 #[must_use]
 pub fn app_module() -> Arc<dyn Module> {
-    let state: StateSlot = Arc::new(OnceLock::new());
-    let module = Arc::new(AppModule {
-        state: Arc::clone(&state),
-    });
-    let key = Arc::as_ptr(&module) as usize;
-    if let Ok(mut map) = APP_SLOTS.lock() {
-        map.insert(key, Arc::downgrade(&state));
-    }
-    module
+    runtime_state_module(|state| AppModule { state })
 }
 
-/// Attach `inner` to `module` when it is an `app` module made by [`app_module`].
-pub(crate) fn attach_if_app(module: &Arc<dyn Module>, inner: &Arc<RuntimeInner>) {
+/// Attach `inner` to `module` when it is a runtime-state module made by
+/// [`runtime_state_module`] (`app`, `link`).
+pub(crate) fn attach_runtime_state(module: &Arc<dyn Module>, inner: &Arc<RuntimeInner>) {
     let key = Arc::as_ptr(module).cast::<()>() as usize;
-    let slot = APP_SLOTS
+    let slot = RUNTIME_SLOTS
         .lock()
         .ok()
         .and_then(|map| map.get(&key).and_then(Weak::upgrade));
@@ -58,7 +72,7 @@ pub(crate) fn attach_if_app(module: &Arc<dyn Module>, inner: &Arc<RuntimeInner>)
     }
 }
 
-fn runtime_state(slot: &StateSlot) -> Result<Arc<RuntimeInner>, OpError> {
+pub(crate) fn runtime_state(slot: &StateSlot) -> Result<Arc<RuntimeInner>, OpError> {
     slot.get().and_then(Weak::upgrade).ok_or_else(|| {
         OpError::new(
             ErrorCode::Internal,

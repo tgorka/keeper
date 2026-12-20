@@ -1,6 +1,6 @@
 //! keeper-cli's composition (story 123.2, MA/AD-2): the explicit list of
-//! modules this binary hosts — `app`, `graph`, `accounts`, `jobs` and
-//! `files` (story 123.7) — built by keeper-runtime, whose start check runs
+//! modules this binary hosts — `app`, `link` (KD/AD-8), `graph`, `accounts`,
+//! `jobs` and `files` (story 123.7) — built by keeper-runtime, whose start check runs
 //! every time the binary starts. Every generated verb is reached through the
 //! local dispatcher this hands out, by operation id.
 
@@ -39,6 +39,9 @@ fn modules(
     };
     vec![
         keeper_runtime::app_module(),
+        // `keeper-cli link resolve` (KD/AD-8): over the runtime's bound
+        // domains, one per `--database`.
+        keeper_runtime::link_module(),
         Arc::new(GraphModule::new(config, domains)),
         Arc::new(AccountsModule::new(accounts)),
         Arc::new(JobsModule::new(jobs)),
@@ -210,14 +213,15 @@ mod tests {
                 ("files".to_owned(), keeper_app_api::ModuleState::Ready),
                 ("graph".to_owned(), keeper_app_api::ModuleState::Ready),
                 ("jobs".to_owned(), keeper_app_api::ModuleState::Ready),
+                ("link".to_owned(), keeper_app_api::ModuleState::Ready),
             ]
         );
     }
 
-    /// AC1: through the dispatcher, `app.modules` lists `app`, `graph`,
-    /// `accounts`, `jobs` and `files` ready; the catalogue holds the 5 `app`,
-    /// 20 `graph`, 1 `accounts`, 4 `jobs` and 4 `files` operations with every
-    /// field; the four `decide` operations are `decide`; the snapshot carries
+    /// AC1: through the dispatcher, `app.modules` lists `app`, `link`,
+    /// `graph`, `accounts`, `jobs` and `files` ready; the catalogue holds the
+    /// 1 `link`, 5 `app`, 26 `graph`, 1 `accounts`, 4 `jobs` and 16 `files`
+    /// operations (53) with every field; the four `decide` operations are `decide`; the snapshot carries
     /// the epic's wire rules.
     #[test]
     fn the_dispatcher_answers_the_catalogue() {
@@ -231,6 +235,7 @@ mod tests {
                 {"id": "files", "state": "ready"},
                 {"id": "graph", "state": "ready"},
                 {"id": "jobs", "state": "ready"},
+                {"id": "link", "state": "ready"},
             ]})
         );
         let version = block_on(dispatcher.call("app.version", json!({}))).expect("app.version");
@@ -241,7 +246,17 @@ mod tests {
             domains,
             json!({"domains": [{"server": "https://hq.example", "domain": "work"}]})
         );
-        assert_eq!(dispatcher.dispatches(), 3);
+        // KD/AD-8: a link to the opened domain resolves with its server.
+        let link = block_on(dispatcher.call(
+            "link.resolve",
+            json!({"link": keeper_link_api::node_link("work", "01JFX")}),
+        ))
+        .expect("link.resolve");
+        assert_eq!(
+            link,
+            json!({"kind": "node", "server": "https://hq.example", "domain": "work", "node": "01JFX"})
+        );
+        assert_eq!(dispatcher.dispatches(), 4);
 
         let catalogue = runtime.catalogue();
         let ids: Vec<&str> = catalogue.iter().map(|s| s.id).collect();
@@ -411,7 +426,7 @@ mod tests {
                 ("/expires_at_ms", Fixed::ExpiresIn(604_800_000)),
             ]
         );
-        assert_eq!(ids.len(), 52);
+        assert_eq!(ids.len(), 53);
         for spec in &catalogue {
             assert!(!spec.summary.is_empty(), "{}: summary", spec.id);
             assert!(
@@ -426,7 +441,7 @@ mod tests {
             );
             assert!(!spec.cli.words.is_empty(), "{}: cli", spec.id);
             match spec.module() {
-                "app" => assert_eq!(spec.scope, keeper_runtime_api::Scope::App),
+                "app" | "link" => assert_eq!(spec.scope, keeper_runtime_api::Scope::App),
                 _ => assert_eq!(spec.scope, keeper_runtime_api::Scope::Domain("/target")),
             }
         }
@@ -578,14 +593,28 @@ mod tests {
             committed == generated,
             "catalogue/shell-registry.json is stale: rerun this test with KEEPER_WRITE_CATALOGUE=1"
         );
-        // `graph` adds nothing (F15): the views are `app`'s alone, and the
+        // The app's thirteen views and the graph module's River view
+        // (E02-REQ-48), placed after Graph by the app's `view_order`; the
         // one panel kind no `app` declaration holds is `a2ui`'s.
         let registry = runtime.shell_registry();
-        assert!(registry.views.iter().all(|view| view.module == "app"));
-        assert_eq!(registry.views.len(), 13);
-        // E01-REQ-19: no view runs in the Web UI yet (KD/AD-6); the snapshot
-        // carries the flag.
-        assert!(registry.views.iter().all(|view| !view.web));
+        assert_eq!(registry.views.len(), 14);
+        let ids: Vec<&str> = registry.views.iter().map(|view| view.id.as_str()).collect();
+        let graph_at = ids.iter().position(|id| *id == "graph").expect("Graph");
+        assert_eq!(ids.get(graph_at + 1), Some(&"journey"));
+        for view in &registry.views {
+            if view.id == "journey" {
+                assert_eq!(
+                    (view.module.as_str(), view.component.as_deref()),
+                    ("graph", Some("journey"))
+                );
+                // E02-REQ-48, KD/AD-6: the one view that runs in the Web UI.
+                assert!(view.web);
+            } else {
+                assert_eq!(view.module, "app", "{}", view.id);
+                assert!(!view.web, "{}", view.id);
+            }
+        }
+        assert!(committed.contains("\"web\": true"));
         assert!(committed.contains("\"web\": false"));
         let a2ui: Vec<&str> = registry
             .panel_kinds

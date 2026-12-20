@@ -23,11 +23,37 @@ describe("the mock shell's shell_registry (124.1-AC6)", () => {
 });
 
 describe("a view's web flag (E01-REQ-19, KD/AD-6)", () => {
-  it("reaches the frontend's registry store with every view, false for each view today", () => {
+  it("reaches the frontend's registry store with every view, true only for the River view", () => {
     const registry = COMMITTED as ShellRegistryVm;
     expect(registry.views.length).toBeGreaterThan(0);
     shellRegistryStore.getState().applyRegistry(registry);
     const views = shellRegistryStore.getState().registry?.views ?? [];
-    expect(views.map((view) => view.web)).toEqual(registry.views.map(() => false));
+    expect(views.map((view) => view.web)).toEqual(
+      registry.views.map((view) => view.id === "journey"),
+    );
+  });
+});
+
+describe("the River view (E02-REQ-48)", () => {
+  it("is the graph module's own view, after Graph, with the Graph view unchanged", () => {
+    const registry = COMMITTED as ShellRegistryVm;
+    const ids = registry.views.map((view) => view.id);
+    expect(ids[ids.indexOf("graph") + 1]).toBe("journey");
+    const journey = registry.views.find((view) => view.id === "journey");
+    expect(journey).toMatchObject({
+      module: "graph",
+      title: "River",
+      icon: "waves-horizontal",
+      component: "journey",
+      documentArea: "none",
+      web: true,
+    });
+    expect(registry.views.find((view) => view.id === "graph")).toMatchObject({
+      module: "app",
+      title: "Graph",
+      icon: "waypoints",
+      component: "graph",
+      web: false,
+    });
   });
 });

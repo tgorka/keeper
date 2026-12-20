@@ -47,8 +47,12 @@ use crate::ui::{self, Graph, Overlay, ReadError, NOT_HERE};
 
 /// The relation a document's link is (`okf-profile.json`).
 pub const LINKS_TO: &str = "okf:links_to";
-/// The most child stones Journey draws on one page of its bank.
+/// The child stones Journey draws on one page of its bank when the frame
+/// names no `page_size`: the bend's and the falls' right-bank slots.
 pub const JOURNEY_PAGE: usize = 4;
+/// The most child stones a Journey page may hold: the bridge's right-bank
+/// slots (E02-REQ-47).
+pub const JOURNEY_MAX_PAGE: u32 = 5;
 /// The most source stones drawn for the selected row's incoming links.
 pub const MAX_SOURCES: usize = 3;
 /// The most incoming links `graph.view_node` lists.
@@ -282,13 +286,21 @@ pub fn sort_ok(text: &str) -> bool {
     Sort::parse(text).is_some()
 }
 
+/// The frame's overrides of every stone's stored view (`graph.river`'s
+/// `mode`, `rows_per_stone` and `sort`).
+#[derive(Clone, Copy, Default)]
+struct Overrides<'a> {
+    mode: Option<GraphStoneMode>,
+    rows: Option<u32>,
+    sort: Option<&'a str>,
+}
+
 /// A stone's view: its stored `okf:extra.keeper.view` field by field over
 /// the layout's defaults, then the frame's overrides.
 fn view_of(
     stored: Option<&Value>,
     layout: GraphRiverLayout,
-    rows_over: Option<u32>,
-    sort_over: Option<&str>,
+    over: Overrides<'_>,
 ) -> (GraphStoneViewVm, Sort) {
     let mut mode = match layout {
         GraphRiverLayout::Journey => GraphStoneMode::Names,
@@ -315,10 +327,13 @@ fn view_of(
             sort = chosen;
         }
     }
-    if let Some(n) = rows_over {
+    if let Some(chosen) = over.mode {
+        mode = chosen;
+    }
+    if let Some(n) = over.rows {
         rows = n;
     }
-    if let Some(chosen) = sort_over.and_then(Sort::parse) {
+    if let Some(chosen) = over.sort.and_then(Sort::parse) {
         sort = chosen;
     }
     let view = GraphStoneViewVm {
@@ -986,6 +1001,7 @@ struct Builder<'r, 'a> {
     reader: &'r Reader<'a>,
     layout: GraphRiverLayout,
     threshold: i64,
+    mode_over: Option<GraphStoneMode>,
     rows_over: Option<u32>,
     sort_over: Option<String>,
     placed: Vec<Placed>,
@@ -998,8 +1014,11 @@ impl Builder<'_, '_> {
         view_of(
             item.view.as_ref(),
             self.layout,
-            self.rows_over,
-            self.sort_over.as_deref(),
+            Overrides {
+                mode: self.mode_over,
+                rows: self.rows_over,
+                sort: self.sort_over.as_deref(),
+            },
         )
     }
 
@@ -1028,9 +1047,16 @@ impl Builder<'_, '_> {
         true
     }
 
-    /// Journey: one page of the current stone's member collections.
-    fn journey(&mut self, focus: &Item, room: usize, page: u32) -> Result<(), ReadError> {
-        let per_page = JOURNEY_PAGE.min(room);
+    /// Journey: one page of `page_size` of the current stone's member
+    /// collections, never past `room`.
+    fn journey(
+        &mut self,
+        focus: &Item,
+        room: usize,
+        page: u32,
+        page_size: usize,
+    ) -> Result<(), ReadError> {
+        let per_page = page_size.min(room);
         let offset = usize::try_from(page)
             .unwrap_or(usize::MAX)
             .saturating_mul(per_page);
@@ -1298,6 +1324,7 @@ fn compute(
         reader,
         layout: input.layout,
         threshold,
+        mode_over: input.mode,
         rows_over: input.rows_per_stone,
         sort_over: input.sort.clone(),
         placed: Vec::new(),
@@ -1309,7 +1336,14 @@ fn compute(
         b.place(parent.clone(), GraphRiverRole::Parent, None, false);
     }
     match input.layout {
-        GraphRiverLayout::Journey => b.journey(&at.focus, room, input.page)?,
+        GraphRiverLayout::Journey => {
+            // Clamped like the budget: the module refuses a size outside 1 to 5, and a frame
+            // computed by any other caller still never pages past the bridge's five slots.
+            let page_size = input.page_size.map_or(JOURNEY_PAGE, |size| {
+                usize::try_from(size.clamp(1, JOURNEY_MAX_PAGE)).unwrap_or(1)
+            });
+            b.journey(&at.focus, room, input.page, page_size)?;
+        }
         GraphRiverLayout::Chart => b.chart(&at.focus, room, &input.unfold)?,
     }
     b.rows(at.selected.as_ref())?;
@@ -1516,7 +1550,7 @@ pub fn view_node(
         let stored = extra
             .and_then(|e| e.get("keeper"))
             .and_then(|k| k.get("view"));
-        view_of(stored, GraphRiverLayout::Journey, None, None).0
+        view_of(stored, GraphRiverLayout::Journey, Overrides::default()).0
     });
     let locator = value_of(locator::MEMBER).map(locator_vm);
     let parent = reader

@@ -375,24 +375,13 @@ pub struct GraphViewNodeVm {
 }
 
 /// A graph node's `keeper://` link (KD/AD-8, RJ/AD-6):
-/// `keeper://d/<domain>/node/<id>`. Each segment is percent-encoded but for
+/// `keeper://d/<domain>/node/<id>`, written by the one grammar's builder
+/// ([`keeper_link_api::node_link`]). Each segment is percent-encoded but for
 /// RFC 3986's unreserved bytes, so a segment never carries a `/`, `?` or
 /// `#`; a domain name and a ULID pass unchanged.
 #[must_use]
 pub fn node_link(domain: &str, id: &str) -> String {
-    format!("keeper://d/{}/node/{}", segment(domain), segment(id))
-}
-
-fn segment(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for byte in text.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
-            out.push(char::from(byte));
-        } else {
-            out.push_str(&format!("%{byte:02X}"));
-        }
-    }
-    out
+    keeper_link_api::node_link(domain, id)
 }
 
 #[cfg(test)]
