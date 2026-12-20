@@ -111,6 +111,22 @@ say "register the bundle with LaunchServices"
 "$LSREGISTER" -f "$APP"
 note "registered: $APP"
 
+# The Dock's item names, one per line, trimmed; the shell's is
+# CFBundleName (KeeperSpike) or its display name, matched whole.
+dock_items() {
+  osascript -e 'tell application "System Events" to get name of every UI element of list 1 of application process "Dock"' 2>/dev/null |
+    tr ',' '\n' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' | grep -ixE 'keeperspike|keeper spike d2\.1' || true
+}
+
+say "baseline: no probe shell running and no Dock item for it before the launch"
+BASE_PROCS=$(pgrep -f "$APP/Contents/MacOS/KeeperSpike" | tr '\n' ' ' || true)
+BASE_DOCK=$(dock_items | tr '\n' ' ')
+note "probe shell processes: ${BASE_PROCS:-none}; Dock items naming the shell: ${BASE_DOCK:-none}"
+if [[ -n "$BASE_PROCS" || -n "$BASE_DOCK" ]]; then
+  fail "the baseline is not clean: a window or Dock item seen later could be a stranger's"
+  exit 1
+fi
+
 say "bootstrap the daemon as a LaunchAgent into $DOMAIN"
 mkdir -p "$(dirname "$PLIST")"
 sed -e "s|@ROOT@|$ROOT|g" -e "s|@PROBE@|$PROBE|g" -e "s|@APP@|$APP|g" \
@@ -143,16 +159,13 @@ note "front: $(lsappinfo info -only name -only pid "$(lsappinfo front)" | tr -s 
 # AppKit orders the window in after shell.ready, and on a loaded Mac that
 # lags by seconds: the first run read the window list ~0.5 s after
 # shell.ready, found onscreen=false, and the shell was killed ~1.4 s later,
-# before its window or Dock icon could appear. Wait for each, up to 20 s.
-dock_items() {
-  osascript -e 'tell application "System Events" to get name of every UI element of list 1 of application process "Dock"' 2>&1 |
-    tr ',' '\n' | sed 's/^ *//' | grep -iE 'keeper ?spike'
-}
+# before its window or Dock icon could appear. Wait for each, up to 20 s:
+# the shell's own titled window (layer 0) on screen, and the Dock item.
 W0=$(ms)
 WINDOW_MS='' DOCK_MS=''
 DEADLINE=$((SECONDS + 20))
 while ((SECONDS < DEADLINE)); do
-  if [[ -z "$WINDOW_MS" ]] && "$APP/Contents/MacOS/KeeperSpike" --windows "$SHELL_PID" | grep -q 'onscreen=true'; then
+  if [[ -z "$WINDOW_MS" ]] && "$APP/Contents/MacOS/KeeperSpike" --windows "$SHELL_PID" | grep -q 'layer=0 onscreen=true'; then
     WINDOW_MS=$(($(ms) - W0))
   fi
   if [[ -z "$DOCK_MS" ]] && [[ -n "$(dock_items)" ]]; then DOCK_MS=$(($(ms) - W0)); fi
@@ -160,7 +173,9 @@ while ((SECONDS < DEADLINE)); do
   sleep 0.2
 done
 note "$("$APP/Contents/MacOS/KeeperSpike" --windows "$SHELL_PID" | grep -E 'name=keeper-spike-d21|windows owned')"
-note "lsappinfo now: $(lsappinfo info -only bundlepath -only executablepath -only ApplicationType "$ASN" | tr -s ' \n' ' ')"
+if [[ -n "$ASN" ]]; then
+  note "lsappinfo now: $(lsappinfo info -only bundlepath -only executablepath -only ApplicationType "$ASN" | tr -s ' \n' ' ')"
+fi
 note "dock items naming the shell: $(dock_items | tr '\n' ' ')"
 if command -v peekaboo >/dev/null; then
   note "peekaboo: $(peekaboo list windows --app "PID:$SHELL_PID" --json 2>/dev/null |
