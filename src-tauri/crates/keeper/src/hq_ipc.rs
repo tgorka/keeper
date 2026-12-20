@@ -40,6 +40,26 @@ pub const PAIR_OFFER_EVENT: &str = "hq-pair-offer";
 /// The process's agents server service, set once by [`init`].
 static HQ: OnceLock<Arc<Hq>> = OnceLock::new();
 
+/// Whether the service's start has finished (its replicas opened, or the
+/// start failed): until then a Core API call waiting for keeper's first
+/// binding to this device's domains keeps waiting (`keeper_daemon::Shell::hq_ready`).
+static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the service's start has finished.
+pub(crate) fn started() -> bool {
+    STARTED.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// The start has finished, opened or not: say so, and wake the core's
+/// binding so it binds what the start opened and settles its wait.
+fn start_finished() {
+    STARTED.store(true, std::sync::atomic::Ordering::Release);
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if let Some(core) = crate::shell_registry::started_core() {
+        core.nudge();
+    }
+}
+
 /// A live stream: its task, and the session it holds open, if any.
 struct Stream {
     task: JoinHandle<()>,
@@ -136,8 +156,10 @@ pub fn ensure(app: &tauri::AppHandle) -> Arc<Hq> {
         }
         if let Err(error) = started.start().await {
             tracing::warn!(%error, "the agents server could not be started");
+            start_finished();
             return;
         }
+        start_finished();
         // The models come from this server's general domain (story 121.3):
         // bring them up to date once its replicas are open.
         crate::transcribe_ipc::spawn_models_fetch(models_platform);

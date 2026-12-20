@@ -77,26 +77,34 @@ describe("the shell's commands for agent surfaces", () => {
     expect(registered(splice("#[cfg(not(desktop))]"), "core_")).toEqual([]);
   });
 
-  it("decide nothing: no branch on an operation's name, and no operation named but app.version", () => {
+  it("decide nothing: no authority by an operation's name; names only the binding-free app reads", () => {
     const code = production();
     // A guard on the guard: a vacuous read would pass everything below.
     expect(code.length).toBeGreaterThan(4000);
     expect(code).toContain("#[tauri::command]");
-    // `core_describe` reads the version through `app.version`; nothing else names an operation
-    // (`core.call` and `core.watch` name the log records, once per transport: in process, and
-    // keeper's window's socket pair to keeperd, story E02 S3).
-    const literals = [...code.matchAll(/"([a-z0-9]+\.[a-z0-9_]+)"/g)].map(([, id]) => id).sort();
-    expect(literals).toEqual(["app.version", "core.call", "core.call", "core.watch", "core.watch"]);
+    // `core_describe` reads the version through `app.version`; the three `app` reads no binding
+    // changes skip the first binding's wait (`binding_free`: readiness, never authority); nothing
+    // else names an operation (`core.call` and `core.watch` name the span and the log records).
+    const literals = [
+      ...new Set([...code.matchAll(/"([a-z0-9]+\.[a-z0-9_]+)"/g)].map(([, id]) => id)),
+    ].sort();
+    expect(literals).toEqual([
+      "app.capabilities",
+      "app.health",
+      "app.version",
+      "core.call",
+      "core.watch",
+    ]);
     const branches = code
       .split("\n")
       .filter((line) => /\b(if|match)\b/.test(line) && /\boperation\b/.test(line))
       .map((line) => line.trim());
-    // Whether the live catalogue lists the id is the only test of it; the transport the
-    // operation travels (in process or over keeper's window's pair) is chosen by the process,
-    // never by the operation's name.
+    // Whether the live catalogue lists the id is the only test of it; whether to wait for the
+    // first binding is the one other (`binding_free`); the transport the operation travels (in
+    // process or over keeper's window's pair) is chosen by the process, never by its name.
     expect(branches).toEqual([
+      "if !binding_free(operation) {",
       "match ready(operation).await? {",
-      "let stream = match ready(&operation).await? {",
       "let answer = match spec(local, operation) {",
       "let opened = match spec(local, operation) {",
     ]);

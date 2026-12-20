@@ -9,7 +9,7 @@ use keeper_runtime::{AppInfo, LocalDispatcher, Runtime};
 use keeper_runtime_api::{ErrorCode, Module, OpError};
 use serde_json::json;
 
-use super::{call, describe, forward, hosted, open, CoreError, CoreFrame, Watches};
+use super::{admit, call, describe, forward, hosted, named, open, CoreError, CoreFrame, Watches};
 
 fn info() -> AppInfo {
     keeper_daemon::info("test".to_owned(), Vec::new(), Vec::new())
@@ -271,19 +271,144 @@ async fn ended(task: tokio::task::JoinHandle<()>) -> bool {
 }
 
 /// E01-REQ-05: `core_cancel` aborts the watch's task within 100 ms; an
-/// unknown id is a no-op.
+/// unknown id is a no-op, and so is another webview's cancel of it
+/// (Review (Neon, c2199e03) MED 2).
 #[tokio::test]
 async fn cancel_ends_the_watch() {
     let watches = Watches::new();
     let (task, abort) = pending();
     watches.enter("main", "doc-1");
     let id = watches.start("main", "doc-1", |_| abort).expect("started");
-    watches.cancel(id + 100);
+    watches.cancel(id + 100, "main");
     assert_eq!(watches.running(), 1);
-    watches.cancel(id);
+    watches.cancel(id, "voice");
+    assert_eq!(watches.running(), 1, "another webview cancels nothing");
+    watches.cancel(id, "main");
     assert!(ended(task).await, "aborted within 100 ms");
     assert_eq!(watches.running(), 0);
-    watches.cancel(id);
+    watches.cancel(id, "main");
+}
+
+/// Review (Neon, c2199e03) MED 3: a destroyed webview's watches end with it
+/// and its pages are forgotten, so a `core_watch` of it that entered before
+/// and starts after spawns nothing; another webview's watch runs on.
+#[tokio::test]
+async fn a_closed_webview_ends_its_watches_and_starts_none_later() {
+    let watches = Watches::new();
+    let (main, main_abort) = pending();
+    let (other, other_abort) = pending();
+    watches.enter("main", "doc-1");
+    watches
+        .start("main", "doc-1", |_| main_abort)
+        .expect("started");
+    watches.enter("view-1", "doc-9");
+    watches
+        .start("view-1", "doc-9", |_| other_abort)
+        .expect("started");
+    // A second watch of the page entered and is still waiting when it closes.
+    watches.enter("main", "doc-1");
+    watches.close("main");
+    assert!(ended(main).await, "its watch ends with the window");
+    assert!(!watches.is_current("main", "doc-1"));
+    assert_eq!(
+        watches.start("main", "doc-1", |_| unreachable!()),
+        None,
+        "no zombie after the window is gone"
+    );
+    assert!(!other.is_finished());
+    assert_eq!(watches.running(), 1);
+    other.abort();
+}
+
+/// A page replaced while its `core_watch` waited is no longer current, so
+/// that call opens no stream (Review (Neon, c2199e03) LOW 4).
+#[test]
+fn a_page_replaced_while_waiting_is_not_current() {
+    let watches = Watches::new();
+    watches.enter("main", "doc-old");
+    assert!(watches.is_current("main", "doc-old"));
+    watches.enter("main", "doc-new");
+    assert!(!watches.is_current("main", "doc-old"));
+    assert!(watches.is_current("main", "doc-new"));
+    assert!(!watches.is_current("print-1", "doc-new"), "another webview");
+}
+
+/// Review (Neon, 01712b30) MED: an operation that reads a binding waits for
+/// the first one even when the start's list already holds it (`app.domains`
+/// answers an empty list there); the A2UI store's operations and the
+/// binary's own facts never wait; once the wait settles nothing does.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test]
+async fn an_operation_reading_a_binding_waits_for_the_first_one() {
+    let core = Arc::new(
+        keeper_daemon::Core::start(keeper_daemon::Start {
+            build: "test".to_owned(),
+            reserved_actions: Vec::new(),
+            a2ui: None,
+            state: None,
+        })
+        .expect("the start's list"),
+    );
+    assert!(
+        super::spec(&core.local(), "app.domains").is_some(),
+        "present at the start"
+    );
+    let waiting = tokio::spawn({
+        let core = Arc::clone(&core);
+        async move {
+            super::wait_for_binding(&core, "app.domains", Duration::from_secs(10)).await;
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!waiting.is_finished(), "app.domains waits for the binding");
+    for free in ["a2ui.state_get", "a2ui.state_watch", "app.version"] {
+        tokio::time::timeout(
+            Duration::from_millis(100),
+            super::wait_for_binding(&core, free, Duration::from_secs(10)),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("{free} does not wait"));
+    }
+    core.no_binding();
+    tokio::time::timeout(Duration::from_secs(5), waiting)
+        .await
+        .expect("the settled wait ends")
+        .expect("no panic");
+    tokio::time::timeout(
+        Duration::from_millis(100),
+        super::wait_for_binding(&core, "graph.river", Duration::from_secs(10)),
+    )
+    .await
+    .expect("after the wait settled, nothing waits");
+}
+
+/// Review (Neon, c2199e03) MED 3: a watch with no page named is refused.
+#[test]
+fn a_watch_names_its_page() {
+    let refused = named("").expect_err("empty");
+    assert_eq!(refused.code, "INVALID_ARGUMENT");
+    assert!(named("doc-1").is_ok());
+}
+
+/// Review (Neon, c2199e03) MED 2: only keeper's app window reaches the
+/// Core API as the person; print, voice and quick-capture windows are
+/// refused before anything is dispatched.
+#[test]
+fn only_the_app_window_reaches_the_core_api() {
+    assert!(admit("main").is_ok());
+    for label in [
+        "print-0a1b",
+        "voice",
+        "quick-capture",
+        "quick-capture-2",
+        "",
+        "Main",
+    ] {
+        let refused = admit(label).expect_err(label);
+        assert_eq!(refused.code, "REFUSED", "{label}");
+        assert_eq!(refused.reason, "core_window_refused", "{label}");
+        assert!(!refused.retryable);
+    }
 }
 
 /// E01-REQ-05: a watch from a new document of a webview aborts that

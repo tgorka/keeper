@@ -30,17 +30,18 @@
 //!    When the lock cannot be asked for here, the data opens, the socket
 //!    stays off and one WARN is logged ([`announce`]).
 //! 2. The app is built and its `setup` opens the data.
-//! 3. [`start`]: the lock's holder opens the data directory's one A2UI store
-//!    ([`crate::a2ui_store::open`], A2UI/AD-12), then serves
-//!    `<data dir>/wire/wire.sock` while `wire.enabled` is on (a debug build
-//!    also with `KEEPER_WIRE_DEBUG_ON=1`), and stops within a second of it
-//!    going off. At each switch-on the app's one core
-//!    (`keeper_daemon::Core`, KD/AD-1) recomposes its one list with the
-//!    `graph` module, worker-free, over `Hq::sources()` with the person as
-//!    caller, and the domains' other modules, through the shell's ports
-//!    ([`crate::daemon_shell`]); that runtime becomes the live one for the
-//!    shell and the socket alike, and each listed domain's replica is
-//!    subscribed to the graph's units. The reach list (`wire.domains`)
+//! 3. [`start`]: the lock's holder binds the app's one core
+//!    (`keeper_daemon::Core`, KD/AD-1) to this device's domains, switch on or
+//!    off — its one list with the `graph` module, worker-free, over
+//!    `Hq::sources()` with the person as caller, and the domains' other
+//!    modules, through the shell's ports ([`crate::daemon_shell`]) — and
+//!    binds it again whenever they change; that runtime is the live one for
+//!    the shell and the socket alike. It opens the data directory's one A2UI
+//!    store ([`crate::a2ui_store::open`], A2UI/AD-12), then serves
+//!    `<data dir>/wire/wire.sock` over the live runtime while `wire.enabled`
+//!    is on (a debug build also with `KEEPER_WIRE_DEBUG_ON=1`), and stops
+//!    within a second of it going off; a switch-on subscribes each listed
+//!    domain's replica to the graph's units and swaps nothing. The reach list (`wire.domains`)
 //!    starts empty (A-9); the dispatcher reads `wire.domains`, `wire.writes`
 //!    and `wire.surfaces` at every call (123.4, MA/AD-5, A2UI/AD-8), and
 //!    [`crate::wire_ipc`] is the Settings section's. A process that does
@@ -314,29 +315,75 @@ pub(crate) fn lock_holder() -> Option<String> {
     Some(named.unwrap_or_else(|| "another keeper".to_owned()))
 }
 
-/// The holder's task: open the data directory's one A2UI store (A2UI/AD-12;
-/// with a sync target set it waits, bounded, for the target's domain, E04
-/// S1), before the wire composes its first runtime, then follow the switch
-/// for the rest of the run: each switch-on recomposes the app's core
-/// (`keeper_daemon::Core::follow_switch`), whose live runtime the socket and
-/// the shell then share. Every composition reaches the store through its
-/// slot.
+/// The holder's task. First it binds the app's core to this device's
+/// domains, switch on or off, and keeps it bound as they change
+/// (`keeper_daemon::Core::follow_domains`, on a task of its own: the agents
+/// server `setup` started just before is what it binds to), so the
+/// webview's `core_*` commands reach the domains' modules with the socket
+/// off (INV-6 gates the socket, never the person). Then it opens the data
+/// directory's one A2UI store (A2UI/AD-12; with a sync target set it waits,
+/// bounded, for the target's domain, E04 S1) and follows the switch for the
+/// rest of the run: a switch-on serves the core's live runtime
+/// (`keeper_daemon::Core::follow_switch`), a switch-off stops the socket;
+/// neither swaps what the shell reaches. Every composition reaches the
+/// store through its slot.
 async fn serve(data_dir: PathBuf, lock: Arc<DataLock>) {
     // The app never quits the switch: the process's end stops it, and the
     // kernel releases the lock with it.
     let (quit, watching) = tokio::sync::watch::channel(false);
     let _quit = quit;
+    // The session state first (KD/AD-18): the binding's policy, the switch
+    // and the A2UI store's sync target read it.
     open_state(Arc::clone(&lock)).await;
-    crate::a2ui_store::open(data_dir.clone()).await;
     let core = match crate::shell_registry::core() {
         Ok(core) => core,
         Err(error) => {
+            crate::a2ui_store::none_opens();
             tracing::error!(%error, "keeper's modules did not start; the socket stays off");
             return;
         }
     };
+    bind_domains(&core, data_dir.clone(), watching.clone());
+    crate::a2ui_store::open(data_dir.clone()).await;
     core.follow_switch(data_dir, lock, crate::daemon_shell::ports(), watching)
         .await;
+}
+
+/// Bind `core` to this device's domains for the rest of the run, on a task
+/// of its own (`keeper_daemon::Core::follow_domains`), until `quit` says so.
+fn bind_domains(
+    core: &Arc<keeper_daemon::Core>,
+    data_dir: PathBuf,
+    quit: tokio::sync::watch::Receiver<bool>,
+) {
+    tauri::async_runtime::spawn(Arc::clone(core).follow_domains(
+        data_dir,
+        crate::daemon_shell::ports(),
+        quit,
+    ));
+}
+
+/// This process serves no socket and opens no A2UI store: it does not hold
+/// the data directory's lock, the lock cannot be asked for here, or the data
+/// directory could not be named (`data_dir` is `None`). Where the lock
+/// cannot be asked for at all (a file system without locks) keeper opens
+/// its data anyway, so the core still binds to its domains for the person;
+/// otherwise it binds nothing. Either way a call waiting for the store or
+/// the first binding answers without waiting out its bound.
+pub(crate) fn serves_nothing(data_dir: Option<PathBuf>) {
+    crate::a2ui_store::none_opens();
+    let Ok(core) = crate::shell_registry::core() else {
+        return;
+    };
+    match data_dir {
+        Some(data_dir) if UNSUPPORTED.get().is_some() => {
+            // The app never quits the binding: the process's end stops it.
+            let (quit, watching) = tokio::sync::watch::channel(false);
+            std::mem::forget(quit);
+            bind_domains(&core, data_dir, watching);
+        }
+        _ => core.no_binding(),
+    }
 }
 
 /// Why this keeper may change none of the socket's settings or decisions:
@@ -384,7 +431,7 @@ async fn hold_then_serve(data_dir: PathBuf, wait: Duration) {
     }
     match LOCK.get().cloned() {
         Some(lock) => serve(data_dir, lock).await,
-        None => crate::a2ui_store::none_opens(),
+        None => serves_nothing(Some(data_dir)),
     }
 }
 
@@ -414,7 +461,7 @@ pub(crate) fn start(data_dir: PathBuf) {
     #[cfg(target_os = "macos")]
     {
         let Some(lock) = LOCK.get().cloned() else {
-            crate::a2ui_store::none_opens();
+            serves_nothing(Some(data_dir));
             return;
         };
         tauri::async_runtime::spawn(serve(data_dir, lock));

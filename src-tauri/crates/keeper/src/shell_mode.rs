@@ -29,7 +29,7 @@ use keeper_daemon::manifest::{Hosting as ModuleHosting, MODULES};
 use keeper_daemon::shell::ReportedDomain;
 use keeper_daemon::HostState;
 use keeper_runtime::Relayed;
-use keeper_runtime_api::{BoxFuture, BoxStream, Reply, WireHost as _};
+use keeper_runtime_api::{BoxFuture, BoxStream, Reply};
 use keeper_wire_api::DataLock;
 use tauri::AppHandle;
 
@@ -63,6 +63,10 @@ static SENT_SERVER: Mutex<Option<Option<String>>> = Mutex::new(None);
 
 /// How often the shell looks whether its domains or vaults changed.
 const REPORT_EVERY: Duration = Duration::from_secs(2);
+
+/// How long the attach waits for the first binding to this device's domains
+/// (the agents server's start), so the first report names them.
+const BIND_WAIT: Duration = Duration::from_secs(30);
 
 /// This process's hosting: `Embedded(Embedded)` unless `run` said
 /// otherwise.
@@ -185,7 +189,7 @@ fn hosted_modules(runtime: &keeper_runtime::Runtime) -> Vec<String> {
 fn report(
     data_dir: &Path,
     runtime: &keeper_runtime::Runtime,
-    host: &keeper_graph::wire_host::GraphWireHost,
+    host: &dyn keeper_runtime_api::WireHost,
 ) -> AttachReport {
     let domains = host
         .held()
@@ -323,11 +327,21 @@ async fn attach_now(app: &AppHandle, data_dir: &Path) -> Result<Arc<ShellChannel
     let stream = tokio::net::UnixStream::from_std(stream).map_err(AttachRefusal::Io)?;
     let core = crate::shell_registry::core()
         .map_err(|error| AttachRefusal::Protocol(error.to_string()))?;
-    let ports = crate::daemon_shell::ports();
-    let (runtime, host) = core
-        .bind_live(data_dir, &ports, &[])
-        .map_err(AttachRefusal::Protocol)?;
-    let first = report(data_dir, &runtime, &host);
+    // The domains' modules, bound live as the embedded app binds them
+    // (`keeper_daemon::Core::follow_domains`), and again whenever the agents
+    // server's domains change: what keeperd relays runs on them. The
+    // process's end stops it.
+    let (quit, watching) = tokio::sync::watch::channel(false);
+    std::mem::forget(quit);
+    tauri::async_runtime::spawn(Arc::clone(&core).follow_domains(
+        data_dir.to_path_buf(),
+        crate::daemon_shell::ports(),
+        watching,
+    ));
+    if !core.bound(BIND_WAIT).await {
+        tracing::warn!(target: "keeper::shell", "keeper's window attaches before its domains were bound");
+    }
+    let first = report(data_dir, &core.runtime(), core.live_host().as_ref());
     *SENT_SERVER.lock().unwrap_or_else(PoisonError::into_inner) = Some(first.server_url.clone());
     let window = Arc::new(Window { app: app.clone() });
     let channel =
@@ -338,16 +352,9 @@ async fn attach_now(app: &AppHandle, data_dir: &Path) -> Result<Arc<ShellChannel
     // the replicas are.
     let listed = listed(&channel).await;
     if !listed.is_empty() {
-        if let Err(error) = core.bind_live(data_dir, &ports, &listed) {
-            tracing::warn!(target: "keeper::shell", %error, "the listed domains were not bound");
-        }
+        core.follow_graph(data_dir, &crate::daemon_shell::ports(), &listed);
     }
-    follow_report(
-        Arc::clone(&channel),
-        data_dir.to_path_buf(),
-        first,
-        (runtime, host),
-    );
+    follow_report(Arc::clone(&channel), data_dir.to_path_buf(), first);
     Ok(channel)
 }
 
@@ -368,44 +375,30 @@ async fn listed(channel: &ShellChannel) -> Vec<keeper_runtime_api::DomainRef> {
     }
 }
 
-/// While attached: rebind when the agents server's domains change, and send
-/// `keeperd` a new report when the domains, their eligibility or the vaults
-/// do.
-fn follow_report(
-    channel: Arc<ShellChannel>,
-    data_dir: PathBuf,
-    first: AttachReport,
-    bound: (
-        keeper_runtime::Runtime,
-        Arc<keeper_graph::wire_host::GraphWireHost>,
-    ),
-) {
+/// While attached: send `keeperd` a new report when the domains, their
+/// eligibility or the vaults change (the live binding follows the agents
+/// server itself), and follow the reach list's graph when the domains do.
+fn follow_report(channel: Arc<ShellChannel>, data_dir: PathBuf, first: AttachReport) {
     tauri::async_runtime::spawn(async move {
         let mut last = first;
-        let (mut runtime, mut host) = bound;
         let mut sources = databases();
         loop {
             tokio::time::sleep(REPORT_EVERY).await;
             if channel.is_closed() {
                 return;
             }
+            let Ok(core) = crate::shell_registry::core() else {
+                return;
+            };
             let now = databases();
             if now != sources {
                 sources = now;
                 let listed = listed(&channel).await;
-                let rebound = crate::shell_registry::core()
-                    .map_err(|error| error.to_string())
-                    .and_then(|core| {
-                        core.bind_live(&data_dir, &crate::daemon_shell::ports(), &listed)
-                    });
-                match rebound {
-                    Ok((r, h)) => (runtime, host) = (r, h),
-                    Err(error) => {
-                        tracing::warn!(target: "keeper::shell", %error, "the domains' modules were not bound again");
-                    }
+                if !listed.is_empty() {
+                    core.follow_graph(&data_dir, &crate::daemon_shell::ports(), &listed);
                 }
             }
-            let current = report(&data_dir, &runtime, &host);
+            let current = report(&data_dir, &core.runtime(), core.live_host().as_ref());
             if current.domains != last.domains || current.vaults != last.vaults {
                 channel.domains(&current);
                 last = current;

@@ -19,10 +19,11 @@
 //! target's link, E04 story 1), and the module reaches it once it does. It
 //! contributes the `a2ui` panel kind (A2UI/AD-13). The live runtime's
 //! [`LocalDispatcher`] ([`local`]) serves the webview's `core_*` commands as
-//! the person (`crate::core_ipc`, KD/AD-2). At each switch-on the socket's task
-//! recomposes the same list with the domains' modules (`graph` among them)
-//! and that runtime becomes the live one for the shell and the socket alike;
-//! those modules add nothing to the interface (F15). So the registry is the
+//! the person (`crate::core_ipc`, KD/AD-2). Once the agents server has
+//! started, the lock holder's task binds the same list to this device's
+//! domains (`graph` among them), switch on or off, and again whenever they
+//! change; that runtime becomes the live one for the shell and the socket
+//! alike; those modules add nothing to the interface (F15). So the registry is the
 //! desktop's on macOS and Linux — `catalogue/shell-registry.json` — and a
 //! phone's lacks the `a2ui` kind
 //! (iOS and Android link no A2UI crate). The start check refuses a
@@ -38,7 +39,7 @@ use keeper_runtime::{LocalDispatcher, StartError};
 use keeper_runtime_api::{ActionContribution, CapabilityFlag, ShellRegistryVm};
 
 /// The one live runtime of the data directory (KD/AD-1): composed at start,
-/// recomposed by the socket's task at each switch-on (`crate::wire`).
+/// bound to this device's domains by the lock holder's task (`crate::wire`).
 static CORE: OnceLock<Arc<Core>> = OnceLock::new();
 
 /// What the app hands its core: this build's id as `build.rs` stamped it
@@ -83,6 +84,12 @@ pub(crate) fn core() -> Result<Arc<Core>, StartError> {
 /// `Err`: a module's declaration is malformed, and keeper must not open.
 pub(crate) fn start() -> Result<(), StartError> {
     core().map(|_| ())
+}
+
+/// The app's core, when [`start`] has run; never starts it.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) fn started_core() -> Option<Arc<Core>> {
+    CORE.get().cloned()
 }
 
 /// The live runtime's local dispatcher, once [`start`] has run: the

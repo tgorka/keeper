@@ -471,6 +471,35 @@ impl WireDispatcher {
         }
     }
 
+    /// The same dispatcher over `runtime`: the host, the idempotency table
+    /// and the limits (burst, present, open proposals) are this one's,
+    /// shared, so a composition root that makes another runtime live keeps
+    /// them — a `call_id` replayed after it answers from the table, and no
+    /// limit starts over.
+    #[must_use]
+    pub fn with_runtime(&self, runtime: Runtime) -> Self {
+        Self {
+            runtime,
+            host: Arc::clone(&self.host),
+            table: Arc::clone(&self.table),
+            limits: Arc::clone(&self.limits),
+        }
+    }
+
+    /// The same dispatcher asking `host`: the runtime, the idempotency table
+    /// and the limits are this one's, shared. A composition root hands one
+    /// call the host of the binding it dispatches on, so every step of that
+    /// call reads one binding.
+    #[must_use]
+    pub fn with_host(&self, host: Arc<dyn WireHost>) -> Self {
+        Self {
+            runtime: self.runtime.clone(),
+            host,
+            table: Arc::clone(&self.table),
+            limits: Arc::clone(&self.limits),
+        }
+    }
+
     /// The running binary's version and catalogue digest.
     #[must_use]
     pub fn info(&self) -> &AppInfo {
