@@ -412,6 +412,8 @@ struct Flaky {
     fail: AtomicBool,
     closed: AtomicBool,
     hold: AtomicBool,
+    /// Its outcome journal cannot be read while set (`refused_commits`).
+    journal_fails: AtomicBool,
     /// Told when a held write starts waiting.
     entered: Mutex<Option<std::sync::mpsc::Sender<()>>>,
     /// What a held write waits for.
@@ -425,6 +427,7 @@ impl Flaky {
             fail: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             hold: AtomicBool::new(false),
+            journal_fails: AtomicBool::new(false),
             entered: Mutex::new(None),
             release: Mutex::new(None),
         }
@@ -501,6 +504,9 @@ impl Replica for Flaky {
         self.inner.row_writes(table, row_id, field)
     }
     fn refused_commits(&self, table: &str) -> Result<Vec<RefusedCommit>, ReplicaError> {
+        if self.journal_fails.load(Ordering::SeqCst) {
+            return Err(ReplicaError::Client("the journal is busy".to_owned()));
+        }
         self.inner.refused_commits(table)
     }
     fn granted(&self, table: &str, variable: &str) -> Result<Vec<String>, ReplicaError> {
@@ -3535,4 +3541,112 @@ fn a_remote_catalog_change_redraws_the_surface_whole() {
         A2uiMessage::create_surface("moving", keeper_a2ui_api::GRAPH_CATALOG_ID)
     );
     assert!(updates_components(&batch));
+}
+
+/// The `refusal_logged:` rows of the device's `a2ui.db` `meta`.
+fn logged_refusal_rows(dir: &Path) -> i64 {
+    let conn = Connection::open(dir.join("a2ui").join("a2ui.db")).expect("a2ui.db");
+    conn.query_row(
+        "SELECT COUNT(*) FROM meta WHERE key LIKE 'refusal_logged:%'",
+        [],
+        |r| r.get(0),
+    )
+    .expect("count")
+}
+
+/// Neon re-check, finding 1: while the replica's outcome journal cannot
+/// be read, nothing known refused is forgotten: no pull, flush or restart
+/// writes the refused definition again, no logged refusal leaves
+/// `a2ui.db`, and once the journal reads again nothing is logged twice.
+#[test]
+fn an_unreadable_refusal_journal_forgets_nothing() {
+    let clock = ManualClock::at(T0);
+    let hub = refusing_hub();
+    let flaky = Arc::new(Flaky::over(hub.replica("dev-a")));
+    let dir = tempfile::tempdir().expect("dir");
+    let link = || SyncLink {
+        source: source("dev-a", flaky.clone()),
+        policy: fixed(false, false),
+    };
+    let warnings = Warnings::default();
+    let subscriber = tracing_subscriber::registry().with(warnings.clone());
+    let round = |sync: &SyncularBackend| {
+        clock.advance(LIMITS.coalesce_window_ms);
+        sync.flush(clock.now_ms()).expect("flush");
+        flaky.sync_now();
+        sync.pull().expect("pull");
+    };
+    tracing::subscriber::with_default(subscriber, || {
+        let (store, sync) = composed(dir.path(), &clock, link());
+        store
+            .surface_upsert_declared(
+                Caller::Person,
+                graph_upsert("finder_help", Some(FINDER_SLOT)),
+                &[FINDER_SLOT],
+            )
+            .expect("create");
+        for _ in 0..4 {
+            round(&sync);
+        }
+        assert_eq!(hub.refused_writes(), 1);
+        assert_eq!(logged_refusal_rows(dir.path()), 1);
+
+        flaky.journal_fails.store(true, Ordering::SeqCst);
+        for _ in 0..4 {
+            round(&sync);
+        }
+        drop((store, sync));
+        let (_store, sync) = composed(dir.path(), &clock, link());
+        for _ in 0..4 {
+            round(&sync);
+        }
+        assert_eq!(hub.refused_writes(), 1, "nothing written while unreadable");
+        assert_eq!(logged_refusal_rows(dir.path()), 1, "nothing forgotten");
+
+        flaky.journal_fails.store(false, Ordering::SeqCst);
+        for _ in 0..4 {
+            round(&sync);
+        }
+    });
+    assert_eq!(hub.refused_writes(), 1);
+    assert_eq!(
+        refusal_lines(warnings.take()).len(),
+        1,
+        "logged once in all"
+    );
+}
+
+/// Neon re-check, finding 2: however often a refused surface is written
+/// again, its new definition sets the earlier refusal aside: the journal
+/// holds one refused commit for it and `a2ui.db` one logged row, never one
+/// per write. Its tombstone sets the last aside too.
+#[test]
+fn a_refused_surface_keeps_one_refusal_however_often_it_is_written() {
+    let clock = ManualClock::at(T0);
+    let hub = refusing_hub();
+    let a = device(&hub, "dev-a", &clock, false, false);
+    let writes = 30;
+    for i in 0..writes {
+        let mut input = graph_upsert("finder_help", Some(FINDER_SLOT));
+        input.title = Some(format!("Look here {i}"));
+        a.store
+            .surface_upsert_declared(Caller::Person, input, &[FINDER_SLOT])
+            .expect("write");
+        settle(&clock, &[&a]);
+        let standing = a.replica.refused_commits("a2ui_surfaces").expect("journal");
+        assert_eq!(standing.len(), 1, "after write {i}: {standing:?}");
+        assert!(logged_refusal_rows(a.dir.path()) <= 1, "after write {i}");
+    }
+    assert_eq!(hub.refused_writes(), writes);
+    a.store
+        .surface_delete(Caller::Person, input("finder_help", None))
+        .expect("dismiss");
+    settle(&clock, &[&a]);
+    assert!(
+        a.replica
+            .refused_commits("a2ui_surfaces")
+            .expect("journal")
+            .len()
+            <= 1
+    );
 }

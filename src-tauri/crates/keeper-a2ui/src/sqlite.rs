@@ -263,21 +263,27 @@ impl LocalSqliteBackend {
             .collect())
     }
 
-    /// Replace the logged refusals with `ids`: the ones still standing.
-    pub(crate) fn keep_logged_refusals(&self, ids: &BTreeSet<String>) -> Result<(), PortError> {
+    /// Forget the logged refusals `gone` (no longer standing) and record
+    /// `added`, in one transaction: only the rows that change.
+    pub(crate) fn change_logged_refusals(
+        &self,
+        gone: &[String],
+        added: &[String],
+    ) -> Result<(), PortError> {
         let mut conn = self.conn()?;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(storage)?;
-        let prefix_len = i64::try_from(LOGGED_REFUSAL_PREFIX.len()).map_err(storage)?;
-        tx.execute(
-            "DELETE FROM meta WHERE substr(key, 1, ?1) = ?2",
-            params![prefix_len, LOGGED_REFUSAL_PREFIX],
-        )
-        .map_err(storage)?;
-        for id in ids {
+        for id in gone {
             tx.execute(
-                "INSERT INTO meta (key, value) VALUES (?1, 1)",
+                "DELETE FROM meta WHERE key = ?1",
+                [format!("{LOGGED_REFUSAL_PREFIX}{id}")],
+            )
+            .map_err(storage)?;
+        }
+        for id in added {
+            tx.execute(
+                "INSERT OR IGNORE INTO meta (key, value) VALUES (?1, 1)",
                 [format!("{LOGGED_REFUSAL_PREFIX}{id}")],
             )
             .map_err(storage)?;
