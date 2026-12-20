@@ -803,7 +803,16 @@ pub(crate) mod desktop_tests {
 
     /// An `Hq` paired as `ana` on an agents server nothing answers, holding
     /// `tgdrive` (its replica already on disk), started.
-    async fn holding_tgdrive(data_dir: &Path) -> Arc<Hq> {
+    pub(crate) async fn holding_tgdrive(data_dir: &Path) -> Arc<Hq> {
+        holding_tgdrive_seeded(data_dir, |_| {}).await
+    }
+
+    /// [`holding_tgdrive`], with `seed` run on the replica's file once it
+    /// exists and before the `Hq` opens it.
+    pub(crate) async fn holding_tgdrive_seeded(
+        data_dir: &Path,
+        seed: impl FnOnce(&Path),
+    ) -> Arc<Hq> {
         use keeper_ports::Replica as _;
         let server = keeper_ports::server::ServerUrl::parse("http://127.0.0.1:9")
             .expect("url")
@@ -822,6 +831,9 @@ pub(crate) mod desktop_tests {
         .expect("opens");
         replica.close();
         replica.join();
+        seed(&keeper_core::hq::databases::replica(
+            data_dir, &server, "tgdrive", "ana",
+        ));
         let device = Paired {
             dir: data_dir.to_path_buf(),
             key: format!("agents-server/{}", server.as_str()),

@@ -14,8 +14,8 @@ use std::sync::{Arc, OnceLock};
 
 use keeper_daemon_api::catalogue::OPERATIONS;
 use keeper_daemon_api::{
-    HostState, LedgerAnswer, LedgerEntry, NoInput, ProposalDecideInput, ProposalDecided,
-    SettingsAnswer, SettingsChange, WirePair, WriteModeName, MODULE,
+    HeldDomain, HostState, LedgerAnswer, LedgerEntry, NoInput, ProposalDecideInput,
+    ProposalDecided, SettingsAnswer, SettingsChange, WirePair, WriteModeName, MODULE,
 };
 use keeper_graph::wire_host::{read_record, GRAPH};
 use keeper_graph::wire_list::{decide_input, decide_operation};
@@ -124,6 +124,17 @@ impl Manifests {
     }
 }
 
+/// What `keeperd`'s own `Hq` adds to the settings it answers (story E05
+/// S1): the domains it holds, each with its eligibility, and whether the
+/// A2UI store's sync backend runs.
+#[derive(Clone)]
+pub struct HostView {
+    /// The held domains now.
+    pub held: Arc<dyn Fn() -> Vec<HeldDomain> + Send + Sync>,
+    /// Whether agent panels sync through a domain now.
+    pub synced: Arc<dyn Fn() -> bool + Send + Sync>,
+}
+
 /// The `wire` module.
 pub struct WireModule {
     state: StateSource,
@@ -134,6 +145,9 @@ pub struct WireModule {
     /// Where `wire.web`'s manifests go; `None` touches none (a test's
     /// composition).
     manifests: Option<Manifests>,
+    /// `keeperd`'s view of its own domains; `None` for the embedded host,
+    /// whose window reads its own.
+    view: Option<HostView>,
 }
 
 impl WireModule {
@@ -151,7 +165,16 @@ impl WireModule {
             host,
             local,
             manifests,
+            view: None,
         }
+    }
+
+    /// The module answering `held` and `panels_local` from `view`
+    /// (`keeperd`'s).
+    #[must_use]
+    pub fn with_view(mut self, view: HostView) -> Self {
+        self.view = Some(view);
+        self
     }
 }
 
@@ -160,19 +183,24 @@ fn internal(error: &StateError) -> OpError {
 }
 
 /// Whether agent panels stay on this device for now (KD/AD-11): daemon
-/// mode, with a sync target set that `keeperd`, holding no replica, does not
-/// link (E02-REQ-32).
-fn panels_local(store: &StateStore, host: HostState) -> bool {
+/// mode, with a sync target set that `keeperd` has not linked (no replica
+/// of the target's domain, or not in time: E02-REQ-32, E05-REQ-11).
+fn panels_local(store: &StateStore, host: HostState, view: Option<&HostView>) -> bool {
     host == HostState::Daemon
         && store
             .a2ui_sync()
             .0
             .is_some_and(|target| !target.trim().is_empty())
+        && !view.is_some_and(|view| (view.synced)())
 }
 
 /// The switches as `wire/state.db` holds them; a value that does not parse
 /// is its closed default.
-fn settings(store: &StateStore, host: HostState) -> Result<SettingsAnswer, OpError> {
+fn settings(
+    store: &StateStore,
+    host: HostState,
+    view: Option<&HostView>,
+) -> Result<SettingsAnswer, OpError> {
     let policy = store.policy();
     let enabled = store
         .get("wire.enabled")
@@ -198,7 +226,8 @@ fn settings(store: &StateStore, host: HostState) -> Result<SettingsAnswer, OpErr
         web: store.web(),
         daemon_mode: store.daemon_mode(),
         host,
-        panels_local: panels_local(store, host),
+        panels_local: panels_local(store, host, view),
+        held: view.map(|view| (view.held)()).unwrap_or_default(),
     })
 }
 
@@ -216,6 +245,7 @@ fn word(field: String, value: &str) -> Result<(), OpError> {
 fn set(
     store: &StateStore,
     host: HostState,
+    view: Option<&HostView>,
     manifests: Option<&Manifests>,
     change: SettingsChange,
 ) -> Result<SettingsAnswer, OpError> {
@@ -258,7 +288,7 @@ fn set(
     if let (Some(on), Some(manifests)) = (web, manifests) {
         manifests.sync_logged(on);
     }
-    settings(store, host)
+    settings(store, host, view)
 }
 
 fn ledger(data_dir: &Path) -> LedgerAnswer {
@@ -343,17 +373,19 @@ impl Module for WireModule {
     }
 
     fn bind(&self, bindings: &mut Bindings) {
-        let (state, host) = (self.state.clone(), self.host);
+        let (state, host, view) = (self.state.clone(), self.host, self.view.clone());
         bindings.secret("wire.settings", move |_, _: NoInput| {
-            let answer = state.get().and_then(|store| settings(&store, host));
+            let answer = state
+                .get()
+                .and_then(|store| settings(&store, host, view.as_ref()));
             async move { answer }
         });
-        let (state, host) = (self.state.clone(), self.host);
+        let (state, host, view) = (self.state.clone(), self.host, self.view.clone());
         let manifests = self.manifests.clone();
         bindings.decide("wire.settings_set", move |_, change: SettingsChange| {
             let answer = state
                 .get()
-                .and_then(|store| set(&store, host, manifests.as_ref(), change));
+                .and_then(|store| set(&store, host, view.as_ref(), manifests.as_ref(), change));
             async move { answer }
         });
         let state = self.state.clone();

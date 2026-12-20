@@ -132,10 +132,23 @@ struct Keeperd {
 
 impl Keeperd {
     fn spawn(home: &Home) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_keeperd"))
+        Self::spawn_with(home, &[])
+    }
+
+    /// [`Self::spawn`] with `vars` set too.
+    fn spawn_with(home: &Home, vars: &[(&str, &Path)]) -> Self {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_keeperd"));
+        command.env_remove("KEEPER_TEST_SECRETS");
+        for (name, value) in vars {
+            command.env(name, value);
+        }
+        let mut child = command
             .arg("--data-dir")
             .arg(home.data())
             .env("RUST_LOG", "info")
+            // keeper-core's settings layers are read under this home, never
+            // the person's (story E05 S1).
+            .env("HOME", home.home.path())
             .env("KEEPER_DAEMON_STORE_LOG", home.store_log())
             .env("KEEPER_SHELL_BIN", home.home.path().join("no-keeper-here"))
             .env_remove("KEEPER_WIRE_DEBUG_ON")
@@ -158,7 +171,10 @@ impl Keeperd {
 
     /// Spawned, and ready (`daemon.ready` logged).
     fn start(home: &Home) -> Self {
-        let keeperd = Self::spawn(home);
+        Self::ready(Self::spawn(home))
+    }
+
+    fn ready(keeperd: Self) -> Self {
         assert!(
             until(Duration::from_secs(20), || keeperd.said("daemon.ready")),
             "keeperd is not ready: {:?}",
@@ -390,8 +406,9 @@ async fn the_wire_off_serves_the_launcher_alone() {
 
 /// E02-REQ-23, E02-REQ-26, E02-REQ-06, E02-REQ-07: the wire on and no
 /// window: `keeper-cli app health` and `app version` answer, MCP's
-/// `call_operation app.health` answers, and `keeper-cli sessions list`
-/// exits 1 with "keeper's window is not open".
+/// `call_operation app.health` answers, and `keeper-cli notes list` exits 1
+/// with "keeper's window is not open"; `sessions list` is keeperd's own
+/// since story E05 S1 (here no domain is held: not found).
 #[test]
 fn the_wire_on_answers_with_no_window() {
     let home = Home::new();
@@ -405,10 +422,12 @@ fn the_wire_on_answers_with_no_window() {
     let (code, version, raw) = home.cli(&["app", "version"]);
     assert_eq!(code, Some(0), "{raw}");
     assert_eq!(version["version"], env!("CARGO_PKG_VERSION"), "{raw}");
-    let (code, closed, raw) = home.cli(&["sessions", "list", "--database", "work"]);
+    let (code, closed, raw) = home.cli(&["notes", "list", "--vault", "main"]);
     assert_eq!(code, Some(1), "{raw}");
     assert_eq!(closed["error"], "UNAVAILABLE", "{raw}");
     assert_eq!(closed["detail"], WINDOW_CLOSED, "{raw}");
+    let (_, unheld, raw) = home.cli(&["sessions", "list", "--database", "work"]);
+    assert_eq!(unheld["error"], "NOT_FOUND", "{raw}");
 
     let mut mcp = Mcp::spawn(home.home.path());
     mcp.request(
@@ -455,24 +474,35 @@ async fn sigterm_stops_cleanly_with_a_client_connected() {
     );
 }
 
-/// E02-REQ-29: the first start reads `keeper.db` for `daemon.mode`, then
-/// once more for the copy; a second start opens `wire/state.db` and never
-/// `keeper.db`.
+/// E02-REQ-29: the first start reads `keeper.db` for the agents server's
+/// keys (story E05 S1, D-3), for `daemon.mode`, then once more for the copy;
+/// a second start opens `wire/state.db` and reads `keeper.db` only for the
+/// agents server's keys, read-only: the migration is never read again.
 #[test]
-fn a_second_start_reads_no_keeper_db() {
+fn a_second_start_migrates_nothing_again() {
     let home = Home::new();
     home.keeper_db(&[("daemon.mode", "daemon"), ("wire.enabled", "1")]);
     let mut first = Keeperd::start(&home);
     assert_eq!(
         home.stores_opened(),
-        ["keeper.db", "wire/state.db", "keeper.db", "a2ui/a2ui.db"]
+        [
+            "keeper.db",
+            "keeper.db",
+            "wire/state.db",
+            "keeper.db",
+            "a2ui/a2ui.db"
+        ]
     );
     assert_eq!(first.terminate().code(), Some(0));
     std::fs::remove_file(home.store_log()).unwrap();
     let mut second = Keeperd::start(&home);
     let opened = home.stores_opened();
     assert!(opened.contains(&"wire/state.db".to_owned()), "{opened:?}");
-    assert!(!opened.contains(&"keeper.db".to_owned()), "{opened:?}");
+    assert_eq!(
+        opened.iter().filter(|store| *store == "keeper.db").count(),
+        1,
+        "the agents server's keys alone: {opened:?}"
+    );
     assert!(second.line("daemon.ready").contains("catalogue"));
     assert_eq!(second.terminate().code(), Some(0));
 }
@@ -581,4 +611,188 @@ async fn open_window_with_no_keeper_to_start_is_unstarted() {
     );
     #[cfg(target_os = "linux")]
     assert!(children(keeperd.child.id()).is_empty());
+}
+
+/// The agents server a paired fixture names: nothing listens there, so
+/// `tgdrive` is held and never linked.
+const PAIRED_SERVER: &str = "http://127.0.0.1:9";
+
+/// A data directory paired with [`PAIRED_SERVER`] as `ana` (story E05 S1):
+/// `keeper.db` naming the server (and `values`), `tgdrive`'s replica on
+/// disk with its directory synced, its kind kept as personal, and the
+/// credential in a test secret store (a debug build's
+/// `KEEPER_TEST_SECRETS`). Answers the replica's path and the secrets file.
+fn paired(home: &Home, values: &[(&str, &str)]) -> (PathBuf, PathBuf) {
+    use keeper_ports::Replica as _;
+    let server = keeper_ports::server::ServerUrl::parse(PAIRED_SERVER)
+        .unwrap()
+        .unwrap();
+    let listed = json!([{"server": server.as_str(), "domain": "tgdrive"}]).to_string();
+    let mut all = vec![
+        ("daemon.mode", "daemon"),
+        ("wire.enabled", "1"),
+        ("agents.server_url", server.as_str()),
+        ("wire.domains", listed.as_str()),
+    ];
+    all.extend_from_slice(values);
+    home.keeper_db(&all);
+    let replica = keeper_core::hq::databases::replica(&home.data(), &server, "tgdrive", "ana");
+    std::fs::create_dir_all(replica.parent().unwrap()).unwrap();
+    let opened = keeper_replica::SyncularReplica::open(keeper_ports::ReplicaSpec {
+        database: "tgdrive".to_owned(),
+        path: replica.clone(),
+        client_id: Some("dev1".to_owned()),
+        link: None,
+        units: Vec::new(),
+        watch_presence: None,
+    })
+    .unwrap();
+    opened.close();
+    opened.join();
+    let conn = rusqlite::Connection::open(&replica).unwrap();
+    conn.execute(
+        "INSERT INTO _syncular_units(id, scopes, status, cursor) \
+         VALUES ('dir-tgdrive', '{\"dir\":\"tgdrive\"}', 'active', NULL)",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO actors(id, kind, display_name, dir, created_at_ms, author_actor, \
+         author_client, _syncular_version) \
+         VALUES ('ana', 'person', 'Ana', 'tgdrive', 1, 'ana', 'dev1', 1)",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+    let kept = keeper_core::hq::databases::domains_file(&home.data(), &server);
+    std::fs::write(
+        &kept,
+        json!({"state": "current", "readAtMs": 1, "left": [],
+               "domains": [{"name": "tgdrive", "displayName": "tgdrive", "kind": "personal",
+                            "members": null}]})
+        .to_string(),
+    )
+    .unwrap();
+    let secrets = home.home.path().join("secrets.json");
+    std::fs::write(
+        &secrets,
+        json!({
+            format!("agents-server/{}", server.as_str()):
+                json!({"token": "keeper-test", "actorId": "ana", "clientId": "dev1",
+                       "name": "x"}).to_string()
+        })
+        .to_string(),
+    )
+    .unwrap();
+    (replica, secrets)
+}
+
+/// Whether process `pid` holds `path` open (Linux: `/proc/<pid>/fd`).
+#[cfg(target_os = "linux")]
+fn holds_open(pid: u32, path: &Path) -> bool {
+    let Ok(fds) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
+        return false;
+    };
+    let wanted = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    fds.flatten()
+        .filter_map(|fd| std::fs::read_link(fd.path()).ok())
+        .any(|target| target == wanted || target == path)
+}
+
+/// E05-REQ-01, E05-REQ-02, E05-REQ-03, E05-REQ-08: a paired data directory
+/// in daemon mode, no window: keeperd's own `Hq` opens `tgdrive`'s replica
+/// (its descriptor table holds it), `daemon.stores` lists it and its queue,
+/// `keeper-cli graph status` answers from keeperd, and `keeper.db` is read,
+/// never written.
+#[test]
+fn keeperd_holds_the_replicas_and_answers_with_no_window() {
+    let home = Home::new();
+    let (replica, secrets) = paired(&home, &[]);
+    let keeper_db = home.data().join("keeper.db");
+    let before = (
+        std::fs::read(&keeper_db).unwrap(),
+        std::fs::metadata(&keeper_db).unwrap().modified().unwrap(),
+    );
+    let keeperd = Keeperd::ready(Keeperd::spawn_with(
+        &home,
+        &[("KEEPER_TEST_SECRETS", secrets.as_path())],
+    ));
+    assert!(
+        until(Duration::from_secs(20), || keeperd.lines().iter().any(
+            |line| line.contains("daemon.stores") && line.contains("tgdrive")
+        )),
+        "{:?}",
+        keeperd.lines()
+    );
+    let stores = keeperd
+        .lines()
+        .into_iter()
+        .rfind(|line| line.contains("daemon.stores") && line.contains("tgdrive"))
+        .unwrap();
+    assert!(stores.contains("tgdrive/ana.sqlite"), "{stores}");
+    assert!(stores.contains("tgdrive/ana.jobs"), "{stores}");
+    assert!(stores.contains("a2ui/a2ui.db"), "{stores}");
+    #[cfg(target_os = "linux")]
+    assert!(
+        holds_open(keeperd.child.id(), &replica),
+        "keeperd holds {} open",
+        replica.display()
+    );
+
+    let target = json!({"target": {"server": PAIRED_SERVER, "domain": "tgdrive"}}).to_string();
+    let (code, status, raw) = home.cli(&["graph", "status", "--input", &target]);
+    assert_eq!(code, Some(0), "{raw}");
+    assert!(status.is_object(), "{raw}");
+    assert_ne!(status["detail"], WINDOW_CLOSED, "{raw}");
+    let (code, closed, raw) = home.cli(&["notes", "list", "--vault", "main"]);
+    assert_ne!(code, Some(0), "{raw}");
+    assert_eq!(closed["detail"], WINDOW_CLOSED, "{raw}");
+    // The agents module reads the default agent through keeper-core's
+    // settings: held from keeper.db at the start, never opened again.
+    let (_, agents, raw) = home.cli(&["agents", "list", "--input", &target]);
+    assert_ne!(agents["detail"], WINDOW_CLOSED, "{raw}");
+
+    let after = (
+        std::fs::read(&keeper_db).unwrap(),
+        std::fs::metadata(&keeper_db).unwrap().modified().unwrap(),
+    );
+    assert_eq!(before, after, "keeper.db is never written");
+    assert!(
+        !keeperd.said("the secret store did not answer"),
+        "{:?}",
+        keeperd.lines()
+    );
+}
+
+/// E05-REQ-01: the secret store does not answer (the test store's file is
+/// missing): exactly one warning naming the server and `tgdrive`, no
+/// replica opened, and keeperd keeps serving.
+#[test]
+fn a_silent_secret_store_leaves_the_domains_closed_and_keeperd_serving() {
+    let home = Home::new();
+    let (replica, _) = paired(&home, &[]);
+    let missing = home.home.path().join("no-secrets.json");
+    let keeperd = Keeperd::ready(Keeperd::spawn_with(
+        &home,
+        &[("KEEPER_TEST_SECRETS", missing.as_path())],
+    ));
+    assert!(
+        until(Duration::from_secs(10), || keeperd
+            .said("the secret store did not answer")),
+        "{:?}",
+        keeperd.lines()
+    );
+    let warnings: Vec<String> = keeperd
+        .lines()
+        .into_iter()
+        .filter(|line| line.contains("the secret store did not answer"))
+        .collect();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains("tgdrive"), "{warnings:?}");
+    assert!(warnings[0].contains("127.0.0.1:9"), "{warnings:?}");
+    let (code, health, raw) = home.cli(&["app", "health"]);
+    assert_eq!(code, Some(0), "{raw}");
+    assert_eq!(health["state"], "serving", "{raw}");
+    #[cfg(target_os = "linux")]
+    assert!(!holds_open(keeperd.child.id(), &replica));
 }

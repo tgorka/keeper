@@ -4,8 +4,9 @@
 //! A process started with `KEEPER_SHELL_FD` ([`crate::shell_fd::adopt`]) is
 //! the shell: it holds `<data dir>/shell.lock` (never `keeper.lock`), opens
 //! only the stores the ownership manifest names `shell`, composes its core
-//! with no A2UI store and no `wire/state.db`, binds the domains' modules
-//! live once the agents server has started, and attaches over the pair
+//! with no A2UI store, no `wire/state.db` and no agents server (story E05
+//! S1, D-1: `keeperd` holds the replicas and binds the domains' modules;
+//! the window binds `notes` alone, over its vaults), and attaches over the pair
 //! ([`keeper_daemon::attach::ShellChannel`]): the webview's `core_*`
 //! commands and Settings travel over it as `Caller::Local`, and `keeperd`
 //! relays its hosted modules' calls back here, run with the caller it names
@@ -26,7 +27,6 @@ use std::time::Duration;
 
 use keeper_daemon::attach::{AttachRefusal, AttachReport, RelayHost, ShellChannel};
 use keeper_daemon::manifest::{Hosting as ModuleHosting, MODULES};
-use keeper_daemon::shell::ReportedDomain;
 use keeper_daemon::HostState;
 use keeper_runtime::Relayed;
 use keeper_runtime_api::{BoxFuture, BoxStream, Reply};
@@ -80,6 +80,13 @@ pub(crate) fn hosting() -> Hosting {
 /// Whether this process is `keeperd`'s window.
 pub(crate) fn is_shell() -> bool {
     hosting() == Hosting::Shell
+}
+
+/// Make this test process keeperd's window, with no pair: nextest runs each
+/// test in a process of its own, so no other test sees it.
+#[cfg(test)]
+pub(crate) fn act_as_shell_for_test() {
+    let _ = HOSTING.set(Hosting::Shell);
 }
 
 /// How long the embedded app waits for a window of keeperd's that is still
@@ -260,27 +267,13 @@ fn hosted_modules(runtime: &keeper_runtime::Runtime) -> Vec<String> {
         .collect()
 }
 
-/// What the shell reports: its hosted modules, the domains it holds with
-/// their eligibility as Settings computes it, its vaults, and
-/// `agents.server_url`.
-fn report(
-    data_dir: &Path,
-    runtime: &keeper_runtime::Runtime,
-    host: &dyn keeper_runtime_api::WireHost,
-) -> AttachReport {
-    let domains = host
-        .held()
-        .into_iter()
-        .map(|d| ReportedDomain {
-            eligible: host.eligible(&d).err(),
-            actor: host.actor(&d),
-            server: d.server,
-            domain: d.domain,
-        })
-        .collect();
+/// What the shell reports: its hosted modules (`notes`), its vaults, and
+/// `agents.server_url`. No domain: `keeperd` holds them since story E05 S1
+/// (D-1), and the window opens no replica.
+fn report(data_dir: &Path, runtime: &keeper_runtime::Runtime) -> AttachReport {
     AttachReport {
         modules: hosted_modules(runtime),
-        domains,
+        domains: Vec::new(),
         vaults: crate::notes_vault::vaults()
             .into_iter()
             .map(|vault| vault.id)
@@ -404,9 +397,9 @@ async fn attach_now(app: &AppHandle, data_dir: &Path) -> Result<Arc<ShellChannel
     let stream = tokio::net::UnixStream::from_std(stream).map_err(AttachRefusal::Io)?;
     let core = crate::shell_registry::core()
         .map_err(|error| AttachRefusal::Protocol(error.to_string()))?;
-    // The domains' modules, bound live as the embedded app binds them
-    // (`keeper_daemon::Core::follow_domains`), and again whenever the agents
-    // server's domains change: what keeperd relays runs on them. The
+    // The window's list, bound as the embedded app binds it
+    // (`keeper_daemon::Core::follow_domains`) with no agents server here:
+    // `notes`, over this window's vaults, is what keeperd relays. The
     // process's end stops it.
     let (quit, watching) = tokio::sync::watch::channel(false);
     std::mem::forget(quit);
@@ -418,58 +411,40 @@ async fn attach_now(app: &AppHandle, data_dir: &Path) -> Result<Arc<ShellChannel
     if !core.bound(BIND_WAIT).await {
         tracing::warn!(target: "keeper::shell", "keeper's window attaches before its domains were bound");
     }
-    let first = report(data_dir, &core.runtime(), core.live_host().as_ref());
+    let first = report(data_dir, &core.runtime());
     *SENT_SERVER.lock().unwrap_or_else(PoisonError::into_inner) = Some(first.server_url.clone());
     let window = Arc::new(Window { app: app.clone() });
     let channel =
         Arc::new(ShellChannel::connect(stream, &own_digest(), first.clone(), window).await?);
     let _ = CHANNEL.set(Arc::clone(&channel));
     tracing::info!(target: "keeper::shell", modules = ?first.modules, "keeper's window attached to keeper's background service");
-    // The reach list and the ticked vaults are keeperd's: its listed domains
-    // are followed here, where the replicas are, and the notes keeperd relays
-    // reach its ticked vaults this window holds.
-    let (listed, ticked) = keeperds_reach(&channel).await;
-    core.set_ticked_vaults(ticked);
-    if !listed.is_empty() {
-        core.follow_graph(data_dir, &crate::daemon_shell::ports(), &listed);
-    }
+    // The ticked vaults are keeperd's: the notes keeperd relays reach its
+    // ticked vaults this window holds. The domains, and their graph, are
+    // keeperd's own (story E05 S1).
+    core.set_ticked_vaults(keeperds_vaults(&channel).await);
     follow_report(Arc::clone(&channel), data_dir.to_path_buf(), first);
     Ok(channel)
 }
 
-/// `keeperd`'s reach list and ticked vaults, as `wire.settings` answers them
-/// over the pair (none when it does not answer).
-async fn keeperds_reach(
-    channel: &ShellChannel,
-) -> (Vec<keeper_runtime_api::DomainRef>, Vec<String>) {
-    match channel
+/// `keeperd`'s ticked vaults, as `wire.settings` answers them over the pair
+/// (none when it does not answer).
+async fn keeperds_vaults(channel: &ShellChannel) -> Vec<String> {
+    channel
         .call("wire.settings", serde_json::json!({}))
         .await
         .ok()
         .and_then(|value| serde_json::from_value::<keeper_daemon_api::SettingsAnswer>(value).ok())
-    {
-        Some(answer) => (
-            answer
-                .domains
-                .into_iter()
-                .map(|pair| keeper_runtime_api::DomainRef::new(pair.server, pair.domain))
-                .collect(),
-            answer.vaults,
-        ),
-        None => (Vec::new(), Vec::new()),
-    }
+        .map(|answer| answer.vaults)
+        .unwrap_or_default()
 }
 
 /// While attached, at every tick: follow keeperd's ticked vaults (the notes
 /// reach) and `agents.server_url` (keeperd's mirror, deduplicated; a settings
-/// layer may move it with no command), send `keeperd` a new report when the
-/// domains, their eligibility, the vaults or the hosted modules change (the
-/// live binding follows the agents server itself), and follow the reach
-/// list's graph when the domains do.
+/// layer may move it with no command), and send `keeperd` a new report when
+/// the vaults or the hosted modules change.
 fn follow_report(channel: Arc<ShellChannel>, data_dir: PathBuf, first: AttachReport) {
     tauri::async_runtime::spawn(async move {
         let mut last = first;
-        let mut sources = databases();
         loop {
             tokio::time::sleep(REPORT_EVERY).await;
             if channel.is_closed() {
@@ -479,32 +454,14 @@ fn follow_report(channel: Arc<ShellChannel>, data_dir: PathBuf, first: AttachRep
                 return;
             };
             mirror_server_url();
-            let (listed, ticked) = keeperds_reach(&channel).await;
-            core.set_ticked_vaults(ticked);
-            let now = databases();
-            if now != sources {
-                sources = now;
-                if !listed.is_empty() {
-                    core.follow_graph(&data_dir, &crate::daemon_shell::ports(), &listed);
-                }
-            }
-            let current = report(&data_dir, &core.runtime(), core.live_host().as_ref());
-            if current.domains != last.domains
-                || current.vaults != last.vaults
-                || current.modules != last.modules
-            {
+            core.set_ticked_vaults(keeperds_vaults(&channel).await);
+            let current = report(&data_dir, &core.runtime());
+            if current.vaults != last.vaults || current.modules != last.modules {
                 channel.domains(&current);
                 last = current;
             }
         }
     });
-}
-
-/// The databases the agents server holds now.
-fn databases() -> Vec<String> {
-    crate::hq_ipc::service()
-        .map(|hq| hq.sources().into_iter().map(|s| s.database).collect())
-        .unwrap_or_default()
 }
 
 #[cfg(test)]

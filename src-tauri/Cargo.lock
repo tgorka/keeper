@@ -4307,7 +4307,9 @@ dependencies = [
 name = "keeper-daemon"
 version = "0.13.1"
 dependencies = [
+ "chrono",
  "command-fds",
+ "dbus-secret-service",
  "dirs 6.0.0",
  "futures-core",
  "keeper-a2ui",
@@ -4333,6 +4335,7 @@ dependencies = [
  "keeper-sessions-api",
  "keeper-wire",
  "keeper-wire-api",
+ "keyring",
  "rusqlite",
  "rustix",
  "serde",
@@ -4341,6 +4344,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing",
+ "tracing-subscriber",
  "ulid 1.2.1",
 ]
 
@@ -4791,7 +4795,10 @@ name = "keeperd"
 version = "0.13.1"
 dependencies = [
  "dirs 6.0.0",
+ "keeper-core",
  "keeper-daemon",
+ "keeper-ports",
+ "keeper-replica",
  "keeper-wire-api",
  "rusqlite",
  "serde_json",

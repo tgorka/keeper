@@ -192,15 +192,21 @@ async fn decide_on_the_pair_is_local_and_not_found_on_the_wire() {
     let window = Arc::new(Window::default());
     let channel = attach(&headless, Arc::clone(&window)).await;
 
+    // Story E05 S1: `graph` is keeperd's own; a decision over the pair runs
+    // there (here no `Hq` binds it, so the operation is not bound) and never
+    // reaches the window.
     let decided = channel
         .call(
             "graph.decide",
             json!({"target": {"server": SERVER, "domain": DOMAIN}}),
         )
         .await
-        .expect("decided over the pair");
-    assert_eq!(decided["caller"], "local");
-    assert_eq!(decided["ran"], "graph.decide");
+        .unwrap_err();
+    assert_eq!(decided.code, ErrorCode::NotFound);
+    assert!(
+        window.ran.lock().unwrap().is_empty(),
+        "the window ran nothing"
+    );
     let set = channel
         .call("wire.settings_set", json!({"writes": "propose"}))
         .await
@@ -253,21 +259,20 @@ async fn decide_on_the_pair_is_local_and_not_found_on_the_wire() {
 /// shell`, and lists the Local-only operations a wire door never sees.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_cli_call_is_relayed_to_the_window_as_wire_cli() {
-    let listed = json!([{"server": SERVER, "domain": DOMAIN}]).to_string();
-    let (dir, headless) = start(&[("wire.enabled", "1"), ("wire.domains", &listed)]);
+    let (dir, headless) = start(&[("wire.enabled", "1"), ("wire.vaults", "[\"main\"]")]);
     let window = Arc::new(Window::default());
     let channel = attach(&headless, Arc::clone(&window)).await;
     let wire = client(dir.path()).await;
-    let input = json!({"target": {"server": SERVER, "domain": DOMAIN}, "limit": 2});
+    let input = json!({"vault": "main", "limit": 2});
     let relayed = wire
-        .call("sessions.list", input.clone(), door(Door::Cli))
+        .call("notes.list", input.clone(), door(Door::Cli))
         .await
         .expect("relayed");
     assert_eq!(relayed["caller"], "cli");
     assert_eq!(relayed["input"], input);
     assert_eq!(
         window.ran.lock().unwrap().last().cloned(),
-        Some((Relayed::Wire(Door::Cli), "sessions.list".to_owned()))
+        Some((Relayed::Wire(Door::Cli), "notes.list".to_owned()))
     );
 
     let described = channel.describe(Detail::Concise).await.expect("describe");
@@ -278,7 +283,12 @@ async fn a_cli_call_is_relayed_to_the_window_as_wire_cli() {
             .unwrap_or_else(|| panic!("{id} listed"))
             .clone()
     };
-    assert_eq!(entry("sessions.list").hosted.as_deref(), Some("shell"));
+    assert_eq!(entry("notes.list").hosted.as_deref(), Some("shell"));
+    assert_eq!(
+        entry("sessions.list").hosted,
+        None,
+        "keeperd's own (E05 S1)"
+    );
     assert_eq!(entry("a2ui.state_watch").hosted, None);
     assert_eq!(entry("wire.settings_set").effect, "decide");
     assert_eq!(entry("app.version").hosted, None);
@@ -528,23 +538,22 @@ async fn bench_pair_read_round_trip_p95_within_okr_1() {
 }
 
 /// Review: the hosted modules can change after the attach (a binding made
-/// once the window paired adds `sessions`): a `domains` report naming
-/// `modules` replaces the list, and keeperd relays the new module's calls
-/// instead of answering `window_closed`.
+/// later adds one): a `domains` report naming `modules` replaces the list,
+/// and keeperd relays the new module's calls instead of answering
+/// `window_closed`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_report_after_the_attach_registers_new_modules() {
-    let listed = json!([{"server": SERVER, "domain": DOMAIN}]).to_string();
-    let (dir, headless) = start(&[("wire.enabled", "1"), ("wire.domains", &listed)]);
+    let (dir, headless) = start(&[("wire.enabled", "1"), ("wire.vaults", "[\"main\"]")]);
     let window = Arc::new(Window::default());
     let mut first = report(None);
-    first.modules = vec!["graph".to_owned()];
+    first.modules = Vec::new();
     let (attached, channel) = attach_with(&headless, &digest(), first.clone(), window).await;
     attached.unwrap();
     let channel = channel.unwrap();
     let wire = client(dir.path()).await;
-    let input = json!({"target": {"server": SERVER, "domain": DOMAIN}});
+    let input = json!({"vault": "main"});
     let closed = wire
-        .call("sessions.list", input.clone(), door(Door::Cli))
+        .call("notes.list", input.clone(), door(Door::Cli))
         .await
         .unwrap_err();
     assert_eq!(closed.reason.as_deref(), Some("window_closed"));
@@ -553,9 +562,9 @@ async fn a_report_after_the_attach_registers_new_modules() {
     later.modules = shell_modules();
     channel.domains(&later);
     let link = headless.link().clone();
-    assert!(eventually(Duration::from_secs(5), || link.hosts("sessions")).await);
+    assert!(eventually(Duration::from_secs(5), || link.hosts("notes")).await);
     let relayed = wire
-        .call("sessions.list", input, door(Door::Cli))
+        .call("notes.list", input, door(Door::Cli))
         .await
         .expect("relayed once registered");
     assert_eq!(relayed["caller"], "cli");

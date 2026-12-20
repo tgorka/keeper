@@ -180,9 +180,10 @@ pub(crate) enum Transport {
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 const ATTACH_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// The modules the shell hosts until E02's ownership manifest names them
-/// (KD/AD-5); every other module is the daemon's.
-const SHELL_HOSTED: [&str; 4] = ["sessions", "notes", "agents", "hq"];
+/// The modules keeper's window hosts in daemon mode, as the ownership
+/// manifest names them (KD/AD-5; story E05 S1: `notes` alone, vault IO
+/// being the window's); every other module is the daemon's.
+const SHELL_HOSTED: [&str; 1] = ["notes"];
 
 /// Where `operation`'s module runs: `shell` for a shell-hosted module, else
 /// `daemon`.

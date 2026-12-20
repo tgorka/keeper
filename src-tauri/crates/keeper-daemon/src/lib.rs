@@ -40,7 +40,13 @@ use keeper_runtime_api::{
 use sha2::{Digest as _, Sha256};
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+pub mod a2ui_sync;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod attach;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub mod bound;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub mod daemon_hq;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod desktop;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -50,7 +56,11 @@ pub mod manifest;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod pair;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+pub mod ports;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod proxy;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub mod secrets;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod settings;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -62,6 +72,8 @@ pub mod state;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod store;
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub use daemon_hq::DaemonHq;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub use desktop::{
     graph_parts, server_and_state, A2uiSlot, Composed, LiveDispatch, Shell, StateSlot,
@@ -428,3 +440,5 @@ mod tests_forged;
 mod tests_headless;
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod tests_pair;
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+mod tests_replicas;

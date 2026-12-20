@@ -607,16 +607,34 @@ no framework outside its pinned allowlist, each entry naming its crate):
   `objc2-core-foundation` ← `objc2-foundation` ← `keeper-folder`; Foundation through
   `objc2-foundation` and CoreServices through `fsevent-sys` ← `notify`, both ← `keeper-folder`.
   Refusing them would need a `keeper-core` change (`check:core-frozen`).
-- They are linked but never initialised before the spawn: dyld loads them at launch (their
-  load-time initialisers run), and no API of theirs is called. No TLS client is built before the
-  spawn. Checked by reading `keeperd`'s start path: `main` → `tracing_subscriber` → `--data-dir` /
-  `dirs::data_dir` (the home directory, no framework) → `DataLock::acquire` → the tokio runtime and
-  signal handlers → `Headless::start_installed`: `StateStore::open` (SQLite),
-  `keeper_a2ui::compose` (SQLite, no sync link), `Runtime::build` over `app`, `wire`, `a2ui` and
-  the proxies (`FilesModule::new(vec![])` and `A2uiModule::opening` only read their manifests; no
-  `keeper-core`, `reqwest` or `keeper-folder` call), `Server::start_daemon` (a Unix socket). The
-  first spawn comes later, from a launcher's `open_window`, and nothing between serves a TLS call:
-  every module that could is proxied to the window.
+- Since story E05 S1 they are also used before a spawn: `keeperd` builds keeper-core's agents
+  server (`DaemonHq`, `crates/keeper-daemon/src/daemon_hq.rs`) at its start, whose HTTP client
+  (`reqwest` → `rustls-platform-verifier`) verifies certificates through Security, and on macOS
+  its keychain port reads the login keychain (`keyring`'s apple-native backend). So a window may be
+  started after Security and CoreFoundation were initialised in the parent. The fork-safety
+  invariant above is what keeps that sound: between `fork` and `exec` the child runs only
+  command-fds' async-signal-safe `fcntl`, and calls no framework, so a framework's state in the
+  parent never runs in the child. The start path now: `main` → `tracing_subscriber` →
+  `--data-dir` → `DataLock::acquire` → the tokio runtime and signal handlers → `install_layers`
+  (`keeper.db` read-only, the `~/.keeper` layer files) → `DaemonHq::open` (builds the `Hq`; no
+  request) → `Headless::start_installed`: `StateStore::open` (SQLite), `keeper_a2ui::compose`
+  (SQLite; with a sync target, in the background over keeperd's replica), `Runtime::build`,
+  `Server::start_daemon` (a Unix socket), then the `Hq`'s start in the background (replicas,
+  discovery over TLS). Owed: this path run on a Mac (`scripts/check-macos.sh hesperia`).
+
+### keeperd's keychain port (story E05 S1, D-2)
+
+- `crates/keeper-daemon/src/secrets.rs` reads, stores and deletes the device credential
+  (`agents-server/<server>`) under keeper's own service, `dev.tgorka.keeper`: on Linux through the
+  Secret Service only (`dbus-secret-service`, the window's item attributes and its 60-second bound
+  on an unlock prompt), on macOS through `keyring`'s apple-native backend (owed: run on a Mac). It
+  never reads the window's second store, the session's keyutils keyring: a credential kept only
+  there reads as the secret store not answering, the domains stay closed, and `keeperd` logs one
+  warning naming the server and the domains. The window's keychain code is unchanged.
+- A debug build alone takes `KEEPER_TEST_SECRETS=<file>` (`#[cfg(debug_assertions)]`, as
+  `KEEPER_TEST_DUMPABLE` and `KEEPER_SHELL_BIN`): a JSON object of keys to values read as the
+  whole store, so `keeperd`'s process tests hold a paired credential with no desktop keyring; a
+  file that does not read is a store that does not answer. A release build has no such seam.
 
 ### Existing platform exceptions
 

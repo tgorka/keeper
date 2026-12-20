@@ -31,6 +31,11 @@ pub struct Store {
     /// The functions and types that open it: a call to one from the shell
     /// crate is an open.
     pub openers: &'static [&'static str],
+    /// A directory of stores (`hq/`: the replicas, their `.jobs` queues and
+    /// `.files` state, the graph's state), reached only through its openers:
+    /// its name is never scanned for, since a short directory name (`hq`) is
+    /// also every identifier of that name.
+    pub directory: bool,
 }
 
 /// Every store of a data directory.
@@ -40,6 +45,7 @@ pub static STORES: &[Store] = &[
         owner: Owner::Daemon,
         module: Some(keeper_daemon_api::MODULE),
         openers: &["StateStore"],
+        directory: false,
     },
     Store {
         path: "wire/proposals.jsonl",
@@ -51,6 +57,7 @@ pub static STORES: &[Store] = &[
             "record_proposal",
             "wire_proposals",
         ],
+        directory: false,
     },
     Store {
         path: "a2ui/a2ui.db",
@@ -61,30 +68,38 @@ pub static STORES: &[Store] = &[
             "keeper_a2ui::compose",
             "LocalSqliteBackend",
         ],
+        directory: false,
     },
     Store {
         path: "keeper.db",
         owner: Owner::Shell,
         module: None,
         openers: &[],
+        directory: false,
     },
     Store {
         path: "archive.db",
         owner: Owner::Shell,
         module: None,
         openers: &[],
+        directory: false,
     },
     Store {
         path: "matrix",
         owner: Owner::Shell,
         module: None,
         openers: &[],
+        directory: true,
     },
+    // Story E05 S1 (D-1): keeper-core's one `Hq` — every replica, its
+    // Syncular link and the device credential — is `keeperd`'s in daemon
+    // mode; the embedded app builds it under `keeper.lock` otherwise.
     Store {
         path: "hq",
-        owner: Owner::Shell,
-        module: None,
-        openers: &[],
+        owner: Owner::Daemon,
+        module: Some("hq"),
+        openers: &["SyncularOpener", "Hq::new"],
+        directory: true,
     },
 ];
 
@@ -101,18 +116,21 @@ pub enum Hosting {
 pub static MODULES: &[(&str, Hosting)] = &[
     ("app", Hosting::Daemon),
     (keeper_daemon_api::MODULE, Hosting::Daemon),
-    ("files", Hosting::Shell),
-    ("graph", Hosting::Shell),
-    ("accounts", Hosting::Shell),
-    ("jobs", Hosting::Shell),
+    // Story E05 S1 (D-1): the modules bound over the `Hq`, run by
+    // `keeperd` over its own (`crate::bound::DaemonBound`).
+    ("files", Hosting::Daemon),
+    ("graph", Hosting::Daemon),
+    ("accounts", Hosting::Daemon),
+    ("jobs", Hosting::Daemon),
+    // AD-56: vault IO is the window's; `keeperd` proxies it.
     ("notes", Hosting::Shell),
-    ("sessions", Hosting::Shell),
-    ("agents", Hosting::Shell),
-    ("hq", Hosting::Shell),
+    ("sessions", Hosting::Daemon),
+    ("agents", Hosting::Daemon),
+    ("hq", Hosting::Daemon),
     ("a2ui", Hosting::Daemon),
-    // KD/AD-8: `link.resolve` reads the bound domains, which only the
-    // shell's runtime holds in daemon mode (`keeperd` binds none).
-    (keeper_link_api::MODULE, Hosting::Shell),
+    // KD/AD-8: `link.resolve` reads the bound domains, which `keeperd`'s
+    // inner core holds.
+    (keeper_link_api::MODULE, Hosting::Daemon),
 ];
 
 /// A shell file allowed a `daemon` store because it opens it only as the
@@ -177,10 +195,18 @@ pub static EMBEDDED_ONLY: &[Allowance] = &[
               keeperd/tests/shell_e2e.rs `the_shell_attaches_and_opens_no_daemon_store`",
     },
     Allowance {
-        file: "a2ui_sync.rs",
-        store: "wire/state.db",
-        why: "the embedded A2UI store reads its sync target from wire/state.db, which only the \
-              embedded app opens: keeperd/tests/shell_e2e.rs \
+        file: "hq_ipc.rs",
+        store: "hq",
+        why: "`hq_ipc::ensure` builds the embedded app's one `Hq` under keeper.lock; in daemon \
+              mode `init` builds none (`builds_here`), every Hq-backed command answers \
+              DAEMON_REFUSAL, and the window's fd table holds no file under hq/: \
+              keeperd/tests/shell_e2e.rs `the_shell_attaches_and_opens_no_daemon_store`",
+    },
+    Allowance {
+        file: "files_readonly_ipc.rs",
+        store: "hq",
+        why: "its tests build an `Hq` of their own over a temporary directory, as the embedded \
+              app does; the window in daemon mode builds none: keeperd/tests/shell_e2e.rs \
               `the_shell_attaches_and_opens_no_daemon_store`",
     },
 ];
@@ -224,7 +250,8 @@ pub fn violations_with(
     let mut found = Vec::new();
     for store in stores.iter().filter(|store| store.owner == Owner::Daemon) {
         let name = store.path.rsplit('/').next().unwrap_or(store.path);
-        let tokens = std::iter::once(name).chain(store.openers.iter().copied());
+        let name = (!store.directory).then_some(name);
+        let tokens = name.into_iter().chain(store.openers.iter().copied());
         let tokens: Vec<&str> = tokens.collect();
         for (file, source) in shell_src {
             let skip = allowed

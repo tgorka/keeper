@@ -6,7 +6,11 @@
 //! opens any store, opens `wire/state.db`, and — while `daemon.mode` is
 //! `daemon` — serves `<data dir>/wire/wire.sock` under `Listener::Daemon`:
 //! the launcher alone while the wire is off, the catalogue while it is on.
-//! It owns `a2ui/a2ui.db` too, and starts keeper's window — the `keeper`
+//! It owns `a2ui/a2ui.db` too, and keeper-core's agents server (story E05
+//! S1): this device's replicas, their sync and the device credential, read
+//! from the Secret Service (Linux) or the login keychain (macOS); the
+//! agents server's address and this device's name are read from the app's
+//! `keeper.db`, read-only, once at the start. It starts keeper's window — the `keeper`
 //! beside this executable (on macOS the bundle's `Contents/MacOS/keeper`),
 //! with one end of a socket pair — when a launcher's `open_window` finds none
 //! attached (story E02 S3).
@@ -65,6 +69,7 @@ mod desktop {
     use std::path::PathBuf;
     use std::sync::Arc;
 
+    use keeper_daemon::daemon_hq::{install_layers, DaemonHq};
     use keeper_daemon::{Headless, HeadlessError};
     use keeper_wire_api::{DataLock, LockError};
 
@@ -183,9 +188,16 @@ mod desktop {
             return (EXIT_FAILURE, None);
         };
         let build = option_env!("KEEPER_BUILD_SHA").unwrap_or("dev").to_owned();
+        // Story E05 S1: keeper-core's settings layers, with what the app's
+        // `keeper.db` holds of the agents server's keys (read-only), before
+        // anything reads a setting; then the agents server, built here and
+        // started once the mode allows the start.
+        let data_dir = lock.data_dir().to_path_buf();
+        install_layers(&data_dir);
+        let hq = DaemonHq::open(&data_dir);
         // Story E02 S3: `open_window` with no window starts the installed
         // `keeper` beside this executable (Linux and macOS).
-        let headless = match Headless::start_installed(lock, build) {
+        let headless = match Headless::start_installed(lock, build, Some(hq)) {
             Ok(headless) => headless,
             Err(error @ HeadlessError::Embedded) => {
                 tracing::error!("{error}");

@@ -626,13 +626,6 @@ impl Core {
             .unwrap_or_else(PoisonError::into_inner) = ticked;
     }
 
-    /// Subscribe `listed` (another host's reach list: `keeperd`'s, which
-    /// keeper's window attached to it reads over its pair, story E02 S3) to
-    /// the graph's units on this process's replicas.
-    pub fn follow_graph(&self, data_dir: &Path, shell: &Arc<dyn Shell>, listed: &[DomainRef]) {
-        follow_listed(data_dir, shell, listed);
-    }
-
     /// The wire's host of the live binding ([`crate::LiveHost`]): the domains this
     /// process holds, each one's eligibility and actor, and its vaults.
     #[must_use]

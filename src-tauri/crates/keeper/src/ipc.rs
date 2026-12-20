@@ -6410,7 +6410,7 @@ impl RecordingSyncPort for FilesRecordingSync {
         let held = crate::files_drives::by_id(profile_id)
             .ok_or_else(|| format!("this device holds no drive {profile_id}"))?;
         let hq = crate::hq_ipc::service()
-            .ok_or_else(|| "the agents server is not started yet".to_owned())?;
+            .ok_or_else(|| crate::hq_ipc::unavailable_sentence().to_owned())?;
         let files = crate::files_readonly_ipc::open_cached(&hq, &held.domain)?;
         crate::files_drives::durability_of(&files, &held, path)
             .map(segment_durability_of)

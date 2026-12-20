@@ -163,6 +163,7 @@ pub(crate) mod linked {
                 crate::shell_mode::Hosting::Shell => HostState::Daemon,
             },
             panels_local: false,
+            held: Vec::new(),
         }
     }
 
@@ -182,19 +183,16 @@ pub(crate) mod linked {
     /// this window's domains (with whether each may be listed) and vaults.
     pub(crate) async fn settings_in(data_dir: &Path) -> Result<WireSettingsVm, IpcError> {
         let answer = answer().await?;
-        let composed = crate::wire::compose_runtime(data_dir).map_err(internal)?;
-        let host = composed.host;
         let listed: Vec<DomainRef> = answer
             .domains
             .iter()
             .map(|pair| DomainRef::new(&pair.server, &pair.domain))
             .collect();
-        let domains = host
-            .held()
+        let domains = held(data_dir, &answer)?
             .into_iter()
-            .map(|d| WireReachVm {
+            .map(|(d, reason)| WireReachVm {
                 listed: listed.contains(&d),
-                reason: host.eligible(&d).err(),
+                reason,
                 server: d.server,
                 domain: d.domain,
             })
@@ -210,6 +208,33 @@ pub(crate) mod linked {
             host: host_name(answer.host).to_owned(),
             panels_local: answer.panels_local,
         })
+    }
+
+    /// The domains the core's host holds, each with why it may not be listed
+    /// (`None`: it may): in keeper's window attached to `keeperd`, keeperd's
+    /// own (`SettingsAnswer::held`, story E05 S1: the window holds no
+    /// replica); embedded, this process's agents server's.
+    fn held(
+        data_dir: &Path,
+        answer: &SettingsAnswer,
+    ) -> Result<Vec<(DomainRef, Option<String>)>, IpcError> {
+        if crate::shell_mode::is_shell() {
+            return Ok(answer
+                .held
+                .iter()
+                .map(|d| (DomainRef::new(&d.server, &d.domain), d.eligible.clone()))
+                .collect());
+        }
+        let composed = crate::wire::compose_runtime(data_dir).map_err(internal)?;
+        let host = composed.host;
+        Ok(host
+            .held()
+            .into_iter()
+            .map(|d| {
+                let reason = host.eligible(&d).err();
+                (d, reason)
+            })
+            .collect())
     }
 
     /// Every vault this device holds and whether it is ticked (story 123.8, DR-13).
@@ -272,7 +297,7 @@ pub(crate) mod linked {
             // listed (MA/OQ-3); one already listed may stay, and stops being
             // visible at the next call while it fails.
             let current = answer().await?;
-            let composed = crate::wire::compose_runtime(data_dir).map_err(internal)?;
+            let held = held(data_dir, &current)?;
             let listed: Vec<DomainRef> = current
                 .domains
                 .iter()
@@ -283,14 +308,15 @@ pub(crate) mod linked {
                 if listed.contains(&d) {
                     continue;
                 }
-                if !composed.host.held().contains(&d) {
-                    return Err(internal(format!(
-                        "{} is not held on this device",
-                        pair.domain
-                    )));
-                }
-                if let Err(reason) = composed.host.eligible(&d) {
-                    return Err(internal(reason));
+                match held.iter().find(|(h, _)| *h == d) {
+                    None => {
+                        return Err(internal(format!(
+                            "{} is not held on this device",
+                            pair.domain
+                        )));
+                    }
+                    Some((_, Some(reason))) => return Err(internal(reason.clone())),
+                    Some((_, None)) => {}
                 }
             }
             sent.domains = Some(

@@ -530,8 +530,17 @@ every peer's kernel credentials for the same uid before reading a byte. Three ca
 - **Longer exposure.** With daemon mode on, the socket answers while no keeper window is open. The switches are the
   same (`wire.enabled`, `wire.domains`, `wire.writes`, `wire.surfaces`), read from `wire/state.db` at every call, and
   every door's rules are the app's; Settings › Agents › Local socket says "keeper keeps answering on this computer
-  while its window is closed." Without a window only `app.*`, `a2ui.*` (agent panels, stored and shown when the window
-  opens; drawing one never opens or focuses a window) and the window-less refusals answer.
+  while its window is closed." Without a window `app.*`, `a2ui.*` (agent panels, stored and shown when the window
+  opens; drawing one never opens or focuses a window) and, since E05 S1, the domains' modules (`graph`, `files`,
+  `jobs`, `accounts`, `sessions`, `agents`, `hq`, `link`) answer; only `notes` (vault reads are the window's) answers
+  "keeper's window is not open".
+- **Device credential and replicas (E05 S1).** In daemon mode keeperd holds this device's agents-server credential and
+  every replica, and keeps them in sync with no window open; keeper's window builds no agents server and opens nothing
+  under `hq/`. keeperd reads the credential from the Secret Service (Linux) or the login keychain (macOS) under
+  keeper's own item, never from the session's keyutils keyring: a credential kept only there leaves the domains
+  closed, with one warning. It reads the agents server's address, the default agent, the view mode and this device's
+  name from the app's `keeper.db` once at its start, read-only, and never writes that file. A debug build alone takes
+  a test store of secrets from a file (`KEEPER_TEST_SECRETS`); a release build has no such seam.
 - **Launcher frame.** With daemon mode on, `wire.sock` exists while the wire is off. Any process running as you can
   send `open_window`, which only focuses keeper's window or starts the installed one — what running `keeper` does
   anyway. It reaches no operation, and the launcher's `hello` names no catalogue digest and no module.
@@ -550,8 +559,9 @@ every peer's kernel credentials for the same uid before reading a byte. Three ca
     form keeperd never sends, is answered `NOT_FOUND`, the bytes of an unknown operation.
   - Not defended: such a forged parent can relay `"caller":"wire","door":…` and so run the window's shell-hosted
     Read, Write and Present handlers without `WireDispatcher`'s checks (reach, write mode, rate) that keeperd would
-    have applied, until those modules move into keeperd (E05). `decide` and `secret` stay out of its reach (a wire
-    caller never holds them).
+    have applied. Since E05 S1 that is `notes` alone (the domains' modules run in keeperd, and the window holds no
+    replica and no credential): the person's ticked vaults as the window reads them. `decide` and `secret` stay out of
+    its reach (a wire caller never holds them).
   - Not defended: code injected into the window process itself (a debugger with the privilege to attach, which
     `PR_SET_DUMPABLE 0` and Yama refuse on Linux and the hardened runtime refuses on macOS).
 - **Settings and decisions.** The `wire.*` settings and proposal operations are `secret` and `decide`: no door reaches

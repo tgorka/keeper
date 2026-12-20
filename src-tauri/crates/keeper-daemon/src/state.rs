@@ -43,7 +43,7 @@ pub const SERVER_URL: &str = "agents.server_url";
 /// `meta`'s key that says the migration ran.
 pub const MIGRATED: &str = "migrated";
 /// The app's settings store, read once by the migration.
-const KEEPER_DB: &str = "keeper.db";
+pub(crate) const KEEPER_DB: &str = "keeper.db";
 /// How long a read of `keeper.db` waits on the app's write lock
 /// (keeper-core's `registry::BUSY_TIMEOUT`).
 const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
@@ -370,7 +370,7 @@ pub fn mode_before_state(lock: &DataLock) -> Result<Option<DaemonMode>, StateErr
 
 /// `keys`' values in `<data_dir>/keeper.db`'s `settings` table, opened
 /// read-only; nothing when the file does not exist or holds no such table.
-fn read_keeper_db(
+pub(crate) fn read_keeper_db(
     data_dir: &Path,
     keys: &[&'static str],
 ) -> Result<Vec<(&'static str, String)>, StateError> {
