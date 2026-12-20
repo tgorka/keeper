@@ -11,7 +11,8 @@
 # `graphical-session.target`, which wants `keeperd.service`. Then `keeperd` is
 # `active`, `keeper-cli app health` exits 0, and no `keeper` process runs. On
 # `nixos` also: a lock held by `flock` leaves the unit `failed` (exit 3, no
-# restart) with `data_dir_locked` in the journal, and `kill -9` is restarted.
+# restart) with `data_dir_locked` in the journal, `kill -9` is restarted, the
+# installed unit verifies clean, and a crash loop stops at the start limit.
 #
 # Run: scripts/test-linux-daemon.sh <tarball>, which builds this file with
 #   nix build --impure -L --file nix/tests/daemon.nix --argstr tarball <abs path>
@@ -188,5 +189,21 @@ pkgs.testers.runNixOSTest {
     )
     is_active(nixos)
     serves(nixos)
+
+    # E03-REQ-02 in the VM: the installed unit verifies clean.
+    print(user(nixos, "systemd-analyze --user verify /etc/systemd/user/keeperd.service"))
+
+    # Review HIGH 1: a keeperd that keeps crashing stops at the start limit
+    # (5 starts in 60 s) instead of restarting every 2 s for ever.
+    for _ in range(10):
+        state = user(nixos, "systemctl --user is-failed keeperd.service || true").strip()
+        if state == "failed":
+            break
+        pid = user(nixos, "systemctl --user show -p MainPID --value keeperd.service").strip()
+        if pid != "0":
+            nixos.succeed(f"kill -9 {pid}")
+        nixos.sleep(3)
+    result = user(nixos, "systemctl --user show -p Result --value keeperd.service").strip()
+    assert result == "start-limit-hit", f"keeperd ended {result!r}"
   '';
 }

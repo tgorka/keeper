@@ -102,22 +102,27 @@ mod linux {
         failure(IpcErrorCode::Internal, error.to_string())
     }
 
-    /// What Settings shows for `state` on this kind of install.
-    pub(super) fn view(nix: bool, state: ServiceState) -> DaemonServiceVm {
+    /// What Settings shows for `state` on this kind of install. On only
+    /// when systemd loaded the unit: an enabled unit it refused
+    /// (`LoadState=bad-setting`) never starts, and the note says so.
+    pub(super) fn view(nix: bool, state: &ServiceState) -> DaemonServiceVm {
         // A Nix module enables the unit by linking it into the session
         // target's wants, which systemd may report as other than `enabled`:
         // a running unit there is on.
-        let on = state.enabled || (nix && state.active);
+        let on = state.installed && (state.enabled || (nix && state.active));
+        let broken = (!state.installed && !matches!(state.load.as_str(), "" | "not-found"))
+            .then(|| ServiceError::NotLoaded(state.load.clone()).to_string());
         let note = match (nix, on, state.active) {
-            (true, false, _) => Some(NIX_HOW),
-            (_, true, true) => Some(ANSWERS_CLOSED),
-            (false, true, false) => Some(STARTS_AT_LOGIN),
+            _ if broken.is_some() => broken,
+            (true, false, _) => Some(NIX_HOW.to_owned()),
+            (_, true, true) => Some(ANSWERS_CLOSED.to_owned()),
+            (false, true, false) => Some(STARTS_AT_LOGIN.to_owned()),
             _ => None,
         };
         DaemonServiceVm {
             on,
             set_by: nix.then(|| SET_BY_SYSTEM.to_owned()),
-            note: note.map(str::to_owned),
+            note,
         }
     }
 
@@ -126,16 +131,17 @@ mod linux {
         nix: bool,
     ) -> Result<DaemonServiceVm, IpcError> {
         let state = service::status(systemctl).map_err(|error| internal(&error))?;
-        Ok(view(nix, state))
+        Ok(view(nix, &state))
     }
 
-    /// The switch, for the `keeper` at `exe` and the unit directory
-    /// `unit_dir`: refused on a Nix install.
+    /// The switch, for the `keeper` at `exe` and the configuration folder
+    /// `base` (the unit goes to `<base>/systemd/user`): refused on a Nix
+    /// install.
     pub(super) fn set_with(
         systemctl: &dyn Systemctl,
         nix: bool,
         exe: &Path,
-        unit_dir: &Path,
+        base: &Path,
         on: bool,
     ) -> Result<DaemonServiceVm, IpcError> {
         if nix {
@@ -144,7 +150,7 @@ mod linux {
         if on {
             let keeperd = service::beside(exe)
                 .ok_or_else(|| internal(&ServiceError::Missing(exe.to_path_buf())))?;
-            service::switch_on(systemctl, unit_dir, &keeperd).map_err(|error| internal(&error))?;
+            service::switch_on(systemctl, base, &keeperd).map_err(|error| internal(&error))?;
         } else {
             service::switch_off(systemctl).map_err(|error| internal(&error))?;
         }
@@ -166,8 +172,8 @@ mod linux {
                 format!("keeper could not find its own executable: {error}"),
             )
         })?;
-        let unit_dir = service::unit_dir().map_err(|error| internal(&error))?;
-        set_with(&UserSystemctl, nix, &exe, &unit_dir, on)
+        let base = service::config_base().map_err(|error| internal(&error))?;
+        set_with(&UserSystemctl, nix, &exe, &base, on)
     }
 }
 
@@ -235,9 +241,9 @@ mod tests {
     fn daemon_service_on_writes_the_unit_beside_keeper() {
         let root = tempfile::tempdir().unwrap();
         let exe = keeper_beside_keeperd(root.path());
-        let units = root.path().join("units");
+        let base = root.path().join("config");
         let manager = Recording::new(ENABLED);
-        let vm = set_with(&manager, false, &exe, &units, true).unwrap();
+        let vm = set_with(&manager, false, &exe, &base, true).unwrap();
         assert!(vm.on);
         assert_eq!(vm.set_by, None);
         assert!(vm.note.unwrap().contains("next login"));
@@ -245,11 +251,12 @@ mod tests {
             *manager.calls.lock().unwrap(),
             [
                 "daemon-reload",
+                "show -p LoadState,UnitFileState,ActiveState keeperd.service",
                 "enable keeperd.service",
                 "show -p LoadState,UnitFileState,ActiveState keeperd.service"
             ]
         );
-        let unit = std::fs::read_to_string(units.join("keeperd.service")).unwrap();
+        let unit = std::fs::read_to_string(base.join("systemd/user/keeperd.service")).unwrap();
         let keeperd = exe.parent().unwrap().join("keeperd");
         assert!(
             unit.contains(&format!("ExecStart=\"{}\" --service", keeperd.display())),
@@ -336,7 +343,8 @@ mod tests {
 
         let on = view(
             true,
-            ServiceState {
+            &ServiceState {
+                load: "loaded".into(),
                 installed: true,
                 enabled: false,
                 active: true,
@@ -344,7 +352,7 @@ mod tests {
         );
         assert!(on.on);
         assert_eq!(on.set_by.as_deref(), Some(SET_BY_SYSTEM));
-        let off = view(true, ServiceState::default());
+        let off = view(true, &ServiceState::default());
         assert!(!off.on);
         assert!(off.note.unwrap().contains("programs.keeper.daemon.enable"));
     }
@@ -353,13 +361,38 @@ mod tests {
     fn daemon_service_view_says_it_answers_while_running() {
         let running = view(
             false,
-            ServiceState {
+            &ServiceState {
+                load: "loaded".into(),
                 installed: true,
                 enabled: true,
                 active: true,
             },
         );
         assert!(running.note.unwrap().contains("while its window is closed"));
-        assert_eq!(view(false, ServiceState::default()).note, None);
+        assert_eq!(view(false, &ServiceState::default()).note, None);
+    }
+
+    /// Review HIGH 2: an enabled unit systemd refused (`bad-setting`) is
+    /// off, and the note names the load state.
+    #[test]
+    fn daemon_service_view_is_off_for_a_unit_systemd_refused() {
+        let refused = view(
+            false,
+            &ServiceState {
+                load: "bad-setting".into(),
+                installed: false,
+                enabled: true,
+                active: false,
+            },
+        );
+        assert!(!refused.on);
+        assert!(
+            refused
+                .note
+                .as_deref()
+                .unwrap()
+                .contains("LoadState=bad-setting"),
+            "{refused:?}"
+        );
     }
 }

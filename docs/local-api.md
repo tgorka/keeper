@@ -147,7 +147,9 @@ this is why this rung lands after D2.3. In this build it becomes `daemon` only w
 - **Readiness**: under systemd (`$NOTIFY_SOCKET` set, a path or an `@abstract` name; Linux only) `keeperd` sends one
   datagram `READY=1` with `STATUS=launcher` or `STATUS=catalogue` once it holds the lock and `wire.sock` is bound, and
   `STOPPING=1` when a signal stops it. A held lock exits `3` before any `READY=1`. A send that fails is logged and
-  `keeperd` keeps serving. It only sends to that socket from an unbound one; it listens on nothing new.
+  `keeperd` keeps serving. It reads `$NOTIFY_SOCKET` once at start, before any thread exists, and removes it from its
+  environment, so nothing it starts inherits it; it sends non-blocking from an unbound socket and listens on nothing
+  new (an empty `@` name is refused).
 - **Stop**: on SIGTERM or SIGINT it stops accepting, ends every open stream with `end` (`UNAVAILABLE`, `stopping`),
   refuses every new frame `stopping`, lets each call in flight finish within its deadline (a command past it is
   answered `DEADLINE_EXCEEDED` and runs on), then closes each connection, unlinks the socket, releases the lock and

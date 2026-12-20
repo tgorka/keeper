@@ -153,6 +153,9 @@ mod desktop {
     }
 
     pub(super) fn run() -> u8 {
+        // Before any thread exists: `$NOTIFY_SOCKET` is taken out of the
+        // environment, so nothing keeperd starts inherits it.
+        let notifier = crate::notify::take();
         let Args { dir, service } = match args() {
             Ok(args) => args,
             Err(code) => return code,
@@ -174,7 +177,7 @@ mod desktop {
                 return EXIT_FAILURE;
             }
         };
-        let (code, held) = runtime.block_on(serve(lock, service));
+        let (code, held) = runtime.block_on(serve(lock, service, notifier.as_ref()));
         // A command answered `DEADLINE_EXCEEDED` runs on in its task and may
         // still write the ledger: the lock is released only once the
         // runtime, and every task on it, is gone (INV-1).
@@ -188,7 +191,11 @@ mod desktop {
 
     /// Serve until a signal: the exit code, and the lock once the socket
     /// has drained (`None` when keeperd did not start).
-    async fn serve(lock: Arc<DataLock>, service: bool) -> (u8, Option<Arc<DataLock>>) {
+    async fn serve(
+        lock: Arc<DataLock>,
+        service: bool,
+        notifier: Option<&crate::notify::Notifier>,
+    ) -> (u8, Option<Arc<DataLock>>) {
         use tokio::signal::unix::{signal, SignalKind};
         // The handlers exist before the socket does: a signal never finds
         // keeperd serving without them.
@@ -223,12 +230,16 @@ mod desktop {
         } else {
             "launcher"
         };
-        crate::notify::notify(&format!("READY=1\nSTATUS={state}"));
+        if let Some(notifier) = notifier {
+            notifier.notify(&format!("READY=1\nSTATUS={state}"));
+        }
         tokio::select! {
             _ = interrupt.recv() => {}
             _ = terminate.recv() => {}
         }
-        crate::notify::notify("STOPPING=1");
+        if let Some(notifier) = notifier {
+            notifier.notify("STOPPING=1");
+        }
         tracing::info!(target: "keeper::daemon", "keeperd is stopping");
         let lock = headless.stop().await;
         (EXIT_OK, Some(lock))

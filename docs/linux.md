@@ -58,8 +58,11 @@ your system configuration".
 then `programs.keeper.enable = true;` (installs the package into the profile)
 and `programs.keeper.daemon.enable = true;` (links the package's unit as
 `~/.config/systemd/user/keeperd.service` and into
-`graphical-session.target.wants`). `programs.keeper.package` picks another
-package.
+`graphical-session.target.wants`; Linux only, and it needs a package that ships
+`keeperd`). `programs.keeper.package` picks another package. A switch that
+changes the unit reloads the user manager (`systemctl --user daemon-reload`,
+when the user's bus is reachable); a running `keeperd` keeps its old binary
+until it restarts (`systemctl --user restart keeperd`, or the next login).
 
 Without the module: `environment.systemPackages = [ keeper.packages.x86_64-linux.default ];`
 (or `home.packages` under home-manager), or the overlay
@@ -146,7 +149,9 @@ a systemd user unit, `keeperd.service` (the tarball's
   returns when it answers. Another holder of the lock (keeper's window running
   in embedded mode) makes it exit `3` before that, and the unit is `failed`
   without a restart (`RestartPreventExitStatus=2 3`); any other failure is
-  restarted after two seconds.
+  restarted after two seconds, at most five starts a minute
+  (`StartLimitIntervalSec=60s`, `StartLimitBurst=5`): a `keeperd` that keeps
+  failing ends `failed` (`start-limit-hit`) instead of restarting for ever.
 - It is wanted by, ordered after and part of `graphical-session.target`, so it
   starts with the session and takes the environment the session manager (uwsm
   on nixarchy) imports into the user manager, and stops with it. On a stop it
@@ -164,13 +169,19 @@ a systemd user unit, `keeperd.service` (the tarball's
 Settings › Background & dock › *Background service*: on, keeper writes
 `~/.config/systemd/user/keeperd.service` (`$XDG_CONFIG_HOME/systemd/user/` when
 set) with `ExecStart=` naming the `keeperd` beside the running `keeper`, then
-runs `systemctl --user daemon-reload` and `systemctl --user enable
-keeperd.service`; off, it runs `systemctl --user disable --now keeperd.service`
-and leaves the file. Switching on does not start it now: while keeper's window
+runs `systemctl --user daemon-reload`, checks that systemd loaded it
+(`LoadState=loaded`; anything else is an error and the switch stays off), and
+runs `systemctl --user enable keeperd.service`; off, it runs `systemctl --user
+disable --now keeperd.service` and leaves the file. The file is written whole
+(a temporary file beside it, then a rename) and never through a symbolic link:
+when the unit, `systemd/` or `systemd/user/` is a link (home-manager, a
+dotfiles folder), keeper writes nothing and says something else manages it. Switching on does not start it now: while keeper's window
 holds the data directory (embedded mode) a started `keeperd` would only exit
 `3`, so it starts at the next login, as Settings says. A `keeper` in a folder
-whose path holds a quote, a backslash, a dollar sign or a control character is
-refused with a sentence (a unit cannot name it); a `%` is written `%%`. Move
+whose path holds a quote (`"` or `'`), a backslash, a dollar sign, `*`, `?`, `[`,
+`]` or a control character is refused with a sentence (systemd refuses an
+executable path with `'*?[` even quoted, and expands `$`); a `%` is written
+`%%`. Move
 the unpacked tarball and switch it on again to point the unit at the new place.
 
 ## What is different on Linux

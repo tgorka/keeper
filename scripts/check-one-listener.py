@@ -7,7 +7,7 @@ In non-test Rust code under `src-tauri/crates/*/src/**/*.rs` (skipping
 - `UnixListener::bind` is allowed only under `src-tauri/crates/keeper-wire/src/`.
 - `TcpListener::bind` is allowed only in `src-tauri/crates/keeper-core/src/org_account/loopback.rs`
   (plus named legacy/testkit exceptions below).
-- `UdpSocket::bind` and abstract-namespace socket helpers
+- `UdpSocket::bind`, `UnixDatagram::bind`/`bind_addr`, and abstract-namespace socket helpers
   (`from_abstract_name`, `SocketAddr::from_abstract`) are forbidden everywhere
   but `src-tauri/crates/keeperd/src/notify.rs`, which names systemd's
   `$NOTIFY_SOCKET` (`@name`) as the destination of one datagram sent from an
@@ -43,6 +43,7 @@ CHECKS = (
     ("UnixListener::bind", re.compile(r"\bUnixListener::bind\b")),
     ("TcpListener::bind", re.compile(r"\bTcpListener::bind\b")),
     ("UdpSocket::bind", re.compile(r"\bUdpSocket::bind\b")),
+    ("UnixDatagram::bind", re.compile(r"\bUnixDatagram::bind(?:_addr)?\b")),
     (
         "abstract-namespace",
         re.compile(r"\b(?:SocketAddr::from_abstract|from_abstract_name)\b"),

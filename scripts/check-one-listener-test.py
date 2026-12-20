@@ -126,6 +126,17 @@ def main() -> None:
             "pub fn rogue(p: &str) { let _ = std::os::unix::net::UnixListener::bind(p); }\n",
         )
         run_check(tree, False, "keeperd/src/notify.rs:2", "keeperd notify bind RED")
+        write_file(
+            notify,
+            "pub fn to() { let _ = SocketAddr::from_abstract_name(b\"notify\"); }\n"
+            "pub fn rogue(a: &SocketAddr) { let _ = UnixDatagram::bind_addr(a); }\n",
+        )
+        run_check(tree, False, "keeperd/src/notify.rs:2", "keeperd notify datagram bind_addr RED")
+        write_file(
+            notify,
+            "pub fn rogue(p: &str) { let _ = std::os::unix::net::UnixDatagram::bind(p); }\n",
+        )
+        run_check(tree, False, "forbidden UnixDatagram::bind", "datagram bind RED")
 
     print("one-listener self-tests passed")
 
