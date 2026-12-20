@@ -1004,6 +1004,10 @@ pub fn watch_settings(data_dir: Option<PathBuf>) {
         if matches!(key, "agents.server_url" | "agents.view_mode") {
             crate::hq_ipc::reconcile();
         }
+        // Story E05 S2 (D-3): the embedded app's `wire/state.db` follows the
+        // agents server's settings, for `keeperd`'s next start.
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        crate::wire::agent_setting_changed(key);
         if settings_sync::synced_file(key).is_some() {
             if let (Some(data_dir), Some(d)) = (data_dir.as_deref(), descriptor()) {
                 crate::account_move::note_changed(data_dir, &d.id, key);
@@ -2238,8 +2242,11 @@ pub async fn device_name_set(
     name: String,
 ) -> Result<DeviceNameVm, IpcError> {
     let data_dir = state.platform.data_dir().map_err(to_ipc_error)?;
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if crate::hq_ipc::in_daemon_mode() {
+        return rename_in_daemon_mode(state, &data_dir, Some(name)).await;
+    }
     let hq = crate::hq_ipc::service();
-    refuse_in_daemon_mode(hq.as_ref())?;
     let directory = rename_directory(hq.as_ref());
     let after = device_name::plan_set(&data_dir, &name, &system_host(), &directory)
         .map_err(device_name_error)?;
@@ -2251,25 +2258,53 @@ pub async fn device_name_set(
 #[tauri::command]
 pub async fn device_name_reset(state: State<'_, AppState>) -> Result<DeviceNameVm, IpcError> {
     let data_dir = state.platform.data_dir().map_err(to_ipc_error)?;
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if crate::hq_ipc::in_daemon_mode() {
+        return rename_in_daemon_mode(state, &data_dir, None).await;
+    }
     let hq = crate::hq_ipc::service();
-    refuse_in_daemon_mode(hq.as_ref())?;
     let directory = rename_directory(hq.as_ref());
     let after = device_name::plan_reset(&data_dir, &system_host(), &directory)
         .map_err(device_name_error)?;
     rename_to(state, &data_dir, hq, after).await
 }
 
-/// The agents server's directory as this device holds it; unread — a
-/// rename refused, saying so — while the service has not started.
-/// keeper's window in daemon mode holds no agents server (story E05 S1):
-/// a rename answers [`crate::hq_ipc::DAEMON_REFUSAL`], never "not started".
-pub(crate) fn refuse_in_daemon_mode(hq: Option<&Arc<keeper_core::hq::Hq>>) -> Result<(), IpcError> {
-    if hq.is_none() && crate::hq_ipc::in_daemon_mode() {
-        return Err(crate::hq_ipc::daemon_refusal());
+/// A rename in keeper's window attached to `keeperd` (story E05 S2): the
+/// agents server's directory as keeperd's replicas hold it plans the name
+/// (Rust's sentence refuses it, nothing changed); the account's record
+/// follows as embedded; then keeperd keeps the name in `wire/state.db` and
+/// tells its agents server (`device_renamed`), and a relay that fails fails
+/// the rename; only then is the window's own `keeper.db` written.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+async fn rename_in_daemon_mode(
+    state: State<'_, AppState>,
+    data_dir: &Path,
+    name: Option<String>,
+) -> Result<DeviceNameVm, IpcError> {
+    let directory: keeper_daemon::window::DeviceDirectory =
+        crate::relay::call_as("device_directory", serde_json::json!({})).await?;
+    let directory: device_name::DirectoryRead = directory.into();
+    let after = match name {
+        Some(name) => device_name::plan_set(data_dir, &name, &system_host(), &directory),
+        None => device_name::plan_reset(data_dir, &system_host(), &directory),
     }
-    Ok(())
+    .map_err(device_name_error)?;
+    rename_account_device(state, &after).await?;
+    // keeperd first (the re-check of story E05 S2), as for the other agents
+    // keys: its `wire/state.db` is the copy that counts in daemon mode, so a
+    // relay that fails fails the rename and the window's copy is not
+    // written; then the window's own `keeper.db`.
+    let name = match after.source {
+        device_name::DeviceNameSource::You => Some(after.name.clone()),
+        device_name::DeviceNameSource::System => None,
+    };
+    crate::relay::call("device_renamed", serde_json::json!({"name": name})).await?;
+    device_name::store(data_dir, &after).map_err(to_ipc_error)?;
+    Ok(after)
 }
 
+/// The agents server's directory as this device holds it; unread — a
+/// rename refused, saying so — while the service has not started.
 fn rename_directory(hq: Option<&Arc<keeper_core::hq::Hq>>) -> device_name::DirectoryRead {
     hq.map_or_else(
         || Err(device_name::Unread::default()),

@@ -46,6 +46,9 @@ pub const ATTACH_WITHIN: Duration = Duration::from_secs(5);
 /// writes its mirror; `None` clears it.
 pub type ServerUrlSink = Arc<dyn Fn(Option<String>) + Send + Sync>;
 
+/// What runs when the attached shell detaches (its subscriptions end).
+pub type DetachSink = Arc<dyn Fn() + Send + Sync>;
+
 /// One domain the shell holds, as its report says it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReportedDomain {
@@ -166,6 +169,7 @@ pub fn window_cooling_down() -> OpError {
 pub struct ShellLink {
     state: Arc<Mutex<State>>,
     server_url: Arc<OnceLock<ServerUrlSink>>,
+    detached: Arc<OnceLock<DetachSink>>,
 }
 
 /// An attach in progress, taken by [`ShellLink::reserve`]: no other shell
@@ -295,6 +299,12 @@ impl ShellLink {
         }
     }
 
+    /// What runs at each detach (set once; `keeperd` ends the window's
+    /// subscriptions).
+    pub fn on_detach(&self, sink: DetachSink) {
+        let _ = self.detached.set(sink);
+    }
+
     /// Take the right to attach: refused while a shell is attached or
     /// another attach is in progress.
     pub fn reserve(&self) -> Result<Reservation, AttachError> {
@@ -345,6 +355,8 @@ impl ShellLink {
             generation
         };
         drop(reservation);
+        // A sink is set only by a host that mirrors the window's address;
+        // keeperd sets none since story E05 S2 (D-3): `wire/state.db` holds it.
         self.mirror(frame.server_url);
         tracing::info!(target: "keeper::daemon", generation, "a shell attached");
         let link = self.clone();
@@ -454,6 +466,9 @@ impl ShellLink {
         let Some(attached) = attached else {
             return;
         };
+        if let Some(sink) = self.detached.get() {
+            sink();
+        }
         for (_, waiter) in attached.waiters {
             match waiter {
                 Waiter::Call(tx) => {

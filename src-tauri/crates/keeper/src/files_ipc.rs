@@ -21,6 +21,8 @@ use keeper_files_api::local::{ReleaseMode, Trigger};
 use keeper_files_api::roles::DriveRoles;
 use keeper_ports::LinkState;
 
+use crate::hq_ipc::Relayed;
+
 /// How often the success edge is looked for.
 #[cfg_attr(not(desktop), allow(dead_code))]
 const ROUND_POLL: Duration = Duration::from_secs(30);
@@ -91,6 +93,18 @@ pub async fn files_set_folder(
     drive: String,
     folder: PathBuf,
 ) -> Result<(), IpcError> {
+    // Daemon mode (story E05 S2): the folder picked here is set on
+    // keeperd's drive state.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if crate::hq_ipc::in_daemon_mode() {
+        crate::relay::call(
+            "files_set_folder",
+            serde_json::json!({"domain": domain, "drive": drive, "folder": folder}),
+        )
+        .await?;
+        roles_changed(&app);
+        return Ok(());
+    }
     with_files(domain, move |files| files.set_folder(&drive, &folder)).await?;
     roles_changed(&app);
     Ok(())
@@ -103,11 +117,16 @@ pub async fn files_set_folder(
 pub async fn files_roles(
     domain: String,
     drive: String,
-) -> Result<BTreeMap<String, String>, IpcError> {
+) -> Result<Relayed<BTreeMap<String, String>>, IpcError> {
+    relayed!(
+        "files_roles",
+        serde_json::json!({"domain": domain, "drive": drive})
+    );
     with_files(domain, move |files| {
         files.roles(&drive).map(|roles| roles.0)
     })
     .await
+    .map(Relayed::Here)
 }
 
 /// Give `drive` exactly `roles` on this device (stored beside its folder and
@@ -123,6 +142,16 @@ pub async fn files_set_roles(
     drive: String,
     roles: BTreeMap<String, String>,
 ) -> Result<(), IpcError> {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if crate::hq_ipc::in_daemon_mode() {
+        crate::relay::call(
+            "files_set_roles",
+            serde_json::json!({"domain": domain, "drive": drive, "roles": roles}),
+        )
+        .await?;
+        roles_changed(&app);
+        return Ok(());
+    }
     with_files(domain, move |files| {
         let mut set = DriveRoles::default();
         for (role, folder) in &roles {
@@ -143,17 +172,36 @@ fn roles_changed(app: &tauri::AppHandle) {
 
 /// Pin a file or folder: kept here and fetched as it arrives.
 #[tauri::command]
-pub async fn files_pin(domain: String, drive: String, path: String) -> Result<Pinned, IpcError> {
+pub async fn files_pin(
+    domain: String,
+    drive: String,
+    path: String,
+) -> Result<Relayed<Pinned>, IpcError> {
+    relayed!(
+        "files_pin",
+        serde_json::json!({"domain": domain, "drive": drive, "path": path})
+    );
     with_files(domain, move |files| {
         files.pin(&at(drive, path), &mut |_| {})
     })
     .await
+    .map(Relayed::Here)
 }
 
 /// Remove a pin; whether there was one.
 #[tauri::command]
-pub async fn files_unpin(domain: String, drive: String, path: String) -> Result<bool, IpcError> {
-    with_files(domain, move |files| files.unpin(&at(drive, path))).await
+pub async fn files_unpin(
+    domain: String,
+    drive: String,
+    path: String,
+) -> Result<Relayed<bool>, IpcError> {
+    relayed!(
+        "files_unpin",
+        serde_json::json!({"domain": domain, "drive": drive, "path": path})
+    );
+    with_files(domain, move |files| files.unpin(&at(drive, path)))
+        .await
+        .map(Relayed::Here)
 }
 
 /// Fetch one file into its drive's folder.
@@ -162,11 +210,16 @@ pub async fn files_materialize(
     domain: String,
     drive: String,
     path: String,
-) -> Result<Materialized, IpcError> {
+) -> Result<Relayed<Materialized>, IpcError> {
+    relayed!(
+        "files_materialize",
+        serde_json::json!({"domain": domain, "drive": drive, "path": path})
+    );
     with_files(domain, move |files| {
         files.materialize(&at(drive, path), &mut |_| {})
     })
     .await
+    .map(Relayed::Here)
 }
 
 /// Let one file go from this device now (*Release*).
@@ -175,14 +228,23 @@ pub async fn files_dehydrate(
     domain: String,
     drive: String,
     path: String,
-) -> Result<Listed, IpcError> {
-    with_files(domain, move |files| files.dehydrate(&at(drive, path))).await
+) -> Result<Relayed<Listed>, IpcError> {
+    relayed!(
+        "files_dehydrate",
+        serde_json::json!({"domain": domain, "drive": drive, "path": path})
+    );
+    with_files(domain, move |files| files.dehydrate(&at(drive, path)))
+        .await
+        .map(Relayed::Here)
 }
 
 /// *Release now*: one pass over every drive of `domain` with a folder.
 #[tauri::command]
-pub async fn files_release_now(domain: String) -> Result<Vec<DriveRelease>, IpcError> {
-    with_files(domain, move |files| files.release(Trigger::Request)).await
+pub async fn files_release_now(domain: String) -> Result<Relayed<Vec<DriveRelease>>, IpcError> {
+    relayed!("files_release_now", serde_json::json!({"domain": domain}));
+    with_files(domain, move |files| files.release(Trigger::Request))
+        .await
+        .map(Relayed::Here)
 }
 
 /// Set `drive`'s release mode (`None` removes it).
@@ -191,11 +253,16 @@ pub async fn files_set_release_mode(
     domain: String,
     drive: String,
     mode: Option<ReleaseMode>,
-) -> Result<(), IpcError> {
+) -> Result<Relayed<()>, IpcError> {
+    relayed!(
+        "files_set_release_mode",
+        serde_json::json!({"domain": domain, "drive": drive, "mode": mode})
+    );
     with_files(domain, move |files| {
         files.set_release_mode(&drive, mode.as_ref())
     })
     .await
+    .map(Relayed::Here)
 }
 
 /// The success edge: every held domain whose replica is connected with

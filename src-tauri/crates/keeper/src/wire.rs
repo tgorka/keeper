@@ -95,9 +95,14 @@ pub(crate) fn state() -> Option<Arc<keeper_daemon::state::StateStore>> {
 /// [`STATE`]. A store that does not open is logged: the switches then read
 /// off and Settings changes nothing.
 async fn open_state(lock: Arc<DataLock>) {
-    let opened =
-        tauri::async_runtime::spawn_blocking(move || keeper_daemon::state::StateStore::open(&lock))
-            .await;
+    let opened = tauri::async_runtime::spawn_blocking(move || {
+        let store = keeper_daemon::state::StateStore::open(&lock)?;
+        // Story E05 S2 (D-3): the embedded app holds the store too, so the
+        // agents server's settings it stores in `keeper.db` reach it.
+        mirror_agent_settings(&store, lock.data_dir(), None);
+        Ok::<_, keeper_daemon::state::StateError>(store)
+    })
+    .await;
     match opened {
         Ok(Ok(store)) => {
             let _ = STATE.set(Arc::new(store));
@@ -107,6 +112,93 @@ async fn open_state(lock: Arc<DataLock>) {
         }
         Err(_) => tracing::error!("wire/state.db's opening did not finish; the socket stays off"),
     }
+}
+
+/// Copy the agents server's settings (`keeper_daemon::state::AGENT_KEYS`)
+/// as this app's `keeper.db` stores them — rows, never a settings file's
+/// value — into `store` (story E05 S2, D-3): the embedded app holds
+/// `wire/state.db` under `keeper.lock`, so a change made while daemon mode is
+/// off (a pairing, the server, the view mode, the name, the default agent)
+/// is what `keeperd` reads at its next start.
+///
+/// - `only: None` (the store's opening, an account move's silenced writes):
+///   each key `keeper.db` holds a row for, where it differs. A key it holds
+///   no row for (`keeper.db` absent, or behind a `keeperd` that ran on
+///   `state.db` alone) is never cleared: nobody changed it (the re-check).
+/// - `only: Some(key)` (the settings observer heard `key` written): that key
+///   alone, removed when its row is gone (an explicit clear).
+///
+/// Written only when it differs; a failure is a WARN line. Never in keeper's
+/// window attached to `keeperd`, which holds no store.
+pub(crate) fn mirror_agent_settings(
+    store: &keeper_daemon::state::StateStore,
+    data_dir: &Path,
+    only: Option<&str>,
+) {
+    use keeper_daemon::state::AGENT_KEYS;
+    if crate::shell_mode::is_shell() {
+        return;
+    }
+    let keys: Vec<&str> = match only {
+        Some(key) => AGENT_KEYS.iter().copied().filter(|k| *k == key).collect(),
+        None => AGENT_KEYS.to_vec(),
+    };
+    if keys.is_empty() {
+        return;
+    }
+    let stored = match keeper_core::registry::stored_settings(data_dir, &keys) {
+        Ok(stored) => stored,
+        Err(error) => {
+            tracing::warn!(%error, "keeper.db's agents settings were not read for wire/state.db");
+            return;
+        }
+    };
+    let held = store.agent_settings();
+    let wanted: Vec<(&str, Option<String>)> = keys
+        .iter()
+        .filter_map(|key| {
+            let row = stored.get(*key).cloned();
+            if row.is_none() && only.is_none() {
+                return None;
+            }
+            let now = held
+                .iter()
+                .find(|(k, _)| k == key)
+                .and_then(|(_, v)| v.clone());
+            (now != row).then_some((*key, row))
+        })
+        .collect();
+    if wanted.is_empty() {
+        return;
+    }
+    if let Err(error) = store.set_agent_settings(&wanted) {
+        tracing::warn!(%error, "the agents settings were not mirrored into wire/state.db");
+    }
+}
+
+/// A setting was written to `keeper.db` (the settings observer): when it is
+/// one of the agents server's, the embedded app's `wire/state.db` follows
+/// for that key ([`mirror_agent_settings`]). Nothing before the store opens,
+/// and nothing in keeper's window attached to `keeperd`.
+pub(crate) fn agent_setting_changed(key: &str) {
+    if !keeper_daemon::state::AGENT_KEYS.contains(&key) {
+        return;
+    }
+    let (Some(store), Some(lock)) = (STATE.get(), LOCK.get()) else {
+        return;
+    };
+    mirror_agent_settings(store, lock.data_dir(), Some(key));
+}
+
+/// Settings were written with the settings observer silenced (an account
+/// move's synced records, story 121.2): the embedded app's `wire/state.db`
+/// follows whatever of the agents server's keys `keeper.db` now holds
+/// ([`mirror_agent_settings`] with no key: it never clears one).
+pub(crate) fn agent_settings_maybe_changed() {
+    let (Some(store), Some(lock)) = (STATE.get(), LOCK.get()) else {
+        return;
+    };
+    mirror_agent_settings(store, lock.data_dir(), None);
 }
 
 /// Why the lock could not be asked for, logged once logging is up.
@@ -518,6 +610,124 @@ pub(crate) fn start(data_dir: PathBuf) {
 
 #[cfg(test)]
 mod tests {
+    /// Story E05 S2 (D-3): the embedded app's `wire/state.db` holds the
+    /// agents server's settings as its `keeper.db` stores them once the
+    /// store opens, and follows a later change through the settings observer.
+    /// Uses the process's statics (nextest runs it in a process of its own).
+    #[test]
+    fn the_embedded_store_mirrors_the_agents_settings() {
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().expect("dir");
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).expect("0700");
+        let server = keeper_ports::server::ServerUrl::parse("https://hq.example")
+            .expect("parses")
+            .expect("an address");
+        keeper_core::registry::set_agents_server_url(dir.path(), Some(&server)).expect("stored");
+        keeper_core::registry::set_device_name(dir.path(), "desk").expect("stored");
+        let lock = Arc::new(
+            keeper_wire_api::DataLock::acquire(dir.path(), "wire test").expect("the lock"),
+        );
+        let store = keeper_daemon::state::StateStore::open(&lock).expect("opens");
+        super::mirror_agent_settings(&store, dir.path(), None);
+        let value = |store: &keeper_daemon::state::StateStore, key: &str| {
+            store
+                .agent_settings()
+                .into_iter()
+                .find(|(k, _)| *k == key)
+                .and_then(|(_, v)| v)
+        };
+        assert_eq!(
+            value(&store, "agents.server_url").as_deref(),
+            Some(server.as_str())
+        );
+        assert_eq!(value(&store, "device.name").as_deref(), Some("desk"));
+        assert_eq!(value(&store, "agents.view_mode"), None);
+
+        let _ = super::STATE.set(Arc::new(store));
+        let _ = super::LOCK.set(lock);
+        crate::account_ipc::watch_settings(None);
+        keeper_core::registry::set_agents_view_mode(
+            dir.path(),
+            keeper_core::hq::live::AgentViewModeVm::Thinking,
+        )
+        .expect("stored");
+        keeper_core::registry::clear_device_name(dir.path()).expect("cleared");
+        let store = super::STATE.get().expect("the store");
+        assert_eq!(
+            value(store, "agents.view_mode").as_deref(),
+            Some("thinking")
+        );
+        assert_eq!(
+            value(store, "device.name"),
+            None,
+            "a removed row is removed"
+        );
+    }
+
+    /// The re-check of story E05 S2: the embedded app's opening never clears
+    /// a key `keeper.db` holds no row for (absent, or behind a `keeperd` that
+    /// ran on `wire/state.db` alone), and a change mirrors its own key alone:
+    /// keeperd's other values stand.
+    #[test]
+    fn the_embedded_open_never_clears_and_a_change_mirrors_its_key_alone() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().expect("dir");
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).expect("0700");
+        let lock = keeper_wire_api::DataLock::acquire(dir.path(), "wire test").expect("the lock");
+        let store = keeper_daemon::state::StateStore::open(&lock).expect("opens");
+        store
+            .set_agent_settings(&[
+                ("agents.server_url", Some("https://kept.example".to_owned())),
+                ("agents.default", Some("nixie".to_owned())),
+            ])
+            .expect("keeperd's values");
+        let value = |key: &str| {
+            store
+                .agent_settings()
+                .into_iter()
+                .find(|(k, _)| *k == key)
+                .and_then(|(_, v)| v)
+        };
+
+        // No keeper.db at all: nothing changes.
+        super::mirror_agent_settings(&store, dir.path(), None);
+        assert_eq!(
+            value("agents.server_url").as_deref(),
+            Some("https://kept.example")
+        );
+        assert_eq!(value("agents.default").as_deref(), Some("nixie"));
+
+        // A keeper.db holding one key only: that key is mirrored, nothing cleared.
+        keeper_core::registry::set_agents_view_mode(
+            dir.path(),
+            keeper_core::hq::live::AgentViewModeVm::Thinking,
+        )
+        .expect("stored");
+        super::mirror_agent_settings(&store, dir.path(), None);
+        assert_eq!(value("agents.view_mode").as_deref(), Some("thinking"));
+        assert_eq!(
+            value("agents.server_url").as_deref(),
+            Some("https://kept.example")
+        );
+        assert_eq!(value("agents.default").as_deref(), Some("nixie"));
+
+        // A change mirrors its own key, and its row removed is an explicit clear.
+        keeper_core::registry::set_device_name(dir.path(), "desk").expect("stored");
+        super::mirror_agent_settings(&store, dir.path(), Some("device.name"));
+        assert_eq!(value("device.name").as_deref(), Some("desk"));
+        keeper_core::registry::clear_device_name(dir.path()).expect("cleared");
+        super::mirror_agent_settings(&store, dir.path(), Some("device.name"));
+        assert_eq!(value("device.name"), None);
+        assert_eq!(
+            value("agents.server_url").as_deref(),
+            Some("https://kept.example")
+        );
+        assert_eq!(value("agents.default").as_deref(), Some("nixie"));
+    }
+
     /// E02.2: the shell's own wire task on Linux, end to end. Each test leans on
     /// the process's statics (the lock, the store), so each runs in its own
     /// process, as nextest runs them.

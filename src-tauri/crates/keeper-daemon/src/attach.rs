@@ -46,7 +46,9 @@ pub struct AttachReport {
     pub domains: Vec<ReportedDomain>,
     /// The notes vaults it holds, by id.
     pub vaults: Vec<String>,
-    /// `agents.server_url`, for `keeperd`'s mirror.
+    /// `agents.server_url` as the window's `keeper.db` holds it: since story
+    /// E05 S2 (D-3) a `keeperd` keeps its own in `wire/state.db` and changes
+    /// nothing for it; a `keeperd` of before it mirrors this.
     pub server_url: Option<String>,
 }
 

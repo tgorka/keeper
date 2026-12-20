@@ -26,6 +26,8 @@ use ts_rs::TS;
 
 use crate::core_ipc::CoreError;
 
+use crate::hq_ipc::Relayed;
+
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn refusal(message: String) -> IpcError {
@@ -163,7 +165,8 @@ fn now_ms() -> i64 {
 /// drives still answer. A domain whose roots cannot be read now is left out
 /// and logged; the others still answer.
 #[tauri::command]
-pub async fn files_readonly_roots() -> Result<Vec<ReadOnlyRootVm>, IpcError> {
+pub async fn files_readonly_roots() -> Result<Relayed<Vec<ReadOnlyRootVm>>, IpcError> {
+    relayed!("files_readonly_roots", serde_json::json!({}));
     let hq = hq()?;
     tauri::async_runtime::spawn_blocking(move || {
         let domains: Vec<(String, Option<Writes>)> = hq
@@ -187,7 +190,7 @@ pub async fn files_readonly_roots() -> Result<Vec<ReadOnlyRootVm>, IpcError> {
                 }
             }
         }
-        roots
+        Relayed::Here(roots)
     })
     .await
     .map_err(|error| refusal(error.to_string()))
@@ -199,7 +202,11 @@ pub async fn files_readonly_list(
     domain: String,
     drive: String,
     path: String,
-) -> Result<ReadOnlyListingVm, IpcError> {
+) -> Result<Relayed<ReadOnlyListingVm>, IpcError> {
+    relayed!(
+        "files_readonly_list",
+        serde_json::json!({"domain": domain, "drive": drive, "path": path})
+    );
     let hq = hq()?;
     tauri::async_runtime::spawn_blocking(move || {
         let files = open(&hq, &domain, false)?;
@@ -208,7 +215,7 @@ pub async fn files_readonly_list(
             .map_err(|error| error.to_string())?;
         // What write-back is doing in the drive's folder (119.2).
         listing.card.write_back = crate::files_ipc::write_back_card(&domain, &listing.card.drive);
-        Ok::<_, String>(listing)
+        Ok::<_, String>(Relayed::Here(listing))
     })
     .await
     .map_err(|error| refusal(error.to_string()))?
@@ -233,6 +240,15 @@ pub async fn files_readonly_get(
             account_id: None,
             retriable: false,
         });
+    }
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if crate::hq_ipc::in_daemon_mode() {
+        return crate::relay::call(
+            "files_readonly_get",
+            serde_json::json!({"domain": domain, "entry_id": entry_id}),
+        )
+        .await
+        .map(|_| ());
     }
     let hq = hq()?;
     tauri::async_runtime::spawn_blocking(move || {

@@ -40,6 +40,52 @@ pub const PAIR_OFFER_EVENT: &str = "hq-pair-offer";
 /// The process's agents server service, set once by [`init`].
 static HQ: OnceLock<Arc<Hq>> = OnceLock::new();
 
+/// A command's answer, byte-for-byte as the webview reads it: what this
+/// process's own `Hq` answered (embedded), or what keeperd's answered over
+/// the pair (daemon mode, story E05 S2), as the JSON it sent. Untagged, so
+/// both serialize as the bare value.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[serde(untagged)]
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
+pub enum Relayed<T> {
+    Here(T),
+    Pair(serde_json::Value),
+}
+
+/// What pairing a code answers in daemon mode (story E05 S2, D-4): the
+/// pairing's record is keeper-core's own keychain item and its writer
+/// writes `keeper.db`, so a device pairs while keeper's background service
+/// is off.
+pub(crate) const PAIR_IN_DAEMON_MODE: &str = "Pair this device while keeper's background \
+     service is off (Settings › Agents › Local socket › Daemon mode), then turn it back on.";
+
+/// [`PAIR_IN_DAEMON_MODE`] as the webview's error: not supported, not
+/// retriable; nothing is written.
+pub(crate) fn pair_refusal() -> IpcError {
+    IpcError {
+        code: IpcErrorCode::Unsupported,
+        message: PAIR_IN_DAEMON_MODE.to_owned(),
+        account_id: None,
+        retriable: false,
+    }
+}
+
+/// In daemon mode, after keeperd stored a setting the agents server reads
+/// (D-3), the window keeps its own `keeper.db` copy the same, so embedded
+/// mode agrees: `write` over the window's data directory. A failure is a
+/// WARN line; keeperd's value stands (no attach changes keeperd's
+/// `wire/state.db`), and embedded mode reads the older copy until the
+/// setting is changed again.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn keep_here(what: &str, write: impl FnOnce(&std::path::Path) -> Result<(), String>) {
+    let written = keeper_core::platform::Platform::data_dir(&crate::ipc::DesktopPlatform)
+        .map_err(|error| error.to_string())
+        .and_then(|dir| write(&dir));
+    if let Err(error) = written {
+        tracing::warn!(%error, what, "the window's own copy of an agents setting was not written");
+    }
+}
+
 /// What an Hq-backed feature of keeper's window answers in daemon mode
 /// (story E05 S1, D-1): `keeperd` owns the agents server — the replicas,
 /// their sync and the device credential — and the window builds none, so
@@ -376,17 +422,20 @@ fn error(error: HqError) -> IpcError {
 /// Stream the agents server's status — the databases, the devices, a pending
 /// pairing link — at once, then every change.
 #[tauri::command]
-pub fn hq_status_subscribe(channel: Channel<HqStatusVm>) -> Result<String, IpcError> {
+pub async fn hq_status_subscribe(
+    channel: Channel<Relayed<HqStatusVm>>,
+) -> Result<String, IpcError> {
+    relayed_stream!("hq_status", serde_json::json!({}), channel);
     let mut status = hq()?.status();
     let current = status.borrow_and_update().clone();
-    if let Err(error) = channel.send(current) {
+    if let Err(error) = channel.send(Relayed::Here(current)) {
         tracing::warn!(%error, "the agents server status subscription could not start");
     }
     let start = move |_: String| {
         tauri::async_runtime::spawn(async move {
             while status.changed().await.is_ok() {
                 let current = status.borrow_and_update().clone();
-                if channel.send(current).is_err() {
+                if channel.send(Relayed::Here(current)).is_err() {
                     return;
                 }
             }
@@ -405,17 +454,20 @@ pub fn hq_status_unsubscribe(subscription_id: String) {
 /// the ones left, and how current the view is — at once, then every change.
 /// Rust decides all of it; this is a call site.
 #[tauri::command]
-pub fn hq_domains_subscribe(channel: Channel<DomainsVm>) -> Result<String, IpcError> {
+pub async fn hq_domains_subscribe(
+    channel: Channel<Relayed<DomainsVm>>,
+) -> Result<String, IpcError> {
+    relayed_stream!("hq_domains", serde_json::json!({}), channel);
     let mut domains = hq()?.domains();
     let current = domains.borrow_and_update().clone();
-    if let Err(error) = channel.send(current) {
+    if let Err(error) = channel.send(Relayed::Here(current)) {
         tracing::warn!(%error, "the domains subscription could not start");
     }
     let start = move |_: String| {
         tauri::async_runtime::spawn(async move {
             while domains.changed().await.is_ok() {
                 let current = domains.borrow_and_update().clone();
-                if channel.send(current).is_err() {
+                if channel.send(Relayed::Here(current)).is_err() {
                     return;
                 }
             }
@@ -433,10 +485,25 @@ pub fn hq_domains_unsubscribe(subscription_id: String) {
 /// Set `agents.server_url`: blank clears it; a refused address is returned
 /// as its sentence and nothing is stored.
 #[tauri::command]
-pub async fn hq_server_set(url: String) -> Result<HqStatusVm, IpcError> {
+pub async fn hq_server_set(url: String) -> Result<Relayed<HqStatusVm>, IpcError> {
+    // Daemon mode (D-3): keeperd stores and follows it; then the window's
+    // own `keeper.db` copy, so embedded mode agrees.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if in_daemon_mode() {
+        let status = crate::relay::call("hq_server_set", serde_json::json!({"url": url})).await?;
+        keep_here("agents.server_url", |dir| {
+            let server =
+                keeper_ports::server::ServerUrl::parse(&url).map_err(|error| error.to_string())?;
+            keeper_core::registry::set_agents_server_url(dir, server.as_ref())
+                .map_err(|error| error.to_string())
+        });
+        // No mirror: keeperd stored the value itself, and the window's copy
+        // may not have been written.
+        return Ok(Relayed::Pair(status));
+    }
     let status = hq()?.set_server(&url).await.map_err(error)?;
     mirror_server_url();
-    Ok(status)
+    Ok(Relayed::Here(status))
 }
 
 /// `agents.server_url` may have changed: `keeperd`'s mirror follows when
@@ -448,23 +515,33 @@ fn mirror_server_url() {
 
 /// Forget the server: this device's copies of it, then its pairing.
 #[tauri::command]
-pub async fn hq_server_forget() -> Result<HqStatusVm, IpcError> {
+pub async fn hq_server_forget() -> Result<Relayed<HqStatusVm>, IpcError> {
     // The models come through this server's general domain (story 121.3).
     crate::org_models::interrupt();
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if in_daemon_mode() {
+        // Forgetting keeps the address; keeperd's own store already holds it.
+        let status = crate::relay::call("hq_server_forget", serde_json::json!({})).await?;
+        return Ok(Relayed::Pair(status));
+    }
     let status = hq()?.forget().await.map_err(error)?;
     mirror_server_url();
-    Ok(status)
+    Ok(Relayed::Here(status))
 }
 
 /// A code (and its QR) another device of this person can redeem.
 #[tauri::command]
-pub async fn hq_pair_start() -> Result<HqPairCodeVm, IpcError> {
-    hq()?.pair_start().await.map_err(error)
+pub async fn hq_pair_start() -> Result<Relayed<HqPairCodeVm>, IpcError> {
+    relayed!("hq_pair_start", serde_json::json!({}));
+    hq()?.pair_start().await.map_err(error).map(Relayed::Here)
 }
 
 /// Redeem a code, or a pairing link, typed or pasted on this device.
 #[tauri::command]
 pub async fn hq_pair_redeem(code: String) -> Result<HqStatusVm, IpcError> {
+    if in_daemon_mode() {
+        return Err(pair_refusal());
+    }
     let status = hq()?.pair_redeem(&code).await.map_err(error)?;
     mirror_server_url();
     Ok(status)
@@ -473,6 +550,9 @@ pub async fn hq_pair_redeem(code: String) -> Result<HqStatusVm, IpcError> {
 /// Pair with the server of the link a scanned QR opened.
 #[tauri::command]
 pub async fn hq_pair_offer_accept() -> Result<HqStatusVm, IpcError> {
+    if in_daemon_mode() {
+        return Err(pair_refusal());
+    }
     let status = hq()?.accept_offer().await.map_err(error)?;
     mirror_server_url();
     Ok(status)
@@ -480,22 +560,32 @@ pub async fn hq_pair_offer_accept() -> Result<HqStatusVm, IpcError> {
 
 /// Forget the link a scanned QR opened.
 #[tauri::command]
-pub fn hq_pair_offer_dismiss() -> Result<(), IpcError> {
+pub async fn hq_pair_offer_dismiss() -> Result<Relayed<()>, IpcError> {
+    relayed!("hq_pair_offer_dismiss", serde_json::json!({}));
     hq()?.dismiss_offer();
-    Ok(())
+    Ok(Relayed::Here(()))
 }
 
 /// Remove one of the person's devices from the server; the status after.
 #[tauri::command]
-pub async fn hq_device_revoke(client_id: String) -> Result<HqStatusVm, IpcError> {
-    hq()?.revoke(&client_id).await.map_err(error)
+pub async fn hq_device_revoke(client_id: String) -> Result<Relayed<HqStatusVm>, IpcError> {
+    relayed!(
+        "hq_device_revoke",
+        serde_json::json!({"client_id": client_id})
+    );
+    hq()?
+        .revoke(&client_id)
+        .await
+        .map_err(error)
+        .map(Relayed::Here)
 }
 
 /// The person's newest "new device" notices from their other devices
 /// (S-ID-8): signed in, adopted, or paired with a code.
 #[tauri::command]
-pub async fn hq_enrolments() -> Result<Vec<HqEnrolmentVm>, IpcError> {
-    hq()?.enrolments().await.map_err(error)
+pub async fn hq_enrolments() -> Result<Relayed<Vec<HqEnrolmentVm>>, IpcError> {
+    relayed!("hq_enrolments", serde_json::json!({}));
+    hq()?.enrolments().await.map_err(error).map(Relayed::Here)
 }
 
 /// Run a blocking core call off the async workers.
@@ -550,7 +640,10 @@ fn focus_of(caret: Option<&AgentNoteCaret>) -> Option<AgentFocus> {
 /// Stream the Agents window's rows — every held database merged, read from
 /// the replicas — as a reset, then the changes.
 #[tauri::command]
-pub fn agents_sessions_subscribe(channel: Channel<AgentSessionsBatch>) -> Result<String, IpcError> {
+pub async fn agents_sessions_subscribe(
+    channel: Channel<Relayed<AgentSessionsBatch>>,
+) -> Result<String, IpcError> {
+    relayed_stream!("agents_sessions", serde_json::json!({}), channel);
     let hq = Arc::clone(hq()?);
     let mut changes = hq.changes();
     let start = move |_: String| {
@@ -571,7 +664,10 @@ pub fn agents_sessions_subscribe(channel: Channel<AgentSessionsBatch>) -> Result
                 first = false;
                 if !ops.is_empty() {
                     let total = u32::try_from(rows.len()).unwrap_or(u32::MAX);
-                    if channel.send(AgentSessionsBatch { ops, total }).is_err() {
+                    if channel
+                        .send(Relayed::Here(AgentSessionsBatch { ops, total }))
+                        .is_err()
+                    {
                         return;
                     }
                 }
@@ -594,11 +690,16 @@ pub fn agents_sessions_unsubscribe(subscription_id: String) {
 /// Open a session: stream its view — messages, approvals, what is still
 /// arriving — at once, then whole on every change.
 #[tauri::command]
-pub fn agent_session_open(
+pub async fn agent_session_open(
     database: String,
     session_id: String,
-    channel: Channel<AgentSessionViewVm>,
+    channel: Channel<Relayed<AgentSessionViewVm>>,
 ) -> Result<String, IpcError> {
+    relayed_stream!(
+        "agent_session",
+        serde_json::json!({"database": database, "session_id": session_id}),
+        channel
+    );
     let hq = Arc::clone(hq()?);
     let key = session(database, session_id);
     hq.open_session(&key).map_err(error)?;
@@ -617,7 +718,7 @@ pub fn agent_session_open(
                 };
                 match view {
                     Ok(view) if shown.as_ref() != Some(&view) => {
-                        if channel.send(view.clone()).is_err() {
+                        if channel.send(Relayed::Here(view.clone())).is_err() {
                             end(&id);
                             return;
                         }
@@ -668,8 +769,23 @@ pub fn agent_session_close(subscription_id: String) {
 #[tauri::command]
 pub async fn agent_view_prefs_set(
     patch: AgentViewPrefsPatch,
-) -> Result<AgentViewPrefsVm, IpcError> {
-    blocking(move |hq| hq.set_view_prefs(patch)).await
+) -> Result<Relayed<AgentViewPrefsVm>, IpcError> {
+    // Daemon mode (D-3): keeperd stores and follows it; then the window's
+    // own `keeper.db` copy.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if in_daemon_mode() {
+        let prefs =
+            crate::relay::call("agent_view_prefs_set", serde_json::json!({"patch": patch})).await?;
+        if let Some(mode) = patch.view_mode {
+            keep_here("agents.view_mode", |dir| {
+                keeper_core::registry::set_agents_view_mode(dir, mode).map_err(|e| e.to_string())
+            });
+        }
+        return Ok(Relayed::Pair(prefs));
+    }
+    blocking(move |hq| hq.set_view_prefs(patch))
+        .await
+        .map(Relayed::Here)
 }
 
 /// Switch a tool the agent offers off or back on for one session.
@@ -679,8 +795,14 @@ pub async fn agent_session_tool_set(
     session_id: String,
     name: String,
     on: bool,
-) -> Result<(), IpcError> {
-    blocking(move |hq| hq.set_session_tool(&session(database, session_id), &name, on)).await
+) -> Result<Relayed<()>, IpcError> {
+    relayed!(
+        "agent_session_tool_set",
+        serde_json::json!({"database": database, "session_id": session_id, "name": name, "on": on})
+    );
+    blocking(move |hq| hq.set_session_tool(&session(database, session_id), &name, on))
+        .await
+        .map(Relayed::Here)
 }
 
 /// Tick a drive for the session's agent to read, or untick it; keeper-core
@@ -691,8 +813,14 @@ pub async fn agent_session_drive_set(
     session_id: String,
     drive: String,
     tick: bool,
-) -> Result<(), IpcError> {
-    blocking(move |hq| hq.set_session_drive(&session(database, session_id), &drive, tick)).await
+) -> Result<Relayed<()>, IpcError> {
+    relayed!(
+        "agent_session_drive_set",
+        serde_json::json!({"database": database, "session_id": session_id, "drive": drive, "tick": tick})
+    );
+    blocking(move |hq| hq.set_session_drive(&session(database, session_id), &drive, tick))
+        .await
+        .map(Relayed::Here)
 }
 
 /// Change a session's model or effort, or reset both to the agent's
@@ -705,16 +833,30 @@ pub async fn agent_session_settings_change(
     database: String,
     session_id: String,
     change: keeper_core::hq::settings::AgentSettingsChange,
-) -> Result<keeper_core::hq::settings::AgentSettingsChangedVm, IpcError> {
-    blocking(move |hq| hq.change_session_settings(&session(database, session_id), change)).await
+) -> Result<Relayed<keeper_core::hq::settings::AgentSettingsChangedVm>, IpcError> {
+    relayed!(
+        "agent_session_settings_change",
+        serde_json::json!({"database": database, "session_id": session_id, "change": change})
+    );
+    blocking(move |hq| hq.change_session_settings(&session(database, session_id), change))
+        .await
+        .map(Relayed::Here)
 }
 
 /// The person scrolled to the top of an open session: earlier messages.
 #[tauri::command]
-pub fn agent_session_page_back(database: String, session_id: String) -> Result<(), IpcError> {
+pub async fn agent_session_page_back(
+    database: String,
+    session_id: String,
+) -> Result<Relayed<()>, IpcError> {
+    relayed!(
+        "agent_session_page_back",
+        serde_json::json!({"database": database, "session_id": session_id})
+    );
     hq()?
         .page_back(&session(database, session_id))
         .map_err(error)
+        .map(Relayed::Here)
 }
 
 /// Write a message into a session; it shows as waiting at once. `focus` is
@@ -726,7 +868,13 @@ pub async fn agent_send(
     body: String,
     declines: Vec<ShownApprovalVm>,
     focus: Option<AgentNoteCaret>,
-) -> Result<(), IpcError> {
+) -> Result<Relayed<()>, IpcError> {
+    // Daemon mode: a note's drive is owed (D-5), so the message carries no
+    // focus.
+    relayed!(
+        "agent_send",
+        serde_json::json!({"database": database, "session_id": session_id, "body": body, "declines": declines})
+    );
     blocking(move |hq| {
         let focus = focus_of(focus.as_ref());
         hq.send(
@@ -737,6 +885,7 @@ pub async fn agent_send(
         )
     })
     .await
+    .map(Relayed::Here)
 }
 
 /// The composer's line (109.24): `@<handle> …` starts that agent's thread
@@ -750,7 +899,11 @@ pub async fn agent_send_line(
     line: String,
     declines: Vec<ShownApprovalVm>,
     focus: Option<AgentNoteCaret>,
-) -> Result<(), IpcError> {
+) -> Result<Relayed<()>, IpcError> {
+    relayed!(
+        "agent_send_line",
+        serde_json::json!({"database": database, "session_id": session_id, "line": line, "declines": declines})
+    );
     blocking(move |hq| {
         let focus = focus_of(focus.as_ref());
         hq.send_line(
@@ -761,32 +914,43 @@ pub async fn agent_send_line(
         )
     })
     .await
+    .map(Relayed::Here)
 }
 
 /// What an `@` at the start of a session's draft offers (109.24): Rust's
 /// rows, the same shape as the mid-text menu's.
 #[tauri::command]
-pub fn agent_mention_preview(
+pub async fn agent_mention_preview(
     database: String,
     session_id: String,
     before: String,
     after: String,
-) -> Result<keeper_core::vm::ChatInlinePreviewVm, IpcError> {
+) -> Result<Relayed<keeper_core::vm::ChatInlinePreviewVm>, IpcError> {
+    relayed!(
+        "agent_mention_preview",
+        serde_json::json!({"database": database, "session_id": session_id, "before": before, "after": after})
+    );
     hq()?
         .mention_preview(&session(database, session_id), &before, &after)
         .map_err(error)
+        .map(Relayed::Here)
 }
 
 /// Rust decides both menu rows and how Enter interprets an agents draft.
 #[tauri::command]
-pub fn agent_command_preview(
+pub async fn agent_command_preview(
     database: String,
     session_id: String,
     draft: String,
-) -> Result<keeper_core::vm::ChatCommandPreviewVm, IpcError> {
+) -> Result<Relayed<keeper_core::vm::ChatCommandPreviewVm>, IpcError> {
+    relayed!(
+        "agent_command_preview",
+        serde_json::json!({"database": database, "session_id": session_id, "draft": draft})
+    );
     hq()?
         .command_preview(&session(database, session_id), &draft)
         .map_err(error)
+        .map(Relayed::Here)
 }
 
 /// Revalidate and execute an agents command against the current replica.
@@ -797,7 +961,11 @@ pub async fn agent_command(
     draft: String,
     pick: Option<keeper_core::hq::settings::AgentSettingsPick>,
     declines: Vec<ShownApprovalVm>,
-) -> Result<keeper_core::hq::commands::AgentCommandResultVm, IpcError> {
+) -> Result<Relayed<keeper_core::hq::commands::AgentCommandResultVm>, IpcError> {
+    relayed!(
+        "agent_command",
+        serde_json::json!({"database": database, "session_id": session_id, "draft": draft, "pick": pick, "declines": declines})
+    );
     blocking(move |hq| {
         hq.command(
             &session(database, session_id),
@@ -807,6 +975,7 @@ pub async fn agent_command(
         )
     })
     .await
+    .map(Relayed::Here)
 }
 
 /// Stage the files at `paths` (the paperclip, drag-and-drop) for a message
@@ -819,9 +988,15 @@ pub async fn agent_attach_path(
     database: String,
     session_id: String,
     paths: Vec<String>,
-) -> Result<Vec<String>, IpcError> {
+) -> Result<Relayed<Vec<String>>, IpcError> {
+    relayed!(
+        "agent_attach_path",
+        serde_json::json!({"database": database, "session_id": session_id, "paths": paths})
+    );
     let paths: Vec<std::path::PathBuf> = paths.into_iter().map(Into::into).collect();
-    blocking(move |hq| hq.stage_paths(&session(database, session_id), &paths)).await
+    blocking(move |hq| hq.stage_paths(&session(database, session_id), &paths))
+        .await
+        .map(Relayed::Here)
 }
 
 /// A pasted attachment as `agent_attach_bytes` receives it, read and
@@ -870,7 +1045,9 @@ fn raw_attachment(
 /// `send_attachment_bytes`'s do; `x-database`, `x-session-id`, `x-mime` and
 /// the percent-encoded `x-filename` ride in headers.
 #[tauri::command]
-pub async fn agent_attach_bytes(request: tauri::ipc::Request<'_>) -> Result<String, IpcError> {
+pub async fn agent_attach_bytes(
+    request: tauri::ipc::Request<'_>,
+) -> Result<Relayed<String>, IpcError> {
     let RawAttachment {
         database,
         session_id,
@@ -878,7 +1055,62 @@ pub async fn agent_attach_bytes(request: tauri::ipc::Request<'_>) -> Result<Stri
         name,
         bytes,
     } = raw_attachment(request.body(), request.headers())?;
-    blocking(move |hq| hq.stage_bytes(&session(database, session_id), &name, &mime, bytes)).await
+    // Daemon mode: the bytes go to keeperd as a file of the window's own
+    // (`<data dir>/shell/attach/`, 0600 in a 0700 folder), which keeperd
+    // stages and removes; no bytes cross the pair.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if in_daemon_mode() {
+        let (path, file) = attach_file(&bytes)?;
+        let staged = crate::relay::call(
+            "attach_bytes_file",
+            serde_json::json!({"database": database, "session_id": session_id,
+                               "name": name, "mime": mime, "file": file}),
+        )
+        .await;
+        if staged.is_err() {
+            let _ = std::fs::remove_file(&path);
+        }
+        return staged.map(Relayed::Pair);
+    }
+    blocking(move |hq| hq.stage_bytes(&session(database, session_id), &name, &mime, bytes))
+        .await
+        .map(Relayed::Here)
+}
+
+/// A pasted attachment written for keeperd to stage (daemon mode):
+/// `<data dir>/shell/attach/<ULID>` (`0600`, its folder `0700`); its path,
+/// and its name, which alone keeperd is told.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn attach_file(bytes: &[u8]) -> Result<(std::path::PathBuf, String), IpcError> {
+    use std::io::Write as _;
+    use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
+    let failed = |error: std::io::Error| IpcError {
+        code: IpcErrorCode::Internal,
+        message: format!(
+            "keeper could not hand the pasted file to its background service: {error}"
+        ),
+        account_id: None,
+        retriable: true,
+    };
+    let data_dir = keeper_core::platform::Platform::data_dir(&crate::ipc::DesktopPlatform)
+        .map_err(|error| failed(std::io::Error::other(error.to_string())))?;
+    let dir = data_dir.join(keeper_daemon::window::calls::ATTACH_DIR);
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)
+        .map_err(failed)?;
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).map_err(failed)?;
+    let name = ulid::Ulid::new().to_string();
+    let path = dir.join(&name);
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)
+        .map_err(failed)?;
+    file.write_all(bytes).map_err(failed)?;
+    Ok((path, name))
 }
 
 /// The composer's one Send: every staged file `handles` name, `caption` its
@@ -893,7 +1125,12 @@ pub async fn agent_attach_commit(
     caption: Option<String>,
     declines: Vec<ShownApprovalVm>,
     focus: Option<AgentNoteCaret>,
-) -> Result<(), IpcError> {
+) -> Result<Relayed<()>, IpcError> {
+    relayed!(
+        "agent_attach_commit",
+        serde_json::json!({"database": database, "session_id": session_id, "handles": handles,
+                           "caption": caption, "declines": declines})
+    );
     blocking(move |hq| {
         let focus = focus_of(focus.as_ref());
         hq.commit_attachments(
@@ -905,17 +1142,22 @@ pub async fn agent_attach_commit(
         )
     })
     .await
+    .map(Relayed::Here)
 }
 
 /// The composer let go of staged files without sending them.
 #[tauri::command]
-pub fn agent_attach_release(
+pub async fn agent_attach_release(
     database: String,
     session_id: String,
     handles: Vec<String>,
-) -> Result<(), IpcError> {
+) -> Result<Relayed<()>, IpcError> {
+    relayed!(
+        "agent_attach_release",
+        serde_json::json!({"database": database, "session_id": session_id, "handles": handles})
+    );
     hq()?.release_attachments(&session(database, session_id), &handles);
-    Ok(())
+    Ok(Relayed::Here(()))
 }
 
 /// Open a session with an agent in one database, with its first message;
@@ -929,7 +1171,11 @@ pub async fn agent_session_new(
     body: String,
     pick: Option<keeper_core::hq::settings::AgentSettingsPick>,
     focus: Option<AgentNoteCaret>,
-) -> Result<AgentSessionRef, IpcError> {
+) -> Result<Relayed<AgentSessionRef>, IpcError> {
+    relayed!(
+        "agent_session_new",
+        serde_json::json!({"database": database, "agent_actor": agent_actor, "body": body, "pick": pick})
+    );
     blocking(move |hq| {
         let focus = focus_of(focus.as_ref());
         hq.new_session(
@@ -941,6 +1187,7 @@ pub async fn agent_session_new(
         )
     })
     .await
+    .map(Relayed::Here)
 }
 
 /// Rename the title without changing the session id.
@@ -949,32 +1196,58 @@ pub async fn agent_session_rename(
     database: String,
     session_id: String,
     title: String,
-) -> Result<(), IpcError> {
-    blocking(move |hq| hq.rename_session(&session(database, session_id), &title)).await
+) -> Result<Relayed<()>, IpcError> {
+    relayed!(
+        "agent_session_rename",
+        serde_json::json!({"database": database, "session_id": session_id, "title": title})
+    );
+    blocking(move |hq| hq.rename_session(&session(database, session_id), &title))
+        .await
+        .map(Relayed::Here)
 }
 
 /// Archive a session: its messages leave this device.
 #[tauri::command]
-pub async fn agent_session_archive(database: String, session_id: String) -> Result<(), IpcError> {
-    blocking(move |hq| hq.set_archived(&session(database, session_id), true)).await
+pub async fn agent_session_archive(
+    database: String,
+    session_id: String,
+) -> Result<Relayed<()>, IpcError> {
+    relayed!(
+        "agent_session_archive",
+        serde_json::json!({"database": database, "session_id": session_id})
+    );
+    blocking(move |hq| hq.set_archived(&session(database, session_id), true))
+        .await
+        .map(Relayed::Here)
 }
 
 /// Unarchive a session: its newest messages come back.
 #[tauri::command]
-pub async fn agent_session_unarchive(database: String, session_id: String) -> Result<(), IpcError> {
-    blocking(move |hq| hq.set_archived(&session(database, session_id), false)).await
+pub async fn agent_session_unarchive(
+    database: String,
+    session_id: String,
+) -> Result<Relayed<()>, IpcError> {
+    relayed!(
+        "agent_session_unarchive",
+        serde_json::json!({"database": database, "session_id": session_id})
+    );
+    blocking(move |hq| hq.set_archived(&session(database, session_id), false))
+        .await
+        .map(Relayed::Here)
 }
 
 /// The agents a new session can be opened with, and where it would go.
 #[tauri::command]
-pub async fn agents_choices() -> Result<Vec<AgentChoiceVm>, IpcError> {
-    blocking(|hq| hq.choices()).await
+pub async fn agents_choices() -> Result<Relayed<Vec<AgentChoiceVm>>, IpcError> {
+    relayed!("agents_choices", serde_json::json!({}));
+    blocking(|hq| hq.choices()).await.map(Relayed::Here)
 }
 
 /// The default agent's main conversation, for launch and the docks.
 #[tauri::command]
-pub async fn agent_session_default() -> Result<Option<AgentDefaultSessionVm>, IpcError> {
-    blocking(|hq| hq.default_session()).await
+pub async fn agent_session_default() -> Result<Relayed<Option<AgentDefaultSessionVm>>, IpcError> {
+    relayed!("agent_session_default", serde_json::json!({}));
+    blocking(|hq| hq.default_session()).await.map(Relayed::Here)
 }
 
 /// A person was shown the warning of the tick `tick` of `drive` in the
@@ -985,9 +1258,14 @@ pub async fn agent_note_tick_seen(
     session_id: String,
     drive: String,
     tick: Option<String>,
-) -> Result<(), IpcError> {
+) -> Result<Relayed<()>, IpcError> {
+    relayed!(
+        "agent_note_tick_seen",
+        serde_json::json!({"database": database, "session_id": session_id, "drive": drive, "tick": tick})
+    );
     blocking(move |hq| hq.note_tick_seen(&session(database, session_id), &drive, tick.as_deref()))
         .await
+        .map(Relayed::Here)
 }
 
 /// The drive of the note `note_id` of the vault `vault_id` ([`note_drive`]),
@@ -999,6 +1277,10 @@ pub async fn agent_note_drive(
     vault_id: String,
     note_id: String,
 ) -> Result<Option<String>, IpcError> {
+    // Daemon mode: a drive-backed vault is owed (D-5): no drive.
+    if in_daemon_mode() {
+        return Ok(None);
+    }
     tauri::async_runtime::spawn_blocking(move || {
         note_drive(&vault_id, &note_id).map(|note| note.drive)
     })
@@ -1020,19 +1302,24 @@ pub async fn agent_session_for_note(
     vault_id: String,
     note_id: String,
     pick: Option<keeper_core::hq::settings::AgentSettingsPick>,
-) -> Result<Option<AgentNoteSessionVm>, IpcError> {
+) -> Result<Relayed<Option<AgentNoteSessionVm>>, IpcError> {
+    // Daemon mode: the note's drive is owed (D-5): the default agent's chat,
+    // no drive ticked.
+    relayed!("agent_session_for_note", serde_json::json!({"pick": pick}));
     blocking(move |hq| {
         let drive = note_drive(&vault_id, &note_id).map(|note| note.drive);
         hq.session_for_note(drive.as_deref(), pick.as_ref())
     })
     .await
+    .map(Relayed::Here)
 }
 
 /// Stream the approvals waiting for this person, in every held database.
 #[tauri::command]
-pub fn agent_approvals_subscribe(
-    channel: Channel<Vec<AgentApprovalVm>>,
+pub async fn agent_approvals_subscribe(
+    channel: Channel<Relayed<Vec<AgentApprovalVm>>>,
 ) -> Result<String, IpcError> {
+    relayed_stream!("agent_approvals", serde_json::json!({}), channel);
     let hq = Arc::clone(hq()?);
     let mut changes = hq.changes();
     let start = move |_: String| {
@@ -1046,7 +1333,7 @@ pub fn agent_approvals_subscribe(
                     return;
                 };
                 if shown.as_ref() != Some(&waiting) {
-                    if channel.send(waiting.clone()).is_err() {
+                    if channel.send(Relayed::Here(waiting.clone())).is_err() {
                         return;
                     }
                     shown = Some(waiting);
@@ -1075,7 +1362,12 @@ pub async fn agent_session_approval_decide(
     approval_id: String,
     binding_digest: String,
     approve: bool,
-) -> Result<AgentDecisionOutcomeVm, IpcError> {
+) -> Result<Relayed<AgentDecisionOutcomeVm>, IpcError> {
+    relayed!(
+        "agent_session_approval_decide",
+        serde_json::json!({"database": database, "session_id": session_id, "approval_id": approval_id,
+                           "binding_digest": binding_digest, "approve": approve})
+    );
     blocking(move |hq| {
         hq.decide(
             &session(database, session_id),
@@ -1085,6 +1377,7 @@ pub async fn agent_session_approval_decide(
         )
     })
     .await
+    .map(Relayed::Here)
 }
 
 /// A card's *Always allow …* or *This session only* (109.11): the request
@@ -1101,7 +1394,13 @@ pub async fn agent_approval_always_allow(
     scope: String,
     session_only: bool,
     expires_in_days: Option<u32>,
-) -> Result<AgentDecisionOutcomeVm, IpcError> {
+) -> Result<Relayed<AgentDecisionOutcomeVm>, IpcError> {
+    relayed!(
+        "agent_approval_always_allow",
+        serde_json::json!({"database": database, "session_id": session_id, "approval_id": approval_id,
+                           "binding_digest": binding_digest, "scope": scope,
+                           "session_only": session_only, "expires_in_days": expires_in_days})
+    );
     blocking(move |hq| {
         hq.always_allow(
             &database,
@@ -1116,12 +1415,16 @@ pub async fn agent_approval_always_allow(
         )
     })
     .await
+    .map(Relayed::Here)
 }
 
 /// Stream Settings › Agents › *Always allowed* at once, then on every
 /// change.
 #[tauri::command]
-pub fn agent_grants_subscribe(channel: Channel<AgentGrantsVm>) -> Result<String, IpcError> {
+pub async fn agent_grants_subscribe(
+    channel: Channel<Relayed<AgentGrantsVm>>,
+) -> Result<String, IpcError> {
+    relayed_stream!("agent_grants", serde_json::json!({}), channel);
     let hq = Arc::clone(hq()?);
     // A grant made on another device about an agent that only started
     // serving this person lists once the server is asked again.
@@ -1137,7 +1440,7 @@ pub fn agent_grants_subscribe(channel: Channel<AgentGrantsVm>) -> Result<String,
                     return;
                 };
                 if shown.as_ref() != Some(&grants) {
-                    if channel.send(grants.clone()).is_err() {
+                    if channel.send(Relayed::Here(grants.clone())).is_err() {
                         end(&id);
                         return;
                     }
@@ -1161,8 +1464,17 @@ pub fn agent_grants_unsubscribe(subscription_id: String) {
 /// Revoke one of this person's grants: new uses stop; approvals it already
 /// issued still run.
 #[tauri::command]
-pub async fn agent_grant_revoke(database: String, grant_id: String) -> Result<(), IpcError> {
-    blocking(move |hq| hq.revoke_grant(&database, &grant_id)).await
+pub async fn agent_grant_revoke(
+    database: String,
+    grant_id: String,
+) -> Result<Relayed<()>, IpcError> {
+    relayed!(
+        "agent_grant_revoke",
+        serde_json::json!({"database": database, "grant_id": grant_id})
+    );
+    blocking(move |hq| hq.revoke_grant(&database, &grant_id))
+        .await
+        .map(Relayed::Here)
 }
 
 /// Stream a session's People sheet — its members and who the owner may
@@ -1170,18 +1482,23 @@ pub async fn agent_grant_revoke(database: String, grant_id: String) -> Result<()
 /// before the first sheet is read, so a change landing in between is never
 /// missed. The stream does not hold the session open; the session view does.
 #[tauri::command]
-pub fn agent_session_members_subscribe(
+pub async fn agent_session_members_subscribe(
     database: String,
     session_id: String,
-    channel: Channel<AgentSessionMembersVm>,
+    channel: Channel<Relayed<AgentSessionMembersVm>>,
 ) -> Result<String, IpcError> {
+    relayed_stream!(
+        "agent_session_members",
+        serde_json::json!({"database": database, "session_id": session_id}),
+        channel
+    );
     let hq = Arc::clone(hq()?);
     let key = session(database, session_id);
     let (first, mut changes) = hq.session_members_watched(&key).map_err(error)?;
     let start = move |id: String| {
         tauri::async_runtime::spawn(async move {
             let mut shown = first;
-            if channel.send(shown.clone()).is_err() {
+            if channel.send(Relayed::Here(shown.clone())).is_err() {
                 end(&id);
                 return;
             }
@@ -1194,7 +1511,7 @@ pub fn agent_session_members_subscribe(
                 };
                 match sheet {
                     Ok(sheet) if sheet != shown => {
-                        if channel.send(sheet.clone()).is_err() {
+                        if channel.send(Relayed::Here(sheet.clone())).is_err() {
                             end(&id);
                             return;
                         }
@@ -1224,8 +1541,14 @@ pub async fn agent_session_member_add(
     database: String,
     session_id: String,
     actor_id: String,
-) -> Result<(), IpcError> {
-    blocking(move |hq| hq.add_member(&session(database, session_id), &actor_id)).await
+) -> Result<Relayed<()>, IpcError> {
+    relayed!(
+        "agent_session_member_add",
+        serde_json::json!({"database": database, "session_id": session_id, "actor_id": actor_id})
+    );
+    blocking(move |hq| hq.add_member(&session(database, session_id), &actor_id))
+        .await
+        .map(Relayed::Here)
 }
 
 /// Grant or withdraw a member's reading of thinking and tool results.
@@ -1235,8 +1558,14 @@ pub async fn agent_session_member_reader_set(
     session_id: String,
     actor_id: String,
     reads: bool,
-) -> Result<(), IpcError> {
-    blocking(move |hq| hq.set_member_reader(&session(database, session_id), &actor_id, reads)).await
+) -> Result<Relayed<()>, IpcError> {
+    relayed!(
+        "agent_session_member_reader_set",
+        serde_json::json!({"database": database, "session_id": session_id, "actor_id": actor_id, "reads": reads})
+    );
+    blocking(move |hq| hq.set_member_reader(&session(database, session_id), &actor_id, reads))
+        .await
+        .map(Relayed::Here)
 }
 
 /// Remove a member from a session.
@@ -1245,23 +1574,39 @@ pub async fn agent_session_member_remove(
     database: String,
     session_id: String,
     actor_id: String,
-) -> Result<(), IpcError> {
-    blocking(move |hq| hq.remove_member(&session(database, session_id), &actor_id)).await
+) -> Result<Relayed<()>, IpcError> {
+    relayed!(
+        "agent_session_member_remove",
+        serde_json::json!({"database": database, "session_id": session_id, "actor_id": actor_id})
+    );
+    blocking(move |hq| hq.remove_member(&session(database, session_id), &actor_id))
+        .await
+        .map(Relayed::Here)
 }
 
 /// Leave a session this person does not own.
 #[tauri::command]
-pub async fn agent_session_leave(database: String, session_id: String) -> Result<(), IpcError> {
-    blocking(move |hq| hq.leave_session(&session(database, session_id))).await
+pub async fn agent_session_leave(
+    database: String,
+    session_id: String,
+) -> Result<Relayed<()>, IpcError> {
+    relayed!(
+        "agent_session_leave",
+        serde_json::json!({"database": database, "session_id": session_id})
+    );
+    blocking(move |hq| hq.leave_session(&session(database, session_id)))
+        .await
+        .map(Relayed::Here)
 }
 
 /// Stream every agent's instances — who is online, the definition each
 /// runs — and the person's choice of which answers, at once, then on every
 /// change of a row or of who is present.
 #[tauri::command]
-pub fn agent_instances_subscribe(
-    channel: Channel<Vec<AgentInstancesVm>>,
+pub async fn agent_instances_subscribe(
+    channel: Channel<Relayed<Vec<AgentInstancesVm>>>,
 ) -> Result<String, IpcError> {
+    relayed_stream!("agent_instances", serde_json::json!({}), channel);
     let hq = Arc::clone(hq()?);
     let mut changes = hq.changes();
     let mut present = hq.live_changes();
@@ -1276,7 +1621,7 @@ pub fn agent_instances_subscribe(
                     return;
                 };
                 if shown.as_ref() != Some(&agents) {
-                    if channel.send(agents.clone()).is_err() {
+                    if channel.send(Relayed::Here(agents.clone())).is_err() {
                         end(&id);
                         return;
                     }
@@ -1304,8 +1649,17 @@ pub fn agent_instances_unsubscribe(subscription_id: String) {
 /// Choose which instance of an agent answers: `order`'s first, then the
 /// rest while it is offline — one row in each database shared with it.
 #[tauri::command]
-pub async fn agent_instances_set(agent_actor: String, order: Vec<String>) -> Result<(), IpcError> {
-    blocking(move |hq| hq.set_agent_instances(&agent_actor, &order)).await
+pub async fn agent_instances_set(
+    agent_actor: String,
+    order: Vec<String>,
+) -> Result<Relayed<()>, IpcError> {
+    relayed!(
+        "agent_instances_set",
+        serde_json::json!({"agent_actor": agent_actor, "order": order})
+    );
+    blocking(move |hq| hq.set_agent_instances(&agent_actor, &order))
+        .await
+        .map(Relayed::Here)
 }
 
 /// Said to the webview when the default agent as keeper reads it moved
@@ -1328,15 +1682,29 @@ pub(crate) fn default_agent_applied(app: &tauri::AppHandle) {
 /// from what the replicas hold now (never waits); a failure is reported by
 /// the webview.
 #[tauri::command]
-pub async fn agents_default_get() -> Result<DefaultAgentVm, IpcError> {
-    blocking(|hq| hq.default_agent()).await
+pub async fn agents_default_get() -> Result<Relayed<DefaultAgentVm>, IpcError> {
+    relayed!("agents_default_get", serde_json::json!({}));
+    blocking(|hq| hq.default_agent()).await.map(Relayed::Here)
 }
 
 /// Make `agent` (an actor id) the default agent, or clear it with `None`,
 /// and answer with the default agent as it now reads. Every failure is a
 /// WARN line (R381), the core's.
 #[tauri::command]
-pub async fn agents_default_set(agent: Option<String>) -> Result<DefaultAgentVm, IpcError> {
+pub async fn agents_default_set(
+    agent: Option<String>,
+) -> Result<Relayed<DefaultAgentVm>, IpcError> {
+    // Daemon mode (D-3): keeperd checks and stores it; then the window's own
+    // `keeper.db` copy.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if in_daemon_mode() {
+        let read =
+            crate::relay::call("agents_default_set", serde_json::json!({"agent": agent})).await?;
+        keep_here("agents.default", |dir| {
+            keeper_core::hq::default_agent::store(dir, agent.as_deref()).map_err(|e| e.to_string())
+        });
+        return Ok(Relayed::Pair(read));
+    }
     let hq = Arc::clone(hq()?);
     tauri::async_runtime::spawn_blocking(move || hq.set_default_agent(agent.as_deref()))
         .await
@@ -1352,6 +1720,7 @@ pub async fn agents_default_set(agent: Option<String>) -> Result<DefaultAgentVm,
             account_id: None,
             retriable: false,
         })
+        .map(Relayed::Here)
 }
 
 /// The person put the launch's "Choose the agent keeper opens when it
@@ -1359,21 +1728,39 @@ pub async fn agents_default_set(agent: Option<String>) -> Result<DefaultAgentVm,
 /// updated. A failure is a WARN line (R381), the core's, and the webview
 /// says it.
 #[tauri::command]
-pub async fn agents_default_chooser_dismiss() -> Result<(), IpcError> {
-    blocking(|hq| hq.dismiss_default_chooser()).await
+pub async fn agents_default_chooser_dismiss() -> Result<Relayed<()>, IpcError> {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if in_daemon_mode() {
+        let done =
+            crate::relay::call("agents_default_chooser_dismiss", serde_json::json!({})).await?;
+        keep_here("ui.default_agent_chooser_dismissed", |dir| {
+            keeper_core::hq::default_agent::dismiss_chooser(dir).map_err(|e| e.to_string())
+        });
+        return Ok(Relayed::Pair(done));
+    }
+    blocking(|hq| hq.dismiss_default_chooser())
+        .await
+        .map(Relayed::Here)
 }
 
 /// *Speak to*'s agents (AD-384, 108.2): every agent of every database this
 /// device holds, each with the value `voice_target_set` stores to choose
 /// it.
 #[tauri::command]
-pub async fn voice_agent_targets() -> Result<Vec<VoiceAgentTargetVm>, IpcError> {
-    blocking(|hq| hq.voice_agent_targets()).await
+pub async fn voice_agent_targets() -> Result<Relayed<Vec<VoiceAgentTargetVm>>, IpcError> {
+    relayed!("voice_agent_targets", serde_json::json!({}));
+    blocking(|hq| hq.voice_agent_targets())
+        .await
+        .map(Relayed::Here)
 }
 
 /// The agents a spoken turn may go to, by actor id — refused while the
 /// replicas on disk are still opening (`Hq::spoken_agents`).
 pub(crate) async fn spoken_agents() -> Result<Vec<String>, IpcError> {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if in_daemon_mode() {
+        return crate::relay::call_as("spoken_agents", serde_json::json!({})).await;
+    }
     blocking(|hq| hq.spoken_agents()).await
 }
 
@@ -1409,6 +1796,11 @@ pub(crate) fn drop_spoken_answer() {
 /// before it starts: a question that is no longer the voice turn's never
 /// sends, and a newer one stops it.
 pub(crate) fn send_spoken(question: u64, agent: String, text: String) {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if in_daemon_mode() {
+        send_spoken_relayed(question, agent, text);
+        return;
+    }
     let work = tauri::async_runtime::spawn(async move {
         let sent = blocking(move |hq| {
             let ask = hq.spoken_send(&agent, &text)?;
@@ -1452,6 +1844,73 @@ pub(crate) fn send_spoken(question: u64, agent: String, text: String) {
     }
 }
 
+/// [`send_spoken`] in daemon mode: keeperd sends the question and follows
+/// its answer (the `spoken_answer` stream); the voice turn hears each step
+/// as it does embedded. In the same slot, so a newer question stops it.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn send_spoken_relayed(question: u64, agent: String, text: String) {
+    use keeper_daemon::window::SpokenItem;
+    let work = tauri::async_runtime::spawn(async move {
+        let mut asked: Option<(AgentSessionRef, String)> = None;
+        let followed = crate::relay::run(
+            "spoken_answer",
+            serde_json::json!({"agent": agent, "text": text}),
+            move |item| {
+                let Ok(item) = serde_json::from_value::<SpokenItem>(item) else {
+                    return true;
+                };
+                match item {
+                    SpokenItem::Sent {
+                        database,
+                        session_id,
+                        question: asked_text,
+                        agent_name,
+                    } => {
+                        tracing::info!(%database, "agents: sent what the voice turn heard to the person's agent");
+                        crate::voice_ipc::note_sent(question, &agent_name);
+                        asked = Some((session(database, session_id), asked_text));
+                    }
+                    SpokenItem::FirstText { after_ms } => {
+                        crate::voice_ipc::note_answer_chunk(question, after_ms);
+                    }
+                    SpokenItem::Anchored => {
+                        if let Some((key, asked_text)) = asked.clone() {
+                            crate::voice_ipc::answer_anchored(question, key, asked_text);
+                        }
+                    }
+                    SpokenItem::Sentence { text, end } => {
+                        crate::voice_ipc::answer_sentence(
+                            question,
+                            keeper_core::voice::speech::Sentence { text, end },
+                        );
+                    }
+                    SpokenItem::Complete { rest } => crate::voice_ipc::answer_complete(
+                        question,
+                        rest.map(|rest| keeper_core::voice::speech::Sentence {
+                            text: rest.text,
+                            end: rest.end,
+                        }),
+                    ),
+                    SpokenItem::Failed { why } => {
+                        tracing::warn!(message = %why, "agents: a spoken question was not answered");
+                        crate::voice_ipc::answer_failed(question, why);
+                    }
+                }
+                true
+            },
+        )
+        .await;
+        if let Err(refusal) = followed {
+            tracing::warn!(message = %refusal.message, "agents: a spoken question was not sent");
+            crate::voice_ipc::answer_failed(question, refusal.message);
+        }
+    });
+    let current = crate::voice_ipc::question_now();
+    if let Some(stopped) = spoken_answer().install(question, current, work) {
+        stopped.abort();
+    }
+}
+
 /// Write where the person stopped hearing a spoken answer in `key` — the
 /// heard row whose `metadata` is [`keeper_core::hq::spoken::HeardMark`]'s
 /// (R-HQ-68). Called by `voice_ipc` by name, so no `voice*.rs` reaches the
@@ -1460,6 +1919,15 @@ pub(crate) async fn spoken_heard(
     key: AgentSessionRef,
     metadata: serde_json::Value,
 ) -> Result<(), IpcError> {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if in_daemon_mode() {
+        return crate::relay::call(
+            "spoken_heard",
+            serde_json::json!({"key": key, "metadata": metadata}),
+        )
+        .await
+        .map(|_| ());
+    }
     blocking(move |hq| hq.spoken_heard(&key, metadata)).await
 }
 
@@ -1491,12 +1959,45 @@ mod tests {
         assert!(!refused.retriable);
         assert_eq!(unavailable_sentence(), DAEMON_REFUSAL);
         assert!(service().is_none());
-        let refused = hq_pair_offer_dismiss().expect_err("refused");
-        assert_eq!(refused.message, DAEMON_REFUSAL);
-        // A rename of this device (Settings › This device's name) says the
-        // same, never "not started".
-        let renamed = crate::account_ipc::refuse_in_daemon_mode(None).expect_err("refused");
-        assert_eq!(renamed.message, DAEMON_REFUSAL);
+    }
+
+    /// Story E05 S2 (D-4): pairing a code in daemon mode is refused with its
+    /// own sentence, not supported and not retriable, and nothing is
+    /// written.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn pairing_a_code_in_daemon_mode_is_refused() {
+        crate::shell_mode::act_as_shell_for_test();
+        for refused in [
+            hq_pair_redeem("0000-0000".to_owned())
+                .await
+                .expect_err("refused"),
+            hq_pair_offer_accept().await.expect_err("refused"),
+        ] {
+            assert_eq!(refused.message, PAIR_IN_DAEMON_MODE);
+            assert_eq!(refused.code, IpcErrorCode::Unsupported);
+            assert!(!refused.retriable);
+        }
+    }
+
+    /// Story E05 S2: what the webview reads is the same JSON whether this
+    /// process's `Hq` answered or keeperd's did over the pair.
+    #[test]
+    fn a_relayed_answer_serializes_as_the_embedded_one() {
+        let vm = keeper_core::hq::live::AgentViewPrefsVm::default();
+        let here = serde_json::to_string(&Relayed::Here(vm)).expect("json");
+        let pair =
+            serde_json::to_string(&Relayed::<keeper_core::hq::live::AgentViewPrefsVm>::Pair(
+                serde_json::to_value(vm).expect("value"),
+            ))
+            .expect("json");
+        assert_eq!(here, pair);
+        assert_eq!(here, serde_json::to_string(&vm).expect("json"));
+        let unit = serde_json::to_string(&Relayed::Here(())).expect("json");
+        assert_eq!(
+            unit,
+            serde_json::to_string(&Relayed::<()>::Pair(serde_json::Value::Null)).expect("json")
+        );
     }
 
     fn headers(pairs: &[(&'static str, &str)]) -> tauri::http::HeaderMap {

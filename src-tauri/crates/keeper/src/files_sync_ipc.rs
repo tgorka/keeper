@@ -16,6 +16,8 @@ use keeper_core::vm::{IpcError, IpcErrorCode};
 use keeper_files::readonly::Writes;
 use keeper_files::sync_view::{self, DrivesSyncVm, LinkFacts, SyncLink, SyncNowVm};
 
+use crate::hq_ipc::Relayed;
+
 /// The domains whose write-back pass *Sync now* asked for.
 static WAKE: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
 
@@ -65,7 +67,8 @@ fn link_facts(database: Option<&HqDatabaseVm>) -> LinkFacts {
 /// opens with its link, its waiting puts and its drives. A domain that
 /// cannot be read now is listed with its reason.
 #[tauri::command]
-pub async fn files_sync_overview() -> Result<DrivesSyncVm, IpcError> {
+pub async fn files_sync_overview() -> Result<Relayed<DrivesSyncVm>, IpcError> {
+    relayed!("files_sync_overview", serde_json::json!({}));
     let hq = hq()?;
     tauri::async_runtime::spawn_blocking(move || {
         let status = hq.status().borrow().clone();
@@ -100,7 +103,7 @@ pub async fn files_sync_overview() -> Result<DrivesSyncVm, IpcError> {
                 }
             });
         }
-        sync_view::overview(status.server, status.sentence, domains)
+        Relayed::Here(sync_view::overview(status.server, status.sentence, domains))
     })
     .await
     .map_err(|error| refusal(error.to_string()))
@@ -110,7 +113,10 @@ pub async fn files_sync_overview() -> Result<DrivesSyncVm, IpcError> {
 /// replica is connected with nothing in its outbox, and (on a desktop,
 /// where write-back runs) wake write-back's pass; what it did.
 #[tauri::command]
-pub async fn files_sync_now(domain: String) -> Result<SyncNowVm, IpcError> {
+pub async fn files_sync_now(domain: String) -> Result<Relayed<SyncNowVm>, IpcError> {
+    // Daemon mode: keeperd sends the puts, runs the round and wakes its own
+    // write-back pass.
+    relayed!("files_sync_now", serde_json::json!({"domain": domain}));
     let hq = hq()?;
     let write_back = cfg!(desktop);
     let asked = domain.clone();
@@ -128,13 +134,23 @@ pub async fn files_sync_now(domain: String) -> Result<SyncNowVm, IpcError> {
             .unwrap_or_else(PoisonError::into_inner)
             .insert(domain);
     }
-    Ok(done)
+    Ok(Relayed::Here(done))
 }
 
 /// Show `drive`'s folder on this device in the file manager. The folder is
 /// read here from the drive's binding; the webview names only the drive.
 #[tauri::command]
 pub async fn files_sync_reveal(domain: String, drive: String) -> Result<(), IpcError> {
+    // Daemon mode: keeperd names the drive's folder; the window shows it.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if crate::hq_ipc::in_daemon_mode() {
+        let folder: std::path::PathBuf = crate::relay::call_as(
+            "files_path",
+            serde_json::json!({"domain": domain, "drive": drive, "path": null}),
+        )
+        .await?;
+        return reveal(&folder);
+    }
     let hq = hq()?;
     let folder = tauri::async_runtime::spawn_blocking(move || {
         let files = crate::files_readonly_ipc::open_cached(&hq, &domain)?;

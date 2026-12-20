@@ -50,6 +50,8 @@ pub mod daemon_hq;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod desktop;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+pub mod drives;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod headless;
 // Its tests run on Linux too: the plist and the switch over a recorded
 // launchctl. Only the switch's caller (keeper's Settings) is macOS-only.
@@ -81,6 +83,8 @@ pub mod state;
 pub mod store;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod user_file;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub mod window;
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub use daemon_hq::DaemonHq;
@@ -89,7 +93,7 @@ pub use desktop::{
     graph_parts, server_and_state, A2uiSlot, Composed, LiveDispatch, Shell, StateSlot,
 };
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-pub use headless::{Headless, HeadlessError, ShellStarter};
+pub use headless::{Headless, HeadlessError, ShellStarter, Stopped, STOP_WITHIN};
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub use keeper_daemon_api::HostState;
 
@@ -452,3 +456,5 @@ mod tests_headless;
 mod tests_pair;
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod tests_replicas;
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+mod tests_window;

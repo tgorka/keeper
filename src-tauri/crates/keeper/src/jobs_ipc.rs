@@ -85,7 +85,17 @@ impl Drop for AbortOnDrop {
 /// domains or of a held replica's rows, link or outbox. Rust decides all
 /// of it; this is a call site.
 #[tauri::command]
-pub fn jobs_subscribe(channel: Channel<JobsVm>) -> Result<String, IpcError> {
+pub async fn jobs_subscribe(
+    channel: Channel<crate::hq_ipc::Relayed<JobsVm>>,
+) -> Result<String, IpcError> {
+    // Daemon mode (story E05 S2): keeperd's replicas, over the pair.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if crate::hq_ipc::in_daemon_mode() {
+        return crate::relay::subscribe("jobs", serde_json::json!({}), move |item| {
+            channel.send(crate::hq_ipc::Relayed::Pair(item)).is_ok()
+        })
+        .await;
+    }
     let hq: Arc<Hq> = crate::hq_ipc::require()?;
     let start = move |_: String| {
         tauri::async_runtime::spawn(async move {
@@ -106,7 +116,7 @@ pub fn jobs_subscribe(channel: Channel<JobsVm>) -> Result<String, IpcError> {
                 else {
                     return;
                 };
-                if channel.send(vm).is_err() {
+                if channel.send(crate::hq_ipc::Relayed::Here(vm)).is_err() {
                     return;
                 }
                 let (tx, mut rx) = tokio::sync::mpsc::channel::<()>(1);

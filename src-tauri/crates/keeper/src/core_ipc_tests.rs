@@ -947,6 +947,12 @@ mod daemon_mode {
             ("files.decide", false),
             ("wire.settings", false),
             ("wire.proposals", false),
+            // Story E05 S2: keeperd's `window` module, the window's own
+            // reach to the agents server, is never a journey window's.
+            ("window.call", false),
+            ("window.subscribe", false),
+            ("window.next", false),
+            ("window.unsubscribe", false),
             // A decide of the agent surfaces' module, and a real `present`.
             ("a2ui.action_emit", false),
             ("a2ui.surface_upsert", false),
@@ -974,6 +980,8 @@ mod daemon_mode {
         assert_eq!(effect_of("graph.river"), Some(Effect::Read));
         assert_eq!(effect_of("graph.decide"), Some(Effect::Decide));
         assert_eq!(effect_of("wire.settings"), Some(Effect::Secret));
+        assert_eq!(effect_of("window.call"), Some(Effect::Decide));
+        assert_eq!(effect_of("window.next"), Some(Effect::Secret));
         assert_eq!(effect_of("graph.edit"), Some(Effect::Write));
         assert_eq!(effect_of("a2ui.action_emit"), Some(Effect::Decide));
         assert_eq!(effect_of("a2ui.surface_upsert"), Some(Effect::Present));

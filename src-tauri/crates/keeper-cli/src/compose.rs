@@ -169,7 +169,8 @@ mod tests {
     /// with the app's adapter modules keeper-cli does not link (SR-3; story
     /// 123.8): their contract crates' catalogues, read as dev-dependencies.
     /// The a2ui module's too (A2UI/AD-1): no composition lists it before E02.
-    /// And the `wire` module's (KD/AD-18): only `keeperd` composes it.
+    /// And the `wire` module's (KD/AD-18) and the `window` module's (story
+    /// E05 S2): only `keeperd` composes them.
     fn snapshot(runtime: &Runtime) -> String {
         let root = repo_root();
         let digest = |path: &str| {
@@ -184,6 +185,7 @@ mod tests {
         specs.extend(keeper_notes_api::catalogue::OPERATIONS);
         specs.extend(keeper_a2ui_api::catalogue::OPERATIONS);
         specs.extend(keeper_daemon_api::catalogue::OPERATIONS);
+        specs.extend(keeper_daemon_api::window::WINDOW_OPERATIONS);
         specs.sort_by_key(|spec| spec.id);
         let operations: Vec<Value> = specs
             .into_iter()

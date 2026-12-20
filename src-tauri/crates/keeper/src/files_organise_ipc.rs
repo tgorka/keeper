@@ -22,6 +22,8 @@ use keeper_files::organise::{
 use keeper_files::Files;
 use tauri::ipc::Channel;
 
+use crate::hq_ipc::Relayed;
+
 /// The uploads asked to stop, by the run id the pane gave them.
 static CANCELLED: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
 
@@ -74,13 +76,18 @@ pub async fn files_upload_plan(
     drive: String,
     folder: String,
     sources: Vec<String>,
-) -> Result<UploadPlanVm, IpcError> {
+) -> Result<Relayed<UploadPlanVm>, IpcError> {
+    relayed!(
+        "files_upload_plan",
+        serde_json::json!({"domain": domain, "drive": drive, "folder": folder, "sources": sources})
+    );
     with_domain(domain, move |files, writes| {
         files
             .upload_plan(writes, &drive, &folder, &sources)
             .map(|plan| plan.vm().clone())
     })
     .await
+    .map(Relayed::Here)
 }
 
 /// Plan the upload again here (nothing the pane holds is trusted), then run
@@ -94,8 +101,14 @@ pub async fn files_upload_run(
     sources: Vec<String>,
     collide: Collide,
     run_id: String,
-    on_progress: Channel<UploadProgressVm>,
-) -> Result<UploadRunVm, IpcError> {
+    on_progress: Channel<Relayed<UploadProgressVm>>,
+) -> Result<Relayed<UploadRunVm>, IpcError> {
+    // Daemon mode: keeperd plans and runs it (`files_upload`), its progress
+    // and answer streamed back; `files_upload_cancel` names the run there.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if crate::hq_ipc::in_daemon_mode() {
+        return upload_relayed(domain, drive, folder, sources, collide, run_id, on_progress).await;
+    }
     let id = run_id.clone();
     let ran = with_domain(domain, move |files, writes| {
         let plan = files.upload_plan(writes, &drive, &folder, &sources)?;
@@ -104,20 +117,68 @@ pub async fn files_upload_run(
             collide,
             &mut |step| {
                 // A pane that went away stops listening; the upload goes on.
-                let _ = on_progress.send(step);
+                let _ = on_progress.send(Relayed::Here(step));
             },
             &|| cancelled().contains(&run_id),
         )
     })
     .await;
     cancelled().remove(&id);
-    ran
+    ran.map(Relayed::Here)
+}
+
+/// [`files_upload_run`] in daemon mode: the `files_upload` stream on
+/// keeperd, each progress item sent on `on_progress`, its last item the
+/// run's answer.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+async fn upload_relayed(
+    domain: String,
+    drive: String,
+    folder: String,
+    sources: Vec<String>,
+    collide: Collide,
+    run_id: String,
+    on_progress: Channel<Relayed<UploadProgressVm>>,
+) -> Result<Relayed<UploadRunVm>, IpcError> {
+    use keeper_daemon::window::UploadItem;
+    let done: std::sync::Arc<Mutex<Option<serde_json::Value>>> = std::sync::Arc::default();
+    let answer = std::sync::Arc::clone(&done);
+    crate::relay::run(
+        "files_upload",
+        serde_json::json!({"domain": domain, "drive": drive, "folder": folder,
+                           "sources": sources, "collide": collide, "run_id": run_id}),
+        move |item| match serde_json::from_value::<UploadItem>(item) {
+            Ok(UploadItem::Progress { step }) => {
+                let _ = on_progress.send(Relayed::Pair(step));
+                true
+            }
+            Ok(UploadItem::Done { run }) => {
+                *answer.lock().unwrap_or_else(PoisonError::into_inner) = Some(run);
+                false
+            }
+            Err(_) => true,
+        },
+    )
+    .await?;
+    let run = done.lock().unwrap_or_else(PoisonError::into_inner).take();
+    run.map(Relayed::Pair).ok_or_else(|| {
+        refusal("the upload did not finish in keeper's background service".to_owned())
+    })
 }
 
 /// Stop the upload `run_id` before its next file; the file being sent
 /// finishes.
 #[tauri::command]
 pub fn files_upload_cancel(run_id: String) {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if crate::hq_ipc::in_daemon_mode() {
+        tauri::async_runtime::spawn(async move {
+            let _ =
+                crate::relay::call("files_upload_cancel", serde_json::json!({"run_id": run_id}))
+                    .await;
+        });
+        return;
+    }
     cancelled().insert(run_id);
 }
 
@@ -129,11 +190,16 @@ pub async fn files_rename(
     drive: String,
     path: String,
     name: String,
-) -> Result<String, IpcError> {
+) -> Result<Relayed<String>, IpcError> {
+    relayed!(
+        "files_rename",
+        serde_json::json!({"domain": domain, "drive": drive, "path": path, "name": name})
+    );
     with_domain(domain, move |files, writes| {
         files.rename(writes, &drive, &path, &name)
     })
     .await
+    .map(Relayed::Here)
 }
 
 /// What deleting `path` of `drive` would do, in words.
@@ -142,20 +208,34 @@ pub async fn files_delete_plan(
     domain: String,
     drive: String,
     path: String,
-) -> Result<DeletePlanVm, IpcError> {
+) -> Result<Relayed<DeletePlanVm>, IpcError> {
+    relayed!(
+        "files_delete_plan",
+        serde_json::json!({"domain": domain, "drive": drive, "path": path})
+    );
     with_domain(domain, move |files, writes| {
         files.delete_plan(writes, &drive, &path)
     })
     .await
+    .map(Relayed::Here)
 }
 
 /// Delete `path` of `drive`, and everything in it when it is a folder.
 #[tauri::command]
-pub async fn files_delete(domain: String, drive: String, path: String) -> Result<(), IpcError> {
+pub async fn files_delete(
+    domain: String,
+    drive: String,
+    path: String,
+) -> Result<Relayed<()>, IpcError> {
+    relayed!(
+        "files_delete",
+        serde_json::json!({"domain": domain, "drive": drive, "path": path})
+    );
     with_domain(domain, move |files, writes| {
         files.delete_entry(writes, &drive, &path)
     })
     .await
+    .map(Relayed::Here)
 }
 
 /// Make an empty folder `name` in `parent` of `drive`; its path.
@@ -165,11 +245,16 @@ pub async fn files_make_folder(
     drive: String,
     parent: String,
     name: String,
-) -> Result<String, IpcError> {
+) -> Result<Relayed<String>, IpcError> {
+    relayed!(
+        "files_make_folder",
+        serde_json::json!({"domain": domain, "drive": drive, "parent": parent, "name": name})
+    );
     with_domain(domain, move |files, writes| {
         files.make_folder(writes, &drive, &parent, &name)
     })
     .await
+    .map(Relayed::Here)
 }
 
 #[cfg(desktop)]
@@ -178,6 +263,16 @@ async fn brought_here(
     drive: String,
     path: String,
 ) -> Result<std::path::PathBuf, IpcError> {
+    // Daemon mode: keeperd brings the file into its drive's folder and names
+    // it; the window opens or shows it.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if crate::hq_ipc::in_daemon_mode() {
+        return crate::relay::call_as(
+            "files_path",
+            serde_json::json!({"domain": domain, "drive": drive, "path": path}),
+        )
+        .await;
+    }
     with_domain(domain, move |files, writes| {
         files.bring_here(writes, &drive, &path)
     })

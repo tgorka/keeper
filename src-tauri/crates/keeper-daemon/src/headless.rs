@@ -41,6 +41,7 @@ use tokio::sync::watch;
 
 use crate::bound::DaemonBound;
 use crate::daemon_hq::DaemonHq;
+use crate::drives::Drives;
 use crate::manifest::{Hosting, Owner, MODULES, STORES};
 use crate::pair::{attach_pair, LocalChannel};
 use crate::ports::DaemonPorts;
@@ -48,6 +49,7 @@ use crate::proxy::ShellHosted;
 use crate::settings::{HostView, Manifests, StateSource, WireModule};
 use crate::shell::{window_cooling_down, window_unstarted, AttachError, ShellLink};
 use crate::state::{StateError, StateStore};
+use crate::window::{Subscriptions, WindowHost, WindowModule};
 use crate::{store, A2uiSlot, Core, Start, StateSlot};
 
 /// The doors `keeperd` serves while the wire is on.
@@ -92,6 +94,7 @@ pub fn catalogue(module: &str) -> Option<&'static [OperationSpec]> {
         "agents" => keeper_sessions_api::catalogue::AGENTS_OPERATIONS,
         "hq" => keeper_sessions_api::catalogue::HQ_OPERATIONS,
         keeper_link_api::MODULE => keeper_link_api::OPERATIONS,
+        keeper_daemon_api::window::WINDOW_MODULE => keeper_daemon_api::window::WINDOW_OPERATIONS,
         _ => return None,
     })
 }
@@ -468,6 +471,7 @@ fn spawn(starter: &ShellStarter, windows: &Windows) -> std::io::Result<UnixStrea
 /// its own store's slot, then, for each other module of the manifest, a
 /// [`DaemonBound`] over `inner` (daemon-hosted) or a proxy to keeper's
 /// window (shell-hosted).
+#[allow(clippy::too_many_arguments)]
 fn modules(
     store: &Arc<StateStore>,
     a2ui: A2uiSlot,
@@ -476,9 +480,24 @@ fn modules(
     local: &Arc<OnceLock<LocalDispatcher>>,
     manifests: Option<Manifests>,
     view: HostView,
+    window: WindowModule,
 ) -> Result<Vec<Arc<dyn Module>>, HeadlessError> {
+    // Story E05 S2 (E05-REQ-09): `app.domains` answers the person the
+    // domains keeperd's inner core holds now; a wire caller's answer stays
+    // the dispatcher's visible set, from the same live binding.
+    let held = Arc::clone(inner);
+    let domains: keeper_runtime::DomainsProvider = Arc::new(move || {
+        held.live_host()
+            .held()
+            .into_iter()
+            .map(|d| keeper_app_api::DomainVm {
+                server: d.server,
+                domain: d.domain,
+            })
+            .collect()
+    });
     let mut modules: Vec<Arc<dyn Module>> = vec![
-        keeper_runtime::app_module(),
+        keeper_runtime::app_module_with_domains(domains),
         Arc::new(
             WireModule::new(
                 StateSource::Open(Arc::clone(store)),
@@ -489,11 +508,18 @@ fn modules(
             .with_view(view),
         ),
         crate::desktop::a2ui_module(a2ui),
+        // Story E05 S2 (D-1): the window's Hq-backed features, the person's
+        // over the pair alone (every operation `decide` or `secret`).
+        Arc::new(window),
     ];
     for (module, hosting) in MODULES {
         match hosting {
             Hosting::Daemon => {
-                // `app`, `wire` and `a2ui` are keeperd's own, above.
+                // `app`, `wire`, `a2ui` and `window` are keeperd's own,
+                // above.
+                if *module == keeper_daemon_api::window::WINDOW_MODULE {
+                    continue;
+                }
                 let Some(operations) = catalogue(module) else {
                     continue;
                 };
@@ -574,11 +600,51 @@ struct A2uiOwned {
     stopping: watch::Sender<bool>,
 }
 
+/// The whole stop's bound (the re-check of story E05 S2): the socket's
+/// drain, the window's wait ([`WINDOW_EXIT_WITHIN`]), the inner core and
+/// the A2UI opening ([`A2UI_STOP_WAIT`]), [`A2UI_FLUSH`], the window's
+/// uploads with the drives' drivers ([`UPLOAD_STOP_WAIT`]) and
+/// [`HQ_STOP_WITHIN`] each wait for their own bound or what is left of
+/// this one, first come. Inside the unit's `TimeoutStopSec=45` (story E03
+/// S1), with room to exit: a stage cut short only keeps the lock.
+pub const STOP_WITHIN: Duration = Duration::from_secs(40);
+
+/// The socket's drain's share of [`STOP_WITHIN`] (Neon round 3): what a
+/// stalled wire command may hold the stop for, leaving the rest to the
+/// stages that close the stores.
+const DRAIN_WITHIN: Duration = Duration::from_secs(15);
+
+/// How the stop's A2UI flush ended.
+#[derive(Debug, PartialEq, Eq)]
+enum Flushed {
+    Written,
+    /// It ended without writing every row (or never started: no time was
+    /// left); the next start sends them.
+    NotWritten,
+    /// It was still running on its blocking thread at its bound.
+    StillRunning,
+}
+
+/// Run the stop's A2UI flush on a blocking thread until `until`; not at all
+/// once `deadline` (the whole stop's) has passed.
+async fn flush_a2ui<T: Send + 'static, E: Send + 'static>(
+    deadline: tokio::time::Instant,
+    until: tokio::time::Instant,
+    flush: impl FnOnce() -> Result<T, E> + Send + 'static,
+) -> Flushed {
+    if tokio::time::Instant::now() >= deadline {
+        return Flushed::NotWritten;
+    }
+    match tokio::time::timeout_at(until, tokio::task::spawn_blocking(flush)).await {
+        Ok(Ok(Ok(_))) => Flushed::Written,
+        Ok(_) => Flushed::NotWritten,
+        Err(_) => Flushed::StillRunning,
+    }
+}
+
 /// How long the stop waits, in all, for the inner core's tasks and the A2UI
 /// opening to see the stop (a compose already under way finishes inside
-/// it). With the window's wait ([`WINDOW_EXIT_WITHIN`]), [`A2UI_FLUSH`] and
-/// [`HQ_STOP_WITHIN`], the stop's part after the socket's drain stays under
-/// 35 s, inside the unit's `TimeoutStopSec=45` (story E03 S1).
+/// it), within [`STOP_WITHIN`].
 const A2UI_STOP_WAIT: Duration = Duration::from_secs(10);
 
 /// How long the stop waits for the agents server to close its replicas
@@ -586,6 +652,10 @@ const A2UI_STOP_WAIT: Duration = Duration::from_secs(10);
 /// kept until the process exits (a replica's own thread may still hold its
 /// file; INV-1).
 const HQ_STOP_WITHIN: Duration = Duration::from_secs(10);
+
+/// How long keeperd's stop waits for the window's uploads to stop before
+/// their next file (story E05 S2, the security review).
+const UPLOAD_STOP_WAIT: Duration = Duration::from_secs(10);
 
 /// How long the stop waits for the rows still in the coalescing window to
 /// reach the replica's outbox (the app's `QUIT_FLUSH`); what does not is
@@ -740,6 +810,13 @@ pub struct Headless {
     /// The modules bound over keeperd's `Hq` (story E05 S1).
     inner: Arc<Core>,
     hq: Option<DaemonHq>,
+    /// The drives' round and write-back drivers over the `Hq` (story E05
+    /// S2, OKR-2).
+    drives: Arc<Drives>,
+    /// The window's subscriptions (story E05 S2).
+    subscriptions: Arc<Subscriptions>,
+    /// What the window's commands run over (its uploads among them).
+    window_host: Arc<WindowHost>,
     /// Ends the inner core's binding and the stores' log.
     inner_quit: watch::Sender<bool>,
     /// The inner core's binding, the listed domains' follower and the
@@ -925,6 +1002,12 @@ impl Headless {
         if require_mode && store.daemon_mode() != DaemonMode::Daemon {
             return Err(HeadlessError::Embedded);
         }
+        // Story E05 S2 (D-3): the agents server's settings, from
+        // `wire/state.db`, fed to keeper-core before anything reads them
+        // (the `Hq`'s start, the A2UI sync target's server); a file keeps
+        // the keys it sets.
+        let file_set: Vec<&'static str> = crate::daemon_hq::files_set().to_vec();
+        crate::daemon_hq::apply_agent_layers(&store, &file_set);
         // `wire.web` on: the manifests point at this install's host again
         // (a moved bundle, an updated tarball); a failure never fails the
         // start.
@@ -961,12 +1044,26 @@ impl Headless {
             stopping: watch::channel(false).0,
         });
         open_a2ui(&data_dir, &store, hq.as_ref(), &a2ui)?;
-        let mirror = Arc::clone(&store);
-        link.on_server_url(Arc::new(move |value: Option<String>| {
-            if let Err(error) = mirror.set_server_url(value.as_deref()) {
-                tracing::warn!(target: "keeper::daemon", %error, "the agents server's address was not mirrored");
-            }
-        }));
+        // Story E05 S2 (D-3, the security review): in daemon mode keeperd's
+        // `wire/state.db` holds the agents server's settings and nothing the
+        // window reports at its attach changes them (its `keeper.db` may be
+        // absent, empty or behind). They change only through the person's
+        // own `window.call`s, and the embedded app mirrors its `keeper.db`
+        // into the store while it holds the lock (`keeper::wire`).
+        let drives = Arc::new(Drives::default());
+        let subscriptions = Arc::new(Subscriptions::default());
+        {
+            let subscriptions = Arc::clone(&subscriptions);
+            link.on_detach(Arc::new(move || subscriptions.end_all()));
+        }
+        let window_host = Arc::new(WindowHost::new(
+            hq.as_ref().map(DaemonHq::hq),
+            Arc::clone(&store),
+            Arc::clone(&inner),
+            Arc::clone(&drives),
+            file_set,
+        ));
+        let window = WindowModule::new(Arc::clone(&window_host), Arc::clone(&subscriptions));
         let local_slot = Arc::new(OnceLock::new());
         let info = crate::info(build, Vec::new(), Vec::new());
         let version = info.version.clone();
@@ -989,6 +1086,7 @@ impl Headless {
             &local_slot,
             manifests,
             view,
+            window,
         )?;
         let (runtime, local) = Runtime::build(info, composed).map_err(HeadlessError::Start)?;
         let _ = local_slot.set(local.clone());
@@ -1056,7 +1154,7 @@ impl Headless {
             "daemon.stores"
         );
         let inner_quit = watch::channel(false).0;
-        let inner_tasks = follow_hq(
+        let mut inner_tasks = follow_hq(
             &inner,
             &data_dir,
             hq.as_ref(),
@@ -1064,6 +1162,13 @@ impl Headless {
             &store,
             inner_quit.subscribe(),
         );
+        inner_tasks.push(tokio::spawn(
+            Arc::clone(&subscriptions).reap_until(inner_quit.subscribe()),
+        ));
+        // OKR-2: the drives' drivers run over keeperd's `Hq`, window or none.
+        if let Some(hq) = &hq {
+            drives.start(hq.hq());
+        }
         Ok(Self {
             server,
             lock,
@@ -1075,6 +1180,9 @@ impl Headless {
             a2ui,
             inner,
             hq,
+            drives,
+            subscriptions,
+            window_host,
             inner_quit,
             inner_tasks,
             channel,
@@ -1143,6 +1251,25 @@ impl Headless {
         &self.inner
     }
 
+    /// The drives' drivers (story E05 S2).
+    #[must_use]
+    pub fn drives(&self) -> &Arc<Drives> {
+        &self.drives
+    }
+
+    /// The window's subscriptions (story E05 S2).
+    #[must_use]
+    pub fn subscriptions(&self) -> &Arc<Subscriptions> {
+        &self.subscriptions
+    }
+
+    /// What the window's commands run over (its uploads among them).
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn window_host(&self) -> &Arc<WindowHost> {
+        &self.window_host
+    }
+
     /// Serve the shell at the other end of `stream` ([`crate::pair`]): its
     /// requests as the person, its attach and its relays; answers once it
     /// attached (within [`crate::shell::ATTACH_WITHIN`]), or why not. The
@@ -1167,6 +1294,18 @@ impl Headless {
     /// ledger, so the caller releases the lock only once its runtime has
     /// shut down (INV-1).
     pub async fn stop(self) -> Arc<DataLock> {
+        self.stop_reporting().await.lock
+    }
+
+    /// [`Self::stop`], saying whether the lock was kept (the re-check):
+    /// with `lock_kept`, something may still run over the replicas on a
+    /// thread the runtime cannot stop, so the caller lets the runtime go in
+    /// the background and exits, and the kernel releases the lock with the
+    /// process. The whole stop runs under one deadline, [`STOP_WITHIN`]:
+    /// each stage waits for its own bound or what is left of it.
+    pub async fn stop_reporting(self) -> Stopped {
+        let deadline = tokio::time::Instant::now() + STOP_WITHIN;
+        let within = |bound: Duration| deadline.min(tokio::time::Instant::now() + bound);
         let Self {
             server,
             lock,
@@ -1176,15 +1315,26 @@ impl Headless {
             inner_quit,
             inner_tasks,
             hq,
+            drives,
             a2ui,
             link,
             windows,
+            subscriptions,
+            window_host,
             ..
         } = self;
         quit.send_replace(true);
-        let _ = follow.await;
-        server.drain().await;
-        tracing::info!(target: "keeper::daemon", "keeper's socket drained");
+        let _ = tokio::time::timeout_at(deadline, follow).await;
+        // The drain has its own share of the deadline (Neon round 3): a
+        // stalled wire command never eats the stages that close the stores.
+        if tokio::time::timeout_at(within(DRAIN_WITHIN), server.drain())
+            .await
+            .is_ok()
+        {
+            tracing::info!(target: "keeper::daemon", "keeper's socket drained");
+        } else {
+            tracing::warn!(target: "keeper::daemon", "keeper's socket did not drain within the stop's bound");
+        }
         // Relayed calls have been answered; a stream still relayed from the
         // window (one keeperd's own code opened, not a socket's) ends
         // `stopping`, and the window is told `cancel` for it. The shell's
@@ -1197,7 +1347,7 @@ impl Headless {
         let started: Vec<_> =
             std::mem::take(&mut *windows.lock().unwrap_or_else(PoisonError::into_inner));
         if !started.is_empty() {
-            let exited = tokio::time::timeout(WINDOW_EXIT_WITHIN, async {
+            let exited = tokio::time::timeout_at(within(WINDOW_EXIT_WITHIN), async {
                 for reaper in started {
                     let _ = reaper.await;
                 }
@@ -1221,7 +1371,7 @@ impl Headless {
             .take();
         a2ui.stopping.send_replace(true);
         // One bound for the inner tasks and the A2UI opening together.
-        let until = tokio::time::Instant::now() + A2UI_STOP_WAIT;
+        let until = within(A2UI_STOP_WAIT);
         for mut task in inner_tasks {
             if tokio::time::timeout_at(until, &mut task).await.is_err() {
                 task.abort();
@@ -1240,18 +1390,44 @@ impl Headless {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take();
+        // Something cut short past here may still run over a store on a
+        // thread the runtime cannot stop: the lock is then kept until keeperd
+        // exits (INV-1), and keeperd lets its runtime go at once.
+        let mut keep_lock = false;
         if let Some(backend) = backend {
-            let flushed = tokio::time::timeout(
-                A2UI_FLUSH,
-                tokio::task::spawn_blocking(move || backend.flush_all()),
-            )
-            .await;
-            if !matches!(flushed, Ok(Ok(Ok(_)))) {
-                tracing::warn!(target: "keeper::daemon", "a2ui: rows were not all written at the stop; the next start sends them");
+            match flush_a2ui(deadline, within(A2UI_FLUSH), move || backend.flush_all()).await {
+                Flushed::Written => {}
+                Flushed::NotWritten => {
+                    tracing::warn!(target: "keeper::daemon", "a2ui: rows were not all written at the stop; the next start sends them");
+                }
+                Flushed::StillRunning => {
+                    keep_lock = true;
+                    tracing::warn!(target: "keeper::daemon", "a2ui: the flush was still running at the stop's bound; keeperd keeps the data directory's lock until it exits");
+                }
             }
         }
+        // Story E05 S2 (the security review): the window's subscriptions end,
+        // every upload is asked to stop before its next file, and keeperd
+        // waits for them before the replicas close. One still running past
+        // the bound keeps the data directory's lock until keeperd exits.
+        // The drives' drivers end alongside, within the same bound.
+        subscriptions.end_all();
+        window_host.uploads().cancel_all();
+        let (uploads_stopped, drives_stopped) =
+            tokio::time::timeout_at(within(UPLOAD_STOP_WAIT), async {
+                tokio::join!(window_host.uploads().wait(UPLOAD_STOP_WAIT), drives.stop())
+            })
+            .await
+            .unwrap_or((false, false));
+        if !uploads_stopped {
+            tracing::warn!(target: "keeper::daemon", within_s = UPLOAD_STOP_WAIT.as_secs(), running = window_host.uploads().running(), "an upload did not stop within the stop's bound; keeperd keeps the data directory's lock until it exits");
+        }
+        if !drives_stopped {
+            tracing::warn!(target: "keeper::daemon", "a drives pass was still running at the stop; keeperd keeps the data directory's lock until it exits");
+        }
+        keep_lock |= !uploads_stopped || !drives_stopped;
         if let Some(hq) = hq {
-            if tokio::time::timeout(HQ_STOP_WITHIN, hq.shutdown())
+            if tokio::time::timeout_at(within(HQ_STOP_WITHIN), hq.shutdown())
                 .await
                 .is_ok()
             {
@@ -1262,12 +1438,27 @@ impl Headless {
                 // for: the lock is kept until this process exits (the
                 // kernel lets go of it with the descriptor), never handed
                 // back while a replica may be open (INV-1).
-                std::mem::forget(Arc::clone(&lock));
+                keep_lock = true;
                 tracing::warn!(target: "keeper::daemon", within_s = HQ_STOP_WITHIN.as_secs(), "keeper's agents server did not close its replicas within the stop's bound; keeperd keeps the data directory's lock until it exits");
             }
         }
-        lock
+        if keep_lock {
+            std::mem::forget(Arc::clone(&lock));
+        }
+        Stopped {
+            lock,
+            lock_kept: keep_lock,
+        }
     }
+}
+
+/// What [`Headless::stop_reporting`] hands back.
+pub struct Stopped {
+    /// The data directory's lock.
+    pub lock: Arc<DataLock>,
+    /// Whether the lock is kept until the process exits: something may still
+    /// run over the replicas on a thread the runtime cannot stop.
+    pub lock_kept: bool,
 }
 
 /// Start keeperd's `Hq` (once the start is allowed) and bind the inner core
@@ -1541,6 +1732,61 @@ mod stop_tests {
             started.elapsed() >= Duration::from_millis(800),
             "stop returned before the window exited: {:?}",
             started.elapsed()
+        );
+    }
+}
+
+#[cfg(test)]
+mod flush_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use super::{flush_a2ui, Flushed, DRAIN_WITHIN, HQ_STOP_WITHIN, STOP_WITHIN, UPLOAD_STOP_WAIT};
+
+    /// Neon round 3: a drain that uses all of its share still leaves the
+    /// stop the time to wait for the uploads and to close the replicas.
+    #[test]
+    fn a_stalled_drain_leaves_the_stores_their_stages() {
+        assert!(STOP_WITHIN - DRAIN_WITHIN >= UPLOAD_STOP_WAIT + HQ_STOP_WITHIN);
+    }
+
+    /// Neon round 3: the stop's A2UI flush. Written; ended without writing;
+    /// still running at its bound (the lock is then kept); and, with the
+    /// whole stop's deadline gone, never started.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_stops_a2ui_flush_says_how_it_ended() {
+        let soon = || tokio::time::Instant::now() + Duration::from_secs(5);
+        assert_eq!(
+            flush_a2ui(soon(), soon(), || Ok::<usize, ()>(3)).await,
+            Flushed::Written
+        );
+        assert_eq!(
+            flush_a2ui(soon(), soon(), || Err::<usize, ()>(())).await,
+            Flushed::NotWritten
+        );
+        let bound = tokio::time::Instant::now() + Duration::from_millis(100);
+        let stuck = flush_a2ui(soon(), bound, || {
+            std::thread::sleep(Duration::from_secs(2));
+            Ok::<usize, ()>(0)
+        })
+        .await;
+        assert_eq!(stuck, Flushed::StillRunning);
+        let ran = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&ran);
+        let past = tokio::time::Instant::now();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let skipped = flush_a2ui(past, soon(), move || {
+            flag.store(true, Ordering::SeqCst);
+            Ok::<usize, ()>(0)
+        })
+        .await;
+        assert_eq!(skipped, Flushed::NotWritten);
+        assert!(
+            !ran.load(Ordering::SeqCst),
+            "no flush once the deadline passed"
         );
     }
 }

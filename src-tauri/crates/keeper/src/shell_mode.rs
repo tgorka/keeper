@@ -291,8 +291,8 @@ fn hosted_modules(runtime: &keeper_runtime::Runtime) -> Vec<String> {
         .collect()
 }
 
-/// What the shell reports: its hosted modules (`notes`), its vaults, and
-/// `agents.server_url`. No domain: `keeperd` holds them since story E05 S1
+/// What the shell reports: its hosted modules (`notes`), its vaults,
+/// `agents.server_url`, and the agents server's settings (story E05 S2). No domain: `keeperd` holds them since story E05 S1
 /// (D-1), and the window opens no replica.
 fn report(data_dir: &Path, runtime: &keeper_runtime::Runtime) -> AttachReport {
     AttachReport {
@@ -447,7 +447,60 @@ async fn attach_now(app: &AppHandle, data_dir: &Path) -> Result<Arc<ShellChannel
     // keeperd's own (story E05 S1).
     core.set_ticked_vaults(keeperds_vaults(&channel).await);
     follow_report(Arc::clone(&channel), data_dir.to_path_buf(), first);
+    if agents_probe() {
+        tauri::async_runtime::spawn(probe_agents());
+    }
     Ok(channel)
+}
+
+/// A debug build's seam (`KEEPER_TEST_AGENTS_PROBE=1`, story E05 S2): once
+/// attached, the window runs the daemon-mode relay of the Agents window's
+/// first reads — `agents_choices`, then the first batch of
+/// `agents_sessions` — and logs `agents probe: rows=<n>` (target
+/// `keeper::shell`), so an end-to-end test proves the Agents window answers
+/// from keeperd's agents server. A release build has no such seam.
+#[cfg(debug_assertions)]
+fn agents_probe() -> bool {
+    std::env::var_os("KEEPER_TEST_AGENTS_PROBE").is_some_and(|value| value == "1")
+}
+
+#[cfg(not(debug_assertions))]
+fn agents_probe() -> bool {
+    false
+}
+
+/// [`agents_probe`]'s run: the relay's answers, counted.
+async fn probe_agents() {
+    let choices = crate::relay::call("agents_choices", serde_json::json!({})).await;
+    let agents = choices
+        .as_ref()
+        .ok()
+        .and_then(serde_json::Value::as_array)
+        .map_or(0, Vec::len);
+    if let Err(error) = &choices {
+        tracing::warn!(target: "keeper::shell", message = %error.message, "agents probe: agents_choices was refused");
+    }
+    let (sent, mut first) = tokio::sync::mpsc::unbounded_channel();
+    let subscribed =
+        crate::relay::subscribe("agents_sessions", serde_json::json!({}), move |item| {
+            let _ = sent.send(item);
+            false
+        })
+        .await;
+    if let Err(error) = &subscribed {
+        tracing::warn!(target: "keeper::shell", message = %error.message, "agents probe: agents_sessions was refused");
+        return;
+    }
+    let Ok(Some(batch)) = tokio::time::timeout(Duration::from_secs(30), first.recv()).await else {
+        tracing::warn!(target: "keeper::shell", "agents probe: no first batch of agents_sessions");
+        return;
+    };
+    let rows = batch["ops"]
+        .as_array()
+        .and_then(|ops| ops.first())
+        .and_then(|op| op["rows"].as_array())
+        .map_or(0, Vec::len);
+    tracing::info!(target: "keeper::shell", agents, "agents probe: rows={rows}");
 }
 
 /// `keeperd`'s ticked vaults, as `wire.settings` answers them over the pair

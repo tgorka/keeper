@@ -575,9 +575,24 @@ every peer's kernel credentials for the same uid before reading a byte. Three ca
   copy beside it winning a read; macOS: the login keychain) under keeper's own item, so a token either of them
   rotated is the one the other reads. Only its start check may raise the desktop's unlock prompt, once; every
   retry and every later read is quiet. A store that does not answer leaves the domains closed, with one warning,
-  and is asked again in the background; a stop during the check ends it at once and nothing opens after. It reads the agents server's address, the default agent, the view mode and this device's
-  name from the app's `keeper.db` once at its start, read-only, and never writes that file. A debug build alone takes
-  a test store of secrets from a file (`KEEPER_TEST_SECRETS`); a release build has no such seam.
+  and is asked again in the background; a stop during the check ends it at once and nothing opens after. Since E05 S2 the agents server's settings it reads (its address, the default agent, the
+  view mode, this device's name, the default-agent chooser put away) live in `wire/state.db`: keeper's window mirrors
+  them there from its `keeper.db` while it hosts the core (daemon mode off), and keeperd reads them there alone; keeperd
+  never opens `keeper.db` for them after the store's one-time copy, and never writes it. A debug build
+  alone takes a test store of secrets from a file (`KEEPER_TEST_SECRETS`); a release build has no such seam.
+- **The window's Hq-backed features (E05 S2).** In daemon mode keeper's window reaches the agents server keeperd holds
+  — the Agents window, a pairing code shown, a device revoked, drives, the device's name, Settings' proposal statuses
+  — through one module, `window` (`window.call`, `window.subscribe`, `window.next`, `window.unsubscribe`), over its
+  socket pair as the person. Every one is `decide` or `secret`, so no door of `wire.sock` reaches it: each answers
+  `NOT_FOUND`, the bytes of an unknown operation, and `describe` through a door lists none. A subscription has a
+  random 128-bit id, ends when unpolled for a minute, and every one ends when the window's pair detaches. A setting
+  the window changes this way is stored in `wire/state.db` and followed by keeperd's agents server at once; the
+  window keeps its own `keeper.db` copy the same. Nothing the window reports when it attaches changes keeperd's copy:
+  `wire/state.db` is the one that counts in daemon mode, and the embedded app mirrors its `keeper.db` into it while it
+  holds the lock. A pasted attachment reaches keeperd as a file the window writes
+  (`0600`) under `<data dir>/shell/attach/` (`0700`), which keeperd refuses anywhere else and removes once staged.
+  Pairing a code is refused in daemon mode (pair while keeper's background service is off). The forged-parent
+  residual below is unchanged: `window.*` is keeperd's, never the window's to answer, so it is still `notes` alone.
 - **Launcher frame.** With daemon mode on, `wire.sock` exists while the wire is off. Any process running as you can
   send `open_window`, which only focuses keeper's window or starts the installed one — what running `keeper` does
   anyway. It reaches no operation, and the launcher's `hello` names no catalogue digest and no module.
