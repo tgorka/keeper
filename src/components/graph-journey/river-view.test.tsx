@@ -10,6 +10,7 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import axe from "axe-core";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { desktopJourneyShell } from "@/lib/contributions/journey-shell";
 import {
   type CoreClient,
   type CoreError,
@@ -33,6 +34,7 @@ import {
   riverViewNode,
 } from "../../../dev/river-fixture";
 import RiverView, { resetFollowedLinksForTest } from "./river-view";
+import type { JourneyShell } from "./shell-port";
 
 vi.mock("@/lib/ipc/client", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/ipc/client")>()),
@@ -141,8 +143,8 @@ const STORAGE_FAILED: CoreError = {
   retryable: true,
 };
 
-async function opened(fake: Fake) {
-  render(<RiverView />);
+async function opened(fake: Fake, shell: JourneyShell | null = desktopJourneyShell) {
+  render(<RiverView shell={shell ?? undefined} />);
   await waitFor(() => expect(button(RIVER_IDS.root)).toBeInTheDocument());
   return fake;
 }
@@ -1084,6 +1086,19 @@ describe("the leaf viewer and the map it leaves (E02-REQ-33, E02-REQ-34)", () =>
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     expect(fake.rivers).toHaveLength(before.asked);
     expect(after[1]).toHaveAttribute("aria-current", "true");
+  });
+});
+
+describe("the Web UI's binding (RJ/AD-14)", () => {
+  it("offers no Open and opens no shell window without the shell", async () => {
+    vi.mocked(journeyOpenWindow).mockClear();
+    await opened(fakeClient(), null);
+    await travel(RIVER_IDS.notes);
+    expect(screen.queryByRole("button", { name: "Open" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "New window" })).toBeNull();
+    button(RIVER_IDS.journal).focus();
+    fireEvent.keyDown(document.activeElement as Element, { key: "Enter", ctrlKey: true });
+    expect(journeyOpenWindow).not.toHaveBeenCalled();
   });
 });
 

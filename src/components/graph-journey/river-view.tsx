@@ -17,7 +17,15 @@
  */
 import "./river.css";
 import { AppWindow, BookOpen } from "lucide-react";
-import { type KeyboardEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  type KeyboardEvent,
+  Suspense,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { useReducedMotion } from "@/hooks/use-reduced-motion";
 import type {
   DomainVm,
@@ -51,9 +59,9 @@ import {
   stoneDepth,
   stoneOfRow,
 } from "./layout";
-import { LeafViewer } from "./leaf-viewer";
-import { openNodeWindow } from "./new-window";
+import { canOpenWindow, openNodeWindow } from "./new-window";
 import { drawnEdges, RiverEdges, type StoneBox } from "./river-edges";
+import type { JourneyShell } from "./shell-port";
 import { Stone, type StonePlace } from "./stone";
 import { type RiverFocus, type RiverLayout, sameDomain, useRiver } from "./use-river";
 
@@ -340,9 +348,20 @@ export interface RiverViewProps {
   detached?: boolean;
   /** The focus's title, each time a frame lands: a detached window's document title. */
   onFocusTitle?(title: string): void;
+  /**
+   * What only keeper's shell can do (its own windows, the leaf viewer over the files cache), given
+   * by the desktop binding and absent on the web, where Open hides and New window opens a tab
+   * (RJ/AD-14): this chunk imports no shell command, so the web page bundles none.
+   */
+  shell?: JourneyShell;
 }
 
-export default function RiverView({ focus, detached = false, onFocusTitle }: RiverViewProps) {
+export default function RiverView({
+  focus,
+  detached = false,
+  onFocusTitle,
+  shell,
+}: RiverViewProps) {
   // The first frame's focus: the window's, else a journey link opened in keeper's window before the
   // view mounted (it switched to this view), once.
   const [initial] = useState(() => {
@@ -433,13 +452,13 @@ export default function RiverView({ focus, detached = false, onFocusTitle }: Riv
 
   /** Open the selected row in the viewer (E02-REQ-33). */
   const openViewer = useCallback(() => {
-    if (frame === null || selectedRow === null) return;
+    if (shell === undefined || frame === null || selectedRow === null) return;
     const node = rowOf(frame, selectedRow);
     const stone = stoneOfRow(frame, selectedRow);
     if (node === undefined || stone === undefined) return;
     returnFocus.current = node.id;
     setViewing({ node, path: pathTo(frame, stone.node.id) });
-  }, [frame, selectedRow]);
+  }, [frame, selectedRow, shell]);
 
   /** Close the viewer: the map is as it was (E02-REQ-34), focus back on the row. */
   const closeViewer = useCallback(() => setViewing(null), []);
@@ -460,10 +479,12 @@ export default function RiverView({ focus, detached = false, onFocusTitle }: Riv
       const selectedStone = selectedRow === null ? undefined : stoneOfRow(frame, selectedRow);
       const stoneId = id ?? selectedStone?.node.id ?? frame.focus;
       const stone = frame.stones.find((s) => s.node.id === stoneId);
-      if (stone !== undefined) void openNodeWindow(stone.node);
+      if (stone !== undefined) void openNodeWindow(stone.node, shell?.openWindow ?? null);
     },
-    [frame, selectedRow],
+    [frame, selectedRow, shell],
   );
+  // New window: a tab of the extension page on the web, else the shell's own window.
+  const windowsOpen = canOpenWindow(shell?.openWindow ?? null);
 
   // The map's own travel landed (or its crumb deselected the row): if the focused stone, row or
   // crumb went with the old frame, the current stone takes focus. Focus anywhere else (the pager,
@@ -502,13 +523,14 @@ export default function RiverView({ focus, detached = false, onFocusTitle }: Riv
         activate(stone, placeOf(target));
       } else if (row !== undefined) {
         event.preventDefault();
-        if (row === selectedRow) openViewer();
+        if (row === selectedRow && shell !== undefined) openViewer();
         else setSelectedRow(row);
       }
       return;
     }
     // Ctrl Enter: the stone or row it is on, else the selection, opens in its own window.
     if (action.type === "new-window") {
+      if (!windowsOpen) return;
       event.preventDefault();
       newWindow(target?.dataset.stoneButton ?? target?.dataset.rowOf);
       return;
@@ -618,25 +640,29 @@ export default function RiverView({ focus, detached = false, onFocusTitle }: Riv
         {/* biome-ignore lint/a11y/useSemanticElements: a toolbar's group of buttons, not a form's
           fieldset. */}
         <div role="group" aria-label="Open" className="flex items-center gap-1">
-          <button
-            type="button"
-            className="inline-flex items-center gap-1 rounded-md border border-border px-2 py-1 text-xs hover:bg-secondary focus-visible:outline-2 focus-visible:outline-ring disabled:text-muted-foreground"
-            disabled={row === null}
-            onClick={openViewer}
-          >
-            <BookOpen className="size-3.5" aria-hidden />
-            Open
-          </button>
-          <button
-            type="button"
-            className="inline-flex items-center gap-1 rounded-md border border-border px-2 py-1 text-xs hover:bg-secondary focus-visible:outline-2 focus-visible:outline-ring disabled:text-muted-foreground"
-            disabled={frame === null}
-            aria-keyshortcuts="Control+Enter"
-            onClick={() => newWindow()}
-          >
-            <AppWindow className="size-3.5" aria-hidden />
-            New window
-          </button>
+          {shell !== undefined && (
+            <button
+              type="button"
+              className="inline-flex items-center gap-1 rounded-md border border-border px-2 py-1 text-xs hover:bg-secondary focus-visible:outline-2 focus-visible:outline-ring disabled:text-muted-foreground"
+              disabled={row === null}
+              onClick={openViewer}
+            >
+              <BookOpen className="size-3.5" aria-hidden />
+              Open
+            </button>
+          )}
+          {windowsOpen && (
+            <button
+              type="button"
+              className="inline-flex items-center gap-1 rounded-md border border-border px-2 py-1 text-xs hover:bg-secondary focus-visible:outline-2 focus-visible:outline-ring disabled:text-muted-foreground"
+              disabled={frame === null}
+              aria-keyshortcuts="Control+Enter"
+              onClick={() => newWindow()}
+            >
+              <AppWindow className="size-3.5" aria-hidden />
+              New window
+            </button>
+          )}
         </div>
       </header>
       {error !== null && (
@@ -724,14 +750,16 @@ export default function RiverView({ focus, detached = false, onFocusTitle }: Riv
         )}
         <Legend layout={layout} />
       </footer>
-      {viewing !== null && domain !== null && (
-        <LeafViewer
-          domain={domain}
-          node={viewing.node}
-          path={viewing.path}
-          onClose={closeViewer}
-          onJump={jump}
-        />
+      {viewing !== null && domain !== null && shell !== undefined && (
+        <Suspense fallback={null}>
+          <shell.LeafViewer
+            domain={domain}
+            node={viewing.node}
+            path={viewing.path}
+            onClose={closeViewer}
+            onJump={jump}
+          />
+        </Suspense>
       )}
     </section>
   );

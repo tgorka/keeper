@@ -2,7 +2,8 @@
  * New window (journey E02 S4; E02-REQ-32, E02-REQ-35, RJ/AD-8): a node of the river map opens in its
  * own place at its `keeper://view/journey?focus=<node link>` link. Native, the shell resolves the
  * link through `link.resolve` and opens (or focuses) the node's own keeper window
- * (`journey_open_window`). In the Web UI — the extension page, where `chrome.tabs.create` and
+ * (`journey_open_window`, given by the desktop binding as `open`: this module imports no shell
+ * command, so the extension page bundles none). In the Web UI — the extension page, where `chrome.tabs.create` and
  * `chrome.runtime.getURL` exist — a new tab of the extension page carries the link as `?link=`, and
  * no shell command is invoked (the page that reads it is the extension's, daemon E04 S2).
  *
@@ -11,7 +12,6 @@
  */
 
 import { logFailure } from "@/lib/failure";
-import { journeyOpenWindow } from "@/lib/ipc/client";
 import { viewLink } from "@/lib/links/keeper-link";
 
 /** The journey view's id: `keeper://view/journey`. */
@@ -59,13 +59,25 @@ export function extensionTabUrl(api: ExtensionApi, link: string): string {
   return `${api.runtime.getURL(EXTENSION_PAGE)}?link=${encodeURIComponent(link)}`;
 }
 
+/** The shell's window opener, given by the desktop binding; `null` on the web. */
+export type OpenWindow = ((link: string, title: string) => Promise<unknown>) | null;
+
+/** Whether New window can open anything here: a tab of the extension page, or the shell's window. */
+export function canOpenWindow(open: OpenWindow, scope: unknown = globalThis): boolean {
+  return extensionApi(scope) !== null || open !== null;
+}
+
 const logged = logFailure("journey.newWindow");
 
 /**
  * Open `node` in its own place: a new tab of the extension page in the Web UI, else its own keeper
  * window. Settles once the request was made or refused; a refusal is logged, never thrown.
  */
-export async function openNodeWindow(node: WindowNode, scope: unknown = globalThis): Promise<void> {
+export async function openNodeWindow(
+  node: WindowNode,
+  open: OpenWindow,
+  scope: unknown = globalThis,
+): Promise<void> {
   const link = journeyViewLink(node.link);
   const api = extensionApi(scope);
   try {
@@ -73,7 +85,7 @@ export async function openNodeWindow(node: WindowNode, scope: unknown = globalTh
       await api.tabs.create({ url: extensionTabUrl(api, link) });
       return;
     }
-    await journeyOpenWindow(link, node.title);
+    if (open !== null) await open(link, node.title);
   } catch (error: unknown) {
     logged(error);
   }

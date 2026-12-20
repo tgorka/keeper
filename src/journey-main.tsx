@@ -19,7 +19,7 @@ import { Database } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import ReactDOM from "react-dom/client";
 import { SystemTheme } from "@/components/system-theme";
-import { JourneyView } from "@/lib/contributions/journey-view";
+import { DesktopJourneyView } from "@/lib/contributions/journey-shell";
 import { coreClient } from "@/lib/core";
 import { logFailure } from "@/lib/failure";
 import "./index.css";
@@ -113,7 +113,7 @@ export function JourneyWindow({ search }: { search: string }) {
   return (
     <main className="flex h-dvh min-h-0 flex-col bg-background text-foreground">
       {resolved.kind === "ready" ? (
-        <JourneyView
+        <DesktopJourneyView
           focus={resolved.focus}
           detached
           onFocusTitle={onFocusTitle}
