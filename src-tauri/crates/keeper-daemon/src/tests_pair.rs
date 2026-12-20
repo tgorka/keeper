@@ -192,17 +192,13 @@ async fn decide_on_the_pair_is_local_and_not_found_on_the_wire() {
     let window = Arc::new(Window::default());
     let channel = attach(&headless, Arc::clone(&window)).await;
 
-    // Story E05 S1: `graph` is keeperd's own; a decision over the pair runs
-    // there (here no `Hq` binds it, so the operation is not bound) and never
-    // reaches the window.
-    let decided = channel
-        .call(
-            "graph.decide",
-            json!({"target": {"server": SERVER, "domain": DOMAIN}}),
-        )
-        .await
-        .unwrap_err();
-    assert_eq!(decided.code, ErrorCode::NotFound);
+    // Story E05 S1: `graph` is keeperd's own. A decision over the pair runs
+    // as the person on keeperd's graph module, bound here to no domain: its
+    // own handler decodes the input and refuses it (no field it needs),
+    // which an unknown operation never does; the window is never asked.
+    let decided = channel.call("graph.decide", json!({})).await.unwrap_err();
+    assert_eq!(decided.code, ErrorCode::InvalidArgument, "{decided:?}");
+    assert_ne!(decided.reason, "unknown_operation");
     assert!(
         window.ran.lock().unwrap().is_empty(),
         "the window ran nothing"

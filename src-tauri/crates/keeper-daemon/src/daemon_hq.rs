@@ -19,13 +19,15 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
+use std::time::Duration;
 
 use keeper_core::config::{AppLayers, LayerSource, LayerTier, SettingOverride};
 use keeper_core::error::{CoreError, PlatformError};
 use keeper_core::hq::{DeviceHosts, Hq};
 use keeper_core::platform::Platform;
 use keeper_ports::server::ServerUrl;
+use tokio::sync::watch;
 
 use crate::secrets::{SecretError, Secrets};
 use crate::state::StateError;
@@ -198,28 +200,52 @@ pub fn device_hosts(data_dir: &Path) -> DeviceHosts {
     DeviceHosts { system, name }
 }
 
-/// The credential check before the `Hq` starts: with an agents server set
-/// (`server`, as `agents.server_url` reads), its keychain item (`agents-server/<server>`) must read. A store that
-/// errs, or answers no item, logs exactly one warning naming the server and
-/// the domains kept for it (`hq/servers/<server>/domains.json`), which then
-/// stay closed; `Ok` with no server set, or the item there. A credential
-/// kept only in the session's keyutils keyring is not read (D-2).
-pub fn preflight(
-    data_dir: &Path,
-    server: Option<&str>,
-    secrets: &dyn Secrets,
-) -> Result<(), String> {
+/// What the credential check found ([`preflight`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Preflight {
+    /// No agents server set, or its credential read: start the `Hq`.
+    Ready,
+    /// The secret store answered, with no credential for the server set:
+    /// the `Hq` starts and opens unpaired.
+    NoCredential,
+    /// The secret store did not answer (why): the check is asked again
+    /// ([`DaemonHq::start`]'s backoff) and the `Hq` starts once it answers.
+    Silent(String),
+}
+
+/// The check alone, saying nothing: with an agents server set (`server`,
+/// as `agents.server_url` reads), whether its keychain item
+/// (`agents-server/<server>`) reads, and the server it names.
+fn check(server: Option<&str>, secrets: &dyn Secrets) -> (Preflight, Option<ServerUrl>) {
     let Some(raw) = server else {
-        return Ok(());
+        return (Preflight::Ready, None);
     };
     let Ok(Some(server)) = ServerUrl::parse(raw) else {
-        return Ok(());
+        return (Preflight::Ready, None);
     };
     let key = format!("agents-server/{}", server.as_str());
-    let why = match secrets.get(&key) {
-        Ok(Some(_)) => return Ok(()),
-        Ok(None) => "it holds no credential for this server".to_owned(),
-        Err(error) => error.to_string(),
+    let found = match secrets.get(&key) {
+        Ok(Some(_)) => Preflight::Ready,
+        Ok(None) => Preflight::NoCredential,
+        Err(error) => Preflight::Silent(error.to_string()),
+    };
+    (found, Some(server))
+}
+
+/// The credential check before the `Hq` starts ([`check`]). A store that
+/// errs, or answers no item, logs exactly one warning naming the server and
+/// the domains kept for it (`hq/servers/<server>/domains.json`), which stay
+/// closed until a credential reads. A credential kept only in the session's
+/// keyutils keyring is not read (D-2).
+pub fn preflight(data_dir: &Path, server: Option<&str>, secrets: &dyn Secrets) -> Preflight {
+    let (found, server) = check(server, secrets);
+    let why = match &found {
+        Preflight::Ready => return found,
+        Preflight::NoCredential => "it holds no credential for this server".to_owned(),
+        Preflight::Silent(why) => why.clone(),
+    };
+    let Some(server) = server else {
+        return found;
     };
     let kept: Vec<String> = keeper_core::hq::databases::load_domains(data_dir, &server)
         .domains
@@ -234,17 +260,42 @@ pub fn preflight(
         "the secret store did not answer; these domains stay closed: {}",
         if kept.is_empty() { "none kept".to_owned() } else { kept.join(", ") }
     );
-    Err(why)
+    found
+}
+
+/// The first wait before the credential check is asked again.
+pub const RETRY_FIRST: Duration = Duration::from_secs(5);
+/// The longest wait between two checks.
+pub const RETRY_MAX: Duration = Duration::from_secs(60);
+
+/// keeper-core's approval cards open a drive's domain through keeperd's own
+/// files opener (`crate::ports::open_files`), with its transfer, so a
+/// drive-write card offers Allow. It holds the `Hq` weakly: the `Hq` holds
+/// it.
+struct CardFiles(Weak<Hq>);
+
+impl keeper_core::hq::approvals::card::DriveFiles for CardFiles {
+    fn open(&self, domain: &str) -> Result<keeper_files::Files, String> {
+        let hq = self
+            .0
+            .upgrade()
+            .ok_or_else(|| "keeper's agents server has stopped".to_owned())?;
+        crate::ports::open_files(&hq, domain)
+    }
 }
 
 /// `keeperd`'s `Hq`, and whether its start has ended (opened, failed, or
-/// skipped by [`preflight`]).
+/// held back by [`preflight`]).
 #[derive(Clone)]
 pub struct DaemonHq {
     hq: Arc<Hq>,
     ready: Arc<AtomicBool>,
     data_dir: PathBuf,
     secrets: Arc<dyn Secrets>,
+    /// Set by [`Self::shutdown`]: the credential check's retries end.
+    stopping: Arc<watch::Sender<bool>>,
+    /// The credential check's backoff ([`RETRY_FIRST`], [`RETRY_MAX`]).
+    retry: (Duration, Duration),
 }
 
 impl DaemonHq {
@@ -271,23 +322,35 @@ impl DaemonHq {
             "keeper".to_owned(),
             move || device_hosts(&hosts_dir),
         );
-        Self {
-            hq,
-            ready: Arc::new(AtomicBool::new(false)),
-            data_dir: data_dir.to_path_buf(),
-            secrets,
-        }
+        // A drive-write approval card reads the file from the drive's domain
+        // under the download grant (120.2), as the app's window does.
+        hq.set_card_files(Arc::new(CardFiles(Arc::downgrade(&hq))));
+        Self::over(hq, data_dir, secrets, false)
     }
 
     /// An `Hq` a test already started: ready at once.
     #[must_use]
     pub fn started(hq: Arc<Hq>, data_dir: &Path) -> Self {
+        Self::over(hq, data_dir, Arc::new(NoSecrets), true)
+    }
+
+    fn over(hq: Arc<Hq>, data_dir: &Path, secrets: Arc<dyn Secrets>, ready: bool) -> Self {
         Self {
             hq,
-            ready: Arc::new(AtomicBool::new(true)),
+            ready: Arc::new(AtomicBool::new(ready)),
             data_dir: data_dir.to_path_buf(),
-            secrets: Arc::new(NoSecrets),
+            secrets,
+            stopping: Arc::new(watch::channel(false).0),
+            retry: (RETRY_FIRST, RETRY_MAX),
         }
+    }
+
+    /// The credential check retried from `first`, doubling to `max` (a
+    /// test's).
+    #[must_use]
+    pub fn with_retry(mut self, first: Duration, max: Duration) -> Self {
+        self.retry = (first, max);
+        self
     }
 
     /// The `Hq`.
@@ -303,39 +366,44 @@ impl DaemonHq {
     }
 
     /// Check the credential, then start the `Hq` in the background, unless
-    /// it is ready already; `ended` runs once the start has ended, however
-    /// it ended. Must run inside a tokio runtime.
-    pub fn start(&self, ended: impl FnOnce() + Send + 'static) {
+    /// it is ready already. `ended` runs once the start has ended, however
+    /// it ended, and again when a held-back start runs later.
+    ///
+    /// - No server, or its credential read: the `Hq` starts.
+    /// - The store answered with no credential: one warning, and the `Hq`
+    ///   starts anyway (unpaired).
+    /// - The store did not answer: one warning; the start counts as ended
+    ///   (nothing waits for it), and the check is asked again, quietly, from
+    ///   [`RETRY_FIRST`] doubling to [`RETRY_MAX`], until it answers (then
+    ///   the `Hq` starts) or [`Self::shutdown`] ends it.
+    ///
+    /// Must run inside a tokio runtime.
+    pub fn start(&self, ended: impl Fn() + Send + Sync + 'static) {
         if self.is_ready() {
             ended();
             return;
         }
         let this = self.clone();
         tokio::spawn(async move {
-            let dir = this.data_dir.clone();
-            let secrets = Arc::clone(&this.secrets);
-            let checked = tokio::task::spawn_blocking(move || {
-                // Through the overrides `install_layers` holds: never a read
-                // of `keeper.db` here.
-                let server = keeper_core::registry::get_agents_server_url(&dir)
-                    .ok()
-                    .flatten();
-                preflight(&dir, server.as_deref(), secrets.as_ref())
-            })
-            .await;
-            match checked {
-                Ok(Ok(())) => match this.hq.start().await {
-                    Ok(()) => {
-                        tracing::info!(target: "keeper::daemon", "keeper's background service opened this device's domains");
-                    }
-                    Err(error) => {
-                        tracing::warn!(target: "keeper::daemon", %error, "keeper's background service could not start its agents server");
-                    }
-                },
-                // Said once by the preflight.
-                Ok(Err(_)) => {}
+            let first = this.checked(true).await;
+            if let Some(Preflight::Silent(_)) = first {
+                this.ready.store(true, Ordering::Release);
+                ended();
+                if !this.retried().await {
+                    return;
+                }
+                tracing::info!(target: "keeper::daemon", "the secret store answered; keeper's background service opens this device's domains");
+            } else if first.is_none() {
+                this.ready.store(true, Ordering::Release);
+                ended();
+                return;
+            }
+            match this.hq.start().await {
+                Ok(()) => {
+                    tracing::info!(target: "keeper::daemon", "keeper's background service opened this device's domains");
+                }
                 Err(error) => {
-                    tracing::error!(target: "keeper::daemon", %error, "the credential check did not finish");
+                    tracing::warn!(target: "keeper::daemon", %error, "keeper's background service could not start its agents server");
                 }
             }
             this.ready.store(true, Ordering::Release);
@@ -343,8 +411,58 @@ impl DaemonHq {
         });
     }
 
-    /// Stop the `Hq`: no request after this returns, every replica closed.
+    /// The credential check, off the async workers (warning when `warn`):
+    /// `None` when it did not finish.
+    async fn checked(&self, warn: bool) -> Option<Preflight> {
+        let dir = self.data_dir.clone();
+        let secrets = Arc::clone(&self.secrets);
+        let checked = tokio::task::spawn_blocking(move || {
+            // Through the overrides `install_layers` holds: never a read of
+            // `keeper.db` here.
+            let server = keeper_core::registry::get_agents_server_url(&dir)
+                .ok()
+                .flatten();
+            if warn {
+                preflight(&dir, server.as_deref(), secrets.as_ref())
+            } else {
+                check(server.as_deref(), secrets.as_ref()).0
+            }
+        })
+        .await;
+        match checked {
+            Ok(found) => Some(found),
+            Err(error) => {
+                tracing::error!(target: "keeper::daemon", %error, "the credential check did not finish");
+                None
+            }
+        }
+    }
+
+    /// Ask the check again, quietly, with the backoff, until the store
+    /// answers (`true`) or the stop (`false`).
+    async fn retried(&self) -> bool {
+        let (mut wait, max) = self.retry;
+        let mut stopping = self.stopping.subscribe();
+        loop {
+            if *stopping.borrow() {
+                return false;
+            }
+            tokio::select! {
+                () = tokio::time::sleep(wait) => {}
+                _ = stopping.changed() => return false,
+            }
+            match self.checked(false).await {
+                Some(Preflight::Silent(_)) => wait = (wait * 2).min(max),
+                Some(_) => return !*stopping.borrow(),
+                None => return false,
+            }
+        }
+    }
+
+    /// Stop the `Hq`: the credential check's retries end, no request after
+    /// this returns, every replica closed.
     pub async fn shutdown(&self) {
+        self.stopping.send_replace(true);
         self.hq.shutdown().await;
     }
 }

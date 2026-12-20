@@ -11,6 +11,7 @@
 
 use std::io::Write as _;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -18,7 +19,7 @@ use keeper_wire_api::client::{CallOptions, Client};
 use keeper_wire_api::{Code, DataLock, Describe, Detail, Door};
 use serde_json::json;
 
-use crate::daemon_hq::{layers, preflight, DaemonHq, KEEPER_DB_KEYS};
+use crate::daemon_hq::{layers, preflight, DaemonHq, Preflight, KEEPER_DB_KEYS};
 use crate::headless::Headless;
 use crate::secrets::{SecretError, Secrets};
 use crate::state::StateStore;
@@ -133,22 +134,13 @@ async fn the_domains_answer_from_keeperd_with_no_window() {
         .expect("graph.status answers from keeperd");
     assert!(status.is_object(), "{status}");
 
-    // Sessions run over the `Hq` keeperd holds: whatever the unreachable
-    // agents server makes of the list, the window is not asked.
-    match wire
+    // Sessions run over the `Hq` keeperd holds: the held domain, never
+    // linked (its agents server never answers), lists none.
+    let sessions = wire
         .call("sessions.list", target.clone(), door(Door::Mcp))
         .await
-    {
-        Ok(_) => {}
-        Err(error) => {
-            assert_ne!(error.reason.as_deref(), Some("window_closed"), "{error:?}");
-            assert_ne!(
-                error.reason.as_deref(),
-                Some("unknown_operation"),
-                "{error:?}"
-            );
-        }
-    }
+        .expect("sessions.list answers from keeperd");
+    assert_eq!(sessions, json!({"sessions": []}));
 
     let closed = wire
         .call("notes.list", json!({"vault": "main"}), door(Door::Cli))
@@ -223,14 +215,56 @@ async fn a_proposal_is_decided_on_keeperds_graph() {
                    "digest": "seen", "approve": true}),
         )
         .await;
-    match answer {
-        Ok(decided) => assert_eq!(decided["operation"], "graph.decide", "{decided}"),
-        Err(error) => {
-            assert_ne!(error.reason, "unknown_operation", "{error:?}");
-            assert_ne!(error.reason, "window_closed", "{error:?}");
-        }
-    }
+    // keeperd's graph module reads the decision against the replica, which
+    // holds no such proposal: its own refusal of the change.
+    let refused = answer.unwrap_err();
+    assert_eq!(refused.code, keeper_runtime_api::ErrorCode::InvalidArgument);
+    assert_eq!(refused.reason, "invalid_change", "{refused:?}");
     assert!(!headless.link().attached());
+    drop(headless.stop().await);
+}
+
+/// The units `tgdrive`'s replica has subscribed, by their scopes.
+fn units(dir: &Path, server: &str) -> Vec<String> {
+    let server = keeper_ports::server::ServerUrl::parse(server)
+        .unwrap()
+        .unwrap();
+    let path = keeper_core::hq::databases::replica(dir, &server, "tgdrive", "ana");
+    let conn =
+        rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+    let mut rows = conn.prepare("SELECT scopes FROM _syncular_units").unwrap();
+    rows.query_map([], |row| row.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+/// Review fix (E05 S1): the wire switched on after keeperd bound its
+/// domains subscribes the listed domain to the graph's units then, not only
+/// at a binding made while it is on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn switching_the_wire_on_later_follows_the_listed_domains_graph() {
+    let (dir, headless, server) = keeperd_holding(&[("wire.enabled", "0")]).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let before = units(dir.path(), &server);
+    assert!(
+        before.iter().all(|scopes| !scopes.contains("graph")),
+        "the switch is off: {before:?}"
+    );
+    headless.store().set("wire.enabled", "1").unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let now = units(dir.path(), &server);
+        if now.len() > before.len() {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the listed domain's graph was not followed: {now:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     drop(headless.stop().await);
 }
 
@@ -337,7 +371,7 @@ fn a_silent_secret_store_warns_once_naming_the_server_and_domains() {
         .finish();
     let checked =
         tracing::subscriber::with_default(subscriber, || preflight(dir.path(), Some(raw), &Silent));
-    assert!(checked.is_err());
+    assert!(matches!(checked, Preflight::Silent(_)), "{checked:?}");
     let text = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
     let warnings: Vec<&str> = text.lines().filter(|l| l.contains("WARN")).collect();
     assert_eq!(warnings.len(), 1, "{text}");
@@ -362,11 +396,162 @@ fn a_silent_secret_store_warns_once_naming_the_server_and_domains() {
             Ok(())
         }
     }
-    assert!(preflight(dir.path(), Some(raw), &Holding).is_ok());
-    assert!(
-        preflight(dir.path(), None, &Silent).is_ok(),
+    assert_eq!(preflight(dir.path(), Some(raw), &Holding), Preflight::Ready);
+    assert_eq!(
+        preflight(dir.path(), None, &Silent),
+        Preflight::Ready,
         "no server: nothing to read"
     );
+}
+
+/// A secret store answering as `answers` says, call by call (the last
+/// answer repeats), counting its reads.
+struct Scripted {
+    answers: Vec<Result<Option<String>, SecretError>>,
+    reads: AtomicUsize,
+}
+
+impl Scripted {
+    fn new(answers: Vec<Result<Option<String>, SecretError>>) -> Arc<Self> {
+        Arc::new(Self {
+            answers,
+            reads: AtomicUsize::new(0),
+        })
+    }
+
+    fn reads(&self) -> usize {
+        self.reads.load(Ordering::SeqCst)
+    }
+}
+
+impl Secrets for Scripted {
+    fn get(&self, key: &str) -> Result<Option<String>, SecretError> {
+        if !key.starts_with("agents-server/") {
+            return Ok(None);
+        }
+        let at = self.reads.fetch_add(1, Ordering::SeqCst);
+        self.answers[at.min(self.answers.len() - 1)].clone()
+    }
+    fn set(&self, _: &str, _: &str) -> Result<(), SecretError> {
+        Ok(())
+    }
+    fn delete(&self, _: &str) -> Result<(), SecretError> {
+        Ok(())
+    }
+}
+
+fn silent() -> Result<Option<String>, SecretError> {
+    Err(SecretError(
+        "org.freedesktop.secrets was not provided".to_owned(),
+    ))
+}
+
+fn paired() -> Result<Option<String>, SecretError> {
+    Ok(Some(
+        json!({"token": "keeper-test", "actorId": "ana", "clientId": "dev1", "name": "x"})
+            .to_string(),
+    ))
+}
+
+/// The process's log, captured (nextest runs each test in a process of its
+/// own, so the global subscriber is this test's), and the count of the
+/// credential warning in it.
+fn capture() -> impl Fn() -> usize {
+    let captured = Captured::default();
+    let _ = tracing_subscriber::fmt()
+        .with_writer(captured.clone())
+        .with_ansi(false)
+        .try_init();
+    move || {
+        String::from_utf8_lossy(&captured.0.lock().unwrap())
+            .lines()
+            .filter(|line| line.contains("the secret store did not answer"))
+            .count()
+    }
+}
+
+/// A data directory naming an agents server nothing answers at, and keeperd's
+/// `Hq` over it with `secrets`, retried from 20 ms.
+fn daemon_hq(secrets: Arc<Scripted>) -> (tempfile::TempDir, DaemonHq) {
+    let dir = private_dir();
+    let server = keeper_ports::server::ServerUrl::parse("http://127.0.0.1:9")
+        .unwrap()
+        .unwrap();
+    keeper_core::registry::set_agents_server_url(dir.path(), Some(&server)).unwrap();
+    let hq = DaemonHq::open_with(dir.path(), secrets)
+        .with_retry(Duration::from_millis(20), Duration::from_millis(80));
+    (dir, hq)
+}
+
+async fn eventually(within: Duration, mut done: impl FnMut() -> bool) -> bool {
+    let deadline = tokio::time::Instant::now() + within;
+    while tokio::time::Instant::now() < deadline {
+        if done() {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    done()
+}
+
+/// The `Hq` started: its status names the server set.
+fn started(hq: &DaemonHq) -> bool {
+    hq.hq().status().borrow().server.is_some()
+}
+
+/// The store answers with no credential: one warning, and the `Hq` starts
+/// anyway (unpaired).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_absent_credential_warns_once_and_starts_unpaired() {
+    let warnings = capture();
+    let secrets = Scripted::new(vec![Ok(None)]);
+    let (_dir, hq) = daemon_hq(Arc::clone(&secrets));
+    hq.start(|| {});
+    assert!(eventually(Duration::from_secs(10), || started(&hq)).await);
+    assert!(hq.is_ready());
+    assert_eq!(warnings(), 1);
+    assert_eq!(secrets.reads(), 2, "the check, then the Hq's own read");
+    hq.shutdown().await;
+}
+
+/// The store does not answer at first: one warning, the start counts as
+/// ended (nothing waits), the check is asked again quietly, and once the
+/// store answers the `Hq` starts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_silent_store_is_asked_again_and_the_hq_starts_once_it_answers() {
+    let warnings = capture();
+    let secrets = Scripted::new(vec![silent(), silent(), silent(), paired()]);
+    let (_dir, hq) = daemon_hq(Arc::clone(&secrets));
+    let ended = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&ended);
+    hq.start(move || {
+        counted.fetch_add(1, Ordering::SeqCst);
+    });
+    assert!(eventually(Duration::from_secs(5), || ended.load(Ordering::SeqCst) == 1).await);
+    assert!(hq.is_ready(), "nothing waits for the retries");
+    assert!(eventually(Duration::from_secs(10), || started(&hq)).await);
+    assert!(secrets.reads() >= 4, "{}", secrets.reads());
+    assert_eq!(warnings(), 1, "the retries say nothing");
+    assert!(eventually(Duration::from_secs(5), || ended.load(Ordering::SeqCst) == 2).await);
+    hq.shutdown().await;
+}
+
+/// A stop ends the retries: the store is not asked again, and the `Hq`
+/// never starts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_ends_the_retries() {
+    let _warnings = capture();
+    let secrets = Scripted::new(vec![silent()]);
+    let (_dir, hq) = daemon_hq(Arc::clone(&secrets));
+    hq.start(|| {});
+    assert!(eventually(Duration::from_secs(5), || secrets.reads() >= 3).await);
+    hq.shutdown().await;
+    // A check already asked may still finish.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let after = secrets.reads();
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(secrets.reads(), after, "no read after the stop");
+    assert!(!started(&hq));
 }
 
 /// The app's `keeper.db` holding `values` in its settings table.

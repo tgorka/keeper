@@ -1313,6 +1313,70 @@ async fn a_dropped_call_or_stream_cancels_in_the_shell() {
     drop(headless.stop().await);
 }
 
+/// Review MED 3 (3), restored by story E05 S1: keeperd's stop ends a
+/// stream still relayed from the shell with `stopping` and tells the shell
+/// `cancel` for its `call_id` before the pair ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_stop_cancels_a_relayed_stream_in_the_shell() {
+    let (_dir, headless) = start(&[("wire.enabled", "1"), ("wire.vaults", "[\"main\"]")]);
+    let double = attach(&headless, &shell_modules(), now).await;
+    let mut follow = relayed_watch(
+        &headless,
+        "notes.follow",
+        vault(),
+        keeper_runtime_api::Door::Mcp,
+    );
+    next(&mut follow).await.expect("ok");
+    let followed = double.call_id_of("notes.follow");
+    let lock = headless.stop().await;
+    let end = next(&mut follow).await.unwrap_err();
+    assert_eq!(end.reason, "stopping");
+    assert!(
+        eventually(Duration::from_secs(5), || double.cancelled(&followed)).await,
+        "the stop tells the shell cancel for {followed}"
+    );
+    drop(lock);
+    double.hang_up().await;
+}
+
+/// Story E05 S1 (J3.1 review): keeperd hosts the graph, so its registry
+/// carries what the graph's own module declares — the River view and every
+/// agent slot its views offer (`graph/journey-finder-agent/v1` and
+/// `graph/journey-inspector-agent/v1` once the graph declares them), which
+/// `a2ui` admits surfaces into in daemon mode.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn keeperds_registry_carries_the_graphs_own_contributions() {
+    use keeper_runtime_api::Module as _;
+    let (_dir, headless) = start(&[]);
+    let registry = headless.runtime().shell_registry();
+    let graph = crate::graph_parts("", PathBuf::new(), Vec::new()).1;
+    let own = graph.manifest().contributions;
+    for view in own.views {
+        assert!(
+            registry
+                .views
+                .iter()
+                .any(|v| v.id == view.id && v.module == "graph"),
+            "{} in {:?}",
+            view.id,
+            registry.views
+        );
+    }
+    assert!(registry
+        .views
+        .iter()
+        .any(|v| v.id == keeper_graph_api::JOURNEY_VIEW));
+    let slots: BTreeSet<&str> = registry
+        .slots
+        .iter()
+        .filter(|slot| slot.module == "graph")
+        .map(|slot| slot.id.as_str())
+        .collect();
+    let declared: BTreeSet<&str> = own.slots.iter().map(|slot| slot.id).collect();
+    assert_eq!(slots, declared);
+    drop(headless.stop().await);
+}
+
 /// Review MED 3 (4): a `domains` report that drops a ticked vault takes it
 /// out of reach at the next call; a `present` operation is refused while
 /// `wire.surfaces` is off, and drawn in keeperd's own store once it is on.

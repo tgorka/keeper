@@ -56,7 +56,7 @@ pub(crate) fn builds_here(is_shell: bool) -> bool {
 }
 
 /// Whether this process is keeper's window attached to `keeperd`.
-fn in_daemon_mode() -> bool {
+pub(crate) fn in_daemon_mode() -> bool {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         crate::shell_mode::is_shell()
@@ -1493,6 +1493,10 @@ mod tests {
         assert!(service().is_none());
         let refused = hq_pair_offer_dismiss().expect_err("refused");
         assert_eq!(refused.message, DAEMON_REFUSAL);
+        // A rename of this device (Settings › This device's name) says the
+        // same, never "not started".
+        let renamed = crate::account_ipc::refuse_in_daemon_mode(None).expect_err("refused");
+        assert_eq!(renamed.message, DAEMON_REFUSAL);
     }
 
     fn headers(pairs: &[(&'static str, &str)]) -> tauri::http::HeaderMap {
