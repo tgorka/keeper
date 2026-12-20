@@ -173,6 +173,9 @@ impl WireHost for Host {
             ],
             writes: WriteMode::Apply,
             surfaces: true,
+            // The browser door is open (KD/AD-6): `link.resolve` is a read
+            // there too, under the same reach.
+            web: true,
         }
     }
     fn held(&self) -> Vec<DomainRef> {
@@ -321,7 +324,7 @@ async fn a_refused_link_is_invalid_link_for_every_caller() {
         .call("link.resolve", input(link))
         .await
         .expect_err("refused");
-    for door in [Door::Cli, Door::Mcp] {
+    for door in [Door::Cli, Door::Mcp, Door::Web] {
         let wire = c
             .wire
             .call(door, "c-invalid", "link.resolve", input(link))
@@ -334,13 +337,13 @@ async fn a_refused_link_is_invalid_link_for_every_caller() {
     assert!(!local.detail.contains("secrets"), "{}", local.detail);
 }
 
-/// E01-REQ-12, OKR-3: through either door the target's server is the
+/// E01-REQ-12, OKR-3: through every door (the browser's included) the target's server is the
 /// visible set's; a bound but unlisted domain, an unknown one and a focus on
 /// either answer what an unknown domain answers.
 #[tokio::test]
 async fn a_wire_caller_reaches_its_visible_set_only() {
     let c = composed();
-    for door in [Door::Cli, Door::Mcp] {
+    for door in [Door::Cli, Door::Mcp, Door::Web] {
         let listed = c
             .wire
             .call(
@@ -390,7 +393,7 @@ async fn a_wire_caller_reaches_its_visible_set_only() {
 }
 
 /// E01-REQ-15, INV-10: every vector link, resolved as the person and
-/// through both doors, reaches no handler but a read.
+/// through every door, reaches no handler but a read.
 #[tokio::test]
 async fn no_link_reaches_anything_but_a_read() {
     let c = composed();
@@ -405,7 +408,7 @@ async fn no_link_reaches_anything_but_a_read() {
     let reads_before = c.runtime.wire_handler_calls();
     for (i, link) in links.iter().enumerate() {
         let _ = c.local.call("link.resolve", input(link)).await;
-        for door in [Door::Cli, Door::Mcp] {
+        for door in [Door::Cli, Door::Mcp, Door::Web] {
             let _ = c
                 .wire
                 .call(door, &format!("c{i}"), "link.resolve", input(link))
@@ -416,7 +419,7 @@ async fn no_link_reaches_anything_but_a_read() {
     // Every wire call reached the one read handler, `link.resolve`.
     assert_eq!(
         c.runtime.wire_handler_calls() - reads_before,
-        u64::try_from(links.len() * 2).expect("fits")
+        u64::try_from(links.len() * 3).expect("fits")
     );
     // And the counting module does count what does reach it.
     c.local
