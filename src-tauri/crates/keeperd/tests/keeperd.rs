@@ -571,9 +571,11 @@ async fn open_window_with_no_keeper_to_start_is_unstarted() {
         .unwrap_err();
     assert_eq!(refused.code, Code::Unavailable);
     assert_eq!(refused.reason.as_deref(), Some("window_unstarted"));
-    // The starter's spawn failed (Linux and macOS).
+    // The starter's spawn failed (Linux and macOS). The reply can reach this
+    // test before keeperd's stderr line reaches its reader thread.
     assert!(
-        keeperd.said("keeper's window could not be started"),
+        until(Duration::from_secs(5), || keeperd
+            .said("keeper's window could not be started")),
         "{:?}",
         keeperd.lines()
     );

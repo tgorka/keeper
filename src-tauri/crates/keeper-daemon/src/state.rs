@@ -88,7 +88,23 @@ impl StateStore {
     pub fn open(lock: &DataLock) -> Result<Self, StateError> {
         let data_dir = lock.data_dir();
         keeper_wire_api::place::prepare_wire_dir(data_dir).map_err(StateError::Place)?;
-        let path = data_dir.join(STATE_DB);
+        // SQLite's `NOFOLLOW` refuses a symbolic link anywhere in the path
+        // (`SQLITE_CANTOPEN_SYMLINK`), and macOS reaches `/tmp` and
+        // `/var/folders` through `/private`'s. `wire/` itself was just checked
+        // (`prepare_wire_dir` refuses a link there), so its canonical path is
+        // where the store goes; the file is still opened never through a link.
+        let logical = data_dir.join(STATE_DB);
+        let wire = logical.parent().unwrap_or(data_dir);
+        let path = match (std::fs::canonicalize(wire), logical.file_name()) {
+            (Ok(dir), Some(name)) => dir.join(name),
+            (Err(error), _) => {
+                return Err(StateError::Io {
+                    path: wire.to_path_buf(),
+                    error,
+                })
+            }
+            (Ok(_), None) => logical.clone(),
+        };
         {
             use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
             let io = |error| StateError::Io {

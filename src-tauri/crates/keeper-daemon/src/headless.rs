@@ -436,8 +436,9 @@ impl Headless {
     }
 
     /// [`Self::start_with`] whose started windows have `within` to attach:
-    /// tests only.
-    #[cfg(test)]
+    /// tests only (the one that uses it counts processes through Linux's
+    /// `/proc`).
+    #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn start_testing(
         lock: Arc<DataLock>,
         starter: Option<ShellStarter>,

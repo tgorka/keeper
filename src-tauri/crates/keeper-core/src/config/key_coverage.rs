@@ -68,7 +68,22 @@ mod coverage {
             "drives.retired.ack",
             "121.4: a settings record only, read and written through the records path, never the local settings table",
         ),
+        // E02 S3 (KD/AD-18): the socket's and the A2UI sync's session state
+        // lives in `wire/state.db`, `keeper-daemon`'s store, in both modes;
+        // `keeper.db`'s rows are read once by its migration, never through
+        // `get_setting`. The specs stay: they classify the rows a `keeper.db`
+        // still holds (never synced, never set by a file).
+        ("wire.enabled", STATE_DB),
+        ("wire.domains", STATE_DB),
+        ("wire.writes", STATE_DB),
+        ("wire.vaults", STATE_DB),
+        ("wire.surfaces", STATE_DB),
+        ("a2ui.sync_target", STATE_DB),
+        ("a2ui.sync_actions", STATE_DB),
     ];
+
+    const STATE_DB: &str =
+        "E02 S3: kept in keeper-daemon's wire/state.db, migrated once from keeper.db, never read through get_setting";
 
     /// A resolved settings key at one call site.
     #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
