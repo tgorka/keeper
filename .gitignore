@@ -10,6 +10,8 @@ lerna-debug.log*
 node_modules
 dist
 dist-ssr
+# The keeper web extension's build and its packed .crx (bun run build:web-extension, pack:web-extension).
+dist-web-extension
 *.local
 
 # Editor directories and files

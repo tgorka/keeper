@@ -17,6 +17,7 @@
   "keeper-graph-query": "legacy",
   "keeper-jobs-api": "contract",
   "keeper-jobs": "implementation",
+  "keeper-link-api": "contract",
   "keeper-core-adapter": "adapter",
   "keeper-daemon": "composition-root",
   "keeper-daemon-api": "contract",

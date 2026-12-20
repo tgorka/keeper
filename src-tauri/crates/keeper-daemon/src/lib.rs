@@ -123,13 +123,15 @@ use desktop::Domains;
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 type Domains = std::convert::Infallible;
 
-/// The one module list (KD/AD-1), in order: `app`; with no domain bound
+/// The one module list (KD/AD-1), in order: `app`, `link` (KD/AD-8: it
+/// reads the runtime's bound domains, as `app.domains` does); with no domain bound
 /// (the start, and every phone) `files` with no binding, else the bound
 /// modules (`graph`, `accounts`, `jobs`, `files`, `notes`, and with an `Hq`
 /// `sessions`, `agents`, `hq`); then `a2ui` and `wire` when this process
 /// lists them (`extra`).
 fn modules(domains: Option<Domains>, extra: Vec<Arc<dyn Module>>) -> Vec<Arc<dyn Module>> {
-    let mut modules: Vec<Arc<dyn Module>> = vec![keeper_runtime::app_module()];
+    let mut modules: Vec<Arc<dyn Module>> =
+        vec![keeper_runtime::app_module(), keeper_runtime::link_module()];
     // `map(bound)`, not a call on the bound value: off macOS and Linux
     // `Domains` is uninhabited, and a call on it is unreachable code.
     match domains.map(bound) {

@@ -14,11 +14,9 @@ pre-commit:
       root: src-tauri/
       run: PATH="$HOME/.cargo/bin:$PATH" cargo fmt --check
     - name: no-secrets
-      run: |
-        if git diff --cached -U0 | grep -iE '^\+.*(BEGIN (RSA|OPENSSH|EC) PRIVATE KEY|syt_[A-Za-z0-9_-]{20,})'; then
-          echo "Possible secret in staged changes — aborting commit."
-          exit 1
-        fi
+      # Private keys (RSA, EC, OPENSSH, DSA, ENCRYPTED, PKCS#8) and Matrix tokens in the lines this
+      # commit adds; it names files, never the lines (scripts/check-secrets.ts).
+      run: bun run check:secrets --staged
 
 pre-push:
   parallel: true

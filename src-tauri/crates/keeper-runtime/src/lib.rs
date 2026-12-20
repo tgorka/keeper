@@ -1,10 +1,12 @@
 //! keeper's module runtime: the registry, the start check, the dispatcher,
-//! the `app` module's handlers and the interface's contributions (124.1).
+//! the `app` and `link` modules' handlers and the interface's contributions
+//! (124.1).
 
 mod app;
 mod check;
 mod contributions;
 mod error;
+mod link;
 mod wire;
 
 use std::collections::BTreeMap;
@@ -20,6 +22,7 @@ use serde_json::Value;
 
 pub use app::app_module;
 pub use error::StartError;
+pub use link::link_module;
 pub use wire::{
     parse_policy, parse_vaults, reason, system_now_ms, ClosedHost, WireDispatcher, BURST_LIMIT,
     BURST_WINDOW_MS, IDEMPOTENCY_ENTRIES, IDEMPOTENCY_MS, MAX_OPEN_PROPOSALS,
@@ -116,7 +119,7 @@ impl Runtime {
         });
 
         for module in &inner._modules {
-            app::attach_if_app(module, &inner);
+            app::attach_runtime_state(module, &inner);
         }
 
         let runtime = Self { inner };
