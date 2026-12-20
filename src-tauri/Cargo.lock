@@ -4002,6 +4002,7 @@ dependencies = [
  "keeper-graph",
  "keeper-graph-api",
  "keeper-jobs",
+ "keeper-link-api",
  "keeper-logfile",
  "keeper-notes-api",
  "keeper-paths",
@@ -4174,6 +4175,7 @@ dependencies = [
  "keeper-graph-api",
  "keeper-jobs",
  "keeper-jobs-api",
+ "keeper-link-api",
  "keeper-notes-api",
  "keeper-ports",
  "keeper-replica",
@@ -4415,6 +4417,7 @@ version = "0.13.1"
 dependencies = [
  "jsonschema",
  "keeper-graph-protocol",
+ "keeper-link-api",
  "keeper-runtime-api",
  "schemars 1.2.1",
  "serde",
@@ -4478,6 +4481,19 @@ dependencies = [
  "serde_jcs",
  "serde_json",
  "sha2 0.10.9",
+]
+
+[[package]]
+name = "keeper-link-api"
+version = "0.13.1"
+dependencies = [
+ "keeper-paths",
+ "keeper-runtime-api",
+ "schemars 1.2.1",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "ts-rs",
 ]
 
 [[package]]
@@ -4596,6 +4612,7 @@ version = "0.13.1"
 dependencies = [
  "futures-core",
  "keeper-app-api",
+ "keeper-link-api",
  "keeper-runtime-api",
  "schemars 1.2.1",
  "serde",

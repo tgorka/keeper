@@ -47,6 +47,7 @@ import type { IpcError } from "./gen/IpcError";
 import type { JobsVm } from "./gen/JobsVm";
 import type { LifecyclePhase } from "./gen/LifecyclePhase";
 import type { LineEditVm } from "./gen/LineEditVm";
+import type { LinkTargetVm } from "./gen/LinkTargetVm";
 import type { LogUploadVm } from "./gen/LogUploadVm";
 import type { MarkerEditReq } from "./gen/MarkerEditReq";
 import type { MediaAdoptionVm } from "./gen/MediaAdoptionVm";
@@ -1102,6 +1103,29 @@ export async function coreCancel(watch: number): Promise<void> {
 /** The live runtime's version, catalogue digest and operations (KD/AD-2). */
 export async function coreDescribe(): Promise<CoreDescriptionVm> {
   return await invoke<CoreDescriptionVm>("core_describe");
+}
+
+/**
+ * Raised when the OS opened a `keeper://d/…` or `keeper://view/…` link and the shell resolved it
+ * through `link.resolve` (KD/AD-8): the payload is the target, to navigate to.
+ */
+export const LINK_OPENED_EVENT = "keeper-link-opened";
+
+/** Subscribe to {@link LINK_OPENED_EVENT}; resolves with an unlisten function. */
+export async function listenLinkOpened(
+  onOpened: (target: LinkTargetVm) => void,
+): Promise<() => void> {
+  return await listen<LinkTargetVm>(LINK_OPENED_EVENT, (event) => {
+    onOpened(event.payload);
+  });
+}
+
+/**
+ * Say the webview listens for {@link LINK_OPENED_EVENT}: answers the target of a link that opened
+ * keeper before it did, once, or `null`.
+ */
+export async function linkListen(): Promise<LinkTargetVm | null> {
+  return await invoke<LinkTargetVm | null>("link_listen");
 }
 
 /**

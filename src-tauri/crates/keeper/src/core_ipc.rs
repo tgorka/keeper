@@ -179,7 +179,7 @@ fn not_started() -> CoreError {
 }
 
 /// The live runtime's dispatcher.
-fn live() -> Result<LocalDispatcher, CoreError> {
+pub(crate) fn live() -> Result<LocalDispatcher, CoreError> {
     crate::shell_registry::local().ok_or_else(not_started)
 }
 

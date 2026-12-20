@@ -55,8 +55,9 @@ mod desktop_tests {
     use crate::{policy, A2uiSlot, Core, Shell, Start};
 
     /// The list a switch-on composes with an `Hq`, as `app.modules` sorts it.
-    const BOUND: [&str; 10] = [
-        "a2ui", "accounts", "agents", "app", "files", "graph", "hq", "jobs", "notes", "sessions",
+    const BOUND: [&str; 11] = [
+        "a2ui", "accounts", "agents", "app", "files", "graph", "hq", "jobs", "link", "notes",
+        "sessions",
     ];
 
     /// A device with no keychain item and no sidecar.
@@ -193,14 +194,17 @@ mod desktop_tests {
 
     /// E01-REQ-01: the start composes one runtime, which answers the
     /// committed registry snapshot (the desktop's, with the `a2ui` kind) and
-    /// lists `app`, `files` and `a2ui`.
+    /// lists `app`, `link`, `files` and `a2ui`.
     #[tokio::test]
     async fn the_start_list_answers_the_committed_registry() {
         let slot = slot!();
         let core = start(slot);
         assert_eq!(core.compositions(), 1);
         assert_eq!(core.runtime().shell_registry(), committed());
-        assert_eq!(module_ids(&core.local()).await, ["a2ui", "app", "files"]);
+        assert_eq!(
+            module_ids(&core.local()).await,
+            ["a2ui", "app", "files", "link"]
+        );
     }
 
     /// E01-REQ-01, E01-REQ-02: a switch-on recomposes the one list with the
@@ -295,7 +299,9 @@ mod desktop_tests {
     }
 
     /// The bound list without an `Hq`, as `app.modules` sorts it.
-    const BOUND_NO_HQ: [&str; 7] = ["a2ui", "accounts", "app", "files", "graph", "jobs", "notes"];
+    const BOUND_NO_HQ: [&str; 8] = [
+        "a2ui", "accounts", "app", "files", "graph", "jobs", "link", "notes",
+    ];
 
     /// Poll `done` every 50 ms for up to `within`.
     async fn until(within: Duration, mut done: impl FnMut() -> bool) -> bool {
@@ -585,5 +591,5 @@ async fn a_phone_lists_app_and_files() {
     let mut committed = committed();
     committed.panel_kinds.retain(|kind| kind.module != "a2ui");
     assert_eq!(core.runtime().shell_registry(), committed);
-    assert_eq!(module_ids(&core.local()).await, ["app", "files"]);
+    assert_eq!(module_ids(&core.local()).await, ["app", "files", "link"]);
 }

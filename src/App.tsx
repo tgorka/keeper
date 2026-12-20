@@ -15,6 +15,7 @@ import { useAutoUpdate } from "@/hooks/use-auto-update";
 import { useCapabilitiesHydrate } from "@/hooks/use-capabilities-hydrate";
 import { useDefaultAgentFollowsSync } from "@/hooks/use-default-agent-follows-sync";
 import { useHqPairOffer } from "@/hooks/use-hq-pair-offer";
+import { useKeeperLink } from "@/hooks/use-keeper-link";
 import { useLaunchIntoAgents } from "@/hooks/use-launch-into-agents";
 import { useNavStatePersistence } from "@/hooks/use-nav-state-persistence";
 import { useNotesOpenNote } from "@/hooks/use-notes-open-note";
@@ -140,6 +141,8 @@ function App() {
   useAccountMirror();
   // A scanned agents-server pairing QR: open Settings on its confirmation.
   useHqPairOffer();
+  // A `keeper://d/…` or `keeper://view/…` link the shell resolved (KD/AD-8): navigate to it.
+  useKeeperLink();
   // Agent surfaces (A2UI/AD-13): once the registry lists the `a2ui` kind, mirror every surface and
   // open a panel when an agent draws one, wherever the person is.
   useA2uiSurfaces();

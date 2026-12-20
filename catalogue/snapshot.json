@@ -11462,6 +11462,116 @@
     {
       "cli": {
         "positional": [
+          "/link"
+        ],
+        "words": [
+          "link",
+          "resolve"
+        ]
+      },
+      "concise": [],
+      "effect": "read",
+      "id": "link.resolve",
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`link.resolve`'s input.",
+        "properties": {
+          "link": {
+            "description": "A `keeper://` or `dev.tgorka.keeper:` link.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "link"
+        ],
+        "title": "LinkResolveInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "query",
+      "output": {
+        "$defs": {
+          "LinkKind": {
+            "description": "What a target is.",
+            "enum": [
+              "path",
+              "node",
+              "view",
+              "app_link"
+            ],
+            "type": "string"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "What a link addresses, under the caller's reach: a resource of a domain\nwith the `server` of the bound pair (so it feeds a `{server, domain}`\noperation input as it is), a view with its optional focus, or an app link\nkeeper routes by its own parser. Absent fields are left out.",
+        "properties": {
+          "domain": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "focus": {
+            "anyOf": [
+              {
+                "$ref": "#"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "A view's focus: a `node` or `path` target."
+          },
+          "kind": {
+            "$ref": "#/$defs/LinkKind"
+          },
+          "node": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "path": {
+            "description": "A drive path, its segments joined with `/`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "server": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "view": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "kind"
+        ],
+        "title": "LinkTargetVm",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": "app",
+      "summary": "the target a keeper:// link addresses, under the caller's reach",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [
           "/vault"
         ],
         "words": [

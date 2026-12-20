@@ -10262,6 +10262,8 @@ const a2uiHandlers: Record<string, (payload: Record<string, unknown>) => unknown
     return null;
   },
   core_describe: () => ({ appVersion: "dev", catalogueDigest: CATALOGUE_DIGEST, operations: [] }),
+  // KD/AD-8: no OS hands the browser rig a `keeper://` link, so none waits for the webview.
+  link_listen: () => null,
 };
 
 const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = {

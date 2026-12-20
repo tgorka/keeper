@@ -96,7 +96,8 @@ pub fn open_voice_link<'a>(urls: impl IntoIterator<Item = &'a str>) -> bool {
 
 /// Install the deep-link handler: voice links are performed here, a
 /// `keeper://setup` link goes to the account's confirmation sheet (Epic 82),
-/// and every other `keeper://` or `dev.tgorka.keeper:` URL goes to `oauth` —
+/// a new-form link (`keeper://d/…`, `keeper://view/…`) to `link.resolve`
+/// (story D1.3), and every other `keeper://` or `dev.tgorka.keeper:` URL goes to `oauth` —
 /// the OIDC callback routing that owned the whole handler before Story 63.5.
 /// One handler, because the plugin keeps one, and a second `on_open_url`
 /// would replace the first.
@@ -118,30 +119,63 @@ pub fn install_deep_link(app: &AppHandle, oauth: impl Fn(&str) -> bool + Send + 
     }
 }
 
+/// Where one deep-link URL goes, voice's links aside (they are read over
+/// the whole event first): a pairing link, a setup link, a `keeper://`
+/// new-form link (`d/…`, `view/…`, story D1.3) to `link.resolve`, and every
+/// other URL to the OAuth registries, as before the new forms existed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Route {
+    Pairing,
+    Setup,
+    Link,
+    Oauth,
+}
+
+fn route(url: &url::Url) -> Route {
+    if keeper_core::hq::pairing::is_link(url.as_str()) {
+        Route::Pairing
+    } else if crate::account_ipc::is_setup_link(url) {
+        Route::Setup
+    } else if keeper_link_api::is_new_form(url.as_str()) {
+        Route::Link
+    } else {
+        Route::Oauth
+    }
+}
+
 fn route_links(app: &AppHandle, urls: &[url::Url], oauth: &dyn Fn(&str) -> bool) {
     if open_voice_link(urls.iter().map(|url| url.as_str())) {
         tracing::debug!("deep-link: received keeper://voice URL");
         return;
     }
     for url in urls {
-        if keeper_core::hq::pairing::is_link(url.as_str()) {
-            tracing::debug!("deep-link: received keeper://agents/pair URL");
-            crate::hq_ipc::link_arrived(app, url.as_str());
-            continue;
-        }
-        if crate::account_ipc::is_setup_link(url) {
-            tracing::debug!("deep-link: received keeper://setup URL");
-            crate::account_ipc::setup_link_arrived(app, url.as_str());
-            continue;
-        }
-        let handled = oauth(url.as_str());
-        tracing::debug!(handled, "deep-link: received keeper:// URL");
-        // A sign-in that came back from the browser: bring keeper forward, so
-        // the person lands in the app rather than on the browser tab the
-        // identity provider left behind (a page cannot close that tab).
-        #[cfg(desktop)]
-        if handled {
-            crate::tray::show_main_window(app);
+        match route(url) {
+            Route::Pairing => {
+                tracing::debug!("deep-link: received keeper://agents/pair URL");
+                crate::hq_ipc::link_arrived(app, url.as_str());
+            }
+            Route::Setup => {
+                tracing::debug!("deep-link: received keeper://setup URL");
+                crate::account_ipc::setup_link_arrived(app, url.as_str());
+            }
+            // A link that only navigates (KD/AD-8, INV-10): resolved by the
+            // Core API's `link.resolve`, never parsed here.
+            Route::Link => {
+                tracing::debug!("deep-link: received a keeper:// resource or view link");
+                crate::link_ipc::link_arrived(app, url.as_str());
+            }
+            Route::Oauth => {
+                let handled = oauth(url.as_str());
+                tracing::debug!(handled, "deep-link: received keeper:// URL");
+                // A sign-in that came back from the browser: bring keeper
+                // forward, so the person lands in the app rather than on the
+                // browser tab the identity provider left behind (a page
+                // cannot close that tab).
+                #[cfg(desktop)]
+                if handled {
+                    crate::tray::show_main_window(app);
+                }
+            }
         }
     }
 }
@@ -401,5 +435,84 @@ mod tests {
         // Every other `keeper://` URL is handed on to the OAuth registry.
         assert!(!open_voice_link(["keeper://oauth/callback?state=abc"]));
         assert!(!open_voice_link(std::iter::empty()));
+    }
+}
+
+/// Story D1.3 (KD/AD-8): the new-form links take their own route, and every
+/// app link of `syncular/link.vectors.json` keeps its old one and still
+/// satisfies its old parser.
+#[cfg(test)]
+mod route_tests {
+    use super::{route, Route};
+    use keeper_core::voice_reach::{voice_link_ask, ReachAsk};
+    use serde_json::Value;
+
+    const VECTORS: &str = include_str!("../../../../syncular/link.vectors.json");
+
+    fn accepted() -> Vec<Value> {
+        let vectors: Value = serde_json::from_str(VECTORS).expect("the vectors");
+        vectors["accept"].as_array().expect("accept").clone()
+    }
+
+    fn url(link: &str) -> url::Url {
+        url::Url::parse(link).unwrap_or_else(|e| panic!("{link}: {e}"))
+    }
+
+    #[test]
+    fn every_app_link_keeps_its_old_route_and_parser() {
+        let mut families = std::collections::BTreeSet::new();
+        for entry in accepted() {
+            let link = entry["link"].as_str().expect("a link");
+            if entry["target"]["kind"] != "app_link" {
+                continue;
+            }
+            let family = entry["family"].as_str().expect("an app link's family");
+            families.insert(family.to_owned());
+            let talk = voice_link_ask([link]) == Some(ReachAsk::Talk);
+            assert_eq!(talk, entry["voice"] == "talk", "{link}");
+            if talk {
+                // Voice's: performed before any route is asked.
+                continue;
+            }
+            let parsed = url(link);
+            let expected = match family {
+                "pairing" => Route::Pairing,
+                "setup" => Route::Setup,
+                _ => Route::Oauth,
+            };
+            assert_eq!(route(&parsed), expected, "{link}");
+            assert_eq!(
+                keeper_core::hq::pairing::is_link(link),
+                family == "pairing",
+                "{link}"
+            );
+            assert_eq!(
+                crate::account_ipc::is_setup_link(&parsed),
+                family == "setup",
+                "{link}"
+            );
+        }
+        assert_eq!(
+            families.into_iter().collect::<Vec<_>>(),
+            ["oauth", "pairing", "setup", "shell", "voice"]
+        );
+    }
+
+    #[test]
+    fn a_new_form_link_goes_to_link_resolve() {
+        let mut seen = 0;
+        for entry in accepted() {
+            let link = entry["link"].as_str().expect("a link");
+            if entry["target"]["kind"] == "app_link" {
+                continue;
+            }
+            assert_eq!(voice_link_ask([link]), None, "{link}");
+            assert_eq!(route(&url(link)), Route::Link, "{link}");
+            seen += 1;
+        }
+        assert!(seen >= 10, "{seen}");
+        // A new form the grammar refuses still goes there, and is refused
+        // by `link.resolve`, never by the OAuth registries.
+        assert_eq!(route(&url("keeper://d/tgdrive/node/a/b")), Route::Link);
     }
 }

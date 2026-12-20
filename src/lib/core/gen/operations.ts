@@ -2,11 +2,15 @@
 // run `bun run gen:core-types`; `bun run check:core-types` fails on any difference.
 
 import type { A2uiBatchVm } from "@/lib/ipc/gen/A2uiBatchVm";
+import type { LinkResolveInput } from "@/lib/ipc/gen/LinkResolveInput";
+import type { LinkTargetVm } from "@/lib/ipc/gen/LinkTargetVm";
 
 /** The SHA-256 of `catalogue/snapshot.json` these types were generated from. */
-export const CATALOGUE_DIGEST = "a0f0143a992d3a55f4de0eb3bc0edae2882489efb65acb5b4a495f60ce4f3f74";
+export const CATALOGUE_DIGEST = "756824f7795aed51247db1545b0d6c7fb1c4e51b12eb726ca69b27246e7f4833";
 
 export type { A2uiBatchVm };
+export type { LinkResolveInput };
+export type { LinkTargetVm };
 
 /**
  * `(server, domain)`: the one domain a caller asks about (SR-7).
@@ -3711,6 +3715,12 @@ export interface CoreOperations {
     effect: "write";
     input: SubmitInput;
     output: SentAnswer;
+  };
+  "link.resolve": {
+    kind: "query";
+    effect: "read";
+    input: LinkResolveInput;
+    output: LinkTargetVm;
   };
   "notes.create": {
     kind: "command";

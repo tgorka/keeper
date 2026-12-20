@@ -358,6 +358,8 @@ async fn ac6_serve_follows_the_wire_rule() {
         "app.health".to_owned(),
         "app.modules".to_owned(),
         "app.version".to_owned(),
+        // Story D1.3 (KD/AD-8): the `link` module's one read.
+        keeper_link_api::RESOLVE.to_owned(),
     ];
     // 123.7-AC4: the accounts, jobs and files modules' operations follow the
     // same rule as the graph's: an unlisted domain is the bytes of an unknown
@@ -468,6 +470,47 @@ async fn ac6_serve_follows_the_wire_rule() {
             unknown_err,
             "graph.watch over {door:?}"
         );
+    }
+    // Story D1.3, E01-REQ-12 (KD/AD-8): `link.resolve` of an opened but
+    // unlisted domain and of an unknown one — as a link and as a view's
+    // focus — is the bytes of an unknown id through both doors; an app link
+    // answers its kind.
+    for door in [Door::Cli, Door::Mcp] {
+        let options = keeper_wire_api::client::CallOptions {
+            door: Some(door),
+            ..Default::default()
+        };
+        for link in [
+            keeper_link_api::node_link("d1", "01JF0000000000000000000001"),
+            keeper_link_api::path_link("d1", "notes/journal"),
+            keeper_link_api::node_link("elsewhere", "01JF0000000000000000000001"),
+            keeper_link_api::view_link(
+                "journey",
+                Some(&keeper_link_api::node_link(
+                    "d1",
+                    "01JF0000000000000000000001",
+                )),
+            ),
+        ] {
+            let err = client
+                .call(
+                    keeper_link_api::RESOLVE,
+                    json!({"link": link}),
+                    options.clone(),
+                )
+                .await
+                .expect_err("an unlisted or unknown domain is not found");
+            assert_eq!(err, unknown_err, "{link} over {door:?}");
+        }
+        let app = client
+            .call(
+                keeper_link_api::RESOLVE,
+                json!({"link": "keeper://voice/talk"}),
+                options.clone(),
+            )
+            .await
+            .expect("an app link");
+        assert_eq!(app, json!({"kind": "app_link"}), "{door:?}");
     }
     reachable.sort();
 
