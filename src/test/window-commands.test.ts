@@ -249,6 +249,15 @@ describe("what the walk cannot see, it says", () => {
           'export async function go() {\n  const barrel = await import("./barrel");\n  return barrel.notesVaults();\n}\n',
       },
     ],
+    [
+      "a local `export * as` over a barrel that re-exports the client",
+      {
+        "sub.ts": 'export * from "@/lib/ipc/client";\n',
+        "barrel.ts": 'export * as sub from "./sub";\n',
+        "entry.ts":
+          'import { sub } from "./barrel";\nexport const go = () => sub.invoke("delete_account_archive");\n',
+      },
+    ],
   ])("names %s as unresolved", (_name, fixture) => {
     withFixture(typeof fixture === "string" ? { "entry.ts": fixture } : fixture, () => {
       expect(windowCommands(`${DIR}/entry.ts`).unresolved.length).toBeGreaterThan(0);

@@ -143,6 +143,7 @@ function load(file: string): Module {
           // `export * as ns from`: followed as a whole module when local; the client or Tauri's
           // core behind a namespace the walk does not track is a blind spot.
           if (opaque(from)) module.blind.push(where(statement));
+          else if (isLocal(from)) module.wholeDynamic.push(from);
         } else if (ts.isNamedExports(clause)) {
           for (const element of clause.elements) {
             if (element.isTypeOnly) continue;

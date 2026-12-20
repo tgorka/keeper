@@ -5618,6 +5618,7 @@ pub(crate) fn begin_pick(label: &str) -> Result<PickOpen, IpcError> {
 
 /// Refuse a dialog over a window the person cannot see: `visible` is the
 /// window's own answer, `None` when there is no window or it cannot say.
+#[cfg(any(desktop, test))]
 pub(crate) fn require_shown(visible: Option<bool>) -> Result<(), IpcError> {
     if visible == Some(true) {
         Ok(())
