@@ -37,16 +37,13 @@ It writes `dist-web-extension/keeper-web-<version>.crx` (CRX3, signed RSA-SHA256
 refuses, writing nothing, when the variable is unset or the key's public half derives another id than
 `extension-id`.
 
-### Owner step (owed): put the signing key in place
+### The signing key
 
-The id pinned today is a development key's, whose private half was discarded (E04 S1), so `pack:web-extension`
-refuses every key until this is done once:
-
-1. Create an RSA 2048 key in 1Password (item "keeper web extension", field "private key", PEM), never on disk.
-2. Replace `extension-key.txt` with its public half (base64 SPKI DER, one line) and `extension-id` with the id that
-   derives, in one commit. `cargo nextest run -p keeper-wire-api` (the id test), `bun run check:web-extension` and
-   `nix eval` of the host manifests all follow from these two files.
-3. Pack with `op run` as above.
+The signing key is an RSA 2048 key in 1Password only (item "keeper web extension", field "private key", PEM),
+created on 2026-12-19 without touching the disk. `extension-key.txt` is its public half (base64 SPKI DER, one
+line) and `extension-id` (`lebdgneckmnncgjalmcdhkpcncbmjfhh`) the id it derives. A new key means replacing both
+files in one commit; `cargo nextest run -p keeper-wire-api` (the id test), `bun run check:web-extension` and
+`nix eval` of the host manifests all follow from them.
 
 ## Install on nixarchy
 

@@ -183,7 +183,7 @@ mcp`: it binds nothing, holds no rule, store or credential, and keeper's dispatc
 - **Manifests.** A host manifest names the host's absolute path and admits only the pinned extension:
 
   ```json
-  {"name":"dev.tgorka.keeper","description":"keeper's browser door","path":"/abs/keeper-web-host","type":"stdio","allowed_origins":["chrome-extension://jdemncdipgfaehipjieehipahajnjeio/"]}
+  {"name":"dev.tgorka.keeper","description":"keeper's browser door","path":"/abs/keeper-web-host","type":"stdio","allowed_origins":["chrome-extension://lebdgneckmnncgjalmcdhkpcncbmjfhh/"]}
   ```
 
   On NixOS `programs.keeper.web.enable = true` writes `/etc/chromium/native-messaging-hosts/dev.tgorka.keeper.json`
