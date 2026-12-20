@@ -1702,6 +1702,96 @@
         }
       },
       "expect": "pass"
+    },
+    {
+      "id": "edit-form-on-a-concept-passes",
+      "input": {
+        "target": {
+          "server": "https://hq.example",
+          "domain": "work"
+        },
+        "proposal_id": "01JF0000000000000000000041",
+        "base_revision": null,
+        "edit": {
+          "kind": "set_title",
+          "node_id": "01JF0000000000000000000001",
+          "title": "T"
+        },
+        "reviewers": ["ana"],
+        "expires_at_ms": null
+      },
+      "facts": {
+        "nodes": {
+          "01JF0000000000000000000001": "Concept"
+        },
+        "edges": {}
+      },
+      "expect": "pass"
+    },
+    {
+      "id": "edit-form-on-guidance-propose-only",
+      "input": {
+        "target": {
+          "server": "https://hq.example",
+          "domain": "work"
+        },
+        "proposal_id": "01JF0000000000000000000041",
+        "base_revision": null,
+        "edit": {
+          "kind": "set_title",
+          "node_id": "01JF0000000000000000000002",
+          "title": "T"
+        },
+        "reviewers": ["ana"],
+        "expires_at_ms": null
+      },
+      "facts": {
+        "nodes": {
+          "01JF0000000000000000000002": "Guidance"
+        },
+        "edges": {}
+      },
+      "expect": {
+        "propose_only": "gated_kind:Guidance"
+      }
+    },
+    {
+      "id": "edit-form-beside-a-verify-assertion-refused",
+      "input": {
+        "target": {
+          "server": "https://hq.example",
+          "domain": "work"
+        },
+        "proposal_id": "01JF0000000000000000000041",
+        "base_revision": null,
+        "change": {
+          "ops": [
+            {
+              "op": "verify_assertion",
+              "id": "01JF0000000000000000000030",
+              "expected_revision": "1",
+              "sources": [],
+              "contents": []
+            }
+          ]
+        },
+        "edit": {
+          "kind": "set_title",
+          "node_id": "01JF0000000000000000000001",
+          "title": "T"
+        },
+        "reviewers": ["ana"],
+        "expires_at_ms": null
+      },
+      "facts": {
+        "nodes": {
+          "01JF0000000000000000000001": "Concept"
+        },
+        "edges": {}
+      },
+      "expect": {
+        "refuse": "verify_assertion"
+      }
     }
   ]
 }

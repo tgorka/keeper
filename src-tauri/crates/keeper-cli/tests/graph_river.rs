@@ -3,7 +3,9 @@
 //! run as a process over a state whose replica a sync seeded, with no server
 //! reachable — and, where the kernel lets an unprivileged user make one, in a
 //! network namespace with no route at all (`unshare -rn`). The frame is the
-//! replica's: the path from the domain's root, four rows of 32 entries.
+//! replica's: the path from the domain's root, four rows of 32 entries. Its
+//! search too (journey story 1.2): `graph … find --text harbor` prints the
+//! harbour entries grouped by collection with their paths.
 
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
@@ -62,6 +64,8 @@ const ROOT: u32 = 1;
 const NOTES: u32 = 2;
 const JOURNAL: u32 = 3;
 const Y2026: u32 = 4;
+const WALK: u32 = 300;
+const LIGHTS: u32 = 301;
 
 /// The state directory `keeper-cli graph --state` opens, its `tgdrive`
 /// replica holding the brief's path and 32 dated entries in 2026.
@@ -97,6 +101,10 @@ fn seeded_state(name: &str) -> PathBuf {
         contains(10, ROOT, NOTES),
         contains(11, NOTES, JOURNAL),
         contains(12, JOURNAL, Y2026),
+        node(WALK, "Resource", "Harbor walk", json!({})),
+        node(LIGHTS, "Resource", "Harbor lights", json!({})),
+        contains(13, JOURNAL, WALK),
+        contains(14, NOTES, LIGHTS),
     ];
     for i in 0..32u32 {
         let date = entry_date(i);
@@ -182,6 +190,44 @@ fn assert_frame(answer: &Value) {
     assert_eq!(titles, expected, "{answer}");
 }
 
+fn titles(nodes: &Value) -> Vec<&str> {
+    nodes
+        .as_array()
+        .map(|a| a.iter().filter_map(|n| n["title"].as_str()).collect())
+        .unwrap_or_default()
+}
+
+/// `graph find --text harbor`'s page: the two harbour entries, each under
+/// its collection with the path from the root.
+fn assert_found(answer: &Value) {
+    let groups: Vec<(Vec<&str>, Vec<&str>)> = answer["groups"]
+        .as_array()
+        .unwrap_or_else(|| panic!("groups: {answer}"))
+        .iter()
+        .map(|g| {
+            let hits: Vec<&str> = g["hits"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|h| h["node"]["title"].as_str())
+                        .collect()
+                })
+                .unwrap_or_default();
+            (titles(&g["path"]), hits)
+        })
+        .collect();
+    assert_eq!(
+        groups,
+        [
+            (vec!["tgdrive", "Notes"], vec!["Harbor lights"]),
+            (vec!["tgdrive", "Notes", "Journal"], vec!["Harbor walk"]),
+        ],
+        "{answer}"
+    );
+    assert_eq!(answer["count"], 2, "{answer}");
+    assert_eq!(answer["next"], Value::Null, "{answer}");
+}
+
 fn entry_date(i: u32) -> String {
     format!("2026-{:02}-{:02}", 1 + i % 12, 1 + i % 28)
 }
@@ -200,6 +246,17 @@ fn river_prints_a_frame_from_the_replica_with_no_server() {
         json!({"ok": false, "error": "unknown_domain", "detail": "unknown_domain"})
     );
     assert_ne!(code, Some(0));
+    let _ = std::fs::remove_dir_all(state.parent().expect("dir"));
+}
+
+/// Journey story 1.2, E01-REQ-11: `graph find --text harbor`, offline,
+/// from the process.
+#[test]
+fn find_prints_the_harbour_entries_with_no_server() {
+    let state = seeded_state("find");
+    let (answer, code) = run(&state, &["find", "--text", "harbor"], None);
+    assert_eq!(code, Some(0), "{answer}");
+    assert_found(&answer);
     let _ = std::fs::remove_dir_all(state.parent().expect("dir"));
 }
 
@@ -230,5 +287,9 @@ fn river_answers_the_same_with_no_network_at_all() {
     assert_eq!(code, Some(0), "{inspected}");
     assert_eq!(inspected["node"]["title"], "Entry 00", "{inspected}");
     assert_eq!(inspected["parent"]["title"], "2026", "{inspected}");
+    // The search too (journey story 1.2).
+    let (found, code) = run(&state, &["find", "--text", "harbor"], Some(unshare));
+    assert_eq!(code, Some(0), "{found}");
+    assert_found(&found);
     let _ = std::fs::remove_dir_all(state.parent().expect("dir"));
 }

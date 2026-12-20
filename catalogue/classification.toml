@@ -206,11 +206,25 @@ reason = "graph write as the epic's table gives it (123.2); proposal {\"via\": \
 sha256 = "7b585e8c8590df0dfed0a27178252692ce2c59ed34af72c7bedd73ddab548c49"
 
 [[classified]]
+id = "graph.edit"
+change = "added"
+reviewer = "journey E01 story 2 (graph.find, graph.watch and graph.edit), Opus 5.5 implementer; the review lane's check against the built code is owed (R-HQ-18)"
+reason = "write (RJ/AD-3, INV-3): one GraphEditVm a person asks for (set_priority writes okf:importance 80/50/20, set_view merges okf:extra.keeper.view), planned over this device's replica and its waiting edits and kept in the domain's queue through the module's own enqueue (offline too), the never-sent edits it joins withdrawn as part of the edit; proposal {\"via\": \"graph.propose\"} through edit_to_proposal ({target, edit}, the edit decoded strictly), which graph.propose plans over the replica alone; wire gate edit_gate (CR-4 parity: Guidance, Vocabulary, guidance_scope or unknown names propose only, never refused); vectors graph.edit.to_proposal.json and graph.edit.wire_gate.json; no decide or secret path"
+sha256 = "c43b98e70a261f7a11673b465b026c457de6c9b48824debf2288fb396be78034"
+
+[[classified]]
 id = "graph.enqueue"
 change = "added"
 reviewer = "123.2 rung review, Opus 5.5, keeper#651 @3586973c"
 reason = "graph write as the epic's table gives it (123.2); proposal \"none\", wire_forbid ['/approval_id', '/event_time_ms']"
 sha256 = "156bed22c4d454beb920309d67e6aedec64a918ddd6369bdead26f3962a0b26f"
+
+[[classified]]
+id = "graph.find"
+change = "added"
+reviewer = "journey E01 story 2 (graph.find, graph.watch and graph.edit), Opus 5.5 implementer; the review lane's check against the built code is owed (R-HQ-18)"
+reason = "read (RJ/AD-3, INV-3): a search over titles, descriptions and text properties with filters (kind, tags, priority bands, incoming and outgoing edge types, key=value properties), or a collection's members in order, from this device's replica of the domain only (INV-18: no remote call, no link wait, no fence); paged by offset (/after, /limit up to graphFindPage, /next); an unknown collection or a domain not here is the wire's unknown_domain NOT_FOUND; input enum priorities (low, normal, high); proposal \"none\", no wire rule"
+sha256 = "a49f9aa3e496bd3b036493ad0c966c1228610baf7b77eb3d85d9ae0868e36270"
 
 [[classified]]
 id = "graph.history"
@@ -276,6 +290,13 @@ reason = "graph write as the epic's table gives it (123.2); proposal \"itself\",
 sha256 = "e1b2e39087194ad2cebc075f9556084d49ba71f1962fa1e27407eea79924ab5c"
 
 [[classified]]
+id = "graph.propose"
+change = "vectors"
+reviewer = "journey E01 story 2 (graph.find, graph.watch and graph.edit), Opus 5.5 implementer; the review lane's check against the built code is owed (R-HQ-18)"
+reason = "graph.propose's wire_gate vectors gain three edit-form cases (journey story 1.2): its gate is edit_gate over /edit, after wire_gate over /change when both are sent (the handler refuses both); its input gains an optional edit (graph.edit's proposal form, planned over the replica into the change proposed) and change becomes optional, exactly one of them; proposal \"itself\" and wire rules unchanged"
+sha256 = "6565d1534bc7358d5ba25d5fea8459efa8092015656beebb7d8446a90d4f98c9"
+
+[[classified]]
 id = "graph.query"
 change = "added"
 reviewer = "123.2 rung review, Opus 5.5, keeper#651 @3586973c"
@@ -322,6 +343,13 @@ id = "graph.view_node"
 change = "added"
 reviewer = "journey E01 story 1 (graph.river and graph.view_node), Opus 5.5 implementer; the review lane's check against the built code is owed (R-HQ-18)"
 reason = "read (RJ/AD-3, INV-3): the inspector's model of one node (properties with their locks, $locator, incoming links) from this device's replica of the domain only, with this device's waiting edits when the domain's queue file exists (never created by the read); a node or domain not here is the wire's unknown_domain NOT_FOUND; proposal \"none\", no wire rule"
+sha256 = "93ad41fb5014ecc9432d660cf61073eedfa68fd263fbab3224dbc9c4ca2646fe"
+
+[[classified]]
+id = "graph.watch"
+change = "added"
+reviewer = "journey E01 story 2 (graph.find, graph.watch and graph.edit), Opus 5.5 implementer; the review lane's check against the built code is owed (R-HQ-18)"
+reason = "read stream (RJ/AD-3, KD/AD-9, INV-3): one tick {domain, revision, changed node ids, more} after each commit of this device's replica that changes the domain's graph rows, read from the replica only (INV-18); no opening event; a domain not here is the stream's one unknown_domain NOT_FOUND; proposal \"none\", no wire rule"
 sha256 = "93ad41fb5014ecc9432d660cf61073eedfa68fd263fbab3224dbc9c4ca2646fe"
 
 [[classified]]
