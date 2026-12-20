@@ -476,7 +476,8 @@ async fn next_line(rx: &mut tokio::sync::mpsc::UnboundedReceiver<String>) -> Val
 
 /// E02-REQ-21, E02-REQ-22: the thin client's verbs come from `describe`
 /// (`a2ui surface-upsert`, `state-patch`, `state-watch`), and
-/// `--follow` prints one JSON line per batch, the full batch first.
+/// `--follow` prints one JSON line per event: the full batch first, then
+/// the opening boundary (KD/AD-9), then each change.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_thin_client_draws_and_follows() {
     let dir = private_dir();
@@ -599,6 +600,14 @@ async fn the_thin_client_draws_and_follows() {
         .unwrap()
         .iter()
         .any(|m| m.get("createSurface").is_some()));
+    // KD/AD-9: the opening's end is one boundary event, relayed by every
+    // channel, the socket's included.
+    let boundary = next_line(&mut lines_rx).await;
+    assert_eq!(
+        boundary,
+        json!({"opening_complete": {"count": 1}}),
+        "{boundary}"
+    );
     let client = client(dir.path()).await;
     for (n, title) in ["one", "two"].into_iter().enumerate() {
         client

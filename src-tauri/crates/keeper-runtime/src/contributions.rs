@@ -70,6 +70,7 @@ pub(crate) fn registry(present: &BTreeMap<&'static str, Manifest>) -> ShellRegis
                 component: view.component.map(str::to_owned),
                 document_area: view.document_area,
                 condition: view.condition,
+                web: view.web,
             });
         }
 

@@ -127,6 +127,10 @@ pub struct ViewContribution {
     pub component: Option<&'static str>,
     pub document_area: DocumentArea,
     pub condition: Condition,
+    /// Whether the view runs in keeper's Web UI too (KD/AD-6): `false` for
+    /// every view that needs a platform port (voice, recording, files on
+    /// disk) or shows agent surfaces.
+    pub web: bool,
 }
 
 /// A settings category: its title and the host order of its sections.
@@ -238,6 +242,10 @@ pub struct RegistryViewVm {
     pub component: Option<String>,
     pub document_area: DocumentArea,
     pub condition: Condition,
+    /// Whether the view runs in keeper's Web UI too (KD/AD-6); absent in an
+    /// older registry, which reads `false`.
+    #[serde(default)]
+    pub web: bool,
 }
 
 /// A present settings section.

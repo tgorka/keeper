@@ -5,4 +5,9 @@ import type { DocumentArea } from "./DocumentArea";
 /**
  * A present view, as the frontend receives it.
  */
-export type RegistryViewVm = { id: string, module: string, title: string, icon: string, component: string | null, documentArea: DocumentArea, condition: Condition, };
+export type RegistryViewVm = { id: string, module: string, title: string, icon: string, component: string | null, documentArea: DocumentArea, condition: Condition, 
+/**
+ * Whether the view runs in keeper's Web UI too (KD/AD-6); absent in an
+ * older registry, which reads `false`.
+ */
+web: boolean, };

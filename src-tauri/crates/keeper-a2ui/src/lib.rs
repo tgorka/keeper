@@ -40,7 +40,7 @@ pub use codec::LoroCodec;
 pub use compose::{compose, Composed, PolicyInputs, SyncLink, SyncSettings, SyncTarget};
 pub use error::{A2uiError, Code};
 #[cfg(feature = "module")]
-pub use module::{person_watch, A2uiModule, FAILED_REASON, NOT_OPEN_REASON};
+pub use module::{A2uiModule, FAILED_REASON, NOT_OPEN_REASON};
 pub use sqlite::LocalSqliteBackend;
 pub use store::{Caller, Store, Watch, WATCH_CAPACITY};
 pub use syncular::{PolicyFn, SyncPolicy, SyncularBackend};

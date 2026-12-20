@@ -10,7 +10,8 @@
       "condition": {
         "capability": null,
         "tier": null
-      }
+      },
+      "web": false
     },
     {
       "id": "archive",
@@ -22,7 +23,8 @@
       "condition": {
         "capability": null,
         "tier": null
-      }
+      },
+      "web": false
     },
     {
       "id": "agents",
@@ -34,7 +36,8 @@
       "condition": {
         "capability": null,
         "tier": null
-      }
+      },
+      "web": false
     },
     {
       "id": "approval",
@@ -46,7 +49,8 @@
       "condition": {
         "capability": null,
         "tier": null
-      }
+      },
+      "web": false
     },
     {
       "id": "bridges",
@@ -58,7 +62,8 @@
       "condition": {
         "capability": null,
         "tier": null
-      }
+      },
+      "web": false
     },
     {
       "id": "recording",
@@ -70,7 +75,8 @@
       "condition": {
         "capability": "recording",
         "tier": null
-      }
+      },
+      "web": false
     },
     {
       "id": "recordings",
@@ -82,7 +88,8 @@
       "condition": {
         "capability": "recording",
         "tier": null
-      }
+      },
+      "web": false
     },
     {
       "id": "sync",
@@ -94,7 +101,8 @@
       "condition": {
         "capability": null,
         "tier": null
-      }
+      },
+      "web": false
     },
     {
       "id": "files",
@@ -106,7 +114,8 @@
       "condition": {
         "capability": null,
         "tier": null
-      }
+      },
+      "web": false
     },
     {
       "id": "notes",
@@ -118,7 +127,8 @@
       "condition": {
         "capability": "notes",
         "tier": null
-      }
+      },
+      "web": false
     },
     {
       "id": "graph",
@@ -130,7 +140,8 @@
       "condition": {
         "capability": null,
         "tier": null
-      }
+      },
+      "web": false
     },
     {
       "id": "sessions",
@@ -142,7 +153,8 @@
       "condition": {
         "capability": "sessions",
         "tier": null
-      }
+      },
+      "web": false
     },
     {
       "id": "settings",
@@ -154,7 +166,8 @@
       "condition": {
         "capability": null,
         "tier": null
-      }
+      },
+      "web": false
     }
   ],
   "categories": [

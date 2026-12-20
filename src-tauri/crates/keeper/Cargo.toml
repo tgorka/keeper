@@ -125,6 +125,9 @@ percent-encoding = { workspace = true }
 url = { workspace = true }
 
 [dev-dependencies]
+# `core_ipc`'s tests feed `forward` a stream of their own (KD/AD-2). Already
+# in the tree through keeper-runtime-api; only the edge is new.
+futures-core = { workspace = true }
 # Paused-clock (`tokio::time::pause`) tests for the quit finalize bound (Story
 # 18.2, `finalize_within`). Test-only feature -- the shipped binary is unchanged.
 tokio = { workspace = true, features = ["test-util"] }
@@ -198,10 +201,9 @@ zbus = { workspace = true }
 # Agent surfaces (A2UI/AD-1, AD-12; E02, E03): the store and its module,
 # opened once per process by the holder of the data directory's lock and
 # listed by keeper-daemon's one runtime over the store's slot (the `a2ui`
-# panel kind, `a2ui_call`, `a2ui_subscribe`, the socket's `a2ui.*`). The
+# panel kind, the webview's `core_*` calls, the socket's `a2ui.*`). The
 # desktop only: iOS and Android link no A2UI crate (`check:ios-graph`,
-# `check:android-graph`). `keeper-a2ui-api` names the batch and panel kind,
-# `futures-core` the stream `a2ui_subscribe` drains.
+# `check:android-graph`). `keeper-a2ui-api` names the batch and panel kind.
 #
 # keeper's local socket (story 123.3, SR-20, XR-7; Linux since E02.2): the
 # data directory's lock (`src/wire.rs`) and the Graph view's `graph` module,
@@ -212,7 +214,6 @@ zbus = { workspace = true }
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
 keeper-a2ui = { path = "../keeper-a2ui", features = ["module"] }
 keeper-a2ui-api = { path = "../keeper-a2ui-api" }
-futures-core = { workspace = true }
 keeper-wire-api = { path = "../keeper-wire-api" }
 keeper-graph = { path = "../keeper-graph", features = ["module"] }
 

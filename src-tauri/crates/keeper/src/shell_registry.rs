@@ -17,9 +17,9 @@
 //! the store's slot (`A2uiModule::opening`): the store opens after the
 //! start, in the lock holder's wire task (possibly waiting for the sync
 //! target's link, E04 story 1), and the module reaches it once it does. It
-//! contributes the `a2ui` panel kind (A2UI/AD-13), and the live runtime's
-//! [`LocalDispatcher`] ([`local`]) serves the shell's `a2ui_call` and
-//! `a2ui_subscribe` as the person. At each switch-on the socket's task
+//! contributes the `a2ui` panel kind (A2UI/AD-13). The live runtime's
+//! [`LocalDispatcher`] ([`local`]) serves the webview's `core_*` commands as
+//! the person (`crate::core_ipc`, KD/AD-2). At each switch-on the socket's task
 //! recomposes the same list with the domains' modules (`graph` among them)
 //! and that runtime becomes the live one for the shell and the socket alike;
 //! those modules add nothing to the interface (F15). So the registry is the
@@ -79,11 +79,7 @@ pub(crate) fn start() -> Result<(), StartError> {
 }
 
 /// The live runtime's local dispatcher, once [`start`] has run: the
-/// person's door to the modules it lists (the shell's `a2ui_*` commands).
-#[cfg_attr(
-    not(any(target_os = "macos", target_os = "linux")),
-    allow(dead_code, reason = "only the macOS and Linux a2ui commands call it")
-)]
+/// person's door to the modules it lists (the webview's `core_*` commands).
 pub(crate) fn local() -> Option<LocalDispatcher> {
     CORE.get().map(|core| core.local())
 }

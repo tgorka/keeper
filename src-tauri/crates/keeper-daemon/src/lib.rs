@@ -21,7 +21,7 @@
 //!   than `app`, `files` and `a2ui` contribute nothing to the interface, so
 //!   the registry is unchanged by a recomposition. A switch-off stops the
 //!   socket and keeps the bound runtime live until the next switch-on: the
-//!   shell reaches only `a2ui.*` through it (`a2ui_call`), which answers
+//!   webview's `core_*` commands reach it, and the start's modules answer
 //!   alike over either list.
 //!
 //! iOS and Android embed it with no wire and no A2UI crate (KD/AD-14). It

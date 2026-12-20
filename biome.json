@@ -15,6 +15,7 @@
       "!src-tauri/crates/*/gen",
       "!src-tauri/crates/keeper-wire-api/schema/keeper.wire.v1.json",
       "!src/lib/ipc/gen",
+      "!src/lib/core/gen",
       "!syncular/syncular.generated.ts",
       "!syncular/syncular.queries.ts",
       "!syncular/syncular.ir.json",

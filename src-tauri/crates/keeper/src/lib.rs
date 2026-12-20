@@ -210,10 +210,10 @@ mod wire;
 // (E02). The desktop only.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod a2ui_store;
-// Agent surfaces' two shell commands, `a2ui_call` and `a2ui_subscribe`
-// (A2UI/AD-12, E03): on every desktop, `UNAVAILABLE` where no store is linked.
-#[cfg(desktop)]
-mod a2ui_ipc;
+// The webview's door to the Core API (KD/AD-2, E01 S2): `core_call`,
+// `core_watch`, `core_cancel` and `core_describe` over the live runtime's
+// local dispatcher, on every target.
+mod core_ipc;
 // The ports keeper-core's adapter reads through (story 123.8): beside the
 // socket that serves it.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -983,6 +983,12 @@ pub fn run() {
                 // On every target (story 124.1): the registry view model of
                 // the app's own composition.
                 shell_registry::shell_registry,
+                // On every target (KD/AD-2): the webview's generic door to
+                // the live runtime's catalogue, as the person.
+                core_ipc::core_call,
+                core_ipc::core_watch,
+                core_ipc::core_cancel,
+                core_ipc::core_describe,
                 // Registered on every platform, unlike the rest of the sync
                 // surface: the report is what tells a desktop user their `git`
                 // is unusable, and a phone gets `unsupported` rather than an
@@ -1594,10 +1600,6 @@ pub fn run() {
         // The Recordings pane's "Reconcile now": the pane itself is
         // desktop-only (the `recording` capability), so there is no twin.
         ipc::recordings_reconcile_now,
-        // Agent surfaces (A2UI/AD-12, E03): the two commands, desktop only
-        // and absent on a phone, so there is no twin.
-        a2ui_ipc::a2ui_call,
-        a2ui_ipc::a2ui_subscribe,
         // Settings › Local socket (123.4): desktop only, and absent on a
         // phone (`cfg(desktop)`, m11), so there is no twin.
         wire_ipc::wire_settings_get,
