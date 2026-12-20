@@ -40,13 +40,15 @@ use tokio::sync::watch;
 
 use crate::bound::DaemonBound;
 use crate::daemon_hq::DaemonHq;
+use crate::drives::Drives;
 use crate::manifest::{Hosting, Owner, MODULES, STORES};
 use crate::pair::{attach_pair, LocalChannel};
 use crate::ports::DaemonPorts;
 use crate::proxy::ShellHosted;
 use crate::settings::{HostView, Manifests, StateSource, WireModule};
 use crate::shell::{window_cooling_down, window_unstarted, AttachError, ShellLink};
-use crate::state::{StateError, StateStore};
+use crate::state::{StateError, StateStore, AGENT_KEYS};
+use crate::window::{Subscriptions, WindowHost, WindowModule};
 use crate::{store, A2uiSlot, Core, Start, StateSlot};
 
 /// The doors `keeperd` serves while the wire is on.
@@ -80,6 +82,7 @@ pub fn catalogue(module: &str) -> Option<&'static [OperationSpec]> {
         "agents" => keeper_sessions_api::catalogue::AGENTS_OPERATIONS,
         "hq" => keeper_sessions_api::catalogue::HQ_OPERATIONS,
         keeper_link_api::MODULE => keeper_link_api::OPERATIONS,
+        keeper_daemon_api::window::WINDOW_MODULE => keeper_daemon_api::window::WINDOW_OPERATIONS,
         _ => return None,
     })
 }
@@ -450,6 +453,7 @@ fn spawn(starter: &ShellStarter) -> std::io::Result<UnixStream> {
 /// its own store's slot, then, for each other module of the manifest, a
 /// [`DaemonBound`] over `inner` (daemon-hosted) or a proxy to keeper's
 /// window (shell-hosted).
+#[allow(clippy::too_many_arguments)]
 fn modules(
     store: &Arc<StateStore>,
     a2ui: A2uiSlot,
@@ -458,9 +462,24 @@ fn modules(
     local: &Arc<OnceLock<LocalDispatcher>>,
     manifests: Option<Manifests>,
     view: HostView,
+    window: WindowModule,
 ) -> Result<Vec<Arc<dyn Module>>, HeadlessError> {
+    // Story E05 S2 (E05-REQ-09): `app.domains` answers the person the
+    // domains keeperd's inner core holds now; a wire caller's answer stays
+    // the dispatcher's visible set, from the same live binding.
+    let held = Arc::clone(inner);
+    let domains: keeper_runtime::DomainsProvider = Arc::new(move || {
+        held.live_host()
+            .held()
+            .into_iter()
+            .map(|d| keeper_app_api::DomainVm {
+                server: d.server,
+                domain: d.domain,
+            })
+            .collect()
+    });
     let mut modules: Vec<Arc<dyn Module>> = vec![
-        keeper_runtime::app_module(),
+        keeper_runtime::app_module_with_domains(domains),
         Arc::new(
             WireModule::new(
                 StateSource::Open(Arc::clone(store)),
@@ -471,11 +490,18 @@ fn modules(
             .with_view(view),
         ),
         crate::desktop::a2ui_module(a2ui),
+        // Story E05 S2 (D-1): the window's Hq-backed features, the person's
+        // over the pair alone (every operation `decide` or `secret`).
+        Arc::new(window),
     ];
     for (module, hosting) in MODULES {
         match hosting {
             Hosting::Daemon => {
-                // `app`, `wire` and `a2ui` are keeperd's own, above.
+                // `app`, `wire`, `a2ui` and `window` are keeperd's own,
+                // above.
+                if *module == keeper_daemon_api::window::WINDOW_MODULE {
+                    continue;
+                }
                 let Some(operations) = catalogue(module) else {
                     continue;
                 };
@@ -688,6 +714,11 @@ pub struct Headless {
     /// The modules bound over keeperd's `Hq` (story E05 S1).
     inner: Arc<Core>,
     hq: Option<DaemonHq>,
+    /// The drives' round and write-back drivers over the `Hq` (story E05
+    /// S2, OKR-2).
+    drives: Arc<Drives>,
+    /// The window's subscriptions (story E05 S2).
+    subscriptions: Arc<Subscriptions>,
     /// Ends the inner core's binding and the stores' log.
     inner_quit: watch::Sender<bool>,
     /// The inner core's binding, the listed domains' follower and the
@@ -815,6 +846,12 @@ impl Headless {
         if store.daemon_mode() != DaemonMode::Daemon {
             return Err(HeadlessError::Embedded);
         }
+        // Story E05 S2 (D-3): the agents server's settings, from
+        // `wire/state.db`, fed to keeper-core before anything reads them
+        // (the `Hq`'s start, the A2UI sync target's server); a file keeps
+        // the keys it sets.
+        let file_set: Vec<&'static str> = crate::daemon_hq::files_set().to_vec();
+        crate::daemon_hq::apply_agent_layers(&store, &file_set);
         // `wire.web` on: the manifests point at this install's host again
         // (a moved bundle, an updated tarball); a failure never fails the
         // start.
@@ -851,12 +888,35 @@ impl Headless {
             stopping: watch::channel(false).0,
         });
         open_a2ui(&data_dir, &store, hq.as_ref(), &a2ui)?;
-        let mirror = Arc::clone(&store);
+        // Story E05 S2 (D-3): the window's own copy of the agents server's
+        // settings, at its attach and when its address changes: keeperd
+        // adopts what differs and its `Hq` follows.
+        let adopter = Adopter {
+            store: Arc::clone(&store),
+            hq: hq.as_ref().map(DaemonHq::hq),
+            file_set: file_set.clone(),
+        };
+        let on_url = adopter.clone();
         link.on_server_url(Arc::new(move |value: Option<String>| {
-            if let Err(error) = mirror.set_server_url(value.as_deref()) {
-                tracing::warn!(target: "keeper::daemon", %error, "the agents server's address was not mirrored");
-            }
+            on_url.adopt(vec![(crate::state::SERVER_URL.to_owned(), value)]);
         }));
+        link.on_agents(Arc::new(move |values| adopter.adopt(values)));
+        let drives = Arc::new(Drives::default());
+        let subscriptions = Arc::new(Subscriptions::default());
+        {
+            let subscriptions = Arc::clone(&subscriptions);
+            link.on_detach(Arc::new(move || subscriptions.end_all()));
+        }
+        let window = WindowModule::new(
+            Arc::new(WindowHost::new(
+                hq.as_ref().map(DaemonHq::hq),
+                Arc::clone(&store),
+                Arc::clone(&inner),
+                Arc::clone(&drives),
+                file_set,
+            )),
+            Arc::clone(&subscriptions),
+        );
         let local_slot = Arc::new(OnceLock::new());
         let info = crate::info(build, Vec::new(), Vec::new());
         let version = info.version.clone();
@@ -879,6 +939,7 @@ impl Headless {
             &local_slot,
             manifests,
             view,
+            window,
         )?;
         let (runtime, local) = Runtime::build(info, composed).map_err(HeadlessError::Start)?;
         let _ = local_slot.set(local.clone());
@@ -944,7 +1005,7 @@ impl Headless {
             "daemon.stores"
         );
         let inner_quit = watch::channel(false).0;
-        let inner_tasks = follow_hq(
+        let mut inner_tasks = follow_hq(
             &inner,
             &data_dir,
             hq.as_ref(),
@@ -952,6 +1013,13 @@ impl Headless {
             &store,
             inner_quit.subscribe(),
         );
+        inner_tasks.push(tokio::spawn(
+            Arc::clone(&subscriptions).reap_until(inner_quit.subscribe()),
+        ));
+        // OKR-2: the drives' drivers run over keeperd's `Hq`, window or none.
+        if let Some(hq) = &hq {
+            drives.start(hq.hq());
+        }
         Ok(Self {
             server,
             lock,
@@ -963,6 +1031,8 @@ impl Headless {
             a2ui,
             inner,
             hq,
+            drives,
+            subscriptions,
             inner_quit,
             inner_tasks,
             channel,
@@ -1030,6 +1100,18 @@ impl Headless {
         &self.inner
     }
 
+    /// The drives' drivers (story E05 S2).
+    #[must_use]
+    pub fn drives(&self) -> &Arc<Drives> {
+        &self.drives
+    }
+
+    /// The window's subscriptions (story E05 S2).
+    #[must_use]
+    pub fn subscriptions(&self) -> &Arc<Subscriptions> {
+        &self.subscriptions
+    }
+
     /// Serve the shell at the other end of `stream` ([`crate::pair`]): its
     /// requests as the person, its attach and its relays; answers once it
     /// attached (within [`crate::shell::ATTACH_WITHIN`]), or why not. The
@@ -1063,6 +1145,7 @@ impl Headless {
             inner_quit,
             inner_tasks,
             hq,
+            drives,
             a2ui,
             link,
             ..
@@ -1120,6 +1203,8 @@ impl Headless {
                 tracing::warn!(target: "keeper::daemon", "a2ui: rows were not all written at the stop; the next start sends them");
             }
         }
+        // Story E05 S2: the drives' drivers end before the replicas close.
+        drives.stop().await;
         if let Some(hq) = hq {
             hq.shutdown().await;
             tracing::info!(target: "keeper::daemon", "keeper's agents server closed its replicas");
@@ -1235,6 +1320,82 @@ fn follow_listed(
             }
         }
     })
+}
+
+/// keeperd's adoption of the window's copy of the agents server's settings
+/// (story E05 S2, D-3).
+#[derive(Clone)]
+struct Adopter {
+    store: Arc<StateStore>,
+    hq: Option<Arc<keeper_core::hq::Hq>>,
+    file_set: Vec<&'static str>,
+}
+
+/// A stored value as compared: blank reads as unset.
+fn blank_as_none(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|value| !value.is_empty())
+}
+
+impl Adopter {
+    /// Adopt each of `values` (keys of [`AGENT_KEYS`]; any other is ignored)
+    /// that differs from `wire/state.db`, in one write; then feed keeper-core
+    /// again and let the `Hq` follow: a new server or view mode is
+    /// reconciled, a new name told.
+    fn adopt(&self, values: Vec<(String, Option<String>)>) {
+        let held = self.store.agent_settings();
+        let changed: Vec<(&'static str, Option<String>)> = values
+            .into_iter()
+            .filter_map(|(key, value)| {
+                let key = AGENT_KEYS.iter().copied().find(|k| *k == key)?;
+                let stored = held
+                    .iter()
+                    .find(|(k, _)| *k == key)
+                    .and_then(|(_, v)| v.clone());
+                (blank_as_none(stored.as_deref()) != blank_as_none(value.as_deref()))
+                    .then_some((key, value))
+            })
+            .collect();
+        if changed.is_empty() {
+            return;
+        }
+        let keys: Vec<&str> = changed.iter().map(|(key, _)| *key).collect();
+        if let Err(error) = self.store.set_agent_settings(
+            &changed
+                .iter()
+                .map(|(key, value)| (*key, value.clone()))
+                .collect::<Vec<_>>(),
+        ) {
+            tracing::warn!(target: "keeper::daemon", %error, "the window's agents settings were not adopted");
+            return;
+        }
+        crate::daemon_hq::apply_agent_layers(&self.store, &self.file_set);
+        tracing::info!(target: "keeper::daemon", keys = %keys.join(","), "keeper's background service adopted the window's agents settings");
+        let Some(hq) = self.hq.clone() else {
+            return;
+        };
+        let reconcile = keys
+            .iter()
+            .any(|key| *key == crate::state::SERVER_URL || *key == "agents.view_mode");
+        let renamed = keys.contains(&"device.name");
+        if !reconcile && !renamed {
+            return;
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        runtime.spawn(async move {
+            if reconcile {
+                if let Err(error) = hq.reconcile().await {
+                    tracing::warn!(target: "keeper::daemon", %error, "the agents server did not follow its setting");
+                }
+            }
+            if renamed {
+                if let Err(error) = hq.device_renamed().await {
+                    tracing::warn!(target: "keeper::daemon", %error, "the agents server could not be told this device's new name");
+                }
+            }
+        });
+    }
 }
 
 /// `UNAVAILABLE` (`stopping`): keeperd is stopping.

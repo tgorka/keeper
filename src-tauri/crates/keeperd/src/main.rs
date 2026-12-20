@@ -188,12 +188,14 @@ mod desktop {
             return (EXIT_FAILURE, None);
         };
         let build = option_env!("KEEPER_BUILD_SHA").unwrap_or("dev").to_owned();
-        // Story E05 S1: keeper-core's settings layers, with what the app's
-        // `keeper.db` holds of the agents server's keys (read-only), before
-        // anything reads a setting; then the agents server, built here and
-        // started once the mode allows the start.
+        // Story E05 S1: keeper-core's settings layers (the files) before
+        // anything reads a setting; the agents server's own keys come from
+        // `wire/state.db` once it is open (story E05 S2, D-3:
+        // `Headless::start_installed` feeds them before the `Hq` starts);
+        // then the agents server, built here and started once the mode
+        // allows the start.
         let data_dir = lock.data_dir().to_path_buf();
-        install_layers(&data_dir);
+        install_layers();
         let hq = DaemonHq::open(&data_dir);
         // Story E02 S3: `open_window` with no window starts the installed
         // `keeper` beside this executable (Linux and macOS).

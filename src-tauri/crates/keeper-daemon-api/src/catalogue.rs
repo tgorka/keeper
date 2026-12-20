@@ -213,7 +213,7 @@ fn decided() -> Schema {
     schemars::schema_for!(ProposalDecided)
 }
 
-const fn local_only(
+pub(crate) const fn local_only(
     id: &'static str,
     kind: Kind,
     effect: Effect,

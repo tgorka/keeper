@@ -487,21 +487,23 @@ fn a_second_start_migrates_nothing_again() {
         home.stores_opened(),
         [
             "keeper.db",
-            "keeper.db",
             "wire/state.db",
             "keeper.db",
+            "keeper.db",
             "a2ui/a2ui.db"
-        ]
+        ],
+        "the mode, then the session state and the agents server's keys, each copied once"
     );
     assert_eq!(first.terminate().code(), Some(0));
     std::fs::remove_file(home.store_log()).unwrap();
     let mut second = Keeperd::start(&home);
     let opened = home.stores_opened();
     assert!(opened.contains(&"wire/state.db".to_owned()), "{opened:?}");
-    assert_eq!(
-        opened.iter().filter(|store| *store == "keeper.db").count(),
-        1,
-        "the agents server's keys alone: {opened:?}"
+    // Story E05 S2 (D-3): the agents server's keys live in `wire/state.db`
+    // too, so a later start never opens `keeper.db`.
+    assert!(
+        !opened.contains(&"keeper.db".to_owned()),
+        "state.db alone: {opened:?}"
     );
     assert!(second.line("daemon.ready").contains("catalogue"));
     assert_eq!(second.terminate().code(), Some(0));
@@ -748,7 +750,8 @@ fn keeperd_holds_the_replicas_and_answers_with_no_window() {
     assert_ne!(code, Some(0), "{raw}");
     assert_eq!(closed["detail"], WINDOW_CLOSED, "{raw}");
     // The agents module reads the default agent through keeper-core's
-    // settings: held from keeper.db at the start, never opened again.
+    // settings: copied from keeper.db once into `wire/state.db` (story E05
+    // S2), never opened again.
     let (_, agents, raw) = home.cli(&["agents", "list", "--input", &target]);
     assert_ne!(agents["detail"], WINDOW_CLOSED, "{raw}");
 
@@ -795,4 +798,60 @@ fn a_silent_secret_store_leaves_the_domains_closed_and_keeperd_serving() {
     assert_eq!(health["state"], "serving", "{raw}");
     #[cfg(target_os = "linux")]
     assert!(!holds_open(keeperd.child.id(), &replica));
+}
+
+/// Wait until keeperd's `daemon.stores` names `tgdrive` (its `Hq` holds it).
+fn holds_tgdrive(keeperd: &Keeperd) {
+    assert!(
+        until(Duration::from_secs(20), || keeperd.lines().iter().any(
+            |line| line.contains("daemon.stores") && line.contains("tgdrive")
+        )),
+        "{:?}",
+        keeperd.lines()
+    );
+}
+
+/// E05-REQ-09 (story E05 S2): with no window, `keeper-cli … --database
+/// tgdrive` names keeperd's held domain (`app.domains` over `wire.sock`):
+/// `sessions list` and `graph status` answer from keeperd. Then D-3: a second
+/// start with `keeper.db` gone reads `wire/state.db` alone, and keeperd
+/// still holds `tgdrive`.
+#[test]
+fn keeper_cli_names_keeperds_domain_and_a_later_start_reads_state_db_only() {
+    let home = Home::new();
+    let (_replica, secrets) = paired(&home, &[]);
+    let vars = [("KEEPER_TEST_SECRETS", secrets.as_path())];
+    let mut keeperd = Keeperd::ready(Keeperd::spawn_with(&home, &vars));
+    holds_tgdrive(&keeperd);
+    let (code, domains, raw) = home.cli(&["app", "domains"]);
+    assert_eq!(code, Some(0), "{raw}");
+    assert_eq!(
+        domains["domains"],
+        json!([{"server": PAIRED_SERVER, "domain": "tgdrive"}]),
+        "{raw}"
+    );
+    let (code, sessions, raw) = home.cli(&["sessions", "list", "--database", "tgdrive"]);
+    assert_eq!(code, Some(0), "{raw}");
+    assert_eq!(sessions["sessions"], json!([]), "{raw}");
+    let (code, status, raw) = home.cli(&["graph", "status", "--database", "tgdrive"]);
+    assert_eq!(code, Some(0), "{raw}");
+    assert_ne!(status["detail"], WINDOW_CLOSED, "{raw}");
+    let (code, _, raw) = home.cli(&["sessions", "list", "--database", "elsewhere"]);
+    assert_ne!(code, Some(0), "an unheld name: {raw}");
+    assert_eq!(keeperd.terminate().code(), Some(0));
+
+    std::fs::remove_file(home.data().join("keeper.db")).unwrap();
+    std::fs::remove_file(home.store_log()).unwrap();
+    let mut again = Keeperd::ready(Keeperd::spawn_with(&home, &vars));
+    holds_tgdrive(&again);
+    assert!(
+        !home.stores_opened().contains(&"keeper.db".to_owned()),
+        "{:?}",
+        home.stores_opened()
+    );
+    assert!(!home.data().join("keeper.db").exists(), "none is created");
+    let (code, sessions, raw) = home.cli(&["sessions", "list", "--database", "tgdrive"]);
+    assert_eq!(code, Some(0), "{raw}");
+    assert_eq!(sessions["sessions"], json!([]), "{raw}");
+    assert_eq!(again.terminate().code(), Some(0));
 }

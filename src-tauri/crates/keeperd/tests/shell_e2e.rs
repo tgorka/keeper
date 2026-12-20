@@ -455,3 +455,61 @@ fn no_daemon_embeds_after_five_seconds() {
         std::fs::read_to_string(&lock)
     );
 }
+
+/// E05-REQ-06 (story E05 S2): keeper's window in daemon mode reaches the
+/// Agents window's reads through keeperd's agents server over its pair. The
+/// debug build's `KEEPER_TEST_AGENTS_PROBE` seam makes the attached window
+/// run the relay of `agents_choices` and the first batch of
+/// `agents_sessions` and log `agents probe: rows=<n>`; keeperd answers them
+/// from its own `Hq` (here unpaired, its local replica), and the window
+/// still holds no file under `hq/`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_agents_window_answers_from_keeperd_over_the_pair() {
+    let Some(keeper) = keeper() else { return };
+    let home = Home::new();
+    home.settings(&[("daemon.mode", "daemon")]);
+    let mut command = home.command(Path::new(env!("CARGO_BIN_EXE_keeperd")));
+    command
+        .env("KEEPER_TEST_AGENTS_PROBE", "1")
+        .arg("--data-dir")
+        .arg(home.data());
+    let mut daemon = Running::spawn(command);
+    assert!(
+        until(Duration::from_secs(20), || daemon.said("daemon.ready")),
+        "keeperd is not ready: {:?}",
+        daemon.lines()
+    );
+    let mut launcher = Running::spawn(home.command(&keeper));
+    assert_eq!(launcher.exit(Duration::from_secs(30)), Some(0));
+    assert!(
+        until(Duration::from_secs(60), || daemon.said("a shell attached")),
+        "no shell attached: {:?}",
+        daemon.lines()
+    );
+    assert!(
+        until(Duration::from_secs(60), || daemon
+            .said("agents probe: rows=")),
+        "the window's probe did not answer: {:?}",
+        daemon.lines()
+    );
+    let probe = daemon
+        .lines()
+        .into_iter()
+        .find(|line| line.contains("agents probe: rows="))
+        .unwrap();
+    assert!(
+        probe.contains("rows=0"),
+        "an unpaired device holds none: {probe}"
+    );
+    let shells = children(daemon.pid());
+    assert_eq!(shells.len(), 1, "{shells:?}");
+    let hq = home.data().join("hq").display().to_string();
+    let window = open_files(shells[0]);
+    assert!(!window.is_empty(), "the window's descriptors are readable");
+    assert!(
+        window.iter().all(|target| !target.starts_with(&hq)),
+        "the window holds a file under hq/: {window:?}"
+    );
+    daemon.signal("TERM");
+    assert_eq!(daemon.exit(Duration::from_secs(30)), Some(0));
+}

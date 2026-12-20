@@ -123,6 +123,7 @@ fn report(server_url: Option<&str>) -> AttachReport {
         }],
         vaults: vec!["main".to_owned()],
         server_url: server_url.map(str::to_owned),
+        agents: std::collections::BTreeMap::new(),
     }
 }
 
@@ -364,13 +365,15 @@ async fn a_surface_drawn_with_no_window_is_read_once_one_attaches() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_server_url_is_mirrored() {
     let (_dir, headless) = start(&[]);
-    let (attached, channel) = attach_with(
-        &headless,
-        &digest(),
-        report(Some("https://x.example")),
-        Arc::new(Window::default()),
-    )
-    .await;
+    // Story E05 S2 (D-3): the window reports the agents server's settings
+    // as its `keeper.db` holds them; keeperd adopts what differs.
+    let mut reported = report(Some("https://x.example"));
+    reported.agents.insert(
+        "agents.server_url".to_owned(),
+        Some("https://x.example".to_owned()),
+    );
+    let (attached, channel) =
+        attach_with(&headless, &digest(), reported, Arc::new(Window::default())).await;
     attached.unwrap();
     let channel = channel.unwrap();
     assert_eq!(

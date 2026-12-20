@@ -22,7 +22,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::headless::{catalogue, owned_stores, Headless};
 use crate::manifest::{self, Hosting, Owner, MODULES, STORES};
-use crate::state::{StateStore, KEYS, MIGRATED, STATE_DB};
+use crate::state::{StateStore, KEYS, MIGRATED, MIGRATED_AGENTS, STATE_DB};
 
 const SERVER: &str = "https://hq.example";
 const DOMAIN: &str = "work";
@@ -375,7 +375,7 @@ fn the_first_open_copies_the_keys_once() {
             ("wire.enabled".to_owned(), "1".to_owned())
         ]
     );
-    assert_eq!(meta, vec![MIGRATED.to_owned()]);
+    assert_eq!(meta, vec![MIGRATED.to_owned(), MIGRATED_AGENTS.to_owned()]);
     let mode = std::fs::metadata(dir.path().join(STATE_DB))
         .unwrap()
         .permissions()
@@ -402,7 +402,7 @@ fn no_keeper_db_leaves_an_empty_store_and_creates_none() {
     assert!(store.migrated().unwrap());
     let (settings, meta) = state_rows(dir.path());
     assert!(settings.is_empty());
-    assert_eq!(meta, vec![MIGRATED.to_owned()]);
+    assert_eq!(meta, vec![MIGRATED.to_owned(), MIGRATED_AGENTS.to_owned()]);
     assert!(!dir.path().join("keeper.db").exists());
     assert!(!store.switched_on() || keeper_wire::debug_override());
 }
@@ -428,7 +428,7 @@ async fn embedded_mode_refuses_to_start_and_creates_nothing() {
     drop(conn);
     let headless = Headless::start(lock(dir.path()), "test".into()).expect("daemon mode starts");
     let (settings, meta) = state_rows(dir.path());
-    assert_eq!(meta, vec![MIGRATED.to_owned()]);
+    assert_eq!(meta, vec![MIGRATED.to_owned(), MIGRATED_AGENTS.to_owned()]);
     assert!(settings.contains(&("wire.enabled".to_owned(), "1".to_owned())));
     assert!(settings.contains(&("daemon.mode".to_owned(), "daemon".to_owned())));
     drop(headless.stop().await);
@@ -983,6 +983,9 @@ async fn the_composition_is_the_bound_list_and_wire() {
         .collect();
     let mut expected: BTreeSet<String> = BOUND.iter().map(|id| (*id).to_owned()).collect();
     expected.insert("wire".to_owned());
+    // Story E05 S2: keeperd's own `window` module (the window's Hq-backed
+    // features over its pair).
+    expected.insert("window".to_owned());
     assert_eq!(ids, expected);
     let listed: BTreeSet<String> = MODULES.iter().map(|(id, _)| (*id).to_owned()).collect();
     assert_eq!(listed, expected, "every manifest module is in the list");
@@ -1007,6 +1010,21 @@ async fn the_composition_is_the_bound_list_and_wire() {
         assert_eq!(proxied, own, "{module}");
     }
     for spec in &catalogue_ids {
+        // The `window` module (story E05 S2) is keeper's window's own
+        // requests over its pair: named for who asks, it opens nothing, and
+        // every one of its operations is the person's alone.
+        if let Some(name) = spec.id.strip_prefix("window.") {
+            assert!(
+                matches!(
+                    spec.effect,
+                    keeper_runtime_api::Effect::Decide | keeper_runtime_api::Effect::Secret
+                ),
+                "{} is the person's",
+                spec.id
+            );
+            assert!(!name.contains("window") && !name.contains("focus"));
+            continue;
+        }
         let id = spec.id.to_ascii_lowercase();
         assert!(
             !id.contains("window") && !id.contains("focus"),

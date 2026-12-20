@@ -7,12 +7,14 @@
 //! - [`DaemonPlatform`] is keeper-core's platform port with no window: the
 //!   locked data directory, the keychain through [`crate::secrets`] (the
 //!   Secret Service only on Linux, D-2), and honest no-ops for the rest.
-//! - [`install_layers`] installs keeper-core's settings layers once per
-//!   process, with the keys the `Hq` reads from `keeper.db`
-//!   (`agents.server_url`, `agents.default`, `agents.view_mode`,
-//!   `device.name`, `ui.default_agent_chooser_dismissed`: [`KEEPER_DB_KEYS`])
-//!   read there once, read-only, and held as overrides, so no `get_setting`
-//!   of theirs opens `keeper.db` (decision D-3; `keeperd` never writes,
+//! - [`install_layers`] installs keeper-core's frozen settings layer once
+//!   per process: the settings files only. The keys the `Hq` reads that
+//!   keeper-core would read from `keeper.db` (`agents.server_url`,
+//!   `agents.default`, `agents.view_mode`, `device.name`,
+//!   `ui.default_agent_chooser_dismissed`: [`AGENT_KEYS`]) live in
+//!   `wire/state.db` since story E05 S2 (D-3) and reach keeper-core live
+//!   through its account-layer slot ([`apply_agent_layers`]), so no
+//!   `get_setting` of theirs opens `keeper.db` (`keeperd` never writes,
 //!   creates or migrates it).
 //! - [`DaemonHq`] builds the `Hq`, checks the credential once
 //!   ([`preflight`]), and starts it in the background.
@@ -22,7 +24,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use keeper_core::config::{AppLayers, LayerSource, LayerTier, SettingOverride};
+use keeper_core::config::{AccountLayers, AppLayers, LayerSource, LayerTier, SettingOverride};
 use keeper_core::error::{CoreError, PlatformError};
 use keeper_core::hq::{DeviceHosts, Hq};
 use keeper_core::platform::Platform;
@@ -30,22 +32,16 @@ use keeper_ports::server::ServerUrl;
 use tokio::sync::watch;
 
 use crate::secrets::{SecretError, Secrets};
-use crate::state::StateError;
+use crate::state::StateStore;
 
-/// The keys `keeperd`'s `Hq` reads from `keeper.db`, fed as overrides
-/// (decision D-3). Beyond the plan's three, the narrower reading: with
-/// `device.name` the `Hq` names this device as the window recorded it and
-/// never re-registers it, and `ui.default_agent_chooser_dismissed` is read
-/// by `Hq::default_agent`, which the `agents` module answers from — without
-/// it keeper-core would open `keeper.db` itself (and create it where the
-/// app never ran).
-pub const KEEPER_DB_KEYS: [&str; 5] = [
-    "agents.server_url",
-    "agents.default",
-    "agents.view_mode",
-    "device.name",
-    "ui.default_agent_chooser_dismissed",
-];
+/// The keys `keeperd`'s `Hq` reads that keeper-core would otherwise read from
+/// `keeper.db` (decision D-3 of story E05 S1): since story E05 S2 they live
+/// in `wire/state.db` ([`crate::state::AGENT_KEYS`]), copied there once from
+/// `keeper.db`, read-only, and fed to keeper-core live through its
+/// account-layer override slot ([`apply_agent_layers`]). `device.name` names
+/// this device as the window recorded it, so the `Hq` never re-registers
+/// it; `ui.default_agent_chooser_dismissed` is read by `Hq::default_agent`.
+pub use crate::state::AGENT_KEYS;
 
 /// keeper-core's platform port in `keeperd`: no window, no browser, no
 /// notification centre.
@@ -103,50 +99,82 @@ impl Platform for DaemonPlatform {
     }
 }
 
-/// The settings layers for `data_dir` under `home` (none: no file layer)
-/// on host `host`: the files' stack ([`keeper_core::config::load_app_layers`]),
-/// then each of [`KEEPER_DB_KEYS`] no file sets, as `keeper.db` holds it
-/// (`""` when it holds none, which every getter reads as unset). `keeper.db`
-/// is opened read-only and never created ([`crate::state::read_keeper_db`]).
-pub fn layers(data_dir: &Path, home: Option<&Path>, host: &str) -> Result<AppLayers, StateError> {
-    let files = home.map_or_else(AppLayers::default, |home| {
+/// The settings files' layers under `home` (none: no file layer) on host
+/// `host` ([`keeper_core::config::load_app_layers`]): what keeper-core's
+/// frozen layer holds in `keeperd`. No stored value is held there (story
+/// E05 S2, D-3): those are [`agent_layers`]', live.
+#[must_use]
+pub fn file_layers(home: Option<&Path>, host: &str) -> AppLayers {
+    home.map_or_else(AppLayers::default, |home| {
         keeper_core::config::load_app_layers(home, host)
-    });
-    let wanted = unset(&files);
-    let stored = if wanted.is_empty() {
-        Vec::new()
-    } else {
-        crate::state::read_keeper_db(data_dir, &wanted)?
-    };
-    Ok(held(files, data_dir, &stored))
+    })
 }
 
-/// The keys of [`KEEPER_DB_KEYS`] no file of `layers` sets.
-fn unset(layers: &AppLayers) -> Vec<&'static str> {
-    KEEPER_DB_KEYS
+/// The keys of [`AGENT_KEYS`] a settings file of `layers` sets: the file
+/// keeps deciding them, so the account layer leaves them out.
+#[must_use]
+pub fn file_set(layers: &AppLayers) -> Vec<&'static str> {
+    AGENT_KEYS
         .iter()
         .copied()
-        .filter(|key| !layers.overrides.contains_key(*key))
+        .filter(|key| layers.overrides.contains_key(*key))
         .collect()
 }
 
-/// `layers` with each key of [`KEEPER_DB_KEYS`] no file sets held as
-/// `stored` names it, `""` when it does not.
-fn held(mut layers: AppLayers, data_dir: &Path, stored: &[(&'static str, String)]) -> AppLayers {
+/// The keys a settings file set when [`install_layers`] ran (none before,
+/// and in a process that never ran it).
+static FILE_SET: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
+
+/// The settings files' layers under `$HOME` and this machine's host label,
+/// installed once for the process as keeper-core's frozen layer
+/// (`config::install`; a second call is ignored); the keys of
+/// [`AGENT_KEYS`] a file sets, which [`apply_agent_layers`] then leaves to
+/// the file. Reads no `keeper.db`.
+pub fn install_layers() -> &'static [&'static str] {
+    FILE_SET.get_or_init(|| {
+        let home = dirs::home_dir();
+        let host = keeper_core::config::read_host_label();
+        let files = file_layers(home.as_deref(), &host);
+        let set = file_set(&files);
+        keeper_core::config::install(files);
+        set
+    })
+}
+
+/// The keys [`install_layers`] found a file setting.
+#[must_use]
+pub fn files_set() -> &'static [&'static str] {
+    FILE_SET.get().map_or(&[], Vec::as_slice)
+}
+
+/// keeper-core's account-layer overrides for `values` (each of
+/// [`AGENT_KEYS`] as `wire/state.db` holds it, `None` unset): every key no
+/// file sets (`file_set`), held as stored, `""` when unset — which every
+/// getter reads as unset, so no `get_setting` of theirs opens `keeper.db`.
+#[must_use]
+pub fn agent_layers(
+    data_dir: &Path,
+    values: &[(&'static str, Option<String>)],
+    file_set: &[&str],
+) -> AccountLayers {
     let source = LayerSource {
-        // Not a file layer: what the window last stored, held for this
-        // process. Nothing shows its tier ("set by a file" is the window's).
+        // Not a file: what `keeperd` keeps in `wire/state.db`. Below every
+        // file tier that may set these keys, and never shown as a file.
         tier: LayerTier::UserGlobalMachine,
-        path: data_dir.join(crate::state::KEEPER_DB),
+        path: data_dir.join(crate::state::STATE_DB),
         folder: None,
         account: None,
         repo_host: None,
     };
-    for key in unset(&layers) {
-        let value = stored
+    let mut layers = AccountLayers::default();
+    for key in AGENT_KEYS {
+        if file_set.contains(&key) {
+            continue;
+        }
+        let value = values
             .iter()
             .find(|(k, _)| *k == key)
-            .map(|(_, value)| value.clone())
+            .and_then(|(_, value)| value.clone())
             .unwrap_or_default();
         layers.overrides.insert(
             key.to_owned(),
@@ -159,25 +187,13 @@ fn held(mut layers: AppLayers, data_dir: &Path, stored: &[(&'static str, String)
     layers
 }
 
-/// [`layers`] for `data_dir` under `$HOME` and this machine's host label,
-/// installed once for the process (keeper-core's `config::install`; a
-/// second call is ignored). A `keeper.db` that does not read installs the
-/// files' stack with those keys unset, logged: `keeperd` then holds no
-/// agents server and opens no domain.
-pub fn install_layers(data_dir: &Path) {
-    static INSTALLED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
-    INSTALLED.get_or_init(|| {
-        let home = dirs::home_dir();
-        let host = keeper_core::config::read_host_label();
-        let installed = layers(data_dir, home.as_deref(), &host).unwrap_or_else(|error| {
-            tracing::warn!(target: "keeper::daemon", %error, "keeper.db did not read; keeper's background service holds no agents server");
-            let files = home.as_deref().map_or_else(AppLayers::default, |home| {
-                keeper_core::config::load_app_layers(home, &host)
-            });
-            held(files, data_dir, &[])
-        });
-        keeper_core::config::install(installed);
-    });
+/// Feed keeper-core `store`'s [`AGENT_KEYS`] through its account-layer
+/// override slot (`config::install_account_layers`), leaving `file_set`'s
+/// keys to their file: at `keeperd`'s start before its `Hq` reads them, and
+/// after every write of them. keeper-core reads them at once.
+pub fn apply_agent_layers(store: &StateStore, file_set: &[&str]) {
+    let layers = agent_layers(store.data_dir(), &store.agent_settings(), file_set);
+    keeper_core::config::install_account_layers(Some(layers));
 }
 
 /// What the system calls this device (empty when it does not say), and

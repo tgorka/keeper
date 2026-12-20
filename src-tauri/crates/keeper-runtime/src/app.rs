@@ -45,7 +45,15 @@ pub(crate) fn forget_runtime_state<M>(module: &M) {
 
 struct AppModule {
     state: StateSlot,
+    /// What `app.domains` answers a local caller, when this runtime's own
+    /// info does not hold the domains (`keeperd`'s fixed outer runtime, whose
+    /// domains are its inner core's live binding, story E05 S2).
+    domains: Option<DomainsProvider>,
 }
+
+/// The domains a runtime's host holds now, read at each local
+/// `app.domains`.
+pub type DomainsProvider = Arc<dyn Fn() -> Vec<keeper_app_api::DomainVm> + Send + Sync>;
 
 impl Drop for AppModule {
     fn drop(&mut self) {
@@ -56,7 +64,22 @@ impl Drop for AppModule {
 /// Create the `app` module; its handlers read the built runtime's state.
 #[must_use]
 pub fn app_module() -> Arc<dyn Module> {
-    runtime_state_module(|state| AppModule { state })
+    runtime_state_module(|state| AppModule {
+        state,
+        domains: None,
+    })
+}
+
+/// [`app_module`] whose `app.domains` answers a local caller `domains()`,
+/// read at each call, instead of the runtime's info: the host whose domains
+/// change under a fixed runtime (`keeperd`, story E05 S2). A wire caller's
+/// answer is the dispatcher's own (its visible set), as before.
+#[must_use]
+pub fn app_module_with_domains(domains: DomainsProvider) -> Arc<dyn Module> {
+    runtime_state_module(|state| AppModule {
+        state,
+        domains: Some(domains),
+    })
 }
 
 /// Attach `inner` to `module` when it is a runtime-state module made by
@@ -161,12 +184,19 @@ impl Module for AppModule {
         });
 
         let state = Arc::clone(&self.state);
+        let provider = self.domains.clone();
         bindings.read("app.domains", move |ctx, _: NoInput| {
             let state = Arc::clone(&state);
             let is_local = ctx.caller().is_local();
+            let provided = provider
+                .as_ref()
+                .filter(|_| is_local)
+                .map(|domains| domains());
             async move {
                 let inner = runtime_state(&state)?;
-                let domains = if is_local {
+                let domains = if let Some(provided) = provided {
+                    provided
+                } else if is_local {
                     inner.info.domains.clone()
                 } else {
                     Vec::new()

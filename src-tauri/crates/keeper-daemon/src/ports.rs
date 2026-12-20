@@ -57,7 +57,23 @@ impl Shell for DaemonPorts {
 /// with no macOS open-file probe (the window's own code; `keeperd` shows no
 /// file's open state).
 pub fn open_files(hq: &Hq, domain: &str) -> Result<Files, String> {
-    let (link, files) = build(hq, domain)?;
+    open_files_with(hq, domain, true, true)
+}
+
+/// `domain` opened as `keeper-files` reads it: with its transfer when
+/// `transfer` (else from the replica and the cache alone), its head and
+/// drives subscribed when `subscribe` (the window's `files_readonly_ipc`'s
+/// `open`, `open_cached`).
+pub fn open_files_with(
+    hq: &Hq,
+    domain: &str,
+    transfer: bool,
+    subscribe: bool,
+) -> Result<Files, String> {
+    let (link, files) = build(hq, domain, transfer)?;
+    if !subscribe {
+        return Ok(files);
+    }
     let source = &link.source;
     for unit in keeper_files::units(&source.database, &source.actor, &source.client) {
         source
@@ -71,7 +87,7 @@ pub fn open_files(hq: &Hq, domain: &str) -> Result<Files, String> {
     Ok(files)
 }
 
-fn build(hq: &Hq, domain: &str) -> Result<(DomainLink, Files), String> {
+fn build(hq: &Hq, domain: &str, transfer: bool) -> Result<(DomainLink, Files), String> {
     let Some(link) = hq.domain_link(domain) else {
         // A domain the person left says so rather than "no copy" (119.1).
         let left = hq.files_state(domain).is_some_and(|(server, state_dir)| {
@@ -83,16 +99,20 @@ fn build(hq: &Hq, domain: &str) -> Result<(DomainLink, Files), String> {
             format!("This device holds no copy of {domain}.")
         });
     };
-    let grants = HttpGrants::new(&link.base_url, &link.token, REQUEST_TIMEOUT)
+    let transfer: Option<Arc<dyn ScopedFileTransfer>> = if transfer {
+        let grants = HttpGrants::new(&link.base_url, &link.token, REQUEST_TIMEOUT)
+            .map_err(|error| error.to_string())?;
+        let store = StoreTransfer::new(
+            Arc::new(grants),
+            &link.base_url,
+            link.store.clone(),
+            TransferConfig::contract(link.state_dir.join("plans")),
+        )
         .map_err(|error| error.to_string())?;
-    let store = StoreTransfer::new(
-        Arc::new(grants),
-        &link.base_url,
-        link.store.clone(),
-        TransferConfig::contract(link.state_dir.join("plans")),
-    )
-    .map_err(|error| error.to_string())?;
-    let transfer: Option<Arc<dyn ScopedFileTransfer>> = Some(Arc::new(store));
+        Some(Arc::new(store))
+    } else {
+        None
+    };
     let files = Files::new(
         &link.server,
         link.source.clone(),

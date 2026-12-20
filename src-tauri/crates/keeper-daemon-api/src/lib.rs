@@ -8,9 +8,14 @@
 //! every door (byte-identical to an unknown id), so no socket caller can read
 //! or change a switch, or decide a proposal (INV-3, E02-REQ-30).
 //!
+//! Story E05 S2 adds the `window` module ([`window`]): keeper's window
+//! reaching `keeperd`'s agents server over its socket pair, `decide` and
+//! `secret` alike, so no door reaches it either.
+//!
 //! A contract (MA-G1): no `tokio`, no storage, no transport.
 
 pub mod catalogue;
+pub mod window;
 
 /// The module's id.
 pub const MODULE: &str = "wire";
@@ -18,4 +23,9 @@ pub const MODULE: &str = "wire";
 pub use catalogue::{
     DaemonMode, HeldDomain, HostState, LedgerAnswer, LedgerEntry, NoInput, ProposalDecideInput,
     ProposalDecided, SettingsAnswer, SettingsChange, WirePair, WriteModeName,
+};
+pub use window::{
+    WindowCall, WindowCalled, WindowDone, WindowEnd, WindowError, WindowItem, WindowItems,
+    WindowNext, WindowSubscribe, WindowSubscribed, WindowUnsubscribe, WINDOW_MODULE,
+    WINDOW_OPERATIONS,
 };

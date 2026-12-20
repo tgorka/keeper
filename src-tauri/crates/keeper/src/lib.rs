@@ -5,6 +5,33 @@
 // default type-layout recursion depth; raise it as matrix-sdk recommends.
 #![recursion_limit = "256"]
 
+/// In daemon mode, the command `$command` with `$args` runs on keeperd's
+/// agents server (story E05 S2, D-1): its answer, or its refusal.
+macro_rules! relayed {
+    ($command:literal, $args:expr) => {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if crate::hq_ipc::in_daemon_mode() {
+            return crate::relay::call($command, $args)
+                .await
+                .map(crate::hq_ipc::Relayed::Pair);
+        }
+    };
+}
+
+/// In daemon mode, the stream `$stream` with `$args` is followed on
+/// keeperd's agents server, its items sent on `$channel` (story E05 S2).
+macro_rules! relayed_stream {
+    ($stream:literal, $args:expr, $channel:ident) => {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if crate::hq_ipc::in_daemon_mode() {
+            return crate::relay::subscribe($stream, $args, move |item| {
+                $channel.send(crate::hq_ipc::Relayed::Pair(item)).is_ok()
+            })
+            .await;
+        }
+    };
+}
+
 // The organisation account and its config repository (Epic 82): the runtime
 // that joins keeper-core's decisions to keeper-sync's git, and its commands.
 // Every target — the phone signs in and reads its settings from the same
@@ -236,6 +263,10 @@ pub mod shell_fd;
 mod launch;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod shell_mode;
+// keeper's window reaching keeperd's agents server in daemon mode (story E05
+// S2): the `window` module over the pair.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod relay;
 // Settings › Local socket (story 123.4): on every desktop, `unsupported` off
 // macOS and Linux.
 #[cfg(desktop)]

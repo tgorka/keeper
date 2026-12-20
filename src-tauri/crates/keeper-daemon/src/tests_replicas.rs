@@ -19,7 +19,9 @@ use keeper_wire_api::client::{CallOptions, Client};
 use keeper_wire_api::{Code, DataLock, Describe, Detail, Door};
 use serde_json::json;
 
-use crate::daemon_hq::{layers, preflight, DaemonHq, Preflight, KEEPER_DB_KEYS};
+use crate::daemon_hq::{
+    agent_layers, file_layers, file_set, preflight, DaemonHq, Preflight, AGENT_KEYS,
+};
 use crate::headless::Headless;
 use crate::secrets::{SecretError, Secrets};
 use crate::state::StateStore;
@@ -27,7 +29,7 @@ use crate::tests::desktop_tests::{holding_tgdrive, holding_tgdrive_seeded};
 
 const WINDOW_CLOSED: &str = "keeper's window is not open";
 
-fn private_dir() -> tempfile::TempDir {
+pub(crate) fn private_dir() -> tempfile::TempDir {
     use std::os::unix::fs::PermissionsExt as _;
     let dir = tempfile::tempdir().expect("dir");
     std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).expect("0700");
@@ -42,7 +44,7 @@ fn door(door: Door) -> CallOptions {
 }
 
 /// The agents server `dir`'s `Hq` is set to, as the reach list names it.
-fn server(dir: &Path) -> String {
+pub(crate) fn server(dir: &Path) -> String {
     keeper_core::registry::get_agents_server_url(dir)
         .expect("reads")
         .expect("a server")
@@ -50,7 +52,7 @@ fn server(dir: &Path) -> String {
 
 /// The person's domains as discovery last said them, kept for `server`:
 /// `tgdrive`, personal (so it may join the reach list, MA/OQ-3).
-fn keep_tgdrive(dir: &Path, server: &str) {
+pub(crate) fn keep_tgdrive(dir: &Path, server: &str) {
     let server = keeper_ports::server::ServerUrl::parse(server)
         .unwrap()
         .unwrap();
@@ -66,7 +68,7 @@ fn keep_tgdrive(dir: &Path, server: &str) {
 /// The replica at `path` as if `tgdrive`'s directory had synced: its
 /// `actors` unit pulled, naming `ana` as the domain's one person, so
 /// `tgdrive` may join the reach list (`keeper_graph::wire_host::eligibility`).
-fn directory_synced(path: &Path) {
+pub(crate) fn directory_synced(path: &Path) {
     let conn = rusqlite::Connection::open(path).expect("the replica");
     conn.execute(
         "INSERT INTO _syncular_units(id, scopes, status, cursor) \
@@ -86,8 +88,17 @@ fn directory_synced(path: &Path) {
 /// keeperd in daemon mode, the wire on and `tgdrive` listed (and `extra`),
 /// over a started `Hq` holding `tgdrive`, its directory synced.
 async fn keeperd_holding(extra: &[(&str, &str)]) -> (tempfile::TempDir, Headless, String) {
+    keeperd_holding_seeded(extra, directory_synced).await
+}
+
+/// [`keeperd_holding`] with `seed` run on the replica's file before the
+/// `Hq` opens it.
+pub(crate) async fn keeperd_holding_seeded(
+    extra: &[(&str, &str)],
+    seed: impl FnOnce(&Path),
+) -> (tempfile::TempDir, Headless, String) {
     let dir = private_dir();
-    let hq = holding_tgdrive_seeded(dir.path(), directory_synced).await;
+    let hq = holding_tgdrive_seeded(dir.path(), seed).await;
     let server = server(dir.path());
     keep_tgdrive(dir.path(), &server);
     let lock = Arc::new(DataLock::acquire(dir.path(), "keeperd test").expect("the lock"));
@@ -555,7 +566,7 @@ async fn a_stop_ends_the_retries() {
 }
 
 /// The app's `keeper.db` holding `values` in its settings table.
-fn keeper_db(dir: &Path, values: &[(&str, &str)]) {
+pub(crate) fn keeper_db(dir: &Path, values: &[(&str, &str)]) {
     let conn = rusqlite::Connection::open(dir.join("keeper.db")).unwrap();
     conn.execute_batch("CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);")
         .unwrap();
@@ -568,12 +579,12 @@ fn keeper_db(dir: &Path, values: &[(&str, &str)]) {
     }
 }
 
-/// Decision D-3: the keys are read from `keeper.db` read-only (its
-/// bytes and time unchanged) and held as overrides, `""` for one it does
-/// not hold; a file layer's value wins; a missing `keeper.db` is not
-/// created.
+/// Story E05 S2 (D-3): the agents server's keys are copied from
+/// `keeper.db` into `wire/state.db` once, read-only (its bytes and time
+/// unchanged), under their own marker; a later open reads `state.db` only,
+/// whatever `keeper.db` says then. A key `keeper.db` lacks stays unset.
 #[test]
-fn the_layers_read_keeper_db_read_only_and_create_none() {
+fn the_agents_keys_are_copied_once_read_only() {
     let dir = private_dir();
     keeper_db(
         dir.path(),
@@ -588,51 +599,111 @@ fn the_layers_read_keeper_db_read_only_and_create_none() {
         std::fs::read(&path).unwrap(),
         std::fs::metadata(&path).unwrap().modified().unwrap(),
     );
-    let home = tempfile::tempdir().unwrap();
-    std::fs::create_dir_all(home.path().join(".keeper")).unwrap();
-    let mut file = std::fs::File::create(home.path().join(".keeper/keeper.toml")).unwrap();
-    writeln!(file, "[settings]\n\"agents.view_mode\" = \"thinking\"").unwrap();
-    drop(file);
-
-    let read = layers(dir.path(), Some(home.path()), "test-host").expect("read");
-    let value = |key: &str| read.overrides.get(key).map(|o| o.value.clone());
+    let lock = DataLock::acquire(dir.path(), "keeperd test").expect("the lock");
+    let store = StateStore::open(&lock).expect("the store");
+    assert!(store.migrated_agents().unwrap());
+    let value = |store: &StateStore, key: &str| {
+        store
+            .agent_settings()
+            .into_iter()
+            .find(|(k, _)| *k == key)
+            .and_then(|(_, v)| v)
+    };
     assert_eq!(
-        value("agents.server_url").as_deref(),
+        value(&store, "agents.server_url").as_deref(),
         Some("https://hq.example")
     );
-    assert_eq!(value("device.name").as_deref(), Some("desk"));
-    assert_eq!(value("agents.default").as_deref(), Some(""));
-    for key in KEEPER_DB_KEYS {
-        assert!(read.overrides.contains_key(key), "{key}");
-    }
-    assert!(
-        !read.overrides.contains_key("theme"),
-        "only the agents server's keys"
-    );
+    assert_eq!(value(&store, "device.name").as_deref(), Some("desk"));
+    assert_eq!(value(&store, "agents.default"), None, "absent: no row");
+    assert_eq!(store.get("theme").unwrap(), None, "only the agents keys");
     let after = (
         std::fs::read(&path).unwrap(),
         std::fs::metadata(&path).unwrap().modified().unwrap(),
     );
     assert_eq!(before, after, "keeper.db is read, never written");
-    assert_eq!(
-        value("agents.view_mode").as_deref(),
-        Some("thinking"),
-        "a file's value wins"
-    );
+    drop(store);
 
-    let empty = private_dir();
-    let none = layers(empty.path(), None, "test-host").expect("read");
-    assert!(KEEPER_DB_KEYS
-        .iter()
-        .all(|key| none.overrides.get(*key).is_some_and(|o| o.value.is_empty())));
-    assert!(!empty.path().join("keeper.db").exists(), "none is created");
+    // The window changes its own copy later: keeperd's store keeps its own,
+    // and a second open copies nothing.
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute(
+        "UPDATE settings SET value = 'laptop' WHERE key = 'device.name'",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+    let store = StateStore::open(&lock).expect("the store again");
+    assert_eq!(value(&store, "device.name").as_deref(), Some("desk"));
+    // A write of one of the keys goes to the store; any other key is refused.
+    store
+        .set_agent_setting("agents.default", Some("nixie"))
+        .unwrap();
+    assert_eq!(value(&store, "agents.default").as_deref(), Some("nixie"));
+    store.set_agent_setting("agents.default", None).unwrap();
+    assert_eq!(value(&store, "agents.default"), None);
+    assert!(store.set_agent_setting("wire.enabled", Some("1")).is_err());
+}
+
+/// With no `keeper.db`, nothing is copied and none is created; the marker
+/// is set, so a `keeper.db` written later is never read.
+#[test]
+fn an_absent_keeper_db_copies_nothing_and_creates_none() {
+    let dir = private_dir();
+    let lock = DataLock::acquire(dir.path(), "keeperd test").expect("the lock");
+    let store = StateStore::open(&lock).expect("the store");
+    assert!(store.migrated_agents().unwrap());
+    assert!(store.agent_settings().iter().all(|(_, v)| v.is_none()));
+    assert!(!dir.path().join("keeper.db").exists(), "none is created");
+    drop(store);
+    keeper_db(dir.path(), &[("agents.server_url", "https://late.example")]);
+    let store = StateStore::open(&lock).expect("the store again");
+    assert!(store.agent_settings().iter().all(|(_, v)| v.is_none()));
+}
+
+/// The account layer holds every key no settings file sets, as the store
+/// holds it (`""` unset); a key a file sets is left out, so the file keeps
+/// deciding it.
+#[test]
+fn a_file_set_key_is_left_to_its_file() {
+    let home = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(home.path().join(".keeper")).unwrap();
+    let mut file = std::fs::File::create(home.path().join(".keeper/keeper.toml")).unwrap();
+    writeln!(file, "[settings]\n\"agents.view_mode\" = \"thinking\"").unwrap();
+    drop(file);
+    let files = file_layers(Some(home.path()), "test-host");
+    let set = file_set(&files);
+    assert_eq!(set, vec!["agents.view_mode"]);
+    assert_eq!(
+        files
+            .overrides
+            .get("agents.view_mode")
+            .map(|o| o.value.as_str()),
+        Some("thinking")
+    );
+    let dir = private_dir();
+    let layers = agent_layers(
+        dir.path(),
+        &[
+            ("agents.server_url", Some("https://hq.example".to_owned())),
+            ("agents.view_mode", Some("verbose".to_owned())),
+        ],
+        &set,
+    );
+    let value = |key: &str| layers.overrides.get(key).map(|o| o.value.clone());
+    assert_eq!(
+        value("agents.server_url").as_deref(),
+        Some("https://hq.example")
+    );
+    assert_eq!(value("agents.view_mode"), None, "the file's");
+    assert_eq!(value("agents.default").as_deref(), Some(""), "unset");
+    assert!(file_layers(None, "test-host").overrides.is_empty());
 }
 
 /// Exactly the keys the `Hq` reads, by their registry names.
 #[test]
 fn the_overridden_keys_are_the_ones_the_hq_reads() {
     assert_eq!(
-        KEEPER_DB_KEYS,
+        AGENT_KEYS,
         [
             "agents.server_url",
             "agents.default",

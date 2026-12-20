@@ -397,9 +397,15 @@ pub(crate) mod linked {
     }
 
     /// The list as Settings renders it: the ledger's records, each read
-    /// from this window's replicas.
+    /// from the replicas of whoever holds them (this window's, or keeperd's
+    /// in daemon mode).
     async fn list() -> Result<WireProposalsVm, IpcError> {
         let records = records().await?;
+        // Daemon mode (story E05 S2): the statuses are read from keeperd's
+        // replicas; this window holds none.
+        if crate::shell_mode::is_shell() {
+            return crate::relay::call_as("proposal_statuses", json!({"records": records})).await;
+        }
         let data_dir = data_dir()?;
         tauri::async_runtime::spawn_blocking(move || {
             let composed = crate::wire::compose_runtime(&data_dir).map_err(internal)?;

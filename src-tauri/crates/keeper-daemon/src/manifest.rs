@@ -131,6 +131,9 @@ pub static MODULES: &[(&str, Hosting)] = &[
     // KD/AD-8: `link.resolve` reads the bound domains, which `keeperd`'s
     // inner core holds.
     (keeper_link_api::MODULE, Hosting::Daemon),
+    // Story E05 S2 (D-1): the window's Hq-backed features over its pair,
+    // keeperd's alone (`crate::window`).
+    (keeper_daemon_api::window::WINDOW_MODULE, Hosting::Daemon),
 ];
 
 /// A shell file allowed a `daemon` store because it opens it only as the

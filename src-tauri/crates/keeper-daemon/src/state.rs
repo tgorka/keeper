@@ -37,11 +37,29 @@ pub const KEYS: [&str; 9] = [
     "a2ui.sync_target",
     "a2ui.sync_actions",
 ];
-/// `keeperd`'s mirror of the shell's `agents.server_url` (KD/AD-18): the
-/// shell sends it on attach and on change until E05 S2 moves its readers.
+/// The agents server's address (KD/AD-18): since story E05 S2 (D-3) one of
+/// [`AGENT_KEYS`], which `keeperd` keeps here and feeds to keeper-core; the
+/// window still sends its own on attach and on change, and `keeperd` adopts
+/// it when it differs.
 pub const SERVER_URL: &str = "agents.server_url";
+/// The keys keeper-core's agents server reads that `keeperd` keeps here
+/// (story E05 S2, D-3): copied once, read-only, from `keeper.db` under their
+/// own marker ([`MIGRATED_AGENTS`]), then read and written here only, and
+/// fed to keeper-core live through its account-layer override slot
+/// (`crate::daemon_hq::apply_agent_layers`). `keeperd` never writes them to
+/// `keeper.db`; keeper's window keeps its own copy there and sends it on
+/// attach.
+pub const AGENT_KEYS: [&str; 5] = [
+    SERVER_URL,
+    "agents.default",
+    "agents.view_mode",
+    "device.name",
+    "ui.default_agent_chooser_dismissed",
+];
 /// `meta`'s key that says the migration ran.
 pub const MIGRATED: &str = "migrated";
+/// `meta`'s key that says [`AGENT_KEYS`] were copied (story E05 S2).
+pub const MIGRATED_AGENTS: &str = "migrated_agents";
 /// The app's settings store, read once by the migration.
 pub(crate) const KEEPER_DB: &str = "keeper.db";
 /// How long a read of `keeper.db` waits on the app's write lock
@@ -147,7 +165,101 @@ impl StateStore {
             changes: tokio::sync::watch::Sender::new(0),
         };
         this.migrate(data_dir)?;
+        this.migrate_agents(data_dir)?;
         Ok(this)
+    }
+
+    /// Whether [`AGENT_KEYS`] were copied from `keeper.db`.
+    pub fn migrated_agents(&self) -> Result<bool, StateError> {
+        self.lock()
+            .query_row(
+                "SELECT 1 FROM meta WHERE key = ?1",
+                [MIGRATED_AGENTS],
+                |_| Ok(()),
+            )
+            .optional()
+            .map(|row| row.is_some())
+            .map_err(|error| self.sqlite(error))
+    }
+
+    /// Copy [`AGENT_KEYS`] from `keeper.db` once (story E05 S2, D-3), with
+    /// their marker, in one transaction: read-only, a key `keeper.db` lacks
+    /// left as this store holds it, and no `keeper.db` copies nothing and
+    /// creates none — the marker is set either way, so a later start reads
+    /// this store only.
+    fn migrate_agents(&self, data_dir: &Path) -> Result<(), StateError> {
+        if self.migrated_agents()? {
+            return Ok(());
+        }
+        let copied = read_keeper_db(data_dir, &AGENT_KEYS)?;
+        let mut conn = self.lock();
+        let tx = conn.transaction().map_err(|error| self.sqlite(error))?;
+        for (key, value) in &copied {
+            tx.execute(
+                "INSERT INTO settings(key, value) VALUES (?1, ?2) \
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                [*key, value.as_str()],
+            )
+            .map_err(|error| self.sqlite(error))?;
+        }
+        tx.execute(
+            "INSERT INTO meta(key, value) VALUES (?1, ?2)",
+            [MIGRATED_AGENTS, &copied.len().to_string()],
+        )
+        .map_err(|error| self.sqlite(error))?;
+        tx.commit().map_err(|error| self.sqlite(error))?;
+        tracing::info!(
+            target: "keeper::daemon",
+            keys = copied.len(),
+            "wire/state.db: the agents server's settings were copied from keeper.db once"
+        );
+        Ok(())
+    }
+
+    /// [`AGENT_KEYS`] as this store holds them, each `None` when unset.
+    #[must_use]
+    pub fn agent_settings(&self) -> Vec<(&'static str, Option<String>)> {
+        AGENT_KEYS
+            .iter()
+            .map(|key| (*key, self.read(key)))
+            .collect()
+    }
+
+    /// Set one of [`AGENT_KEYS`] to `value`; `None` removes it. Any other key
+    /// is refused (nothing written).
+    pub fn set_agent_setting(&self, key: &str, value: Option<&str>) -> Result<(), StateError> {
+        self.set_agent_settings(&[(key, value.map(str::to_owned))])
+    }
+
+    /// Set several of [`AGENT_KEYS`] in one transaction (`None` removes
+    /// one): all or none. A key not of [`AGENT_KEYS`] refuses them all.
+    pub fn set_agent_settings(&self, values: &[(&str, Option<String>)]) -> Result<(), StateError> {
+        if let Some((key, _)) = values.iter().find(|(key, _)| !AGENT_KEYS.contains(key)) {
+            return Err(StateError::Io {
+                path: self.path.clone(),
+                error: std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("{key} is not an agents server setting"),
+                ),
+            });
+        }
+        let mut conn = self.lock();
+        let tx = conn.transaction().map_err(|error| self.sqlite(error))?;
+        for (key, value) in values {
+            match value {
+                Some(value) => tx.execute(
+                    "INSERT INTO settings(key, value) VALUES (?1, ?2) \
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    [*key, value.as_str()],
+                ),
+                None => tx.execute("DELETE FROM settings WHERE key = ?1", [*key]),
+            }
+            .map_err(|error| self.sqlite(error))?;
+        }
+        tx.commit().map_err(|error| self.sqlite(error))?;
+        drop(conn);
+        self.changed();
+        Ok(())
     }
 
     /// A receiver that sees a change after each write of this store.
@@ -370,7 +482,7 @@ pub fn mode_before_state(lock: &DataLock) -> Result<Option<DaemonMode>, StateErr
 
 /// `keys`' values in `<data_dir>/keeper.db`'s `settings` table, opened
 /// read-only; nothing when the file does not exist or holds no such table.
-pub(crate) fn read_keeper_db(
+pub fn read_keeper_db(
     data_dir: &Path,
     keys: &[&'static str],
 ) -> Result<Vec<(&'static str, String)>, StateError> {

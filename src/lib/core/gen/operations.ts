@@ -6,7 +6,7 @@ import type { LinkResolveInput } from "@/lib/ipc/gen/LinkResolveInput";
 import type { LinkTargetVm } from "@/lib/ipc/gen/LinkTargetVm";
 
 /** The SHA-256 of `catalogue/snapshot.json` these types were generated from. */
-export const CATALOGUE_DIGEST = "f1abb6272c5f0660821898332b6d9aa46d3f5b55d9e177f290ca2b1dbcba5745";
+export const CATALOGUE_DIGEST = "31858e847b53ddfb3e13b25551bb4f4d2a4ff43c6e50d5d08ed7c5f3f0aa5ceb";
 
 export type { A2uiBatchVm };
 export type { LinkResolveInput };
@@ -3425,6 +3425,106 @@ export type Watch = {
 };
 
 /**
+ * `window.call`'s input: one of the window's commands, by its name, with
+ * its arguments as the window's command takes them (snake_case).
+ */
+export type WindowCall = {
+  args?: unknown;
+  command: string;
+};
+
+/**
+ * `window.call`'s answer: the command's output, as the window's command
+ * answers it, or its refusal. A command's refusal is carried here, not as
+ * the call's error: the envelope answers an error with keeper's fixed
+ * sentence for its code and kind, never the module's own text, and the
+ * window shows the agents server's sentence ("That code is not valid any
+ * more…"). An unknown command, or arguments that do not read, are the
+ * call's own errors (`NOT_FOUND`, `INVALID_ARGUMENT`).
+ */
+export type WindowCalled = {
+  error?: WindowError | null;
+  output?: unknown;
+};
+
+/**
+ * `window.unsubscribe`'s answer: nothing.
+ */
+export type WindowDone = Record<string, never>;
+
+/**
+ * A subscription's end: with `error` when it ended with one.
+ */
+export type WindowEnd = {
+  error?: WindowError | null;
+};
+
+/**
+ * A command's refusal, or why a subscription ended: the runtime's code
+ * (`UNAVAILABLE`, `INTERNAL`, …), the kind, the sentence the window shows,
+ * and whether the same request may succeed later.
+ */
+export type WindowError = {
+  code: string;
+  detail: string;
+  reason: string;
+  retryable?: boolean;
+};
+
+/**
+ * One item of a subscription, `seq` counting from 1.
+ */
+export type WindowItem = {
+  output: unknown;
+  seq: number;
+};
+
+/**
+ * `window.next`'s answer: the items after `after` (none when nothing came
+ * within the wait), and the end once the subscription ended (it is then
+ * forgotten).
+ */
+export type WindowItems = {
+  end?: WindowEnd | null;
+  items: Array<WindowItem>;
+};
+
+/**
+ * `window.next`'s input: the subscription, and the last item's `seq` the
+ * window holds (`0` before the first). Items up to it are let go.
+ */
+export type WindowNext = {
+  after?: number;
+  subscription: string;
+};
+
+/**
+ * `window.subscribe`'s input: one of the window's streams, by its name,
+ * with its arguments.
+ */
+export type WindowSubscribe = {
+  args?: unknown;
+  stream: string;
+};
+
+/**
+ * `window.subscribe`'s answer: the subscription's id (128 random bits, in
+ * hex), or why the stream did not start (then nothing runs and the id is
+ * empty), carried in the answer as `window.call`'s refusal is.
+ */
+export type WindowSubscribed = {
+  error?: WindowError | null;
+  subscription: string;
+};
+
+/**
+ * `window.unsubscribe`'s input.
+ */
+export type WindowUnsubscribe = {
+  subscription: string;
+};
+
+/**
  * An input that names nothing.
  */
 export type WireNoInput = Record<string, never>;
@@ -4029,6 +4129,30 @@ export interface CoreOperations {
     effect: "write";
     input: SettingsInput;
     output: SessionsSettingsAnswer;
+  };
+  "window.call": {
+    kind: "command";
+    effect: "decide";
+    input: WindowCall;
+    output: WindowCalled;
+  };
+  "window.next": {
+    kind: "query";
+    effect: "secret";
+    input: WindowNext;
+    output: WindowItems;
+  };
+  "window.subscribe": {
+    kind: "command";
+    effect: "decide";
+    input: WindowSubscribe;
+    output: WindowSubscribed;
+  };
+  "window.unsubscribe": {
+    kind: "command";
+    effect: "decide";
+    input: WindowUnsubscribe;
+    output: WindowDone;
   };
   "wire.proposal_decide": {
     kind: "command";

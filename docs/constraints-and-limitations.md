@@ -636,6 +636,29 @@ no framework outside its pinned allowlist, each entry naming its crate):
   whole store, so `keeperd`'s process tests hold a paired credential with no desktop keyring; a
   file that does not read is a store that does not answer. A release build has no such seam.
 
+### keeper's window in daemon mode (story E05 S2)
+
+- keeper's window reaches keeperd's agents server through the `window` module over its pair
+  (D-1): the Agents window, the agents server's status and domains, a pairing code shown, a
+  device revoked, drives (Files, Sync, read-only roots, organise, upload), jobs, the default agent
+  and the view mode, the device's name, voice's spoken turns, and Settings' proposal statuses.
+  keeperd runs the drives' round and write-back drivers itself, window or none.
+- Pairing a code in daemon mode is refused (D-4): `hq_pair_redeem` and `hq_pair_offer_accept`
+  answer "Pair this device while keeper's background service is off (Settings › Agents › Local
+  socket › Daemon mode), then turn it back on." The pairing's record is keeper-core's own keychain
+  item, and its writer writes `keeper.db`, which keeperd never does.
+- Owed in daemon mode, each a later rung (D-5): the `keeper-hq-file://` and `keeper-hq-blob://`
+  byte protocols (they answer `503`); account moves (`account_move.rs`); drive-backed notes vaults
+  and the Notes Assistant's note-to-drive focus (`agent_note_drive`, `agent_session_for_note` and
+  a message's focus answer "no drive"); `files_entry_ipc`, `files_phone`, `org_models`,
+  `git_retirement`; the macOS Graph view's send driver. Chat, voice capture, recording and
+  transcription stay the window's.
+- A debug build alone takes `KEEPER_TEST_AGENTS_PROBE=1` (`#[cfg(debug_assertions)]`, as
+  `KEEPER_TEST_DUMPABLE`): keeper's window, once attached, runs the daemon-mode relay of
+  `agents_choices` and the first `agents_sessions` batch and logs `agents probe: rows=<n>`
+  (target `keeper::shell`), so the real-window end-to-end test proves the Agents window answers
+  from keeperd. A release build has no such seam.
+
 ### Existing platform exceptions
 
 - keeper's window adopts the person's authority (story E02 S3, KD/AD-7 as amended by the E02 S1

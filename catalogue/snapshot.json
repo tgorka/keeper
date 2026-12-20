@@ -14345,6 +14345,371 @@
       "cli": {
         "positional": [],
         "words": [
+          "window",
+          "call"
+        ]
+      },
+      "concise": [],
+      "effect": "decide",
+      "id": "window.call",
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`window.call`'s input: one of the window's commands, by its name, with\nits arguments as the window's command takes them (snake_case).",
+        "properties": {
+          "args": {
+            "default": null
+          },
+          "command": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "command"
+        ],
+        "title": "WindowCall",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "command",
+      "output": {
+        "$defs": {
+          "WindowError": {
+            "additionalProperties": false,
+            "description": "A command's refusal, or why a subscription ended: the runtime's code\n(`UNAVAILABLE`, `INTERNAL`, …), the kind, the sentence the window shows,\nand whether the same request may succeed later.",
+            "properties": {
+              "code": {
+                "type": "string"
+              },
+              "detail": {
+                "type": "string"
+              },
+              "reason": {
+                "type": "string"
+              },
+              "retryable": {
+                "default": false,
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "code",
+              "reason",
+              "detail"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`window.call`'s answer: the command's output, as the window's command\nanswers it, or its refusal. A command's refusal is carried here, not as\nthe call's error: the envelope answers an error with keeper's fixed\nsentence for its code and kind, never the module's own text, and the\nwindow shows the agents server's sentence (\"That code is not valid any\nmore…\"). An unknown command, or arguments that do not read, are the\ncall's own errors (`NOT_FOUND`, `INVALID_ARGUMENT`).",
+        "properties": {
+          "error": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WindowError"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "output": {
+            "default": null
+          }
+        },
+        "title": "WindowCalled",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": "app",
+      "summary": "run one of keeper's window's commands on keeper's background service, as the person",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [],
+        "words": [
+          "window",
+          "next"
+        ]
+      },
+      "concise": [],
+      "effect": "secret",
+      "id": "window.next",
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`window.next`'s input: the subscription, and the last item's `seq` the\nwindow holds (`0` before the first). Items up to it are let go.",
+        "properties": {
+          "after": {
+            "default": 0,
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "subscription": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "subscription"
+        ],
+        "title": "WindowNext",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "query",
+      "output": {
+        "$defs": {
+          "WindowEnd": {
+            "additionalProperties": false,
+            "description": "A subscription's end: with `error` when it ended with one.",
+            "properties": {
+              "error": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/WindowError"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            },
+            "type": "object"
+          },
+          "WindowError": {
+            "additionalProperties": false,
+            "description": "A command's refusal, or why a subscription ended: the runtime's code\n(`UNAVAILABLE`, `INTERNAL`, …), the kind, the sentence the window shows,\nand whether the same request may succeed later.",
+            "properties": {
+              "code": {
+                "type": "string"
+              },
+              "detail": {
+                "type": "string"
+              },
+              "reason": {
+                "type": "string"
+              },
+              "retryable": {
+                "default": false,
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "code",
+              "reason",
+              "detail"
+            ],
+            "type": "object"
+          },
+          "WindowItem": {
+            "additionalProperties": false,
+            "description": "One item of a subscription, `seq` counting from 1.",
+            "properties": {
+              "output": true,
+              "seq": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "seq",
+              "output"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`window.next`'s answer: the items after `after` (none when nothing came\nwithin the wait), and the end once the subscription ended (it is then\nforgotten).",
+        "properties": {
+          "end": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WindowEnd"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "items": {
+            "items": {
+              "$ref": "#/$defs/WindowItem"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "title": "WindowItems",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": "app",
+      "summary": "the items of one of keeper's window's streams after the last one it holds, waiting a bounded while for one",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [],
+        "words": [
+          "window",
+          "subscribe"
+        ]
+      },
+      "concise": [],
+      "effect": "decide",
+      "id": "window.subscribe",
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`window.subscribe`'s input: one of the window's streams, by its name,\nwith its arguments.",
+        "properties": {
+          "args": {
+            "default": null
+          },
+          "stream": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "stream"
+        ],
+        "title": "WindowSubscribe",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "command",
+      "output": {
+        "$defs": {
+          "WindowError": {
+            "additionalProperties": false,
+            "description": "A command's refusal, or why a subscription ended: the runtime's code\n(`UNAVAILABLE`, `INTERNAL`, …), the kind, the sentence the window shows,\nand whether the same request may succeed later.",
+            "properties": {
+              "code": {
+                "type": "string"
+              },
+              "detail": {
+                "type": "string"
+              },
+              "reason": {
+                "type": "string"
+              },
+              "retryable": {
+                "default": false,
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "code",
+              "reason",
+              "detail"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`window.subscribe`'s answer: the subscription's id (128 random bits, in\nhex), or why the stream did not start (then nothing runs and the id is\nempty), carried in the answer as `window.call`'s refusal is.",
+        "properties": {
+          "error": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WindowError"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "subscription": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "subscription"
+        ],
+        "title": "WindowSubscribed",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": "app",
+      "summary": "start one of keeper's window's streams on keeper's background service, as the person",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [],
+        "words": [
+          "window",
+          "unsubscribe"
+        ]
+      },
+      "concise": [],
+      "effect": "decide",
+      "id": "window.unsubscribe",
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`window.unsubscribe`'s input.",
+        "properties": {
+          "subscription": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "subscription"
+        ],
+        "title": "WindowUnsubscribe",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "command",
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`window.unsubscribe`'s answer: nothing.",
+        "title": "WindowDone",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": "app",
+      "summary": "end one of keeper's window's streams",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [],
+        "words": [
           "wire",
           "proposal-decide"
         ]

@@ -1,0 +1,1400 @@
+//! `window.call`'s commands (story E05 S2): a fixed table, by the name of
+//! the window's own Tauri command, each one's arguments as that command's
+//! Rust parameters name them (`deny_unknown_fields`). The bodies repeat
+//! `hq_ipc`'s, `files_*_ipc`'s and `jobs_ipc`'s over keeperd's `Hq` (the
+//! window's copies take Tauri types and stay as they are for embedded mode);
+//! a blocking one runs off the async workers.
+//!
+//! The four settings the window changes (`hq_server_set`,
+//! `agent_view_prefs_set`, `agents_default_set`,
+//! `agents_default_chooser_dismiss`) and `device_renamed` are written to
+//! `wire/state.db` and fed to keeper-core live (D-3): keeper-core's own
+//! writers (`Hq::set_server`, `Hq::set_view_prefs`, …) each write
+//! `keeper.db`, which `keeperd` never does. Pairing a code is not here
+//! (D-4): its record is keeper-core's private keychain item, and its writer
+//! writes `keeper.db`.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use keeper_core::hq::approvals::ShownApprovalVm;
+use keeper_core::hq::default_agent::{self, DefaultAgentVm, SetDefaultError, KEEPER_VERSION};
+use keeper_core::hq::grants::AlwaysAllow;
+use keeper_core::hq::live::AgentViewPrefsPatch;
+use keeper_core::hq::sessions::AgentSessionRef;
+use keeper_core::hq::settings::{AgentSettingsChange, AgentSettingsPick};
+use keeper_core::hq::vm::{HqDatabaseState, HqDatabaseVm};
+use keeper_core::hq::{Hq, HqError};
+use keeper_daemon_api::window::{WindowCall, WindowCalled, WindowError};
+use keeper_files::organise::OrganiseError;
+use keeper_files::readonly::Writes;
+use keeper_files::sync_view::{self, LinkFacts, SyncLink};
+use keeper_files::{Files, Target};
+use keeper_files_api::local::{ReleaseMode, Trigger};
+use keeper_files_api::roles::{DeviceUse, DriveRoles};
+use keeper_graph::wire_host::{GraphWireHost, HeldDomain, WireProposalRecord};
+use keeper_ports::server::ServerUrl;
+use keeper_runtime_api::{ErrorCode, OpError};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use super::{hq_refusal, refusal, DeviceDirectory, WindowHost};
+use crate::ports;
+
+/// Where the window writes a pasted attachment for `attach_bytes_file`,
+/// under the data directory.
+pub const ATTACH_DIR: &str = "shell/attach";
+
+/// Every command `window.call` runs, by the window's command's name.
+pub const COMMANDS: &[&str] = &[
+    "hq_server_set",
+    "hq_server_forget",
+    "hq_pair_start",
+    "hq_pair_offer_dismiss",
+    "hq_device_revoke",
+    "hq_enrolments",
+    "agent_view_prefs_set",
+    "agent_session_tool_set",
+    "agent_session_drive_set",
+    "agent_session_settings_change",
+    "agent_session_page_back",
+    "agent_send",
+    "agent_send_line",
+    "agent_mention_preview",
+    "agent_command_preview",
+    "agent_command",
+    "agent_attach_path",
+    "attach_bytes_file",
+    "agent_attach_commit",
+    "agent_attach_release",
+    "agent_session_new",
+    "agent_session_rename",
+    "agent_session_archive",
+    "agent_session_unarchive",
+    "agents_choices",
+    "agent_session_default",
+    "agent_note_tick_seen",
+    "agent_session_for_note",
+    "agent_session_approval_decide",
+    "agent_approval_always_allow",
+    "agent_grant_revoke",
+    "agent_session_member_add",
+    "agent_session_member_reader_set",
+    "agent_session_member_remove",
+    "agent_session_leave",
+    "agent_instances_set",
+    "agents_default_get",
+    "agents_default_set",
+    "agents_default_chooser_dismiss",
+    "voice_agent_targets",
+    "spoken_agents",
+    "spoken_heard",
+    "device_renamed",
+    "device_directory",
+    "proposal_statuses",
+    "files_roles",
+    "files_set_roles",
+    "files_set_folder",
+    "files_pin",
+    "files_unpin",
+    "files_materialize",
+    "files_dehydrate",
+    "files_release_now",
+    "files_set_release_mode",
+    "files_sync_overview",
+    "files_sync_now",
+    "files_path",
+    "files_readonly_roots",
+    "files_readonly_list",
+    "files_readonly_get",
+    "files_rename",
+    "files_delete_plan",
+    "files_delete",
+    "files_make_folder",
+    "files_upload_plan",
+    "files_upload_cancel",
+    "files_write_back_card",
+];
+
+/// A command's answer: its output, or its refusal (in words).
+type Answer = Result<Value, WindowError>;
+
+/// `NOT_FOUND` `unknown_operation`, the bytes of an unknown operation.
+pub(crate) fn unknown() -> OpError {
+    OpError::new(
+        ErrorCode::NotFound,
+        "unknown_operation",
+        "no such operation, domain or entity",
+    )
+}
+
+/// `args` read as `T` (`null` reads as `{}`).
+pub(crate) fn read_args<T: DeserializeOwned>(args: Value) -> Result<T, OpError> {
+    let args = if args.is_null() {
+        Value::Object(serde_json::Map::new())
+    } else {
+        args
+    };
+    serde_json::from_value(args)
+        .map_err(|error| OpError::invalid_argument("args", error.to_string()))
+}
+
+fn output<T: Serialize>(value: T) -> Answer {
+    serde_json::to_value(value).map_err(|error| refusal("output", error.to_string(), false))
+}
+
+/// Run `call` on keeperd's `Hq` off the async workers.
+async fn blocking<T, F>(host: &WindowHost, call: F) -> Answer
+where
+    T: Serialize + Send + 'static,
+    F: FnOnce(Arc<Hq>) -> Result<T, HqError> + Send + 'static,
+{
+    let hq = host.hq()?;
+    let ran = tokio::task::spawn_blocking(move || call(hq))
+        .await
+        .map_err(|join| refusal("join", join.to_string(), true))?;
+    ran.map_err(|error| hq_refusal(&error)).and_then(output)
+}
+
+/// Run `call` with keeperd's `Hq` handy, off the async workers, its
+/// refusal already in words.
+async fn blocking_with<T, F>(host: &WindowHost, call: F) -> Answer
+where
+    T: Serialize + Send + 'static,
+    F: FnOnce(Arc<Hq>) -> Result<T, WindowError> + Send + 'static,
+{
+    let hq = host.hq()?;
+    tokio::task::spawn_blocking(move || call(hq))
+        .await
+        .map_err(|join| refusal("join", join.to_string(), true))?
+        .and_then(output)
+}
+
+macro_rules! args {
+    ($name:ident { $($field:ident : $ty:ty),* $(,)? }) => {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct $name { $($field: $ty),* }
+    };
+}
+
+args!(NoArgs {});
+args!(Url { url: String });
+args!(ClientId { client_id: String });
+args!(Patch {
+    patch: AgentViewPrefsPatch
+});
+args!(Session {
+    database: String,
+    session_id: String,
+});
+args!(ToolSet {
+    database: String,
+    session_id: String,
+    name: String,
+    on: bool,
+});
+args!(DriveSet {
+    database: String,
+    session_id: String,
+    drive: String,
+    tick: bool,
+});
+args!(SettingsChange {
+    database: String,
+    session_id: String,
+    change: AgentSettingsChange,
+});
+args!(SendArgs {
+    database: String,
+    session_id: String,
+    body: String,
+    declines: Vec<ShownApprovalVm>,
+});
+args!(SendLine {
+    database: String,
+    session_id: String,
+    line: String,
+    declines: Vec<ShownApprovalVm>,
+});
+args!(Mention {
+    database: String,
+    session_id: String,
+    before: String,
+    after: String,
+});
+args!(Draft {
+    database: String,
+    session_id: String,
+    draft: String,
+});
+args!(Command {
+    database: String,
+    session_id: String,
+    draft: String,
+    pick: Option<AgentSettingsPick>,
+    declines: Vec<ShownApprovalVm>,
+});
+args!(Paths {
+    database: String,
+    session_id: String,
+    paths: Vec<String>,
+});
+args!(BytesFile {
+    database: String,
+    session_id: String,
+    name: String,
+    mime: String,
+    path: String,
+});
+args!(Commit {
+    database: String,
+    session_id: String,
+    handles: Vec<String>,
+    caption: Option<String>,
+    declines: Vec<ShownApprovalVm>,
+});
+args!(Release {
+    database: String,
+    session_id: String,
+    handles: Vec<String>,
+});
+args!(NewSession {
+    database: String,
+    agent_actor: String,
+    body: String,
+    pick: Option<AgentSettingsPick>,
+});
+args!(Rename {
+    database: String,
+    session_id: String,
+    title: String,
+});
+args!(TickSeen {
+    database: String,
+    session_id: String,
+    drive: String,
+    tick: Option<String>,
+});
+args!(ForNote {
+    pick: Option<AgentSettingsPick>
+});
+args!(Decide {
+    database: String,
+    session_id: String,
+    approval_id: String,
+    binding_digest: String,
+    approve: bool,
+});
+args!(AlwaysAllowArgs {
+    database: String,
+    session_id: String,
+    approval_id: String,
+    binding_digest: String,
+    scope: String,
+    session_only: bool,
+    expires_in_days: Option<u32>,
+});
+args!(GrantRevoke {
+    database: String,
+    grant_id: String,
+});
+args!(Member {
+    database: String,
+    session_id: String,
+    actor_id: String,
+});
+args!(MemberReader {
+    database: String,
+    session_id: String,
+    actor_id: String,
+    reads: bool,
+});
+args!(Instances {
+    agent_actor: String,
+    order: Vec<String>,
+});
+args!(DefaultSet {
+    agent: Option<String>
+});
+args!(Heard {
+    key: AgentSessionRef,
+    metadata: Value,
+});
+args!(Renamed {
+    name: Option<String>
+});
+args!(Proposals {
+    records: Vec<WireProposalRecord>
+});
+args!(Domain { domain: String });
+args!(Drive {
+    domain: String,
+    drive: String,
+});
+args!(DrivePath {
+    domain: String,
+    drive: String,
+    path: String,
+});
+args!(MaybePath {
+    domain: String,
+    drive: String,
+    path: Option<String>,
+});
+args!(Roles {
+    domain: String,
+    drive: String,
+    roles: BTreeMap<String, String>,
+});
+args!(Folder {
+    domain: String,
+    drive: String,
+    folder: PathBuf,
+});
+args!(ReleaseModeArgs {
+    domain: String,
+    drive: String,
+    mode: Option<ReleaseMode>,
+});
+args!(EntryGet {
+    domain: String,
+    entry_id: String,
+});
+args!(RenameEntry {
+    domain: String,
+    drive: String,
+    path: String,
+    name: String,
+});
+args!(MakeFolder {
+    domain: String,
+    drive: String,
+    parent: String,
+    name: String,
+});
+args!(UploadPlan {
+    domain: String,
+    drive: String,
+    folder: String,
+    sources: Vec<String>,
+});
+args!(RunId { run_id: String });
+
+fn key(database: String, session_id: String) -> AgentSessionRef {
+    AgentSessionRef {
+        database,
+        session_id,
+    }
+}
+
+/// `window.call`: the command `input` names, with its arguments; an unknown
+/// command is `NOT_FOUND` (`unknown_operation`), arguments that do not read
+/// are `INVALID_ARGUMENT`, and a command's own refusal is the answer's
+/// `error`.
+pub async fn call(host: &Arc<WindowHost>, input: WindowCall) -> Result<WindowCalled, OpError> {
+    let answer = run(host, &input.command, input.args).await?;
+    Ok(match answer {
+        Ok(output) => WindowCalled {
+            output,
+            error: None,
+        },
+        Err(error) => WindowCalled {
+            output: Value::Null,
+            error: Some(error),
+        },
+    })
+}
+
+#[allow(clippy::too_many_lines)]
+async fn run(host: &Arc<WindowHost>, command: &str, args: Value) -> Result<Answer, OpError> {
+    Ok(match command {
+        "hq_server_set" => {
+            let Url { url } = read_args(args)?;
+            server_set(host, &url).await
+        }
+        "hq_server_forget" => {
+            read_args::<NoArgs>(args)?;
+            match host.hq() {
+                Ok(hq) => hq
+                    .forget()
+                    .await
+                    .map_err(|error| hq_refusal(&error))
+                    .and_then(output),
+                Err(error) => Err(error),
+            }
+        }
+        "hq_pair_start" => {
+            read_args::<NoArgs>(args)?;
+            match host.hq() {
+                Ok(hq) => hq
+                    .pair_start()
+                    .await
+                    .map_err(|error| hq_refusal(&error))
+                    .and_then(output),
+                Err(error) => Err(error),
+            }
+        }
+        "hq_pair_offer_dismiss" => {
+            read_args::<NoArgs>(args)?;
+            host.hq().map(|hq| {
+                hq.dismiss_offer();
+                Value::Null
+            })
+        }
+        "hq_device_revoke" => {
+            let ClientId { client_id } = read_args(args)?;
+            match host.hq() {
+                Ok(hq) => hq
+                    .revoke(&client_id)
+                    .await
+                    .map_err(|error| hq_refusal(&error))
+                    .and_then(output),
+                Err(error) => Err(error),
+            }
+        }
+        "hq_enrolments" => {
+            read_args::<NoArgs>(args)?;
+            match host.hq() {
+                Ok(hq) => hq
+                    .enrolments()
+                    .await
+                    .map_err(|error| hq_refusal(&error))
+                    .and_then(output),
+                Err(error) => Err(error),
+            }
+        }
+        "agent_view_prefs_set" => {
+            let Patch { patch } = read_args(args)?;
+            view_prefs_set(host, patch).await
+        }
+        "agent_session_tool_set" => {
+            let ToolSet {
+                database,
+                session_id,
+                name,
+                on,
+            } = read_args(args)?;
+            blocking(host, move |hq| {
+                hq.set_session_tool(&key(database, session_id), &name, on)
+            })
+            .await
+        }
+        "agent_session_drive_set" => {
+            let DriveSet {
+                database,
+                session_id,
+                drive,
+                tick,
+            } = read_args(args)?;
+            blocking(host, move |hq| {
+                hq.set_session_drive(&key(database, session_id), &drive, tick)
+            })
+            .await
+        }
+        "agent_session_settings_change" => {
+            let SettingsChange {
+                database,
+                session_id,
+                change,
+            } = read_args(args)?;
+            blocking(host, move |hq| {
+                hq.change_session_settings(&key(database, session_id), change)
+            })
+            .await
+        }
+        "agent_session_page_back" => {
+            let Session {
+                database,
+                session_id,
+            } = read_args(args)?;
+            blocking(host, move |hq| hq.page_back(&key(database, session_id))).await
+        }
+        // The Notes Assistant's note-to-drive focus is owed in daemon mode
+        // (D-5): a message carries none.
+        "agent_send" => {
+            let SendArgs {
+                database,
+                session_id,
+                body,
+                declines,
+            } = read_args(args)?;
+            blocking(host, move |hq| {
+                hq.send(&key(database, session_id), &body, &declines, None)
+            })
+            .await
+        }
+        "agent_send_line" => {
+            let SendLine {
+                database,
+                session_id,
+                line,
+                declines,
+            } = read_args(args)?;
+            blocking(host, move |hq| {
+                hq.send_line(&key(database, session_id), &line, &declines, None)
+            })
+            .await
+        }
+        "agent_mention_preview" => {
+            let Mention {
+                database,
+                session_id,
+                before,
+                after,
+            } = read_args(args)?;
+            blocking(host, move |hq| {
+                hq.mention_preview(&key(database, session_id), &before, &after)
+            })
+            .await
+        }
+        "agent_command_preview" => {
+            let Draft {
+                database,
+                session_id,
+                draft,
+            } = read_args(args)?;
+            blocking(host, move |hq| {
+                hq.command_preview(&key(database, session_id), &draft)
+            })
+            .await
+        }
+        "agent_command" => {
+            let Command {
+                database,
+                session_id,
+                draft,
+                pick,
+                declines,
+            } = read_args(args)?;
+            blocking(host, move |hq| {
+                hq.command(&key(database, session_id), &draft, pick.as_ref(), &declines)
+            })
+            .await
+        }
+        "agent_attach_path" => {
+            let Paths {
+                database,
+                session_id,
+                paths,
+            } = read_args(args)?;
+            let paths: Vec<PathBuf> = paths.into_iter().map(Into::into).collect();
+            blocking(host, move |hq| {
+                hq.stage_paths(&key(database, session_id), &paths)
+            })
+            .await
+        }
+        "attach_bytes_file" => {
+            let file: BytesFile = read_args(args)?;
+            attach_bytes_file(host, file).await
+        }
+        "agent_attach_commit" => {
+            let Commit {
+                database,
+                session_id,
+                handles,
+                caption,
+                declines,
+            } = read_args(args)?;
+            blocking(host, move |hq| {
+                hq.commit_attachments(
+                    &key(database, session_id),
+                    &handles,
+                    caption.as_deref().unwrap_or(""),
+                    &declines,
+                    None,
+                )
+            })
+            .await
+        }
+        "agent_attach_release" => {
+            let Release {
+                database,
+                session_id,
+                handles,
+            } = read_args(args)?;
+            host.hq().map(|hq| {
+                hq.release_attachments(&key(database, session_id), &handles);
+                Value::Null
+            })
+        }
+        "agent_session_new" => {
+            let NewSession {
+                database,
+                agent_actor,
+                body,
+                pick,
+            } = read_args(args)?;
+            blocking(host, move |hq| {
+                hq.new_session(&database, &agent_actor, &body, pick.as_ref(), None)
+            })
+            .await
+        }
+        "agent_session_rename" => {
+            let Rename {
+                database,
+                session_id,
+                title,
+            } = read_args(args)?;
+            blocking(host, move |hq| {
+                hq.rename_session(&key(database, session_id), &title)
+            })
+            .await
+        }
+        "agent_session_archive" | "agent_session_unarchive" => {
+            let archived = command == "agent_session_archive";
+            let Session {
+                database,
+                session_id,
+            } = read_args(args)?;
+            blocking(host, move |hq| {
+                hq.set_archived(&key(database, session_id), archived)
+            })
+            .await
+        }
+        "agents_choices" => {
+            read_args::<NoArgs>(args)?;
+            blocking(host, |hq| hq.choices()).await
+        }
+        "agent_session_default" => {
+            read_args::<NoArgs>(args)?;
+            blocking(host, |hq| hq.default_session()).await
+        }
+        "agent_note_tick_seen" => {
+            let TickSeen {
+                database,
+                session_id,
+                drive,
+                tick,
+            } = read_args(args)?;
+            blocking(host, move |hq| {
+                hq.note_tick_seen(&key(database, session_id), &drive, tick.as_deref())
+            })
+            .await
+        }
+        // A note's drive is owed in daemon mode (D-5): the default agent's
+        // chat, with no drive ticked.
+        "agent_session_for_note" => {
+            let ForNote { pick } = read_args(args)?;
+            blocking(host, move |hq| hq.session_for_note(None, pick.as_ref())).await
+        }
+        "agent_session_approval_decide" => {
+            let Decide {
+                database,
+                session_id,
+                approval_id,
+                binding_digest,
+                approve,
+            } = read_args(args)?;
+            blocking(host, move |hq| {
+                hq.decide(
+                    &key(database, session_id),
+                    &approval_id,
+                    &binding_digest,
+                    approve,
+                )
+            })
+            .await
+        }
+        "agent_approval_always_allow" => {
+            let AlwaysAllowArgs {
+                database,
+                session_id,
+                approval_id,
+                binding_digest,
+                scope,
+                session_only,
+                expires_in_days,
+            } = read_args(args)?;
+            blocking(host, move |hq| {
+                hq.always_allow(
+                    &database,
+                    &AlwaysAllow {
+                        session_id,
+                        approval_id,
+                        binding_digest,
+                        scope,
+                        session_only,
+                        expires_in_days,
+                    },
+                )
+            })
+            .await
+        }
+        "agent_grant_revoke" => {
+            let GrantRevoke { database, grant_id } = read_args(args)?;
+            blocking(host, move |hq| hq.revoke_grant(&database, &grant_id)).await
+        }
+        "agent_session_member_add" => {
+            let Member {
+                database,
+                session_id,
+                actor_id,
+            } = read_args(args)?;
+            blocking(host, move |hq| {
+                hq.add_member(&key(database, session_id), &actor_id)
+            })
+            .await
+        }
+        "agent_session_member_reader_set" => {
+            let MemberReader {
+                database,
+                session_id,
+                actor_id,
+                reads,
+            } = read_args(args)?;
+            blocking(host, move |hq| {
+                hq.set_member_reader(&key(database, session_id), &actor_id, reads)
+            })
+            .await
+        }
+        "agent_session_member_remove" => {
+            let Member {
+                database,
+                session_id,
+                actor_id,
+            } = read_args(args)?;
+            blocking(host, move |hq| {
+                hq.remove_member(&key(database, session_id), &actor_id)
+            })
+            .await
+        }
+        "agent_session_leave" => {
+            let Session {
+                database,
+                session_id,
+            } = read_args(args)?;
+            blocking(host, move |hq| hq.leave_session(&key(database, session_id))).await
+        }
+        "agent_instances_set" => {
+            let Instances { agent_actor, order } = read_args(args)?;
+            blocking(host, move |hq| hq.set_agent_instances(&agent_actor, &order)).await
+        }
+        "agents_default_get" => {
+            read_args::<NoArgs>(args)?;
+            let (data_dir, file_set) = (host.data_dir.clone(), host.file_set.clone());
+            blocking(host, move |hq| default_agent_now(&hq, &data_dir, &file_set)).await
+        }
+        "agents_default_set" => {
+            let DefaultSet { agent } = read_args(args)?;
+            default_set(host, agent.as_deref()).await
+        }
+        "agents_default_chooser_dismiss" => {
+            read_args::<NoArgs>(args)?;
+            store_setting(
+                host,
+                "ui.default_agent_chooser_dismissed",
+                Some(KEEPER_VERSION),
+            )
+            .map(|()| Value::Null)
+        }
+        "voice_agent_targets" => {
+            read_args::<NoArgs>(args)?;
+            blocking(host, |hq| hq.voice_agent_targets()).await
+        }
+        "spoken_agents" => {
+            read_args::<NoArgs>(args)?;
+            blocking(host, |hq| hq.spoken_agents()).await
+        }
+        "spoken_heard" => {
+            let Heard { key, metadata } = read_args(args)?;
+            blocking(host, move |hq| hq.spoken_heard(&key, metadata)).await
+        }
+        "device_renamed" => {
+            let Renamed { name } = read_args(args)?;
+            device_renamed(host, name.as_deref()).await
+        }
+        "device_directory" => {
+            read_args::<NoArgs>(args)?;
+            host.hq()
+                .and_then(|hq| output(DeviceDirectory::from(hq.device_directory())))
+        }
+        "proposal_statuses" => {
+            let Proposals { records } = read_args(args)?;
+            let store = Arc::clone(&host.store);
+            let data_dir = host.data_dir.clone();
+            blocking_with(host, move |hq| {
+                let wire = graph_host(&hq, &store, &data_dir);
+                Ok(keeper_graph::wire_list::wire_proposals_from(
+                    &wire,
+                    records,
+                    keeper_runtime::system_now_ms(),
+                ))
+            })
+            .await
+        }
+        _ => return files(host, command, args).await,
+    })
+}
+
+/// The files family (`files_ipc`, `files_sync_ipc`, `files_readonly_ipc`,
+/// `files_organise_ipc`), over keeperd's files opener ([`ports`]).
+#[allow(clippy::too_many_lines)]
+async fn files(host: &Arc<WindowHost>, command: &str, args: Value) -> Result<Answer, OpError> {
+    Ok(match command {
+        "files_roles" => {
+            let Drive { domain, drive } = read_args(args)?;
+            with_files(host, domain, move |files| {
+                files.roles(&drive).map(|roles| roles.0)
+            })
+            .await
+        }
+        "files_set_roles" => {
+            let Roles {
+                domain,
+                drive,
+                roles,
+            } = read_args(args)?;
+            with_files(host, domain, move |files| {
+                let mut set = DriveRoles::default();
+                for (role, folder) in &roles {
+                    set.set(role, folder).map_err(|refused| {
+                        keeper_files::FilesError::PathRefused(refused.to_string())
+                    })?;
+                }
+                files.set_roles_pinned(&drive, &set, this_device_use())
+            })
+            .await
+        }
+        "files_set_folder" => {
+            let Folder {
+                domain,
+                drive,
+                folder,
+            } = read_args(args)?;
+            with_files(host, domain, move |files| files.set_folder(&drive, &folder)).await
+        }
+        "files_pin" => {
+            let DrivePath {
+                domain,
+                drive,
+                path,
+            } = read_args(args)?;
+            with_files(host, domain, move |files| {
+                files.pin(&at(drive, path), &mut |_| {})
+            })
+            .await
+        }
+        "files_unpin" => {
+            let DrivePath {
+                domain,
+                drive,
+                path,
+            } = read_args(args)?;
+            with_files(host, domain, move |files| files.unpin(&at(drive, path))).await
+        }
+        "files_materialize" => {
+            let DrivePath {
+                domain,
+                drive,
+                path,
+            } = read_args(args)?;
+            with_files(host, domain, move |files| {
+                files.materialize(&at(drive, path), &mut |_| {})
+            })
+            .await
+        }
+        "files_dehydrate" => {
+            let DrivePath {
+                domain,
+                drive,
+                path,
+            } = read_args(args)?;
+            with_files(host, domain, move |files| files.dehydrate(&at(drive, path))).await
+        }
+        "files_release_now" => {
+            let Domain { domain } = read_args(args)?;
+            with_files(host, domain, move |files| files.release(Trigger::Request)).await
+        }
+        "files_set_release_mode" => {
+            let ReleaseModeArgs {
+                domain,
+                drive,
+                mode,
+            } = read_args(args)?;
+            with_files(host, domain, move |files| {
+                files.set_release_mode(&drive, mode.as_ref())
+            })
+            .await
+        }
+        "files_sync_overview" => {
+            read_args::<NoArgs>(args)?;
+            let drives = Arc::clone(&host.drives);
+            blocking_with(host, move |hq| Ok(sync_overview(&hq, &drives))).await
+        }
+        "files_sync_now" => {
+            let Domain { domain } = read_args(args)?;
+            let asked = domain.clone();
+            let done = with_files(host, asked, move |files| files.sync_now(true)).await;
+            if done.is_ok() {
+                host.drives.wake(&domain);
+            }
+            done
+        }
+        // A desktop action the window takes (open, reveal): the path here,
+        // the act there. With a path, the file brought into its drive's
+        // folder first; without, the drive's folder.
+        "files_path" => {
+            let MaybePath {
+                domain,
+                drive,
+                path,
+            } = read_args(args)?;
+            match path {
+                Some(path) => {
+                    with_domain(host, domain, move |files, writes| {
+                        files.bring_here(writes, &drive, &path)
+                    })
+                    .await
+                }
+                None => {
+                    blocking_with(host, move |hq| {
+                        let files =
+                            ports::open_files_with(&hq, &domain, false, false).map_err(retry)?;
+                        files
+                            .local_store()
+                            .drive(&drive)
+                            .map_err(|error| retry(error.to_string()))?
+                            .and_then(|row| row.folder)
+                            .ok_or_else(|| retry(sync_view::NO_FOLDER_SENTENCE.to_owned()))
+                    })
+                    .await
+                }
+            }
+        }
+        "files_readonly_roots" => {
+            read_args::<NoArgs>(args)?;
+            blocking_with(host, move |hq| Ok(readonly_roots(&hq))).await
+        }
+        "files_readonly_list" => {
+            let DrivePath {
+                domain,
+                drive,
+                path,
+            } = read_args(args)?;
+            let drives = Arc::clone(&host.drives);
+            blocking_with(host, move |hq| {
+                let files = ports::open_files_with(&hq, &domain, false, true).map_err(retry)?;
+                let mut listing = files
+                    .read_only_listing(writes(&hq, &domain), &drive, &path)
+                    .map_err(|error| retry(error.to_string()))?;
+                listing.card.write_back = drives.card(&domain, &listing.card.drive);
+                Ok(listing)
+            })
+            .await
+        }
+        "files_readonly_get" => {
+            let EntryGet { domain, entry_id } = read_args(args)?;
+            with_files(host, domain, move |files| {
+                files.get(&Target::Entry(entry_id), &mut |_| {}).map(|_| ())
+            })
+            .await
+        }
+        "files_rename" => {
+            let RenameEntry {
+                domain,
+                drive,
+                path,
+                name,
+            } = read_args(args)?;
+            with_domain(host, domain, move |files, writes| {
+                files.rename(writes, &drive, &path, &name)
+            })
+            .await
+        }
+        "files_delete_plan" => {
+            let DrivePath {
+                domain,
+                drive,
+                path,
+            } = read_args(args)?;
+            with_domain(host, domain, move |files, writes| {
+                files.delete_plan(writes, &drive, &path)
+            })
+            .await
+        }
+        "files_delete" => {
+            let DrivePath {
+                domain,
+                drive,
+                path,
+            } = read_args(args)?;
+            with_domain(host, domain, move |files, writes| {
+                files.delete_entry(writes, &drive, &path)
+            })
+            .await
+        }
+        "files_make_folder" => {
+            let MakeFolder {
+                domain,
+                drive,
+                parent,
+                name,
+            } = read_args(args)?;
+            with_domain(host, domain, move |files, writes| {
+                files.make_folder(writes, &drive, &parent, &name)
+            })
+            .await
+        }
+        "files_upload_plan" => {
+            let UploadPlan {
+                domain,
+                drive,
+                folder,
+                sources,
+            } = read_args(args)?;
+            with_domain(host, domain, move |files, writes| {
+                files
+                    .upload_plan(writes, &drive, &folder, &sources)
+                    .map(|plan| plan.vm().clone())
+            })
+            .await
+        }
+        "files_upload_cancel" => {
+            let RunId { run_id } = read_args(args)?;
+            host.cancelled().insert(run_id);
+            Ok(Value::Null)
+        }
+        "files_write_back_card" => {
+            let Drive { domain, drive } = read_args(args)?;
+            output(host.drives.card(&domain, &drive))
+        }
+        _ => return Err(unknown()),
+    })
+}
+
+/// A files refusal in words, retryable (the Files view asks again).
+fn retry(detail: String) -> WindowError {
+    refusal("files", detail, true)
+}
+
+fn at(drive: String, path: String) -> Target {
+    Target::Path { drive, path }
+}
+
+/// What this device does with a drive's roles (`files_drives::this_device_use`).
+fn this_device_use() -> DeviceUse {
+    DeviceUse {
+        records: cfg!(target_os = "macos"),
+        transcribes: cfg!(target_os = "macos"),
+    }
+}
+
+/// `domain`'s `files_writes` as discovery last said it.
+pub(crate) fn writes(hq: &Hq, domain: &str) -> Option<Writes> {
+    hq.domains()
+        .borrow()
+        .domains
+        .iter()
+        .find(|entry| entry.name == domain)
+        .and_then(|entry| entry.files_writes)
+        .map(Writes::from)
+}
+
+/// Run `call` on `domain` opened with its transfer, off the async workers.
+async fn with_files<T, F>(host: &WindowHost, domain: String, call: F) -> Answer
+where
+    T: Serialize + Send + 'static,
+    F: FnOnce(&Files) -> Result<T, keeper_files::FilesError> + Send + 'static,
+{
+    blocking_with(host, move |hq| {
+        let files = ports::open_files(&hq, &domain).map_err(retry)?;
+        call(&files).map_err(|error| retry(error.to_string()))
+    })
+    .await
+}
+
+/// Run `call` on `domain` opened with its transfer and its `files_writes`,
+/// off the async workers (the organise calls: refused, not retried).
+async fn with_domain<T, F>(host: &WindowHost, domain: String, call: F) -> Answer
+where
+    T: Serialize + Send + 'static,
+    F: FnOnce(&Files, Option<Writes>) -> Result<T, OrganiseError> + Send + 'static,
+{
+    blocking_with(host, move |hq| {
+        let writes = writes(&hq, &domain);
+        let files = ports::open_files(&hq, &domain).map_err(|e| refusal("files", e, false))?;
+        call(&files, writes).map_err(|error| {
+            tracing::info!(target: "keeper::daemon", %domain, %error, "files: an organise call was refused");
+            refusal("files", error.to_string(), false)
+        })
+    })
+    .await
+}
+
+/// A domain's link as the agents server's status says it.
+fn link_facts(database: Option<&HqDatabaseVm>) -> LinkFacts {
+    let Some(database) = database else {
+        return LinkFacts::not_held();
+    };
+    let link = match database.state {
+        HqDatabaseState::Connected => SyncLink::Connected,
+        HqDatabaseState::Connecting => SyncLink::Connecting,
+        HqDatabaseState::Offline => SyncLink::Offline,
+        HqDatabaseState::NotOpen | HqDatabaseState::Removed | HqDatabaseState::NoServer => {
+            SyncLink::Stopped
+        }
+    };
+    LinkFacts {
+        link,
+        sentence: database.sentence.clone(),
+        outbox: database.waiting,
+    }
+}
+
+/// The Sync pane's drives (`files_sync_ipc::files_sync_overview`).
+fn sync_overview(hq: &Hq, drives: &crate::drives::Drives) -> sync_view::DrivesSyncVm {
+    let status = hq.status().borrow().clone();
+    let held: Vec<(String, String, Option<Writes>)> = hq
+        .domains()
+        .borrow()
+        .domains
+        .iter()
+        .map(|entry| {
+            (
+                entry.name.clone(),
+                entry.display_name.clone(),
+                entry.files_writes.map(Writes::from),
+            )
+        })
+        .collect();
+    let mut domains = Vec::with_capacity(held.len());
+    for (name, display_name, writes) in held {
+        let link = link_facts(status.databases.iter().find(|db| db.name == name));
+        let read = ports::open_files_with(hq, &name, false, false).and_then(|files| {
+            files
+                .sync_view(&display_name, writes, link.clone(), &|drive| {
+                    drives.card(&name, drive)
+                })
+                .map_err(|error| error.to_string())
+        });
+        domains.push(match read {
+            Ok(domain) => domain,
+            Err(error) => {
+                tracing::info!(target: "keeper::daemon", domain = %name, %error, "files: a domain's sync is not read");
+                sync_view::unreadable_domain(&name, &display_name, writes, link, error)
+            }
+        });
+    }
+    sync_view::overview(status.server, status.sentence, domains)
+}
+
+/// Every held domain's drive roots (`files_readonly_ipc::files_readonly_roots`).
+fn readonly_roots(hq: &Hq) -> Vec<keeper_files::readonly::ReadOnlyRootVm> {
+    let domains: Vec<(String, Option<Writes>)> = hq
+        .domains()
+        .borrow()
+        .domains
+        .iter()
+        .map(|entry| (entry.name.clone(), entry.files_writes.map(Writes::from)))
+        .collect();
+    let now = i64::try_from(keeper_runtime::system_now_ms()).unwrap_or(i64::MAX);
+    let mut roots = Vec::new();
+    for (domain, domain_writes) in domains {
+        let answered = ports::open_files_with(hq, &domain, false, true).and_then(|files| {
+            files
+                .drive_root_vms(domain_writes, now)
+                .map_err(|error| error.to_string())
+        });
+        match answered {
+            Ok(found) => roots.extend(found),
+            Err(error) => {
+                tracing::info!(target: "keeper::daemon", %domain, %error, "files: a drive root is not shown");
+            }
+        }
+    }
+    roots
+}
+
+/// The wire's view of keeperd's held domains, for Settings' proposal
+/// statuses (`wire_proposals_from`): their replicas, under keeperd's policy.
+fn graph_host(hq: &Hq, store: &Arc<crate::state::StateStore>, data_dir: &Path) -> GraphWireHost {
+    let server = hq.status().borrow().server.clone().unwrap_or_default();
+    let held = hq
+        .sources()
+        .into_iter()
+        .map(|source| HeldDomain {
+            domain: keeper_runtime_api::DomainRef::new(&server, &source.database),
+            source,
+        })
+        .collect();
+    let (store, kept) = (Arc::clone(store), data_dir.to_path_buf());
+    GraphWireHost::new(
+        move || store.policy(),
+        held,
+        move |d: &keeper_runtime_api::DomainRef| {
+            keeper_accounts::listable_now(&kept, &d.server, &d.domain)
+        },
+        data_dir.to_path_buf(),
+        Arc::new(keeper_runtime::system_now_ms),
+    )
+}
+
+/// Store one of the agents server's keys in `wire/state.db` and feed
+/// keeper-core again (D-3): never `keeper.db`.
+fn store_setting(host: &WindowHost, key: &str, value: Option<&str>) -> Result<(), WindowError> {
+    host.store
+        .set_agent_setting(key, value)
+        .map_err(|error| refusal("state_store", error.to_string(), false))?;
+    host.apply_layers();
+    Ok(())
+}
+
+/// `hq_server_set` (D-3): the address checked by keeper's grammar (a
+/// refused one is its sentence, and nothing is stored), stored in
+/// `wire/state.db` (blank clears it), and followed by the agents server at
+/// once; its status after.
+async fn server_set(host: &WindowHost, url: &str) -> Answer {
+    let hq = host.hq()?;
+    let parsed =
+        ServerUrl::parse(url).map_err(|error| hq_refusal(&HqError::Sentence(error.to_string())))?;
+    store_setting(
+        host,
+        crate::state::SERVER_URL,
+        parsed.as_ref().map(ServerUrl::as_str),
+    )?;
+    hq.reconcile().await.map_err(|error| hq_refusal(&error))?;
+    let status = hq.status().borrow().clone();
+    output(status)
+}
+
+/// `agent_view_prefs_set` (D-3): what the patch holds stored, the agents
+/// server follows, and the preferences as they read after (a settings file
+/// keeps one it sets).
+async fn view_prefs_set(host: &WindowHost, patch: AgentViewPrefsPatch) -> Answer {
+    let hq = host.hq()?;
+    if let Some(mode) = patch.view_mode {
+        store_setting(
+            host,
+            keeper_core::registry::AGENTS_VIEW_MODE_KEY,
+            Some(mode.word()),
+        )?;
+    }
+    hq.reconcile().await.map_err(|error| hq_refusal(&error))?;
+    output(hq.view_prefs())
+}
+
+/// The default agent as Settings shows it (keeper-core's
+/// `Hq::default_agent`), saying a file sets `agents.default` only when one
+/// does: keeperd's own stored value is not a file.
+pub(crate) fn default_agent_now(
+    hq: &Hq,
+    data_dir: &Path,
+    file_set: &[&str],
+) -> Result<DefaultAgentVm, HqError> {
+    let chosen = keeper_core::registry::get_agents_default(data_dir)?;
+    let choices = hq.choices()?;
+    let put_away = keeper_core::registry::get_default_agent_chooser_dismissed(data_dir)?;
+    let file = file_set
+        .contains(&"agents.default")
+        .then(default_agent::file_set_sentence)
+        .flatten();
+    Ok(default_agent::decide(
+        chosen.as_deref(),
+        &choices,
+        file,
+        put_away.as_deref(),
+        KEEPER_VERSION,
+    ))
+}
+
+/// `agents_default_set` (D-3): keeper-core's shape check (its sentence), the
+/// value stored in `wire/state.db` (`None` or blank clears it), and the
+/// default agent as it reads after.
+async fn default_set(host: &WindowHost, agent: Option<&str>) -> Answer {
+    let hq = host.hq()?;
+    let agent = agent.map(str::trim).filter(|agent| !agent.is_empty());
+    if let Some(id) =
+        agent.filter(|id| id.contains(|c: char| c.is_whitespace() || c == '@' || c == ':'))
+    {
+        let refused = SetDefaultError::NotAnAgent(id.to_owned());
+        tracing::warn!(target: "keeper::daemon", error = %refused, "agents: the default agent was not saved");
+        return Err(refusal("not_an_agent", refused.to_string(), false));
+    }
+    store_setting(host, "agents.default", agent)?;
+    let (data_dir, file_set) = (host.data_dir.clone(), host.file_set.clone());
+    tokio::task::spawn_blocking(move || default_agent_now(&hq, &data_dir, &file_set))
+        .await
+        .map_err(|join| refusal("join", join.to_string(), true))?
+        .map_err(|error| {
+            refusal(
+                "read_back",
+                SetDefaultError::ReadBack(error).to_string(),
+                false,
+            )
+        })
+        .and_then(output)
+}
+
+/// `device_renamed` (D-3): the name the window stored (`None`: the
+/// system's) kept in `wire/state.db`, and the agents server told; its status
+/// after.
+async fn device_renamed(host: &WindowHost, name: Option<&str>) -> Answer {
+    let hq = host.hq()?;
+    store_setting(host, "device.name", name)?;
+    hq.device_renamed()
+        .await
+        .map_err(|error| hq_refusal(&error))
+        .and_then(output)
+}
+
+/// `attach_bytes_file`: a pasted attachment the window wrote under
+/// `<data dir>/shell/attach/`, staged for a message of a session, then
+/// removed. A path anywhere else is refused, read nothing.
+async fn attach_bytes_file(host: &WindowHost, file: BytesFile) -> Answer {
+    let dir = host.data_dir.join(ATTACH_DIR);
+    let path = PathBuf::from(&file.path);
+    let inside = match (
+        std::fs::canonicalize(&dir),
+        path.parent().map(std::fs::canonicalize),
+    ) {
+        (Ok(dir), Some(Ok(parent))) => parent == dir,
+        _ => false,
+    };
+    let regular = std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_file());
+    if !inside || !regular {
+        return Err(refusal(
+            "attachment",
+            "the pasted attachment is not where keeper's window writes one",
+            false,
+        ));
+    }
+    let BytesFile {
+        database,
+        session_id,
+        name,
+        mime,
+        ..
+    } = file;
+    blocking_with(host, move |hq| {
+        let read = std::fs::metadata(&path)
+            .map_err(|error| refusal("attachment", error.to_string(), false))
+            .and_then(|meta| {
+                keeper_core::hq::attachments::within_bound(&name, meta.len())
+                    .map_err(|refused| refusal("attachment", refused.to_string(), false))?;
+                std::fs::read(&path).map_err(|error| refusal("attachment", error.to_string(), false))
+            });
+        if let Err(error) = std::fs::remove_file(&path) {
+            tracing::debug!(target: "keeper::daemon", %error, "a pasted attachment's file was not removed");
+        }
+        let bytes = read?;
+        hq.stage_bytes(&key(database, session_id), &name, &mime, bytes)
+            .map_err(|error| hq_refusal(&error))
+    })
+    .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::COMMANDS;
+
+    #[test]
+    fn every_command_is_listed_once() {
+        let mut seen = std::collections::BTreeSet::new();
+        for command in COMMANDS {
+            assert!(seen.insert(*command), "{command} twice");
+        }
+    }
+}
