@@ -580,8 +580,8 @@ impl Core {
     }
 
     /// Wait, up to `wait`, for the first binding (or for [`Core::no_binding`]);
-    /// answers whether it came. A call for an operation the start's list
-    /// lacks waits here, so the person's first call does not race `setup`.
+    /// answers whether it came. A call for an operation that reads a binding
+    /// waits here, so the person's first call does not race `setup`.
     pub async fn bound(&self, wait: Duration) -> bool {
         let mut settled = self.settled.subscribe();
         tokio::time::timeout(wait, settled.wait_for(|done| *done))
