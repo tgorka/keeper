@@ -10,7 +10,8 @@ import { Database, FileText, FolderOpen, PanelRightClose, Search, X } from "luci
 import { forwardRef, type ReactNode, useId, useState } from "react";
 import type { GraphRiverPriority } from "@/lib/core/gen/operations";
 import { cn } from "@/lib/utils";
-import { PRIORITY_LABEL, searchChordLabel, shortDate } from "./layout";
+import { MAX_TEXT } from "./find-rules";
+import { PRIORITY_LABEL, shortDate, useSearchChordLabel } from "./layout";
 import { type Finder, type FinderHit, filtered, type SearchScope } from "./use-finder";
 import { VirtualList } from "./virtual-list";
 
@@ -45,6 +46,7 @@ export const SearchField = forwardRef<HTMLInputElement, SearchFieldProps>(functi
   { finder, domain, onLeave },
   ref,
 ) {
+  const chord = useSearchChordLabel();
   return (
     <div className="journey-search">
       <Search className="journey-search-icon" aria-hidden />
@@ -54,6 +56,7 @@ export const SearchField = forwardRef<HTMLInputElement, SearchFieldProps>(functi
         className="journey-search-input"
         aria-label={`Search ${domain ?? "this drive"}`}
         placeholder="Search notes, sessions, files and collections"
+        maxLength={MAX_TEXT}
         value={finder.text}
         onChange={(event) => finder.setText(event.target.value)}
         onKeyDown={(event) => {
@@ -78,7 +81,7 @@ export const SearchField = forwardRef<HTMLInputElement, SearchFieldProps>(functi
           <X className="size-3.5" aria-hidden />
         </button>
       ) : (
-        <kbd className="journey-kbd">{searchChordLabel()}</kbd>
+        <kbd className="journey-kbd">{chord}</kbd>
       )}
       <span className="journey-domain-chip">
         <Database className="size-3.5" aria-hidden />
@@ -198,23 +201,8 @@ function Filters({ finder }: { finder: Finder }) {
           <span className="sr-only"> (remove)</span>
         </Chip>
       ))}
-      <AddChip
-        label="Filter by tag"
-        placeholder="#tag"
-        onAdd={(value) => {
-          const tag = value.replace(/^#/, "");
-          if (tag !== "" && !filters.tags.includes(tag)) set({ tags: [...filters.tags, tag] });
-        }}
-      />
-      <AddChip
-        label="Filter by property"
-        placeholder="key=value"
-        onAdd={(pair) => {
-          if (pair.includes("=") && !filters.properties.includes(pair)) {
-            set({ properties: [...filters.properties, pair] });
-          }
-        }}
-      />
+      <AddChip label="Filter by tag" placeholder="#tag" onAdd={finder.addTag} />
+      <AddChip label="Filter by property" placeholder="key=value" onAdd={finder.addProperty} />
       <select
         className="journey-input journey-chip-input"
         aria-label="Kind"
@@ -309,6 +297,7 @@ export function FinderPanel(props: FinderPanelProps) {
             type="button"
             className="journey-icon-button"
             aria-label="Fold search and filters"
+            data-fold
             onClick={props.onFold}
           >
             <PanelRightClose className="size-4" aria-hidden />
@@ -330,6 +319,11 @@ export function FinderPanel(props: FinderPanelProps) {
               </select>
             </label>
             <Filters finder={finder} />
+            {finder.notice !== null && (
+              <p className="journey-field-error" role="status">
+                {finder.notice}
+              </p>
+            )}
           </section>
         )}
         <section className="journey-panel-section journey-results" aria-labelledby={listHeading}>
@@ -385,6 +379,8 @@ export function FinderPanel(props: FinderPanelProps) {
           )}
           {results.hits.length > 0 && (
             <VirtualList
+              // A new list starts at its top: no scroll left over from a longer one.
+              key={results.key}
               items={results.hits}
               total={results.count}
               rowHeight={ROW_HEIGHT}

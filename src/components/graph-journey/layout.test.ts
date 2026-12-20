@@ -4,6 +4,7 @@
  * (E02-REQ-19), and the keyboard map (E02-REQ-20).
  */
 import { describe, expect, it } from "vitest";
+import ASSETS from "@/assets/graph-journey/assets.json";
 import type { GraphRiverBankVm } from "@/lib/core/gen/operations";
 import { RIVER_DOMAIN, RIVER_IDS, riverFrame } from "../../../dev/river-fixture";
 import {
@@ -15,6 +16,7 @@ import {
   edgeAnchors,
   isTyping,
   journeyPlacement,
+  journeyPlane,
   keyAction,
   LANDSCAPES,
   landscapeFor,
@@ -24,6 +26,7 @@ import {
   rowOf,
   shortDate,
   stoneDepth,
+  stoneRect,
   ZOOM_STOPS,
 } from "./layout";
 
@@ -220,5 +223,75 @@ describe("the keyboard map (E02-REQ-20)", () => {
     const button = document.createElement("button");
     expect(isTyping(input)).toBe(true);
     expect(isTyping(button)).toBe(false);
+  });
+});
+
+describe("every stone inside the map while a panel is open (review finding 3)", () => {
+  /** A cut-out's height over its width, from the derived art's manifest. */
+  const aspects = new Map<string, number>();
+  for (const file of ASSETS.files) {
+    const name = file.file.split(".")[0];
+    if (!aspects.has(name)) aspects.set(name, file.height / file.width);
+  }
+  const aspect = (cutout: string) => {
+    const value = aspects.get(cutout);
+    if (value === undefined) throw new Error(`no cut-out ${cutout}`);
+    return value;
+  };
+
+  /**
+   * The map between the panels as `river.css` lays it out: the app's sidebar (156 px), the
+   * inspector (`min(330px, 34vw)`) and the search panel (`min(400px, 38vw)`) beside it; the
+   * header (81 px with its search field wrapped) and the bottom bar (74 px) above and below.
+   */
+  function mapBetweenPanels(viewport: { width: number; height: number }) {
+    const left = Math.min(330, viewport.width * 0.34);
+    const right = Math.min(400, viewport.width * 0.38);
+    return { width: viewport.width - 156 - left - right, height: viewport.height - 81 - 74 };
+  }
+
+  for (const viewport of [
+    { width: 1280, height: 800 },
+    { width: 1920, height: 1080 },
+  ]) {
+    it(`keeps every slot's stone inside the map at ${viewport.width}×${viewport.height}`, () => {
+      const map = mapBetweenPanels(viewport);
+      const plane = journeyPlane(map, "contain");
+      expect(plane.left).toBeGreaterThanOrEqual(0);
+      expect(plane.top).toBeGreaterThanOrEqual(0);
+      for (const [id, landscape] of Object.entries(LANDSCAPES)) {
+        const slots = [
+          ...[landscape.river.cutout, landscape.rootCutout, landscape.recordsCutout].map(
+            (cutout) => ({ name: `river ${cutout}`, slot: landscape.river, cutout }),
+          ),
+          { name: "parent", slot: landscape.parent, cutout: landscape.parent.cutout },
+          ...landscape.right.map((slot, i) => ({ name: `right ${i}`, slot, cutout: slot.cutout })),
+          ...landscape.sources.map((slot, i) => ({
+            name: `source ${i}`,
+            slot,
+            cutout: slot.cutout,
+          })),
+        ];
+        for (const { name, slot, cutout } of slots) {
+          const stone = stoneRect(plane, slot, aspect(cutout));
+          const where = `${id} ${name}`;
+          expect(stone.left, where).toBeGreaterThanOrEqual(0);
+          expect(stone.top, where).toBeGreaterThanOrEqual(0);
+          expect(stone.left + stone.width, where).toBeLessThanOrEqual(map.width);
+          expect(stone.top + stone.height, where).toBeLessThanOrEqual(map.height);
+        }
+      }
+    });
+  }
+
+  it("crops with the cover plane the folded map keeps, which is why a panel switches it", () => {
+    const map = mapBetweenPanels({ width: 1920, height: 1080 });
+    const cover = journeyPlane(map, "cover");
+    const parent = stoneRect(
+      cover,
+      LANDSCAPES.falls.parent,
+      aspect(LANDSCAPES.falls.parent.cutout),
+    );
+    expect(parent.left).toBeLessThan(0);
   });
 });

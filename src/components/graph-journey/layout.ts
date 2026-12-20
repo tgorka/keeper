@@ -5,7 +5,7 @@
  * keyboard map. Nothing here reads the replica or the DOM; the view hands it frames and keys.
  */
 
-import { linuxChords, type ModifierKeys, readChord } from "@/lib/chord";
+import { type ModifierKeys, readChord } from "@/lib/chord";
 import type {
   GraphRiverBankVm,
   GraphRiverNodeVm,
@@ -14,6 +14,7 @@ import type {
   GraphRiverStoneVm,
   GraphStoneMode,
 } from "@/lib/core/gen/operations";
+import { usePlatformStore } from "@/lib/stores/platform";
 import SLOTS from "./slots.json";
 
 /** The stage the art and the slots share: the landscapes' own size (1672×941). */
@@ -63,6 +64,58 @@ export function pageSizeFor(depth: number): number {
 /** The level inset's place name: the root is the drive root, then the landscape's. */
 export function levelTitle(depth: number): string {
   return depth <= 1 ? "Drive root" : LANDSCAPES[landscapeFor(depth)].title;
+}
+
+// ── The stones' plane ─────────────────────────────────────────────────────────────────────
+
+/** How the stones' plane sits in the map: covering it (no panel open), or inside it. */
+export type PlaneFit = "cover" | "contain";
+
+export interface Rect {
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+}
+
+/**
+ * The stage (the stones' and edges' plane, the art's 1672:941) in a `width`×`height` map, as
+ * `river.css` places `.journey-stage`: `cover` is at least the map's width and height, centred
+ * horizontally and anchored to the bottom (the river stays in view); `contain` fits inside the
+ * map, centred both ways.
+ */
+export function journeyPlane(map: { width: number; height: number }, fit: PlaneFit): Rect {
+  const ratio = STAGE.width / STAGE.height;
+  const width =
+    fit === "cover"
+      ? Math.max(map.width, map.height * ratio)
+      : Math.min(map.width, map.height * ratio);
+  const height = width / ratio;
+  return {
+    left: (map.width - width) / 2,
+    top: fit === "cover" ? map.height - height : (map.height - height) / 2,
+    width,
+    height,
+  };
+}
+
+/**
+ * A stone's box in the map: centred on its slot, its slot's width, and as tall as its cut-out
+ * (`aspect` is the cut-out's height over its width), as `.journey-stone` lays one out.
+ */
+export function stoneRect(
+  plane: Rect,
+  slot: { x: number; y: number; scale: number },
+  aspect: number,
+): Rect {
+  const width = (plane.width * slot.scale) / 100;
+  const height = width * aspect;
+  return {
+    left: plane.left + (plane.width * slot.x) / 100 - width / 2,
+    top: plane.top + (plane.height * slot.y) / 100 - height / 2,
+    width,
+    height,
+  };
 }
 
 /** Where a stone sits in Journey, and as what. */
@@ -447,12 +500,21 @@ export function keyAction(
  * build) while the River view holds focus: its own search field (Flow C), not the shell's palette.
  * The second modifier and Shift are never it.
  */
-export function isSearchChord(event: ModifierKeys & { key: string; shiftKey: boolean }): boolean {
+export function isSearchChord(
+  event: ModifierKeys & { key: string; shiftKey: boolean; isComposing?: boolean },
+): boolean {
+  // A key mid-composition (IME, dead key) is the text's, never a chord.
+  if (event.isComposing === true) return false;
   const { mod, option } = readChord(event);
   return mod && !option && !event.shiftKey && event.key.toLowerCase() === "k";
 }
 
-/** The search chord as the legend and the field write it on this build. */
-export function searchChordLabel(): string {
-  return linuxChords() ? "Alt K" : "Ctrl K";
+/** The search chord as the legend and the field write it: "Alt K" on a Linux chord build. */
+export function searchChordLabel(linux: boolean): string {
+  return linux ? "Alt K" : "Ctrl K";
+}
+
+/** {@link searchChordLabel} for this build, updated when the platform answers. */
+export function useSearchChordLabel(): string {
+  return searchChordLabel(usePlatformStore((state) => state.desktop?.chord === "linux"));
 }

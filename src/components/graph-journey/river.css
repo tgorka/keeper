@@ -723,6 +723,15 @@
   transform: translate(-50%, 50%);
 }
 
+/*
+ * Journey's landscape sits on its own cover-sized backdrop, behind the stones' plane: with a panel
+ * open the plane is `contain` (every stone inside the narrower map, `journeyPlane` in layout.ts)
+ * while the art still fills the map.
+ */
+.journey-backdrop {
+  pointer-events: none;
+}
+
 .journey-landscape,
 .journey-landscape img,
 .journey-shade {

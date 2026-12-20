@@ -21,6 +21,14 @@
  * `dev/river-transport.ts`; the J2.2 tests read {@link riverFrame} directly. It is a fixture: the
  * contract is `keeper-graph`'s `river.rs`, `find.rs` and `module.rs`.
  */
+
+import {
+  characters,
+  MAX_FILTERS,
+  MAX_TEXT,
+  normaliseTag,
+  parsePropertyFilter,
+} from "@/components/graph-journey/find-rules";
 import type {
   GraphEditInput,
   GraphEditVm,
@@ -765,10 +773,25 @@ function matches(node: FixtureNode, text: string): boolean {
 
 /** One page of `graph.find` over the fixture drive. */
 export function findNodes(input: GraphFindInput): GraphFindOutput {
+  // `find.rs` `parse`, through the rules the search panel checks too (`find-rules.ts`).
   const text = input.text == null ? null : input.text.trim();
-  if (text !== null && (text.length < 1 || text.length > 200)) {
-    invalid("/text", "Search for 1 to 200 characters.");
+  if (text !== null && (text.length < 1 || characters(text) > MAX_TEXT)) {
+    invalid("/text", `1 to ${MAX_TEXT} characters`);
   }
+  for (const [pointer, list] of [
+    ["/tags", input.tags],
+    ["/priorities", input.priorities],
+    ["/incoming", input.incoming],
+    ["/outgoing", input.outgoing],
+    ["/properties", input.properties],
+  ] as const) {
+    if ((list?.length ?? 0) > MAX_FILTERS) invalid(pointer, `at most ${MAX_FILTERS}`);
+  }
+  const tags = (input.tags ?? []).map((tag) => normaliseTag(tag) ?? invalid("/tags", "not a tag"));
+  const properties = (input.properties ?? []).map((pair) => {
+    const parsed = parsePropertyFilter(pair);
+    return parsed.ok ? parsed : invalid("/properties", "key=value");
+  });
   let scope: FixtureNode | null = null;
   if (input.collection != null) {
     const node = NODES.get(input.collection);
@@ -790,7 +813,7 @@ export function findNodes(input: GraphFindInput): GraphFindOutput {
   const hits = pool.filter((node) => {
     if (text !== null && !matches(node, text)) return false;
     if (input.kind != null && nodeVm(node).kind !== input.kind) return false;
-    if ((input.tags ?? []).some((tag) => !node.tags.includes(tag))) return false;
+    if (tags.some((tag) => !node.tags.includes(tag))) return false;
     if ((input.priorities ?? []).length > 0 && !input.priorities?.includes(band(node))) {
       return false;
     }
@@ -800,10 +823,9 @@ export function findNodes(input: GraphFindInput): GraphFindOutput {
     for (const relation of input.outgoing ?? []) {
       if (relation !== LINKS_TO || !LINKS.some((link) => link.from === node.id)) return false;
     }
-    for (const pair of input.properties ?? []) {
-      const at = pair.indexOf("=");
-      const value = propertiesOf(node)[pair.slice(0, at)];
-      if (at < 0 || value === undefined || String(value) !== pair.slice(at + 1)) return false;
+    for (const { key, value } of properties) {
+      const held = new Map(Object.entries(propertiesOf(node))).get(key);
+      if (held === undefined || String(held) !== value) return false;
     }
     return true;
   });
@@ -847,6 +869,9 @@ export function findNodes(input: GraphFindInput): GraphFindOutput {
 /** Which door a `graph.edit` came through: the person's own, or one that only proposes. */
 export type RiverDoor = "local" | "web";
 
+/** What the server makes of a proposal from a proposing door (`module.rs` `outcome()`). */
+export type RiverProposal = "proposed" | "accepted" | "rejected" | "conflict" | "unread";
+
 function pendingOf(id: string): Pending {
   let waiting = PENDING.get(id);
   if (waiting === undefined) {
@@ -867,7 +892,11 @@ function editedNode(edit: GraphEditVm): string | null {
  * (`{ok, request_id, outcome}`, no `kept`) and nothing queued. A refused edit is `ok: false` with
  * the sentence the graph module words.
  */
-export function editNode(input: GraphEditInput, door: RiverDoor = "local"): unknown {
+export function editNode(
+  input: GraphEditInput,
+  door: RiverDoor = "local",
+  proposal: RiverProposal = "proposed",
+): unknown {
   const { edit } = input;
   const refused = (sentence: string) => ({ ok: false, kept: false, sentence, request_id: null });
   const id = editedNode(edit);
@@ -940,13 +969,16 @@ export function editNode(input: GraphEditInput, door: RiverDoor = "local"): unkn
   requests += 1;
   const request = `req-${requests}`;
   if (door === "web") {
-    return {
-      ok: true,
-      request_id: request,
-      descriptor: "graph.change",
-      outcome: { outcome: "proposed", code: null },
-      fenced: null,
-    };
+    // `graph.propose`'s document (`module.rs` `applied()`), with the outcome the server gave.
+    const outcome =
+      proposal === "rejected"
+        ? { outcome: "rejected", reason: "invalid_change", detail: {}, code: "rejected" }
+        : proposal === "conflict"
+          ? { outcome: "conflict", detail: {}, code: "conflict" }
+          : proposal === "unread"
+            ? { ok: false, error: "pending", detail: "keeper could not read the server's answer." }
+            : { outcome: proposal, detail: {}, code: null };
+    return { ok: true, request_id: request, descriptor: "graph.change", outcome, fenced: null };
   }
   change(pendingOf(node.id));
   return {

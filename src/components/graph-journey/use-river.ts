@@ -160,7 +160,15 @@ export interface RiverState {
 export interface RiverTick {
   seq: number;
   event: GraphWatchOutput | null;
+  /**
+   * The last {@link TICKS_KEPT} events, oldest first: ticks that land in one render are all here,
+   * so a panel that sees only the last still knows what the others named.
+   */
+  recent: GraphWatchOutput[];
 }
+
+/** How many recent watch events a tick keeps. */
+export const TICKS_KEPT = 32;
 
 export interface River extends RiverState {
   /** Walk another domain from its root. */
@@ -186,7 +194,7 @@ const INITIAL: RiverState = {
   shown: FIRST_REQUEST,
   asked: FIRST_REQUEST,
   error: null,
-  tick: { seq: 0, event: null },
+  tick: { seq: 0, event: null, recent: [] },
 };
 
 export function useRiver(): River {
@@ -321,7 +329,14 @@ export function useRiver(): River {
     const onEvent = (event: GraphWatchOutput) => {
       if (stopped) return;
       // The panels re-read on every tick, whatever the map does with it (journey E02 S3).
-      setState((s) => ({ ...s, tick: { seq: s.tick.seq + 1, event } }));
+      setState((s) => ({
+        ...s,
+        tick: {
+          seq: s.tick.seq + 1,
+          event,
+          recent: [...s.tick.recent, event].slice(-TICKS_KEPT),
+        },
+      }));
       const now = latest.current;
       if (now.status !== "ready") return;
       // The frame on screen was read at this revision already, unless the tick says more changed
@@ -438,7 +453,8 @@ export function useRiver(): River {
     ),
     reveal: useCallback(() => step((shown) => ({ ...shown, minPriority: "low" })), [step]),
     setLayout: useCallback(
-      (layout) => step((shown) => ({ ...shown, layout, page: 0, unfold: [] })),
+      // A layout switch deselects: no incoming links drawn for a row no longer selected.
+      (layout) => step((shown) => ({ ...shown, layout, page: 0, unfold: [], selected: null })),
       [step],
     ),
     toggleUnfold: useCallback(

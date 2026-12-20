@@ -7,6 +7,11 @@
  *   tick arrives (EXPERIENCE.md › State patterns);
  * - **Entries**: a collection's own members in order, 100 a page, the next page fetched by `after`
  *   as the list nears its end; a watch tick re-reads the first page.
+ *
+ * Answers land in order: a first page asked later wins over one asked earlier, and a first page
+ * (a new question, a tick, Retry) drops any next page still in flight. What `graph.find` would
+ * refuse (`find-rules.ts`) is never asked: the panel says why in one sentence. A drive change
+ * forgets the old drive's collection, scope and filters.
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { type CoreClient, coreClient } from "@/lib/core";
@@ -17,6 +22,7 @@ import type {
   GraphRiverNodeVm,
   GraphRiverPriority,
 } from "@/lib/core/gen/operations";
+import { characters, MAX_FILTERS, MAX_TEXT, normaliseTag, parsePropertyFilter } from "./find-rules";
 import { LINKS_TO } from "./river-edges";
 import { sentenceOf } from "./use-inspector";
 import type { RiverTick } from "./use-river";
@@ -109,10 +115,16 @@ export interface Finder {
   /** The collection Entries lists. */
   entriesOf: GraphRiverNodeVm | null;
   results: Results;
+  /** Why the words or a filter were not asked, in one sentence, or `null`. */
+  notice: string | null;
   setOpen(open: boolean): void;
   setText(text: string): void;
   setScope(scope: SearchScope): void;
   setFilters(filters: Filters): void;
+  /** Add a `#tag` filter, in its canonical form; say why when it is not one. */
+  addTag(raw: string): void;
+  /** Add a `key=value` filter; say why when it is not one. */
+  addProperty(raw: string): void;
   setSort(sort: string): void;
   /** Reset the filters (the words stay). */
   reset(): void;
@@ -132,6 +144,7 @@ export function useFinder(
   tick: RiverTick,
 ): Finder {
   const client = useMemo<CoreClient>(() => coreClient(), []);
+  const domainKey = domain === null ? null : `${domain.server} ${domain.domain}`;
   const [open, setOpen] = useState(false);
   const [mode, setMode] = useState<FinderMode>("entries");
   const [text, setTextState] = useState("");
@@ -139,15 +152,36 @@ export function useFinder(
   const [filters, setFilters] = useState<Filters>(NO_FILTERS);
   const [searchSort, setSearchSort] = useState("title");
   const [entriesSort, setEntriesSort] = useState("order");
-  const [entriesOf, setEntriesOf] = useState<GraphRiverNodeVm | null>(null);
+  // The collection Entries lists, with the drive it belongs to: never asked of another drive.
+  const [entries, setEntries] = useState<{ node: GraphRiverNodeVm; domain: string | null } | null>(
+    null,
+  );
   const [results, setResults] = useState<Results>(EMPTY);
   const [retries, setRetries] = useState(0);
+  const [notice, setNotice] = useState<string | null>(null);
   const latestKey = useRef("");
+  /** Bumped by every first page asked: an answer to an older one, or a next page of it, drops. */
+  const firstPage = useRef(0);
+  /** The first page a next page is in flight for, or `null`. */
+  const moreFor = useRef<number | null>(null);
+  const entriesOf = entries !== null && entries.domain === domainKey ? entries.node : null;
   // At the root there is no collection to narrow to: "Search in" reads the drive.
   const searchIn: SearchScope = root || focus === null ? "drive" : scope;
   const focusId = focus?.id ?? null;
 
   const trimmed = text.trim();
+  const tooLong = characters(trimmed) > MAX_TEXT;
+
+  // Another drive: the old one's collection, scope and filters mean nothing there.
+  const lastDomain = useRef(domainKey);
+  useEffect(() => {
+    if (lastDomain.current === domainKey) return;
+    lastDomain.current = domainKey;
+    setEntries(null);
+    setScope("drive");
+    setFilters(NO_FILTERS);
+    setNotice(null);
+  }, [domainKey]);
 
   /** The question asked now, as `graph.find`'s first page input, or `null` when none is. */
   const question = useMemo<GraphFindInput | null>(() => {
@@ -157,7 +191,7 @@ export function useFinder(
       if (entriesOf === null) return null;
       return { target, collection: entriesOf.id, limit: FIND_PAGE, sort: entriesSort };
     }
-    if (trimmed === "") return null;
+    if (trimmed === "" || tooLong) return null;
     // The focus as it is now: a travel narrows the next search to the new collection.
     const within = searchIn === "collection" ? focusId : null;
     const input: GraphFindInput = { target, text: trimmed, limit: FIND_PAGE, sort: searchSort };
@@ -168,26 +202,45 @@ export function useFinder(
     if (filters.kind !== null) input.kind = filters.kind;
     if (filters.properties.length > 0) input.properties = filters.properties;
     return input;
-  }, [domain, open, mode, entriesOf, entriesSort, trimmed, searchIn, focusId, filters, searchSort]);
+  }, [
+    domain,
+    open,
+    mode,
+    entriesOf,
+    entriesSort,
+    trimmed,
+    tooLong,
+    searchIn,
+    focusId,
+    filters,
+    searchSort,
+  ]);
   const key = question === null ? "" : JSON.stringify(question);
 
   const ask = useCallback(
     async (input: GraphFindInput, append: boolean) => {
       const asked = JSON.stringify({ ...input, after: undefined });
+      if (!append) firstPage.current += 1;
+      const page = firstPage.current;
+      const current = () => latestKey.current === asked && page === firstPage.current;
       try {
         const output = await client.call("graph.find", input);
-        if (latestKey.current !== asked) return;
-        setResults((r) => ({
-          status: "ready",
-          hits: append ? [...r.hits, ...hitsOf(output)] : hitsOf(output),
-          count: output.count,
-          next: output.next ?? null,
-          error: null,
-          key: asked,
-          mode: input.text == null ? "entries" : "search",
-        }));
+        if (!current()) return;
+        setResults((r) => {
+          // A next page lands only on the page it follows.
+          if (append && (r.key !== asked || r.next !== input.after)) return r;
+          return {
+            status: "ready",
+            hits: append ? [...r.hits, ...hitsOf(output)] : hitsOf(output),
+            count: output.count,
+            next: output.next ?? null,
+            error: null,
+            key: asked,
+            mode: input.text == null ? "entries" : "search",
+          };
+        });
       } catch (error) {
-        if (latestKey.current !== asked) return;
+        if (!current()) return;
         setResults((r) => ({
           ...r,
           status: "failed",
@@ -233,13 +286,14 @@ export function useFinder(
     if (question !== null && mode === "entries") void ask(question, false);
   }, [tick.seq]);
 
-  const loading = useRef(false);
   const loadMore = useCallback(() => {
-    if (question === null || results.next == null || loading.current) return;
-    if (results.key !== key) return;
-    loading.current = true;
+    if (question === null || results.next == null || results.key !== key) return;
+    // One next page at a time for each first page; a new first page frees the lock.
+    if (moreFor.current === firstPage.current) return;
+    const page = firstPage.current;
+    moreFor.current = page;
     void ask({ ...question, after: results.next }, true).finally(() => {
-      loading.current = false;
+      if (moreFor.current === page) moreFor.current = null;
     });
   }, [ask, question, results.next, results.key, key]);
 
@@ -252,6 +306,7 @@ export function useFinder(
     sort: mode === "entries" ? entriesSort : searchSort,
     entriesOf,
     results,
+    notice: tooLong && mode === "search" ? `Search for at most ${MAX_TEXT} characters.` : notice,
     setOpen,
     setText: (next) => {
       setTextState(next);
@@ -261,15 +316,56 @@ export function useFinder(
       }
     },
     setScope,
-    setFilters,
+    setFilters: (next) => {
+      setNotice(null);
+      setFilters(next);
+    },
+    addTag: (raw) => {
+      const tag = normaliseTag(raw);
+      if (tag === null) {
+        setNotice(`“${raw.trim()}” is not a tag.`);
+        return;
+      }
+      if (filters.tags.includes(tag)) {
+        setNotice(null);
+        return;
+      }
+      if (filters.tags.length >= MAX_FILTERS) {
+        setNotice(`At most ${MAX_FILTERS} tags.`);
+        return;
+      }
+      setNotice(null);
+      setFilters({ ...filters, tags: [...filters.tags, tag] });
+    },
+    addProperty: (raw) => {
+      const parsed = parsePropertyFilter(raw.trim());
+      if (!parsed.ok) {
+        setNotice(parsed.sentence);
+        return;
+      }
+      const pair = `${parsed.key}=${parsed.value}`;
+      if (filters.properties.includes(pair)) {
+        setNotice(null);
+        return;
+      }
+      if (filters.properties.length >= MAX_FILTERS) {
+        setNotice(`At most ${MAX_FILTERS} property filters.`);
+        return;
+      }
+      setNotice(null);
+      setFilters({ ...filters, properties: [...filters.properties, pair] });
+    },
     setSort: (sort) => (mode === "entries" ? setEntriesSort(sort) : setSearchSort(sort)),
-    reset: () => setFilters(NO_FILTERS),
+    reset: () => {
+      setNotice(null);
+      setFilters(NO_FILTERS);
+    },
     openEntries: (collection) => {
-      setEntriesOf(collection);
+      setEntries({ node: collection, domain: domainKey });
       setMode("entries");
       setOpen(true);
     },
-    follow: (collection) => setEntriesOf(collection),
+    follow: (collection) => setEntries({ node: collection, domain: domainKey }),
     loadMore,
     retry: () => setRetries((n) => n + 1),
   };

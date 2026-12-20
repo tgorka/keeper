@@ -8,9 +8,18 @@
  * two. A saved edit is shown over the accepted value ("Saved on this device · syncing") until a
  * re-read reports its property no longer pending — tags carry no such mark, so theirs lasts until
  * a watch tick names this node. The model's own `pending` mark is shown on its field too, so a
- * queued edit stays visible after the panel forgets what it saved. A door that only proposes (the
- * Web UI, KD/AD-10) answers `graph.propose`'s `{ok, …}` without `kept`: nothing is shown over the
- * accepted values, which keep a "Proposed" chip.
+ * queued edit stays visible after the panel forgets what it saved.
+ *
+ * **Two doors** (KD/AD-10). The person's door answers `{ok, kept, sentence}`: only `kept: true` is
+ * saved. A door that only proposes (the Web UI) answers `graph.propose`'s document — `{ok,
+ * request_id, descriptor, outcome: {outcome, …}, fenced}` (`module.rs` `applied()`): a proposal the
+ * server holds (proposed, accepted, pending, pending_visibility) shows "Proposed — decide it in
+ * keeper" and the accepted values with a "Proposed" chip; a rejected or conflicting one, or a
+ * refusal, keeps the draft with its sentence under the field.
+ *
+ * **One node, one generation.** Every read and save belongs to the node and generation it started
+ * for (a new node, or the panel folded and unfolded, is a new generation): an answer for an older
+ * one is dropped, and a save re-reads only while its generation is current.
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { type CoreClient, coreClient, isCoreError } from "@/lib/core";
@@ -44,8 +53,11 @@ export interface Draft {
   /** `okf:status` as text; empty is none. */
   status: string;
   tags: string[];
-  /** Every other editable property, as text (a number's digits) or a boolean. */
-  properties: Record<string, string | boolean>;
+  /**
+   * Every other editable property, as text (a number's digits) or a boolean, by key: a Map, so a
+   * key such as `constructor` is the node's own and never an object's member (INV-12).
+   */
+  properties: ReadonlyMap<string, string | boolean>;
   /** A collection's stone view. */
   view: ViewDraft | null;
 }
@@ -72,6 +84,17 @@ export function propertyOf(
   key: string,
 ): GraphInspectorPropertyVm | undefined {
   return model.properties.find((p) => p.key === key);
+}
+
+/**
+ * Why the person may not change Status here, or `null` when they may: a node they may not edit,
+ * or an `okf:status` the model locks, is a locked row like any other property.
+ */
+export function statusLock(model: GraphViewNodeOutput): string | null {
+  if (!model.editable) return model.read_only_reason ?? "Not editable here.";
+  const status = propertyOf(model, STATUS_KEY);
+  if (status !== undefined && !status.editable) return status.reason ?? "Not editable here.";
+  return null;
 }
 
 /** Whether `key`'s edit waits in the queue, as the model says. */
@@ -101,10 +124,10 @@ const GONE_REASONS = new Set(["unknown_domain", "unknown_node"]);
 /** The model's accepted values as a draft. */
 export function draftOf(model: GraphViewNodeOutput): Draft {
   const status = propertyOf(model, STATUS_KEY);
-  const properties: Record<string, string | boolean> = {};
+  const properties = new Map<string, string | boolean>();
   for (const p of otherProperties(model)) {
     if (!p.editable) continue;
-    properties[p.key] = p.kind === "boolean" ? p.value === true : p.display;
+    properties.set(p.key, p.kind === "boolean" ? p.value === true : p.display);
   }
   return {
     priority: model.node.priority,
@@ -120,23 +143,31 @@ export function draftOf(model: GraphViewNodeOutput): Draft {
 
 type FieldValue = Draft[keyof Omit<Draft, "properties">] | string | boolean | undefined;
 
+const PROPERTY = "property:";
+
 export function fieldValue(draft: Draft, field: FieldId): FieldValue {
-  if (field.startsWith("property:")) return draft.properties[field.slice("property:".length)];
+  if (field.startsWith(PROPERTY)) return draft.properties.get(field.slice(PROPERTY.length));
   return draft[field as Exclude<FieldId, `property:${string}`>];
 }
 
 function withField(draft: Draft, field: FieldId, value: FieldValue): Draft {
-  if (field.startsWith("property:")) {
-    const key = field.slice("property:".length);
-    const properties = { ...draft.properties };
-    if (value === undefined) delete properties[key];
-    else properties[key] = value as string | boolean;
+  if (field.startsWith(PROPERTY)) {
+    const key = field.slice(PROPERTY.length);
+    const properties = new Map(draft.properties);
+    if (value === undefined) properties.delete(key);
+    else properties.set(key, value as string | boolean);
     return { ...draft, properties };
   }
   return { ...draft, [field]: value };
 }
 
-const same = (a: FieldValue, b: FieldValue) => JSON.stringify(a) === JSON.stringify(b);
+/** A value as it would be written: text trimmed, so whitespace alone is no change and no value. */
+function trimmed(value: FieldValue): FieldValue {
+  return typeof value === "string" ? value.trim() : value;
+}
+
+const same = (a: FieldValue, b: FieldValue) =>
+  JSON.stringify(trimmed(a)) === JSON.stringify(trimmed(b));
 
 function fieldsOf(draft: Draft): FieldId[] {
   return [
@@ -144,8 +175,18 @@ function fieldsOf(draft: Draft): FieldId[] {
     "status",
     "tags",
     ...(draft.view === null ? [] : (["view"] as FieldId[])),
-    ...Object.keys(draft.properties).map((key): FieldId => `property:${key}`),
+    ...[...draft.properties.keys()].map((key): FieldId => `property:${key}`),
   ];
+}
+
+/** Whether the person may change `field` of `model` here at all. */
+function editableField(model: GraphViewNodeOutput, field: FieldId): boolean {
+  if (!model.editable) return false;
+  if (field === "status") return statusLock(model) === null;
+  if (field.startsWith(PROPERTY)) {
+    return propertyOf(model, field.slice(PROPERTY.length))?.editable ?? false;
+  }
+  return true;
 }
 
 /** The property whose `pending` mark says a field's edit still waits; tags have none. */
@@ -160,7 +201,7 @@ export function pendingKey(field: FieldId): string | null {
     case "tags":
       return null;
     default:
-      return field.slice("property:".length);
+      return field.slice(PROPERTY.length);
   }
 }
 
@@ -175,17 +216,22 @@ function editsFor(
   switch (field) {
     case "priority":
       return [{ kind: "set_priority", node_id: node, priority: to.priority }];
-    case "status":
-      return to.status.trim() === ""
-        ? [{ kind: "remove_property", node_id: node, key: STATUS_KEY }]
-        : [
-            {
-              kind: "set_property",
-              node_id: node,
-              key: STATUS_KEY,
-              value: { kind: "text", value: to.status.trim() },
-            },
-          ];
+    case "status": {
+      const status = to.status.trim();
+      if (status === "") {
+        return from.status.trim() === ""
+          ? []
+          : [{ kind: "remove_property", node_id: node, key: STATUS_KEY }];
+      }
+      return [
+        {
+          kind: "set_property",
+          node_id: node,
+          key: STATUS_KEY,
+          value: { kind: "text", value: status },
+        },
+      ];
+    }
     case "tags":
       return [
         ...to.tags
@@ -198,27 +244,83 @@ function editsFor(
     case "view":
       return to.view === null ? [] : [{ kind: "set_view", node_id: node, ...to.view }];
     default: {
-      const key = field.slice("property:".length);
-      const value = to.properties[key];
+      const key = field.slice(PROPERTY.length);
+      const value = to.properties.get(key);
       const kind = propertyOf(model, key)?.kind;
       if (value === undefined) return [];
       if (typeof value === "boolean") {
         return [{ kind: "set_property", node_id: node, key, value: { kind: "boolean", value } }];
       }
-      if (value.trim() === "") return [{ kind: "remove_property", node_id: node, key }];
+      const text = value.trim();
+      if (text === "") {
+        const before = from.properties.get(key);
+        return typeof before === "string" && before.trim() === ""
+          ? []
+          : [{ kind: "remove_property", node_id: node, key }];
+      }
       const input: GraphValueInput =
-        kind === "number" ? { kind: "number", value: value.trim() } : { kind: "text", value };
+        kind === "number" ? { kind: "number", value: text } : { kind: "text", value: text };
       return [{ kind: "set_property", node_id: node, key, value: input }];
     }
   }
 }
 
-/** A `graph.edit` answer as the person's door or a proposing door words it. */
-interface EditAnswer {
-  ok?: unknown;
-  kept?: unknown;
-  sentence?: unknown;
-  detail?: unknown;
+/** `tags` once `edit` (an `add_tag` or `remove_tag`) is kept. */
+function afterTagEdit(tags: string[], edit: GraphEditVm): string[] {
+  if (edit.kind === "add_tag") return tags.includes(edit.tag) ? tags : [...tags, edit.tag];
+  if (edit.kind === "remove_tag") return tags.filter((tag) => tag !== edit.tag);
+  return tags;
+}
+
+/** What one `graph.edit` answer means for its field. */
+export type Verdict =
+  | { kind: "kept" }
+  | { kind: "proposed" }
+  | { kind: "refused"; sentence: string };
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+
+/** The first of `values` that is words, if any. */
+function words(...values: unknown[]): string | null {
+  for (const value of values) {
+    if (typeof value === "string" && value.trim() !== "") return value;
+  }
+  return null;
+}
+
+/** The outcomes of a proposal the server holds: the person decides it in keeper. */
+const HELD = new Set(["proposed", "accepted", "pending", "pending_visibility"]);
+
+/**
+ * A `graph.edit` answer read by door: `{ok, kept, sentence}` from the person's door (only
+ * `kept: true` is saved), else `graph.propose`'s document (`module.rs` `applied()` / `outcome()`).
+ */
+export function verdictOf(answer: unknown): Verdict {
+  const a = isRecord(answer) ? answer : {};
+  const refused = (...values: unknown[]): Verdict => ({
+    kind: "refused",
+    sentence: words(...values) ?? "keeper did not keep this edit.",
+  });
+  if (typeof a.kept === "boolean") {
+    return a.ok === true && a.kept ? { kind: "kept" } : refused(a.sentence, a.detail);
+  }
+  if (a.ok !== true) return refused(a.detail, a.sentence, a.error);
+  const outcome = isRecord(a.outcome) ? a.outcome : null;
+  if (outcome === null) return refused("keeper could not read what became of this proposal.");
+  // keeper could not read the outcome: `{ok: false, error: "pending", detail}`.
+  if (outcome.ok === false) return refused(outcome.detail, outcome.error);
+  const name = outcome.outcome;
+  if (typeof name === "string" && HELD.has(name)) return { kind: "proposed" };
+  if (name === "conflict") {
+    return refused(outcome.detail, "This proposal conflicts with a newer change to this node.");
+  }
+  const reason = words(outcome.reason);
+  return refused(
+    outcome.detail,
+    reason === null ? null : `keeper rejected this proposal: ${reason}.`,
+    "keeper rejected this proposal.",
+  );
 }
 
 /** The sentence a failed read or call shows. */
@@ -279,6 +381,11 @@ export interface Inspector extends InspectorState {
   save(): Promise<void>;
 }
 
+/** The node a read or a save belongs to, and its generation: a new object per generation. */
+interface Generation {
+  node: string | null;
+}
+
 /** The inspector of `node` on `domain`, or nothing (`null`). */
 export function useInspector(
   domain: DomainVm | null,
@@ -290,55 +397,62 @@ export function useInspector(
   const latest = useRef(state);
   latest.current = state;
   const seq = useRef(0);
+  const generation = useRef<Generation>({ node: null });
+  /** Whether any read since the last one applied was for a tick naming this node. */
+  const touchedSince = useRef(false);
 
-  /** Read the model; `touched` says a watch tick named this node (tags' saved values end). */
+  /** Read `of`'s model; `touched` says a watch tick named this node (tags' saved values end). */
   const read = useCallback(
-    async (touched: boolean) => {
-      if (domain === null || node === null) return;
+    async (touched: boolean, of: Generation) => {
+      const id = of.node;
+      if (domain === null || id === null || of !== generation.current) return;
+      // A read that touched the node and is overtaken still counts for the one that lands.
+      touchedSince.current ||= touched;
       seq.current += 1;
       const mine = seq.current;
       try {
         const model = await client.call("graph.view_node", {
-          node,
+          node: id,
           target: { server: domain.server, domain: domain.domain },
         });
-        if (mine !== seq.current) return;
+        if (mine !== seq.current || of !== generation.current) return;
+        const touchedAny = touchedSince.current;
+        touchedSince.current = false;
         setState((s) => {
-          if (s.node !== node) return s;
           // A saved field stays over the accepted value while its edit is pending.
           const saved: InspectorState["saved"] = {};
           for (const [field, entry] of Object.entries(s.saved) as [FieldId, Saved][]) {
             const key = pendingKey(field);
-            if (key === null ? !touched : waiting(model, key)) saved[field] = entry;
+            if (key === null ? !touchedAny : waiting(model, key)) saved[field] = entry;
           }
           return { ...s, status: "ready", model, error: null, saved };
         });
       } catch (error) {
-        if (mine !== seq.current) return;
+        if (mine !== seq.current || of !== generation.current) return;
         // Only an unknown node is gone; any other refusal (an operation not served yet) is a
         // failure with Retry.
         const gone = isCoreError(error) && GONE_REASONS.has(error.reason);
         setState((s) =>
-          s.node !== node
-            ? s
-            : gone
-              ? { ...s, status: "gone", model: null, editing: false, error: GONE_SENTENCE }
-              : {
-                  ...s,
-                  status: s.model === null ? "failed" : "ready",
-                  error: sentenceOf(error, "keeper could not read this node."),
-                },
+          gone
+            ? { ...s, status: "gone", model: null, editing: false, error: GONE_SENTENCE }
+            : {
+                ...s,
+                status: s.model === null ? "failed" : "ready",
+                error: sentenceOf(error, "keeper could not read this node."),
+              },
         );
       }
     },
-    [client, domain, node],
+    [client, domain],
   );
 
-  // A new node: forget the old one's model and edits, then read it.
+  // A new node (or the panel back on the same one): a new generation, nothing of the old kept.
   useEffect(() => {
-    seq.current += 1;
+    const of: Generation = { node };
+    generation.current = of;
+    touchedSince.current = false;
     setState(node === null ? IDLE : { ...IDLE, node, status: "loading" });
-    void read(false);
+    void read(false, of);
   }, [node, read]);
 
   // Every watch tick re-reads in place; an edit in progress keeps its draft. A tick touches this
@@ -346,14 +460,19 @@ export function useInspector(
   const lastTick = useRef(tick.seq);
   useEffect(() => {
     if (tick.seq === lastTick.current) return;
+    // Every tick since the last one seen (several can land in one render); more than are kept
+    // counts as touching.
+    const missed = tick.seq - lastTick.current;
     lastTick.current = tick.seq;
-    const event = tick.event;
+    const events = missed > tick.recent.length ? null : tick.recent.slice(-missed);
     const touched =
-      event !== null &&
       node !== null &&
-      (event.changed.includes(node) || (event.more && event.changed.length === 0));
-    void read(touched);
-  }, [tick.seq, tick.event, node, read]);
+      (events === null ||
+        events.some(
+          (event) => event.changed.includes(node) || (event.more && event.changed.length === 0),
+        ));
+    void read(touched, generation.current);
+  }, [tick.seq, tick.recent, node, read]);
 
   const shown = useMemo<Draft | null>(() => {
     if (state.editing && state.draft !== null) return state.draft;
@@ -367,6 +486,7 @@ export function useInspector(
 
   const save = useCallback(async () => {
     const now = latest.current;
+    const of = generation.current;
     if (domain === null || now.node === null || now.model === null) return;
     if (now.draft === null || now.base === null || now.saving) return;
     const target = { server: domain.server, domain: domain.domain };
@@ -374,7 +494,8 @@ export function useInspector(
     const { draft, model } = now;
     let base = now.base;
     const changed = fieldsOf(draft).filter(
-      (field) => !same(fieldValue(draft, field), fieldValue(base, field)),
+      (field) =>
+        editableField(model, field) && !same(fieldValue(draft, field), fieldValue(base, field)),
     );
     setState((s) => ({ ...s, saving: true, fieldErrors: {}, saveError: null, proposed: [] }));
     const fieldErrors: InspectorState["fieldErrors"] = {};
@@ -382,23 +503,28 @@ export function useInspector(
     const proposed: FieldId[] = [];
     let saveError: string | null = null;
     for (const field of changed) {
-      let outcome: "kept" | "proposed" | "refused" = "kept";
+      let outcome: Verdict["kind"] = "kept";
       for (const edit of editsFor(id, field, base, draft, model)) {
+        let verdict: Verdict;
         try {
-          const answer = (await client.call("graph.edit", { target, edit })) as EditAnswer;
-          const words = typeof answer.sentence === "string" ? answer.sentence : answer.detail;
-          if (answer.ok !== true) {
-            outcome = "refused";
-            fieldErrors[field] =
-              typeof words === "string" && words.trim() !== ""
-                ? words
-                : "keeper did not keep this.";
-            break;
-          }
-          if (typeof answer.kept !== "boolean") outcome = "proposed";
+          verdict = verdictOf(await client.call("graph.edit", { target, edit }));
         } catch (error) {
           saveError = sentenceOf(error, "keeper could not save this edit.");
           break;
+        }
+        // The panel moved on (another node, or folded and back): this save is no longer its own.
+        if (of !== generation.current) return;
+        if (verdict.kind === "refused") {
+          outcome = "refused";
+          fieldErrors[field] = verdict.sentence;
+          break;
+        }
+        if (verdict.kind === "proposed") {
+          outcome = "proposed";
+        } else if (field === "tags") {
+          // Each tag kept moves the base, so a retry never sends it again.
+          base = withField(base, "tags", afterTagEdit(base.tags, edit));
+          saved.tags = { value: base.tags };
         }
       }
       if (saveError !== null) break;
@@ -409,9 +535,9 @@ export function useInspector(
         proposed.push(field);
       }
     }
+    if (of !== generation.current) return;
     const done = saveError === null && Object.keys(fieldErrors).length === 0;
     setState((s) => {
-      if (s.node !== id) return s;
       // A proposed field reads its accepted value again (E02-REQ-31).
       let kept = s.draft ?? draft;
       for (const field of proposed) kept = withField(kept, field, fieldValue(base, field));
@@ -427,8 +553,9 @@ export function useInspector(
         proposed,
       };
     });
-    // The queue's answer is beside the replica's rows: read them back to see it pending.
-    if (Object.keys(saved).length > 0) await read(false);
+    // The queue's answer is beside the replica's rows: read them back to see it pending, while
+    // this generation is still the panel's.
+    if (Object.keys(saved).length > 0 && of === generation.current) await read(false, of);
   }, [client, domain, read]);
 
   return {
@@ -442,7 +569,7 @@ export function useInspector(
     },
     retry: () => {
       setState((s) => (s.model === null ? { ...s, status: "loading", error: null } : s));
-      void read(false);
+      void read(false, generation.current);
     },
     edit: () =>
       setState((s) => {
@@ -467,7 +594,9 @@ export function useInspector(
         saveError: null,
       })),
     change: (field, value) =>
-      setState((s) => (s.draft === null ? s : { ...s, draft: withField(s.draft, field, value) })),
+      setState((s) =>
+        s.draft === null || s.saving ? s : { ...s, draft: withField(s.draft, field, value) },
+      ),
     save,
   };
 }
