@@ -206,7 +206,7 @@ async fn h8_frame_field_errors_reply_invalid_argument_and_connection_continues()
     let r2 = raw.terminal(&echo2, &mut Vec::new()).await;
     assert_eq!(r2["output"], json!({"step": 2}), "{r2}");
 
-    // Call with unknown door "web" -> /door, never dispatched as cli
+    // Call with unknown door "telnet" -> /door, never dispatched as cli
     let calls_before = Counts::get(&served.fixture.counts.calls);
     let bad_door_id = id();
     raw.send(&json!({
@@ -214,7 +214,7 @@ async fn h8_frame_field_errors_reply_invalid_argument_and_connection_continues()
         "call_id": bad_door_id,
         "operation": "fx.echo",
         "input": {"door_test": true},
-        "door": "web",
+        "door": "telnet",
     }))
     .await;
     let reply = raw.terminal(&bad_door_id, &mut Vec::new()).await;

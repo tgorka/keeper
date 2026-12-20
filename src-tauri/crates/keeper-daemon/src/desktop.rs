@@ -84,11 +84,16 @@ pub fn policy(data_dir: &Path) -> WirePolicy {
     let surfaces = keeper_core::registry::get_setting(data_dir, "wire.surfaces")
         .ok()
         .flatten();
+    // KD/AD-6: whether the browser door answers; only exactly `on` is on.
+    let web = keeper_core::registry::get_setting(data_dir, "wire.web")
+        .ok()
+        .flatten();
     parse_policy(
         Listener::App,
         domains.as_deref(),
         writes.as_deref(),
         surfaces.as_deref(),
+        web.as_deref(),
     )
 }
 

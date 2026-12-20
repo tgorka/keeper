@@ -180,6 +180,156 @@ fn parse_server(bytes: &[u8]) -> Result<ServerFrame, String> {
     serde_json::from_slice(bytes).map_err(|e| format!("an invalid frame from the server: {e}"))
 }
 
+/// A connection that has said `hello` and heard the server's.
+struct Handshake {
+    reader: BufReader<OwnedReadHalf>,
+    write: OwnedWriteHalf,
+    hello: ServerHello,
+    /// The server's `hello` line as it came, its `\n` included.
+    hello_line: Vec<u8>,
+}
+
+/// Dial `socket`, refuse a listener that is not this user's, say `hello`
+/// as `name`, and read the server's: what [`Client`] and [`RawLink`] share.
+async fn handshake(socket: &Path, name: &str) -> Result<Handshake, ClientError> {
+    let stream = UnixStream::connect(socket)
+        .await
+        .map_err(ClientError::Connect)?;
+    let cred = stream.peer_cred().map_err(ClientError::Connect)?;
+    if cred.uid() != effective_uid() {
+        return Err(ClientError::Foreign { uid: cred.uid() });
+    }
+    let (read, mut write) = stream.into_split();
+    let mut reader = BufReader::new(read);
+    let hello = ClientFrame::Hello(ClientHello {
+        wire: vec![WIRE_V1.to_owned()],
+        client: Some(name.to_owned()),
+    });
+    write
+        .write_all(&line(&hello))
+        .await
+        .map_err(ClientError::Connect)?;
+    let first = read_line(&mut reader, MAX_LINE_BYTES)
+        .await
+        .map_err(ClientError::Connect)?
+        .ok_or_else(|| ClientError::Protocol("the server closed before its hello".into()))?;
+    let hello = match parse_server(&first).map_err(ClientError::Protocol)? {
+        ServerFrame::Hello(hello) => hello,
+        ServerFrame::Close(close)
+            if close.error.code == Code::InvalidArgument
+                && close.error.field.as_deref() == Some("/wire") =>
+        {
+            return Err(ClientError::Version { served: close.wire })
+        }
+        ServerFrame::Close(close) => return Err(ClientError::Refused(close.error)),
+        _ => return Err(ClientError::Protocol("the first line was not hello".into())),
+    };
+    Ok(Handshake {
+        reader,
+        write,
+        hello,
+        hello_line: first,
+    })
+}
+
+/// A connection to keeper's socket that carries lines as they are (KD/AD-6):
+/// the native-messaging host forwards the browser's frames and keeper's
+/// answers without reading them. It makes the same checks as [`Client`] —
+/// the data directory and the path, the listener's uid, `hello` — and
+/// nothing else: it holds no call table and decides nothing.
+pub struct RawLink {
+    reader: RawReader,
+    writer: RawWriter,
+    hello_line: Vec<u8>,
+}
+
+/// The reading half of a [`RawLink`].
+pub struct RawReader {
+    reader: BufReader<OwnedReadHalf>,
+    limit: usize,
+}
+
+/// The writing half of a [`RawLink`].
+pub struct RawWriter {
+    write: OwnedWriteHalf,
+}
+
+impl RawLink {
+    /// Check `data_dir` and its `wire/` as the server does, connect, refuse
+    /// another user's listener, and say `hello` as `name`.
+    pub async fn connect(data_dir: &Path, name: &str) -> Result<Self, ClientError> {
+        let socket = check_for_dial(data_dir).map_err(ClientError::Place)?;
+        Self::connect_socket(&socket, name).await
+    }
+
+    /// Connect to `socket` itself (no directory check; the peer check stays).
+    pub async fn connect_socket(socket: &Path, name: &str) -> Result<Self, ClientError> {
+        let Handshake {
+            reader,
+            write,
+            hello,
+            hello_line,
+        } = handshake(socket, name).await?;
+        let limit = usize::try_from(hello.max_line_bytes)
+            .unwrap_or(MAX_LINE_BYTES)
+            .min(MAX_LINE_BYTES);
+        Ok(Self {
+            reader: RawReader { reader, limit },
+            writer: RawWriter { write },
+            hello_line,
+        })
+    }
+
+    /// The server's `hello` line as it came, its `\n` included.
+    #[must_use]
+    pub fn hello_line(&self) -> &[u8] {
+        &self.hello_line
+    }
+
+    /// The next line from the server, its `\n` included; `Ok(None)` once
+    /// the server has closed.
+    pub async fn read_line(&mut self) -> io::Result<Option<Vec<u8>>> {
+        self.reader.read_line().await
+    }
+
+    /// Write one line; `bytes` must end with `\n`.
+    pub async fn write_line(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.writer.write_line(bytes).await
+    }
+
+    /// The two halves, to read and write at once.
+    #[must_use]
+    pub fn into_split(self) -> (RawReader, RawWriter) {
+        (self.reader, self.writer)
+    }
+}
+
+impl RawReader {
+    /// The next line from the server, its `\n` included; `Ok(None)` once
+    /// the server has closed; an error for a line over the server's limit.
+    pub async fn read_line(&mut self) -> io::Result<Option<Vec<u8>>> {
+        read_line(&mut self.reader, self.limit).await
+    }
+}
+
+impl RawWriter {
+    /// Write one line; `bytes` must end with `\n` and hold no other.
+    pub async fn write_line(&mut self, bytes: &[u8]) -> io::Result<()> {
+        if bytes.last() != Some(&b'\n') || bytes[..bytes.len() - 1].contains(&b'\n') {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a line ends with its one newline",
+            ));
+        }
+        self.write.write_all(bytes).await
+    }
+
+    /// Shut the writing half: the server reads the end of the stream.
+    pub async fn shutdown(&mut self) -> io::Result<()> {
+        self.write.shutdown().await
+    }
+}
+
 impl Client {
     /// Check `data_dir` and its `wire/` as the server does, then connect.
     pub async fn connect(data_dir: &Path, name: &str) -> Result<Self, ClientError> {
@@ -189,38 +339,12 @@ impl Client {
 
     /// Connect to `socket` itself (no directory check; the peer check stays).
     pub async fn connect_socket(socket: &Path, name: &str) -> Result<Self, ClientError> {
-        let stream = UnixStream::connect(socket)
-            .await
-            .map_err(ClientError::Connect)?;
-        let cred = stream.peer_cred().map_err(ClientError::Connect)?;
-        if cred.uid() != effective_uid() {
-            return Err(ClientError::Foreign { uid: cred.uid() });
-        }
-        let (read, mut write) = stream.into_split();
-        let mut reader = BufReader::new(read);
-        let hello = ClientFrame::Hello(ClientHello {
-            wire: vec![WIRE_V1.to_owned()],
-            client: Some(name.to_owned()),
-        });
-        write
-            .write_all(&line(&hello))
-            .await
-            .map_err(ClientError::Connect)?;
-        let first = read_line(&mut reader, MAX_LINE_BYTES)
-            .await
-            .map_err(ClientError::Connect)?
-            .ok_or_else(|| ClientError::Protocol("the server closed before its hello".into()))?;
-        let hello = match parse_server(&first).map_err(ClientError::Protocol)? {
-            ServerFrame::Hello(hello) => hello,
-            ServerFrame::Close(close)
-                if close.error.code == Code::InvalidArgument
-                    && close.error.field.as_deref() == Some("/wire") =>
-            {
-                return Err(ClientError::Version { served: close.wire })
-            }
-            ServerFrame::Close(close) => return Err(ClientError::Refused(close.error)),
-            _ => return Err(ClientError::Protocol("the first line was not hello".into())),
-        };
+        let Handshake {
+            reader,
+            write,
+            hello,
+            ..
+        } = handshake(socket, name).await?;
         let limit = usize::try_from(hello.max_line_bytes).unwrap_or(MAX_LINE_BYTES);
         let (tx, rx) = mpsc::unbounded_channel();
         let shared = Arc::new(Shared {

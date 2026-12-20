@@ -214,6 +214,7 @@ pub fn main(args: Args, printer: &Printer) -> u8 {
                         policy_settings.get("wire.domains").as_deref(),
                         policy_settings.get("wire.writes").as_deref(),
                         policy_settings.get("wire.surfaces").as_deref(),
+                        policy_settings.get("wire.web").as_deref(),
                     )
                 };
                 let listed: Vec<String> = policy()

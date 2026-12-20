@@ -6,7 +6,7 @@ use std::future::Future;
 use std::pin::Pin;
 
 use keeper_runtime::WireDispatcher;
-use keeper_runtime_api::{Door, Hosted, Kind, Reply};
+use keeper_runtime_api::{Door, Hosted, Kind, OpError, Reply};
 use keeper_wire_api::{Detail, OperationEntry, OperationPage};
 use serde_json::Value;
 
@@ -47,6 +47,13 @@ pub trait Dispatch: Send + Sync + 'static {
     fn watch(&self, door: Door, operation: &str, input: Value) -> Stream;
     /// What this caller can see through `door`, sorted by id.
     fn describe(&self, door: Door, detail: Detail) -> Vec<OperationEntry>;
+    /// Whether `door` answers now (KD/AD-6): asked before `describe`,
+    /// [`Self::kind`] and any call or stream, so a shut door answers its
+    /// refusal before an id is looked up. Every door is open unless the
+    /// dispatcher says otherwise.
+    fn door_open(&self, _door: Door) -> Result<(), OpError> {
+        Ok(())
+    }
 }
 
 impl Dispatch for WireDispatcher {
@@ -79,12 +86,17 @@ impl Dispatch for WireDispatcher {
         WireDispatcher::watch(self, door, operation, input)
     }
 
+    fn door_open(&self, door: Door) -> Result<(), OpError> {
+        WireDispatcher::door_open(self, door)
+    }
+
     fn describe(&self, door: Door, detail: Detail) -> Vec<OperationEntry> {
         let schema = |f: fn() -> keeper_runtime_api::Schema| {
             (detail == Detail::Full).then(|| f().to_value())
         };
         self.reachable_operations()
             .into_iter()
+            .filter(|spec| WireDispatcher::door_reaches(door, spec.id))
             .map(|spec| OperationEntry {
                 id: spec.id.to_owned(),
                 kind: spec.kind.as_str().to_owned(),

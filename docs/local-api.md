@@ -105,7 +105,7 @@ one-time copy waits for the first start in daemon mode. In this build it becomes
   `describe` with `"hosted": "shell"`. With no window attached, such an operation answers `UNAVAILABLE` "keeper's
   window is not open" (`window_closed`; `keeper-cli` exits `1`) after every rule of the dispatcher and before the
   domain is looked up. With a window attached, `keeperd` runs every rule first and the window only executes, as the
-  caller (`cli` or `mcp`) the call came with. `open_window` answers only `{"window":"focused"}`, never what the window said, and with no window
+  caller (`cli`, `mcp` or `web`) the call came with. `open_window` answers only `{"window":"focused"}`, never what the window said, and with no window
   `UNAVAILABLE` (`window_unstarted`):
   this build does not start one.
 - **Ready and stores**: `RUST_LOG=info keeperd` logs `daemon.ready` (`listener`, `state`, `doors`, `socket`) and
@@ -114,6 +114,61 @@ one-time copy waits for the first start in daemon mode. In this build it becomes
   refuses every new frame `stopping`, lets each call in flight finish within its deadline (a command past it is
   answered `DEADLINE_EXCEEDED` and runs on), then closes each connection, unlinks the socket, releases the lock and
   exits `0`.
+
+## The browser door, `keeper-web-host` (story E04 S1)
+
+keeper's browser extension reaches keeper through browser native messaging, never a port (KD/AD-6). The extension
+calls `chrome.runtime.connectNative("dev.tgorka.keeper")`; Chromium or Google Chrome starts the host named in that
+host's manifest, `keeper-web-host`, which ships beside `keeper-cli`: `bin/keeper-web-host` in the Linux tarball and
+the Nix package, `keeper.app/Contents/MacOS/keeper-web-host` on a Mac. It is a client of the socket like `keeper-cli
+mcp`: it binds nothing, holds no rule, store or credential, and keeper's dispatcher decides everything.
+
+- **The caller.** The browser passes the calling extension's origin as the first argument. Anything but
+  `chrome-extension://<pinned id>/` — another extension, no argument — exits `2` before the socket is dialled. The
+  pinned id has one source, `web-extension/extension-id`; `web-extension/extension-key.txt` is the public key it is
+  derived from (a test recomputes it).
+- **Framing.** Each message either way is a 32-bit length in native byte order, then that many bytes of JSON. The host
+  dials `<data dir>/wire/wire.sock` with the checks every client makes (the data directory, the listener's uid), says
+  `hello`, and passes keeper's `hello` on as its first message. A `call`, `watch` or `describe` from the browser goes
+  to keeper with `"door":"web"` set, whatever it said; `cancel` as it came. `hello`, `open_window` and any other type
+  are answered by the host itself — a `reply` with `INVALID_ARGUMENT` on `/type`, the `call_id` as sent — and reach
+  nothing. A body that is not one JSON object ends the conversation with `close` (`framing`), a length over the line
+  limit (4 MiB) with `close` (`line_too_long`), both exit `1`. With no keeper to dial (keeper not running, or an app
+  with its wire off) the host's one message is `close` `UNAVAILABLE` (`not_running`, "keeper is not running, or its
+  wire is off"), exit `1`. The end of stdin, or keeper closing the connection, ends it with exit `0` once what keeper
+  sent has been passed on. It logs through `tracing` on stderr, never on stdout.
+- **Parts.** Chromium takes at most 1 MiB in one message from a host, and up to 64 MiB in one message to it (Chrome's
+  native-messaging documentation). A line of keeper's longer than 1 MiB reaches the extension as
+  `{"type":"part","id":<n>,"index":<i>,"count":<n>,"data":"<a slice of the line>"}` messages, `index` from 0, cut on
+  character boundaries so that each message stays within 1 MiB; one writer owns stdout, so a line's parts are never
+  interleaved with anything. Joined in order, the `data` are the line's JSON text (`src/lib/core/native-parts.ts`
+  refuses a part out of order, missing or repeated).
+- **The switch.** The Web door answers only while `wire.enabled` and Settings › Agents › Local socket › "Let keeper's
+  browser extension use keeper" (`wire.web`, default off) are both on. With the wire off a `keeperd` answers
+  `REFUSED` `wire_off`; with `wire.web` off every Web call, stream and `describe` is `REFUSED` (`web_off`, "keeper's
+  browser door is off: switch it on in keeper's Settings"), the same bytes whatever was asked, and a Web stream ends
+  `web_off` within a quarter second of the switch going off. `keeper-cli serve` has no browser door.
+- **What it may do.** The Mcp door's column: reads within the reach list, writes at most `propose` (`refuse` stays
+  `refuse`), `decide` and `secret` `NOT_FOUND` with the bytes of an unknown id, and no agent panel at all — agent
+  panels live only in keeper's window, so every `a2ui.*` operation (a read, a stream, a `present` call) answers
+  `REFUSED` `surfaces_refused` on the Web door whatever `wire.surfaces` says, and `describe` through it lists none.
+- **Manifests.** A host manifest names the host's absolute path and admits only the pinned extension:
+
+  ```json
+  {"name":"dev.tgorka.keeper","description":"keeper's browser door","path":"/abs/keeper-web-host","type":"stdio","allowed_origins":["chrome-extension://jdemncdipgfaehipjieehipahajnjeio/"]}
+  ```
+
+  On NixOS `programs.keeper.web.enable = true` writes `/etc/chromium/native-messaging-hosts/dev.tgorka.keeper.json`
+  and `/etc/opt/chrome/native-messaging-hosts/dev.tgorka.keeper.json`; the home-manager module
+  (`homeManagerModules.default`, the same `programs.keeper.web.enable`) writes the user-level files below. Outside a
+  Nix install keeper writes the user-level files itself when `wire.web` goes on and removes them when it goes off:
+  `~/.config/chromium/NativeMessagingHosts/` and `~/.config/google-chrome/NativeMessagingHosts/` on Linux (under
+  `$XDG_CONFIG_HOME` when set), `~/Library/Application Support/Chromium/NativeMessagingHosts/` and
+  `~/Library/Application Support/Google/Chrome/NativeMessagingHosts/` on a Mac, each pointing at the
+  `keeper-web-host` beside the running keeper (files `0644`), and writes them again at each start while `wire.web` is
+  on, so a moved or updated install points at its own host. A manifest path that is a symbolic link (home-manager's)
+  is left as it is, both ways. When the host is missing the switch is set all the same
+  and Settings says why no manifest was written. Firefox is not served.
 
 ## Graph rows of an unlisted domain
 
@@ -176,8 +231,11 @@ The dispatcher enforces these rules on every request arriving over the local soc
   it has not answered yet says it may still land.
 - Each call writes one log line recording operation, class, door, and outcome, with no input or
   output.
-- `wire.enabled`, `wire.domains`, `wire.writes` and `wire.vaults` are `SessionState`. No file can
-  set them, and they never leave the device.
+- `wire.enabled`, `wire.domains`, `wire.writes`, `wire.vaults`, `wire.surfaces` and `wire.web` are
+  `SessionState`. No file can set them, they never leave the device, and no operation on the socket
+  reads or changes them.
+- The browser door (`web`) takes the MCP door's caps under its own switch `wire.web`, and draws no
+  agent panel (see The browser door above).
 
 ## Agent sessions and notes, by name (story 123.8)
 
@@ -380,6 +438,24 @@ every peer's kernel credentials for the same uid before reading a byte. Three ca
   `keeper` does anyway. It reaches no operation, and the launcher's `hello` names no catalogue digest and no module.
 - **Settings and decisions.** The `wire.*` settings and proposal operations are `secret` and `decide`: no door reaches
   them, and a socket caller is never `Caller::Local`.
+
+### The browser door (KD/AD-16, story E04 S1)
+
+- **Web door.** The browser pins the origin: a host manifest's `allowed_origins` names only keeper's extension, so
+  another extension with `nativeMessaging` cannot start `keeper-web-host` for itself, and the host refuses any other
+  `argv[1]` before it dials. Through the door, writes are capped at `propose`, `decide` and `secret` are unknown ids,
+  no `a2ui.*` operation is reached, and nothing answers while `wire.web` is off (its default). The keeper extension's own page
+  rendering hostile content is contained by Manifest V3's content security policy and A2UI's closed catalogs (E04 S2):
+  what such a page could do is what the door allows, never a decision.
+- **Native-messaging origin.** `argv[1]` is the browser's word, not a credential: any process running as you can start
+  `keeper-web-host` with the pinned origin and speak the Web door. The door's boundary is therefore the same uid, as
+  for `keeper-cli` and `keeper-cli mcp`, and it widens nothing such a process could not already reach through the
+  socket with `"door":"cli"`.
+- **User manifests.** Outside Nix the manifests live in your configuration directory, writable by any process running
+  as you; one that rewrites `path` makes the browser start another program for keeper's extension. That program gets
+  what the extension sends it, never more of keeper than the socket gives any process running as you. keeper rewrites
+  the files each time `wire.web` goes on and removes them when it goes off; the Nix module's are in `/etc` and the
+  home-manager module's in the Nix store.
 
 ### Not defended
 

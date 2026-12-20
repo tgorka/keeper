@@ -9931,6 +9931,8 @@ const wireSettings: WireSettingsVm = {
   ],
   // E02 (A2UI/AD-8): the surfaces switch, off by default.
   surfaces: false,
+  // E04 (KD/AD-6): the browser extension's switch, off by default.
+  web: false,
 };
 const wireOp = (kind: string, title: string | null, id: string): WireOperationVm => ({
   kind,
@@ -10121,9 +10123,11 @@ const wireHandlers: Record<string, (payload: Record<string, unknown>) => unknown
       domains?: Array<{ server: string; domain: string }>;
       vaults?: string[];
       surfaces?: boolean;
+      web?: boolean;
     };
     if (change.enabled !== undefined) wireSettings.enabled = change.enabled;
     if (change.surfaces !== undefined) wireSettings.surfaces = change.surfaces;
+    if (change.web !== undefined) wireSettings.web = change.web;
     if (change.vaults !== undefined) {
       const ticked = change.vaults;
       wireSettings.vaults = wireSettings.vaults.map((v) => ({

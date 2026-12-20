@@ -4,16 +4,24 @@
 //! are fixed: no module adds one or runs code before its handler
 //! (A2UI/AD-10).
 //!
-//! 1. the policy is read from the [`WireHost`] at every call;
+//! 1. the policy is read from the [`WireHost`] at every call; then the
+//!    door must be open: the browser door ([`Door::Web`], KD/AD-6) answers
+//!    every call, stream and `describe` `REFUSED` (`web_off`) while
+//!    `wire.web` is off or `keeper-cli serve` listens — before step 2, so a
+//!    `decide`, a `secret` and an unknown id stay identical there too;
 //! 2. a `decide` or `secret` operation does not exist: `NOT_FOUND`, the
-//!    bytes of an unknown id;
+//!    bytes of an unknown id; then the browser door reaches no `a2ui.*`
+//!    operation, read, stream or `present` alike: `REFUSED`
+//!    (`surfaces_refused`, KD/AD-6, KD/AD-10), and `describe` through it
+//!    lists none;
 //! 3. (123.3's allow-list is replaced by this rule;)
-//! 4. a `write` follows the write mode, the MCP door capped at `propose`
-//!    (at `refuse` on a listener with no `propose` mode); a `present` call
-//!    (A2UI/AD-8) is refused unless the person lets agents draw surfaces
-//!    (`wire.surfaces` on keeper's own listener), and otherwise runs as sent,
-//!    through either door, never as a proposal and whatever `wire.writes`
-//!    says;
+//! 4. a `write` follows the write mode, the MCP and Web doors capped at
+//!    `propose` (at `refuse` on a listener with no `propose` mode); a
+//!    `present` call (A2UI/AD-8) is refused unless the person lets agents
+//!    draw surfaces (`wire.surfaces` on keeper's own listener), and otherwise
+//!    runs as sent, through the Cli or Mcp door, never as a proposal and
+//!    whatever `wire.writes` says; through the Web door it is always
+//!    refused (KD/AD-10: the Web UI calls no `a2ui.*`);
 //! 5. the entry's `wire_forbid` pointers are `INVALID_ARGUMENT`, and so is
 //!    an input its `wire_refuse` refuses — both checked before the write
 //!    mode, so they are refused the same way in every mode (123.4-AC4);
@@ -41,9 +49,10 @@
 //!    forget what is past [`IDEMPOTENCY_MS`], and an insert keeps it within
 //!    [`IDEMPOTENCY_ENTRIES`];
 //! 10. a stream ([`WireDispatcher::watch`]) is reached again at each of its
-//!     events and every [`STREAM_RECHECK_MS`]: once its domain or vault left
-//!     the reach it ends `NOT_FOUND` (123.8), and once its module's window
-//!     closed, `UNAVAILABLE` (`window_closed`);
+//!     events and every [`STREAM_RECHECK_MS`]: once its door shut (a Web
+//!     stream after `wire.web` went off) it ends `REFUSED` (`web_off`), once
+//!     its domain or vault left the reach it ends `NOT_FOUND` (123.8), and
+//!     once its module's window closed, `UNAVAILABLE` (`window_closed`);
 //! 11. one log line: operation, class, door, outcome code; for an `a2ui.*`
 //!     call also the `surface` and `revision` its answer names (empty when
 //!     it names none), never the input.
@@ -153,6 +162,9 @@ pub mod reason {
     /// A module hosted in keeper's window while no window is attached
     /// (KD/AD-5).
     pub const WINDOW_CLOSED: &str = "window_closed";
+    /// A call through the browser door while `wire.web` is off, or where
+    /// `keeper-cli serve` listens (KD/AD-6).
+    pub const WEB_OFF: &str = "web_off";
 }
 
 /// `app.domains`: the one operation whose answer lists domains.
@@ -160,16 +172,18 @@ const APP_DOMAINS: &str = "app.domains";
 
 /// Parse the settings strings into a policy (step 1): the one parser the
 /// shell and the test composition share. A value that does not parse is the
-/// closed default — nothing listed, writes refused, no surface drawn — never
-/// a guess. `wire.surfaces` reads `true` only when it is exactly `on` (no
-/// trimming, no case folding) and only on keeper's own listener,
-/// [`Listener::App`] or [`Listener::Daemon`] (A2UI/AD-8, KD/AD-11).
+/// closed default — nothing listed, writes refused, no surface drawn, the
+/// browser door shut — never a guess. `wire.surfaces` and `wire.web` read
+/// `true` only when they are exactly `on` (no trimming, no case folding) and
+/// only on keeper's own listener, [`Listener::App`] or [`Listener::Daemon`]
+/// (A2UI/AD-8, KD/AD-11, KD/AD-6).
 #[must_use]
 pub fn parse_policy(
     listener: Listener,
     domains: Option<&str>,
     writes: Option<&str>,
     surfaces: Option<&str>,
+    web: Option<&str>,
 ) -> WirePolicy {
     let domains = domains
         .map(str::trim)
@@ -194,6 +208,7 @@ pub fn parse_policy(
         domains,
         writes,
         surfaces: keepers_own(listener) && surfaces == Some("on"),
+        web: keepers_own(listener) && web == Some("on"),
     }
 }
 
@@ -207,6 +222,17 @@ fn keepers_own(listener: Listener) -> bool {
 /// (A2UI/AD-8): the switch is on and keeper itself listens.
 fn surfaces(policy: &WirePolicy) -> bool {
     policy.surfaces && keepers_own(policy.listener)
+}
+
+/// Whether `door` answers under `policy` (step 1): the Cli and Mcp doors
+/// always (the wire itself being on is the listener's matter); the browser
+/// door only while `wire.web` is on and keeper itself listens (KD/AD-6).
+fn door_open_under(policy: &WirePolicy, door: Door) -> Result<(), OpError> {
+    match door {
+        Door::Cli | Door::Mcp => Ok(()),
+        Door::Web if policy.web && keepers_own(policy.listener) => Ok(()),
+        Door::Web => Err(refused(reason::WEB_OFF)),
+    }
 }
 
 /// A module hosted in keeper's window while no window is attached.
@@ -552,20 +578,39 @@ impl WireDispatcher {
     fn mode(policy: &WirePolicy, door: Door) -> WriteMode {
         let cap = match (door, policy.listener) {
             (Door::Cli, _) => WriteMode::Apply,
-            (Door::Mcp, Listener::App | Listener::Daemon) => WriteMode::Propose,
-            (Door::Mcp, Listener::Serve) => WriteMode::Refuse,
+            (Door::Mcp | Door::Web, Listener::App | Listener::Daemon) => WriteMode::Propose,
+            (Door::Mcp | Door::Web, Listener::Serve) => WriteMode::Refuse,
         };
         policy.writes.min(cap)
     }
 
+    /// Whether `door` reaches operation `id` at all: every door every
+    /// reachable operation, except the browser door, which reaches no
+    /// `a2ui.*` operation (KD/AD-6: agent surfaces live in keeper's window
+    /// only). `describe` through a door lists only what it reaches.
+    #[must_use]
+    pub fn door_reaches(door: Door, id: &str) -> bool {
+        let module = id.split_once('.').map_or(id, |(module, _)| module);
+        !(door == Door::Web && module == crate::PRESENT_MODULE)
+    }
+
+    /// Whether `door` answers now (step 1, KD/AD-6): `Ok` for the Cli and
+    /// Mcp doors, and for the browser door while `wire.web` is on and keeper
+    /// itself listens; otherwise `REFUSED` (`web_off`). A transport asks it
+    /// before `describe`, as [`Self::call`] and [`Self::watch`] do first.
+    pub fn door_open(&self, door: Door) -> Result<(), OpError> {
+        door_open_under(&self.host.policy(), door)
+    }
+
     /// How `describe` says a write through `door` would land now:
     /// `refused`, `proposal` or `change`; for a `present` operation `change`
-    /// while the switch admits it and `refused` otherwise, through either
-    /// door (A2UI/AD-8); `None` for a read (SR-18).
+    /// while the switch admits it and `refused` otherwise, through the Cli
+    /// or Mcp door (A2UI/AD-8), and always `refused` through the Web door
+    /// (KD/AD-10); `None` for a read (SR-18).
     #[must_use]
     pub fn write_as(&self, door: Door, spec: &OperationSpec) -> Option<&'static str> {
         if spec.effect == Effect::Present {
-            let admitted = surfaces(&self.host.policy());
+            let admitted = door != Door::Web && surfaces(&self.host.policy());
             return Some(if admitted { "change" } else { "refused" });
         }
         if spec.effect != Effect::Write {
@@ -649,12 +694,17 @@ impl WireDispatcher {
     }
 
     async fn dispatch(&self, door: Door, call_id: &str, id: &str, input: Value) -> Reply {
-        // 1. The policy of this call.
+        // 1. The policy of this call, and the door it came through.
         let policy = self.host.policy();
+        door_open_under(&policy, door)?;
         // 2. decide and secret do not exist.
         let Some(spec) = self.reachable(id) else {
             return Err(not_found(reason::UNKNOWN_OPERATION));
         };
+        // 2 (last part). The browser door reaches no agent surface.
+        if !Self::door_reaches(door, spec.id) {
+            return Err(refused(reason::SURFACES_REFUSED));
+        }
         // 5 (first part). What a wire caller may not set, in every mode.
         if let Some(pointer) = spec.wire_forbid.iter().find(|p| input.pointer(p).is_some()) {
             return Err(OpError::invalid_argument(
@@ -668,9 +718,10 @@ impl WireDispatcher {
         }
         // 4. A `present` call runs as sent only while the person lets agents
         // draw surfaces on keeper's own listener; it never becomes a
-        // proposal and never reads the write mode (A2UI/AD-8).
+        // proposal and never reads the write mode (A2UI/AD-8). The browser
+        // door draws no agent surface (KD/AD-10).
         let present = spec.effect == Effect::Present;
-        if present && !surfaces(&policy) {
+        if present && (door == Door::Web || !surfaces(&policy)) {
             return Err(refused(reason::SURFACES_REFUSED));
         }
         // 4. The write mode.
@@ -1046,10 +1097,16 @@ impl WireDispatcher {
     pub fn watch(&self, door: Door, id: &str, input: Value) -> BoxStream<'static, Reply> {
         self.forget_stale();
         let policy = self.host.policy();
+        if let Err(error) = door_open_under(&policy, door) {
+            return stream_error(error);
+        }
         let spec = match self.reachable(id) {
             Some(spec) if spec.kind == Kind::Stream => spec,
             _ => return stream_error(not_found(reason::UNKNOWN_OPERATION)),
         };
+        if !Self::door_reaches(door, spec.id) {
+            return stream_error(refused(reason::SURFACES_REFUSED));
+        }
         if let Some(pointer) = spec.wire_forbid.iter().find(|p| input.pointer(p).is_some()) {
             return stream_error(OpError::invalid_argument(
                 *pointer,
@@ -1094,6 +1151,7 @@ impl WireDispatcher {
         check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         Box::pin(Reached {
             dispatcher: self.clone(),
+            door,
             spec,
             input,
             inner,
@@ -1103,13 +1161,17 @@ impl WireDispatcher {
     }
 
     /// Step 10: why a stream may no longer run, or `None` while it may: its
-    /// module's window closed (the hosted step, KD/AD-5), or its domain or
-    /// vault left the reach.
-    fn ended_by(&self, spec: &OperationSpec, input: &Value) -> Option<OpError> {
+    /// door shut (`wire.web` went off, KD/AD-6), its module's window closed
+    /// (the hosted step, KD/AD-5), or its domain or vault left the reach.
+    fn ended_by(&self, door: Door, spec: &OperationSpec, input: &Value) -> Option<OpError> {
+        let policy = self.host.policy();
+        if let Err(error) = door_open_under(&policy, door) {
+            return Some(error);
+        }
         if self.hosted(spec.id) == (Hosted::Shell { attached: false }) {
             return Some(window_closed());
         }
-        self.reach(&self.host.policy(), spec, input)
+        self.reach(&policy, spec, input)
             .err()
             .map(|_| not_found(reason::UNKNOWN_DOMAIN))
     }
@@ -1118,6 +1180,7 @@ impl WireDispatcher {
 /// A wire stream under step 10.
 struct Reached {
     dispatcher: WireDispatcher,
+    door: Door,
     spec: &'static OperationSpec,
     input: Value,
     inner: BoxStream<'static, Reply>,
@@ -1138,14 +1201,14 @@ impl futures_core::Stream for Reached {
             return Poll::Ready(None);
         }
         while this.check.poll_tick(cx).is_ready() {
-            if let Some(error) = this.dispatcher.ended_by(this.spec, &this.input) {
+            if let Some(error) = this.dispatcher.ended_by(this.door, this.spec, &this.input) {
                 this.ended = true;
                 return Poll::Ready(Some(Err(error)));
             }
         }
         match this.inner.as_mut().poll_next(cx) {
             Poll::Ready(Some(item)) => {
-                if let Some(error) = this.dispatcher.ended_by(this.spec, &this.input) {
+                if let Some(error) = this.dispatcher.ended_by(this.door, this.spec, &this.input) {
                     this.ended = true;
                     return Poll::Ready(Some(Err(error)));
                 }

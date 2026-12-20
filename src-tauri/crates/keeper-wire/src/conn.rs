@@ -816,7 +816,26 @@ impl Reader {
         let rt_door = match door {
             Door::Cli => RtDoor::Cli,
             Door::Mcp => RtDoor::Mcp,
+            Door::Web => RtDoor::Web,
         };
+        // The door itself, before anything is looked up: a shut browser door
+        // answers every call, stream and `describe` alike (KD/AD-6), so a
+        // `decide`, a `secret` and an unknown id stay identical there.
+        if let Err(error) = dispatch.door_open(rt_door) {
+            let named = operation.as_deref().unwrap_or("describe");
+            // Step 11's line, for a call the door refused before dispatch.
+            tracing::info!(
+                target: "keeper::wire",
+                operation = named,
+                door = ?rt_door,
+                outcome = "REFUSED",
+                reason = %error.reason,
+                "wire call"
+            );
+            let error = wire_error(named, &error);
+            self.answer_now(frame_kind, &call_id, place, error);
+            return Next::Read;
+        }
         if is_describe {
             let work = Box::pin(async move {
                 let operations = dispatch

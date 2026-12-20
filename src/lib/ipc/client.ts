@@ -4492,8 +4492,10 @@ export async function wireSettingsGet(): Promise<WireSettingsVm> {
 
 /**
  * Change the wire's settings on this device: `wire.enabled`, `wire.writes`, the reach list as
- * `(server, domain)` pairs, the ticked vaults and `wire.surfaces`. Rust refuses a domain that may
- * not be listed; resolves with the settings after.
+ * `(server, domain)` pairs, the ticked vaults, `wire.surfaces` and `wire.web`. Rust refuses a
+ * domain that may not be listed; resolves with the settings after. A change of `wire.web` also
+ * writes or removes the browser's host manifests outside a Nix install: when they cannot be
+ * written the switch is set all the same and the promise rejects with why.
  */
 export async function wireSettingsSet(change: {
   enabled?: boolean;
@@ -4503,6 +4505,8 @@ export async function wireSettingsSet(change: {
   vaults?: string[];
   /** Whether agents may draw panels in keeper (`wire.surfaces`, A2UI/AD-8). */
   surfaces?: boolean;
+  /** Whether keeper's browser extension may use keeper (`wire.web`, KD/AD-6). */
+  web?: boolean;
 }): Promise<WireSettingsVm> {
   return await invoke<WireSettingsVm>("wire_settings_set", { change });
 }
