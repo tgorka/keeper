@@ -5483,6 +5483,100 @@ pub async fn notes_attach_sources(
     .map_err(|error| notes_error(NotesError::Name(format!("attach: {error}"))))
 }
 
+/// The native file dialog's title for attaching from this computer
+/// (`attach-file-button.tsx`'s `ATTACH_FROM_COMPUTER_LABEL`).
+pub(crate) const ATTACH_PICK_TITLE: &str = "From this computer";
+
+/// What chooses the files [`notes_attach_pick`] attaches: the native file
+/// dialog, or a test's. `None` is a cancelled dialog.
+pub(crate) trait FilePicker: Send + Sync {
+    fn pick(&self, title: &str) -> keeper_runtime_api::BoxFuture<'static, Option<Vec<PathBuf>>>;
+}
+
+/// The native file dialog, over the window that asked (journey E02 S4
+/// security review, round 4).
+struct NativePicker {
+    app: AppHandle,
+    #[cfg(desktop)]
+    parent: Option<tauri::WebviewWindow>,
+}
+
+impl FilePicker for NativePicker {
+    fn pick(&self, title: &str) -> keeper_runtime_api::BoxFuture<'static, Option<Vec<PathBuf>>> {
+        use tauri_plugin_dialog::DialogExt as _;
+        let (sent, received) = tokio::sync::oneshot::channel();
+        let dialog = self.app.dialog().file().set_title(title);
+        #[cfg(desktop)]
+        let dialog = match &self.parent {
+            Some(parent) => dialog.set_parent(parent),
+            None => dialog,
+        };
+        dialog.pick_files(move |picked| {
+            let _ = sent.send(picked);
+        });
+        Box::pin(async move {
+            let picked = received.await.ok().flatten()?;
+            Some(
+                picked
+                    .into_iter()
+                    .filter_map(|path| path.into_path().ok())
+                    .collect(),
+            )
+        })
+    }
+}
+
+/// The files `picker` returns, attached to `vault` as
+/// [`notes_attach_sources`] attaches them — and nothing else: no path
+/// reaches here but one the person chose. `None` when the dialog was
+/// cancelled (nothing is touched).
+pub(crate) async fn attach_picked(
+    picker: &dyn FilePicker,
+    vault: Vault,
+) -> Result<Option<Vec<NoteAttachSourceVm>>, IpcError> {
+    let Some(chosen) = picker.pick(ATTACH_PICK_TITLE).await else {
+        return Ok(None);
+    };
+    tokio::task::spawn_blocking(move || {
+        chosen
+            .iter()
+            .map(|source| resolve_attach_source(&vault, source))
+            .collect()
+    })
+    .await
+    .map(Some)
+    .map_err(|error| notes_error(NotesError::Name(format!("attach: {error}"))))
+}
+
+/// Attach files from this computer to a note of `vault_id` (journey E02 S4
+/// security review, round 4): Rust opens the native file dialog itself and
+/// attaches exactly what the person chose in it — the webview names no path.
+/// What [`notes_attach_sources`] does for a path it is handed, minus the
+/// handing: a window that may not name host paths (quick capture) can still
+/// attach a file, and cannot make keeper copy one nobody picked. `None` is a
+/// cancelled dialog.
+#[tauri::command]
+pub async fn notes_attach_pick(
+    app: AppHandle,
+    webview: tauri::Webview,
+    vault_id: String,
+) -> Result<Option<Vec<NoteAttachSourceVm>>, IpcError> {
+    let vault = vault_of(&vault_id)?;
+    #[cfg(desktop)]
+    let parent = {
+        use tauri::Manager as _;
+        app.get_webview_window(webview.label())
+    };
+    #[cfg(not(desktop))]
+    let _ = &webview;
+    let picker = NativePicker {
+        app,
+        #[cfg(desktop)]
+        parent,
+    };
+    attach_picked(&picker, vault).await
+}
+
 /// One source, resolved or refused. Never panics and never propagates: a
 /// selection of six files must not lose the other five to one unreadable one.
 fn resolve_attach_source(vault: &Vault, source: &Path) -> NoteAttachSourceVm {
@@ -7337,6 +7431,67 @@ pub async fn notes_export(
 #[cfg(test)]
 mod tests {
     use keeper_core::notes::index::NoteTagTerm;
+
+    /// A file dialog that returns what a test says the person chose.
+    struct ChosenPicker(Option<Vec<PathBuf>>, Mutex<Vec<String>>);
+
+    impl FilePicker for ChosenPicker {
+        fn pick(
+            &self,
+            title: &str,
+        ) -> keeper_runtime_api::BoxFuture<'static, Option<Vec<PathBuf>>> {
+            self.1.lock().expect("titles").push(title.to_owned());
+            let chosen = self.0.clone();
+            Box::pin(async move { chosen })
+        }
+    }
+
+    /// Journey E02 S4 security review, round 4: what `notes_attach_pick`
+    /// attaches is what the dialog returned, and nothing else; a cancelled
+    /// dialog touches nothing.
+    #[tokio::test]
+    async fn the_picker_attaches_only_what_the_person_chose() {
+        let vault = test_vault("attach-pick");
+        let outside = test_vault("attach-pick-outside");
+        let chosen = outside.root.join("harbor.txt");
+        let secret = outside.root.join("id_ed25519");
+        std::fs::write(&chosen, "harbor").expect("chosen");
+        std::fs::write(&secret, "-----BEGIN KEY-----").expect("secret");
+
+        let picker = ChosenPicker(Some(vec![chosen.clone()]), Mutex::default());
+        let attached = attach_picked(&picker, vault.clone())
+            .await
+            .expect("attached")
+            .expect("not cancelled");
+        assert_eq!(attached.len(), 1);
+        assert!(attached[0].copied);
+        assert_eq!(attached[0].name, "harbor.txt");
+        assert_eq!(
+            picker.1.lock().expect("titles").as_slice(),
+            [ATTACH_PICK_TITLE]
+        );
+        let copies: Vec<String> = std::fs::read_dir(vault.root.join(ATTACHMENTS_DIR))
+            .expect("attachments/")
+            .map(|entry| {
+                entry
+                    .expect("entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        assert_eq!(copies.len(), 1, "{copies:?}");
+        assert!(copies[0].contains("harbor"), "{copies:?}");
+        assert!(!copies.iter().any(|name| name.contains("id_ed25519")));
+
+        let cancelled = ChosenPicker(None, Mutex::default());
+        let other = test_vault("attach-pick-cancel");
+        assert!(attach_picked(&cancelled, other.clone())
+            .await
+            .expect("no error")
+            .is_none());
+        assert!(!other.root.join(ATTACHMENTS_DIR).exists());
+    }
 
     use super::*;
 

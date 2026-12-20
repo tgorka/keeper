@@ -21,6 +21,7 @@ import type { Collide } from "./gen/Collide";
 import type { CoreDescriptionVm } from "./gen/CoreDescriptionVm";
 import type { CoreFrame } from "./gen/CoreFrame";
 import type { CorrectionResultVm } from "./gen/CorrectionResultVm";
+import type { DaemonServiceVm } from "./gen/DaemonServiceVm";
 import type { DefaultAgentVm } from "./gen/DefaultAgentVm";
 import type { DeletePlanVm } from "./gen/DeletePlanVm";
 import type { DictionaryTermVm } from "./gen/DictionaryTermVm";
@@ -517,6 +518,7 @@ export type { ConnectionStatusBatch } from "./gen/ConnectionStatusBatch";
 export type { ConsoleFolderVm } from "./gen/ConsoleFolderVm";
 export type { ConsoleModeVm } from "./gen/ConsoleModeVm";
 export type { CouplingCaveatVm } from "./gen/CouplingCaveatVm";
+export type { DaemonServiceVm } from "./gen/DaemonServiceVm";
 export type { DefaultAgentChoiceVm } from "./gen/DefaultAgentChoiceVm";
 export type { DefaultAgentVm } from "./gen/DefaultAgentVm";
 export type { DemoBatch } from "./gen/DemoBatch";
@@ -3547,6 +3549,24 @@ export async function launchAtLoginSet(enabled: boolean): Promise<void> {
 }
 
 /**
+ * Read keeper's background service (story E03 S1, KD/AD-12): whether `keeperd`'s systemd user
+ * unit starts with the session, who sets it on a Nix install (`setBy`), and a sentence to show.
+ * Linux only: rejects `unsupported` elsewhere, and the row is then absent.
+ */
+export async function daemonServiceGet(): Promise<DaemonServiceVm> {
+  return await invoke<DaemonServiceVm>("daemon_service_get");
+}
+
+/**
+ * Switch keeper's background service on (write and enable the unit for the `keeperd` beside this
+ * keeper; it starts at the next login) or off (`disable --now`). Refused on a Nix install, where
+ * `programs.keeper.daemon.enable` is the switch. Resolves with the state after.
+ */
+export async function daemonServiceSet(on: boolean): Promise<DaemonServiceVm> {
+  return await invoke<DaemonServiceVm>("daemon_service_set", { on });
+}
+
+/**
  * Read the menu-bar (tray) presence toggle (Story 10.3, FR-53). Reads the persisted
  * `system.menu_bar_presence` setting; off by default. Rejects with the {@link IpcError}
  * envelope on a registry failure.
@@ -4545,7 +4565,11 @@ export async function jobsUnsubscribe(subscriptionId: string): Promise<void> {
  * Settings › Local socket (123.4, UX-DR-E123-1): the switch, every domain this device holds with
  * whether it is listed and why it may not be, the write mode, and the process holding the data
  * directory's lock when it is not this one. Rejects `unsupported` where the wire is not linked
- * (a Linux build of the shell); the section is then absent (AD-179).
+ * (a Linux build of the shell); the section is then absent (AD-179). Since E02 S3 the switches are
+ * the core host's (`wire/state.db`, reached as the person in process or over keeper's window's
+ * socket pair): `host` names that host (`daemon`, `embedded`, `embedded_fallback`), and
+ * `panelsLocal` says agent panels stay on this device until the background service opens the
+ * domains.
  */
 export async function wireSettingsGet(): Promise<WireSettingsVm> {
   return await invoke<WireSettingsVm>("wire_settings_get");
@@ -5990,6 +6014,16 @@ export async function notesAttachSources(
   sources: string[],
 ): Promise<NoteAttachSourceVm[]> {
   return await invoke<NoteAttachSourceVm[]>("notes_attach_sources", { vaultId, sources });
+}
+
+/**
+ * Attach files from this computer to a note of `vaultId`: Rust opens the native file dialog and
+ * attaches exactly what the person chose in it — this names no path (journey E02 S4 security
+ * review). One {@link NoteAttachSourceVm} per chosen file, refused ones included, as
+ * {@link notesAttachSources} answers; `null` when the dialog was cancelled.
+ */
+export async function notesAttachPick(vaultId: string): Promise<NoteAttachSourceVm[] | null> {
+  return await invoke<NoteAttachSourceVm[] | null>("notes_attach_pick", { vaultId });
 }
 
 /**

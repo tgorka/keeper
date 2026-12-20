@@ -47,6 +47,13 @@
 //!    [`crate::wire_ipc`] is the Settings section's. A process that does
 //!    not hold the lock opens no store
 //!    ([`crate::a2ui_store::none_opens`]) and serves nothing.
+//!
+//! Since story E02 S3 (KD/AD-18) the switches live in `wire/state.db`, the
+//! core host's session-state store: the holder's task opens it first (its
+//! one-time migration from `keeper.db` included) and fills the slot the
+//! core's `wire` module, its switch and its policy read ([`STATE`]). keeper's
+//! window attached to `keeperd` runs none of this: it holds `shell.lock`,
+//! and `keeperd` owns these stores (`crate::shell_mode`).
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
@@ -67,6 +74,41 @@ const LOCK_WAIT: Duration = Duration::from_secs(10);
 /// The lock, kept for the whole run.
 static LOCK: OnceLock<Arc<DataLock>> = OnceLock::new();
 
+/// `wire/state.db`, once the holder's task opened it under [`LOCK`]: the
+/// embedded core's slot (`keeper_daemon::StateSlot`).
+pub(crate) static STATE: OnceLock<Arc<keeper_daemon::state::StateStore>> = OnceLock::new();
+
+/// The embedded core's `wire/state.db` slot, answering `host`.
+pub(crate) fn state_slot(host: keeper_daemon::HostState) -> keeper_daemon::StateSlot {
+    keeper_daemon::StateSlot {
+        store: &STATE,
+        host,
+    }
+}
+
+/// `wire/state.db`, once open.
+pub(crate) fn state() -> Option<Arc<keeper_daemon::state::StateStore>> {
+    STATE.get().cloned()
+}
+
+/// Open `wire/state.db` under `lock` (its one-time migration first) into
+/// [`STATE`]. A store that does not open is logged: the switches then read
+/// off and Settings changes nothing.
+async fn open_state(lock: Arc<DataLock>) {
+    let opened =
+        tauri::async_runtime::spawn_blocking(move || keeper_daemon::state::StateStore::open(&lock))
+            .await;
+    match opened {
+        Ok(Ok(store)) => {
+            let _ = STATE.set(Arc::new(store));
+        }
+        Ok(Err(error)) => {
+            tracing::error!(%error, "wire/state.db did not open; the socket stays off");
+        }
+        Err(_) => tracing::error!("wire/state.db's opening did not finish; the socket stays off"),
+    }
+}
+
 /// Why the lock could not be asked for, logged once logging is up.
 static UNSUPPORTED: OnceLock<String> = OnceLock::new();
 
@@ -82,18 +124,17 @@ static HELD: OnceLock<String> = OnceLock::new();
 pub(crate) const LOCK_PENDING: &str =
     "lock_pending: keeper is still asking for this data directory's lock";
 
-/// Linux: what [`prepare_data_dir`] did, logged once logging is up.
-#[cfg(target_os = "linux")]
+/// What [`prepare_data_dir`] did, logged once logging is up.
 static PREPARED: OnceLock<String> = OnceLock::new();
 
-/// Linux, first thing in `run()`, before anything creates or opens the data
-/// directory: create it `0700` when it is missing, and take the group and
-/// other write bits off one of this user's that has them (an earlier build
-/// created it under the process's umask, `0775` under `0002`). The lock and
-/// the socket refuse a data directory others may write (`data_dir_unsafe`),
-/// which would keep the socket and the A2UI store off for good. macOS's
-/// `take_lock` creates it the same way through `admit`, in `run()`.
-#[cfg(target_os = "linux")]
+/// First thing in `run()`, before anything creates or opens the data
+/// directory (Linux, and macOS since story E02 S3, where a fresh install's
+/// directory must exist before the launcher asks for its locks): create it
+/// `0700` when it is missing, and take the group and other write bits off
+/// one of this user's that has them (an earlier build created it under the
+/// process's umask, `0775` under `0002`). The lock and the socket refuse a
+/// data directory others may write (`data_dir_unsafe`), which would keep the
+/// socket and the A2UI store off for good.
 pub(crate) fn prepare_data_dir() {
     let Ok(data_dir) = crate::ipc::DesktopPlatform.data_dir() else {
         return;
@@ -104,8 +145,7 @@ pub(crate) fn prepare_data_dir() {
 }
 
 /// [`prepare_data_dir`] on `data_dir`: what it changed, if anything.
-#[cfg(target_os = "linux")]
-fn prepare_data_dir_at(data_dir: &Path) -> Option<String> {
+pub(crate) fn prepare_data_dir_at(data_dir: &Path) -> Option<String> {
     use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
 
     if !data_dir.exists() {
@@ -148,7 +188,12 @@ fn prepare_data_dir_at(data_dir: &Path) -> Option<String> {
 /// ([`LOCK`]), or it cannot be asked for here ([`UNSUPPORTED`]), so a broken
 /// lock file never keeps a person out of keeper.
 fn take_lock_at(data_dir: &Path, wait: Duration) -> Option<String> {
-    let holder = format!("keeper (the app), pid {}", std::process::id());
+    // The launcher handed the app the lock it decided under (story E02 S3,
+    // security review HIGH 2): it is this process's already.
+    if LOCK.get().is_some() {
+        return None;
+    }
+    let holder = app_holder();
     match keeper_wire_api::admit(data_dir, &holder, wait) {
         Admission::Held(lock) => {
             let _ = LOCK.set(Arc::new(lock));
@@ -160,6 +205,28 @@ fn take_lock_at(data_dir: &Path, wait: Duration) -> Option<String> {
         }
         Admission::Refused(sentence) => Some(sentence),
     }
+}
+
+/// Whether this process holds the data directory's lock (`keeper.lock`).
+pub(crate) fn holds_lock() -> bool {
+    LOCK.get().is_some()
+}
+
+/// The app's holder line.
+fn app_holder() -> String {
+    format!("keeper (the app), pid {}", std::process::id())
+}
+
+/// Keep `lock`, the data directory's lock the launcher decided under, as
+/// this app's for the whole run (story E02 S3, security review HIGH 2): it
+/// is never dropped and asked for again, so `keeperd` cannot take it in
+/// between. Its holder line names the app from now on.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) fn hand_lock(lock: DataLock) {
+    if let Err(error) = lock.set_holder(&app_holder()) {
+        tracing::debug!(%error, "the lock's holder line was not rewritten");
+    }
+    let _ = LOCK.set(Arc::new(lock));
 }
 
 /// Take the data directory's lock before anything opens the data or builds a
@@ -177,7 +244,6 @@ pub(crate) fn take_lock() -> Option<String> {
 
 /// Log what the lock answered, after `debug_log::init`.
 pub(crate) fn announce() {
-    #[cfg(target_os = "linux")]
     if let Some(done) = PREPARED.get() {
         tracing::warn!("{done}");
     }
@@ -260,7 +326,8 @@ pub(crate) fn compose_graph(data_dir: &Path) -> Result<LocalDispatcher, String> 
 /// process's: why it could not be asked for, or (Linux) who holds it, or
 /// [`LOCK_PENDING`] while the start's task is still asking.
 pub(crate) fn lock_holder() -> Option<String> {
-    if LOCK.get().is_some() {
+    // keeper's window attached to `keeperd` changes the switches through it.
+    if LOCK.get().is_some() || crate::shell_mode::is_shell() {
         return None;
     }
     let named = UNSUPPORTED.get().cloned();
@@ -285,21 +352,21 @@ pub(crate) fn lock_holder() -> Option<String> {
 /// neither swaps what the shell reaches. Every composition reaches the
 /// store through its slot.
 async fn serve(data_dir: PathBuf, lock: Arc<DataLock>) {
-    // `wire.web` on: the browser host manifests point at this install's host
-    // again (a moved bundle, an updated tarball); a failure never fails the
-    // start.
-    let web = keeper_core::registry::get_setting(&data_dir, "wire.web")
-        .ok()
-        .flatten();
-    if web.as_deref() == Some("on") {
-        if let Some(manifests) = keeper_daemon::settings::Manifests::this_install() {
-            manifests.refresh();
-        }
-    }
     // The app never quits the switch: the process's end stops it, and the
     // kernel releases the lock with it.
     let (quit, watching) = tokio::sync::watch::channel(false);
     let _quit = quit;
+    // The session state first (KD/AD-18): the binding's policy, the switch
+    // and the A2UI store's sync target read it.
+    open_state(Arc::clone(&lock)).await;
+    // `wire.web` on: the browser host manifests point at this install's host
+    // again (a moved bundle, an updated tarball); a failure never fails the
+    // start.
+    if state().is_some_and(|state| state.web()) {
+        if let Some(manifests) = keeper_daemon::settings::Manifests::this_install() {
+            manifests.refresh();
+        }
+    }
     let core = match crate::shell_registry::core() {
         Ok(core) => core,
         Err(error) => {
@@ -361,7 +428,7 @@ pub(crate) fn serves_nothing(data_dir: Option<PathBuf>) {
 /// refused keeper opens nothing.
 pub(crate) fn held_elsewhere() -> Option<String> {
     #[cfg(target_os = "linux")]
-    if LOCK.get().is_none() && UNSUPPORTED.get().is_none() {
+    if LOCK.get().is_none() && UNSUPPORTED.get().is_none() && !crate::shell_mode::is_shell() {
         return Some(
             HELD.get()
                 .cloned()
@@ -377,7 +444,21 @@ pub(crate) fn held_elsewhere() -> Option<String> {
 #[cfg(target_os = "linux")]
 async fn hold_then_serve(data_dir: PathBuf, wait: Duration) {
     let dir = data_dir.clone();
-    let asked = tauri::async_runtime::spawn_blocking(move || take_lock_at(&dir, wait)).await;
+    let asked = tauri::async_runtime::spawn_blocking(move || {
+        let refused = take_lock_at(&dir, wait);
+        // The holder of `keeper.lock` holds `shell.lock` too (security
+        // re-check of HIGH 2): already when the launcher handed the lock on;
+        // now when this task took it (or found it unsupported). A window of
+        // keeperd's still holding it after the wait: exit 3, as `hosting`.
+        if refused.is_none() {
+            if let Err(sentence) = crate::shell_mode::hold_shell_lock(&dir) {
+                tracing::error!("{sentence}");
+                std::process::exit(3);
+            }
+        }
+        refused
+    })
+    .await;
     announce();
     match asked {
         Ok(None) => {}
@@ -409,7 +490,7 @@ fn holder_named(data_dir: &Path, sentence: &str) -> String {
         if let Ok(written) =
             std::fs::read_to_string(data_dir.join(keeper_wire_api::lock::LOCK_FILE))
         {
-            let written = written.trim();
+            let written = written.lines().next().unwrap_or("").trim();
             if !written.is_empty() {
                 return written.to_owned();
             }
@@ -512,7 +593,9 @@ mod tests {
             );
             assert!(!data.join("wire").join("wire.sock").exists());
 
-            let settings = crate::wire_ipc::linked::settings_in(&data).expect("the section reads");
+            let settings = crate::wire_ipc::linked::settings_in(&data)
+                .await
+                .expect("the section reads");
             assert_eq!(settings.lock_holder.as_deref(), Some(FIRST));
             for change in [
                 WireSettingsChange {
@@ -524,7 +607,9 @@ mod tests {
                     ..WireSettingsChange::default()
                 },
             ] {
-                let refused = set_in(&data, change).expect_err("the holder's switches");
+                let refused = set_in(&data, change)
+                    .await
+                    .expect_err("the holder's switches");
                 assert!(refused.message.contains(FIRST), "{}", refused.message);
             }
             for key in ["wire.enabled", "wire.surfaces"] {
@@ -568,7 +653,7 @@ mod tests {
                     ..WireSettingsChange::default()
                 },
             ] {
-                let refused = set_in(&data, change).expect_err("not the holder yet");
+                let refused = set_in(&data, change).await.expect_err("not the holder yet");
                 assert!(
                     refused.message.contains(super::super::LOCK_PENDING),
                     "{}",
@@ -795,15 +880,26 @@ mod tests {
             std::thread::sleep(Duration::from_secs(1));
             assert!(!socket.exists(), "the socket is off by default");
 
-            let settings = set_in(
+            let settings = tauri::async_runtime::block_on(set_in(
                 &data,
                 WireSettingsChange {
                     enabled: Some(true),
                     surfaces: Some(true),
                     ..WireSettingsChange::default()
                 },
-            )
+            ))
             .expect("the Settings setter");
+            assert_eq!(settings.host, "embedded");
+            assert!(!settings.panels_local);
+            assert!(
+                data.join("wire").join("state.db").is_file(),
+                "the switches live in wire/state.db"
+            );
+            assert_eq!(
+                keeper_core::registry::get_setting(&data, "wire.enabled").expect("read"),
+                None,
+                "never in keeper.db"
+            );
             assert!(settings.enabled && settings.surfaces);
             assert_eq!(settings.lock_holder, None);
             assert!(
@@ -870,13 +966,13 @@ mod tests {
                 "{read}"
             );
 
-            set_in(
+            tauri::async_runtime::block_on(set_in(
                 &data,
                 WireSettingsChange {
                     surfaces: Some(false),
                     ..WireSettingsChange::default()
                 },
-            )
+            ))
             .expect("the Settings setter");
             let refused = mcp.call("a2ui.state_patch", patch);
             assert!(failed(&refused), "{refused}");
@@ -899,22 +995,29 @@ mod tests {
                 web: Some(on),
                 ..WireSettingsChange::default()
             };
-            let on = set_in_with(&data, web(true), Some(&manifests)).expect("switched on");
+            let on =
+                tauri::async_runtime::block_on(set_in_with(&data, web(true), Some(&manifests)))
+                    .expect("switched on");
             assert!(on.web);
             assert!(paths.iter().all(|path| path.exists()), "{paths:?}");
-            let off = set_in_with(&data, web(false), Some(&manifests)).expect("switched off");
+            let off =
+                tauri::async_runtime::block_on(set_in_with(&data, web(false), Some(&manifests)))
+                    .expect("switched off");
             assert!(!off.web);
             assert!(paths.iter().all(|path| !path.exists()), "{paths:?}");
             std::fs::remove_file(&host_exe).expect("the host gone");
             let missing =
-                set_in_with(&data, web(true), Some(&manifests)).expect_err("no host to name");
+                tauri::async_runtime::block_on(set_in_with(&data, web(true), Some(&manifests)))
+                    .expect_err("no host to name");
             assert!(
                 missing.message.contains("keeper-web-host"),
                 "{}",
                 missing.message
             );
             assert!(
-                settings_in(&data).expect("the section reads").web,
+                tauri::async_runtime::block_on(settings_in(&data))
+                    .expect("the section reads")
+                    .web,
                 "the switch is where the person put it"
             );
         }

@@ -20,7 +20,13 @@
       # the person reaches this sentence at build instead of a getExe error.
       refusal =
         name: message:
-        pkgs.runCommand name { meta.mainProgram = "keeper"; } ''
+        pkgs.runCommand name {
+          meta.mainProgram = "keeper";
+          # As the real package names keeperd's unit, so the modules'
+          # `daemon.enable` evaluates and the person reaches this sentence at
+          # build instead of the modules' assertion.
+          passthru.keeperdUnit = "lib/systemd/user/keeperd.service";
+        } ''
           echo ${pkgs.lib.escapeShellArg message} >&2
           exit 1
         '';
@@ -65,8 +71,10 @@
       # `imports = [ keeper.nixosModules.default ]; programs.keeper.enable = true;`
       nixosModules.default = import ./nix/module.nix self;
 
+      # The same options under home-manager, for a host that is not NixOS (or a
+      # NixOS that configures keeper per user):
       # `imports = [ keeper.homeManagerModules.default ]; programs.keeper.enable = true;`
-      # (the same `web.enable` as the NixOS module, at the user's level).
+      # (`web.enable` and `daemon.enable` as in the NixOS module, at the user's level).
       homeManagerModules.default = import ./nix/home-manager.nix self;
 
       # The journey art's encoders (RJ/AD-9): `scripts/journey-art.sh` runs in

@@ -54,6 +54,9 @@ fn specific(code: Code, kind: &str) -> Option<&'static str> {
         (Code::Unavailable, "window_unstarted") => {
             "keeper's background service cannot open keeper's window in this build"
         }
+        (Code::Unavailable, "window_cooling_down") => {
+            "keeper's window failed to start recently; keeper tries again within a minute"
+        }
         (Code::Unavailable, "stopping") => "keeper is stopping",
         (Code::Unavailable, "not_running") => "keeper is not running, or its wire is off",
         (Code::Unavailable, "connection_ended") => {

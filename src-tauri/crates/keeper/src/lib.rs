@@ -232,6 +232,20 @@ mod module_ports;
 // socket its switch-on composition serves.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod daemon_shell;
+// Settings › Background service (story E03 S1): keeperd's systemd user
+// unit, on every desktop, `unsupported` off Linux.
+#[cfg(desktop)]
+mod daemon_service;
+// keeper's window adopts the pair end keeperd hands it (story E02 S3): the
+// one audited `unsafe` function of that concern, first in `main`.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub mod shell_fd;
+// keeper's window as keeperd's client, and the launcher path before the app
+// is built (story E02 S3).
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod launch;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod shell_mode;
 // Settings › Local socket (story 123.4): on every desktop, `unsupported` off
 // macOS and Linux.
 #[cfg(desktop)]
@@ -331,6 +345,104 @@ pub(crate) fn install_settings_layers(platform: &dyn keeper_core::platform::Plat
 /// start this binary as a filter in a former git drive's folder (121.4).
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    run_with(Mode::Launch);
+}
+
+/// How this process was started (story E02 S3, KD/AD-7).
+pub enum Mode {
+    /// From a launcher, the Dock or a link: the launcher path decides
+    /// whether `keeperd` opens keeper's window or this app hosts keeper's
+    /// core.
+    Launch,
+    /// By `keeperd`, with one end of a socket pair (`shell_fd::adopt`):
+    /// keeper's window, `keeperd`'s client.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    Shell(std::os::fd::OwnedFd),
+}
+
+/// What [`hosting`] decided before the app is built.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+enum Hosted {
+    /// Build the app: embedded, or `keeperd`'s window.
+    Build,
+    /// Done: exit with this code.
+    Exit(i32),
+    /// `keeperd` refused to open keeper's window with `UNAVAILABLE`: show
+    /// this sentence (OK only), then exit 1.
+    Unavailable(&'static str),
+    /// `keeperd` holds the data directory and does not answer.
+    NotAnswering,
+}
+
+/// The launcher decided to embed: the app hosts keeper's core as `host`.
+/// The lock the launcher decided under is the app's from here, never
+/// dropped and asked for again (security review HIGH 2). `shell.lock`
+/// comes only after `keeper.lock` (its re-check): now, when the launcher
+/// held it or it proved unsupported; otherwise when the app's own path takes
+/// `keeper.lock` (`run_with` on macOS, `wire::start`'s task on Linux). A
+/// launch that found another app holding `keeper.lock` takes no
+/// `shell.lock`: single-instance hands it to that app. `Err`: a window of
+/// keeperd's still holds `shell.lock` (exit 3).
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn embed_launch(
+    data_dir: &std::path::Path,
+    host: keeper_daemon::HostState,
+    lock: launch::LaunchLock,
+) -> Result<(), String> {
+    shell_mode::embed(host);
+    match lock {
+        launch::LaunchLock::Held(lock) => {
+            wire::hand_lock(lock);
+            shell_mode::hold_shell_lock(data_dir)
+        }
+        launch::LaunchLock::Unsupported => shell_mode::hold_shell_lock(data_dir),
+        launch::LaunchLock::NotHeld => Ok(()),
+    }
+}
+
+/// Decide who hosts keeper's core, before anything opens the data
+/// directory: `keeperd`'s window takes `shell.lock`; a launch runs the
+/// launcher path (`launch::decide`).
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn hosting(mode: Mode) -> Hosted {
+    use keeper_core::platform::Platform as _;
+    let Ok(data_dir) = ipc::DesktopPlatform.data_dir() else {
+        // A window keeperd started never becomes the core's host.
+        if matches!(mode, Mode::Shell(_)) {
+            launch::say(|| tracing::error!("keeper's window cannot name its data directory"));
+            return Hosted::Exit(1);
+        }
+        return Hosted::Build;
+    };
+    match mode {
+        Mode::Shell(pair) => match shell_mode::enter(&data_dir, pair) {
+            Ok(()) => Hosted::Build,
+            Err(shell_mode::EnterError::Held(sentence)) => {
+                launch::say(|| tracing::error!("keeper's window is open already: {sentence}"));
+                Hosted::Exit(3)
+            }
+            Err(shell_mode::EnterError::Other(sentence)) => {
+                launch::say(|| tracing::error!("keeper's window cannot open: {sentence}"));
+                Hosted::Exit(1)
+            }
+        },
+        Mode::Launch => match launch::decide(&data_dir) {
+            launch::Launch::Embed(host, lock) => match embed_launch(&data_dir, host, lock) {
+                Ok(()) => Hosted::Build,
+                Err(sentence) => {
+                    launch::say(|| tracing::error!("{sentence}"));
+                    Hosted::Exit(3)
+                }
+            },
+            launch::Launch::Exit(code) => Hosted::Exit(code),
+            launch::Launch::Unavailable(sentence) => Hosted::Unavailable(sentence),
+            launch::Launch::NotAnswering => Hosted::NotAnswering,
+        },
+    }
+}
+
+/// [`run`], for a process `main` started as `mode`.
+pub fn run_with(mode: Mode) {
     refuse_lfs_filter_invocation();
     let context = tauri::generate_context!();
     // The data directory's lock, before anything opens the data (story 123.3,
@@ -344,12 +456,42 @@ pub fn run() {
     // Linux asks for the lock later, in `setup` (`wire::start`), but its data
     // directory is made private here, before anything creates it under the
     // process's umask: the lock refuses one others may write (E02.2).
-    #[cfg(target_os = "linux")]
+    // macOS too since story E02 S3 (security review MED 3): a fresh
+    // install's directory exists, private, before the launcher asks for its
+    // locks.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     wire::prepare_data_dir();
+    // Daemon mode (story E02 S3): keeperd's window, or a launch keeperd
+    // answers, never takes `keeper.lock`.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    match hosting(mode) {
+        Hosted::Build => {}
+        Hosted::Exit(code) => std::process::exit(code),
+        Hosted::Unavailable(sentence) => {
+            launch::run_notice(context, sentence);
+            return;
+        }
+        Hosted::NotAnswering => {
+            launch::run_dialog(context, launch::NOT_ANSWERING);
+            return;
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let Mode::Launch = mode;
     #[cfg(target_os = "macos")]
-    if let Some(sentence) = wire::take_lock() {
-        wire::run_refused(context, sentence);
-        return;
+    if !shell_mode::is_shell() {
+        // Already this process's when the launcher handed it on.
+        if let Some(sentence) = wire::take_lock() {
+            wire::run_refused(context, sentence);
+            return;
+        }
+        // `shell.lock` after `keeper.lock` (security review HIGH 2).
+        if let Ok(data_dir) = keeper_core::platform::Platform::data_dir(&ipc::DesktopPlatform) {
+            if let Err(sentence) = shell_mode::hold_shell_lock(&data_dir) {
+                launch::say(|| tracing::error!("{sentence}"));
+                std::process::exit(3);
+            }
+        }
     }
     // The app's runtime, on every target that has a webview (story 124.1):
     // its start check over what each module adds to the interface
@@ -378,8 +520,11 @@ pub fn run() {
     // (`DBUS_SESSION_BUS_ADDRESS=disabled:` in some containers) would panic
     // keeper's start. An address that parses but has no bus behind it is the
     // plugin's own no-op.
+    // keeperd's window takes none: a second launch reaches keeperd, which
+    // focuses it (story E02 S3).
     #[cfg(target_os = "linux")]
     let builder = match zbus::Address::session() {
+        _ if shell_mode::is_shell() => builder,
         Ok(_) => builder.plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
             // The raw link string first (`url::Url` normalises it), then
             // the deep-link plugin, which routes the parsed URL (story D1.3).
@@ -639,10 +784,17 @@ pub fn run() {
             // directory's lock first. macOS took the lock in `run()`; Linux
             // takes it at the head of that task, here, after the
             // single-instance plugin has ended a second launch (E02.2).
+            //
+            // keeperd's window (story E02 S3) serves no socket and opens no
+            // daemon store: it attaches to keeperd over its pair instead.
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             if let Ok(data_dir) = app.state::<ipc::AppState>().platform.data_dir() {
                 module_ports::set_app(app.handle().clone());
-                wire::start(data_dir);
+                if shell_mode::is_shell() {
+                    shell_mode::attach(app.handle().clone(), data_dir);
+                } else {
+                    wire::start(data_dir);
+                }
             } else {
                 // No data directory: no socket, no store and no binding, and
                 // a Core API call waiting for them answers at once.
@@ -1595,6 +1747,9 @@ pub fn run() {
                 notes_ipc::notes_resolve_conflict,
                 notes_ipc::notes_attachment_paste,
                 notes_ipc::notes_attach_sources,
+                // Attach from this computer: Rust's own file dialog, no
+                // webview-named path (journey E02 S4 security review).
+                notes_ipc::notes_attach_pick,
                 notes_ipc::notes_attach_targets,
                 notes_ipc::notes_body_read,
                 notes_ipc::notes_body_write,
@@ -1646,6 +1801,10 @@ pub fn run() {
         wire_ipc::wire_proposals_subscribe,
         wire_ipc::wire_proposals_unsubscribe,
         wire_ipc::wire_proposal_decide,
+        // Settings › Background service (E03 S1): desktop only, so there
+        // is no twin; `unsupported` off Linux.
+        daemon_service::daemon_service_get,
+        daemon_service::daemon_service_set,
         // The Graph view and node panels: desktop only, absent on a phone.
         graph_ipc::graph_domains,
         graph_ipc::graph_node,

@@ -95,6 +95,7 @@ fn the_capture_window_keeps_its_own_commands() {
         "notes_open",
         "notes_close",
         "notes_capture_draft",
+        "notes_attach_pick",
     ] {
         assert!(!main_only(name), "{name}");
         assert!(admits("quick-capture", name), "{name}");
@@ -102,6 +103,9 @@ fn the_capture_window_keeps_its_own_commands() {
     }
     // What the note editor reaches beyond the capture flow fails closed there.
     for name in [
+        // A host path the page names, copied into a vault it can read back.
+        "notes_attach_sources",
+        "notes_attachment_paste",
         "reveal_path",
         "notes_export",
         "sync_export_entry",
@@ -173,9 +177,17 @@ fn a_journey_window_dispatches_only_reads_and_the_graph_edit() {
         .chain(keeper_a2ui_api::catalogue::OPERATIONS);
     let mut refused_effects = Vec::new();
     for spec in specs {
-        assert!(admit_operation("main", spec).is_ok(), "{}", spec.id);
+        assert!(
+            admit_effect("main", spec.id, Some(spec.effect)).is_ok(),
+            "{}",
+            spec.id
+        );
         for other in ["voice", "print-a1", "quick-capture-2"] {
-            assert!(admit_operation(other, spec).is_err(), "{other} {}", spec.id);
+            assert!(
+                admit_effect(other, spec.id, Some(spec.effect)).is_err(),
+                "{other} {}",
+                spec.id
+            );
         }
         let module = spec.id.split_once('.').map_or(spec.id, |(m, _)| m);
         let expected = match spec.effect {
@@ -183,7 +195,7 @@ fn a_journey_window_dispatches_only_reads_and_the_graph_edit() {
             Effect::Write => spec.id == "graph.edit",
             _ => false,
         };
-        match admit_operation(&journey, spec) {
+        match admit_effect(&journey, spec.id, Some(spec.effect)) {
             Ok(()) => assert!(expected, "{} admitted", spec.id),
             Err(refused) => {
                 assert!(!expected, "{} refused", spec.id);
@@ -202,15 +214,27 @@ fn a_journey_window_dispatches_only_reads_and_the_graph_edit() {
         .iter()
         .find(|spec| spec.id == "graph.edit")
         .expect("graph.edit");
-    assert!(admit_operation(&journey, edit).is_ok());
+    assert!(admit_effect(&journey, edit.id, Some(edit.effect)).is_ok());
 }
 
-/// An id the live catalogue does not list is the dispatch's to answer
-/// (`unknown_operation`), never this rule's.
+/// An operation no catalogue lists, or one whose effect this build does not
+/// know, is refused to every window but `main`: fail closed (D2.3 merge).
 #[test]
-fn an_unlisted_operation_is_left_to_the_dispatch() {
-    assert!(admit_spec("journey-0123456789abcdef", None).is_ok());
-    assert!(admit_spec("main", None).is_ok());
+fn an_unlisted_operation_is_refused_to_every_window_but_main() {
+    let journey = "journey-0123456789abcdef";
+    assert!(admit_effect(journey, "graph.no_such_operation", None).is_err());
+    assert!(admit_effect(journey, "graph.river", effect_named("frobnicate")).is_err());
+    assert!(admit_effect("main", "graph.no_such_operation", None).is_ok());
+    for (name, effect) in [
+        ("read", Effect::Read),
+        ("present", Effect::Present),
+        ("write", Effect::Write),
+        ("decide", Effect::Decide),
+        ("secret", Effect::Secret),
+    ] {
+        assert_eq!(effect_named(name), Some(effect));
+    }
+    assert_eq!(effect_named("Read"), None);
 }
 
 /// Security re-check M2: every window but `main` invokes its own allowlist

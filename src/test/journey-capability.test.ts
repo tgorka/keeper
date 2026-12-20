@@ -94,7 +94,7 @@ describe("the detached journey window", () => {
       /pub async fn files_readonly_get\([^)]*\) -> Result<[^{]*\{\s*if !crate::core_ipc::is_core_window\(webview\.label\(\)\)/,
     );
     // Every Core API dispatch from a window other than `main` passes the per-operation check.
-    expect(CORE_IPC_RS.match(/crate::window_gate::admit_spec\(/g)).toHaveLength(2);
+    expect(CORE_IPC_RS.match(/crate::window_gate::admit_effect\(/g)).toHaveLength(2);
   });
 
   it("passes every invoke through the window gate before its command runs", () => {

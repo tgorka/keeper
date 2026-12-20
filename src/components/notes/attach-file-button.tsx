@@ -59,7 +59,6 @@
  * `@tauri-apps/plugin-dialog` is already a dependency of this app used by five
  * other surfaces. Drag-drop is a good gesture and is deliberately not this story.
  */
-import { open as openFilePicker } from "@tauri-apps/plugin-dialog";
 import { Paperclip } from "lucide-react";
 import { useCallback, useId, useState } from "react";
 import { Button } from "@/components/ui/button";
@@ -71,7 +70,7 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { IconHint } from "@/components/ui/tooltip";
 import { logFailure } from "@/lib/failure";
-import { notesAttachSources } from "@/lib/ipc/client";
+import { notesAttachPick } from "@/lib/ipc/client";
 import { planAttachments } from "@/lib/notes/attach";
 import { ATTACH_FROM_VAULT_LABEL, AttachFromVaultDialog } from "./attach-from-vault-dialog";
 
@@ -128,35 +127,14 @@ export function AttachFileButton({ vaultId, body, onInsert, onOutcome }: AttachF
     setBusy(true);
     onOutcome(null);
     try {
-      const picked = await openFilePicker({ multiple: true, title: ATTACH_FROM_COMPUTER_LABEL });
-      // Every case named, none left as the remainder of a ternary.
-      //
-      // `null` is a cancelled dialog: not an outcome, so no sentence. With
-      // `multiple: true` the plugin's own types make the other case `string[]`,
-      // so a `string` branch here would be unreachable code justified by a
-      // shape the declaration excludes — this used to carry one, explained as
-      // tolerance for "a platform that ignores `multiple`", which is not a
-      // thing the type permits.
-      //
-      // What IS possible is the plugin breaking its own contract at runtime,
-      // and that gets a sentence rather than a shrug: handing a bare string to
-      // `notesAttachSources` would send Rust a shape it cannot read, and the
-      // person would watch the picker close and nothing happen. Silence is the
-      // failure this whole story exists to end, including when the cause is
-      // keeper's own plumbing.
-      if (picked === null) {
+      // Rust opens the file dialog and attaches what the person chose in it: no path crosses
+      // from this webview (journey E02 S4 security review), so a page that may not name host
+      // paths — a quick-capture window — can still attach a file. `null` is a cancelled dialog:
+      // not an outcome, so no sentence.
+      const resolved = await notesAttachPick(vaultId);
+      if (resolved === null || resolved.length === 0) {
         return;
       }
-      if (!Array.isArray(picked)) {
-        onOutcome("keeper could not read what the file picker returned, so it attached nothing.");
-        return;
-      }
-      const paths: string[] = picked;
-      if (paths.length === 0) {
-        return;
-      }
-
-      const resolved = await notesAttachSources(vaultId, paths);
       const plan = planAttachments(
         body,
         resolved.map((source) => source.relPath).filter((path): path is string => path !== null),

@@ -6,7 +6,7 @@ import type { LinkResolveInput } from "@/lib/ipc/gen/LinkResolveInput";
 import type { LinkTargetVm } from "@/lib/ipc/gen/LinkTargetVm";
 
 /** The SHA-256 of `catalogue/snapshot.json` these types were generated from. */
-export const CATALOGUE_DIGEST = "f13d2722f323bad6c2b93a3a7315182a86426d11b4033f2a07c7617587819ef4";
+export const CATALOGUE_DIGEST = "2e86301db048d0f9a3035841ca2081fb99babff35aa7c74c566f32d3e639982d";
 
 export type { A2uiBatchVm };
 export type { LinkResolveInput };
@@ -1669,6 +1669,13 @@ export type HistoryAnswer = {
   revisions: Array<Revision>;
   vault: string;
 };
+
+/**
+ * Which process hosts keeper's core now (KD/AD-1): keeper's background
+ * service, the app itself, or the app because the background service did
+ * not answer and nothing held the data directory (E02-REQ-19).
+ */
+export type HostState = "daemon" | "embedded" | "embedded_fallback";
 
 /**
  * `graph.inspect`. `entity` is read as text so that another word keeps the
@@ -3435,6 +3442,16 @@ export type WireSettingsAnswer = {
    * The local socket serves the catalogue.
    */
   enabled: boolean;
+  /**
+   * Which process hosts it now.
+   */
+  host: HostState;
+  /**
+   * Agent panels stay on this device for now: daemon mode with a sync
+   * target set, until keeper's background service opens the domains
+   * (KD/AD-11, E02-REQ-32).
+   */
+  panels_local: boolean;
   /**
    * Agents on this computer may draw their own panels in keeper.
    */

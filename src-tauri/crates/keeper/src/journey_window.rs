@@ -311,12 +311,17 @@ impl Windows for AppWindows<'_> {
     }
 }
 
-/// Resolve `link` as the person and require a journey view with a node focus.
+/// Resolve `link` as the person — through this process's transport, in
+/// process or over `keeperd`'s pair in daemon mode — and require a journey
+/// view with a node focus.
 async fn focus_of(link: &str) -> Result<(String, String), CoreError> {
-    let local = crate::core_ipc::ready(keeper_link_api::RESOLVE).await?;
-    let target = crate::link_ipc::resolve(&local, link)
-        .await
-        .map_err(|_| not_a_journey_link())?;
+    let answer = crate::core_ipc::person_call(
+        keeper_link_api::RESOLVE,
+        serde_json::json!({ "link": link }),
+    )
+    .await
+    .map_err(|_| not_a_journey_link())?;
+    let target: LinkTargetVm = serde_json::from_value(answer).map_err(|_| not_a_journey_link())?;
     journey_focus(&target)
 }
 

@@ -21,19 +21,16 @@ use tokio::net::UnixStream;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::headless::{catalogue, owned_stores, Headless};
-use crate::manifest::{self, Hosting, Owner, Store, MODULES, STORES};
+use crate::manifest::{self, Hosting, Owner, MODULES, STORES};
 use crate::state::{StateStore, KEYS, MIGRATED, STATE_DB};
 
 const SERVER: &str = "https://hq.example";
 const DOMAIN: &str = "work";
 const WINDOW_CLOSED: &str = "keeper's window is not open";
 
-/// The bound list of the embedded core with an `Hq` (`desktop_tests`'
-/// `BOUND`), as `app.modules` sorts it.
-const BOUND: [&str; 11] = [
-    "a2ui", "accounts", "agents", "app", "files", "graph", "hq", "jobs", "link", "notes",
-    "sessions",
-];
+/// The bound list of the embedded core with an `Hq`, `wire` included: one
+/// list for both hosts (story E02 S3).
+use crate::tests::desktop_tests::BOUND;
 
 fn private_dir() -> tempfile::TempDir {
     use std::os::unix::fs::PermissionsExt as _;
@@ -71,7 +68,8 @@ fn start_with(
     let mut all = vec![("daemon.mode", "daemon")];
     all.extend_from_slice(values);
     seed(&lock, &all);
-    let headless = Headless::start_with(lock, "test-build".into(), limits).expect("keeperd starts");
+    let headless =
+        Headless::start_with(lock, "test-build".into(), limits, None).expect("keeperd starts");
     (dir, headless)
 }
 
@@ -108,8 +106,8 @@ enum Answer {
     Error(Value),
 }
 
-/// A test double of keeper's window on the shell channel: it answers
-/// `hello` with its report, records every frame it is sent (`cancel`
+/// A test double of keeper's window on the shell channel: it says `hello`,
+/// reads keeperd's, sends its report, records every frame it is sent (`cancel`
 /// included), answers each frame as `answer` says, sends what a test pushes
 /// (a `domains` update), and hangs up on demand.
 struct Double {
@@ -182,10 +180,22 @@ async fn attach(headless: &Headless, modules: &[&str], answer: fn(&Value) -> Ans
             }
         });
         let mut lines = BufReader::new(read).lines();
+        // Story E02 S3: the shell speaks first; keeperd's connection answers
+        // with its catalogue, then the shell attaches.
+        out.send(json!({"type": "hello", "wire": ["keeper.wire.v1"],
+                        "client": "keeper-shell-double"}))
+            .unwrap();
         let hello = lines.next_line().await.unwrap().expect("keeperd's hello");
         let hello: Value = serde_json::from_str(&hello).unwrap();
         assert_eq!(hello["type"], "hello");
-        assert_eq!(hello["client"], "keeperd");
+        assert_eq!(hello["wire"], "keeper.wire.v1");
+        assert!(
+            hello["catalogue_digest"]
+                .as_str()
+                .is_some_and(|digest| !digest.is_empty()),
+            "{hello}"
+        );
+        assert!(hello.get("state").is_none(), "{hello}");
         out.send(attach_report).unwrap();
         tokio::pin!(hung);
         loop {
@@ -386,6 +396,98 @@ async fn embedded_mode_refuses_to_start_and_creates_nothing() {
     assert!(settings.contains(&("wire.enabled".to_owned(), "1".to_owned())));
     assert!(settings.contains(&("daemon.mode".to_owned(), "daemon".to_owned())));
     drop(headless.stop().await);
+}
+
+/// E03-REQ-02 (story E03 S1): started by the service manager, `embedded`
+/// (the default, and an explicit value) is no refusal: `keeperd` serves,
+/// migrates once as any first start does, and writes no `daemon.mode`.
+#[tokio::test]
+async fn the_service_start_serves_in_embedded_mode_and_writes_no_mode() {
+    let dir = private_dir();
+    keeper_db(dir.path(), &[("wire.enabled", "1")]);
+    let headless = Headless::start_service(lock(dir.path()), "test".into())
+        .expect("the service starts in embedded mode");
+    assert!(headless.socket().exists(), "wire.sock is bound");
+    assert!(headless.store().switched_on());
+    let (settings, meta) = state_rows(dir.path());
+    assert_eq!(meta, vec![MIGRATED.to_owned()]);
+    assert!(
+        !settings.iter().any(|(key, _)| key == "daemon.mode"),
+        "{settings:?}"
+    );
+    drop(headless.stop().await);
+
+    let lock = lock(dir.path());
+    seed(&lock, &[("daemon.mode", "embedded")]);
+    let headless =
+        Headless::start_service(lock, "test".into()).expect("an explicit embedded is no refusal");
+    assert_eq!(
+        headless.store().get("daemon.mode").unwrap().as_deref(),
+        Some("embedded")
+    );
+    drop(headless.stop().await);
+}
+
+/// Neon review MED 5 (story E03 S1), closed by D2.3: after the one-time copy
+/// at the first `keeperd --service` start, a wire switch changed in keeper's
+/// window — the embedded host's Settings (`wire.settings_set` over its local
+/// dispatcher, into `wire/state.db`) — is what the next `keeperd --service`
+/// serves, off and on alike. Nothing reads `keeper.db` for it again.
+#[tokio::test]
+async fn a_switch_changed_in_the_window_reaches_the_next_service_start() {
+    use std::sync::OnceLock;
+
+    use crate::{Core, HostState, Start, StateSlot};
+
+    let dir = private_dir();
+    keeper_db(dir.path(), &[("wire.enabled", "1")]);
+    let headless =
+        Headless::start_service(lock(dir.path()), "test".into()).expect("the service starts");
+    assert!(headless.store().switched_on(), "the copy carried it over");
+    drop(headless.stop().await);
+
+    // keeper.db now says the opposite of what the window will set: it must
+    // never be read again.
+    for (in_window, keeper_db_says) in [(false, "1"), (true, "0")] {
+        rusqlite::Connection::open(dir.path().join("keeper.db"))
+            .unwrap()
+            .execute(
+                "UPDATE settings SET value = ?1 WHERE key = 'wire.enabled'",
+                [keeper_db_says],
+            )
+            .unwrap();
+        // keeper's window in embedded mode: the core's host under the lock,
+        // its Settings writing through `wire.settings_set`.
+        {
+            let lock = lock(dir.path());
+            let slot = StateSlot {
+                store: Box::leak(Box::new(OnceLock::new())),
+                host: HostState::Embedded,
+            };
+            let store = Arc::new(StateStore::open(&lock).expect("wire/state.db opens"));
+            assert!(slot.store.set(store).is_ok());
+            let core = Core::start(Start {
+                build: "test-build".to_owned(),
+                reserved_actions: Vec::new(),
+                a2ui: None,
+                state: Some(slot),
+            })
+            .expect("the window's core starts");
+            core.local()
+                .call("wire.settings_set", json!({ "enabled": in_window }))
+                .await
+                .expect("Settings switches the wire");
+            drop(core);
+        }
+        let headless = Headless::start_service(lock(dir.path()), "test".into())
+            .expect("the service starts again");
+        assert_eq!(
+            headless.store().switched_on(),
+            in_window,
+            "keeperd --service serves what the window set, not keeper.db's {keeper_db_says}"
+        );
+        drop(headless.stop().await);
+    }
 }
 
 /// Review LOW 4: an existing `wire/state.db` is narrowed to 0600; a
@@ -930,8 +1032,11 @@ fn shell_sources() -> Vec<(String, String)> {
     found
 }
 
-/// E02-REQ-09: the real manifest holds against the real shell sources; a
-/// manifest that gives `a2ui/a2ui.db` to the daemon names `a2ui_store.rs`.
+/// E02-REQ-09, E02-REQ-16: the real manifest holds against the real shell
+/// sources with its allowances, each a file that opens a daemon store only
+/// as the embedded core's host; without them, the scan names
+/// `a2ui_store.rs`, which opens `a2ui/a2ui.db` (now keeperd's), and every
+/// allowance names a file the scan would otherwise refuse.
 #[test]
 fn the_shell_opens_no_store_the_daemon_owns() {
     let sources = shell_sources();
@@ -945,22 +1050,26 @@ fn the_shell_opens_no_store_the_daemon_owns() {
             .collect::<Vec<_>>()
             .join("\n")
     );
-    let moved: Vec<Store> = STORES
-        .iter()
-        .map(|store| {
-            let mut store = *store;
-            if store.path == "a2ui/a2ui.db" {
-                store.owner = Owner::Daemon;
-            }
-            store
-        })
-        .collect();
-    let found = manifest::violations(&moved, &sources);
+    let found = manifest::violations_with(STORES, &[], &sources);
     assert!(
         found
             .iter()
             .any(|v| v.file == "a2ui_store.rs" && v.store == "a2ui/a2ui.db"),
         "{found:?}"
+    );
+    for allowance in manifest::EMBEDDED_ONLY {
+        assert!(
+            found
+                .iter()
+                .any(|v| v.file == allowance.file && v.store == allowance.store),
+            "{} is allowed {} but names none of it",
+            allowance.file,
+            allowance.store
+        );
+    }
+    assert!(
+        found.iter().all(|v| v.file != "wire_ipc.rs"),
+        "Settings reaches the daemon's stores only through the wire module: {found:?}"
     );
 }
 
@@ -988,13 +1097,24 @@ fn every_daemon_store_belongs_to_a_daemon_hosted_module() {
             );
         }
     }
-    assert_eq!(owned_stores(), ["wire/state.db", "wire/proposals.jsonl"]);
+    assert_eq!(
+        owned_stores(),
+        ["wire/state.db", "wire/proposals.jsonl", "a2ui/a2ui.db"]
+    );
     for allowance in manifest::EMBEDDED_ONLY {
         assert!(STORES
             .iter()
             .any(|s| s.path == allowance.store && s.owner == Owner::Daemon));
-        assert!(allowance.why.contains("D2.3"));
+        assert!(
+            allowance
+                .why
+                .contains("the_shell_attaches_and_opens_no_daemon_store"),
+            "{} names the shell-mode test that proves it: {}",
+            allowance.file,
+            allowance.why
+        );
     }
+    assert!(manifest::SHELL_MODE_PROOF.contains("the_shell_attaches_and_opens_no_daemon_store"));
 }
 
 /// Review MED 2: an attach whose shell never answers, cancelled, leaves the
@@ -1220,7 +1340,7 @@ async fn a_dropped_call_or_stream_cancels_in_the_shell() {
 
 /// Review MED 3 (4): a `domains` report that drops a stream's domain ends
 /// it with reach's `NOT_FOUND`; a `present` operation is refused while
-/// `wire.surfaces` is off, and relayed to the shell once it is on.
+/// `wire.surfaces` is off, and drawn in keeperd's own store once it is on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_report_and_the_surfaces_switch_are_read_at_every_call() {
     let (dir, headless) = start(&[("wire.enabled", "1"), ("wire.domains", &listed())]);
@@ -1234,28 +1354,67 @@ async fn a_report_and_the_surfaces_switch_are_read_at_every_call() {
     let left = follow.next().await.expect("an end").unwrap_err();
     assert_eq!(left.code, Code::NotFound);
 
-    let surface = json!({"surface_id": "s1_surface"});
+    // Story E02 S3: `a2ui` is keeperd's own; the double never sees it.
+    let surface = upsert("s1_surface");
     let refused = wire
         .call("a2ui.surface_upsert", surface.clone(), door(Door::Mcp))
         .await
         .unwrap_err();
     assert_eq!(refused.code, Code::Refused);
     assert_eq!(refused.reason.as_deref(), Some("surfaces_refused"));
-    assert!(double
-        .seen()
-        .iter()
-        .all(|f| f["operation"] != "a2ui.surface_upsert"));
     headless.store().set("wire.surfaces", "on").unwrap();
     let drawn = wire
         .call("a2ui.surface_upsert", surface.clone(), door(Door::Mcp))
         .await
-        .expect("relayed");
-    assert_eq!(drawn["ran"], "a2ui.surface_upsert");
-    assert_eq!(drawn["caller"], "wire");
-    assert_eq!(drawn["door"], "mcp");
-    assert_eq!(drawn["input"], surface);
+        .expect("drawn in keeperd");
+    assert!(drawn["owner_token"].is_string(), "{drawn}");
+    assert!(double
+        .seen()
+        .iter()
+        .all(|f| f["operation"] != "a2ui.surface_upsert"));
     double.hang_up().await;
     drop(headless.stop().await);
+}
+
+/// The first accepted C3 vector's upsert (`syncular/a2ui.vectors.json`),
+/// under `surface_id`.
+pub(crate) fn upsert(surface_id: &str) -> Value {
+    let vectors: Value =
+        serde_json::from_str(include_str!("../../../../syncular/a2ui.vectors.json")).unwrap();
+    let mut input = vectors["groups"]["C3"]["accept"][0]["steps"][0]["input"].clone();
+    input["surface_id"] = Value::from(surface_id);
+    input
+}
+
+/// E03 S1's idle-wake budget (coordinator, 2026-12-19): keeperd does not
+/// poll `wire/state.db`. A write through its own store (Settings over the
+/// pair) flips the socket within a fraction of the slow fallback, both ways.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_settings_write_flips_the_switch_without_polling() {
+    if keeper_wire::debug_override() {
+        return;
+    }
+    let (_dir, headless) = start(&[]);
+    let switch_on = Duration::from_secs(1);
+    assert!(switch_on < crate::headless::SWITCH_FALLBACK);
+    assert!(!headless.serves_catalogue());
+    headless
+        .store()
+        .set("wire.enabled", "1")
+        .expect("switch on");
+    assert!(
+        eventually(switch_on, || headless.serves_catalogue()).await,
+        "the write woke the switch"
+    );
+    headless
+        .store()
+        .set("wire.enabled", "0")
+        .expect("switch off");
+    assert!(
+        eventually(switch_on, || !headless.serves_catalogue()).await,
+        "the write woke the switch"
+    );
+    let _ = headless.stop().await;
 }
 
 const WEB_OFF: &str = "keeper's browser door is off: switch it on in keeper's Settings";
@@ -1363,12 +1522,12 @@ async fn the_web_door_reaches_no_agent_surface_whatever_the_frame() {
         );
     };
 
-    let surface = json!({"surface_id": "s1_surface"});
-    let upsert = wire
+    let surface = upsert("s1_surface");
+    let upserted = wire
         .call("a2ui.surface_upsert", surface.clone(), door(Door::Web))
         .await
         .unwrap_err();
-    refused(&upsert, "present through Web");
+    refused(&upserted, "present through Web");
     let mut stream = wire
         .watch("a2ui.state_watch", json!({}), door(Door::Web))
         .await;
@@ -1393,11 +1552,12 @@ async fn the_web_door_reaches_no_agent_surface_whatever_the_frame() {
         double.seen()
     );
 
+    // Story E02 S3: `a2ui` is keeperd's own; through Mcp it is drawn there.
     let drawn = wire
         .call("a2ui.surface_upsert", surface, door(Door::Mcp))
         .await
-        .expect("relayed through Mcp");
-    assert_eq!(drawn["door"], "mcp");
+        .expect("drawn through Mcp");
+    assert!(drawn["owner_token"].is_string(), "{drawn}");
     let mismatched = wire
         .call("a2ui.state_watch", json!({}), door(Door::Mcp))
         .await

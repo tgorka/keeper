@@ -1,0 +1,699 @@
+//! keeper's window as `keeperd`'s client (KD/AD-1, KD/AD-5, KD/AD-7,
+//! KD/AD-18; story E02 S3), on macOS and Linux.
+//!
+//! A process started with `KEEPER_SHELL_FD` ([`crate::shell_fd::adopt`]) is
+//! the shell: it holds `<data dir>/shell.lock` (never `keeper.lock`), opens
+//! only the stores the ownership manifest names `shell`, composes its core
+//! with no A2UI store and no `wire/state.db`, binds the domains' modules
+//! live once the agents server has started, and attaches over the pair
+//! ([`keeper_daemon::attach::ShellChannel`]): the webview's `core_*`
+//! commands and Settings travel over it as `Caller::Local`, and `keeperd`
+//! relays its hosted modules' calls back here, run with the caller it names
+//! ([`keeper_runtime::LocalDispatcher::relayed`]). A catalogue that differs
+//! from `keeperd`'s refuses the attach and offers to restart keeper's
+//! background service (E02-REQ-18). When the pair closes, the app exits;
+//! `keeperd` starts a fresh window at the next launch (decision (d)).
+//!
+//! Any other process hosts the core itself (embedded), as before this
+//! story, but answers Settings with which process hosts it: `embedded`, or
+//! `embedded_fallback` when the launcher embedded because keeper's
+//! background service did not answer (E02-REQ-19).
+
+use std::os::fd::OwnedFd;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::time::Duration;
+
+use keeper_daemon::attach::{AttachRefusal, AttachReport, RelayHost, ShellChannel};
+use keeper_daemon::manifest::{Hosting as ModuleHosting, MODULES};
+use keeper_daemon::shell::ReportedDomain;
+use keeper_daemon::HostState;
+use keeper_runtime::Relayed;
+use keeper_runtime_api::{BoxFuture, BoxStream, Reply};
+use keeper_wire_api::DataLock;
+use tauri::AppHandle;
+
+/// Which process hosts keeper's core, as `run` decided before the app was
+/// built.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Hosting {
+    /// This app, under `keeper.lock` (`embedded`, or `embedded_fallback`).
+    Embedded(HostState),
+    /// `keeperd`: this app is its window.
+    Shell,
+}
+
+static HOSTING: OnceLock<Hosting> = OnceLock::new();
+
+/// The shell's lock, held for the whole run (KD/AD-4).
+static SHELL_LOCK: OnceLock<DataLock> = OnceLock::new();
+
+/// The pair end `main` adopted, until the attach takes it.
+static PAIR: Mutex<Option<OwnedFd>> = Mutex::new(None);
+
+/// The channel to `keeperd`, once attached.
+static CHANNEL: OnceLock<Arc<ShellChannel>> = OnceLock::new();
+
+/// Set once the attach has settled (attached or refused).
+static SETTLED: std::sync::LazyLock<tokio::sync::watch::Sender<bool>> =
+    std::sync::LazyLock::new(|| tokio::sync::watch::Sender::new(false));
+
+/// The last `agents.server_url` sent to `keeperd`.
+static SENT_SERVER: Mutex<Option<Option<String>>> = Mutex::new(None);
+
+/// How often the shell looks whether its domains or vaults changed.
+const REPORT_EVERY: Duration = Duration::from_secs(2);
+
+/// How long the attach waits for the first binding to this device's domains
+/// (the agents server's start), so the first report names them.
+const BIND_WAIT: Duration = Duration::from_secs(30);
+
+/// This process's hosting: `Embedded(Embedded)` unless `run` said
+/// otherwise.
+pub(crate) fn hosting() -> Hosting {
+    HOSTING
+        .get()
+        .copied()
+        .unwrap_or(Hosting::Embedded(HostState::Embedded))
+}
+
+/// Whether this process is `keeperd`'s window.
+pub(crate) fn is_shell() -> bool {
+    hosting() == Hosting::Shell
+}
+
+/// How long the embedded app waits for a window of keeperd's that is still
+/// closing to release `shell.lock`.
+const SHELL_LOCK_WAIT: Duration = Duration::from_secs(5);
+
+/// The embedded app's hosting (`embedded` or `embedded_fallback`), set once
+/// before the core starts.
+pub(crate) fn embed(host: HostState) {
+    let _ = HOSTING.set(Hosting::Embedded(host));
+}
+
+/// The embedded app holds `shell.lock` for the process's life (INV-1), and
+/// only once it holds `keeper.lock` or that lock proved unsupported here
+/// (security review HIGH 2 and its re-check): a window keeperd started,
+/// still closing after keeperd died, keeps `keeper.db` open until it
+/// releases it. Waits up to five seconds for such a window; `Err` (exit 3)
+/// when it still holds it. A process that found another app holding
+/// `keeper.lock` never calls this. See [`shell_lock_for_app`].
+pub(crate) fn hold_shell_lock(data_dir: &Path) -> Result<(), String> {
+    if SHELL_LOCK.get().is_some() {
+        return Ok(());
+    }
+    let holder = format!("keeper (the app), pid {}", std::process::id());
+    let data_lock = crate::wire::holds_lock();
+    if let Some(lock) = shell_lock_for_app(data_dir, &holder, SHELL_LOCK_WAIT, data_lock)? {
+        let _ = SHELL_LOCK.set(lock);
+    }
+    Ok(())
+}
+
+/// `shell.lock` for the embedded app: `Ok(Some)` held; `Ok(None)` another
+/// app holds it while this one holds no `keeper.lock` (`data_lock` false:
+/// it proved unsupported, so a second app goes on the app's own path, which
+/// the single-instance plugin answers), or the lock cannot be asked for on
+/// this file system (logged, as the data lock's own policy). The holder of
+/// `keeper.lock` never yields `shell.lock` to another app: it waits for it
+/// as for a closing window;
+/// `Ok(None)` too, logged, when the lock file cannot be opened
+/// (`LockError::Io`: `admit`'s policy, so a broken lock file never exits
+/// the app after its window is built); `Err` a window still holding it after
+/// `wait`, or an unsafe directory (security review MED 3: never skipped in
+/// silence). A data directory that
+/// does not exist yet (a fresh install) is made, private, once, and asked
+/// again.
+pub(crate) fn shell_lock_for_app(
+    data_dir: &Path,
+    holder: &str,
+    wait: Duration,
+    data_lock: bool,
+) -> Result<Option<DataLock>, String> {
+    use keeper_wire_api::LockError;
+    let until = std::time::Instant::now() + wait;
+    let mut made = false;
+    loop {
+        match DataLock::acquire_shell(data_dir, holder) {
+            Ok(lock) => return Ok(Some(lock)),
+            Err(LockError::Held { holder, .. })
+                if !data_lock && holder.starts_with("keeper (the app)") =>
+            {
+                return Ok(None);
+            }
+            Err(error @ LockError::Held { .. }) => {
+                if std::time::Instant::now() >= until {
+                    return Err(format!(
+                        "keeper's window is still closing and holds this data directory: {error}"
+                    ));
+                }
+                std::thread::sleep(keeper_wire_api::lock::RETRY_EVERY);
+            }
+            Err(error @ LockError::Unsupported { .. }) => {
+                tracing::warn!(%error, "shell.lock cannot be asked for here; the data lock's policy holds");
+                return Ok(None);
+            }
+            Err(error) if !made && !data_dir.exists() => {
+                made = true;
+                tracing::info!(%error, "the data directory does not exist yet; it is made private");
+                if let Some(done) = crate::wire::prepare_data_dir_at(data_dir) {
+                    return Err(format!("keeper's data directory: {done}"));
+                }
+            }
+            // A broken lock file (a directory or a link in its place, no
+            // permission to open it): `keeper_wire_api::admit`'s policy for
+            // `keeper.lock` — it never locks the person out of keeper. Said,
+            // never silent (security review MED 3), and the app goes on
+            // without `shell.lock` instead of exiting after its window exists.
+            Err(error @ LockError::Io { .. }) => {
+                tracing::warn!(
+                    %error,
+                    "shell.lock cannot be opened; keeper goes on without it, as with its data lock"
+                );
+                return Ok(None);
+            }
+            Err(error) => {
+                return Err(format!("keeper cannot hold its window's lock: {error}"));
+            }
+        }
+    }
+}
+
+/// Why the shell did not start.
+#[derive(Debug)]
+pub(crate) enum EnterError {
+    /// `shell.lock` is held: another window is attached (exit 3).
+    Held(String),
+    /// Anything else about the data directory (exit 1).
+    Other(String),
+}
+
+/// Become `keeperd`'s window: take `shell.lock` before anything opens the
+/// data directory, and keep the pair end for the attach.
+pub(crate) fn enter(data_dir: &Path, pair: OwnedFd) -> Result<(), EnterError> {
+    let lock = shell_lock_for_window(data_dir)?;
+    let _ = SHELL_LOCK.set(lock);
+    *PAIR.lock().unwrap_or_else(PoisonError::into_inner) = Some(pair);
+    let _ = HOSTING.set(Hosting::Shell);
+    Ok(())
+}
+
+/// `shell.lock` for keeperd's window: held, or why not (another window
+/// holds it: exit 3).
+pub(crate) fn shell_lock_for_window(data_dir: &Path) -> Result<DataLock, EnterError> {
+    let holder = format!("keeper (the shell), pid {}", std::process::id());
+    DataLock::acquire_shell(data_dir, &holder).map_err(|error| match error {
+        keeper_wire_api::LockError::Held { .. } => EnterError::Held(error.to_string()),
+        other => EnterError::Other(other.to_string()),
+    })
+}
+
+/// The channel to `keeperd`, once attached.
+pub(crate) fn channel() -> Option<Arc<ShellChannel>> {
+    CHANNEL.get().cloned()
+}
+
+/// The channel, waiting up to `wait` for the attach to settle.
+pub(crate) async fn ready(wait: Duration) -> Option<Arc<ShellChannel>> {
+    if let Some(channel) = channel() {
+        return Some(channel);
+    }
+    let mut settled = SETTLED.subscribe();
+    let _ = tokio::time::timeout(wait, settled.wait_for(|done| *done)).await;
+    channel()
+}
+
+/// The service manager's command for keeper's background service
+/// (`start` or `restart`): `systemctl --user` on Linux, `launchctl
+/// kickstart` on macOS. Its failure is logged; the callers handle a
+/// `keeperd` that did not come.
+pub(crate) fn service_manager(restart: bool) {
+    #[cfg(target_os = "linux")]
+    let (program, args): (&str, Vec<String>) = (
+        "systemctl",
+        // `--no-block`: queue the job and return, so the launcher's own
+        // five-second wait bounds the start (E02-REQ-19).
+        vec![
+            "--user".to_owned(),
+            "--no-block".to_owned(),
+            if restart { "restart" } else { "start" }.to_owned(),
+            "keeperd.service".to_owned(),
+        ],
+    );
+    #[cfg(target_os = "macos")]
+    let (program, args): (&str, Vec<String>) = {
+        let uid = keeper_wire_api::place::effective_uid();
+        let mut args = vec!["kickstart".to_owned()];
+        if restart {
+            args.push("-k".to_owned());
+        }
+        args.push(format!("gui/{uid}/dev.tgorka.keeperd"));
+        ("launchctl", args)
+    };
+    match std::process::Command::new(program)
+        .args(&args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+    {
+        Ok(status) if status.success() => {
+            tracing::info!(
+                program,
+                ?args,
+                "keeper's background service was asked to start"
+            );
+        }
+        Ok(status) => {
+            tracing::warn!(program, ?args, %status, "the service manager did not start keeper's background service");
+        }
+        Err(error) => {
+            tracing::warn!(program, ?args, %error, "the service manager could not be run");
+        }
+    }
+}
+
+/// The shell-hosted modules of the manifest this runtime lists.
+fn hosted_modules(runtime: &keeper_runtime::Runtime) -> Vec<String> {
+    let listed: Vec<String> = runtime.modules().into_iter().map(|(id, _)| id).collect();
+    MODULES
+        .iter()
+        .filter(|(id, hosting)| *hosting == ModuleHosting::Shell && listed.iter().any(|m| m == id))
+        .map(|(id, _)| (*id).to_owned())
+        .collect()
+}
+
+/// What the shell reports: its hosted modules, the domains it holds with
+/// their eligibility as Settings computes it, its vaults, and
+/// `agents.server_url`.
+fn report(
+    data_dir: &Path,
+    runtime: &keeper_runtime::Runtime,
+    host: &dyn keeper_runtime_api::WireHost,
+) -> AttachReport {
+    let domains = host
+        .held()
+        .into_iter()
+        .map(|d| ReportedDomain {
+            eligible: host.eligible(&d).err(),
+            actor: host.actor(&d),
+            server: d.server,
+            domain: d.domain,
+        })
+        .collect();
+    AttachReport {
+        modules: hosted_modules(runtime),
+        domains,
+        vaults: crate::notes_vault::vaults()
+            .into_iter()
+            .map(|vault| vault.id)
+            .collect(),
+        server_url: server_url(data_dir),
+    }
+}
+
+fn server_url(data_dir: &Path) -> Option<String> {
+    keeper_core::registry::get_agents_server_url(data_dir)
+        .ok()
+        .flatten()
+        .filter(|url| !url.trim().is_empty())
+}
+
+/// `agents.server_url` changed (Settings set, forgot or paired): `keeperd`'s
+/// mirror follows (E02-REQ-31). Nothing when not attached, or unchanged.
+pub(crate) fn mirror_server_url() {
+    let Some(channel) = channel() else {
+        return;
+    };
+    let Ok(data_dir) = keeper_core::platform::Platform::data_dir(&crate::ipc::DesktopPlatform)
+    else {
+        return;
+    };
+    let value = server_url(&data_dir);
+    let mut sent = SENT_SERVER.lock().unwrap_or_else(PoisonError::into_inner);
+    if sent.as_ref() == Some(&value) {
+        return;
+    }
+    channel.server_url(value.clone());
+    *sent = Some(value);
+}
+
+/// What runs `keeperd`'s relays in this window.
+struct Window {
+    app: AppHandle,
+}
+
+impl RelayHost for Window {
+    fn relayed_call(
+        &self,
+        caller: Relayed,
+        operation: String,
+        input: serde_json::Value,
+    ) -> BoxFuture<'static, Reply> {
+        Box::pin(async move {
+            let Some(local) = crate::shell_registry::local() else {
+                return Err(keeper_daemon::shell::window_closed());
+            };
+            local.relayed(caller, &operation, input).await
+        })
+    }
+
+    fn relayed_watch(
+        &self,
+        caller: Relayed,
+        operation: String,
+        input: serde_json::Value,
+    ) -> BoxStream<'static, Reply> {
+        match crate::shell_registry::local() {
+            Some(local) => local.relayed_watch(caller, &operation, input),
+            None => keeper_runtime_api::stream_error(keeper_daemon::shell::window_closed()),
+        }
+    }
+
+    fn open_window(&self, link: Option<String>) -> BoxFuture<'static, Result<(), ()>> {
+        let app = self.app.clone();
+        Box::pin(async move {
+            crate::tray::show_main_window(&app);
+            if let Some(link) = link {
+                crate::voice_reach::deliver_link(&app, &link);
+            }
+            Ok(())
+        })
+    }
+}
+
+/// The catalogue digest of this build, as `keeperd`'s `hello` names its
+/// own.
+fn own_digest() -> String {
+    keeper_daemon::info(String::new(), Vec::new(), Vec::new()).snapshot_digest
+}
+
+/// Attach to `keeperd` once the agents server has started (`setup`, after
+/// `hq_ipc::init`): bind the domains' modules live, report, attach, and
+/// follow the pair until it closes (then the app exits).
+pub(crate) fn attach(app: AppHandle, data_dir: PathBuf) {
+    tauri::async_runtime::spawn(async move {
+        let attached = attach_now(&app, &data_dir).await;
+        SETTLED.send_replace(true);
+        match attached {
+            Ok(channel) => {
+                channel.closed().await;
+                tracing::info!(target: "keeper::shell", "keeper's background service closed the window's channel; keeper's window exits");
+                app.exit(0);
+            }
+            Err(AttachRefusal::Digest { ours, theirs }) => {
+                tracing::warn!(target: "keeper::shell", %ours, %theirs, "keeper's background service runs a different version of keeper; the window does not attach");
+                crate::launch::offer_restart(
+                    &app,
+                    "keeper's background service runs a different version of keeper.",
+                );
+            }
+            Err(error) => {
+                tracing::error!(target: "keeper::shell", %error, "keeper's window could not attach to keeper's background service");
+                app.exit(1);
+            }
+        }
+    });
+}
+
+async fn attach_now(app: &AppHandle, data_dir: &Path) -> Result<Arc<ShellChannel>, AttachRefusal> {
+    let pair = PAIR
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take()
+        .ok_or_else(|| AttachRefusal::Protocol("no pair end to attach with".into()))?;
+    let stream = std::os::unix::net::UnixStream::from(pair);
+    stream.set_nonblocking(true).map_err(AttachRefusal::Io)?;
+    let stream = tokio::net::UnixStream::from_std(stream).map_err(AttachRefusal::Io)?;
+    let core = crate::shell_registry::core()
+        .map_err(|error| AttachRefusal::Protocol(error.to_string()))?;
+    // The domains' modules, bound live as the embedded app binds them
+    // (`keeper_daemon::Core::follow_domains`), and again whenever the agents
+    // server's domains change: what keeperd relays runs on them. The
+    // process's end stops it.
+    let (quit, watching) = tokio::sync::watch::channel(false);
+    std::mem::forget(quit);
+    tauri::async_runtime::spawn(Arc::clone(&core).follow_domains(
+        data_dir.to_path_buf(),
+        crate::daemon_shell::ports(),
+        watching,
+    ));
+    if !core.bound(BIND_WAIT).await {
+        tracing::warn!(target: "keeper::shell", "keeper's window attaches before its domains were bound");
+    }
+    let first = report(data_dir, &core.runtime(), core.live_host().as_ref());
+    *SENT_SERVER.lock().unwrap_or_else(PoisonError::into_inner) = Some(first.server_url.clone());
+    let window = Arc::new(Window { app: app.clone() });
+    let channel =
+        Arc::new(ShellChannel::connect(stream, &own_digest(), first.clone(), window).await?);
+    let _ = CHANNEL.set(Arc::clone(&channel));
+    tracing::info!(target: "keeper::shell", modules = ?first.modules, "keeper's window attached to keeper's background service");
+    // The reach list and the ticked vaults are keeperd's: its listed domains
+    // are followed here, where the replicas are, and the notes keeperd relays
+    // reach its ticked vaults this window holds.
+    let (listed, ticked) = keeperds_reach(&channel).await;
+    core.set_ticked_vaults(ticked);
+    if !listed.is_empty() {
+        core.follow_graph(data_dir, &crate::daemon_shell::ports(), &listed);
+    }
+    follow_report(Arc::clone(&channel), data_dir.to_path_buf(), first);
+    Ok(channel)
+}
+
+/// `keeperd`'s reach list and ticked vaults, as `wire.settings` answers them
+/// over the pair (none when it does not answer).
+async fn keeperds_reach(
+    channel: &ShellChannel,
+) -> (Vec<keeper_runtime_api::DomainRef>, Vec<String>) {
+    match channel
+        .call("wire.settings", serde_json::json!({}))
+        .await
+        .ok()
+        .and_then(|value| serde_json::from_value::<keeper_daemon_api::SettingsAnswer>(value).ok())
+    {
+        Some(answer) => (
+            answer
+                .domains
+                .into_iter()
+                .map(|pair| keeper_runtime_api::DomainRef::new(pair.server, pair.domain))
+                .collect(),
+            answer.vaults,
+        ),
+        None => (Vec::new(), Vec::new()),
+    }
+}
+
+/// While attached, at every tick: follow keeperd's ticked vaults (the notes
+/// reach) and `agents.server_url` (keeperd's mirror, deduplicated; a settings
+/// layer may move it with no command), send `keeperd` a new report when the
+/// domains, their eligibility, the vaults or the hosted modules change (the
+/// live binding follows the agents server itself), and follow the reach
+/// list's graph when the domains do.
+fn follow_report(channel: Arc<ShellChannel>, data_dir: PathBuf, first: AttachReport) {
+    tauri::async_runtime::spawn(async move {
+        let mut last = first;
+        let mut sources = databases();
+        loop {
+            tokio::time::sleep(REPORT_EVERY).await;
+            if channel.is_closed() {
+                return;
+            }
+            let Ok(core) = crate::shell_registry::core() else {
+                return;
+            };
+            mirror_server_url();
+            let (listed, ticked) = keeperds_reach(&channel).await;
+            core.set_ticked_vaults(ticked);
+            let now = databases();
+            if now != sources {
+                sources = now;
+                if !listed.is_empty() {
+                    core.follow_graph(&data_dir, &crate::daemon_shell::ports(), &listed);
+                }
+            }
+            let current = report(&data_dir, &core.runtime(), core.live_host().as_ref());
+            if current.domains != last.domains
+                || current.vaults != last.vaults
+                || current.modules != last.modules
+            {
+                channel.domains(&current);
+                last = current;
+            }
+        }
+    });
+}
+
+/// The databases the agents server holds now.
+fn databases() -> Vec<String> {
+    crate::hq_ipc::service()
+        .map(|hq| hq.sources().into_iter().map(|s| s.database).collect())
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    //! The locks the two hosts of keeper's window take (security review
+    //! HIGH 2, MED 3, MED 6), so the `EMBEDDED_ONLY` allowances do not rest
+    //! on the opt-in end-to-end run alone.
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::time::{Duration, Instant};
+
+    use keeper_wire_api::DataLock;
+
+    use super::{shell_lock_for_app, shell_lock_for_window, EnterError};
+
+    fn private() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        dir
+    }
+
+    /// A fresh install: the data directory does not exist; it is made
+    /// private, and `shell.lock` is held, never skipped.
+    #[test]
+    fn a_fresh_install_makes_the_directory_and_holds_the_lock() {
+        let parent = private();
+        let data = parent.path().join("dev.tgorka.keeper");
+        let lock = shell_lock_for_app(&data, "keeper (the app), pid 1", Duration::ZERO, true)
+            .expect("held")
+            .expect("a lock");
+        let mode = std::fs::metadata(&data).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+        let refused = DataLock::acquire_shell(&data, "another").unwrap_err();
+        assert!(refused.to_string().contains("keeper (the app), pid 1"));
+        drop(lock);
+    }
+
+    /// A window of keeperd's still holding `shell.lock`: the app waits, then
+    /// refuses (exit 3); released within the wait, the app holds it.
+    #[test]
+    fn a_closing_window_is_waited_for_then_refused() {
+        let dir = private();
+        let window = DataLock::acquire_shell(dir.path(), "keeper (the shell), pid 2").unwrap();
+        let asked = Instant::now();
+        let refused = shell_lock_for_app(
+            dir.path(),
+            "keeper (the app), pid 1",
+            Duration::from_millis(400),
+            true,
+        )
+        .unwrap_err();
+        assert!(asked.elapsed() >= Duration::from_millis(400));
+        assert!(refused.contains("still closing"), "{refused}");
+        let released = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            drop(window);
+        });
+        let held = shell_lock_for_app(
+            dir.path(),
+            "keeper (the app), pid 1",
+            Duration::from_secs(3),
+            true,
+        )
+        .expect("held once released");
+        released.join().unwrap();
+        assert!(held.is_some());
+    }
+
+    /// Where `keeper.lock` is unsupported, a second app meets the first's
+    /// `shell.lock` and goes on the app's own path at once.
+    #[test]
+    fn a_second_app_goes_on_the_apps_path() {
+        let dir = private();
+        let _first = DataLock::acquire_shell(dir.path(), "keeper (the app), pid 2").unwrap();
+        let asked = Instant::now();
+        assert!(shell_lock_for_app(
+            dir.path(),
+            "keeper (the app), pid 3",
+            Duration::from_secs(5),
+            false,
+        )
+        .expect("the app's path")
+        .is_none());
+        assert!(asked.elapsed() < Duration::from_secs(1));
+    }
+
+    /// Security re-check of HIGH 2: the holder of `keeper.lock` never yields
+    /// `shell.lock` to another app's holder line; it waits as for a closing
+    /// window, then refuses, and holds it once it is released.
+    #[test]
+    fn the_data_lock_holder_never_yields_shell_lock_to_another_app() {
+        let dir = private();
+        let other = DataLock::acquire_shell(dir.path(), "keeper (the app), pid 3").unwrap();
+        let refused = shell_lock_for_app(
+            dir.path(),
+            "keeper (the app), pid 2",
+            Duration::from_millis(300),
+            true,
+        )
+        .unwrap_err();
+        assert!(refused.contains("pid 3"), "{refused}");
+        drop(other);
+        let held = shell_lock_for_app(dir.path(), "keeper (the app), pid 2", Duration::ZERO, true)
+            .expect("held");
+        assert!(held.is_some());
+    }
+
+    /// D2.3 follow-up: a broken `shell.lock` (a directory, or a link, in
+    /// its place: `LockError::Io`) never exits the app; it goes on without
+    /// the lock, as `admit` does for `keeper.lock`. Both the holder of
+    /// `keeper.lock` and an app without it.
+    #[test]
+    fn a_broken_shell_lock_file_never_locks_the_person_out() {
+        for data_lock in [true, false] {
+            let dir = private();
+            std::fs::create_dir(dir.path().join("shell.lock")).unwrap();
+            let answer = shell_lock_for_app(
+                dir.path(),
+                "keeper (the app), pid 1",
+                Duration::from_millis(200),
+                data_lock,
+            );
+            assert!(matches!(answer, Ok(None)), "{data_lock}: {answer:?}");
+
+            let dir = private();
+            std::os::unix::fs::symlink(dir.path().join("elsewhere"), dir.path().join("shell.lock"))
+                .unwrap();
+            let answer = shell_lock_for_app(
+                dir.path(),
+                "keeper (the app), pid 1",
+                Duration::ZERO,
+                data_lock,
+            );
+            assert!(matches!(answer, Ok(None)), "{data_lock}: {answer:?}");
+            assert!(!dir.path().join("elsewhere").exists(), "never followed");
+        }
+    }
+
+    /// An unsafe data directory fails closed with a sentence.
+    #[test]
+    fn an_unsafe_directory_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(
+            shell_lock_for_app(dir.path(), "keeper (the app), pid 1", Duration::ZERO, true)
+                .is_err()
+        );
+    }
+
+    /// keeperd's window holds `shell.lock`, never `keeper.lock`; a second
+    /// window is refused (exit 3) and so is an app embedding beside it.
+    #[test]
+    fn the_window_holds_shell_lock_only() {
+        let dir = private();
+        let window = shell_lock_for_window(dir.path()).expect("the window's lock");
+        let data = DataLock::acquire(dir.path(), "keeperd, pid 9").expect("keeper.lock is free");
+        assert!(matches!(
+            shell_lock_for_window(dir.path()),
+            Err(EnterError::Held(_))
+        ));
+        assert!(
+            shell_lock_for_app(dir.path(), "keeper (the app), pid 1", Duration::ZERO, true)
+                .is_err()
+        );
+        drop((window, data));
+    }
+}
