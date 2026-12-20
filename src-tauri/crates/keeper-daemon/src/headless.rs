@@ -581,9 +581,9 @@ struct A2uiOwned {
 const A2UI_STOP_WAIT: Duration = Duration::from_secs(10);
 
 /// How long the stop waits for the agents server to close its replicas
-/// before it hands back the lock. Past it the stop goes on; the lock is
-/// dropped only after keeperd's runtime, and every blocking close on it,
-/// is gone (`keeperd`'s `main`, INV-1).
+/// before it hands back the lock. Past it the stop goes on, and the lock is
+/// kept until the process exits (a replica's own thread may still hold its
+/// file; INV-1).
 const HQ_STOP_WITHIN: Duration = Duration::from_secs(10);
 
 /// How long the stop waits for the rows still in the coalescing window to
@@ -1256,7 +1256,13 @@ impl Headless {
             {
                 tracing::info!(target: "keeper::daemon", "keeper's agents server closed its replicas");
             } else {
-                tracing::warn!(target: "keeper::daemon", within_s = HQ_STOP_WITHIN.as_secs(), "keeper's agents server did not close its replicas within the stop's bound; the lock goes with keeperd's runtime");
+                // A replica's owner may still hold its SQLite file on a
+                // thread of its own that keeperd's runtime does not wait
+                // for: the lock is kept until this process exits (the
+                // kernel lets go of it with the descriptor), never handed
+                // back while a replica may be open (INV-1).
+                std::mem::forget(Arc::clone(&lock));
+                tracing::warn!(target: "keeper::daemon", within_s = HQ_STOP_WITHIN.as_secs(), "keeper's agents server did not close its replicas within the stop's bound; keeperd keeps the data directory's lock until it exits");
             }
         }
         lock
